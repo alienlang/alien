@@ -191,6 +191,12 @@
   (assert-equal "4096 CR comments" nil (sse/parse-events (repeat-str ":x\r" 4096 "")))
   (assert-equal "4096 CRLF comments" nil (sse/parse-events (repeat-str ":x\r\n" 4096 "")))
 
+  ;; A colon on a later line must not be treated as a delimiter for preceding colonless fields.
+  (let* ((raw (cat (repeat-str "ignored\n" 8192 "") "data: before\ndata\ndata: after\n\n"))
+         (expected (list (map "event" "message" "data" "before\n\nafter" "id" ""))))
+    (assert-equal "colonless fields in full document" expected (sse/parse-events raw))
+    (assert-equal "colonless fields in a chunk" expected (cdr (sse/sse-feed-chunk (sse/sse-chunk-state-init) raw))))
+
   ;; 512 events for LF, CR, CRLF all parse with exact count and payload
   (let ((evs-lf (sse/parse-events (repeat-str "data: ok\n\n" 512 "")))
         (evs-cr (sse/parse-events (repeat-str "data: ok\r\r" 512 "")))

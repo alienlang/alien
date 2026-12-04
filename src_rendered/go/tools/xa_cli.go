@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 450 fns, 0 structs | 175 effectful]
+// [Alien pure view (go) | 452 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -870,6 +870,48 @@ func xacPickErrMsg(out string, err string, fallback string) string {
 			return fallback
 		}
 	}
+}
+
+// Scan newline-separated output for the first line matching a Lean diagnostic needle (`: error:`, `: warning:`, `sorryAx`).
+func xacFindLineWith(s string, pos int64, n int64, needle string) any {
+	if (pos >= n) {
+		return nil
+	} else {
+		nl := xacFindNl(s, pos, n)
+		line := xacTrim(alSub(s, pos, nl))
+		nxt := func() any { if (nl < n) { return alWrap((nl + 1)) }; return n }()
+		if ((alLen(line) > 0) && alTruthy(xacStrContainsP(line, needle))) {
+			return line
+		} else {
+			return xacFindLineWith(s, nxt, n, needle)
+		}
+	}
+}
+
+// Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines.
+func xacPickLeanErrMsg(out string, err string, fallback string) string {
+	full := alCat(err, "\n", out)
+	return alOr(
+		xacFindLineWith(full, 0, alLen(full), ": error:"),
+		func() any {
+			return alOr(
+				xacFindLineWith(full, 0, alLen(full), "error:"),
+				func() any {
+					return alOr(
+						xacFindLineWith(full, 0, alLen(full), "sorryAx"),
+						func() any {
+							return alOr(
+								xacFindLineWith(full, 0, alLen(full), ": warning:"),
+								func() any {
+									return xacPickErrMsg(out, err, fallback)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Format a nanosecond duration as milliseconds rounded to one decimal place.
@@ -8840,13 +8882,13 @@ func xacVerifyOptCert(leanExe string, optDir string, selfDir string, expectedRw 
 					fullR := alCat(outR, "\n", errR)
 					btSorry := alCat("uses ", bytesByte(96), "sorry", bytesByte(96))
 					if ((!(rcR == 0)) || (!alTruthy(xacRegularFileP(oleanPath)))) {
-						return alCons(nil, xacPickErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"))
+						return alCons(nil, xacPickLeanErrMsg(outR, errR, "Lean 4 compilation of alien_opt_rules.lean failed"))
 					} else if (alTruthy(xacStrContainsP(fullR, "sorryAx")) ||
 						alTruthy(xacStrContainsP(fullR, "uses 'sorry'")) ||
 						alTruthy(xacStrContainsP(fullR, btSorry))) {
 						return alCons(nil, "alien_opt_rules.lean output references sorryAx/sorry")
 					} else if alTruthy(xacHasLeanWarningP(fullR)) {
-						return alCons(nil, xacPickErrMsg(outR, errR, "alien_opt_rules.lean emitted a Lean 4 warning"))
+						return alCons(nil, xacPickLeanErrMsg(outR, errR, "alien_opt_rules.lean emitted a Lean 4 warning"))
 					} else {
 						return xacLetOkWith(
 							e(alCons(nil, alCat("alien_opt_rules.lean axiom check failed: ", e))),
@@ -8858,13 +8900,13 @@ func xacVerifyOptCert(leanExe string, optDir string, selfDir string, expectedRw 
 								errC := nth(2, exC)
 								fullC := alCat(outC, "\n", errC)
 								if (!(rcC == 0)) {
-									return alCons(nil, xacPickErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed"))
+									return alCons(nil, xacPickLeanErrMsg(outC, errC, "Lean 4 kernel verification of alien-opt certificate failed"))
 								} else if (alTruthy(xacStrContainsP(fullC, "sorryAx")) ||
 									alTruthy(xacStrContainsP(fullC, "uses 'sorry'")) ||
 									alTruthy(xacStrContainsP(fullC, btSorry))) {
 									return alCons(nil, "alien-opt Lean certificate output references sorryAx/sorry")
 								} else if alTruthy(xacHasLeanWarningP(fullC)) {
-									return alCons(nil, xacPickErrMsg(outC, errC, "alien-opt Lean certificate emitted a Lean 4 warning"))
+									return alCons(nil, xacPickLeanErrMsg(outC, errC, "alien-opt Lean certificate emitted a Lean 4 warning"))
 								} else {
 									return xacLetOkWith(
 										e(alCons(nil, alCat("alien-opt certificate axiom check failed: ", e))),
@@ -9004,7 +9046,7 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 						return xacErrOpts(
 							opts,
 							"verify",
-							xacPickErrMsg(outK, errK, "Lean 4 kernel verification failed"),
+							xacPickLeanErrMsg(outK, errK, "Lean 4 kernel verification failed"),
 							xacNormRc(rcK),
 							t0,
 						)
@@ -9019,7 +9061,7 @@ func xacVerifyLeanKernel(opts XacOpts, fileP string, leanBin string, leanExe str
 							return xacErrOpts(
 								opts,
 								"verify",
-								xacPickErrMsg(outK, errK, "Lean 4 verification emitted a warning"),
+								xacPickLeanErrMsg(outK, errK, "Lean 4 verification emitted a warning"),
 								1,
 								t0,
 							)

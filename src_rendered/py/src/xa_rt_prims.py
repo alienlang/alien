@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 292 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 294 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -6427,6 +6427,42 @@ def xa_rt_emit_vh_charge_onto(oklbl, acc):
         label(oklbl)
     )
 
+# Structural-hash work budget: rt_val_hash resets TLS[63416] to 262144 units and every pair/vec/struct/map/hnode node
+# (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units through rt_vh_take, so shared DAG keys
+# ((get m (dag 8 7)), 32^8 paths) stop after bounded work. rt_vh_take: r8 = units; r8 := 1 after taking them, or
+# r8 := 0 and a sticky budget of -1 when they do not fit (callers then hash to the depth-limit constant). Clobbers r9.
+def xa_rt_emit_vh_take_onto(acc):
+    return xa_asm(
+        acc,
+        label("rt_vh_take"),
+        mov_rgs(9, 63416),
+        cmp_rr(9, 8),
+        jcc("l", "rt_vh_take_no"),
+        sub_rr(9, 8),
+        mov_gsr(63416, 9),
+        mov_ri(8, 1),
+        ret(),
+        label("rt_vh_take_no"),
+        mov_ri(9, -1),
+        mov_gsr(63416, 9),
+        mov_ri(8, 0),
+        ret()
+    )
+
+# Takes (r8 >> shift) budget units for a byte/limb payload whose length is in r8, hashing to the depth-limit constant
+# when they do not fit; payloads under one unit are free. Clobbers r8, r9.
+def xa_rt_emit_vh_take_len_onto(shift, oklbl, acc):
+    return xa_asm(
+        acc,
+        shr_ri(8, shift),
+        test_rr(8, 8),
+        jcc("e", oklbl),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
+        label(oklbl)
+    )
+
 # Emits GC-stable structural hashing (rt_val_hash / rt_val_hash_d) across symbols, strings, numbers, pairs, vecs, maps, slices, and f64.
 def xa_rt_emit_map_hash_onto(acc):
     return xa_asm(
@@ -6441,6 +6477,8 @@ def xa_rt_emit_map_hash_onto(acc):
         jcc("ne", "rt_vh_str_body"),
         label("rt_vh_full"),
         mov_ri(6, 16),
+        mov_ri(0, 262144),
+        mov_gsr(63416, 0),
         label("rt_val_hash_d"),
         call("rt_sandbox_tick"),
         mov_rr(1, 7),
@@ -6454,6 +6492,8 @@ def xa_rt_emit_map_hash_onto(acc):
         jcc("ne", "rt_vh_chkfix"),
         mov_rm(9, 7, 6),
         xa_rt_emit_vh_charge_onto("rt_vh_sfok"),
+        mov_rm(8, 7, 6),
+        xa_rt_emit_vh_take_len_onto(9, "rt_vh_sbok"),
         label("rt_vh_str_body"),
         mov_rrip(11, "rt_hash_seed"),
         mov_rm(9, 7, 6),
@@ -6562,6 +6602,8 @@ def xa_rt_emit_map_hash_onto(acc):
         label("rt_vh_big"),
         mov_rm(9, 7, 10),
         xa_rt_emit_vh_charge_onto("rt_vh_bfok"),
+        mov_rm(8, 7, 10),
+        xa_rt_emit_vh_take_len_onto(7, "rt_vh_bbok"),
         xa_rt_emit_fnv_init_r11_onto,
         mov_ri(8, 1099511628211),
         mov_rm(2, 7, 2),
@@ -6583,6 +6625,10 @@ def xa_rt_emit_map_hash_onto(acc):
         label("rt_vh_pair"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         push(7),
         push(6),
@@ -6630,6 +6676,15 @@ def xa_rt_emit_map_hash_onto(acc):
         jcc("ne", "rt_vh_tag5_identity"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_rm(8, 7, 3),
+        cmp_ri(8, 32),
+        jcc("be", "rt_vh_vtk"),
+        mov_ri(8, 32),
+        label("rt_vh_vtk"),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(9, 7, 3),
         xa_rt_emit_fnv_init_r11_onto,
@@ -6673,6 +6728,8 @@ def xa_rt_emit_map_hash_onto(acc):
         label("rt_vh_slice"),
         mov_rm(9, 7, 19),
         xa_rt_emit_vh_charge_onto("rt_vh_slfok"),
+        mov_rm(8, 7, 19),
+        xa_rt_emit_vh_take_len_onto(9, "rt_vh_slbok"),
         mov_rrip(11, "rt_hash_seed"),
         mov_rm(9, 7, 19),
         mov_rm(1, 7, 11),
@@ -6691,6 +6748,10 @@ def xa_rt_emit_map_hash_onto(acc):
         label("rt_vh_map"),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(0, 7, 3),
         mov_ri(8, 1099511628211),
@@ -6701,11 +6762,25 @@ def xa_rt_emit_map_hash_onto(acc):
         cmp_ri(7, 7),
         jcc("e", "rt_vh_ret"),
         mov_rr(2, 0),
+        push(0),
+        call("rt_hnode_hash_acc"),
+        pop(2),
+        mov_rgs(8, 63416),
+        cmp_ri(8, 0),
+        jcc("ge", "rt_vh_ret"),
+        mov_rr(0, 2),
+        ret(),
         label("rt_hnode_hash_acc"),
         mov_rm(8, 7, -5),
         shr_ri(8, 8),
         sub_ri(8, 16),
         shr_ri(8, 3),
+        push(8),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        pop(8),
+        jcc("e", "rt_vhm_done"),
         mov_ri(9, 0),
         label("rt_vhm_loop"),
         call("rt_sandbox_tick"),
@@ -6761,6 +6836,7 @@ def xa_rt_emit_map_hash_onto(acc):
         label("rt_vhm_done"),
         mov_rr(0, 2),
         ret(),
+        xa_rt_emit_vh_take_onto,
         xa_rt_emit_val_hash_extra_onto
     )
 
@@ -6813,6 +6889,18 @@ def xa_rt_emit_vh_raws_struct_onto(lbl, elem_fn, acc):
         label(lbl),
         cmp_ri(6, 0),
         jcc("le", "rt_vh_dlim"),
+        mov_rm(8, 7, -5),
+        shr_ri(8, 8),
+        sub_ri(8, 8),
+        shr_ri(8, 3),
+        cmp_ri(8, 32),
+        jcc("be", (lbl + "_tk")),
+        mov_ri(8, 32),
+        label((lbl + "_tk")),
+        add_ri(8, 1),
+        call("rt_vh_take"),
+        test_rr(8, 8),
+        jcc("e", "rt_vh_dlim"),
         sub_ri(6, 1),
         mov_rm(9, 7, -5),
         shr_ri(9, 8),
@@ -6956,6 +7044,9 @@ def xa_rt_emit_map_helpers_onto(acc):
         acc,
         label("rt_err_not_map"),
         lea_rip(7, "rt_msg_not_map"),
+        jmp("rt_fatal"),
+        label("rt_err_not_slice"),
+        lea_rip(7, "rt_msg_not_slice"),
         jmp("rt_fatal"),
         label("rt_hnode_finish"),
         mov_rgs(8, 16),
@@ -9541,11 +9632,11 @@ def xa_rt_emit_slice_core_onto(acc):
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, 19),
         shl_ri(0, 3),
         ret(),
@@ -9553,11 +9644,11 @@ def xa_rt_emit_slice_core_onto(acc):
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         test_ri(6, 7),
         jcc("ne", "rt_prim_oob"),
         sar_ri(6, 3),
@@ -9587,11 +9678,11 @@ def xa_rt_emit_slice_conv_eq_onto(acc):
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(1, 7, 19),
         cmp_ri(1, 0),
         jcc("ne", "rt_sl2s_chk1"),
@@ -9638,11 +9729,11 @@ def xa_rt_emit_slice_conv_eq_onto(acc):
         mov_rr(0, 7),
         and_ri(0, 7),
         cmp_ri(0, 5),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(0, 7, -5),
         and_ri(0, 248),
         cmp_ri(0, 200),
-        jcc("ne", "rt_prim_oob"),
+        jcc("ne", "rt_err_not_slice"),
         mov_rm(8, 7, 3),
         mov_rm(9, 7, 11),
         mov_rm(6, 7, 19),
@@ -12219,7 +12310,7 @@ def xa_rt_def_jit_bc_cat(name, *sfxs):
 
 # Returns the core non-builtin runtime, allocator, GC, sandbox, error-stub, stdlib, and FBIP symbols exported to JIT code.
 def xa_rt_jit_syms_core():
-    return xa_rt_jit_sym_list("xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", _range("rt_err_i64_r", 0, 7), "rt_err_i64raw_ovf", _range("rt_err_i64_r", 8, 15), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw")
+    return xa_rt_jit_sym_list("xa_bss_base", "rt_val_t", "rt_val_empty_str", "rt_val_empty_map", "rt_alloc", "rt_cons_slow", "rt_alloc_cell", "rt_sandbox_fuel_err", "rt_sandbox_mem_err", "rt_sandbox_tick", "rt_sb_stack_err", "rt_sandbox_stack_err", "rt_sb_cap_err", "rt_sb_chk_cap", "rt_cell_set", "rt_rem_slot", "rt_memcpy_fast", "rt_alloc_clo", "rt_call_clo", "rt_tail_guard", "rt_tail_guard_chk", "rt_unwind_return", "rt_intern_buf", "rt_cstr_to_num", "rt_add2", "rt_sub2", "rt_mul2", "rt_div2", "rt_mod2", "rt_neg", "rt_cmp", "rt_cmp_i", "rt_equal_bool", "rt_str_append2", "rt_parse_lisp", "rt_parse_lisp_val", "rt_val_to_i64", "rt_val_to_raw_i64", "rt_i64_to_val", "rt_f64_box_slow", "rt_map_get_str_range", "rt_str_range_eq", "rt_str_range_to_sym", "rt_b_write_elf_raw", "rt_clo_write_elf_raw", "rt_err_type", _range("rt_err_i64_r", 0, 7), "rt_err_i64raw_ovf", _range("rt_err_i64_r", 8, 15), "rt_bytes_notstr", "rt_ux_notnum", "rt_str_range_to_str", "rt_slice_chk", "rt_err_unbound", "rt_err_not_num", "rt_prim_oob", "rt_err_not_slice", "rt_err_arity", "rt_err_catch_depth", "rt_err_arena_depth", "rt_arena_enter", "rt_arena_exit", "rt_arena_exit_mv", "rt_arena_unwind_to", "rt_f64_xmm0_to_int", "rt_f64_to_str_raw", "rt_b_print_err", "rt_clo_print_err", "rt_b_xa_try", "rt_clo_xa_try", "xfn___xa_parse_lisp", "xfn___xa_format_sexp", "xfn___xa_format_program", "xfn___xa_sort_keys", "xfn___xa_f64_parse", "rt_has_avx2_fma", "rt_has_sha_ni", "rt_pool_run_avx2", "rt_b_f64_vec_set", "rt_clo_f64_vec_set", "rt_fbip_i64_vec_set", "rt_fbip_vec_set", "rt_fbip_f64_vec_set", "rt_fbip_f32_vec_set", "rt_fbip_i32_vec_set", "rt_fbip_u8_vec_set", "rt_fbip_f64_vec_axpy", "rt_fbip_map_put", "rt_fbip_reverse", "rt_b_bytes_find_byte_raw")
 
 xa_rt_def_jit_bc_group(xa_rt_jit_syms_b1, xa_rt_jit_syms_c1, "cons", "car", "cdr", "cadr", "cddr", "caar", "cdar", "list", "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "eq", "equal", "append", "reverse", "length", "nth", "elt", "assoc", "member", "add", "sub", _c("mul"))
 
@@ -14522,6 +14613,7 @@ def xa_rt_emit_rtfix_data_a_onto(acc):
         ),
         xa_rt_data_cstr("rt_efs_strbig", "String length limit exceeded (limit 67108864 bytes)\n"),
         xa_rt_data_cstr("rt_efs_aplist", "apply expects a proper list as its last argument, got "),
+        xa_rt_data_cstr("rt_efs_spawnl", "spawn: expected proper list, got "),
         xa_rt_data_cstr("rt_efs_append", "append expects lists, got "),
         xa_rt_data_cstr("rt_efs_sapp", "string-append expects strings, got "),
         xa_rt_data_cstr("rt_efs_arpfx", "Arity mismatch: "),

@@ -2121,16 +2121,349 @@
     (xa-contract-result-names n (fx+ idx 1)
       (cons (if (fx= idx 0) 'result (sym (cat "__xa_cr" (str idx)))) acc))))
 
-;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
-(def xa-wrap-contracts-mv (fname reqs enss decs body retcnt)
+;; Emits a persistent vector update through the builtin closure, never the FBIP updater.
+;; The predicate and nonempty guard make the same-element update total on valid input.
+(def xa-cc-copy-vec (v base)
+  (let* ((pred (sym (cat "__xa_b_" (cat base "p"))))
+         (lenop (sym (cat "__xa_b_" (cat base "-len"))))
+         (refop (sym (cat "__xa_b_" (cat base "-ref"))))
+         (setop (sym (cat "__xa_b_" (cat base "-set"))))
+         (idx (if (equal base "vec") (list 'if (list '__xa_b_fx> (list lenop v) 1) 1 0) 0)))
+    (list 'if (list 'and (list pred v) (list '__xa_b_fx> (list lenop v) 0))
+      (list '__xa_b_funcall setop v idx (list refop v idx)) v)))
+
+;; Copy the body input, leaving the original handle in scope for `ensures`. Persistent insertion and
+;; deletion of a fresh identity key give the body a new HAMT header; its older shared nodes are not FBIP-owned.
+(def xa-cc-copy-map (v)
+  (let ((key '__xa_cc_key))
+    (list 'if (list '__xa_b_mapp v)
+      (list 'let (list (list key (list 'lambda nil nil)))
+        (list '__xa_b_map-del (list '__xa_b_funcall '__xa_b_map-put v key nil) key)) v)))
+
+;; Recognizes a contract snapshot wrapper tag `(cc-copy <param-sym>)` carrying the original parameter symbol.
+(def xa-cc-copy-tag-p (tag)
+  (and (pairp tag) (eq (car tag) 'cc-copy) (pairp (cdr tag)) (symbolp (nth 1 tag))))
+
+;; Tests whether parameter name `s` is already in a small provenance list `xs`.
+(def xa-cc-str-mem-p (s xs)
+  (cond
+    ((null xs) nil)
+    ((equal s (car xs)) t)
+    (t (xa-cc-str-mem-p s (cdr xs)))))
+
+;; Unions two parameter-provenance string lists without duplicates.
+(def xa-cc-pset-union (a b)
+  (cond
+    ((null a) b)
+    ((null b) a)
+    ((xa-cc-str-mem-p (car a) b) (xa-cc-pset-union (cdr a) b))
+    (t (xa-cc-pset-union (cdr a) (cons (car a) b)))))
+
+;; Marks every parameter name in provenance list `ps` as potentially mutated in AVL set `mut`.
+(def xa-cc-mut-mark (ps mut)
+  (if (null ps)
+    mut
+    (xa-cc-mut-mark (cdr ps) (xa-avl-put (car ps) t mut))))
+
+;; Initializes provenance env mapping each `!T` parameter name to `(name)` and non-unique params to `nil`.
+(def xa-cc-mut-init-env (params pu env)
+  (if (null params)
+    env
+    (let* ((nm (str (car params)))
+           (u (if (pairp pu) (car pu) nil))
+           (rpu (if (pairp pu) (cdr pu) nil)))
+      (xa-cc-mut-init-env (cdr params) rpu (xa-avl-put nm (if u (list nm) nil) env)))))
+
+;; Shadows a list of local binder symbols in provenance `env` by mapping each to `nil`.
+(def xa-cc-mut-shadow-syms (syms env)
+  (if (null syms)
+    env
+    (xa-cc-mut-shadow-syms (cdr syms) (xa-avl-put (str (car syms)) nil env))))
+
+;; Marks parameter provenances for every argument passed to a callee's `!T` parameter slot.
+(def xa-cc-mut-mark-call (pvals pu mut)
+  (if (or (null pvals) (null pu))
+    mut
+    (let ((mut1 (if (car pu) (xa-cc-mut-mark (car pvals) mut) mut)))
+      (xa-cc-mut-mark-call (cdr pvals) (cdr pu) mut1))))
+
+;; Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
+(def xa-cc-mut-seq (forms env mut kstk state)
+  (cond
+    ((null forms) (xa-cc-mut-cont nil mut kstk state))
+    ((null (cdr forms)) (xa-cc-mut-eval (car forms) env mut kstk state))
+    (t (xa-cc-mut-eval (car forms) env mut (cons (list 'seq (cdr forms) env) kstk) state))))
+
+;; Starts parallel `let` provenance evaluation, binding all evaluated RHS provenances before scanning `body`.
+(def xa-cc-mut-eval-let (bnds body oenv cenv mut kstk state)
+  (if (null bnds)
+    (xa-cc-mut-seq body cenv mut kstk state)
+    (let ((b0 (car bnds)))
+      (if (or (null (pairp b0)) (null (pairp (cdr b0))))
+        (xa-cc-mut-eval-let (cdr bnds) body oenv cenv mut kstk state)
+        (xa-cc-mut-eval (nth 1 b0) oenv mut
+          (cons (list 'let-bnd (str (xa-mac-bnd-var b0)) (cdr bnds) body oenv cenv) kstk)
+          state)))))
+
+;; Starts sequential `let*` provenance evaluation, extending `cenv` after each binding RHS.
+(def xa-cc-mut-eval-letstar (bnds body cenv mut kstk state)
+  (if (null bnds)
+    (xa-cc-mut-seq body cenv mut kstk state)
+    (let ((b0 (car bnds)))
+      (if (or (null (pairp b0)) (null (pairp (cdr b0))))
+        (xa-cc-mut-eval-letstar (cdr bnds) body cenv mut kstk state)
+        (xa-cc-mut-eval (nth 1 b0) cenv mut
+          (cons (list 'letstar-bnd (str (xa-mac-bnd-var b0)) (cdr bnds) body cenv) kstk)
+          state)))))
+
+;; Evaluates `cond` clauses in the mutation-provenance scan, unioning all arm provenances.
+(def xa-cc-mut-eval-cond (cls env acc mut kstk state)
+  (if (null cls)
+    (xa-cc-mut-cont acc mut kstk state)
+    (let ((cl (car cls)))
+      (if (null (pairp cl))
+        (xa-cc-mut-eval-cond (cdr cls) env acc mut kstk state)
+        (xa-cc-mut-eval (car cl) env mut (cons (list 'cond-tst cl (cdr cls) env acc) kstk) state)))))
+
+;; Evaluates `case` clauses in the mutation-provenance scan, unioning all arm provenances.
+(def xa-cc-mut-eval-case (cls env acc mut kstk state)
+  (if (null cls)
+    (xa-cc-mut-cont acc mut kstk state)
+    (let ((cl (car cls)))
+      (if (or (null (pairp cl)) (null (pairp (cdr cl))))
+        (xa-cc-mut-eval-case (cdr cls) env acc mut kstk state)
+        (xa-cc-mut-seq (cdr cl) env mut (cons (list 'case-cl (cdr cls) env acc) kstk) state)))))
+
+;; Evaluates `or` operands left-to-right in the mutation-provenance scan, unioning their provenances.
+(def xa-cc-mut-eval-or (args env acc mut kstk state)
+  (if (null args)
+    (xa-cc-mut-cont acc mut kstk state)
+    (xa-cc-mut-eval (car args) env mut (cons (list 'or-arg (cdr args) env acc) kstk) state)))
+
+;; Applies callee `!T` parameter and FBIP updater mutation effects once all call arguments are evaluated.
+(def xa-cc-mut-finish-call (hn pvals env mut kstk state)
+  (let* ((is-bi (xa-bi-alias-p hn))
+         (bhn (if is-bi (xa-bi-name hn) hn))
+         (funs (nth 0 state)))
+    (if (and (null is-bi) (not (null (xa-sb-has-p hn env))))
+      (xa-cc-mut-cont nil mut kstk state)
+      (let ((frec (if is-bi nil
+                    (let ((fh0 (xa-sb-get-val hn funs)))
+                      (if (null fh0) (xa-sb-get-val (string-downcase hn) funs) fh0)))))
+        (if (not (null frec))
+          (let* ((utbl (nth 1 state))
+                 (uhit (xa-uq-utbl-get hn utbl))
+                 (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
+                 (mut1 (xa-cc-mut-mark-call pvals pu mut)))
+            (xa-cc-mut-cont nil mut1 kstk state))
+          (let ((tidx (xa-uq-upd-target-idx bhn (xa-list-len pvals))))
+            (if (>= tidx 0)
+              (let ((tp (nth tidx pvals)))
+                (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
+              (xa-cc-mut-cont nil mut kstk state))))))))
+
+;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
+(def xa-cc-mut-eval (expr env mut kstk state)
+  (cond
+    ((or (null expr) (numberp expr) (stringp expr) (eq expr t))
+     (xa-cc-mut-cont nil mut kstk state))
+    ((symbolp expr)
+     (xa-cc-mut-cont (xa-sb-get-val (str expr) env) mut kstk state))
+    ((null (pairp expr))
+     (xa-cc-mut-cont nil mut kstk state))
+    (t
+     (let* ((hd (car expr))
+            (args (cdr expr)))
+       (if (null (symbolp hd))
+         (xa-cc-mut-seq expr env mut (cons (list 'discard-nil) kstk) state)
+         (let ((hn (str hd)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "function"))
+              (xa-cc-mut-cont nil mut kstk state))
+             ((equal hn "__xa_uniq")
+              (if (pairp (cdr args))
+                (xa-cc-mut-eval (nth 1 args) env mut kstk state)
+                (xa-cc-mut-cont nil mut kstk state)))
+             ((or (equal hn "progn") (equal hn "with-arena") (equal hn "and"))
+              (xa-cc-mut-seq args env mut kstk state))
+             ((equal hn "or")
+              (xa-cc-mut-eval-or args env nil mut kstk state))
+             ((equal hn "let")
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                (xa-cc-mut-cont nil mut kstk state)
+                (xa-cc-mut-eval-let (car args) (cdr args) env env mut kstk state)))
+             ((equal hn "let*")
+              (if (or (null (pairp args)) (null (pairp (cdr args))))
+                (xa-cc-mut-cont nil mut kstk state)
+                (xa-cc-mut-eval-letstar (car args) (cdr args) env mut kstk state)))
+             ((equal hn "mv-let")
+              (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
+                (xa-cc-mut-cont nil mut kstk state)
+                (xa-cc-mut-eval (nth 1 args) env mut (cons (list 'mvlet (car args) (cdr (cdr args)) env) kstk) state)))
+             ((equal hn "lambda")
+              (if (null (pairp args))
+                (xa-cc-mut-cont nil mut kstk state)
+                (let ((lenv (xa-cc-mut-shadow-syms (xa-param-names-list (car args) nil) env)))
+                  (xa-cc-mut-seq (cdr args) lenv mut (cons (list 'discard-nil) kstk) state))))
+             ((equal hn "__xa_while")
+              (xa-cc-mut-seq args env mut (cons (list 'discard-nil) kstk) state))
+             ((equal hn "__xa_setq")
+              (if (pairp (cdr args))
+                (xa-cc-mut-eval (nth 1 args) env mut kstk state)
+                (xa-cc-mut-cont nil mut kstk state)))
+             ((equal hn "if")
+              (let ((argc (xa-list-len args)))
+                (if (or (< argc 2) (> argc 3))
+                  (xa-cc-mut-seq args env mut (cons (list 'discard-nil) kstk) state)
+                  (xa-cc-mut-eval (car args) env mut
+                    (cons (list 'if-thn (nth 1 args) (if (equal argc 3) (nth 2 args) nil) (equal argc 3) env) kstk)
+                    state))))
+             ((equal hn "cond")
+              (xa-cc-mut-eval-cond args env nil mut kstk state))
+             ((equal hn "case")
+              (if (null (pairp args))
+                (xa-cc-mut-cont nil mut kstk state)
+                (xa-cc-mut-eval (car args) env mut (cons (list 'case-key (cdr args) env) kstk) state)))
+             ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "values")
+                  (equal hn "__xa_par_run") (equal hn "__xa_future")
+                  (equal hn "__xa_par_vec") (equal hn "__xa_par_ref"))
+              (xa-cc-mut-seq args env mut (cons (list 'discard-nil) kstk) state))
+             ((null args)
+              (xa-cc-mut-finish-call hn nil env mut kstk state))
+             (t
+              (xa-cc-mut-eval (car args) env mut (cons (list 'call-arg hn nil (cdr args) env) kstk) state)))))))))
+
+;; Continuation machine for `xa-cc-mut-eval`, returning `(provenance . mutated-param-set)` when `kstk` empties.
+(def xa-cc-mut-cont (pval mut kstk state)
+  (if (null kstk)
+    (cons pval mut)
+    (let* ((fr (car kstk))
+           (rem (cdr kstk))
+           (kind (car fr)))
+      (cond
+        ((eq kind 'seq)
+         (xa-cc-mut-seq (nth 1 fr) (nth 2 fr) mut rem state))
+        ((eq kind 'discard-nil)
+         (xa-cc-mut-cont nil mut rem state))
+        ((eq kind 'let-bnd)
+         (let ((nenv (xa-avl-put (nth 1 fr) pval (nth 5 fr))))
+           (xa-cc-mut-eval-let (nth 2 fr) (nth 3 fr) (nth 4 fr) nenv mut rem state)))
+        ((eq kind 'letstar-bnd)
+         (let ((nenv (xa-avl-put (nth 1 fr) pval (nth 4 fr))))
+           (xa-cc-mut-eval-letstar (nth 2 fr) (nth 3 fr) nenv mut rem state)))
+        ((eq kind 'mvlet)
+         (let ((nenv (xa-cc-mut-shadow-syms (nth 1 fr) (nth 3 fr))))
+           (xa-cc-mut-seq (nth 2 fr) nenv mut rem state)))
+        ((eq kind 'if-thn)
+         (xa-cc-mut-eval (nth 1 fr) (nth 4 fr) mut (cons (list 'if-els (nth 2 fr) (nth 3 fr) (nth 4 fr)) rem) state))
+        ((eq kind 'if-els)
+         (if (nth 2 fr)
+           (xa-cc-mut-eval (nth 1 fr) (nth 3 fr) mut (cons (list 'if-done pval) rem) state)
+           (xa-cc-mut-cont pval mut rem state)))
+        ((eq kind 'if-done)
+         (xa-cc-mut-cont (xa-cc-pset-union (nth 1 fr) pval) mut rem state))
+        ((eq kind 'cond-tst)
+         (let ((cl (nth 1 fr)))
+           (if (pairp (cdr cl))
+             (xa-cc-mut-seq (cdr cl) (nth 3 fr) mut (cons (list 'cond-arm (nth 2 fr) (nth 3 fr) (nth 4 fr)) rem) state)
+             (xa-cc-mut-eval-cond (nth 2 fr) (nth 3 fr) (xa-cc-pset-union (nth 4 fr) pval) mut rem state))))
+        ((eq kind 'cond-arm)
+         (xa-cc-mut-eval-cond (nth 1 fr) (nth 2 fr) (xa-cc-pset-union (nth 3 fr) pval) mut rem state))
+        ((eq kind 'case-key)
+         (xa-cc-mut-eval-case (nth 1 fr) (nth 2 fr) nil mut rem state))
+        ((eq kind 'case-cl)
+         (xa-cc-mut-eval-case (nth 1 fr) (nth 2 fr) (xa-cc-pset-union (nth 3 fr) pval) mut rem state))
+        ((eq kind 'or-arg)
+         (xa-cc-mut-eval-or (nth 1 fr) (nth 2 fr) (xa-cc-pset-union (nth 3 fr) pval) mut rem state))
+        (t
+         (let ((ndone (cons pval (nth 2 fr)))
+               (todo (nth 3 fr))
+               (env (nth 4 fr)))
+           (if (null todo)
+             (xa-cc-mut-finish-call (nth 1 fr) (reverse ndone) env mut rem state)
+             (xa-cc-mut-eval (car todo) env mut (cons (list 'call-arg (nth 1 fr) ndone (cdr todo) env) rem) state))))))))
+
+;; Checks whether any unique parameter appearing free in `ensures` was consumed in the body.
+(def xa-cc-any-consumed-free-p (params pu dead free uid)
+  (cond
+    ((or (null params) (null pu)) nil)
+    ((and (car pu) (xa-uq-dead-has-p uid dead) (xa-sb-has-p (str (car params)) free)) t)
+    (t (xa-cc-any-consumed-free-p (cdr params) (cdr pu) dead free (fx+ uid 1)))))
+
+;; Give the body a private input when it may mutate a handle, keeping the original alive for `ensures`.
+;; Non-mutating moves only rebind ownership so pointer identity `(eq result p)` is preserved.
+(def xa-cc-copy-bind (p base copy-p)
+  (let* ((v '__xa_cc_input)
+         (borrow (list '__xa_uniq nil p 'cc-borrow))
+         (input (if copy-p
+                  (list 'let (list (list v borrow))
+                    (if (equal base "map") (xa-cc-copy-map v) (xa-cc-copy-vec v base)))
+                  borrow)))
+    (list p (list '__xa_uniq base input (list 'cc-copy p)))))
+
+;; Rebind postcondition inputs as shared. Even an update in a predicate must not mutate the original
+;; handle or any HAMT nodes the body retained from it.
+(def xa-cc-shared-binds (copies acc)
+  (if (null copies)
+    (reverse acc)
+    (let ((p (car (car copies))))
+      (xa-cc-shared-binds (cdr copies) (cons (list p (list '__xa_uniq nil p 'cc-borrow)) acc)))))
+
+;; Copies only array/map values that may be mutated in place; non-mutating moves and direct returns only rebind ownership.
+;; Postconditions still see the entry value and run after the body, in their original order.
+(def xa-cc-copy-binds-loop (params pu dead val free mut uid acc)
+  (if (or (null params) (null pu))
+    (reverse acc)
+    (let* ((p (car params))
+           (base (car pu))
+           (ps (str p))
+           (consumed (xa-uq-dead-has-p uid dead))
+           (returned (and (pairp val) (eq (car val) 'uvar) (equal uid (nth 2 val))))
+           (copy-p (not (null (xa-sb-has-p ps mut))))
+           (next (if (and base (or consumed returned) (xa-sb-has-p ps free))
+                   (cons (xa-cc-copy-bind p base copy-p) acc) acc)))
+      (xa-cc-copy-binds-loop (cdr params) (cdr pu) dead val free mut (fx+ uid 1) next))))
+
+;; Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
+;; potential in-place mutations in the body.
+(def xa-cc-copy-binds (fname params pu enss body results state)
+  (if (null pu)
+    nil
+    (let* ((pset (xa-o2-uniq-param-names params pu nil))
+           (bnd (xa-sym-set-add-list results nil))
+           (free (car (xa-free-vars-loop (xa-push-exprs-with bnd nil enss) pset nil nil))))
+      (if (null (xa-cc-any-free-p params pu free))
+        nil
+        (let* ((bp (xa-uq-bind-params params pu nil 1))
+               (env (list (car bp) 0 0 0))
+               (r (xa-uq-eval-seq body env (cons nil nil) (cdr bp) nil
+                    (list (nth 0 state) (nth 1 state) (nth 2 state) fname (nth 3 state))))
+               (dead (nth 1 r))
+               (mut (if (xa-cc-any-consumed-free-p params pu dead free 1)
+                      (cdr (xa-cc-mut-seq body (xa-cc-mut-init-env params pu nil) nil nil state))
+                      nil)))
+          (xa-cc-copy-binds-loop params pu dead (car r) free mut 1 nil))))))
+
+;; Skip the ownership walk when no unique parameter appears free in a postcondition.
+(def xa-cc-any-free-p (params pu free)
+  (cond
+    ((or (null params) (null pu)) nil)
+    ((and (car pu) (xa-sb-has-p (str (car params)) free)) t)
+    (t (xa-cc-any-free-p (cdr params) (cdr pu) free))))
+
+;; Lower runtime checks without moving postcondition evaluation across the body, guards, or earlier clauses.
+(def xa-wrap-contracts-mv-uq (fname reqs enss decs body retcnt copies runiq)
   (let* ((body1
            (if (null enss)
              body
-             (let* ((bexpr (if (null (cdr body)) (car body) (cons 'let (cons nil body))))
+             (let* ((bexpr0 (if (null (cdr body)) (car body) (cons 'let (cons nil body))))
                     (ncap (if (fx> retcnt 8) 8 retcnt))
                     (results (if (fx<= ncap 1) nil (xa-contract-result-names ncap 0 nil)))
+                    (input (if (null copies) bexpr0 (list 'let copies bexpr0)))
+                    (bexpr (if (and (fx<= ncap 1) (not (null runiq))) (list '__xa_uniq runiq input) input))
                     (ret-expr (if (fx<= ncap 1) 'result (cons 'values results)))
-                    (checks (xa-wrap-ensures-loop (reverse enss) fname ret-expr)))
+                    (checks0 (xa-wrap-ensures-loop (reverse enss) fname ret-expr))
+                    (checks (if (null copies) checks0 (list 'let (xa-cc-shared-binds copies nil) checks0))))
                (if (fx<= ncap 1)
                  (list (list 'let (list (list 'result bexpr)) checks))
                  (list (list 'mv-let results bexpr checks))))))
@@ -2143,9 +2476,13 @@
       (let ((inner2 (if (null (cdr body2)) (car body2) (cons 'let (cons nil body2)))))
         (list (xa-wrap-requires-loop (reverse reqs) fname inner2))))))
 
+;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, preserving all `retcnt` return values.
+(def xa-wrap-contracts-mv (fname reqs enss decs body retcnt)
+  (xa-wrap-contracts-mv-uq fname reqs enss decs body retcnt nil nil))
+
 ;; Lowers `requires`/`decreases`/`ensures` clauses into nested runtime checks, binding `result` for postconditions.
 (def xa-wrap-contracts (fname reqs enss decs body)
-  (xa-wrap-contracts-mv fname reqs enss decs body 1))
+  (xa-wrap-contracts-mv-uq fname reqs enss decs body 1 nil nil))
 
 ;; Checks whether any typed parameter default expression contains macro/sugar forms needing expansion.
 (def xa-mac-params-need-p (ps)
@@ -2356,6 +2693,46 @@
     (error (cat pfx (cat ": cannot redefine builtin type " nm)))
     t))
 
+;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
+(def xa-mac-shad-bi-p (nm)
+  (xa-str-in nm "vec" "vecp" "vec-len" "vec-ref" "vec-set" "eq" "fx=" "numberp" ">=" "<" "error"))
+
+;; Marks a shadowed builtin name inside `stbl` so generated struct/ADT helpers emit its unshadowable `__xa_b_` alias.
+(def xa-mac-mark-shad-bi (nm stbl)
+  (if (and (not (null nm)) (xa-mac-shad-bi-p nm))
+    (xa-avl-put (cat "__shad_bi:" nm) t stbl)
+    stbl))
+
+;; Records accessor and updater names that can shadow builtins in generated helpers.
+(def xa-mac-mark-field-shad (owner fields isstruct stbl)
+  (if (null (pairp fields))
+    stbl
+    (let* ((field (xa-mac-field-name (car fields)))
+           (name (if (symbolp field) (string-downcase (str field)) nil))
+           (s1 (if (null name) stbl (xa-mac-mark-shad-bi (cat owner (cat "-" name)) stbl)))
+           (s2 (if (and isstruct name) (xa-mac-mark-shad-bi (cat owner (cat "-with-" name)) s1) s1)))
+      (xa-mac-mark-field-shad owner (cdr fields) isstruct s2))))
+
+;; Records variant constructor, predicate and accessor names that shadow generated helper builtins.
+(def xa-mac-mark-data-shad (vars stbl)
+  (if (null (pairp vars))
+    stbl
+    (let* ((v (car vars))
+           (vs (cond
+                 ((symbolp v) (string-downcase (str v)))
+                 ((and (pairp v) (symbolp (car v))) (string-downcase (str (car v))))
+                 (t nil)))
+           (s1 (xa-mac-mark-shad-bi vs stbl))
+           (s2 (if (null vs) s1 (xa-mac-mark-shad-bi (cat vs "-p") s1)))
+           (s3 (if (and vs (pairp v)) (xa-mac-mark-field-shad vs (cdr v) nil s2) s2)))
+      (xa-mac-mark-data-shad (cdr vars) s3))))
+
+;; Returns the builtin symbol `nm`, or its unshadowable `__xa_b_<nm>` alias whenever user code shadows `nm`.
+(def xa-mac-bi-sym (nm stbl)
+  (if (not (null (xa-sb-has-p (cat "__shad_bi:" nm) stbl)))
+    (sym (cat "__xa_b_" nm))
+    (sym nm)))
+
 ;; Pass 1 of type collection: registers struct/data headers, cross-module metas, and generic type params for
 ;; mutual recursion.
 (def xa-mac-collect-hdrs (forms stbl alltp)
@@ -2399,8 +2776,13 @@
                     (let* ((base (xa-data-alloc-base-tag tname stbl))
                            (st0 (xa-avl-put (cat "__data_base:" (str base)) tname stbl))
                            (st1 (xa-avl-put (cat "__data_type:" tname) (list tname base nil ntparams tparams nil) st0))
-                           (st2 (xa-avl-put (cat "__typ_decl:" tname) (list t ntparams tparams) st1)))
-                      (xa-mac-collect-hdrs (cdr forms) st2 (xa-str-list-to-avl tparams alltp))))))))
+                           (st2 (xa-avl-put (cat "__typ_decl:" tname) (list t ntparams tparams) st1))
+                           (st3 (xa-mac-mark-data-shad (cdr (cdr f)) st2)))
+                      (xa-mac-collect-hdrs (cdr forms) st3 (xa-str-list-to-avl tparams alltp))))))))
+            ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+             (let* ((fnm (if (pairp (cdr f)) (xa-def-hdr-name (nth 1 f)) nil))
+                    (st1 (if (null fnm) stbl (xa-mac-mark-shad-bi (string-downcase (str fnm)) stbl))))
+               (xa-mac-collect-hdrs (cdr forms) st1 alltp)))
             ((equal hn "__xa_struct_meta")
              (let* ((nstr (nth 1 f))
                     (ntparams (if (and (pairp (cdr (cdr (cdr (cdr f))))) (numberp (nth 4 f))) (nth 4 f) 0))
@@ -2436,8 +2818,9 @@
                     (_fchk (xa-mac-validate-fields fields "Struct error" nstr nil))
                     (_chk (xa-mac-struct-ftypes-in fields stbl tpset nil))
                     (tag (sym (cat "__struct_" nstr)))
-                    (nf (xa-list-len fields)))
-               (xa-mac-collect-bodies (cdr forms) (xa-avl-put nstr (cons tag nf) stbl))))
+                    (nf (xa-list-len fields))
+                    (st1 (xa-mac-mark-field-shad nstr fields t stbl)))
+               (xa-mac-collect-bodies (cdr forms) (xa-avl-put nstr (cons tag nf) st1))))
             ((equal hn "data")
              (let* ((hinfo (xa-parse-type-hdr (nth 1 f) "Data error"))
                     (tname (nth 0 hinfo))
@@ -2488,7 +2871,7 @@
       (cons (if (equal i updated) 'nv (list '__xa_raw_i64_ref 'v i)) acc))))
 
 ;; Generates typed `<struct>-<field>` accessor and `<struct>-with-<field>` updater `defun`s using raw or boxed ops.
-(def xa-mac-struct-field-fns (nstr ptsym fields idx accop tag nf acc)
+(def xa-mac-struct-field-fns (nstr ptsym fields idx accop setop tag nf acc)
   (if (null fields)
     acc
     (let* ((sp (car fields))
@@ -2502,11 +2885,11 @@
            (upd-body
              (if (eq accop '__xa_raw_i64_ref)
                (cons '__xa_raw_i64_struct (cons (list 'quote tag) (xa-mac-raw-i64-update-fields 1 nf idx nil)))
-               (list 'vec-set 'v idx 'nv)))
+               (list setop 'v idx 'nv)))
            (updfn (if hastyp
                     (list 'defun updsym (list (list 'v ptsym) (list 'nv (nth 1 sp))) '-> ptsym upd-body)
                     (list 'defun updsym (list (list 'v ptsym) 'nv) '-> ptsym upd-body))))
-      (xa-mac-struct-field-fns nstr ptsym (cdr fields) (+ idx 1) accop tag nf (cons updfn (cons accfn acc))))))
+      (xa-mac-struct-field-fns nstr ptsym (cdr fields) (+ idx 1) accop setop tag nf (cons updfn (cons accfn acc))))))
 
 ;; Expands `defstruct`/`struct` into `__xa_struct_meta`, constructor (raw-f64/raw-i64 when eligible),
 ;; predicate, and accessors.
@@ -2526,16 +2909,18 @@
          (ptsym hdr)
          (isf64raw (and (equal ntparams 0) (xa-typ-all-f64-fields-p ftypes)))
          (isi64raw (if isf64raw nil (and (equal ntparams 0) (xa-typ-all-i64-fields-p ftypes))))
+         (vrefop (xa-mac-bi-sym "vec-ref" stbl))
+         (vsetop (xa-mac-bi-sym "vec-set" stbl))
          (accop
            (cond
              (isf64raw '__xa_raw_f64_ref)
              (isi64raw '__xa_raw_i64_ref)
-             (t 'vec-ref)))
+             (t vrefop)))
          (mkop
            (cond
              (isf64raw '__xa_raw_f64_struct)
              (isi64raw '__xa_raw_i64_struct)
-             (t 'vec)))
+             (t (xa-mac-bi-sym "vec" stbl))))
          (metafn (list '__xa_struct_meta nstr nf ftypes ntparams rawftypes tparams))
          (mp (xa-split-mod-prefix nstr))
          (mksym (sym (cat (car mp) (cat "make-" (cdr mp)))))
@@ -2543,12 +2928,14 @@
          (mkparams (xa-mac-struct-mk-params fields nil))
          (mkbody (cons mkop (cons (list 'quote tag) fnames)))
          (mkfn (list 'defun mksym mkparams '-> ptsym mkbody))
-         (predbody (list 'and (list 'vecp 'v) (list 'and (list 'fx= (list 'vec-len 'v) (+ nf 1)) (list 'eq (list 'vec-ref 'v 0) (list 'quote tag)))))
+         (predbody (list 'and (list (xa-mac-bi-sym "vecp" stbl) 'v)
+                     (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'v) (+ nf 1))
+                       (list (xa-mac-bi-sym "eq" stbl) (list vrefop 'v 0) (list 'quote tag)))))
          (predfn (list 'defun predsym (list 'v) '-> 'bool predbody)))
-    (xa-mac-struct-field-fns nstr ptsym fields 1 accop tag nf (cons predfn (cons mkfn (cons metafn acc))))))
+    (xa-mac-struct-field-fns nstr ptsym fields 1 accop vsetop tag nf (cons predfn (cons mkfn (cons metafn acc))))))
 
 ;; Generates tag-and-length-checked `<variant>-<field>` accessor `defun`s for each field of an ADT variant.
-(def xa-mac-data-field-fns (vname tsym tagk nf fspecs idx tpset acc)
+(def xa-mac-data-field-fns (vname tsym tagk nf fspecs idx tpset stbl acc)
   (if (null fspecs)
     acc
     (let* ((sp (car fspecs))
@@ -2564,19 +2951,20 @@
              (and (pairp sp)
                (pairp (cdr sp))
                (or (not (equal ftyp 0)) istv (pairp rawt))))
+           (vrefop (xa-mac-bi-sym "vec-ref" stbl))
            (chk (list 'if
-                  (list 'and (list 'vecp 'x)
-                    (list 'and (list 'fx= (list 'vec-len 'x) (+ nf 1))
-                      (list 'eq (list 'vec-ref 'x 0) tagk)))
-                  (list 'vec-ref 'x idx)
-                  (list 'error (cat "ADT accessor tag mismatch: " (cat vname (cat "-" fstr))))))
+                  (list 'and (list (xa-mac-bi-sym "vecp" stbl) 'x)
+                    (list 'and (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ nf 1))
+                      (list (xa-mac-bi-sym "eq" stbl) (list vrefop 'x 0) tagk)))
+                  (list vrefop 'x idx)
+                  (list '__xa_b_error (cat "ADT accessor tag mismatch: " (cat vname (cat "-" fstr))))))
            (accfn (if hastyp
                     (list 'defun accsym (list (list 'x tsym)) '-> rawt chk)
                     (list 'defun accsym (list (list 'x tsym)) chk))))
-      (xa-mac-data-field-fns vname tsym tagk nf (cdr fspecs) (+ idx 1) tpset (cons accfn acc)))))
+      (xa-mac-data-field-fns vname tsym tagk nf (cdr fspecs) (+ idx 1) tpset stbl (cons accfn acc)))))
 
 ;; Generates variant constructors, `<variant>-p` predicates, and field accessors for all variants of an ADT.
-(def xa-mac-data-expand-vars (vars tsym base idx tpset acc)
+(def xa-mac-data-expand-vars (vars tsym base idx tpset stbl acc)
   (if (null vars)
     acc
     (let* ((v (car vars))
@@ -2588,15 +2976,15 @@
            (mkparams (xa-mac-struct-mk-params fspecs nil))
            (vsym (sym vname))
            (vpredsym (sym (cat vname "-p")))
-           (mkfn (list 'defun vsym mkparams '-> tsym (cons 'vec (cons tagk fnames))))
+           (mkfn (list 'defun vsym mkparams '-> tsym (cons (xa-mac-bi-sym "vec" stbl) (cons tagk fnames))))
            (vpredfn (list 'defun vpredsym (list 'x)
-                      (list 'if (list 'vecp 'x)
-                        (list 'if (list 'fx= (list 'vec-len 'x) (+ m 1))
-                          (list 'eq (list 'vec-ref 'x 0) tagk)
+                      (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)
+                        (list 'if (list (xa-mac-bi-sym "fx=" stbl) (list (xa-mac-bi-sym "vec-len" stbl) 'x) (+ m 1))
+                          (list (xa-mac-bi-sym "eq" stbl) (list (xa-mac-bi-sym "vec-ref" stbl) 'x 0) tagk)
                           nil)
                         nil)))
-           (acc1 (xa-mac-data-field-fns vname tsym tagk m fspecs 1 tpset (cons vpredfn (cons mkfn acc)))))
-      (xa-mac-data-expand-vars (cdr vars) tsym base (+ idx 1) tpset acc1))))
+           (acc1 (xa-mac-data-field-fns vname tsym tagk m fspecs 1 tpset stbl (cons vpredfn (cons mkfn acc)))))
+      (xa-mac-data-expand-vars (cdr vars) tsym base (+ idx 1) tpset stbl acc1))))
 
 ;; Expands a `data` ADT declaration into `__xa_data_meta`, tag-range predicate `<type>-p`, and all variant helpers.
 (def xa-mac-expand-data (form stbl acc)
@@ -2615,16 +3003,17 @@
          (tsym hdr)
          (predsym (sym (cat tname "-p")))
          (metafn (list '__xa_data_meta tname base vmeta ntparams tparams rawvars))
+         (geop (xa-mac-bi-sym ">=" stbl))
          (predfn (list 'defun predsym (list 'x)
-                   (list 'if (list 'vecp 'x)
-                     (list 'if (list '>= (list 'vec-len 'x) 1)
-                       (list 'let (list (list '__dt (list 'vec-ref 'x 0)))
-                         (list 'if (list 'numberp '__dt)
-                           (list 'if (list '>= '__dt base) (list '< '__dt (+ base nvars)) nil)
+                   (list 'if (list (xa-mac-bi-sym "vecp" stbl) 'x)
+                     (list 'if (list geop (list (xa-mac-bi-sym "vec-len" stbl) 'x) 1)
+                       (list 'let (list (list '__dt (list (xa-mac-bi-sym "vec-ref" stbl) 'x 0)))
+                         (list 'if (list (xa-mac-bi-sym "numberp" stbl) '__dt)
+                           (list 'if (list geop '__dt base) (list (xa-mac-bi-sym "<" stbl) '__dt (+ base nvars)) nil)
                            nil))
                        nil)
                      nil))))
-    (xa-mac-data-expand-vars (cdr (cdr form)) tsym base 0 tpset (cons predfn (cons metafn acc)))))
+    (xa-mac-data-expand-vars (cdr (cdr form)) tsym base 0 tpset stbl (cons predfn (cons metafn acc)))))
 
 ;; Wraps multiple forms in `progn`, returning `nil` or the single form directly when no wrapper is needed.
 (def xa-mac-mk-progn (xs)
@@ -4373,7 +4762,7 @@
         (list (reverse pacc) t (cdr cl))
         (xa-mac-recv-split-after (cdr rws) (cons cl pacc))))))
 
-;; Emits the AST loop restoring skipped mailbox messages to the actor stash in original arrival order.
+;; Emits the AST loop restoring skipped message envelopes to the actor stash in original arrival order.
 (def xa-mac-recv-stash-expr (qsym sksym)
   (list 'progn
     (list '__xa_while (list '__xa_b_pairp sksym)
@@ -4382,11 +4771,16 @@
         (list '__xa_setq sksym (list '__xa_b_cdr sksym))))
     (list '__xa_recv_stash_put qsym)))
 
-;; Wraps a `recv-match` `:when` guard so skipped, peeked, and remaining stashed messages are stored in
-;; `TLS[65480]` in FIFO order before evaluating `rguard`, surviving `xa-try` and `catch-return` unwinds,
-;; matching `sksym` prefix positions on nested `recv` and flagging `stlsym` if the guard consumes `mgsym`.
-(def xa-mac-recv-guard-wrap (rguard mgsym qsym sksym stlsym gid)
-  (let* ((g0 (xa-mac-gensym gid))
+;; Wraps a `recv-match` `:when` guard: installs the skipped, peeked and remaining stash envelopes in `TLS[65480]` FIFO
+;; order (enveloping an MPSC message once), then reconciles the post-guard stash purely by envelope identity.
+(def xa-mac-recv-guard-wrap (rguard rsyms gid)
+  (let* ((mgsym (nth 0 rsyms))
+         (qsym (nth 1 rsyms))
+         (sksym (nth 2 rsyms))
+         (stlsym (nth 5 rsyms))
+         (q0oksym (nth 7 rsyms))
+         (mesym (nth 9 rsyms))
+         (g0 (xa-mac-gensym gid))
          (accsym (car g0))
          (g1 (xa-mac-gensym (cdr g0)))
          (tmpsym (car g1))
@@ -4397,17 +4791,15 @@
          (g4 (xa-mac-gensym (cdr g3)))
          (postsym (car g4))
          (g5 (xa-mac-gensym (cdr g4)))
-         (presym (car g5))
+         (sfsym (car g5))
          (g6 (xa-mac-gensym (cdr g5)))
          (cursym (car g6))
          (g7 (xa-mac-gensym (cdr g6)))
-         (fndsym (car g7))
-         (g8 (xa-mac-gensym (cdr g7)))
-         (sfsym (car g8))
+         (nsksym (car g7))
          (build-saved
            (list 'let
              (list
-               (list accsym (list '__xa_b_cons mgsym qsym))
+               (list accsym (list '__xa_b_cons mesym qsym))
                (list tmpsym sksym))
              (list '__xa_while (list '__xa_b_pairp tmpsym)
                (list 'progn
@@ -4417,42 +4809,36 @@
          (reconcile
            (list 'let
              (list
-               (list sfsym (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym)))
-               (list presym nil)
+               (list sfsym savedsym)
                (list cursym postsym)
-               (list fndsym nil))
-             (list '__xa_while (list 'and (list '__xa_b_not fndsym) (list '__xa_b_pairp cursym))
-               (list 'if (list 'and (list '__xa_b_pairp sfsym)
-                           (list '__xa_b_eq (list '__xa_b_car cursym) (list '__xa_b_car sfsym)))
+               (list nsksym nil))
+             (list '__xa_setq q0oksym nil)
+             (list '__xa_while
+               (list 'and (list '__xa_b_pairp cursym)
+                 (list '__xa_b_not (list '__xa_b_eq (list '__xa_b_car sfsym) mesym)))
+               (list 'if (list '__xa_b_eq (list '__xa_b_car cursym) (list '__xa_b_car sfsym))
                  (list 'progn
-                   (list '__xa_setq presym (list '__xa_b_cons (list '__xa_b_car cursym) presym))
+                   (list '__xa_setq nsksym (list '__xa_b_cons (list '__xa_b_car cursym) nsksym))
                    (list '__xa_setq cursym (list '__xa_b_cdr cursym))
                    (list '__xa_setq sfsym (list '__xa_b_cdr sfsym)))
-                 (list 'if (list '__xa_b_pairp sfsym)
-                   (list '__xa_setq sfsym (list '__xa_b_cdr sfsym))
-                   (list 'if (list '__xa_b_eq (list '__xa_b_car cursym) mgsym)
-                     (list 'progn
-                       (list '__xa_setq fndsym t)
-                       (list '__xa_setq cursym (list '__xa_b_cdr cursym)))
-                     (list 'progn
-                       (list '__xa_setq presym (list '__xa_b_cons (list '__xa_b_car cursym) presym))
-                       (list '__xa_setq cursym (list '__xa_b_cdr cursym)))))))
-             (list 'if fndsym
-               (list 'progn
-                 (list '__xa_setq sksym presym)
-                 (list '__xa_setq qsym cursym))
+                 (list '__xa_setq sfsym (list '__xa_b_cdr sfsym))))
+             (list '__xa_setq sksym nsksym)
+             (list 'if
+               (list 'and (list '__xa_b_pairp cursym) (list '__xa_b_eq (list '__xa_b_car cursym) mesym))
+               (list '__xa_setq qsym (list '__xa_b_cdr cursym))
                (list 'progn
                  (list '__xa_setq stlsym t)
-                 (list '__xa_setq sksym nil)
-                 (list '__xa_setq qsym postsym)))))
+                 (list '__xa_setq qsym cursym)))))
          (wrapped
-           (list 'let (list (list savedsym build-saved))
-             (list '__xa_recv_stash_put savedsym)
-             (list 'let (list (list gvsym rguard))
-               (list 'let (list (list postsym (list '__xa_recv_stash_take)))
-                 (list 'if (list '__xa_b_eq postsym savedsym) nil reconcile))
-               gvsym))))
-    (cons wrapped (cdr g8))))
+           (list 'progn
+             (list 'if mesym nil (list '__xa_setq mesym (list '__xa_b_cons mgsym nil)))
+             (list 'let (list (list savedsym build-saved))
+               (list '__xa_recv_stash_put savedsym)
+               (list 'let (list (list gvsym rguard))
+                 (list 'let (list (list postsym (list '__xa_recv_stash_take)))
+                   (list 'if (list '__xa_b_eq postsym savedsym) nil reconcile))
+                 gvsym)))))
+    (cons wrapped (cdr g7))))
 
 ;; Checks whether any parsed `recv-match` pattern clause carries a `:when` guard.
 (def xa-mac-recv-has-guard-p (pcls)
@@ -4461,14 +4847,24 @@
     ((nth 1 (car (car pcls))) t)
     (t (xa-mac-recv-has-guard-p (cdr pcls)))))
 
-;; Compiles `recv-match` arms into pattern tests that restore skipped messages, store the result, and stop the loop.
-(def xa-mac-recv-clauses-loop (rcls mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl gid acc)
+;; Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
+;; incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
+(def xa-mac-recv-clauses-loop (rcls rsyms any-g allow-adt stbl gid acc)
   (if (null rcls)
     (cond
       ((null acc) (cons nil gid))
       ((null (cdr acc)) (cons (car acc) gid))
       (t (cons (cons 'or acc) gid)))
-    (let* ((cl (car rcls))
+    (let* ((mgsym (nth 0 rsyms))
+           (qsym (nth 1 rsyms))
+           (sksym (nth 2 rsyms))
+           (rssym (nth 3 rsyms))
+           (dnsym (nth 4 rsyms))
+           (stlsym (nth 5 rsyms))
+           (q0sym (nth 6 rsyms))
+           (q0oksym (nth 7 rsyms))
+           (fromqsym (nth 8 rsyms))
+           (cl (car rcls))
            (hdr (car cl))
            (pat (car hdr))
            (hasg (nth 1 hdr))
@@ -4478,16 +4874,19 @@
            (_orok (xa-mac-check-or-vars-pat pat allow-adt stbl))
            (bexpr0 (xa-mac-mk-progn rbody))
            (act (list 'progn
-                  (xa-mac-recv-stash-expr qsym sksym)
+                  (list 'if (list 'and (list '__xa_b_not fromqsym) q0oksym)
+                    (list '__xa_recv_stash_put q0sym)
+                    (xa-mac-recv-stash-expr qsym sksym))
                   (list '__xa_setq rssym bexpr0)
                   (list '__xa_setq dnsym t)
                   t))
-           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 mgsym qsym sksym stlsym gid) (cons rguard0 gid)))
+           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 rsyms gid) (cons rguard0 gid)))
            (mr (xa-mac-match-clause-one pat hasg (car gw) act mgsym allow-adt stbl (cdr gw) nil))
            (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr))))
-      (xa-mac-recv-clauses-loop (cdr rcls) mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl (cdr mr) (cons cl-expr acc)))))
+      (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc)))))
 
-;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with stash preservation and optional deadline.
+;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
+;; envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
 (def xa-mac-expand-recv-match (rws stbl gid)
   (let* ((sp (xa-mac-recv-split-after rws nil))
          (pcls (car sp))
@@ -4498,36 +4897,49 @@
          (g0 (xa-mac-gensym gid))
          (dlsym (car g0))
          (g1 (xa-mac-gensym (cdr g0)))
-         (qsym (car g1))
+         (q0sym (car g1))
          (g2 (xa-mac-gensym (cdr g1)))
-         (sksym (car g2))
+         (qsym (car g2))
          (g3 (xa-mac-gensym (cdr g2)))
-         (rssym (car g3))
+         (q0oksym (car g3))
          (g4 (xa-mac-gensym (cdr g3)))
-         (dnsym (car g4))
+         (fromqsym (car g4))
          (g5 (xa-mac-gensym (cdr g4)))
-         (hvsym (car g5))
+         (sksym (car g5))
          (g6 (xa-mac-gensym (cdr g5)))
-         (mgsym (car g6))
+         (rssym (car g6))
          (g7 (xa-mac-gensym (cdr g6)))
-         (gotsym (car g7))
+         (dnsym (car g7))
          (g8 (xa-mac-gensym (cdr g7)))
-         (stlsym (car g8))
-         (cr (xa-mac-recv-clauses-loop (reverse pcls) mgsym qsym sksym rssym dnsym stlsym any-g allow-adt stbl (cdr g8) nil))
+         (hvsym (car g8))
+         (g9 (xa-mac-gensym (cdr g8)))
+         (mgsym (car g9))
+         (g10 (xa-mac-gensym (cdr g9)))
+         (gotsym (car g10))
+         (g11 (xa-mac-gensym (cdr g10)))
+         (stlsym (car g11))
+         (g12 (xa-mac-gensym (cdr g11)))
+         (mesym (car g12))
+         (rsyms (list mgsym qsym sksym rssym dnsym stlsym q0sym q0oksym fromqsym mesym))
+         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil))
          (match-expr (car cr))
          (gid-f (cdr cr))
          (ams (if hasafter (car aspec) nil))
          (abody (if hasafter (xa-mac-mk-progn (cdr aspec)) nil))
          (to-act (list 'progn
-                   (list '__xa_recv_stash_put (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym)))
+                   (list '__xa_recv_stash_put
+                     (list 'if q0oksym q0sym
+                       (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym))))
                    (list '__xa_setq rssym abody)
                    (list '__xa_setq hvsym nil)
                    (list '__xa_setq dnsym t)))
          (pop-or-wait
            (list 'if (list '__xa_b_pairp qsym)
              (list 'progn
-               (list '__xa_setq mgsym (list '__xa_b_car qsym))
+               (list '__xa_setq mesym (list '__xa_b_car qsym))
+               (list '__xa_setq mgsym (list '__xa_b_car mesym))
                (list '__xa_setq qsym (list '__xa_b_cdr qsym))
+               (list '__xa_setq fromqsym t)
                (list '__xa_setq stlsym nil)
                (list '__xa_setq hvsym t))
              (list 'let (list (list gotsym (list '__xa_recv_mbox_raw dlsym)))
@@ -4535,14 +4947,20 @@
                  to-act
                  (list 'progn
                    (list '__xa_setq mgsym (list '__xa_b_cdr gotsym))
+                   (list '__xa_setq mesym nil)
+                   (list '__xa_setq fromqsym nil)
                    (list '__xa_setq stlsym nil)
                    (list '__xa_setq hvsym t))))))
+         (skip-act (list 'progn
+                     (list 'if fromqsym nil (list '__xa_setq q0oksym nil))
+                     (list '__xa_setq sksym
+                       (list '__xa_b_cons (list 'if mesym mesym (list '__xa_b_cons mgsym nil)) sksym))))
          (disp (if (null match-expr)
-                 (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym))
+                 skip-act
                  (list 'if match-expr nil
                    (if any-g
-                     (list 'if stlsym nil (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym)))
-                     (list '__xa_setq sksym (list '__xa_b_cons mgsym sksym))))))
+                     (list 'if stlsym nil skip-act)
+                     skip-act))))
          (wloop (list '__xa_while (list '__xa_b_not dnsym)
                   (list 'progn
                     pop-or-wait
@@ -4550,15 +4968,21 @@
          (form (list 'let
                  (list
                    (list dlsym (list '__xa_recv_deadline ams))
-                   (list qsym (list '__xa_recv_stash_take))
-                   (list sksym nil)
-                   (list dnsym nil)
-                   (list rssym nil)
-                   (list hvsym nil)
-                   (list mgsym nil)
-                   (list stlsym nil))
-                 wloop
-                 rssym))
+                   (list q0sym (list '__xa_recv_stash_take)))
+                 (list 'let
+                   (list
+                     (list qsym q0sym)
+                     (list q0oksym t)
+                     (list fromqsym nil)
+                     (list sksym nil)
+                     (list dnsym nil)
+                     (list rssym nil)
+                     (list hvsym nil)
+                     (list mgsym nil)
+                     (list mesym nil)
+                     (list stlsym nil))
+                   wloop
+                   rssym)))
          (_chk (xa-mac-sbx-chk form stbl)))
     (cons form gid-f)))
 
@@ -8720,7 +9144,9 @@
            (nfnm (if (null curmod) fnm (sym (cat curmod (cat "/" lowfn)))))
            (ps (nth 2 f))
            (lex0 (xa-mod-mac-param-lex ps nil))
-           (env2 (if (null curmod) env (xa-mod-env-mt env)))
+           (env2 (if (and (null curmod) (null (nth 4 env)) (null (nth 5 env)))
+                   env
+                   (xa-mod-env-mt env)))
            (nbody (xa-mod-rw-exprs-rev (cdr (cdr (cdr f))) lex0 env2 nil)))
       (cons 'defmacro (cons nfnm (cons ps nbody))))))
 
@@ -9043,7 +9469,8 @@
          (toptypes (nth 2 col))
          (topadt (nth 3 col))
          (topdefs (xa-mod-top-decl-defs forms modmap global-decls (nth 1 col)))
-         (env0 (list nil topdefs toptypes topadt nil nil modmap))
+         (topmfl (if (null modmap) (cons nil nil) (xa-mfl-module forms)))
+         (env0 (list nil topdefs toptypes topadt nil nil modmap nil (cdr topmfl) (car topmfl) nil))
          (rws (xa-mod-rw-top-list global-decls partial forms env0 nil nil)))
     (if (null modmap)
       rws
@@ -11435,14 +11862,14 @@
            (item (list name nil arity 0 body nil nil nil (or extern-p scalar-p) params)))
       (xa-contract-retcnt-defs (cdr names) funs declarations (cons item acc)))))
 
-;; Wraps each deferred `ensures` function body using its converged return count so multi-value returns stay intact.
-(def xa-wrap-pending-contracts-loop (names pend counts declarations funs)
+;; Wrap deferred `ensures` after all ownership signatures and return counts are known.
+(def xa-wrap-pending-contracts-loop (names pend counts declarations state funs)
   (if (null names)
     funs
     (let* ((fname (car names))
            (spec (xa-sb-get-val fname pend)))
       (if (null spec)
-        (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations funs)
+        (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations state funs)
         (let* ((frec (xa-sb-get-val fname funs))
                (params (nth 2 frec))
                (real-body (nth 3 frec))
@@ -11453,9 +11880,13 @@
                          ((equal decl 1) 1)
                          ((and (not (null decl)) (fx> decl inf-rc)) decl)
                          (t inf-rc)))
-               (wbody (xa-wrap-contracts-mv fname (nth 0 spec) (nth 1 spec) (nth 2 spec) real-body retcnt))
+               (enss (nth 1 spec))
+               (results (xa-contract-result-names (if (fx> retcnt 8) 8 retcnt) 0 nil))
+               (copies (xa-cc-copy-binds fname params (nth 3 spec) enss real-body results state))
+               (wbody (xa-wrap-contracts-mv-uq fname (nth 0 spec) enss (nth 2 spec) real-body retcnt
+                        copies (nth 4 spec)))
                (nfrec (list (nth 0 frec) (nth 1 frec) params wbody)))
-          (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations (xa-sb-put fname nfrec funs)))))))
+          (xa-wrap-pending-contracts-loop (cdr names) pend counts declarations state (xa-sb-put fname nfrec funs)))))))
 
 ;; Wraps deferred `ensures` contracts once all module functions and return declarations are scanned, clearing slot 7.
 (def xa-scan-finish-pending-contracts (mod)
@@ -11469,7 +11900,10 @@
              (defs (xa-contract-retcnt-defs names funs declarations nil))
              (seed (xa-air-l-fnsigs-to-retmap-defs defs (map)))
              (counts (xa-air-l-retcnt-fp-loop defs seed (fx+ (xa-list-len defs) 2)))
-             (nfuns (xa-wrap-pending-contracts-loop names pend counts declarations funs))
+             (globs (xa-cmod-xcmglobs mod))
+             (utbl (xa-uq-build-tbl funs (xa-cmod-utbl mod) globs))
+             (stypes (nth 1 (xa-cmod-typtbl mod)))
+             (nfuns (xa-wrap-pending-contracts-loop names pend counts declarations (list funs utbl globs stypes) funs))
              (v (cdr (cdr (cdr mod))))
              (mod1 (xa-cmod-with-v mod (put v 0 nfuns))))
         (xa-cmod-set-cflags mod1
@@ -11520,9 +11954,11 @@
          (real-body (nth 3 cr))
          (hascon (or (not (null reqs)) (not (null enss)) (not (null decs))))
          (decl-rc (if (car sig) (xa-air-l-ret-count-from-type rawret) nil))
-         (defer-ens (and (xa-cmod-contracts-p mod) (not (null enss)) (not (equal decl-rc 1))))
+         (puniq (if (cdr pu) (car pu) nil))
+         (defer-ens (and (xa-cmod-contracts-p mod) (not (null enss))
+                      (or puniq (not (equal decl-rc 1)))))
          (body (if (and (xa-cmod-contracts-p mod) hascon (null defer-ens))
-                 (xa-wrap-contracts fname reqs enss decs real-body)
+                 (xa-wrap-contracts-mv-uq fname reqs enss decs real-body 1 nil runiq)
                  real-body))
          (arity (xa-list-len params))
          (v0 (cdr (cdr (cdr mod))))
@@ -11531,7 +11967,7 @@
          (mod0g (xa-scan-record-fntparams fname fntparams mod0a))
          (mod0b (xa-scan-record-raw-fntype fname rawptypes rawret (car sig) mod0g))
          (mod0t (xa-scan-record-declared-retcnt fname (car sig) rawret mod0b))
-         (mod0p (xa-scan-record-pending-contract fname (if defer-ens (list reqs enss decs) nil) mod0t))
+         (mod0p (xa-scan-record-pending-contract fname (if defer-ens (list reqs enss decs puniq runiq) nil) mod0t))
          (mod0 (xa-scan-record-fnmeta fname (cons (cdr pu) (car pu)) runiq cspec mod0p))
          (hit (xa-sb-get fname (xa-cmod-xcmfuns mod0))))
     (if (null (null hit))
@@ -13480,9 +13916,12 @@
                 (xa-typ-cont 0 kstk state)
                 (xa-typ-eval (xa-typ-last-expr args) env kstk state)))
              ((equal hn "__xa_uniq")
-              (if (pairp (cdr args))
-                (xa-typ-eval (nth 1 args) env kstk state)
-                (xa-typ-cont 0 kstk state)))
+              (cond
+                ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
+                 (xa-typ-eval (nth 1 (nth 2 args)) env kstk state))
+                ((pairp (cdr args))
+                 (xa-typ-eval (nth 1 args) env kstk state))
+                (t (xa-typ-cont 0 kstk state))))
              ((equal hn "let") (xa-typ-eval-let nil args env kstk state))
              ((equal hn "let*") (xa-typ-eval-let t args env kstk state))
              ((equal hn "mv-let")
@@ -14175,7 +14614,12 @@
                      ((equal hn "__xa_contract_fail")
                       (xa-typ-chk-loop (xa-typ-chk-push-all0 args env rem) state))
                      ((equal hn "__xa_uniq")
-                      (xa-typ-chk-loop (if (pairp (cdr args)) (cons (list (nth 1 args) env exp) rem) rem) state))
+                      (cond
+                        ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
+                         (xa-typ-chk-loop (cons (list (nth 1 (nth 2 args)) env exp) rem) state))
+                        ((pairp (cdr args))
+                         (xa-typ-chk-loop (cons (list (nth 1 args) env exp) rem) state))
+                        (t (xa-typ-chk-loop rem state))))
                      ((equal hn "__xa_setq")
                       (xa-typ-chk-setq args env exp rem state))
                      (t (xa-typ-chk-call hn args expr env exp rem state)))
@@ -17025,9 +17469,14 @@
     (xa-gtyp-cont nil env kstk state dyn)
     (xa-gtyp-eval (car args) env (cons (vec 4 (xa-gtyp-push-pairs-env (cdr args) env) nil nil) kstk) state dyn)))
 
-;; Checks a typed uniqueness wrapper without skipping its bidirectional lambda check.
+;; Checks a typed uniqueness wrapper without skipping its bidirectional lambda check, preserving
+;; parameter static types across contract snapshot wrappers.
 (def xa-gtyp-eval-uniq (args env kstk state dyn)
   (cond
+    ((and (pairp (cdr args))
+          (pairp (cdr (cdr args)))
+          (xa-cc-copy-tag-p (nth 2 args)))
+     (xa-gtyp-eval (nth 1 (nth 2 args)) env kstk state dyn))
     ((and (pairp (cdr args))
           (pairp (cdr (cdr args)))
           (pairp (nth 2 args))
@@ -22148,11 +22597,12 @@
     nil
     (let ((args (cdr b0)))
       (if (or (not (equal (xa-list-len args) 3))
-              (null (xa-o2-ctor-all-syms-unshad-p (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref" "error") shad)))
+              (null (xa-o2-ctor-all-syms-unshad-p (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref") shad)))
         nil
         (let* ((tst (nth 0 args))
                (thn (nth 1 args))
-               (els (nth 2 args)))
+               (els (nth 2 args))
+               (eh (if (and (pairp els) (symbolp (car els))) (str (car els)) "")))
           (and (pairp tst)
             (symbolp (car tst))
             (equal (str (car tst)) "and")
@@ -22166,9 +22616,8 @@
             (xa-o2-is-var-p (nth 1 thn) pname)
             (numberp (nth 2 thn))
             (>= (nth 2 thn) 1)
-            (pairp els)
-            (symbolp (car els))
-            (equal (str (car els)) "error")
+            (or (equal eh "__xa_b_error")
+                (and (equal eh "error") (null (xa-o2-shadowed-p "error" shad))))
             (equal (xa-list-len (cdr els)) 1)
             (stringp (nth 1 els))
             (>= (len (nth 1 els)) 27)
@@ -22303,7 +22752,11 @@
                          (equal (xa-list-len ptypes) 1)
                          (xa-o2-ctor-local-immut-sym-p (car args) tenv mset)
                          (xa-o2-adt-acc-body-p b0 (str (car params)) shad)
-                         (xa-o2-ctor-body-hygienic-p b0 params (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref" "error") shad tenv)
+                         (xa-o2-ctor-body-hygienic-p b0 params
+                           (if (equal (str (car (nth 3 b0))) "__xa_b_error")
+                             (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref")
+                             (list "if" "and" "vecp" "fx=" "vec-len" "eq" "vec-ref" "error"))
+                           shad tenv)
                          (xa-o2-ctor-arg-match-p (car args) (car ptypes) tenv mset curfn ftypes stypes funs)
                          (xa-o2-ctor-field-proven-p (car args) (nth 2 (nth 2 b0)) rtype shad tenv cvenv mset curfn ftypes stypes funs))
                        (cons 'expanded (xa-o2-ctor-subst-eval b0 params args nil)))
@@ -28919,10 +29372,10 @@
 (def xa-uq-ro-1arg-p (hn)
   (xa-str-in hn
     "null" "not" "pairp" "symbolp" "stringp" "numberp" "functionp" "futurep"
-    "vecp" "mapp" "pidp" "slicep" "f64p"
+    "vecp" "pvecp" "mapp" "pidp" "slicep" "f64p"
     "i64-vecp" "f64-vecp" "f32-vecp" "i32-vecp" "u8-vecp"
     "len" "length" "vec-len" "i64-vec-len" "f64-vec-len" "f32-vec-len"
-    "i32-vec-len" "u8-vec-len" "map-len"
+    "i32-vec-len" "u8-vec-len" "map-len" "map-keys"
     "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum"))
 
 ;; Binary read-only builtins (indexing, map lookups, equality, dot products) that borrow `!T` arguments
@@ -28956,6 +29409,12 @@
          (and (equal argc 2) (equal hn "u8-vec-make")))
      "u8-vec")
     (t nil)))
+
+;; Recognizes fresh-allocating SIMD builtins that only borrow their input vectors read-only.
+(def xa-uq-fresh-ro-p (hn argc)
+  (and (equal argc 2)
+    (xa-str-in hn "f64-vec-add" "f64-vec-mul" "f64-vec-scale"
+      "f32-vec-add" "f32-vec-scale" "i32-vec-add")))
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
 ;; base type it returns.
@@ -29102,6 +29561,10 @@
      (let* ((ubase (if (pairp args) (car args) nil))
             (rhs (if (pairp (cdr args)) (nth 1 args) nil)))
        (cond
+         ((xa-cc-copy-tag-p (xa-nth-safe 2 args))
+          (xa-uq-eval rhs nil env dead uid (cons (list 'ret-fresh ubase) kstk) state))
+         ((and (null ubase) (eq (xa-nth-safe 2 args) 'cc-borrow))
+          (xa-uq-eval rhs t env dead uid (cons (list 'ret-shared) kstk) state))
          ((null ubase)
           (if (pairp (cdr args))
             (xa-uq-eval rhs borrow-p env dead uid kstk state)
@@ -29335,23 +29798,26 @@
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
     (t
-     (let* ((vars (xa-uq-env-vars env))
+     (let* ((is-bi (xa-bi-alias-p hn))
+            (bhn (if is-bi (xa-bi-name hn) hn))
+            (vars (xa-uq-env-vars env))
             (funs (nth 0 state)))
-       (if (not (null (xa-sb-has-p hn vars)))
+       (if (and (null is-bi) (not (null (xa-sb-has-p hn vars))))
          (let ((_chk (xa-uq-sym-readable-ent hn nil env dead)))
            (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
          (let ((stypes (xa-nth-safe 4 state)))
-           (if (and (or (equal hn "map-get-or") (equal hn "get-or") (equal hn "vec-get-or"))
+           (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
-                 (or (null stypes) (null (xa-sb-get-val (cat " ?user_std:" hn) stypes))))
+                 (or is-bi (null stypes) (null (xa-sb-get-val (cat " ?user_std:" bhn) stypes))))
              (let* ((ro-pair (list (nth 0 args) (nth 1 args)))
                     (bs (xa-uq-collect-ro-borrows ro-pair env nil))
                     (k1 (cons (list 'ret-shared) kstk))
                     (k2 (if (null bs) k1 (cons (list 'chk-borrows bs) k1))))
                (xa-uq-eval-ro-args-loop ro-pair env dead uid
-                 (cons (list 'call-arg nil (list (nth 2 args)) 2 nil hn env) k2)
+                 (cons (list 'call-arg nil (list (nth 2 args)) 2 nil bhn env) k2)
                  state))
-             (let ((frec (let ((fh0 (xa-sb-get-val hn funs))) (if (null fh0) (xa-sb-get-val (string-downcase hn) funs) fh0))))
+             (let ((frec (if is-bi nil
+                           (let ((fh0 (xa-sb-get-val hn funs))) (if (null fh0) (xa-sb-get-val (string-downcase hn) funs) fh0)))))
                (if (not (null frec))
                  (let* ((utbl (nth 1 state))
                         (uhit (xa-uq-utbl-get hn utbl))
@@ -29360,20 +29826,22 @@
                    (xa-uq-eval-fn-args args 0 pu hn env dead uid (cons (list 'ret-fn ru) kstk) state))
                  (let ((argc (xa-list-len args)))
                    (cond
-                     ((or (equal hn "error") (equal hn "__xa_b_error"))
+                     ((or (equal bhn "error") (equal bhn "__xa_contract_fail"))
                       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
-                     ((or (and (equal argc 1) (xa-uq-ro-1arg-p hn))
-                        (and (equal argc 2) (xa-uq-ro-2arg-p hn))
-                        (and (equal argc 3) (equal hn "u8-vec-find")))
+                     ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
+                        (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
+                        (and (equal argc 3) (equal bhn "u8-vec-find")))
                       (xa-uq-eval-ro-args args env dead uid kstk state))
                      (t
-                      (let ((tidx (xa-uq-upd-target-idx hn argc)))
+                      (let ((tidx (xa-uq-upd-target-idx bhn argc)))
                         (if (>= tidx 0)
-                          (xa-uq-eval-upd hn args argc tidx env dead uid kstk state)
-                          (let ((fprod (xa-uq-fresh-prod-type hn argc)))
+                          (xa-uq-eval-upd bhn args argc tidx env dead uid kstk state)
+                          (let ((fprod (xa-uq-fresh-prod-type bhn argc)))
                             (if (not (null fprod))
-                              (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh fprod) kstk) state)
-                              (let ((_qchk (if (and (or (equal hn "funcall") (equal hn "apply")) (pairp args))
+                              (if (xa-uq-fresh-ro-p bhn argc)
+                                (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh fprod) kstk) state)
+                                (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh fprod) kstk) state))
+                              (let ((_qchk (if (and (or (equal bhn "funcall") (equal bhn "apply")) (pairp args))
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))
                                 (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))

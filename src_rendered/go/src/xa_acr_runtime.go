@@ -5889,7 +5889,15 @@ func xaAcrRtAbiRoutines() any {
 							},
 						},
 						[]any{alSym("tc-store"), alSym("root-stash"), alSym("tl")},
-						[]any{alSym("ret"), alSym("hd")},
+						[]any{
+							alSym("ret"),
+							[]any{
+								alSym("load"),
+								alSym("val"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("hd")}, 1}},
+								8,
+							},
+						},
 					},
 				},
 			},
@@ -5934,7 +5942,22 @@ func xaAcrRtAbiRoutines() any {
 									[]any{
 										alSym("load"),
 										alSym("val"),
-										[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("st")}, 1}},
+										[]any{
+											alSym("i64->ptr"),
+											[]any{
+												alSym("-"),
+												[]any{
+													alSym("val->i64"),
+													[]any{
+														alSym("load"),
+														alSym("val"),
+														[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("st")}, 1}},
+														8,
+													},
+												},
+												1,
+											},
+										},
 										8,
 									},
 								},

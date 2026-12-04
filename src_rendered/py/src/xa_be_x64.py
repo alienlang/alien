@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 604 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 605 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13677,7 +13677,7 @@ def xa_be_x64_peep_al_del_slot_reg(r, al, acc):
         else:
             return xa_be_x64_peep_al_del_slot_reg(r, tail(al), cons(p, acc))
 
-# Invalidate the stack-slot cache entry for frame offset `off` after a store to that slot.
+# Invalidate the stack-slot cache entry for frame offset `off` after a load into that slot.
 def xa_be_x64_peep_al_del_slot_off(off, al, acc):
     if (al is None):
         return acc
@@ -13687,6 +13687,18 @@ def xa_be_x64_peep_al_del_slot_off(off, al, acc):
             return xa_be_x64_peep_al_del_slot_off(off, tail(al), acc)
         else:
             return xa_be_x64_peep_al_del_slot_off(off, tail(al), cons(p, acc))
+
+# Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
+def xa_be_x64_peep_al_del_slot_overlap(off, w, al, acc):
+    if (al is None):
+        return acc
+    else:
+        p = head(al)
+        k = head(p)
+        if ((al_wrap((k + w)) > off) and (k < al_wrap((off + w)))):
+            return xa_be_x64_peep_al_del_slot_overlap(off, w, tail(al), acc)
+        else:
+            return xa_be_x64_peep_al_del_slot_overlap(off, w, tail(al), cons(p, acc))
 
 # Drops leading local labels that no jump references (fallthrough-only block entries) from an IR suffix
 # (`ref-m` is the `(referenced-labels . flag-users)` pair of `xa-be-x64-peep-label-info`).
@@ -14113,12 +14125,12 @@ def xa_be_x64_peep_fold_lea_load(ins, ins1):
         elif (al_num_eq(i2, r) and
             (not al_num_eq(b2, r)) and
             (not al_num_eq((base & 7), 4)) and
-            (not (al_num_eq(b2, 5) and (sum_2 < 0)))):
+            (not ((al_num_eq(b2, 5) or al_num_eq(base, 5)) and (sum_2 < 0)))):
             return [148, r, b2, base, 0, sum_2]
         elif (al_num_eq(b2, r) and
             (not al_num_eq(i2, r)) and
             (not al_num_eq((i2 & 7), 4)) and
-            (not (al_num_eq(base, 5) and (sum_2 < 0)))):
+            (not ((al_num_eq(base, 5) or al_num_eq(i2, 5)) and (sum_2 < 0)))):
             return [148, r, base, i2, 0, sum_2]
         else:
             return None
@@ -14214,7 +14226,8 @@ def xa_be_x64_peep_fold_leasib_load(ins, ins1):
         al_num_eq(nth(2, ins1), r) and
         al_truthy(xa_be_x64_sib_regs_ok_p(base, idx))):
         sum_2 = (disp + nth(3, ins1))
-        if (al_truthy(xa_be_x64_i32_fits(sum_2)) and (not (al_num_eq(base, 5) and (sum_2 < 0)))):
+        if (al_truthy(xa_be_x64_i32_fits(sum_2)) and
+            (not ((al_num_eq(base, 5) or al_num_eq(idx, 5)) and (sum_2 < 0)))):
             if al_num_eq(sum_2, 0):
                 return [sop, r, base, idx]
             else:
@@ -14503,7 +14516,7 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
                 if ((not (cached is None)) and al_num_eq(cached, r)):
                     return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, acc)
                 else:
-                    sm0 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_off(off, slot_m, None))
+                    sm0 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_overlap(off, 8, slot_m, None))
                     sm1 = (sm0 if al_num_eq(r, 5) else cons(cons(off, r), sm0))
                     return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, sm1, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
             else:
@@ -14645,7 +14658,11 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
                 r = nth(1, folded)
                 cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(r, copy_m, None))
                 am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(r, and_m, None))
-                sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(r, slot_m, None))
+                fp_esc = (
+                    al_bool(al_num_eq(head(folded), 148)) and
+                    (al_bool(al_num_eq(nth(2, folded), 5)) or al_bool(al_num_eq(nth(3, folded), 5)))
+                )
+                sm1 = (None if al_truthy(fp_esc) else (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(r, slot_m, None)))
                 km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(r, const_m, None))
                 lf1 = xa_be_x64_peep_flags_on_def(last_flags, r)
                 return xa_be_x64_peep_run_ex(tail(r1), ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(folded, acc))
@@ -14782,7 +14799,7 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
                 d = nth(1, ins)
                 cm1 = (None if (copy_m is None) else xa_be_x64_peep_al_del_copy(d, copy_m, None))
                 am1 = (None if (and_m is None) else xa_be_x64_peep_al_del_and(d, and_m, None))
-                sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None))
+                sm1 = (None if (al_num_eq(nth(2, ins), 5) or al_num_eq(nth(3, ins), 5)) else (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_reg(d, slot_m, None)))
                 km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
                 lf1 = xa_be_x64_peep_flags_on_def(last_flags, d)
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
@@ -14810,15 +14827,20 @@ def xa_be_x64_peep_run_ex(xs, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, s
             km1 = (None if (const_m is None) else xa_be_x64_peep_al_del_const(d, const_m, None))
             lf1 = xa_be_x64_peep_flags_on_def(last_flags, d)
             return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, cm1, am1, sm1, km1, lf1, back_m, edge_cm, cons(ins, acc))
-        elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 114):
+        elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71) or al_equal(__xar_case_k, 150) or al_equal(__xar_case_k, 79) or al_equal(__xar_case_k, 94) or al_equal(__xar_case_k, 95) or al_equal(__xar_case_k, 97) or al_equal(__xar_case_k, 114):
             return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
+        elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
+            if (al_num_eq(nth(1, ins), 5) or al_num_eq(nth(2, ins), 5)):
+                return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, None, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
+            else:
+                return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
         elif al_equal(__xar_case_k, 142):
             base = nth(1, ins)
             off = nth(2, ins)
             if (not al_num_eq(base, 5)):
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, slot_m, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
             elif ((off < 0) and (off >= safe_slot_min)):
-                sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_off(off, slot_m, None))
+                sm1 = (None if (slot_m is None) else xa_be_x64_peep_al_del_slot_overlap(off, 8, slot_m, None))
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, sm1, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
             else:
                 return xa_be_x64_peep_run_ex(r1, ref_m, safe_slot_min, has_jtbl_p, copy_m, and_m, None, const_m, last_flags, back_m, edge_cm, cons(ins, acc))
@@ -16196,7 +16218,8 @@ def xa_be_x64_lv_rewrite_blk(rev_insts, live, out, out_lives, lbl_to_bid, live_i
                                         al_num_eq(nth(1, o0), r) and
                                         al_num_eq(nth(2, o0), 0) and
                                         (not al_num_eq(nth(3, o0), r)) and
-                                        (not al_num_eq(nth(3, o0), 11)))))
+                                        (not al_num_eq(nth(3, o0), 11)) and
+                                        al_num_eq((l0 & 2048), 0))))
                             else None
                         )
                 )(nth(1, ins)) if al_equal(__xar_k, 15) else ((
@@ -17148,20 +17171,10 @@ def xa_be_x64_ins_rbp_below_p(ins, limit):
             return (al_equal(nth(2, ins), 5) and (numberp(nth(3, ins)) and al_bool((nth(3, ins) < limit))))
         elif al_equal(__xar_case_k, 3) or al_equal(__xar_case_k, 39) or al_equal(__xar_case_k, 72) or al_equal(__xar_case_k, 73) or al_equal(__xar_case_k, 74) or al_equal(__xar_case_k, 96) or al_equal(__xar_case_k, 98) or al_equal(__xar_case_k, 107) or al_equal(__xar_case_k, 115) or al_equal(__xar_case_k, 122) or al_equal(__xar_case_k, 128) or al_equal(__xar_case_k, 136) or al_equal(__xar_case_k, 142) or al_equal(__xar_case_k, 144) or al_equal(__xar_case_k, 151):
             return (al_equal(nth(1, ins), 5) and (numberp(nth(2, ins)) and al_bool((nth(2, ins) < limit))))
-        elif al_equal(__xar_case_k, 148):
-            return (al_equal(nth(2, ins), 5) and (numberp(nth(5, ins)) and al_bool((nth(5, ins) < limit))))
-        elif al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120):
-            t4 = tail(tail(tail(tail(ins))))
-            return (
-                al_equal(nth(2, ins), 5) and
-                (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < limit))))
-            )
+        elif al_equal(__xar_case_k, 148) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 120):
+            return (al_equal(nth(2, ins), 5) or al_equal(nth(3, ins), 5))
         elif al_equal(__xar_case_k, 41) or al_equal(__xar_case_k, 43) or al_equal(__xar_case_k, 45):
-            t4 = tail(tail(tail(tail(ins))))
-            return (
-                al_equal(nth(1, ins), 5) and
-                (pairp(t4) and (numberp(head(t4)) and al_bool((head(t4) < limit))))
-            )
+            return (al_equal(nth(1, ins), 5) or al_equal(nth(2, ins), 5))
         else:
             return None
 
@@ -21303,6 +21316,10 @@ def xa_be_x64_selftest():
     p2_dbl_lea = xa_be_x64_peephole([[0, "xfn_dl"], [1, 8, 9], [3, 6, 0, 8], [14, 8, 7, 5], [23, 8, 8], [1, 0, 8], [21]], sx_sp_fr, None, None)
     p2_boom5 = xa_be_x64_peephole([[0, "xfn_b5"], [1, 8, 7], [3, 6, 0, 8], [11, 8, 5], [23, 8, 8], [1, 0, 8], [21]], sx_sp_fr, None, None)
     p2_jmps = xa_be_x64_peephole([[0, "xfn_js"], [1, 1, 7], [10, 6, 0], [5, "e", 30], [1, 1, 2], [8, 30], [0, 30], [1, 0, 1], [21]], sx_sp_fr, None, None)
+    p2_ripr_r11 = xa_be_x64_liveness_opt([[0, "xfn_ripr_r11"], [4, 11, 99], [15, 8, "ext_g"], [3, 8, 0, 7], [1, 0, 11], [21]])
+    p2_sib_st = xa_be_x64_peephole([[0, "xfn_sib_st"], [3, 5, -16, 7], [45, 5, 8, 6, -16], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
+    p2_ovl_st = xa_be_x64_peephole([[0, "xfn_ovl_st"], [3, 5, -16, 7], [3, 5, -20, 6], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
+    p2_sib_esc = xa_be_x64_peephole([[0, "xfn_sib_esc"], [3, 5, -16, 7], [148, 8, 5, 9, 0, -16], [3, 8, 0, 6], [2, 0, 5, -16], [21]], sx_sp_fr, None, None)
     peep2_ok = (
         (
             (
@@ -21326,7 +21343,31 @@ def xa_be_x64_selftest():
                                                                                     (
                                                                                         (
                                                                                             (
-                                                                                                xa_be_x64_ir_has_exact_op_p(p2_jmps, [1, 0, 1])
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        xa_be_x64_ins_rbp_below_p([148, 8, 7, 5, 0, -16], -8)
+                                                                                                                        if (xa_be_x64_peep_fold_lea_load([14, 8, 5, -16], [148, 8, 7, 8, 0, 0]) is None)
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_esc, [2, 0, 5, -16]))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_ovl_st, [2, 0, 5, -16]))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_sib_st, [2, 0, 5, -16]))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if (not al_truthy(xa_be_x64_ir_has_op_p(p2_ripr_r11, 17)))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_jmps, [1, 0, 1]))
+                                                                                                    else None
+                                                                                                )
                                                                                                 if al_truthy(xa_be_x64_ir_has_exact_op_p(p2_boom5, [148, 0, 8, 8, 0, 0]))
                                                                                                 else None
                                                                                             )

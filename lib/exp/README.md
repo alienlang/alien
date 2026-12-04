@@ -51,7 +51,7 @@ Pure lexical path manipulation and workspace confinement:
 Pure JSON Lines (JSONL) parser and formatter:
 - **Capabilities**: Pure, `--caps none` compatible.
 - **Features**:
-  - `parse-lines`: parses multi-line JSONL string into a list of parsed JSON values with 1-based line numbers in error messages.
+  - `parse-lines`: parses a multi-line JSONL string into a list of values. Errors use 1-based physical line numbers; when an error includes an offset, it is a zero-based byte offset into the original line, including its indentation. `parse-lines-recover` uses the same coordinates.
   - `parse-lines-recover`: lenient parser for streaming or append-only logs. When the last physical line has no final `\n` and fails to parse, it returns preceding valid records and the raw tail as `(values (cons t records) tail-str)`. The parser cannot distinguish truncation from other corruption on that line. Invalid LF-terminated records (including CRLF) return 1-based line errors.
   - `encode-line`: serializes value to JSON and appends `\n`.
   - `encode-lines`: serializes list of values into multi-line JSONL string.
@@ -102,7 +102,7 @@ Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env 
 | `exp.str` | [`str.aln`](str.aln) | `pure` (`--caps none`) | String predicates, search, trimming, splitting, formatting, strict int parsing, sorting/stats, and hex encoding/decoding |
 | `exp.sjson` | [`sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON with unforgeable reserved-symbol sentinels for `null`/`true`/`false`, `encode`/`encode-pretty`/`decode`, and typed `jget-*` accessors |
 | `exp.cli` | [`cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`/`err`/`ok-p`/`unwrap-or`), declarative typed `parse-args`, and `format-usage` |
-| `exp.sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
+| `exp.sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try !dyn` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), canonicalization with `realpath` (allows a missing final component) or `realpath-existing` (requires the full path to exist), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
 | `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, Ryu-backed formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
 | `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), and `expect-*` assertions |
 

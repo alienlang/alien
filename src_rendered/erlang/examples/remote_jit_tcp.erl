@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 15 fns, 1 structs | 9 effectful]
+% [Alien pure view (erlang) | 16 fns, 1 structs | 9 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=1
 -module(alien_mod).
 -export([srv_loop/0, run_server/2, run_client/2, spawn_srv/5, demo/1]).
@@ -207,7 +207,7 @@ wait_srv_ready(Ready, Deadline) ->
         false -> case (sys_time_ns() >= Deadline) of
             true -> error("remote JIT server did not become ready within 10 seconds");
             false -> receive
-                [Rc, _Out, Err] -> error(("remote JIT server exited before readiness (" ++ al_str(Rc) ++ "): " ++ Err))
+                [Rc, _Out, Err] -> server_exit_error(Rc, Err)
             after 20 ->
                 wait_srv_ready(Ready, Deadline)
             end
@@ -253,24 +253,36 @@ random_port() ->
         false -> error("no random port")
     end.
 
-%% Runs the client only after the staged server has bound the listener.
+%% Report the launched server's exit status and stderr instead of a backend-specific client error.
+% local
+% -spec server_exit_error(integer(), string()) -> any().
+server_exit_error(Rc, Err) ->
+    error(("Remote JIT server exited (rc=" ++ al_str(Rc) ++ "): " ++ Err)).
+
+%% Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 % local
 % !caps: (!actors !io !net !fs !exec !try)
 % -spec run_demo(string(), string(), port(), port()) -> any().
 run_demo(CompilerBin, Td, P1, P2) ->
     SrvLp = (Td ++ "/srv.aln"),
     Ready = (Td ++ "/ready"),
-    _W = write_file(SrvLp, read_file("examples/remote_jit_tcp.aln")),
+    _W = bytes_write_file(read_file("examples/remote_jit_tcp.aln"), SrvLp, 384),
     _L = node_listen(2, P2),
     _Bg = spawn(fun() -> spawn_srv(self(), CompilerBin, SrvLp, P1, Ready) end),
     _Wait = wait_srv_ready(Ready, (sys_time_ns() + 10000000000)),
-    Res = run_client(P1, P2),
-    _SrvDone = receive
-        [_Rc, _Out, _Err] -> true
+    Attempt = al_try(fun() -> run_client(P1, P2) end),
+    receive
+        [Rc, _Out, Err] -> case (Rc =:= 0) of
+            true -> nil;
+            false -> server_exit_error(Rc, Err)
+        end
     after 2000 ->
         nil
     end,
-    Res.
+    case (al_at(Attempt, 0) =:= ok) of
+        true -> al_at(Attempt, 1);
+        false -> error(al_at(Attempt, 1))
+    end.
 
 %% Orchestrates the two-process demo and removes its private staging directory on success or error.
 % !caps: (!actors !io !net !fs !exec !try)
@@ -280,10 +292,13 @@ demo(CompilerBin) ->
     P2 = parse_port_pair(P1, random_port()),
     Td = mk_priv_dir(),
     Res = al_try(fun() -> run_demo(CompilerBin, Td, P1, P2) end),
-    _Rm = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
-    case (al_at(Res, 0) =:= ok) of
-        true -> al_at(Res, 1);
-        false -> error(al_at(Res, 1))
+    Cleanup = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
+    case (not (al_at(Res, 0) =:= ok)) of
+        true -> error(al_at(Res, 1));
+        false -> case (not (al_car(Cleanup) =:= 0)) of
+            true -> error(("Could not remove remote JIT scratch directory: " ++ Td));
+            false -> al_at(Res, 1)
+        end
     end.
 
 %% Alien semantics helpers

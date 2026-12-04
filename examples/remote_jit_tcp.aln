@@ -13,7 +13,8 @@
 ;;;   * The message shape is validated before use, so a malformed request is dropped instead of crashing the server.
 ;;;   * The ports are random: the handshake has no channel binding, so a local user who pre-squats a predictable port
 ;;;     could relay the (authenticated) conversation; random ports only make that harder, a tunnel/loopback-only
-;;;     deployment is the real answer. The server script is written to a private mktemp file (0600), then removed.
+;;;     deployment is the real answer. The server script uses mode 0600 inside a private 0700 directory,
+;;;     which the demo removes before propagating a launch or exchange error.
 ;;;
 ;;; Run: build/alien --file examples/remote_jit_tcp.aln --out-elf build/ex_remote_jit
 ;;;      ALIEN_NODE_COOKIE="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
@@ -164,7 +165,7 @@
      (error "remote JIT server did not become ready within 10 seconds"))
     (t
      (recv-match
-       ((list rc _out err) (error (cat "remote JIT server exited before readiness (" (str rc) "): " err)))
+       ((list rc _out err) (server-exit-error rc err))
        ((:after 20) (wait-srv-ready ready deadline))))))
 
 ;; Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
@@ -187,17 +188,23 @@
       (int out)
       (error "no random port"))))
 
-;; Runs the client only after the staged server has bound the listener.
+;; Report the launched server's exit status and stderr instead of a backend-specific client error.
+(def- server-exit-error ((rc i64) (err str))
+  (error (cat "Remote JIT server exited (rc=" (str rc) "): " err)))
+
+;; Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 (def- run-demo ((compiler-bin str) (td str) (p1 Port) (p2 Port)) (!actors !io !net !fs !exec !try)
   (let* ((srv-lp (cat td "/srv.aln"))
          (ready (cat td "/ready"))
-         (_w (write-file srv-lp (read-file "examples/remote_jit_tcp.aln")))
+         (_w (bytes-write-file (read-file "examples/remote_jit_tcp.aln") srv-lp 384))
          (_l (node-listen 2 p2))
          (_bg (spawn spawn-srv (list (self) compiler-bin srv-lp p1 ready)))
          (_wait (wait-srv-ready ready (+ (sys-time-ns) 10000000000)))
-         (res (run-client p1 p2))
-         (_srv-done (recv-match ((list _rc _out _err) t) ((:after 2000) nil))))
-    res))
+         (attempt (xa-try (lambda () (run-client p1 p2)))))
+    (recv-match
+      ((list rc _out err) (if (fx= rc 0) nil (server-exit-error rc err)))
+      ((:after 2000) nil))
+    (if (eq (at attempt 0) 'ok) (at attempt 1) (error (at attempt 1)))))
 
 ;; Orchestrates the two-process demo and removes its private staging directory on success or error.
 (def demo ((compiler-bin str)) (!actors !io !net !fs !exec !try)
@@ -205,7 +212,8 @@
          (p2 (parse-port-pair p1 (random-port)))
          (td (mk-priv-dir))
          (res (xa-try (lambda () (run-demo compiler-bin td p1 p2))))
-         (_rm (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
-    (if (eq (at res 0) 'ok)
-      (at res 1)
-      (error (at res 1)))))
+         (cleanup (sys-exec (list "/bin/rm" "-rf" "--" td) "")))
+    (cond
+      ((not (eq (at res 0) 'ok)) (error (at res 1)))
+      ((not (fx= (car cleanup) 0)) (error (cat "Could not remove remote JIT scratch directory: " td)))
+      (t (at res 1)))))

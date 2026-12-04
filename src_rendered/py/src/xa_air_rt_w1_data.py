@@ -2315,6 +2315,11 @@ def xa_air_rt_w1d_map_routines():
                         [sym("i"), sym("i64"), 0]
                     ],
                     [
+                        sym("if"),
+                        [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("nslots"), 1]], 0],
+                        [sym("ret"), 0]
+                    ],
+                    [
                         sym("while"),
                         [sym("<"), sym("i"), sym("nslots")],
                         [
@@ -2556,6 +2561,28 @@ def xa_air_rt_w1d_map_routines():
             ],
             [
                 sym("routine"),
+                "rt_w1d_hash_take",
+                [[sym("n"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), sym("noguard")],
+                [
+                    sym("let*"),
+                    [
+                        [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+                        [sym("b"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416]]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("<"), sym("b"), sym("n")],
+                        [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416, -1], [sym("ret"), 0]]
+                    ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("tc")], 63416, [sym("-"), sym("b"), sym("n")]],
+                    [sym("ret"), 1]
+                ]
+            ],
+            [
+                sym("routine"),
                 "rt_w1d_hash_cost",
                 [[sym("w"), sym("i64")], [sym("d"), sym("i64")]],
                 sym("->"),
@@ -2653,6 +2680,15 @@ def xa_air_rt_w1d_map_routines():
                                 [sym("os"), sym("i64"), [sym("-"), sym("w"), 2]],
                                 [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("os")], 8]]
                             ],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("shr"), sym("slen"), 9], 0],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("slen"), 9]], 0],
+                                    [sym("ret"), -3750763034362895579]
+                                ]
+                            ],
                             [sym("tailcall"), "rt_w1d_hash_bytes", [sym("+"), sym("os"), 16], sym("slen")]
                         ]
                     ],
@@ -2682,6 +2718,15 @@ def xa_air_rt_w1d_map_routines():
                                 [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579, sym("sign")], 1099511628211]],
                                 [sym("i"), sym("i64"), 0]
                             ],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("shr"), sym("nl"), 7], 0],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("nl"), 7]], 0],
+                                    [sym("ret"), -3750763034362895579]
+                                ]
+                            ],
                             [sym("set!"), sym("h"), [sym("*"), [sym("xor"), sym("h"), sym("nl")], 1099511628211]],
                             [
                                 sym("while"),
@@ -2708,6 +2753,11 @@ def xa_air_rt_w1d_map_routines():
                         [
                             sym("progn"),
                             [sym("if"), [sym("<="), sym("d"), 0], [sym("ret"), -3750763034362895579]],
+                            [
+                                sym("if"),
+                                [sym("=="), [sym("call"), "rt_w1d_hash_take", 1], 0],
+                                [sym("ret"), -3750763034362895579]
+                            ],
                             [
                                 sym("let*"),
                                 [
@@ -2766,6 +2816,15 @@ def xa_air_rt_w1d_map_routines():
                                         [sym("bos"), sym("i64"), [sym("-"), [sym("val->i64"), sym("bstr")], 2]]
                                     ],
                                     [
+                                        sym("if"),
+                                        [sym("!="), [sym("shr"), sym("slen"), 9], 0],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("shr"), sym("slen"), 9]], 0],
+                                            [sym("ret"), -3750763034362895579]
+                                        ]
+                                    ],
+                                    [
                                         sym("tailcall"),
                                         "rt_w1d_hash_bytes",
                                         [sym("+"), [sym("+"), sym("bos"), 16], sym("off")],
@@ -2780,6 +2839,11 @@ def xa_air_rt_w1d_map_routines():
                                     sym("progn"),
                                     [sym("if"), [sym("<="), sym("d"), 0], [sym("ret"), -3750763034362895579]],
                                     [
+                                        sym("if"),
+                                        [sym("=="), [sym("call"), "rt_w1d_hash_take", 1], 0],
+                                        [sym("ret"), -3750763034362895579]
+                                    ],
+                                    [
                                         sym("let*"),
                                         [
                                             [sym("cnt"), sym("i64"), [sym("load"), sym("i64"), sym("op"), 8]],
@@ -2790,14 +2854,16 @@ def xa_air_rt_w1d_map_routines():
                                                 [sym("xor"), [sym("*"), sym("cnt"), 1099511628211], -7046029254386353131]
                                             ]
                                         ],
+                                        [sym("if"), [sym("=="), [sym("val->i64"), sym("root")], 7], [sym("ret"), sym("base_h")]],
                                         [
-                                            sym("if"),
-                                            [sym("=="), [sym("val->i64"), sym("root")], 7],
-                                            [sym("ret"), sym("base_h")],
+                                            sym("let"),
+                                            [[sym("eh"), sym("i64"), [sym("call"), "rt_w1d_hash_hnode", sym("root"), [sym("-"), sym("d"), 1]]]],
                                             [
-                                                sym("ret"),
-                                                [sym("+"), sym("base_h"), [sym("call"), "rt_w1d_hash_hnode", sym("root"), [sym("-"), sym("d"), 1]]]
-                                            ]
+                                                sym("if"),
+                                                [sym("<"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]], 63416], 0],
+                                                [sym("ret"), sym("base_h")]
+                                            ],
+                                            [sym("ret"), [sym("+"), sym("base_h"), sym("eh")]]
                                         ]
                                     ]
                                 ]
@@ -2815,6 +2881,11 @@ def xa_air_rt_w1d_map_routines():
                                             [sym("lim"), sym("i64"), [sym("if"), [sym("<"), sym("n"), 32], sym("n"), 32]],
                                             [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579, sym("n")], 1099511628211]],
                                             [sym("i"), sym("i64"), 0]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("lim"), 1]], 0],
+                                            [sym("ret"), -3750763034362895579]
                                         ],
                                         [
                                             sym("while"),
@@ -2937,6 +3008,11 @@ def xa_air_rt_w1d_map_routines():
                                             [sym("lim"), sym("i64"), [sym("if"), [sym("<"), sym("n"), 32], sym("n"), 32]],
                                             [sym("h"), sym("i64"), [sym("*"), [sym("xor"), -3750763034362895579, sym("n")], 1099511628211]],
                                             [sym("i"), sym("i64"), 1]
+                                        ],
+                                        [
+                                            sym("if"),
+                                            [sym("=="), [sym("call"), "rt_w1d_hash_take", [sym("+"), sym("lim"), 1]], 0],
+                                            [sym("ret"), -3750763034362895579]
                                         ],
                                         [
                                             sym("if"),
@@ -3118,6 +3194,7 @@ def xa_air_rt_w1d_map_routines():
                             [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 4]], 8]
                         ]
                     ],
+                    [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("tc-load"), sym("base")]], 63416, 262144],
                     [
                         sym("let"),
                         [[sym("h"), sym("i64"), [sym("call"), "rt_w1d_hash_d", sym("x"), 16]]],

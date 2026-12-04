@@ -3796,6 +3796,23 @@
     (and-ri 0 7)
     (cmp-ri 0 4)
     (jcc "ne" "rt_act_err_not_fn")
+    ;; The argument list must be a proper list (alien-eval's check): otherwise the child dies applying it after the
+    ;; caller already got a pid. Reports the type of the improper tail like apply.
+    (mov-rr 0 6)
+    (label "rt_spw_lchk")
+    (mov-rr 1 0)
+    (and-ri 1 7)
+    (cmp-ri 1 1)
+    (jcc "ne" "rt_spw_ltail")
+    (mov-rm 0 0 15)
+    (jmp "rt_spw_lchk")
+    (label "rt_spw_ltail")
+    (cmp-ri 0 7)
+    (jcc "e" "rt_spw_lok")
+    (mov-rr 6 0)
+    (lea-rip 7 "rt_efs_spawnl")
+    (jmp "rt_err_expects")
+    (label "rt_spw_lok")
     (xa-rt-pro-with 5 80)
     (mov-mr 5 -40 7)
     (mov-mr 5 -48 6)
@@ -4322,7 +4339,8 @@
     (mov-rm 0 5 -40)
     xa-rt-epi-onto))
 
-;; Pop and return the head of the actor's selective-receive stash list (TLS[65480]) if non-empty.
+;; Pop the head envelope `(msg . nil)` of the actor's selective-receive stash list (TLS[65480]) and return its message
+;; if non-empty; `rt_b_recv_stash_put` guarantees every stash element is such a pair (recv-match identity token).
 (def xa-rt-act-emit-stash-hit-onto (nostash_lbl acc)
   (xa-asm acc
     (mov-rgs 0 65480)
@@ -4332,6 +4350,7 @@
     (jcc "ne" nostash_lbl)
     (mov-rm 1 0 15)
     (mov-gsr 65480 1)
+    (mov-rm 0 0 7)
     (mov-rm 0 0 7)))
 
 ;; Read CLOCK_MONOTONIC via clock_gettime(228) and convert timespec to absolute nanoseconds in rax.
@@ -4450,7 +4469,8 @@
     (jmp "rt_rtm_to")
     xa-rt-act-emit-recv-match-onto))
 
-;; Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (marking arena escape if needed).
+;; Emit selective-receive stash builtins rt_b_recv_stash_take and rt_b_recv_stash_put (a proper list of pair envelopes,
+;; else a type error; marking arena escape if needed).
 (def xa-rt-act-emit-recv-match-onto (acc)
   (xa-asm acc
     (label "rt_b_recv_stash_take")
@@ -4469,6 +4489,10 @@
     (mov-ri 9 0)
     (label "rt_rsp_walk")
     (mov-rr 0 8)
+    (and-ri 0 7)
+    (cmp-ri 0 1)
+    (jcc "ne" "rt_err_type")
+    (mov-rm 0 8 7)
     (and-ri 0 7)
     (cmp-ri 0 1)
     (jcc "ne" "rt_err_type")

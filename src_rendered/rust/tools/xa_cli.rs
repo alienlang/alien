@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 450 fns, 0 structs | 175 effectful]
+// [Alien pure view (rust) | 452 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -737,6 +737,40 @@ pub fn xac_pick_err_msg(out: String, err: String, fallback: String) -> String {
             fallback
         }
     }
+}
+
+/// Scan newline-separated output for the first line matching a Lean diagnostic needle (`: error:`, `: warning:`, `sorryAx`).
+pub fn xac_find_line_with(s: String, pos: i64, n: i64, needle: String) -> Val {
+    if (pos >= n) {
+        None
+    } else {
+        let nl = xac_find_nl(s, pos, n);
+        let line = xac_trim((&s[pos..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
+        let nxt = (if (nl < n) { al_wrap((nl + 1)) } else { n });
+        if ((line.len() > 0) && al_truthy(xac_str_contains_p(line, needle))) {
+            line
+        } else {
+            xac_find_line_with(s, nxt, n, needle)
+        }
+    }
+}
+
+/// Pick the actual Lean 4 error/warning diagnostic line ahead of informational `#print axioms` stdout lines.
+pub fn xac_pick_lean_err_msg(out: String, err: String, fallback: String) -> String {
+    let full = concat(err, "\n", out);
+    al_or(
+        xac_find_line_with(full, 0, full.len(), ": error:"),
+        || al_or(
+            xac_find_line_with(full, 0, full.len(), "error:"),
+            || al_or(
+                xac_find_line_with(full, 0, full.len(), "sorryAx"),
+                || al_or(
+                    xac_find_line_with(full, 0, full.len(), ": warning:"),
+                    || xac_pick_err_msg(out, err, fallback)
+                )
+            )
+        )
+    )
 }
 
 /// Format a nanosecond duration as milliseconds rounded to one decimal place.
@@ -8328,13 +8362,13 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
                     let full_r = concat(out_r, "\n", err_r);
                     let bt_sorry = concat("uses ", bytes_byte(96), "sorry", bytes_byte(96));
                     if ((!(rc_r == 0)) || (!al_truthy(xac_regular_file_p(olean_path)))) {
-                        cons(None, xac_pick_err_msg(out_r, err_r, "Lean 4 compilation of alien_opt_rules.lean failed"))
+                        cons(None, xac_pick_lean_err_msg(out_r, err_r, "Lean 4 compilation of alien_opt_rules.lean failed"))
                     } else if (al_truthy(xac_str_contains_p(full_r, "sorryAx")) ||
                         al_truthy(xac_str_contains_p(full_r, "uses 'sorry'")) ||
                         al_truthy(xac_str_contains_p(full_r, bt_sorry))) {
                         cons(None, "alien_opt_rules.lean output references sorryAx/sorry")
                     } else if al_truthy(xac_has_lean_warning_p(full_r)) {
-                        cons(None, xac_pick_err_msg(out_r, err_r, "alien_opt_rules.lean emitted a Lean 4 warning"))
+                        cons(None, xac_pick_lean_err_msg(out_r, err_r, "alien_opt_rules.lean emitted a Lean 4 warning"))
                     } else {
                         xac_let_ok_with(e(cons(None, concat("alien_opt_rules.lean axiom check failed: ", e))), (_rules(xac_verify_axioms_output(full_r, rules_mod, rules_thms)))(), {
                             let ex_c = sys_exec(vec!["/usr/bin/env", concat("LEAN_PATH=", opt_dir), lean_exe, cert_path], "");
@@ -8345,14 +8379,17 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
                             if (!(rc_c == 0)) {
                                 cons(
                                     None,
-                                    xac_pick_err_msg(out_c, err_c, "Lean 4 kernel verification of alien-opt certificate failed")
+                                    xac_pick_lean_err_msg(out_c, err_c, "Lean 4 kernel verification of alien-opt certificate failed")
                                 )
                             } else if (al_truthy(xac_str_contains_p(full_c, "sorryAx")) ||
                                 al_truthy(xac_str_contains_p(full_c, "uses 'sorry'")) ||
                                 al_truthy(xac_str_contains_p(full_c, bt_sorry))) {
                                 cons(None, "alien-opt Lean certificate output references sorryAx/sorry")
                             } else if al_truthy(xac_has_lean_warning_p(full_c)) {
-                                cons(None, xac_pick_err_msg(out_c, err_c, "alien-opt Lean certificate emitted a Lean 4 warning"))
+                                cons(
+                                    None,
+                                    xac_pick_lean_err_msg(out_c, err_c, "alien-opt Lean certificate emitted a Lean 4 warning")
+                                )
                             } else {
                                 xac_let_ok_with(e(cons(None, concat("alien-opt certificate axiom check failed: ", e))), (_ax(xac_verify_axioms_output(full_c, mod_name, thm_names)))(), cons(true, thm_cnt))
                             }
@@ -8455,7 +8492,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
                 let err_k = nth(2, ex_k);
                 xac_rm_temp_dir(lean_dir);
                 if (!(rc_k == 0)) {
-                    xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 kernel verification failed"), xac_norm_rc(rc_k), t0)
+                    xac_err_opts(opts, "verify", xac_pick_lean_err_msg(out_k, err_k, "Lean 4 kernel verification failed"), xac_norm_rc(rc_k), t0)
                 } else {
                     let bt_sorry = concat("uses ", bytes_byte(96), "sorry", bytes_byte(96));
                     let full_k = concat(out_k, "\n", err_k);
@@ -8464,7 +8501,7 @@ pub fn xac_verify_lean_kernel(opts: XacOpts, file_p: String, lean_bin: String, l
                         al_truthy(xac_str_contains_p(full_k, bt_sorry))) {
                         xac_err_opts(opts, "verify", "Lean 4 verification output references sorryAx/sorry", 1, t0)
                     } else if al_truthy(xac_has_lean_warning_p(full_k)) {
-                        xac_err_opts(opts, "verify", xac_pick_err_msg(out_k, err_k, "Lean 4 verification emitted a warning"), 1, t0)
+                        xac_err_opts(opts, "verify", xac_pick_lean_err_msg(out_k, err_k, "Lean 4 verification emitted a warning"), 1, t0)
                     } else {
                         xac_let_ok_with(e(xac_err_opts(opts, "verify", e, 1, t0)), (_ax(xac_verify_axioms_output(full_k, mod_name, thm_names)))(), if al_truthy(emit_ok) {
                             xac_emit_verify_ok(opts, file_p, work_src, contracts_cnt, theorems, opt_thms, lean_lines, t0)

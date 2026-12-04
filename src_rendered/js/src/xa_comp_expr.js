@@ -14517,7 +14517,7 @@ function xaCgInlineBytesAtOver(width, kind, args, intail, ctx, mod) {
   }
 }
 
-/** Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_prim_oob` unless statically typed `slice`. */
+/** Emit a slice tag-5 + subtag-200 guard on `rdi` jumping to `rt_err_not_slice` unless statically typed `slice`. */
 function xaCgSlicerefTagChk(isslice, mod) {
   if (al_truthy(isslice)) {
     return mod;
@@ -14527,11 +14527,11 @@ function xaCgSlicerefTagChk(isslice, mod) {
       movRr(0n, 7n),
       andRi(0n, 7n),
       cmpRi(0n, 5n),
-      jcc("ne", "rt_prim_oob"),
+      jcc("ne", "rt_err_not_slice"),
       movRm(0n, 7n, -5n),
       andRi(0n, 248n),
       cmpRi(0n, 200n),
-      jcc("ne", "rt_prim_oob")
+      jcc("ne", "rt_err_not_slice")
     );
   }
 }

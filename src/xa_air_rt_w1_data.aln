@@ -890,7 +890,9 @@
   (xa-append-fast
     '(
     ;; Commutative-friendly hash accumulator over hnode trie/collision nodes. Inside a Tier-1 sandbox each node charges
-    ;; 1 + its slot count without unwinding (rt_w1d_sb_try_charge; rt_val_hash traps once the walk has stopped).
+    ;; 1 + its slot count without unwinding (rt_w1d_sb_try_charge; rt_val_hash traps once the walk has stopped). Each
+    ;; node also takes 1 + its slot count hash budget units (rt_w1d_hash_take); when they do not fit it contributes 0
+    ;; and the enclosing map keeps only its count.
     (routine "rt_w1d_hash_hnode" ((hn val) (d i64)) -> (i64)
       (attrs noguard)
       (if (== (tc-load sandbox) 2)
@@ -903,6 +905,8 @@
              (nslots i64 (shr (- (shr hdr 8) 16) 3))
              (acc i64 0)
              (i i64 0))
+        (if (== (call "rt_w1d_hash_take" (+ nslots 1)) 0)
+          (ret 0))
         (while (< i nslots)
           (let* ((el val (loadx val op i 8 16))
                  (ew i64 (val->i64 el)))
@@ -967,6 +971,21 @@
              (z i64 (* (xor y (shr y 27)) -7723592293110705685)))
         (ret (xor z (shr z 31)))))
 
+    ;; Structural-hash work budget (TC+63416, the legacy rt_vh_take slot): rt_val_hash resets it to 262144 units and every
+    ;; pair/vec/struct/map/hnode node (1 + hashed slots) and string/slice/BigInt payload over 512 bytes takes units, so
+    ;; shared DAG keys ((get m (dag 8 7)), 32^8 paths) stop after bounded work. Returns 1 after taking n units, else 0
+    ;; and leaves a sticky -1 (callers then hash to the depth-limit constant).
+    (routine "rt_w1d_hash_take" ((n i64)) -> (i64)
+      (attrs noguard)
+      (let* ((tc i64 (tc-load base))
+             (b i64 (load i64 (i64->ptr tc) 63416)))
+        (if (< b n)
+          (progn
+            (store i64 (i64->ptr tc) 63416 -1)
+            (ret 0)))
+        (store i64 (i64->ptr tc) 63416 (- b n))
+        (ret 1)))
+
     ;; Tier-1 sandbox fuel for one rt_w1d_hash_d node (before any of its ptrs is derived): 1 per pair, limbs/64 + 1 per
     ;; BigInt and 1 + the hashed slot count (at most 32) per vector or boxed struct; strings, slices and maps charge in
     ;; rt_w1d_hash_bytes / rt_w1d_hash_hnode. Nodes past the depth cap hash to a constant and cost nothing.
@@ -1002,6 +1021,9 @@
         (if (== tg 2)
           (let* ((os i64 (- w 2))
                  (slen i64 (load i64 (i64->ptr os) 8)))
+            (if (!= (shr slen 9) 0)
+              (if (== (call "rt_w1d_hash_take" (shr slen 9)) 0)
+                (ret -3750763034362895579)))
             (tailcall "rt_w1d_hash_bytes" (+ os 16) slen)))
         ;; Closure equality uses identity. The entry address survives GC moves.
         (if (== tg 4)
@@ -1014,6 +1036,9 @@
                  (nl i64 (load i64 bp 16))
                  (h i64 (* (xor -3750763034362895579 sign) 1099511628211))
                  (i i64 0))
+            (if (!= (shr nl 7) 0)
+              (if (== (call "rt_w1d_hash_take" (shr nl 7)) 0)
+                (ret -3750763034362895579)))
             (set! h (* (xor h nl) 1099511628211))
             (while (< i nl)
               (let ((limb i64 (zext i64 (loadx i32 bp i 4 24))))
@@ -1023,6 +1048,7 @@
         (if (== tg 1)
           (progn
             (if (<= d 0) (ret -3750763034362895579))
+            (if (== (call "rt_w1d_hash_take" 1) 0) (ret -3750763034362895579))
             (let* ((pp ptr (i64->ptr (- w 1)))
                    (h1 i64 (call "rt_w1d_hash_d" (load val pp 8) (- d 1)))
                    (h2 i64 (call "rt_w1d_hash_d" (load val pp 16) (- d 1)))
@@ -1045,16 +1071,26 @@
                      (off i64 (load i64 op 16))
                      (slen i64 (load i64 op 24))
                      (bos i64 (- (val->i64 bstr) 2)))
+                (if (!= (shr slen 9) 0)
+                  (if (== (call "rt_w1d_hash_take" (shr slen 9)) 0)
+                    (ret -3750763034362895579)))
                 (tailcall "rt_w1d_hash_bytes" (+ (+ bos 16) off) slen)))
             (if (== sub 168)
               (progn
                 (if (<= d 0) (ret -3750763034362895579))
+                (if (== (call "rt_w1d_hash_take" 1) 0) (ret -3750763034362895579))
                 (let* ((cnt i64 (load i64 op 8))
                        (root val (load val op 16))
                        (base_h i64 (xor (* cnt 1099511628211) -7046029254386353131)))
                   (if (== (val->i64 root) 7)
-                    (ret base_h)
-                    (ret (+ base_h (call "rt_w1d_hash_hnode" root (- d 1))))))))
+                    (ret base_h))
+                  ;; Entries are summed in trie order, which equal maps share except inside full-hash collision nodes.
+                  ;; When the budget ran out during the walk (sticky -1) keep only the count term, so equal maps still
+                  ;; hash alike.
+                  (let ((eh i64 (call "rt_w1d_hash_hnode" root (- d 1))))
+                    (if (< (load i64 (i64->ptr (tc-load base)) 63416) 0)
+                      (ret base_h))
+                    (ret (+ base_h eh))))))
             (if (== sub 104)
               (progn
                 (if (<= d 0) (ret -3750763034362895579))
@@ -1062,6 +1098,7 @@
                        (lim i64 (if (< n 32) n 32))
                        (h i64 (* (xor -3750763034362895579 n) 1099511628211))
                        (i i64 0))
+                  (if (== (call "rt_w1d_hash_take" (+ lim 1)) 0) (ret -3750763034362895579))
                   (while (< i lim)
                     (let ((eh i64 (call "rt_w1d_hash_d" (loadx val op i 8 16) (- d 1))))
                       (set! h (* (xor h eh) 1099511628211))
@@ -1105,6 +1142,7 @@
                        (lim i64 (if (< n 32) n 32))
                        (h i64 (* (xor -3750763034362895579 n) 1099511628211))
                        (i i64 1))
+                  (if (== (call "rt_w1d_hash_take" (+ lim 1)) 0) (ret -3750763034362895579))
                   (if (> lim 0)
                     (let ((s0h i64 (call "rt_w1d_hash_d" (load val (i64->ptr op_i) 8) (- d 1))))
                       (set! h (* (xor h s0h) 1099511628211))))
@@ -1140,7 +1178,8 @@
           (call-void "rt_sandbox_fuel_err"))))
 
     ;; Frameless fast-path value hasher: symbols read their cached hash, fixnums/nil mix inline, closures and
-    ;; unsandboxed strings tailcall directly, and sandboxed strings / compound types check Tier-1 fuel afterwards.
+    ;; unsandboxed strings tailcall directly, and sandboxed strings / compound types reset the 262144-unit work budget
+    ;; (TC+63416) and check Tier-1 fuel afterwards.
     (routine "rt_val_hash" ((x val)) -> (i64)
       (attrs noguard)
       (let* ((w i64 (val->i64 x))
@@ -1162,6 +1201,7 @@
             (tailcall "rt_w1d_hash_bytes" (+ os 16) (load i64 (i64->ptr os) 8))))
         (if (== tg 4)
           (tailcall "rt_w1d_mix_i64" (load i64 (i64->ptr (- w 4)) 8)))
+        (store i64 (i64->ptr (tc-load base)) 63416 262144)
         (let ((h i64 (call "rt_w1d_hash_d" x 16)))
           (call-void "rt_w1d_sb_fuel_chk")
           (ret h))))

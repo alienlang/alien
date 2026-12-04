@@ -4155,7 +4155,10 @@ function xaAcrRtAbiRoutines() {
               ]
             ],
             [sym("tc-store"), sym("root-stash"), sym("tl")],
-            [sym("ret"), sym("hd")]
+            [
+              sym("ret"),
+              [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("hd")], 1n]], 8n]
+            ]
           ]
         ]
       ],
@@ -4193,7 +4196,22 @@ function xaAcrRtAbiRoutines() {
                 [
                   sym("hd"),
                   sym("val"),
-                  [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
+                  [
+                    sym("load"),
+                    sym("val"),
+                    [
+                      sym("i64->ptr"),
+                      [
+                        sym("-"),
+                        [
+                          sym("val->i64"),
+                          [sym("load"), sym("val"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("st")], 1n]], 8n]
+                        ],
+                        1n
+                      ]
+                    ],
+                    8n
+                  ]
                 ],
                 [
                   sym("tl"),

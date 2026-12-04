@@ -205,6 +205,7 @@
     (xa-rt-data-cstr "rt_msg_u8v_pfx" "#<u8-vec:")
     (xa-rt-data-cstr "rt_msg_gt" ">")
     (xa-rt-data-cstr "rt_msg_not_map" "Expected map\n")
+    (xa-rt-data-cstr "rt_msg_not_slice" "Expected slice\n")
     (xa-rt-data-cstr "rt_msg_not_pid" "Expected pid\n")
     (xa-rt-data-cstr "rt_msg_clone_err" "Actor clone failed\n")
     (xa-rt-data-cstr "rt_msg_net_err" "Network syscall error\n")
@@ -10369,7 +10370,8 @@
 ;;                   depth exceeded"); task barriers (rt_call_clo_task) alone may continue into the overflow segment
 ;;   [63392..63399]  actor error hook (rt_actor_catch or 0)
 ;;   [63400..63407]  sandbox sort-keys function pointer (map-keys in a sandbox, installed by xa_init_program)
-;;   [63408..63423]  reserved
+;;   [63408..63415]  reserved (the portable runtime's per-try JIT arena chain stop pointer)
+;;   [63416..63423]  structural-hash work budget (rt_val_hash / rt_vh_take; the portable runtime uses the same slot)
 ;;   [63424..65471]  arena stack, 64 x 32 bytes
 ;;   [65472..65535]  sandbox stack limit (65472), arena/fd/sandbox fields 65480..65528
 ;;   [65536..66559]  error-message scratch buffer, 1024 bytes (xa-rt-ef-buf)
