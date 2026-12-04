@@ -320,10 +320,14 @@
                      t48))
               (t50 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t49 acr-comp alien-cli "t_hunt3b_kill_proc_read" "4" 90 verbose)
-                     t49)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t50 0))
-                     " FAIL=" (str (at t50 1)) " ==="))
-         (if (fx= (at t50 1) 0) 0 1))))))
+                     t49))
+              (t51 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t50 acr-comp alien-cli "t_hunt4c_x509_usage" "2" 120 verbose
+                       (list "--strict-types"))
+                     t50)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t51 0))
+                     " FAIL=" (str (at t51 1)) " ==="))
+         (if (fx= (at t51 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
