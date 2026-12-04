@@ -4190,10 +4190,11 @@ def xac_acr_source_actor_free_p(path: str) -> bool:
         return None
     else:
         return xac_acr_no_needles_p(al_at(r, 1), [
-            "(import",
-            "(load",
-            "(include",
-            "(require",
+            "import",
+            "load",
+            "include",
+            "require",
+            "defmacro",
             "spawn",
             "self",
             "send",
@@ -4209,12 +4210,19 @@ def xac_acr_source_actor_free_p(path: str) -> bool:
             "epoll",
             "__acr",
             "acr-",
+            "acr_",
             "unix-",
             "node-",
             "future",
             "pmap",
             "pfold",
-            "par-run"
+            "par-run",
+            "par-let",
+            "proc-",
+            "sys-exec",
+            "read-line",
+            "mmap-file",
+            "xa-jit"
         ])
 
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.

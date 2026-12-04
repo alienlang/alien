@@ -186,13 +186,19 @@ def xa_acr_c_drop_dio_epoll_sigs(sigs, acc):
 def xa_acr_c_legacy_epoll_wait_asm():
     return reverse(xa_asm(None, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret()))
 
-# Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+# Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 # local
 def xa_acr_c_full_manifest():
     dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
     dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
-    all_forms = xa_append_fast(xa_acr_rt_forms(), xa_append_fast(dio_forms, xa_acr_reactor_forms()))
-    all_sigs = xa_append_fast(xa_acr_rt_expected_sigs(), xa_append_fast(dio_sigs, xa_acr_reactor_expected_sigs()))
+    all_forms = xa_append_fast(
+        xa_acr_rt_forms(),
+        xa_append_fast(dio_forms, xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
+    )
+    all_sigs = xa_append_fast(
+        xa_acr_rt_expected_sigs(),
+        xa_append_fast(dio_sigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
+    )
     all_asm = xa_append_fast(
         xa_acr_rt_asm_ir(),
         xa_append_fast(xa_acr_reactor_x64_asm_ir(), xa_acr_c_legacy_epoll_wait_asm())
@@ -204,17 +210,26 @@ def xa_acr_c_full_manifest():
             [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
         )
     )
-    all_data = xa_append_fast(xa_acr_rt_data_ir(), xa_append_fast(xa_acr_dio_data_ir(), xa_acr_reactor_data_ir()))
+    all_data = xa_append_fast(
+        xa_acr_rt_data_ir(),
+        xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+    )
     all_dlbls = xa_append_fast(
         xa_acr_rt_data_labels(),
-        xa_append_fast(xa_acr_dio_data_labels(), xa_acr_reactor_data_labels())
+        xa_append_fast(
+            xa_acr_dio_data_labels(),
+            xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+        )
     )
     all_relocs = xa_append_fast(
         xa_acr_rt_reloc_targets(),
-        xa_append_fast(xa_acr_dio_reloc_targets(), xa_acr_reactor_reloc_targets())
+        xa_append_fast(
+            xa_acr_dio_reloc_targets(),
+            xa_append_fast(xa_acr_reactor_reloc_targets(), xa_acr_par_reloc_targets())
+        )
     )
     return xa_acr_mk_manifest(
-        "xa_acr_runtime_dio_reactor",
+        "xa_acr_runtime_dio_reactor_par",
         all_forms,
         all_sigs,
         None,
@@ -246,7 +261,7 @@ def xa_acr_compile_user_forms(forms, o2_p, preempt_p):
         pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p)
         lmod1 = nth(0, pass_res)
         bclo_refs1 = nth(1, pass_res)
-        fn_lbl_map = xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0)))
+        fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))))
         man = xa_acr_c_full_manifest()
         vr = xa_acr_validate_manifest(man)
         if (not al_truthy(xa_acr_ok_p(vr))):
@@ -340,5 +355,7 @@ def xa_acr_selftest_all():
     _5 = xa_acr_c_show_selftest(r5)
     r6 = xa_acr_selftest_pass()
     _6 = xa_acr_c_show_selftest(r6)
-    return "acr-selftest-all ok (6/6)"
+    r7 = xa_acr_selftest_par()
+    _7 = xa_acr_c_show_selftest(r7)
+    return "acr-selftest-all ok (7/7)"
 

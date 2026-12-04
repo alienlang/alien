@@ -5152,10 +5152,11 @@ xac_acr_source_actor_free_p(Path) ->
             xac_acr_no_needles_p(
                 al_at(R, 1),
                 [
-                    "(import",
-                    "(load",
-                    "(include",
-                    "(require",
+                    "import",
+                    "load",
+                    "include",
+                    "require",
+                    "defmacro",
                     "spawn",
                     "self",
                     "send",
@@ -5171,12 +5172,19 @@ xac_acr_source_actor_free_p(Path) ->
                     "epoll",
                     "__acr",
                     "acr-",
+                    "acr_",
                     "unix-",
                     "node-",
                     "future",
                     "pmap",
                     "pfold",
-                    "par-run"
+                    "par-run",
+                    "par-let",
+                    "proc-",
+                    "sys-exec",
+                    "read-line",
+                    "mmap-file",
+                    "xa-jit"
                 ]
             )
     end.

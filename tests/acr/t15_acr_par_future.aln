@@ -1,0 +1,230 @@
+;;; tests/acr/t15_acr_par_future.aln -- ACR structured parallelism: future/force/futurep/par-let/pmap/pmap-vec/pfold
+;;; Run: alien --acr --file tests/acr/t15_acr_par_future.aln --bin /tmp/t15 && /tmp/t15
+
+;; Assert that ok is truthy, aborting with a descriptive message on failure.
+(def- assert-ok ((label str) ok)
+  (if ok
+    t
+    (error (cat "t15 FAIL: " label))))
+
+;; Compute sum of 1..n iteratively via tail recursion for deterministic parallel workloads.
+(def- sum-to ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (sum-to (fx- n 1) (fx+ acc n))))
+
+;; Build a list (0 1 ... n-1) via tail recursion.
+(def- mk-range ((n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (mk-range (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Build a boxed vector #(0 1 ... n-1) from a range list.
+(def- mk-vec-range ((n i64)) !dyn
+  (apply vec (mk-range n nil)))
+
+;; Sum all elements of a list of integers via tail recursion.
+(def- sum-list (xs (acc i64)) -> i64
+  (if (null xs)
+    acc
+    (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Sum all elements of a boxed vector of integers via tail recursion.
+(def- sum-vec (v (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (sum-vec v (fx+ i 1) n (fx+ acc (at v i)))))
+
+;; Apply function f to every element of xs, returning a new list in order.
+(def- map-list (f xs acc) !dyn
+  (if (null xs)
+    (reverse acc)
+    (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Verify future/futurep/force: cached repeated force, compound values, racing futures, first-class force.
+(def- test-futures-main () (!actors !dyn)
+  (let* ((f1 (future (sum-to 200 0)))
+         (f2 (future (list "hello" (sum-to 50 0) (vec 1 2 3))))
+         (f3 (future (put (put (make-map) "k1" 10) "k2" 20)))
+         (_p1 (assert-ok "futurep-true" (and (futurep f1) (futurep f2) (futurep f3))))
+         (_p2 (assert-ok "futurep-false" (and (null (futurep 42)) (null (futurep nil)) (null (futurep "abc")) (null (futurep '(1 2))))))
+         (r1a (force f1))
+         (r1b (force f1))
+         (r2a (force f2))
+         (r2b (force f2))
+         (r3a (force f3))
+         (r3b (force f3)))
+    (assert-ok "f1-val" (fx= r1a 20100))
+    (assert-ok "f1-cached" (fx= r1b 20100))
+    (assert-ok "f2-val" (equal r2a (list "hello" 1275 (vec 1 2 3))))
+    (assert-ok "f2-cached" (equal r2b r2a))
+    (assert-ok "f3-val" (and (fx= (get r3a "k1") 10) (fx= (get r3a "k2") 20)))
+    (assert-ok "f3-cached" (equal r3b r3a))
+    ;; Spawn 12 racing futures and force via first-class force
+    (let* ((fs (list
+                 (future (sum-to 10 0)) (future (sum-to 20 0)) (future (sum-to 30 0))
+                 (future (sum-to 40 0)) (future (sum-to 50 0)) (future (sum-to 60 0))
+                 (future (sum-to 70 0)) (future (sum-to 80 0)) (future (sum-to 90 0))
+                 (future (sum-to 100 0)) (future (sum-to 110 0)) (future (sum-to 120 0))))
+           (vals (map-list force fs nil))
+           (vals-rev (map-list force (reverse fs) nil)))
+      (assert-ok "race-12-sum" (fx= (sum-list vals 0) 32890))
+      (assert-ok "race-12-rev" (equal vals (reverse vals-rev))))
+    t))
+
+;; Verify futures created and forced inside green actors, plus sharing a future across actors via send.
+(def- test-futures-in-actor () (!actors)
+  (let* ((me (self))
+         (shared-f (future (list 'shared (sum-to 100 0))))
+         (child (spawn (lambda (parent sf)
+                         (let* ((lf1 (future (sum-to 150 0)))
+                                (lf2 (future (cat "actor-" (str (sum-to 10 0)))))
+                                (v1 (force lf1))
+                                (v2 (force lf2))
+                                (vs (force sf)))
+                           (send parent (list v1 v2 vs))))
+                       (list me shared-f)))
+         (reply (recv))
+         (main-vs (force shared-f)))
+    (assert-ok "actor-fut-reply" (equal reply (list 11325 "actor-55" (list 'shared 5050))))
+    (assert-ok "main-shared-fut" (equal main-vs (list 'shared 5050)))
+    t))
+
+;; Verify par-let (plain, compound values, nested, and inside a green actor).
+(def- test-par-let () (!actors)
+  (let ((r1 (par-let ((a (sum-to 100 0))
+                      (b (sum-to 200 0))
+                      (c (cat "sum=" (str (sum-to 30 0)))))
+              (list a b c))))
+    (assert-ok "par-let-basic" (equal r1 (list 5050 20100 "sum=465"))))
+  (let ((r2 (par-let ((x (par-let ((p (sum-to 50 0))
+                                   (q (sum-to 60 0)))
+                           (fx+ p q)))
+                      (y (par-let ((r (sum-to 70 0))
+                                   (s (sum-to 80 0)))
+                           (fx+ r s))))
+              (fx+ x y))))
+    (assert-ok "par-let-nested" (fx= r2 8830)))
+  (let* ((me (self))
+         (_c (spawn (lambda (parent)
+                      (let ((res (par-let ((a (sum-to 40 0))
+                                           (b (sum-to 50 0))
+                                           (c (sum-to 60 0))
+                                           (d (sum-to 70 0)))
+                                   (fx+ (fx+ a b) (fx+ c d)))))
+                        (send parent res)))
+                    (list me)))
+         (got (recv)))
+    (assert-ok "par-let-in-actor" (fx= got 6410)))
+  t)
+
+;; Verify pmap, pmap-vec, and pfold on empty, 1-element, small, large (250-elem), and nested-in-actor inputs.
+(def- test-pmap-pfold () (!actors !dyn)
+  ;; Empty inputs
+  (assert-ok "pmap-empty" (null (pmap (lambda (x) (fx* x 2)) nil)))
+  (assert-ok "pmap-vec-empty" (fx= (len (pmap-vec (lambda (x) (fx* x 2)) (vec))) 0))
+  (assert-ok "pfold-empty-list" (fx= (pfold (lambda (x) x) (lambda (a b) (fx+ a b)) 99 nil) 99))
+  (assert-ok "pfold-empty-vec" (fx= (pfold (lambda (x) x) (lambda (a b) (fx+ a b)) 99 (vec)) 99))
+  ;; 1-element inputs
+  (assert-ok "pmap-1" (equal (pmap (lambda (x) (fx+ x 10)) '(7)) '(17)))
+  (assert-ok "pmap-vec-1" (equal (pmap-vec (lambda (x) (fx+ x 10)) (vec 7)) (vec 17)))
+  (assert-ok "pfold-1-list" (fx= (pfold (lambda (x) (fx* x 3)) (lambda (a b) (fx+ a b)) 0 '(7)) 21))
+  (assert-ok "pfold-1-vec" (fx= (pfold (lambda (x) (fx* x 3)) (lambda (a b) (fx+ a b)) 0 (vec 7)) 21))
+  ;; Small inputs (3 and 5 elements)
+  (assert-ok "pmap-3" (equal (pmap (lambda (x) (fx* x x)) '(1 2 3)) '(1 4 9)))
+  (assert-ok "pmap-5" (equal (pmap (lambda (x) (cat "v" (str x))) '(1 2 3 4 5)) '("v1" "v2" "v3" "v4" "v5")))
+  (assert-ok "pmap-vec-5" (equal (pmap-vec (lambda (x) (fx* x x)) (vec 1 2 3 4 5)) (vec 1 4 9 16 25)))
+  (assert-ok "pfold-5" (fx= (pfold (lambda (x) (fx* x x)) (lambda (a b) (fx+ a b)) 0 '(1 2 3 4 5)) 55))
+  ;; Large inputs (250 elements): sum(i^2 for i=0..249) = 249*250*499/6 = 5177125
+  (let* ((xs250 (mk-range 250 nil))
+         (v250 (mk-vec-range 250))
+         (iv250 (i64-vec-from-list xs250))
+         (pm-res (pmap (lambda (x) (fx* x x)) xs250))
+         (pv-res (pmap-vec (lambda (x) (fx* x x)) v250))
+         (pf-list (pfold (lambda (x) (fx* x x)) (lambda (a b) (fx+ a b)) 0 xs250))
+         (pf-vec (pfold (lambda (x) (fx* x x)) (lambda (a b) (fx+ a b)) 0 v250))
+         (pf-ivec (pfold (lambda (x) (fx* x x)) (lambda (a b) (fx+ a b)) 0 iv250)))
+    (assert-ok "pmap-250-len" (fx= (length pm-res) 250))
+    (assert-ok "pmap-250-sum" (fx= (sum-list pm-res 0) 5177125))
+    (assert-ok "pmap-vec-250-len" (fx= (len pv-res) 250))
+    (assert-ok "pmap-vec-250-sum" (fx= (sum-vec pv-res 0 250 0) 5177125))
+    (assert-ok "pfold-list-250" (fx= pf-list 5177125))
+    (assert-ok "pfold-vec-250" (fx= pf-vec 5177125))
+    (assert-ok "pfold-ivec-250" (fx= pf-ivec 5177125)))
+  ;; Nested pmap + pfold inside a green actor
+  (let* ((me (self))
+         (_c
+           (spawn
+             (lambda (parent)
+               (->> nil
+                 (mk-range 100)
+                 (pmap (lambda (x) (fx+ x 1)))
+                 (pfold (lambda (x) x) (lambda (a b) (fx+ a b)) 0)
+                 (send parent)))
+             (list me)))
+         (got (recv)))
+    (assert-ok "nested-pmap-pfold-actor" (fx= got 5050)))
+  t)
+
+;; Verify error propagation from future, pmap, pmap-vec, pfold, par-let, and monitored actor crash.
+(def- test-errors () (!actors !try !dyn)
+  ;; Future error via (error ...) caught by xa-try + repeated force re-raises
+  (let* ((fe (future (error "fut-boom")))
+         (r1 (xa-try (lambda () (force fe))))
+         (r2 (xa-try (lambda () (force fe)))))
+    (assert-ok "fut-err-1" (eq (at r1 0) 'err))
+    (assert-ok "fut-err-2" (eq (at r2 0) 'err)))
+  ;; Future error via div0 caught by xa-try
+  (let* ((fd (future (let ((z 0)) (/ 10 z))))
+         (rd (xa-try (lambda () (force fd)))))
+    (assert-ok "fut-div0-err" (eq (at rd 0) 'err)))
+  ;; par-let error caught by xa-try
+  (let ((rp (xa-try (lambda ()
+                      (par-let ((a (sum-to 50 0))
+                                (b (error "par-let-boom")))
+                        (fx+ a b))))))
+    (assert-ok "par-let-err" (eq (at rp 0) 'err)))
+  ;; pmap error caught by xa-try
+  (let ((rm (xa-try (lambda ()
+                      (pmap (lambda (x) (if (fx= x 17) (error "pmap-boom") x))
+                            (mk-range 40 nil))))))
+    (assert-ok "pmap-err" (eq (at rm 0) 'err)))
+  ;; pmap-vec error caught by xa-try
+  (let ((rv (xa-try (lambda ()
+                      (pmap-vec (lambda (x) (if (fx= x 23) (error "pmap-vec-boom") x))
+                                (mk-vec-range 40))))))
+    (assert-ok "pmap-vec-err" (eq (at rv 0) 'err)))
+  ;; pfold error caught by xa-try
+  (let ((rf (xa-try (lambda ()
+                      (pfold (lambda (x) (if (fx= x 70) (error "pfold-boom") x))
+                             (lambda (a b) (fx+ a b)) 0 (mk-range 100 nil))))))
+    (assert-ok "pfold-err" (eq (at rf 0) 'err)))
+  ;; Uncaught future error inside monitored actor cleanly kills actor without hanging
+  (let* ((child (spawn (lambda ()
+                         (let ((_go (recv))
+                               (f (future (error "actor-fut-crash"))))
+                           (force f)))
+                       nil))
+         (_m (monitor child))
+         (_s (send child 'go))
+         (got (recv-match
+                ((list 'down p reason) :when (equal p child) (list 'got reason))
+                ((:after 5000) 'timeout))))
+    (assert-ok "actor-fut-down"
+      (and (pairp got) (eq (nth 0 got) 'got) (eq (nth 1 got) 'error))))
+  t)
+
+;; Run all structured parallelism tests and print deterministic PASS marker.
+(def xa-cli-main () (!io !actors !try !dyn)
+  (test-futures-main)
+  (print "t15: futures-main ok")
+  (test-futures-in-actor)
+  (print "t15: futures-in-actor ok")
+  (test-par-let)
+  (print "t15: par-let ok")
+  (test-pmap-pfold)
+  (print "t15: pmap-pfold ok")
+  (test-errors)
+  (print "t15: errors ok")
+  (print "PASS t15_acr_par_future: futures=ok par_let=ok pmap_pfold=ok errors=ok")
+  0)

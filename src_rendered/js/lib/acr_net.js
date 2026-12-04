@@ -1,12 +1,62 @@
-// [Alien pure view (js) | 12 fns, 0 structs | 12 effectful]
+// [Alien pure view (js) | 65 fns, 0 structs | 31 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
+function al_equal(a, b) { // equal: structural; returns true or null
+  if (a === b) return true;
+  if (Array.isArray(a) !== Array.isArray(b)) return null;
+  if (a instanceof Map && b instanceof Map) return (a.size === b.size && [...a].every(([k, v]) => b.has(k) && al_equal(v, b.get(k)) === true)) ? true : null;
+  if (a && b && typeof a === "object" && typeof b === "object") {
+    if (a.constructor !== b.constructor) return null;
+    const ka = Object.keys(a), kb = Object.keys(b);
+    return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
+  }
+  return null;
+}
+function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
+  const out = [];
+  for (const ch of s) {
+    const c = ch.codePointAt(0);
+    if (c >= 0xDC80 && c <= 0xDCFF) out.push(c - 0xDC00);
+    else for (const b of new TextEncoder().encode(ch)) out.push(b);
+  }
+  return Uint8Array.from(out);
+}
+function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 // module acr_net
 
-// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close
+// export: acr-tcp-listen, acr-tcp-accept, acr-tcp-connect, acr-tcp-read, acr-tcp-write, acr-tcp-close, acr-tcp6-listen, acr-tcp6-connect, acr-udp-bind, acr-udp-send-to, acr-udp-recv-from, acr-udp-close, acr-dns-query-server, acr-dns-resolve
 
 /**
  * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp_listen) port).
@@ -107,6 +157,102 @@ function acr_net____acr_rt_tcp_close(fd) {
 }
 
 /**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_listen) port).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_tcp6_listen(port) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else {
+    return cons(port, 0n);
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_tcp6_connect) host port timeout-ms).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_tcp6_connect(host, port, timeoutMs) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else if ((stringp(host) && (timeoutMs >= -1n))) {
+    return port;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_bind) host port).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_udp_bind(host, port) {
+  const _t = sysTimeNs();
+  if (((_t === 0n) || (!stringp(host)))) {
+    return null;
+  } else {
+    return cons(port, 0n);
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_send_to) fd host port data timeout-ms).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else if (((fd >= 0n) && stringp(host) && (port > 0n) && stringp(data) && (timeoutMs >= -1n))) {
+    return 0n;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_recv_from) fd max-bytes timeout-ms).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else if (((fd >= 0n) && (maxBytes >= 0n) && (timeoutMs >= -1n))) {
+    return ["", "", 0n];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Non-inlinable hook stub rewritten by acr-pass.aln to (call.rt (sym rt_acr_udp_close) fd).
+ * Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
+ */
+// local
+/** @caps !io */
+function acr_net____acr_rt_udp_close(fd) {
+  const _t = sysTimeNs();
+  if ((_t === 0n)) {
+    return null;
+  } else {
+    return al_bool((fd >= 0n));
+  }
+}
+
+/**
  * Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
  * Returns (cons listener-fd bound-port) on success, or nil on error.
  */
@@ -116,7 +262,7 @@ function acr_net__acrTcpListen(port) {
 }
 
 /**
- * Accept one IPv4 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+ * Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
  * Returns client fd on success, or nil on timeout/error.
  */
 /** @param {bigint} lfd @param {bigint} timeoutMs @caps !io */
@@ -155,5 +301,845 @@ function acr_net__acrTcpWrite(fd, data, timeoutMs) {
 /** @param {bigint} fd @caps !io */
 function acr_net__acrTcpClose(fd) {
   return acr_net____acr_rt_tcp_close(fd);
+}
+
+/**
+ * Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+ * Returns (cons listener-fd bound-port) on success, or nil on error.
+ */
+/** @param {bigint} port @caps !io */
+function acr_net__acrTcp6Listen(port) {
+  return acr_net____acr_rt_tcp6_listen(port);
+}
+
+/**
+ * Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+ * Returns connected client fd on success, or nil on timeout/error.
+ */
+/** @param {string} host @param {bigint} port @param {bigint} timeoutMs @caps !io */
+function acr_net__acrTcp6Connect(host, port, timeoutMs) {
+  return acr_net____acr_rt_tcp6_connect(host, port, timeoutMs);
+}
+
+/**
+ * Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+ * Returns (cons fd bound-port) on success, or nil on error.
+ */
+/** @param {string} host @param {bigint} port @caps !io */
+function acr_net__acrUdpBind(host, port) {
+  return acr_net____acr_rt_udp_bind(host, port);
+}
+
+/**
+ * Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+ * Returns bytes sent on success, or nil on timeout/error.
+ */
+/** @param {bigint} fd @param {string} host @param {bigint} port @param {string} data @param {bigint} timeoutMs @caps !io */
+function acr_net__acrUdpSendTo(fd, host, port, data, timeoutMs) {
+  return acr_net____acr_rt_udp_send_to(fd, host, port, data, timeoutMs);
+}
+
+/**
+ * Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+ * Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
+ */
+/** @param {bigint} fd @param {bigint} maxBytes @param {bigint} timeoutMs @caps !io */
+function acr_net__acrUdpRecvFrom(fd, maxBytes, timeoutMs) {
+  return acr_net____acr_rt_udp_recv_from(fd, maxBytes, timeoutMs);
+}
+
+/** Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd. */
+/** @param {bigint} fd @caps !io */
+function acr_net__acrUdpClose(fd) {
+  return acr_net____acr_rt_udp_close(fd);
+}
+
+/** Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {bigint} acc @param {bigint} nd */
+function acr_net__ipv4ParseOct(s, pos, n, acc, nd) {
+  if ((pos >= n)) {
+    if ((nd > 0n)) {
+      return cons(pos, acc);
+    } else {
+      return null;
+    }
+  } else {
+    const c = al_at(s, pos);
+    if (((c >= 48n) && (c <= 57n))) {
+      const nv = al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n))));
+      if (((nv > 255n) || (nd >= 3n))) {
+        return null;
+      } else {
+        return acr_net__ipv4ParseOct(s, al_wrap((pos + 1n)), n, nv, al_wrap((nd + 1n)));
+      }
+    } else if ((nd > 0n)) {
+      return cons(pos, acc);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Check whether s[pos..n) consists of rem remaining dotted-decimal IPv4 octets. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {bigint} oct @returns {boolean} */
+function acr_net__ipv4LitLoop(s, pos, n, oct) {
+  const r = acr_net__ipv4ParseOct(s, pos, n, 0n, 0n);
+  if ((r === null)) {
+    return null;
+  } else {
+    const npos = head(r);
+    if ((oct === 3n)) {
+      return al_bool((npos === n));
+    } else if (((npos < n) && (al_at(s, npos) === 46n))) {
+      return acr_net__ipv4LitLoop(s, al_wrap((npos + 1n)), n, al_wrap((oct + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1"). */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_net__ipv4LiteralP(s) {
+  const n = al_len(s);
+  if (((n < 7n) || (n > 15n))) {
+    return null;
+  } else {
+    return acr_net__ipv4LitLoop(s, 0n, n, 0n);
+  }
+}
+
+/** Return t iff byte c is an ASCII hexadecimal digit. */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_net__hexDigitP(c) {
+  return (
+    (al_bool((c >= 48n)) && al_bool((c <= 57n))) ||
+    ((al_bool((c >= 97n)) && al_bool((c <= 102n))) || (al_bool((c >= 65n)) && al_bool((c <= 70n))))
+  );
+}
+
+/** Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {bigint} nd */
+function acr_net__ipv6ScanHex(s, pos, n, nd) {
+  if ((pos >= n)) {
+    if ((nd > 0n)) {
+      return cons(pos, nd);
+    } else {
+      return null;
+    }
+  } else if (al_truthy(acr_net__hexDigitP(al_at(s, pos)))) {
+    if ((nd >= 4n)) {
+      return null;
+    } else {
+      return acr_net__ipv6ScanHex(s, al_wrap((pos + 1n)), n, al_wrap((nd + 1n)));
+    }
+  } else if ((nd > 0n)) {
+    return cons(pos, nd);
+  } else {
+    return null;
+  }
+}
+
+/** Validate IPv6 groups starting at pos with ng groups seen and has-dc tracking "::". */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {bigint} ng @param {boolean} hasDc @returns {boolean} */
+function acr_net__ipv6LitLoop(s, pos, n, ng, hasDc) {
+  if ((pos >= n)) {
+    if (al_truthy(hasDc)) {
+      return al_bool((ng < 8n));
+    } else {
+      return al_bool((ng === 8n));
+    }
+  } else if ((ng >= 8n)) {
+    return null;
+  } else {
+    const r = acr_net__ipv6ScanHex(s, pos, n, 0n);
+    if ((r === null)) {
+      return null;
+    } else {
+      const npos = head(r);
+      if (((npos < n) && (al_at(s, npos) === 46n))) {
+        return (
+          al_truthy(((ng > 0n) ? true : hasDc))
+            ? (
+              (ng <= 6n)
+                ? (
+                  al_truthy(acr_net__ipv4LiteralP(al_sub(s, pos, n)))
+                    ? (al_truthy(hasDc) ? al_bool((al_wrap((ng + 2n)) < 8n)) : al_bool((al_wrap((ng + 2n)) === 8n)))
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      } else if ((npos === n)) {
+        if (al_truthy(hasDc)) {
+          return al_bool((al_wrap((ng + 1n)) < 8n));
+        } else {
+          return al_bool((al_wrap((ng + 1n)) === 8n));
+        }
+      } else if ((!(al_at(s, npos) === 58n))) {
+        return null;
+      } else if ((al_wrap((npos + 1n)) === n)) {
+        return null;
+      } else if ((al_at(s, al_wrap((npos + 1n))) === 58n)) {
+        if (al_truthy(hasDc)) {
+          return null;
+        } else {
+          return acr_net__ipv6LitLoop(s, al_wrap((npos + 2n)), n, al_wrap((ng + 1n)), true);
+        }
+      } else {
+        return acr_net__ipv6LitLoop(s, al_wrap((npos + 1n)), n, al_wrap((ng + 1n)), hasDc);
+      }
+    }
+  }
+}
+
+/** Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped). */
+// local
+/** @param {string} s @returns {boolean} */
+function acr_net__ipv6LiteralP(s) {
+  const n = al_len(s);
+  if (((n < 2n) || (n > 45n))) {
+    return null;
+  } else if ((al_at(s, 0n) === 58n)) {
+    if ((al_at(s, 1n) === 58n)) {
+      return acr_net__ipv6LitLoop(s, 2n, n, 0n, true);
+    } else {
+      return null;
+    }
+  } else {
+    return acr_net__ipv6LitLoop(s, 0n, n, 0n, null);
+  }
+}
+
+/** Safely read a file via ACR dirty-pool read-file, returning "" on I/O error. */
+// local
+/** @param {string} path @caps (!fs-ro !try) @returns {string} */
+function acr_net__dnsReadFileSafe(path) {
+  const r = xaTry(
+    (() => {
+      return readFile(path);
+    })
+  );
+  if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")) && stringp(al_at(r, 1n)))) {
+    return al_at(r, 1n);
+  } else {
+    return "";
+  }
+}
+
+/** Return t iff byte c is horizontal whitespace (space, tab, or CR). */
+// local
+/** @param {bigint} c @returns {boolean} */
+function acr_net__dnsWsP(c) {
+  return (al_bool((c === 32n)) || (al_bool((c === 9n)) || al_bool((c === 13n))));
+}
+
+/** Skip horizontal whitespace in s[pos..end). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} end @returns {bigint} */
+function acr_net__dnsSkipWs(s, pos, end) {
+  if (((pos >= end) || (!(al_truthy(acr_net__dnsWsP(al_at(s, pos))))))) {
+    return pos;
+  } else {
+    return acr_net__dnsSkipWs(s, al_wrap((pos + 1n)), end);
+  }
+}
+
+/** Scan one non-whitespace token in s[pos..end). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} end @returns {bigint} */
+function acr_net__dnsScanTok(s, pos, end) {
+  if (((pos >= end) || al_truthy(acr_net__dnsWsP(al_at(s, pos))))) {
+    return pos;
+  } else {
+    return acr_net__dnsScanTok(s, al_wrap((pos + 1n)), end);
+  }
+}
+
+/** Find the comment cutoff (# or optionally ;) within s[pos..end). */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} end @param {boolean} semiP @returns {bigint} */
+function acr_net__dnsStripComment(s, pos, end, semiP) {
+  if ((pos >= end)) {
+    return end;
+  } else {
+    const c = al_at(s, pos);
+    if (((c === 35n) || (al_truthy(semiP) && (c === 59n)))) {
+      return pos;
+    } else {
+      return acr_net__dnsStripComment(s, al_wrap((pos + 1n)), end, semiP);
+    }
+  }
+}
+
+/** Split s[pos..end) on horizontal whitespace into a list of non-empty tokens. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} end @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_net__dnsSplitWs(s, pos, end, acc) {
+  const p0 = acr_net__dnsSkipWs(s, pos, end);
+  if ((p0 >= end)) {
+    return reverse(acc);
+  } else {
+    const p1 = acr_net__dnsScanTok(s, p0, end);
+    return acr_net__dnsSplitWs(s, p1, end, cons(al_sub(s, p0, p1), acc));
+  }
+}
+
+/** Find the next newline byte (10) in s[pos..n), returning n if none. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @returns {bigint} */
+function acr_net__dnsFindNl(s, pos, n) {
+  const idx = bytesFindByte(s, pos, 10n);
+  if ((idx < 0n)) {
+    return n;
+  } else {
+    return idx;
+  }
+}
+
+/** Return t iff string x already appears in xs. */
+// local
+/** @param {string} x @param {readonly string[]} xs @returns {boolean} */
+function acr_net__dnsStrMemP(x, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(x, head(xs))) {
+    return true;
+  } else {
+    return acr_net__dnsStrMemP(x, tail(xs));
+  }
+}
+
+/** Return t iff any hostname token in names matches target-lc case-insensitively. */
+// local
+/** @param {string} targetLc @param {readonly string[]} names @returns {boolean} */
+function acr_net__dnsHostMatchP(targetLc, names) {
+  if ((names === null)) {
+    return null;
+  } else if (al_equal(targetLc, stringDowncase(head(names)))) {
+    return true;
+  } else {
+    return acr_net__dnsHostMatchP(targetLc, tail(names));
+  }
+}
+
+/** Scan /etc/hosts lines collecting all IP addresses matching target-lc. */
+// local
+/** @param {string} txt @param {bigint} pos @param {bigint} n @param {string} targetLc @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_net__dnsHostsLoop(txt, pos, n, targetLc, acc) {
+  if ((pos >= n)) {
+    return reverse(acc);
+  } else {
+    const nl = acr_net__dnsFindNl(txt, pos, n);
+    const lim = acr_net__dnsStripComment(txt, pos, nl, null);
+    const toks = acr_net__dnsSplitWs(txt, pos, lim, null);
+    const nextPos = ((nl < n) ? al_wrap((nl + 1n)) : n);
+    if ((pairp(toks) &&
+      pairp(tail(toks)) &&
+      (al_truthy(acr_net__ipv4LiteralP(head(toks))) || al_truthy(acr_net__ipv6LiteralP(head(toks)))) &&
+      al_truthy(acr_net__dnsHostMatchP(targetLc, tail(toks))) &&
+      (!(al_truthy(acr_net__dnsStrMemP(head(toks), acc)))))) {
+      return acr_net__dnsHostsLoop(txt, nextPos, n, targetLc, cons(head(toks), acc));
+    } else {
+      return acr_net__dnsHostsLoop(txt, nextPos, n, targetLc, acc);
+    }
+  }
+}
+
+/** Look up host in /etc/hosts via ACR dirty read-file, returning matching IP strings or nil. */
+// local
+/** @param {string} host @caps (!fs-ro !try) @returns {readonly string[]} */
+function acr_net__dnsLookupHosts(host) {
+  const txt = acr_net__dnsReadFileSafe("/etc/hosts");
+  if ((al_len(txt) === 0n)) {
+    return null;
+  } else {
+    return acr_net__dnsHostsLoop(txt, 0n, al_len(txt), stringDowncase(host), null);
+  }
+}
+
+/** Scan /etc/resolv.conf lines collecting valid nameserver IP strings. */
+// local
+/** @param {string} txt @param {bigint} pos @param {bigint} n @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_net__dnsResolvLoop(txt, pos, n, acc) {
+  if ((pos >= n)) {
+    return reverse(acc);
+  } else {
+    const nl = acr_net__dnsFindNl(txt, pos, n);
+    const lim = acr_net__dnsStripComment(txt, pos, nl, true);
+    const toks = acr_net__dnsSplitWs(txt, pos, lim, null);
+    const nextPos = ((nl < n) ? al_wrap((nl + 1n)) : n);
+    if ((pairp(toks) &&
+      pairp(tail(toks)) &&
+      al_equal(head(toks), "nameserver") &&
+      (al_truthy(acr_net__ipv4LiteralP(nth(1n, toks))) ||
+        al_truthy(acr_net__ipv6LiteralP(nth(1n, toks)))) &&
+      (!(al_truthy(acr_net__dnsStrMemP(nth(1n, toks), acc)))))) {
+      return acr_net__dnsResolvLoop(txt, nextPos, n, cons(nth(1n, toks), acc));
+    } else {
+      return acr_net__dnsResolvLoop(txt, nextPos, n, acc);
+    }
+  }
+}
+
+/** Parse nameserver IPs from /etc/resolv.conf via ACR dirty read-file. */
+// local
+/** @caps (!fs-ro !try) @returns {readonly string[]} */
+function acr_net__dnsParseResolvConf() {
+  const txt = acr_net__dnsReadFileSafe("/etc/resolv.conf");
+  if ((al_len(txt) === 0n)) {
+    return null;
+  } else {
+    return acr_net__dnsResolvLoop(txt, 0n, al_len(txt), null);
+  }
+}
+
+/** Encode an unsigned 16-bit integer as a 2-byte big-endian string. */
+// local
+/** @param {bigint} v @returns {string} */
+function acr_net__dnsU16Bytes(v) {
+  return bytesConcat([bytesByte(((v >> 8n) & 255n)), bytesByte((v & 255n))]);
+}
+
+/** Read an unsigned 16-bit big-endian integer from pkt at byte offset off. */
+// local
+/** @param {string} pkt @param {bigint} off @returns {bigint} */
+function acr_net__dnsReadU16(pkt, off) {
+  return (al_wrap((al_at(pkt, off) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
+}
+
+/** Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks. */
+// local
+/** @param {string} s @param {bigint} pos @param {bigint} n @param {readonly string[]} acc */
+function acr_net__dnsEncodeLabels(s, pos, n, acc) {
+  if ((pos >= n)) {
+    return bytesConcat(reverse(cons(bytesByte(0n), acc)));
+  } else {
+    const dot = bytesFindByte(s, pos, 46n);
+    const end = ((dot < 0n) ? n : dot);
+    const llen = al_wrap((end - pos));
+    if (((llen <= 0n) || (llen > 63n))) {
+      return null;
+    } else {
+      const acc1 = cons(al_sub(s, pos, end), cons(bytesByte(llen), acc));
+      if ((dot < 0n)) {
+        return bytesConcat(reverse(cons(bytesByte(0n), acc1)));
+      } else {
+        return acr_net__dnsEncodeLabels(s, al_wrap((dot + 1n)), n, acc1);
+      }
+    }
+  }
+}
+
+/** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname. */
+// local
+/** @param {string} host */
+function acr_net__dnsEncodeQname(host) {
+  const n0 = al_len(host);
+  const n = (((n0 > 0n) && (al_at(host, al_wrap((n0 - 1n))) === 46n)) ? al_wrap((n0 - 1n)) : n0);
+  if (((n <= 0n) || (n > 253n))) {
+    return null;
+  } else {
+    return acr_net__dnsEncodeLabels(host, 0n, n, null);
+  }
+}
+
+/** Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1). */
+// local
+/** @param {bigint} txid @param {string} host @param {bigint} qtype */
+function acr_net__dnsBuildQuery(txid, host, qtype) {
+  const qname = acr_net__dnsEncodeQname(host);
+  if ((qname === null)) {
+    return null;
+  } else {
+    return bytesConcat(
+      [
+        acr_net__dnsU16Bytes(txid),
+        acr_net__dnsU16Bytes(256n),
+        acr_net__dnsU16Bytes(1n),
+        acr_net__dnsU16Bytes(0n),
+        acr_net__dnsU16Bytes(0n),
+        acr_net__dnsU16Bytes(0n),
+        qname,
+        acr_net__dnsU16Bytes(qtype),
+        acr_net__dnsU16Bytes(1n)
+      ]
+    );
+  }
+}
+
+/** Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops. */
+// local
+/** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} jumps @returns {boolean} */
+function acr_net__dnsValidateName(pkt, off, plen, jumps) {
+  if (((off < 0n) || (off >= plen) || (jumps > 16n))) {
+    return null;
+  } else {
+    const b = al_at(pkt, off);
+    if ((b === 0n)) {
+      return true;
+    } else if (((b & 192n) === 192n)) {
+      if ((al_wrap((off + 1n)) >= plen)) {
+        return null;
+      } else {
+        const ptr = (al_wrap(((b & 63n) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
+        return acr_net__dnsValidateName(pkt, ptr, plen, al_wrap((jumps + 1n)));
+      }
+    } else if (((b & 192n) === 0n)) {
+      const next = al_wrap((al_wrap((off + 1n)) + b));
+      if ((next > plen)) {
+        return null;
+      } else {
+        return acr_net__dnsValidateName(pkt, next, plen, jumps);
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1. */
+// local
+/** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} jumps @returns {bigint} */
+function acr_net__dnsSkipName(pkt, off, plen, jumps) {
+  if (((off < 0n) || (off >= plen) || (jumps > 16n))) {
+    return -1n;
+  } else {
+    const b = al_at(pkt, off);
+    if ((b === 0n)) {
+      return al_wrap((off + 1n));
+    } else if (((b & 192n) === 192n)) {
+      if ((al_wrap((off + 1n)) >= plen)) {
+        return -1n;
+      } else {
+        const ptr = (al_wrap(((b & 63n) << 8n)) | al_at(pkt, al_wrap((off + 1n))));
+        if (al_truthy(acr_net__dnsValidateName(pkt, ptr, plen, al_wrap((jumps + 1n))))) {
+          return al_wrap((off + 2n));
+        } else {
+          return -1n;
+        }
+      }
+    } else if (((b & 192n) === 0n)) {
+      const next = al_wrap((al_wrap((off + 1n)) + b));
+      if ((next > plen)) {
+        return -1n;
+      } else {
+        return acr_net__dnsSkipName(pkt, next, plen, jumps);
+      }
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Skip rem DNS question entries starting at off, returning next offset or -1 on error. */
+// local
+/** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} rem @returns {bigint} */
+function acr_net__dnsSkipQuestions(pkt, off, plen, rem) {
+  if ((rem <= 0n)) {
+    return off;
+  } else {
+    const off1 = acr_net__dnsSkipName(pkt, off, plen, 0n);
+    if (((off1 < 0n) || (al_wrap((off1 + 4n)) > plen))) {
+      return -1n;
+    } else {
+      return acr_net__dnsSkipQuestions(pkt, al_wrap((off1 + 4n)), plen, al_wrap((rem - 1n)));
+    }
+  }
+}
+
+/** Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string. */
+// local
+/** @param {string} pkt @param {bigint} off @returns {string} */
+function acr_net__dnsFmtIpv4Rdata(pkt, off) {
+  return (String(al_at(pkt, off)) + "." + String(al_at(pkt, al_wrap((off + 1n)))) + "." + String(al_at(pkt, al_wrap((off + 2n)))) + "." + String(al_at(pkt, al_wrap((off + 3n)))));
+}
+
+/** Format a 16-bit integer v in lowercase hexadecimal without leading zeros. */
+// local
+/** @param {bigint} v @param {bigint} sh @param {boolean} started @param {readonly string[]} acc @returns {string} */
+function acr_net__dnsHex16Loop(v, sh, started, acc) {
+  if ((sh < 0n)) {
+    return bytesConcat(reverse(acc));
+  } else {
+    const nib = ((v >> (sh & 63n)) & 15n);
+    if (((!(nib === 0n)) || al_truthy(started) || (sh === 0n))) {
+      const ch = ((nib < 10n) ? al_wrap((48n + nib)) : al_wrap((87n + nib)));
+      return acr_net__dnsHex16Loop(v, al_wrap((sh - 4n)), true, cons(bytesByte(ch), acc));
+    } else {
+      return acr_net__dnsHex16Loop(v, al_wrap((sh - 4n)), null, acc);
+    }
+  }
+}
+
+/** Extract the 8 big-endian 16-bit groups of an AAAA record at pkt[off..off+16). */
+// local
+/** @param {string} pkt @param {bigint} off @param {bigint} i @param {readonly bigint[]} acc @returns {readonly bigint[]} */
+function acr_net__dnsIpv6Words(pkt, off, i, acc) {
+  if ((i >= 8n)) {
+    return reverse(acc);
+  } else {
+    return acr_net__dnsIpv6Words(pkt, off, al_wrap((i + 1n)), cons(acr_net__dnsReadU16(pkt, al_wrap((off + al_wrap((i * 2n))))), acc));
+  }
+}
+
+/** Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len). */
+// local
+/** @param {readonly bigint[]} ws @param {bigint} i @param {bigint} curPos @param {bigint} curLen @param {bigint} bestPos @param {bigint} bestLen */
+function acr_net__dnsIpv6BestRun(ws, i, curPos, curLen, bestPos, bestLen) {
+  if ((ws === null)) {
+    return cons(bestPos, bestLen);
+  } else if ((head(ws) === 0n)) {
+    const cp = ((curPos < 0n) ? i : curPos);
+    const cl = al_wrap((curLen + 1n));
+    const better = (al_bool((cl >= 2n)) && al_bool((cl > bestLen)));
+    return acr_net__dnsIpv6BestRun(tail(ws), al_wrap((i + 1n)), cp, cl, (al_truthy(better) ? cp : bestPos), (al_truthy(better) ? cl : bestLen));
+  } else {
+    return acr_net__dnsIpv6BestRun(tail(ws), al_wrap((i + 1n)), -1n, 0n, bestPos, bestLen);
+  }
+}
+
+/** Emit canonical RFC-5952 IPv6 text chunks from 8 16-bit groups. */
+// local
+/** @param {readonly bigint[]} ws @param {bigint} i @param {bigint} bpos @param {bigint} blen @param {readonly string[]} acc @returns {string} */
+function acr_net__dnsFmtIpv6Loop(ws, i, bpos, blen, acc) {
+  if ((i >= 8n)) {
+    return bytesConcat(reverse(acc));
+  } else if (((blen >= 2n) && (i === bpos))) {
+    return acr_net__dnsFmtIpv6Loop(ws, al_wrap((i + blen)), bpos, blen, cons("::", acc));
+  } else {
+    const sep = (((i > 0n) && (!((blen >= 2n) && (i === al_wrap((bpos + blen)))))) ? ":" : "");
+    const grp = acr_net__dnsHex16Loop(nth(i, ws), 12n, null, null);
+    const acc1 = ((al_len(sep) > 0n) ? cons(grp, cons(sep, acc)) : cons(grp, acc));
+    return acr_net__dnsFmtIpv6Loop(ws, al_wrap((i + 1n)), bpos, blen, acc1);
+  }
+}
+
+/** Format 16 bytes of AAAA-record RDATA at pkt[off..off+16) as a canonical IPv6 string. */
+// local
+/** @param {string} pkt @param {bigint} off @returns {string} */
+function acr_net__dnsFmtIpv6Rdata(pkt, off) {
+  const ws = acr_net__dnsIpv6Words(pkt, off, 0n, null);
+  const br = acr_net__dnsIpv6BestRun(ws, 0n, -1n, 0n, -1n, 0n);
+  return acr_net__dnsFmtIpv6Loop(ws, 0n, head(br), tail(br), null);
+}
+
+/** Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings. */
+// local
+/** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} rem @param {bigint} wantQtype @param {readonly string[]} acc @returns {readonly string[]} */
+function acr_net__dnsParseAnswers(pkt, off, plen, rem, wantQtype, acc) {
+  if ((rem <= 0n)) {
+    return reverse(acc);
+  } else {
+    const off1 = acr_net__dnsSkipName(pkt, off, plen, 0n);
+    if (((off1 < 0n) || (al_wrap((off1 + 10n)) > plen))) {
+      return reverse(acc);
+    } else {
+      const rtype = acr_net__dnsReadU16(pkt, off1);
+      const rclass = acr_net__dnsReadU16(pkt, al_wrap((off1 + 2n)));
+      const rdlen = acr_net__dnsReadU16(pkt, al_wrap((off1 + 8n)));
+      const rdata = al_wrap((off1 + 10n));
+      const next = al_wrap((rdata + rdlen));
+      if ((next > plen)) {
+        return reverse(acc);
+      } else {
+        const acc1 = (((rclass === 1n) &&
+          (rtype === 1n) &&
+          (rdlen === 4n) &&
+          ((wantQtype === 0n) || (wantQtype === 1n))) ? (() => {
+          const ip = acr_net__dnsFmtIpv4Rdata(pkt, rdata);
+          if (al_truthy(acr_net__dnsStrMemP(ip, acc))) {
+            return acc;
+          } else {
+            return cons(ip, acc);
+          }
+        })() : (((rclass === 1n) &&
+          (rtype === 28n) &&
+          (rdlen === 16n) &&
+          ((wantQtype === 0n) || (wantQtype === 28n))) ? (() => {
+          const ip = acr_net__dnsFmtIpv6Rdata(pkt, rdata);
+          if (al_truthy(acr_net__dnsStrMemP(ip, acc))) {
+            return acc;
+          } else {
+            return cons(ip, acc);
+          }
+        })() : acc));
+        return acr_net__dnsParseAnswers(pkt, next, plen, al_wrap((rem - 1n)), wantQtype, acc1);
+      }
+    }
+  }
+}
+
+/** Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch. */
+// local
+/** @param {string} pkt @param {bigint} expectedTxid @param {bigint} wantQtype */
+function acr_net__dnsParseResponse(pkt, expectedTxid, wantQtype) {
+  const plen = al_len(pkt);
+  if ((plen < 12n)) {
+    return null;
+  } else {
+    const txid = acr_net__dnsReadU16(pkt, 0n);
+    const flags = acr_net__dnsReadU16(pkt, 2n);
+    if (((!(txid === expectedTxid)) || ((flags & 32768n) === 0n))) {
+      return null;
+    } else if ((!((flags & 15n) === 0n))) {
+      return cons(sym("ok"), null);
+    } else {
+      const qdcount = acr_net__dnsReadU16(pkt, 4n);
+      const ancount = acr_net__dnsReadU16(pkt, 6n);
+      const aoff = acr_net__dnsSkipQuestions(pkt, 12n, plen, qdcount);
+      if ((aoff < 0n)) {
+        return cons(sym("ok"), null);
+      } else {
+        return cons(sym("ok"), acr_net__dnsParseAnswers(pkt, aoff, plen, ancount, wantQtype, null));
+      }
+    }
+  }
+}
+
+/**
+ * Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
+ * Wait for a matching DNS response from server-ip:server-port until deadline-ns.
+ */
+// local
+/** @param {bigint} fd @param {bigint} txid @param {bigint} qtype @param {string} serverIp @param {bigint} serverPort @param {bigint} deadlineNs @caps !io @returns {readonly string[]} */
+function acr_net__dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs) {
+  const now = sysTimeNs();
+  const remNs = al_wrap((deadlineNs - now));
+  if ((remNs <= 0n)) {
+    return null;
+  } else {
+    const remMs0 = al_wrap(al_div(al_wrap((remNs + 999999n)), 1000000n));
+    const remMs = ((remMs0 < 1n) ? 1n : remMs0);
+    const rec = acr_net__acrUdpRecvFrom(fd, 4096n, remMs);
+    if ((rec === null)) {
+      return null;
+    } else {
+      const peerIp = nth(1n, rec);
+      const peerPort = nth(2n, rec);
+      if (((!(al_equal(peerIp, serverIp))) || (!(peerPort === serverPort)))) {
+        return acr_net__dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs);
+      } else {
+        const parsed = acr_net__dnsParseResponse(head(rec), txid, qtype);
+        if (pairp(parsed)) {
+          return tail(parsed);
+        } else {
+          return acr_net__dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs);
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
+ * Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+ */
+/** @param {string} host @param {string} serverIp @param {bigint} serverPort @param {bigint} qtype @param {bigint} timeoutMs @caps !io @returns {readonly string[]} */
+function acr_net__acrDnsQueryServer(host, serverIp, serverPort, qtype, timeoutMs) {
+  const tmo = ((timeoutMs <= 0n) ? 2000n : timeoutMs);
+  const now = sysTimeNs();
+  const txid0 = ((now >> 4n) & 65535n);
+  const txid = ((txid0 === 0n) ? 1n : txid0);
+  const pkt = acr_net__dnsBuildQuery(txid, host, qtype);
+  if ((pkt === null)) {
+    return null;
+  } else {
+    const bindHost = (al_truthy(acr_net__ipv6LiteralP(serverIp)) ? "::" : "0.0.0.0");
+    const bp = acr_net__acrUdpBind(bindHost, 0n);
+    if ((bp === null)) {
+      return null;
+    } else {
+      const fd = head(bp);
+      const sent = acr_net__acrUdpSendTo(fd, serverIp, serverPort, pkt, tmo);
+      if ((sent === null)) {
+        acr_net__acrUdpClose(fd);
+        return null;
+      } else {
+        const res = acr_net__dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
+        acr_net__acrUdpClose(fd);
+        return res;
+      }
+    }
+  }
+}
+
+/** Append elements of ys not already in xs (preserving order). */
+// local
+/** @param {readonly string[]} xs @param {readonly string[]} ys @returns {readonly string[]} */
+function acr_net__dnsMergeIps(xs, ys) {
+  if ((ys === null)) {
+    return xs;
+  } else if (al_truthy(acr_net__dnsStrMemP(head(ys), xs))) {
+    return acr_net__dnsMergeIps(xs, tail(ys));
+  } else {
+    return acr_net__dnsMergeIps(append(xs, [head(ys)]), tail(ys));
+  }
+}
+
+/** Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds. */
+// local
+/** @param {string} host @param {readonly string[]} servers @param {bigint} deadlineNs @caps !io @returns {readonly string[]} */
+function acr_net__dnsTryServers(host, servers, deadlineNs) {
+  if ((servers === null)) {
+    return null;
+  } else {
+    const remNs = al_wrap((deadlineNs - sysTimeNs()));
+    if ((remNs <= 0n)) {
+      return null;
+    } else {
+      const perMs0 = al_wrap(al_div(al_wrap((remNs + 1999999n)), 2000000n));
+      const perMs = ((perMs0 < 1n) ? 1n : perMs0);
+      const srv = head(servers);
+      const ips4 = acr_net__acrDnsQueryServer(host, srv, 53n, 1n, perMs);
+      const rem2Ns = al_wrap((deadlineNs - sysTimeNs()));
+      const ips6 = (
+        (rem2Ns > 0n)
+          ? (() => {
+            const m2 = al_wrap(al_div(al_wrap((rem2Ns + 999999n)), 1000000n));
+            const t2 = ((m2 < 1n) ? 1n : m2);
+            return acr_net__acrDnsQueryServer(host, srv, 53n, 28n, t2);
+          })()
+          : null
+      );
+      const merged = acr_net__dnsMergeIps(ips4, ips6);
+      if (pairp(merged)) {
+        return merged;
+      } else {
+        return acr_net__dnsTryServers(host, tail(servers), deadlineNs);
+      }
+    }
+  }
+}
+
+/**
+ * Resolve host to a list of IPv4/IPv6 address strings without blocking OS worker threads.
+ * Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
+ */
+/** @param {string} host @param {bigint} timeoutMs @caps (!io !fs-ro !try) @returns {readonly string[]} */
+function acr_net__acrDnsResolve(host, timeoutMs) {
+  if ((al_truthy(acr_net__ipv4LiteralP(host)) || al_truthy(acr_net__ipv6LiteralP(host)))) {
+    return [host];
+  } else {
+    const fromHosts = acr_net__dnsLookupHosts(host);
+    if (pairp(fromHosts)) {
+      return fromHosts;
+    } else {
+      const servers = acr_net__dnsParseResolvConf();
+      if ((servers === null)) {
+        return null;
+      } else {
+        const tmo = ((timeoutMs <= 0n) ? 3000n : timeoutMs);
+        return acr_net__dnsTryServers(host, servers, al_wrap((sysTimeNs() + al_wrap((tmo * 1000000n)))));
+      }
+    }
+  }
 }
 

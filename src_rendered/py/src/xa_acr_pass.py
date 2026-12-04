@@ -84,6 +84,18 @@ def xa_acr_p_rewrite_link_hook(nm):
         return "rt_acr_tcp_write"
     elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp_close")):
         return "rt_acr_tcp_close"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_listen")):
+        return "rt_acr_tcp6_listen"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_tcp6_connect")):
+        return "rt_acr_tcp6_connect"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_bind")):
+        return "rt_acr_udp_bind"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_send_to")):
+        return "rt_acr_udp_send_to"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_recv_from")):
+        return "rt_acr_udp_recv_from"
+    elif al_truthy(xa_acr_p_ends_with_p(nm, "__acr_rt_udp_close")):
+        return "rt_acr_udp_close"
     else:
         return None
 
@@ -108,55 +120,7 @@ def xa_acr_p_forbidden_rt_p(nm):
                     al_equal(nm, "rt_b_xa_jit_sandbox") or
                     (
                         al_equal(nm, "rt_b_xa_jit_sandbox_stats") or
-                        (
-                            al_equal(nm, "rt_b_xa_jit_sandbox_isolated") or
-                            (
-                                al_equal(nm, "rt_b_future") or
-                                (
-                                    al_equal(nm, "rt_b_force") or
-                                    (
-                                        al_equal(nm, "rt_b_pmap") or
-                                        (
-                                            al_equal(nm, "rt_b_pmap_vec") or
-                                            (
-                                                al_equal(nm, "rt_b_pfold") or
-                                                (
-                                                    al_equal(nm, "rt_b_par_run") or
-                                                    (
-                                                        al_equal(nm, "rt_b_proc_spawn") or
-                                                        (
-                                                            al_equal(nm, "rt_b_proc_write") or
-                                                            (
-                                                                al_equal(nm, "rt_b_proc_read_line") or
-                                                                (
-                                                                    al_equal(nm, "rt_b_proc_wait") or
-                                                                    (
-                                                                        al_equal(nm, "rt_b_sys_exec") or
-                                                                        (
-                                                                            al_equal(nm, "rt_b_read_line") or
-                                                                            (
-                                                                                al_equal(nm, "rt_b_mmap_file") or
-                                                                                (
-                                                                                    al_equal(nm, "rt_b_sys_lstat") or
-                                                                                    (
-                                                                                        al_equal(nm, "rt_b_sys_readlink") or
-                                                                                        (al_equal(nm, "rt_b_sys_getcwd") or al_equal(nm, "rt_b_sys_readdir"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                        (al_equal(nm, "rt_b_xa_jit_sandbox_isolated") or al_equal(nm, "rt_b_mmap_file"))
                     )
                 )
             )
@@ -176,55 +140,7 @@ def xa_acr_p_forbidden_clo_p(lbl):
                     al_equal(lbl, "rt_clo_xa_jit_sandbox") or
                     (
                         al_equal(lbl, "rt_clo_xa_jit_sandbox_stats") or
-                        (
-                            al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") or
-                            (
-                                al_equal(lbl, "rt_clo_future") or
-                                (
-                                    al_equal(lbl, "rt_clo_force") or
-                                    (
-                                        al_equal(lbl, "rt_clo_pmap") or
-                                        (
-                                            al_equal(lbl, "rt_clo_pmap_vec") or
-                                            (
-                                                al_equal(lbl, "rt_clo_pfold") or
-                                                (
-                                                    al_equal(lbl, "rt_clo_par_run") or
-                                                    (
-                                                        al_equal(lbl, "rt_clo_proc_spawn") or
-                                                        (
-                                                            al_equal(lbl, "rt_clo_proc_write") or
-                                                            (
-                                                                al_equal(lbl, "rt_clo_proc_read_line") or
-                                                                (
-                                                                    al_equal(lbl, "rt_clo_proc_wait") or
-                                                                    (
-                                                                        al_equal(lbl, "rt_clo_sys_exec") or
-                                                                        (
-                                                                            al_equal(lbl, "rt_clo_read_line") or
-                                                                            (
-                                                                                al_equal(lbl, "rt_clo_mmap_file") or
-                                                                                (
-                                                                                    al_equal(lbl, "rt_clo_sys_lstat") or
-                                                                                    (
-                                                                                        al_equal(lbl, "rt_clo_sys_readlink") or
-                                                                                        (al_equal(lbl, "rt_clo_sys_getcwd") or al_equal(lbl, "rt_clo_sys_readdir"))
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                        (al_equal(lbl, "rt_clo_xa_jit_sandbox_isolated") or al_equal(lbl, "rt_clo_mmap_file"))
                     )
                 )
             )
@@ -244,58 +160,7 @@ def xa_acr_p_forbidden_bare_p(nm):
                     al_equal(nm, "xa-jit-sandbox") or
                     (
                         al_equal(nm, "xa-jit-sandbox-stats") or
-                        (
-                            al_equal(nm, "xa-jit-sandbox-isolated") or
-                            (
-                                al_equal(nm, "future") or
-                                (
-                                    al_equal(nm, "__xa_future") or
-                                    (
-                                        al_equal(nm, "force") or
-                                        (
-                                            al_equal(nm, "pmap") or
-                                            (
-                                                al_equal(nm, "pmap-vec") or
-                                                (
-                                                    al_equal(nm, "pfold") or
-                                                    (
-                                                        al_equal(nm, "par-run") or
-                                                        (
-                                                            al_equal(nm, "__xa_par_run") or
-                                                            (
-                                                                al_equal(nm, "proc-spawn") or
-                                                                (
-                                                                    al_equal(nm, "proc-write") or
-                                                                    (
-                                                                        al_equal(nm, "proc-read-line") or
-                                                                        (
-                                                                            al_equal(nm, "proc-wait") or
-                                                                            (
-                                                                                al_equal(nm, "sys-exec") or
-                                                                                (
-                                                                                    al_equal(nm, "read-line") or
-                                                                                    (
-                                                                                        al_equal(nm, "mmap-file") or
-                                                                                        (
-                                                                                            al_equal(nm, "sys-lstat") or
-                                                                                            (al_equal(nm, "sys-readlink") or (al_equal(nm, "sys-getcwd") or al_equal(nm, "sys-readdir")))
-                                                                                        )
-                                                                                    )
-                                                                                )
-                                                                            )
-                                                                        )
-                                                                    )
-                                                                )
-                                                            )
-                                                        )
-                                                    )
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
+                        (al_equal(nm, "xa-jit-sandbox-isolated") or al_equal(nm, "mmap-file"))
                     )
                 )
             )
@@ -344,6 +209,26 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_io_sys_rename"
     elif al_equal(nm, "rt_b_sys_unlink"):
         return "rt_acr_io_sys_unlink"
+    elif al_equal(nm, "rt_b_read_line"):
+        return "rt_acr_io_read_line"
+    elif al_equal(nm, "rt_b_sys_exec"):
+        return "rt_acr_io_sys_exec"
+    elif al_equal(nm, "rt_b_proc_spawn"):
+        return "rt_acr_io_proc_spawn"
+    elif al_equal(nm, "rt_b_proc_write"):
+        return "rt_acr_io_proc_write"
+    elif al_equal(nm, "rt_b_proc_read_line"):
+        return "rt_acr_io_proc_read_line"
+    elif al_equal(nm, "rt_b_proc_wait"):
+        return "rt_acr_io_proc_wait"
+    elif al_equal(nm, "rt_b_sys_lstat"):
+        return "rt_acr_io_sys_lstat"
+    elif al_equal(nm, "rt_b_sys_readlink"):
+        return "rt_acr_io_sys_readlink"
+    elif al_equal(nm, "rt_b_sys_getcwd"):
+        return "rt_acr_io_sys_getcwd"
+    elif al_equal(nm, "rt_b_sys_readdir"):
+        return "rt_acr_io_sys_readdir"
     elif al_equal(nm, "rt_b_unix_listen"):
         return "rt_acr_unix_listen"
     elif al_equal(nm, "rt_b_unix_connect"):
@@ -360,6 +245,18 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_unix_write_bounded"
     elif al_equal(nm, "rt_b_unix_close"):
         return "rt_acr_unix_close"
+    elif al_equal(nm, "rt_b_future"):
+        return "rt_acr_future"
+    elif al_equal(nm, "rt_b_force"):
+        return "rt_acr_force"
+    elif al_equal(nm, "rt_b_pmap"):
+        return "rt_acr_pmap"
+    elif al_equal(nm, "rt_b_pmap_vec"):
+        return "rt_acr_pmap_vec"
+    elif al_equal(nm, "rt_b_pfold"):
+        return "rt_acr_pfold"
+    elif al_equal(nm, "rt_b_par_run"):
+        return "rt_acr_par_run"
     else:
         return None
 
@@ -428,6 +325,56 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_sys_unlink") or
         al_equal(s, "rt_clo_sys_unlink")):
         return "__acr_b_sys_unlink"
+    elif (al_equal(s, "read-line") or
+        al_equal(s, "read_line") or
+        al_equal(s, "rt_b_read_line") or
+        al_equal(s, "rt_clo_read_line")):
+        return "__acr_b_read_line"
+    elif (al_equal(s, "sys-exec") or
+        al_equal(s, "sys_exec") or
+        al_equal(s, "rt_b_sys_exec") or
+        al_equal(s, "rt_clo_sys_exec")):
+        return "__acr_b_sys_exec"
+    elif (al_equal(s, "proc-spawn") or
+        al_equal(s, "proc_spawn") or
+        al_equal(s, "rt_b_proc_spawn") or
+        al_equal(s, "rt_clo_proc_spawn")):
+        return "__acr_b_proc_spawn"
+    elif (al_equal(s, "proc-write") or
+        al_equal(s, "proc_write") or
+        al_equal(s, "rt_b_proc_write") or
+        al_equal(s, "rt_clo_proc_write")):
+        return "__acr_b_proc_write"
+    elif (al_equal(s, "proc-read-line") or
+        al_equal(s, "proc_read_line") or
+        al_equal(s, "rt_b_proc_read_line") or
+        al_equal(s, "rt_clo_proc_read_line")):
+        return "__acr_b_proc_read_line"
+    elif (al_equal(s, "proc-wait") or
+        al_equal(s, "proc_wait") or
+        al_equal(s, "rt_b_proc_wait") or
+        al_equal(s, "rt_clo_proc_wait")):
+        return "__acr_b_proc_wait"
+    elif (al_equal(s, "sys-lstat") or
+        al_equal(s, "sys_lstat") or
+        al_equal(s, "rt_b_sys_lstat") or
+        al_equal(s, "rt_clo_sys_lstat")):
+        return "__acr_b_sys_lstat"
+    elif (al_equal(s, "sys-readlink") or
+        al_equal(s, "sys_readlink") or
+        al_equal(s, "rt_b_sys_readlink") or
+        al_equal(s, "rt_clo_sys_readlink")):
+        return "__acr_b_sys_readlink"
+    elif (al_equal(s, "sys-getcwd") or
+        al_equal(s, "sys_getcwd") or
+        al_equal(s, "rt_b_sys_getcwd") or
+        al_equal(s, "rt_clo_sys_getcwd")):
+        return "__acr_b_sys_getcwd"
+    elif (al_equal(s, "sys-readdir") or
+        al_equal(s, "sys_readdir") or
+        al_equal(s, "rt_b_sys_readdir") or
+        al_equal(s, "rt_clo_sys_readdir")):
+        return "__acr_b_sys_readdir"
     elif (al_equal(s, "unix-listen") or
         al_equal(s, "unix_listen") or
         al_equal(s, "rt_b_unix_listen") or
@@ -468,6 +415,28 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_unix_close") or
         al_equal(s, "rt_clo_unix_close")):
         return "__acr_b_unix_close"
+    elif (al_equal(s, "future") or
+        al_equal(s, "__xa_future") or
+        al_equal(s, "rt_b_future") or
+        al_equal(s, "rt_clo_future")):
+        return "__acr_b_future"
+    elif (al_equal(s, "force") or al_equal(s, "rt_b_force") or al_equal(s, "rt_clo_force")):
+        return "__acr_b_force"
+    elif (al_equal(s, "pmap") or al_equal(s, "rt_b_pmap") or al_equal(s, "rt_clo_pmap")):
+        return "__acr_b_pmap"
+    elif (al_equal(s, "pmap-vec") or
+        al_equal(s, "pmap_vec") or
+        al_equal(s, "rt_b_pmap_vec") or
+        al_equal(s, "rt_clo_pmap_vec")):
+        return "__acr_b_pmap_vec"
+    elif (al_equal(s, "pfold") or al_equal(s, "rt_b_pfold") or al_equal(s, "rt_clo_pfold")):
+        return "__acr_b_pfold"
+    elif (al_equal(s, "par-run") or
+        al_equal(s, "par_run") or
+        al_equal(s, "__xa_par_run") or
+        al_equal(s, "rt_b_par_run") or
+        al_equal(s, "rt_clo_par_run")):
+        return "__acr_b_par_run"
     else:
         return None
 
@@ -505,18 +474,66 @@ def xa_acr_p_actor_stock_clo_p(lbl):
                                                             (
                                                                 al_equal(lbl, "rt_clo_sys_unlink") or
                                                                 (
-                                                                    al_equal(lbl, "rt_clo_unix_listen") or
+                                                                    al_equal(lbl, "rt_clo_read_line") or
                                                                     (
-                                                                        al_equal(lbl, "rt_clo_unix_connect") or
+                                                                        al_equal(lbl, "rt_clo_sys_exec") or
                                                                         (
-                                                                            al_equal(lbl, "rt_clo_unix_accept") or
+                                                                            al_equal(lbl, "rt_clo_proc_spawn") or
                                                                             (
-                                                                                al_equal(lbl, "rt_clo_unix_read_line") or
+                                                                                al_equal(lbl, "rt_clo_proc_write") or
                                                                                 (
-                                                                                    al_equal(lbl, "rt_clo_unix_read_line_bounded") or
+                                                                                    al_equal(lbl, "rt_clo_proc_read_line") or
                                                                                     (
-                                                                                        al_equal(lbl, "rt_clo_unix_write") or
-                                                                                        (al_equal(lbl, "rt_clo_unix_write_bounded") or al_equal(lbl, "rt_clo_unix_close"))
+                                                                                        al_equal(lbl, "rt_clo_proc_wait") or
+                                                                                        (
+                                                                                            al_equal(lbl, "rt_clo_sys_lstat") or
+                                                                                            (
+                                                                                                al_equal(lbl, "rt_clo_sys_readlink") or
+                                                                                                (
+                                                                                                    al_equal(lbl, "rt_clo_sys_getcwd") or
+                                                                                                    (
+                                                                                                        al_equal(lbl, "rt_clo_sys_readdir") or
+                                                                                                        (
+                                                                                                            al_equal(lbl, "rt_clo_unix_listen") or
+                                                                                                            (
+                                                                                                                al_equal(lbl, "rt_clo_unix_connect") or
+                                                                                                                (
+                                                                                                                    al_equal(lbl, "rt_clo_unix_accept") or
+                                                                                                                    (
+                                                                                                                        al_equal(lbl, "rt_clo_unix_read_line") or
+                                                                                                                        (
+                                                                                                                            al_equal(lbl, "rt_clo_unix_read_line_bounded") or
+                                                                                                                            (
+                                                                                                                                al_equal(lbl, "rt_clo_unix_write") or
+                                                                                                                                (
+                                                                                                                                    al_equal(lbl, "rt_clo_unix_write_bounded") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(lbl, "rt_clo_unix_close") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(lbl, "rt_clo_future") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(lbl, "rt_clo_force") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(lbl, "rt_clo_pmap") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(lbl, "rt_clo_pmap_vec") or
+                                                                                                                                                        (al_equal(lbl, "rt_clo_pfold") or al_equal(lbl, "rt_clo_par_run"))
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -1361,7 +1378,13 @@ def xa_acr_st_add_acr_bclos(fm):
     __th_5 = xa_sb_put("__acr_b_recv", ["rt_acr_recv", "rt_acr_clo_recv", 0], __th_4)
     __th_6 = xa_sb_put("__acr_b_recv_timeout", ["rt_acr_recv_timeout", "rt_acr_clo_recv_timeout", 1], __th_5)
     __th_7 = xa_sb_put("__acr_b_recv_mbox_raw", ["rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1], __th_6)
-    return xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7)
+    __th_8 = xa_sb_put("__acr_b_monitor", ["rt_acr_monitor", "rt_acr_clo_monitor", 1], __th_7)
+    __th_9 = xa_sb_put("__acr_b_future", ["rt_acr_future", "rt_acr_clo_future", 1], __th_8)
+    __th_10 = xa_sb_put("__acr_b_force", ["rt_acr_force", "rt_acr_clo_force", 1], __th_9)
+    __th_11 = xa_sb_put("__acr_b_pmap", ["rt_acr_pmap", "rt_acr_clo_pmap", 2], __th_10)
+    __th_12 = xa_sb_put("__acr_b_pmap_vec", ["rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2], __th_11)
+    __th_13 = xa_sb_put("__acr_b_pfold", ["rt_acr_pfold", "rt_acr_clo_pfold", 4], __th_12)
+    return xa_sb_put("__acr_b_par_run", ["rt_acr_par_run", "rt_acr_clo_par_run", 1], __th_13)
 
 # Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 # local
@@ -1469,19 +1492,8 @@ def xa_acr_st_no_stock_actor_bclos(refs):
 # poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
 # !caps: (!jit !io !try)
 def xa_acr_selftest_pass():
-    xa_acr_st_expect_audit_err("pmap", [
-        [
-            sym("def"),
-            sym("f"),
-            [sym("xs")],
-            [sym("!actors")],
-            [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1]], sym("xs")]
-        ]
-    ])
     xa_acr_st_expect_audit_err("node-listen", [[sym("def"), sym("f"), None, [sym("!net"), sym("!actors")], [sym("node-listen"), 1, 9000]]])
-    xa_acr_st_expect_audit_err("read-line", [[sym("def"), sym("f"), None, [sym("!io")], [sym("read-line")]]])
-    xa_acr_st_expect_audit_err("sys-exec", [[sym("def"), sym("f"), None, [sym("!exec")], [sym("sys-exec"), [sym("list"), "/bin/true"], ""]]])
-    xa_acr_st_expect_audit_err("proc-spawn", [[sym("def"), sym("f"), None, [sym("!exec")], [sym("proc-spawn"), [sym("list"), "/bin/true"]]]])
+    xa_acr_st_expect_audit_err("mmap-file", [[sym("def"), sym("f"), None, [sym("!fs-ro")], [sym("mmap-file"), "/tmp/x"]]])
     xa_acr_st_expect_audit_err("xa-jit-call", [
         [
             sym("def"),
@@ -1496,36 +1508,26 @@ def xa_acr_selftest_pass():
             ]
         ]
     ])
-    xa_acr_st_expect_audit_err("hclo-force", [
+    xa_acr_st_expect_audit_err("hclo-mmap-file", [
         [
             sym("def"),
             sym("f"),
             None,
-            [sym("!actors"), sym("!dyn")],
-            [sym("let"), [[sym("g"), sym("force")]], sym("g")]
-        ]
-    ])
-    xa_acr_st_expect_audit_err("future-macro", [[sym("def"), sym("f"), None, [sym("!actors")], [sym("future"), 42]]])
-    xa_acr_st_expect_audit_err("par-let-macro", [
-        [
-            sym("def"),
-            sym("f"),
-            None,
-            [sym("!actors")],
-            [sym("par-let"), [[sym("a"), 1], [sym("b"), 2]], [sym("+"), sym("a"), sym("b")]]
+            [sym("!fs-ro"), sym("!dyn")],
+            [sym("let"), [[sym("g"), sym("mmap-file")]], sym("g")]
         ]
     ])
     s_ok = xa_air_m4b_stage1_user([[sym("def"), sym("id"), [sym("x")], sym("x")]], "all", True, None, None)
-    r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_pmap"], True)))
+    r_bclo = xa_try((lambda : xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), ["rt_clo_mmap_file"], True)))
     bad_lmod = xa_air_mk_mod(
         "m",
-        [["d0", "sym", "rt_b_read_line"]],
+        [["d0", "sym", "rt_b_mmap_file"]],
         xa_air_mod_funcs(nth(4, s_ok)),
         xa_air_mod_attrs(nth(4, s_ok))
     )
     r_data = xa_try((lambda : xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, True)))
-    xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_pmap not rejected")
-    xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_read_line not rejected")
+    xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected")
+    xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected")
     forms = [
         [
             sym("def"),
@@ -1608,6 +1610,41 @@ def xa_acr_selftest_pass():
                     None,
                     [sym("if"), [sym("fx="), sym("x"), 0], [sym("error"), "boom"], [sym("fx+"), sym("x"), 1]]
                 ]
+            ]
+        ],
+        [
+            sym("def"),
+            sym("par-demo"),
+            [sym("xs"), sym("v")],
+            [sym("!actors"), sym("!dyn")],
+            [
+                sym("let*"),
+                [
+                    [sym("f"), [sym("future"), [sym("+"), 1, 2]]],
+                    [sym("fv"), [sym("force"), sym("f")]],
+                    [
+                        sym("pl"),
+                        [
+                            sym("par-let"),
+                            [[sym("a"), [sym("+"), 10, 20]], [sym("b"), [sym("+"), 30, 40]]],
+                            [sym("+"), sym("a"), sym("b")]
+                        ]
+                    ],
+                    [sym("m1"), [sym("pmap"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1]], sym("xs")]],
+                    [sym("m2"), [sym("pmap-vec"), [sym("lambda"), [sym("x")], [sym("+"), sym("x"), 1]], sym("v")]],
+                    [
+                        sym("pf"),
+                        [
+                            sym("pfold"),
+                            [sym("lambda"), [sym("x")], sym("x")],
+                            [sym("lambda"), [sym("a"), sym("b")], [sym("+"), sym("a"), sym("b")]],
+                            0,
+                            sym("xs")
+                        ]
+                    ],
+                    [sym("pclos"), [sym("list"), sym("force")]]
+                ],
+                [sym("list"), sym("fv"), sym("pl"), sym("m1"), sym("m2"), sym("pf"), sym("pclos")]
             ]
         ],
         [

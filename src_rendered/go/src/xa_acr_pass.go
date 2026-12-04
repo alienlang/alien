@@ -174,6 +174,18 @@ func xaAcrPRewriteLinkHook(nm any) any {
 		return "rt_acr_tcp_write"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_close")) {
 		return "rt_acr_tcp_close"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_listen")) {
+		return "rt_acr_tcp6_listen"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp6_connect")) {
+		return "rt_acr_tcp6_connect"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_bind")) {
+		return "rt_acr_udp_bind"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_send_to")) {
+		return "rt_acr_udp_send_to"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_recv_from")) {
+		return "rt_acr_udp_recv_from"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_udp_close")) {
+		return "rt_acr_udp_close"
 	} else {
 		return nil
 	}
@@ -198,23 +210,7 @@ func xaAcrPForbiddenRtP(nm any) any {
 		alEqual(nm, "rt_b_xa_jit_sandbox") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_stats") ||
 		alEqual(nm, "rt_b_xa_jit_sandbox_isolated") ||
-		alEqual(nm, "rt_b_future") ||
-		alEqual(nm, "rt_b_force") ||
-		alEqual(nm, "rt_b_pmap") ||
-		alEqual(nm, "rt_b_pmap_vec") ||
-		alEqual(nm, "rt_b_pfold") ||
-		alEqual(nm, "rt_b_par_run") ||
-		alEqual(nm, "rt_b_proc_spawn") ||
-		alEqual(nm, "rt_b_proc_write") ||
-		alEqual(nm, "rt_b_proc_read_line") ||
-		alEqual(nm, "rt_b_proc_wait") ||
-		alEqual(nm, "rt_b_sys_exec") ||
-		alEqual(nm, "rt_b_read_line") ||
-		alEqual(nm, "rt_b_mmap_file") ||
-		alEqual(nm, "rt_b_sys_lstat") ||
-		alEqual(nm, "rt_b_sys_readlink") ||
-		alEqual(nm, "rt_b_sys_getcwd") ||
-		alEqual(nm, "rt_b_sys_readdir"))
+		alEqual(nm, "rt_b_mmap_file"))
 }
 
 // Return t iff lbl is a stock builtin-closure label forbidden under the ACR runtime.
@@ -226,23 +222,7 @@ func xaAcrPForbiddenCloP(lbl any) any {
 		alEqual(lbl, "rt_clo_xa_jit_sandbox") ||
 		alEqual(lbl, "rt_clo_xa_jit_sandbox_stats") ||
 		alEqual(lbl, "rt_clo_xa_jit_sandbox_isolated") ||
-		alEqual(lbl, "rt_clo_future") ||
-		alEqual(lbl, "rt_clo_force") ||
-		alEqual(lbl, "rt_clo_pmap") ||
-		alEqual(lbl, "rt_clo_pmap_vec") ||
-		alEqual(lbl, "rt_clo_pfold") ||
-		alEqual(lbl, "rt_clo_par_run") ||
-		alEqual(lbl, "rt_clo_proc_spawn") ||
-		alEqual(lbl, "rt_clo_proc_write") ||
-		alEqual(lbl, "rt_clo_proc_read_line") ||
-		alEqual(lbl, "rt_clo_proc_wait") ||
-		alEqual(lbl, "rt_clo_sys_exec") ||
-		alEqual(lbl, "rt_clo_read_line") ||
-		alEqual(lbl, "rt_clo_mmap_file") ||
-		alEqual(lbl, "rt_clo_sys_lstat") ||
-		alEqual(lbl, "rt_clo_sys_readlink") ||
-		alEqual(lbl, "rt_clo_sys_getcwd") ||
-		alEqual(lbl, "rt_clo_sys_readdir"))
+		alEqual(lbl, "rt_clo_mmap_file"))
 }
 
 // Return t iff bare builtin name nm (after stripping __xa_b_) is forbidden under ACR.
@@ -254,25 +234,7 @@ func xaAcrPForbiddenBareP(nm any) any {
 		alEqual(nm, "xa-jit-sandbox") ||
 		alEqual(nm, "xa-jit-sandbox-stats") ||
 		alEqual(nm, "xa-jit-sandbox-isolated") ||
-		alEqual(nm, "future") ||
-		alEqual(nm, "__xa_future") ||
-		alEqual(nm, "force") ||
-		alEqual(nm, "pmap") ||
-		alEqual(nm, "pmap-vec") ||
-		alEqual(nm, "pfold") ||
-		alEqual(nm, "par-run") ||
-		alEqual(nm, "__xa_par_run") ||
-		alEqual(nm, "proc-spawn") ||
-		alEqual(nm, "proc-write") ||
-		alEqual(nm, "proc-read-line") ||
-		alEqual(nm, "proc-wait") ||
-		alEqual(nm, "sys-exec") ||
-		alEqual(nm, "read-line") ||
-		alEqual(nm, "mmap-file") ||
-		alEqual(nm, "sys-lstat") ||
-		alEqual(nm, "sys-readlink") ||
-		alEqual(nm, "sys-getcwd") ||
-		alEqual(nm, "sys-readdir"))
+		alEqual(nm, "mmap-file"))
 }
 
 // Return t iff symbol/label nm is a forbidden rt_b_* or rt_clo_* runtime label.
@@ -319,6 +281,26 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_io_sys_rename"
 	} else if alEqual(nm, "rt_b_sys_unlink") {
 		return "rt_acr_io_sys_unlink"
+	} else if alEqual(nm, "rt_b_read_line") {
+		return "rt_acr_io_read_line"
+	} else if alEqual(nm, "rt_b_sys_exec") {
+		return "rt_acr_io_sys_exec"
+	} else if alEqual(nm, "rt_b_proc_spawn") {
+		return "rt_acr_io_proc_spawn"
+	} else if alEqual(nm, "rt_b_proc_write") {
+		return "rt_acr_io_proc_write"
+	} else if alEqual(nm, "rt_b_proc_read_line") {
+		return "rt_acr_io_proc_read_line"
+	} else if alEqual(nm, "rt_b_proc_wait") {
+		return "rt_acr_io_proc_wait"
+	} else if alEqual(nm, "rt_b_sys_lstat") {
+		return "rt_acr_io_sys_lstat"
+	} else if alEqual(nm, "rt_b_sys_readlink") {
+		return "rt_acr_io_sys_readlink"
+	} else if alEqual(nm, "rt_b_sys_getcwd") {
+		return "rt_acr_io_sys_getcwd"
+	} else if alEqual(nm, "rt_b_sys_readdir") {
+		return "rt_acr_io_sys_readdir"
 	} else if alEqual(nm, "rt_b_unix_listen") {
 		return "rt_acr_unix_listen"
 	} else if alEqual(nm, "rt_b_unix_connect") {
@@ -335,6 +317,18 @@ func xaAcrPRewriteActorRt(nm any) any {
 		return "rt_acr_unix_write_bounded"
 	} else if alEqual(nm, "rt_b_unix_close") {
 		return "rt_acr_unix_close"
+	} else if alEqual(nm, "rt_b_future") {
+		return "rt_acr_future"
+	} else if alEqual(nm, "rt_b_force") {
+		return "rt_acr_force"
+	} else if alEqual(nm, "rt_b_pmap") {
+		return "rt_acr_pmap"
+	} else if alEqual(nm, "rt_b_pmap_vec") {
+		return "rt_acr_pmap_vec"
+	} else if alEqual(nm, "rt_b_pfold") {
+		return "rt_acr_pfold"
+	} else if alEqual(nm, "rt_b_par_run") {
+		return "rt_acr_par_run"
 	} else {
 		return nil
 	}
@@ -405,6 +399,56 @@ func xaAcrPRewriteActorClo(nm any) any {
 		alEqual(s, "rt_b_sys_unlink") ||
 		alEqual(s, "rt_clo_sys_unlink")) {
 		return "__acr_b_sys_unlink"
+	} else if (alEqual(s, "read-line") ||
+		alEqual(s, "read_line") ||
+		alEqual(s, "rt_b_read_line") ||
+		alEqual(s, "rt_clo_read_line")) {
+		return "__acr_b_read_line"
+	} else if (alEqual(s, "sys-exec") ||
+		alEqual(s, "sys_exec") ||
+		alEqual(s, "rt_b_sys_exec") ||
+		alEqual(s, "rt_clo_sys_exec")) {
+		return "__acr_b_sys_exec"
+	} else if (alEqual(s, "proc-spawn") ||
+		alEqual(s, "proc_spawn") ||
+		alEqual(s, "rt_b_proc_spawn") ||
+		alEqual(s, "rt_clo_proc_spawn")) {
+		return "__acr_b_proc_spawn"
+	} else if (alEqual(s, "proc-write") ||
+		alEqual(s, "proc_write") ||
+		alEqual(s, "rt_b_proc_write") ||
+		alEqual(s, "rt_clo_proc_write")) {
+		return "__acr_b_proc_write"
+	} else if (alEqual(s, "proc-read-line") ||
+		alEqual(s, "proc_read_line") ||
+		alEqual(s, "rt_b_proc_read_line") ||
+		alEqual(s, "rt_clo_proc_read_line")) {
+		return "__acr_b_proc_read_line"
+	} else if (alEqual(s, "proc-wait") ||
+		alEqual(s, "proc_wait") ||
+		alEqual(s, "rt_b_proc_wait") ||
+		alEqual(s, "rt_clo_proc_wait")) {
+		return "__acr_b_proc_wait"
+	} else if (alEqual(s, "sys-lstat") ||
+		alEqual(s, "sys_lstat") ||
+		alEqual(s, "rt_b_sys_lstat") ||
+		alEqual(s, "rt_clo_sys_lstat")) {
+		return "__acr_b_sys_lstat"
+	} else if (alEqual(s, "sys-readlink") ||
+		alEqual(s, "sys_readlink") ||
+		alEqual(s, "rt_b_sys_readlink") ||
+		alEqual(s, "rt_clo_sys_readlink")) {
+		return "__acr_b_sys_readlink"
+	} else if (alEqual(s, "sys-getcwd") ||
+		alEqual(s, "sys_getcwd") ||
+		alEqual(s, "rt_b_sys_getcwd") ||
+		alEqual(s, "rt_clo_sys_getcwd")) {
+		return "__acr_b_sys_getcwd"
+	} else if (alEqual(s, "sys-readdir") ||
+		alEqual(s, "sys_readdir") ||
+		alEqual(s, "rt_b_sys_readdir") ||
+		alEqual(s, "rt_clo_sys_readdir")) {
+		return "__acr_b_sys_readdir"
 	} else if (alEqual(s, "unix-listen") ||
 		alEqual(s, "unix_listen") ||
 		alEqual(s, "rt_b_unix_listen") ||
@@ -445,6 +489,28 @@ func xaAcrPRewriteActorClo(nm any) any {
 		alEqual(s, "rt_b_unix_close") ||
 		alEqual(s, "rt_clo_unix_close")) {
 		return "__acr_b_unix_close"
+	} else if (alEqual(s, "future") ||
+		alEqual(s, "__xa_future") ||
+		alEqual(s, "rt_b_future") ||
+		alEqual(s, "rt_clo_future")) {
+		return "__acr_b_future"
+	} else if (alEqual(s, "force") || alEqual(s, "rt_b_force") || alEqual(s, "rt_clo_force")) {
+		return "__acr_b_force"
+	} else if (alEqual(s, "pmap") || alEqual(s, "rt_b_pmap") || alEqual(s, "rt_clo_pmap")) {
+		return "__acr_b_pmap"
+	} else if (alEqual(s, "pmap-vec") ||
+		alEqual(s, "pmap_vec") ||
+		alEqual(s, "rt_b_pmap_vec") ||
+		alEqual(s, "rt_clo_pmap_vec")) {
+		return "__acr_b_pmap_vec"
+	} else if (alEqual(s, "pfold") || alEqual(s, "rt_b_pfold") || alEqual(s, "rt_clo_pfold")) {
+		return "__acr_b_pfold"
+	} else if (alEqual(s, "par-run") ||
+		alEqual(s, "par_run") ||
+		alEqual(s, "__xa_par_run") ||
+		alEqual(s, "rt_b_par_run") ||
+		alEqual(s, "rt_clo_par_run")) {
+		return "__acr_b_par_run"
 	} else {
 		return nil
 	}
@@ -468,6 +534,16 @@ func xaAcrPActorStockCloP(lbl any) any {
 		alEqual(lbl, "rt_clo_sys_mkdir") ||
 		alEqual(lbl, "rt_clo_sys_rename") ||
 		alEqual(lbl, "rt_clo_sys_unlink") ||
+		alEqual(lbl, "rt_clo_read_line") ||
+		alEqual(lbl, "rt_clo_sys_exec") ||
+		alEqual(lbl, "rt_clo_proc_spawn") ||
+		alEqual(lbl, "rt_clo_proc_write") ||
+		alEqual(lbl, "rt_clo_proc_read_line") ||
+		alEqual(lbl, "rt_clo_proc_wait") ||
+		alEqual(lbl, "rt_clo_sys_lstat") ||
+		alEqual(lbl, "rt_clo_sys_readlink") ||
+		alEqual(lbl, "rt_clo_sys_getcwd") ||
+		alEqual(lbl, "rt_clo_sys_readdir") ||
 		alEqual(lbl, "rt_clo_unix_listen") ||
 		alEqual(lbl, "rt_clo_unix_connect") ||
 		alEqual(lbl, "rt_clo_unix_accept") ||
@@ -475,7 +551,13 @@ func xaAcrPActorStockCloP(lbl any) any {
 		alEqual(lbl, "rt_clo_unix_read_line_bounded") ||
 		alEqual(lbl, "rt_clo_unix_write") ||
 		alEqual(lbl, "rt_clo_unix_write_bounded") ||
-		alEqual(lbl, "rt_clo_unix_close"))
+		alEqual(lbl, "rt_clo_unix_close") ||
+		alEqual(lbl, "rt_clo_future") ||
+		alEqual(lbl, "rt_clo_force") ||
+		alEqual(lbl, "rt_clo_pmap") ||
+		alEqual(lbl, "rt_clo_pmap_vec") ||
+		alEqual(lbl, "rt_clo_pfold") ||
+		alEqual(lbl, "rt_clo_par_run"))
 }
 
 // Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
@@ -1518,7 +1600,13 @@ func xaAcrStAddAcrBclos(fm any) any {
 		[]any{"rt_acr_recv_mbox_raw", "rt_acr_clo_recv_mbox_raw", 1},
 		__th_6,
 	)
-	return xaSbPut("__acr_b_monitor", []any{"rt_acr_monitor", "rt_acr_clo_monitor", 1}, __th_7)
+	__th_8 := xaSbPut("__acr_b_monitor", []any{"rt_acr_monitor", "rt_acr_clo_monitor", 1}, __th_7)
+	__th_9 := xaSbPut("__acr_b_future", []any{"rt_acr_future", "rt_acr_clo_future", 1}, __th_8)
+	__th_10 := xaSbPut("__acr_b_force", []any{"rt_acr_force", "rt_acr_clo_force", 1}, __th_9)
+	__th_11 := xaSbPut("__acr_b_pmap", []any{"rt_acr_pmap", "rt_acr_clo_pmap", 2}, __th_10)
+	__th_12 := xaSbPut("__acr_b_pmap_vec", []any{"rt_acr_pmap_vec", "rt_acr_clo_pmap_vec", 2}, __th_11)
+	__th_13 := xaSbPut("__acr_b_pfold", []any{"rt_acr_pfold", "rt_acr_clo_pfold", 4}, __th_12)
+	return xaSbPut("__acr_b_par_run", []any{"rt_acr_par_run", "rt_acr_clo_par_run", 1}, __th_13)
 }
 
 // Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
@@ -1658,22 +1746,6 @@ func xaAcrStNoStockActorBclos(refs any) any {
 // !caps: (!jit !io !try)
 func xaAcrSelftestPass() any {
 	xaAcrStExpectAuditErr(
-		"pmap",
-		[]any{
-			[]any{
-				alSym("def"),
-				alSym("f"),
-				[]any{alSym("xs")},
-				[]any{alSym("!actors")},
-				[]any{
-					alSym("pmap"),
-					[]any{alSym("lambda"), []any{alSym("x")}, []any{alSym("+"), alSym("x"), 1}},
-					alSym("xs"),
-				},
-			},
-		},
-	)
-	xaAcrStExpectAuditErr(
 		"node-listen",
 		[]any{
 			[]any{
@@ -1686,30 +1758,14 @@ func xaAcrSelftestPass() any {
 		},
 	)
 	xaAcrStExpectAuditErr(
-		"read-line",
-		[]any{[]any{alSym("def"), alSym("f"), nil, []any{alSym("!io")}, []any{alSym("read-line")}}},
-	)
-	xaAcrStExpectAuditErr(
-		"sys-exec",
+		"mmap-file",
 		[]any{
 			[]any{
 				alSym("def"),
 				alSym("f"),
 				nil,
-				[]any{alSym("!exec")},
-				[]any{alSym("sys-exec"), []any{alSym("list"), "/bin/true"}, ""},
-			},
-		},
-	)
-	xaAcrStExpectAuditErr(
-		"proc-spawn",
-		[]any{
-			[]any{
-				alSym("def"),
-				alSym("f"),
-				nil,
-				[]any{alSym("!exec")},
-				[]any{alSym("proc-spawn"), []any{alSym("list"), "/bin/true"}},
+				[]any{alSym("!fs-ro")},
+				[]any{alSym("mmap-file"), "/tmp/x"},
 			},
 		},
 	)
@@ -1731,34 +1787,14 @@ func xaAcrSelftestPass() any {
 		},
 	)
 	xaAcrStExpectAuditErr(
-		"hclo-force",
+		"hclo-mmap-file",
 		[]any{
 			[]any{
 				alSym("def"),
 				alSym("f"),
 				nil,
-				[]any{alSym("!actors"), alSym("!dyn")},
-				[]any{alSym("let"), []any{[]any{alSym("g"), alSym("force")}}, alSym("g")},
-			},
-		},
-	)
-	xaAcrStExpectAuditErr(
-		"future-macro",
-		[]any{[]any{alSym("def"), alSym("f"), nil, []any{alSym("!actors")}, []any{alSym("future"), 42}}},
-	)
-	xaAcrStExpectAuditErr(
-		"par-let-macro",
-		[]any{
-			[]any{
-				alSym("def"),
-				alSym("f"),
-				nil,
-				[]any{alSym("!actors")},
-				[]any{
-					alSym("par-let"),
-					[]any{[]any{alSym("a"), 1}, []any{alSym("b"), 2}},
-					[]any{alSym("+"), alSym("a"), alSym("b")},
-				},
+				[]any{alSym("!fs-ro"), alSym("!dyn")},
+				[]any{alSym("let"), []any{[]any{alSym("g"), alSym("mmap-file")}}, alSym("g")},
 			},
 		},
 	)
@@ -1772,12 +1808,12 @@ func xaAcrSelftestPass() any {
 		)
 		rBclo := xaTry(
 			func() any {
-				return xaAcrAuditAndRewriteMod(nth(4, sOk), nth(2, sOk), []any{"rt_clo_pmap"}, true)
+				return xaAcrAuditAndRewriteMod(nth(4, sOk), nth(2, sOk), []any{"rt_clo_mmap_file"}, true)
 			},
 		)
 		badLmod := xaAirMkMod(
 			"m",
-			[]any{[]any{"d0", "sym", "rt_b_read_line"}},
+			[]any{[]any{"d0", "sym", "rt_b_mmap_file"}},
 			xaAirModFuncs(nth(4, sOk)),
 			xaAirModAttrs(nth(4, sOk)),
 		)
@@ -1786,8 +1822,8 @@ func xaAcrSelftestPass() any {
 				return xaAcrAuditAndRewriteMod(badLmod, nth(2, sOk), nil, true)
 			},
 		)
-		xaAcrStAssert(alEq(alAt(rBclo, 0), alSym("err")), "bclo-refs0 rt_clo_pmap not rejected")
-		xaAcrStAssert(alEq(alAt(rData, 0), alSym("err")), "lmod-data rt_b_read_line not rejected")
+		xaAcrStAssert(alEq(alAt(rBclo, 0), alSym("err")), "bclo-refs0 rt_clo_mmap_file not rejected")
+		xaAcrStAssert(alEq(alAt(rData, 0), alSym("err")), "lmod-data rt_b_mmap_file not rejected")
 	}
 	forms := []any{
 		[]any{
@@ -1909,6 +1945,66 @@ func xaAcrSelftestPass() any {
 						[]any{alSym("error"), "boom"},
 						[]any{alSym("fx+"), alSym("x"), 1},
 					},
+				},
+			},
+		},
+		[]any{
+			alSym("def"),
+			alSym("par-demo"),
+			[]any{alSym("xs"), alSym("v")},
+			[]any{alSym("!actors"), alSym("!dyn")},
+			[]any{
+				alSym("let*"),
+				[]any{
+					[]any{alSym("f"), []any{alSym("future"), []any{alSym("+"), 1, 2}}},
+					[]any{alSym("fv"), []any{alSym("force"), alSym("f")}},
+					[]any{
+						alSym("pl"),
+						[]any{
+							alSym("par-let"),
+							[]any{
+								[]any{alSym("a"), []any{alSym("+"), 10, 20}},
+								[]any{alSym("b"), []any{alSym("+"), 30, 40}},
+							},
+							[]any{alSym("+"), alSym("a"), alSym("b")},
+						},
+					},
+					[]any{
+						alSym("m1"),
+						[]any{
+							alSym("pmap"),
+							[]any{alSym("lambda"), []any{alSym("x")}, []any{alSym("+"), alSym("x"), 1}},
+							alSym("xs"),
+						},
+					},
+					[]any{
+						alSym("m2"),
+						[]any{
+							alSym("pmap-vec"),
+							[]any{alSym("lambda"), []any{alSym("x")}, []any{alSym("+"), alSym("x"), 1}},
+							alSym("v"),
+						},
+					},
+					[]any{
+						alSym("pf"),
+						[]any{
+							alSym("pfold"),
+							[]any{alSym("lambda"), []any{alSym("x")}, alSym("x")},
+							[]any{alSym("lambda"), []any{alSym("a"), alSym("b")}, []any{alSym("+"), alSym("a"), alSym("b")}},
+							0,
+							alSym("xs"),
+						},
+					},
+					[]any{alSym("pclos"), []any{alSym("list"), alSym("force")}},
+				},
+				[]any{
+					alSym("list"),
+					alSym("fv"),
+					alSym("pl"),
+					alSym("m1"),
+					alSym("m2"),
+					alSym("pf"),
+					alSym("pclos"),
 				},
 			},
 		},

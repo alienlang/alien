@@ -4628,10 +4628,11 @@ function xacAcrSourceActorFreeP(path) {
     return null;
   } else {
     return xacAcrNoNeedlesP(al_at(r, 1n), [
-      "(import",
-      "(load",
-      "(include",
-      "(require",
+      "import",
+      "load",
+      "include",
+      "require",
+      "defmacro",
       "spawn",
       "self",
       "send",
@@ -4647,12 +4648,19 @@ function xacAcrSourceActorFreeP(path) {
       "epoll",
       "__acr",
       "acr-",
+      "acr_",
       "unix-",
       "node-",
       "future",
       "pmap",
       "pfold",
-      "par-run"
+      "par-run",
+      "par-let",
+      "proc-",
+      "sys-exec",
+      "read-line",
+      "mmap-file",
+      "xa-jit"
     ]);
   }
 }

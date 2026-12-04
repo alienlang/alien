@@ -203,13 +203,19 @@ fn xa_acr_c_legacy_epoll_wait_asm() -> Val {
     reverse(xa_asm(None, label("rt_acr_sys_epoll_wait"), mov_rr(10, 1), mov_ri(0, 232), syscall(), ret()))
 }
 
-/// Construct the combined ACR runtime + dirty I/O + epoll reactor manifest for x86-64 compilation.
+/// Construct the combined ACR runtime + dirty I/O + epoll reactor + par manifest for x86-64 compilation.
 // local
 fn xa_acr_c_full_manifest() -> Val {
     let dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None);
     let dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None);
-    let all_forms = xa_append_fast(xa_acr_rt_forms(), xa_append_fast(dio_forms, xa_acr_reactor_forms()));
-    let all_sigs = xa_append_fast(xa_acr_rt_expected_sigs(), xa_append_fast(dio_sigs, xa_acr_reactor_expected_sigs()));
+    let all_forms = xa_append_fast(
+        xa_acr_rt_forms(),
+        xa_append_fast(dio_forms, xa_append_fast(xa_acr_reactor_forms(), xa_acr_par_forms()))
+    );
+    let all_sigs = xa_append_fast(
+        xa_acr_rt_expected_sigs(),
+        xa_append_fast(dio_sigs, xa_append_fast(xa_acr_reactor_expected_sigs(), xa_acr_par_expected_sigs()))
+    );
     let all_asm = xa_append_fast(
         xa_acr_rt_asm_ir(),
         xa_append_fast(xa_acr_reactor_x64_asm_ir(), xa_acr_c_legacy_epoll_wait_asm())
@@ -221,17 +227,26 @@ fn xa_acr_c_full_manifest() -> Val {
             vec![vec!["rt_acr_sys_epoll_wait", vec!["i64", "i64", "i64", "i64"], vec!["i64"]]]
         )
     );
-    let all_data = xa_append_fast(xa_acr_rt_data_ir(), xa_append_fast(xa_acr_dio_data_ir(), xa_acr_reactor_data_ir()));
+    let all_data = xa_append_fast(
+        xa_acr_rt_data_ir(),
+        xa_append_fast(xa_acr_dio_data_ir(), xa_append_fast(xa_acr_reactor_data_ir(), xa_acr_par_data_ir()))
+    );
     let all_dlbls = xa_append_fast(
         xa_acr_rt_data_labels(),
-        xa_append_fast(xa_acr_dio_data_labels(), xa_acr_reactor_data_labels())
+        xa_append_fast(
+            xa_acr_dio_data_labels(),
+            xa_append_fast(xa_acr_reactor_data_labels(), xa_acr_par_data_labels())
+        )
     );
     let all_relocs = xa_append_fast(
         xa_acr_rt_reloc_targets(),
-        xa_append_fast(xa_acr_dio_reloc_targets(), xa_acr_reactor_reloc_targets())
+        xa_append_fast(
+            xa_acr_dio_reloc_targets(),
+            xa_append_fast(xa_acr_reactor_reloc_targets(), xa_acr_par_reloc_targets())
+        )
     );
     xa_acr_mk_manifest(
-        "xa_acr_runtime_dio_reactor",
+        "xa_acr_runtime_dio_reactor_par",
         all_forms,
         all_sigs,
         None,
@@ -264,7 +279,7 @@ fn xa_acr_compile_user_forms(forms: Val, o2_p: Val, preempt_p: Val) -> Val {
         let pass_res = xa_acr_audit_and_rewrite_mod(lmod0, cmod0b, bclo_refs0, preempt_p);
         let lmod1 = nth(0, pass_res);
         let bclo_refs1 = nth(1, pass_res);
-        let fn_lbl_map = xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0)));
+        let fn_lbl_map = xa_acr_par_bclo_fn_lbls(xa_acr_reactor_bclo_fn_lbls(xa_acr_dio_bclo_fn_lbls(xa_acr_rt_bclo_fn_lbls(fn_lbl_map0))));
         let man = xa_acr_c_full_manifest();
         let vr = xa_acr_validate_manifest(man);
         if (!al_truthy(xa_acr_ok_p(vr))) {
@@ -366,6 +381,8 @@ pub fn xa_acr_selftest_all() -> Val {
     let _5 = xa_acr_c_show_selftest(r5);
     let r6 = xa_acr_selftest_pass();
     let _6 = xa_acr_c_show_selftest(r6);
-    "acr-selftest-all ok (6/6)"
+    let r7 = xa_acr_selftest_par();
+    let _7 = xa_acr_c_show_selftest(r7);
+    "acr-selftest-all ok (7/7)"
 }
 
