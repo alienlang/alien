@@ -84,6 +84,8 @@ typedef void *CUevent;
 typedef int CUjit_option;
 
 #define CUDA_SUCCESS 0
+#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR 75
+#define CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR 76
 
 typedef struct {
     void *dl_handle;
@@ -113,7 +115,73 @@ typedef struct {
     CUresult (*cuEventRecord)(CUevent, CUstream);
     CUresult (*cuEventSynchronize)(CUevent);
     CUresult (*cuEventDestroy_v2)(CUevent);
+    /* Optional driver symbols (loaded via dlsym, non-fatal if absent) */
+    CUresult (*cuDeviceGetCount)(int *);
+    CUresult (*cuDeviceGetName)(char *, int, CUdevice);
+    CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
+    CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
+    CUresult (*cuMemsetD8_v2)(CUdeviceptr, unsigned char, size_t);
+    CUresult (*cuMemsetD32_v2)(CUdeviceptr, unsigned int, size_t);
+    CUresult (*cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
+    CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
+    CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
 } CudaApi;
+
+/* Minimal cuBLAS ABI typedefs (zero CUDA SDK header dependency) */
+typedef int cublasStatus_t;
+typedef void *cublasHandle_t;
+typedef enum {
+    CUBLAS_OP_N = 0,
+    CUBLAS_OP_T = 1,
+    CUBLAS_OP_C = 2
+} cublasOperation_t;
+
+typedef enum {
+    CUBLAS_DEFAULT_MATH = 0,
+    CUBLAS_PEDANTIC_MATH = 2
+} cublasMath_t;
+
+#define CUBLAS_STATUS_SUCCESS 0
+
+typedef struct {
+    void *dl_handle;
+    bool loaded;
+    cublasHandle_t handle;
+    cublasStatus_t (*cublasCreate_v2)(cublasHandle_t *);
+    cublasStatus_t (*cublasDestroy_v2)(cublasHandle_t);
+    cublasStatus_t (*cublasSetStream_v2)(cublasHandle_t, CUstream);
+    cublasStatus_t (*cublasSetMathMode)(cublasHandle_t, cublasMath_t);
+    cublasStatus_t (*cublasSgemm_v2)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                      int, int, int,
+                                      const float *,
+                                      const float *, int,
+                                      const float *, int,
+                                      const float *,
+                                      float *, int);
+    cublasStatus_t (*cublasDgemm_v2)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                      int, int, int,
+                                      const double *,
+                                      const double *, int,
+                                      const double *, int,
+                                      const double *,
+                                      double *, int);
+    cublasStatus_t (*cublasSgemmStridedBatched)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                                int, int, int,
+                                                const float *,
+                                                const float *, int, long long int,
+                                                const float *, int, long long int,
+                                                const float *,
+                                                float *, int, long long int,
+                                                int);
+    cublasStatus_t (*cublasDgemmStridedBatched)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                                int, int, int,
+                                                const double *,
+                                                const double *, int, long long int,
+                                                const double *, int, long long int,
+                                                const double *,
+                                                double *, int, long long int,
+                                                int);
+} CublasApi;
 
 typedef struct {
     bool in_use;
@@ -146,6 +214,7 @@ typedef struct {
     int id;
     bool is_ptx;
     char name[128];
+    char code_sha[65];
     uint32_t bx, by, bz;
     uint32_t smem_bytes;
     int naliases;
@@ -177,11 +246,20 @@ typedef struct {
     int dir_fd;
     int lock_fd;
     CudaApi cu;
+    CublasApi cublas;
+    int device_id;
+    int device_count;
+    char device_name[128];
+    char sm_arch[16];
     CudaPoolEntry cu_pool[RT_MAX_POOL];
     int cu_pool_len;
     size_t cu_pool_bytes;
     uint64_t cuda_allocs;
     uint64_t cuda_reuses;
+    uint64_t cuda_launches;
+    uint64_t cuda_syncs;
+    uint64_t cublas_calls;
+    double last_batch_ms;
     RtSlot slots[RT_MAX_SLOTS];
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];

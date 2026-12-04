@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int CUresult;
@@ -41,6 +42,8 @@ struct MockStream {
 
 struct MockEvent {
     unsigned int flags;
+    int recorded;
+    struct timespec ts;
 };
 
 static struct MockCtx g_primary_ctx = {0, 0};
@@ -66,18 +69,71 @@ static void mock_log_call(const char *name) {
     close(fd);
 }
 
+static int mock_num_gpus(void) {
+    const char *env = getenv("ALIEN_ML_MOCK_NUM_GPUS");
+    if (!env || env[0] == '\0') {
+        return 4;
+    }
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > 256) {
+        return 4;
+    }
+    return (int)v;
+}
+
 CUresult cuInit(unsigned int Flags) {
     (void)Flags;
     mock_log_call("cuInit");
     return CUDA_SUCCESS;
 }
 
+CUresult cuDeviceGetCount(int *count) {
+    mock_log_call("cuDeviceGetCount");
+    if (!count) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    *count = mock_num_gpus();
+    return CUDA_SUCCESS;
+}
+
 CUresult cuDeviceGet(CUdevice *device, int ordinal) {
     mock_log_call("cuDeviceGet");
-    if (!device || ordinal < 0) {
+    if (!device || ordinal < 0 || ordinal >= mock_num_gpus()) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     *device = ordinal;
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
+    mock_log_call("cuDeviceGetName");
+    if (!name || len <= 0 || dev < 0 || dev >= mock_num_gpus()) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    static const char MOCK_NAME[] = "Mock-A100-SXM4-80GB";
+    size_t copy_len = sizeof(MOCK_NAME) - 1;
+    if (copy_len >= (size_t)len) {
+        copy_len = (size_t)len - 1;
+    }
+    memcpy(name, MOCK_NAME, copy_len);
+    name[copy_len] = '\0';
+    return CUDA_SUCCESS;
+}
+
+CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
+    mock_log_call("cuDeviceGetAttribute");
+    if (!pi || dev < 0 || dev >= mock_num_gpus()) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (attrib == 75) {
+        *pi = 8;
+    } else if (attrib == 76) {
+        *pi = 0;
+    } else {
+        *pi = 0;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -147,6 +203,71 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t Byte
 
 CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
     mock_log_call("cuMemcpyDtoH_v2");
+    if (ByteCount == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (!dstHost || srcDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy(dstHost, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
+    mock_log_call("cuMemsetD8_v2");
+    if (N == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memset((void *)(uintptr_t)dstDevice, (int)uc, N);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
+    mock_log_call("cuMemsetD32_v2");
+    if (N == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    uint32_t *p = (uint32_t *)(uintptr_t)dstDevice;
+    for (size_t i = 0; i < N; ++i) {
+        p[i] = (uint32_t)ui;
+    }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount) {
+    mock_log_call("cuMemcpyDtoD_v2");
+    if (ByteCount == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0 || srcDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memmove((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount, CUstream hStream) {
+    (void)hStream;
+    mock_log_call("cuMemcpyHtoDAsync_v2");
+    if (ByteCount == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0 || !srcHost) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    memcpy((void *)(uintptr_t)dstDevice, srcHost, ByteCount);
+    return CUDA_SUCCESS;
+}
+
+CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount, CUstream hStream) {
+    (void)hStream;
+    mock_log_call("cuMemcpyDtoHAsync_v2");
     if (ByteCount == 0) {
         return CUDA_SUCCESS;
     }
@@ -282,6 +403,8 @@ CUresult cuEventRecord(CUevent hEvent, CUstream hStream) {
     if (!hEvent) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    clock_gettime(CLOCK_MONOTONIC, &hEvent->ts);
+    hEvent->recorded = 1;
     return CUDA_SUCCESS;
 }
 
@@ -290,6 +413,21 @@ CUresult cuEventSynchronize(CUevent hEvent) {
     if (!hEvent) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    return CUDA_SUCCESS;
+}
+
+CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart, CUevent hEnd) {
+    mock_log_call("cuEventElapsedTime");
+    if (!pMilliseconds || !hStart || !hEnd || !hStart->recorded || !hEnd->recorded) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    double sec = (double)(hEnd->ts.tv_sec - hStart->ts.tv_sec);
+    double nsec = (double)(hEnd->ts.tv_nsec - hStart->ts.tv_nsec);
+    double ms = sec * 1000.0 + nsec * 1e-6;
+    if (ms < 0.0) {
+        ms = 0.0;
+    }
+    *pMilliseconds = (float)ms;
     return CUDA_SUCCESS;
 }
 
