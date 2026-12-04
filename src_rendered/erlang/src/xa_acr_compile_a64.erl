@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 40 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 44 fns, 0 structs | 6 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_compile_user_forms_a64/3, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_selftest_a64/0]).
 
@@ -697,6 +697,98 @@ xa_acr_verify_post_ra_cfg_a64_opts(FnName, IrList, JtblMap) ->
 xa_acr_verify_post_ra_cfg_a64(FnName, IrList) ->
     xa_acr_verify_post_ra_cfg_a64_opts(FnName, IrList, nil).
 
+%% Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
+% local
+xa_acr_a64_int_p(V) ->
+    (is_number(V) andalso (not is_float(V))).
+
+%% Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+%% stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+%% or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+% local
+xa_acr_a64_frame_bytes(IrList, Acc) ->
+    case (IrList =:= nil orelse IrList =:= []) of
+        true -> Acc;
+        false ->
+            Ins = al_car(IrList),
+            Op = case (is_list(Ins) andalso Ins =/= []) of
+                true -> al_car(Ins);
+                false -> nil
+            end,
+            Add = case ((Op =:= 'stp-pre') andalso (al_nth(3, Ins) =:= 31)) of
+                true -> Imm = al_nth(4, Ins),
+                case ((not al_truthy(xa_acr_a64_int_p(Imm))) orelse (Imm < -64) orelse (Imm > 63)) of
+                    true -> error("acr-compile-a64: malformed stp-pre sp immediate");
+                    false -> case (Imm < 0) of
+                        true -> ((0 - Imm) * 8);
+                        false -> 0
+                    end
+                end;
+                false -> case ((Op =:= 'sub-i') andalso (al_nth(1, Ins) =:= 31)) of
+                    true -> Imm_1 = al_nth(3, Ins),
+                    case ((not (al_nth(2, Ins) =:= 31)) orelse
+                        (not al_truthy(xa_acr_a64_int_p(Imm_1))) orelse
+                        (Imm_1 < 0) orelse
+                        (Imm_1 > 4095)) of
+                        true -> error("acr-compile-a64: malformed sub-i sp immediate");
+                        false -> Imm_1
+                    end;
+                    false -> case ((Op =:= 'sub-i12') andalso (al_nth(1, Ins) =:= 31)) of
+                        true -> Pg = al_nth(3, Ins),
+                        case ((not (al_nth(2, Ins) =:= 31)) orelse
+                            (not al_truthy(xa_acr_a64_int_p(Pg))) orelse
+                            (Pg < 0) orelse
+                            (Pg > 4095)) of
+                            true -> error("acr-compile-a64: malformed sub-i12 sp immediate");
+                            false -> (Pg * 4096)
+                        end;
+                        false -> case (((Op =:= 'sub-ext') orelse
+                                (Op =:= 'add-ext') orelse
+                                (Op =:= 'sub-r') orelse
+                                (Op =:= 'subs-i') orelse
+                                (Op =:= 'subs-i12')) andalso
+                            (al_nth(1, Ins) =:= 31)) of
+                            true -> error(("acr-compile-a64: unresolvable dynamic sp update: " ++ al_str(Op)));
+                            false -> 0
+                        end
+                    end
+                end
+            end,
+            Next = (Acc + Add),
+            case (Next > 1073741824) of
+                true -> error("acr-compile-a64: frame stack claim exceeds 1 GiB limit");
+                false -> xa_acr_a64_frame_bytes(al_cdr(IrList), Next)
+            end
+    end.
+
+%% Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
+% local
+xa_acr_a64_max_frame(Mf, IrList) ->
+    Fb = xa_acr_a64_frame_bytes(IrList, 16),
+    case (Fb > Mf) of
+        true -> Fb;
+        false -> Mf
+    end.
+
+%% Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+%% when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+% local
+xa_acr_a64_patch_max_frame(Xs, Mf, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> error("acr-compile-a64: acr_max_frame missing from the ACR runtime .data");
+        false -> case (al_pairp(al_car(Xs)) andalso
+            (al_car(al_car(Xs)) =:= 0) andalso
+            (al_nth(1, al_car(Xs)) =:= "acr_max_frame")) of
+            true -> case (al_pairp(al_cdr(Xs)) andalso
+                al_pairp(al_car(al_cdr(Xs))) andalso
+                (al_car(al_car(al_cdr(Xs))) =:= 46)) of
+                true -> xa_append_fast(lists:reverse(Acc), [al_car(Xs) | al_cons([46, Mf], al_cdr(al_cdr(Xs)))]);
+                false -> error("acr-compile-a64: acr_max_frame is not followed by a quad")
+            end;
+            false -> xa_acr_a64_patch_max_frame(al_cdr(Xs), Mf, al_cons(al_car(Xs), Acc))
+        end
+    end.
+
 %% Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
 %% to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
 % local
@@ -734,11 +826,11 @@ xa_acr_a64_verify_user_ir(Fname, IrList, JtblMap, PreemptP) ->
     end.
 
 %% Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
-%% verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+%% verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 % local
-xa_acr_a64_compile_user_loop(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target, Sst) ->
+xa_acr_a64_compile_user_loop(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target, Sst, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
-        true -> al_cons(xa_be_a64_stream_finish_chunk(Sst), Cmod);
+        true -> [xa_be_a64_stream_finish_chunk(Sst), Cmod, Mf];
         false ->
             Afn = al_car(Funcs),
             Fname = xa_air_fn_name(Afn),
@@ -762,16 +854,17 @@ xa_acr_a64_compile_user_loop(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target, S
                         xa_be_a64_cmod_reset_code(NewCmod),
                         PreemptP,
                         Target,
-                        xa_be_a64_stream_add_fn_ir(IrList, 0, Sst)
+                        xa_be_a64_stream_add_fn_ir(IrList, 0, Sst),
+                        xa_acr_a64_max_frame(Mf, IrList)
                     )
             end
     end.
 
-%% Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
+%% Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
 % local
-xa_acr_a64_compile_user_chunks(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target) ->
+xa_acr_a64_compile_user_chunks(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target, Mf) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
-        true -> al_cons(nil, Cmod);
+        true -> [nil, Cmod, Mf];
         false ->
             R = xa_acr_a64_compile_user_loop(
                 Funcs,
@@ -780,9 +873,10 @@ xa_acr_a64_compile_user_chunks(Funcs, FnLblMap, DataMap, Cmod, PreemptP, Target)
                 Cmod,
                 PreemptP,
                 Target,
-                xa_be_a64_stream_new(0, nil)
+                xa_be_a64_stream_new(0, nil),
+                Mf
             ),
-            al_cons([al_car(R)], al_cdr(R))
+            [[al_nth(0, R)], al_nth(1, R), al_nth(2, R)]
     end.
 
 %% Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
@@ -834,12 +928,21 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
                             Cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(Lmod1), Cmod0b),
                             FSp = xa_air_split_top_fn(UserLfuncs, TopFn, xa_cmod_xcmfuns(Cmod0p), nil, nil),
                             RaTgt = xa_air_ra_target_a64(),
-                            UPr = xa_acr_a64_compile_user_chunks(al_car(FSp), FnLblMap, DataMap, Cmod0p, PreemptP, RaTgt),
-                            UChunks = al_car(UPr),
-                            Cmod0c1 = al_cdr(UPr),
-                            TPr = xa_acr_a64_compile_user_chunks(al_cdr(FSp), FnLblMap, DataMap, Cmod0c1, PreemptP, RaTgt),
-                            TopChunks = al_car(TPr),
-                            Cmod0c = al_cdr(TPr),
+                            UPr = xa_acr_a64_compile_user_chunks(al_car(FSp), FnLblMap, DataMap, Cmod0p, PreemptP, RaTgt, 0),
+                            UChunks = al_nth(0, UPr),
+                            Cmod0c1 = al_nth(1, UPr),
+                            TPr = xa_acr_a64_compile_user_chunks(
+                                al_cdr(FSp),
+                                FnLblMap,
+                                DataMap,
+                                Cmod0c1,
+                                PreemptP,
+                                RaTgt,
+                                al_nth(2, UPr)
+                            ),
+                            TopChunks = al_nth(0, TPr),
+                            Cmod0c = al_nth(1, TPr),
+                            Mf = al_nth(2, TPr),
                             BcloTbl = xa_air_rt_bclo_table(),
                             BcloRefs2 = xa_be_a64_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(OptLmod, Cmod0c)),
                             BcloFlbls = xa_be_a64_collect_bclo_flbls(BcloRefs2, BcloTbl, nil),
@@ -888,10 +991,7 @@ xa_acr_compile_user_forms_a64(Forms, O2P, PreemptP) ->
     xa_append_fast(OptChunks, al_cons(AsmChunk, xa_append_fast(UChunks, al_cons(InitChunk, TopChunks))))
 )),
                             RtData = xa_be_a64_rt_data_for_opts(BcloRefsF, nil),
-                            AcrData = case (DataNorm =:= nil orelse DataNorm =:= []) of
-                                true -> nil;
-                                false -> al_cons([align8], xa_be_a64_x86data_to_a64_loop(DataNorm, nil))
-                            end,
+                            AcrData = al_cons([align8], xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(DataNorm, Mf, nil), nil)),
                             Udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(Modf), nil),
                             DataForms = xa_append_fast(RtData, xa_append_fast(AcrData, Udata)),
                             xa_be_a64_par_merge_packed_opts(CodeChunks, DataForms, 0, nil)
@@ -974,7 +1074,80 @@ xa_acr_selftest_a64() ->
                     _M2 = xa_acr_a64_st_expect_cfg_err("unpolled-tail", "f_bad_tail", [[lbl, "f_bad_tail"], [b, "other_fn"]]),
                     case (not ((is_list(POk) andalso POk =/= []) andalso al_truthy(al_car(POk)))) of
                         true -> error("acr-a64-selftest: positive CFG check failed");
-                        false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG verified)")
+                        false ->
+                            FgIr = [
+                                [lbl, "xfn_fg"],
+                                ['ldr-x', 16, 28, 504],
+                                ['cmp-sp', 31, 16],
+                                [bcond, "ls", "rt_sb_stack_err"],
+                                ['stp-pre', 29, 30, 31, -2],
+                                ['mov-rr', 29, 31],
+                                ['sub-i', 31, 31, 4095],
+                                ['sub-i12', 31, 31, 2],
+                                [bl, "rt_acr_poll"],
+                                [ret]
+                            ],
+                            Fb = xa_acr_a64_frame_bytes(FgIr, 16),
+                            ExpectedFb = (16 + (16 + (4095 + 8192))),
+                            Mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, FgIr), [[ret]]),
+                            Dn = xa_norm_insts(xa_acr_rt_data_ir()),
+                            Pd = xa_acr_a64_patch_max_frame(Dn, 54321, nil),
+                            Miss = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, nil) end),
+                            MissNil = al_try(fun() -> xa_acr_a64_patch_max_frame(nil, 1, nil) end),
+                            BadQ = al_try(fun() -> xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, nil) end),
+                            BadExt = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-ext', 31, 31, 16]], 16) end),
+                            BadAext = al_try(fun() -> xa_acr_a64_frame_bytes([['add-ext', 31, 31, 16]], 16) end),
+                            BadSubr = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-r', 31, 31, 16]], 16) end),
+                            BadSubsi = al_try(fun() -> xa_acr_a64_frame_bytes([['subs-i', 31, 31, 16]], 16) end),
+                            BadSubsi12 = al_try(fun() -> xa_acr_a64_frame_bytes([['subs-i12', 31, 31, 1]], 16) end),
+                            BadFlt = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i', 31, 31, 0.5]], 16) end),
+                            BadNeg = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i', 31, 31, -16]], 16) end),
+                            BadOvf = al_try(fun() -> xa_acr_a64_frame_bytes([['sub-i12', 31, 31, 1]], 1073741824) end),
+                            case (not (Fb =:= ExpectedFb)) of
+                                true -> error(("acr-a64-selftest: frame bytes " ++ (al_str(Fb) ++ (" != " ++ al_str(ExpectedFb)))));
+                                false -> case (not (Mf =:= ExpectedFb)) of
+                                    true -> error(("acr-a64-selftest: max frame " ++ (al_str(Mf) ++ (" != " ++ al_str(ExpectedFb)))));
+                                    false -> case (not al_truthy(xa_acr_c_quad_after_p(Pd, "acr_max_frame", 54321))) of
+                                        true -> error("acr-a64-selftest: acr_max_frame was not patched");
+                                        false -> case ((is_tuple(Miss) andalso element(1, Miss) =:= al_vec) andalso (al_at(Miss, 0) =:= ok)) of
+                                            true -> error("acr-a64-selftest: missing acr_max_frame label accepted");
+                                            false -> case ((is_tuple(MissNil) andalso element(1, MissNil) =:= al_vec) andalso (al_at(MissNil, 0) =:= ok)) of
+                                                true -> error("acr-a64-selftest: nil .data accepted");
+                                                false -> case ((is_tuple(BadQ) andalso element(1, BadQ) =:= al_vec) andalso (al_at(BadQ, 0) =:= ok)) of
+                                                    true -> error("acr-a64-selftest: non-quad successor accepted");
+                                                    false -> case ((is_tuple(BadExt) andalso element(1, BadExt) =:= al_vec) andalso (al_at(BadExt, 0) =:= ok)) of
+                                                        true -> error("acr-a64-selftest: dynamic sub-ext sp update accepted");
+                                                        false -> case ((is_tuple(BadAext) andalso element(1, BadAext) =:= al_vec) andalso (al_at(BadAext, 0) =:= ok)) of
+                                                            true -> error("acr-a64-selftest: dynamic add-ext sp update accepted");
+                                                            false -> case ((is_tuple(BadSubr) andalso element(1, BadSubr) =:= al_vec) andalso (al_at(BadSubr, 0) =:= ok)) of
+                                                                true -> error("acr-a64-selftest: dynamic sub-r sp update accepted");
+                                                                false -> case ((is_tuple(BadSubsi) andalso element(1, BadSubsi) =:= al_vec) andalso
+                                                                    (al_at(BadSubsi, 0) =:= ok)) of
+                                                                    true -> error("acr-a64-selftest: dynamic subs-i sp update accepted");
+                                                                    false -> case ((is_tuple(BadSubsi12) andalso element(1, BadSubsi12) =:= al_vec) andalso
+                                                                        (al_at(BadSubsi12, 0) =:= ok)) of
+                                                                        true -> error("acr-a64-selftest: dynamic subs-i12 sp update accepted");
+                                                                        false -> case ((is_tuple(BadFlt) andalso element(1, BadFlt) =:= al_vec) andalso (al_at(BadFlt, 0) =:= ok)) of
+                                                                            true -> error("acr-a64-selftest: fractional f64 immediate accepted");
+                                                                            false -> case ((is_tuple(BadNeg) andalso element(1, BadNeg) =:= al_vec) andalso (al_at(BadNeg, 0) =:= ok)) of
+                                                                                true -> error("acr-a64-selftest: negative sub-i immediate accepted");
+                                                                                false -> case ((is_tuple(BadOvf) andalso element(1, BadOvf) =:= al_vec) andalso (al_at(BadOvf, 0) =:= ok)) of
+                                                                                    true -> error("acr-a64-selftest: >1GiB frame overflow accepted");
+                                                                                    false -> ("acr-a64-selftest ok (" ++ al_str(xa_list_len(OptFns)) ++ " aarch64 routines, " ++ al_str(xa_list_len(xa_acr_man_asm_roots(Man))) ++ " asm roots, CFG + frame-guard verified)")
+                                                                                end
+                                                                            end
+                                                                        end
+                                                                    end
+                                                                end
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
                     end
             end
     end.

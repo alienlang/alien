@@ -469,6 +469,23 @@
             (vec 'err "invalid status code" 0 "")
             (vec 'ok version code reason))))))
 
+  ;; Scans comma-separated HTTP header tokens in val[pos..n) for an exact case-insensitive match to target-lower.
+  (def- header-has-token-ci-loop ((val str) (pos i64) (n i64) (target-lower str)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((comma (bytes-find-byte val pos 44))
+             (seg-end (if (fx>= comma 0) comma n))
+             (lo (trim-left-idx val pos seg-end))
+             (hi (trim-right-idx val lo seg-end)))
+        (cond
+          ((eq-ci-slice-p val lo hi target-lower) t)
+          ((fx< comma 0) nil)
+          (t (header-has-token-ci-loop val (fx+ comma 1) n target-lower))))))
+
+  ;; Returns t if comma-separated HTTP header value val contains exact token target-lower (case-insensitive).
+  (def- header-has-token-ci-p ((val str) (target-lower str)) -> bool
+    (header-has-token-ci-loop val 0 (len val) target-lower))
+
   ;; Determines whether an HTTP connection should be kept alive given version and lowercased headers.
   (def- should-keep-alive-p ((version str) (headers (map str str))) -> bool
     (let ((conn (if (has headers "connection") (get headers "connection") "")))
@@ -476,8 +493,8 @@
         ((fx= (len conn) 0) (not (equal version "HTTP/1.0")))
         ((or (equal conn "keep-alive") (equal conn "Keep-Alive")) t)
         ((or (equal conn "close") (equal conn "Close")) nil)
-        ((str-contains-ci conn "close") nil)
-        ((equal version "HTTP/1.0") (str-contains-ci conn "keep-alive"))
+        ((header-has-token-ci-p conn "close") nil)
+        ((equal version "HTTP/1.0") (header-has-token-ci-p conn "keep-alive"))
         (t t))))
 
   ;; ---------------------------------------------------------------------------
@@ -575,8 +592,8 @@
               ((not (no-ctl-loop line 0 (len line))) (vec 'err "invalid trailer line" ""))
               (t (consume-trailers fd rest timeout-ms (fx- max-lines 1)))))))))
 
-  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf) or #('err detail "").
-  ;; The size bound is checked as sz > max-body - total so a 2^60-1 chunk size cannot wrap the sum.
+  ;; Reads HTTP/1.1 chunked transfer-encoded body chunks, returning #('ok body rest-buf),
+  ;; #('body-too-large detail ""), or #('err detail ""). Checks 61-bit sum wrap before max-body - total.
   (def- read-chunked-loop ((fd i64) (buf str) (max-body i64) (timeout-ms i64) (total i64) (parts (list str))) -> RdRes !io
     (let ((lr (read-line-crlf fd buf 1024 timeout-ms 0)))
       (if (not (eq (at lr 0) 'ok))
@@ -591,8 +608,10 @@
                (if (not (eq (at tr 0) 'ok))
                  tr
                  (vec 'ok (bytes-concat (reverse parts)) (at tr 2)))))
+            ((fx> sz (fx- 1152921504606846975 total))
+             (vec 'err "chunk size overflow" ""))
             ((fx> sz (fx- max-body total))
-             (vec 'err "chunked body too large" ""))
+             (vec 'body-too-large "chunked body too large" ""))
             (t
              (let ((br (read-exact-body fd buf1 sz timeout-ms)))
                (if (not (eq (at br 0) 'ok))
@@ -679,6 +698,29 @@
            (not (f64p s))
            (or (and (fx>= s 100) (fx< s 200)) (fx= s 204) (fx= s 304)))))
 
+  ;; Returns t if any header entry in hdrs specifies Connection containing exact token "close".
+  (def- (headers-close-loop k u) ((hdrs (map k u)) (keys (list k))) -> bool
+    (if (null keys)
+      nil
+      (let* ((k0 (car keys))
+             (ks (sanitize-hdr-str (str k0))))
+        (if (and (fx= (len ks) 10)
+                 (eq-ci-slice-p ks 0 10 "connection")
+                 (header-has-token-ci-p (sanitize-hdr-str (str (get hdrs k0))) "close"))
+          t
+          (headers-close-loop hdrs (cdr keys))))))
+
+  ;; Returns t if headers map hdrs explicitly sets a Connection header with exact token "close".
+  (def- (headers-closes-conn-p k u) ((hdrs (map k u))) -> bool
+    (headers-close-loop hdrs (map-keys hdrs)))
+
+  ;; Returns t if response map resp explicitly sets a Connection header with exact token "close".
+  (def- (resp-closes-conn-p v) ((resp0 (map sym v))) -> bool
+    (let ((resp (if (fx= 0 1) 'resp resp0)))
+      (if (and (has resp ':headers) (mapp (get resp ':headers)))
+        (headers-closes-conn-p (get resp ':headers))
+        nil)))
+
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
   ;; requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
   ;; carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
@@ -710,7 +752,8 @@
                        (h1 (at ft 0))
                        (has-cl (at ft 1))
                        (has-conn (at ft 2))
-                       (h2 (if (or no-body has-cl) h1 (cons cl-line h1)))
+                       (has-te (at ft 3))
+                       (h2 (if (or no-body has-cl has-te) h1 (cons cl-line h1)))
                        (h3 (if has-conn
                              h2
                              (cons (if keep-alive "connection: keep-alive\r\n" "connection: close\r\n") h2)))
@@ -730,6 +773,7 @@
            (ka (if (and is-req (has rq ':keep-alive)) (get rq ':keep-alive) nil))
            (tmo (if (and is-req (has rq ':write-timeout-ms)) (get rq ':write-timeout-ms) 15000))
            (hdrs (if (mapp headers) headers (map)))
+           (ka-eff (and ka (not (headers-closes-conn-p hdrs))))
            (status-line (format-status-line status))
            (ft (format-headers-tracked hdrs (map-keys hdrs) (list status-line) nil nil nil nil))
            (h1 (at ft 0))
@@ -738,11 +782,11 @@
            (h2 (if has-te h1 (cons "transfer-encoding: chunked\r\n" h1)))
            (h3 (if has-conn
                  h2
-                 (cons (if ka "connection: keep-alive\r\n" "connection: close\r\n") h2)))
+                 (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2)))
            (wire (bytes-concat (reverse (cons "\r\n" h3))))
            (nw (net/acr-tcp-write-opt fd wire tmo))
            (ok (and (not (null nw)) (fx= nw (len wire)))))
-      (hrec (map ':fd fd ':keep-alive ka ':timeout-ms tmo ':ok ok))))
+      (hrec (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok))))
 
   ;; Writes one HTTP/1.1 chunked transfer-encoding frame to stream handle st, returning t on success or nil on error.
   (def (acr-http-stream-chunk v) ((st0 (map sym v)) (data str)) -> bool !io
@@ -866,18 +910,22 @@
                   (if (not (equal (ascii-lower (trim-ows te)) "chunked"))
                     (vec 'bad-request "unsupported transfer-encoding" nil "")
                     (let ((br (read-chunked-loop fd rest0 max-body rd-tmo 0 nil)))
-                      (if (not (eq (at br 0) 'ok))
-                        (vec 'bad-request (at br 1) nil "")
-                        (vec 'ok ""
-                             (hrec (map ':method method ':path path ':query query ':version version
-                                        ':headers headers ':body (at br 1) ':fd fd
-                                        ':keep-alive ka ':write-timeout-ms wr-tmo))
-                             (at br 2))))))
+                      (cond
+                        ((eq (at br 0) 'body-too-large)
+                         (vec 'body-too-large (at br 1) nil ""))
+                        ((not (eq (at br 0) 'ok))
+                         (vec 'bad-request (at br 1) nil ""))
+                        (t
+                         (vec 'ok ""
+                              (hrec (map ':method method ':path path ':query query ':version version
+                                         ':headers headers ':body (at br 1) ':fd fd
+                                         ':keep-alive ka ':write-timeout-ms wr-tmo))
+                              (at br 2)))))))
                  (has-cl
                   (let ((cl (parse-nonneg-int (get headers "content-length"))))
                     (cond
                       ((fx< cl 0) (vec 'bad-request "invalid content-length" nil ""))
-                      ((fx> cl max-body) (vec 'too-large "body too large" nil ""))
+                      ((fx> cl max-body) (vec 'body-too-large "body too large" nil ""))
                       (t
                        (let ((br (read-exact-body fd rest0 cl rd-tmo)))
                          (if (not (eq (at br 0) 'ok))
@@ -906,14 +954,17 @@
                 (wr-tmo (get cfg ':write-timeout-ms)))
             (cond
               ((eq tag 'too-large)
-               (write-http-response fd (acr-http-text 431 "Request Too Large") nil wr-tmo nil))
+               (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo nil))
+              ((eq tag 'body-too-large)
+               (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo nil))
               ((eq tag 'bad-request)
                (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
               (t nil))
             tag)
-          (let* ((req (if (fx= 0 1) 'req req0))
+          (let* ((req1 (if (fx= 0 1) 'req req0))
                  (next-buf (at rr 3))
-                 (ka (and (get req ':keep-alive) (fx> rem-reqs 1)))
+                 (ka (and (get req1 ':keep-alive) (fx> rem-reqs 1)))
+                 (req (if (eq (get req1 ':keep-alive) ka) req1 (put req1 ':keep-alive ka)))
                  (wr-tmo (get cfg ':write-timeout-ms))
                  (head-p (equal (get req ':method) "HEAD"))
                  ;; A handler that returns a non-map gets a 500 response, so check the dynamic value.
@@ -924,8 +975,9 @@
                  (conn-serve-loop fd next-buf handler cfg (fx- rem-reqs 1))
                  'stream-done))
               ((mapp resp)
-               (let ((wok (write-http-response fd resp ka wr-tmo head-p)))
-                 (if (and wok ka)
+               (let* ((ka2 (and ka (not (resp-closes-conn-p resp))))
+                      (wok (write-http-response fd resp ka2 wr-tmo head-p)))
+                 (if (and wok ka2)
                    (conn-serve-loop fd next-buf handler cfg (fx- rem-reqs 1))
                    'done)))
               (t
@@ -1033,7 +1085,7 @@
            (lfd (get handle ':lfd))
            (reaper (get handle ':reaper))
            (me (self)))
-      (send sup-pid 'stop)
+      (send sup-pid (list 'stop me))
       (net/acr-tcp-close lfd)
       (recv-match
         ((list 'sup-stopped p) :when (equal p sup-pid) 'ok)
@@ -1048,9 +1100,10 @@
   ;; Green-Actor HTTP/1.1 Client (Content-Length + Transfer-Encoding: chunked)
   ;; ---------------------------------------------------------------------------
 
-  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
-    (let ((hr (read-header-block fd "" 65536 timeout-ms 0)))
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+  ;; responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+  (def- (read-http-response-loop v) ((fd i64) (buf str) (method str) (timeout-ms i64) (rem-1xx i64)) -> (? (map sym v)) !io
+    (let ((hr (read-header-block fd buf 65536 timeout-ms 0)))
       (if (not (eq (at hr 0) 'ok))
         nil
         (let* ((hdr-block (at hr 1))
@@ -1069,8 +1122,13 @@
                    (headers (if (null headers0) (map) headers0))
                    (te (if (has headers "transfer-encoding") (get headers "transfer-encoding") ""))
                    (has-cl (has headers "content-length"))
-                   (no-body (or (equal method "HEAD") (fx= status 204) (fx= status 304))))
+                   (is-interim (and (fx>= status 100) (fx< status 200) (not (fx= status 101))))
+                   (no-body (or (equal method "HEAD") (fx= status 101) (fx= status 204) (fx= status 304))))
               (cond
+                (is-interim
+                 (if (fx<= rem-1xx 0)
+                   nil
+                   (read-http-response-loop fd rest0 method timeout-ms (fx- rem-1xx 1))))
                 (no-body
                  (hrec (map ':status status ':reason reason ':version version ':headers headers ':body "")))
                 ((and (fx> (len te) 0) (str-contains-ci te "chunked"))
@@ -1096,6 +1154,10 @@
                      nil
                      (hrec (map ':status status ':reason reason ':version version
                                 ':headers headers ':body (at br 1)))))))))))))
+
+  ;; Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
+  (def- (read-http-response v) ((fd i64) (method str) (timeout-ms i64)) -> (? (map sym v)) !io
+    (read-http-response-loop fd "" method timeout-ms 16))
 
   ;; Validates the request target and performs the request for acr-http-request, returning the response or nil.
   (def- (http-request-impl k u v) ((host str) (port i64) (method str) (path str) (headers (? (map k u))) (body str)
@@ -1131,6 +1193,7 @@
                (h1 (at ft 0))
                (has-cl (at ft 1))
                (has-conn (at ft 2))
+               (has-te (at ft 3))
                (has-host (at ft 4))
                (h2 (if has-host
                      h1
@@ -1139,6 +1202,7 @@
                      h2
                      (cons "Connection: close\r\n" h2)))
                (h4 (if (or has-cl
+                           has-te
                            (and (fx= (len req-body) 0)
                                 (or (equal method "GET") (equal method "HEAD"))))
                      h3

@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# bench/acr/conc_bench/run_conc_bench.sh
+# Fair, apples-to-apples 5-language concurrency & HTTP/1.1 benchmark runner:
+#   Alien ACR (--acr -O2) vs Go vs Erlang (BEAM) vs C (pthreads/epoll) vs Rust (std)
+# Zero Python dependencies: pure bash + awk + /usr/bin/time.
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+OUT_JSON="${OUT_JSON:-$SCRIPT_DIR/results.json}"
+RUNS="${RUNS:-3}"
+
+# Workload parameters (identical across languages, except OS-thread fanout limit for C/Rust)
+PP_ROUNDS="${PP_ROUNDS:-100000}"
+RING_N="${RING_N:-1000}"
+RING_M="${RING_M:-100}"
+FANOUT_GREEN_N="${FANOUT_GREEN_N:-50000}"
+FANOUT_OSTHREAD_N="${FANOUT_OSTHREAD_N:-1000}"
+CHURN_N="${CHURN_N:-10000}"
+CHURN_BATCH="${CHURN_BATCH:-64}"
+HTTP_CLIENTS="${HTTP_CLIENTS:-64}"
+HTTP_REQS="${HTTP_REQS:-200}"
+WORKERS="${WORKERS:-4}"
+
+# Expected exact checksums
+EXP_PP_CHK="$PP_ROUNDS"
+EXP_RING_CHK="$((RING_N * RING_M))"
+EXP_FANOUT_GREEN_CHK="$((FANOUT_GREEN_N * (FANOUT_GREEN_N + 1) / 2))"
+EXP_FANOUT_OS_CHK="$((FANOUT_OSTHREAD_N * (FANOUT_OSTHREAD_N + 1) / 2))"
+EXP_CHURN_CHK="$((3 * CHURN_N * (CHURN_N - 1) / 2 + 7 * CHURN_N))"
+# sum_bytes('{"ok":true,"service":"conc_bench"}') == 3057
+EXP_HTTP_CHK="$((HTTP_CLIENTS * HTTP_REQS * 3057))"
+
+# Preflight check required tools
+for tool in go erlc erl gcc rustc /usr/bin/time awk sort; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "ERROR: required tool not found: $tool" >&2
+    exit 1
+  fi
+done
+if [ ! -x "$REPO_ROOT/build/alien" ]; then
+  echo "ERROR: prebuilt $REPO_ROOT/build/alien not found" >&2
+  exit 1
+fi
+
+WORK_DIR="$(mktemp -d /tmp/conc_bench_XXXXXX)"
+SERVER_PID=""
+cleanup() {
+  if [ -n "${SERVER_PID:-}" ]; then
+    kill -TERM "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+  fi
+  rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+# Version strings for metadata
+GO_VER="$(go version | awk '{print $3}')"
+ERL_VER="OTP-$(erl -noshell -eval 'io:format("~s", [erlang:system_info(otp_release)]), halt().')"
+GCC_VER="$(gcc --version | head -n1)"
+RUST_VER="$(rustc --version)"
+ALIEN_GIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+CPU_COUNT="$(nproc 2>/dev/null || echo unknown)"
+
+echo "=== Compiling all 5 languages + shared HTTP/1.1 load generator ==="
+(
+  cd "$REPO_ROOT"
+  ./build/alien --acr -O2 --lib-dir lib --file "$SCRIPT_DIR/bench_alien.aln" --bin "$WORK_DIR/bench_alien"
+)
+go build -o "$WORK_DIR/bench_go" "$SCRIPT_DIR/bench_go.go"
+go build -o "$WORK_DIR/http_loadgen" "$SCRIPT_DIR/http_loadgen.go"
+erlc -o "$WORK_DIR" "$SCRIPT_DIR/bench_erl.erl"
+gcc -O2 -pthread -Wall -Wextra -o "$WORK_DIR/bench_c" "$SCRIPT_DIR/bench_c.c"
+rustc -O -o "$WORK_DIR/bench_rust" "$SCRIPT_DIR/bench_rust.rs"
+echo "Compiled successfully into $WORK_DIR"
+echo "Versions: Alien ACR ($ALIEN_GIT) | Go ($GO_VER) | Erlang ($ERL_VER) | $GCC_VER | $RUST_VER | W=$WORKERS | runs=$RUNS"
+echo ""
+
+# Extract key=value from a RESULT line
+get_kv() {
+  local line="$1" key="$2"
+  awk -v k="$key" '{
+    for (i = 1; i <= NF; i++) {
+      if (index($i, k "=") == 1) {
+        print substr($i, length(k) + 2);
+        exit;
+      }
+    }
+  }' <<< "$line"
+}
+
+# Pick median record from a file whose first whitespace column is numeric sort key (elapsed_ns)
+pick_median_line() {
+  local file="$1"
+  local cnt
+  cnt="$(wc -l < "$file")"
+  local mid="$(((cnt + 1) / 2))"
+  sort -n -k1,1 "$file" | sed -n "${mid}p" | cut -d' ' -f2-
+}
+
+# Run a single non-HTTP workload across RUNS iterations, verifying checksum on every run,
+# and emit the median record to stdout as: "<RESULT line> vmhwm_kb=<KB>"
+run_actor_bench() {
+  local lang="$1" workload="$2" exp_chk="$3"
+  shift 3
+  local samples="$WORK_DIR/samples_${workload}_${lang}.txt"
+  : > "$samples"
+
+  for r in $(seq 1 "$RUNS"); do
+    local out_f="$WORK_DIR/out_${workload}_${lang}_${r}.txt"
+    local err_f="$WORK_DIR/err_${workload}_${lang}_${r}.txt"
+    /usr/bin/time -f "__VMHWM_KB__=%M" "$@" > "$out_f" 2> "$err_f"
+    local res_line
+    res_line="$(grep '^RESULT ' "$out_f" | tail -n1 || true)"
+    if [ -z "$res_line" ]; then
+      echo "FAIL [$lang/$workload run $r]: missing RESULT line" >&2
+      cat "$out_f" "$err_f" >&2
+      exit 1
+    fi
+    local got_chk elapsed_ns rss_kb
+    got_chk="$(get_kv "$res_line" checksum)"
+    elapsed_ns="$(get_kv "$res_line" elapsed_ns)"
+    rss_kb="$(awk -F= '/^__VMHWM_KB__=/ {print $2; exit}' "$err_f")"
+    rss_kb="${rss_kb:-0}"
+    if [ "$got_chk" != "$exp_chk" ]; then
+      echo "FAIL [$lang/$workload run $r]: checksum mismatch got=$got_chk expected=$exp_chk" >&2
+      exit 1
+    fi
+    echo "$elapsed_ns $res_line vmhwm_kb=$rss_kb" >> "$samples"
+  done
+
+  pick_median_line "$samples"
+}
+
+# Run HTTP/1.1 keep-alive benchmark against one server across RUNS iterations, verifying checksum on every run
+run_http_bench() {
+  local lang="$1"
+  shift
+  local samples="$WORK_DIR/samples_http_ka_${lang}.txt"
+  : > "$samples"
+
+  for r in $(seq 1 "$RUNS"); do
+    local srv_log="$WORK_DIR/srv_${lang}_${r}.log"
+    : > "$srv_log"
+    "$@" > "$srv_log" 2>&1 &
+    SERVER_PID=$!
+
+    local port=""
+    for _ in $(seq 1 200); do
+      if [ -s "$srv_log" ]; then
+        port="$(awk '/^READY / {print $2; exit}' "$srv_log")"
+        [ -n "$port" ] && break
+      fi
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        echo "FAIL [$lang/http_ka run $r]: server exited prematurely" >&2
+        cat "$srv_log" >&2
+        exit 1
+      fi
+      sleep 0.02
+    done
+    if [ -z "$port" ]; then
+      echo "FAIL [$lang/http_ka run $r]: server never printed READY <port>" >&2
+      cat "$srv_log" >&2
+      exit 1
+    fi
+
+    local lg_out="$WORK_DIR/lg_${lang}_${r}.txt"
+    GOMAXPROCS=8 "$WORK_DIR/http_loadgen" "$port" "$HTTP_CLIENTS" "$HTTP_REQS" > "$lg_out"
+
+    # Capture server VmHWM before shutdown if readable
+    local rss_kb=0
+    if [ -r "/proc/$SERVER_PID/status" ]; then
+      rss_kb="$(awk '/^VmHWM:/ {print $2; exit}' "/proc/$SERVER_PID/status" 2>/dev/null || echo 0)"
+    fi
+
+    kill -TERM "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+
+    local res_line
+    res_line="$(grep '^RESULT ' "$lg_out" | tail -n1 || true)"
+    if [ -z "$res_line" ]; then
+      echo "FAIL [$lang/http_ka run $r]: missing loadgen RESULT line" >&2
+      cat "$lg_out" >&2
+      exit 1
+    fi
+    local got_chk elapsed_ns
+    got_chk="$(get_kv "$res_line" checksum)"
+    elapsed_ns="$(get_kv "$res_line" elapsed_ns)"
+    if [ "$got_chk" != "$EXP_HTTP_CHK" ]; then
+      echo "FAIL [$lang/http_ka run $r]: checksum mismatch got=$got_chk expected=$EXP_HTTP_CHK" >&2
+      exit 1
+    fi
+    echo "$elapsed_ns $res_line vmhwm_kb=$rss_kb" >> "$samples"
+  done
+
+  pick_median_line "$samples"
+}
+
+declare -A RES
+LANGS=(alien go erl c rust)
+declare -A LANG_LABEL=(
+  [alien]="Alien ACR"
+  [go]="Go"
+  [erl]="Erlang/BEAM"
+  [c]="C (pthreads/epoll)"
+  [rust]="Rust (std)"
+)
+
+echo "=== [1/5] Running pingpong (rounds=$PP_ROUNDS, hops=$((PP_ROUNDS*2)), median of $RUNS) ==="
+RES[pingpong:alien]="$(run_actor_bench alien pingpong "$EXP_PP_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- pingpong "$PP_ROUNDS")"
+RES[pingpong:go]="$(run_actor_bench go pingpong "$EXP_PP_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" pingpong "$PP_ROUNDS")"
+RES[pingpong:erl]="$(run_actor_bench erl pingpong "$EXP_PP_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra pingpong "$PP_ROUNDS")"
+RES[pingpong:c]="$(run_actor_bench c pingpong "$EXP_PP_CHK" "$WORK_DIR/bench_c" pingpong "$PP_ROUNDS")"
+RES[pingpong:rust]="$(run_actor_bench rust pingpong "$EXP_PP_CHK" "$WORK_DIR/bench_rust" pingpong "$PP_ROUNDS")"
+for l in "${LANGS[@]}"; do echo "  [$l] ${RES[pingpong:$l]}"; done
+
+echo ""
+echo "=== [2/5] Running ring (N=$RING_N, M=$RING_M, hops=$EXP_RING_CHK, median of $RUNS) ==="
+RES[ring:alien]="$(run_actor_bench alien ring "$EXP_RING_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- ring "$RING_N" "$RING_M")"
+RES[ring:go]="$(run_actor_bench go ring "$EXP_RING_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" ring "$RING_N" "$RING_M")"
+RES[ring:erl]="$(run_actor_bench erl ring "$EXP_RING_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra ring "$RING_N" "$RING_M")"
+RES[ring:c]="$(run_actor_bench c ring "$EXP_RING_CHK" "$WORK_DIR/bench_c" ring "$RING_N" "$RING_M")"
+RES[ring:rust]="$(run_actor_bench rust ring "$EXP_RING_CHK" "$WORK_DIR/bench_rust" ring "$RING_N" "$RING_M")"
+for l in "${LANGS[@]}"; do echo "  [$l] ${RES[ring:$l]}"; done
+
+echo ""
+echo "=== [3/5] Running fanout (N=$FANOUT_GREEN_N green / N=$FANOUT_OSTHREAD_N OS-thread, median of $RUNS) ==="
+RES[fanout:alien]="$(run_actor_bench alien fanout "$EXP_FANOUT_GREEN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- fanout "$FANOUT_GREEN_N")"
+RES[fanout:go]="$(run_actor_bench go fanout "$EXP_FANOUT_GREEN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" fanout "$FANOUT_GREEN_N")"
+RES[fanout:erl]="$(run_actor_bench erl fanout "$EXP_FANOUT_GREEN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra fanout "$FANOUT_GREEN_N")"
+RES[fanout:c]="$(run_actor_bench c fanout "$EXP_FANOUT_OS_CHK" "$WORK_DIR/bench_c" fanout "$FANOUT_OSTHREAD_N")"
+RES[fanout:rust]="$(run_actor_bench rust fanout "$EXP_FANOUT_OS_CHK" "$WORK_DIR/bench_rust" fanout "$FANOUT_OSTHREAD_N")"
+for l in "${LANGS[@]}"; do echo "  [$l] ${RES[fanout:$l]}"; done
+
+echo ""
+echo "=== [4/5] Running churn (N=$CHURN_N, batch=$CHURN_BATCH, median of $RUNS) ==="
+RES[churn:alien]="$(run_actor_bench alien churn "$EXP_CHURN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- churn "$CHURN_N" "$CHURN_BATCH")"
+RES[churn:go]="$(run_actor_bench go churn "$EXP_CHURN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" churn "$CHURN_N" "$CHURN_BATCH")"
+RES[churn:erl]="$(run_actor_bench erl churn "$EXP_CHURN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra churn "$CHURN_N" "$CHURN_BATCH")"
+RES[churn:c]="$(run_actor_bench c churn "$EXP_CHURN_CHK" "$WORK_DIR/bench_c" churn "$CHURN_N" "$CHURN_BATCH")"
+RES[churn:rust]="$(run_actor_bench rust churn "$EXP_CHURN_CHK" "$WORK_DIR/bench_rust" churn "$CHURN_N" "$CHURN_BATCH")"
+for l in "${LANGS[@]}"; do echo "  [$l] ${RES[churn:$l]}"; done
+
+echo ""
+echo "=== [5/5] Running http_ka (${HTTP_CLIENTS} clients x ${HTTP_REQS} reqs = $((HTTP_CLIENTS*HTTP_REQS)) reqs, median of $RUNS) ==="
+RES[http_ka:alien]="$(run_http_bench alien env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- http_server 0)"
+RES[http_ka:go]="$(run_http_bench go env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" http_server 0)"
+RES[http_ka:erl]="$(run_http_bench erl erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra http_server 0)"
+RES[http_ka:c]="$(run_http_bench c "$WORK_DIR/bench_c" http_server 0)"
+RES[http_ka:rust]="$(run_http_bench rust "$WORK_DIR/bench_rust" http_server 0)"
+for l in "${LANGS[@]}"; do echo "  [$l] ${RES[http_ka:$l]}"; done
+
+# Helper for floating-point division via awk
+fdiv() {
+  awk -v a="$1" -v b="$2" 'BEGIN { if (b == 0) printf "0.00"; else printf "%.2f", a / b }'
+}
+
+# JSON string escaper
+jesc() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# Write structured JSON results to OUT_JSON
+{
+  echo "{"
+  echo "  \"meta\": {"
+  echo "    \"timestamp_utc\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\","
+  echo "    \"alien_commit\": \"$(jesc "$ALIEN_GIT")\","
+  echo "    \"workers\": $WORKERS,"
+  echo "    \"runs_per_cell\": $RUNS,"
+  echo "    \"host_cpus\": \"$(jesc "$CPU_COUNT")\","
+  echo "    \"versions\": {"
+  echo "      \"alien\": \"Alien ACR ($ALIEN_GIT, --acr -O2)\","
+  echo "      \"go\": \"$(jesc "$GO_VER")\","
+  echo "      \"erlang\": \"$(jesc "$ERL_VER")\","
+  echo "      \"c\": \"$(jesc "$GCC_VER")\","
+  echo "      \"rust\": \"$(jesc "$RUST_VER")\""
+  echo "    },"
+  echo "    \"checksum_parity_verified\": true"
+  echo "  },"
+  echo "  \"workloads\": {"
+
+  # pingpong
+  echo "    \"pingpong\": {"
+  echo "      \"params\": {\"rounds\": $PP_ROUNDS, \"hops\": $((PP_ROUNDS*2)), \"expected_checksum\": $EXP_PP_CHK},"
+  echo "      \"results\": {"
+  for idx in "${!LANGS[@]}"; do
+    l="${LANGS[$idx]}"
+    line="${RES[pingpong:$l]}"
+    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+    echo "        \"$l\": {\"ns_per_hop\": $(get_kv "$line" ns_per_hop), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"elapsed_ns\": $(get_kv "$line" elapsed_ns), \"vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+  done
+  echo "      }"
+  echo "    },"
+
+  # ring
+  echo "    \"ring\": {"
+  echo "      \"params\": {\"n\": $RING_N, \"m\": $RING_M, \"hops\": $EXP_RING_CHK, \"expected_checksum\": $EXP_RING_CHK},"
+  echo "      \"results\": {"
+  for idx in "${!LANGS[@]}"; do
+    l="${LANGS[$idx]}"
+    line="${RES[ring:$l]}"
+    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+    echo "        \"$l\": {\"ns_per_hop\": $(get_kv "$line" ns_per_hop), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"total_ms\": $(get_kv "$line" total_ms), \"elapsed_ns\": $(get_kv "$line" elapsed_ns), \"vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+  done
+  echo "      }"
+  echo "    },"
+
+  # fanout
+  echo "    \"fanout\": {"
+  echo "      \"params\": {\"green_n\": $FANOUT_GREEN_N, \"os_thread_n\": $FANOUT_OSTHREAD_N, \"expected_green_checksum\": $EXP_FANOUT_GREEN_CHK, \"expected_os_checksum\": $EXP_FANOUT_OS_CHK},"
+  echo "      \"results\": {"
+  for idx in "${!LANGS[@]}"; do
+    l="${LANGS[$idx]}"
+    line="${RES[fanout:$l]}"
+    n_val="$(get_kv "$line" n)"
+    rss_val="$(get_kv "$line" vmhwm_kb)"
+    kb_per="$(fdiv "$rss_val" "$n_val")"
+    os_lim="false"
+    if [ "$l" = "c" ] || [ "$l" = "rust" ]; then os_lim="true"; fi
+    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+    echo "        \"$l\": {\"n\": $n_val, \"os_thread_limit\": $os_lim, \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"elapsed_ns\": $(get_kv "$line" elapsed_ns), \"vmhwm_kb\": $rss_val, \"kb_per_actor\": $kb_per, \"checksum\": $(get_kv "$line" checksum)}$comma"
+  done
+  echo "      }"
+  echo "    },"
+
+  # churn
+  echo "    \"churn\": {"
+  echo "      \"params\": {\"n\": $CHURN_N, \"batch\": $CHURN_BATCH, \"expected_checksum\": $EXP_CHURN_CHK},"
+  echo "      \"results\": {"
+  for idx in "${!LANGS[@]}"; do
+    l="${LANGS[$idx]}"
+    line="${RES[churn:$l]}"
+    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+    echo "        \"$l\": {\"us_per_actor\": $(get_kv "$line" us_per_actor), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"elapsed_ns\": $(get_kv "$line" elapsed_ns), \"vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+  done
+  echo "      }"
+  echo "    },"
+
+  # http_ka
+  echo "    \"http_ka\": {"
+  echo "      \"params\": {\"clients\": $HTTP_CLIENTS, \"reqs_per_client\": $HTTP_REQS, \"total_reqs\": $((HTTP_CLIENTS*HTTP_REQS)), \"expected_checksum\": $EXP_HTTP_CHK},"
+  echo "      \"results\": {"
+  for idx in "${!LANGS[@]}"; do
+    l="${LANGS[$idx]}"
+    line="${RES[http_ka:$l]}"
+    comma=","; [ "$idx" -eq "$((${#LANGS[@]}-1))" ] && comma=""
+    echo "        \"$l\": {\"req_per_sec\": $(get_kv "$line" req_per_sec), \"p50_us\": $(get_kv "$line" p50_us), \"p99_us\": $(get_kv "$line" p99_us), \"max_us\": $(get_kv "$line" max_us), \"elapsed_ms\": $(get_kv "$line" elapsed_ms), \"server_vmhwm_kb\": $(get_kv "$line" vmhwm_kb), \"checksum\": $(get_kv "$line" checksum)}$comma"
+  done
+  echo "      }"
+  echo "    }"
+  echo "  }"
+  echo "}"
+} > "$OUT_JSON"
+
+echo ""
+echo "================================================================================"
+echo "  5-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (median of $RUNS, W=$WORKERS)"
+echo "  All checksums verified bit-for-bit identical across all runs!"
+echo "================================================================================"
+echo ""
+echo "| Workload | Metric | Alien ACR | Go ($GO_VER) | Erlang ($ERL_VER) | C (pthreads/epoll) | Rust (std) |"
+echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+
+# Row 1: pingpong
+printf "| \`pingpong\` (%d rounds / 200k hops) | ns/hop (wall ms) |" "$PP_ROUNDS"
+for l in "${LANGS[@]}"; do
+  line="${RES[pingpong:$l]}"
+  printf " %s (%s ms) |" "$(get_kv "$line" ns_per_hop)" "$(get_kv "$line" elapsed_ms)"
+done
+echo ""
+
+# Row 2: ring
+printf "| \`ring\` (N=%d, M=%d / 100k hops) | ns/hop (wall ms) |" "$RING_N" "$RING_M"
+for l in "${LANGS[@]}"; do
+  line="${RES[ring:$l]}"
+  printf " %s (%s ms) |" "$(get_kv "$line" ns_per_hop)" "$(get_kv "$line" elapsed_ms)"
+done
+echo ""
+
+# Row 3: fanout wall + RSS
+printf "| \`fanout\` (barrier live + sum 1..N) | wall ms / VmHWM (KB/actor) |"
+for l in "${LANGS[@]}"; do
+  line="${RES[fanout:$l]}"
+  n_val="$(get_kv "$line" n)"
+  rss_val="$(get_kv "$line" vmhwm_kb)"
+  kb_per="$(fdiv "$rss_val" "$n_val")"
+  if [ "$l" = "c" ] || [ "$l" = "rust" ]; then
+    printf " %s ms / %s KB (%s KB/act, N=%s OS-limit) |" "$(get_kv "$line" elapsed_ms)" "$rss_val" "$kb_per" "$n_val"
+  else
+    printf " %s ms / %s KB (%s KB/act, N=%s) |" "$(get_kv "$line" elapsed_ms)" "$rss_val" "$kb_per" "$n_val"
+  fi
+done
+echo ""
+
+# Row 4: churn
+printf "| \`churn\` (N=%d, batch=%d) | us/actor (wall ms) |" "$CHURN_N" "$CHURN_BATCH"
+for l in "${LANGS[@]}"; do
+  line="${RES[churn:$l]}"
+  printf " %s (%s ms) |" "$(get_kv "$line" us_per_actor)" "$(get_kv "$line" elapsed_ms)"
+done
+echo ""
+
+# Row 5: http_ka
+printf "| \`http_ka\` (%dx%d = %d reqs) | req/s (p50 / p99 us) |" "$HTTP_CLIENTS" "$HTTP_REQS" "$((HTTP_CLIENTS*HTTP_REQS))"
+for l in "${LANGS[@]}"; do
+  line="${RES[http_ka:$l]}"
+  printf " %s (%s / %s us) |" "$(get_kv "$line" req_per_sec)" "$(get_kv "$line" p50_us)" "$(get_kv "$line" p99_us)"
+done
+echo ""
+
+echo ""
+echo "Saved structured JSON results to: $OUT_JSON"

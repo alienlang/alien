@@ -118,14 +118,40 @@
             (cons (vec new-pid (at ent 1) (at ent 2) (at ent 3)) acc))
           (sup-replace-child (cdr children) dead-pid new-pid (cons ent acc))))))
 
-  ;; Unlink and forcefully terminate all remaining supervised children.
-  (def- (sup-kill-all e) ((children (list (ChildEntry e)))) -> bool !actors
+  ;; Monitor, unlink, and send untrappable 'kill to every child in children order before awaiting exits.
+  (def- (sup-send-kills e) ((children (list (ChildEntry e)))) -> bool !actors
     (if (null children)
       t
       (let ((cpid (at (car children) 0)))
+        (monitor cpid)
         (unlink cpid)
         (exit-actor cpid 'kill)
-        (sup-kill-all (cdr children)))))
+        (sup-send-kills (cdr children)))))
+
+  ;; Block until a 'down notice arrives for cpid, re-sending 'kill every 5s until it terminates.
+  (def- sup-await-down ((cpid pid)) -> bool !actors
+    (let ((done (recv-match
+                  ((list 'down p _) :when (equal p cpid) t)
+                  ((:after 5000) nil))))
+      (if done
+        t
+        (progn
+          (exit-actor cpid 'kill)
+          (sup-await-down cpid)))))
+
+  ;; Wait for every child in children to deliver its 'down notice.
+  (def- (sup-await-all e) ((children (list (ChildEntry e)))) -> bool !actors
+    (if (null children)
+      t
+      (progn
+        (sup-await-down (at (car children) 0))
+        (sup-await-all (cdr children)))))
+
+  ;; Monitor, unlink, and send untrappable 'kill to all children first, then await every 'down
+  ;; notice so old children are dead before replacements spawn or stop confirmation is sent.
+  (def- (sup-kill-all e) ((children (list (ChildEntry e)))) -> bool !actors
+    (sup-send-kills children)
+    (sup-await-all children))
 
   ;; Split children around target-pid into #(prefix entry suffix) preserving spec order, or nil if absent.
   (def- (sup-split-at e) ((children (list (ChildEntry e))) (target-pid pid) (prefix-rev (list (ChildEntry e)))) -> (? (ChildSplit e))
@@ -160,6 +186,13 @@
         ((eq msg 'stop)
          (sup-kill-all (reverse children))
          (send parent (list 'sup-stopped (self)))
+         'stopped)
+        ((and (pairp msg) (eq (car msg) 'stop) (pairp (cdr msg)))
+         (sup-kill-all (reverse children))
+         (let ((reply-to (nth 1 msg)))
+           (if (pidp reply-to)
+             (send reply-to (list 'sup-stopped (self)))
+             (send parent (list 'sup-stopped (self)))))
          'stopped)
         ((and (pairp msg) (eq (car msg) 'which-children) (pairp (cdr msg)))
          (let ((reply-to (nth 1 msg)))

@@ -126296,14 +126296,79 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
     ((nth 1 (car (car pcls))) t)
     (t (xa-mac-recv-has-guard-p (cdr pcls)))))
 
-;; Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
-;; incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
-(def xa-mac-recv-clauses-loop (rcls rsyms any-g allow-adt stbl gid acc)
+;; Returns list of pattern variable symbols for a `recv-match` pattern.
+(def xa-mac-recv-pvars (pat allow-adt stbl)
+  (xa-mac-strs-to-syms
+    (reverse (xa-mac-avl-vals-stk
+      (list (xa-mac-pat-flat-vars-loop (list pat) allow-adt stbl nil)) nil))
+    nil))
+
+;; Generates gensym capture temporaries for each pattern variable.
+(def xa-mac-recv-gen-caps (pvars gid acc)
+  (if (null pvars)
+    (cons (reverse acc) gid)
+    (let* ((g (xa-mac-gensym gid)))
+      (xa-mac-recv-gen-caps (cdr pvars) (cdr g) (cons (car g) acc)))))
+
+;; Builds `__xa_setq` capture chain copying pattern variables into their capture temps.
+(def xa-mac-recv-cap-setqs (pvars caps acc)
+  (if (null pvars)
+    (reverse acc)
+    (xa-mac-recv-cap-setqs (cdr pvars) (cdr caps)
+      (cons (list '__xa_setq (car caps) (car pvars)) acc))))
+
+;; Accumulates `(cap nil)` let-bindings for capture temporaries.
+(def xa-mac-recv-acc-capbnds (caps acc)
+  (if (null caps)
+    acc
+    (xa-mac-recv-acc-capbnds (cdr caps) (cons (list (car caps) nil) acc))))
+
+;; Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings.
+(def xa-mac-recv-zip-bnds (pvars caps acc)
+  (if (null pvars)
+    (reverse acc)
+    (xa-mac-recv-zip-bnds (cdr pvars) (cdr caps)
+      (cons (list (car pvars) (car caps)) acc))))
+
+;; Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries.
+(def xa-mac-recv-rebind-body (pvars caps bexpr)
+  (if (null pvars) bexpr
+    (list 'let (xa-mac-recv-zip-bnds pvars caps nil) bexpr)))
+
+;; Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`.
+(def xa-mac-recv-build-dispatch-loop (rdinfo armsym acc)
+  (if (null rdinfo)
+    acc
+    (let* ((entry (car rdinfo))
+           (aidx (car entry))
+           (pvars (nth 1 entry))
+           (caps (nth 2 entry))
+           (bexpr (nth 3 entry))
+           (rbody (xa-mac-recv-rebind-body pvars caps bexpr)))
+      (xa-mac-recv-build-dispatch-loop (cdr rdinfo) armsym
+        (list 'if (list '__xa_b_eq armsym aidx) rbody acc)))))
+
+;; Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+;; When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
+(def xa-mac-recv-build-dispatch (dinfo armsym has-fb fallback)
+  (if (null dinfo)
+    fallback
+    (let ((rd (reverse dinfo)))
+      (if has-fb
+        (xa-mac-recv-build-dispatch-loop rd armsym fallback)
+        (let* ((last-e (car rd))
+               (last-body (xa-mac-recv-rebind-body (nth 1 last-e) (nth 2 last-e) (nth 3 last-e))))
+          (xa-mac-recv-build-dispatch-loop (cdr rd) armsym last-body))))))
+
+;; Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+;; then clause bodies execute in tail position after the loop via dispatch on the arm index.
+(def xa-mac-recv-clauses-loop (rcls rsyms any-g allow-adt stbl gid acc aidx dacc capbnds)
   (if (null rcls)
-    (cond
-      ((null acc) (cons nil gid))
-      ((null (cdr acc)) (cons (car acc) gid))
-      (t (cons (cons 'or acc) gid)))
+    (let ((mexpr (cond
+                   ((null acc) nil)
+                   ((null (cdr acc)) (car acc))
+                   (t (cons 'or acc)))))
+      (list mexpr gid (reverse dacc) (reverse capbnds)))
     (let* ((mgsym (nth 0 rsyms))
            (qsym (nth 1 rsyms))
            (sksym (nth 2 rsyms))
@@ -126322,20 +126387,28 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
            (_dup (xa-mac-pat-dup-loop (list pat) nil nil allow-adt stbl 1 0 0))
            (_orok (xa-mac-check-or-vars-pat pat allow-adt stbl))
            (bexpr0 (xa-mac-mk-progn rbody))
-           (act (list 'progn
-                  (list 'if (list 'and (list '__xa_b_not fromqsym) q0oksym)
-                    (list '__xa_recv_stash_put q0sym)
-                    (xa-mac-recv-stash-expr qsym sksym))
-                  (list '__xa_setq rssym bexpr0)
-                  (list '__xa_setq dnsym t)
-                  t))
-           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 rsyms gid) (cons rguard0 gid)))
+           (pvars (xa-mac-recv-pvars pat allow-adt stbl))
+           (gc (xa-mac-recv-gen-caps pvars gid nil))
+           (caps (car gc))
+           (gid1 (cdr gc))
+           (cap-setqs (xa-mac-recv-cap-setqs pvars caps nil))
+           (act (cons 'progn
+                  (cons (list 'if (list 'and (list '__xa_b_not fromqsym) q0oksym)
+                          (list '__xa_recv_stash_put q0sym)
+                          (xa-mac-recv-stash-expr qsym sksym))
+                    (xa-append-fast cap-setqs
+                      (list (list '__xa_setq rssym aidx)
+                            (list '__xa_setq dnsym t)
+                            t)))))
+           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 rsyms gid1) (cons rguard0 gid1)))
            (mr (xa-mac-match-clause-one pat hasg (car gw) act mgsym allow-adt stbl (cdr gw) nil))
-           (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr))))
-      (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc)))))
+           (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr)))
+           (dentry (list aidx pvars caps bexpr0))
+           (new-capbnds (xa-mac-recv-acc-capbnds caps capbnds)))
+      (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc) (+ aidx 1) (cons dentry dacc) new-capbnds))))
 
-;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
-;; envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+;; position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 (def xa-mac-expand-recv-match (rws stbl gid)
   (let* ((sp (xa-mac-recv-split-after rws nil))
          (pcls (car sp))
@@ -126370,16 +126443,20 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
          (g12 (xa-mac-gensym (cdr g11)))
          (mesym (car g12))
          (rsyms (list mgsym qsym sksym rssym dnsym stlsym q0sym q0oksym fromqsym mesym))
-         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil))
+         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil 1 nil nil))
          (match-expr (car cr))
-         (gid-f (cdr cr))
+         (gid-f (nth 1 cr))
+         (dispatch-info (nth 2 cr))
+         (capture-bnds (nth 3 cr))
          (ams (if hasafter (car aspec) nil))
          (abody (if hasafter (xa-mac-mk-progn (cdr aspec)) nil))
+         (after-fallback (if hasafter abody nil))
+         (dispatch (xa-mac-recv-build-dispatch dispatch-info rssym hasafter after-fallback))
          (to-act (list 'progn
                    (list '__xa_recv_stash_put
                      (list 'if q0oksym q0sym
                        (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym))))
-                   (list '__xa_setq rssym abody)
+                   (list '__xa_setq rssym 0)
                    (list '__xa_setq hvsym nil)
                    (list '__xa_setq dnsym t)))
          (pop-or-wait
@@ -126419,19 +126496,21 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                    (list dlsym (list '__xa_recv_deadline ams))
                    (list q0sym (list '__xa_recv_stash_take)))
                  (list 'let
-                   (list
-                     (list qsym q0sym)
-                     (list q0oksym t)
-                     (list fromqsym nil)
-                     (list sksym nil)
-                     (list dnsym nil)
-                     (list rssym nil)
-                     (list hvsym nil)
-                     (list mgsym nil)
-                     (list mesym nil)
-                     (list stlsym nil))
+                   (xa-append-fast
+                     (list
+                       (list qsym q0sym)
+                       (list q0oksym t)
+                       (list fromqsym nil)
+                       (list sksym nil)
+                       (list dnsym nil)
+                       (list rssym nil)
+                       (list hvsym nil)
+                       (list mgsym nil)
+                       (list mesym nil)
+                       (list stlsym nil))
+                     capture-bnds)
                    wloop
-                   rssym)))
+                   dispatch)))
          (_chk (xa-mac-sbx-chk form stbl)))
     (cons form gid-f)))
 
@@ -167078,11 +167157,15 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                   (set! pooled 1))))
             (call-void "rt_spin_unlock" w)))
         (if (== pooled 0)
-          (progn
-            (if (!= saved_ns 0) (sys-void munmap saved_ns 65536))
-            (if (!= saved_rb 0) (sys-void munmap saved_rb 4096))
-            (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
-            (if (!= atc 0) (sys-void munmap atc 131072))))
+          (if (and (!= sb 0) (> ssz 0) (== atc (+ sb ssz))
+                   (== saved_ns (+ atc 131072)) (== saved_rb (+ atc 196608)))
+            ;; Fresh ACR actors colocate stack, TC, nursery, and remset in one mapping.
+            (sys-void munmap sb (+ ssz 200704))
+            (progn
+              (if (!= saved_ns 0) (sys-void munmap saved_ns 65536))
+              (if (!= saved_rb 0) (sys-void munmap saved_rb 4096))
+              (if (and (!= sb 0) (> ssz 0)) (sys-void munmap sb ssz))
+              (if (!= atc 0) (sys-void munmap atc 131072)))))
         (call-void "rt_acr_tbl_unlink" act)
         (let ((mlk i64 (+ act 64))
               (mons i64 0)
@@ -167205,7 +167288,7 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
             ;; Brief adaptive spin (W=1 too: native main is its own thread) before committing to futex_wait.
             (if (== act 0)
               (let ((sp i64 0))
-                (while (< sp 4096)
+                (while (< sp 512)
                   (if (!= (load-acq i64 (i64->ptr w) 8) 0) (break))
                   (if (== (and sp 63) 63)
                     (progn
@@ -167966,55 +168049,11 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                           (call-void "rt_spin_unlock" pw)
                           (if (!= tc 0) (break)))))
                     (set! pk (+ pk 1)))))
-              (if (!= tc 0)
+              (if (== tc 0)
                 (progn
-                  (store i64 (i64->ptr (+ tc 122944)) 0 0)
-                  (store i64 (i64->ptr (+ tc 122952)) 0 0)
-                  (store i64 (i64->ptr (+ tc 122960)) 0 0)
-                  (store i64 (i64->ptr (+ tc 122968)) 0 0)
-                  (store i64 (i64->ptr (+ tc 122976)) 0 0)
-                  (if (== ns0 0)
-                    (progn
-                      (set! ns0 (sys mmap 0 65536 3 34 -1 0))
-                      (if (or (<= ns0 0) (u> ns0 -4096))
-                        (progn
-                          (if (!= rb0 0) (sys-void munmap rb0 4096))
-                          (sys-void munmap tc 131072)
-                          (sys-void munmap stk stk_bytes)
-                          (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                          (call-void "rt_w2p_msg_free" amsg)
-                          (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
-                          (ret (nil))))))
-                  (if (== rb0 0)
-                    (progn
-                      (set! rb0 (sys mmap 0 4096 3 34 -1 0))
-                      (if (or (<= rb0 0) (u> rb0 -4096))
-                        (progn
-                          (sys-void munmap ns0 65536)
-                          (sys-void munmap tc 131072)
-                          (sys-void munmap stk stk_bytes)
-                          (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
-                          (call-void "rt_w2p_msg_free" amsg)
-                          (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
-                          (ret (nil))))))
-                  (let ((tp ptr (i64->ptr tc)))
-                    (store i64 tp 0 tc)
-                    (store i64 tp 8 raw_pid)
-                    (store i64 tp 16 ns0)
-                    (store i64 tp 24 (+ ns0 65536))
-                    (store i64 tp 32 65536)
-                    (store i64 tp 80 65536)
-                    (store i64 tp 120 rb0)
-                    (store i64 tp 136 512)
-                    (store val tp 232 (nil))
-                    (store val tp 240 (nil))
-                    (store val tp 248 (nil))
-                    (store val tp 256 (nil))
-                    (store i64 tp 272 1)
-                    (store i64 tp 504 (+ stk guard_off))
-                    (store val tp 65480 (nil))))
-                (progn
-                  (set! stk (sys mmap 0 stk_bytes 3 34 -1 0))
+                  ;; One mapping cuts cold spawn/reap from four mmap/munmap pairs to one.
+                  ;; The guarded stack grows down; TC, nursery, and remset follow its high end.
+                  (set! stk (sys mmap 0 (+ stk_bytes 200704) 3 34 -1 0))
                   (if (or (<= stk 0) (u> stk -4096))
                     (progn
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
@@ -168023,19 +168062,60 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                       (ret (nil))))
                   (if (< (sys mprotect stk 4096 0) 0)
                     (progn
-                      (sys-void munmap stk stk_bytes)
+                      (sys-void munmap stk (+ stk_bytes 200704))
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
                       (ret (nil))))
-                  (set! tc (call "rt_w2p_alloc_thread_tc" lid 1 65536 (+ stk guard_off) 0 0 0))
-                  (if (== tc 0)
+                  (set! tc (+ stk stk_bytes))
+                  (set! ns0 (+ tc 131072))
+                  (set! rb0 (+ tc 196608))))
+              ;; A pooled actor that grew either region may return without the standard retained mapping.
+              (if (== ns0 0)
+                (progn
+                  (set! ns0 (sys mmap 0 65536 3 34 -1 0))
+                  (if (or (<= ns0 0) (u> ns0 -4096))
                     (progn
+                      (if (!= rb0 0) (sys-void munmap rb0 4096))
+                      (sys-void munmap tc 131072)
                       (sys-void munmap stk stk_bytes)
                       (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
                       (call-void "rt_w2p_msg_free" amsg)
                       (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
                       (ret (nil))))))
+              (if (== rb0 0)
+                (progn
+                  (set! rb0 (sys mmap 0 4096 3 34 -1 0))
+                  (if (or (<= rb0 0) (u> rb0 -4096))
+                    (progn
+                      (sys-void munmap ns0 65536)
+                      (sys-void munmap tc 131072)
+                      (sys-void munmap stk stk_bytes)
+                      (xadd i64 (i64->ptr (sym-addr "acr_live_actors")) 0 -1)
+                      (call-void "rt_w2p_msg_free" amsg)
+                      (call-void "rt_fatal_str" (data "acr_d_msg_spawn_err"))
+                      (ret (nil))))))
+              (store i64 (i64->ptr (+ tc 122944)) 0 0)
+              (store i64 (i64->ptr (+ tc 122952)) 0 0)
+              (store i64 (i64->ptr (+ tc 122960)) 0 0)
+              (store i64 (i64->ptr (+ tc 122968)) 0 0)
+              (store i64 (i64->ptr (+ tc 122976)) 0 0)
+              (let ((tp ptr (i64->ptr tc)))
+                (store i64 tp 0 tc)
+                (store i64 tp 8 raw_pid)
+                (store i64 tp 16 ns0)
+                (store i64 tp 24 (+ ns0 65536))
+                (store i64 tp 32 65536)
+                (store i64 tp 80 65536)
+                (store i64 tp 120 rb0)
+                (store i64 tp 136 512)
+                (store val tp 232 (nil))
+                (store val tp 240 (nil))
+                (store val tp 248 (nil))
+                (store val tp 256 (nil))
+                (store i64 tp 272 1)
+                (store i64 tp 504 (+ stk guard_off))
+                (store val tp 65480 (nil)))
               (let-mv ((c_fn val) (cap_b i64) (cap_bump i64) (cap_e i64)) (call "rt_w2p_copy_capture" fn_keep tc)
                 (if (< cap_b 0)
                   (progn
@@ -176272,7 +176352,70 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
   (xa-acr-verify-post-ra-cfg-a64-opts fn-name ir-list nil))
 
 ;;; ============================================================================
-;;; 4. User AArch64 Codegen with Post-RA Preemption CFG Verification
+;;; 4. AArch64 Green-Stack Frame Accounting (Guard Margin)
+;;; ============================================================================
+
+;; Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
+(def- xa-acr-a64-int-p (v)
+  (and (numberp v) (not (f64p v))))
+
+;; Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+;; stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+;; or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+(def- xa-acr-a64-frame-bytes (ir-list acc)
+  (if (null ir-list)
+    acc
+    (let* ((ins (car ir-list))
+           (op (if (pairp ins) (car ins) nil))
+           (add (cond
+                  ;; stp-pre Rt Rt2 31 imm: pre-indexed store pair; exact signed imm7 in [-64, 63] scaled by 8.
+                  ((and (eq op 'stp-pre) (equal (nth 3 ins) 31))
+                   (let ((imm (nth 4 ins)))
+                     (cond
+                       ((or (not (xa-acr-a64-int-p imm)) (< imm -64) (> imm 63))
+                        (error "acr-compile-a64: malformed stp-pre sp immediate"))
+                       ((< imm 0) (* (- 0 imm) 8))
+                       (t 0))))
+                  ;; sub-i 31 rn imm: exact 12-bit unsigned immediate subtract into sp.
+                  ((and (eq op 'sub-i) (equal (nth 1 ins) 31))
+                   (let ((imm (nth 3 ins)))
+                     (if (or (not (equal (nth 2 ins) 31)) (not (xa-acr-a64-int-p imm)) (< imm 0) (> imm 4095))
+                       (error "acr-compile-a64: malformed sub-i sp immediate")
+                       imm)))
+                  ;; sub-i12 31 rn page: exact 12-bit unsigned page immediate (page * 4096) subtract into sp.
+                  ((and (eq op 'sub-i12) (equal (nth 1 ins) 31))
+                   (let ((pg (nth 3 ins)))
+                     (if (or (not (equal (nth 2 ins) 31)) (not (xa-acr-a64-int-p pg)) (< pg 0) (> pg 4095))
+                       (error "acr-compile-a64: malformed sub-i12 sp immediate")
+                       (* pg 4096))))
+                  ;; Fail closed on any register-based or dynamic SP write whose bound cannot be statically proven.
+                  ((and (or (eq op 'sub-ext) (eq op 'add-ext) (eq op 'sub-r) (eq op 'subs-i) (eq op 'subs-i12))
+                        (equal (nth 1 ins) 31))
+                   (error (cat "acr-compile-a64: unresolvable dynamic sp update: " (str op))))
+                  (t 0)))
+           (next (+ acc add)))
+      (if (> next 1073741824)
+        (error "acr-compile-a64: frame stack claim exceeds 1 GiB limit")
+        (xa-acr-a64-frame-bytes (cdr ir-list) next)))))
+
+;; Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
+(def- xa-acr-a64-max-frame (mf ir-list)
+  (let ((fb (xa-acr-a64-frame-bytes ir-list 16)))
+    (if (> fb mf) fb mf)))
+
+;; Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+;; when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+(def- xa-acr-a64-patch-max-frame (xs mf acc)
+  (cond
+    ((null xs) (error "acr-compile-a64: acr_max_frame missing from the ACR runtime .data"))
+    ((and (pairp (car xs)) (equal (car (car xs)) 0) (equal (nth 1 (car xs)) "acr_max_frame"))
+     (if (and (pairp (cdr xs)) (pairp (car (cdr xs))) (equal (car (car (cdr xs))) 46))
+       (xa-append-fast (reverse acc) (cons (car xs) (cons (list 46 mf) (cdr (cdr xs)))))
+       (error "acr-compile-a64: acr_max_frame is not followed by a quad")))
+    (t (xa-acr-a64-patch-max-frame (cdr xs) mf (cons (car xs) acc)))))
+
+;;; ============================================================================
+;;; 5. User AArch64 Codegen with Post-RA Preemption CFG Verification
 ;;; ============================================================================
 
 ;; Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
@@ -176300,10 +176443,10 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
         (error (cat "acr-compile-a64: post-RA AArch64 CFG verification failed in " fname))))))
 
 ;; Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
-;; verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
-(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst)
+;; verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
+(def- xa-acr-a64-compile-user-loop (funcs fn-lbl-map data-map cmod preempt-p target sst mf)
   (if (null funcs)
-    (cons (xa-be-a64-stream-finish-chunk sst) cmod)
+    (list (xa-be-a64-stream-finish-chunk sst) cmod mf)
     (let* ((afn (car funcs))
            (fname (xa-air-fn-name afn))
            (old-data (xa-cmod-xcmdata cmod))
@@ -176319,15 +176462,16 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
           (xa-acr-a64-verify-user-ir fname ir-list jtbl-map preempt-p)
           (xa-acr-a64-compile-user-loop (cdr funcs) fn-lbl-map data-map
             (xa-be-a64-cmod-reset-code new-cmod) preempt-p target
-            (xa-be-a64-stream-add-fn-ir ir-list 0 sst)))))))
+            (xa-be-a64-stream-add-fn-ir ir-list 0 sst)
+            (xa-acr-a64-max-frame mf ir-list)))))))
 
-;; Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
-(def- xa-acr-a64-compile-user-chunks (funcs fn-lbl-map data-map cmod preempt-p target)
+;; Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
+(def- xa-acr-a64-compile-user-chunks (funcs fn-lbl-map data-map cmod preempt-p target mf)
   (if (null funcs)
-    (cons nil cmod)
+    (list nil cmod mf)
     (let ((r (xa-acr-a64-compile-user-loop funcs fn-lbl-map data-map cmod preempt-p target
-               (xa-be-a64-stream-new 0 nil))))
-      (cons (list (car r)) (cdr r)))))
+               (xa-be-a64-stream-new 0 nil) mf)))
+      (list (list (nth 0 r)) (nth 1 r) (nth 2 r)))))
 
 ;;; ============================================================================
 ;;; 5. Full AArch64 ACR Compilation Pipeline (Trusted Bundled Manifest Only)
@@ -176386,12 +176530,14 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                       (f-sp (xa-air-split-top-fn user-lfuncs top-fn (xa-cmod-xcmfuns cmod0p) nil nil))
                       (ra-tgt (xa-air-ra-target-a64))
                       ;; Compile user functions + top-init functions with post-RA AArch64 CFG checks.
-                      (u-pr (xa-acr-a64-compile-user-chunks (car f-sp) fn-lbl-map data-map cmod0p preempt-p ra-tgt))
-                      (u-chunks (car u-pr))
-                      (cmod0c1 (cdr u-pr))
-                      (t-pr (xa-acr-a64-compile-user-chunks (cdr f-sp) fn-lbl-map data-map cmod0c1 preempt-p ra-tgt))
-                      (top-chunks (car t-pr))
-                      (cmod0c (cdr t-pr))
+                      (u-pr (xa-acr-a64-compile-user-chunks (car f-sp) fn-lbl-map data-map cmod0p preempt-p ra-tgt 0))
+                      (u-chunks (nth 0 u-pr))
+                      (cmod0c1 (nth 1 u-pr))
+                      (t-pr (xa-acr-a64-compile-user-chunks (cdr f-sp) fn-lbl-map data-map cmod0c1 preempt-p ra-tgt (nth 2 u-pr)))
+                      (top-chunks (nth 0 t-pr))
+                      (cmod0c (nth 1 t-pr))
+                      ;; The green-stack guard margin covers the largest compiled user frame.
+                      (mf (nth 2 t-pr))
                       ;; Tree-shake stock AArch64 runtime from merged user + optional ACR + ASM refs.
                       (bclo-tbl (xa-air-rt-bclo-table))
                       (bclo-refs2 (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs opt-lmod cmod0c)))
@@ -176441,10 +176587,11 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                               (cons asm-chunk
                                 (xa-append-fast u-chunks (cons init-chunk top-chunks)))))))
                       ;; Convert ACR static .data and user .data to AArch64 data forms and link ELF64.
+                      ;; Patch acr_max_frame unconditionally (fails closed if runtime .data is missing or malformed).
                       (rt-data (xa-be-a64-rt-data-for-opts bclo-refs-f nil))
-                      (acr-data (if (null data-norm)
-                                  nil
-                                  (cons (list 'align8) (xa-be-a64-x86data-to-a64-loop data-norm nil))))
+                      (acr-data (cons (list 'align8)
+                                  (xa-be-a64-x86data-to-a64-loop
+                                    (xa-acr-a64-patch-max-frame data-norm mf nil) nil)))
                       (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
                       (data-forms (xa-append-fast rt-data (xa-append-fast acr-data udata))))
                  (xa-be-a64-par-merge-packed-opts code-chunks data-forms 0 nil))))))))))
@@ -176516,6 +176663,68 @@ PV A65 $57:u9GZl1yYv5mblNGd6ACclVmcgYWYpxWZkBSQMlURO9lTPRURfN0TPtUSFBSY1RHal5Gdp
                               (list 'b "other_fn")))))
             (if (not (and (pairp p-ok) (car p-ok)))
               (error "acr-a64-selftest: positive CFG check failed")
-              (cat "acr-a64-selftest ok ("
-                   (str (xa-list-len opt-fns)) " aarch64 routines, "
-                   (str (xa-list-len (xa-acr-man-asm-roots man))) " asm roots, CFG verified)"))))))))
+              ;; Verify AArch64 green-stack frame guard accounting (positive + fail-closed negative cases).
+              (let* ((fg-ir (list (list 'lbl "xfn_fg") (list 'ldr-x 16 28 504)
+                                  (list 'cmp-sp 31 16) (list 'bcond "ls" "rt_sb_stack_err")
+                                  (list 'stp-pre 29 30 31 -2) (list 'mov-rr 29 31)
+                                  (list 'sub-i 31 31 4095) (list 'sub-i12 31 31 2)
+                                  (list 'bl "rt_acr_poll") (list 'ret)))
+                     (fb (xa-acr-a64-frame-bytes fg-ir 16))
+                     (expected-fb (+ 16 (+ 16 (+ 4095 8192))))
+                     (mf (xa-acr-a64-max-frame (xa-acr-a64-max-frame 0 fg-ir) (list (list 'ret))))
+                     (dn (xa-norm-insts (xa-acr-rt-data-ir)))
+                     (pd (xa-acr-a64-patch-max-frame dn 54321 nil))
+                     (miss (xa-try (lambda ()
+                             (xa-acr-a64-patch-max-frame (list (list 0 "acr_other") (list 46 0)) 1 nil))))
+                     (miss-nil (xa-try (lambda () (xa-acr-a64-patch-max-frame nil 1 nil))))
+                     (bad-q (xa-try (lambda ()
+                              (xa-acr-a64-patch-max-frame (list (list 0 "acr_max_frame") (list 0 "other")) 1 nil))))
+                     (bad-ext (xa-try (lambda ()
+                                (xa-acr-a64-frame-bytes (list (list 'sub-ext 31 31 16)) 16))))
+                     (bad-aext (xa-try (lambda ()
+                                 (xa-acr-a64-frame-bytes (list (list 'add-ext 31 31 16)) 16))))
+                     (bad-subr (xa-try (lambda ()
+                                 (xa-acr-a64-frame-bytes (list (list 'sub-r 31 31 16)) 16))))
+                     (bad-subsi (xa-try (lambda ()
+                                  (xa-acr-a64-frame-bytes (list (list 'subs-i 31 31 16)) 16))))
+                     (bad-subsi12 (xa-try (lambda ()
+                                    (xa-acr-a64-frame-bytes (list (list 'subs-i12 31 31 1)) 16))))
+                     (bad-flt (xa-try (lambda ()
+                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 0.5)) 16))))
+                     (bad-neg (xa-try (lambda ()
+                                (xa-acr-a64-frame-bytes (list (list 'sub-i 31 31 -16)) 16))))
+                     (bad-ovf (xa-try (lambda ()
+                                (xa-acr-a64-frame-bytes (list (list 'sub-i12 31 31 1)) 1073741824)))))
+                (cond
+                  ((not (equal fb expected-fb))
+                   (error (cat "acr-a64-selftest: frame bytes " (cat (str fb) (cat " != " (str expected-fb))))))
+                  ((not (equal mf expected-fb))
+                   (error (cat "acr-a64-selftest: max frame " (cat (str mf) (cat " != " (str expected-fb))))))
+                  ((not (xa-acr-c-quad-after-p pd "acr_max_frame" 54321))
+                   (error "acr-a64-selftest: acr_max_frame was not patched"))
+                  ((and (vecp miss) (eq (at miss 0) 'ok))
+                   (error "acr-a64-selftest: missing acr_max_frame label accepted"))
+                  ((and (vecp miss-nil) (eq (at miss-nil 0) 'ok))
+                   (error "acr-a64-selftest: nil .data accepted"))
+                  ((and (vecp bad-q) (eq (at bad-q 0) 'ok))
+                   (error "acr-a64-selftest: non-quad successor accepted"))
+                  ((and (vecp bad-ext) (eq (at bad-ext 0) 'ok))
+                   (error "acr-a64-selftest: dynamic sub-ext sp update accepted"))
+                  ((and (vecp bad-aext) (eq (at bad-aext 0) 'ok))
+                   (error "acr-a64-selftest: dynamic add-ext sp update accepted"))
+                  ((and (vecp bad-subr) (eq (at bad-subr 0) 'ok))
+                   (error "acr-a64-selftest: dynamic sub-r sp update accepted"))
+                  ((and (vecp bad-subsi) (eq (at bad-subsi 0) 'ok))
+                   (error "acr-a64-selftest: dynamic subs-i sp update accepted"))
+                  ((and (vecp bad-subsi12) (eq (at bad-subsi12 0) 'ok))
+                   (error "acr-a64-selftest: dynamic subs-i12 sp update accepted"))
+                  ((and (vecp bad-flt) (eq (at bad-flt 0) 'ok))
+                   (error "acr-a64-selftest: fractional f64 immediate accepted"))
+                  ((and (vecp bad-neg) (eq (at bad-neg 0) 'ok))
+                   (error "acr-a64-selftest: negative sub-i immediate accepted"))
+                  ((and (vecp bad-ovf) (eq (at bad-ovf 0) 'ok))
+                   (error "acr-a64-selftest: >1GiB frame overflow accepted"))
+                  (t
+                   (cat "acr-a64-selftest ok ("
+                        (str (xa-list-len opt-fns)) " aarch64 routines, "
+                        (str (xa-list-len (xa-acr-man-asm-roots man))) " asm roots, CFG + frame-guard verified)")))))))))))
