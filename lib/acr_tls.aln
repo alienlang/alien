@@ -55,17 +55,133 @@
     (and (fx= (len a) (len b)) (fx< (bytes-find-byte a 0 0) 0)
          (fx< (bytes-find-byte b 0 0) 0) (dns-equal-loop a b 0)))
 
-  ;; Check whether a byte string contains a colon, identifying an IPv6 literal conservatively.
+  ;; Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
+  (def- parse-ipv4-octet ((s str) (off i64) (end i64) (val i64) (digits i64)) -> (? (pair i64 i64))
+    (if (fx>= off end)
+      (if (fx> digits 0) (cons val off) nil)
+      (let ((c (byte s off)))
+        (cond
+          ((fx= c 46) (if (fx> digits 0) (cons val off) nil))
+          ((and (fx>= c 48) (fx<= c 57))
+           (if (or (fx>= digits 3) (and (fx> digits 0) (fx= val 0)))
+             nil
+             (let ((next (fx+ (fx* val 10) (fx- c 48))))
+               (if (fx> next 255) nil (parse-ipv4-octet s (fx+ off 1) end next (fx+ digits 1))))))
+          (t nil)))))
+
+  ;; Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4.
+  (def- parse-ipv4-bytes ((s str)) -> (? str)
+    (let* ((n (len s))
+           (o1 (parse-ipv4-octet s 0 n 0 0)))
+      (if (or (null o1) (fx>= (cdr o1) n) (not (fx= (byte s (cdr o1)) 46))) nil
+        (let ((o2 (parse-ipv4-octet s (fx+ (cdr o1) 1) n 0 0)))
+          (if (or (null o2) (fx>= (cdr o2) n) (not (fx= (byte s (cdr o2)) 46))) nil
+            (let ((o3 (parse-ipv4-octet s (fx+ (cdr o2) 1) n 0 0)))
+              (if (or (null o3) (fx>= (cdr o3) n) (not (fx= (byte s (cdr o3)) 46))) nil
+                (let ((o4 (parse-ipv4-octet s (fx+ (cdr o3) 1) n 0 0)))
+                  (if (or (null o4) (not (fx= (cdr o4) n))) nil
+                    (cat (bytes-byte (car o1)) (bytes-byte (car o2))
+                         (bytes-byte (car o3)) (bytes-byte (car o4))))))))))))
+
+  ;; Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input.
+  (def- ipv6-hex-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      (t -1)))
+
+  ;; Format one nibble 0..15 as a lowercase ASCII hex byte.
+  (def- ipv6-nibble-char ((n i64)) -> str
+    (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
+
+  ;; Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups.
+  (def- format-ipv6-hex ((raw str) (i i64) (acc (list str))) -> str
+    (if (fx>= i 16)
+      (bytes-concat (reverse acc))
+      (let* ((hi (byte raw i))
+             (lo (byte raw (fx+ i 1)))
+             (grp (cat (ipv6-nibble-char (fxshr hi 4)) (ipv6-nibble-char (fxand hi 15))
+                       (ipv6-nibble-char (fxshr lo 4)) (ipv6-nibble-char (fxand lo 15))))
+             (acc2 (if (fx= i 0) (cons grp acc) (cons grp (cons ":" acc)))))
+        (format-ipv6-hex raw (fx+ i 2) acc2))))
+
+  ;; Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil.
+  (def- parse-ipv6-group ((s str) (off i64) (end i64) (val i64) (digits i64)) -> (? (pair i64 i64))
+    (if (fx>= off end)
+      (if (fx> digits 0) (cons val off) nil)
+      (let ((c (byte s off)))
+        (if (fx= c 58)
+          (if (fx> digits 0) (cons val off) nil)
+          (let ((d (ipv6-hex-nibble c)))
+            (if (or (fx< d 0) (fx>= digits 4)) nil
+              (parse-ipv6-group s (fx+ off 1) end (fxor (fxshl val 4) d) (fx+ digits 1))))))))
+
+  ;; Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error.
+  (def- parse-ipv6-groups ((s str) (off i64) (end i64) (acc (list i64))) -> (? (list i64))
+    (let ((g (parse-ipv6-group s off end 0 0)))
+      (if (null g) nil
+        (let ((next (cdr g))
+              (acc2 (cons (car g) acc)))
+          (cond
+            ((fx= next end) (reverse acc2))
+            ((and (fx= (byte s next) 58) (fx< (fx+ next 1) end))
+             (parse-ipv6-groups s (fx+ next 1) end acc2))
+            (t nil))))))
+
+  ;; Prepend count zero 16-bit groups onto acc.
+  (def- prepend-zeros ((count i64) (acc (list i64))) -> (list i64)
+    (if (fx<= count 0) acc (prepend-zeros (fx- count 1) (cons 0 acc))))
+
+  ;; Serialize a list of 16-bit big-endian IPv6 groups into a binary string.
+  (def- encode-ipv6-groups ((gs (list i64)) (acc (list str))) -> str
+    (if (null gs)
+      (bytes-concat (reverse acc))
+      (encode-ipv6-groups (cdr gs) (cons (bytes-u16-be (car gs)) acc))))
+
+  ;; Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+  (def- parse-ipv6-bytes ((s0 str)) -> (? str)
+    (let* ((n0 (len s0))
+           (s (if (and (fx>= n0 2) (fx= (byte s0 0) 91) (fx= (byte s0 (fx- n0 1)) 93))
+                (sub s0 1 (fx- n0 1)) s0))
+           (n (len s))
+           (dpos (string-find s "::" 0)))
+      (cond
+        ((fx< dpos 0)
+         (let ((gs (if (fx= n 0) nil (parse-ipv6-groups s 0 n nil))))
+           (if (or (null gs) (not (fx= (len gs) 8))) nil (encode-ipv6-groups gs nil))))
+        ((fx>= (string-find s "::" (fx+ dpos 2)) 0) nil)
+        (t
+         (let* ((rstart (fx+ dpos 2))
+                (left-ok (fx= dpos 0))
+                (right-ok (fx= rstart n))
+                (left (if left-ok nil (parse-ipv6-groups s 0 dpos nil)))
+                (right (if right-ok nil (parse-ipv6-groups s rstart n nil))))
+           (if (or (and (not left-ok) (null left)) (and (not right-ok) (null right)))
+             nil
+             (let ((missing (fx- 8 (fx+ (len left) (len right)))))
+               (if (fx<= missing 0) nil
+                 (encode-ipv6-groups (append left (prepend-zeros missing right)) nil)))))))))
+
+  ;; Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names.
   (def- hostname-ip-literal ((s str)) -> bool
     (or (fx>= (bytes-find-byte s 0 58) 0)
-        (let ((dot (bytes-find-byte s 0 46)))
-          (and (fx>= dot 0) (fx>= (byte s 0) 48) (fx<= (byte s 0) 57)))))
+        (not (null (parse-ipv4-bytes s)))
+        (not (null (parse-ipv6-bytes s)))))
 
-  ;; Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard.
+  ;; Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
   (def- hostname-pattern-match ((host str) (pattern str)) -> bool
     (cond
       ((or (fx= (len host) 0) (fx= (len pattern) 0)
            (fx>= (bytes-find-byte host 0 0) 0) (fx>= (bytes-find-byte pattern 0 0) 0)) nil)
+      ((not (null (parse-ipv6-bytes host)))
+       (let ((hb (parse-ipv6-bytes host))
+             (pb (parse-ipv6-bytes pattern)))
+         (and (not (null hb)) (not (null pb)) (equal hb pb))))
+      ((not (null (parse-ipv4-bytes host)))
+       (let ((hb (parse-ipv4-bytes host))
+             (pb (parse-ipv4-bytes pattern)))
+         (and (not (null hb)) (not (null pb)) (equal hb pb))))
       ((not (and (fx> (len pattern) 2) (fx= (byte pattern 0) 42) (fx= (byte pattern 1) 46)))
        (dns-equal host pattern))
       ((hostname-ip-literal host) nil)
@@ -1393,7 +1509,7 @@
     (acr-tcp-close fd)
     nil)
 
-  ;; Build ClientHello handshake message.
+  ;; Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts.
   (def- tls-build-client-hello ((random str) (pub-key str) (sni-host str)) -> str
     (let* ((ciphers (cat (bytes-u16-be 2) (bytes-byte 19) (bytes-byte 3)))
            (comp (cat (bytes-byte 1) (bytes-byte 0)))
@@ -1404,8 +1520,10 @@
                          (bytes-byte 8) (bytes-byte 4)))
            (ke (cat (bytes-u16-be 29) (bytes-u16-be 32) pub-key))
            (ext-ks (cat (bytes-u16-be 51) (bytes-u16-be (fx+ 2 (len ke))) (bytes-u16-be (len ke)) ke))
-           (sni-e (cat (bytes-byte 0) (bytes-u16-be (len sni-host)) sni-host))
-           (ext-sni (cat (bytes-u16-be 0) (bytes-u16-be (fx+ 2 (len sni-e))) (bytes-u16-be (len sni-e)) sni-e))
+           (ext-sni (if (or (fx= (len sni-host) 0) (hostname-ip-literal sni-host))
+                      ""
+                      (let ((sni-e (cat (bytes-byte 0) (bytes-u16-be (len sni-host)) sni-host)))
+                        (cat (bytes-u16-be 0) (bytes-u16-be (fx+ 2 (len sni-e))) (bytes-u16-be (len sni-e)) sni-e))))
            (exts (cat ext-sni ext-ver ext-grp ext-sig ext-ks))
            (ch-body (cat (bytes-byte 3) (bytes-byte 3)
                          random (bytes-byte 0) ciphers comp
@@ -1558,36 +1676,46 @@
   ;; ---- TLS 1.3 Client ----
 
   ;; Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
-  (def- tls-connect-impl ((host str) (port i64) (sni str) (pin-pub str) (ca-pem str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (let ((fd (acr-tcp-connect host port timeout-ms)))
-      (if (null fd) nil
-        (let* ((priv (random32)) (pub (x25519-base priv))
-               (ch (tls-build-client-hello (random32) pub sni))
-               (wr (tls-write-record fd 22 ch))
-               (rec (if (null wr) nil (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 2 nil))))
-          (if (or (null rec) (not (equal (at rec 1) ""))) (tls-abort fd)
-            (let* ((sh (at rec 0)) (spub (tls-parse-server-hello sh))
-                   (shared (if (null spub) nil (tls-shared-secret priv spub))))
-              (if (null shared) (tls-abort fd)
-                (let* ((tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
-                  (tls-client-process-hs fd hk tr pin-pub ca-pem sni timeout-ms)))))))))
+  ;; Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
+  (def- tls-connect-impl ((host str) (port i64) (sni str) (pin-pub str) (ca-pem str) (require-ca bool)
+                          (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
+    (if (and require-ca
+             (or (not (https-wire-atom-p sni))
+                 (equal ca-pem "")
+                 (null (x509-parse-roots (acr-tls-parse-pem ca-pem) nil))))
+      nil
+      (let ((fd (acr-tcp-connect host port timeout-ms)))
+        (if (null fd) nil
+          (let* ((priv (random32)) (pub (x25519-base priv))
+                 (ch (tls-build-client-hello (random32) pub sni))
+                 (wr (tls-write-record fd 22 ch))
+                 (rec (if (null wr) nil (tls-read-hs fd timeout-ms "" "" (tls-seq-zero) "" 2 nil))))
+            (if (or (null rec) (not (equal (at rec 1) ""))) (tls-abort fd)
+              (let* ((sh (at rec 0)) (spub (tls-parse-server-hello sh))
+                     (shared (if (null spub) nil (tls-shared-secret priv spub))))
+                (if (null shared) (tls-abort fd)
+                  (let* ((tr (cat ch sh)) (hk (tls13-derive-hs-secrets shared (sha256 tr))))
+                    (tls-client-process-hs fd hk tr pin-pub ca-pem require-ca sni timeout-ms))))))))))
 
   ;; Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
   ;; Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
   (def acr-tls-connect-pinned ((host str) (port i64) (expected-pub str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
     (if (not (fx= (len expected-pub) 32))
       nil
-      (tls-connect-impl host port host expected-pub "" timeout-ms)))
+      (tls-connect-impl host port host expected-pub "" nil timeout-ms)))
 
   ;; Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
   ;; Use acr-tls-connect-pinned when authenticating a specific server identity.
   (def acr-tls-connect ((host str) (port i64) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (tls-connect-impl host port host "" "" timeout-ms))
+    (tls-connect-impl host port host "" "" nil timeout-ms))
 
   ;; Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
+  ;; Always fails closed when the CA bundle is empty or contains no usable trust anchors.
   (def acr-tls-connect-ca ((host str) (port i64) (sni str) (ca-pem-or-path str)) -> (? TLSConnection) (!io !fs-ro)
-    (let ((pem (x509-load-ca-argument ca-pem-or-path)))
-      (tls-connect-impl host port sni "" pem 15000)))
+    (if (not (https-wire-atom-p sni))
+      nil
+      (let ((pem (x509-load-ca-argument ca-pem-or-path)))
+        (tls-connect-impl host port sni "" pem t 15000))))
 
   ;; Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
   (def- der-read-tlv ((buf str) (off i64) (end i64)) -> (? (list i64))
@@ -1767,7 +1895,7 @@
                       (fx+ (days-before-month year month 1 0) (fx- day 1))) 86400)
            (fx+ (fx* hour 3600) (fx+ (fx* minute 60) second)))))
 
-  ;; Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds.
+  ;; Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years.
   (def- x509-time ((buf str) (tlv (list i64))) -> i64
     (let* ((s (sub buf (nth 1 tlv) (nth 2 tlv)))
            (tag (nth 0 tlv))
@@ -1776,15 +1904,18 @@
       (if (or (not (or general (fx= tag 23))) (not (fx= (len s) want))
               (not (fx= (byte s (fx- want 1)) 90)))
         -1
-        (let* ((yy (decimal-2 s 0))
-               (year
-                 (cond
-                   (general (fx+ (fx* yy 100) (decimal-2 s 2)))
-                   ((fx>= yy 50) (fx+ 1900 yy))
-                   (t (fx+ 2000 yy))))
-               (off (if general 4 2)))
-          (calendar-to-epoch year (decimal-2 s off) (decimal-2 s (fx+ off 2))
-            (decimal-2 s (fx+ off 4)) (decimal-2 s (fx+ off 6)) (decimal-2 s (fx+ off 8)))))))
+        (let ((yy (decimal-2 s 0))
+              (ylo (if general (decimal-2 s 2) 0)))
+          (if (or (fx< yy 0) (fx< ylo 0))
+            -1
+            (let ((year
+                    (cond
+                      (general (fx+ (fx* yy 100) ylo))
+                      ((fx>= yy 50) (fx+ 1900 yy))
+                      (t (fx+ 2000 yy))))
+                  (off (if general 4 2)))
+              (calendar-to-epoch year (decimal-2 s off) (decimal-2 s (fx+ off 2))
+                (decimal-2 s (fx+ off 4)) (decimal-2 s (fx+ off 6)) (decimal-2 s (fx+ off 8)))))))))
 
   ;; Extract the first commonName value from a Name.
   (def- x509-name-cn ((buf str) (name (list i64)) (off i64)) -> str
@@ -1805,10 +1936,10 @@
   (def- x509-extension-defaults () -> X509Extensions
     (make-x509extensions nil nil nil -1 nil nil))
 
-  ;; Decode dNSName and iPAddress GeneralNames into comparable strings.
-  (def- x509-san-loop ((buf str) (off i64) (end i64) (acc (list str))) -> (? (list str))
+  ;; Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
+  (def- x509-san-loop ((buf str) (off i64) (end i64) (acc (list str))) -> (? (pair bool (list str)))
     (if (fx= off end)
-      (reverse acc)
+      (cons t (reverse acc))
       (let ((name (der-read-tlv buf off end)))
         (cond
           ((null name) nil)
@@ -1816,11 +1947,15 @@
            (x509-san-loop buf (nth 3 name) end (cons (sub buf (nth 1 name) (nth 2 name)) acc)))
           ((fx= (nth 0 name) 135)
            (let ((n (fx- (nth 2 name) (nth 1 name))))
-             (if (fx= n 4)
-               (x509-san-loop buf (nth 3 name) end
-                 (cons (cat (str (byte buf (nth 1 name))) "." (str (byte buf (fx+ (nth 1 name) 1))) "."
-                            (str (byte buf (fx+ (nth 1 name) 2))) "." (str (byte buf (fx+ (nth 1 name) 3)))) acc))
-               (x509-san-loop buf (nth 3 name) end acc))))
+             (cond
+               ((fx= n 4)
+                (x509-san-loop buf (nth 3 name) end
+                  (cons (cat (str (byte buf (nth 1 name))) "." (str (byte buf (fx+ (nth 1 name) 1))) "."
+                             (str (byte buf (fx+ (nth 1 name) 2))) "." (str (byte buf (fx+ (nth 1 name) 3)))) acc)))
+               ((fx= n 16)
+                (x509-san-loop buf (nth 3 name) end
+                  (cons (format-ipv6-hex (sub buf (nth 1 name) (nth 2 name)) 0 nil) acc)))
+               (t nil))))
           (t (x509-san-loop buf (nth 3 name) end acc))))))
 
   ;; Apply one recognized X.509 extension to the path-validation state.
@@ -1837,11 +1972,10 @@
             ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 17)))
              (let ((seq (der-read-tlv buf inner-start inner-end)))
                (if (or (null seq) (not (fx= (nth 0 seq) 48)) (not (fx= (nth 3 seq) inner-end))) nil
-                 (let ((names (x509-san-loop buf (nth 1 seq) (nth 2 seq) nil)))
-                   (if (null names)
-                     (make-x509extensions nil t (x509extensions-is-ca state) (x509extensions-path-len state)
-                       (x509extensions-key-usage-present state) (x509extensions-key-cert-sign state))
-                     (make-x509extensions names t (x509extensions-is-ca state) (x509extensions-path-len state)
+                 (let ((parsed (x509-san-loop buf (nth 1 seq) (nth 2 seq) nil)))
+                   (if (null parsed)
+                     nil
+                     (make-x509extensions (cdr parsed) t (x509extensions-is-ca state) (x509extensions-path-len state)
                        (x509extensions-key-usage-present state) (x509extensions-key-cert-sign state)))))))
             ((equal ov (cat (bytes-byte 85) (bytes-byte 29) (bytes-byte 19)))
              (x509-parse-basic-constraints buf inner-start inner-end state))
@@ -1923,15 +2057,18 @@
                        (na (if (null nb) nil (der-read-tlv der (nth 3 nb) (nth 2 validity))))
                        (key (x509-parse-spki der spki))
                        (ext (x509-parse-extensions der (nth 3 spki) (nth 2 tbs)))
-                       (kind (x509-signature-kind der outer-alg)))
+                       (kind (x509-signature-kind der outer-alg))
+                       (nb-sec (if (null nb) -1 (x509-time der nb)))
+                       (na-sec (if (null na) -1 (x509-time der na))))
                   (if (or (null nb) (null na) (null key) (null ext) (null kind)
+                          (fx< nb-sec 0) (fx< na-sec 0) (fx> nb-sec na-sec)
                           (not (fx= (nth 3 na) (nth 2 validity)))) nil
                     (make-x509certificate der
                       (sub der (nth 1 cert) (nth 3 tbs))
                       kind (sub der (fx+ (nth 1 sigbits) 1) (nth 2 sigbits))
                       (sub der (nth 3 inner-alg) (nth 3 issuer))
                       (sub der (nth 3 validity) (nth 3 subject))
-                      (x509-time der nb) (x509-time der na)
+                      nb-sec na-sec
                       (x509-name-cn der subject (nth 1 subject))
                       (x509extensions-san-names ext) (x509extensions-san-present ext)
                       (x509extensions-is-ca ext) (x509extensions-path-len ext)
@@ -1988,12 +2125,20 @@
         (if (and (fx>= c 48) (fx<= c 57))
           (decimal-at s (fx+ off 1) (fx+ (fx* v 10) (fx- c 48))) v))))
 
-  ;; Obtain Unix time from Linux boot time plus /proc uptime, including suspended time.
+  ;; Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
+  ;; /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
+  ;; 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
   (def- x509-now-seconds () -> i64 !fs-ro
     (let* ((stat (read-file "/proc/stat")) (at (string-find stat "btime " 0))
-           (uptime (read-file "/proc/uptime")))
-      (if (fx< at 0) -1
-        (fx+ (decimal-at stat (fx+ at 6) 0) (decimal-at uptime 0 0)))))
+           (uptime (read-file "/proc/uptime"))
+           (proc-now (if (fx< at 0) -1 (fx+ (decimal-at stat (fx+ at 6) 0) (decimal-at uptime 0 0)))))
+      (if (or (fx< proc-now 0) (null (sys-stat "/sys/class/rtc/rtc0/since_epoch")))
+        proc-now
+        (let ((rtc-s (read-file "/sys/class/rtc/rtc0/since_epoch")))
+          (if (and (fx> (len rtc-s) 0) (fx>= (byte rtc-s 0) 48) (fx<= (byte rtc-s 0) 57))
+            (let ((rtc (decimal-at rtc-s 0 0)))
+              (if (and (fx>= rtc proc-now) (fx<= (fx- rtc proc-now) 2)) rtc proc-now))
+            proc-now)))))
 
   ;; Verify one certificate signature with the issuer public key.
   (def- x509-verify-signature ((cert X509Certificate) (issuer X509Certificate)) -> bool
@@ -2016,31 +2161,39 @@
          (x509certificate-is-ca cert)
          (or (not (x509certificate-key-usage-present cert)) (x509certificate-key-cert-sign cert))))
 
-  ;; Find a certificate by exact DER Name subject.
-  (def- x509-find-subject ((name str) (certs (list X509Certificate))) -> (? X509Certificate)
-    (cond
-      ((null certs) nil)
-      ((equal name (x509certificate-subject (car certs))) (car certs))
-      (t (x509-find-subject name (cdr certs)))))
+  ;; Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
+  (def- x509-issuer-signs-cert ((cert X509Certificate) (issuer X509Certificate) (now i64) (ca-below i64)) -> bool
+    (and (equal (x509certificate-issuer cert) (x509certificate-subject issuer))
+         (x509-issuer-valid issuer now)
+         (or (fx< (x509certificate-path-len issuer) 0)
+             (fx<= ca-below (x509certificate-path-len issuer)))
+         (x509-verify-signature cert issuer)))
 
-  ;; Validate a linear leaf-to-anchor path with CA and pathLen constraints.
+  ;; Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+  (def- x509-try-roots ((cert X509Certificate) (roots (list X509Certificate)) (now i64) (ca-below i64)) -> bool
+    (cond
+      ((null roots) nil)
+      ((x509-issuer-signs-cert cert (car roots) now ca-below) t)
+      (t (x509-try-roots cert (cdr roots) now ca-below))))
+
+  ;; Try every matching intermediate candidate in cands and continue path building toward roots.
+  (def- x509-try-intermediates ((cert X509Certificate) (cands (list X509Certificate))
+                                (all-inter (list X509Certificate)) (roots (list X509Certificate))
+                                (now i64) (ca-below i64) (depth i64)) -> bool
+    (cond
+      ((null cands) nil)
+      ((and (x509-issuer-signs-cert cert (car cands) now ca-below)
+            (x509-validate-path-loop (car cands) all-inter roots now (fx+ ca-below 1) (fx+ depth 1)))
+       t)
+      (t (x509-try-intermediates cert (cdr cands) all-inter roots now ca-below depth))))
+
+  ;; Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
   (def- x509-validate-path-loop ((cert X509Certificate) (intermediates (list X509Certificate))
                                  (roots (list X509Certificate)) (now i64) (ca-below i64) (depth i64)) -> bool
     (if (fx> depth 16)
       nil
-      (let* ((issuer-name (x509certificate-issuer cert))
-             (intermediate (x509-find-subject issuer-name intermediates))
-             (root (x509-find-subject issuer-name roots))
-             (issuer (if (null root) intermediate root)))
-        (cond
-          ((or (null issuer) (not (x509-issuer-valid issuer now))
-               (and (fx>= (x509certificate-path-len issuer) 0)
-                    (fx> ca-below (x509certificate-path-len issuer)))
-               (not (x509-verify-signature cert issuer)))
-           nil)
-          ((not (null root)) t)
-          (t
-           (x509-validate-path-loop issuer intermediates roots now (fx+ ca-below 1) (fx+ depth 1)))))))
+      (or (x509-try-roots cert roots now ca-below)
+          (x509-try-intermediates cert intermediates intermediates roots now ca-below depth))))
 
   ;; Validate endpoint identity, validity and its path to one PEM trust anchor.
   (def- x509-validate-chain ((chain (list X509Certificate)) (roots (list X509Certificate))
@@ -2064,10 +2217,12 @@
       (let ((cert (x509-parse-certificate (car ders))))
         (x509-parse-roots (cdr ders) (if (null cert) acc (cons cert acc))))))
 
-  ;; Read a CA argument as inline PEM when marked, otherwise as a filesystem path.
+  ;; Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
   (def- x509-load-ca-argument ((pem-or-path str)) -> str !fs-ro
-    (if (fx>= (string-find pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0)
-      pem-or-path (read-file pem-or-path)))
+    (cond
+      ((fx= (len pem-or-path) 0) "")
+      ((fx>= (string-find pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) pem-or-path)
+      (t (read-file pem-or-path))))
 
   ;; Check each CertificateEntry length and extension vector without treating the chain as PKI trust.
   (def- tls-cert-entries-ok ((msg str) (i i64) (end i64)) -> bool
@@ -2129,8 +2284,8 @@
   ;; Read EncryptedExtensions, Certificate, CertificateVerify and Finished in exactly that order.
   ;; Each complete message is hashed once, regardless of where records split or coalesce it.
   ;; Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
-  (def- tls-client-flight ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (sni str) (timeout-ms i64)
-                               (expected i64) (seq Word64) (buf str) (pub X509PublicKey)) -> (? TLSConnection) (!io !fs-ro)
+  (def- tls-client-flight ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (require-ca bool) (sni str)
+                          (timeout-ms i64) (expected i64) (seq Word64) (buf str) (pub X509PublicKey)) -> (? TLSConnection) (!io !fs-ro)
     (let* ((allow-ccs (and (fx= expected 8) (fx= (word64-hi seq) 0) (fx= (word64-lo seq) 0) (equal buf "")))
            (part (tls-read-hs fd timeout-ms (get hk 's-key) (get hk 's-iv) seq buf expected allow-ccs)))
       (if (null part) (tls-abort fd)
@@ -2139,26 +2294,27 @@
             ((fx= expected 8)
              (let ((ext (tls-ext-at msg 4)))
                (if (or (null ext) (not (tls-ee-valid ext))) (tls-abort fd)
-                 (tls-client-flight fd hk (cat tr msg) pin ca-pem sni timeout-ms 11 next rest pub))))
+                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 11 next rest pub))))
             ((fx= expected 11)
              (let* ((ders (tls-extract-cert-chain msg))
                     (ed-key (if (null ders) nil (tls-extract-cert-ed25519-pub (car ders))))
                     (fast-key (if (null ed-key) nil (make-x509publickey 'ed25519 ed-key 0)))
-                    (chain (if (or (not (equal ca-pem "")) (null fast-key))
+                    (chain (if (or require-ca (null fast-key))
                              (if (null ders) nil (x509-parse-list ders nil)) nil))
                     (leaf (if (null chain) nil (car chain)))
                     (key (if (null fast-key)
                            (if (null leaf) nil (x509certificate-public-key leaf)) fast-key))
-                    (roots (if (equal ca-pem "") nil (x509-parse-roots (acr-tls-parse-pem ca-pem) nil)))
-                    (trusted (if (equal ca-pem "") t
+                    (roots (if (not require-ca) nil (x509-parse-roots (acr-tls-parse-pem ca-pem) nil)))
+                    (trusted (if (not require-ca) t
                                (and (not (null roots)) (x509-validate-chain chain roots sni (x509-now-seconds)))))
                     (pinned (or (equal pin "")
                                 (and (not (null key)) (eq (x509publickey-kind key) 'ed25519)
                                      (bytes-ct-eq (x509publickey-key key) pin)))))
                (if (or (null key) (not trusted) (not pinned)) (tls-abort fd)
-                 (tls-client-flight fd hk (cat tr msg) pin ca-pem sni timeout-ms 15 next rest key))))
+                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 15 next rest key))))
             ((fx= expected 15) (if (tls-verify-cv msg pub tr)
-                                 (tls-client-flight fd hk (cat tr msg) pin ca-pem sni timeout-ms 20 next rest pub) (tls-abort fd)))
+                                 (tls-client-flight fd hk (cat tr msg) pin ca-pem require-ca sni timeout-ms 20 next rest pub)
+                                 (tls-abort fd)))
             ((fx= expected 20) (if (and (equal rest "") (tls-finished-ok msg (get hk 's-hs) (sha256 tr)))
                                  (tls-client-send-finished fd hk (sha256 (cat tr msg))) (tls-abort fd)))
             (t (tls-abort fd)))))))
@@ -2177,8 +2333,9 @@
     (and (fx= (len msg) 36) (bytes-ct-eq (sub msg 4 36) (tls13-finished-verify key th))))
 
   ;; Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
-  (def- tls-client-process-hs ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (sni str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
-    (tls-client-flight fd hk tr pin ca-pem sni timeout-ms 8 (tls-seq-zero) ""
+  (def- tls-client-process-hs ((fd i64) (hk (map sym str)) (tr str) (pin str) (ca-pem str) (require-ca bool)
+                               (sni str) (timeout-ms i64)) -> (? TLSConnection) (!io !fs-ro)
+    (tls-client-flight fd hk tr pin ca-pem require-ca sni timeout-ms 8 (tls-seq-zero) ""
       (make-x509publickey 'none "" 0)))
 
   ;; Install application traffic keys only after the expected Finished is verified.
@@ -2581,12 +2738,22 @@
       nil
       (acr-https-request-impl host port method path body expected-pub timeout-ms)))
 
+  ;; Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
+  (def- https-host-header ((sni str)) -> str
+    (if (and (fx>= (bytes-find-byte sni 0 58) 0)
+             (not (and (fx>= (len sni) 2) (fx= (byte sni 0) 91) (fx= (byte sni (fx- (len sni) 1)) 93))))
+      (cat "[" sni "]")
+      sni))
+
   ;; Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+  ;; Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
   (def acr-https-request-ca ((host str) (port i64) (sni str) (method str) (path str) (body str)
                               (ca-pem-or-path str) (timeout-ms i64)) -> (? str) (!io !fs-ro)
     (let ((req-path (if (fx> (len path) 0) path "/")))
-      (if (not (and (https-wire-atom-p host) (https-wire-atom-p method) (https-wire-atom-p req-path)))
+      (if (not (and (https-wire-atom-p host) (https-wire-atom-p sni)
+                    (https-wire-atom-p method) (https-wire-atom-p req-path)))
         nil
         (let ((pem (x509-load-ca-argument ca-pem-or-path)))
           (acr-https-request-connection
-            (tls-connect-impl host port sni "" pem timeout-ms) host method req-path body timeout-ms)))))) ;; end module
+            (tls-connect-impl host port sni "" pem t timeout-ms)
+            (https-host-header sni) method req-path body timeout-ms)))))) ;; end module

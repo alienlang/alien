@@ -162,6 +162,8 @@ func xaAcrPRewriteLinkHookAllowlist(nm any) any {
 		return "rt_acr_trap_exit"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_exit_signal")) {
 		return "rt_acr_exit_signal"
+	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_demonitor")) {
+		return "rt_acr_demonitor"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_listen")) {
 		return "rt_acr_tcp_listen"
 	} else if alTruthy(xaAcrPEndsWithP(nm, "__acr_rt_tcp_accept")) {

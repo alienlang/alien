@@ -1,0 +1,1365 @@
+;;; lib/acr_ws.aln -- Pure-Alien RFC 6455 WebSocket Server & Client Library for ACR
+;;; Zero external dependencies: Pure-Alien SHA-1 (RFC 3174), Base64 (RFC 4648),
+;;; RFC 6455 framing (7/16/64-bit lengths, client masking, server enforcement,
+;;; fragmentation reassembly, Ping->Pong auto-reply, Close handshake), and
+;;; full-duplex-safe actor-native connections over lib/acr_net.aln & lib/acr_supervisor.aln.
+;;; Usage:
+;;;   (import acr_ws :as ws)
+;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
+
+(module acr_ws
+  (export
+    WsConn WsMessage WsServer WsOpts
+    make-wsopts
+    wsopts-max-frame-bytes wsopts-read-timeout-ms wsopts-write-timeout-ms wsopts-accept-poll-ms
+    wsmessage-kind wsmessage-data wsmessage-code
+    wsconn-path wsconn-headers wsconn-is-client wsconn-max-frame-bytes
+    acr-ws-sha1
+    acr-ws-base64-encode
+    acr-ws-accept-key
+    acr-ws-rand-bytes
+    acr-ws-default-opts
+    acr-ws-upgrade
+    acr-ws-serve-opts
+    acr-ws-serve
+    acr-ws-port
+    acr-ws-stop
+    acr-ws-connect-opts
+    acr-ws-connect
+    acr-ws-send-text
+    acr-ws-send-binary
+    acr-ws-send-fragment
+    acr-ws-ping
+    acr-ws-recv
+    acr-ws-recv-timeout
+    acr-ws-close)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public Data Structures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Configuration options for WebSocket servers, upgrades, and clients.
+  ;; max-frame-bytes caps both single frames and reassembled fragmented messages (default 4 MiB).
+  (struct WsOpts
+    (max-frame-bytes i64)
+    (read-timeout-ms i64)
+    (write-timeout-ms i64)
+    (accept-poll-ms i64))
+
+  ;; Full-duplex-safe actor-native WebSocket connection handle.
+  ;; Dedicated writer and reader actors serialize concurrent sends and buffered reads across green actors.
+  (struct WsConn
+    (fd i64)
+    (is-client bool)
+    (max-frame-bytes i64)
+    (timeout-ms i64)
+    (writer pid)
+    (reader pid)
+    (path str)
+    (headers (map str str)))
+
+  ;; Decoded WebSocket message returned by acr-ws-recv / acr-ws-recv-timeout.
+  ;; kind is one of 'text, 'binary, 'pong, 'close, or 'error; code is status code (0 for data/pong).
+  (struct WsMessage
+    (kind sym)
+    (data str)
+    (code i64))
+
+  ;; Running supervised WebSocket server handle.
+  (struct WsServer
+    (lfd i64)
+    (port i64)
+    (sup pid)
+    (reaper pid))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal Actor Protocol ADTs & Helper Types
+  ;; ---------------------------------------------------------------------------
+
+  ;; Messages sent to a connection's dedicated writer actor.
+  (data WsWriterCmd
+    (WsWriteFrame (reply-to pid) (opcode i64) (fin bool) (payload str))
+    (WsWriteClose (reply-to pid) (code i64) (reason str) (shutdown-fd bool))
+    (WsWriterStop (reply-to pid)))
+
+  ;; Reply from writer actor confirming whether the frame/close completed, tagged with writer pid.
+  (data WsWriterReply
+    (WsWriteAck (from pid) (ok bool) (already-closed bool)))
+
+  ;; Messages sent to a connection's dedicated reader actor.
+  (data WsReaderCmd
+    (WsReadMsg (reply-to pid) (timeout-ms i64))
+    (WsReaderDrainClose (reply-to pid) (timeout-ms i64))
+    (WsReaderStop (reply-to pid)))
+
+  ;; Reply from reader actor carrying decoded message or nil on timeout/EOF, tagged with reader pid.
+  (data WsReaderReply
+    (WsReadAns (from pid) (msg (? WsMessage))))
+
+  ;; Internal messages handled by the WebSocket server connection reaper actor.
+  (data WsReaperMsg
+    (WsReaperAccept (cfd i64))
+    (WsReaperTrack (cpid pid) (writer pid) (reader pid))
+    (WsReaperClosed (cpid pid))
+    (WsReaperStop (reply-to pid)))
+
+  ;; Tracked resource record for one active server connection actor.
+  (struct WsConnTrack
+    (cfd i64)
+    (writer (? pid))
+    (reader (? pid)))
+
+  ;; Result of reading one raw WebSocket frame from the buffered TCP stream.
+  (data WsFrameRes
+    (WsFrameOk (fin bool) (rsv i64) (opcode i64) (masked bool) (payload str) (next-buf str))
+    (WsFrameProtoErr (code i64) (detail str) (next-buf str))
+    (WsFrameTimeout)
+    (WsFrameEof))
+
+  ;; Result of reading an HTTP Upgrade header block from a socket.
+  (data WsHdrReadRes
+    (WsHdrOk (block str) (rest str))
+    (WsHdrErr (tag sym) (detail str)))
+
+  ;; Result of reading exact byte count from buffered TCP stream.
+  (data WsExactRes
+    (WsExactOk (data str) (rest str))
+    (WsExactTimeout)
+    (WsExactErr))
+
+  ;; Outcome of one ws-read-message-loop invocation: decoded message, leftover buf, and terminal flag.
+  (struct WsReadStep
+    (msg (? WsMessage))
+    (next-buf str)
+    (terminal bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure-Alien SHA-1 (RFC 3174)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Mask a fixnum to unsigned 32 bits.
+  (def- u32 ((x i64)) -> i64
+    (fxand x 4294967295))
+
+  ;; Add two 32-bit words modulo 2^32.
+  (def- u32+ ((a i64) (b i64)) -> i64
+    (fxand (fx+ a b) 4294967295))
+
+  ;; Overflow-safe 32-bit left rotation by n (1 <= n <= 31) within 61-bit signed fixnums.
+  (def- u32-rotl ((v i64) (n i64)) -> i64
+    (let* ((v32 (fxand v 4294967295))
+           (rshift (fx- 32 n))
+           (lo-mask (fx- (fxshl 1 rshift) 1)))
+      (fxor (fxshl (fxand v32 lo-mask) n)
+            (fxshr v32 rshift))))
+
+  ;; Encode an unsigned 32-bit word as 4 big-endian bytes.
+  (def- bytes-u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255))
+         (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Encode an unsigned 16-bit word as 2 big-endian bytes.
+  (def- bytes-u16-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand v 255))))
+
+  ;; Read an unsigned 16-bit big-endian integer from s at byte offset i.
+  (def- u16-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 8)
+          (byte s (fx+ i 1))))
+
+  ;; Read an unsigned 32-bit big-endian integer from s at byte offset i.
+  (def- u32-be-at ((s str) (i i64)) -> i64
+    (fxor (fxshl (u16-be-at s i) 16)
+          (u16-be-at s (fx+ i 2))))
+
+  ;; Build n zero bytes tail-recursively.
+  (def- zero-bytes-loop ((n i64) (acc (list str))) -> str
+    (cond
+      ((fx<= n 0) (bytes-concat acc))
+      ((fx>= n 8) (zero-bytes-loop (fx- n 8) (cons (bytes-u64 0) acc)))
+      (t (zero-bytes-loop 0 (cons (sub (bytes-u64 0) 0 n) acc)))))
+
+  ;; Return a string of n zero bytes.
+  (def- zero-bytes ((n i64)) -> str
+    (zero-bytes-loop n nil))
+
+  ;; Pad message according to RFC 3174 Section 4 (0x80, zero pad to 56 mod 64, 64-bit BE bit length).
+  (def- sha1-pad ((msg str)) -> str
+    (let* ((ml (len msg))
+           (ml-bits (* ml 8))
+           (rem (fxmod (fx+ ml 1) 64))
+           (zeros-needed (if (fx<= rem 56) (fx- 56 rem) (fx- 120 rem)))
+           (hi-bits (int (/ ml-bits 4294967296)))
+           (lo-bits (int (mod ml-bits 4294967296))))
+      (cat msg (bytes-byte 128) (zero-bytes zeros-needed)
+           (bytes-u32-be hi-bits) (bytes-u32-be lo-bits))))
+
+  ;; Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+  (def- sha1-schedule ((msg str) (off i64) (t-idx i64) (w !i64-vec)) -> i64-vec
+    (if (fx>= t-idx 80)
+      w
+      (let* ((word (if (fx< t-idx 16)
+                     (u32-be-at msg (fx+ off (fx* t-idx 4)))
+                     (u32-rotl
+                       (fxxor (fxxor (i64-vec-ref w (fx- t-idx 3))
+                                     (i64-vec-ref w (fx- t-idx 8)))
+                              (fxxor (i64-vec-ref w (fx- t-idx 14))
+                                     (i64-vec-ref w (fx- t-idx 16))))
+                       1)))
+             ((w1 !i64-vec) (i64-vec-set w t-idx word)))
+        (sha1-schedule msg off (fx+ t-idx 1) w1))))
+
+  ;; Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
+  (def- sha1-rounds ((w i64-vec) (t-idx i64)
+                     (a i64) (b i64) (c i64) (d i64) (e i64)
+                     (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> (tuple i64 i64 i64 i64 i64)
+    (if (fx>= t-idx 80)
+      (vec (u32+ h0 a) (u32+ h1 b) (u32+ h2 c) (u32+ h3 d) (u32+ h4 e))
+      (let* ((nb (fxxor b 4294967295))
+             (f (cond
+                  ((fx< t-idx 20) (fxor (fxand b c) (fxand nb d)))
+                  ((fx< t-idx 40) (fxxor (fxxor b c) d))
+                  ((fx< t-idx 60) (fxor (fxor (fxand b c) (fxand b d)) (fxand c d)))
+                  (t (fxxor (fxxor b c) d))))
+             (k (cond
+                  ((fx< t-idx 20) 1518500249)
+                  ((fx< t-idx 40) 1859775393)
+                  ((fx< t-idx 60) 2400959708)
+                  (t 3395469782)))
+             (temp (u32+ (u32+ (u32+ (u32-rotl a 5) f) (u32+ e k)) (i64-vec-ref w t-idx))))
+        (sha1-rounds w (fx+ t-idx 1) temp a (u32-rotl b 30) c d h0 h1 h2 h3 h4))))
+
+  ;; Process all 64-byte blocks of padded message and emit the 20-byte big-endian digest.
+  (def- sha1-blocks ((padded str) (off i64) (n i64)
+                     (h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) -> str
+    (if (fx>= off n)
+      (cat (bytes-u32-be h0) (bytes-u32-be h1) (bytes-u32-be h2) (bytes-u32-be h3) (bytes-u32-be h4))
+      (let* ((w (sha1-schedule padded off 0 (i64-vec-make 80 0)))
+             (nh (sha1-rounds w 0 h0 h1 h2 h3 h4 h0 h1 h2 h3 h4)))
+        (sha1-blocks padded (fx+ off 64) n
+          (at nh 0) (at nh 1) (at nh 2) (at nh 3) (at nh 4)))))
+
+  ;; Compute the raw 20-byte SHA-1 digest of msg (RFC 3174).
+  (def acr-ws-sha1 ((msg str)) -> str
+    (let ((padded (sha1-pad msg)))
+      (sha1-blocks padded 0 (len padded)
+        1732584193 4023233417 2562383102 271733878 3285377520)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure-Alien Base64 (RFC 4648) & RFC 6455 Accept Key
+  ;; ---------------------------------------------------------------------------
+
+  ;; Map a 6-bit index 0..63 to its RFC 4648 standard Base64 character byte.
+  (def- b64-char-byte ((idx i64)) -> str
+    (bytes-byte
+      (cond
+        ((fx< idx 26) (fx+ 65 idx))
+        ((fx< idx 52) (fx+ 71 idx))
+        ((fx< idx 62) (fx- idx 4))
+        ((fx= idx 62) 43)
+        (t 47))))
+
+  ;; Encode 3-byte triplets from data[i..n) into reversed 4-char chunks.
+  (def- b64-enc-loop ((data str) (i i64) (n i64) (acc (list str))) -> str
+    (let ((rem (fx- n i)))
+      (cond
+        ((fx<= rem 0) (bytes-concat (reverse acc)))
+        ((fx>= rem 3)
+         (let* ((b0 (byte data i))
+                (b1 (byte data (fx+ i 1)))
+                (b2 (byte data (fx+ i 2)))
+                (c0 (b64-char-byte (fxshr b0 2)))
+                (c1 (b64-char-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (b64-char-byte (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))))
+                (c3 (b64-char-byte (fxand b2 63))))
+           (b64-enc-loop data (fx+ i 3) n (cons (cat c0 c1 c2 c3) acc))))
+        ((fx= rem 2)
+         (let* ((b0 (byte data i))
+                (b1 (byte data (fx+ i 1)))
+                (c0 (b64-char-byte (fxshr b0 2)))
+                (c1 (b64-char-byte (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4))))
+                (c2 (b64-char-byte (fxshl (fxand b1 15) 2))))
+           (bytes-concat (reverse (cons (cat c0 c1 c2 "=") acc)))))
+        (t
+         (let* ((b0 (byte data i))
+                (c0 (b64-char-byte (fxshr b0 2)))
+                (c1 (b64-char-byte (fxshl (fxand b0 3) 4))))
+           (bytes-concat (reverse (cons (cat c0 c1 "==") acc))))))))
+
+  ;; Encode raw byte string data using standard RFC 4648 Base64 with '=' padding.
+  (def acr-ws-base64-encode ((data str)) -> str
+    (b64-enc-loop data 0 (len data) nil))
+
+  ;; Compute RFC 6455 Sec-WebSocket-Accept = Base64(SHA-1(key + GUID)).
+  (def acr-ws-accept-key ((client-key str)) -> str
+    (acr-ws-base64-encode
+      (acr-ws-sha1 (cat client-key "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))))
+
+  ;; Return t if c is a valid RFC 4648 Base64 data character (A-Z, a-z, 0-9, +, /).
+  (def- b64-data-char-p ((c i64)) -> bool
+    (or (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (and (fx>= c 48) (fx<= c 57))
+        (fx= c 43) (fx= c 47)))
+
+  ;; Validate that s[i..end) contains only Base64 data characters.
+  (def- b64-chars-ok-loop ((s str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((b64-data-char-p (byte s i)) (b64-chars-ok-loop s (fx+ i 1) end))
+      (t nil)))
+
+  ;; Return t if c is a valid final Base64 character for 16 bytes (zero low 4 pad bits: A, Q, g, w).
+  (def- b64-pad4-char-p ((c i64)) -> bool
+    (or (fx= c 65) (fx= c 81) (fx= c 103) (fx= c 119)))
+
+  ;; Validate an RFC 6455 Sec-WebSocket-Key: canonical Base64 of 16 bytes (24 chars ending in "[AQgw]==").
+  (def- ws-valid-client-key-p ((key str)) -> bool
+    (and (fx= (len key) 24)
+         (fx= (byte key 22) 61)
+         (fx= (byte key 23) 61)
+         (b64-pad4-char-p (byte key 21))
+         (b64-chars-ok-loop key 0 21)))
+
+  ;; Constant-time byte-string equality check for Sec-WebSocket-Accept verification.
+  (def- bytes-ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (bytes-ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time equality comparison for two byte strings.
+  (def- bytes-ct-eq ((a str) (b str)) -> bool
+    (let ((na (len a))
+          (nb (len b)))
+      (if (not (fx= na nb))
+        nil
+        (bytes-ct-eq-loop a b 0 na 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Cryptographic Random Bytes (Kernel CSPRNG UUID + SHA-256)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read one fresh Linux kernel CSPRNG UUID via ACR dirty I/O pool (fails closed on error).
+  (def- kernel-random-uuid () -> str !fs-ro
+    (let ((u (read-file "/proc/sys/kernel/random/uuid")))
+      (if (fx= (len u) 37)
+        u
+        (error "acr_ws: could not read kernel CSPRNG UUID"))))
+
+  ;; Accumulate n cryptographic random bytes in 32-byte SHA-256 blocks from fresh kernel UUIDs.
+  (def- rand-bytes-loop ((rem i64) (ctr i64) (acc (list str))) -> str !fs-ro
+    (if (fx<= rem 0)
+      (bytes-concat (reverse acc))
+      (let* ((u0 (kernel-random-uuid))
+             (u1 (if (fx> rem 16) (kernel-random-uuid) ""))
+             (blk (sha256 (cat u0 ":" u1 ":" (str ctr)))))
+        (if (fx<= rem 32)
+          (bytes-concat (reverse (cons (sub blk 0 rem) acc)))
+          (rand-bytes-loop (fx- rem 32) (fx+ ctr 1) (cons blk acc))))))
+
+  ;; Generate n cryptographic random bytes using Linux kernel CSPRNG entropy (0 <= n <= 1048576).
+  (def acr-ws-rand-bytes ((n i64)) -> str !fs-ro
+    (cond
+      ((fx<= n 0) "")
+      ((fx> n 1048576) (error "acr_ws: acr-ws-rand-bytes n exceeds maximum"))
+      (t (rand-bytes-loop n 0 nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Pure ASCII / HTTP Upgrade Header Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return t if byte b is HTTP optional whitespace (SP, HTAB, CR, LF).
+  (def- ows-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Advance index past leading HTTP optional whitespace.
+  (def- trim-left ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ows-byte-p (byte s i))))
+      i
+      (trim-left s (fx+ i 1) n)))
+
+  ;; Retreat index past trailing HTTP optional whitespace.
+  (def- trim-right ((s str) (lo i64) (hi i64)) -> i64
+    (if (or (fx<= hi lo) (not (ows-byte-p (byte s (fx- hi 1)))))
+      hi
+      (trim-right s lo (fx- hi 1))))
+
+  ;; Trim leading and trailing HTTP optional whitespace from s.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left s 0 n))
+           (hi (trim-right s lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) s (sub s lo hi))))
+
+  ;; Return t if byte b is an uppercase ASCII letter.
+  (def- ascii-upper-p ((b i64)) -> bool
+    (and (fx>= b 65) (fx<= b 90)))
+
+  ;; Convert ASCII uppercase letters in s[i..n) to lowercase.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)))
+        (ascii-lower-loop s (fx+ i 1) n
+          (cons (bytes-byte (if (ascii-upper-p b) (fx+ b 32) b)) acc)))))
+
+  ;; Convert s to ASCII lowercase.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) nil))
+
+  ;; Return t if s contains no SP, HTAB, CTL, or DEL bytes (safe in request-target / Host).
+  (def- wire-atom-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((b (byte s i))) (or (fx<= b 32) (fx= b 127))) nil)
+      (t (wire-atom-loop s (fx+ i 1) n))))
+
+  ;; Validate that s is non-empty and contains no whitespace or control bytes.
+  (def- wire-atom-p ((s str)) -> bool
+    (and (fx> (len s) 0) (wire-atom-loop s 0 (len s))))
+
+  ;; Check whether comma-separated token list val contains token needle-lc (case-insensitive).
+  (def- has-token-ci-loop ((s str) (pos i64) (n i64) (needle-lc str)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((comma (bytes-find-byte s pos 44))
+             (end (if (fx< comma 0) n comma))
+             (tok (ascii-lower (trim-ows (sub s pos end)))))
+        (cond
+          ((equal tok needle-lc) t)
+          ((fx< comma 0) nil)
+          (t (has-token-ci-loop s (fx+ comma 1) n needle-lc))))))
+
+  ;; Return t if comma-separated header value val contains token needle-lc.
+  (def- header-has-token-ci ((val str) (needle-lc str)) -> bool
+    (has-token-ci-loop val 0 (len val) needle-lc))
+
+  ;; Return t if byte b is a control byte other than HTAB.
+  (def- ctl-byte-p ((b i64)) -> bool
+    (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)))
+
+  ;; Return t if s[i..n) contains no control bytes other than HTAB.
+  (def- no-ctl-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((ctl-byte-p (byte s i)) nil)
+      (t (no-ctl-loop s (fx+ i 1) n))))
+
+  ;; Return t if every LF in s from pos onward is preceded by CR.
+  (def- lf-paired-loop ((s str) (pos i64)) -> bool
+    (let ((i (bytes-find-byte s pos 10)))
+      (cond
+        ((fx< i 0) t)
+        ((or (fx= i 0) (not (fx= (byte s (fx- i 1)) 13))) nil)
+        (t (lf-paired-loop s (fx+ i 1))))))
+
+  ;; Return t if every CR in s[pos..n) is followed by LF.
+  (def- cr-paired-loop ((s str) (pos i64) (n i64)) -> bool
+    (let ((i (bytes-find-byte s pos 13)))
+      (cond
+        ((fx< i 0) t)
+        ((or (fx>= (fx+ i 1) n) (not (fx= (byte s (fx+ i 1)) 10))) nil)
+        (t (cr-paired-loop s (fx+ i 1) n)))))
+
+  ;; Return t if an HTTP Upgrade header block has no NUL byte and no bare CR or bare LF.
+  (def- head-framing-ok-p ((blk str)) -> bool
+    (and (fx< (bytes-find-byte blk 0 0) 0)
+         (cr-paired-loop blk 0 (len blk))
+         (lf-paired-loop blk 0)))
+
+  ;; Parse HTTP header lines from raw[pos..n) into a lowercase-keyed map (joining duplicates with ", ").
+  ;; Rejects obs-fold, missing colon, empty names, and control bytes in header lines.
+  (def- parse-headers-loop ((raw str) (pos i64) (n i64) (acc (map str str))) -> (? (map str str))
+    (if (fx>= pos n)
+      acc
+      (let* ((crlf (string-find raw "\r\n" pos))
+             (eol (if (fx>= crlf 0) crlf n))
+             (next-pos (if (fx>= crlf 0) (fx+ crlf 2) n)))
+        (if (fx= eol pos)
+          (parse-headers-loop raw next-pos n acc)
+          (let ((colon (bytes-find-byte raw pos 58))
+                (b0 (byte raw pos)))
+            (if (or (fx= b0 32) (fx= b0 9)
+                    (fx<= colon pos) (fx>= colon eol)
+                    (not (no-ctl-loop raw pos eol)))
+              nil
+              (let* ((k (ascii-lower (trim-ows (sub raw pos colon))))
+                     (v (trim-ows (sub raw (fx+ colon 1) eol)))
+                     (acc1
+                       (cond
+                         ((fx= (len k) 0) nil)
+                         ((has acc k) (put acc k (cat (get acc k) ", " v)))
+                         (t (put acc k v)))))
+                (if (null acc1)
+                  nil
+                  (parse-headers-loop raw next-pos n acc1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Buffered TCP Helpers for Handshake & RFC 6455 Framing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
+  (def- read-http-hdr-block ((fd i64) (buf str) (max-bytes i64) (timeout-ms i64) (scan-from i64)) -> WsHdrReadRes !io
+    (let ((blen (len buf)))
+      (if (fx= blen 0)
+        (let* ((want (if (fx< max-bytes 4096) (fx+ max-bytes 4) 4096))
+               (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+          (cond
+            ((null chunk) (WsHdrErr 'timeout "header read timeout"))
+            ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof"))
+            (t (read-http-hdr-block fd chunk max-bytes timeout-ms 0))))
+        (let ((idx (string-find buf "\r\n\r\n" scan-from)))
+          (cond
+            ((fx>= idx 0)
+             (if (fx> idx max-bytes)
+               (WsHdrErr 'too-large "header too large")
+               (let ((after (fx+ idx 4)))
+                 (WsHdrOk (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
+            ((fx>= blen (fx+ max-bytes 4))
+             (WsHdrErr 'too-large "header too large"))
+            (t
+             (let* ((rem (fx- (fx+ max-bytes 4) blen))
+                    (want (if (fx< rem 4096) rem 4096))
+                    (chunk (net/acr-tcp-read-opt fd want timeout-ms)))
+               (cond
+                 ((null chunk) (WsHdrErr 'timeout "header read timeout"))
+                 ((fx= (len chunk) 0) (WsHdrErr 'eof "unexpected eof in headers"))
+                 (t
+                  (let ((next-buf (cat buf chunk))
+                        (next-scan (if (fx> blen 3) (fx- blen 3) 0)))
+                    (read-http-hdr-block fd next-buf max-bytes timeout-ms next-scan)))))))))))
+
+  ;; Read remaining bytes into reversed chunk list until at least want bytes have been gathered.
+  (def- read-exact-more ((fd i64) (want i64) (got i64) (timeout-ms i64) (chunks (list str))) -> WsExactRes !io
+    (if (fx>= got want)
+      (let* ((joined (bytes-concat (reverse chunks)))
+             (jlen (len joined)))
+        (WsExactOk (sub joined 0 want) (if (fx= jlen want) "" (sub joined want jlen))))
+      (let* ((rem (fx- want got))
+             (ask (cond ((fx< rem 4096) 4096) ((fx> rem 65536) 65536) (t rem)))
+             (chunk (net/acr-tcp-read-opt fd ask timeout-ms)))
+        (cond
+          ((null chunk)
+           (if (fx= got 0) (WsExactTimeout) (WsExactErr)))
+          ((fx= (len chunk) 0)
+           (WsExactErr))
+          (t
+           (read-exact-more fd want (fx+ got (len chunk)) timeout-ms (cons chunk chunks)))))))
+
+  ;; Read exact want bytes from buffered TCP stream (fd + buf), preserving excess bytes in rest.
+  (def- read-exact-buf ((fd i64) (buf str) (want i64) (timeout-ms i64)) -> WsExactRes !io
+    (let ((blen (len buf)))
+      (cond
+        ((fx<= want 0) (WsExactOk "" buf))
+        ((fx>= blen want)
+         (WsExactOk (sub buf 0 want) (if (fx= blen want) "" (sub buf want blen))))
+        ((fx= blen 0)
+         (read-exact-more fd want 0 timeout-ms nil))
+        (t
+         (read-exact-more fd want blen timeout-ms (list buf))))))
+
+  ;; Write complete string data to fd within timeout-ms, returning t iff every byte was sent.
+  (def- tcp-write-all ((fd i64) (data str) (timeout-ms i64)) -> bool !io
+    (let ((nw (net/acr-tcp-write-opt fd data timeout-ms)))
+      (and (not (null nw)) (fx= nw (len data)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. RFC 6455 Wire Frame Encoding & Decoding (Masking, 7/16/64-bit Lengths)
+  ;; ---------------------------------------------------------------------------
+
+  ;; XOR payload bytes against a 4-byte masking key, processing 4 bytes per step via bytes-u32-at.
+  (def- xor-mask-loop ((data str) (i i64) (n i64) (mask4 str) (mask-u32 i64) (acc (list str))) -> str
+    (cond
+      ((fx>= i n) (bytes-concat (reverse acc)))
+      ((fx<= (fx+ i 4) n)
+       (xor-mask-loop data (fx+ i 4) n mask4 mask-u32
+         (cons (bytes-u32 (fxxor (bytes-u32-at data i) mask-u32)) acc)))
+      (t
+       (xor-mask-loop data (fx+ i 1) n mask4 mask-u32
+         (cons (bytes-byte (fxxor (byte data i) (byte mask4 (fxand i 3)))) acc)))))
+
+  ;; Apply RFC 6455 XOR masking/unmasking to data with 4-byte key mask4.
+  (def- ws-xor-mask ((data str) (mask4 str)) -> str
+    (let ((n (len data)))
+      (if (fx= n 0)
+        ""
+        (xor-mask-loop data 0 n mask4 (bytes-u32-at mask4 0) nil))))
+
+  ;; Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+  (def- encode-ws-frame ((opcode i64) (fin bool) (masked-p bool) (mask4 str) (payload str)) -> str
+    (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
+           (plen (len payload))
+           (mbit (if masked-p 128 0))
+           (len-hdr (cond
+                      ((fx<= plen 125)
+                       (bytes-byte (fxor mbit plen)))
+                      ((fx<= plen 65535)
+                       (cat (bytes-byte (fxor mbit 126)) (bytes-u16-be plen)))
+                      (t
+                       (cat (bytes-byte (fxor mbit 127))
+                            (bytes-u32-be (fxshr plen 32))
+                            (bytes-u32-be (fxand plen 4294967295))))))
+           (body (if masked-p (ws-xor-mask payload mask4) payload)))
+      (if masked-p
+        (cat (bytes-byte b0) len-hdr mask4 body)
+        (cat (bytes-byte b0) len-hdr body))))
+
+  ;; Return t if byte b is a valid RFC 3629 UTF-8 continuation byte (0x80..0xBF).
+  (def- utf8-cont-p ((b i64)) -> bool
+    (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Strictly validate s[i..n) as RFC 3629 UTF-8 (rejects invalid leads, truncations, overlongs, surrogates, >U+10FFFF).
+  (def- ws-valid-utf8-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx<= b0 127)
+           (ws-valid-utf8-loop s (fx+ i 1) n))
+          ((and (fx>= b0 194) (fx<= b0 223))
+           (if (and (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))))
+             (ws-valid-utf8-loop s (fx+ i 2) n)
+             nil))
+          ((fx= b0 224)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 160) (fx<= b1 191)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (ws-valid-utf8-loop s (fx+ i 3) n)
+             nil))
+          ((or (and (fx>= b0 225) (fx<= b0 236))
+               (and (fx>= b0 238) (fx<= b0 239)))
+           (if (and (fx< (fx+ i 2) n)
+                    (utf8-cont-p (byte s (fx+ i 1)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (ws-valid-utf8-loop s (fx+ i 3) n)
+             nil))
+          ((fx= b0 237)
+           (if (and (fx< (fx+ i 2) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 159)))
+                    (utf8-cont-p (byte s (fx+ i 2))))
+             (ws-valid-utf8-loop s (fx+ i 3) n)
+             nil))
+          ((fx= b0 240)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 144) (fx<= b1 191)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (ws-valid-utf8-loop s (fx+ i 4) n)
+             nil))
+          ((and (fx>= b0 241) (fx<= b0 243))
+           (if (and (fx< (fx+ i 3) n)
+                    (utf8-cont-p (byte s (fx+ i 1)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (ws-valid-utf8-loop s (fx+ i 4) n)
+             nil))
+          ((fx= b0 244)
+           (if (and (fx< (fx+ i 3) n)
+                    (let ((b1 (byte s (fx+ i 1)))) (and (fx>= b1 128) (fx<= b1 143)))
+                    (utf8-cont-p (byte s (fx+ i 2)))
+                    (utf8-cont-p (byte s (fx+ i 3))))
+             (ws-valid-utf8-loop s (fx+ i 4) n)
+             nil))
+          (t nil)))))
+
+  ;; Return t iff byte string s is valid RFC 3629 UTF-8.
+  (def- ws-valid-utf8-p ((s str)) -> bool
+    (ws-valid-utf8-loop s 0 (len s)))
+
+  ;; Retreat cut index past any trailing UTF-8 continuation bytes so s[0..cut) stays valid UTF-8.
+  (def- utf8-truncate-loop ((s str) (cut i64)) -> i64
+    (cond
+      ((fx<= cut 0) 0)
+      ((utf8-cont-p (byte s cut)) (utf8-truncate-loop s (fx- cut 1)))
+      (t cut)))
+
+  ;; Truncate valid UTF-8 string s to at most max-bytes on a UTF-8 code-point boundary.
+  (def- utf8-truncate ((s str) (max-bytes i64)) -> str
+    (if (fx<= (len s) max-bytes)
+      s
+      (sub s 0 (utf8-truncate-loop s max-bytes))))
+
+  ;; Encode a Close frame payload (2-byte big-endian code + UTF-8 reason truncated safely to <= 123 bytes).
+  (def- encode-close-payload ((code i64) (reason str)) -> str
+    (if (fx<= code 0)
+      ""
+      (cat (bytes-u16-be code) (utf8-truncate reason 123))))
+
+  ;; Return t iff opcode is a valid RFC 6455 opcode (0, 1, 2, 8, 9, 10).
+  (def- ws-valid-opcode-p ((op i64)) -> bool
+    (or (fx= op 0) (fx= op 1) (fx= op 2) (fx= op 8) (fx= op 9) (fx= op 10)))
+
+  ;; Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code.
+  (def- ws-valid-close-code-p ((code i64)) -> bool
+    (or (and (fx>= code 1000) (fx<= code 1003))
+        (and (fx>= code 1007) (fx<= code 1011))
+        (and (fx>= code 3000) (fx<= code 4999))))
+
+  ;; Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.
+  (def- read-frame-payload ((fd i64) (buf str) (fin bool) (rsv i64) (opcode i64)
+                            (masked bool) (plen i64) (timeout-ms i64)) -> WsFrameRes !io
+    (if masked
+      (match (read-exact-buf fd buf 4 timeout-ms)
+        ((WsExactOk mask4 buf1)
+         (match (read-exact-buf fd buf1 plen timeout-ms)
+           ((WsExactOk raw buf2)
+            (WsFrameOk fin rsv opcode t (ws-xor-mask raw mask4) buf2))
+           (_ (WsFrameEof))))
+        (_ (WsFrameEof)))
+      (match (read-exact-buf fd buf plen timeout-ms)
+        ((WsExactOk raw buf1)
+         (WsFrameOk fin rsv opcode nil raw buf1))
+        (_ (WsFrameEof)))))
+
+  ;; Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
+  ;; Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
+  ;; minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+  (def- read-one-frame ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64) (timeout-ms i64)) -> WsFrameRes !io
+    (match (read-exact-buf fd buf 2 timeout-ms)
+      ((WsExactTimeout) (WsFrameTimeout))
+      ((WsExactErr) (WsFrameEof))
+      ((WsExactOk hdr2 buf1)
+       (let* ((b0 (byte hdr2 0))
+              (b1 (byte hdr2 1))
+              (fin (not (fx= (fxand b0 128) 0)))
+              (rsv (fxand b0 112))
+              (opcode (fxand b0 15))
+              (masked (not (fx= (fxand b1 128) 0)))
+              (len7 (fxand b1 127))
+              (is-ctrl (fx>= opcode 8)))
+         (cond
+           ((not (fx= rsv 0))
+            (WsFrameProtoErr 1002 "non-zero RSV bits" buf1))
+           ((not (ws-valid-opcode-p opcode))
+            (WsFrameProtoErr 1002 "unsupported opcode" buf1))
+           ((and is-ctrl (not fin))
+            (WsFrameProtoErr 1002 "fragmented control frame" buf1))
+           ((and is-ctrl (fx> len7 125))
+            (WsFrameProtoErr 1002 "control frame payload > 125" buf1))
+           ((and (not is-client) (not masked))
+            (WsFrameProtoErr 1002 "unmasked client frame" buf1))
+           ((and is-client masked)
+            (WsFrameProtoErr 1002 "masked server frame" buf1))
+           ((fx<= len7 125)
+            (if (fx> len7 max-frame-bytes)
+              (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf1)
+              (read-frame-payload fd buf1 fin rsv opcode masked len7 timeout-ms)))
+           ((fx= len7 126)
+            (match (read-exact-buf fd buf1 2 timeout-ms)
+              ((WsExactOk ext2 buf2)
+               (let ((plen (u16-be-at ext2 0)))
+                 (cond
+                   ((fx< plen 126)
+                    (WsFrameProtoErr 1002 "non-minimal 16-bit payload length" buf2))
+                   ((fx> plen max-frame-bytes)
+                    (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf2))
+                   (t
+                    (read-frame-payload fd buf2 fin rsv opcode masked plen timeout-ms)))))
+              (_ (WsFrameEof))))
+           (t
+            (match (read-exact-buf fd buf1 8 timeout-ms)
+              ((WsExactOk ext8 buf2)
+               (let ((hi (u32-be-at ext8 0))
+                     (lo (u32-be-at ext8 4))
+                     (max-hi (fxshr max-frame-bytes 32))
+                     (max-lo (fxand max-frame-bytes 4294967295)))
+                 (cond
+                   ((not (fx= (fxand hi 2147483648) 0))
+                    (WsFrameProtoErr 1002 "64-bit payload length has MSB set" buf2))
+                   ((and (fx= hi 0) (fx< lo 65536))
+                    (WsFrameProtoErr 1002 "non-minimal 64-bit payload length" buf2))
+                   ((or (fx> hi max-hi) (and (fx= hi max-hi) (fx> lo max-lo)))
+                    (WsFrameProtoErr 1009 "frame exceeds max-frame-bytes" buf2))
+                   (t
+                    (let ((plen (fxor (fxshl hi 32) lo)))
+                      (read-frame-payload fd buf2 fin rsv opcode masked plen timeout-ms))))))
+              (_ (WsFrameEof)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Dedicated Full-Duplex Writer & Reader Connection Actors
+  ;; ---------------------------------------------------------------------------
+
+  ;; Synchronously request writer actor to transmit one frame, returning t on success.
+  (def- writer-send-frame ((writer pid) (opcode i64) (fin bool) (payload str)) -> bool !actors
+    (let ((me (self)))
+      (send writer (WsWriteFrame me opcode fin payload))
+      (recv-match
+        ((WsWriteAck from ok _) :when (equal from writer) ok)
+        ((:after 30000) nil))))
+
+  ;; Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
+  (def- writer-send-close-ack ((writer pid) (code i64) (reason str) (shutdown-fd bool)) -> WsWriterReply !actors
+    (let ((me (self)))
+      (send writer (WsWriteClose me code reason shutdown-fd))
+      (recv-match
+        ((WsWriteAck from ok already) :when (equal from writer) (WsWriteAck from ok already))
+        ((:after 15000) (WsWriteAck writer nil t)))))
+
+  ;; Synchronously request writer actor to send a Close frame (at most once), returning t on success.
+  (def- writer-send-close ((writer pid) (code i64) (reason str) (shutdown-fd bool)) -> bool !actors
+    (match (writer-send-close-ack writer code reason shutdown-fd)
+      ((WsWriteAck _ ok _) ok)))
+
+  ;; Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
+  (def- ws-writer-loop ((fd i64) (is-client bool) (write-tmo i64)
+                        (close-sent bool) (fd-closed bool) (owner (? pid))) -> sym (!io !fs-ro !actors)
+    (let ((wself (self)))
+      (recv-match
+        ((list 'down p reason) :when (and (not (null owner)) (equal p owner))
+         (if (and (eq reason 'normal) (not fd-closed))
+           (net/acr-tcp-close fd)
+           nil)
+         'owner-down)
+        ((WsWriteFrame reply-to opcode fin payload)
+         (if (or close-sent fd-closed)
+           (progn
+             (send reply-to (WsWriteAck wself nil t))
+             (ws-writer-loop fd is-client write-tmo close-sent fd-closed owner))
+           (let* ((mask4 (if is-client (acr-ws-rand-bytes 4) ""))
+                  (wire (encode-ws-frame opcode fin is-client mask4 payload))
+                  (ok (tcp-write-all fd wire write-tmo)))
+             (send reply-to (WsWriteAck wself ok nil))
+             (ws-writer-loop fd is-client write-tmo close-sent fd-closed owner))))
+        ((WsWriteClose reply-to code reason shutdown-fd)
+         (let* ((already close-sent)
+                (ok (if (or close-sent fd-closed)
+                      t
+                      (let* ((payload (encode-close-payload code reason))
+                             (mask4 (if is-client (acr-ws-rand-bytes 4) ""))
+                             (wire (encode-ws-frame 8 t is-client mask4 payload)))
+                        (tcp-write-all fd wire write-tmo))))
+                (_cl (if (and shutdown-fd (not fd-closed))
+                       (net/acr-tcp-close fd)
+                       nil))
+                (next-closed (or fd-closed shutdown-fd)))
+           (send reply-to (WsWriteAck wself ok already))
+           (ws-writer-loop fd is-client write-tmo t next-closed owner)))
+        ((WsWriterStop reply-to)
+         (if (not fd-closed)
+           (net/acr-tcp-close fd)
+           nil)
+         (send reply-to (WsWriteAck wself t t))
+         'stopped)
+        (_
+         (ws-writer-loop fd is-client write-tmo close-sent fd-closed owner)))))
+
+  ;; Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+  (def- ws-read-message-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
+                              (timeout-ms i64) (writer pid)
+                              (frag-op i64) (frag-len i64) (frag-parts (list str))) -> WsReadStep (!io !actors)
+    (match (read-one-frame fd buf is-client max-frame-bytes timeout-ms)
+      ((WsFrameTimeout)
+       (if (fx= frag-op 0)
+         (make-wsreadstep nil buf nil)
+         (make-wsreadstep nil "" t)))
+      ((WsFrameEof)
+       (make-wsreadstep nil "" t))
+      ((WsFrameProtoErr code detail buf1)
+       (writer-send-close writer code detail nil)
+       (make-wsreadstep (make-wsmessage 'error detail code) buf1 t))
+      ((WsFrameOk fin _rsv opcode _masked payload buf1)
+        (cond
+          ;; Ping (0x9): auto-reply Pong (0xA) with identical payload and continue reading.
+          ((fx= opcode 9)
+           (writer-send-frame writer 10 t payload)
+           (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer frag-op frag-len frag-parts))
+          ;; Pong (0xA): ignore inside fragmented message; deliver directly outside fragmentation.
+          ((fx= opcode 10)
+           (if (fx> frag-op 0)
+             (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer frag-op frag-len frag-parts)
+             (make-wsreadstep (make-wsmessage 'pong payload 0) buf1 nil)))
+          ;; Close (0x8): validate status code & UTF-8 reason, echo Close reply, and return 'close message.
+          ((fx= opcode 8)
+           (let ((plen (len payload)))
+             (cond
+               ((fx= plen 0)
+                (writer-send-close writer 0 "" nil)
+                (make-wsreadstep (make-wsmessage 'close "" 1005) buf1 t))
+               ((fx= plen 1)
+                (writer-send-close writer 1002 "invalid close payload length" nil)
+                (make-wsreadstep (make-wsmessage 'error "invalid close payload length" 1002) buf1 t))
+               (t
+                (let ((code (u16-be-at payload 0))
+                      (reason (if (fx> plen 2) (sub payload 2 plen) "")))
+                  (cond
+                    ((not (ws-valid-close-code-p code))
+                     (writer-send-close writer 1002 "invalid close status code" nil)
+                     (make-wsreadstep (make-wsmessage 'error "invalid close status code" 1002) buf1 t))
+                    ((not (ws-valid-utf8-p reason))
+                     (writer-send-close writer 1007 "invalid UTF-8 in close reason" nil)
+                     (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in close reason" 1007) buf1 t))
+                    (t
+                     (writer-send-close writer code reason nil)
+                     (make-wsreadstep (make-wsmessage 'close reason code) buf1 t))))))))
+          ;; Continuation (0x0): only valid when a fragmented message is in progress.
+          ((fx= opcode 0)
+           (if (fx= frag-op 0)
+             (progn
+               (writer-send-close writer 1002 "unexpected continuation frame" nil)
+               (make-wsreadstep (make-wsmessage 'error "unexpected continuation frame" 1002) buf1 t))
+             (let ((next-len (fx+ frag-len (len payload))))
+               (if (fx> next-len max-frame-bytes)
+                 (progn
+                   (writer-send-close writer 1009 "fragmented message exceeds max-frame-bytes" nil)
+                   (make-wsreadstep (make-wsmessage 'error "fragmented message exceeds max-frame-bytes" 1009) buf1 t))
+                 (let ((parts1 (cons payload frag-parts)))
+                   (if fin
+                     (let ((full (bytes-concat (reverse parts1))))
+                       (if (and (fx= frag-op 1) (not (ws-valid-utf8-p full)))
+                         (progn
+                           (writer-send-close writer 1007 "invalid UTF-8 in text message" nil)
+                           (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text message" 1007) buf1 t))
+                         (let ((kind (if (fx= frag-op 1) 'text 'binary)))
+                           (make-wsreadstep (make-wsmessage kind full 0) buf1 nil))))
+                     (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
+                       frag-op next-len parts1)))))))
+          ;; Data frame (0x1 text or 0x2 binary): forbidden while a fragmented message is open.
+          (t
+           (cond
+             ((fx> frag-op 0)
+              (progn
+                (writer-send-close writer 1002 "data frame interleaved in fragmented message" nil)
+                (make-wsreadstep (make-wsmessage 'error "data frame interleaved in fragmented message" 1002) buf1 t)))
+             (fin
+              (if (and (fx= opcode 1) (not (ws-valid-utf8-p payload)))
+                (progn
+                  (writer-send-close writer 1007 "invalid UTF-8 in text frame" nil)
+                  (make-wsreadstep (make-wsmessage 'error "invalid UTF-8 in text frame" 1007) buf1 t))
+                (let ((kind (if (fx= opcode 1) 'text 'binary)))
+                  (make-wsreadstep (make-wsmessage kind payload 0) buf1 nil))))
+             (t
+              (ws-read-message-loop fd buf1 is-client max-frame-bytes timeout-ms writer
+                opcode (len payload) (list payload)))))))))
+
+  ;; Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
+  (def- ws-reader-loop ((fd i64) (buf str) (is-client bool) (max-frame-bytes i64)
+                        (writer pid) (closed bool) (owner (? pid))) -> sym (!io !actors)
+    (let ((rself (self)))
+      (recv-match
+        ((list 'down p _) :when (and (not (null owner)) (equal p owner))
+         'owner-down)
+        ((WsReadMsg reply-to timeout-ms)
+         (if closed
+           (progn
+             (send reply-to (WsReadAns rself nil))
+             (ws-reader-loop fd "" is-client max-frame-bytes writer t owner))
+           (let* ((step (ws-read-message-loop fd buf is-client max-frame-bytes timeout-ms writer 0 0 nil))
+                  (msg (wsreadstep-msg step))
+                  (buf1 (wsreadstep-next-buf step))
+                  (is-term (wsreadstep-terminal step)))
+             (send reply-to (WsReadAns rself msg))
+             (ws-reader-loop fd (if is-term "" buf1) is-client max-frame-bytes writer is-term owner))))
+        ((WsReaderDrainClose reply-to timeout-ms)
+         (if closed
+           (progn
+             (send reply-to (WsReadAns rself nil))
+             'stopped)
+           (let ((step (ws-read-message-loop fd buf is-client max-frame-bytes timeout-ms writer 0 0 nil)))
+             (send reply-to (WsReadAns rself (wsreadstep-msg step)))
+             'stopped)))
+        ((WsReaderStop reply-to)
+         (send reply-to (WsReadAns rself nil))
+         'stopped)
+        (_
+         (ws-reader-loop fd buf is-client max-frame-bytes writer closed owner)))))
+
+  ;; Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
+  (def- ws-make-conn ((fd i64) (is-client bool) (opts WsOpts) (leftover str)
+                      (path str) (headers (map str str)) (owner (? pid))) -> WsConn (!io !fs-ro !actors)
+    (let* ((max-fb (wsopts-max-frame-bytes opts))
+           (rd-tmo (wsopts-read-timeout-ms opts))
+           (wr-tmo (wsopts-write-timeout-ms opts))
+           (writer (spawn (lambda ()
+                     (if (not (null owner)) (monitor owner) nil)
+                     (ws-writer-loop fd is-client wr-tmo nil nil owner))
+                     nil))
+           (reader (spawn (lambda ()
+                     (if (not (null owner)) (monitor owner) nil)
+                     (ws-reader-loop fd leftover is-client max-fb writer nil owner))
+                     nil)))
+      (make-wsconn fd is-client max-fb rd-tmo writer reader path headers)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Default Options, HTTP Upgrade Handshake (Server & Client)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return default WebSocket options (4 MiB max frame/message size, 30s read, 15s write, 200ms accept poll).
+  (def acr-ws-default-opts () -> WsOpts
+    (make-wsopts 4194304 30000 15000 200))
+
+  ;; Send an HTTP error response on a failed WebSocket Upgrade handshake.
+  (def- send-upgrade-reject ((fd i64) (status-line str) (body str) (tmo i64)) -> bool !io
+    (let ((wire (cat status-line
+                     "Content-Type: text/plain\r\n"
+                     "Content-Length: " (str (len body)) "\r\n"
+                     "Connection: close\r\n\r\n"
+                     body)))
+      (tcp-write-all fd wire tmo)))
+
+  ;; Validate an HTTP/1.1 Upgrade request line "GET <path> HTTP/1.1", returning (? path).
+  (def- parse-ws-req-line ((line str)) -> (? str)
+    (let ((sp1 (bytes-find-byte line 0 32)))
+      (if (fx<= sp1 0)
+        nil
+        (let ((sp2 (bytes-find-byte line (fx+ sp1 1) 32)))
+          (if (or (fx<= sp2 (fx+ sp1 1)) (fx>= (fx+ sp2 1) (len line)))
+            nil
+            (let ((method (sub line 0 sp1))
+                  (target (sub line (fx+ sp1 1) sp2))
+                  (ver (sub line (fx+ sp2 1) (len line))))
+              (if (and (equal method "GET")
+                       (equal ver "HTTP/1.1")
+                       (wire-atom-p target))
+                target
+                nil)))))))
+
+  ;; Return t if Host header value is non-empty, trimmed, and free of whitespace, CR, LF, or control bytes.
+  (def- ws-valid-host-p ((host str)) -> bool
+    (let ((trimmed (trim-ows host)))
+      (and (fx> (len trimmed) 0)
+           (equal trimmed host)
+           (wire-atom-p trimmed))))
+
+  ;; Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
+  (def- ws-upgrade-impl ((fd i64) (opts WsOpts) (owner (? pid))) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((rd-tmo (wsopts-read-timeout-ms opts))
+          (wr-tmo (wsopts-write-timeout-ms opts)))
+      (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
+        ((WsHdrErr _ _) nil)
+        ((WsHdrOk block rest)
+         (let* ((blen (len block))
+                (first-crlf (string-find block "\r\n" 0))
+                (rline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
+                (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+                (path (if (head-framing-ok-p block) (parse-ws-req-line rline) nil))
+                (hdrs (if (null path) nil (parse-headers-loop block hdr-start blen (map)))))
+           (cond
+             ((or (null path) (null hdrs))
+              (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Bad WebSocket Upgrade Request" wr-tmo)
+              nil)
+             ((not (equal (get-or hdrs "sec-websocket-version" "") "13"))
+              (send-upgrade-reject fd "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n"
+                "Unsupported WebSocket Version" wr-tmo)
+              nil)
+             ((not (and (ws-valid-host-p (get-or hdrs "host" ""))
+                        (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
+                        (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
+                        (ws-valid-client-key-p (get-or hdrs "sec-websocket-key" ""))))
+              (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Missing or Invalid WebSocket Headers" wr-tmo)
+              nil)
+             (t
+              (let* ((accept (acr-ws-accept-key (get hdrs "sec-websocket-key")))
+                     (resp (cat "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                "Sec-WebSocket-Accept: " accept "\r\n\r\n")))
+                (if (not (tcp-write-all fd resp wr-tmo))
+                  nil
+                  (ws-make-conn fd nil opts rest path hdrs owner))))))))))
+
+  ;; Upgrade an already-accepted TCP socket fd via RFC 6455 HTTP/1.1 Upgrade handshake.
+  ;; Returns WsConn on success, or sends 400/426 and returns nil on invalid handshake.
+  (def acr-ws-upgrade ((fd i64) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
+    (ws-upgrade-impl fd opts nil))
+
+  ;; Validate HTTP/1.1 101 Switching Protocols response status line.
+  (def- ws-status-101-p ((line str)) -> bool
+    (let ((sp1 (bytes-find-byte line 0 32)))
+      (if (fx<= sp1 0)
+        nil
+        (let* ((ver (sub line 0 sp1))
+               (sp2 (bytes-find-byte line (fx+ sp1 1) 32))
+               (code (if (fx>= sp2 0)
+                       (sub line (fx+ sp1 1) sp2)
+                       (sub line (fx+ sp1 1) (len line)))))
+          (and (equal ver "HTTP/1.1") (equal code "101"))))))
+
+  ;; Connect as a WebSocket client to host:port at path with custom WsOpts.
+  ;; Generates a cryptographic 16-byte Sec-WebSocket-Key and verifies 101 + Sec-WebSocket-Accept exact match.
+  (def acr-ws-connect-opts ((host str) (port i64) (path str) (opts WsOpts)) -> (? WsConn) (!io !fs-ro !actors)
+    (let ((req-path (if (fx> (len path) 0) path "/"))
+          (rd-tmo (wsopts-read-timeout-ms opts))
+          (wr-tmo (wsopts-write-timeout-ms opts)))
+      (if (not (and (wire-atom-p host) (wire-atom-p req-path)))
+        nil
+        (let ((fd (net/acr-tcp-connect-opt host port rd-tmo)))
+          (if (null fd)
+            nil
+            (let* ((nonce16 (acr-ws-rand-bytes 16))
+                   (ws-key (acr-ws-base64-encode nonce16))
+                   (expected-accept (acr-ws-accept-key ws-key))
+                   (req (cat "GET " req-path " HTTP/1.1\r\n"
+                             "Host: " host ":" (str port) "\r\n"
+                             "Upgrade: websocket\r\n"
+                             "Connection: Upgrade\r\n"
+                             "Sec-WebSocket-Key: " ws-key "\r\n"
+                             "Sec-WebSocket-Version: 13\r\n\r\n")))
+              (if (not (tcp-write-all fd req wr-tmo))
+                (progn (net/acr-tcp-close fd) nil)
+                (match (read-http-hdr-block fd "" 16384 rd-tmo 0)
+                  ((WsHdrErr _ _)
+                   (net/acr-tcp-close fd)
+                   nil)
+                  ((WsHdrOk block rest)
+                   (let* ((blen (len block))
+                          (first-crlf (string-find block "\r\n" 0))
+                          (sline (if (fx>= first-crlf 0) (sub block 0 first-crlf) block))
+                          (hdr-start (if (fx>= first-crlf 0) (fx+ first-crlf 2) blen))
+                          (hdrs (if (ws-status-101-p sline)
+                                  (parse-headers-loop block hdr-start blen (map))
+                                  nil)))
+                     (if (and (not (null hdrs))
+                              (header-has-token-ci (get-or hdrs "upgrade" "") "websocket")
+                              (header-has-token-ci (get-or hdrs "connection" "") "upgrade")
+                              (bytes-ct-eq (get-or hdrs "sec-websocket-accept" "") expected-accept))
+                       (ws-make-conn fd t opts rest req-path hdrs nil)
+                       (progn (net/acr-tcp-close fd) nil))))))))))))
+
+  ;; Connect as a WebSocket client to host:port at path using default WsOpts.
+  (def acr-ws-connect ((host str) (port i64) (path str)) -> (? WsConn) (!io !fs-ro !actors)
+    (acr-ws-connect-opts host port path (acr-ws-default-opts)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Public Full-Duplex Messaging API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Send a complete RFC 6455 text frame (opcode 0x1, FIN=1), rejecting invalid UTF-8 and returning t on success.
+  (def acr-ws-send-text ((conn WsConn) (text str)) -> bool !actors
+    (if (not (ws-valid-utf8-p text))
+      nil
+      (writer-send-frame (wsconn-writer conn) 1 t text)))
+
+  ;; Send a complete RFC 6455 binary frame (opcode 0x2, FIN=1), returning t on success.
+  (def acr-ws-send-binary ((conn WsConn) (data str)) -> bool !actors
+    (writer-send-frame (wsconn-writer conn) 2 t data))
+
+  ;; Send an individual data or continuation frame (opcode 0x0/0x1/0x2, explicit fin flag).
+  (def acr-ws-send-fragment ((conn WsConn) (opcode i64) (fin bool) (payload str)) -> bool !actors
+    (cond
+      ((not (or (fx= opcode 0) (fx= opcode 1) (fx= opcode 2))) nil)
+      ((and (fx= opcode 1) fin (not (ws-valid-utf8-p payload))) nil)
+      (t (writer-send-frame (wsconn-writer conn) opcode fin payload))))
+
+  ;; Send an RFC 6455 Ping control frame (opcode 0x9, payload <= 125 bytes), returning t on success.
+  (def acr-ws-ping ((conn WsConn) (payload str)) -> bool !actors
+    (if (fx> (len payload) 125)
+      nil
+      (writer-send-frame (wsconn-writer conn) 9 t payload)))
+
+  ;; Receive the next WebSocket message with explicit timeout-ms (handling fragmentation and Ping->Pong).
+  ;; Returns WsMessage on data/pong/close/protocol-error, or nil on EOF/timeout.
+  (def acr-ws-recv-timeout ((conn WsConn) (timeout-ms i64)) -> (? WsMessage) !actors
+    (let ((me (self))
+          (reader (wsconn-reader conn)))
+      (send reader (WsReadMsg me timeout-ms))
+      (if (fx< timeout-ms 0)
+        (recv-match
+          ((WsReadAns from msg) :when (equal from reader) msg))
+        (recv-match
+          ((WsReadAns from msg) :when (equal from reader) msg)
+          ((:after (fx+ timeout-ms 5000)) nil)))))
+
+  ;; Receive the next WebSocket message using the connection's configured read timeout.
+  (def acr-ws-recv ((conn WsConn)) -> (? WsMessage) !actors
+    (acr-ws-recv-timeout conn (wsconn-timeout-ms conn)))
+
+  ;; Perform a clean, idempotent RFC 6455 Close handshake (validating UTF-8 reason and wire close code),
+  ;; stop helper actors, drain monitor notices, and close fd.
+  (def acr-ws-close ((conn WsConn) (code i64) (reason str)) -> bool !actors
+    (if (or (not (ws-valid-utf8-p reason))
+            (and (fx<= code 0) (fx> (len reason) 0))
+            (and (fx> code 0) (not (ws-valid-close-code-p code))))
+      nil
+      (let ((me (self))
+            (writer (wsconn-writer conn))
+            (reader (wsconn-reader conn)))
+        (monitor writer)
+        (monitor reader)
+        (send writer (WsWriteClose me code reason nil))
+        (let ((w-state (recv-match
+                         ((WsWriteAck from _ already) :when (equal from writer)
+                          (if already 'already 'sent))
+                         ((list 'down p _) :when (equal p writer) 'dead)
+                         ((:after 5000) 'timeout))))
+          (if (eq w-state 'dead)
+            (progn
+              (recv-match
+                ((list 'down p _) :when (equal p reader) t)
+                ((:after 50) t))
+              t)
+            (progn
+              (if (eq w-state 'sent)
+                (send reader (WsReaderDrainClose me 500))
+                (send reader (WsReaderStop me)))
+              (recv-match
+                ((WsReadAns from _) :when (equal from reader) t)
+                ((list 'down p _) :when (equal p reader) t)
+                ((:after 600) nil))
+              (send writer (WsWriterStop me))
+              (recv-match
+                ((WsWriteAck from _ _) :when (equal from writer) t)
+                ((list 'down p _) :when (equal p writer) t)
+                ((:after 2000) nil))
+              (recv-match
+                ((list 'down p _) :when (equal p writer) t)
+                ((:after 200) nil))
+              (recv-match
+                ((list 'down p _) :when (equal p reader) t)
+                ((:after 200) nil))
+              t))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 10. Supervised Green-Actor WebSocket Server (acr-ws-serve)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
+  (def- (ws-conn-actor r !e) ((cfd i64) (handler (fn (WsConn) r !e)) (opts WsOpts) (reaper pid)) -> sym (!io !fs-ro !actors !e)
+    (let ((conn (ws-upgrade-impl cfd opts (self))))
+      (if (null conn)
+        (progn
+          (net/acr-tcp-close cfd)
+          (send reaper (WsReaperClosed (self)))
+          'bad-upgrade)
+        (progn
+          (send reaper (WsReaperTrack (self) (wsconn-writer conn) (wsconn-reader conn)))
+          (funcall handler conn)
+          (acr-ws-close conn 1000 "")
+          (send reaper (WsReaperClosed (self)))
+          'ok))))
+
+  ;; Cleanly close socket fd and terminate helper actors when a WebSocket connection actor crashes.
+  (def- ws-reaper-cleanup ((tr WsConnTrack)) -> bool (!io !actors)
+    (let ((w (wsconntrack-writer tr))
+          (r (wsconntrack-reader tr)))
+      (net/acr-tcp-close (wsconntrack-cfd tr))
+      (if (not (null r)) (sup/exit-actor r 'kill) nil)
+      (if (not (null w)) (sup/exit-actor w 'kill) nil)
+      t))
+
+  ;; Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
+  (def- ws-reaper-kill-all ((active (map pid WsConnTrack)) (pids (list pid)) (pending (map pid bool))) -> (map pid bool) (!io !actors)
+    (if (null pids)
+      pending
+      (let* ((cpid (car pids))
+             (tr (get active cpid))
+             (w (wsconntrack-writer tr))
+             (r (wsconntrack-reader tr))
+             (p1 (put pending cpid t))
+             (p2 (if (not (null r)) (progn (monitor r) (put p1 r t)) p1))
+             (p3 (if (not (null w)) (progn (monitor w) (put p2 w t)) p2)))
+        (net/acr-tcp-close (wsconntrack-cfd tr))
+        (sup/exit-actor cpid 'kill)
+        (if (not (null r)) (sup/exit-actor r 'kill) nil)
+        (if (not (null w)) (sup/exit-actor w 'kill) nil)
+        (ws-reaper-kill-all active (cdr pids) p3))))
+
+  ;; Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
+  (def- ws-reaper-await-downs ((pending (map pid bool)) (deadline-ns i64)) -> bool (!io !actors)
+    (if (fx= (len pending) 0)
+      t
+      (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          nil
+          (recv-match
+            ((list 'down p _)
+             (ws-reaper-await-downs
+               (if (and (pidp p) (has pending p)) (del pending p) pending)
+               deadline-ns))
+            ((WsReaperTrack _ writer reader)
+             (monitor reader)
+             (monitor writer)
+             (sup/exit-actor reader 'kill)
+             (sup/exit-actor writer 'kill)
+             (ws-reaper-await-downs (put (put pending reader t) writer t) deadline-ns))
+            ((WsReaperAccept cfd)
+             (net/acr-tcp-close cfd)
+             (ws-reaper-await-downs pending deadline-ns))
+            ((:after rem-ms) nil))))))
+
+  ;; Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
+  (def- (ws-reaper-loop r !e) ((handler (fn (WsConn) r !e)) (opts WsOpts)
+                               (reaper-self pid) (active (map pid WsConnTrack))) -> sym (!io !fs-ro !actors !e)
+    (recv-match
+      ((list 'down cpid reason)
+       (if (and (pidp cpid) (has active cpid))
+         (progn
+           (if (not (eq reason 'normal))
+             (ws-reaper-cleanup (get active cpid))
+             nil)
+           (ws-reaper-loop handler opts reaper-self (del active cpid)))
+         (ws-reaper-loop handler opts reaper-self active)))
+      ((WsReaperAccept cfd)
+       (let ((cpid (spawn (lambda () (ws-conn-actor cfd handler opts reaper-self)) nil)))
+         (monitor cpid)
+         (ws-reaper-loop handler opts reaper-self
+           (put active cpid (make-wsconntrack cfd nil nil)))))
+      ((WsReaperTrack cpid writer reader)
+       (if (has active cpid)
+         (let ((tr (get active cpid)))
+           (ws-reaper-loop handler opts reaper-self
+             (put active cpid (make-wsconntrack (wsconntrack-cfd tr) writer reader))))
+         (ws-reaper-loop handler opts reaper-self active)))
+      ((WsReaperClosed cpid)
+       (ws-reaper-loop handler opts reaper-self
+         (if (has active cpid) (del active cpid) active)))
+      ((WsReaperStop reply-to)
+       (let ((pending (ws-reaper-kill-all active (map-keys active) (map))))
+         (ws-reaper-await-downs pending (+ (sys-time-ns) 2000000000)))
+       (send reply-to (list 'ws-reaper-stopped reaper-self))
+       'stopped)
+      (_
+       (ws-reaper-loop handler opts reaper-self active))))
+
+  ;; Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
+  (def- ws-accept-loop ((lfd i64) (reaper pid) (poll-ms i64)) -> sym (!io !actors)
+    (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
+      (if (not (null cfd))
+        (send reaper (WsReaperAccept cfd))
+        nil)
+      (ws-accept-loop lfd reaper poll-ms)))
+
+  ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
+  (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+    (let ((lp (net/acr-tcp-listen-opt port)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (bound-port (cdr lp))
+               (poll-ms (wsopts-accept-poll-ms opts))
+               (reaper (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil))
+               (specs (list (list 'ws-listener ws-accept-loop (list lfd reaper poll-ms))))
+               (sup-pid (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (_ready (recv-match
+                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
+                         ((:after 5000) 'timeout))))
+          (make-wsserver lfd bound-port sup-pid reaper)))))
+
+  ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
+  (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+    (acr-ws-serve-opts port handler (acr-ws-default-opts)))
+
+  ;; Return the bound TCP port number of a running WebSocket server.
+  (def acr-ws-port ((srv WsServer)) -> i64
+    (wsserver-port srv))
+
+  ;; Cleanly stop a running WebSocket server: stop supervisor, close listener socket, stop reaper.
+  (def acr-ws-stop ((srv WsServer)) -> bool (!io !actors)
+    (let ((sup-pid (wsserver-sup srv))
+          (lfd (wsserver-lfd srv))
+          (reaper (wsserver-reaper srv))
+          (me (self)))
+      (send sup-pid (list 'stop me))
+      (net/acr-tcp-close lfd)
+      (recv-match
+        ((list 'sup-stopped p) :when (equal p sup-pid) 'ok)
+        ((:after 5000) 'timeout))
+      (send reaper (WsReaperStop me))
+      (recv-match
+        ((list 'ws-reaper-stopped p) :when (equal p reaper) 'ok)
+        ((:after 5000) 'timeout))
+      t)))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 272 fns, 6 structs | 46 effectful]
+# [Alien pure view (python) | 285 fns, 6 structs | 46 effectful]
 # effects: spawn=2
 from __future__ import annotations
 from dataclasses import dataclass
@@ -131,19 +131,185 @@ def acr_tls__dns_equal(a: str, b: str) -> bool:
         else None
     )
 
-# Check whether a byte string contains a colon, identifying an IPv6 literal conservatively.
+# Parse one canonical IPv4 decimal octet (0..255, no leading zeros) at s[off..end).
+# local
+def acr_tls__parse_ipv4_octet(s: str, off: int, end: int, val: int, digits: int) -> tuple[int, int] | None:
+    if (off >= end):
+        if (digits > 0):
+            return cons(val, off)
+        else:
+            return None
+    else:
+        c = al_at(s, off)
+        if al_num_eq(c, 46):
+            if (digits > 0):
+                return cons(val, off)
+            else:
+                return None
+        elif ((c >= 48) and (c <= 57)):
+            if ((digits >= 3) or ((digits > 0) and al_num_eq(val, 0))):
+                return None
+            else:
+                next = al_wrap((al_wrap((val * 10)) + al_wrap((c - 48))))
+                if (next > 255):
+                    return None
+                else:
+                    return acr_tls__parse_ipv4_octet(s, al_wrap((off + 1)), end, next, al_wrap((digits + 1)))
+        else:
+            return None
+
+# Parse dotted-quad IPv4 literal into its 4-byte binary representation, or nil if not IPv4.
+# local
+def acr_tls__parse_ipv4_bytes(s: str) -> str | None:
+    n = al_len(s)
+    o1 = acr_tls__parse_ipv4_octet(s, 0, n, 0, 0)
+    if ((o1 is None) or (tail(o1) >= n) or (not al_num_eq(al_at(s, tail(o1)), 46))):
+        return None
+    else:
+        o2 = acr_tls__parse_ipv4_octet(s, al_wrap((tail(o1) + 1)), n, 0, 0)
+        if ((o2 is None) or (tail(o2) >= n) or (not al_num_eq(al_at(s, tail(o2)), 46))):
+            return None
+        else:
+            o3 = acr_tls__parse_ipv4_octet(s, al_wrap((tail(o2) + 1)), n, 0, 0)
+            if ((o3 is None) or (tail(o3) >= n) or (not al_num_eq(al_at(s, tail(o3)), 46))):
+                return None
+            else:
+                o4 = acr_tls__parse_ipv4_octet(s, al_wrap((tail(o3) + 1)), n, 0, 0)
+                if ((o4 is None) or (not al_num_eq(tail(o4), n))):
+                    return None
+                else:
+                    return (bytes_byte(head(o1)) + bytes_byte(head(o2)) + bytes_byte(head(o3)) + bytes_byte(head(o4)))
+
+# Decode one ASCII hexadecimal digit to 0..15, or -1 on invalid input.
+# local
+def acr_tls__ipv6_hex_nibble(c: int) -> int:
+    if ((c >= 48) and (c <= 57)):
+        return al_wrap((c - 48))
+    elif ((c >= 65) and (c <= 70)):
+        return al_wrap((c - 55))
+    elif ((c >= 97) and (c <= 102)):
+        return al_wrap((c - 87))
+    else:
+        return -1
+
+# Format one nibble 0..15 as a lowercase ASCII hex byte.
+# local
+def acr_tls__ipv6_nibble_char(n: int) -> str:
+    return bytes_byte((al_wrap((48 + n)) if (n < 10) else al_wrap((87 + n))))
+
+# Format a 16-byte binary IPv6 address as eight colon-separated 4-hex-digit groups.
+# local
+def acr_tls__format_ipv6_hex(raw: str, i: int, acc: list[str]) -> str:
+    if (i >= 16):
+        return bytes_concat(reverse(acc))
+    else:
+        hi = al_at(raw, i)
+        lo = al_at(raw, al_wrap((i + 1)))
+        grp = (acr_tls__ipv6_nibble_char((hi >> 4)) + acr_tls__ipv6_nibble_char((hi & 15)) + acr_tls__ipv6_nibble_char((lo >> 4)) + acr_tls__ipv6_nibble_char((lo & 15)))
+        acc2 = (cons(grp, acc) if al_num_eq(i, 0) else cons(grp, cons(":", acc)))
+        return acr_tls__format_ipv6_hex(raw, al_wrap((i + 2)), acc2)
+
+# Parse one 1..4 hex-digit IPv6 group at s[off..end), returning (cons val next-off) or nil.
+# local
+def acr_tls__parse_ipv6_group(s: str, off: int, end: int, val: int, digits: int) -> tuple[int, int] | None:
+    if (off >= end):
+        if (digits > 0):
+            return cons(val, off)
+        else:
+            return None
+    else:
+        c = al_at(s, off)
+        if al_num_eq(c, 58):
+            if (digits > 0):
+                return cons(val, off)
+            else:
+                return None
+        else:
+            d = acr_tls__ipv6_hex_nibble(c)
+            if ((d < 0) or (digits >= 4)):
+                return None
+            else:
+                return acr_tls__parse_ipv6_group(s, al_wrap((off + 1)), end, (al_wrap((val << 4)) | d), al_wrap((digits + 1)))
+
+# Parse colon-separated 16-bit IPv6 groups in non-empty slice s[off..end), returning nil on syntax error.
+# local
+def acr_tls__parse_ipv6_groups(s: str, off: int, end: int, acc: list[int]) -> list[int] | None:
+    g = acr_tls__parse_ipv6_group(s, off, end, 0, 0)
+    if (g is None):
+        return None
+    else:
+        next = tail(g)
+        acc2 = cons(head(g), acc)
+        if al_num_eq(next, end):
+            return reverse(acc2)
+        elif (al_num_eq(al_at(s, next), 58) and (al_wrap((next + 1)) < end)):
+            return acr_tls__parse_ipv6_groups(s, al_wrap((next + 1)), end, acc2)
+        else:
+            return None
+
+# Prepend count zero 16-bit groups onto acc.
+# local
+def acr_tls__prepend_zeros(count: int, acc: list[int]) -> list[int]:
+    if (count <= 0):
+        return acc
+    else:
+        return acr_tls__prepend_zeros(al_wrap((count - 1)), cons(0, acc))
+
+# Serialize a list of 16-bit big-endian IPv6 groups into a binary string.
+# local
+def acr_tls__encode_ipv6_groups(gs: list[int], acc: list[str]) -> str:
+    if (gs is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return acr_tls__encode_ipv6_groups(tail(gs), cons(acr_tls__bytes_u16_be(head(gs)), acc))
+
+# Parse an RFC 4291 IPv6 literal (supporting :: compression and optional brackets) to 16 bytes, or nil.
+# local
+def acr_tls__parse_ipv6_bytes(s0: str) -> str | None:
+    n0 = al_len(s0)
+    s = (
+        al_sub(s0, 1, al_wrap((n0 - 1)))
+        if ((n0 >= 2) and al_num_eq(al_at(s0, 0), 91) and al_num_eq(al_at(s0, al_wrap((n0 - 1))), 93))
+        else s0
+    )
+    n = al_len(s)
+    dpos = string_find(s, "::", 0)
+    if (dpos < 0):
+        gs = (None if al_num_eq(n, 0) else acr_tls__parse_ipv6_groups(s, 0, n, None))
+        if ((gs is None) or (not al_num_eq(al_len(gs), 8))):
+            return None
+        else:
+            return acr_tls__encode_ipv6_groups(gs, None)
+    elif (string_find(s, "::", al_wrap((dpos + 2))) >= 0):
+        return None
+    else:
+        rstart = al_wrap((dpos + 2))
+        left_ok = al_bool(al_num_eq(dpos, 0))
+        right_ok = al_bool(al_num_eq(rstart, n))
+        left = (None if al_truthy(left_ok) else acr_tls__parse_ipv6_groups(s, 0, dpos, None))
+        right = (None if al_truthy(right_ok) else acr_tls__parse_ipv6_groups(s, rstart, n, None))
+        if (((not al_truthy(left_ok)) and (left is None)) or
+            ((not al_truthy(right_ok)) and (right is None))):
+            return None
+        else:
+            missing = al_wrap((8 - al_wrap((al_len(left) + al_len(right)))))
+            if (missing <= 0):
+                return None
+            else:
+                return acr_tls__encode_ipv6_groups(append(left, acr_tls__prepend_zeros(missing, right)), None)
+
+# Return t if s is a valid IPv4 or IPv6 literal (or contains a colon), never misclassifying digit-leading DNS names.
 # local
 def acr_tls__hostname_ip_literal(s: str) -> bool:
     return (
-        True
-        if (bytes_find_byte(s, 0, 58) >= 0)
-        else (
-            lambda dot:
-                (al_bool((dot >= 0)) and (al_bool((al_at(s, 0) >= 48)) and al_bool((al_at(s, 0) <= 57))))
-        )(bytes_find_byte(s, 0, 46))
+        al_bool((bytes_find_byte(s, 0, 58) >= 0)) or
+        (
+            al_bool((not (acr_tls__parse_ipv4_bytes(s) is None))) or
+            al_bool((not (acr_tls__parse_ipv6_bytes(s) is None)))
+        )
     )
 
-# Match one RFC 6125 DNS identity, allowing only a complete leftmost-label wildcard.
+# Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
 # local
 def acr_tls__hostname_pattern_match(host: str, pattern: str) -> bool:
     if (al_num_eq(al_len(host), 0) or
@@ -151,6 +317,14 @@ def acr_tls__hostname_pattern_match(host: str, pattern: str) -> bool:
         (bytes_find_byte(host, 0, 0) >= 0) or
         (bytes_find_byte(pattern, 0, 0) >= 0)):
         return None
+    elif (not (acr_tls__parse_ipv6_bytes(host) is None)):
+        hb = acr_tls__parse_ipv6_bytes(host)
+        pb = acr_tls__parse_ipv6_bytes(pattern)
+        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
+    elif (not (acr_tls__parse_ipv4_bytes(host) is None)):
+        hb = acr_tls__parse_ipv4_bytes(host)
+        pb = acr_tls__parse_ipv4_bytes(pattern)
+        return (al_bool((not (hb is None))) and (al_bool((not (pb is None))) and al_equal(hb, pb)))
     elif (not ((al_len(pattern) > 2) and
         al_num_eq(al_at(pattern, 0), 42) and
         al_num_eq(al_at(pattern, 1), 46))):
@@ -2317,7 +2491,7 @@ def acr_tls__tls_abort[R](fd: int) -> R | None:
     acr_tcp_close(fd)
     return None
 
-# Build ClientHello handshake message.
+# Build ClientHello handshake message, omitting RFC 6066 SNI for empty or IP-literal hosts.
 # local
 def acr_tls__tls_build_client_hello(random: str, pub_key: str, sni_host: str) -> str:
     ciphers = (acr_tls__bytes_u16_be(2) + bytes_byte(19) + bytes_byte(3))
@@ -2327,8 +2501,14 @@ def acr_tls__tls_build_client_hello(random: str, pub_key: str, sni_host: str) ->
     ext_sig = (acr_tls__bytes_u16_be(13) + acr_tls__bytes_u16_be(8) + acr_tls__bytes_u16_be(6) + bytes_byte(8) + bytes_byte(7) + bytes_byte(4) + bytes_byte(3) + bytes_byte(8) + bytes_byte(4))
     ke = (acr_tls__bytes_u16_be(29) + acr_tls__bytes_u16_be(32) + pub_key)
     ext_ks = (acr_tls__bytes_u16_be(51) + acr_tls__bytes_u16_be(al_wrap((2 + al_len(ke)))) + acr_tls__bytes_u16_be(al_len(ke)) + ke)
-    sni_e = (bytes_byte(0) + acr_tls__bytes_u16_be(al_len(sni_host)) + sni_host)
-    ext_sni = (acr_tls__bytes_u16_be(0) + acr_tls__bytes_u16_be(al_wrap((2 + al_len(sni_e)))) + acr_tls__bytes_u16_be(al_len(sni_e)) + sni_e)
+    ext_sni = (
+        ""
+        if (al_num_eq(al_len(sni_host), 0) or al_truthy(acr_tls__hostname_ip_literal(sni_host)))
+        else (
+            lambda sni_e:
+                (acr_tls__bytes_u16_be(0) + acr_tls__bytes_u16_be(al_wrap((2 + al_len(sni_e)))) + acr_tls__bytes_u16_be(al_len(sni_e)) + sni_e)
+        )((bytes_byte(0) + acr_tls__bytes_u16_be(al_len(sni_host)) + sni_host))
+    )
     exts = (ext_sni + ext_ver + ext_grp + ext_sig + ext_ks)
     ch_body = (bytes_byte(3) + bytes_byte(3) + random + bytes_byte(0) + ciphers + comp + acr_tls__bytes_u16_be(al_len(exts)) + exts)
     return (bytes_byte(1) + acr_tls__bytes_u24_be(al_len(ch_body)) + ch_body)
@@ -2636,34 +2816,41 @@ def acr_tls__tls_build_finished(base_key: str, th: str) -> str:
     return (bytes_byte(20) + acr_tls__bytes_u24_be(al_len(verify)) + verify)
 
 # Connect, reassemble ServerHello without extra plaintext messages, then establish handshake keys.
+# Fails closed before connecting when require-ca is true and sni or the CA trust store is invalid/empty.
 # local
 # !caps: (!io !fs-ro)
-def acr_tls__tls_connect_impl(host: str, port: int, sni: str, pin_pub: str, ca_pem: str, timeout_ms: int) -> AcrTls__TLSConnection | None:
-    fd = acr_tcp_connect(host, port, timeout_ms)
-    if (fd is None):
+def acr_tls__tls_connect_impl(host: str, port: int, sni: str, pin_pub: str, ca_pem: str, require_ca: bool, timeout_ms: int) -> AcrTls__TLSConnection | None:
+    if (al_truthy(require_ca) and
+        ((not al_truthy(acr_tls__https_wire_atom_p(sni))) or
+            al_equal(ca_pem, "") or
+            (acr_tls__x509_parse_roots(acr_tls__acr_tls_parse_pem(ca_pem), None) is None))):
         return None
     else:
-        priv = acr_tls__random32()
-        pub = acr_tls__x25519_base(priv)
-        ch = acr_tls__tls_build_client_hello(acr_tls__random32(), pub, sni)
-        wr = acr_tls__tls_write_record(fd, 22, ch)
-        rec = (
-            None
-            if (wr is None)
-            else acr_tls__tls_read_hs(fd, timeout_ms, "", "", acr_tls__tls_seq_zero(), "", 2, None)
-        )
-        if ((rec is None) or (not al_equal(al_at(rec, 1), ""))):
-            return acr_tls__tls_abort(fd)
+        fd = acr_tcp_connect(host, port, timeout_ms)
+        if (fd is None):
+            return None
         else:
-            sh = al_at(rec, 0)
-            spub = acr_tls__tls_parse_server_hello(sh)
-            shared = (None if (spub is None) else acr_tls__tls_shared_secret(priv, spub))
-            if (shared is None):
+            priv = acr_tls__random32()
+            pub = acr_tls__x25519_base(priv)
+            ch = acr_tls__tls_build_client_hello(acr_tls__random32(), pub, sni)
+            wr = acr_tls__tls_write_record(fd, 22, ch)
+            rec = (
+                None
+                if (wr is None)
+                else acr_tls__tls_read_hs(fd, timeout_ms, "", "", acr_tls__tls_seq_zero(), "", 2, None)
+            )
+            if ((rec is None) or (not al_equal(al_at(rec, 1), ""))):
                 return acr_tls__tls_abort(fd)
             else:
-                tr = (ch + sh)
-                hk = acr_tls__tls13_derive_hs_secrets(shared, sha256(tr))
-                return acr_tls__tls_client_process_hs(fd, hk, tr, pin_pub, ca_pem, sni, timeout_ms)
+                sh = al_at(rec, 0)
+                spub = acr_tls__tls_parse_server_hello(sh)
+                shared = (None if (spub is None) else acr_tls__tls_shared_secret(priv, spub))
+                if (shared is None):
+                    return acr_tls__tls_abort(fd)
+                else:
+                    tr = (ch + sh)
+                    hk = acr_tls__tls13_derive_hs_secrets(shared, sha256(tr))
+                    return acr_tls__tls_client_process_hs(fd, hk, tr, pin_pub, ca_pem, require_ca, sni, timeout_ms)
 
 # Establish TLS 1.3 connection pinning server identity to an expected 32-byte Ed25519 public key.
 # Verifies X.509 SPKI key equality against expected-pub AND RFC 8446 CertificateVerify + Finished.
@@ -2672,19 +2859,23 @@ def acr_tls__acr_tls_connect_pinned(host: str, port: int, expected_pub: str, tim
     if (not al_num_eq(al_len(expected_pub), 32)):
         return None
     else:
-        return acr_tls__tls_connect_impl(host, port, host, expected_pub, "", timeout_ms)
+        return acr_tls__tls_connect_impl(host, port, host, expected_pub, "", None, timeout_ms)
 
 # Establish TLS 1.3 connection verifying CertificateVerify + Finished without a PKI root pin.
 # Use acr-tls-connect-pinned when authenticating a specific server identity.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_connect(host: str, port: int, timeout_ms: int) -> AcrTls__TLSConnection | None:
-    return acr_tls__tls_connect_impl(host, port, host, "", "", timeout_ms)
+    return acr_tls__tls_connect_impl(host, port, host, "", "", None, timeout_ms)
 
 # Establish TLS 1.3 with a PEM trust bundle and RFC 6125 SNI hostname validation.
+# Always fails closed when the CA bundle is empty or contains no usable trust anchors.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_tls_connect_ca(host: str, port: int, sni: str, ca_pem_or_path: str) -> AcrTls__TLSConnection | None:
-    pem = acr_tls__x509_load_ca_argument(ca_pem_or_path)
-    return acr_tls__tls_connect_impl(host, port, sni, "", pem, 15000)
+    if (not al_truthy(acr_tls__https_wire_atom_p(sni))):
+        return None
+    else:
+        pem = acr_tls__x509_load_ca_argument(ca_pem_or_path)
+        return acr_tls__tls_connect_impl(host, port, sni, "", pem, True, 15000)
 
 # Parse one ASN.1 DER TLV at buf[off..end), returning (list tag val-start val-end next-off) or nil.
 # local
@@ -2973,7 +3164,7 @@ def acr_tls__calendar_to_epoch(year: int, month: int, day: int, hour: int, minut
     else:
         return al_wrap((al_wrap((al_wrap((acr_tls__days_before_year(year, 1970, 0) + al_wrap((acr_tls__days_before_month(year, month, 1, 0) + al_wrap((day - 1)))))) * 86400)) + al_wrap((al_wrap((hour * 3600)) + al_wrap((al_wrap((minute * 60)) + second))))))
 
-# Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds.
+# Decode canonical Zulu UTCTime or GeneralizedTime to Unix seconds, rejecting non-digit years.
 # local
 def acr_tls__x509_time(buf: str, tlv: list[int]) -> int:
     s = al_sub(buf, nth(1, tlv), nth(2, tlv))
@@ -2986,9 +3177,13 @@ def acr_tls__x509_time(buf: str, tlv: list[int]) -> int:
         return -1
     else:
         yy = acr_tls__decimal_2(s, 0)
-        year = (al_wrap((al_wrap((yy * 100)) + acr_tls__decimal_2(s, 2))) if al_truthy(general) else (al_wrap((1900 + yy)) if (yy >= 50) else al_wrap((2000 + yy))))
-        off = (4 if al_truthy(general) else 2)
-        return acr_tls__calendar_to_epoch(year, acr_tls__decimal_2(s, off), acr_tls__decimal_2(s, al_wrap((off + 2))), acr_tls__decimal_2(s, al_wrap((off + 4))), acr_tls__decimal_2(s, al_wrap((off + 6))), acr_tls__decimal_2(s, al_wrap((off + 8))))
+        ylo = (acr_tls__decimal_2(s, 2) if al_truthy(general) else 0)
+        if ((yy < 0) or (ylo < 0)):
+            return -1
+        else:
+            year = (al_wrap((al_wrap((yy * 100)) + ylo)) if al_truthy(general) else (al_wrap((1900 + yy)) if (yy >= 50) else al_wrap((2000 + yy))))
+            off = (4 if al_truthy(general) else 2)
+            return acr_tls__calendar_to_epoch(year, acr_tls__decimal_2(s, off), acr_tls__decimal_2(s, al_wrap((off + 2))), acr_tls__decimal_2(s, al_wrap((off + 4))), acr_tls__decimal_2(s, al_wrap((off + 6))), acr_tls__decimal_2(s, al_wrap((off + 8))))
 
 # Extract the first commonName value from a Name.
 # local
@@ -3018,11 +3213,11 @@ def acr_tls__x509_name_cn(buf: str, name: list[int], off: int) -> str:
 def acr_tls__x509_extension_defaults() -> AcrTls__X509Extensions:
     return acr_tls__make_x509extensions(None, None, None, -1, None, None)
 
-# Decode dNSName and iPAddress GeneralNames into comparable strings.
+# Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
 # local
-def acr_tls__x509_san_loop(buf: str, off: int, end: int, acc: list[str]) -> list[str] | None:
+def acr_tls__x509_san_loop(buf: str, off: int, end: int, acc: list[str]) -> tuple[bool, list[str]] | None:
     if al_num_eq(off, end):
-        return reverse(acc)
+        return cons(True, reverse(acc))
     else:
         name = acr_tls__der_read_tlv(buf, off, end)
         if (name is None):
@@ -3036,8 +3231,10 @@ def acr_tls__x509_san_loop(buf: str, off: int, end: int, acc: list[str]) -> list
                     (str(al_at(buf, nth(1, name))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 1)))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 2)))) + "." + str(al_at(buf, al_wrap((nth(1, name) + 3))))),
                     acc
                 ))
+            elif al_num_eq(n, 16):
+                return acr_tls__x509_san_loop(buf, nth(3, name), end, cons(acr_tls__format_ipv6_hex(al_sub(buf, nth(1, name), nth(2, name)), 0, None), acc))
             else:
-                return acr_tls__x509_san_loop(buf, nth(3, name), end, acc)
+                return None
         else:
             return acr_tls__x509_san_loop(buf, nth(3, name), end, acc)
 
@@ -3062,19 +3259,12 @@ def acr_tls__x509_apply_extension(buf: str, ext: list[int], state: AcrTls__X509E
             if ((seq is None) or (not al_num_eq(nth(0, seq), 48)) or (not al_num_eq(nth(3, seq), inner_end))):
                 return None
             else:
-                names = acr_tls__x509_san_loop(buf, nth(1, seq), nth(2, seq), None)
-                if (names is None):
-                    return acr_tls__make_x509extensions(
-                        None,
-                        True,
-                        acr_tls__x509extensions_is_ca(state),
-                        acr_tls__x509extensions_path_len(state),
-                        acr_tls__x509extensions_key_usage_present(state),
-                        acr_tls__x509extensions_key_cert_sign(state)
-                    )
+                parsed = acr_tls__x509_san_loop(buf, nth(1, seq), nth(2, seq), None)
+                if (parsed is None):
+                    return None
                 else:
                     return acr_tls__make_x509extensions(
-                        names,
+                        tail(parsed),
                         True,
                         acr_tls__x509extensions_is_ca(state),
                         acr_tls__x509extensions_path_len(state),
@@ -3231,11 +3421,16 @@ def acr_tls__x509_parse_certificate(der: str) -> AcrTls__X509Certificate | None:
                 key = acr_tls__x509_parse_spki(der, spki)
                 ext = acr_tls__x509_parse_extensions(der, nth(3, spki), nth(2, tbs))
                 kind = acr_tls__x509_signature_kind(der, outer_alg)
+                nb_sec = (-1 if (nb is None) else acr_tls__x509_time(der, nb))
+                na_sec = (-1 if (na is None) else acr_tls__x509_time(der, na))
                 if ((nb is None) or
                     (na is None) or
                     (key is None) or
                     (ext is None) or
                     (kind is None) or
+                    (nb_sec < 0) or
+                    (na_sec < 0) or
+                    (nb_sec > na_sec) or
                     (not al_num_eq(nth(3, na), nth(2, validity)))):
                     return None
                 else:
@@ -3246,8 +3441,8 @@ def acr_tls__x509_parse_certificate(der: str) -> AcrTls__X509Certificate | None:
                         al_sub(der, al_wrap((nth(1, sigbits) + 1)), nth(2, sigbits)),
                         al_sub(der, nth(3, inner_alg), nth(3, issuer)),
                         al_sub(der, nth(3, validity), nth(3, subject)),
-                        acr_tls__x509_time(der, nb),
-                        acr_tls__x509_time(der, na),
+                        nb_sec,
+                        na_sec,
                         acr_tls__x509_name_cn(der, subject, nth(1, subject)),
                         acr_tls__x509extensions_san_names(ext),
                         acr_tls__x509extensions_san_present(ext),
@@ -3323,17 +3518,32 @@ def acr_tls__decimal_at(s: str, off: int, v: int) -> int:
         else:
             return v
 
-# Obtain Unix time from Linux boot time plus /proc uptime, including suspended time.
+# Obtain current Unix epoch seconds: combines /proc/stat btime + /proc/uptime and refines with
+# /sys/class/rtc/rtc0/since_epoch when present and within 2s (eliminating floor(btime)+floor(uptime)
+# 0..1.99s truncation lag without trusting an unsynced or local-time hardware RTC).
 # local
 # !caps: !fs-ro
 def acr_tls__x509_now_seconds() -> int:
     stat = read_file("/proc/stat")
     at = string_find(stat, "btime ", 0)
     uptime = read_file("/proc/uptime")
-    if (at < 0):
-        return -1
+    proc_now = (
+        -1
+        if (at < 0)
+        else al_wrap((acr_tls__decimal_at(stat, al_wrap((at + 6)), 0) + acr_tls__decimal_at(uptime, 0, 0)))
+    )
+    if ((proc_now < 0) or (sys_stat("/sys/class/rtc/rtc0/since_epoch") is None)):
+        return proc_now
     else:
-        return al_wrap((acr_tls__decimal_at(stat, al_wrap((at + 6)), 0) + acr_tls__decimal_at(uptime, 0, 0)))
+        rtc_s = read_file("/sys/class/rtc/rtc0/since_epoch")
+        if ((al_len(rtc_s) > 0) and (al_at(rtc_s, 0) >= 48) and (al_at(rtc_s, 0) <= 57)):
+            rtc = acr_tls__decimal_at(rtc_s, 0, 0)
+            if ((rtc >= proc_now) and (al_wrap((rtc - proc_now)) <= 2)):
+                return rtc
+            else:
+                return proc_now
+        else:
+            return proc_now
 
 # Verify one certificate signature with the issuer public key.
 # local
@@ -3374,36 +3584,55 @@ def acr_tls__x509_issuer_valid(cert: AcrTls__X509Certificate, now: int) -> bool:
         else None
     )
 
-# Find a certificate by exact DER Name subject.
+# Return t if issuer is a valid CA within pathLenConstraint that verifies cert's signature.
 # local
-def acr_tls__x509_find_subject(name: str, certs: list[AcrTls__X509Certificate]) -> AcrTls__X509Certificate | None:
-    if (certs is None):
-        return None
-    elif al_equal(name, acr_tls__x509certificate_subject(head(certs))):
-        return head(certs)
-    else:
-        return acr_tls__x509_find_subject(name, tail(certs))
+def acr_tls__x509_issuer_signs_cert(cert: AcrTls__X509Certificate, issuer: AcrTls__X509Certificate, now: int, ca_below: int) -> bool:
+    return (
+        (
+            (
+                acr_tls__x509_verify_signature(cert, issuer)
+                if ((acr_tls__x509certificate_path_len(issuer) < 0) or
+                    (ca_below <= acr_tls__x509certificate_path_len(issuer)))
+                else None
+            )
+            if al_truthy(acr_tls__x509_issuer_valid(issuer, now))
+            else None
+        )
+        if al_equal(acr_tls__x509certificate_issuer(cert), acr_tls__x509certificate_subject(issuer))
+        else None
+    )
 
-# Validate a linear leaf-to-anchor path with CA and pathLen constraints.
+# Try every matching trust anchor in roots so key-rotated bundles with duplicate Subject DNs succeed.
+# local
+def acr_tls__x509_try_roots(cert: AcrTls__X509Certificate, roots: list[AcrTls__X509Certificate], now: int, ca_below: int) -> bool:
+    if (roots is None):
+        return None
+    elif al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(roots), now, ca_below)):
+        return True
+    else:
+        return acr_tls__x509_try_roots(cert, tail(roots), now, ca_below)
+
+# Try every matching intermediate candidate in cands and continue path building toward roots.
+# local
+def acr_tls__x509_try_intermediates(cert: AcrTls__X509Certificate, cands: list[AcrTls__X509Certificate], all_inter: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int) -> bool:
+    if (cands is None):
+        return None
+    elif (al_truthy(acr_tls__x509_issuer_signs_cert(cert, head(cands), now, ca_below)) and
+        al_truthy(acr_tls__x509_validate_path_loop(head(cands), all_inter, roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1))))):
+        return True
+    else:
+        return acr_tls__x509_try_intermediates(cert, tail(cands), all_inter, roots, now, ca_below, depth)
+
+# Validate a leaf-to-anchor path across all matching roots and intermediates with CA and pathLen constraints.
 # local
 def acr_tls__x509_validate_path_loop(cert: AcrTls__X509Certificate, intermediates: list[AcrTls__X509Certificate], roots: list[AcrTls__X509Certificate], now: int, ca_below: int, depth: int) -> bool:
     if (depth > 16):
         return None
     else:
-        issuer_name = acr_tls__x509certificate_issuer(cert)
-        intermediate = acr_tls__x509_find_subject(issuer_name, intermediates)
-        root = acr_tls__x509_find_subject(issuer_name, roots)
-        issuer = (intermediate if (root is None) else root)
-        if ((issuer is None) or
-            (not al_truthy(acr_tls__x509_issuer_valid(issuer, now))) or
-            ((acr_tls__x509certificate_path_len(issuer) >= 0) and
-                (ca_below > acr_tls__x509certificate_path_len(issuer))) or
-            (not al_truthy(acr_tls__x509_verify_signature(cert, issuer)))):
-            return None
-        elif (not (root is None)):
-            return True
-        else:
-            return acr_tls__x509_validate_path_loop(issuer, intermediates, roots, now, al_wrap((ca_below + 1)), al_wrap((depth + 1)))
+        return al_or(
+            acr_tls__x509_try_roots(cert, roots, now, ca_below),
+            lambda: acr_tls__x509_try_intermediates(cert, intermediates, intermediates, roots, now, ca_below, depth)
+        )
 
 # Validate endpoint identity, validity and its path to one PEM trust anchor.
 # local
@@ -3458,11 +3687,13 @@ def acr_tls__x509_parse_roots(ders: list[str], acc: list[AcrTls__X509Certificate
         cert = acr_tls__x509_parse_certificate(head(ders))
         return acr_tls__x509_parse_roots(tail(ders), (acc if (cert is None) else cons(cert, acc)))
 
-# Read a CA argument as inline PEM when marked, otherwise as a filesystem path.
+# Read a CA argument as inline PEM when marked, empty string as empty, otherwise as a filesystem path.
 # local
 # !caps: !fs-ro
 def acr_tls__x509_load_ca_argument(pem_or_path: str) -> str:
-    if (string_find(pem_or_path, "-----BEGIN CERTIFICATE-----", 0) >= 0):
+    if al_num_eq(al_len(pem_or_path), 0):
+        return ""
+    elif (string_find(pem_or_path, "-----BEGIN CERTIFICATE-----", 0) >= 0):
         return pem_or_path
     else:
         return read_file(pem_or_path)
@@ -3572,7 +3803,7 @@ def acr_tls__tls_verify_cv(msg: str, cert_pub: AcrTls__X509PublicKey, transcript
 # Allows at most one RFC 8446 middlebox compatibility CCS strictly before EncryptedExtensions.
 # local
 # !caps: (!io !fs-ro)
-def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, pin: str, ca_pem: str, sni: str, timeout_ms: int, expected: int, seq: AcrTls__Word64, buf: str, pub: AcrTls__X509PublicKey) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, pin: str, ca_pem: str, require_ca: bool, sni: str, timeout_ms: int, expected: int, seq: AcrTls__Word64, buf: str, pub: AcrTls__X509PublicKey) -> AcrTls__TLSConnection | None:
     allow_ccs = (
         al_bool(al_num_eq(expected, 8)) and
         (
@@ -3592,14 +3823,14 @@ def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, pin: str, c
             if ((ext is None) or (not al_truthy(acr_tls__tls_ee_valid(ext)))):
                 return acr_tls__tls_abort(fd)
             else:
-                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, sni, timeout_ms, 11, next, rest, pub)
+                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, require_ca, sni, timeout_ms, 11, next, rest, pub)
         elif al_num_eq(expected, 11):
             ders = acr_tls__tls_extract_cert_chain(msg)
             ed_key = (None if (ders is None) else acr_tls__tls_extract_cert_ed25519_pub(head(ders)))
             fast_key = (None if (ed_key is None) else acr_tls__make_x509publickey(sym("ed25519"), ed_key, 0))
             chain = (
                 (None if (ders is None) else acr_tls__x509_parse_list(ders, None))
-                if ((not al_equal(ca_pem, "")) or (fast_key is None))
+                if (al_truthy(require_ca) or (fast_key is None))
                 else None
             )
             leaf = (None if (chain is None) else head(chain))
@@ -3610,12 +3841,12 @@ def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, pin: str, c
             )
             roots = (
                 None
-                if al_equal(ca_pem, "")
+                if (not al_truthy(require_ca))
                 else acr_tls__x509_parse_roots(acr_tls__acr_tls_parse_pem(ca_pem), None)
             )
             trusted = (
                 True
-                if al_equal(ca_pem, "")
+                if (not al_truthy(require_ca))
                 else (
                     acr_tls__x509_validate_chain(chain, roots, sni, acr_tls__x509_now_seconds())
                     if (not (roots is None))
@@ -3638,10 +3869,10 @@ def acr_tls__tls_client_flight(fd: int, hk: dict[str, str], tr: str, pin: str, c
             if ((key is None) or (not al_truthy(trusted)) or (not al_truthy(pinned))):
                 return acr_tls__tls_abort(fd)
             else:
-                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, sni, timeout_ms, 15, next, rest, key)
+                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, require_ca, sni, timeout_ms, 15, next, rest, key)
         elif al_num_eq(expected, 15):
             if al_truthy(acr_tls__tls_verify_cv(msg, pub, tr)):
-                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, sni, timeout_ms, 20, next, rest, pub)
+                return acr_tls__tls_client_flight(fd, hk, (tr + msg), pin, ca_pem, require_ca, sni, timeout_ms, 20, next, rest, pub)
             else:
                 return acr_tls__tls_abort(fd)
         elif al_num_eq(expected, 20):
@@ -3696,8 +3927,8 @@ def acr_tls__tls_finished_ok(msg: str, key: str, th: str) -> bool:
 # Start the authenticated server flight with EncryptedExtensions, before accepting any certificate.
 # local
 # !caps: (!io !fs-ro)
-def acr_tls__tls_client_process_hs(fd: int, hk: dict[str, str], tr: str, pin: str, ca_pem: str, sni: str, timeout_ms: int) -> AcrTls__TLSConnection | None:
-    return acr_tls__tls_client_flight(fd, hk, tr, pin, ca_pem, sni, timeout_ms, 8, acr_tls__tls_seq_zero(), "", acr_tls__make_x509publickey(sym("none"), "", 0))
+def acr_tls__tls_client_process_hs(fd: int, hk: dict[str, str], tr: str, pin: str, ca_pem: str, require_ca: bool, sni: str, timeout_ms: int) -> AcrTls__TLSConnection | None:
+    return acr_tls__tls_client_flight(fd, hk, tr, pin, ca_pem, require_ca, sni, timeout_ms, 8, acr_tls__tls_seq_zero(), "", acr_tls__make_x509publickey(sym("none"), "", 0))
 
 # Install application traffic keys only after the expected Finished is verified.
 # local
@@ -4319,15 +4550,28 @@ def acr_tls__acr_https_request_pinned(host: str, port: int, method: str, path: s
     else:
         return acr_tls__acr_https_request_impl(host, port, method, path, body, expected_pub, timeout_ms)
 
+# Format an HTTP Host header value from sni, wrapping bare IPv6 literals in brackets per RFC 9110.
+# local
+def acr_tls__https_host_header(sni: str) -> str:
+    if ((bytes_find_byte(sni, 0, 58) >= 0) and
+        (not ((al_len(sni) >= 2) and
+            al_num_eq(al_at(sni, 0), 91) and
+            al_num_eq(al_at(sni, al_wrap((al_len(sni) - 1))), 93)))):
+        return ("[" + sni + "]")
+    else:
+        return sni
+
 # Make a CA-verified HTTPS request with an explicit SNI/hostname identity.
+# Rejects control/whitespace/empty sni, host, method, or path and empty CA bundles before connecting.
 # !caps: (!io !fs-ro)
 def acr_tls__acr_https_request_ca(host: str, port: int, sni: str, method: str, path: str, body: str, ca_pem_or_path: str, timeout_ms: int) -> str | None:
     req_path = (path if (al_len(path) > 0) else "/")
     if (not (al_truthy(acr_tls__https_wire_atom_p(host)) and
+        al_truthy(acr_tls__https_wire_atom_p(sni)) and
         al_truthy(acr_tls__https_wire_atom_p(method)) and
         al_truthy(acr_tls__https_wire_atom_p(req_path)))):
         return None
     else:
         pem = acr_tls__x509_load_ca_argument(ca_pem_or_path)
-        return acr_tls__acr_https_request_connection(acr_tls__tls_connect_impl(host, port, sni, "", pem, timeout_ms), host, method, req_path, body, timeout_ms)
+        return acr_tls__acr_https_request_connection(acr_tls__tls_connect_impl(host, port, sni, "", pem, True, timeout_ms), acr_tls__https_host_header(sni), method, req_path, body, timeout_ms)
 
