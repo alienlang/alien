@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 533 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 536 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -146,7 +146,23 @@ def xa_air_opt_attrs_del_loop(attrs: list[Any], key: str, acc: list[Any]) -> lis
         return reverse(acc)
     else:
         it = head(attrs)
-        if (al_equal(str(it), key) or (pairp(it) and al_equal(str(head(it)), key))):
+        if al_truthy((
+            (
+                True
+                if al_equal(str(head(it)), key)
+                else (
+                    (
+                        al_equal(str(it), key)
+                        if al_truthy((lambda c: (al_bool(al_num_eq(c, 40)) or al_bool(al_num_eq(c, 39))))(al_at(key, 0)))
+                        else None
+                    )
+                    if (al_len(key) > 0)
+                    else None
+                )
+            )
+            if pairp(it)
+            else al_equal(str(it), key)
+        )):
             return xa_air_opt_attrs_del_loop(tail(attrs), key, acc)
         else:
             return xa_air_opt_attrs_del_loop(tail(attrs), key, cons(it, acc))
@@ -751,38 +767,64 @@ def xa_air_opt_build_rpo_num(rpo, idx, m):
     else:
         return xa_air_opt_build_rpo_num(tail(rpo), al_wrap((idx + 1)), map_put(m, head(rpo), idx))
 
-# Iterative postorder DFS over block successors to produce a reverse-postorder (RPO) list.
-def xa_air_opt_rpo_dfs_loop_opt(stk, visited, post, blocks, blkidx, scan_insts_p):
-    if (stk is None):
-        return post
-    else:
-        top = head(stk)
-        b = head(top)
-        rem_s = tail(top)
-        if (rem_s is None):
-            return xa_air_opt_rpo_dfs_loop_opt(tail(stk), visited, cons(b, post), blocks, blkidx, scan_insts_p)
+# Iterative postorder DFS with dense visitation marks. The current cursor stays in arguments;
+# a saved frame whose last successor is being visited needs only its block ID.
+# local
+# !unique: seen: !i64-vec
+def xa_air_opt_rpo_dfs_dense(b, edges, parents, seen: list[int], post, blocks, blkidx, scan_insts_p, succs):
+    if (edges is None):
+        next = cons(b, post)
+        if (parents is None):
+            return next
         else:
-            s = head(rem_s)
-            tail_s = tail(rem_s)
-            if (not (s in visited)):
-                ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, s), blkidx, scan_insts_p)
-                nstk = cons(cons(b, tail_s), tail(stk))
-                return xa_air_opt_rpo_dfs_loop_opt(cons(cons(s, ss), nstk), map_put(visited, s, True), post, blocks, blkidx, scan_insts_p)
-            elif (tail_s is None):
-                return xa_air_opt_rpo_dfs_loop_opt(tail(stk), visited, cons(b, post), blocks, blkidx, scan_insts_p)
+            frame = head(parents)
+            if pairp(frame):
+                return xa_air_opt_rpo_dfs_dense(head(frame), tail(frame), tail(parents), seen, next, blocks, blkidx, scan_insts_p, succs)
             else:
-                return xa_air_opt_rpo_dfs_loop_opt(cons(cons(b, tail_s), tail(stk)), visited, post, blocks, blkidx, scan_insts_p)
+                return xa_air_opt_rpo_dfs_dense(frame, None, tail(parents), seen, next, blocks, blkidx, scan_insts_p, succs)
+    else:
+        s = head(edges)
+        more = tail(edges)
+        if al_num_eq(al_vec_ref(seen, s), 0):
+            ss = (
+                xa_air_opt_blk_succs_opt(al_vec_ref(blocks, s), blkidx, scan_insts_p)
+                if (succs is None)
+                else succs.get(s)
+            )
+            return xa_air_opt_rpo_dfs_dense(s, ss, cons((b if (more is None) else cons(b, more)), parents), i64_vec_set(seen, s, 1), post, blocks, blkidx, scan_insts_p, succs)
+        else:
+            return xa_air_opt_rpo_dfs_dense(b, more, parents, seen, post, blocks, blkidx, scan_insts_p, succs)
 
-# Compatibility wrapper running full instruction-scanning RPO DFS.
-def xa_air_opt_rpo_dfs_loop(stk, visited, post, blocks, blkidx):
-    return xa_air_opt_rpo_dfs_loop_opt(stk, visited, post, blocks, blkidx, True)
+# For large CFGs, build a sparse successor table instead of copying a large visitation vector in Stage 0.
+# local
+def xa_air_opt_rpo_succs(blocks, b, nb, blkidx, scan_insts_p, acc):
+    if (b >= nb):
+        return acc
+    else:
+        ss = xa_air_opt_blk_succs_opt(al_vec_ref(blocks, b), blkidx, scan_insts_p)
+        return xa_air_opt_rpo_succs(blocks, al_wrap((b + 1)), nb, blkidx, scan_insts_p, (acc if (ss is None) else map_put(acc, b, ss)))
+
+# Start RPO at entry, with bounded dense scratch space and a sparse fallback for large CFGs.
+# local
+def xa_air_opt_rpo_dense(blocks, blkidx, scan_insts_p, succs):
+    s0 = (xa_air_opt_blk_succs_opt(blocks[0], blkidx, scan_insts_p) if (succs is None) else succs.get(0))
+    nb = al_len(blocks)
+    if (s0 is None):
+        return [0]
+    elif (nb <= 256):
+        return xa_air_opt_rpo_dfs_dense(0, s0, None, i64_vec_set(([0] * nb), 0, 1), None, blocks, blkidx, scan_insts_p, succs)
+    else:
+        sm = (
+            xa_air_opt_rpo_succs(blocks, 1, nb, blkidx, scan_insts_p, map_put({}, 0, s0))
+            if (succs is None)
+            else succs
+        )
+        return xa_air_v_dfs_rpo_loop([cons(0, s0)], map_put({}, 0, True), None, sm)
 
 # Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0, skipping instruction scans when no handler exists.
 def xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd):
-    s0 = xa_air_opt_blk_succs_opt(blocks[0], blkidx, has_hnd)
-    rpo = xa_air_opt_rpo_dfs_loop_opt([cons(0, s0)], map_put({}, 0, True), None, blocks, blkidx, has_hnd)
-    rpo_num = xa_air_opt_build_rpo_num(rpo, 0, {})
-    return cons(rpo, rpo_num)
+    rpo = xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, None)
+    return cons(rpo, xa_air_opt_build_rpo_num(rpo, 0, {}))
 
 # Computes reachable RPO ordering and block-to-RPO-rank map from entry block 0 without full CFG/idom.
 def xa_air_opt_blks_rpo(blocks, blkidx):
@@ -1455,16 +1497,27 @@ def xa_air_opt_h_seed_params(params, fm):
         pf = xa_air_v_param_facts(p)
         return xa_air_opt_h_seed_params(tail(params), xa_air_opt_fmap_add_list(fm, nm, pf))
 
-# Filters a block's predecessors down to deduplicated reachable blocks present in the RPO rank map.
+# Filter unreachable predecessors only when the rank map is supplied. The CFG already deduplicates edges.
+# local
 def xa_air_opt_h_filter_rpreds(preds, rpo_num, acc):
     if (preds is None):
         return reverse(acc)
     else:
         p = head(preds)
-        if ((p in rpo_num) and (not al_truthy(xa_air_v_in_list_p(p, acc)))):
-            return xa_air_opt_h_filter_rpreds(tail(preds), rpo_num, cons(p, acc))
+        return xa_air_opt_h_filter_rpreds(tail(preds), rpo_num, (cons(p, acc) if (p in rpo_num) else acc))
+
+# The common fully reachable CFG can share its predecessor list directly.
+# local
+def xa_air_opt_h_rpreds(preds, rpo_num):
+    if ((rpo_num is None) or (preds is None)):
+        return preds
+    elif (tail(preds) is None):
+        if (head(preds) in rpo_num):
+            return preds
         else:
-            return xa_air_opt_h_filter_rpreds(tail(preds), rpo_num, acc)
+            return None
+    else:
+        return xa_air_opt_h_filter_rpreds(preds, rpo_num, None)
 
 # Checks whether every reachable predecessor has finished single-pass RPO fact propagation.
 def xa_air_opt_h_all_done_p(preds, done_m):
@@ -1475,21 +1528,30 @@ def xa_air_opt_h_all_done_p(preds, done_m):
     else:
         return xa_air_opt_h_all_done_p(tail(preds), done_m)
 
+# Read a saved block exit or pre-catch field. An unprocessed predecessor has no snapshot.
+# local
+def xa_air_opt_h_exit_field(exits, block, field):
+    snapshot = exits.get(block)
+    if (snapshot is None):
+        return None
+    else:
+        return al_vec_ref(snapshot, field)
+
 # Intersects exit fact-maps across all reachable predecessors of a CFG merge block.
 def xa_air_opt_h_inter_preds_fm(preds, exit_m, acc):
     if (preds is None):
         return acc
     else:
-        pf = exit_m.get(head(preds))
+        pf = xa_air_opt_h_exit_field(exit_m, head(preds), 0)
         return xa_air_opt_h_inter_preds_fm(tail(preds), exit_m, xa_air_opt_fmap_inter(acc, pf))
 
 # Intersects exit checked-value maps across all reachable predecessors so reused checks dominate the join.
-def xa_air_opt_h_inter_preds_chk(preds, exit_chk_m, acc):
+def xa_air_opt_h_inter_preds_chk(preds, exits, acc):
     if (preds is None):
         return acc
     else:
-        pc = exit_chk_m.get(head(preds))
-        return xa_air_opt_h_inter_preds_chk(tail(preds), exit_chk_m, xa_air_opt_fmap_inter(acc, pc))
+        pc = xa_air_opt_h_exit_field(exits, head(preds), 1)
+        return xa_air_opt_h_inter_preds_chk(tail(preds), exits, xa_air_opt_fmap_inter(acc, pc))
 
 # Projects incoming branch-argument facts from one predecessor onto the target block's parameter names.
 def xa_air_opt_h_edge_param_facts(arg_ops, bparams, pred_fm, acc_m):
@@ -1527,7 +1589,7 @@ def xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, cur, has_any)
         pred = head(ed)
         arg_ops = nth(1, ed)
         handler_p = nth(2, ed)
-        pfm = exit_m.get(pred)
+        pfm = xa_air_opt_h_exit_field(exit_m, pred, 0)
         if (al_truthy(handler_p) or (arg_ops is None)):
             return {}
         elif (pfm is None):
@@ -1870,15 +1932,15 @@ def xa_air_opt_h_inter_sb(m1, m2):
         return xa_air_opt_h_inter_sb_loop(map_keys(m1), m1, m2, {})
 
 # Intersects (cint-m . shr1-m) fixnum-range metadata pairs across all reachable predecessors.
-def xa_air_opt_h_inter_preds_meta(rpreds, exit_meta_m, cur):
+def xa_air_opt_h_inter_preds_meta(rpreds, exits, cur):
     if (rpreds is None):
         return cur
     else:
-        pm = exit_meta_m.get(head(rpreds))
+        pm = xa_air_opt_h_exit_field(exits, head(rpreds), 2)
         if (pm is None):
             return cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty())
         else:
-            return xa_air_opt_h_inter_preds_meta(tail(rpreds), exit_meta_m, cons(xa_air_opt_pmap_inter(head(cur), head(pm)), xa_air_opt_pmap_inter(tail(cur), tail(pm))))
+            return xa_air_opt_h_inter_preds_meta(tail(rpreds), exits, cons(xa_air_opt_pmap_inter(head(cur), head(pm)), xa_air_opt_pmap_inter(tail(cur), tail(pm))))
 
 # Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null? (recording each folded test as
 # ('k truth) in cond-m, so the block loop can tell which branch edges are dead), proves shr1+small-const fixnum ops,
@@ -2439,7 +2501,7 @@ def xa_air_opt_h_lh_scan_insts(insts, i, n, fm, cond_m, carcdr_m, pre_fm, has_ce
             return xa_air_opt_h_lh_scan_insts(insts, al_wrap((i + 1)), n, fm3, xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args), ncarcdr, npre, nce)
 
 # Single RPO pass of the loop-header fact-only fixpoint computing block exit fact maps.
-def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, pre_m, cond_m, carcdr_m):
+def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, cond_m, carcdr_m):
     if (rpo is None):
         return exit_m
     else:
@@ -2456,7 +2518,7 @@ def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh
         rpreds = (
             None
             if (al_num_eq(b, 0) or al_truthy(is_handler))
-            else xa_air_opt_h_filter_rpreds(preds_m.get(b), rpo_num, None)
+            else xa_air_opt_h_rpreds(preds_m.get(b), rpo_num)
         )
         all_done = (None if (rpreds is None) else xa_air_opt_h_all_done_p(rpreds, exit_m))
         in_fm = (xa_air_opt_h_seed_params(bparams, xa_air_opt_fmap_empty()) if al_num_eq(b, 0) else ((
@@ -2483,7 +2545,7 @@ def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh
                                         else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
                                     ))
                         )(xa_air_opt_h_branch_edge_fact(al_vec_ref(blocks, p), bname, cond_m, carcdr_m, pfm))
-                )(exit_m.get(p))
+                )(xa_air_opt_h_exit_field(exit_m, p, 0))
         )(head(rpreds)) if (pairp(rpreds) and (tail(rpreds) is None) and al_truthy(all_done)) else ((
             lambda p0:
                 (
@@ -2502,7 +2564,7 @@ def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh
                                         else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
                                     ))
                         )(xa_air_opt_h_inter_preds_fm(tail(rpreds), exit_m, fm0))
-                )(exit_m.get(p0))
+                )(xa_air_opt_h_exit_field(exit_m, p0, 0))
         )(head(rpreds)) if (pairp(rpreds) and al_truthy(all_done)) else (
             lambda dh:
                 (
@@ -2524,16 +2586,16 @@ def xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh
                                                         )((lpm if (not (lpm is None)) else ({} if (bparams is None) else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None))))
                                                 )(lh_pfacts.get(b))
                                         )((xa_air_opt_fmap_empty() if (fm1 is None) else fm1))
-                                )((pfm if (not (pfm is None)) else exit_m.get(dom)))
-                        )(pre_m.get(dom))
+                                )((pfm if (not (pfm is None)) else xa_air_opt_h_exit_field(exit_m, dom, 0)))
+                        )(xa_air_opt_h_exit_field(exit_m, dom, 3))
                 )((0 if (dh is None) else tail(dh)))
         )(xa_sb_get(b, idom))))))
         sr = xa_air_opt_h_lh_scan_insts(insts, 0, al_len(insts), in_fm, cond_m, carcdr_m, None, None)
         efm = nth(0, sr)
         ncond = nth(1, sr)
         ncarcdr = nth(4, sr)
-        npre = (map_put(pre_m, b, nth(2, sr)) if al_truthy(nth(3, sr)) else pre_m)
-        return xa_air_opt_h_lh_scan_rpo(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), npre, ncond, ncarcdr)
+        pre = (nth(2, sr) if al_truthy(nth(3, sr)) else None)
+        return xa_air_opt_h_lh_scan_rpo(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, [efm, None, None, pre]), ncond, ncarcdr)
 
 # Filters a block-param fact map down to verifier-valid IR facts for each parameter.
 def xa_air_opt_h_filter_pm_loop(bparams, pm, acc):
@@ -2563,7 +2625,7 @@ def xa_air_opt_h_lh_fixpoint(lhs, rpo, blocks, preds_m, in_edges_m, rpo_num, ido
     if (rem <= 0):
         return {}
     else:
-        exit_m = xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, cur_m, {}, {}, {}, {})
+        exit_m = xa_air_opt_h_lh_scan_rpo(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, cur_m, {}, {}, {})
         ur = xa_air_opt_h_lh_update_all(lhs, blocks, in_edges_m, exit_m, cur_m, {}, None)
         if (tail(ur) is None):
             return head(ur)
@@ -2632,7 +2694,8 @@ def xa_air_opt_h_decided_succ(term, cond_m):
 # and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
 # only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 # reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
-def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, exit_chk_m, exit_meta_m, pre_m, pre_chk_m, cond_m, carcdr_m, subst, blks_m, live_m):
+# A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
+def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, exit_m, cond_m, carcdr_m, subst, blks_m, live_m):
     if (rpo is None):
         return [subst, blks_m]
     else:
@@ -2657,7 +2720,7 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
         rpreds = (
             None
             if (al_num_eq(b, 0) or al_truthy(is_handler))
-            else xa_air_opt_h_filter_rpreds(preds_m.get(b), rpo_num, None)
+            else xa_air_opt_h_rpreds(preds_m.get(b), rpo_num)
         )
         all_done = (None if (rpreds is None) else xa_air_opt_h_all_done_p(rpreds, exit_m))
         lpreds = (
@@ -2675,14 +2738,14 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
         in_meta = (cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) if (al_num_eq(b, 0) or al_truthy(is_handler)) else ((
             lambda pm:
                 (cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()) if (pm is None) else pm)
-        )(exit_meta_m.get(head(fpreds))) if (pairp(fpreds) and (tail(fpreds) is None) and al_truthy(all_done)) else ((
+        )(xa_air_opt_h_exit_field(exit_m, head(fpreds), 2)) if (pairp(fpreds) and (tail(fpreds) is None) and al_truthy(all_done)) else ((
             lambda pm0:
                 (
                     cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty())
                     if (pm0 is None)
-                    else xa_air_opt_h_inter_preds_meta(tail(fpreds), exit_meta_m, pm0)
+                    else xa_air_opt_h_inter_preds_meta(tail(fpreds), exit_m, pm0)
                 )
-        )(exit_meta_m.get(head(fpreds))) if (pairp(fpreds) and al_truthy(all_done)) else cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()))))
+        )(xa_air_opt_h_exit_field(exit_m, head(fpreds), 2)) if (pairp(fpreds) and al_truthy(all_done)) else cons(xa_air_opt_pmap_empty(), xa_air_opt_pmap_empty()))))
         in_res = (cons(xa_air_opt_h_seed_params(bparams, xa_air_opt_fmap_empty()), xa_air_opt_fmap_empty()) if al_num_eq(b, 0) else ((
             lambda epf:
                 (
@@ -2710,11 +2773,11 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
                                             ))
                                 )(xa_air_opt_h_branch_edge_fact(al_vec_ref(blocks, p), bname, cond_m, carcdr_m, pfm))
                         )((
-                                exit_chk_m.get(p)
+                                xa_air_opt_h_exit_field(exit_m, p, 1)
                                 if (tail(rpreds) is None)
-                                else xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds)))
+                                else xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_m, xa_air_opt_h_exit_field(exit_m, head(rpreds), 1))
                             ))
-                )(exit_m.get(p))
+                )(xa_air_opt_h_exit_field(exit_m, p, 0))
         )(head(fpreds)) if (pairp(fpreds) and (tail(fpreds) is None) and al_truthy(all_done)) else ((
             lambda p0:
                 (
@@ -2734,32 +2797,29 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
                                                 if (bparams is None)
                                                 else xa_air_opt_h_collect_in_param_facts(in_edges, bparams, exit_m, {}, None)
                                             ))
-                                )(xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_chk_m, exit_chk_m.get(head(rpreds))))
+                                )(xa_air_opt_h_inter_preds_chk(tail(rpreds), exit_m, xa_air_opt_h_exit_field(exit_m, head(rpreds), 1)))
                         )(xa_air_opt_h_inter_preds_fm(tail(fpreds), exit_m, fm0))
-                )(exit_m.get(p0))
+                )(xa_air_opt_h_exit_field(exit_m, p0, 0))
         )(head(fpreds)) if (pairp(fpreds) and al_truthy(all_done)) else (
             lambda dh:
                 (
                     lambda dom:
                         (
-                            lambda pfm:
+                            lambda snapshot:
                                 (
-                                    lambda pck:
+                                    lambda fm1:
                                         (
-                                            lambda fm1:
+                                            lambda ck1:
                                                 (
-                                                    lambda ck1:
+                                                    lambda fm0:
                                                         (
-                                                            lambda fm0:
-                                                                (
-                                                                    lambda ck0:
-                                                                        cons((fm0 if (bparams is None) else xa_air_opt_h_seed_params(bparams, fm0)), ck0)
-                                                                )((xa_air_opt_fmap_empty() if (ck1 is None) else ck1))
-                                                        )((xa_air_opt_fmap_empty() if (fm1 is None) else fm1))
-                                                )((pck if (not (pck is None)) else exit_chk_m.get(dom)))
-                                        )((pfm if (not (pfm is None)) else exit_m.get(dom)))
-                                )(pre_chk_m.get(dom))
-                        )(pre_m.get(dom))
+                                                            lambda ck0:
+                                                                cons((fm0 if (bparams is None) else xa_air_opt_h_seed_params(bparams, fm0)), ck0)
+                                                        )((xa_air_opt_fmap_empty() if (ck1 is None) else ck1))
+                                                )((xa_air_opt_fmap_empty() if (fm1 is None) else fm1))
+                                        )((None if (snapshot is None) else al_or(snapshot[4], lambda: snapshot[1])))
+                                )((None if (snapshot is None) else al_or(snapshot[3], lambda: snapshot[0])))
+                        )(exit_m.get(dom))
                 )((0 if (dh is None) else tail(dh)))
         )(xa_sb_get(b, idom))))))
         ir = xa_air_opt_h_facts_insts(insts, 0, al_len(insts), head(in_res), tail(in_res), cond_m, carcdr_m, head(in_meta), tail(in_meta), subst, None, None, None, None, None)
@@ -2773,8 +2833,6 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
         ichg = nth(7, ir)
         has_ce = nth(10, ir)
         ncarcdr = nth(11, ir)
-        npre_m = (map_put(pre_m, b, nth(8, ir)) if al_truthy(has_ce) else pre_m)
-        npre_chk_m = (map_put(pre_chk_m, b, nth(9, ir)) if al_truthy(has_ce) else pre_chk_m)
         term0 = xa_air_blk_term(blk)
         nterm = xa_air_opt_subst_term(term0, nsubst)
         bchg = (pchg if al_truthy(pchg) else (ichg if al_truthy(ichg) else al_bool((not al_eq(nterm, term0)))))
@@ -2791,7 +2849,13 @@ def xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom,
                     (live_m if (ls is None) else map_put(live_m, b, ls))
             )(xa_air_opt_h_decided_succ(nterm, ncond))
         )
-        return xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, efm), map_put(exit_chk_m, b, echk), map_put(exit_meta_m, b, cons(ecint, eshr1)), npre_m, npre_chk_m, ncond, ncarcdr, nsubst, nblks_m, nlive)
+        return xa_air_opt_h_facts_rpo_loop(tail(rpo), blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, map_put(exit_m, b, [
+            efm,
+            echk,
+            cons(ecint, eshr1),
+            (nth(8, ir) if al_truthy(has_ce) else None),
+            (nth(9, ir) if al_truthy(has_ce) else None)
+        ]), ncond, ncarcdr, nsubst, nblks_m, nlive)
 
 # Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
 def xa_air_opt_h_merge_blks(blocks, b, nb, blks_m, acc):
@@ -2847,18 +2911,11 @@ def xa_air_opt_h_facts_with_rpo(blocks, blkidx):
             if al_num_eq(nb, 1)
             else xa_air_opt_h_cfg_loop(blocks, 0, nb, blkidx, has_hnd, {}, {}, {})
         )
-        rpo = (
-            [0]
-            if al_num_eq(nb, 1)
-            else (
-                lambda succs_m:
-                    xa_air_v_dfs_rpo_loop([cons(0, succs_m.get(0))], map_put({}, 0, True), None, succs_m)
-            )(nth(0, hcfg))
-        )
+        rpo = ([0] if al_num_eq(nb, 1) else xa_air_opt_rpo_dense(blocks, blkidx, has_hnd, nth(0, hcfg)))
         rpo_num = (map_put({}, 0, 0) if al_num_eq(nb, 1) else xa_air_opt_build_rpo_num(rpo, 0, {}))
         rpo_pair = cons(rpo, rpo_num)
         rr = (
-            xa_air_opt_h_facts_rpo_loop([0], blocks, {}, {}, {}, {}, None, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+            xa_air_opt_h_facts_rpo_loop([0], blocks, {}, {}, {}, {}, None, {}, {}, {}, {}, {}, {})
             if al_num_eq(nb, 1)
             else (
                 lambda preds_m:
@@ -2872,7 +2929,7 @@ def xa_air_opt_h_facts_with_rpo(blocks, blkidx):
                                                 lambda lhs:
                                                     (
                                                         lambda lh_pfacts:
-                                                            xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, rpo_num, idom, lh_pfacts, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
+                                                            xa_air_opt_h_facts_rpo_loop(rpo, blocks, preds_m, in_edges_m, (None if al_num_eq(al_len(rpo_num), nb) else rpo_num), idom, lh_pfacts, {}, {}, {}, {}, {}, {})
                                                     )((
                                                             None
                                                             if (lhs is None)
