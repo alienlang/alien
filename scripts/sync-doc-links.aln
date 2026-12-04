@@ -943,7 +943,7 @@
     (if (fx>= indent n)
       idx
       (let* ((trimmed (if (fx= indent 0) code (sub code indent n)))
-             (idx1 (if started-in-str idx (index-alien-def trimmed indent ln idx)))
+             (idx1 (if (and started-in-str (not (eq tmpl-mode 'embed))) idx (index-alien-def trimmed indent ln idx)))
              (idx2 (if (fx>= (bytes-find-byte code indent 96) 0)
                      (index-embed-forms-loop code indent n ln idx1)
                      idx1)))
@@ -969,7 +969,7 @@
            (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode (at st 1) idx1)))
         (t
          (let* ((st (aln-strip-line raw state))
-                (idx1 (index-aln-line (at st 0) state ln tmpl-mode idx)))
+                (idx1 (index-aln-line (if (and state (eq tmpl-mode 'embed)) raw (at st 0)) state ln tmpl-mode idx)))
            (index-source-loop (cdr lines) (fx+ ln 1) kind tmpl-mode (at st 1) idx1)))))))
 
 ;; Classifies a source file extension into 'lean, 'c, or 'aln for symbol indexing.
@@ -979,7 +979,7 @@
     ((or (s/ends-with rel-path ".c") (s/ends-with rel-path ".h")) 'c)
     (t 'aln)))
 
-;; Classifies whether an Alien file is a Lean or renderer template generator ('lean, 'render, or 'none).
+;; Classifies whether an Alien file is a Lean, renderer, or embedded-stdlib template ('lean, 'render, 'embed, or 'none).
 (def- aln-template-mode ((rel-path str)) -> sym
   (cond
     ((or (equal rel-path "tools/xa_lean.aln")
@@ -989,6 +989,8 @@
      'lean)
     ((or (equal rel-path "tools/xa_render.aln") (s/ends-with rel-path "/xa_render.aln"))
      'render)
+    ((or (equal rel-path "src/xa_stdlib_embed.aln") (s/ends-with rel-path "/xa_stdlib_embed.aln"))
+     'embed)
     (t 'none)))
 
 ;; Builds the complete symbol-to-lines index and total line count for a source file.

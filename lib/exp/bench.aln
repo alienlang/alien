@@ -154,11 +154,15 @@
   ;; Pure sorting and i64 / f64 statistics
   ;; -------------------------------------------------------------------------
 
-  ;; Split a polymorphic list into two halves by alternating elements for O(n log n) merge sort.
+  ;; Splits alternating elements into reversed halves, taking two per step without changing tie order.
   (def- (split-alt a) ((xs (list a)) (a-acc (list a)) (b-acc (list a))) -> (pair (list a) (list a))
     (if (null xs)
       (cons a-acc b-acc)
-      (split-alt (cdr xs) b-acc (cons (car xs) a-acc))))
+      (let ((tail (cdr xs))
+            (next-a (cons (car xs) a-acc)))
+        (if (null tail)
+          (cons b-acc next-a)
+          (split-alt (cdr tail) next-a (cons (car tail) b-acc))))))
 
   ;; Reverses a prefix directly onto the untouched suffix of a merge.
   (def- (finish-merge a) ((acc (list a)) (tail (list a))) -> (list a)
@@ -183,10 +187,8 @@
 
   ;; Total-preorder <= comparator for f64 values placing all NaNs after +inf.
   (def- f64-le-sort ((a f64) (b f64)) -> bool
-    (cond
-      ((not (f64= b b)) t)
-      ((not (f64= a a)) nil)
-      (t (not (f64> a b)))))
+    (and (not (f64> a b))
+         (or (f64= a a) (not (f64= b b)))))
 
   ;; Merge two ascending f64 lists tail-recursively in IEEE order (NaNs last).
   (def- merge-f64 ((xs F64List) (ys F64List) (acc F64List)) -> F64List

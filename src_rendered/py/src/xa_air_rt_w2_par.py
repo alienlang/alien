@@ -9886,6 +9886,63 @@ def xa_air_rt_w2p_pool_routines():
                 ],
                 [
                     sym("if"),
+                    [
+                        sym("and"),
+                        [sym("=="), sym("sub"), 104],
+                        [
+                            sym("=="),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("comb")], 4]], 8],
+                            [sym("sym-addr"), "rt_b_add"]
+                        ]
+                    ],
+                    [
+                        sym("progn"),
+                        [
+                            sym("while"),
+                            [sym("<"), sym("i"), sym("hi")],
+                            [
+                                sym("let*"),
+                                [
+                                    [
+                                        sym("el"),
+                                        sym("val"),
+                                        [
+                                            sym("loadx"),
+                                            sym("val"),
+                                            [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("xs")], 5]],
+                                            sym("i"),
+                                            8,
+                                            16
+                                        ]
+                                    ],
+                                    [sym("mv"), sym("val"), [sym("call-clo"), sym("map_fn"), sym("el")]],
+                                    [sym("aw"), sym("i64"), [sym("val->i64"), sym("acc")]],
+                                    [sym("mw"), sym("i64"), [sym("val->i64"), sym("mv")]]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("=="), [sym("and"), [sym("or"), sym("aw"), sym("mw")], 7], 0],
+                                    [
+                                        sym("let-mv"),
+                                        [[sym("sw"), sym("i64")], [sym("ov"), sym("b1")]],
+                                        [sym("add-ovf"), sym("aw"), sym("mw")],
+                                        [
+                                            sym("if"),
+                                            sym("ov"),
+                                            [sym("set!"), sym("acc"), [sym("call-clo"), sym("comb"), sym("acc"), sym("mv")]],
+                                            [sym("set!"), sym("acc"), [sym("i64->val"), sym("sw")]]
+                                        ]
+                                    ],
+                                    [sym("set!"), sym("acc"), [sym("call-clo"), sym("comb"), sym("acc"), sym("mv")]]
+                                ]
+                            ],
+                            [sym("set!"), sym("i"), [sym("+"), sym("i"), 1]]
+                        ],
+                        [sym("ret"), sym("acc")]
+                    ]
+                ],
+                [
+                    sym("if"),
                     [sym("=="), sym("sub"), 104],
                     [
                         sym("while"),
