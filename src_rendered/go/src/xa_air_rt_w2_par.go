@@ -14556,6 +14556,76 @@ func xaAirRtW2pPoolRoutines() any {
 				},
 				[]any{
 					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("=="), alSym("sub"), 104},
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("load"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("comb")}, 4}},
+								8,
+							},
+							[]any{alSym("sym-addr"), "rt_b_add"},
+						},
+					},
+					[]any{
+						alSym("progn"),
+						[]any{
+							alSym("while"),
+							[]any{alSym("<"), alSym("i"), alSym("hi")},
+							[]any{
+								alSym("let*"),
+								[]any{
+									[]any{
+										alSym("el"),
+										alSym("val"),
+										[]any{
+											alSym("loadx"),
+											alSym("val"),
+											[]any{alSym("i64->ptr"), []any{alSym("-"), []any{alSym("val->i64"), alSym("xs")}, 5}},
+											alSym("i"),
+											8,
+											16,
+										},
+									},
+									[]any{alSym("mv"), alSym("val"), []any{alSym("call-clo"), alSym("map_fn"), alSym("el")}},
+									[]any{alSym("aw"), alSym("i64"), []any{alSym("val->i64"), alSym("acc")}},
+									[]any{alSym("mw"), alSym("i64"), []any{alSym("val->i64"), alSym("mv")}},
+								},
+								[]any{
+									alSym("if"),
+									[]any{alSym("=="), []any{alSym("and"), []any{alSym("or"), alSym("aw"), alSym("mw")}, 7}, 0},
+									[]any{
+										alSym("let-mv"),
+										[]any{[]any{alSym("sw"), alSym("i64")}, []any{alSym("ov"), alSym("b1")}},
+										[]any{alSym("add-ovf"), alSym("aw"), alSym("mw")},
+										[]any{
+											alSym("if"),
+											alSym("ov"),
+											[]any{
+												alSym("set!"),
+												alSym("acc"),
+												[]any{alSym("call-clo"), alSym("comb"), alSym("acc"), alSym("mv")},
+											},
+											[]any{alSym("set!"), alSym("acc"), []any{alSym("i64->val"), alSym("sw")}},
+										},
+									},
+									[]any{
+										alSym("set!"),
+										alSym("acc"),
+										[]any{alSym("call-clo"), alSym("comb"), alSym("acc"), alSym("mv")},
+									},
+								},
+							},
+							[]any{alSym("set!"), alSym("i"), []any{alSym("+"), alSym("i"), 1}},
+						},
+						[]any{alSym("ret"), alSym("acc")},
+					},
+				},
+				[]any{
+					alSym("if"),
 					[]any{alSym("=="), alSym("sub"), 104},
 					[]any{
 						alSym("while"),

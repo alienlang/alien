@@ -1,0 +1,63 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus R6 numpar: BigInt fast paths (boxed fixnum-overflow sums, differences and up-to-120-bit products, BigInt x
+;; fixnum and small BigInt products, 64-bit-limb schoolbook, add/sub carry and borrow chains, BigInt / fixnum with
+;; floored signs, Knuth D with all-ones limbs, and in-place parsing of long digit runs) give exact results.
+
+;; n! by repeated multiplication.
+(def bi-fact (i n acc) (if (> i n) acc (bi-fact (+ i 1) n (* acc i))))
+
+;; 2^k by repeated doubling.
+(def bi-p2 (k acc) (if (<= k 0) acc (bi-p2 (- k 1) (* acc 2))))
+
+;; Folds a result into the (count, residue, decimal-length) checksum.
+(def bi-fold (acc r)
+  (list (+ (car acc) 1)
+        (mod (+ (* (car (cdr acc)) 31) (mod r 1000000007)) 1000000007)
+        (+ (car (cdr (cdr acc))) (len (str r)))))
+
+;; Folds every result of a list.
+(def bi-fold-all (acc xs) (if (null xs) acc (bi-fold-all (bi-fold acc (car xs)) (cdr xs))))
+
+;; Floored division and modulo identities for a = q*b + r with r carrying b's sign.
+(def bi-divok (a b)
+  (let ((q (/ a b))
+        (m (mod a b)))
+    (and (= a (+ (* q b) m)) (if (> b 0) (and (>= m 0) (< m b)) (and (<= m 0) (> m b))))))
+
+;; Results of every exercised operation.
+(def bi-results ()
+  (let* ((f1 1152921504606846975)
+         (f2 -1152921504606846976)
+         (b30 (bi-fact 1 30 1))
+         (b25 (bi-fact 1 25 1))
+         (b22 (bi-fact 1 22 1))
+         (b300 (bi-fact 1 300 1))
+         (b260 (bi-fact 1 260 1))
+         (b400 (bi-fact 1 400 1))
+         (b180 (bi-fact 1 180 1))
+         (m640 (- (bi-p2 640 1) 1))
+         (m320 (- (bi-p2 320 1) 1))
+         (m256 (- (bi-p2 256 1) 1)))
+    (list (+ f1 f1) (+ f1 1) (- f2 1) (- f2 f1) (- f1 f2) (+ f2 f2)
+          (* f1 f1) (* f1 f2) (* f2 f2) (* 3037000500 3037000500) (* -4294967296 4294967296)
+          (* 4294967297 -4294967297) (* 1152921504606846975 -3) (* -1152921504606846976 -1)
+          (* b30 1000000007) (* b30 -97) (* -1 b25) (* b25 0) (* (- 0 b30) -1152921504606846976)
+          (* b25 b22) (* (- 0 b25) b30) (* b30 b30) (* b22 (+ f1 f1))
+          (* b300 b260) (* m640 m640) (* m640 (- 0 m320)) (* m256 b25)
+          (+ m256 1) (- (bi-p2 256 1) 1) (- (bi-p2 256 1) (bi-p2 128 1)) (+ m640 m640) (- m320 m640)
+          (+ b300 (- 0 b260)) (- b260 b300) (+ (- 0 m256) -1)
+          (/ b30 1000000007) (/ (- 0 b30) 1000000007) (/ b30 -4294967295) (/ b30 4294967296)
+          (/ (- 0 b30) -7) (mod b30 1000000007) (mod (- 0 b30) 1000000007) (mod b30 -4294967295)
+          (/ m640 m320) (mod m640 (- m320 1)) (/ b400 b180) (mod b400 (- 0 b180)) (/ (- 0 m640) (+ m256 1))
+          (int "123456789012345678901234567890") (int "-000000000000000000000000000001")
+          (int "1234567890123456789012345678901234567890x99") (int "000000000000000000000000000000")
+          (int "-98765432109876543210987654321098765432109876543210"))))
+
+;; Prints (checksum divmod-identities-ok parse-roundtrip-ok).
+(def main () !io
+  (let ((b300 (bi-fact 1 300 1))
+        (m640 (- (bi-p2 640 1) 1)))
+    (print (list (bi-fold-all (list 0 0 0) (bi-results))
+                 (and (bi-divok b300 1000000007) (bi-divok (- 0 b300) 1000000007) (bi-divok m640 -4294967295)
+                      (bi-divok m640 (- 0 (bi-p2 320 1))) (bi-divok (- 0 m640) (- (bi-p2 352 1) 3)))
+                 (and (= (int (str b300)) b300) (= (int (str (- 0 m640))) (- 0 m640)))))))

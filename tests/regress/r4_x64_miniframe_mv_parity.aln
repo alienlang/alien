@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression for x86-64 shrink-wrap `.Lswm_`/`.Lswp_` 1-call mini-frame: multi-value callees must NOT be outlined
+;; into a mini-frame whose `.Lswp_` reload path clobbers live MV return lanes (`rdx`/`rcx`/`r8`).
+
+;; Multi-value callee returning `(values tag payload)` where `payload` lives in `rdx`.
+(def- g ((a any) (b any) (c any))
+  (cond
+    ((eq a 'recurse) (g 'done b c))
+    ((eq a 'hit) (values 'found 111))
+    (t (values 'miss 222))))
+
+;; Caller with split early-exit shape (`pairp`/`symbolp`/literal) whose symbol arm receives MV from `g`.
+(def f ((a any) (b any) (c any))
+  (cond
+    ((pairp a)
+     (let ((hd (car a)))
+       (cond
+         ((eq hd 'loop) (f (cdr a) b c))
+         ((eq hd 'k1) (list (f (cdr a) b c) a b c))
+         (t (list hd a b c)))))
+    ((symbolp a)
+     (let ((r (mv-let (u v) (g a b c)
+                (if (eq u 'miss) (list 'slow v a b c) u))))
+       r))
+    (t a)))
+
+;; Return results across literal, fast-MV-hit, slow-MV-miss, and loop-into-symbol paths (`v` must be 222, never 999).
+(def main ()
+  (list (f 42 10 999) (f 'hit 10 999) (f 'other 10 999) (f (cons 'loop 'other) 10 999)))
