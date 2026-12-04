@@ -998,9 +998,11 @@ function xaAirLVecLitHeadP(x) {
   return (pairp(x) ? (symbolp(head(x)) ? xaAirLSymEq(head(x), "__xa_vec_lit") : null) : null);
 }
 
-/** Push every car of list spine x, then a non-nil improper tail, onto the element worklist. */
+/** Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist. */
 function xaAirLMlSpinePush(x, work) {
-  if (pairp(x)) {
+  if (al_truthy(xaAirLVecLitHeadP(x))) {
+    return cons(x, work);
+  } else if (pairp(x)) {
     return xaAirLMlSpinePush(tail(x), cons(head(x), work));
   } else if ((x === null)) {
     return work;
@@ -1057,10 +1059,10 @@ function xaAirLMlPop(n, vals, acc) {
   }
 }
 
-/** Walk list spine x collecting its cars reversed and their count; returns (rev-cars n tail). */
+/** Walk list spine x collecting its cars reversed and their count (stopping before embedded proper `__xa_vec_lit` tails); returns (rev-cars n tail). */
 /** @param {bigint} n */
 function xaAirLMlSpine(x, rev, n) {
-  if (pairp(x)) {
+  if ((pairp(x) && (!((n > 0n) && al_truthy(xaAirLVecLitHeadP(x)) && al_truthy(xaAirProperListP(x)))))) {
     return xaAirLMlSpine(tail(x), cons(head(x), rev), al_wrap((n + 1n)));
   } else {
     return [rev, n, x];

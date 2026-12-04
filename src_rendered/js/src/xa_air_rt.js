@@ -6596,7 +6596,28 @@ function xaAirRtCoreNumRoutines() {
         ],
         [
           sym("let"),
-          [[sym("acc"), sym("val"), sym("first")], [sym("i"), sym("i64"), 1n]],
+          [
+            [sym("acc"), sym("val"), sym("first")],
+            [sym("f64_fold"), sym("i64"), 0n],
+            [sym("i"), sym("i64"), 1n]
+          ],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym(">="), sym("argc"), 3n],
+              [sym("!="), [sym("call"), "rt_variadic_f64p", sym("first")], 0n]
+            ],
+            [
+              sym("set!"),
+              sym("f64_fold"),
+              [
+                sym("call"),
+                "rt_variadic_f64p",
+                [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], 1n, 8n, 0n]
+              ]
+            ]
+          ],
           [
             sym("while"),
             [sym("<"), sym("i"), sym("argc")],
@@ -6607,6 +6628,19 @@ function xaAirRtCoreNumRoutines() {
                   sym("elem"),
                   sym("val"),
                   [sym("loadx"), sym("val"), [sym("i64->ptr"), sym("av")], sym("i"), 8n, 0n]
+                ]
+              ],
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym("!="), sym("f64_fold"), 0n],
+                  [sym("=="), [sym("call"), "rt_variadic_f64p", sym("elem")], 0n]
+                ],
+                [
+                  sym("progn"),
+                  [sym("call-void"), "rt_err_expects", [sym("data"), "rt_d_ef_f64"], [sym("val->i64"), sym("elem")]],
+                  [sym("ret"), [null]]
                 ]
               ],
               [sym("set!"), sym("acc"), [sym("call"), "rt_sub2", sym("acc"), sym("elem")]],

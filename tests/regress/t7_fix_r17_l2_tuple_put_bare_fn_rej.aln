@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R17 L-2: writing bare gradual fn at a variable index into (tuple (fn (i64) i64) (fn (str) str)) widens to (vec any).
+
+;; Attempts variable-index tuple update with a bare gradual fn value.
+(def mutate ((t0 (tuple (fn (i64) i64) (fn (str) str))) (i i64) (v fn)) -> (tuple (fn (i64) i64) (fn (str) str)) (put t0 i v))
+
+;; Entry point placeholder.
+(def main () 0)

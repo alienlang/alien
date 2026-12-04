@@ -115,14 +115,21 @@
 ;; Sanitizer compilation, daemon wrapper, and verification helpers
 ;; ---------------------------------------------------------------------------
 
-;; Resolves the fbcode clang.par binary required for TSan/ASan/UBSan builds.
-(def- clang-par-path () -> str
-  "/usr/local/fbcode/platform010/bin/clang.par")
+;; Resolve the sanitizer compiler, honoring a local override before checking installed Clang.
+(def- resolve-sanitizer-cc! () -> str (!fs-ro !exec)
+  (let* ((override (sh/getenv-or "ALIEN_ML_SANITIZER_CC" ""))
+         (bundled "/usr/local/fbcode/platform010/bin/clang.par")
+         (cc (cond
+               ((fx> (len override) 0) override)
+               ((and (sh/file-p bundled) (sh/exec-p bundled)) bundled)
+               (t (sh/which "clang")))))
+    (assert-true "use Clang with sanitizer runtimes or set ALIEN_ML_SANITIZER_CC"
+                 (and (stringp cc) (sh/file-p cc) (sh/exec-p cc)))
+    cc))
 
-;; Compiles ext/ml/alien_ml_rt.c with clang.par and the requested sanitizer flags.
+;; Compiles the C11 daemon with the requested sanitizer flags.
 (def- compile-sanitizer-rt! ((out-bin str) (mode sym)) -> str (!io !fs-ro !exec)
-  (let* ((cc (clang-par-path))
-         (_chk (assert-true (cat "clang.par exists at " cc) (sh/file-p cc)))
+  (let* ((cc (resolve-sanitizer-cc!))
          (argv (if (eq mode 'tsan)
                  (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
                        "-Wall" "-Wextra" "-Werror"
@@ -161,15 +168,20 @@
     (assert-eq (cat label " active_handles==0") "0" ah)
     (assert-eq (cat label " active_blobs==0") "0" ab)))
 
-;; Reads a sanitizer stderr log file and asserts zero TSan/ASan/UBSan warnings or errors.
+;; Requires an actual sanitizer stderr capture and rejects both reports and startup/fatal failures.
 (def- assert-clean-sanitizer-log! ((label str) (log-path str)) -> bool (!fs-ro)
-  (let ((txt (if (sh/file-p log-path) (read-file log-path) "")))
+  (let* ((_exists (assert-true (cat label " stderr capture exists") (sh/file-p log-path)))
+         (txt (read-file log-path)))
     (assert-true (cat label " zero TSan warnings: " txt)
                  (not (strx/contains txt "WARNING: ThreadSanitizer")))
     (assert-true (cat label " zero TSan errors: " txt)
                  (not (strx/contains txt "ERROR: ThreadSanitizer")))
+    (assert-true (cat label " zero TSan fatal errors: " txt)
+                 (not (strx/contains txt "FATAL: ThreadSanitizer")))
     (assert-true (cat label " zero ASan errors: " txt)
                  (not (strx/contains txt "ERROR: AddressSanitizer")))
+    (assert-true (cat label " zero ASan fatal signals: " txt)
+                 (not (strx/contains txt "AddressSanitizer:DEADLYSIGNAL")))
     (assert-true (cat label " zero LSan errors: " txt)
                  (not (strx/contains txt "ERROR: LeakSanitizer")))
     (assert-true (cat label " zero UBSan errors: " txt)
@@ -731,7 +743,8 @@
                                        (rt/rt-dist-init sess 0 1 2 "tcp" "127.0.0.1" port1 "dst2_tok1" 3000)))
                        ;; Wait until parent signals r0 finished fault verification, then reap killed daemon
                        (_w (recv))
-                       (_st (rt/rt-stop sess)))
+                       (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
+                  (assert-eq "doomed rank exited via SIGKILL" 137 rc)
                   'ok)))))
     (send parent (list 'dst2-r1-done (at tr 0)))))
 
@@ -796,7 +809,8 @@
                        (_di (assert-ok "dst3 r1 init"
                                        (rt/rt-dist-init sess 2 1 3 "tcp" "127.0.0.1" port "dst3_tok" 3000)))
                        (_w (recv))
-                       (_st (rt/rt-stop sess)))
+                       (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
+                  (assert-eq "doomed rank exited via SIGKILL" 137 rc)
                   'ok)))))
     (send parent (list 'dst3-r1-done (at tr 0)))))
 
@@ -855,11 +869,18 @@
       (send parent (list 'lowp-ok rank))
       (send parent (list 'lowp-err rank (str (at tr 1)))))))
 
+;; Collects one completion message from each expected actor, with a bounded wait.
+(def- recv-test-msg! ((label str)) -> any !actors
+  (let ((r (recv-timeout 15000)))
+    (if (null r)
+      (error (cat "Timed out waiting for " label))
+      (cdr r))))
+
 ;; Collects n actor completion messages and asserts every message begins with ok-tag.
 (def- collect-actor-oks! ((label str) (n i64) (ok-tag sym)) -> bool !actors
   (if (fx<= n 0)
     t
-    (let ((msg (recv)))
+    (let ((msg (recv-test-msg! label)))
       (assert-true (cat label " actor failed: " (format-sexp msg))
                    (and (pairp msg) (eq (car msg) ok-tag)))
       (collect-actor-oks! label (fx- n 1) ok-tag))))
@@ -884,21 +905,21 @@
          (_m-ar (assert-eq "dst2 r0 entering allreduce" 'dst2-ar-starting (recv)))
          (_sl2 (sh/exec-cmd (list "sleep" "0.05") ""))
          (r1-pid2 (wait-pid-file! pid2-r1 100))
-         (_kill2 (sh/exec-cmd (list "kill" "-9" (str r1-pid2)) ""))
-         (_m-fv (assert-eq "dst2 fault verified" 'dst2-fault-verified (recv)))
+         (_kill2 (assert-eq "dst2 SIGKILL succeeded" 0
+                           (at (sh/exec-cmd (list "kill" "-9" (str r1-pid2)) "") 0)))
+         (_m-fv (assert-eq "dst2 fault verified" 'dst2-fault-verified (recv-test-msg! "dst2 fault verification")))
          (_wake-r1 (send p-r1 'reap))
          (_p-r1p (spawn dst-2rank-r1-recovery-actor! (list me w2-r1p p2-2)))
-         (r-a (recv))
-         (r-b (recv))
-         (r-c (recv))
-         (_chk2 (assert-true (cat "dst2 results: " (format-sexp (list r-a r-b r-c)))
-                             (and (not (eq (car r-a) 'dst2-r0-err))
-                                  (not (eq (car r-a) 'dst2-r1p-err))
-                                  (not (eq (car r-b) 'dst2-r0-err))
-                                  (not (eq (car r-b) 'dst2-r1p-err))
-                                  (not (eq (car r-c) 'dst2-r0-err))
-                                  (not (eq (car r-c) 'dst2-r1p-err)))))
+         (r-a (recv-test-msg! "dst2 completion"))
+         (r-b (recv-test-msg! "dst2 completion"))
+         (r-c (recv-test-msg! "dst2 completion"))
+         (results (list r-a r-b r-c))
+         (_chk2 (assert-true (cat "dst2 results: " (format-sexp results))
+                             (and (member (list 'dst2-r0-ok) results)
+                                  (member (list 'dst2-r1p-ok) results)
+                                  (member (list 'dst2-r1-done 'ok) results))))
          (_cl2-0 (assert-clean-sanitizer-log! "dst2 r0" log2-r0))
+         (_cl2-1 (assert-clean-sanitizer-log! "dst2 r1" log2-r1))
          (_cl2-1p (assert-clean-sanitizer-log! "dst2 r1p" log2-r1p))
          ;; 4c: 3-rank ring fault injection (Rank 1 killed abruptly mid-ALLREDUCE; Ranks 0 and 2 both fail closed)
          (log3-r0 (sh/path-join tmpdir "dst3_r0.log"))
@@ -912,15 +933,17 @@
          (p3-r1 (spawn dst-3rank-r1-doomed-actor! (list me w3-r1 p3)))
          (_p3-r0 (spawn dst-3rank-survivor-actor! (list me w3-r0 0 p3)))
          (_p3-r2 (spawn dst-3rank-survivor-actor! (list me w3-r2 2 p3)))
-         (_m3-a (assert-eq "dst3 first survivor entering allreduce" 'dst3-ar-starting (recv)))
-         (_m3-b (assert-eq "dst3 second survivor entering allreduce" 'dst3-ar-starting (recv)))
+         (_m3-a (assert-eq "dst3 first survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
+         (_m3-b (assert-eq "dst3 second survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
          (_sl3 (sh/exec-cmd (list "sleep" "0.05") ""))
          (r1-pid3 (wait-pid-file! pid3-r1 100))
-         (_kill3 (sh/exec-cmd (list "kill" "-9" (str r1-pid3)) ""))
+         (_kill3 (assert-eq "dst3 SIGKILL succeeded" 0
+                           (at (sh/exec-cmd (list "kill" "-9" (str r1-pid3)) "") 0)))
          (_ok3 (collect-actor-oks! "dst3 survivors" 2 'dst3-ok))
          (_wake3 (send p3-r1 'reap))
-         (_done3 (recv))
+         (_done3 (assert-eq "dst3 killed rank reaped" (list 'dst3-r1-done 'ok) (recv-test-msg! "dst3 reap")))
          (_cl3-0 (assert-clean-sanitizer-log! "dst3 r0" log3-r0))
+         (_cl3-1 (assert-clean-sanitizer-log! "dst3 r1" log3-r1))
          (_cl3-2 (assert-clean-sanitizer-log! "dst3 r2" log3-r2))
          ;; 4d: Exact FP32-accumulated f16 & bf16 ring ALLREDUCE (40000.0, -0.0 vs +0.0) on 2-rank & 3-rank
          (log-lp2-0 (sh/path-join tmpdir "dst_lowp2_r0.log"))

@@ -77,9 +77,10 @@
     (buf str))
 
   ;; Extract the underlying raw TCP file descriptor from an opaque TLSConnection without touching acr_tls.
+  ;; The pattern lists every TLSConnection field (fd first, then keys, sequences, traffic secrets, KeyUpdate flag).
   (def- tls-conn-fd ((conn tls/TLSConnection)) -> i64
     (match conn
-      ((tls/TLSConnection fd _ _ _ _ _ _ _) fd)))
+      ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
 
   ;; Request, response, stream and server records are heterogeneous maps keyed by symbols. Under
   ;; --strict-types their value type is a type parameter: a record is built as a mixed literal, then

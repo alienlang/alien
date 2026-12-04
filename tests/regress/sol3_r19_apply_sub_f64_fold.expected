@@ -1,0 +1,1 @@
+("expected an f64 value, got integer\n" "expected an f64 value, got string\n" "expected an f64 value, got nil\n" "expected an f64 value, got integer\n" "Expected integer\n" "Expected integer\n" "Expected integer\n" -1.25 -1.0 -0.0 5 -10 123456789012345678901234567887 "expected an f64 value, got integer\n" "expected an f64 value, got integer\n")
