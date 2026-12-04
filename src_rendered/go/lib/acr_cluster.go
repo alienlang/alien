@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 2 structs | 29 effectful]
+// [Alien pure view (go) | 44 fns, 2 structs | 37 effectful]
 // effects: spawn=3
 package acr_cluster
 
@@ -14,7 +14,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -56,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
 func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
@@ -124,6 +124,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -144,20 +154,30 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_cluster
 
-// export: clusternode, clustertlslistener, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
+// export: clusternode, clustertlslistener, registrypid, demonitor, cluster-start, cluster-reg-pid, cluster-connect, cluster-register, cluster-whereis, cluster-unregister, cluster-nodes, cluster-stop, cluster-tls-listen, cluster-tls-port, cluster-tls-stop, cluster-tls-connect-pinned, cluster-tls-send, cluster-tls-close
 
 // import acr_net as net
 
 // import acr_tls as tls
 
+// Opaque handles in registry snapshots are monitored, not sent service messages.
+type ServicePid = AlPid[AlSym]
+
+// Wire snapshots carry rows of the form (name target-pid).
+type NameSnapshot = []struct{ Head string; Tail []ServicePid }
+
+// Registry lists are a fixed-arity protocol between trusted cookie-sharing nodes.
+// Embedded handles are erased on the wire and recovered at the receiving boundary.
+type RegistryPid = AlPid[[]any /* AlSym | string | int64 | ServicePid | NameSnapshot */]
+
 // Handle to a running local ACR cluster registry node.
 type ClusterNode struct {
 	NodeId int64
 	Port int64
-	RegPid AlPid[any]
+	RegPid RegistryPid
 }
 
-func makeClusternode(nodeId int64, port int64, regPid AlPid[any]) ClusterNode {
+func makeClusternode(nodeId int64, port int64, regPid RegistryPid) ClusterNode {
 	return ClusterNode{NodeId: nodeId, Port: port, RegPid: regPid}
 }
 
@@ -167,15 +187,21 @@ type ClusterTlsListener struct {
 	Port int64
 	CertDer string
 	PubKey string
-	SrvPid AlPid[any]
+	SrvPid AlPid[AlSym]
 }
 
-func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid[any]) ClusterTlsListener {
+func makeClustertlslistener(lfd int64, port int64, certDer string, pubKey string, srvPid AlPid[AlSym]) ClusterTlsListener {
 	return ClusterTlsListener{Lfd: lfd, Port: port, CertDer: certDer, PubKey: pubKey, SrvPid: srvPid}
 }
 
-// Frame read result pairing the updated TLS connection with payload and buffered tail bytes.
-type TlsReadChunk = struct{ Head tls.Tlsconnection; Tail struct{ Head string; Tail string } }
+// Keep a cursor into the last decrypted record so pipelined frames do not copy its suffix.
+type TlsCursor = struct{ Head string; Tail int64 }
+
+// Frame read result pairing updated TLS state and payload with the next record cursor.
+type TlsReadChunk = struct{ Head tls.Tlsconnection; Tail struct{ Head string; Tail TlsCursor } }
+
+// Keep the name table and both directions of the remote-monitor index in step.
+type RegistryNames = []any
 
 // Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_demonitor) ref).
 // Calls (self) so stock -O2 leaf inlining never eliminates the direct call site.
@@ -198,7 +224,7 @@ func demonitor(ref int64) bool {
 
 // Convert a name->pid registry map into a serializable list of (list name pid) entries.
 // local
-func namesToAlistLoop(ks []string, names map[string]AlPid[any], acc []struct{ Head string; Tail []AlPid[any] }) []struct{ Head string; Tail []AlPid[any] } {
+func namesToAlistLoop(ks []string, names map[string]ServicePid, acc NameSnapshot) NameSnapshot {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -213,25 +239,41 @@ func namesToAlistLoop(ks []string, names map[string]AlPid[any], acc []struct{ He
 
 // Serialize all active registry name bindings for initial peer synchronization.
 // local
-func namesToAlist(names map[string]AlPid[any]) []struct{ Head string; Tail []AlPid[any] } {
+func namesToAlist(names map[string]ServicePid) NameSnapshot {
 	return namesToAlistLoop(mapKeys(names), names, nil)
+}
+
+// Preserve the existing heterogeneous wire lists at the gradual mailbox boundary.
+// local
+// !caps: (!actors !dyn)
+func sendWire[M any, N any](p AlPid[M], msg N) bool {
+	wire := func() any { if (0 == 1) { return alSym("wire") }; return msg }()
+	send(p, wire)
+	return true
+}
+
+// Keep a failed asynchronous reply or gossip send from taking down the registry.
+// local
+// !caps: (!actors !try !dyn)
+func regSend[M any, N any](p AlPid[M], msg N) bool {
+	res := xaTry(
+		func() any {
+			return sendWire(p, msg)
+		},
+	)
+	return alEq(alAt(res, 0), alSym("ok"))
 }
 
 // Broadcast a wire message to every connected peer registry actor in peers.
 // local
-// !caps: (!actors !try)
-func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[any], msg M) bool {
+// !caps: (!actors !try !dyn)
+func broadcastPeersLoop[M any](ks []int64, peers map[int64]RegistryPid, msg M) bool {
 	if (ks == nil) {
 		return true
 	} else {
 		nid := alHead(ks)
 		if alHas(peers, nid) {
-			pp := alGet(peers, nid)
-			xaTry(
-				func() any {
-					return send(pp, msg)
-				},
-			)
+			regSend(alGet(peers, nid), msg)
 		}
 		return broadcastPeersLoop(alTail(ks), peers, msg)
 	}
@@ -239,8 +281,8 @@ func broadcastPeersLoop[M any](ks []int64, peers map[int64]AlPid[any], msg M) bo
 
 // Best-effort broadcast to all peer registry actors without failing on a racing disconnect.
 // local
-// !caps: (!actors !try)
-func broadcastPeers[M any](peers map[int64]AlPid[any], msg M) bool {
+// !caps: (!actors !try !dyn)
+func broadcastPeers[M any](peers map[int64]RegistryPid, msg M) bool {
 	return broadcastPeersLoop(mapKeys(peers), peers, msg)
 }
 
@@ -276,7 +318,7 @@ func demonitorI64Refs(ks []int64, m map[int64]int64) bool {
 
 // Collect all registered names currently bound to target-pid.
 // local
-func findNamesForPid(ks []string, names map[string]AlPid[any], target AlPid[any], acc []string) []string {
+func findNamesForPid(ks []string, names map[string]ServicePid, target ServicePid, acc []string) []string {
 	if (ks == nil) {
 		return acc
 	} else {
@@ -289,51 +331,69 @@ func findNamesForPid(ks []string, names map[string]AlPid[any], target AlPid[any]
 	}
 }
 
-// Remove a list of names from names and broadcast peer-unreg notices for dead-pid.
+// Remove a binding and retire both sides of its remote-monitor index together.
 // local
-// !caps: (!actors !try)
-func evictNamesLoop(ks []string, names map[string]AlPid[any], peers map[int64]AlPid[any], deadPid AlPid[any]) map[string]AlPid[any] {
-	if (ks == nil) {
-		return names
+// !caps: !actors
+func regUnbindName(name string, names map[string]ServicePid, rmonNames map[int64]string, nameRmons map[string]int64) RegistryNames {
+	ref := alMapGetOr(nameRmons, name, 0)
+	if (ref == 0) {
+		return []any{alDel(names, name), rmonNames, nameRmons}
 	} else {
-		k := alHead(ks)
-		broadcastPeers(peers, []any{alSym("peer-unreg"), k, deadPid})
-		return evictNamesLoop(alTail(ks), alDel(names, k), peers, deadPid)
+		demonitor(ref)
+		return []any{alDel(names, name), alDel(rmonNames, ref), alDel(nameRmons, name)}
 	}
 }
 
-// Install a monitor on target-pid (local or remote) and update name/monitor tracking maps.
-// Returns (vec names2 rmon-names2 name-rmons2).
+// Retire all bindings for an exited local actor, including any monitor index entries.
+// local
+// !caps: (!actors !try !dyn)
+func evictNamesLoop(ks []string, names map[string]ServicePid, peers map[int64]RegistryPid, deadPid ServicePid, rmonNames map[int64]string, nameRmons map[string]int64) RegistryNames {
+	if (ks == nil) {
+		return []any{names, rmonNames, nameRmons}
+	} else {
+		k := alHead(ks)
+		upd := regUnbindName(k, names, rmonNames, nameRmons)
+		broadcastPeers(peers, []any{alSym("peer-unreg"), k, deadPid})
+		return evictNamesLoop(alTail(ks), alAt(upd, 0), peers, deadPid, alAt(upd, 1), alAt(upd, 2))
+	}
+}
+
+// Replace a binding and rearm remote monitors across reconnects. An unchanged local binding
+// already has a runtime watcher, which cannot be explicitly cancelled by reference.
 // local
 // !caps: (!actors !dyn)
-func regBindName(name string, target AlPid[any], names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
-	hadOld := alHas(nameRmons, name)
-	oldRef := func() any { if alTruthy(hadOld) { return alGet(nameRmons, name) }; return 0 }()
-	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
-	rmonNames1 := func() any { if alTruthy(hadOld) { return alDel(rmonNames, oldRef) }; return rmonNames }()
-	nameRmons1 := func() any { if alTruthy(hadOld) { return alDel(nameRmons, name) }; return nameRmons }()
-	mref := monitor(target)
-	names2 := alPut(names, name, target)
-	if numberp(mref) {
-		var r int64 = alWrap((mref + 0))
-		return []any{names2, alPut(rmonNames1, r, name), alPut(nameRmons1, name, r)}
+func regBindName(name string, target ServicePid, names map[string]ServicePid, rmonNames map[int64]string, nameRmons map[string]int64) RegistryNames {
+	oldRef := alMapGetOr(nameRmons, name, 0)
+	if ((oldRef == 0) && alEqual(alMapGetOr(names, name, nil), target)) {
+		return []any{names, rmonNames, nameRmons}
 	} else {
-		return []any{names2, rmonNames1, nameRmons1}
+		_dm := func() any { if (oldRef > 0) { return demonitor(oldRef) }; return nil }()
+		rmonNames1 := func() any { if (oldRef > 0) { return alDel(rmonNames, oldRef) }; return rmonNames }()
+		nameRmons1 := func() any { if (oldRef > 0) { return alDel(nameRmons, name) }; return nameRmons }()
+		mref := monitor(target)
+		names2 := alPut(names, name, target)
+		if numberp(mref) {
+			var r int64 = alWrap((mref + 0))
+			return []any{names2, alPut(rmonNames1, r, name), alPut(nameRmons1, name, r)}
+		} else {
+			return []any{names2, rmonNames1, nameRmons1}
+		}
 	}
 }
 
 // Merge a synced (list (list name pid) ...) alist from a peer into local registry state.
 // local
 // !caps: (!actors !dyn)
-func regMergeAlist(entries []struct{ Head string; Tail []AlPid[any] }, names map[string]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64) []any {
-	if (entries == nil) {
+func regMergeAlist(entries NameSnapshot, names map[string]ServicePid, rmonNames map[int64]string, nameRmons map[string]int64) RegistryNames {
+	if (!pairp(entries)) {
 		return []any{names, rmonNames, nameRmons}
 	} else {
 		ent := alHead(entries)
 		if (pairp(ent) &&
 			stringp(alHead(ent)) &&
 			pairp(alTail(ent)) &&
-			alTruthy(pidp(alHead(alTail(ent))))) {
+			alTruthy(pidp(alHead(alTail(ent)))) &&
+			(alTail(alTail(ent)) == nil)) {
 			nm := alHead(ent)
 			tp := alHead(alTail(ent))
 			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
@@ -348,7 +408,7 @@ func regMergeAlist(entries []struct{ Head string; Tail []AlPid[any] }, names map
 // Returns (vec peers2 peer-rmons2 node-rmons2).
 // local
 // !caps: (!actors !dyn)
-func regTrackPeer(peerNid int64, peerReg AlPid[any], peers map[int64]AlPid[any], peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
+func regTrackPeer(peerNid int64, peerReg RegistryPid, peers map[int64]RegistryPid, peerRmons map[int64]int64, nodeRmons map[int64]int64) []any {
 	hadOld := alHas(nodeRmons, peerNid)
 	oldRef := func() any { if alTruthy(hadOld) { return alGet(nodeRmons, peerNid) }; return 0 }()
 	_dm := func() any { if alTruthy(hadOld) { return demonitor(oldRef) }; return nil }()
@@ -364,159 +424,282 @@ func regTrackPeer(peerNid int64, peerReg AlPid[any], peers map[int64]AlPid[any],
 	}
 }
 
+// Bound dynamic wire integers before passing them to fixnum operations.
+// local
+// !caps: !dyn
+func wireIdOk[A any](field A, minVal int64, maxVal int64) bool {
+	n := func() any { if (0 == 1) { return alSym("wire") }; return field }()
+	return (numberp(n) && (n >= minVal) && (n <= maxVal))
+}
+
 // Main registry actor event loop handling local commands, peer gossip, and :DOWN eviction.
 // local
 // !caps: (!net !actors !try !dyn)
-func regLoop(myNid int64, myPort int64, names map[string]AlPid[any], peers map[int64]AlPid[any], rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
-	msg := recv()
-	if (!pairp(msg)) {
-		return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-	} else {
-		tag := alHead(msg)
-		if alEq(tag, alSym("cmd-register")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
-			tp := nth(3, msg)
+func regLoop(myNid int64, myPort int64, names map[string]ServicePid, peers map[int64]RegistryPid, rmonNames map[int64]string, nameRmons map[string]int64, peerRmons map[int64]int64, nodeRmons map[int64]int64) AlSym {
+	__xar_m := recv()
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-register")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_m)))) && (alTail(alTail(alTail(alTail(__xar_m)))) == nil))))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		nm := alHead(alTail(alTail(__xar_m)))
+		_ = nm
+		tp := alHead(alTail(alTail(alTail(__xar_m))))
+		_ = tp
+		if (alTruthy(pidp(replyTo)) && stringp(nm) && alTruthy(pidp(tp))) {
 			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
 			names2 := alAt(upd, 0)
 			rmonNames2 := alAt(upd, 1)
 			nameRmons2 := alAt(upd, 2)
 			broadcastPeers(peers, []any{alSym("peer-reg"), nm, tp})
-			send(replyTo, []any{alSym("reg-ok"), true})
+			regSend(replyTo, []any{alSym("reg-ok"), true})
 			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-whereis")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
-			res := func() any { if alHas(names, nm) { return alGet(names, nm) }; return nil }()
-			send(replyTo, []any{alSym("whereis-reply"), res})
-			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-unregister")) {
-			replyTo := nth(1, msg)
-			nm := nth(2, msg)
-			had := alHas(names, nm)
-			oldPid := func() any { if alTruthy(had) { return alGet(names, nm) }; return self() }()
-			hadR := alHas(nameRmons, nm)
-			oldRef := func() any { if alTruthy(hadR) { return alGet(nameRmons, nm) }; return 0 }()
-			_dm := func() any { if alTruthy(hadR) { return demonitor(oldRef) }; return nil }()
-			names2 := func() any { if alTruthy(had) { return alDel(names, nm) }; return names }()
-			rmonNames2 := func() any { if alTruthy(hadR) { return alDel(rmonNames, oldRef) }; return rmonNames }()
-			nameRmons2 := func() any { if alTruthy(hadR) { return alDel(nameRmons, nm) }; return nameRmons }()
-			if alTruthy(had) {
-				broadcastPeers(peers, []any{alSym("peer-unreg"), nm, oldPid})
-			}
-			send(replyTo, []any{alSym("unreg-ok"), had})
-			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-nodes")) {
-			replyTo := nth(1, msg)
-			send(replyTo, []any{alSym("nodes-reply"), alCons(myNid, mapKeys(peers))})
-			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("cmd-add-peer")) {
-			replyTo := nth(1, msg)
-			peerNid := nth(2, msg)
-			peerHost := nth(3, msg)
-			peerReg := nth(4, msg)
-			pupd := regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons)
-			peers2 := alAt(pupd, 0)
-			peerRmons2 := alAt(pupd, 1)
-			nodeRmons2 := alAt(pupd, 2)
-			xaTry(
-				func() any {
-					return send(
-						peerReg,
-						[]any{alSym("peer-hello"), myNid, peerHost, myPort, self(), namesToAlist(names), replyTo},
-					)
-				},
-			)
-			return regLoop(myNid, myPort, names, peers2, rmonNames, nameRmons, peerRmons2, nodeRmons2)
-		} else if alEq(tag, alSym("peer-hello")) {
-			fromNid := nth(1, msg)
-			fromHost := nth(2, msg)
-			fromPort := nth(3, msg)
-			fromReg := nth(4, msg)
-			fromAlist := nth(5, msg)
-			waiter := nth(6, msg)
-			_conn := func() any {
-				if ((!(alHas(peers, fromNid))) && stringp(fromHost) && numberp(fromPort) && (fromPort > 0)) {
-					return xaTry(
-						func() any {
-							return nodeConnect(fromNid, fromHost, fromPort)
-						},
-					)
-				} else {
-					return nil
-				}
-			}()
-			pupd := regTrackPeer(fromNid, fromReg, peers, peerRmons, nodeRmons)
-			peers2 := alAt(pupd, 0)
-			peerRmons2 := alAt(pupd, 1)
-			nodeRmons2 := alAt(pupd, 2)
-			mupd := regMergeAlist(fromAlist, names, rmonNames, nameRmons)
-			names2 := alAt(mupd, 0)
-			rmonNames2 := alAt(mupd, 1)
-			nameRmons2 := alAt(mupd, 2)
-			xaTry(
-				func() any {
-					return send(fromReg, []any{alSym("peer-hello-ack"), myNid, self(), namesToAlist(names), waiter})
-				},
-			)
-			return regLoop(myNid, myPort, names2, peers2, rmonNames2, nameRmons2, peerRmons2, nodeRmons2)
-		} else if alEq(tag, alSym("peer-hello-ack")) {
-			fromAlist := nth(3, msg)
-			waiter := nth(4, msg)
-			mupd := regMergeAlist(fromAlist, names, rmonNames, nameRmons)
-			names2 := alAt(mupd, 0)
-			rmonNames2 := alAt(mupd, 1)
-			nameRmons2 := alAt(mupd, 2)
-			if alTruthy(pidp(waiter)) {
-				send(waiter, []any{alSym("peer-connected"), true})
-			}
-			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("peer-reg")) {
-			nm := nth(1, msg)
-			tp := nth(2, msg)
-			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
-			return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("peer-unreg")) {
-			nm := nth(1, msg)
-			tp := nth(2, msg)
-			matches := (alHas(names, nm) && alEqual(alGet(names, nm), tp))
-			hadR := alAnd(matches, func() any { return alHas(nameRmons, nm) })
-			oldRef := func() any { if alTruthy(hadR) { return alGet(nameRmons, nm) }; return 0 }()
-			_dm := func() any { if alTruthy(hadR) { return demonitor(oldRef) }; return nil }()
-			names2 := func() any { if alTruthy(matches) { return alDel(names, nm) }; return names }()
-			rmonNames2 := func() any { if alTruthy(hadR) { return alDel(rmonNames, oldRef) }; return rmonNames }()
-			nameRmons2 := func() any { if alTruthy(hadR) { return alDel(nameRmons, nm) }; return nameRmons }()
-			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym("down")) {
-			deadPid := nth(1, msg)
-			victims := func() any { if alTruthy(pidp(deadPid)) { return findNamesForPid(mapKeys(names), names, deadPid, nil) }; return nil }()
-			names2 := func() any { if (victims == nil) { return names }; return evictNamesLoop(victims, names, peers, deadPid) }()
-			return regLoop(myNid, myPort, names2, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
-		} else if alEq(tag, alSym(":down")) {
-			ref := nth(1, msg)
-			deadPid := nth(2, msg)
-			isName := (numberp(ref) && alHas(rmonNames, ref))
-			nm := func() any { if alTruthy(isName) { return alGet(rmonNames, ref) }; return "" }()
-			rmonNames1 := func() any { if alTruthy(isName) { return alDel(rmonNames, ref) }; return rmonNames }()
-			evictNm := alAnd(isName, func() any { return (alHas(names, nm) && alEqual(alGet(names, nm), deadPid)) })
-			names1 := func() any { if alTruthy(evictNm) { return alDel(names, nm) }; return names }()
-			nameRmons1 := func() any { if alTruthy(evictNm) { return alDel(nameRmons, nm) }; return nameRmons }()
-			isPeer := (numberp(ref) && alHas(peerRmons, ref))
-			pnid := func() any { if alTruthy(isPeer) { return alGet(peerRmons, ref) }; return -1 }()
-			peerRmons1 := func() any { if alTruthy(isPeer) { return alDel(peerRmons, ref) }; return peerRmons }()
-			peers1 := func() any { if (alTruthy(isPeer) && alHas(peers, pnid) && alEqual(alGet(peers, pnid), deadPid)) { return alDel(peers, pnid) }; return peers }()
-			nodeRmons1 := func() any { if (alTruthy(isPeer) && alHas(nodeRmons, pnid) && (alGet(nodeRmons, pnid) == ref)) { return alDel(nodeRmons, pnid) }; return nodeRmons }()
-			return regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1)
-		} else if alEq(tag, alSym("cmd-stop")) {
-			replyTo := nth(1, msg)
-			demonitorStrRefs(mapKeys(nameRmons), nameRmons)
-			demonitorI64Refs(mapKeys(nodeRmons), nodeRmons)
-			send(replyTo, []any{alSym("stopped"), true})
-			return alSym("stopped")
-		} else {
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-whereis")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		nm := alHead(alTail(alTail(__xar_m)))
+		_ = nm
+		if (alTruthy(pidp(replyTo)) && stringp(nm)) {
+			res := alMapGetOr(names, nm, nil)
+			regSend(replyTo, []any{alSym("whereis-reply"), res})
 			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
 		}
 	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-unregister")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		nm := alHead(alTail(alTail(__xar_m)))
+		_ = nm
+		if (alTruthy(pidp(replyTo)) && stringp(nm)) {
+			oldPid := alMapGetOr(names, nm, nil)
+			upd := regUnbindName(nm, names, rmonNames, nameRmons)
+			if alTruthy(pidp(oldPid)) {
+				broadcastPeers(peers, []any{alSym("peer-unreg"), nm, oldPid})
+			}
+			regSend(replyTo, []any{alSym("unreg-ok"), pidp(oldPid)})
+			return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-nodes")) &&
+		(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		if alTruthy(pidp(replyTo)) {
+			regSend(replyTo, []any{alSym("nodes-reply"), alCons(myNid, mapKeys(peers))})
+			return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-add-peer")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_m)))) &&
+					(alIsPair(alTail(alTail(alTail(alTail(__xar_m))))) &&
+						(alTail(alTail(alTail(alTail(alTail(__xar_m))))) == nil)))))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		peerNid := alHead(alTail(alTail(__xar_m)))
+		_ = peerNid
+		peerHost := alHead(alTail(alTail(alTail(__xar_m))))
+		_ = peerHost
+		peerReg := alHead(alTail(alTail(alTail(alTail(__xar_m)))))
+		_ = peerReg
+		if (alTruthy(pidp(replyTo)) &&
+			alTruthy(wireIdOk(peerNid, 1, 4294967294)) &&
+			(!(alEqual(peerNid, myNid))) &&
+			stringp(peerHost) &&
+			alTruthy(pidp(peerReg))) {
+			if alTruthy(regSend(
+				peerReg,
+				[]any{alSym("peer-hello"), myNid, peerHost, myPort, self(), namesToAlist(names), replyTo},
+			)) {
+				pupd := regTrackPeer(peerNid, peerReg, peers, peerRmons, nodeRmons)
+				return regLoop(myNid, myPort, names, alAt(pupd, 0), rmonNames, nameRmons, alAt(pupd, 1), alAt(pupd, 2))
+			} else {
+				regSend(replyTo, []any{alSym("peer-connected"), nil})
+				return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+			}
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("peer-hello")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_m)))) &&
+					(alIsPair(alTail(alTail(alTail(alTail(__xar_m))))) &&
+						(alIsPair(alTail(alTail(alTail(alTail(alTail(__xar_m)))))) &&
+							(alIsPair(alTail(alTail(alTail(alTail(alTail(alTail(__xar_m))))))) &&
+								(alTail(alTail(alTail(alTail(alTail(alTail(alTail(__xar_m))))))) == nil)))))))) {
+		fromNid := alHead(alTail(__xar_m))
+		_ = fromNid
+		fromHost := alHead(alTail(alTail(__xar_m)))
+		_ = fromHost
+		fromPort := alHead(alTail(alTail(alTail(__xar_m))))
+		_ = fromPort
+		fromReg := alHead(alTail(alTail(alTail(alTail(__xar_m)))))
+		_ = fromReg
+		fromAlist := alHead(alTail(alTail(alTail(alTail(alTail(__xar_m))))))
+		_ = fromAlist
+		waiter := alHead(alTail(alTail(alTail(alTail(alTail(alTail(__xar_m)))))))
+		_ = waiter
+		if (alTruthy(wireIdOk(fromNid, 1, 4294967294)) &&
+			(!(alEqual(fromNid, myNid))) &&
+			stringp(fromHost) &&
+			alTruthy(wireIdOk(fromPort, 0, 65535)) &&
+			alTruthy(pidp(fromReg)) &&
+			(pairp(fromAlist) || (fromAlist == nil)) &&
+			alTruthy(pidp(waiter))) {
+			if ((!(alHas(peers, fromNid))) && (fromPort > 0)) {
+				xaTry(
+					func() any {
+						return nodeConnect(fromNid, fromHost, fromPort)
+					},
+				)
+			}
+			if alTruthy(regSend(fromReg, []any{alSym("peer-hello-ack"), myNid, self(), namesToAlist(names), waiter})) {
+				pupd := regTrackPeer(fromNid, fromReg, peers, peerRmons, nodeRmons)
+				mupd := regMergeAlist(fromAlist, names, rmonNames, nameRmons)
+				return regLoop(
+					myNid,
+					myPort,
+					alAt(mupd, 0),
+					alAt(pupd, 0),
+					alAt(mupd, 1),
+					alAt(mupd, 2),
+					alAt(pupd, 1),
+					alAt(pupd, 2),
+				)
+			} else {
+				return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+			}
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("peer-hello-ack")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_m)))) &&
+					(alIsPair(alTail(alTail(alTail(alTail(__xar_m))))) &&
+						(alTail(alTail(alTail(alTail(alTail(__xar_m))))) == nil)))))) {
+		fromNid := alHead(alTail(__xar_m))
+		_ = fromNid
+		fromReg := alHead(alTail(alTail(__xar_m)))
+		_ = fromReg
+		fromAlist := alHead(alTail(alTail(alTail(__xar_m))))
+		_ = fromAlist
+		waiter := alHead(alTail(alTail(alTail(alTail(__xar_m)))))
+		_ = waiter
+		if (alTruthy(wireIdOk(fromNid, 1, 4294967294)) &&
+			alTruthy(pidp(fromReg)) &&
+			alHas(peers, fromNid) &&
+			alEqual(fromReg, alGet(peers, fromNid)) &&
+			(pairp(fromAlist) || (fromAlist == nil)) &&
+			alTruthy(pidp(waiter))) {
+			mupd := regMergeAlist(fromAlist, names, rmonNames, nameRmons)
+			names2 := alAt(mupd, 0)
+			rmonNames2 := alAt(mupd, 1)
+			nameRmons2 := alAt(mupd, 2)
+			regSend(waiter, []any{alSym("peer-connected"), true})
+			return regLoop(myNid, myPort, names2, peers, rmonNames2, nameRmons2, peerRmons, nodeRmons)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("peer-reg")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		nm := alHead(alTail(__xar_m))
+		_ = nm
+		tp := alHead(alTail(alTail(__xar_m)))
+		_ = tp
+		if (stringp(nm) && alTruthy(pidp(tp))) {
+			upd := regBindName(nm, tp, names, rmonNames, nameRmons)
+			return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("peer-unreg")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		nm := alHead(alTail(__xar_m))
+		_ = nm
+		tp := alHead(alTail(alTail(__xar_m)))
+		_ = tp
+		if (stringp(nm) && alTruthy(pidp(tp))) {
+			if alEqual(alMapGetOr(names, nm, nil), tp) {
+				upd := regUnbindName(nm, names, rmonNames, nameRmons)
+				return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
+			} else {
+				return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
+			}
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("down")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		deadPid := alHead(alTail(__xar_m))
+		_ = deadPid
+		_reason := alHead(alTail(alTail(__xar_m)))
+		_ = _reason
+		if alTruthy(pidp(deadPid)) {
+			victims := findNamesForPid(mapKeys(names), names, deadPid, nil)
+			upd := evictNamesLoop(victims, names, peers, deadPid, rmonNames, nameRmons)
+			return regLoop(myNid, myPort, alAt(upd, 0), peers, alAt(upd, 1), alAt(upd, 2), peerRmons, nodeRmons)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym(":down")) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) &&
+				(alIsPair(alTail(alTail(alTail(__xar_m)))) && (alTail(alTail(alTail(alTail(__xar_m)))) == nil))))) {
+		ref := alHead(alTail(__xar_m))
+		_ = ref
+		deadPid := alHead(alTail(alTail(__xar_m)))
+		_ = deadPid
+		_reason := alHead(alTail(alTail(alTail(__xar_m))))
+		_ = _reason
+		if (numberp(ref) && alTruthy(pidp(deadPid))) {
+			nm := alMapGetOr(rmonNames, ref, "")
+			evictNm := (alHas(rmonNames, ref) &&
+				alEqual(alMapGetOr(nameRmons, nm, nil), ref) &&
+				alEqual(alMapGetOr(names, nm, nil), deadPid))
+			rmonNames1 := func() any { if alTruthy(evictNm) { return alDel(rmonNames, ref) }; return rmonNames }()
+			names1 := func() any { if alTruthy(evictNm) { return alDel(names, nm) }; return names }()
+			nameRmons1 := func() any { if alTruthy(evictNm) { return alDel(nameRmons, nm) }; return nameRmons }()
+			pnid := alMapGetOr(peerRmons, ref, -1)
+			evictPeer := ((pnid >= 0) &&
+				alEqual(alMapGetOr(nodeRmons, pnid, nil), ref) &&
+				alEqual(alMapGetOr(peers, pnid, nil), deadPid))
+			peerRmons1 := func() any { if alTruthy(evictPeer) { return alDel(peerRmons, ref) }; return peerRmons }()
+			peers1 := func() any { if alTruthy(evictPeer) { return alDel(peers, pnid) }; return peers }()
+			nodeRmons1 := func() any { if alTruthy(evictPeer) { return alDel(nodeRmons, pnid) }; return nodeRmons }()
+			return regLoop(myNid, myPort, names1, peers1, rmonNames1, nameRmons1, peerRmons1, nodeRmons1)
+		}
+	}
+	if (alIsPair(__xar_m) &&
+		(alHead(__xar_m) == alSym("cmd-stop")) &&
+		(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+		replyTo := alHead(alTail(__xar_m))
+		_ = replyTo
+		if alTruthy(pidp(replyTo)) {
+			demonitorStrRefs(mapKeys(nameRmons), nameRmons)
+			demonitorI64Refs(mapKeys(nodeRmons), nodeRmons)
+			regSend(replyTo, []any{alSym("stopped"), true})
+			return alSym("stopped")
+		}
+	}
+	return regLoop(myNid, myPort, names, peers, rmonNames, nameRmons, peerRmons, nodeRmons)
 }
 
 // Start a local ACR distributed node listener on (node-id, port) and spawn its registry actor.
@@ -557,38 +740,42 @@ func clusterStart(nodeId int64, port int64) ClusterNode {
 }
 
 // Return the registry coordinator actor pid of a running ClusterNode.
-func clusterRegPid(cluster ClusterNode) AlPid[any] {
+func clusterRegPid(cluster ClusterNode) RegistryPid {
 	return clusternodeRegPid(cluster)
 }
 
 // Connect this cluster node to a remote peer node, install bidirectional remote monitors, and sync names.
 // !caps: (!net !actors !dyn)
-func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid AlPid[any]) bool {
-	nodeConnect(peerNodeId, host, peerPort)
-	send(
-		clusternodeRegPid(cluster),
-		[]any{alSym("cmd-add-peer"), self(), peerNodeId, host, peerRegPid},
-	)
-	__xar_msg := alRecvTimeout(5000) // recv-match
-	if __xar_msg == nil {
+func clusterConnect(cluster ClusterNode, peerNodeId int64, host string, peerPort int64, peerRegPid RegistryPid) bool {
+	if (peerNodeId == clusternodeNodeId(cluster)) {
 		return nil
 	} else {
-		__xar_m := alAt(__xar_msg, 1)
-		if (alIsPair(__xar_m) &&
-			(alHead(__xar_m) == alSym("peer-connected")) &&
-			(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
-			ok := alHead(alTail(__xar_m))
-			_ = ok
-			return (!(ok == nil))
+		nodeConnect(peerNodeId, host, peerPort)
+		sendWire(
+			clusternodeRegPid(cluster),
+			[]any{alSym("cmd-add-peer"), self(), peerNodeId, host, peerRegPid},
+		)
+		__xar_msg := alRecvTimeout(5000) // recv-match
+		if __xar_msg == nil {
+			return nil
+		} else {
+			__xar_m := alAt(__xar_msg, 1)
+			if (alIsPair(__xar_m) &&
+				(alHead(__xar_m) == alSym("peer-connected")) &&
+				(alIsPair(alTail(__xar_m)) && (alTail(alTail(__xar_m)) == nil))) {
+				ok := alHead(alTail(__xar_m))
+				_ = ok
+				return (!(ok == nil))
+			}
+			panic("non-exhaustive")
 		}
-		panic("non-exhaustive")
 	}
 }
 
 // Register target-pid under global cluster name, replicating to peers and monitoring target-pid for exit.
 // !caps: (!actors !dyn)
-func clusterRegister(cluster ClusterNode, name string, targetPid AlPid[any]) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
+func clusterRegister[M any](cluster ClusterNode, name string, targetPid AlPid[M]) bool {
+	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-register"), self(), name, targetPid})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -607,8 +794,8 @@ func clusterRegister(cluster ClusterNode, name string, targetPid AlPid[any]) boo
 
 // Look up the live pid (local or remote) registered under name across the cluster, or return nil.
 // !caps: (!actors !dyn)
-func clusterWhereis(cluster ClusterNode, name string) *AlPid[any] {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
+func clusterWhereis[M any](cluster ClusterNode, name string) *AlPid[M] {
+	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-whereis"), self(), name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -632,7 +819,7 @@ func clusterWhereis(cluster ClusterNode, name string) *AlPid[any] {
 // Remove name from the cluster registry and propagate unregistration to connected peers.
 // !caps: (!actors !dyn)
 func clusterUnregister(cluster ClusterNode, name string) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-unregister"), self(), name})
+	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-unregister"), self(), name})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -652,7 +839,7 @@ func clusterUnregister(cluster ClusterNode, name string) bool {
 // Return the list of currently connected live cluster node IDs (including this node).
 // !caps: (!actors !dyn)
 func clusterNodes(cluster ClusterNode) []int64 {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-nodes"), self()})
+	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-nodes"), self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return []any{clusternodeNodeId(cluster)}
@@ -672,7 +859,7 @@ func clusterNodes(cluster ClusterNode) []int64 {
 // Cleanly stop the local cluster registry actor and cancel its active remote monitors.
 // !caps: (!actors !dyn)
 func clusterStop(cluster ClusterNode) bool {
-	send(clusternodeRegPid(cluster), []any{alSym("cmd-stop"), self()})
+	sendWire(clusternodeRegPid(cluster), []any{alSym("cmd-stop"), self()})
 	__xar_msg := alRecvTimeout(5000) // recv-match
 	if __xar_msg == nil {
 		return nil
@@ -689,24 +876,71 @@ func clusterStop(cluster ClusterNode) bool {
 	}
 }
 
-// Encode an unsigned 32-bit frame length in big-endian byte order.
+// Reverse the low four bytes for big-endian frame lengths using one word read or write.
 // local
-func tlsEncodeU32Be(n int64) string {
-	return alCat(bytesByte((alShr(n, 24) & 255)), bytesByte((alShr(n, 16) & 255)), bytesByte((alShr(n, 8) & 255)), bytesByte((n & 255)))
+func tlsSwapU32(n int64) int64 {
+	return (alWrap(alShl((n & 255), 24)) | (alWrap(alShl((n & 65280), 8)) | ((alShr(n, 8) & 65280) | alShr(n, 24))))
 }
 
-// Decode a 4-byte big-endian unsigned integer from the front of s.
-// local
-func tlsDecodeU32Be(s string) int64 {
-	return (alWrap(alShl(alAt(s, 0), 24)) | (alWrap(alShl(alAt(s, 1), 16)) | (alWrap(alShl(alAt(s, 2), 8)) | alAt(s, 3))))
-}
-
-// Gather decrypted records in reverse order, then join once. Keep only the final record's suffix
-// as the next frame's buffer. Bound consecutive empty records, which do not advance the frame.
+// Share one monotonic budget across the header and all payload fragments.
 // local
 // !caps: !io
-func tlsReadChunks(conn tls.Tlsconnection, want int64, timeoutMs int64, parts []string, emptyLeft int64) *TlsReadChunk {
-	rd := tls.acrTlsRead(conn, timeoutMs)
+func tlsFrameDeadline(timeoutMs int64) int64 {
+	if (timeoutMs <= 0) {
+		return timeoutMs
+	} else {
+		return alWrap((sysTimeNs() + alWrap((func() any { if (timeoutMs > 86400000) { return 86400000 }; return timeoutMs }() * 1000000))))
+	}
+}
+
+// Round positive remaining time up for TLS reads, preserving poll and unlimited modes.
+// local
+// !caps: !io
+func tlsFrameMsLeft(deadline int64) int64 {
+	if (deadline <= 0) {
+		return deadline
+	} else {
+		left := alWrap((deadline - sysTimeNs()))
+		if (left <= 0) {
+			return 0
+		} else {
+			return alWrap((alWrap(alDiv(alWrap((left - 1)), 1000000)) + 1))
+		}
+	}
+}
+
+// Read one application record without restarting the frame's timeout budget.
+// local
+// !caps: !io
+func tlsReadBefore[R any](conn tls.Tlsconnection, deadline int64) P {
+	result := func() P {
+		ms := tlsFrameMsLeft(deadline)
+		if ((deadline > 0) && (ms == 0)) {
+			return nil
+		} else {
+			return tls.acrTlsRead(conn, ms)
+		}
+	}()
+	alAssert(alTruthy(pair(tls.tlsconnection, r)), "ensures")
+	return result
+}
+
+// Keep the last decrypted record only if it contains unread bytes.
+// local
+func tlsCursor(buf string, off int64, n int64) TlsCursor {
+	if (off == n) {
+		return alCons("", 0)
+	} else {
+		return alCons(buf, off)
+	}
+}
+
+// Gather decrypted records in reverse order, then join once. Bound consecutive empty records,
+// which do not advance the frame.
+// local
+// !caps: !io
+func tlsReadChunks(conn tls.Tlsconnection, want int64, deadline int64, parts []string, emptyLeft int64) *TlsReadChunk {
+	rd := tlsReadBefore(conn, deadline)
 	if (rd == nil) {
 		return nil
 	} else if alEq(alTail(rd), alSym("eof")) {
@@ -719,60 +953,79 @@ func tlsReadChunks(conn tls.Tlsconnection, want int64, timeoutMs int64, parts []
 			if (emptyLeft == 0) {
 				return nil
 			} else {
-				return tlsReadChunks(next, want, timeoutMs, parts, alWrap((emptyLeft - 1)))
+				return tlsReadChunks(next, want, deadline, parts, alWrap((emptyLeft - 1)))
 			}
 		} else if (n < want) {
-			return tlsReadChunks(next, alWrap((want - n)), timeoutMs, alCons(chunk, parts), 16)
+			return tlsReadChunks(next, alWrap((want - n)), deadline, alCons(chunk, parts), 16)
 		} else {
 			piece := func() any { if (want == n) { return chunk }; return alSub(chunk, 0, want) }()
-			rest := func() any { if (want == n) { return "" }; return alSub(chunk, want, n) }()
 			payload := func() any { if (parts == nil) { return piece }; return bytesConcat(reverse(alCons(piece, parts))) }()
-			return alCons(next, alCons(payload, rest))
+			return alCons(next, alCons(payload, tlsCursor(chunk, want, n)))
 		}
 	}
 }
 
-// Consume an already-buffered frame without joining or copying bytes beyond its end.
+// Validate the decoded length before accumulating any payload. Consume buffered data in place.
 // local
 // !caps: !io
-func tlsReadExact(conn tls.Tlsconnection, want int64, timeoutMs int64, acc string) *TlsReadChunk {
-	n := alLen(acc)
-	if (want == n) {
-		return alCons(conn, alCons(acc, ""))
-	} else if (want == 0) {
-		return alCons(conn, alCons("", acc))
-	} else if (want < n) {
-		return alCons(conn, alCons(alSub(acc, 0, want), alSub(acc, want, n)))
+func tlsFramePayload(conn tls.Tlsconnection, deadline int64, want int64, buf string, off int64) *TlsReadChunk {
+	n := alLen(buf)
+	end := alWrap((off + want))
+	if (want > 4194304) {
+		return nil
+	} else if (end <= n) {
+		return alCons(conn, alCons(func() any { if (want == 0) { return "" }; return alSub(buf, off, end) }(), tlsCursor(buf, end, n)))
 	} else {
 		return tlsReadChunks(
 			conn,
-			alWrap((want - n)),
-			timeoutMs,
-			func() any { if (n == 0) { return nil }; return []any{acc} }(),
+			alWrap((end - n)),
+			deadline,
+			func() any { if (off == n) { return nil }; return []any{alSub(buf, off, n)} }(),
 			16,
 		)
 	}
 }
 
-// Read one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
-// Caller retains ownership of conn on nil and must close it.
+// Read the length at the cursor, assembling a separate header only if split across records.
 // local
 // !caps: !io
-func tlsReadFrame(conn tls.Tlsconnection, timeoutMs int64, buf string) *TlsReadChunk {
-	hdr := tlsReadExact(conn, 4, timeoutMs, buf)
-	if (hdr == nil) {
-		return nil
-	} else {
-		conn1 := alHead(hdr)
-		hlenStr := alHead(alTail(hdr))
-		rest1 := alTail(alTail(hdr))
-		plen := tlsDecodeU32Be(hlenStr)
-		if ((plen < 0) || (plen > 4194304)) {
+func tlsFrameInBuffer(conn tls.Tlsconnection, deadline int64, buf string, off int64, emptyLeft int64) *TlsReadChunk {
+	n := alLen(buf)
+	have := alWrap((n - off))
+	if (have >= 4) {
+		return tlsFramePayload(conn, deadline, tlsSwapU32(bytesU32At(buf, off)), buf, alWrap((off + 4)))
+	} else if (have > 0) {
+		header := tlsReadChunks(conn, alWrap((4 - have)), deadline, []any{alSub(buf, off, n)}, 16)
+		if (header == nil) {
 			return nil
 		} else {
-			return tlsReadExact(conn1, plen, timeoutMs, rest1)
+			data := alTail(header)
+			cursor := alTail(data)
+			return tlsFramePayload(
+				alHead(header),
+				deadline,
+				tlsSwapU32(bytesU32At(alHead(data), 0)),
+				alHead(cursor),
+				alTail(cursor),
+			)
+		}
+	} else if (emptyLeft == 0) {
+		return nil
+	} else {
+		rd := tlsReadBefore(conn, deadline)
+		if ((rd == nil) || alEq(alTail(rd), alSym("eof"))) {
+			return nil
+		} else {
+			return tlsFrameInBuffer(alHead(rd), deadline, alTail(rd), 0, alWrap((emptyLeft - 1)))
 		}
 	}
+}
+
+// Bound the entire frame read; nil is terminal and the caller must release the socket.
+// local
+// !caps: !io
+func tlsReadFrame(conn tls.Tlsconnection, timeoutMs int64, cursor TlsCursor) *TlsReadChunk {
+	return tlsFrameInBuffer(conn, tlsFrameDeadline(timeoutMs), alHead(cursor), alTail(cursor), 16)
 }
 
 // Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
@@ -785,7 +1038,7 @@ func tlsWriteFrame(conn tls.Tlsconnection, payload string) *tls.Tlsconnection {
 		tls.acrTlsClose(conn)
 		return nil
 	} else {
-		return tls.acrTlsWrite(conn, alCat(tlsEncodeU32Be(plen), payload))
+		return tls.acrTlsWrite(conn, alCat(bytesU32(tlsSwapU32(plen)), payload))
 	}
 }
 
@@ -793,8 +1046,8 @@ func tlsWriteFrame(conn tls.Tlsconnection, payload string) *tls.Tlsconnection {
 // Closes the accepted socket on EOF, read/frame errors, handler exceptions, and >4 MiB replies.
 // local
 // !caps: (!io !try !dyn)
-func tlsConnLoop(conn tls.Tlsconnection, handler func(string) string, buf string) bool {
-	fr := tlsReadFrame(conn, 30000, buf)
+func tlsConnLoop(conn tls.Tlsconnection, handler func(string) string, cursor TlsCursor) bool {
+	fr := tlsReadFrame(conn, 30000, cursor)
 	if (fr == nil) {
 		return tls.acrTlsClose(conn)
 	} else {
@@ -835,7 +1088,7 @@ func tlsAcceptLoop(lfd int64, certDer string, privSeed string, handler func(stri
 		if (!(conn == nil)) {
 			spawn(
 				func() any {
-					return tlsConnLoop(conn, handler, "")
+					return tlsConnLoop(conn, handler, alCons("", 0))
 				},
 				nil,
 			)
@@ -929,12 +1182,19 @@ func clusterTlsSend(conn tls.Tlsconnection, payload string, timeoutMs int64) P {
 		if (conn1 == nil) {
 			return nil
 		} else {
-			fr := tlsReadFrame(conn1, timeoutMs, "")
+			fr := tlsReadFrame(conn1, timeoutMs, alCons("", 0))
 			if (fr == nil) {
 				tls.acrTlsClose(conn1)
 				return nil
 			} else {
-				return alCons(alHead(fr), alHead(alTail(fr)))
+				data := alTail(fr)
+				cursor := alTail(data)
+				if alEqual(alHead(cursor), "") {
+					return alCons(alHead(fr), alHead(data))
+				} else {
+					tls.acrTlsClose(alHead(fr))
+					return nil
+				}
 			}
 		}
 	}()

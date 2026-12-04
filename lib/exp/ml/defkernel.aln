@@ -303,14 +303,16 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Defines a zero-arg function returning a compiled, statically verified GirKernel
-  ;; from an unquoted Alien-S-GPU kernel definition.
+  ;; from an unquoted Alien-S-GPU kernel definition. The expansion names no type: its return
+  ;; type is inferred from compile-and-verify-kernel, since a type symbol in the template would
+  ;; pull that type's whole declaration closure into the bounded macro-expansion sandbox.
   (defmacro defkernel (name params opts &rest body)
     (let* ((_n (dk-check-name name "defkernel"))
            (pnames (dk-check-params params "defkernel"))
            (norm-opts (dk-normalize-opts opts pnames nil "defkernel"))
            (_b (dk-check-body body "defkernel"))
            (ast (cons 'def-kernel (cons name (cons params (cons norm-opts body))))))
-      `(def ,name () -> ir/GirKernel
+      `(def ,name ()
          (compile-and-verify-kernel ',ast))))
 
   ;; Defines a verified GirKernel with checked-mode fault guards enforced at compile time
@@ -321,7 +323,7 @@
            (norm-opts (dk-normalize-opts opts pnames t "defkernel-checked"))
            (_b (dk-check-body body "defkernel-checked"))
            (ast (cons 'def-kernel (cons name (cons params (cons norm-opts body))))))
-      `(def ,name () -> ir/GirKernel
+      `(def ,name ()
          (compile-and-verify-kernel ',ast))))
 
   ;; Defines a zero-arg function returning (cons GirKernel ptx-str) for arch (sm_80 or sm_90)
@@ -333,6 +335,6 @@
            (norm-opts (dk-normalize-opts opts pnames nil "defkernel-ptx"))
            (_b (dk-check-body body "defkernel-ptx"))
            (ast (cons 'def-kernel (cons name (cons params (cons norm-opts body))))))
-      `(def ,name () -> (pair ir/GirKernel str)
+      `(def ,name ()
          (compile-and-emit-ptx ',ast ',arch-sym))))
 )

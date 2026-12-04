@@ -238,29 +238,31 @@
                       er
                       nil)))))))))))
 
-;; Detect bounded parallel worker count from VERIFY_JOBS (1..16) or nproc (1..12, fallback 4).
-(def rv-detect-verify-jobs (env-map) (!fs-ro !exec)
-  (let* ((raw (if (has env-map "VERIFY_JOBS") (get env-map "VERIFY_JOBS") nil))
-         (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil)))
-    (if (not (null v))
-      (if (> v 16) 16 v)
-      (let ((nc (sh/nproc)))
-        (cond
-          ((< nc 1) 4)
-          ((> nc 12) 12)
-          (t nc))))))
+;; Bound external proof jobs by the process's CPU affinity and the requested budget.
+(def- rv-detect-verify-jobs ((env-map (map str any)) (cpus i64)) -> i64
+  (let* ((raw (get-or env-map "VERIFY_JOBS" nil))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil))
+         (limit (cond ((null v) 12) ((> v 16) 16) (t v))))
+    (if (< cpus limit) cpus limit)))
 
 ;; Lean worker-thread stack flag for the live IR encoding proofs: `decide` over the multi-thousand-entry -O2
 ;; liveIRChecks list overflows Lean's default 8 MB thread stack ("Stack overflow detected"), so allow 256 MB.
 (def rv-live-ir-tstack-flag () "--tstack=262144")
 
-;; Choose per-process Lean -j thread counts #(heavy med small) scaled to host nproc and verify-jobs to avoid thread oversubscription.
+;; Choose per-process Lean -j thread counts #(heavy med small) without oversubscribing the DAG workers.
 (def rv-lean-threads (nc verify-jobs)
+  (let ((per-worker (fx/ nc verify-jobs)))
+    (cond
+      ((>= per-worker 4) (vec "4" "2" "1"))
+      ((>= per-worker 2) (vec "2" "1" "1"))
+      (t (vec "1" "1" "1")))))
+
+;; On wide hosts let the kernel self-test use its staged prelude; on small hosts share CPU with the proof DAG.
+(def- rv-selftest-jobs ((cpus i64) (verify-jobs i64)) -> i64
   (cond
-    ((>= nc 32) (vec "4" "2" "1"))
-    ((>= nc 16) (vec "2" "2" "1"))
-    ((and (>= nc 8) (<= verify-jobs 4)) (vec "2" "1" "1"))
-    (t (vec "1" "1" "1"))))
+    ((>= cpus 32) (if (> verify-jobs 8) 8 verify-jobs))
+    ((> cpus verify-jobs) (if (> (- cpus verify-jobs) 4) 4 (- cpus verify-jobs)))
+    (t 1)))
 
 ;; Detect positive step timeout in seconds from VERIFY_STEP_TIMEOUT (default 3600).
 (def rv-detect-step-timeout (env-map)
@@ -2139,7 +2141,7 @@
       (rv-dag-coord-loop (at disp 0) wait-entries (at disp 1) (at disp 2) nw (map) (at disp 3) live0))))
 
 ;; Execute the full Lean 4 + Live Bridge + Audit + Docs pipeline inside tmp-dir; returns (ok . skips-list), (err . msg), or (err-rc . rc).
-(def rv-run-full-pipeline (root verify-dir tmp-dir tools lean-bin lean-ver verify-jobs step-timeout lean-st-log reused-st ir-verify-log env-map) (!io !fs !exec !actors !try)
+(def rv-run-full-pipeline (root verify-dir tmp-dir tools lean-bin lean-ver cpus verify-jobs step-timeout lean-st-log reused-st ir-verify-log env-map) (!io !fs !exec !actors !try)
   (let* ((compiler (at tools 0))
          (alien-lean (at tools 1))
          (alien-opt (at tools 2))
@@ -2239,17 +2241,20 @@
                                             (if (not (eq (car mac-sp-r) 'ok))
                                               mac-sp-r
                                               (let* ((mac-specs (cdr mac-sp-r))
-                                                     (lth (rv-lean-threads (sh/nproc) verify-jobs))
+                                                     (lth (rv-lean-threads cpus verify-jobs))
                                                      (hj (at lth 0))
                                                      (mj (at lth 1))
                                                      (sj (at lth 2))
-                                                     (st-jobs (if (> verify-jobs 4) 4 verify-jobs))
+                                                     (st-jobs (rv-selftest-jobs cpus verify-jobs))
                                                      (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
                                                      (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
                                                      (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
+                                                     (macro-threads (if (equal hj "4") "3" hj))
+                                                     ;; Dispatch the longest independent kernel checks first. Imports still wait on their producers below.
+                                                     (heavy-first (list
+                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" macro-threads (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
+                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)))
                                                      (w1-core (list
-                                                                (vec "suite:macro_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
-                                                                (vec "suite:security_invariants" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)
                                                                 (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)
                                                                 (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" verify-dir "-o" compiler-proofs-olean (sh/path-join verify-dir "alien_compiler_proofs.lean")) nil nil step-timeout)
                                                                 (vec "extracted" (list lean-bin "-j" hj "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
@@ -2267,7 +2272,7 @@
                                                      (w1-cfg (if (null ir-verify-log)
                                                                (append w1-st (list (vec "ir_cfg" (list alien-ir-verify "--self-test" "--compiler" compiler) nil root step-timeout)))
                                                                w1-st))
-                                                     (init-specs (append w1-cfg mac-specs))
+                                                     (init-specs (append heavy-first (append w1-cfg mac-specs)))
                                                      (wait-entries (list
                                                                      (vec (list "suite:compiler_proofs" "ir_o1_prep")
                                                                           (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
@@ -2754,7 +2759,8 @@
                        (alien-opt (sh/path-join root "build/alien-opt"))
                        (alien-ir-verify (sh/path-join root "build/alien-ir-verify"))
                        (alien-run (sh/path-join root "build/alien-run"))
-                       (verify-jobs (rv-detect-verify-jobs env-map))
+                       (cpus (sh/nproc))
+                       (verify-jobs (rv-detect-verify-jobs env-map cpus))
                        (step-timeout (rv-detect-step-timeout env-map))
                        (lean-bin (sh/find-lean))
                        (lean-ver (if (null lean-bin)
@@ -2803,7 +2809,7 @@
                                 (full-p
                                  (let ((pipe-r (rv-run-full-pipeline root verify-dir tmp-dir
                                                  (vec compiler alien-lean alien-opt alien-ir-verify alien-run)
-                                                 lean-bin lean-ver verify-jobs step-timeout lean-st-log reused-st ir-ver-log env-map)))
+                                                 lean-bin lean-ver cpus verify-jobs step-timeout lean-st-log reused-st ir-ver-log env-map)))
                                    (cond
                                      ((eq (car pipe-r) 'err-rc)
                                       (progn (sh/rm-rf tmp-dir) (cdr pipe-r)))
