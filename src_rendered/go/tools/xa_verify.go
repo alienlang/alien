@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 738 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 741 fns, 0 structs | 27 effectful]
 // effects: pmap=2
 package alien
 
@@ -11037,9 +11037,57 @@ func xanSCollectTidsLoop(i any, n any, acc any) any {
 	}
 }
 
+// Find an exact opposing coefficient vector in a short hypothesis prefix. A miss still goes to full search.
+// local
+func xanSQuickOpposite(hyps []any, idx int64, cs []any, threshold any) *int64 {
+	if ((hyps == nil) || (idx > 32)) {
+		return nil
+	} else if ((caar(hyps) > threshold) && alEqual(cdar(hyps), cs)) {
+		return idx
+	} else {
+		return xanSQuickOpposite(alTail(hyps), alWrap((idx + 1)), cs, threshold)
+	}
+}
+
+// Build a plain CG certificate for a constant contradiction or two exact opposing inequalities.
+// Bank indices are in input order; the unmodified kernel replays all arithmetic and checks the conclusion.
+// local
+func xanSQuickCg(hyps []any) any {
+	if (hyps == nil) {
+		return nil
+	} else {
+		h := alHead(hyps)
+		if (alTail(h) == nil) {
+			if (alHead(h) > 0) {
+				return []any{alSym("cg"), nil, 0}
+			} else {
+				return nil
+			}
+		} else if (alTail(hyps) == nil) {
+			return nil
+		} else {
+			idx := xanSQuickOpposite(alTail(hyps), 1, xanLinNegCoeffs(alTail(h), nil), (0 - alHead(h)))
+			if (idx == nil) {
+				return nil
+			} else {
+				return []any{
+					alSym("cg"),
+					[]any{[]any{alSym("comb"), []any{alCons(0, 1), alCons(idx, 1)}}},
+					xanProperListLen(hyps),
+				}
+			}
+		}
+	}
+}
+
 // Attempt a pure LIA refutation using precomputed nonlinear metadata and return the certificate only if the kernel checker verifies it.
 func xanSProveLiaOnlyEx(hypsLe any, hypsTeq any, allTids any, terms any, nlInfo any) any {
-	cert := xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, nil, nlInfo, 0)
+	cert := alOr(
+		xanSQuickCg(hypsLe),
+		func() any {
+			return xanSRefuteLiaEx(hypsLe, hypsTeq, allTids, terms, nil, nlInfo, 0)
+		},
+	)
 	if ((!(cert == nil)) && alTruthy(xanKCheckRefutation(hypsLe, hypsTeq, nil, terms, cert, 0))) {
 		return cert
 	} else {
@@ -11390,10 +11438,17 @@ func xanProveRefutationCore(hypsLe any, hypsTeq any, hypsTne any, nextId any, te
 	}
 }
 
-// Run the EUF+LIA+NL refutation prover inside a scratch arena so temporary solver structures are reclaimed immediately after proof generation.
+// Run the refutation prover in a scratch arena, avoiding graph construction for a direct CG contradiction.
 func xanProveRefutation(hypsLe any, hypsTeq any, hypsTne any, nextId any, terms any) any {
 	// with-arena
-	return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms)
+	cert := xanSQuickCg(hypsLe)
+	if (cert == nil) {
+		return xanProveRefutationCore(hypsLe, hypsTeq, hypsTne, nextId, terms)
+	} else if alTruthy(xanKCheckRefutation(hypsLe, hypsTeq, hypsTne, terms, cert, 0)) {
+		return alCons(alSym("ok"), cert)
+	} else {
+		return alCons(alSym("kernel-err"), "Internal kernel rejection on direct CG certificate")
+	}
 }
 
 // Create the initial symbolic state with canonical boolean literal terms t (id 0), nil (id 1), and t != nil.
@@ -19553,6 +19608,45 @@ func xanStAllRejected(srcs XanStrList, idx int64) XanResPair {
 	}
 }
 
+// Assert that the direct CG candidate shares the kernel's exact arithmetic and indexing.
+// local
+func xanStDirectCg() bool {
+	big := 1152921504606846976
+	h1 := alCons(big, []any{alCons(0, 1), alCons(1, -2)})
+	h2 := alCons((1 - big), []any{alCons(0, -1), alCons(1, 2)})
+	zeroSum := alCons((0 - big), alTail(h2))
+	hyps := []any{h1, xanLinConst(0), h2}
+	cert := xanSQuickCg(hyps)
+	return alAnd(
+		(!(cert == nil)),
+		func() any {
+			return alAnd(
+				xanKCheckRefutation(hyps, nil, nil, map[any]any{}, cert, 0),
+				func() any {
+					return alAnd(
+						(xanSQuickCg([]any{h1, zeroSum}) == nil),
+						func() any {
+							return alAnd(
+								(!(alTruthy(xanKCheckRefutation([]any{h1, xanLinConst(0), zeroSum}, nil, nil, map[any]any{}, cert, 0)))),
+								func() any {
+									return xanKCheckRefutation(
+										[]any{xanLinConst(big)},
+										nil,
+										nil,
+										map[any]any{},
+										xanSQuickCg([]any{xanLinConst(big)}),
+										0,
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
 // local
 func xanStSolverKeys() bool {
@@ -19586,7 +19680,12 @@ func xanStSolverKeys() bool {
 															return alAnd(
 																alEq(alHead(first), 1),
 																func() any {
-																	return xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0)
+																	return alAnd(
+																		xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																		func() any {
+																			return xanStDirectCg()
+																		},
+																	)
 																},
 															)
 														},

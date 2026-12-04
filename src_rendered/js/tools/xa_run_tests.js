@@ -762,7 +762,12 @@ function xrtRecordStep(st, label, combined, rc, durStr, logSave) {
   const _sv = xrtSaveLog(logSave, combined, rc);
   const st1 = xrtEmitLine(st, (">>> " + label));
   const st2 = xrtEmitOutput(st1, combined);
-  const skips = tk.skipScan(combined);
+  const skips = (
+    ((stringFind(combined, "[SKIP]", 0n) >= 0n) ||
+      (stringFind(combined, "elf_vs_gas=SKIPPED(", 0n) >= 0n))
+      ? tk.skipScan(combined)
+      : null
+  );
   const nsk = al_len(skips);
   const durSfx = ((al_len(durStr) > 0n) ? (" (" + durStr + ")") : "");
   if ((!(rc === 0n))) {
@@ -1789,17 +1794,24 @@ function xrtJobsToShSpecs(jobs, acc) {
   }
 }
 
-/** Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state. */
+/** Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave. */
 /** @param {XrtState} st @param {readonly XrtJob[]} jobs @caps (!io !fs !try) @returns {XrtState} */
 function xrtRecordShResults(st, jobs, results) {
-  if (((jobs === null) || (results === null))) {
-    return st;
+  if ((jobs === null)) {
+    if ((results === null)) {
+      return st;
+    } else {
+      return xrtRecordStep(st, "unexpected extra wave result", "", 1n, "", "");
+    }
   } else {
     const j = head(jobs);
+    const label = al_at(j, 1n);
     const r = head(results);
-    const comb = xrtCombineOutput(al_at(r, 2n), al_at(r, 3n));
-    const secStr = (String(al_div(al_at(r, 4n), 1000n)) + "s");
-    const st2 = xrtRecordStep(st, al_at(j, 1n), comb, al_at(r, 1n), secStr, al_at(j, 2n));
+    const st2 = ((results === null) ? xrtRecordStep(st, label, "[FAIL] wave job produced no result\n", 1n, "", al_at(j, 2n)) : ((!(al_equal(al_at(r, 0n), label))) ? xrtRecordStep(st, label, "[FAIL] wave result does not match its job\n", 1n, "", al_at(j, 2n)) : (() => {
+      const comb = xrtCombineOutput(al_at(r, 2n), al_at(r, 3n));
+      const secStr = (String(al_div(al_at(r, 4n), 1000n)) + "s");
+      return xrtRecordStep(st, label, comb, al_at(r, 1n), secStr, al_at(j, 2n));
+    })()));
     return xrtRecordShResults(st2, tail(jobs), tail(results));
   }
 }
@@ -2761,8 +2773,18 @@ function xrtCmdSummarySelftest(cfg) {
         (al_bool((xrtCap16(0n) === 1n)) && al_bool((xrtCap16(-5n) === 1n)))
       )
     ), "case7 cap16 broken", f36);
+    const probeJobs = [xrtCmdJob("expected", "", null, null, null, null)];
+    const probeResults = [["wrong", 0n, "", "", 0n]];
+    const probeState = xrtNewState(true);
+    const f38 = xrtStCheck((
+      al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, null))) === 1n)) &&
+      (
+        al_bool((head(xrtSummary(xrtRecordShResults(probeState, probeJobs, probeResults))) === 1n)) &&
+        al_bool((head(xrtSummary(xrtRecordShResults(probeState, null, probeResults))) === 1n))
+      )
+    ), "case8 missing, mismatched, or extra results must fail", f37);
     sh.rmRf(tdir);
-    if ((f37 === 0n)) {
+    if ((f38 === 0n)) {
       print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)");
       return 0n;
     } else {

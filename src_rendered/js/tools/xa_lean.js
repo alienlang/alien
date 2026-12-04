@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 919 fns, 0 structs | 66 effectful]
+// [Alien pure view (js) | 918 fns, 0 structs | 66 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4796,44 +4796,55 @@ function xalFindCycles(defuns, cg) {
   return xalFindCyclesLoop(defuns, cg, new Map(), new Map());
 }
 
-/** Reports whether any key in a list is present in a map. */
-/** @template K, V @param {readonly K[]} xs @param {ReadonlyMap<K, V>} m @returns {boolean} */
-function xalAnyInMapP(xs, m) {
-  if ((xs === null)) {
-    return null;
-  } else if (m.has(head(xs))) {
-    return true;
+/** Add a caller to each callee's reverse edge list, used only when a recursive component exists. */
+// local
+/** @param {XalSymList} deps @param {string} caller @param {XalSymListUMap} rev @returns {XalSymListUMap} */
+function xalAddCaller(deps, caller, rev) {
+  if ((deps === null)) {
+    return rev;
   } else {
-    return xalAnyInMapP(tail(xs), m);
+    const callee = head(deps);
+    const callers = rev.get(callee);
+    return xalAddCaller(tail(deps), caller, mapPut(rev, callee, cons(caller, callers)));
   }
 }
 
-/** Propagate needs-fuel backwards: f needs fuel if f is in cyc-map or calls any needs-fuel fn */
-function xalPropFuelPass(defuns, cg, nf, chg) {
-  if ((defuns === null)) {
-    return cons(chg, nf);
+/** Reverse the call graph so needs-fuel reaches callers without rescanning unrelated definitions. */
+// local
+/** @param {XalSymList} fns @param {XalSymListUMap} rev @returns {XalSymListUMap} */
+function xalReverseCallgraph(fns, cg, rev) {
+  if ((fns === null)) {
+    return rev;
   } else {
-    const nm = al_at(head(defuns), 0n);
-    if (nf.has(nm)) {
-      return xalPropFuelPass(tail(defuns), cg, nf, chg);
-    } else if (al_truthy(xalAnyInMapP(cg.get(nm), nf))) {
-      return xalPropFuelPass(tail(defuns), cg, mapPut(nf, nm, true), true);
-    } else {
-      return xalPropFuelPass(tail(defuns), cg, nf, chg);
-    }
+    const caller = head(fns);
+    return xalReverseCallgraph(tail(fns), cg, xalAddCaller(cg.get(caller), caller, rev));
   }
 }
 
-/** Iterates backwards fuel propagation to a fixed point (bounded by function count). */
-function xalPropFuelLoop(defuns, cg, nf, lim) {
-  if ((lim <= 0n)) {
-    return nf;
+/** Seed a reachability worklist with the neighbors of already-marked recursive definitions. */
+// local
+/** @param {XalSymList} roots @param {XalSymList} work @returns {XalSymList} */
+function xalFuelSeed(roots, edges, work) {
+  if ((roots === null)) {
+    return work;
   } else {
-    const res = xalPropFuelPass(defuns, cg, nf, null);
-    if ((head(res) === null)) {
-      return tail(res);
+    return xalFuelSeed(tail(roots), edges, xalRevAppend(edges.get(head(roots)), work));
+  }
+}
+
+/** Visit each reached definition once; a non-nil domain limits the walk to fuel-taking functions. */
+// local
+/** @param {XalSymList} work */
+function xalFuelReach(work, edges, domain, marked) {
+  if ((work === null)) {
+    return marked;
+  } else {
+    const name = head(work);
+    const rest = tail(work);
+    if ((marked.has(name) || ((!(domain === null)) && (!domain.has(name))))) {
+      return xalFuelReach(rest, edges, domain, marked);
     } else {
-      return xalPropFuelLoop(defuns, cg, tail(res), al_wrap((lim - 1n)));
+      return xalFuelReach(xalRevAppend(edges.get(name), rest), edges, domain, mapPut(marked, name, true));
     }
   }
 }
@@ -4843,47 +4854,18 @@ function xalPropFuelLoop(defuns, cg, nf, lim) {
  *  1) pure-nonfuel: not in nf (emitted in topological order, NO fuel arg)
  *  2) mutual-fuel: in cyc-map OR (in nf and called by some mutual-fuel fn)
  *  3) wrapper-fuel: in nf and not in mutual-fuel (emitted after mutual block)
- * Propagates mutual-block membership to fuel-using callees invoked by functions already in the mutual block.
+ * Compute both fuel closures without changing function emission order or the SCC classification.
  */
-function xalMarkMutualPass(defuns, cg, mut, nf, chg) {
-  if ((defuns === null)) {
-    return cons(chg, mut);
+// local
+function xalFuelClosures(cg, cyc) {
+  if ((al_len(cyc) === 0n)) {
+    return [cyc, cyc];
   } else {
-    const nm = al_at(head(defuns), 0n);
-    if (mut.has(nm)) {
-      const callees = cg.get(nm);
-      return xalMarkMutualCallees(callees, mut, nf, tail(defuns), cg, chg);
-    } else {
-      return xalMarkMutualPass(tail(defuns), cg, mut, nf, chg);
-    }
-  }
-}
-
-/** Helper for xal-mark-mutual-pass scanning a single function's callee list for fuel-needing targets. */
-function xalMarkMutualCallees(callees, mut, nf, restDefuns, cg, chg) {
-  if ((callees === null)) {
-    return xalMarkMutualPass(restDefuns, cg, mut, nf, chg);
-  } else {
-    const c = head(callees);
-    if ((nf.has(c) && (!mut.has(c)))) {
-      return xalMarkMutualCallees(tail(callees), mapPut(mut, c, true), nf, restDefuns, cg, true);
-    } else {
-      return xalMarkMutualCallees(tail(callees), mut, nf, restDefuns, cg, chg);
-    }
-  }
-}
-
-/** Computes the closure of functions that must be emitted inside Lean's `mutual ... end` block. */
-function xalMarkMutualLoop(defuns, cg, mut, nf, lim) {
-  if ((lim <= 0n)) {
-    return mut;
-  } else {
-    const res = xalMarkMutualPass(defuns, cg, mut, nf, null);
-    if ((head(res) === null)) {
-      return tail(res);
-    } else {
-      return xalMarkMutualLoop(defuns, cg, tail(res), nf, al_wrap((lim - 1n)));
-    }
+    const roots = mapKeys(cyc);
+    const rev = xalReverseCallgraph(mapKeys(cg), cg, new Map());
+    const nf = xalFuelReach(xalFuelSeed(roots, rev, null), rev, null, cyc);
+    const mut = xalFuelReach(xalFuelSeed(roots, cg, null), cg, nf, cyc);
+    return [nf, mut];
   }
 }
 
@@ -19962,10 +19944,7 @@ function xalCheckUntypedReqCalls(defuns, tsigs, reqs) {
 function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, usePre) {
   const cg = xalBuildCallgraphLoop(defuns, defMap, new Map());
   const cyc = xalFindCycles(defuns, cg);
-  const dcnt0 = xalProperListLen(defuns);
-  const fpLim = ((dcnt0 > 256n) ? dcnt0 : 256n);
-  const nf = ((al_len(cyc) === 0n) ? cyc : xalPropFuelLoop(defuns, cg, cyc, fpLim));
-  const mut = ((al_len(cyc) === 0n) ? cyc : xalMarkMutualLoop(defuns, cg, cyc, nf, fpLim));
+  const [nf, mut] = xalFuelClosures(cg, cyc);
   const [nonf, mutf, wrapf] = xalSplitDefunsLoop(defuns, nf, mut, null, null, null);
   const nonfOrd = xalTopoSort(nonf, cg);
   const wrapfOrd = xalTopoSort(wrapf, cg);
@@ -19989,7 +19968,12 @@ function xalTranslateEmitOpts(modName, defuns, tdeclsOrd, laws, defMap, tenv, us
       if ((al_at(wrapTRes, 0n) === null)) {
         return [null, al_at(wrapTRes, 1n), 0n, 0n];
       } else {
-        const rq = xalCheckUntypedReqCalls(defuns, al_at(wrapTRes, 2n), xalCollectReqNames(defuns, new Map()));
+        const reqs = xalCollectReqNames(defuns, new Map());
+        const rq = (
+          (al_len(reqs) === 0n)
+            ? cons(true, null)
+            : xalCheckUntypedReqCalls(defuns, al_at(wrapTRes, 2n), reqs)
+        );
         if ((head(rq) === null)) {
           return [null, tail(rq), 0n, 0n];
         } else {
@@ -22072,7 +22056,7 @@ function xalStFinishThread(leanBin, tmpDir, prep, resMap, usePre) {
   }
 }
 
-/** Unit self-test verifying Gabow SCC cycle detection on diamonds, mutual recursion, and self-recursion in both orders. */
+/** Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders. */
 /** @caps !io */
 function xalStCallgraphCycles() {
   const diamond = [[sym("root")], [sym("left")], [sym("right")], [sym("leaf")]];
@@ -22081,33 +22065,63 @@ function xalStCallgraphCycles() {
   const mixedCg = mapPut(mapPut(mapPut(mapPut(cg, sym("wrapper"), [sym("first"), sym("leaf")]), sym("first"), [sym("second")]), sym("second"), [sym("first")]), sym("self"), [sym("self")]);
   const forward = xalFindCycles(mixed, mixedCg);
   const backward = xalFindCycles(reverse(mixed), mixedCg);
-  const pass = (
-    al_bool((al_len(xalFindCycles(diamond, cg)) === 0n)) &&
-    (
-      al_bool((al_len(xalFindCycles(reverse(diamond), cg)) === 0n)) &&
+  const fuelCg = mapPut(mapPut(mapPut(mixedCg, sym("second"), [sym("first"), sym("helper")]), sym("helper"), [sym("self"), sym("leaf")]), sym("outer"), [sym("wrapper")]);
+  const fuelOk = (() => {
+    const [nf, mut] = xalFuelClosures(fuelCg, forward);
+    return (
+      al_bool((al_len(nf) === 6n)) &&
       (
-        al_bool((al_len(forward) === 3n)) &&
+        al_bool((al_len(mut) === 4n)) &&
         (
-          al_eq(forward.get(sym("first")), sym("mutual")) &&
+          al_bool(nf.has(sym("outer"))) &&
           (
-            al_eq(forward.get(sym("second")), sym("mutual")) &&
+            al_bool(nf.has(sym("wrapper"))) &&
             (
-              al_eq(forward.get(sym("self")), sym("self")) &&
+              al_bool(mut.has(sym("helper"))) &&
               (
-                al_bool((forward.get(sym("wrapper")) === null)) &&
+                al_bool((!mut.has(sym("wrapper")))) &&
                 (
-                  al_bool((forward.get(sym("leaf")) === null)) &&
+                  al_bool((!nf.has(sym("leaf")))) &&
+                  (al_eq(nf.get(sym("first")), sym("mutual")) && al_eq(mut.get(sym("self")), sym("self")))
+                )
+              )
+            )
+          )
+        )
+      )
+    );
+  })();
+  const pass = (
+    al_truthy(fuelOk)
+      ? (
+        al_bool((al_len(xalFindCycles(diamond, cg)) === 0n)) &&
+        (
+          al_bool((al_len(xalFindCycles(reverse(diamond), cg)) === 0n)) &&
+          (
+            al_bool((al_len(forward) === 3n)) &&
+            (
+              al_eq(forward.get(sym("first")), sym("mutual")) &&
+              (
+                al_eq(forward.get(sym("second")), sym("mutual")) &&
+                (
+                  al_eq(forward.get(sym("self")), sym("self")) &&
                   (
-                    al_bool((al_len(backward) === 3n)) &&
+                    al_bool((forward.get(sym("wrapper")) === null)) &&
                     (
-                      al_eq(backward.get(sym("first")), sym("mutual")) &&
+                      al_bool((forward.get(sym("leaf")) === null)) &&
                       (
-                        al_eq(backward.get(sym("second")), sym("mutual")) &&
+                        al_bool((al_len(backward) === 3n)) &&
                         (
-                          al_eq(backward.get(sym("self")), sym("self")) &&
+                          al_eq(backward.get(sym("first")), sym("mutual")) &&
                           (
-                            al_bool((backward.get(sym("wrapper")) === null)) &&
-                            al_bool((backward.get(sym("leaf")) === null))
+                            al_eq(backward.get(sym("second")), sym("mutual")) &&
+                            (
+                              al_eq(backward.get(sym("self")), sym("self")) &&
+                              (
+                                al_bool((backward.get(sym("wrapper")) === null)) &&
+                                al_bool((backward.get(sym("leaf")) === null))
+                              )
+                            )
                           )
                         )
                       )
@@ -22119,12 +22133,12 @@ function xalStCallgraphCycles() {
           )
         )
       )
-    )
+      : null
   );
   return xalStReport("callgraph-cycles", pass, (
     al_truthy(pass)
-      ? "diamond, mutual and self recursion in both declaration orders"
-      : "incorrect cycle membership"
+      ? "diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition"
+      : "incorrect cycle or fuel membership"
   ));
 }
 

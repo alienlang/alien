@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 919 fns, 0 structs | 66 effectful]
+// [Alien pure view (rust) | 918 fns, 0 structs | 66 effectful]
 // effects: sys-exec=6, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4309,43 +4309,51 @@ pub fn xal_find_cycles(defuns: Val, cg: Val) -> Val {
     xal_find_cycles_loop(defuns, cg, HashMap::new(), HashMap::new())
 }
 
-/// Reports whether any key in a list is present in a map.
-pub fn xal_any_in_map_p<K, V>(xs: Vec<K>, m: HashMap<K, V>) -> bool {
-    if xs.is_none() {
-        None
-    } else if m.contains_key(head(xs)) {
-        true
+/// Add a caller to each callee's reverse edge list, used only when a recursive component exists.
+// local
+fn xal_add_caller(deps: XalSymList, caller: Symbol, rev: XalSymListUMap) -> XalSymListUMap {
+    if deps.is_none() {
+        rev
     } else {
-        xal_any_in_map_p(tail(xs), m)
+        let callee = head(deps);
+        let callers = rev.get(callee);
+        xal_add_caller(tail(deps), caller, map_put(rev, callee, cons(caller, callers)))
     }
 }
 
-/// Propagate needs-fuel backwards: f needs fuel if f is in cyc-map or calls any needs-fuel fn
-pub fn xal_prop_fuel_pass(defuns: Val, cg: Val, nf: Val, chg: Val) -> Val {
-    if defuns.is_none() {
-        cons(chg, nf)
+/// Reverse the call graph so needs-fuel reaches callers without rescanning unrelated definitions.
+// local
+fn xal_reverse_callgraph(fns: XalSymList, cg: Val, rev: XalSymListUMap) -> XalSymListUMap {
+    if fns.is_none() {
+        rev
     } else {
-        let nm = al_at(head(defuns), 0);
-        if nf.contains_key(nm) {
-            xal_prop_fuel_pass(tail(defuns), cg, nf, chg)
-        } else if al_truthy(xal_any_in_map_p(cg.get(nm), nf)) {
-            xal_prop_fuel_pass(tail(defuns), cg, map_put(nf, nm, true), true)
-        } else {
-            xal_prop_fuel_pass(tail(defuns), cg, nf, chg)
-        }
+        let caller = head(fns);
+        xal_reverse_callgraph(tail(fns), cg, xal_add_caller(cg.get(caller), caller, rev))
     }
 }
 
-/// Iterates backwards fuel propagation to a fixed point (bounded by function count).
-pub fn xal_prop_fuel_loop(defuns: Val, cg: Val, nf: Val, lim: Val) -> Val {
-    if (lim <= 0) {
-        nf
+/// Seed a reachability worklist with the neighbors of already-marked recursive definitions.
+// local
+fn xal_fuel_seed(roots: XalSymList, edges: Val, work: XalSymList) -> XalSymList {
+    if roots.is_none() {
+        work
     } else {
-        let res = xal_prop_fuel_pass(defuns, cg, nf, None);
-        if head(res).is_none() {
-            tail(res)
+        xal_fuel_seed(tail(roots), edges, xal_rev_append(edges.get(head(roots)), work))
+    }
+}
+
+/// Visit each reached definition once; a non-nil domain limits the walk to fuel-taking functions.
+// local
+fn xal_fuel_reach(work: XalSymList, edges: Val, domain: Val, marked: Val) -> Val {
+    if work.is_none() {
+        marked
+    } else {
+        let name = head(work);
+        let rest = tail(work);
+        if (marked.contains_key(name) || ((!domain.is_none()) && (!domain.contains_key(name)))) {
+            xal_fuel_reach(rest, edges, domain, marked)
         } else {
-            xal_prop_fuel_loop(defuns, cg, tail(res), al_wrap((lim - 1)))
+            xal_fuel_reach(xal_rev_append(edges.get(name), rest), edges, domain, map_put(marked, name, true))
         }
     }
 }
@@ -4354,46 +4362,17 @@ pub fn xal_prop_fuel_loop(defuns: Val, cg: Val, nf: Val, lim: Val) -> Val {
 ///  1) pure-nonfuel: not in nf (emitted in topological order, NO fuel arg)
 ///  2) mutual-fuel: in cyc-map OR (in nf and called by some mutual-fuel fn)
 ///  3) wrapper-fuel: in nf and not in mutual-fuel (emitted after mutual block)
-/// Propagates mutual-block membership to fuel-using callees invoked by functions already in the mutual block.
-pub fn xal_mark_mutual_pass(defuns: Val, cg: Val, mut_: Val, nf: Val, chg: Val) -> Val {
-    if defuns.is_none() {
-        cons(chg, mut_)
+/// Compute both fuel closures without changing function emission order or the SCC classification.
+// local
+fn xal_fuel_closures(cg: Val, cyc: Val) -> Val {
+    if (cyc.len() == 0) {
+        (cyc, cyc)
     } else {
-        let nm = al_at(head(defuns), 0);
-        if mut_.contains_key(nm) {
-            let callees = cg.get(nm);
-            xal_mark_mutual_callees(callees, mut_, nf, tail(defuns), cg, chg)
-        } else {
-            xal_mark_mutual_pass(tail(defuns), cg, mut_, nf, chg)
-        }
-    }
-}
-
-/// Helper for xal-mark-mutual-pass scanning a single function's callee list for fuel-needing targets.
-pub fn xal_mark_mutual_callees(callees: Val, mut_: Val, nf: Val, rest_defuns: Val, cg: Val, chg: Val) -> Val {
-    if callees.is_none() {
-        xal_mark_mutual_pass(rest_defuns, cg, mut_, nf, chg)
-    } else {
-        let c = head(callees);
-        if (nf.contains_key(c) && (!mut_.contains_key(c))) {
-            xal_mark_mutual_callees(tail(callees), map_put(mut_, c, true), nf, rest_defuns, cg, true)
-        } else {
-            xal_mark_mutual_callees(tail(callees), mut_, nf, rest_defuns, cg, chg)
-        }
-    }
-}
-
-/// Computes the closure of functions that must be emitted inside Lean's `mutual ... end` block.
-pub fn xal_mark_mutual_loop(defuns: Val, cg: Val, mut_: Val, nf: Val, lim: Val) -> Val {
-    if (lim <= 0) {
-        mut_
-    } else {
-        let res = xal_mark_mutual_pass(defuns, cg, mut_, nf, None);
-        if head(res).is_none() {
-            tail(res)
-        } else {
-            xal_mark_mutual_loop(defuns, cg, tail(res), nf, al_wrap((lim - 1)))
-        }
+        let roots = map_keys(cyc);
+        let rev = xal_reverse_callgraph(map_keys(cg), cg, HashMap::new());
+        let nf = xal_fuel_reach(xal_fuel_seed(roots, rev, None), rev, None, cyc);
+        let mut_ = xal_fuel_reach(xal_fuel_seed(roots, cg, None), cg, nf, cyc);
+        (nf, mut_)
     }
 }
 
@@ -19076,10 +19055,7 @@ pub fn xal_check_untyped_req_calls(defuns: Val, tsigs: Val, reqs: Val) -> Val {
 pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws: Val, def_map: Val, tenv: Val, use_pre: Val) -> Val {
     let cg = xal_build_callgraph_loop(defuns, def_map, HashMap::new());
     let cyc = xal_find_cycles(defuns, cg);
-    let dcnt0 = xal_proper_list_len(defuns);
-    let fp_lim = (if (dcnt0 > 256) { dcnt0 } else { 256 });
-    let nf = (if (cyc.len() == 0) { cyc } else { xal_prop_fuel_loop(defuns, cg, cyc, fp_lim) });
-    let mut_ = (if (cyc.len() == 0) { cyc } else { xal_mark_mutual_loop(defuns, cg, cyc, nf, fp_lim) });
+    let (nf, mut_) = xal_fuel_closures(cg, cyc);
     let (nonf, mutf, wrapf) = xal_split_defuns_loop(defuns, nf, mut_, None, None, None);
     let nonf_ord = xal_topo_sort(nonf, cg);
     let wrapf_ord = xal_topo_sort(wrapf, cg);
@@ -19107,7 +19083,12 @@ pub fn xal_translate_emit_opts(mod_name: Val, defuns: Val, tdecls_ord: Val, laws
             if (al_at(wrap_t_res, 0)).is_none() {
                 vec![None, al_at(wrap_t_res, 1), 0, 0]
             } else {
-                let rq = xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), xal_collect_req_names(defuns, HashMap::new()));
+                let reqs = xal_collect_req_names(defuns, HashMap::new());
+                let rq = if (reqs.len() == 0) {
+                    cons(true, None)
+                } else {
+                    xal_check_untyped_req_calls(defuns, al_at(wrap_t_res, 2), reqs)
+                };
                 if head(rq).is_none() {
                     vec![None, tail(rq), 0, 0]
                 } else {
@@ -21249,7 +21230,7 @@ pub fn xal_st_finish_thread(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val
     }
 }
 
-/// Unit self-test verifying Gabow SCC cycle detection on diamonds, mutual recursion, and self-recursion in both orders.
+/// Unit self-test for SCC and fuel membership across branching dependencies, cycles, and declaration orders.
 // !caps: !io
 pub fn xal_st_callgraph_cycles() -> Val {
     let diamond = vec![vec![sym("root")], vec![sym("left")], vec![sym("right")], vec![sym("leaf")]];
@@ -21258,31 +21239,59 @@ pub fn xal_st_callgraph_cycles() -> Val {
     let mixed_cg = map_put(map_put(map_put(map_put(cg, sym("wrapper"), vec![sym("first"), sym("leaf")]), sym("first"), vec![sym("second")]), sym("second"), vec![sym("first")]), sym("self"), vec![sym("self")]);
     let forward = xal_find_cycles(mixed, mixed_cg);
     let backward = xal_find_cycles(reverse(mixed), mixed_cg);
-    let pass = (
-        ((xal_find_cycles(diamond, cg)).len() == 0) &&
+    let fuel_cg = map_put(map_put(map_put(mixed_cg, sym("second"), vec![sym("first"), sym("helper")]), sym("helper"), vec![sym("self"), sym("leaf")]), sym("outer"), vec![sym("wrapper")]);
+    let fuel_ok = {
+        let (nf, mut_) = xal_fuel_closures(fuel_cg, forward);
         (
-            ((xal_find_cycles(reverse(diamond), cg)).len() == 0) &&
+            (nf.len() == 6) &&
             (
-                (forward.len() == 3) &&
+                (mut_.len() == 4) &&
                 (
-                    al_eq(forward.get(sym("first")), sym("mutual")) &&
+                    nf.contains_key(sym("outer")) &&
                     (
-                        al_eq(forward.get(sym("second")), sym("mutual")) &&
+                        nf.contains_key(sym("wrapper")) &&
                         (
-                            al_eq(forward.get(sym("self")), sym("self")) &&
+                            mut_.contains_key(sym("helper")) &&
                             (
-                                forward.get(sym("wrapper")).is_none() &&
+                                (!mut_.contains_key(sym("wrapper"))) &&
                                 (
-                                    forward.get(sym("leaf")).is_none() &&
+                                    (!nf.contains_key(sym("leaf"))) &&
+                                    (al_eq(nf.get(sym("first")), sym("mutual")) && al_eq(mut_.get(sym("self")), sym("self")))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    };
+    let pass = if al_truthy(fuel_ok) {
+        (
+            ((xal_find_cycles(diamond, cg)).len() == 0) &&
+            (
+                ((xal_find_cycles(reverse(diamond), cg)).len() == 0) &&
+                (
+                    (forward.len() == 3) &&
+                    (
+                        al_eq(forward.get(sym("first")), sym("mutual")) &&
+                        (
+                            al_eq(forward.get(sym("second")), sym("mutual")) &&
+                            (
+                                al_eq(forward.get(sym("self")), sym("self")) &&
+                                (
+                                    forward.get(sym("wrapper")).is_none() &&
                                     (
-                                        (backward.len() == 3) &&
+                                        forward.get(sym("leaf")).is_none() &&
                                         (
-                                            al_eq(backward.get(sym("first")), sym("mutual")) &&
+                                            (backward.len() == 3) &&
                                             (
-                                                al_eq(backward.get(sym("second")), sym("mutual")) &&
+                                                al_eq(backward.get(sym("first")), sym("mutual")) &&
                                                 (
-                                                    al_eq(backward.get(sym("self")), sym("self")) &&
-                                                    (backward.get(sym("wrapper")).is_none() && backward.get(sym("leaf")).is_none())
+                                                    al_eq(backward.get(sym("second")), sym("mutual")) &&
+                                                    (
+                                                        al_eq(backward.get(sym("self")), sym("self")) &&
+                                                        (backward.get(sym("wrapper")).is_none() && backward.get(sym("leaf")).is_none())
+                                                    )
                                                 )
                                             )
                                         )
@@ -21294,11 +21303,13 @@ pub fn xal_st_callgraph_cycles() -> Val {
                 )
             )
         )
-    );
-    xal_st_report("callgraph-cycles", pass, if al_truthy(pass) {
-        "diamond, mutual and self recursion in both declaration orders"
     } else {
-        "incorrect cycle membership"
+        None
+    };
+    xal_st_report("callgraph-cycles", pass, if al_truthy(pass) {
+        "diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition"
+    } else {
+        "incorrect cycle or fuel membership"
     })
 }
 

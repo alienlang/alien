@@ -694,7 +694,11 @@ xrt_record_step(St, Label, Combined, Rc, DurStr, LogSave) ->
     _Sv = xrt_save_log(LogSave, Combined, Rc),
     St1 = xrt_emit_line(St, (">>> " ++ Label)),
     St2 = xrt_emit_output(St1, Combined),
-    Skips = exp_testkit:skip_scan(Combined),
+    Skips = case ((string_find(Combined, "[SKIP]", 0) >= 0) orelse
+        (string_find(Combined, "elf_vs_gas=SKIPPED(", 0) >= 0)) of
+        true -> exp_testkit:skip_scan(Combined);
+        false -> nil
+    end,
     Nsk = al_len(Skips),
     DurSfx = case (al_len(DurStr) > 0) of
         true -> (" (" ++ DurStr ++ ")");
@@ -1826,19 +1830,28 @@ xrt_jobs_to_sh_specs(Jobs, Acc) ->
             )
     end.
 
-%% Replay submission-ordered exp.sh/run-parallel results #(id rc out err ms) against original jobs into state.
+%% Replay ordered subprocess results; missing or mismatched records must never turn into a passing wave.
 % !caps: (!io !fs !try)
 % -spec xrt_record_sh_results(xrt_state(), list(xrt_job()), any()) -> xrt_state().
 xrt_record_sh_results(St, Jobs, Results) ->
-    case ((Jobs =:= nil orelse Jobs =:= []) orelse (Results =:= nil orelse Results =:= [])) of
-        true -> St;
-        false ->
-            J = al_car(Jobs),
-            R = al_car(Results),
-            Comb = xrt_combine_output(al_at(R, 2), al_at(R, 3)),
-            SecStr = (al_str(al_div(al_at(R, 4), 1000)) ++ "s"),
-            St2 = xrt_record_step(St, al_at(J, 1), Comb, al_at(R, 1), SecStr, al_at(J, 2)),
-            xrt_record_sh_results(St2, al_cdr(Jobs), al_cdr(Results))
+    case (Jobs =:= nil orelse Jobs =:= []) of
+        true -> case (Results =:= nil orelse Results =:= []) of
+            true -> St;
+            false -> xrt_record_step(St, "unexpected extra wave result", "", 1, "", "")
+        end;
+        false -> J = al_car(Jobs),
+        Label = al_at(J, 1),
+        R = al_car(Results),
+        St2 = case (Results =:= nil orelse Results =:= []) of
+            true -> xrt_record_step(St, Label, "[FAIL] wave job produced no result\n", 1, "", al_at(J, 2));
+            false -> case (not (al_at(R, 0) =:= Label)) of
+                true -> xrt_record_step(St, Label, "[FAIL] wave result does not match its job\n", 1, "", al_at(J, 2));
+                false -> Comb = xrt_combine_output(al_at(R, 2), al_at(R, 3)),
+                SecStr = (al_str(al_div(al_at(R, 4), 1000)) ++ "s"),
+                xrt_record_step(St, Label, Comb, al_at(R, 1), SecStr, al_at(J, 2))
+            end
+        end,
+        xrt_record_sh_results(St2, al_cdr(Jobs), al_cdr(Results))
     end.
 
 %% OS-thread worker actor loop executing heterogeneous wave jobs until receiving a nil shutdown sentinel.
@@ -3254,8 +3267,18 @@ xrt_cmd_summary_selftest(Cfg) ->
                 "case7 cap16 broken",
                 F36
             ),
+            ProbeJobs = [xrt_cmd_job("expected", "", nil, nil, nil, nil)],
+            ProbeResults = [al_vec(["wrong", 0, "", "", 0])],
+            ProbeState = xrt_new_state(true),
+            F38 = xrt_st_check(
+                ((al_car(xrt_summary(xrt_record_sh_results(ProbeState, ProbeJobs, nil))) =:= 1) andalso
+                    (al_car(xrt_summary(xrt_record_sh_results(ProbeState, ProbeJobs, ProbeResults))) =:= 1) andalso
+                    (al_car(xrt_summary(xrt_record_sh_results(ProbeState, nil, ProbeResults))) =:= 1)),
+                "case8 missing, mismatched, or extra results must fail",
+                F37
+            ),
             exp_sh:rm_rf(Tdir),
-            case (F37 =:= 0) of
+            case (F38 =:= 0) of
                 true ->
                     print("[PASS] alien-runner summary-selftest (serial+parallel clean/skip/fail/throttle/SIGKILL/CLI accounting)"),
                     0;
