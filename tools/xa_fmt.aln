@@ -1054,7 +1054,7 @@
       (equal s "i32-vec") (equal s "u8-vec")
       (equal s "vec") (equal s "vector") (equal s "pvec") (equal s "map")
       (equal s "pid") (equal s "pair") (equal s "list")
-      (equal s "?") (equal s "tuple") (equal s "future")
+      (equal s "?") (equal s "or") (equal s "tuple") (equal s "future")
       (equal s "fn") (equal s "function") (equal s "values")
       (equal s "struct") (equal s "data") (equal s "type")
       (equal s "module") (equal s "import")))
@@ -1079,8 +1079,9 @@
        (if (not (xaf-is-sym-node hd))
          nil
          (let ((hs (at hd 2)))
-           (and (not (xaf-is-builtin-type-name-p hs))
-                (not (and (not (null ntmap)) (eq (get ntmap hs) 'nominal))))))))
+           (or (equal hs "or")
+               (and (not (xaf-is-builtin-type-name-p hs))
+                    (not (and (not (null ntmap)) (eq (get ntmap hs) 'nominal)))))))))
     (t nil)))
 
 ;; Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
@@ -1156,7 +1157,7 @@
                       t)
                      (t
                       (xaf-node-has-bang-type-loop
-                        (xaf-push-type-items args tmap tps nil rem)
+                        (xaf-push-type-items args tmap tps (if (equal hs "or") top-p nil) rem)
                         all-tmaps has-ext-imp seen)))))))))
         (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen))))))
 
@@ -1204,7 +1205,8 @@
                     (if (equal s "&rest") nil s)))
                  ((and (eq (at pn 0) 'list) (pairp (at pn 1))
                        (xaf-is-sym-node (xaf-item-node (car (at pn 1)))))
-                  (at (xaf-item-node (car (at pn 1))) 2))
+                  (let ((s (at (xaf-item-node (car (at pn 1))) 2)))
+                    (if (equal s "&rest") nil s)))
                  (t nil)))
            (tag (if (xaf-lhs-is-uniq-p pn bmap) 'uniq t)))
       (xaf-bind-params-map (cdr pitems) (if (null nm) bmap (put bmap nm tag))))))
@@ -2501,17 +2503,12 @@
                      (if seq-p (cons gs gs-scope) gs-scope)
                      seq-p u1 (cons gs seen-lhs) (cons gs new-gs) fctx))))
               (t
-               (let ((bnm (xaf-bnd-lhs-sym bnd)))
-                 (if (and (null (xaf-unq-inner lhs))
-                          (not (null bnm))
-                          (xaf-binder-mod-unsafe-p bnm fctx))
+               (bind (ok2 u2) (xaf-t2-validate-binder-node lhs pset gs-scope u1 fctx)
+                 (if (null ok2)
                    (values nil nil nil)
-                   (bind (ok2 u2) (xaf-t2-validate-tmpl lhs pset gs-scope u1 fctx)
-                     (if (null ok2)
-                       (values nil nil nil)
-                       (xaf-t2-validate-let-bnds (cdr bitems) pset gs-scope seq-p u2 seen-lhs new-gs fctx)))))))))))))
+                   (xaf-t2-validate-let-bnds (cdr bitems) pset gs-scope seq-p u2 seen-lhs new-gs fctx)))))))))))
 
-;; Verify that a list of CST items inside a Tier-2 `lambda` return-type header is static and module-safe.
+;; Verify that a list of CST items inside a Tier-2 static type position is static and module-safe.
 (def xaf-t2-static-type-items-ok-p (items fctx)
   (cond
     ((null items) t)
@@ -2519,8 +2516,8 @@
      (xaf-t2-static-type-items-ok-p (cdr items) fctx))
     (t nil)))
 
-;; Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``,
-;; or `x#`) and contains no module-unsafe type symbol that macro expansion could qualify differently.
+;; Verify that a Tier-2 template static type CST node (lambda return type or typed binder annotation)
+;; is purely static (no `,`, `,@`, `` ` ``, `'`, `(quote ...)`, or `x#`) and has no module-unsafe symbols.
 (def xaf-t2-static-type-ok-p (nd fctx)
   (cond
     ((not (null (xaf-unq-inner nd))) nil)
@@ -2532,32 +2529,64 @@
      (if (xaf-is-sym-node nd)
        (not (xaf-tmpl-sym-mod-unsafe-p (at nd 2) fctx))
        t))
-    ((or (eq (at nd 0) 'list) (eq (at nd 0) 'vec))
+    ((eq (at nd 0) 'list)
+     (if (equal (xaf-list-head-low nd) "quote")
+       nil
+       (xaf-t2-static-type-items-ok-p (at nd 1) fctx)))
+    ((eq (at nd 0) 'vec)
      (xaf-t2-static-type-items-ok-p (at nd 1) fctx))
     ((eq (at nd 0) 'dot)
      (and (xaf-t2-static-type-items-ok-p (at nd 1) fctx)
           (xaf-t2-static-type-ok-p (xaf-item-node (at nd 2)) fctx)))
     (t nil)))
 
-;; Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders.
-(def xaf-t2-validate-sym-binders (vitems pset gs-scope used seen-lhs new-gs fctx)
+;; Validate a non-gensym, non-&rest Tier-2 binder (unquoted param, plain sym, or typed `(var Type)` with static type).
+(def- xaf-t2-validate-binder-node (nd pset gs-scope used fctx)
+  (cond
+    ((not (null (xaf-unq-inner nd)))
+     (xaf-t2-validate-tmpl nd pset gs-scope used fctx))
+    ((xaf-is-sym-node nd)
+     (let ((bnm (at nd 2)))
+       (if (and (xaf-valid-macro-binder-p bnm)
+                (not (xaf-has-trailing-hash-p bnm))
+                (not (xaf-binder-mod-unsafe-p bnm fctx))
+                (not (xaf-tmpl-sym-mod-unsafe-p bnm fctx)))
+         (values t used)
+         (values nil nil))))
+    ((and (eq (at nd 0) 'list) (pairp (at nd 1)) (pairp (cdr (at nd 1))))
+     (let ((v0 (xaf-item-node (car (at nd 1)))))
+       (if (not (xaf-is-sym-node v0))
+         (values nil nil)
+         (let ((bnm (at v0 2)))
+           (if (and (xaf-valid-macro-binder-p bnm)
+                    (not (xaf-has-trailing-hash-p bnm))
+                    (not (xaf-binder-mod-unsafe-p bnm fctx))
+                    (not (xaf-tmpl-sym-mod-unsafe-p bnm fctx))
+                    (xaf-t2-static-type-items-ok-p (cdr (at nd 1)) fctx))
+             (values t used)
+             (values nil nil))))))
+    (t (values nil nil))))
+
+;; Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms, static typed binders, and trailing `&rest`.
+(def xaf-t2-validate-sym-binders (vitems pset gs-scope used seen-lhs new-gs fctx allow-rest)
   (if (null vitems)
     (values t used (xaf-append new-gs gs-scope))
     (let ((vnd (xaf-item-node (car vitems))))
-      (if (xaf-is-gs-node-p vnd)
-        (let ((gs (at vnd 2)))
-          (if (or (xaf-list-mem-str gs-scope gs) (xaf-list-mem-str seen-lhs gs))
-            (values nil nil nil)
-            (xaf-t2-validate-sym-binders (cdr vitems) pset gs-scope used (cons gs seen-lhs) (cons gs new-gs) fctx)))
-        (let ((bnm (xaf-param-lhs-sym vnd)))
-          (if (and (null (xaf-unq-inner vnd))
-                   (not (null bnm))
-                   (xaf-binder-mod-unsafe-p bnm fctx))
-            (values nil nil nil)
-            (bind (ok1 u1) (xaf-t2-validate-tmpl vnd pset gs-scope used fctx)
-              (if (null ok1)
-                (values nil nil nil)
-                (xaf-t2-validate-sym-binders (cdr vitems) pset gs-scope u1 seen-lhs new-gs fctx)))))))))
+      (cond
+        ((and (xaf-is-sym-node vnd) (equal (at vnd 2) "&rest"))
+         (if (and allow-rest (pairp (cdr vitems)) (null (cddr vitems)))
+           (xaf-t2-validate-sym-binders (cdr vitems) pset gs-scope used seen-lhs new-gs fctx nil)
+           (values nil nil nil)))
+        ((xaf-is-gs-node-p vnd)
+         (let ((gs (at vnd 2)))
+           (if (or (xaf-list-mem-str gs-scope gs) (xaf-list-mem-str seen-lhs gs))
+             (values nil nil nil)
+             (xaf-t2-validate-sym-binders (cdr vitems) pset gs-scope used (cons gs seen-lhs) (cons gs new-gs) fctx allow-rest))))
+        (t
+         (bind (ok1 u1) (xaf-t2-validate-binder-node vnd pset gs-scope used fctx)
+           (if (null ok1)
+             (values nil nil nil)
+             (xaf-t2-validate-sym-binders (cdr vitems) pset gs-scope u1 seen-lhs new-gs fctx allow-rest))))))))
 
 ;; Validate `case` clauses in a Tier 2 template, allowing constant tags or unquoted parameter tags.
 (def xaf-t2-validate-case-cls (cls pset gs-scope used fctx)
@@ -2673,7 +2702,7 @@
                         (eq (at (xaf-item-node (cadr items)) 0) 'list))
                    (bind (okp up gs2)
                      (xaf-t2-validate-sym-binders (at (xaf-item-node (cadr items)) 1)
-                       pset gs-scope used nil nil fctx)
+                       pset gs-scope used nil nil fctx t)
                      (if (null okp)
                        (values nil nil)
                        (bind (lhdr lbody) (xaf-skip-lambda-header (cddr items))
@@ -2689,7 +2718,7 @@
                        (values nil nil)
                        (bind (okv uv gs2)
                          (xaf-t2-validate-sym-binders (at (xaf-item-node (cadr items)) 1)
-                           pset gs-scope upr nil nil fctx)
+                           pset gs-scope upr nil nil fctx nil)
                          (if (null okv)
                            (values nil nil)
                            (xaf-t2-validate-items (cdr (cddr items)) pset gs2 uv fctx))))))
@@ -3001,19 +3030,24 @@
        (if (or (and (xaf-valid-macro-binder-p name) (not (xaf-has-trailing-hash-p name)))
                ;; A typed binder passed as an argument is read as an expression
                ;; before macro expansion. Only allow it without module rewriting.
-               (and (eq (at nlhs 0) 'list) (xaf-param-lhs-sym nlhs)
+               (and (eq (at nlhs 0) 'list)
+                    (pairp (at nlhs 1)) (pairp (cdr (at nlhs 1)))
+                    (let ((pnm (xaf-param-lhs-sym nlhs)))
+                      (and (xaf-valid-macro-binder-p pnm) (not (xaf-has-trailing-hash-p pnm))))
+                    (xaf-t2-static-type-items-ok-p (cdr (at nlhs 1)) fctx)
                     (null (at fctx 4)) (null (at fctx 7))
                     (null (map-keys (at fctx 5))) (null (map-keys (at fctx 6)))))
          (xaf-match-tmpl tlhs nlhs eval-menv mst nil)
          nil)))
     ((and (eq (at tlhs 0) 'list) (eq (at nlhs 0) 'list)
-           (pairp (at tlhs 1)) (pairp (at nlhs 1))
-           (fx= (xaf-list-len (at tlhs 1)) (xaf-list-len (at nlhs 1))))
+          (pairp (at tlhs 1)) (pairp (at nlhs 1))
+          (fx= (xaf-list-len (at tlhs 1)) (xaf-list-len (at nlhs 1))))
      (let ((mst1 (xaf-match-tmpl (xaf-item-node (car (at tlhs 1)))
-                  (xaf-item-node (car (at nlhs 1))) eval-menv mst nil)))
-       (if (null mst1)
-         nil
-         (xaf-match-tmpl-items (cdr (at tlhs 1)) (cdr (at nlhs 1)) eval-menv mst1))))
+                   (xaf-item-node (car (at nlhs 1))) eval-menv mst nil)))
+       (if (and (not (null mst1))
+                (xaf-node-struct-eq-list (cdr (at tlhs 1)) (cdr (at nlhs 1))))
+         mst1
+         nil)))
     (t (xaf-match-tmpl tlhs nlhs eval-menv mst nil))))
 
 ;; Unify `let`/`let*`/`par-let` binding lists between a Tier 2 template and candidate AST while updating scope.
@@ -3080,7 +3114,7 @@
                                  outer-menv cur2 mst2 seq-p new-gs seen-par2)))))))))))))))))
 
 ;; Unify `lambda`/`mv-let`/`bind` parameter lists between a Tier 2 template and candidate AST.
-(def xaf-match-sym-binders (titems nitems outer-menv cur-menv mst new-gs seen-par)
+(def xaf-match-sym-binders (titems nitems outer-menv cur-menv mst new-gs seen-par allow-rest)
   (cond
     ((and (null titems) (null nitems))
      (let ((cbound (at cur-menv 0))
@@ -3092,38 +3126,49 @@
     (t
      (let* ((tn (xaf-item-node (car titems)))
             (nn (xaf-item-node (car nitems)))
-            (bnm (xaf-param-lhs-sym nn))
-            (cbound (at cur-menv 0))
-            (fctx (at cur-menv 1))
-            (cgs (at cur-menv 2))
-            (ctloc (at cur-menv 3)))
-       (if (and (not (null bnm)) (has seen-par bnm))
-         (values nil nil)
-         (let ((seen-par2 (if (null bnm) seen-par (put seen-par bnm t))))
-           (if (xaf-is-gs-node-p tn)
-             (bind (ok1 g1 r1 ng1) (xaf-match-gs-binder (at tn 2) nn (at mst 1) (at mst 2) new-gs)
-               (if (null ok1)
-                 (values nil nil)
-                 (let* ((mst1 (vec (at mst 0) g1 r1))
-                        (cbound2 (if (null bnm) cbound (put cbound bnm t)))
-                        (cur2 (vec cbound2 fctx cgs ctloc)))
-                   (xaf-match-sym-binders (cdr titems) (cdr nitems)
-                     outer-menv cur2 mst1 ng1 seen-par2))))
-             (let ((tbnm (xaf-param-lhs-sym tn)))
-               (if (or (and (null (xaf-unq-inner tn)) (not (null tbnm))
-                            (xaf-binder-mod-unsafe-p tbnm fctx))
-                       (and (not (null (xaf-unq-inner tn))) (not (null bnm))
-                            (xaf-binder-mod-unsafe-p bnm fctx)))
-                 (values nil nil)
-                 (let ((mst1 (xaf-match-literal-binder-node tn nn outer-menv mst)))
-                   (if (null mst1)
-                     (values nil nil)
-                     (let* ((cbound2 (if (null bnm) cbound (put cbound bnm t)))
-                            (ctloc2 (if (and (null (xaf-unq-inner tn)) (not (null tbnm)))
-                                      (put ctloc tbnm t) ctloc))
-                            (cur2 (vec cbound2 fctx cgs ctloc2)))
-                       (xaf-match-sym-binders (cdr titems) (cdr nitems)
-                         outer-menv cur2 mst1 new-gs seen-par2)))))))))))))
+            (t-rest (and (xaf-is-sym-node tn) (equal (at tn 2) "&rest")))
+            (n-rest (and (xaf-is-sym-node nn) (equal (at nn 2) "&rest"))))
+       (cond
+         ((or t-rest n-rest)
+          (if (and allow-rest t-rest n-rest
+                   (pairp (cdr titems)) (null (cddr titems))
+                   (pairp (cdr nitems)) (null (cddr nitems)))
+            (xaf-match-sym-binders (cdr titems) (cdr nitems)
+              outer-menv cur-menv mst new-gs seen-par nil)
+            (values nil nil)))
+         (t
+          (let* ((bnm (xaf-param-lhs-sym nn))
+                 (cbound (at cur-menv 0))
+                 (fctx (at cur-menv 1))
+                 (cgs (at cur-menv 2))
+                 (ctloc (at cur-menv 3)))
+            (if (and (not (null bnm)) (has seen-par bnm))
+              (values nil nil)
+              (let ((seen-par2 (if (null bnm) seen-par (put seen-par bnm t))))
+                (if (xaf-is-gs-node-p tn)
+                  (bind (ok1 g1 r1 ng1) (xaf-match-gs-binder (at tn 2) nn (at mst 1) (at mst 2) new-gs)
+                    (if (null ok1)
+                      (values nil nil)
+                      (let* ((mst1 (vec (at mst 0) g1 r1))
+                             (cbound2 (if (null bnm) cbound (put cbound bnm t)))
+                             (cur2 (vec cbound2 fctx cgs ctloc)))
+                        (xaf-match-sym-binders (cdr titems) (cdr nitems)
+                          outer-menv cur2 mst1 ng1 seen-par2 allow-rest))))
+                  (let ((tbnm (xaf-param-lhs-sym tn)))
+                    (if (or (and (null (xaf-unq-inner tn)) (not (null tbnm))
+                                 (xaf-binder-mod-unsafe-p tbnm fctx))
+                            (and (not (null (xaf-unq-inner tn))) (not (null bnm))
+                                 (xaf-binder-mod-unsafe-p bnm fctx)))
+                      (values nil nil)
+                      (let ((mst1 (xaf-match-literal-binder-node tn nn outer-menv mst)))
+                        (if (null mst1)
+                          (values nil nil)
+                          (let* ((cbound2 (if (null bnm) cbound (put cbound bnm t)))
+                                 (ctloc2 (if (and (null (xaf-unq-inner tn)) (not (null tbnm)))
+                                           (put ctloc tbnm t) ctloc))
+                                 (cur2 (vec cbound2 fctx cgs ctloc2)))
+                            (xaf-match-sym-binders (cdr titems) (cdr nitems)
+                              outer-menv cur2 mst1 new-gs seen-par2 allow-rest))))))))))))))))
 
 ;; Unify `case` clauses between a Tier 2 template and candidate AST.
 (def xaf-match-case-cls (tcls ncls menv mst)
@@ -3318,7 +3363,7 @@
                                     (bind (mst2 bmenv)
                                       (xaf-match-sym-binders (at (xaf-item-node (cadr tits)) 1)
                                         (at (xaf-item-node (cadr nits)) 1)
-                                        menv menv mst1 nil (map))
+                                        menv menv mst1 nil (map) t)
                                       (if (null mst2)
                                         nil
                                         (xaf-match-tmpl-items lbody-t lbody-n bmenv mst2)))))))
@@ -3334,7 +3379,7 @@
                                   (bind (mst3 bmenv)
                                     (xaf-match-sym-binders (at (xaf-item-node (cadr tits)) 1)
                                       (at (xaf-item-node (cadr nits)) 1)
-                                      menv menv mst2 nil (map))
+                                      menv menv mst2 nil (map) nil)
                                     (if (null mst3)
                                       nil
                                       (xaf-match-tmpl-items (cdr (cddr tits)) (cdr (cddr nits))
@@ -4680,7 +4725,7 @@
              (cond
                ((equal hn "quote")
                 (values (xaf-disc-strip-spans nd) used-orig gcnt))
-               ((and (or (equal hn "let") (equal hn "let*"))
+               ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                      (fx>= (xaf-list-len items) 3)
                      (eq (at (xaf-item-node (cadr items)) 0) 'list))
                 (bind (b2 r2 u1 g1)
@@ -5099,7 +5144,7 @@
                          (eq (at (xaf-item-node (cadr items)) 0) 'atom))
                   (cat "'" (at (xaf-item-node (cadr items)) 1))
                   "'_"))
-               ((and (or (equal hn "let") (equal hn "let*"))
+               ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                      (fx>= (xaf-list-len items) 3)
                      (eq (at (xaf-item-node (cadr items)) 0) 'list))
                 (let ((bs (xaf-disc-skel-let-bnds (at (xaf-item-node (cadr items)) 1) d exact-lit-p nil nil))
@@ -5122,7 +5167,7 @@
          (hn (xaf-sym-low hd))
          (n (xaf-list-len items)))
     (cond
-      ((and (or (equal hn "let") (equal hn "let*"))
+      ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
             (fx>= n 3)
             (eq (at (xaf-item-node (cadr items)) 0) 'list))
        (let ((bs (xaf-disc-skel-let-bnds (at (xaf-item-node (cadr items)) 1) 1 nil t nil))
@@ -5145,7 +5190,7 @@
          (hn (xaf-sym-low hd))
          (n (xaf-list-len items)))
     (cond
-      ((and (or (equal hn "let") (equal hn "let*"))
+      ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
             (fx>= n 3)
             (eq (at (xaf-item-node (cadr items)) 0) 'list))
        (let ((bs (xaf-disc-skel-let-bnds (at (xaf-item-node (cadr items)) 1) 1 nil t nil))
@@ -5349,7 +5394,7 @@
                        (xaf-t2-quote-literal-ok-p (xaf-item-node (cadr items))))
                 (values (xaf-disc-strip-spans nd) hcnt)
                 (values (vec 'hole hcnt) (fx+ hcnt 1))))
-             ((and (or (equal hn "let") (equal hn "let*"))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                    (fx>= (xaf-list-len items) 3)
                    (eq (at (xaf-item-node (cadr items)) 0) 'list))
               (bind (okb b2 hc1) (xaf-disc-sanitize-let-bnds (at (xaf-item-node (cadr items)) 1) hcnt nil)
@@ -5489,7 +5534,7 @@
                         (xaf-disc-exact-eq a b))
                  (values (xaf-disc-strip-spans a) hcnt)
                  (values (vec 'hole hcnt) (fx+ hcnt 1))))
-              ((and (or (equal ahn "let") (equal ahn "let*"))
+              ((and (or (equal ahn "let") (equal ahn "let*") (equal ahn "par-let"))
                     (fx>= (xaf-list-len aitems) 3)
                     (eq (at (xaf-item-node (cadr aitems)) 0) 'list)
                     (eq (at (xaf-item-node (cadr bitems)) 0) 'list))
@@ -5698,7 +5743,7 @@
          (let ((thn (xaf-sym-low (xaf-item-node (car tits)))))
            (cond
              ((equal thn "quote") (values t hmap))
-             ((and (or (equal thn "let") (equal thn "let*"))
+             ((and (or (equal thn "let") (equal thn "let*") (equal thn "par-let"))
                    (fx>= (xaf-list-len tits) 3)
                    (eq (at (xaf-item-node (cadr tits)) 0) 'list)
                    (eq (at (xaf-item-node (cadr nits)) 0) 'list))
@@ -5910,7 +5955,7 @@
          (let ((hn (xaf-sym-low (xaf-item-node (car items)))))
            (cond
              ((equal hn "quote") (values nd gcnt))
-             ((and (or (equal hn "let") (equal hn "let*"))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                    (fx>= (xaf-list-len items) 3)
                    (eq (at (xaf-item-node (cadr items)) 0) 'list))
               (bind (b2 ren2 g1)
@@ -6007,7 +6052,7 @@
          (let ((hn (xaf-sym-low (xaf-item-node (car items)))))
            (cond
              ((equal hn "quote") acc)
-             ((and (or (equal hn "let") (equal hn "let*"))
+             ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
                    (fx>= (xaf-list-len items) 3)
                    (eq (at (xaf-item-node (cadr items)) 0) 'list))
               (bind (tloc2 acc1)
@@ -7066,6 +7111,269 @@
         "(module m\n  (export run)\n  (type (MyBox a) (list a))\n  (defmacro mk (b)\n    `(lambda ((x (MyBox i64))) (if (null x) ,b x)))\n  (def (run MyBox) ((p (MyBox i64)) (q (MyBox i64))) -> (MyBox i64)\n    (funcall (lambda ((x (MyBox i64))) (if (null x) q x)) p)))\n"
         all-fold))))
 
+;; Self-test suite covering Wave-T9A typing features: closed unions `(or ...)`, typed actors `(pid M)`,
+;; and typed `&rest` parameters across idempotent formatting, folding, discovery, and Tier-2 safety.
+(def xaf-run-wave-t9a-self-tests () (!io !fs !exec)
+  (let ((all (vec t t t t nil nil))
+        (all-fold (vec t t t t t nil))
+        (fold-disc (vec nil nil nil nil t t))
+        (dcfg-low (vec t "auto-mac-" 1 15 nil))
+        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
+    (xaf-all-pass
+      (xaf-st-cmt-ok "t9a-idempotent-unions-pids-rest"
+        (cat
+          ";; Leading doc for union type\n"
+          "(type IntOrStr (or i64 str))\n"
+          "(type NestedUnion (or i64 ; int arm\n"
+          "                      (or str bool) ; nested arm\n"
+          "                      (pid (or i64 str))))\n"
+          "(type ComplexU (list (map str (? (fn ((pid (or i64 str))) (or bool str))))))\n"
+          "(def tell ((p (pid i64)) (n i64)) -> bool !actors\n"
+          "  (pidp p))\n"
+          "(def sum-all\n"
+          "  ((a i64) ; first param\n"
+          "   ;; rest marker\n"
+          "   &rest ; eol on rest\n"
+          "   (xs (list (or i64 (or str bool))))) ; eol on rest param\n"
+          "  ;; lead before arrow\n"
+          "  -> (or i64\n"
+          "         (or str (pid (or i64 bool))))\n"
+          "  (let ((x a))\n"
+          "    (let ((y (len xs)))\n"
+          "      (or x (or y 0)))))\n"
+          "(def- priv-rest ((x (or i64 str)) &rest (xs (list (pid (or i64 str))))) -> (pid (or i64 str))\n"
+          "  (car xs))\n"
+          "(defun old-rest ((a i64) &rest (xs (list i64))) -> i64\n"
+          "  (let ((s a)) (let ((n (len xs))) (+ s n))))\n"
+          "(defun-local old-local ((p (pid (or i64 str))) &rest (rs (list (or i64 str)))) -> (or i64 str)\n"
+          "  (funcall (lambda ((k (or i64 (or str bool))) &rest (ys (list i64))) -> (or i64 str)\n"
+          "             (or k (or (car ys) 0)))\n"
+          "    (car rs)))\n"
+          "(defmacro with-rest (a &rest body)\n"
+          "  `(let ((x# ,a)) ,@body))\n")
+        all)
+      (xaf-st-case "t9a-or-type-preserved-vs-value-flattened"
+        (cat
+          "(type NestedU (or i64 (or str bool)))\n"
+          "(struct Box (v (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n"
+          "(data Msg (Ping (v (or i64 (or str bool)))))\n"
+          "(def f ((x (or i64 (or str bool))) &rest (xs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n"
+          "  (let (((y (or i64 (or str bool))) (or x (or 1 2))))\n"
+          "    (par-let (((z (or i64 (or str bool))) (or y (or 3 4))))\n"
+          "      (bind ((w (or i64 (or str bool))) (p (pid (or i64 (or str bool))))) (values z (self))\n"
+          "        (funcall\n"
+          "          (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n"
+          "            (or k (or w (car rs))))\n"
+          "          w)))))\n")
+        (cat
+          "(type NestedU (or i64 (or str bool)))\n"
+          "(struct Box (v (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n"
+          "(data Msg (Ping (v (or i64 (or str bool)))))\n"
+          "(def f ((x (or i64 (or str bool))) &rest (xs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n"
+          "  (let (((y (or i64 (or str bool))) (or x 1 2)))\n"
+          "    (par-let (((z (or i64 (or str bool))) (or y 3 4)))\n"
+          "      (bind ((w (or i64 (or str bool))) (p (pid (or i64 (or str bool)))))\n"
+          "        (values z (self))\n"
+          "        (funcall\n"
+          "          (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 (or str bool))))) -> (or i64 (or str bool))\n"
+          "            (or k w (car rs)))\n"
+          "          w)))))\n")
+        all)
+      (xaf-st-case "t9a-no-false-fold-macros"
+        (cat
+          "(defmacro wrap-or (x) `(or ,x str bool))\n"
+          "(defmacro wrap-pid (m) `(pid (or ,m str)))\n"
+          "(defmacro wrap-list (ty) `(list (or ,ty str)))\n"
+          "(type U1 (or i64 str bool))\n"
+          "(type P1 (pid (or i64 str)))\n"
+          "(type L1 (list (or i64 str)))\n"
+          "(def f ((x (or i64 str bool)) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 str bool)\n"
+          "  (let (((y (or i64 str bool)) x))\n"
+          "    (bind ((z (or i64 str bool)) (q (pid (or i64 str)))) (values y p)\n"
+          "      (funcall\n"
+          "        (lambda ((k (or i64 str bool)) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n"
+          "          (or k str bool))\n"
+          "        z))))\n")
+        (cat
+          "(defmacro wrap-or (x) `(or ,x str bool))\n"
+          "(defmacro wrap-pid (m) `(pid (or ,m str)))\n"
+          "(defmacro wrap-list (ty) `(list (or ,ty str)))\n"
+          "(type U1 (or i64 str bool))\n"
+          "(type P1 (pid (or i64 str)))\n"
+          "(type L1 (list (or i64 str)))\n"
+          "(def f ((x (or i64 str bool)) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 str bool)\n"
+          "  (let (((y (or i64 str bool)) x))\n"
+          "    (bind ((z (or i64 str bool)) (q (pid (or i64 str)))) (values y p)\n"
+          "      (funcall\n"
+          "        (lambda ((k (or i64 str bool)) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n"
+          "          (wrap-or k))\n"
+          "        z))))\n")
+        all-fold)
+      (xaf-st-unchanged "t9a-no-false-fold-discovered"
+        (cat
+          "(defmacro wrap-or (x) `(or ,x (or str bool)))\n"
+          "(defmacro wrap-pid (m) `(pid (or ,m str)))\n"
+          "(defmacro wrap-list (ty) `(list (or ,ty str)))\n"
+          "(type U1 (or i64 (or str bool)))\n"
+          "(type P1 (pid (or i64 str)))\n"
+          "(def f ((x (or i64 (or str bool))) (p (pid (or i64 str))) &rest (xs (list (or i64 str)))) -> (or i64 (or str bool))\n"
+          "  (let (((y (or i64 (or str bool))) x))\n"
+          "    (bind ((z (or i64 (or str bool))) (q (pid (or i64 str)))) (values y p)\n"
+          "      (funcall\n"
+          "        (lambda ((k (or i64 (or str bool))) &rest (rs (list (or i64 str)))) -> (pid (or i64 str))\n"
+          "          q)\n"
+          "        z))))\n")
+        fold-disc)
+      (let ((s-disc
+              (cat
+                "(type U1 (or i64 (or str (pid (or bool i64)))))\n"
+                "(type U2 (or i64 (or str (pid (or bool i64)))))\n"
+                "(type U3 (or i64 (or str (pid (or bool i64)))))\n"
+                "(type U4 (or i64 (or str (pid (or bool i64)))))\n"
+                "(def f1 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n"
+                "(def f2 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n"
+                "(def f3 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n"
+                "(def f4 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n"
+                "(def g (p)\n"
+                "  (list\n"
+                "    (lambda ((a (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) a)\n"
+                "    (lambda ((b (or i64 (or str (pid bool)))) &rest (ys (list (or i64 str)))) -> (or i64 (pid str)) b)\n"
+                "    (lambda ((c (or i64 (or str (pid bool)))) &rest (zs (list (or i64 str)))) -> (or i64 (pid str)) c)\n"
+                "    (lambda ((d (or i64 (or str (pid bool)))) &rest (ws (list (or i64 str)))) -> (or i64 (pid str)) d)\n"
+                "    (let (((a (or i64 (or str (pid bool)))) 1)) a)\n"
+                "    (let (((b (or i64 (or str (pid bool)))) 2)) b)\n"
+                "    (let (((c (or i64 (or str (pid bool)))) 3)) c)\n"
+                "    (let (((d (or i64 (or str (pid bool)))) 4)) d)\n"
+                "    (par-let (((x (or i64 str)) 1) ((y (pid i64)) 2)) (+ x 10))\n"
+                "    (par-let (((x (or i64 bool)) 1) ((y (pid i64)) 2)) (+ x 10))\n"
+                "    (par-let (((x (or i64 f64)) 1) ((y (pid i64)) 2)) (+ x 10))\n"
+                "    (par-let (((x (or i64 sym)) 1) ((y (pid i64)) 2)) (+ x 10))\n"
+                "    (bind ((a (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 1 p) a)\n"
+                "    (bind ((b (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 2 p) b)\n"
+                "    (bind ((c (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 3 p) c)\n"
+                "    (bind ((d (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 4 p) d)))\n")))
+        (bind (ok1 out1 top1) (xaf-discover-sources (list (cons "t9a.aln" s-disc)) dcfg-low)
+          (bind (ok2 out2 top2) (xaf-discover-sources (list (cons "t9a.aln" s-disc)) dcfg-ho)
+            (if (and ok1 (null top1) ok2 (null top2))
+              (progn (print "  [PASS] t9a-no-false-discover-macros-and-ho") t)
+              (progn (print (cat "[FAIL] t9a-no-false-discover-macros-and-ho:\n" out1 "\n" out2)) nil)))))
+      (xaf-st-unchanged "t9a-t2-reject-unquoted-and-modlocal-types"
+        (cat
+          "(module m\n"
+          "  (export run)\n"
+          "  (type MyTy str)\n"
+          "  (defmacro m-unq-param (ty v) `(lambda ((x (or i64 ,ty))) (+ (+ x 1) (+ ,v 2))))\n"
+          "  (defmacro m-unq-let (ty v) `(let (((x (or i64 ,ty)) ,v)) (+ (+ x 1) 2)))\n"
+          "  (defmacro m-unq-rest (ty v) `(lambda ((a i64) &rest (xs (list ,ty))) (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "  (defmacro m-unq-ret-or (ty v) `(lambda (x) -> (or i64 ,ty) (+ (+ x 1) (+ ,v 2))))\n"
+          "  (defmacro m-unq-ret-pid (ty v) `(lambda (x) -> (pid ,ty) (+ (+ x 1) (+ ,v 2))))\n"
+          "  (defmacro m-mod-or (v) `(lambda ((x (or MyTy i64))) (+ (+ x 1) (+ ,v 2))))\n"
+          "  (defmacro m-mod-pid (v) `(lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ ,v 2))))\n"
+          "  (defmacro m-mod-rest (v) `(lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "  (def (run MyTy) ((p MyTy)) -> i64\n"
+          "    (list\n"
+          "      (lambda ((x (or i64 MyTy))) (+ (+ x 1) (+ 9 2)))\n"
+          "      (let (((x (or i64 MyTy)) 10)) (+ (+ x 1) 2))\n"
+          "      (lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ 9 2)))\n"
+          "      (lambda (x) -> (or i64 MyTy) (+ (+ x 1) (+ 9 2)))\n"
+          "      (lambda (x) -> (pid MyTy) (+ (+ x 1) (+ 9 2)))\n"
+          "      (lambda ((x (or MyTy i64))) (+ (+ x 1) (+ 9 2)))\n"
+          "      (lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ 9 2))))))\n")
+        all-fold)
+      (xaf-st-unchanged "t9a-t2-reject-invalid-rest-positions"
+        (cat
+          "(defmacro m-bind-rest (v) `(bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "(defmacro m-bad-rest-pos (v) `(lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "(defmacro m-dangling-rest (v) `(lambda ((a i64) &rest) (+ (+ a 1) (+ ,v 2))))\n"
+          "(defmacro m-unq-match-rest (r v) `(lambda ((a i64) ,r) (+ (+ a 1) (+ ,v 2))))\n"
+          "(def f ()\n"
+          "  (list\n"
+          "    (bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ 9 2)))\n"
+          "    (lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ 9 2)))\n"
+          "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 9 2)))\n"
+          "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 8 2)))))\n")
+        all-fold)
+      (xaf-st-case "t9a-t2-allow-valid-static-union-pid-rest"
+        (cat
+          "(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n"
+          "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n"
+          "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "(def f (or pid q)\n"
+          "  (list\n"
+          "    (lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ 9 2)))\n"
+          "    (lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p q))\n"
+          "    (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ 9 2)))))\n")
+        (cat
+          "(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n"
+          "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n"
+          "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n"
+          "(def f (or pid q)\n"
+          "  (list (mk-or 9) (mk-pid q) (mk-rest 9)))\n")
+        all-fold)
+      (xaf-st-case "t9a-ext-import-union-pid-rest-thread"
+        (cat
+          "(import ext)\n"
+          "(type (OrStr a) (or a str))\n"
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(def f-or ((x (or i64 str))) -> (or i64 str)\n"
+          "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n"
+          "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n"
+          "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n"
+          "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n"
+          "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n"
+          "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n"
+          "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n"
+          "(def f-pid ((p (pid i64))) -> (pid i64)\n"
+          "  (let* ((a (step1 p)) (b (step2 a))) (step3 b)))\n"
+          "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n"
+          "  (let* ((p (step1 xs)) (q (step2 p))) (step3 q)))\n")
+        (cat
+          "(import ext)\n"
+          "(type (OrStr a) (or a str))\n"
+          "(def step1 (x) x)\n"
+          "(def step2 (x) x)\n"
+          "(def step3 (x) x)\n"
+          "(def f-or ((x (or i64 str))) -> (or i64 str)\n"
+          "  (->> x\n"
+          "    step1\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n"
+          "  (->> (step1 x)\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n"
+          "  (->> (step1 x)\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n"
+          "  (->> (step1 x)\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def f-pid ((p (pid i64))) -> (pid i64)\n"
+          "  (->> p\n"
+          "    step1\n"
+          "    step2\n"
+          "    step3))\n"
+          "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n"
+          "  (->> xs\n"
+          "    step1\n"
+          "    step2\n"
+          "    step3))\n")
+        all)
+      (xaf-st-unchanged "t9a-typed-rest-shadowing-safe"
+        (cat
+          "(def f-t ((a i64) &rest (t (list i64))) -> i64\n"
+          "  (if (= a 1) 10 (if (= a 2) 20 (len t))))\n"
+          "(def f-or ((a i64) &rest (or (list i64))) -> i64\n"
+          "  (or a (or 1 2)))\n"
+          "(def f-lam (a b)\n"
+          "  (lambda ((x i64) &rest (t (list i64))) -> i64\n"
+          "    (if a 1 (if b 2 (len t)))))\n")
+        all))))
+
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
   (let* ((all (vec t t t t nil nil))
@@ -7296,9 +7604,10 @@
              (xaf-run-audit-regression-tests)
              (xaf-run-wave2-typing-self-tests)
              (xaf-run-n08-n09-self-tests)
-             (xaf-run-wave-t7-self-tests))))
+             (xaf-run-wave-t7-self-tests)
+             (xaf-run-wave-t9a-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 181/181 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 191/191 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T9A merge review M2: `nil` is a value of a union whose members include a list or `bool`, so it is
+;; accepted by both the mono and the gradual pass.
+(def f ((x (or (list i64) str))) -> i64 (if (null x) -1 0))
+
+(def g ((x (or bool i64))) -> i64 (if (null x) -1 0))
+
+(def main () -> (list i64)
+  (list (f nil) (f "ab") (g nil) (g 3)))

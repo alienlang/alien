@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 646 fns, 0 structs | 317 effectful]
+// [Alien pure view (go) | 652 fns, 0 structs | 317 effectful]
 // effects: sys-exec=118, spawn=14, io=2
 package alien
 
@@ -136,6 +136,16 @@ func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
 func alList(xs ...any) []any { return xs }
 func alGet(m map[any]any, k any) any { return m[k] }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -1539,6 +1549,52 @@ func xatAddStructFieldArities(nstr any, fields any, arities any, names any) (any
 	}
 }
 
+// Recognize the `&rest` marker introducing a function's rest parameter (never a bound variable, never counted in arity).
+func xatRestMarkerP(p any) any {
+	return ((!(p == nil)) && symbolp(p) && alEqual(stringDowncase(alStr(p)), "&rest"))
+}
+
+// Count a parameter list's declared arity, skipping the `&rest` marker so `(a &rest (xs (list T)))` stays arity 2.
+func xatParamsArity(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return acc
+	} else {
+		return xatParamsArity(
+			alTail(ps),
+			func() any { if alTruthy(xatRestMarkerP(alHead(ps))) { return acc }; return alWrap((acc + 1)) }(),
+		)
+	}
+}
+
+// Count only the fixed leading parameters, stopping at `&rest`, and report whether the list declares
+// a variadic tail, so `(a &rest (xs (list T)))` is 1 fixed parameter plus any number of rest arguments.
+func xatParamsFixedArity(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return alValues(acc, nil)
+	} else if alTruthy(xatRestMarkerP(alHead(ps))) {
+		return alValues(acc, true)
+	} else {
+		return xatParamsFixedArity(alTail(ps), alWrap((acc + 1)))
+	}
+}
+
+// Symbol-table key marking a collected function as variadic, kept out of the function namespace by
+// the embedded space (every auditable definition is a single `xa-` prefixed token).
+func xatVarfnKey(nm any) any {
+	return alCat("&rest ", nm)
+}
+
+// Check a call's argument count against the collected arity table: a variadic `&rest` callee accepts
+// its fixed leading parameters plus any number of rest arguments, a fixed callee an exact match.
+func xatArityCallOkP(nm any, got any, arities any) any {
+	exp := alGet(arities, nm)
+	if alHas(arities, xatVarfnKey(nm)) {
+		return (got >= exp)
+	} else {
+		return (got == exp)
+	}
+}
+
 // Extract the parameter symbol from either a bare parameter or typed `(name Type [pred])` form, or nil if invalid.
 func xatParamSym(p any) any {
 	if ((!(p == nil)) && symbolp(p)) {
@@ -1702,10 +1758,11 @@ func xatCollectAritiesLoop(forms any, arities any, names any, tdecls any) (any, 
 			if (alTruthy(xatIsDefunHead(alHead(f))) && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
 				hsym := xatDefHdrSym(alHead(alTail(f)))
 				if (!(hsym == nil)) {
+					ar, isVar := xatParamsFixedArity(nth(2, f), 0)
 					nm := alStr(hsym)
-					ps := nth(2, f)
-					ar := xatListLen(ps)
-					return xatCollectAritiesLoop(alTail(forms), alPut(arities, nm, ar), alCons(nm, names), tdecls)
+					a1 := alPut(arities, nm, ar)
+					a2 := func() any { if alTruthy(isVar) { return alPut(a1, xatVarfnKey(nm), true) }; return a1 }()
+					return xatCollectAritiesLoop(alTail(forms), a2, alCons(nm, names), tdecls)
 				} else {
 					return xatCollectAritiesLoop(alTail(forms), arities, names, tdecls)
 				}
@@ -1786,6 +1843,8 @@ func xatAuditParams(params any, bmap any, fn any, issues any) any {
 		return alValues(bmap, issues)
 	} else if (pairp(params) == nil) {
 		return alValues(bmap, alCons(alCat(fn, ":bad_params"), issues))
+	} else if alTruthy(xatRestMarkerP(alHead(params))) {
+		return xatAuditParams(alTail(params), bmap, fn, issues)
 	} else {
 		ps := xatParamSym(alHead(params))
 		if (ps == nil) {
@@ -1884,12 +1943,15 @@ func xatAuditCasePush(cls any, bmap any, stk any) any {
 	}
 }
 
-// Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+// Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope,
+// passing over the `&rest` marker so only its trailing binder enters the lambda's lexical scope.
 func xatAuditLamParams(params any, bmap any, seen any, fn any, issues any) any {
 	if (params == nil) {
 		return alValues(bmap, issues)
 	} else if (pairp(params) == nil) {
 		return alValues(bmap, alCons(alCat(fn, ":bad_lambda"), issues))
+	} else if alTruthy(xatRestMarkerP(alHead(params))) {
+		return xatAuditLamParams(alTail(params), bmap, seen, fn, issues)
 	} else {
 		ps := xatLamBindSym(alHead(params))
 		if (ps == nil) {
@@ -1993,7 +2055,7 @@ func xatAuditThreadSteps(fn any, steps any, bound any, arities any, builtins any
 				} else if alHas(bound, sh) {
 					return alCons(alCat(fn, ":call_local:", sh), issues)
 				} else if alHas(arities, sh) {
-					if (alGet(arities, sh) == 1) {
+					if alTruthy(xatArityCallOkP(sh, 1, arities)) {
 						return issues
 					} else {
 						return alCons(alCat(fn, ":arity:", sh), issues)
@@ -2026,9 +2088,7 @@ func xatAuditThreadSteps(fn any, steps any, bound any, arities any, builtins any
 					} else if alHas(bound, sh) {
 						return alCons(alCat(fn, ":call_local:", sh), issues)
 					} else if alHas(arities, sh) {
-						exp := alGet(arities, sh)
-						got := alWrap((xatListLen(sargs) + 1))
-						if (got == exp) {
+						if alTruthy(xatArityCallOkP(sh, alWrap((xatListLen(sargs) + 1)), arities)) {
 							return issues
 						} else {
 							return alCons(alCat(fn, ":arity:", sh), issues)
@@ -2230,7 +2290,7 @@ func xatAuditWalk(fn any, stk any, arities any, builtins any, specials any, issu
 						if alHas(bound, h) {
 							return alCons(alCat(fn, ":call_local:", h), issues)
 						} else if (!(arity == nil)) {
-							if (xatListLen(args) == arity) {
+							if alTruthy(xatArityCallOkP(h, xatListLen(args), arities)) {
 								return issues
 							} else {
 								return alCons(alCat(fn, ":arity:", h), issues)
@@ -2921,6 +2981,57 @@ func xatPhase0T7Selfcheck() any {
 	}
 }
 
+// Verify the Phase 0 auditor reads Wave-T9A forms (typed &rest binders, typed actors (pid M), closed unions)
+// cleanly: no false static issues, arity counts only the fixed leading parameters, a variadic call with
+// any number of rest arguments passes, and under-application plus bad rest/lambda shapes are still caught.
+func xatPhase0T9aSelfcheck() any {
+	okSrc := alCat("(type xa-t9a-u (or i64 str))\n", "(type xa-t9a-ou (? (or i64 str)))\n", "(struct xa-s-t9a (v (or i64 str)) (p (pid i64)))\n", "(def xa-t9a-pick ((x (or i64 str))) -> (or i64 str) x)\n", "(def xa-t9a-pid ((p (pid i64))) -> (pid i64) p)\n", "(def xa-t9a-rest ((a i64) &rest (xs (list i64))) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-rest-bare ((a i64) &rest xs) -> i64 (fx+ a (len xs)))\n", "(def xa-t9a-use ((n i64) (p (pid i64))) -> i64\n", "  (let ((f (lambda ((a i64) &rest (zs (list i64))) -> i64 (fx+ a (len zs)))))\n", "    (fx+ (xa-t9a-rest n)\n", "         (fx+ (xa-t9a-rest n n n)\n", "              (fx+ (xa-t9a-rest-bare n n)\n", "                   (fx+ (funcall f n n n)\n", "                        (len (list (xa-t9a-pick n)\n", "                                   (make-xa-s-t9a n (xa-t9a-pid p))))))))))\n")
+	okForms := xaStdParseLisp(okSrc)
+	okTnames := xatCollectTypeNamesLoop(okForms, nil)
+	okTdecls := xatMapPutList(map[any]any{}, okTnames)
+	badForms := xaStdParseLisp(alCat("(def xa-t9a-bad-lu () (lambda ((a i64) &rest (zs !vec)) a))\n", "(def xa-t9a-bad-ub ((a i64) &rest (zs (list i64))) (fx+ a (len qq)))\n"))
+	badArityForms := xaStdParseLisp(alCat("(def xa-t9a-r2 ((a i64) &rest (xs (list i64))) -> i64 a)\n", "(def xa-t9a-f1 ((a i64)) -> i64 a)\n", "(def xa-t9a-call3 ((a i64)) -> i64 (xa-t9a-r2 a a a))\n", "(def xa-t9a-call1 ((a i64)) -> i64 (xa-t9a-r2 a))\n", "(def xa-t9a-call0 () -> i64 (xa-t9a-r2))\n", "(def xa-t9a-call2 ((a i64)) -> i64 (xa-t9a-f1 a a))\n"))
+	okAr, okNames := xatCollectAritiesLoop(okForms, map[any]any{}, nil, okTdecls)
+	badAr, _bn := xatCollectAritiesLoop(badForms, map[any]any{}, nil, map[any]any{})
+	baAr, _ban := xatCollectAritiesLoop(badArityForms, map[any]any{}, nil, map[any]any{})
+	okIss := xatStaticAudit(okForms, okAr)
+	okTr := xatAuditTailRec(okForms)
+	okNs := xatAppendList(xatCheckNsLoop(okNames, nil), xatCheckTypeNsLoop(okTnames, nil))
+	badIss := xatStaticAudit(badForms, badAr)
+	baIss := xatStaticAudit(badArityForms, baAr)
+	if (!(okIss == nil)) {
+		return alCat("t9a positive static issues: ", stringJoin(okIss, ", "))
+	} else if (!(okTr == nil)) {
+		return alCat("t9a positive false non-tail: ", alHead(okTr))
+	} else if (!(okNs == nil)) {
+		return alCat("t9a positive false ns: ", alHead(okNs))
+	} else if (!(alMapGetOr(okAr, "xa-t9a-rest", -1) == 1)) {
+		return "t9a &rest arity must count only the fixed leading parameters"
+	} else if (!(alMapGetOr(okAr, "xa-t9a-rest-bare", -1) == 1)) {
+		return "t9a bare &rest arity must count only the fixed leading parameters"
+	} else if (!(alHas(okAr, xatVarfnKey("xa-t9a-rest")))) {
+		return "t9a arity table lost the variadic marker for a typed &rest def"
+	} else if (!(alHas(okAr, xatVarfnKey("xa-t9a-rest-bare")))) {
+		return "t9a arity table lost the variadic marker for a bare &rest def"
+	} else if alHas(okAr, xatVarfnKey("xa-t9a-pick")) {
+		return "t9a marked a fixed-arity def as variadic"
+	} else if (member("xa-t9a-bad-lu:bad_lambda", badIss) == nil) {
+		return "t9a missed a !unique typed &rest lambda binder"
+	} else if (member("xa-t9a-bad-ub:unbound:qq", badIss) == nil) {
+		return "t9a missed an unbound variable in a typed &rest def body"
+	} else if (!(member("xa-t9a-call3:arity:xa-t9a-r2", baIss) == nil)) {
+		return "t9a flagged a valid variadic call with two rest arguments as over-application"
+	} else if (!(member("xa-t9a-call1:arity:xa-t9a-r2", baIss) == nil)) {
+		return "t9a flagged a valid variadic call with zero rest arguments as an arity error"
+	} else if (member("xa-t9a-call0:arity:xa-t9a-r2", baIss) == nil) {
+		return "t9a missed an under-applied call to a typed &rest def"
+	} else if (member("xa-t9a-call2:arity:xa-t9a-f1", baIss) == nil) {
+		return "t9a missed an over-applied call to a fixed-arity def"
+	} else {
+		return nil
+	}
+}
+
 // Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 // !caps: (!io !fs-ro !exec)
 func xatRunPhase0(cfg any) any {
@@ -2990,8 +3101,9 @@ func xatRunPhase0(cfg any) any {
 					dups := xatFindCollisionsLoop(names, sibMap, nil)
 					w12Sc := xatPhase0Wave12Selfcheck()
 					t7Sc := xatPhase0T7Selfcheck()
-					objErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc)) { return nil }; return xatObjdumpSelfcheck() }()
-					embedErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc) || alTruthy(objErr)) { return nil }; return xatCheckStdEmbedParity(dir) }()
+					t9aSc := xatPhase0T9aSelfcheck()
+					objErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc) || alTruthy(t9aSc)) { return nil }; return xatObjdumpSelfcheck() }()
+					embedErr := func() any { if (alTruthy(dups) || alTruthy(w12Sc) || alTruthy(t7Sc) || alTruthy(t9aSc) || alTruthy(objErr)) { return nil }; return xatCheckStdEmbedParity(dir) }()
 					ms := xatMsSince(t0)
 					if (!(dups == nil)) {
 						return alCat("Phase 0 tools/src name collision: ", alHead(dups))
@@ -2999,6 +3111,8 @@ func xatRunPhase0(cfg any) any {
 						return alCat("Phase 0 Wave 1+2 auditor self-check: ", w12Sc)
 					} else if (!(t7Sc == nil)) {
 						return alCat("Phase 0 Wave T7 auditor self-check: ", t7Sc)
+					} else if (!(t9aSc == nil)) {
+						return alCat("Phase 0 Wave T9A auditor self-check: ", t9aSc)
 					} else if alTruthy(objErr) {
 						return alCat("Phase 0 objdump sanity self-check: ", objErr)
 					} else if alTruthy(embedErr) {
@@ -9303,7 +9417,7 @@ func xatRtfixErrCases() any {
 		[]any{
 			"jit-call",
 			"(xa-jit-call \"(def f () 1)\" \"f\" nil)",
-			"JIT compiler not available in binary",
+			"JIT compiler is not available in this binary",
 		},
 		[]any{"funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"},
 		[]any{

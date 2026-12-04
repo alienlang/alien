@@ -2920,9 +2920,10 @@
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid ifitems ifm privmap mod0e))
-         (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
-                 mod1a
-                 (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
+         (mod1 (xa-rstl-lower-cmod
+                 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
+                   mod1a
+                   (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
          (mod1s0 (xa-shake-mod mod1u nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
@@ -3211,9 +3212,10 @@
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid ifitems ifm privmap mod0e))
-         (mod1 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
-                 mod1a
-                 (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a)))
+         (mod1 (xa-rstl-lower-cmod
+                 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
+                   mod1a
+                   (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
          (mod1s0 (xa-shake-mod mod1u nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
@@ -3407,6 +3409,19 @@
     (let ((p (car ps)))
       (xa-xif-strip-params (cdr ps) (cons (if (and (pairp p) (pairp (cdr p))) (list (car p) (nth 1 p)) p) acc)))))
 
+;; Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+;; it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+(def xa-xif-rest-marker-p (p)
+  (and (symbolp p) (not (null p)) (equal (string-downcase (str p)) "&rest")))
+
+;; Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+;; is counted once, as the definition itself binds it.
+(def xa-xif-param-count (ps n)
+  (cond
+    ((null (pairp ps)) n)
+    ((xa-xif-rest-marker-p (car ps)) (xa-xif-param-count (cdr ps) n))
+    (t (xa-xif-param-count (cdr ps) (+ n 1)))))
+
 ;; Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
 (def xa-xif-params-typed-p (ps)
   (cond
@@ -3415,6 +3430,11 @@
     (t (xa-xif-params-typed-p (cdr ps)))))
 
 ;; Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+;; `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+;; round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+;; a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+;; (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+;; predicate, and only the predicate mentions `result`.
 (def xa-xif-strip-ret-ref (rawret fntpset)
   (if (and (pairp rawret)
            (xa-proper-list-p rawret)
@@ -3430,12 +3450,22 @@
                                (equal (string-downcase (str t0)) "fn")
                                (equal (string-downcase (str t0)) "struct")
                                (equal (string-downcase (str t0)) "?")
+                               (equal (string-downcase (str t0)) "or")
                                (equal (string-downcase (str t0)) "tuple")
                                (equal (string-downcase (str t0)) "future")))
          rawret)
+        ((xa-xif-union-type-arg-p p0 ment-res) rawret)
         ((or ment-res (xa-ret-pred-head-p p0)) t0)
         (t rawret)))
     rawret))
+
+;; True when the second item of a 2-element return spec is a closed union type argument rather than a
+;; refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+(def xa-xif-union-type-arg-p (p0 ment-res)
+  (and (null ment-res)
+    (pairp p0)
+    (symbolp (car p0))
+    (equal (string-downcase (str (car p0))) "or")))
 
 ;; Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
 (def xa-xif-hdr-tpset (ps acc)
@@ -3537,8 +3567,10 @@
   (let ((e (xa-xif-last-form body)))
     (if (null e) 1 (xa-xif-body-mv-count-stk (list e)))))
 
-;; Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+;; Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 ;; without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+;; A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+;; has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
 (def xa-xif-sig-line (f stypes isgen)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
@@ -3553,7 +3585,7 @@
          (rawcap (nth 3 sig))
          (mv-cnt (if hasret 1 (xa-xif-body-mv-count (nth 4 sig)))))
     (cond
-      ((or isgen isgenfn hasret (xa-xif-params-typed-p params))
+      ((or isgen isgenfn hasret (xa-xif-params-typed-p params) (>= (xa-rest-marker-idx params 0) 0))
        (let* ((sp (xa-xif-strip-params params nil))
               (pts (xa-xif-param-raw-types sp nil))
               (rawtypes (if hasret (cons rawret pts) pts))
@@ -3567,12 +3599,12 @@
                       ((> mv-cnt 1) (list 'def hdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
                       (keep-cap (list 'def hdr sp rawcap nil))
                       (t (list 'def hdr sp nil)))))
-         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-list-len params))
+         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       ((> mv-cnt 1)
        (let* ((sp (xa-xif-strip-params params nil))
               (stub (list 'def hdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil)))
-         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-list-len params))
+         (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       (t nil))))
 
@@ -3935,8 +3967,23 @@
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
          (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3))
          (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
-         (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5)))
-    (if (equal sname name) mod6 (xa-scan-record-fneff sname fneff fneffdecl mod6))))
+         (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5))
+         (ridx (xa-rest-marker-idx rawparams 0))
+         (mod7 (if (< ridx 0) mod6 (xa-xif-record-rest name ridx mod6))))
+    (if (equal sname name)
+      mod7
+      (let ((mod8 (xa-scan-record-fneff sname fneff fneffdecl mod7)))
+        (if (< ridx 0) mod8 (xa-xif-record-rest sname ridx mod8))))))
+
+;; Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+;; the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+(def xa-xif-record-rest (name ridx mod)
+  (let* ((tt (xa-cmod-typtbl mod))
+         (ft (if (null tt) nil (car tt)))
+         (st (if (null tt) nil (car (cdr tt))))
+         (st1 (xa-sb-put (cat " ?rest:" name) ridx st)))
+    (xa-cmod-set-typtbl mod
+      (list ft (xa-sb-put " ?rest_ext" (cons name (xa-sb-get-val " ?rest_ext" st1)) st1)))))
 
 ;; Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 (def xa-xif-put-extft (name ptypes rtype hastyp mod)
@@ -7141,6 +7188,25 @@
     (let ((p (car ps)))
       (xa-xao-param-names-only (cdr ps) (cons (if (pairp p) (car p) p) acc)))))
 
+;; Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+;; value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+;; (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+(def xa-xao-param-args-only (ps acc)
+  (cond
+    ((null (pairp ps)) (reverse acc))
+    ((xa-xif-rest-marker-p (car ps)) (xa-xao-param-args-only (cdr ps) acc))
+    (t
+     (let ((p (car ps)))
+       (xa-xao-param-args-only (cdr ps) (cons (if (pairp p) (car p) p) acc))))))
+
+;; Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+;; list it received is spread back into the target's rest slot; a plain call would hand that list on as
+;; one more extra argument and the variadic lowering would pack it a second time.
+(def xa-xao-alias-call (msym ps pargs)
+  (if (< (xa-rest-marker-idx ps 0) 0)
+    (cons msym pargs)
+    (cons 'apply (cons msym pargs))))
+
 ;; Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
 (def xa-xao-collect-mg-pub-syms (syms pub-raw seen extra-todo aliases)
   (if (null syms)
@@ -7155,8 +7221,9 @@
                    (huid (nth 0 info))
                    (onm (nth 1 info))
                    (ps (xa-xao-param-names-only (nth 2 info) nil))
+                   (pargs (xa-xao-param-args-only (nth 2 info) nil))
                    (msym (nth 3 info))
-                   (fdef (list 'def (sym onm) ps (cons msym ps)))
+                   (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
                    (aitem (list 'xao-pre-alias huid onm fdef)))
               (xa-xao-collect-mg-pub-syms (cdr syms) pub-raw
                 (xa-avl-put nm t seen)
@@ -7195,8 +7262,9 @@
             (t
              (let* ((onm (nth 1 info))
                     (ps (xa-xao-param-names-only (nth 2 info) nil))
+                    (pargs (xa-xao-param-args-only (nth 2 info) nil))
                     (msym (nth 3 info))
-                    (fdef (list 'def (sym onm) ps (cons msym ps)))
+                    (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
                     (aitem (list 'xao-pre-alias huid onm fdef)))
                (xa-xao-collect-mg-priv-syms (cdr syms) muid priv-raw pub-raw
                  (xa-avl-put nm t seen)
@@ -7265,8 +7333,9 @@
                 (let* ((info (cdr hit))
                        (huid (nth 0 info))
                        (ps (xa-xao-param-names-only (nth 2 info) nil))
+                       (pargs (xa-xao-param-args-only (nth 2 info) nil))
                        (msym (nth 3 info))
-                       (fdef (list 'def (sym onm) ps (cons msym ps)))
+                       (fdef (list 'def (sym onm) ps (xa-xao-alias-call msym ps pargs)))
                        (aitem (list 'xao-pre-alias huid onm fdef)))
                   (xa-xao-collect-pub-aliases (cdr helpers) pub-raw (xa-avl-put onm t seen) (cons aitem acc)))))))
         (xa-xao-collect-pub-aliases (cdr helpers) pub-raw seen acc)))))
@@ -7653,6 +7722,24 @@
     0
     (xa-air-hook-mask-walk forms nil 0 (if no-std-hooks-p 96 117))))
 
+;; Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+;; proper-list guard.
+(def xa-air-has-apply-loop (stk)
+  (if (null stk)
+    nil
+    (let ((e (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((and (symbolp e) (equal (string-downcase (str e)) "apply")) t)
+        ((pairp e) (xa-air-has-apply-loop (cons (car e) (cons (cdr e) rem))))
+        (t (xa-air-has-apply-loop rem))))))
+
+;; True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+;; embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+;; lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+(def xa-air-rest-apply-plp-p (forms)
+  (and (xa-rstl-has-rest-loop (list forms)) (xa-air-has-apply-loop (list forms))))
+
 ;; Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 (def xa-air-std-roots (no-std-hooks-p mask tfn)
   (let* ((r0 (if (and (not (null tfn)) (> (len tfn) 0)) (list "xa-std-json-str") nil))
@@ -7786,16 +7873,20 @@
          (uforms (if pre-p forms (xa-expand-user-macros-opts forms allow-stash)))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms no-std-hooks-p has-user-std))
+         (needs-plp (xa-air-rest-apply-plp-p uforms))
          (need-embed (or (null no-std-hooks-p)
                          has-user-std
+                         needs-plp
                          (not (null tfn))
                          (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed allow-stash))
-         (std-roots (xa-air-std-roots no-std-hooks-p hmask tfn))
+         (std-roots0 (xa-air-std-roots no-std-hooks-p hmask tfn))
+         (std-roots (if needs-plp (cons "xa-std-proper-list-p" std-roots0) std-roots0))
          (mod0a (xa-cmod-new))
          (xcmo2 (if (or o2 (not (null cflags))) (list o2 nil nil cflags) nil))
          (mod0 (xa-cmod-upd mod0a :prof prof :pure (if pure t t) :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (mod1r (xa-scan-top-loop-pre pforms mod0))
+         (mod1 (xa-rstl-lower-cmod mod1r))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1s (xa-air-shake-mod mod1u shk std-roots has-user-std))
          (_dead (xa-air-check-dropped-user-fns mod1u mod1s))

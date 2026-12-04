@@ -2621,7 +2621,7 @@
                     (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)))
                  ((fx= hst 4)
                   (if (fx= depth (fx+ bdepth 2))
-                    (let ((npc (if is-sym (fx+ pc 1) pc)))
+                    (let ((npc (if (and is-sym (not (equal tok "&rest"))) (fx+ pc 1) pc)))
                       (xal-scan-loop s e n depth nil 4 hkind hname npc defuns ldefuns top-ord nrefs mst-tr))
                     (let ((nmst
                             (cond
@@ -5988,6 +5988,15 @@
     ((pairp xs) (xal-xif-proper-list-p (cdr xs)))
     (t nil)))
 
+;; Count bound parameters in an XIF1 stub parameter list, excluding the `&rest` variadic marker.
+(def xal-xif-param-count (ps (acc i64)) -> i64
+  (cond
+    ((null ps) acc)
+    ((and (symbolp (car ps)) (not (null (car ps)))
+          (equal (string-downcase (str (car ps))) "&rest"))
+     (xal-xif-param-count (cdr ps) acc))
+    (t (xal-xif-param-count (cdr ps) (fx+ acc 1)))))
+
 ;; Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
 (def xal-xif-valid-stub-ar-p ((name str) (ar i64) (stub str)) -> bool
   (let ((r (try-parse-lisp stub)))
@@ -6001,7 +6010,7 @@
                       (or (equal h "def") (equal h "defun")))
                     (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
                     (xal-xif-proper-list-p (nth 2 f))
-                    (or (fx< ar 0) (fx= (xal-list-len (nth 2 f)) ar))
+                    (or (fx< ar 0) (fx= (xal-xif-param-count (nth 2 f) 0) ar))
                     (let ((hdr (nth 1 f)))
                       (cond
                         ((and (symbolp hdr) (not (null hdr)))
@@ -6203,6 +6212,9 @@
 
 ;; Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
 ;; skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
+;; A bare `&rest` parameter marker counts as interface, even with no typed parameter and no return type: the
+;; marker is what tells a dependent unit to pack its call sites, so a unit that gains or loses one must
+;; produce a different header key instead of being written off as interface-free.
 ;; Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
 ;; 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
 ;; 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
@@ -6338,7 +6350,10 @@
                   (xal-iface-hdr-loop s e n depth bdepth 7 may-if (xal-xif-push-tok acc "nil"))
                   (values nil t))))
              ((fx= mode 6)
-              (xal-iface-hdr-loop s e n depth bdepth 6 (or may-if (fx= c 33)) (xal-xif-push-tok acc (string-downcase (sub s i e)))))
+              (let ((ptok (string-downcase (sub s i e))))
+                (xal-iface-hdr-loop s e n depth bdepth 6
+                  (or may-if (fx= c 33) (equal ptok "&rest"))
+                  (xal-xif-push-tok acc ptok))))
              ((fx= mode 7)
               (cond
                 ((and (fx= (fx- e i) 2) (fx= c 45) (fx= (at s (fx+ i 1)) 62))
@@ -9089,7 +9104,79 @@
                    "Self-test failed: xal-parse-cli did not accept --strict-types / --no-typecheck")
                   ((or (null e2) (null e4))
                    "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck")
-                  (t nil))))))))))
+                  (t (xal-run-self-test-t9a-types)))))))))))
+
+;; Verify XIF1 stub validation/serialization, XSG8 arity scanning, and header-key invalidation for the Wave-T9A
+;; surface types: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...).
+(def xal-run-self-test-t9a-types ()
+  (let* ((stub-rest "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 nil)")
+         (stub-bare "(def bare-rest (a &rest xs) nil)")
+         (stub-pid "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)")
+         (stub-union "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)")
+         (meta-union "(__xa_type_meta \"u\" 0 (or i64 str) nil)")
+         (src-rest "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n")
+         (src-rest2 "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n")
+         (src-rest3 "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n")
+         (src-bare "(def bare-rest (a &rest xs) (list a xs))\n")
+         (src-bare2 "(def bare-rest (a b) (list a b))\n")
+         (src-union "(def pick ((x (or i64 str))) -> (or i64 str) x)\n")
+         (src-union2 "(def pick ((x (or i64 sym))) -> (or i64 str) x)\n")
+         (src-pid "(def ping ((p (pid i64))) -> (pid i64) p)\n")
+         (src-pid2 "(def ping ((p (pid str))) -> (pid i64) p)\n")
+         (xif-txt (cat "XIF1\nT rest-sum ping pick\n"
+                       "M " meta-union "\n"
+                       "S rest-sum 2 " stub-rest "\n"
+                       "S ping 2 " stub-pid "\n"
+                       "S pick 1 " stub-union "\n"))
+         (df-rest (at (xal-scan-sigs src-rest) 0))
+         (df-bare (at (xal-scan-sigs src-bare) 0))
+         (df-pid (at (xal-scan-sigs src-pid) 0))
+         (df-union (at (xal-scan-sigs src-union) 0)))
+    (bind (rec perr) (xal-xif-parse xif-txt)
+      (cond
+        (perr (cat "Self-test failed: T9A interface parse: " perr))
+        ((not (and (xal-xif-valid-stub-p "rest-sum" stub-rest)
+                   (xal-xif-valid-stub-p "bare-rest" stub-bare)
+                   (xal-xif-valid-stub-p "ping" stub-pid)
+                   (xal-xif-valid-stub-p "pick" stub-union)
+                   (xal-xif-valid-meta-p meta-union)))
+         "Self-test failed: XIF1 rejected a T9A typed &rest / bare &rest / (pid M) / (or ...) stub")
+        ((not (and (fx= (xal-list-len (at rec 2)) 3)
+                   (equal (at (car (at rec 2)) 0) "rest-sum")
+                   (fx= (at (car (at rec 2)) 1) 2)
+                   (equal (at (car (at rec 2)) 2) stub-rest)))
+         "Self-test failed: XIF1 did not round-trip the T9A typed &rest stub")
+        ((not (fx= (map-get-or df-rest "rest-sum" -1) 2))
+         "Self-test failed: XSG8 sig scan counted the &rest marker as a parameter")
+        ((not (fx= (map-get-or df-bare "bare-rest" -1) 2))
+         "Self-test failed: XSG8 sig scan miscounted a bare &rest parameter list")
+        ((not (and (fx= (map-get-or df-pid "ping" -1) 1)
+                   (fx= (map-get-or df-union "pick" -1) 1)))
+         "Self-test failed: XSG8 sig scan miscounted (pid M) / (or ...) parameters")
+        (t
+         (bind (kr1 mr1) (xal-iface-header-key src-rest "r1")
+           (bind (kr2 mr2) (xal-iface-header-key src-rest2 "r2")
+             (bind (kr3 mr3) (xal-iface-header-key src-rest3 "r3")
+               (bind (kb1 mb1) (xal-iface-header-key src-bare "b1")
+                 (bind (kb2 mb2) (xal-iface-header-key src-bare2 "b2")
+                   (bind (ku1 mu1) (xal-iface-header-key src-union "u1")
+                     (bind (ku2 mu2) (xal-iface-header-key src-union2 "u2")
+                       (bind (kp1 mp1) (xal-iface-header-key src-pid "p1")
+                         (bind (kp2 mp2) (xal-iface-header-key src-pid2 "p2")
+                           (cond
+                             ((not (and mr1 mr2 (equal kr1 kr2) (not (equal kr1 "r1"))))
+                              "Self-test failed: xal-iface-header-key changed on a typed &rest body-only edit")
+                             ((or (not mr3) (equal kr1 kr3))
+                              "Self-test failed: xal-iface-header-key missed &rest (list i64) -> (list str) change")
+                             ((not mb1)
+                              "Self-test failed: xal-iface-header-key treated a bare &rest unit as interface-free")
+                             ((equal kb1 kb2)
+                              "Self-test failed: xal-iface-header-key missed bare (a &rest xs) -> (a b) change")
+                             ((or (not mu1) (not mu2) (equal ku1 ku2))
+                              "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change")
+                             ((or (not mp1) (not mp2) (equal kp1 kp2))
+                              "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change")
+                             (t nil))))))))))))))))
 
 ;; Self-test of per-unit XIF selection: a sibling stub naming alias `u` pulls the third unit that defines it (U7),
 ;; pruned local function tokens pull sibling type metas without pulling sibling sigs (B-R04), phase-2 gating skips
@@ -10965,7 +11052,15 @@
         "(def fwd () (two)) (def spin-b (n) (spin-a n))"
         "(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))
            (spin-a 1000000)))")
-      "((1 2) (1 2) (5 6 7) done)" nil)))
+      "((1 2) (1 2) (5 6 7) done)" nil)
+    ;; A sibling's `&rest` arity travels in its XIF1 stub, bare as well as typed, so a cross-unit call packs its
+    ;; extra arguments into the one rest slot exactly as a same-file call does, through direct calls and `apply`.
+    (xal-st-xif-build comp "cross-unit &rest packing (bare and typed, direct and apply)"
+      (list "(def g (a &rest xs) (list a xs))
+         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))"
+        "(def fwd (q) (g q 20 30))"
+        "(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))")
+      "((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))" nil)))
 
 ;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 ;; taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to

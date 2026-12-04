@@ -35073,12 +35073,15 @@ func xaBeA64CompileJitFromCmod(cmod0 any, symalist any, jitvbase any) any {
 // !caps: (!jit !io !try)
 func xaBeA64CompileJit(forms any, symalist any, jitvbase any) any {
 	uforms := xaExpandUserMacros(forms)
-	mforms := xaPrepFormsWith(uforms, xaFormsUseStdP([]any{uforms}))
+	mforms := xaPrepFormsWith(
+		uforms,
+		alOr(xaFormsUseStdP([]any{uforms}), func() any { return xaAirRestApplyPlpP(uforms) }),
+	)
 	noTc := xaCliNoTypecheckP()
 	strictTc := xaCliStrictTypesP()
 	mod0a := xaCmodNew()
 	mod0 := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod1 := xaScanTopLoop(mforms, mod0)
+	mod1 := xaRstlLowerCmod(xaScanTopLoop(mforms, mod0))
 	mod1s := xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), nil)), nil)
 	mod1f := xaInferFixparams(mod1s)
 	mod1ty := xaInferTypesMod(mod1f)
@@ -35104,7 +35107,7 @@ func xaBeA64CompileJitSandbox(forms0 any, symalist any, jitvbase any, caps any) 
 	cf := xaCflagsWithTc([]any{nil, cspec, true}, xaCliNoTypecheckDirectP(), xaCliStrictTypesDirectP())
 	mod0a := xaCmodNew()
 	mod0 := xaCmodUpd(mod0a, _pure, true, _o2, []any{nil, nil, nil, cf})
-	mod1 := xaScanTopLoop(pforms, mod0)
+	mod1 := xaRstlLowerCmod(xaScanTopLoop(pforms, mod0))
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), true))
 	mod1s := xaShakeMod(mod1u, nil)
 	mod1c := xaCheckCapsMod(xaCheckFnCapsMod(mod1s, true))

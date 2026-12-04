@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 827 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 854 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3640,12 +3640,47 @@ func xaAirLEmitPlainVecGuardBr(v any, bok any, btr any, st any) any {
 	return xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(i104), bok, btr), alTail(i104))
 }
 
+// Mint a guard's success block, reusing the caller's block when a union member supplies one.
+func xaAirLGuardOkBlk(pfx any, bok0 any, st any) any {
+	if (bok0 == nil) {
+		return xaAirLFreshBlk(pfx, st)
+	} else {
+		return alCons(bok0, st)
+	}
+}
+
+// Mint a guard's failure block: the caller's next-member block for a union member, else a private trap block.
+func xaAirLGuardFailBlk(pfx any, bfail any, st any) any {
+	if (bfail == nil) {
+		return xaAirLFreshBlk(pfx, st)
+	} else {
+		return alCons(bfail, st)
+	}
+}
+
+// Close a guard emitted in trapping mode by raising `Type error` on the cold failure block and opening the
+// success block; a union member (non-nil `bfail`) leaves both blocks to the chain that owns them.
+func xaAirLFinishGuardBlks(bok any, btr any, bfail any, st any) any {
+	if (bfail == nil) {
+		__th_1 := st
+		__th_2 := xaAirLOpenBlk(btr, nil, []any{"cold"}, __th_1)
+		__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
+		return xaAirLOpenBlk(bok, nil, nil, __th_3)
+	} else {
+		return st
+	}
+}
+
 // Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
-func xaAirLEmitTupRetguard(v any, n any, st any) any {
+// `bok0`/`bfail` are nil for a standalone guard (own success block, trap on failure) and name the chain's
+// blocks when this is one member of a `(or ...)` union guard.
+func xaAirLEmitTupRetguard(v any, n any, bok0 any, bfail any, st any) any {
 	bl := xaAirLFreshBlk("tgl_", st)
-	bok := xaAirLFreshBlk("tgok_", alTail(bl))
-	btr := xaAirLFreshBlk("tgtr_", alTail(bok))
-	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), alHead(btr), alTail(btr))
+	okr := xaAirLGuardOkBlk("tgok_", bok0, alTail(bl))
+	trr := xaAirLGuardFailBlk("tgtr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
 	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
 	vvr := xaAirLEmit1(
 		"tgv",
@@ -3672,14 +3707,216 @@ func xaAirLEmitTupRetguard(v any, n any, st any) any {
 		[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), n}},
 		alTail(lnr),
 	)
-	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bok), alHead(btr)), alTail(lck))
-	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
-	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
-	__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
-	return alCons(alHead(vvr), __th_4)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), bok, btr), alTail(lck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(alHead(vvr), __th_2)
 }
 
-// Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`.
+// Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
+// `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
+func xaAirLEmitAdtRetguard(v any, base any, nvars any, bok0 any, bfail any, st any) any {
+	bl := xaAirLFreshBlk("agl_", st)
+	bt := xaAirLFreshBlk("agt_", alTail(bl))
+	blo := xaAirLFreshBlk("aglo_", alTail(bt))
+	bhi := xaAirLFreshBlk("aghi_", alTail(blo))
+	okr := xaAirLGuardOkBlk("agok_", bok0, alTail(bhi))
+	trr := xaAirLGuardFailBlk("agtr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
+	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
+	vvr := xaAirLEmit1(
+		"agv",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", "vec"}}},
+		st2,
+	)
+	lnr := xaAirLEmit1(
+		"agln",
+		"i64",
+		"l.load",
+		[]any{
+			[]any{alSym("imm-type"), "i64"},
+			[]any{alSym("var"), alHead(vvr)},
+			[]any{alSym("imm-i"), 3},
+		},
+		alTail(vvr),
+	)
+	lck := xaAirLEmit1(
+		"aglk",
+		"b1",
+		"l.ge",
+		[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), 1}},
+		alTail(lnr),
+	)
+	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), btr), alTail(lck))
+	st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
+	t0r := xaAirLEmit1(
+		"agtg",
+		"val",
+		"l.load",
+		[]any{
+			[]any{alSym("imm-type"), "val"},
+			[]any{alSym("var"), alHead(vvr)},
+			[]any{alSym("imm-i"), 11},
+		},
+		st4,
+	)
+	fkr := xaAirLEmit1(
+		"agfk",
+		"b1",
+		"h.is",
+		[]any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(t0r)}},
+		alTail(t0r),
+	)
+	st5 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(fkr), alHead(blo), btr), alTail(fkr))
+	st6 := xaAirLOpenBlk(alHead(blo), nil, nil, st5)
+	tfr := xaAirLEmit1(
+		"agtf",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("imm-fact"), "fix"}},
+		st6,
+	)
+	cbr := xaAirLEmitInt(base, alTail(tfr))
+	g1r := xaAirLEmit1(
+		"agg1",
+		"b1",
+		"h.fx.ge",
+		[]any{[]any{alSym("var"), alHead(tfr)}, []any{alSym("var"), alHead(cbr)}},
+		alTail(cbr),
+	)
+	st7 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(g1r), alHead(bhi), btr), alTail(g1r))
+	st8 := xaAirLOpenBlk(alHead(bhi), nil, nil, st7)
+	cer := xaAirLEmitInt(alWrap((base + nvars)), st8)
+	g2r := xaAirLEmit1(
+		"agg2",
+		"b1",
+		"h.fx.lt",
+		[]any{[]any{alSym("var"), alHead(tfr)}, []any{alSym("var"), alHead(cer)}},
+		alTail(cer),
+	)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(g2r), bok, btr), alTail(g2r))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(alHead(vvr), __th_2)
+}
+
+// Emit a runtime guard validating a boxed (`struct`) or raw (`raw-f64-struct` / `raw-i64-struct`) struct value:
+// its kind, its exact field count, and its slot-0 tag symbol. The field reads go through an `h.refine` justified
+// by the kind test just branched on, so the header and slot offsets stay in bounds for `xa-air-verify-mod` even
+// when `v` still carries a disjoint fact such as `(kind pair)` (a union member sees exactly that).
+func xaAirLEmitStructRetguard(v any, gk any, bok0 any, bfail any, st any) any {
+	isBoxed := alEq(alHead(gk), alSym("struct"))
+	kstr := func() any {
+		if alEq(alHead(gk), alSym("raw-f64-struct")) {
+			return "raw-f64-struct"
+		} else if alEq(alHead(gk), alSym("raw-i64-struct")) {
+			return "raw-i64-struct"
+		} else {
+			return "vec"
+		}
+	}()
+	nf := nth(1, gk)
+	tsymStr := nth(2, gk)
+	bl := xaAirLFreshBlk("sgl_", st)
+	bt := xaAirLFreshBlk("sgt_", alTail(bl))
+	okr := xaAirLGuardOkBlk("sgok_", bok0, alTail(bt))
+	trr := xaAirLGuardFailBlk("sgtr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	st1 := func() any {
+		if alTruthy(isBoxed) {
+			return xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
+		} else {
+			kr := xaAirLEmit1(
+				"sgk",
+				"b1",
+				"h.is",
+				[]any{[]any{alSym("imm-kind"), kstr}, []any{alSym("var"), v}},
+				alTail(trr),
+			)
+			return xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), alHead(bl), btr), alTail(kr))
+		}
+	}()
+	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
+	vvr := xaAirLEmit1(
+		"sgv",
+		"val",
+		"h.refine",
+		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", kstr}}},
+		st2,
+	)
+	sv := alHead(vvr)
+	rawP := (!(alEq(alHead(gk), alSym("struct"))))
+	lck := func() any {
+		if alTruthy(rawP) {
+			hdr := xaAirLEmit1(
+				"sghd",
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), -5}},
+				alTail(vvr),
+			)
+			szr := xaAirLEmit1(
+				"sgsz",
+				"i64",
+				"l.shr",
+				[]any{[]any{alSym("var"), alHead(hdr)}, []any{alSym("imm-i"), 8}},
+				alTail(hdr),
+			)
+			return xaAirLEmit1(
+				"sglk",
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), alWrap((8 * alWrap((nf + 2))))}},
+				alTail(szr),
+			)
+		} else {
+			lnr := xaAirLEmit1(
+				"sgln",
+				"i64",
+				"l.load",
+				[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), 3}},
+				alTail(vvr),
+			)
+			return xaAirLEmit1(
+				"sglk",
+				"b1",
+				"l.eq",
+				[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), alWrap((nf + 1))}},
+				alTail(lnr),
+			)
+		}
+	}()
+	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), btr), alTail(lck))
+	st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
+	t0r := xaAirLEmit1(
+		"sgt0",
+		"val",
+		"l.load",
+		[]any{
+			[]any{alSym("imm-type"), "val"},
+			[]any{alSym("var"), sv},
+			[]any{alSym("imm-i"), func() any { if alTruthy(rawP) { return 3 }; return 11 }()},
+		},
+		st4,
+	)
+	tgr := xaAirLQuoteEval(alSym(tsymStr), alTail(t0r))
+	tck := xaAirLEmit1(
+		"sgtk",
+		"b1",
+		"h.eq",
+		[]any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("var"), alHead(tgr)}},
+		alTail(tgr),
+	)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tck), bok, btr), alTail(tck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(sv, __th_2)
+}
+
+// Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
+// union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
 func xaAirLEmitOneRetguardNonopt(v any, gk any, st any) any {
 	if stringp(gk) {
 		return xaAirLEmit1(
@@ -3689,212 +3926,141 @@ func xaAirLEmitOneRetguardNonopt(v any, gk any, st any) any {
 			[]any{[]any{alSym("imm-kind"), gk}, []any{alSym("var"), v}},
 			st,
 		)
+	} else if alTruthy(xaAirLGkOrP(gk)) {
+		return xaAirLEmitOrRetguard(v, alTail(gk), st)
+	} else if (pairp(gk) && alEq(alHead(gk), alSym("opt"))) {
+		return xaAirLEmitOneRetguard(v, gk, st)
 	} else if (pairp(gk) && alEq(alHead(gk), alSym("adt"))) {
-		base := nth(1, gk)
-		nvars := nth(2, gk)
-		bl := xaAirLFreshBlk("agl_", st)
-		bt := xaAirLFreshBlk("agt_", alTail(bl))
-		blo := xaAirLFreshBlk("aglo_", alTail(bt))
-		bhi := xaAirLFreshBlk("aghi_", alTail(blo))
-		bok := xaAirLFreshBlk("agok_", alTail(bhi))
-		btr := xaAirLFreshBlk("agtr_", alTail(bok))
-		st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), alHead(btr), alTail(btr))
-		st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
-		vvr := xaAirLEmit1(
-			"agv",
-			"val",
-			"h.refine",
-			[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", "vec"}}},
-			st2,
-		)
-		lnr := xaAirLEmit1(
-			"agln",
-			"i64",
-			"l.load",
-			[]any{
-				[]any{alSym("imm-type"), "i64"},
-				[]any{alSym("var"), alHead(vvr)},
-				[]any{alSym("imm-i"), 3},
-			},
-			alTail(vvr),
-		)
-		lck := xaAirLEmit1(
-			"aglk",
-			"b1",
-			"l.ge",
-			[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), 1}},
-			alTail(lnr),
-		)
-		st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), alHead(btr)), alTail(lck))
-		st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
-		t0r := xaAirLEmit1(
-			"agtg",
-			"val",
-			"l.load",
-			[]any{
-				[]any{alSym("imm-type"), "val"},
-				[]any{alSym("var"), alHead(vvr)},
-				[]any{alSym("imm-i"), 11},
-			},
-			st4,
-		)
-		fkr := xaAirLEmit1(
-			"agfk",
-			"b1",
-			"h.is",
-			[]any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(t0r)}},
-			alTail(t0r),
-		)
-		st5 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(fkr), alHead(blo), alHead(btr)), alTail(fkr))
-		st6 := xaAirLOpenBlk(alHead(blo), nil, nil, st5)
-		tfr := xaAirLEmit1(
-			"agtf",
-			"val",
-			"h.refine",
-			[]any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("imm-fact"), "fix"}},
-			st6,
-		)
-		cbr := xaAirLEmitInt(base, alTail(tfr))
-		g1r := xaAirLEmit1(
-			"agg1",
-			"b1",
-			"h.fx.ge",
-			[]any{[]any{alSym("var"), alHead(tfr)}, []any{alSym("var"), alHead(cbr)}},
-			alTail(cbr),
-		)
-		st7 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(g1r), alHead(bhi), alHead(btr)), alTail(g1r))
-		st8 := xaAirLOpenBlk(alHead(bhi), nil, nil, st7)
-		cer := xaAirLEmitInt(alWrap((base + nvars)), st8)
-		g2r := xaAirLEmit1(
-			"agg2",
-			"b1",
-			"h.fx.lt",
-			[]any{[]any{alSym("var"), alHead(tfr)}, []any{alSym("var"), alHead(cer)}},
-			alTail(cer),
-		)
-		__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(g2r), alHead(bok), alHead(btr)), alTail(g2r))
-		__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
-		__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
-		__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
-		return alCons(alHead(vvr), __th_4)
+		return xaAirLEmitAdtRetguard(v, nth(1, gk), nth(2, gk), nil, nil, st)
 	} else if (pairp(gk) &&
 		(alEq(alHead(gk), alSym("struct")) ||
 			alEq(alHead(gk), alSym("raw-f64-struct")) ||
 			alEq(alHead(gk), alSym("raw-i64-struct")))) {
-		isBoxed := alEq(alHead(gk), alSym("struct"))
-		kstr := func() any {
-			if alEq(alHead(gk), alSym("raw-f64-struct")) {
-				return "raw-f64-struct"
-			} else if alEq(alHead(gk), alSym("raw-i64-struct")) {
-				return "raw-i64-struct"
-			} else {
-				return "vec"
-			}
-		}()
-		nf := nth(1, gk)
-		tsymStr := nth(2, gk)
-		bl := xaAirLFreshBlk("sgl_", st)
-		bt := xaAirLFreshBlk("sgt_", alTail(bl))
-		bok := xaAirLFreshBlk("sgok_", alTail(bt))
-		btr := xaAirLFreshBlk("sgtr_", alTail(bok))
-		st1 := func() any {
-			if alTruthy(isBoxed) {
-				return xaAirLEmitPlainVecGuardBr(v, alHead(bl), alHead(btr), alTail(btr))
-			} else {
-				kr := xaAirLEmit1(
-					"sgk",
-					"b1",
-					"h.is",
-					[]any{[]any{alSym("imm-kind"), kstr}, []any{alSym("var"), v}},
-					alTail(btr),
-				)
-				return xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), alHead(bl), alHead(btr)), alTail(kr))
-			}
-		}()
-		st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
-		vvr := xaAirLEmit1(
-			"sgv",
-			"val",
-			"h.refine",
-			[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", kstr}}},
-			st2,
-		)
-		rv := alHead(vvr)
-		st2b := alTail(vvr)
-		rawP := (!(alEq(alHead(gk), alSym("struct"))))
-		lck := func() any {
-			if alTruthy(rawP) {
-				hdr := xaAirLEmit1(
-					"sghd",
-					"i64",
-					"l.load",
-					[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), rv}, []any{alSym("imm-i"), -5}},
-					st2b,
-				)
-				szr := xaAirLEmit1(
-					"sgsz",
-					"i64",
-					"l.shr",
-					[]any{[]any{alSym("var"), alHead(hdr)}, []any{alSym("imm-i"), 8}},
-					alTail(hdr),
-				)
-				return xaAirLEmit1(
-					"sglk",
-					"b1",
-					"l.eq",
-					[]any{[]any{alSym("var"), alHead(szr)}, []any{alSym("imm-i"), alWrap((8 * alWrap((nf + 2))))}},
-					alTail(szr),
-				)
-			} else {
-				lnr := xaAirLEmit1(
-					"sgln",
-					"i64",
-					"l.load",
-					[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), rv}, []any{alSym("imm-i"), 3}},
-					st2b,
-				)
-				return xaAirLEmit1(
-					"sglk",
-					"b1",
-					"l.eq",
-					[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("imm-i"), alWrap((nf + 1))}},
-					alTail(lnr),
-				)
-			}
-		}()
-		st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), alHead(btr)), alTail(lck))
-		st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
-		t0r := xaAirLEmit1(
-			"sgt0",
-			"val",
-			"l.load",
-			[]any{
-				[]any{alSym("imm-type"), "val"},
-				[]any{alSym("var"), rv},
-				[]any{alSym("imm-i"), func() any { if alTruthy(rawP) { return 3 }; return 11 }()},
-			},
-			st4,
-		)
-		tgr := xaAirLQuoteEval(alSym(tsymStr), alTail(t0r))
-		tck := xaAirLEmit1(
-			"sgtk",
-			"b1",
-			"h.eq",
-			[]any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("var"), alHead(tgr)}},
-			alTail(tgr),
-		)
-		__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tck), alHead(bok), alHead(btr)), alTail(tck))
-		__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
-		__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
-		__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
-		return alCons(rv, __th_4)
+		return xaAirLEmitStructRetguard(v, gk, nil, nil, st)
 	} else if (pairp(gk) && alEq(alHead(gk), alSym("pvec"))) {
-		return xaAirLEmitPvecRetguard(v, st)
+		return xaAirLEmitPvecRetguard(v, nil, nil, st)
 	} else if (pairp(gk) && alEq(alHead(gk), alSym("tup"))) {
-		return xaAirLEmitTupRetguard(v, nth(1, gk), st)
+		return xaAirLEmitTupRetguard(v, nth(1, gk), nil, nil, st)
 	} else {
 		return alCons(v, st)
 	}
+}
+
+// True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member.
+func xaAirLGkOrP(gk any) any {
+	return (pairp(gk) && alEq(alHead(gk), alSym("or")))
+}
+
+// True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
+// `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
+func xaAirLGkHeadP(h any) any {
+	return (alEq(h, alSym("or")) ||
+		alEq(h, alSym("opt")) ||
+		alEq(h, alSym("pvec")) ||
+		alEq(h, alSym("tup")) ||
+		alEq(h, alSym("adt")) ||
+		alEq(h, alSym("struct")) ||
+		alEq(h, alSym("raw-f64-struct")) ||
+		alEq(h, alSym("raw-i64-struct")))
+}
+
+// Inner descriptor of a nullable guard descriptor, accepting the canonical `(list 'opt inner)` spelling and the
+// dotted `(cons 'opt inner)` one a normalized `(? T)` type carries.
+func xaAirLGkOptInner(gk any) any {
+	d := alTail(gk)
+	if (!pairp(d)) {
+		return d
+	} else if alTruthy(xaAirLGkHeadP(alHead(d))) {
+		return d
+	} else if (alTail(d) == nil) {
+		return alHead(d)
+	} else {
+		return d
+	}
+}
+
+// True for an AIR kind name `h.is` can test (exactly the names `xa-air-h2l-kind-spec` lowers); an unknown name
+// would lower to a constant-false test, so a guard naming one is elided instead of rejecting every value.
+func xaAirLKindTestableP(k any) any {
+	return (stringp(k) && (!(xaAirH2lKindSpec(k) == nil)))
+}
+
+// Emit an unconditional jump to `blk`, used when a guard descriptor carries no runtime check.
+func xaAirLEmitGuardJump(v any, blk any, st any) any {
+	return alCons(v, xaAirLCloseBlk(xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), blk, nil}}, nil, nil), st))
+}
+
+// Emit a scalar kind test on `v` branching to `bok` or `bfail` (the non-trapping `h.is` form of `h.check`).
+func xaAirLEmitKindTestBr(v any, k any, bok any, bfail any, st any) any {
+	if (xaAirLKindTestableP(k) == nil) {
+		return xaAirLEmitGuardJump(v, bok, st)
+	} else {
+		kr := xaAirLEmit1("mgk", "b1", "h.is", []any{[]any{alSym("imm-kind"), k}, []any{alSym("var"), v}}, st)
+		return alCons(v, xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(kr), bok, bfail), alTail(kr)))
+	}
+}
+
+// Emit a nullable guard test: `nil` short-circuits to `bok`, any other value must satisfy `inner`.
+func xaAirLEmitOptTestBr(v any, inner any, bok any, bfail any, st any) any {
+	knil := xaAirLEmit1("ogn", "b1", "h.null?", []any{[]any{alSym("var"), v}}, st)
+	bchk := xaAirLFreshBlk("ogc_", alTail(knil))
+	st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(knil), bok, alHead(bchk)), alTail(bchk))
+	return xaAirLEmitGuardTestBr(v, inner, bok, bfail, xaAirLOpenBlk(alHead(bchk), nil, nil, st1))
+}
+
+// Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
+// the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
+func xaAirLEmitGuardTestBr(v any, gk any, bok any, bfail any, st any) any {
+	if alEqual(gk, 1) {
+		return xaAirLEmitKindTestBr(v, "fix", bok, bfail, st)
+	} else if stringp(gk) {
+		return xaAirLEmitKindTestBr(v, gk, bok, bfail, st)
+	} else if (!pairp(gk)) {
+		return xaAirLEmitGuardJump(v, bok, st)
+	} else if alEq(alHead(gk), alSym("or")) {
+		return xaAirLEmitOrMembersBr(v, alTail(gk), bok, bfail, st)
+	} else if alEq(alHead(gk), alSym("opt")) {
+		return xaAirLEmitOptTestBr(v, xaAirLGkOptInner(gk), bok, bfail, st)
+	} else if alEq(alHead(gk), alSym("adt")) {
+		return xaAirLEmitAdtRetguard(v, nth(1, gk), nth(2, gk), bok, bfail, st)
+	} else if (alEq(alHead(gk), alSym("struct")) ||
+		alEq(alHead(gk), alSym("raw-f64-struct")) ||
+		alEq(alHead(gk), alSym("raw-i64-struct"))) {
+		return xaAirLEmitStructRetguard(v, gk, bok, bfail, st)
+	} else if alEq(alHead(gk), alSym("pvec")) {
+		return xaAirLEmitPvecRetguard(v, bok, bfail, st)
+	} else if alEq(alHead(gk), alSym("tup")) {
+		return xaAirLEmitTupRetguard(v, nth(1, gk), bok, bfail, st)
+	} else {
+		return xaAirLEmitGuardJump(v, bok, st)
+	}
+}
+
+// Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
+// the last member's failure falls through to `bfail`. An empty member list carries no check.
+func xaAirLEmitOrMembersBr(v any, ms any, bok any, bfail any, st any) any {
+	if (ms == nil) {
+		return xaAirLEmitGuardJump(v, bok, st)
+	} else if (alTail(ms) == nil) {
+		return xaAirLEmitGuardTestBr(v, alHead(ms), bok, bfail, st)
+	} else {
+		bn := xaAirLFreshBlk("orn_", st)
+		r := xaAirLEmitGuardTestBr(v, alHead(ms), bok, alHead(bn), alTail(bn))
+		return xaAirLEmitOrMembersBr(v, alTail(ms), bok, bfail, xaAirLOpenBlk(alHead(bn), nil, nil, alTail(r)))
+	}
+}
+
+// Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
+// The result keeps the unrefined value because each member proves a different kind on its own edge.
+func xaAirLEmitOrRetguard(v any, ms any, st any) any {
+	bok := xaAirLFreshBlk("orok_", st)
+	btr := xaAirLFreshBlk("ortr_", alTail(bok))
+	r := xaAirLEmitOrMembersBr(v, ms, alHead(bok), alHead(btr), alTail(btr))
+	__th_1 := alTail(r)
+	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
+	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
+	__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
+	return alCons(v, __th_4)
 }
 
 // Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`.
@@ -3905,7 +4071,7 @@ func xaAirLEmitOneRetguard(v any, gk any, st any) any {
 		bok := xaAirLFreshBlk("ogok_", alTail(bchk))
 		st1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(knil), alHead(bok), alHead(bchk)), alTail(bok))
 		st2 := xaAirLOpenBlk(alHead(bchk), nil, nil, st1)
-		ir := xaAirLEmitOneRetguardNonopt(v, nth(1, gk), st2)
+		ir := xaAirLEmitOneRetguardNonopt(v, xaAirLGkOptInner(gk), st2)
 		__th_1 := xaAirLCloseBlk(
 			xaAirMkTerm("jump", []any{[]any{alSym("blk-ref"), alHead(bok), nil}}, nil, nil),
 			alTail(ir),
@@ -3919,8 +4085,9 @@ func xaAirLEmitOneRetguard(v any, gk any, st any) any {
 
 // Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
 // 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
-// 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
-func xaAirLEmitPvecRetguard(v any, st any) any {
+// 32-slot `tail` vec, and `nil` or 32-slot `root` vec. `bok0`/`bfail` name the chain's blocks when this is
+// one member of a `(or ...)` union guard, and are nil for a standalone trapping guard.
+func xaAirLEmitPvecRetguard(v any, bok0 any, bfail any, st any) any {
 	bl := xaAirLFreshBlk("pvl_", st)
 	bt := xaAirLFreshBlk("pvt_", alTail(bl))
 	bc := xaAirLFreshBlk("pvc_", alTail(bt))
@@ -3934,9 +4101,11 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 	br := xaAirLFreshBlk("pvr_", alTail(btll))
 	brv := xaAirLFreshBlk("pvrv_", alTail(br))
 	brvl := xaAirLFreshBlk("pvrvl_", alTail(brv))
-	bok := xaAirLFreshBlk("pvok_", alTail(brvl))
-	btr := xaAirLFreshBlk("pvtr_", alTail(bok))
-	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), alHead(btr), alTail(btr))
+	okr := xaAirLGuardOkBlk("pvok_", bok0, alTail(brvl))
+	trr := xaAirLGuardFailBlk("pvtr_", bfail, alTail(okr))
+	bok := alHead(okr)
+	btr := alHead(trr)
+	st1 := xaAirLEmitPlainVecGuardBr(v, alHead(bl), btr, alTail(trr))
 	st2 := xaAirLOpenBlk(alHead(bl), nil, nil, st1)
 	lnr := xaAirLEmit1("pvln", "val", "h.vec.len", []any{[]any{alSym("var"), v}}, st2)
 	c5 := xaAirLEmitInt(5, alTail(lnr))
@@ -3947,7 +4116,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(lnr)}, []any{alSym("var"), alHead(c5)}},
 		alTail(c5),
 	)
-	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), alHead(btr)), alTail(lck))
+	st3 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(lck), alHead(bt), btr), alTail(lck))
 	st4 := xaAirLOpenBlk(alHead(bt), nil, nil, st3)
 	c0 := xaAirLEmitInt(0, st4)
 	t0r := xaAirLEmit1(
@@ -3965,7 +4134,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(t0r)}, []any{alSym("var"), alHead(tgr)}},
 		alTail(tgr),
 	)
-	st5 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tck), alHead(bc), alHead(btr)), alTail(tck))
+	st5 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tck), alHead(bc), btr), alTail(tck))
 	st6 := xaAirLOpenBlk(alHead(bc), nil, nil, st5)
 	c1 := xaAirLEmitInt(1, st6)
 	cntr := xaAirLEmit1(
@@ -3982,7 +4151,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(cntr)}},
 		alTail(cntr),
 	)
-	st7 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cfix), alHead(bcg), alHead(btr)), alTail(cfix))
+	st7 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cfix), alHead(bcg), btr), alTail(cfix))
 	st8 := xaAirLOpenBlk(alHead(bcg), nil, nil, st7)
 	z0 := xaAirLEmitInt(0, st8)
 	cge := xaAirLEmit1(
@@ -3992,7 +4161,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(cntr)}, []any{alSym("var"), alHead(z0)}},
 		alTail(z0),
 	)
-	st9 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cge), alHead(bs), alHead(btr)), alTail(cge))
+	st9 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(cge), alHead(bs), btr), alTail(cge))
 	st10 := xaAirLOpenBlk(alHead(bs), nil, nil, st9)
 	c2 := xaAirLEmitInt(2, st10)
 	shfr := xaAirLEmit1(
@@ -4009,7 +4178,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("imm-kind"), "fix"}, []any{alSym("var"), alHead(shfr)}},
 		alTail(shfr),
 	)
-	st11 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sfix), alHead(bsg), alHead(btr)), alTail(sfix))
+	st11 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sfix), alHead(bsg), btr), alTail(sfix))
 	st12 := xaAirLOpenBlk(alHead(bsg), nil, nil, st11)
 	k5 := xaAirLEmitInt(5, st12)
 	sge5 := xaAirLEmit1(
@@ -4019,7 +4188,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(shfr)}, []any{alSym("var"), alHead(k5)}},
 		alTail(k5),
 	)
-	st13 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sge5), alHead(bsl), alHead(btr)), alTail(sge5))
+	st13 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sge5), alHead(bsl), btr), alTail(sge5))
 	st14 := xaAirLOpenBlk(alHead(bsl), nil, nil, st13)
 	k60 := xaAirLEmitInt(60, st14)
 	sle60 := xaAirLEmit1(
@@ -4029,7 +4198,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(shfr)}, []any{alSym("var"), alHead(k60)}},
 		alTail(k60),
 	)
-	st15 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sle60), alHead(bsm), alHead(btr)), alTail(sle60))
+	st15 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(sle60), alHead(bsm), btr), alTail(sle60))
 	st16 := xaAirLOpenBlk(alHead(bsm), nil, nil, st15)
 	k60b := xaAirLEmitInt(60, st16)
 	seq60 := xaAirLEmit1(
@@ -4065,7 +4234,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(and1)}, []any{alSym("var"), alHead(k1)}},
 		alTail(and1),
 	)
-	st19 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(meq1), alHead(btl), alHead(btr)), alTail(meq1))
+	st19 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(meq1), alHead(btl), btr), alTail(meq1))
 	st20 := xaAirLOpenBlk(alHead(btl), nil, nil, st19)
 	c4 := xaAirLEmitInt(4, st20)
 	tlr := xaAirLEmit1(
@@ -4082,7 +4251,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), alHead(tlr)}},
 		alTail(tlr),
 	)
-	st21 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tlvec), alHead(btll), alHead(btr)), alTail(tlvec))
+	st21 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tlvec), alHead(btll), btr), alTail(tlvec))
 	st22 := xaAirLOpenBlk(alHead(btll), nil, nil, st21)
 	tlln := xaAirLEmit1("pvtll", "val", "h.vec.len", []any{[]any{alSym("var"), alHead(tlr)}}, st22)
 	k32a := xaAirLEmitInt(32, alTail(tlln))
@@ -4093,7 +4262,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(tlln)}, []any{alSym("var"), alHead(k32a)}},
 		alTail(k32a),
 	)
-	st23 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tllck), alHead(br), alHead(btr)), alTail(tllck))
+	st23 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(tllck), alHead(br), btr), alTail(tllck))
 	st24 := xaAirLOpenBlk(alHead(br), nil, nil, st23)
 	c3 := xaAirLEmitInt(3, st24)
 	rtr := xaAirLEmit1(
@@ -4104,7 +4273,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		alTail(c3),
 	)
 	rtnil := xaAirLEmit1("pvrn", "b1", "h.null?", []any{[]any{alSym("var"), alHead(rtr)}}, alTail(rtr))
-	st25 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtnil), alHead(bok), alHead(brv)), alTail(rtnil))
+	st25 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtnil), bok, alHead(brv)), alTail(rtnil))
 	st26 := xaAirLOpenBlk(alHead(brv), nil, nil, st25)
 	rtvec := xaAirLEmit1(
 		"pvrv",
@@ -4113,7 +4282,7 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("imm-kind"), "vec"}, []any{alSym("var"), alHead(rtr)}},
 		st26,
 	)
-	st27 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtvec), alHead(brvl), alHead(btr)), alTail(rtvec))
+	st27 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtvec), alHead(brvl), btr), alTail(rtvec))
 	st28 := xaAirLOpenBlk(alHead(brvl), nil, nil, st27)
 	rtln := xaAirLEmit1("pvrl", "val", "h.vec.len", []any{[]any{alSym("var"), alHead(rtr)}}, st28)
 	k32b := xaAirLEmitInt(32, alTail(rtln))
@@ -4124,11 +4293,9 @@ func xaAirLEmitPvecRetguard(v any, st any) any {
 		[]any{[]any{alSym("var"), alHead(rtln)}, []any{alSym("var"), alHead(k32b)}},
 		alTail(k32b),
 	)
-	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtlck), alHead(bok), alHead(btr)), alTail(rtlck))
-	__th_2 := xaAirLOpenBlk(alHead(btr), nil, []any{"cold"}, __th_1)
-	__th_3 := xaAirLCloseBlk(xaAirMkTerm("trap", []any{[]any{alSym("imm-sym"), "type"}}, nil, nil), __th_2)
-	__th_4 := xaAirLOpenBlk(alHead(bok), nil, nil, __th_3)
-	return alCons(v, __th_4)
+	__th_1 := xaAirLCloseBlk(xaAirLEmitBrPlain(alHead(rtlck), bok, btr), alTail(rtlck))
+	__th_2 := xaAirLFinishGuardBlks(bok, btr, bfail, __th_1)
+	return alCons(v, __th_2)
 }
 
 // Emit return type guards for each non-nil guard slot before a function returns.
@@ -4144,7 +4311,8 @@ func xaAirLApplyRetguardsLoop(rvars any, rguards any, st any, acc any) any {
 }
 
 // Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
-// `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+// `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
+// or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
 func xaAirLTailRetguardKind(st any) any {
 	rcnt := xaAirLStRetcnt(st)
 	rguards := xaAirLStRetguards(st)
@@ -9808,6 +9976,8 @@ func xaAirLEmitPlainVecP(v any, inTail any, wantMv any, rem any, st any) any {
 
 // Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
 // (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
+// The header and slot reads go through an `h.refine` justified by the kind test just branched on, so their negative
+// and positive offsets stay in bounds for `xa-air-verify-mod` even when `v` still carries a disjoint static kind.
 func xaAirLEmitRawStructP(v any, sub any, nf any, tagSym any, inTail any, wantMv any, rem any, st any) any {
 	kindStr := func() any { if (sub == 120) { return "raw-f64-struct" }; return "raw-i64-struct" }()
 	kr := xaAirLEmit1(
@@ -9831,15 +10001,12 @@ func xaAirLEmitRawStructP(v any, sub any, nf any, tagSym any, inTail any, wantMv
 		[]any{[]any{alSym("var"), v}, []any{alSym("imm-fact"), []any{"kind", kindStr}}},
 		st2,
 	)
+	sv := alHead(vvr)
 	hdr := xaAirLEmit1(
 		"rhd",
 		"i64",
 		"l.load",
-		[]any{
-			[]any{alSym("imm-type"), "i64"},
-			[]any{alSym("var"), alHead(vvr)},
-			[]any{alSym("imm-i"), -5},
-		},
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), -5}},
 		alTail(vvr),
 	)
 	szr := xaAirLEmit1(
@@ -9862,11 +10029,7 @@ func xaAirLEmitRawStructP(v any, sub any, nf any, tagSym any, inTail any, wantMv
 		"rt0_",
 		"val",
 		"l.load",
-		[]any{
-			[]any{alSym("imm-type"), "val"},
-			[]any{alSym("var"), alHead(vvr)},
-			[]any{alSym("imm-i"), 3},
-		},
+		[]any{[]any{alSym("imm-type"), "val"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), 3}},
 		st4,
 	)
 	tgr := xaAirLQuoteEval(tagSym, alTail(t0r))
@@ -10192,15 +10355,12 @@ func xaAirLCont(vres any, kstk any, st any) any {
 				[]any{[]any{alSym("var"), va}, []any{alSym("imm-fact"), []any{"kind", kindStr}}},
 				st2,
 			)
+			sv := alHead(vvr)
 			hdr := xaAirLEmit1(
 				"rhd",
 				"i64",
 				"l.load",
-				[]any{
-					[]any{alSym("imm-type"), "i64"},
-					[]any{alSym("var"), alHead(vvr)},
-					[]any{alSym("imm-i"), -5},
-				},
+				[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), -5}},
 				alTail(vvr),
 			)
 			szr := xaAirLEmit1(
@@ -10223,11 +10383,7 @@ func xaAirLCont(vres any, kstk any, st any) any {
 				"rt0_",
 				"val",
 				"l.load",
-				[]any{
-					[]any{alSym("imm-type"), "val"},
-					[]any{alSym("var"), alHead(vvr)},
-					[]any{alSym("imm-i"), 3},
-				},
+				[]any{[]any{alSym("imm-type"), "val"}, []any{alSym("var"), sv}, []any{alSym("imm-i"), 3}},
 				st4,
 			)
 			tgr := xaAirLQuoteEval(tagSym, alTail(t0r))
@@ -12302,12 +12458,96 @@ func xaAirLCmodStructGuardNonopt(varSym any, pt any, cmod any) any {
 	}
 }
 
-// Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
-// `tup:<N>`, or `opt:<inner>` value.
-func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
-	if (!stringp(pt)) {
+// True for a normalized union type `(cons 'or members)`: a value satisfying any member satisfies the union.
+func xaAirLTyOrP(pt any) any {
+	return (pairp(pt) && alEq(alHead(pt), alSym("or")))
+}
+
+// True for a normalized nullable type `(cons 'opt inner)`.
+func xaAirLTyOptP(pt any) any {
+	return (pairp(pt) && alEq(alHead(pt), alSym("opt")))
+}
+
+// Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
+// `(list 'opt inner)` one.
+func xaAirLTyOptInner(pt any) any {
+	d := alTail(pt)
+	if (!pairp(d)) {
+		return d
+	} else if (alEq(alHead(d), alSym("or")) || alEq(alHead(d), alSym("opt"))) {
+		return d
+	} else if (alTail(d) == nil) {
+		return alHead(d)
+	} else {
+		return d
+	}
+}
+
+// Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
+// `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
+// single `nil` short-circuit, so one guard chain covers the whole type.
+func xaAirLTyFlattenLoop(stk any, nullable any, acc any) any {
+	if (stk == nil) {
+		return alCons(nullable, reverse(acc))
+	} else if alTruthy(xaAirLTyOrP(alHead(stk))) {
+		ms := alTail(alHead(stk))
+		if alTruthy(xaAirProperListP(ms)) {
+			return xaAirLTyFlattenLoop(xaAppendFast(ms, alTail(stk)), nullable, acc)
+		} else {
+			return xaAirLTyFlattenLoop(alTail(stk), nullable, alCons(0, acc))
+		}
+	} else if alTruthy(xaAirLTyOptP(alHead(stk))) {
+		return xaAirLTyFlattenLoop(alCons(xaAirLTyOptInner(alHead(stk)), alTail(stk)), true, acc)
+	} else if (stringp(alHead(stk)) && (alLen(alHead(stk)) >= 5) && alEqual(alSub(alHead(stk), 0, 4), "opt:")) {
+		return xaAirLTyFlattenLoop(alCons(xaAirLStripOptPfx(alHead(stk)), alTail(stk)), true, acc)
+	} else {
+		return xaAirLTyFlattenLoop(alTail(stk), nullable, alCons(alHead(stk), acc))
+	}
+}
+
+// Flatten a normalized union or nullable type into `(nullable . member-types)`.
+func xaAirLTyFlatten(pt any) any {
+	return xaAirLTyFlattenLoop([]any{pt}, nil, nil)
+}
+
+// Source-level guard expression for one flattened union member: `1` is a fixnum, a primitive type its own
+// predicate (a `!T` unique annotation guards as its base type), and anything else its struct, ADT, `pvec` or
+// tuple shape check (nil when it has no guard).
+func xaAirLCmodMemberGuardExpr(varSym any, m any, cmod any) any {
+	if alEqual(m, 1) {
+		return []any{alSym("__xa_fixp"), varSym}
+	} else if (!stringp(m)) {
 		return nil
-	} else if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "opt:")) {
+	} else {
+		b := func() any { if ((alLen(m) > 1) && (alAt(m, 0) == 33)) { return alSub(m, 1, alLen(m)) }; return m }()
+		return alOr(
+			xaAirLCmodPrimGuardExpr(varSym, b),
+			func() any {
+				return xaAirLCmodStructGuardNonopt(varSym, b, cmod)
+			},
+		)
+	}
+}
+
+// Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
+// an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+func xaAirLCmodOrGuardLoop(varSym any, ms any, cmod any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		g := xaAirLCmodMemberGuardExpr(varSym, alHead(ms), cmod)
+		if (g == nil) {
+			return nil
+		} else {
+			return xaAirLCmodOrGuardLoop(varSym, alTail(ms), cmod, alCons(g, acc))
+		}
+	}
+}
+
+// Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
+// `tup:<N>`, `pvec`, struct or ADT).
+func xaAirLCmodStrGuardExpr(varSym any, pt any, cmod any) any {
+	if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "opt:")) {
 		inner := xaAirLStripOptPfx(pt)
 		ig := alOr(
 			xaAirLCmodPrimGuardExpr(varSym, inner),
@@ -12322,6 +12562,30 @@ func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
 		}
 	} else {
 		return xaAirLCmodStructGuardNonopt(varSym, pt, cmod)
+	}
+}
+
+// Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+// `tup:<N>`, `opt:<inner>`, `(or ...)` union, or `(opt ...)` nullable value.
+func xaAirLCmodStructGuardExpr(varSym any, pt any, cmod any) any {
+	if stringp(pt) {
+		return xaAirLCmodStrGuardExpr(varSym, pt, cmod)
+	} else if (alTruthy(xaAirLTyOrP(pt)) || alTruthy(xaAirLTyOptP(pt))) {
+		fl := xaAirLTyFlatten(pt)
+		gs := xaAirLCmodOrGuardLoop(varSym, alTail(fl), cmod, nil)
+		if (gs == nil) {
+			return nil
+		} else if (alHead(fl) == nil) {
+			if (alTail(gs) == nil) {
+				return alHead(gs)
+			} else {
+				return alCons(alSym("or"), gs)
+			}
+		} else {
+			return alCons(alSym("or"), alCons([]any{alSym("__xa_b_null"), varSym}, gs))
+		}
+	} else {
+		return nil
 	}
 }
 
@@ -12341,14 +12605,14 @@ func xaAirLCmodWrapRetGuard(body any, rtype any, cmod any) any {
 	}
 }
 
-// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
+// Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
 // runtime guard.
 func xaAirLCmodHasStructParamP(ptypes any, cmod any) any {
 	if (ptypes == nil) {
 		return nil
 	} else {
 		pt := alHead(ptypes)
-		if (stringp(pt) && (!(xaAirLCmodStructGuardExpr(alSym("p"), pt, cmod) == nil))) {
+		if (!(xaAirLCmodStructGuardExpr(alSym("p"), pt, cmod) == nil)) {
 			return true
 		} else {
 			return xaAirLCmodHasStructParamP(alTail(ptypes), cmod)
@@ -12613,9 +12877,54 @@ func xaAirLCmodStructRetGuardNonopt(pt any, cmod any) any {
 	}
 }
 
-// Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type.
+// Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
+// descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+func xaAirLCmodMemberRetGuard(m any, cmod any) any {
+	if alEqual(m, 1) {
+		return "fix"
+	} else if (!stringp(m)) {
+		return nil
+	} else {
+		return alOr(xaAirLCmodStructRetGuardNonopt(m, cmod), func() any { return xaAirLCmodGuardKindStr(m) })
+	}
+}
+
+// Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
+// unconstrained, so no guard may be emitted for it).
+func xaAirLCmodOrRetGuardLoop(ms any, cmod any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		d := xaAirLCmodMemberRetGuard(alHead(ms), cmod)
+		if (d == nil) {
+			return nil
+		} else {
+			return xaAirLCmodOrRetGuardLoop(alTail(ms), cmod, alCons(d, acc))
+		}
+	}
+}
+
+// Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, ADT,
+// `(or ...)` union, or `(opt ...)` nullable return type.
 func xaAirLCmodStructRetGuard(pt any, cmod any) any {
-	if (!stringp(pt)) {
+	if (alTruthy(xaAirLTyOrP(pt)) || alTruthy(xaAirLTyOptP(pt))) {
+		fl := xaAirLTyFlatten(pt)
+		ds := xaAirLCmodOrRetGuardLoop(alTail(fl), cmod, nil)
+		if (ds == nil) {
+			return nil
+		} else if (alHead(fl) == nil) {
+			if (alTail(ds) == nil) {
+				return alHead(ds)
+			} else {
+				return alCons(alSym("or"), ds)
+			}
+		} else {
+			return []any{
+				alSym("opt"),
+				func() any { if (alTail(ds) == nil) { return alHead(ds) }; return alCons(alSym("or"), ds) }(),
+			}
+		}
+	} else if (!stringp(pt)) {
 		return nil
 	} else if ((alLen(pt) >= 5) && alEqual(alSub(pt, 0, 4), "opt:")) {
 		inner := xaAirLStripOptPfx(pt)
@@ -12696,7 +13005,11 @@ func xaAirLCmodBuildDef(fname any, frec any, cmod any, ftypes any, fncaps any, t
 						return nil
 					} else if (alEqual(rtype, 1) && alTruthy(xaAirLCmodRawI64RefP(fname, obody1, cmod))) {
 						return nil
-					} else if ((alEqual(rtype, 0) || alEqual(rtype, "bool")) && alEqual(xaCmodDeclaredRetcnt(fname, cmod), 1)) {
+					} else if ((alEqual(rtype, 0) ||
+							alEqual(rtype, "bool") ||
+							alTruthy(xaAirLTyOrP(rtype)) ||
+							alTruthy(xaAirLTyOptP(rtype))) &&
+						alEqual(xaCmodDeclaredRetcnt(fname, cmod), 1)) {
 						return "any"
 					} else {
 						return xaAirLCmodTypeSymName(rtype, nil)
@@ -12953,10 +13266,14 @@ func xaAirLCwStBase(k any) any {
 	}
 }
 
-// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else `'none`.
+// Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
+// `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
+// caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
 func xaAirLCwDescKindNonopt(d any) any {
 	if stringp(d) {
 		return d
+	} else if alTruthy(xaAirLGkOrP(d)) {
+		return alSym("none")
 	} else if (pairp(d) &&
 		(alEq(alHead(d), alSym("raw-f64-struct")) ||
 			alEq(alHead(d), alSym("raw-i64-struct")) ||
@@ -12973,7 +13290,7 @@ func xaAirLCwDescKindNonopt(d any) any {
 // Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`.
 func xaAirLCwDescKind(d any) any {
 	if (pairp(d) && alEq(alHead(d), alSym("opt"))) {
-		ik := xaAirLCwDescKindNonopt(nth(1, d))
+		ik := xaAirLCwDescKindNonopt(xaAirLGkOptInner(d))
 		if (alEq(ik, alSym("none")) || alEqual(ik, "nil")) {
 			return alSym("none")
 		} else {
@@ -15818,7 +16135,8 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 
 // Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 // and resolve return arities.
-func xaAirLScanCmod(cmod any, topFn any, extSigs any) any {
+func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
+	cmod := xaRstlLowerCmod(cmod0)
 	tfn := func() any {
 		if (topFn == nil) {
 			return "xa_main"
@@ -16556,6 +16874,21 @@ func xaAirH2lInstKind(op any, args any, facts any, kindMap any, dataMap any) any
 	}
 }
 
+// True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so
+// collapsing the refinement into that input would strip the justification a guarded header or field read at a
+// negative offset needs to pass `xa-air-verify-mod` on the AIR-L module. Such a refinement is lowered as a
+// real AIR-L instruction (both backend kits emit it as a move) instead of being substituted away.
+func xaAirH2lRefineNarrowsP(args any, kindMap any) any {
+	if ((!pairp(args)) || (!pairp(alTail(args))) || (!(alEq(xaAirVOpTag(alHead(args)), alSym("var"))))) {
+		return nil
+	} else {
+		f1 := xaAirVOpArg1(nth(1, args))
+		rk := func() any { if (f1 == nil) { return nil }; return xaAirH2lExtractFactKind([]any{f1}) }()
+		pk := xaSbGetVal(xaAirVOpArg1(alHead(args)), kindMap)
+		return ((!(rk == nil)) && (!(pk == nil)) && (!(alEqual(rk, pk))))
+	}
+}
+
 // Seed the kind map from function and block parameter facts, in lowering order.
 // local
 func xaAirH2lSeedParams(ps any, kindMap any) any {
@@ -16632,7 +16965,11 @@ func xaAirH2lSeedInsts(insts any, i any, n any, b any, subst any, kindMap any, s
 			args := xaAirInstArgs(ins)
 			ns := func() any {
 				if (alEqual(op, "h.refine") && pairp(args) && alEq(xaAirVOpTag(alHead(args)), alSym("var"))) {
-					return alPut(subst, dnm, xaAirVOpArg1(alHead(args)))
+					if alTruthy(xaAirH2lRefineNarrowsP(args, kindMap)) {
+						return subst
+					} else {
+						return alPut(subst, dnm, xaAirVOpArg1(alHead(args)))
+					}
 				} else if (alEqual(op, "h.check") && pairp(alTail(args)) && alEq(xaAirVOpTag(nth(1, args)), alSym("var"))) {
 					return alPut(subst, dnm, xaAirVOpArg1(nth(1, args)))
 				} else {
@@ -17221,6 +17558,19 @@ func xaAirH2lKindSpec(k any) any {
 	}
 }
 
+// Refine a value on the edge where its 3-bit pointer tag was just proven to be 5, so the header read at `-5`
+// stays inside the window `xa-air-verify-mod` checks even when the value still carries a disjoint static kind
+// fact. A union member guard reaches exactly that: `(or f64 str)` tests the `f64` subtag on a value the
+// compiler already knows is a string. Non-variable operands carry no facts and pass through unchanged.
+func xaAirH2lRefineTag5(xOp any, st any) any {
+	if (!(alEq(xaAirVOpTag(xOp), alSym("var")))) {
+		return alCons(xOp, st)
+	} else {
+		rr := xaAirH2lEmitFresh("val", "h.refine", []any{xOp, []any{alSym("imm-fact"), []any{"tag", 5}}}, st)
+		return alCons([]any{alSym("var"), alHead(rr)}, alTail(rr))
+	}
+}
+
 // Emit a short-circuiting chain of `l.eq` branches checking an object's masked header subtag against one
 // or more valid subtag codes.
 func xaAirH2lEmitSubtagLoop(subv any, subtags any, jblk any, src any, st any) any {
@@ -17357,11 +17707,12 @@ func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 		jblk := alHead(brj)
 		st2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(isT5, hblk, nil, jblk, []any{isT5}, src), alTail(brj))
 		st3 := xaAirH2lOpenBlk(hblk, nil, nil, st2)
+		rfr := xaAirH2lRefineTag5(xOp, st3)
 		hr := xaAirH2lEmitFresh(
 			"i64",
 			"l.load",
-			[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), -5}},
-			st3,
+			[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
+			alTail(rfr),
 		)
 		sr := xaAirH2lEmitFresh(
 			"i64",
@@ -17405,11 +17756,12 @@ func xaAirH2lEmitIs(kind any, xOp any, dstOpt any, st any) any {
 			alTail(t5r),
 		)
 		st7 := xaAirH2lOpenBlk(hblk, nil, nil, st6)
+		rfr := xaAirH2lRefineTag5(xOp, st7)
 		hr := xaAirH2lEmitFresh(
 			"i64",
 			"l.load",
-			[]any{[]any{alSym("imm-type"), "i64"}, xOp, []any{alSym("imm-i"), -5}},
-			st7,
+			[]any{[]any{alSym("imm-type"), "i64"}, alHead(rfr), []any{alSym("imm-i"), -5}},
+			alTail(rfr),
 		)
 		sr := xaAirH2lEmitFresh(
 			"i64",
@@ -20994,7 +21346,14 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 		)
 	} else if alEqual(op, "h.refine") {
 		a0 := nth(0, args)
-		if alEq(xaAirVOpTag(a0), alSym("var")) {
+		if (alEq(xaAirVOpTag(a0), alSym("var")) &&
+			pairp(dsts) &&
+			(xaSbGetVal(alHead(alHead(dsts)), subst) == nil)) {
+			return xaAirH2lEmitInst(
+				func() any { if alEq(args, origArgs) { return ins }; return xaAirMkInst(dsts, op0, args, facts, src, attrs) }(),
+				st0,
+			)
+		} else if alEq(xaAirVOpTag(a0), alSym("var")) {
 			return st0
 		} else {
 			d0ty := func() any { if pairp(dsts) { return xaAirVDstType(alHead(dsts)) }; return nil }()

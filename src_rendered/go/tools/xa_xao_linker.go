@@ -1,11 +1,11 @@
-// [Alien pure view (go) | 690 fns, 0 structs | 193 effectful]
+// [Alien pure view (go) | 692 fns, 0 structs | 193 effectful]
 // effects: sys-exec=37, spawn=7, pmap=2
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -4445,7 +4445,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				}
 			} else if (hst == 4) {
 				if (depth == alWrap((bdepth + 2))) {
-					npc := func() any { if alTruthy(isSym) { return alWrap((pc + 1)) }; return pc }()
+					npc := func() any { if (alTruthy(isSym) && (!(alEqual(tok, "&rest")))) { return alWrap((pc + 1)) }; return pc }()
 					return xalScanLoop(s, e, n, depth, nil, 4, hkind, hname, npc, defuns, ldefuns, topOrd, nrefs, mstTr)
 				} else {
 					nmst := func() any {
@@ -7122,7 +7122,7 @@ func xalExecPatchJob(job []any) []any {
 
 // Actor worker loop receiving relocation patch jobs and returning tagged patched byte chunks until nil shutdown.
 // !caps: !actors
-func xalPatchWorkerLoop(parent AlPid) any {
+func xalPatchWorkerLoop(parent AlPid[any]) any {
 	cont := func() any {
 		__xar_msg := alRecv() // recv-match
 		if (__xar_msg == nil) {
@@ -7179,7 +7179,7 @@ func xalPatchSeqLoop(jobs XalVecList, pmap map[int64]any) (any, any) {
 
 // Spawn n actor workers for parallel relocation patching.
 // !caps: !actors
-func xalSpawnPatchWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
+func xalSpawnPatchWorkers(parent AlPid[any], n int64, acc []AlPid[any]) []AlPid[any] {
 	if (n <= 0) {
 		return acc
 	} else {
@@ -8034,7 +8034,7 @@ func xalLinkEmitElf64(st []any) (any, any) {
 
 // Send one initial job to each spawned actor worker and return remaining queued jobs plus active count.
 // !caps: !actors
-func xalDispatchInit[A any](pids []AlPid, jobs []A, pending int64) (any, any) {
+func xalDispatchInit[A any](pids []AlPid[any], jobs []A, pending int64) (any, any) {
 	if ((pids == nil) || (jobs == nil)) {
 		return jobs, pending
 	} else {
@@ -8097,7 +8097,7 @@ func xalHashBatchLoop(items []XalIntStrPair, acc XalVecList) []any {
 
 // Actor worker entrypoint that hashes a batch of source files and replies to the coordinator.
 // !caps: (!fs-ro !actors !try)
-func xalHashWorkerFn(parent AlPid, batch []XalIntStrPair) any {
+func xalHashWorkerFn(parent AlPid[any], batch []XalIntStrPair) any {
 	return send(parent, xalHashBatchLoop(batch, nil))
 }
 
@@ -8132,7 +8132,7 @@ func xalMakeNilVecLoop(n int64, acc [][]XalIntStrPair) [][]XalIntStrPair {
 
 // Spawn one content-hashing actor per populated bucket.
 // !caps: (!fs-ro !actors !try)
-func xalSpawnHashBatches(bvec [][]XalIntStrPair, i int64, nw int64, parent AlPid) any {
+func xalSpawnHashBatches(bvec [][]XalIntStrPair, i int64, nw int64, parent AlPid[any]) any {
 	if (i >= nw) {
 		return nil
 	} else {
@@ -8317,7 +8317,7 @@ func xalScanMatchingSource(job []any) any {
 
 // Actor worker loop receiving signature-scan jobs and replying with scanned summaries until nil shutdown.
 // !caps: (!fs-ro !actors !try)
-func xalScanWorkerLoop(parent AlPid) any {
+func xalScanWorkerLoop(parent AlPid[any]) any {
 	cont := func() any {
 		__xar_msg := alRecv() // recv-match
 		if (__xar_msg == nil) {
@@ -8388,7 +8388,7 @@ func xalRunScanSeq(misses any, acc any) any {
 
 // Spawn n actor workers for parallel Lisp signature scanning.
 // !caps: (!fs-ro !actors !try)
-func xalSpawnScanWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
+func xalSpawnScanWorkers(parent AlPid[any], n int64, acc []AlPid[any]) []AlPid[any] {
 	if (n <= 0) {
 		return acc
 	} else {
@@ -8951,7 +8951,7 @@ func xalExecCompileJob(job []any) any {
 
 // Actor worker loop executing compile/iface/mexp jobs under xa-try and reporting ok/err until nil shutdown.
 // !caps: (!io !fs !exec !actors !try)
-func xalCompWorkerLoop(parent AlPid) any {
+func xalCompWorkerLoop(parent AlPid[any]) any {
 	cont := func() any {
 		__xar_msg := alRecv() // recv-match
 		if (__xar_msg == nil) {
@@ -9040,7 +9040,7 @@ func xalRunCompileSeq(jobs XalVecList) any {
 
 // Spawn n actor workers for parallel XAO/interface/macro-expansion compilation.
 // !caps: (!io !fs !exec !actors !try)
-func xalSpawnCompWorkers(parent AlPid, n int64, acc []AlPid) []AlPid {
+func xalSpawnCompWorkers(parent AlPid[any], n int64, acc []AlPid[any]) []AlPid[any] {
 	if (n <= 0) {
 		return acc
 	} else {
@@ -9951,6 +9951,19 @@ func xalXifProperListP(xs any) bool {
 	}
 }
 
+// Count bound parameters in an XIF1 stub parameter list, excluding the `&rest` variadic marker.
+func xalXifParamCount(ps any, acc int64) int64 {
+	if (ps == nil) {
+		return acc
+	} else if (symbolp(alHead(ps)) &&
+		(!(alHead(ps) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(ps))), "&rest")) {
+		return xalXifParamCount(alTail(ps), acc)
+	} else {
+		return xalXifParamCount(alTail(ps), alWrap((acc + 1)))
+	}
+}
+
 // Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared name, with optional expected arity (`< 0` skips arity match).
 func xalXifValidStubArP(name string, ar int64, stub string) bool {
 	r := tryParseLisp(stub)
@@ -9994,7 +10007,7 @@ func xalXifValidStubArP(name string, ar int64, stub string) bool {
 																						xalXifProperListP(nth(2, f)),
 																						func() any {
 																							return alAnd(
-																								((ar < 0) || (xalListLen(nth(2, f)) == ar)),
+																								((ar < 0) || (xalXifParamCount(nth(2, f), 0) == ar)),
 																								func() any {
 																									return func() any {
 																										hdr := nth(1, f)
@@ -10330,6 +10343,9 @@ func xalXifPushTok(acc any, tok any) any {
 
 // Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
 // skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
+// A bare `&rest` parameter marker counts as interface, even with no typed parameter and no return type: the
+// marker is what tells a dependent unit to pack its call sites, so a unit that gains or loses one must
+// produce a different header key instead of being written off as interface-free.
 // Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
 // 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
 // 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
@@ -10590,6 +10606,7 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					return nil, true
 				}
 			} else if (mode == 6) {
+				ptok := stringDowncase(alSub(s, i, e))
 				return xalIfaceHdrLoop(
 					s,
 					e,
@@ -10597,8 +10614,8 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					depth,
 					bdepth,
 					6,
-					alOr(mayIf, func() any { return (c == 33) }),
-					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+					alOr(mayIf, func() any { return ((c == 33) || alEqual(ptok, "&rest")) }),
+					xalXifPushTok(acc, ptok),
 				)
 			} else if (mode == 7) {
 				if ((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) {
@@ -14008,7 +14025,7 @@ func xalBuildManifest(manifestPath string, outElf string, compilerBin string, ca
 
 // Dedicated background actor compiling _runtime.xao2 concurrently with macro expansion, signature scanning, and _stdlib.
 // !caps: (!io !fs !exec !actors !try)
-func xalRtCompileWorker(parent AlPid, job []any) any {
+func xalRtCompileWorker(parent AlPid[any], job []any) any {
 	err := xalExecCompileJob(job)
 	return send(parent, []any{alSym("rt-done"), self(), err})
 }
@@ -15166,7 +15183,77 @@ func xalRunSelfTestW8Fixes() any {
 	} else if ((e2 == nil) || (e4 == nil)) {
 		return "Self-test failed: xal-parse-cli did not reject --strict-types with --no-typecheck"
 	} else {
-		return nil
+		return xalRunSelfTestT9aTypes()
+	}
+}
+
+// Verify XIF1 stub validation/serialization, XSG8 arity scanning, and header-key invalidation for the Wave-T9A
+// surface types: typed &rest binders, typed actors (pid M), and closed unions (or T1 T2 ...).
+func xalRunSelfTestT9aTypes() any {
+	stubRest := "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 nil)"
+	stubBare := "(def bare-rest (a &rest xs) nil)"
+	stubPid := "(def ping ((p (pid Msg)) (x (or i64 str))) -> (pid Msg) nil)"
+	stubUnion := "(def pick ((x (? (or i64 str)))) -> (or i64 str (list i64)) nil)"
+	metaUnion := "(__xa_type_meta \"u\" 0 (or i64 str) nil)"
+	srcRest := "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))\n"
+	srcRest2 := "(def rest-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs) 1))\n"
+	srcRest3 := "(def rest-sum ((a i64) &rest (xs (list str))) -> i64 (+ a (len xs)))\n"
+	srcBare := "(def bare-rest (a &rest xs) (list a xs))\n"
+	srcBare2 := "(def bare-rest (a b) (list a b))\n"
+	srcUnion := "(def pick ((x (or i64 str))) -> (or i64 str) x)\n"
+	srcUnion2 := "(def pick ((x (or i64 sym))) -> (or i64 str) x)\n"
+	srcPid := "(def ping ((p (pid i64))) -> (pid i64) p)\n"
+	srcPid2 := "(def ping ((p (pid str))) -> (pid i64) p)\n"
+	xifTxt := alCat("XIF1\nT rest-sum ping pick\n", "M ", metaUnion, "\n", "S rest-sum 2 ", stubRest, "\n", "S ping 2 ", stubPid, "\n", "S pick 1 ", stubUnion, "\n")
+	dfRest := alAt(xalScanSigs(srcRest), 0)
+	dfBare := alAt(xalScanSigs(srcBare), 0)
+	dfPid := alAt(xalScanSigs(srcPid), 0)
+	dfUnion := alAt(xalScanSigs(srcUnion), 0)
+	rec, perr := xalXifParse(xifTxt)
+	if alTruthy(perr) {
+		return alCat("Self-test failed: T9A interface parse: ", perr)
+	} else if (!(alTruthy(xalXifValidStubP("rest-sum", stubRest)) &&
+		alTruthy(xalXifValidStubP("bare-rest", stubBare)) &&
+		alTruthy(xalXifValidStubP("ping", stubPid)) &&
+		alTruthy(xalXifValidStubP("pick", stubUnion)) &&
+		alTruthy(xalXifValidMetaP(metaUnion)))) {
+		return "Self-test failed: XIF1 rejected a T9A typed &rest / bare &rest / (pid M) / (or ...) stub"
+	} else if (!((xalListLen(alAt(rec, 2)) == 3) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 0), "rest-sum") &&
+		(alAt(alHead(alAt(rec, 2)), 1) == 2) &&
+		alEqual(alAt(alHead(alAt(rec, 2)), 2), stubRest))) {
+		return "Self-test failed: XIF1 did not round-trip the T9A typed &rest stub"
+	} else if (!(alMapGetOr(dfRest, "rest-sum", -1) == 2)) {
+		return "Self-test failed: XSG8 sig scan counted the &rest marker as a parameter"
+	} else if (!(alMapGetOr(dfBare, "bare-rest", -1) == 2)) {
+		return "Self-test failed: XSG8 sig scan miscounted a bare &rest parameter list"
+	} else if (!((alMapGetOr(dfPid, "ping", -1) == 1) && (alMapGetOr(dfUnion, "pick", -1) == 1))) {
+		return "Self-test failed: XSG8 sig scan miscounted (pid M) / (or ...) parameters"
+	} else {
+		kr1, mr1 := xalIfaceHeaderKey(srcRest, "r1")
+		kr2, mr2 := xalIfaceHeaderKey(srcRest2, "r2")
+		kr3, mr3 := xalIfaceHeaderKey(srcRest3, "r3")
+		kb1, mb1 := xalIfaceHeaderKey(srcBare, "b1")
+		kb2, mb2 := xalIfaceHeaderKey(srcBare2, "b2")
+		ku1, mu1 := xalIfaceHeaderKey(srcUnion, "u1")
+		ku2, mu2 := xalIfaceHeaderKey(srcUnion2, "u2")
+		kp1, mp1 := xalIfaceHeaderKey(srcPid, "p1")
+		kp2, mp2 := xalIfaceHeaderKey(srcPid2, "p2")
+		if (!(alTruthy(mr1) && alTruthy(mr2) && alEqual(kr1, kr2) && (!(alEqual(kr1, "r1"))))) {
+			return "Self-test failed: xal-iface-header-key changed on a typed &rest body-only edit"
+		} else if ((!alTruthy(mr3)) || alEqual(kr1, kr3)) {
+			return "Self-test failed: xal-iface-header-key missed &rest (list i64) -> (list str) change"
+		} else if (!alTruthy(mb1)) {
+			return "Self-test failed: xal-iface-header-key treated a bare &rest unit as interface-free"
+		} else if alEqual(kb1, kb2) {
+			return "Self-test failed: xal-iface-header-key missed bare (a &rest xs) -> (a b) change"
+		} else if ((!alTruthy(mu1)) || (!alTruthy(mu2)) || alEqual(ku1, ku2)) {
+			return "Self-test failed: xal-iface-header-key missed (or i64 str) -> (or i64 sym) change"
+		} else if ((!alTruthy(mp1)) || (!alTruthy(mp2)) || alEqual(kp1, kp2)) {
+			return "Self-test failed: xal-iface-header-key missed (pid i64) -> (pid str) change"
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -18412,16 +18499,31 @@ func xalStXifResolution(comp string) any {
 																																					true,
 																																				),
 																																				func() any {
-																																					return xalStXifBuild(
-																																						comp,
-																																						"untyped cross-unit multiple values",
-																																						[]any{
-																																							"(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
-																																							"(def fwd () (two)) (def spin-b (n) (spin-a n))",
-																																							"(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))",
+																																					return alOr(
+																																						xalStXifBuild(
+																																							comp,
+																																							"untyped cross-unit multiple values",
+																																							[]any{
+																																								"(def two () (values 1 2)) (def three (x) (if (> x 0) (values x (+ x 1) (+ x 2)) (values 0 0 0)))\n         (def spin-a (n) (if (= n 0) 'done (spin-b (- n 1))))",
+																																								"(def fwd () (two)) (def spin-b (n) (spin-a n))",
+																																								"(def main () (list (bind (x y) (two) (list x y)) (bind (x y) (fwd) (list x y)) (bind (a b c) (three 5) (list a b c))\n           (spin-a 1000000)))",
+																																							},
+																																							"((1 2) (1 2) (5 6 7) done)",
+																																							nil,
+																																						),
+																																						func() any {
+																																							return xalStXifBuild(
+																																								comp,
+																																								"cross-unit &rest packing (bare and typed, direct and apply)",
+																																								[]any{
+																																									"(def g (a &rest xs) (list a xs))\n         (def u1-sum ((a i64) &rest (xs (list i64))) -> i64 (+ a (len xs)))",
+																																									"(def fwd (q) (g q 20 30))",
+																																									"(def main () (list (g 10 20) (u1-sum 10 1 2 3) (fwd 10) (apply g 10 (list 1 2)) (g 10)))",
+																																								},
+																																								"((10 (20)) 13 (10 (20 30)) (10 (1 2)) (10 nil))",
+																																								nil,
+																																							)
 																																						},
-																																						"((1 2) (1 2) (5 6 7) done)",
-																																						nil,
 																																					)
 																																				},
 																																			)

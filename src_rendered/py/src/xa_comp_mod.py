@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 818 fns, 0 structs | 97 effectful]
+# [Alien pure view (python) | 826 fns, 0 structs | 97 effectful]
 # effects: sys-exec=2, xa-jit-call=3, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3536,10 +3536,12 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
-    mod1 = (
-        mod1a
-        if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
-        else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
+    mod1 = xa_rstl_lower_cmod(
+        (
+            mod1a
+            if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
+            else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
+        )
     )
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(mod1u, None)
@@ -3893,10 +3895,12 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, ifitems, ifm, privmap, mod0e)
-    mod1 = (
-        mod1a
-        if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
-        else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
+    mod1 = xa_rstl_lower_cmod(
+        (
+            mod1a
+            if (not (xa_sb_get("xa-std-proper-list-p", xa_cmod_xcmfuns(mod1a)) is None))
+            else xa_xao_seed_externs([cons("xa-std-proper-list-p", 1)], mod1a)
+        )
     )
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, None))
     mod1s0 = xa_shake_mod(mod1u, None)
@@ -4101,6 +4105,21 @@ def xa_xif_strip_params(ps, acc):
         p = head(ps)
         return xa_xif_strip_params(tail(ps), cons(([head(p), nth(1, p)] if (pairp(p) and pairp(tail(p))) else p), acc))
 
+# Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+# it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+def xa_xif_rest_marker_p(p):
+    return (symbolp(p) and (al_bool((not (p is None))) and al_equal(string_downcase(str(p)), "&rest")))
+
+# Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+# is counted once, as the definition itself binds it.
+def xa_xif_param_count(ps, n):
+    if (pairp(ps) is None):
+        return n
+    elif al_truthy(xa_xif_rest_marker_p(head(ps))):
+        return xa_xif_param_count(tail(ps), n)
+    else:
+        return xa_xif_param_count(tail(ps), (n + 1))
+
 # Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`.
 def xa_xif_params_typed_p(ps):
     if (pairp(ps) is None):
@@ -4111,6 +4130,11 @@ def xa_xif_params_typed_p(ps):
         return xa_xif_params_typed_p(tail(ps))
 
 # Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+# `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+# round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+# a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+# (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+# predicate, and only the predicate mentions `result`.
 def xa_xif_strip_ret_ref(rawret, fntpset):
     if (pairp(rawret) and
         al_truthy(xa_proper_list_p(rawret)) and
@@ -4126,8 +4150,11 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
                 al_equal(string_downcase(str(t0)), "fn") or
                 al_equal(string_downcase(str(t0)), "struct") or
                 al_equal(string_downcase(str(t0)), "?") or
+                al_equal(string_downcase(str(t0)), "or") or
                 al_equal(string_downcase(str(t0)), "tuple") or
                 al_equal(string_downcase(str(t0)), "future"))):
+            return rawret
+        elif al_truthy(xa_xif_union_type_arg_p(p0, ment_res)):
             return rawret
         elif (al_truthy(ment_res) or al_truthy(xa_ret_pred_head_p(p0))):
             return t0
@@ -4135,6 +4162,14 @@ def xa_xif_strip_ret_ref(rawret, fntpset):
             return rawret
     else:
         return rawret
+
+# True when the second item of a 2-element return spec is a closed union type argument rather than a
+# refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+def xa_xif_union_type_arg_p(p0, ment_res):
+    return (
+        al_bool((ment_res is None)) and
+        (pairp(p0) and (symbolp(head(p0)) and al_equal(string_downcase(str(head(p0))), "or")))
+    )
 
 # Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars.
 def xa_xif_hdr_tpset(ps, acc):
@@ -4267,8 +4302,10 @@ def xa_xif_body_mv_count(body):
     else:
         return xa_xif_body_mv_count_stk([e])
 
-# Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+# Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
 # without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+# A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+# has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
 def xa_xif_sig_line(f, stypes, isgen):
     hdr = nth(1, f)
     isgenfn = pairp(hdr)
@@ -4285,7 +4322,8 @@ def xa_xif_sig_line(f, stypes, isgen):
     if (al_truthy(isgen) or
         al_truthy(isgenfn) or
         al_truthy(hasret) or
-        al_truthy(xa_xif_params_typed_p(params))):
+        al_truthy(xa_xif_params_typed_p(params)) or
+        (xa_rest_marker_idx(params, 0) >= 0)):
         sp = xa_xif_strip_params(params, None)
         pts = xa_xif_param_raw_types(sp, None)
         rawtypes = (cons(rawret, pts) if al_truthy(hasret) else pts)
@@ -4302,7 +4340,7 @@ def xa_xif_sig_line(f, stypes, isgen):
             "S ",
             xa_xao_esc(fname),
             " ",
-            str(xa_list_len(params)),
+            str(xa_xif_param_count(params, 0)),
             (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
         )
     elif (mv_cnt > 1):
@@ -4312,7 +4350,7 @@ def xa_xif_sig_line(f, stypes, isgen):
             "S ",
             xa_xao_esc(fname),
             " ",
-            str(xa_list_len(params)),
+            str(xa_xif_param_count(params, 0)),
             (" " + xa_xif_esc_line(xa_std_format_sexp(stub)) + "\n")
         )
     else:
@@ -4756,10 +4794,28 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
         else xa_xif_record_gfn(sname, rawptypes, rawret, ret_ok, fntps, need_gen, mod4)
     )
     mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5)
+    ridx = xa_rest_marker_idx(rawparams, 0)
+    mod7 = (mod6 if (ridx < 0) else xa_xif_record_rest(name, ridx, mod6))
     if al_equal(sname, name):
-        return mod6
+        return mod7
     else:
-        return xa_scan_record_fneff(sname, fneff, fneffdecl, mod6)
+        mod8 = xa_scan_record_fneff(sname, fneff, fneffdecl, mod7)
+        if (ridx < 0):
+            return mod8
+        else:
+            return xa_xif_record_rest(sname, ridx, mod8)
+
+# Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+# the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+def xa_xif_record_rest(name, ridx, mod):
+    tt = xa_cmod_typtbl(mod)
+    ft = (None if (tt is None) else head(tt))
+    st = (None if (tt is None) else head(tail(tt)))
+    st1 = xa_sb_put((" ?rest:" + name), ridx, st)
+    return xa_cmod_set_typtbl(
+        mod,
+        [ft, xa_sb_put(" ?rest_ext", cons(name, xa_sb_get_val(" ?rest_ext", st1)), st1)]
+    )
 
 # Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table.
 def xa_xif_put_extft(name, ptypes, rtype, hastyp, mod):
@@ -9018,6 +9074,27 @@ def xa_xao_param_names_only(ps, acc):
         p = head(ps)
         return xa_xao_param_names_only(tail(ps), cons((head(p) if pairp(p) else p), acc))
 
+# Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+# value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+# (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+def xa_xao_param_args_only(ps, acc):
+    if (pairp(ps) is None):
+        return reverse(acc)
+    elif al_truthy(xa_xif_rest_marker_p(head(ps))):
+        return xa_xao_param_args_only(tail(ps), acc)
+    else:
+        p = head(ps)
+        return xa_xao_param_args_only(tail(ps), cons((head(p) if pairp(p) else p), acc))
+
+# Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+# list it received is spread back into the target's rest slot; a plain call would hand that list on as
+# one more extra argument and the variadic lowering would pack it a second time.
+def xa_xao_alias_call(msym, ps, pargs):
+    if (xa_rest_marker_idx(ps, 0) < 0):
+        return cons(msym, pargs)
+    else:
+        return cons(sym("apply"), cons(msym, pargs))
+
 # Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros.
 def xa_xao_collect_mg_pub_syms(syms, pub_raw, seen, extra_todo, aliases):
     if (syms is None):
@@ -9035,8 +9112,9 @@ def xa_xao_collect_mg_pub_syms(syms, pub_raw, seen, extra_todo, aliases):
                 huid = nth(0, info)
                 onm = nth(1, info)
                 ps = xa_xao_param_names_only(nth(2, info), None)
+                pargs = xa_xao_param_args_only(nth(2, info), None)
                 msym = nth(3, info)
-                fdef = [sym("def"), string_to_symbol(onm), ps, cons(msym, ps)]
+                fdef = [sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)]
                 aitem = [sym("xao-pre-alias"), huid, onm, fdef]
                 return xa_xao_collect_mg_pub_syms(tail(syms), pub_raw, xa_avl_put(nm, True, seen), cons(cons(None, string_downcase(str(msym))), extra_todo), cons(aitem, aliases))
 
@@ -9075,8 +9153,9 @@ def xa_xao_collect_mg_priv_syms(syms, muid, priv_raw, pub_raw, seen, priv_owners
             else:
                 onm = nth(1, info)
                 ps = xa_xao_param_names_only(nth(2, info), None)
+                pargs = xa_xao_param_args_only(nth(2, info), None)
                 msym = nth(3, info)
-                fdef = [sym("def"), string_to_symbol(onm), ps, cons(msym, ps)]
+                fdef = [sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)]
                 aitem = [sym("xao-pre-alias"), huid, onm, fdef]
                 return xa_xao_collect_mg_priv_syms(tail(syms), muid, priv_raw, pub_raw, xa_avl_put(nm, True, seen), xa_avl_put(nm, huid, priv_owners), cons(cons(None, string_downcase(str(msym))), extra_todo), cons(aitem, aliases))
 
@@ -9149,8 +9228,9 @@ def xa_xao_collect_pub_aliases(helpers, pub_raw, seen, acc):
                     info = tail(hit)
                     huid = nth(0, info)
                     ps = xa_xao_param_names_only(nth(2, info), None)
+                    pargs = xa_xao_param_args_only(nth(2, info), None)
                     msym = nth(3, info)
-                    fdef = [sym("def"), string_to_symbol(onm), ps, cons(msym, ps)]
+                    fdef = [sym("def"), string_to_symbol(onm), ps, xa_xao_alias_call(msym, ps, pargs)]
                     aitem = [sym("xao-pre-alias"), huid, onm, fdef]
                     return xa_xao_collect_pub_aliases(tail(helpers), pub_raw, xa_avl_put(onm, True, seen), cons(aitem, acc))
         else:
@@ -9639,6 +9719,27 @@ def xa_air_needed_hook_mask(forms, no_std_hooks_p, has_user_std):
     else:
         return xa_air_hook_mask_walk(forms, None, 0, (96 if al_truthy(no_std_hooks_p) else 117))
 
+# Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+# proper-list guard.
+def xa_air_has_apply_loop(stk):
+    if (stk is None):
+        return None
+    else:
+        e = head(stk)
+        rem = tail(stk)
+        if (symbolp(e) and al_equal(string_downcase(str(e)), "apply")):
+            return True
+        elif pairp(e):
+            return xa_air_has_apply_loop(cons(head(e), cons(tail(e), rem)))
+        else:
+            return xa_air_has_apply_loop(rem)
+
+# True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+# embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+# lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+def xa_air_rest_apply_plp_p(forms):
+    return (xa_air_has_apply_loop([forms]) if al_truthy(xa_rstl_has_rest_loop([forms])) else None)
+
 # Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking.
 def xa_air_std_roots(no_std_hooks_p, mask, tfn):
     r0 = (["xa-std-json-str"] if ((not (tfn is None)) and (al_len(tfn) > 0)) else None)
@@ -9805,21 +9906,28 @@ def xa_air_prep_cmod_core(forms, caps_str, shk, prof, pure, o2, contracts, trace
     uforms = (forms if al_truthy(pre_p) else xa_expand_user_macros_opts(forms, allow_stash))
     has_user_std = al_bool((not (xa_prep_user_std_defs(uforms, None) is None)))
     hmask = xa_air_needed_hook_mask(uforms, no_std_hooks_p, has_user_std)
+    needs_plp = xa_air_rest_apply_plp_p(uforms)
     need_embed = (
         True
         if (no_std_hooks_p is None)
         else (
             has_user_std
             if al_truthy(has_user_std)
-            else (al_bool((not (tfn is None))) or al_bool((not al_num_eq((hmask & 96), 0))))
+            else (
+                needs_plp
+                if al_truthy(needs_plp)
+                else (al_bool((not (tfn is None))) or al_bool((not al_num_eq((hmask & 96), 0))))
+            )
         )
     )
     pforms = xa_prep_forms_opts(uforms, need_embed, allow_stash)
-    std_roots = xa_air_std_roots(no_std_hooks_p, hmask, tfn)
+    std_roots0 = xa_air_std_roots(no_std_hooks_p, hmask, tfn)
+    std_roots = (cons("xa-std-proper-list-p", std_roots0) if al_truthy(needs_plp) else std_roots0)
     mod0a = xa_cmod_new()
     xcmo2 = ([o2, None, None, cflags] if (al_truthy(o2) or (not (cflags is None))) else None)
     mod0 = xa_cmod_upd(mod0a, _prof, prof, _pure, (True if al_truthy(pure) else True), _o2, xcmo2)
-    mod1 = xa_scan_top_loop_pre(pforms, mod0)
+    mod1r = xa_scan_top_loop_pre(pforms, mod0)
+    mod1 = xa_rstl_lower_cmod(mod1r)
     mod1u = xa_check_unique_mod(xa_check_fn_caps_mod(mod1, al_bool((shk is None))))
     mod1s = xa_air_shake_mod(mod1u, shk, std_roots, has_user_std)
     _dead = xa_air_check_dropped_user_fns(mod1u, mod1s)

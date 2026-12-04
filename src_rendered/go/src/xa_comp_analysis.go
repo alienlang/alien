@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2003 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2125 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1856,7 +1856,7 @@ func xaTypeUniqueBase(typ any) any {
 	}
 }
 
-// Recognizes built-in parameterized type constructors (`vec`, `list`, `pvec`, `map`, `pair`, `values`, `fn`, `struct`, `?`, `tuple`, `future`).
+// Recognizes built-in parameterized type constructors (`vec`, `list`, `pvec`, `map`, `pair`, `values`, `fn`, `struct`, `?`, `tuple`, `future`, `pid`, `or`).
 func xaBuiltinTypeCtorP(s any) any {
 	return (alEqual(s, "vec") ||
 		alEqual(s, "list") ||
@@ -1868,7 +1868,9 @@ func xaBuiltinTypeCtorP(s any) any {
 		alEqual(s, "struct") ||
 		alEqual(s, "?") ||
 		alEqual(s, "tuple") ||
-		alEqual(s, "future"))
+		alEqual(s, "future") ||
+		alEqual(s, "pid") ||
+		alEqual(s, "or"))
 }
 
 // Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
@@ -1914,6 +1916,7 @@ func xaBuiltinTypeNameP(s any) any {
 		"?",
 		"tuple",
 		"future",
+		"or",
 	)
 }
 
@@ -2310,6 +2313,7 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 					alEqual(s, "nil") ||
 					alEqual(s, "_") ||
 					alEqual(s, "?") ||
+					alEqual(s, "or") ||
 					alEqual(s, "tuple")) {
 					return nil
 				} else {
@@ -2388,8 +2392,22 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 					alEqual(s, "list") ||
 					alEqual(s, "pvec") ||
 					alEqual(s, "?") ||
-					alEqual(s, "future")) {
+					alEqual(s, "future") ||
+					alEqual(s, "pid")) {
 					if alEqual(argc, 1) {
+						return xaIsTypeExprLoop(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+							strict,
+						)
+					} else {
+						return nil
+					}
+				} else if alEqual(s, "or") {
+					if (argc >= 2) {
 						return xaIsTypeExprLoop(
 							xaPushTargsTag(reverse(args), true, rem),
 							stbl,
@@ -2495,6 +2513,8 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 			} else if alTruthy(xaBuiltinTypeNameP(s)) {
 				if alEqual(s, "?") {
 					panic("Type error: Type ? expects 1 type argument, got 0")
+				} else if alEqual(s, "or") {
+					panic("Type error: Type or expects at least 2 type arguments, got 0")
 				} else if alEqual(s, "tuple") {
 					panic("Type error: tuple expects at least 1 type argument")
 				} else if ((intarg == nil) && alEqual(s, "values")) {
@@ -2575,9 +2595,24 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					alEqual(hs, "list") ||
 					alEqual(hs, "pvec") ||
 					alEqual(hs, "?") ||
-					alEqual(hs, "future")) {
+					alEqual(hs, "future") ||
+					alEqual(hs, "pid")) {
 					if (!(alEqual(got, 1))) {
 						panic(alCat("Type error: Type ", alCat(hs, alCat(" expects 1 type argument, got ", alStr(got)))))
+					} else {
+						return xaNormTypeValidateCore(
+							xaPushTargsTag(reverse(args), true, rem),
+							stbl,
+							isstypes,
+							tpset,
+							allow_alltp,
+							partial,
+							pending,
+						)
+					}
+				} else if alEqual(hs, "or") {
+					if (got < 2) {
+						panic(alCat("Type error: Type or expects at least 2 type arguments, got ", alStr(got)))
 					} else {
 						return xaNormTypeValidateCore(
 							xaPushTargsTag(reverse(args), true, rem),
@@ -2712,10 +2747,104 @@ func xaNormOptTypeIn(inner any, stbl any, isstypes any, tpset any, allow_alltp a
 			return c
 		} else if stringp(c) {
 			return alCat("opt:", c)
+		} else if (pairp(c) && alEq(alHead(c), alSym("opt"))) {
+			return c
+		} else if alTruthy(xaNormOrDescP(c)) {
+			return alCons(alSym("opt"), c)
 		} else {
 			return 0
 		}
 	}
+}
+
+// Tests whether a normalized runtime type descriptor is the closed-union form `(or m1 m2 ...)`.
+func xaNormOrDescP(c any) any {
+	return (pairp(c) && alEq(alHead(c), alSym("or")))
+}
+
+// Tests whether a normalized runtime type descriptor carries no runtime information (`any`-like), so a
+// union containing it degrades to the unguarded `0` descriptor.
+func xaNormOrTrivialP(c any) any {
+	return (alEqual(c, 0) || alEqual(c, "any") || alEqual(c, "bool"))
+}
+
+// Tail-recursive membership test deduplicating normalized union members by structural equality.
+func xaNormDescMemberP(c any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), c) {
+		return true
+	} else {
+		return xaNormDescMemberP(c, alTail(xs))
+	}
+}
+
+// Prepends one normalized member to a union accumulator `(reversed-members . nullable-flag)`, flattening
+// nested `(or ...)` / `(opt ...)` descriptors, hoisting `"opt:<inner>"` nullability, and skipping duplicates.
+func xaNormOrAdd(c any, acc any) any {
+	if alTruthy(xaNormOrDescP(c)) {
+		return xaNormOrAddList(alTail(c), acc)
+	} else if (pairp(c) && alEq(alHead(c), alSym("opt"))) {
+		return xaNormOrAdd(alTail(c), alCons(alHead(acc), true))
+	} else if (stringp(c) && alTruthy(xaTypIsOptP(c))) {
+		return xaNormOrAdd(xaTypOptInner(c), alCons(alHead(acc), true))
+	} else if alTruthy(xaNormDescMemberP(c, alHead(acc))) {
+		return acc
+	} else {
+		return alCons(alCons(c, alHead(acc)), alTail(acc))
+	}
+}
+
+// Folds a member list into a deduplicated union accumulator.
+func xaNormOrAddList(ms any, acc any) any {
+	if (ms == nil) {
+		return acc
+	} else {
+		return xaNormOrAddList(alTail(ms), xaNormOrAdd(alHead(ms), acc))
+	}
+}
+
+// Finalizes normalized union members into a runtime descriptor, keeping the legacy `"opt:<inner>"` string
+// form for a single nullable member so existing guard emitters stay unchanged.
+func xaNormOrFin(rs any, optp any) any {
+	if (rs == nil) {
+		return 0
+	} else if ((alTail(rs) == nil) && (optp == nil)) {
+		return alHead(rs)
+	} else if (alTail(rs) == nil) {
+		m := alHead(rs)
+		if alEqual(m, 1) {
+			return "opt:i64"
+		} else if stringp(m) {
+			return alCat("opt:", m)
+		} else {
+			return alCons(alSym("opt"), m)
+		}
+	} else if alTruthy(optp) {
+		return alCons(alSym("opt"), alCons(alSym("or"), rs))
+	} else {
+		return alCons(alSym("or"), rs)
+	}
+}
+
+// Normalizes `(or T1 T2 ...)` to its runtime descriptor: `0` when any member is trivial (`any`/`bool`),
+// otherwise the deduplicated, nullability-hoisted `(or ...)` / `(opt or ...)` descriptor.
+func xaNormOrMembers(ms any, stbl any, isstypes any, tpset any, allow_alltp any, acc any) any {
+	if (ms == nil) {
+		return xaNormOrFin(reverse(alHead(acc)), alTail(acc))
+	} else {
+		c := xaNormTypeIn(alHead(ms), stbl, isstypes, tpset, allow_alltp)
+		if alTruthy(xaNormOrTrivialP(c)) {
+			return 0
+		} else {
+			return xaNormOrMembers(alTail(ms), stbl, isstypes, tpset, allow_alltp, xaNormOrAdd(c, acc))
+		}
+	}
+}
+
+// Normalizes a closed union type expression's member list to one runtime descriptor.
+func xaNormOrTypeIn(ms any, stbl any, isstypes any, tpset any, allow_alltp any) any {
+	return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, alCons(nil, nil))
 }
 
 // Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
@@ -2769,6 +2898,10 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 			return "fn"
 		} else if alEqual(hs, "future") {
 			return "future"
+		} else if alEqual(hs, "pid") {
+			return "pid"
+		} else if alEqual(hs, "or") {
+			return xaNormOrTypeIn(alTail(typ), stbl, isstypes, tpset, allow_alltp)
 		} else if alEqual(hs, "tuple") {
 			return alCat("tup:", alStr(xaListLen(alTail(typ))))
 		} else if alEqual(hs, "?") {
@@ -2826,7 +2959,7 @@ func xaNormSymType(s any) any {
 	}
 }
 
-// Formats an internal gradual-type tag (`0`, `1`, or string) back into a displayable name for error messages.
+// Formats an internal gradual-type tag (`0`, `1`, string, or `(or ...)` / `(opt ...)` descriptor) back into a displayable name for error messages.
 func xaTypName(typ any) any {
 	if alEqual(typ, 0) {
 		return "any"
@@ -2834,8 +2967,30 @@ func xaTypName(typ any) any {
 		return "i64"
 	} else if stringp(typ) {
 		return typ
+	} else if pairp(typ) {
+		return xaTypDescName(typ)
 	} else {
 		return "any"
+	}
+}
+
+// Formats a compound runtime type descriptor (`(or m ...)`, `(opt . inner)`) for diagnostics.
+func xaTypDescName(typ any) any {
+	if alEq(alHead(typ), alSym("or")) {
+		return alCat("(or", alCat(xaTypNameJoin(alTail(typ), ""), ")"))
+	} else if alEq(alHead(typ), alSym("opt")) {
+		return alCat("(? ", alCat(xaTypName(alTail(typ)), ")"))
+	} else {
+		return "any"
+	}
+}
+
+// Appends space-separated displayable names of every union member onto `acc`.
+func xaTypNameJoin(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaTypNameJoin(alTail(xs), alCat(acc, alCat(" ", xaTypName(alHead(xs)))))
 	}
 }
 
@@ -2881,11 +3036,38 @@ func xaTypCompatCoreP(t1 any, t2 any) any {
 	}
 }
 
+// Tests whether `nil` inhabits some member of a mono union descriptor (`nil`, `bool`, `list`, or a
+// nullable `opt:` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
+func xaTypNilOkSomeP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if (alEqual(alHead(ms), "nil") ||
+		alEqual(alHead(ms), "bool") ||
+		alEqual(alHead(ms), "list") ||
+		alTruthy(xaTypIsOptP(alHead(ms))) ||
+		(pairp(alHead(ms)) && alEq(alHead(alHead(ms)), alSym("opt")))) {
+		return true
+	} else {
+		return xaTypNilOkSomeP(alTail(ms))
+	}
+}
+
 // Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
+// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`. Closed-union
+// descriptors stay permissive here (one matching member suffices); `xa-gtyp-check-mod-lim` applies the precise rule.
 func xaTypCompatP(t1 any, t2 any) any {
 	if (alEqual(t1, 0) || alEqual(t2, 0)) {
 		return true
+	} else if (alEqual(t1, "nil") && alTruthy(xaNormOrDescP(t2))) {
+		return xaTypNilOkSomeP(alTail(t2))
+	} else if alTruthy(xaNormOrDescP(t2)) {
+		return xaTypCompatSomeP(alTail(t2), t1)
+	} else if alTruthy(xaNormOrDescP(t1)) {
+		return xaTypCompatSomeP(alTail(t1), t2)
+	} else if (pairp(t2) && alEq(alHead(t2), alSym("opt"))) {
+		return alOr(alEqual(t1, "nil"), func() any { return xaTypCompatP(t1, alTail(t2)) })
+	} else if (pairp(t1) && alEq(alHead(t1), alSym("opt"))) {
+		return xaTypCompatP(alTail(t1), t2)
 	} else if alEqual(t1, "nil") {
 		return alOr(
 			alEqual(t2, "nil"),
@@ -2909,6 +3091,17 @@ func xaTypCompatP(t1 any, t2 any) any {
 		)
 	} else {
 		return xaTypCompatCoreP(t1, t2)
+	}
+}
+
+// Tests whether any member of a union descriptor is mono-compatible with `tk`.
+func xaTypCompatSomeP(ms any, tk any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(xaTypCompatP(alHead(ms), tk)) {
+		return true
+	} else {
+		return xaTypCompatSomeP(alTail(ms), tk)
 	}
 }
 
@@ -3649,17 +3842,17 @@ func xaSplitDefunSig(rest any) any {
 	return []any{hasret, rawret, alHead(cr), nth(1, cr), nth(2, cr)}
 }
 
-// Tests whether a 2-element return spec's second item starts with a known refinement predicate head,
-// distinguishing `(list (= x 999))` refinements from invalid nested type arguments like `(vec (Bogus))`.
-func xaRetPredHeadP(p0 any) any {
+// Names a refinement predicate head (`(= result 1)`, `(and ...)`): the vocabulary that tells a refinement
+// apart from a nested type argument in a 2-element return spec.
+func xaRetPredHeadSymP(hd any) any {
 	return alAnd(
-		pairp(p0),
+		symbolp(hd),
 		func() any {
 			return alAnd(
-				symbolp(alHead(p0)),
+				(!(hd == nil)),
 				func() any {
 					return xaStrIn(
-						stringDowncase(alStr(alHead(p0))),
+						stringDowncase(alStr(hd)),
 						"=",
 						"<",
 						">",
@@ -3690,6 +3883,114 @@ func xaRetPredHeadP(p0 any) any {
 					)
 				},
 			)
+		},
+	)
+}
+
+// Tests whether one argument of an `(or ...)` form reads as a type rather than as a predicate call:
+// a bare symbol (`i64`), a builtin container application, or a capitalized user type.
+func xaRetOrTypeArgP(a any) any {
+	if symbolp(a) {
+		return true
+	} else if (pairp(a) == nil) {
+		return nil
+	} else if (symbolp(alHead(a)) == nil) {
+		return nil
+	} else if (alHead(a) == nil) {
+		return nil
+	} else if alTruthy(xaRetPredHeadSymP(alHead(a))) {
+		return nil
+	} else {
+		raw := alStr(alHead(a))
+		low := stringDowncase(raw)
+		c0 := func() any { if (alLen(raw) > 0) { return alAt(raw, 0) }; return 0 }()
+		return alOr(
+			xaStrIn(
+				low,
+				"list",
+				"vec",
+				"pvec",
+				"!vec",
+				"map",
+				"!map",
+				"pair",
+				"tuple",
+				"fn",
+				"?",
+				"or",
+				"pid",
+				"future",
+				"slice",
+				"i64-vec",
+				"f64-vec",
+				"f32-vec",
+				"i32-vec",
+				"u8-vec",
+				"!i64-vec",
+				"!f64-vec",
+				"!f32-vec",
+				"!i32-vec",
+				"!u8-vec",
+			),
+			func() any {
+				return ((c0 >= 65) && (c0 <= 90))
+			},
+		)
+	}
+}
+
+// Tests whether every argument of an `(or ...)` form reads as a type, so a closed union type argument
+// is never mistaken for a predicate disjunction.
+func xaRetOrTypeArgsP(as any) any {
+	if (as == nil) {
+		return true
+	} else if (pairp(as) == nil) {
+		return nil
+	} else if alTruthy(xaRetOrTypeArgP(alHead(as))) {
+		return xaRetOrTypeArgsP(alTail(as))
+	} else {
+		return nil
+	}
+}
+
+// Recognizes a closed union TYPE argument `(or T1 T2 ...)`, so the `or` refinement head never swallows
+// the element type of `-> (<container> (or ...))`.
+func xaRetOrTypeUnionP(p0 any) any {
+	return alAnd(
+		pairp(p0),
+		func() any {
+			return alAnd(
+				symbolp(alHead(p0)),
+				func() any {
+					return alAnd(
+						(!(alHead(p0) == nil)),
+						func() any {
+							return alAnd(
+								alEqual(stringDowncase(alStr(alHead(p0))), "or"),
+								func() any {
+									return alAnd(
+										xaProperListP(p0),
+										func() any {
+											return alAnd((xaListLen(alTail(p0)) >= 2), func() any { return xaRetOrTypeArgsP(alTail(p0)) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether a 2-element return spec's second item starts with a known refinement predicate head,
+// distinguishing `(list (= x 999))` refinements from nested type arguments like `(list (or i64 str))`.
+func xaRetPredHeadP(p0 any) any {
+	return alAnd(
+		pairp(p0),
+		func() any {
+			return alAnd(xaRetPredHeadSymP(alHead(p0)), func() any { return (xaRetOrTypeUnionP(p0) == nil) })
 		},
 	)
 }
@@ -3730,7 +4031,8 @@ func xaSplitRetRefinementTp(rawret any, stbl any, isstypes any, tpset any) any {
 					alEqual(ts, "vec") ||
 					alEqual(ts, "pvec") ||
 					alEqual(ts, "!vec") ||
-					alEqual(ts, "future")) {
+					alEqual(ts, "future") ||
+					alEqual(ts, "pid")) {
 					if (alTruthy(mentRes) || alTruthy(xaRetPredHeadP(p0))) {
 						return alCons(t0, p0)
 					} else {
@@ -9764,7 +10066,9 @@ func xaChkSymsOrExprs(xs any, allowLicm any, rem any) any {
 	}
 }
 
-// Checks whether a `defun` parameter list consists exclusively of symbols or 2-element `(name type)` pairs.
+// Checks whether a `defun` parameter list consists exclusively of symbols or `(name type ...)` specs
+// (an inline refinement spec `(x i64 (> x 0))` included), so parameter and `&rest` validation still runs
+// on a signature whose earlier parameters carry refinements.
 func xaChkParamListP(ps any) any {
 	if (ps == nil) {
 		return true
@@ -9774,7 +10078,7 @@ func xaChkParamListP(ps any) any {
 		p := alHead(ps)
 		if symbolp(p) {
 			return xaChkParamListP(alTail(ps))
-		} else if (pairp(p) && symbolp(alHead(p)) && pairp(alTail(p)) && (alTail(alTail(p)) == nil)) {
+		} else if (pairp(p) && symbolp(alHead(p)) && alTruthy(xaProperListP(p)) && pairp(alTail(p))) {
 			return xaChkParamListP(alTail(ps))
 		} else {
 			return nil
@@ -9782,7 +10086,88 @@ func xaChkParamListP(ps any) any {
 	}
 }
 
-// Validates parameter names and embedded type declarations in a `defun` signature against forbidden internal ops.
+// Recognizes the `&rest` variadic marker in a `defun`/`lambda` parameter list.
+func xaRestMarkerP(p any) any {
+	return (symbolp(p) && (!(p == nil)) && alEqual(stringDowncase(alStr(p)), "&rest"))
+}
+
+// Returns the 0-based position of the `&rest` marker in a parameter list (names or specs), or `-1`.
+func xaRestMarkerIdx(ps any, i any) any {
+	if (pairp(ps) == nil) {
+		return -1
+	} else if alTruthy(xaRestMarkerP(alHead(ps))) {
+		return i
+	} else {
+		return xaRestMarkerIdx(alTail(ps), (i + 1))
+	}
+}
+
+// Tests whether a raw `&rest` annotation denotes a list type (`list` or `(list T)`); a missing annotation
+// stays gradual and is accepted.
+func xaRestListTypeP(rawt any) any {
+	if (rawt == nil) {
+		return true
+	} else if symbolp(rawt) {
+		return alEqual(stringDowncase(alStr(rawt)), "list")
+	} else if (pairp(rawt) && symbolp(alHead(rawt))) {
+		return alEqual(stringDowncase(alStr(alHead(rawt))), "list")
+	} else {
+		return nil
+	}
+}
+
+// Validates a `&rest` annotation that has already been through type-alias expansion: a list type is
+// required and `!unique` is rejected.
+func xaChkRestType(rawt any) any {
+	if alTruthy(xaTypeIsUniqueP(rawt)) {
+		panic("Type error: &rest parameter cannot be unique")
+	} else if alTruthy(xaRestListTypeP(rawt)) {
+		return true
+	} else {
+		panic("Type error: &rest parameter annotation must be a list type")
+	}
+}
+
+// Validates the raw annotation of the rest parameter following a `&rest` marker, if any.
+func xaChkRestTailType(rest any) any {
+	if (pairp(rest) && pairp(alHead(rest)) && pairp(alTail(alHead(rest)))) {
+		return xaChkRestType(nth(1, alHead(rest)))
+	} else {
+		return true
+	}
+}
+
+// Validates the shape of a parameter list after `&rest`: exactly one rest parameter, bare or `(name T)`,
+// and never `!unique` (the list-type requirement is enforced after type-alias expansion).
+func xaChkRestTail(rest any) any {
+	if (pairp(rest) == nil) {
+		panic("Type error: &rest must be followed by a rest parameter")
+	} else if (!(alTail(rest) == nil)) {
+		panic("Type error: no parameters may follow &rest")
+	} else if symbolp(alHead(rest)) {
+		if alTruthy(xaChkBadBindP(alStr(alHead(rest)), nil)) {
+			panic(alCat("Forbidden internal compiler op in user code: ", alStr(alHead(rest))))
+		} else {
+			return true
+		}
+	} else if (pairp(alHead(rest)) &&
+		alTruthy(xaProperListP(alHead(rest))) &&
+		symbolp(alHead(alHead(rest))) &&
+		pairp(alTail(alHead(rest))) &&
+		(alTail(alTail(alHead(rest))) == nil)) {
+		if alTruthy(xaChkBadBindP(alStr(alHead(alHead(rest))), nil)) {
+			panic(alCat("Forbidden internal compiler op in user code: ", alStr(alHead(alHead(rest)))))
+		} else if alTruthy(xaTypeIsUniqueP(nth(1, alHead(rest)))) {
+			panic("Type error: &rest parameter cannot be unique")
+		} else {
+			return xaChkDeclLoop([]any{alHead(rest)})
+		}
+	} else {
+		panic("Type error: invalid &rest parameter specification")
+	}
+}
+
+// Validates typed `defun`/`lambda` parameter specs, rejecting internal compiler ops and malformed `&rest` tails.
 func xaChkTypedParams(ps any) any {
 	if (ps == nil) {
 		return true
@@ -9794,7 +10179,9 @@ func xaChkTypedParams(ps any) any {
 		}
 	} else {
 		p := alHead(ps)
-		if symbolp(p) {
+		if alTruthy(xaRestMarkerP(p)) {
+			return xaChkRestTail(alTail(ps))
+		} else if symbolp(p) {
 			if alTruthy(xaChkBadBindP(alStr(p), nil)) {
 				panic(alCat("Forbidden internal compiler op in user code: ", alStr(p)))
 			} else {
@@ -13837,7 +14224,8 @@ func xaMtpRetRefinedP(rawret any, env any, tpset any) any {
 				alEqual(ts, "vec") ||
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
-				alEqual(ts, "future")) &&
+				alEqual(ts, "future") ||
+				alEqual(ts, "pid")) &&
 			(mentRes == nil) &&
 			(xaRetPredHeadP(p0) == nil)) {
 			return nil
@@ -14973,7 +15361,8 @@ func xaModRwRetSig(rawret any, lex any, env any) any {
 							alEqual(ts, "vec") ||
 							alEqual(ts, "pvec") ||
 							alEqual(ts, "!vec") ||
-							alEqual(ts, "future")) &&
+							alEqual(ts, "future") ||
+							alEqual(ts, "pid")) &&
 						(mentRes == nil) &&
 						(xaRetPredHeadP(p0) == nil))) {
 					return xaModRwType(rawret, fntps, env)
@@ -17755,7 +18144,8 @@ func xaTaRwRet(rawret any, submap any, sdmap any, tamap any, tlim any) any {
 				alEqual(ts, "vec") ||
 				alEqual(ts, "pvec") ||
 				alEqual(ts, "!vec") ||
-				alEqual(ts, "future")) {
+				alEqual(ts, "future") ||
+				alEqual(ts, "pid")) {
 				if (alTruthy(mentRes) || alTruthy(xaRetPredHeadP(p0))) {
 					return []any{
 						xaTaRwType(t0, submap, sdmap, tamap, tlim),
@@ -19443,6 +19833,8 @@ func xaRawTypeHasParamLoop(stk any) any {
 				alEqual(hs, "values") ||
 				alEqual(hs, "?") ||
 				alEqual(hs, "tuple") ||
+				alEqual(hs, "pid") ||
+				alEqual(hs, "or") ||
 				alEqual(hs, "future")) {
 				return true
 			} else {
@@ -20157,6 +20549,9 @@ func xaParseTypedParamsTp(ps any, stypes any, tpset any, nacc any, tacc any, req
 					panic("Invalid parameter specification")
 				}
 			}
+		} else if alTruthy(xaRestMarkerP(p)) {
+			_rok := xaChkRestTailType(alTail(ps))
+			return xaParseTypedParamsTp(alTail(ps), stypes, tpset, nacc, tacc, reqacc, rawacc, hastyp)
 		} else {
 			return xaParseTypedParamsTp(
 				alTail(ps),
@@ -20181,6 +20576,29 @@ func xaScanRecordFntype(fname any, ptypes any, rtype any, hastyp any, mod any) a
 		return xaCmodSetTyptbl(mod, []any{xaSbPut(fname, alCons(ptypes, rtype), ft), st})
 	} else if ((!(ft == nil)) && (!(xaSbGet(fname, ft) == nil))) {
 		return xaCmodSetTyptbl(mod, []any{xaSbPut(fname, alCons(ptypes, 0), ft), st})
+	} else {
+		return mod
+	}
+}
+
+// Records the 0-based `&rest` marker position of a variadic function under `" ?rest:<name>"` and marks
+// `" ?has_gen"` so its raw signature is kept and the precise checker drives its call sites. A later
+// non-variadic redefinition of the same name clears the entry instead of leaving the stale one behind,
+// so the redefinition's call sites stop packing a rest list the new parameter list has no slot for.
+func xaScanRecordRest(fname any, rawps any, mod any) any {
+	ridx := xaRestMarkerIdx(rawps, 0)
+	tt := xaCmodTyptbl(mod)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	key := alCat(" ?rest:", fname)
+	if (ridx >= 0) {
+		__th_1 := st
+		__th_2 := xaSbPut(key, ridx, __th_1)
+		__th_3 := xaSbPut(" ?has_gen", true, __th_2)
+		__th_4 := []any{ft, __th_3}
+		return xaCmodSetTyptbl(mod, __th_4)
+	} else if alTruthy(xaSbHasP(key, st)) {
+		return xaCmodSetTyptbl(mod, []any{ft, alDel(st, key)})
 	} else {
 		return mod
 	}
@@ -20622,13 +21040,19 @@ func xaScanDefun(f any, isloc any, rem any, mod any) any {
 		},
 	)
 	body := func() any { if (alTruthy(xaCmodContractsP(mod)) && alTruthy(hascon) && (deferEns == nil)) { return xaWrapContractsMvUq(fname, reqs, enss, decs, realBody, 1, nil, runiq) }; return realBody }()
-	arity := xaListLen(params)
+	arity := func() any { if (xaRestMarkerIdx(params, 0) < 0) { return xaListLen(params) }; return -1 }()
 	v0 := alTail(alTail(alTail(mod)))
 	nlocs := xaScanDefunLocflag(fname, isloc, alAt(v0, 15))
 	mod0a := xaScanRecordFntype(fname, ptypes, rtype, hastyp, xaCmodWithV(mod, alPut(v0, 15, nlocs)))
 	mod0r := xaScanRecordRawI64Fn(fname, realBody, rtype, mod0a)
 	mod0g := xaScanRecordFneff(fname, fneffparams, fneffdecl, xaScanRecordFntparams(fname, fntparams, mod0r))
-	mod0b := xaScanRecordRawFntype(fname, rawptypes, rawret, alHead(sig), mod0g)
+	mod0b := xaScanRecordRawFntype(
+		fname,
+		rawptypes,
+		rawret,
+		alHead(sig),
+		xaScanRecordRest(fname, nth(2, f), mod0g),
+	)
 	mod0t := xaScanRecordDeclaredRetcnt(fname, alHead(sig), rawret, mod0b)
 	mod0p := xaScanRecordPendingContract(
 		fname,
@@ -22675,6 +23099,8 @@ func xaTypCondCatchAllP(test any, lex any, funs any) any {
 func xaTypNeverNilP(tp any) any {
 	if alEqual(tp, 1) {
 		return true
+	} else if alTruthy(xaNormOrDescP(tp)) {
+		return xaTypNeverNilAllP(alTail(tp))
 	} else if (stringp(tp) == nil) {
 		return nil
 	} else if (alTruthy(xaTypIsStructP(tp)) || alTruthy(xaTypIsTupP(tp))) {
@@ -22699,6 +23125,17 @@ func xaTypNeverNilP(tp any) any {
 			"i32-vec",
 			"u8-vec",
 		)
+	}
+}
+
+// Tests whether every member of a closed-union descriptor never holds `nil` at runtime.
+func xaTypNeverNilAllP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if alTruthy(xaTypNeverNilP(alHead(ms))) {
+		return xaTypNeverNilAllP(alTail(ms))
+	} else {
+		return nil
 	}
 }
 
@@ -23808,13 +24245,17 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				return "sym"
 			} else if (alEqual(argc, 1) && alEqual(hn, "number-to-string")) {
 				return 1
+			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "send")) {
+				return "pid"
 			} else if (alEqual(argc, 2) && alEqual(idx, 0) && alEqual(hn, "has")) {
 				return "map"
 			} else {
 				return 0
 			}
 		case 100, 103, 109:
-			if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "map-len", "map-keys"))) ||
+			if (alEqual(argc, 1) && alEqual(hn, "monitor")) {
+				return "pid"
+			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hn, "map-len", "map-keys"))) ||
 				(alEqual(argc, 2) &&
 					(alEqual(hn, "map-merge") ||
 						(alEqual(idx, 0) && alTruthy(xaStrIn(hn, "map-get", "get", "map-has", "map-del", "del"))))) ||
@@ -24017,11 +24458,11 @@ func xaTypChkPushAll0(exprs any, env any, stk any) any {
 // because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 func xaTypOptDeferP(ta any, exp any, stypes any) any {
 	return alAnd(
-		xaTypIsOptP(ta),
+		xaTypOptLikeP(ta),
 		func() any {
 			return alAnd(
 				alOr(
-					xaTypIsOptP(exp),
+					xaTypOptLikeP(exp),
 					func() any {
 						return (alEqual(exp, "nil") || alEqual(exp, "bool") || alEqual(exp, "list"))
 					},
@@ -24032,6 +24473,11 @@ func xaTypOptDeferP(ta any, exp any, stypes any) any {
 			)
 		},
 	)
+}
+
+// Recognizes both nullable runtime descriptor forms: the `"opt:<inner>"` string and the `(opt . inner)` pair.
+func xaTypOptLikeP(tp any) any {
+	return alOr(xaTypIsOptP(tp), func() any { return (pairp(tp) && alEq(alHead(tp), alSym("opt"))) })
 }
 
 // Verifies every call argument's inferred gradual type is compatible with the callee's declared parameter type.
@@ -24056,19 +24502,61 @@ func xaTypChkFnArgs(hn any, args any, ptypes any, env any, state any) any {
 // Tests whether a non-generic gradual type is statically known to be non-numeric (unwrapping `opt:` for coarse legacy checking).
 func xaTypNonNumP(ta0 any) any {
 	ta := func() any { if alTruthy(xaTypIsOptP(ta0)) { return xaTypOptInner(ta0) }; return ta0 }()
-	return ((!(alEqual(ta, 0))) &&
-		(!(alEqual(ta, 1))) &&
-		(!(alEqual(ta, "f64"))) &&
-		(!(alEqual(ta, "__err__"))))
+	if alTruthy(xaNormOrDescP(ta)) {
+		return xaTypNonNumAllP(alTail(ta))
+	} else if (pairp(ta) && alEq(alHead(ta), alSym("opt"))) {
+		return xaTypNonNumP(alTail(ta))
+	} else {
+		return ((!(alEqual(ta, 0))) &&
+			(!(alEqual(ta, 1))) &&
+			(!(alEqual(ta, "f64"))) &&
+			(!(alEqual(ta, "__err__"))))
+	}
+}
+
+// Tests whether EVERY member of a closed-union descriptor is non-numeric. The legacy mono pass stays
+// permissive on a union that still has a numeric member, because flow-sensitive narrowing
+// (`(if (numberp x) (+ x 1) 0)`) is proved by `xa-gtyp-check-mod-lim`, which rejects the un-narrowed call.
+func xaTypNonNumAllP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if (xaTypNonNumP(alHead(ms)) == nil) {
+		return nil
+	} else if (alTail(ms) == nil) {
+		return true
+	} else {
+		return xaTypNonNumAllP(alTail(ms))
+	}
 }
 
 func xaTypNonPairP(ta0 any) any {
 	ta := func() any { if alTruthy(xaTypIsOptP(ta0)) { return xaTypOptInner(ta0) }; return ta0 }()
-	return ((!(alEqual(ta, 0))) &&
-		(!(alEqual(ta, "__err__"))) &&
-		(!(alEqual(ta, "nil"))) &&
-		(!(alEqual(ta, "pair"))) &&
-		(!(alEqual(ta, "list"))))
+	if alTruthy(xaNormOrDescP(ta)) {
+		return xaTypNonPairAllP(alTail(ta))
+	} else if (pairp(ta) && alEq(alHead(ta), alSym("opt"))) {
+		return xaTypNonPairP(alTail(ta))
+	} else {
+		return ((!(alEqual(ta, 0))) &&
+			(!(alEqual(ta, "__err__"))) &&
+			(!(alEqual(ta, "nil"))) &&
+			(!(alEqual(ta, "pair"))) &&
+			(!(alEqual(ta, "list"))))
+	}
+}
+
+// Tests whether EVERY member of a closed-union descriptor is a non-pair type. The legacy mono pass stays
+// permissive on a union that still has a pair/list member; `xa-gtyp-check-mod-lim` rejects the
+// un-narrowed `car` / `cdr` call and accepts the `pairp`-narrowed one.
+func xaTypNonPairAllP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if (xaTypNonPairP(alHead(ms)) == nil) {
+		return nil
+	} else if (alTail(ms) == nil) {
+		return true
+	} else {
+		return xaTypNonPairAllP(alTail(ms))
+	}
 }
 
 // Strips one or more leading `"opt:"` prefixes from a mono-pass type string, mapping `"i64"` back to `1`.
@@ -24225,7 +24713,8 @@ func xaTypChkCall(hn any, args any, expr any, env any, exp any, rem any, state a
 			fhit := xaSbGetVal(hn, nth(1, state))
 			if (!(fhit == nil)) {
 				ptypes := alHead(fhit)
-				if alEqual(xaListLen(args), xaListLen(ptypes)) {
+				if (alEqual(xaListLen(args), xaListLen(ptypes)) &&
+					(xaSbGet(alCat(" ?rest:", hn), nth(2, state)) == nil)) {
 					return xaTypChkFnArgs(hn, args, ptypes, env, state)
 				} else {
 					return true
@@ -24459,6 +24948,10 @@ func xaGtypNormBase(t0 any) any {
 		} else {
 			return t0
 		}
+	} else if alTruthy(xaNormOrDescP(t0)) {
+		return xaGtypMkOr(xaGtypNormList(alTail(t0), nil))
+	} else if (pairp(t0) && alEq(alHead(t0), alSym("opt")) && alTruthy(xaNormOrDescP(alTail(t0)))) {
+		return xaGtypMkOpt(xaGtypMkOr(xaGtypNormList(alTail(alTail(t0)), nil)))
 	} else {
 		return nil
 	}
@@ -24495,6 +24988,197 @@ func xaGtypMkOptK(t0 any, inf any) any {
 // Constructs an explicit normalized nullable generic type `("?" t0)`.
 func xaGtypMkOpt(t0 any) any {
 	return xaGtypMkOptK(t0, nil)
+}
+
+// Tail-recursive structural membership test deduplicating closed-union members.
+func xaGtypOrMemberP(m any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), m) {
+		return true
+	} else {
+		return xaGtypOrMemberP(m, alTail(xs))
+	}
+}
+
+// Adds one member to a closed-union accumulator `(reversed-members . nullable-flag)`, flattening nested
+// `("or" ...)`, extracting `"nil"` / `("?" T)` nullability, dropping bottom and duplicates; a gradual `any`
+// member poisons the whole union, recorded as the `'any` accumulator.
+func xaGtypOrAdd(m any, acc any) any {
+	if alEq(acc, alSym("any")) {
+		return acc
+	} else if (m == nil) {
+		return alSym("any")
+	} else if alEqual(m, "__err__") {
+		return acc
+	} else if alEqual(m, "nil") {
+		return alCons(alHead(acc), true)
+	} else if (pairp(m) && alEqual(alHead(m), "?")) {
+		return xaGtypOrAdd(nth(1, m), alCons(alHead(acc), true))
+	} else if (pairp(m) && alEqual(alHead(m), "or")) {
+		return xaGtypOrAddList(nth(1, m), acc)
+	} else if alTruthy(xaGtypOrMemberP(m, alHead(acc))) {
+		return acc
+	} else {
+		return alCons(alCons(m, alHead(acc)), alTail(acc))
+	}
+}
+
+// Folds a member list into a closed-union accumulator.
+func xaGtypOrAddList(ms any, acc any) any {
+	if (ms == nil) {
+		return acc
+	} else {
+		return xaGtypOrAddList(alTail(ms), xaGtypOrAdd(alHead(ms), acc))
+	}
+}
+
+// Finalizes canonicalized union members into `T`, `("or" ms)`, or their nullable `("?" ...)` wrapper.
+func xaGtypMkOrFin(rs any, optp any) any {
+	if (rs == nil) {
+		if alTruthy(optp) {
+			return "nil"
+		} else {
+			return nil
+		}
+	} else if (alTail(rs) == nil) {
+		if alTruthy(optp) {
+			return xaGtypMkOpt(alHead(rs))
+		} else {
+			return alHead(rs)
+		}
+	} else {
+		u := []any{"or", rs}
+		if alTruthy(optp) {
+			return xaGtypMkOpt(u)
+		} else {
+			return u
+		}
+	}
+}
+
+// Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
+// runs for union subtyping.
+func xaGtypOrLim() any {
+	return 32
+}
+
+// Constructs the canonical closed-union type of `ms`: flattened, deduplicated, `any`-absorbing, with
+// `"nil"` members hoisted into a surrounding `("?" ...)`.
+func xaGtypMkOr(ms any) any {
+	acc := xaGtypOrAddList(ms, alCons(nil, nil))
+	if alEq(acc, alSym("any")) {
+		return nil
+	} else {
+		rs := reverse(alHead(acc))
+		if (xaListLen(rs) > xaGtypOrLim()) {
+			panic("Type error: closed union exceeds the member type budget")
+		} else {
+			return xaGtypMkOrFin(rs, alTail(acc))
+		}
+	}
+}
+
+// Tests whether `nil` is a value of some member of a closed union (`"nil"`, `"bool"`, a `list` of any
+// shape, or a nullable `(? T)` member), so `nil` may flow into `(or (list i64) str)` and `(or bool i64)`.
+func xaGtypOrNilOkP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if (alEqual(alHead(ms), "nil") ||
+		alEqual(alHead(ms), "bool") ||
+		alEqual(alHead(ms), "list") ||
+		(pairp(alHead(ms)) && alEqual(alHead(alHead(ms)), "?")) ||
+		(pairp(alHead(ms)) &&
+			(alEqual(alHead(alHead(ms)), "g") || alEqual(alHead(alHead(ms)), "h")) &&
+			alEqual(nth(1, alHead(ms)), "list"))) {
+		return true
+	} else {
+		return xaGtypOrNilOkP(alTail(ms))
+	}
+}
+
+// Tests whether any member of a closed union is statically known not to be a vector-like value, so an
+// un-narrowed union never reaches `vec-ref` / `vec-set`.
+func xaGtypOrNonVecP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		k := xaGtypMemberKind(alHead(ms))
+		return ((!(k == nil)) && (xaStrIn(k, "vec", "tuple", "struct") == nil))
+	}()) {
+		return true
+	} else {
+		return xaGtypOrNonVecP(alTail(ms))
+	}
+}
+
+// Tests whether a dereferenced type term carries no length or index at all (`pid`, `future`, a function
+// value), so `len` / `vec-len` / `at` never silently report `i64` for a value that traps at runtime.
+func xaGtypNoLenP(t0 any) any {
+	return alOr(
+		alEqual(t0, "pid"),
+		func() any {
+			return alOr(
+				alEqual(t0, "future"),
+				func() any {
+					return alOr(
+						(pairp(t0) && alEqual(alHead(t0), "fn")),
+						func() any {
+							return alAnd(
+								pairp(t0),
+								func() any {
+									return alAnd(
+										(alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")),
+										func() any {
+											return xaStrIn(nth(1, t0), "pid", "future")
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Tests whether any member of a closed union carries no length or index, so an un-narrowed union never
+// reaches `len` / `at`.
+func xaGtypOrNonLenP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		k := xaGtypMemberKind(alHead(ms))
+		return ((!(k == nil)) &&
+			(xaStrIn(
+				k,
+				"str",
+				"vec",
+				"tuple",
+				"struct",
+				"map",
+				"pvec",
+				"list",
+				"pair",
+				"slice",
+				"i64-vec",
+				"f64-vec",
+				"f32-vec",
+				"i32-vec",
+				"u8-vec",
+				"nil",
+			) == nil))
+	}()) {
+		return true
+	} else {
+		return xaGtypOrNonLenP(alTail(ms))
+	}
+}
+
+// Recognizes the canonical closed-union generic type term `("or" (m1 m2 ...))`.
+func xaGtypOrP(tp any) any {
+	return (pairp(tp) && alEqual(alHead(tp), "or") && pairp(nth(1, tp)))
 }
 
 // Constructs a 3-elem `("fn" ps r)` when effect is unconstrained (`nil`) or a 4-elem `("fn" ps r eff)` otherwise.
@@ -24606,12 +25290,22 @@ func xaGtypRawEval(rawt any, tmap any, st0 any, kstk any) any {
 			alEqual(hs, "map") ||
 			alEqual(hs, "pair") ||
 			alEqual(hs, "tuple") ||
+			alEqual(hs, "pid") ||
 			alEqual(hs, "future")) {
 			args := alTail(rawt)
 			if (args == nil) {
 				return xaGtypRawCont(hs, tmap, st0, kstk)
 			} else {
 				return xaGtypRawEval(alHead(args), tmap, st0, alCons([]any{0, hs, nil, alTail(args)}, kstk))
+			}
+		} else if alEqual(hs, "or") {
+			args := alTail(rawt)
+			if (args == nil) {
+				return xaGtypRawCont(nil, tmap, st0, kstk)
+			} else if (alTail(args) == nil) {
+				return xaGtypRawEval(alHead(args), tmap, st0, kstk)
+			} else {
+				return xaGtypRawEval(alHead(args), tmap, st0, alCons([]any{5, nil, alTail(args)}, kstk))
 			}
 		} else if alEqual(hs, "?") {
 			if pairp(alTail(rawt)) {
@@ -24696,6 +25390,14 @@ func xaGtypRawCont(val any, tmap any, st0 any, kstk any) any {
 				return xaGtypRawCont([]any{"values", reverse(ndone), true}, tmap, st0, rem)
 			} else {
 				return xaGtypRawEval(alHead(todo), tmap, st0, alCons([]any{3, ndone, alTail(todo)}, rem))
+			}
+		} else if alEqual(kind, 5) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypRawCont(xaGtypMkOr(reverse(ndone)), tmap, st0, rem)
+			} else {
+				return xaGtypRawEval(alHead(todo), tmap, st0, alCons([]any{5, ndone, alTail(todo)}, rem))
 			}
 		} else {
 			return xaGtypRawCont(xaGtypMkOpt(val), tmap, st0, rem)
@@ -24876,6 +25578,8 @@ func xaGtypSizeN(stk any, subst any, n any, lim any) any {
 			)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
 			return xaGtypSizeN(xaRevPrepend(nth(1, t0), rem), subst, (n + 1), lim)
+		} else if alTruthy(xaGtypOrP(t0)) {
+			return xaGtypSizeN(xaRevPrepend(nth(1, t0), rem), subst, (n + 1), lim)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			return xaGtypSizeN(alCons(nth(1, t0), rem), subst, (n + 1), lim)
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
@@ -24954,6 +25658,9 @@ func xaGtypResolveEv(tp any, subst any, kstk any, n any) any {
 		ts := nth(1, d)
 		expl := xaNthSafe(2, d)
 		return xaGtypResolveEv(alHead(ts), subst, alCons([]any{5, nil, alTail(ts), expl}, kstk), (n + 1))
+	} else if alTruthy(xaGtypOrP(d)) {
+		ms := nth(1, d)
+		return xaGtypResolveEv(alHead(ms), subst, alCons([]any{9, nil, alTail(ms)}, kstk), (n + 1))
 	} else if (pairp(d) && alEqual(alHead(d), "?")) {
 		return xaGtypResolveEv(nth(1, d), subst, alCons([]any{6, xaNthSafe(2, d)}, kstk), (n + 1))
 	} else if (pairp(d) && alEqual(alHead(d), "fn")) {
@@ -25059,6 +25766,14 @@ func xaGtypResolveCont(val any, subst any, kstk any, n any) any {
 					n,
 				)
 			}
+		} else if alEqual(kind, 9) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypResolveCont(xaGtypMkOr(reverse(ndone)), subst, rem, n)
+			} else {
+				return xaGtypResolveEv(alHead(todo), subst, alCons([]any{9, ndone, alTail(todo)}, rem), n)
+			}
 		} else {
 			ndone := alCons(val, nth(2, fr))
 			todo := nth(3, fr)
@@ -25113,6 +25828,9 @@ func xaGtypFmtEvalN(tp any, subst any, kstk any, n any) any {
 			} else {
 				return xaGtypFmtContN("(values)", subst, kstk, n1)
 			}
+		} else if alTruthy(xaGtypOrP(d)) {
+			ms := nth(1, d)
+			return xaGtypFmtEvalN(alHead(ms), subst, alCons([]any{0, "or", "", alTail(ms)}, kstk), n1)
 		} else if (pairp(d) && alEqual(alHead(d), "?")) {
 			return xaGtypFmtEvalN(nth(1, d), subst, alCons([]any{5}, kstk), n1)
 		} else if (pairp(d) &&
@@ -25231,6 +25949,8 @@ func xaGtypOccursN(uid any, stk any, subst any, n any) any {
 			)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
 			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1)
+		} else if alTruthy(xaGtypOrP(t0)) {
+			return xaGtypOccursN(uid, xaRevPrepend(nth(1, t0), rem), subst, n1)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			return xaGtypOccursN(uid, alCons(nth(1, t0), rem), subst, n1)
 		} else if (pairp(t0) && alEqual(alHead(t0), "fn")) {
@@ -25270,6 +25990,8 @@ func xaGtypGradualCompatP(g any, s string) bool {
 		return alEqual(s, "pvec")
 	} else if alEqual(c, "future") {
 		return alEqual(s, "future")
+	} else if alEqual(c, "pid") {
+		return alEqual(s, "pid")
 	} else {
 		return nil
 	}
@@ -25384,6 +26106,8 @@ func xaGtypHasVecTpP(stk any) any {
 			return xaGtypHasVecTpP(func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }())
 		} else if alEqual(alHead(t0), "values") {
 			return xaGtypHasVecTpP(xaRevPrepend(nth(1, t0), rem))
+		} else if alEqual(alHead(t0), "or") {
+			return xaGtypHasVecTpP(xaRevPrepend(nth(1, t0), rem))
 		} else if alEqual(alHead(t0), "?") {
 			return xaGtypHasVecTpP(alCons(nth(1, t0), rem))
 		} else if alEqual(alHead(t0), "fn") {
@@ -25428,6 +26152,9 @@ func xaGtypStripVecTpEv(t0 any, kstk any) any {
 		ts := nth(1, t0)
 		expl := xaNthSafe(2, t0)
 		return xaGtypStripVecTpEv(alHead(ts), alCons([]any{5, nil, alTail(ts), expl}, kstk))
+	} else if alTruthy(xaGtypOrP(t0)) {
+		ms := nth(1, t0)
+		return xaGtypStripVecTpEv(alHead(ms), alCons([]any{9, nil, alTail(ms)}, kstk))
 	} else if alEqual(alHead(t0), "?") {
 		return xaGtypStripVecTpEv(nth(1, t0), alCons([]any{6, xaNthSafe(2, t0)}, kstk))
 	} else if alEqual(alHead(t0), "fn") {
@@ -25518,6 +26245,14 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 					alCons([]any{7, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(rest)}, rem),
 				)
 			}
+		} else if alEqual(kind, 9) {
+			ndone := alCons(val, nth(1, fr))
+			rest := nth(2, fr)
+			if (rest == nil) {
+				return xaGtypStripVecTpCont(xaGtypMkOr(reverse(ndone)), rem)
+			} else {
+				return xaGtypStripVecTpEv(alHead(rest), alCons([]any{9, ndone, alTail(rest)}, rem))
+			}
 		} else {
 			ndone := alCons(val, nth(2, fr))
 			rest := nth(3, fr)
@@ -25592,6 +26327,12 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if (pairp(t2) && alEqual(alHead(t2), "u")) {
 				return xaGtypUnifyLoopN(alCons(alCons(t1, nth(1, t2)), alCons(alCons(t1, nth(2, t2)), rem)), subst, n)
+			} else if alTruthy(xaGtypOrP(t2)) {
+				if alTruthy(xaGtypOrNilOkP(nth(1, t2))) {
+					return xaGtypUnifyLoopN(rem, subst, n)
+				} else {
+					return alCons(nil, subst)
+				}
 			} else {
 				return alCons(nil, subst)
 			}
@@ -25605,6 +26346,29 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "?")) {
 			return alCons(nil, subst)
+		} else if alTruthy(xaGtypOrP(t1)) {
+			if alTruthy(xaGtypOrP(t2)) {
+				r := xaGtypUnifyOrAll(nth(1, t1), nth(1, t2), subst, n)
+				if alTruthy(alHead(r)) {
+					return xaGtypUnifyLoopN(rem, alTail(r), n)
+				} else {
+					return alCons(nil, subst)
+				}
+			} else {
+				r := xaGtypUnifyOrEvery(nth(1, t1), t2, subst, n)
+				if alTruthy(alHead(r)) {
+					return xaGtypUnifyLoopN(rem, alTail(r), n)
+				} else {
+					return alCons(nil, subst)
+				}
+			}
+		} else if alTruthy(xaGtypOrP(t2)) {
+			r := xaGtypUnifyOrSome(t1, nth(1, t2), subst, n)
+			if alTruthy(alHead(r)) {
+				return xaGtypUnifyLoopN(rem, alTail(r), n)
+			} else {
+				return alCons(nil, subst)
+			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "values") && pairp(t2) && alEqual(alHead(t2), "values")) {
 			if alEqual(xaListLen(nth(1, t1)), xaListLen(nth(1, t2))) {
 				return xaGtypUnifyLoopN(xaGtypPushPairs(nth(1, t1), nth(1, t2), rem), subst, n)
@@ -25704,7 +26468,11 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			(alEqual(alHead(t1), "g") || alEqual(alHead(t1), "m")) &&
 			(alEqual(alHead(t2), "g") || alEqual(alHead(t2), "m"))) {
 			if (alEqual(nth(1, t1), nth(1, t2)) && alEqual(xaListLen(nth(2, t1)), xaListLen(nth(2, t2)))) {
-				return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2, t1), nth(2, t2), rem), subst, n)
+				if alTruthy(xaGtypInvArgsOkP(xaGtypInvMode(nth(1, t1)), nth(2, t1), nth(2, t2), subst)) {
+					return xaGtypUnifyLoopN(xaGtypPushPairs(nth(2, t1), nth(2, t2), rem), subst, n)
+				} else {
+					return alCons(nil, subst)
+				}
 			} else if (alEqual(nth(1, t1), "vec") && alEqual(nth(1, t2), "tuple")) {
 				lits := xaNthSafe(3, t1)
 				es := nth(2, t2)
@@ -25741,6 +26509,216 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else {
 			return alCons(nil, subst)
 		}
+	}
+}
+
+// Tries to unify actual type `t1` against each member of a closed union until one succeeds, returning
+// `(ok . subst)`; failed attempts never leak their bindings because `subst` is persistent, and the shared
+// step count `n` bounds the search.
+func xaGtypUnifyOrSome(t1 any, ms any, subst any, n any) any {
+	if (ms == nil) {
+		return alCons(nil, subst)
+	} else {
+		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		r := xaGtypUnifyLoopN([]any{alCons(t1, alHead(ms))}, subst, n)
+		if alTruthy(alHead(r)) {
+			return r
+		} else {
+			return xaGtypUnifyOrSome(t1, alTail(ms), subst, (n + 1))
+		}
+	}
+}
+
+// Checks that every member of an actual closed union is accepted by some member of the expected union.
+func xaGtypUnifyOrAll(ss any, ms any, subst any, n any) any {
+	if (ss == nil) {
+		return alCons(true, subst)
+	} else {
+		r := xaGtypUnifyOrSome(alHead(ss), ms, subst, n)
+		if alTruthy(alHead(r)) {
+			return xaGtypUnifyOrAll(alTail(ss), ms, alTail(r), (n + 1))
+		} else {
+			return alCons(nil, subst)
+		}
+	}
+}
+
+// Upcasts a closed union to one non-union expected type: sound only when every member satisfies it.
+func xaGtypUnifyOrEvery(ss any, tk any, subst any, n any) any {
+	if (ss == nil) {
+		return alCons(true, subst)
+	} else {
+		_c := xaGtypSizeChk(n, (4 * xaGtypSizeLim()))
+		r := xaGtypUnifyLoopN([]any{alCons(alHead(ss), tk)}, subst, n)
+		if alTruthy(alHead(r)) {
+			return xaGtypUnifyOrEvery(alTail(ss), tk, alTail(r), (n + 1))
+		} else {
+			return alCons(nil, subst)
+		}
+	}
+}
+
+// Tests whether every member of `as` also appears in `bs` (closed unions compare as member sets, so
+// source order never matters).
+func xaGtypOrSubsetP(as any, bs any) any {
+	if (as == nil) {
+		return true
+	} else if alTruthy(xaGtypOrMemberP(alHead(as), bs)) {
+		return xaGtypOrSubsetP(alTail(as), bs)
+	} else {
+		return nil
+	}
+}
+
+// Set equality of two closed-union member lists.
+func xaGtypOrSetEqP(as any, bs any) any {
+	return alAnd(alEqual(xaListLen(as), xaListLen(bs)), func() any { return xaGtypOrSubsetP(as, bs) })
+}
+
+// Invariance guard for a container's type argument: a closed union may only meet an identical union
+// there, because `(pid (or i64 str))` and `(pid i64)` must stay distinct message protocols.
+func xaGtypInvArgOkP(a any, b any, subst any) any {
+	da := xaGtypDeref(a, subst)
+	db := xaGtypDeref(b, subst)
+	if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
+		return xaGtypOrSetEqP(nth(1, da), nth(1, db))
+	} else if alTruthy(xaGtypOrP(da)) {
+		return nil
+	} else if alTruthy(xaGtypOrP(db)) {
+		return nil
+	} else {
+		return true
+	}
+}
+
+// Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
+// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), while a wider
+// actual union into a narrower expected element stays rejected.
+func xaGtypCovArgOkP(a any, b any, subst any) any {
+	da := xaGtypDeref(a, subst)
+	db := xaGtypDeref(b, subst)
+	if (alTruthy(xaGtypOrP(da)) && alTruthy(xaGtypOrP(db))) {
+		return xaGtypOrSubsetP(nth(1, da), nth(1, db))
+	} else if alTruthy(xaGtypOrP(da)) {
+		return nil
+	} else {
+		return true
+	}
+}
+
+// Explicit-stack structural equality for invariant container arguments: `(pid M)` admits exactly one `M`,
+// so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
+// `(list ...)`, `(map ...)`, `(or ...)`, `(pid ...)`, `(future ...)`, structs and ADTs) is compared
+// recursively instead of unifying with a wider or nullable partner. Gradual `any`, `__err__` and unbound
+// `("uv" ...)` slots stay open so inference can still bind them.
+func xaGtypInvEqLoop(stk any, subst any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		pr := alHead(stk)
+		rem := alTail(stk)
+		a := xaGtypDeref(alHead(pr), subst)
+		b := xaGtypDeref(alTail(pr), subst)
+		if ((a == nil) || (b == nil)) {
+			return xaGtypInvEqLoop(rem, subst)
+		} else if (alEqual(a, "__err__") || alEqual(b, "__err__")) {
+			return xaGtypInvEqLoop(rem, subst)
+		} else if ((pairp(a) && alEqual(alHead(a), "uv")) || (pairp(b) && alEqual(alHead(b), "uv"))) {
+			return xaGtypInvEqLoop(rem, subst)
+		} else if (stringp(a) && stringp(b)) {
+			if alEqual(a, b) {
+				return xaGtypInvEqLoop(rem, subst)
+			} else {
+				return nil
+			}
+		} else if ((pairp(a) == nil) || (pairp(b) == nil)) {
+			if alEqual(a, b) {
+				return xaGtypInvEqLoop(rem, subst)
+			} else {
+				return nil
+			}
+		} else if (alEqual(alHead(a), alHead(b)) == nil) {
+			return nil
+		} else if alTruthy(xaGtypOrP(a)) {
+			if (alTruthy(xaGtypOrP(b)) && alTruthy(xaGtypOrSetEqP(nth(1, a), nth(1, b)))) {
+				return xaGtypInvEqLoop(rem, subst)
+			} else {
+				return nil
+			}
+		} else if alEqual(alHead(a), "?") {
+			return xaGtypInvEqLoop(alCons(alCons(nth(1, a), nth(1, b)), rem), subst)
+		} else if alEqual(alHead(a), "u") {
+			return xaGtypInvEqLoop(
+				alCons(alCons(nth(1, a), nth(1, b)), alCons(alCons(nth(2, a), nth(2, b)), rem)),
+				subst,
+			)
+		} else if alEqual(alHead(a), "tp") {
+			if alEqual(nth(1, a), nth(1, b)) {
+				return xaGtypInvEqLoop(rem, subst)
+			} else {
+				return nil
+			}
+		} else if alEqual(alHead(a), "fn") {
+			if (alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) &&
+				alEqual(xaGtypFmtEff(xaGtypFnEff(a)), xaGtypFmtEff(xaGtypFnEff(b)))) {
+				return xaGtypInvEqLoop(
+					xaGtypPushPairs(nth(1, a), nth(1, b), alCons(alCons(nth(2, a), nth(2, b)), rem)),
+					subst,
+				)
+			} else {
+				return nil
+			}
+		} else if alEqual(alHead(a), "values") {
+			if alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) {
+				return xaGtypInvEqLoop(xaGtypPushPairs(nth(1, a), nth(1, b), rem), subst)
+			} else {
+				return nil
+			}
+		} else if (alEqual(alHead(a), "g") || alEqual(alHead(a), "m")) {
+			if (alEqual(nth(1, a), nth(1, b)) && alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, b)))) {
+				return xaGtypInvEqLoop(xaGtypPushPairs(nth(2, a), nth(2, b), rem), subst)
+			} else {
+				return nil
+			}
+		} else if alEqual(a, b) {
+			return xaGtypInvEqLoop(rem, subst)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Variance of a container's type arguments: `strict` structural equality for `(pid M)` message protocols,
+// `cov` for immutable `list`/`vec` elements, and the closed-union guard for every other container.
+func xaGtypInvMode(name any) any {
+	if alEqual(name, "pid") {
+		return alSym("strict")
+	} else if (alEqual(name, "list") || alEqual(name, "vec")) {
+		return alSym("cov")
+	} else {
+		return alSym("inv")
+	}
+}
+
+// Applies the variance `mode` to one container type-argument position.
+func xaGtypInvArgModeOkP(mode any, a any, b any, subst any) any {
+	if alEq(mode, alSym("strict")) {
+		return xaGtypInvEqLoop([]any{alCons(a, b)}, subst)
+	} else if alEq(mode, alSym("cov")) {
+		return xaGtypCovArgOkP(a, b, subst)
+	} else {
+		return xaGtypInvArgOkP(a, b, subst)
+	}
+}
+
+// Applies the container's variance across two parallel type-argument lists.
+func xaGtypInvArgsOkP(mode any, as any, bs any, subst any) any {
+	if ((as == nil) || (bs == nil)) {
+		return true
+	} else if alTruthy(xaGtypInvArgModeOkP(mode, alHead(as), alHead(bs), subst)) {
+		return xaGtypInvArgsOkP(mode, alTail(as), alTail(bs), subst)
+	} else {
+		return nil
 	}
 }
 
@@ -25964,6 +26942,8 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		} else {
 			return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
 		}
+	} else if (alTruthy(xaGtypOrP(d1)) || alTruthy(xaGtypOrP(d2))) {
+		return xaGtypJoinCont(xaGtypMkOr([]any{d1, d2}), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && stringp(d2)) {
 		s1 := xaGtypNormBase(d1)
 		s2 := xaGtypNormBase(d2)
@@ -26064,12 +27044,24 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 		pairp(d1) &&
 		(alEqual(alHead(d1), "g") || alEqual(alHead(d1), "m")) &&
 		alTruthy(xaGtypGradualCompatP(d1, d2))) {
-		return xaGtypJoinCont(xaGtypNormBase(d2), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			func() any { if ((!(strictP == nil)) && alEq(xaGtypInvMode(nth(1, d1)), alSym("strict"))) { return d1 }; return xaGtypNormBase(d2) }(),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if (stringp(d1) &&
 		pairp(d2) &&
 		(alEqual(alHead(d2), "g") || alEqual(alHead(d2), "m")) &&
 		alTruthy(xaGtypGradualCompatP(d2, d1))) {
-		return xaGtypJoinCont(xaGtypNormBase(d1), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(
+			func() any { if ((!(strictP == nil)) && alEq(xaGtypInvMode(nth(1, d2)), alSym("strict"))) { return d2 }; return xaGtypNormBase(d1) }(),
+			kstk,
+			dyn,
+			n1,
+			strictP,
+		)
 	} else if (stringp(d2) && pairp(d1) && alEqual(alHead(d1), "h") && alTruthy(xaGtypHetCompatStrP(d1, d2))) {
 		return xaGtypJoinCont(xaGtypNormBase(d2), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && pairp(d2) && alEqual(alHead(d2), "h") && alTruthy(xaGtypHetCompatStrP(d2, d1))) {
@@ -26367,6 +27359,253 @@ func xaGtypBuiltinHeadP(hs any, env any, state any) any {
 	return ((xaSbHasP(hs, alHead(env)) == nil) && (xaSbHasP(hs, alVecRef(state, 1)) == nil))
 }
 
+// Maps a canonical union member type to the runtime kind name predicate narrowing reasons about, or `nil`
+// when the member's runtime kind is not statically known (rigid type parameters, unification variables).
+func xaGtypMemberKind(m any) any {
+	if stringp(m) {
+		if alTruthy(xaTypIsStructP(m)) {
+			return "struct"
+		} else {
+			return m
+		}
+	} else if (pairp(m) == nil) {
+		return nil
+	} else if alEqual(alHead(m), "fn") {
+		return "fn"
+	} else if (alEqual(alHead(m), "g") || alEqual(alHead(m), "m") || alEqual(alHead(m), "h")) {
+		c := nth(1, m)
+		if alTruthy(xaStrIn(c, "list", "vec", "pvec", "map", "pair", "future", "pid", "tuple")) {
+			return c
+		} else {
+			return "struct"
+		}
+	} else {
+		return nil
+	}
+}
+
+// Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
+// conservative gaps (`numberp` vs `f64`, `symbolp` vs `bool`, `pairp` vs a `list`/`pair` that may be the
+// empty list, `vecp` vs `pvec`, `__xa_plain_vec_p` vs raw `f64`/`i64` structs) are what keeps false-branch
+// union narrowing sound.
+func xaGtypPredKindMustP(bn any, k any) any {
+	if (k == nil) {
+		return nil
+	} else if alEqual(bn, "stringp") {
+		return alEqual(k, "str")
+	} else if alEqual(bn, "f64p") {
+		return alEqual(k, "f64")
+	} else if alEqual(bn, "numberp") {
+		return alEqual(k, "i64")
+	} else if alEqual(bn, "symbolp") {
+		return alEqual(k, "sym")
+	} else if alEqual(bn, "slicep") {
+		return alEqual(k, "slice")
+	} else if alEqual(bn, "pidp") {
+		return alEqual(k, "pid")
+	} else if alEqual(bn, "pairp") {
+		return nil
+	} else if alEqual(bn, "mapp") {
+		return alEqual(k, "map")
+	} else if alEqual(bn, "pvecp") {
+		return alEqual(k, "pvec")
+	} else if alEqual(bn, "functionp") {
+		return alEqual(k, "fn")
+	} else if alEqual(bn, "futurep") {
+		return alEqual(k, "future")
+	} else if alEqual(bn, "vecp") {
+		return xaStrIn(k, "vec", "tuple", "struct")
+	} else if alEqual(bn, "__xa_plain_vec_p") {
+		return xaStrIn(k, "vec", "tuple")
+	} else if alTruthy(xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp")) {
+		return alEqual(k, alSub(bn, 0, (alLen(bn) - 1)))
+	} else {
+		return nil
+	}
+}
+
+// Tests whether 1-arg builtin predicate `bn` CAN hold for some value of runtime kind `k` (unknown kinds always can).
+func xaGtypPredKindMayP(bn any, k any) any {
+	if (k == nil) {
+		return true
+	} else if alEqual(bn, "numberp") {
+		return (alEqual(k, "i64") || alEqual(k, "f64"))
+	} else if alEqual(bn, "symbolp") {
+		return (alEqual(k, "sym") || alEqual(k, "bool"))
+	} else if alEqual(bn, "pairp") {
+		return (alEqual(k, "pair") || alEqual(k, "list"))
+	} else if (alEqual(bn, "vecp") || alEqual(bn, "__xa_plain_vec_p")) {
+		return xaStrIn(k, "vec", "tuple", "struct", "pvec")
+	} else {
+		return xaGtypPredKindMustP(bn, k)
+	}
+}
+
+// Keeps every union member whose runtime kind can satisfy `bn` (the true-branch partition).
+func xaGtypOrFilterMay(bn any, ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypOrFilterMay(
+			bn,
+			alTail(ms),
+			func() any { if alTruthy(xaGtypPredKindMayP(bn, xaGtypMemberKind(alHead(ms)))) { return alCons(alHead(ms), acc) }; return acc }(),
+		)
+	}
+}
+
+// Keeps every union member for which `bn` is not guaranteed true (the sound false-branch partition).
+func xaGtypOrFilterKeep(bn any, ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypOrFilterKeep(
+			bn,
+			alTail(ms),
+			func() any { if alTruthy(xaGtypPredKindMustP(bn, xaGtypMemberKind(alHead(ms)))) { return acc }; return alCons(alHead(ms), acc) }(),
+		)
+	}
+}
+
+// Narrows a closed-union local through a 1-arg builtin predicate, returning `(t . narrowed)` or `nil` when
+// the branch learns nothing; `isopt` re-adds `"nil"` on the false branch because no such predicate holds for `nil`.
+func xaGtypNarrowOrPred(bn any, ms any, isopt any, truth any) any {
+	if alTruthy(truth) {
+		sel := xaGtypOrFilterMay(bn, ms, nil)
+		if (sel == nil) {
+			return nil
+		} else {
+			return alCons(true, xaGtypMkOr(sel))
+		}
+	} else {
+		sel := xaGtypOrFilterKeep(bn, ms, nil)
+		if alEqual(xaListLen(sel), xaListLen(ms)) {
+			return nil
+		} else if ((sel == nil) && (isopt == nil)) {
+			return nil
+		} else {
+			return alCons(true, xaGtypMkOr(func() any { if alTruthy(isopt) { return alCons("nil", sel) }; return sel }()))
+		}
+	}
+}
+
+// Tests whether a union member is exactly the concrete or generic struct/ADT named `base`.
+func xaGtypSpMemberMustP(base any, m any) any {
+	return (alEqual(m, alCat("struct:", base)) ||
+		(pairp(m) && alEqual(alHead(m), "g") && alEqual(nth(1, m), base)))
+}
+
+// Tests whether a union member could be the struct/ADT named `base`: an exact match, an unknown runtime
+// kind, or (for a BOXED struct only) an anonymous vector-shaped member. A boxed struct is a tagged
+// vector, so a `(vec ...)` / `(tuple ...)` member can carry the same length and tag slot and must survive
+// the true-branch partition; an unboxed raw all-`i64` / all-`f64` struct is told apart precisely at
+// runtime and keeps the sharper narrowing.
+func xaGtypSpMemberMayP(base any, m any, boxed any) any {
+	k := xaGtypMemberKind(m)
+	return alOr(
+		xaGtypSpMemberMustP(base, m),
+		func() any {
+			return ((k == nil) || ((!(boxed == nil)) && (alEqual(k, "vec") || alEqual(k, "tuple"))))
+		},
+	)
+}
+
+// Reports whether the struct/ADT named `base` is BOXED (a tagged vector) rather than an unboxed raw
+// all-`i64` / all-`f64` struct; unknown names stay boxed, the conservative answer.
+func xaGtypStructBoxedP(base any, st0 any) any {
+	srec := xaSbGetVal(alCat("struct:", base), st0)
+	if ((srec == nil) || (numberp(alHead(srec)) == nil)) {
+		return true
+	} else {
+		isgen := (!(xaSbGetVal(alCat(" ?gstruct:", base), st0) == nil))
+		isf64 := alAnd((isgen == nil), func() any { return xaTypAllF64FieldsP(alTail(srec)) })
+		isi64 := alAnd(
+			(isgen == nil),
+			func() any {
+				return alAnd((isf64 == nil), func() any { return xaTypAllI64FieldsP(alTail(srec)) })
+			},
+		)
+		return ((isf64 == nil) && (isi64 == nil))
+	}
+}
+
+// True-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate.
+func xaGtypOrFilterSpMay(base any, ms any, boxed any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypOrFilterSpMay(
+			base,
+			alTail(ms),
+			boxed,
+			func() any { if alTruthy(xaGtypSpMemberMayP(base, alHead(ms), boxed)) { return alCons(alHead(ms), acc) }; return acc }(),
+		)
+	}
+}
+
+// False-branch partition of a union under a `<Struct>-p` / `<Data>-p` predicate.
+func xaGtypOrFilterSpKeep(base any, ms any, acc any) any {
+	if (ms == nil) {
+		return reverse(acc)
+	} else {
+		return xaGtypOrFilterSpKeep(
+			base,
+			alTail(ms),
+			func() any { if alTruthy(xaGtypSpMemberMustP(base, alHead(ms))) { return acc }; return alCons(alHead(ms), acc) }(),
+		)
+	}
+}
+
+// Narrows a closed-union local through a compiler-generated struct/ADT predicate; `boxed` says whether
+// the struct is a tagged vector, which decides if anonymous vector-shaped members survive the true branch.
+func xaGtypNarrowOrSp(base any, ms any, isopt any, truth any, boxed any) any {
+	if alTruthy(truth) {
+		sel := xaGtypOrFilterSpMay(base, ms, boxed, nil)
+		if (sel == nil) {
+			return nil
+		} else {
+			return alCons(true, xaGtypMkOr(sel))
+		}
+	} else {
+		sel := xaGtypOrFilterSpKeep(base, ms, nil)
+		if alEqual(xaListLen(sel), xaListLen(ms)) {
+			return nil
+		} else if ((sel == nil) && (isopt == nil)) {
+			return nil
+		} else {
+			return alCons(true, xaGtypMkOr(func() any { if alTruthy(isopt) { return alCons("nil", sel) }; return sel }()))
+		}
+	}
+}
+
+// Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable and closed-union
+// locals; `strict` additionally requires the positive narrowing to be admissible (unknown, `vec`, `__err__`, a
+// unification variable, or already that struct/ADT), as source-level `<base>-p` tests demand, while the
+// compiler-generated raw-struct tests narrow unconditionally. `boxed` marks a tagged-vector layout,
+// which an anonymous `(vec ...)` / `(tuple ...)` union member can impersonate.
+func xaGtypNarrowStructType(base any, cur any, truth any, strict any, boxed any) any {
+	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
+	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
+	if alTruthy(xaGtypOrP(inner)) {
+		return xaGtypNarrowOrSp(base, nth(1, inner), isopt, truth, boxed)
+	} else if alTruthy(truth) {
+		if ((strict == nil) ||
+			(inner == nil) ||
+			alEqual(inner, "vec") ||
+			alEqual(inner, "__err__") ||
+			alTruthy(xaGtypSpMemberMustP(base, inner)) ||
+			(pairp(inner) && (alEqual(alHead(inner), "uv") || alEqual(alHead(inner), "u")))) {
+			return alCons(true, func() any { if alTruthy(xaGtypSpMemberMustP(base, inner)) { return inner }; return alCat("struct:", base) }())
+		} else {
+			return nil
+		}
+	} else if (alTruthy(isopt) && alTruthy(xaGtypSpMemberMustP(base, inner))) {
+		return alCons(true, "nil")
+	} else {
+		return nil
+	}
+}
+
 // Reports whether `inner` is unknown (`any`/`uv`/`u`/`__err__`) or already equal to `target` for safe positive narrowing.
 func xaGtypNarrowScalarOkP(inner any, target any) any {
 	return ((inner == nil) ||
@@ -26375,13 +27614,15 @@ func xaGtypNarrowScalarOkP(inner any, target any) any {
 		(pairp(inner) && (alEqual(alHead(inner), "uv") || alEqual(alHead(inner), "u"))))
 }
 
-// Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`),
-// refining rigid `("tp" a)` to `("tp" a "vec")` under positive `vecp` (through a nullable `(? ("tp" a))` too) and
-// leaving all other rigid type parameters unchanged.
+// Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
+// or a closed union), refining rigid `("tp" a)` to `("tp" a "vec")` under positive `vecp` (through a nullable `(? ("tp" a))`
+// too) and leaving all other rigid type parameters unchanged.
 func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 	isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
 	inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
-	if (pairp(inner) && alEqual(alHead(inner), "tp")) {
+	if alTruthy(xaGtypOrP(inner)) {
+		return xaGtypNarrowOrPred(bn, nth(1, inner), isopt, truth)
+	} else if (pairp(inner) && alEqual(alHead(inner), "tp")) {
 		if (alTruthy(truth) && alEqual(bn, "vecp")) {
 			return alCons(true, []any{"tp", nth(1, inner), "vec"})
 		} else {
@@ -26394,7 +27635,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 				(alEqual(bn, "numberp") && alEqual(inner, "i64")) ||
 				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
-				(alEqual(bn, "pidp") && alEqual(inner, "pid")) ||
+				(alEqual(bn, "pidp") &&
+					(alEqual(inner, "pid") ||
+						(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")))) ||
 				(alEqual(bn, "i64-vecp") && alEqual(inner, "i64-vec")) ||
 				(alEqual(bn, "f64-vecp") && alEqual(inner, "f64-vec")) ||
 				(alEqual(bn, "f32-vecp") && alEqual(inner, "f32-vec")) ||
@@ -26422,7 +27665,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 						(pairp(inner) && alEqual(alHead(inner), "h") && alEqual(nth(1, inner), "vec")) ||
 						(pairp(inner) &&
 							alEqual(alHead(inner), "g") &&
-							(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "pvec", "future"))))))))) {
+							(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "pvec", "future", "pid"))))))))) {
 			return alCons(true, "nil")
 		} else {
 			return nil
@@ -26460,7 +27703,9 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 			return alCons(true, "__err__")
 		}
 	} else if alEqual(bn, "pidp") {
-		if alTruthy(xaGtypNarrowScalarOkP(inner, "pid")) {
+		if (pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")) {
+			return alCons(true, inner)
+		} else if alTruthy(xaGtypNarrowScalarOkP(inner, "pid")) {
 			return alCons(true, "pid")
 		} else {
 			return alCons(true, "__err__")
@@ -26541,7 +27786,7 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 			(pairp(inner) && alEqual(alHead(inner), "h") && alEqual(nth(1, inner), "vec")) ||
 			(pairp(inner) &&
 				alEqual(alHead(inner), "g") &&
-				(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "future")))))) {
+				(!(alTruthy(xaStrIn(nth(1, inner), "list", "pair", "map", "future", "pid")))))) {
 			return alCons(true, inner)
 		} else {
 			return alCons(true, "vec")
@@ -26810,33 +28055,11 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 							if ((alTruthy(xaSbHasP(alCat("struct:", base), st0)) ||
 									alTruthy(xaSbHasP(alCat("data:", base), st0))) &&
 								alTruthy(xaGtypGenPredP(rhn, base, alVecRef(state, 1), st0))) {
-								isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
-								inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
-								if (alTruthy(truth) &&
-									((inner == nil) ||
-										alEqual(inner, "vec") ||
-										alEqual(inner, "__err__") ||
-										alEqual(inner, alCat("struct:", base)) ||
-										(pairp(inner) &&
-											(alEqual(alHead(inner), "uv") ||
-												alEqual(alHead(inner), "u") ||
-												(alEqual(alHead(inner), "g") && alEqual(nth(1, inner), base)))))) {
-									nt := func() any {
-										if (alEqual(inner, alCat("struct:", base)) ||
-											(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), base))) {
-											return inner
-										} else {
-											return alCat("struct:", base)
-										}
-									}()
-									return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, nt, env), state, dyn)
-								} else if ((truth == nil) &&
-									alTruthy(isopt) &&
-									(alEqual(inner, alCat("struct:", base)) ||
-										(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), base)))) {
-									return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, "nil", env), state, dyn)
-								} else {
+								sres := xaGtypNarrowStructType(base, cur, truth, true, xaGtypStructBoxedP(base, st0))
+								if (sres == nil) {
 									return xaGtypNarrowEnvLoop(rem, env, state, dyn)
+								} else {
+									return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, alTail(sres), env), state, dyn)
 								}
 							} else {
 								return xaGtypNarrowEnvLoop(rem, env, state, dyn)
@@ -26858,24 +28081,11 @@ func xaGtypNarrowEnvLoop(stk any, env any, state any, dyn any) any {
 						return xaGtypNarrowEnvLoop(rem, env, state, dyn)
 					} else {
 						cur := xaGtypDeref(alTail(hit), alHead(dyn))
-						isopt := (pairp(cur) && alEqual(alHead(cur), "?"))
-						inner := func() any { if alTruthy(isopt) { return nth(1, cur) }; return cur }()
-						if alTruthy(truth) {
-							nt := func() any {
-								if (alEqual(inner, alCat("struct:", base)) ||
-									(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), base))) {
-									return inner
-								} else {
-									return alCat("struct:", base)
-								}
-							}()
-							return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, nt, env), state, dyn)
-						} else if (alTruthy(isopt) &&
-							(alEqual(inner, alCat("struct:", base)) ||
-								(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), base)))) {
-							return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, "nil", env), state, dyn)
-						} else {
+						sres := xaGtypNarrowStructType(base, cur, truth, nil, nil)
+						if (sres == nil) {
 							return xaGtypNarrowEnvLoop(rem, env, state, dyn)
+						} else {
+							return xaGtypNarrowEnvLoop(rem, xaGtypEnvPut(vnm, alTail(sres), env), state, dyn)
 						}
 					}
 				}
@@ -27444,11 +28654,17 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		return alCons(nil, dyn1)
 	} else if (pairp(t0) && alEqual(alHead(t0), "tp")) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(func() any { if alEqual(hn, "at") { return " expected indexable, got " }; return " expected vec, got " }(), xaGtypFmtEval(t0, alHead(dyn), nil)))))))
+	} else if (alEqual(hn, "at") &&
+		((pairp(t0) && alEqual(alHead(t0), "fn")) ||
+			alTruthy(xaGtypNoLenP(t0)) ||
+			(alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypOrNonLenP(nth(1, t0)))))) {
+		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to at expected indexable, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 	} else if (alEqual(hn, "vec-ref") &&
 		((pairp(t0) && alEqual(alHead(t0), "fn")) ||
 			(pairp(t0) &&
 				(alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) &&
-				(alEqual(nth(1, t0), "map") || alEqual(nth(1, t0), "pair") || alEqual(nth(1, t0), "future"))) ||
+				alTruthy(xaStrIn(nth(1, t0), "map", "pair", "future", "pid"))) ||
+			(alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypOrNonVecP(nth(1, t0)))) ||
 			(stringp(t0) && (!alTruthy(xaTypIsStructP(t0)))))) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-ref expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 	} else if (numberp(idx) && (idx >= 1)) {
@@ -27707,7 +28923,8 @@ func xaGtypEvalVecset(hn any, args_orig any, arg_vals any, state any, dyn any) a
 		(pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "list")) ||
 		(pairp(t0) &&
 			alEqual(alHead(t0), "g") &&
-			(alEqual(nth(1, t0), "list") || alEqual(nth(1, t0), "pair") || alEqual(nth(1, t0), "future"))) ||
+			alTruthy(xaStrIn(nth(1, t0), "list", "pair", "future", "pid"))) ||
+		(alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypOrNonVecP(nth(1, t0)))) ||
 		alTruthy(xaGtypScalarStrP(t0))) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to ", alCat(hn, alCat(func() any { if alEqual(hn, "put") { return " expected vec/map/packed-vec, got " }; return " expected vec, got " }(), xaGtypFmtEval(t0, alHead(dyn), nil)))))))
 	} else if alTruthy(xaGtypPackedVecStrP(t0)) {
@@ -27930,9 +29147,27 @@ func xaGtypNonPairLoop(stk any) any {
 			}
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
 			return xaGtypNonPairLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)))
+		} else if alTruthy(xaGtypOrP(t0)) {
+			if alTruthy(xaGtypNonPairAnyP(nth(1, t0))) {
+				return true
+			} else {
+				return xaGtypNonPairLoop(rem)
+			}
 		} else {
 			return xaGtypNonPairLoop(rem)
 		}
+	}
+}
+
+// Tests whether any member of a closed union is statically known not to be a pair or list, so an
+// un-narrowed union never reaches `car` / `cdr`.
+func xaGtypNonPairAnyP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(xaGtypNonPairP(alHead(ms))) {
+		return true
+	} else {
+		return xaGtypNonPairAnyP(alTail(ms))
 	}
 }
 
@@ -27973,9 +29208,27 @@ func xaGtypNonNumLoop(stk any) any {
 			return xaGtypNonNumLoop(rem)
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
 			return xaGtypNonNumLoop(alCons(nth(1, t0), alCons(nth(2, t0), rem)))
+		} else if alTruthy(xaGtypOrP(t0)) {
+			if alTruthy(xaGtypNonNumAllP(nth(1, t0))) {
+				return true
+			} else {
+				return xaGtypNonNumLoop(rem)
+			}
 		} else {
 			return true
 		}
+	}
+}
+
+// Tests whether any member of a closed union is statically known to be non-numeric, so an un-narrowed
+// union never reaches an arithmetic builtin.
+func xaGtypNonNumAllP(ms any) any {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(xaGtypNonNumP(alHead(ms))) {
+		return true
+	} else {
+		return xaGtypNonNumAllP(alTail(ms))
 	}
 }
 
@@ -28244,6 +29497,37 @@ func xaGtypLitNilP(e any) any {
 		(pairp(e) && alEqual(alHead(e), alSym("list")) && (alTail(e) == nil)))
 }
 
+// Tests whether every member of a closed union is a pid (bare or typed), so `send` / `monitor` accept it.
+func xaGtypAllPidP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if (alEqual(alHead(ms), "pid") ||
+		(pairp(alHead(ms)) && alEqual(alHead(alHead(ms)), "g") && alEqual(nth(1, alHead(ms)), "pid"))) {
+		return xaGtypAllPidP(alTail(ms))
+	} else {
+		return nil
+	}
+}
+
+// Checks a sent message against the message type of every typed pid member of a union target.
+func xaGtypSendOrMsg(ms any, msg any, state any, dyn any) any {
+	if (ms == nil) {
+		return dyn
+	} else if (pairp(alHead(ms)) &&
+		alEqual(alHead(alHead(ms)), "g") &&
+		alEqual(nth(1, alHead(ms)), "pid") &&
+		alEqual(xaListLen(nth(2, alHead(ms))), 1)) {
+		return xaGtypSendOrMsg(
+			alTail(ms),
+			msg,
+			state,
+			xaGtypChkArgPairs("send", []any{msg}, []any{alHead(nth(2, alHead(ms)))}, state, dyn),
+		)
+	} else {
+		return xaGtypSendOrMsg(alTail(ms), msg, state, dyn)
+	}
+}
+
 // Polymorphic type inference and checking for built-in list, pair, and map primitives (`list`, `cons`,
 // `car`/`cdr`/`cadr`/`cddr`, `nth`/`elt`, `reverse`, `append`, `make-map`/`map-*`); returns `nil` if unhandled.
 func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, dyn any) any {
@@ -28252,6 +29536,9 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 		if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-len expected non-nullable vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		} else if alTruthy(xaGtypIsPvecTypeP(t0)) {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-len expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
+		} else if (alTruthy(xaGtypNoLenP(t0)) ||
+			(alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypOrNonVecP(nth(1, t0))))) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to vec-len expected vec, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		} else if (alTruthy(xaGtypVecTpP(t0)) ||
 			alEqual(t0, "__err__") ||
@@ -28262,13 +29549,21 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			alEqual(t0, "f32-vec") ||
 			(pairp(t0) &&
 				alEqual(alHead(t0), "g") &&
-				(!(alTruthy(xaStrIn(nth(1, t0), "list", "pair", "map", "pvec", "future")))))) {
+				(!(alTruthy(xaStrIn(nth(1, t0), "list", "pair", "map", "pvec", "future", "pid")))))) {
 			return alCons("i64", dyn)
 		} else if (pairp(t0) && alEqual(alHead(t0), "tp")) {
 			dyn1 := xaGtypChkArgPairs(hn, arg_vals, []any{"vec"}, state, dyn)
 			return alCons("i64", dyn1)
 		} else {
 			return alCons("i64", dyn)
+		}
+	} else if (alEqual(hn, "len") && alEqual(argc, 1)) {
+		t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
+		if (alTruthy(xaGtypNoLenP(t0)) ||
+			(alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypOrNonLenP(nth(1, t0))))) {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to len expected a sized value, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
+		} else {
+			return nil
 		}
 	} else if (alEqual(hn, "force") && alEqual(argc, 1)) {
 		t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
@@ -28287,6 +29582,46 @@ func xaGtypEvalBiPoly(hn any, argc any, args_orig any, arg_vals any, state any, 
 			return alCons(xaGtypResolveEval(uv, alHead(dyn2), nil), dyn2)
 		} else {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to force expected future, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
+		}
+	} else if (alEqual(hn, "send") && alEqual(argc, 2)) {
+		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
+		if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "pid")) {
+			return alCons(nil, dyn)
+		} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
+			gid := alTail(dyn)
+			uv := []any{"uv", gid}
+			__th_1 := alCons(alHead(dyn), (gid + 1))
+			__th_2 := xaGtypChkArgPairs(
+				hn,
+				[]any{nth(0, arg_vals)},
+				[]any{[]any{"g", "pid", []any{uv}}},
+				state,
+				__th_1,
+			)
+			__th_3 := xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{uv}, state, __th_2)
+			return alCons(nil, __th_3)
+		} else if (pairp(t0) &&
+			alEqual(alHead(t0), "g") &&
+			alEqual(nth(1, t0), "pid") &&
+			alEqual(xaListLen(nth(2, t0)), 1)) {
+			return alCons(nil, xaGtypChkArgPairs(hn, []any{nth(1, arg_vals)}, []any{alHead(nth(2, t0))}, state, dyn))
+		} else if (alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypAllPidP(nth(1, t0)))) {
+			return alCons(nil, xaGtypSendOrMsg(nth(1, t0), nth(1, arg_vals), state, dyn))
+		} else {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to send expected pid, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
+		}
+	} else if (alEqual(hn, "monitor") && alEqual(argc, 1)) {
+		t0 := xaGtypDeref(alHead(arg_vals), alHead(dyn))
+		if ((t0 == nil) || alEqual(t0, "__err__") || alEqual(t0, "pid")) {
+			return alCons(nil, dyn)
+		} else if (pairp(t0) && alEqual(alHead(t0), "uv")) {
+			return alCons(nil, dyn)
+		} else if (pairp(t0) && alEqual(alHead(t0), "g") && alEqual(nth(1, t0), "pid")) {
+			return alCons(nil, dyn)
+		} else if (alTruthy(xaGtypOrP(t0)) && alTruthy(xaGtypAllPidP(nth(1, t0)))) {
+			return alCons(nil, dyn)
+		} else {
+			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": argument to monitor expected pid, got ", xaGtypFmtEval(t0, alHead(dyn), nil)))))
 		}
 	} else if alEqual(hn, "list") {
 		if (arg_vals == nil) {
@@ -28741,6 +30076,28 @@ func xaGtypNormList(xs any, acc any) any {
 	}
 }
 
+// Replaces the slot at index `k` with gradual `(list any)` when the rest parameter carries no annotation.
+func xaRestFixLoop(ts any, k any, i any, acc any) any {
+	if (ts == nil) {
+		return reverse(acc)
+	} else if (alEqual(i, k) && (alHead(ts) == nil)) {
+		return xaRestFixLoop(alTail(ts), k, (i + 1), alCons([]any{"g", "list", []any{nil}}, acc))
+	} else {
+		return xaRestFixLoop(alTail(ts), k, (i + 1), alCons(alHead(ts), acc))
+	}
+}
+
+// Types an unannotated `&rest xs` binder as gradual `(list any)` inside the function body, using the
+// rest index recorded at scan time (the compiled parameter list no longer carries the `&rest` marker).
+func xaRestFixPtypes(fname any, st0 any, ptypes any) any {
+	rhit := xaSbGet(alCat(" ?rest:", fname), st0)
+	if (rhit == nil) {
+		return ptypes
+	} else {
+		return xaRestFixLoop(ptypes, alTail(rhit), 0, nil)
+	}
+}
+
 // Continuation step of `xa-gtyp-fresh-uvs-eval` rebuilding instantiated `"g"`, `"m"`, `"h"`, `"values"`, `"?"`, `"fn"`, and `"u"` terms.
 func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 	if (kstk == nil) {
@@ -28810,6 +30167,14 @@ func xaGtypFreshUvsCont(val any, tmap any, uvmap any, kstk any, gid any) any {
 					gid,
 				)
 			}
+		} else if alEqual(kind, 9) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypFreshUvsCont(xaGtypMkOr(reverse(ndone)), tmap, uvmap, rem, gid)
+			} else {
+				return xaGtypFreshUvsEval(alHead(todo), tmap, uvmap, alCons([]any{9, ndone, alTail(todo)}, rem), gid)
+			}
 		} else {
 			return xaGtypFreshUvsCont(xaGtypMkOpt(val), tmap, uvmap, rem, gid)
 		}
@@ -28854,6 +30219,9 @@ func xaGtypFreshUvsEval(tp any, tmap any, uvmap any, kstk any, gid any) any {
 			alCons([]any{5, nil, alTail(ts), xaNthSafe(2, tp)}, kstk),
 			gid,
 		)
+	} else if alTruthy(xaGtypOrP(tp)) {
+		ms := nth(1, tp)
+		return xaGtypFreshUvsEval(alHead(ms), tmap, uvmap, alCons([]any{9, nil, alTail(ms)}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypFreshUvsEval(nth(1, tp), tmap, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -28947,6 +30315,20 @@ func xaGtypInstPolyCont(val any, min_gid any, uvmap any, kstk any, gid any) any 
 					gid,
 				)
 			}
+		} else if alEqual(kind, 9) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypInstPolyCont(xaGtypMkOr(reverse(ndone)), min_gid, uvmap, rem, gid)
+			} else {
+				return xaGtypInstPolyEval(
+					alHead(todo),
+					min_gid,
+					uvmap,
+					alCons([]any{9, ndone, alTail(todo)}, rem),
+					gid,
+				)
+			}
 		} else {
 			return xaGtypInstPolyCont(xaGtypMkOpt(val), min_gid, uvmap, rem, gid)
 		}
@@ -28982,6 +30364,9 @@ func xaGtypInstPolyEval(tp any, min_gid any, uvmap any, kstk any, gid any) any {
 			alCons([]any{5, nil, alTail(ts), xaNthSafe(2, tp)}, kstk),
 			gid,
 		)
+	} else if alTruthy(xaGtypOrP(tp)) {
+		ms := nth(1, tp)
+		return xaGtypInstPolyEval(alHead(ms), min_gid, uvmap, alCons([]any{9, nil, alTail(ms)}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "?")) {
 		return xaGtypInstPolyEval(nth(1, tp), min_gid, uvmap, alCons([]any{6}, kstk), gid)
 	} else if (pairp(tp) && alEqual(alHead(tp), "fn")) {
@@ -29022,6 +30407,8 @@ func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
 		} else if (pairp(t0) && (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m"))) {
 			return xaGtypHasUvGeP(xaRevPrepend(nth(2, t0), rem), min_gid, subst)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
+			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
+		} else if alTruthy(xaGtypOrP(t0)) {
 			return xaGtypHasUvGeP(xaRevPrepend(nth(1, t0), rem), min_gid, subst)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			return xaGtypHasUvGeP(alCons(nth(1, t0), rem), min_gid, subst)
@@ -29355,15 +30742,22 @@ func xaGtypRwEffEval(ty any, fneff any, emap any, mode any, kstk any) any {
 					alCons([]any{4, tg, nth(1, ty), nil, alTail(args), lits}, kstk),
 				)
 			}
+		} else if alEqual(tg, "or") {
+			ms := nth(1, ty)
+			if (pairp(ms) == nil) {
+				return xaGtypRwEffCont(ty, fneff, emap, mode, kstk)
+			} else {
+				return xaGtypRwEffEval(alHead(ms), fneff, emap, mode, alCons([]any{5, nil, alTail(ms)}, kstk))
+			}
 		} else if alEqual(tg, "u") {
-			return xaGtypRwEffEval(nth(1, ty), fneff, emap, mode, alCons([]any{5, nth(2, ty)}, kstk))
+			return xaGtypRwEffEval(nth(1, ty), fneff, emap, mode, alCons([]any{6, nth(2, ty)}, kstk))
 		} else {
 			return xaGtypRwEffCont(ty, fneff, emap, mode, kstk)
 		}
 	}
 }
 
-// Continuation step for `xa-gtyp-rw-eff-eval` rebuilding rewritten function, optional, values, unique, and container types.
+// Continuation step for `xa-gtyp-rw-eff-eval` rebuilding rewritten function, optional, values, unique, union, and container types.
 func xaGtypRwEffCont(val any, fneff any, emap any, mode any, kstk any) any {
 	if (kstk == nil) {
 		return val
@@ -29424,8 +30818,16 @@ func xaGtypRwEffCont(val any, fneff any, emap any, mode any, kstk any) any {
 				)
 			}
 		} else if alEqual(k, 5) {
-			return xaGtypRwEffEval(nth(1, fr), fneff, emap, mode, alCons([]any{6, val}, rem))
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (todo == nil) {
+				return xaGtypRwEffCont(xaGtypMkOr(reverse(ndone)), fneff, emap, mode, rem)
+			} else {
+				return xaGtypRwEffEval(alHead(todo), fneff, emap, mode, alCons([]any{5, ndone, alTail(todo)}, rem))
+			}
 		} else if alEqual(k, 6) {
+			return xaGtypRwEffEval(nth(1, fr), fneff, emap, mode, alCons([]any{7, val}, rem))
+		} else if alEqual(k, 7) {
 			return xaGtypRwEffCont([]any{"u", nth(1, fr), val}, fneff, emap, mode, rem)
 		} else {
 			ndone := alCons(val, nth(3, fr))
@@ -29506,6 +30908,24 @@ func xaGtypPushTypePairs(ps any, as any, stk any) any {
 	}
 }
 
+// Tests whether a union member has the same head shape as the actual argument type, so only the member
+// that can really be instantiated at this call site contributes effect bindings.
+func xaGtypEffOrShapeP(m any, at any) any {
+	return (pairp(m) && pairp(at) && alEqual(alHead(m), alHead(at)))
+}
+
+// Pushes the shape-matching members of a closed union onto the effect-binding worklist, so a
+// union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still binds `!e` from the actual argument.
+func xaGtypPushEffOr(ms any, at any, stk any) any {
+	if (ms == nil) {
+		return stk
+	} else if alTruthy(xaGtypEffOrShapeP(alHead(ms), at)) {
+		return xaGtypPushEffOr(alTail(ms), at, alCons(alCons(alHead(ms), at), stk))
+	} else {
+		return xaGtypPushEffOr(alTail(ms), at, stk)
+	}
+}
+
 // Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg types.
 func xaGtypBindEffWork(stk any, fneff any, subst any, emap any) any {
 	if (stk == nil) {
@@ -29539,6 +30959,17 @@ func xaGtypBindEffWork(stk any, fneff any, subst any, emap any) any {
 				(alEqual(alHead(at), "g") || alEqual(alHead(at), "m")) &&
 				alEqual(nth(1, pt), nth(1, at))) {
 				return xaGtypBindEffWork(xaGtypPushTypePairs(nth(2, pt), nth(2, at), rem), fneff, subst, emap)
+			} else if alEqual(tg, "or") {
+				sel := xaGtypPushEffOr(nth(1, pt), at, nil)
+				return xaGtypBindEffWork(
+					xaRevPrepend(
+						func() any { if (sel == nil) { return xaGtypPushAllToOne(nth(1, pt), at, nil) }; return sel }(),
+						rem,
+					),
+					fneff,
+					subst,
+					emap,
+				)
 			} else if (alEqual(tg, "values") && pairp(at) && alEqual(alHead(at), "values")) {
 				return xaGtypBindEffWork(xaGtypPushTypePairs(nth(1, pt), nth(1, at), rem), fneff, subst, emap)
 			} else {
@@ -30373,7 +31804,25 @@ func xaGtypAllocLamParams(rawps any, env any, gid any, acc any, state any, check
 				return ((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil)))
 			},
 		)
-		if pairp(p) {
+		if alTruthy(xaRestMarkerP(p)) {
+			_rok := xaChkRestTailType(alTail(rawps))
+			rp := func() any { if pairp(alTail(rawps)) { return alHead(alTail(rawps)) }; return nil }()
+			if (rp == nil) {
+				return []any{env, reverse(acc), gid}
+			} else if pairp(rp) {
+				return xaGtypAllocLamParams(alTail(rawps), env, gid, acc, state, checkStrict)
+			} else {
+				lt := []any{"g", "list", []any{nil}}
+				return xaGtypAllocLamParams(
+					alTail(alTail(rawps)),
+					xaGtypEnvPut(alStr(rp), lt, env),
+					gid,
+					alCons(lt, acc),
+					state,
+					checkStrict,
+				)
+			}
+		} else if pairp(p) {
 			nm := alStr(alHead(p))
 			rawt := nth(1, p)
 			_v := xaGtypValidateBinderType(rawt, state)
@@ -30415,7 +31864,9 @@ func xaGtypBindLamExpected(rawps any, fps any, env any, state any, dyn any) any 
 		fp := alHead(fps)
 		st0 := alVecRef(state, 3)
 		strictP := ((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil)))
-		if pairp(p) {
+		if alTruthy(xaRestMarkerP(p)) {
+			return xaGtypBindLamExpected(alTail(rawps), fps, env, state, dyn)
+		} else if pairp(p) {
 			nm := alStr(alHead(p))
 			rawt := nth(1, p)
 			_v := xaGtypValidateBinderType(rawt, state)
@@ -30723,6 +32174,8 @@ func xaGtypCountUv(uid any, stk any, subst any, cnt any) any {
 			)
 		} else if (pairp(t0) && alEqual(alHead(t0), "values")) {
 			return xaGtypCountUv(uid, xaRevPrepend(nth(1, t0), rem), subst, cnt)
+		} else if alTruthy(xaGtypOrP(t0)) {
+			return xaGtypCountUv(uid, xaRevPrepend(nth(1, t0), rem), subst, cnt)
 		} else if (pairp(t0) && alEqual(alHead(t0), "?")) {
 			return xaGtypCountUv(uid, alCons(nth(1, t0), rem), subst, cnt)
 		} else if (pairp(t0) && alEqual(alHead(t0), "u")) {
@@ -30759,6 +32212,8 @@ func xaGtypCleanOrphanUvs(puvs any, rparams any, allterms any, subst any, acc an
 func xaGtypFirstUntypedParam(rawps any) any {
 	if (rawps == nil) {
 		return nil
+	} else if alTruthy(xaRestMarkerP(alHead(rawps))) {
+		return xaGtypFirstUntypedParam(alTail(rawps))
 	} else if symbolp(alHead(rawps)) {
 		return alStr(alHead(rawps))
 	} else {
@@ -30910,7 +32365,8 @@ func xaGtypRefineLambdaArgs(hn any, args_orig any, arg_vals any, exps any, env a
 	}
 }
 
-// Polymorphic higher-order builtin checker for `funcall`, `pmap-vec`, `pmap`, and `pfold`; returns `nil` if unhandled.
+// Type inference and checking for higher-order builtins (`funcall`, `apply` on a `&rest` callee, `pmap-vec`,
+// `pmap`, `pfold`); returns `nil` if unhandled.
 func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, state any, dyn any) any {
 	if (alEqual(hn, "funcall") && pairp(arg_vals)) {
 		_sl0 := func() any { if pairp(args_orig) { return xaGtypChkStrictLamArgs([]any{alHead(args_orig)}, nil, state, dyn) }; return true }()
@@ -31101,6 +32557,9 @@ func xaGtypEraseUvsetEval(t0 any, uvset any, kstk any) any {
 		}
 	} else if alEqual(alHead(t0), "?") {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{6}, kstk))
+	} else if alTruthy(xaGtypOrP(t0)) {
+		ms := nth(1, t0)
+		return xaGtypEraseUvsetEval(alHead(ms), uvset, alCons([]any{9, nil, alTail(ms)}, kstk))
 	} else if alEqual(alHead(t0), "u") {
 		return xaGtypEraseUvsetEval(nth(1, t0), uvset, alCons([]any{3, nth(2, t0)}, kstk))
 	} else {
@@ -31158,6 +32617,14 @@ func xaGtypEraseUvsetCont(val any, uvset any, kstk any) any {
 				)
 			} else {
 				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{5, ndone, alTail(rest), expl}, rem))
+			}
+		} else if alEqual(kind, 9) {
+			ndone := alCons(val, nth(1, fr))
+			rest := nth(2, fr)
+			if (rest == nil) {
+				return xaGtypEraseUvsetCont(xaGtypMkOr(reverse(ndone)), uvset, rem)
+			} else {
+				return xaGtypEraseUvsetEval(alHead(rest), uvset, alCons([]any{9, ndone, alTail(rest)}, rem))
 			}
 		} else {
 			return xaGtypEraseUvsetCont(xaGtypMkOpt(val), uvset, rem)
@@ -31818,6 +33285,19 @@ func xaGtypNeverNilP(tp any) any {
 		return (stringp(nth(1, tp)) && (!(alEqual(nth(1, tp), "list"))))
 	} else if alEqual(alHead(tp), "h") {
 		return alEqual(nth(1, tp), "vec")
+	} else if alEqual(alHead(tp), "or") {
+		return xaGtypNeverNilAllP(nth(1, tp))
+	} else {
+		return nil
+	}
+}
+
+// Tests whether every member of a closed union never holds `nil` at runtime.
+func xaGtypNeverNilAllP(ms any) any {
+	if (ms == nil) {
+		return true
+	} else if alTruthy(xaGtypNeverNilP(alHead(ms))) {
+		return xaGtypNeverNilAllP(alTail(ms))
 	} else {
 		return nil
 	}
@@ -33158,7 +34638,8 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 			fntps := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }; return nil }()
 			sktmap := func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }()
 			fhit := xaSbGetVal(fn, ft2)
-			ptypes := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(alHead(ghit), sktmap, st0, nil) }()
+			ptypes0 := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(alHead(ghit), sktmap, st0, nil) }()
+			ptypes := xaRestFixPtypes(fn, st0, ptypes0)
 			mset := alGet(msets, fn)
 			r1 := xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, grtbl, wlim, w)
 			inf1 := alHead(r1)
@@ -33569,7 +35050,8 @@ func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets an
 			fntps := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }; return nil }()
 			sktmap := func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }()
 			fhit := xaSbGetVal(fn, ft2)
-			ptypes := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(rawps, sktmap, st0, nil) }()
+			ptypes0 := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(rawps, sktmap, st0, nil) }()
+			ptypes := xaRestFixPtypes(fn, st0, ptypes0)
 			ret0 := func() any { if (rawret == nil) { return nil }; return xaGtypRawEval(rawret, sktmap, st0, nil) }()
 			rbase := func() any { if (fhit == nil) { return nil }; return xaGtypNormBase(alTail(fhit)) }()
 			ret := func() any {
@@ -33832,6 +35314,8 @@ func xaParseUintStr(s any, idx any, acc any) any {
 func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 	if ((pt == nil) || alEqual(pt, 0) || alEqual(pt, "bool")) {
 		return nil
+	} else if alTruthy(xaNormOrDescP(pt)) {
+		return xaInlineOrGuard(alTail(pt), vsym, st0, nil)
 	} else if alEqual(pt, 1) {
 		return []any{
 			alSym("and"),
@@ -33975,7 +35459,7 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 }
 
 // Builds a shadow-proof `__xa_b_*` boolean predicate AST validating runtime value `vsym` against normalized type `pt`
-// (including nullable `"opt:..."` wrappers without direct self-recursion).
+// (including nullable `"opt:..."` / `(opt . union)` wrappers and closed unions without direct self-recursion).
 func xaInlineTypeGuardCore(vsym any, pt any, st0 any) any {
 	if (stringp(pt) && alTruthy(xaTypIsOptP(pt))) {
 		ig := xaInlineTypeGuardBase(vsym, xaTypOptInner(pt), st0)
@@ -33984,8 +35468,34 @@ func xaInlineTypeGuardCore(vsym any, pt any, st0 any) any {
 		} else {
 			return []any{alSym("or"), []any{alSym("__xa_b_null"), vsym}, ig}
 		}
+	} else if (pairp(pt) && alEq(alHead(pt), alSym("opt"))) {
+		ig := xaInlineTypeGuardBase(vsym, alTail(pt), st0)
+		if (ig == nil) {
+			return nil
+		} else {
+			return []any{alSym("or"), []any{alSym("__xa_b_null"), vsym}, ig}
+		}
 	} else {
 		return xaInlineTypeGuardBase(vsym, pt, st0)
+	}
+}
+
+// Builds the `(or <m1-guard> <m2-guard> ...)` runtime check of a closed union, or `nil` when any member
+// is unguardable (an unguardable member makes the whole union unconstrained).
+func xaInlineOrGuard(ms any, vsym any, st0 any, acc any) any {
+	if (ms == nil) {
+		if (acc == nil) {
+			return nil
+		} else {
+			return alCons(alSym("or"), reverse(acc))
+		}
+	} else {
+		g := xaInlineTypeGuardCore(vsym, alHead(ms), st0)
+		if (g == nil) {
+			return nil
+		} else {
+			return xaInlineOrGuard(alTail(ms), vsym, st0, alCons(g, acc))
+		}
 	}
 }
 
@@ -34512,6 +36022,8 @@ func xaStrictCheckRawTypeLoop(stk any, st0 any, ctx any, what any) any {
 			low := func() any { if alTruthy(xaTypeIsUniqueP(t0)) { return xaTypeUniqueBase(t0) }; return raws }()
 			if (alEqual(low, "any") || alEqual(low, "t")) {
 				panic(alCat("Strict type error in ", alCat(ctx, alCat(": explicit '", alCat(low, alCat("' is forbidden in ", what))))))
+			} else if alEqual(low, "pid") {
+				panic(alCat("Strict type error in ", alCat(ctx, alCat(": bare pid requires a message type argument (pid M) in ", what))))
 			} else if alTruthy(xaStrIn(
 				low,
 				"vec",
@@ -34667,7 +36179,14 @@ func xaStrictCheckFnParams(fn any, params any, rawps any, st0 any) any {
 	} else {
 		p := alHead(params)
 		rt := func() any { if pairp(rawps) { return alHead(rawps) }; return nil }()
-		if (rt == nil) {
+		if alTruthy(xaRestMarkerP(p)) {
+			return xaStrictCheckFnParams(
+				fn,
+				alTail(params),
+				func() any { if pairp(rawps) { return alTail(rawps) }; return nil }(),
+				st0,
+			)
+		} else if (rt == nil) {
 			panic(alCat("Strict type error in ", alCat(fn, alCat(": missing type annotation for parameter ", alStr(p)))))
 		} else {
 			_ok := xaStrictCheckRawTypeLoop([]any{rt}, st0, fn, alCat("parameter ", alStr(p)))
@@ -50325,11 +51844,31 @@ func xaFncapRawtFnEff(rawt any) any {
 	} else if (pairp(rawt) &&
 		alTruthy(xaProperListP(rawt)) &&
 		symbolp(alHead(rawt)) &&
+		alEqual(stringDowncase(alStr(alHead(rawt))), "or")) {
+		return xaFncapRawtOrFnEff(alTail(rawt))
+	} else if (pairp(rawt) &&
+		alTruthy(xaProperListP(rawt)) &&
+		symbolp(alHead(rawt)) &&
 		alEqual(stringDowncase(alStr(alHead(rawt))), "fn") &&
 		alEqual(xaListLen(alTail(rawt)), 3)) {
 		return xaParseFnTypeEff(nth(3, rawt), nil, nil)
 	} else {
 		return nil
+	}
+}
+
+// Returns the effect spec of the first effect-annotated `(fn ...)` member of a union annotation, so a
+// union-wrapped callback (`(or (fn (i64) i64 !e) i64)`) still counts as an effect-carrying parameter.
+func xaFncapRawtOrFnEff(ms any) any {
+	if (pairp(ms) == nil) {
+		return nil
+	} else {
+		pe := xaFncapRawtFnEff(alHead(ms))
+		if (pe == nil) {
+			return xaFncapRawtOrFnEff(alTail(ms))
+		} else {
+			return pe
+		}
 	}
 }
 
@@ -55177,6 +56716,785 @@ func xaCheckUniqueMod(mod any) any {
 		_ok1 := xaUqCheckFunsLoop(names, funs, utbl, globs, stypes)
 		_ok2 := xaUqCheckTopsLoop(tops, funs, utbl, globs, stypes, alCons(nil, nil), 1)
 		return mod
+	}
+}
+
+// Rest-map entry of a name: `(fixed-count . lambda-p)`, or `nil` when the name is not a variadic callee.
+func xaRstlGet(nm any, rmap any) any {
+	hit := xaSbGet(nm, rmap)
+	if (hit == nil) {
+		return nil
+	} else {
+		return alTail(hit)
+	}
+}
+
+// Fixed-parameter count of a rest-map entry, or `-1` for a plain or shadowed name.
+func xaRstlK(ent any) any {
+	if (ent == nil) {
+		return -1
+	} else {
+		return alHead(ent)
+	}
+}
+
+// Shadows a binder name so a local binding of a variadic function name never packs its call sites.
+func xaRstlMask(nm any, rmap any) any {
+	return xaSbPut(nm, alCons(-1, nil), rmap)
+}
+
+// Shadows one binder spec (bare `x` or typed `(x T)`) in the rest map.
+func xaRstlMaskBinder(b any, rmap any) any {
+	nm := xaChkBinderName(b)
+	if (nm == nil) {
+		return rmap
+	} else {
+		return xaRstlMask(alStr(nm), rmap)
+	}
+}
+
+// Shadows every binder of a `lambda`, `bind`, or `mv-let` parameter list.
+func xaRstlMaskBinders(bs any, rmap any) any {
+	if (pairp(bs) == nil) {
+		return rmap
+	} else {
+		return xaRstlMaskBinders(alTail(bs), xaRstlMaskBinder(alHead(bs), rmap))
+	}
+}
+
+// Drops the `&rest` marker from a parameter list, leaving the rest binder as the final fixed parameter.
+func xaRstlStripLoop(ps any, acc any) any {
+	if (pairp(ps) == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaRestMarkerP(alHead(ps))) {
+		return xaRstlStripLoop(alTail(ps), acc)
+	} else {
+		return xaRstlStripLoop(alTail(ps), alCons(alHead(ps), acc))
+	}
+}
+
+// Compiled parameter list of a variadic function or lambda: the `&rest` marker names no slot of its own.
+func xaRstlStripParams(ps any) any {
+	if (xaRestMarkerIdx(ps, 0) < 0) {
+		return ps
+	} else {
+		return xaRstlStripLoop(ps, nil)
+	}
+}
+
+// Fixed-parameter count a `(lambda ...)` literal declares before `&rest`, or `-1` when it is not variadic.
+func xaRstlLamRidx(e any) any {
+	if (pairp(e) &&
+		alTruthy(xaProperListP(e)) &&
+		symbolp(alHead(e)) &&
+		alEqual(stringDowncase(alStr(alHead(e))), "lambda") &&
+		pairp(alTail(e)) &&
+		alTruthy(xaProperListP(nth(1, e)))) {
+		return xaRestMarkerIdx(nth(1, e), 0)
+	} else {
+		return -1
+	}
+}
+
+// Builds the rest list of one call site: `nil` for no extra arguments, else a shadow-proof `list` call.
+func xaRstlPack(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		return alCons(alSym("__xa_b_list"), xs)
+	}
+}
+
+// Splits a call's argument list after the `k` fixed arguments, returning `(fixed . extra)`.
+func xaRstlSplit(args any, k any, acc any) any {
+	if ((k <= 0) || (pairp(args) == nil)) {
+		return alCons(reverse(acc), args)
+	} else {
+		return xaRstlSplit(alTail(args), (k - 1), alCons(alHead(args), acc))
+	}
+}
+
+// Builds `(nth i tmp)` accessors for the fixed arguments an `apply` rest list still has to supply.
+func xaRstlNths(tmp any, i any, n any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaRstlNths(tmp, (i + 1), n, alCons([]any{alSym("__xa_b_nth"), i, tmp}, acc))
+	}
+}
+
+// Builds `(cdr (cdr ... tmp))` dropping the `n` leading elements an `apply` rest list spends on fixed arguments.
+func xaRstlCdrs(e any, n any) any {
+	if (n <= 0) {
+		return e
+	} else {
+		return xaRstlCdrs([]any{alSym("__xa_b_cdr"), e}, (n - 1))
+	}
+}
+
+// Rebuilds a variadic call from its final argument list: `("d" . hd)` is a direct call and
+// `("f" hd . callee)` a `funcall`/`apply` head whose callee expression is already rewritten.
+func xaRstlRebuild(shape any, args any) any {
+	if alEqual(alHead(shape), "d") {
+		return alCons(alTail(shape), args)
+	} else {
+		return alCons(alHead(alTail(shape)), alCons(alTail(alTail(shape)), args))
+	}
+}
+
+// True when a rewritten `apply` tail is syntactically a proper list, so the lowering can skip the runtime
+// check: the shadow-proof `__xa_b_list` the packer emits, a literal `nil`, an unshadowed `list` call, and a
+// quoted proper list are the only shapes proven here.
+func xaRstlTailProperP(e any, rmap any) any {
+	if (e == nil) {
+		return true
+	} else if (pairp(e) == nil) {
+		return nil
+	} else if (xaProperListP(e) == nil) {
+		return nil
+	} else if (symbolp(alHead(e)) == nil) {
+		return nil
+	} else {
+		hn := stringDowncase(alStr(alHead(e)))
+		if alEqual(hn, "__xa_b_list") {
+			return true
+		} else if alEqual(hn, "quote") {
+			return alAnd(pairp(alTail(e)), func() any { return xaProperListP(nth(1, e)) })
+		} else if alEqual(hn, "list") {
+			return (xaRstlGet("list", rmap) == nil)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Re-raises `apply`'s own diagnostic for a tail the guard has just proved is not a proper list. The packed
+// call shape has no runtime `apply` op left to raise it, so the runtime one is called on a tail that is
+// certain to fail, which words the error exactly as the evaluator does. `error` and `str` never run: they
+// only give this branch the diverging type the call's result type needs.
+func xaRstlApplyRaise() any {
+	return []any{
+		alSym("__xa_b_error"),
+		[]any{
+			alSym("__xa_b_str"),
+			[]any{alSym("__xa_b_apply"), alSym("__xa_b_list"), alSym("__xa_rest_apply_tail")},
+		},
+	}
+}
+
+// Wraps a lowered `apply` body in the proper-list guard, leaving a statically proven tail untouched.
+func xaRstlApplyGuard(body any, proper any) any {
+	if alTruthy(proper) {
+		return body
+	} else {
+		return []any{
+			alSym("if"),
+			[]any{alSym("xa-std-proper-list-p"), alSym("__xa_rest_apply_tail")},
+			body,
+			xaRstlApplyRaise(),
+		}
+	}
+}
+
+// Rewrites `(apply f a1 ... an L)` when every fixed argument is supplied syntactically: the surplus
+// leading arguments are appended in front of `L` to form the packed rest list.
+func xaRstlApplyWide(shape any, lead any, k any, tail any) any {
+	sp := xaRstlSplit(lead, k, nil)
+	extra := alTail(sp)
+	rst := func() any { if (extra == nil) { return tail }; return []any{alSym("__xa_b_append"), xaRstlPack(extra), tail} }()
+	return xaRstlRebuild(shape, xaAppendFast(alHead(sp), []any{rst}))
+}
+
+// Temporary name holding the i-th leading argument of a narrow `apply` rewrite.
+func xaRstlTmpSym(i any) any {
+	return alSym(alCat("__xa_rest_apply_a", alStr(i)))
+}
+
+// Binds each leading `apply` argument to its own temporary, in source order, so hoisting the rest list
+// out in front of them cannot reorder their side effects.
+func xaRstlApplyBnds(lead any, i any, acc any) any {
+	if (pairp(lead) == nil) {
+		return reverse(acc)
+	} else {
+		return xaRstlApplyBnds(alTail(lead), (i + 1), alCons([]any{xaRstlTmpSym(i), alHead(lead)}, acc))
+	}
+}
+
+// The temporaries standing in for the leading `apply` arguments, in order.
+func xaRstlApplyNames(lead any, i any, acc any) any {
+	if (pairp(lead) == nil) {
+		return reverse(acc)
+	} else {
+		return xaRstlApplyNames(alTail(lead), (i + 1), alCons(xaRstlTmpSym(i), acc))
+	}
+}
+
+// Diagnostic for an `apply` whose rest list is too short to cover the callee's fixed parameters, worded
+// exactly as the evaluator words an arity mismatch. A tail that is not a proper list never reaches here:
+// `xa-rstl-apply-guard` has already raised `apply`'s own diagnostic for it.
+func xaRstlApplyErr(shape any, k any, nlead any) any {
+	return []any{
+		alSym("__xa_b_error"),
+		[]any{
+			alSym("__xa_b_cat"),
+			alCat("Arity mismatch: ", alCat(func() any { if alEqual(alHead(shape), "d") { return alStr(alTail(shape)) }; return "function" }(), alCat(" expects at least ", alCat(alStr(k), func() any { if alEqual(k, 1) { return " argument, got " }; return " arguments, got " }())))),
+			[]any{
+				alSym("__xa_b_number-to-string"),
+				[]any{alSym("__xa_b_fx+"), nlead, []any{alSym("__xa_b_len"), alSym("__xa_rest_apply_tail")}},
+			},
+		},
+	}
+}
+
+// Rewrites `(apply f a1 ... an L)` when `L` still has to supply `need` fixed arguments: temporaries bind
+// the leading arguments and then `L`, the proper-list guard rejects a tail `apply` would reject, a second
+// guard rejects a list too short to cover the fixed parameters, and the remaining elements of `L` become
+// the missing fixed arguments plus the packed rest list.
+func xaRstlApplyNarrow(shape any, lead any, need any, tail any, proper any) any {
+	nlead := xaListLen(lead)
+	bnds := xaAppendFast(xaRstlApplyBnds(lead, 0, nil), []any{[]any{alSym("__xa_rest_apply_tail"), tail}})
+	call := xaRstlRebuild(
+		shape,
+		xaAppendFast(
+			xaRstlApplyNames(lead, 0, nil),
+			xaAppendFast(
+				xaRstlNths(alSym("__xa_rest_apply_tail"), 0, need, nil),
+				[]any{xaRstlCdrs(alSym("__xa_rest_apply_tail"), need)},
+			),
+		),
+	)
+	short := []any{
+		alSym("if"),
+		[]any{alSym("__xa_b_pairp"), xaRstlCdrs(alSym("__xa_rest_apply_tail"), (need - 1))},
+		call,
+		xaRstlApplyErr(shape, (nlead + need), nlead),
+	}
+	return []any{alSym("let*"), bnds, xaRstlApplyGuard(short, proper)}
+}
+
+// Rewrites one `apply` argument list `(a1 ... an L)` against a variadic callee with `k` fixed parameters.
+// A tail that is not statically a proper list is bound to a temporary and checked once before it is
+// sliced or forwarded: the packed call shape replaces the runtime `apply` op, so without that check a
+// non-list or dotted tail would silently land in the rest slot instead of raising.
+func xaRstlMkApply(shape any, args any, k any, rmap any) any {
+	n := (xaListLen(args) - 1)
+	sp := xaRstlSplit(args, n, nil)
+	lead := alHead(sp)
+	tl := alHead(alTail(sp))
+	proper := xaRstlTailProperP(tl, rmap)
+	if (n < k) {
+		return xaRstlApplyNarrow(shape, lead, (k - n), tl, proper)
+	} else if alTruthy(proper) {
+		return xaRstlApplyWide(shape, lead, k, tl)
+	} else {
+		return []any{
+			alSym("let*"),
+			xaAppendFast(xaRstlApplyBnds(lead, 0, nil), []any{[]any{alSym("__xa_rest_apply_tail"), tl}}),
+			xaRstlApplyGuard(
+				xaRstlApplyWide(shape, xaRstlApplyNames(lead, 0, nil), k, alSym("__xa_rest_apply_tail")),
+				nil,
+			),
+		}
+	}
+}
+
+// Packs a direct or `funcall` variadic call site from its rewritten argument list.
+func xaRstlMkCall(shape any, args any, k any) any {
+	sp := xaRstlSplit(args, k, nil)
+	return xaRstlRebuild(shape, xaAppendFast(alHead(sp), []any{xaRstlPack(alTail(sp))}))
+}
+
+// Raises the diagnostic for a `&rest` function or lambda value that leaves the statically packable call
+// positions. Its compiled signature is the packed `fixed + 1` one, so letting the reference escape would
+// call it against the un-packed source shape.
+func xaRstlEscapeErr() any {
+	panic(alCat("Type error: a &rest function or lambda must be called directly, through funcall/apply, ", "or bound by let/let*; it cannot escape as a value"))
+}
+
+// Rewrites a list of expressions, then hands the rebuilt list to the frame on top of the stack.
+func xaRstlList(xs any, rmap any, kstk any) any {
+	if (pairp(xs) == nil) {
+		return xaRstlCont(nil, kstk)
+	} else {
+		return xaRstlExpr(alHead(xs), rmap, alCons([]any{0, nil, alTail(xs), rmap}, kstk))
+	}
+}
+
+// Rewrites the callee of a `funcall`/`apply`, where a `&rest` lambda name or literal is a legal operand.
+func xaRstlCallee(e any, rmap any, kstk any) any {
+	if symbolp(e) {
+		return xaRstlCont(e, kstk)
+	} else if (xaRstlLamRidx(e) >= 0) {
+		return xaRstlLambda(e, rmap, kstk)
+	} else {
+		return xaRstlExpr(e, rmap, kstk)
+	}
+}
+
+// Rewrites a `(lambda params . body)` literal, dropping its `&rest` marker and masking its parameters.
+// The marker is validated here because stripping it runs before the typechecker sees the lambda. The
+// `-> RetType` and capability prefixes are spliced back untouched: a type expression is not an expression,
+// so walking it would pack or reject a type whose head happens to name a variadic function.
+func xaRstlLambda(e any, rmap any, kstk any) any {
+	ps := nth(1, e)
+	ridx := xaRestMarkerIdx(ps, 0)
+	_sh := func() any { if (ridx < 0) { return true }; return xaChkRestTail(xaNthCdrSafe((ridx + 1), ps)) }()
+	_ty := func() any { if (ridx < 0) { return true }; return xaChkRestTailType(xaNthCdrSafe((ridx + 1), ps)) }()
+	sig := xaSplitDefunSig(alTail(alTail(e)))
+	pre0 := []any{alHead(e), xaRstlStripParams(ps)}
+	pre1 := func() any { if alTruthy(alHead(sig)) { return xaAppendFast(pre0, []any{alSym("->"), nth(1, sig)}) }; return pre0 }()
+	pre := func() any { if alTruthy(nth(2, sig)) { return xaAppendFast(pre1, []any{nth(3, sig)}) }; return pre1 }()
+	return xaRstlList(nth(4, sig), xaRstlMaskBinders(ps, rmap), alCons([]any{1, pre}, kstk))
+}
+
+// The `n`-th tail of a list, or `nil` when the list is shorter (used to reach a `&rest` tail).
+func xaNthCdrSafe(n any, xs any) any {
+	if (n <= 0) {
+		return xs
+	} else if pairp(xs) {
+		return xaNthCdrSafe((n - 1), alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Rewrites `let`/`let*` bindings left to right, threading `&rest` lambda bindings into the body scope.
+func xaRstlLet(hd any, bnds any, body any, rmapInit any, rmapBody any, star any, kstk any) any {
+	if (pairp(bnds) == nil) {
+		return xaRstlList(body, rmapBody, alCons([]any{1, []any{hd, nil}}, kstk))
+	} else {
+		b0 := alHead(bnds)
+		return xaRstlInit(
+			nth(1, b0),
+			rmapInit,
+			alCons([]any{
+				2,
+				hd,
+				nil,
+				alTail(bnds),
+				body,
+				rmapInit,
+				rmapBody,
+				star,
+				alHead(b0),
+				xaRstlInitRidx(nth(1, b0)),
+			}, kstk),
+		)
+	}
+}
+
+// Unwraps the `__xa_uniq` tag the macro rewriter puts around a typed `let`/`let*` initializer, returning
+// the initializer it wraps or `nil` when the expression is not such a wrapper.
+func xaRstlUniqInner(e any) any {
+	if (pairp(e) &&
+		alTruthy(xaProperListP(e)) &&
+		symbolp(alHead(e)) &&
+		alEqual(alStr(alHead(e)), "__xa_uniq") &&
+		alEqual(xaListLen(e), 4)) {
+		return nth(2, e)
+	} else {
+		return nil
+	}
+}
+
+// Fixed-parameter count a `let`/`let*` initializer declares, seen through the `__xa_uniq` tag a typed
+// binder adds, or `-1` when the initializer is not a `&rest` lambda.
+func xaRstlInitRidx(e any) any {
+	k := xaRstlLamRidx(e)
+	if (k >= 0) {
+		return k
+	} else {
+		return xaRstlLamRidx(xaRstlUniqInner(e))
+	}
+}
+
+// Rewrites a `let` binding initializer, where a `&rest` lambda literal is a legal right-hand side, both
+// bare and inside the `__xa_uniq` tag a typed binder wraps it in.
+func xaRstlInit(e any, rmap any, kstk any) any {
+	inner := xaRstlUniqInner(e)
+	if (xaRstlLamRidx(e) >= 0) {
+		return xaRstlLambda(e, rmap, kstk)
+	} else if (xaRstlLamRidx(inner) >= 0) {
+		return xaRstlLambda(inner, rmap, alCons([]any{9, []any{alHead(e), nth(1, e)}, []any{nth(3, e)}}, kstk))
+	} else {
+		return xaRstlExpr(e, rmap, kstk)
+	}
+}
+
+// Binds one `let`/`let*` variable in the body scope: a `&rest` lambda initializer records its fixed
+// count so its call sites pack, every other initializer only shadows the name.
+func xaRstlBindVar(bvar any, k any, rmap any) any {
+	nm := xaChkBinderName(bvar)
+	if (nm == nil) {
+		return rmap
+	} else if (k >= 0) {
+		return xaSbPut(alStr(nm), alCons(k, true), rmap)
+	} else {
+		return xaRstlMask(alStr(nm), rmap)
+	}
+}
+
+// Rewrites `case` clause bodies, keeping each clause's datum head intact.
+func xaRstlCaseCls(pfx any, done any, todo any, rmap any, kstk any) any {
+	if (pairp(todo) == nil) {
+		return xaRstlCont(xaAppendFast(pfx, reverse(done)), kstk)
+	} else {
+		cl := alHead(todo)
+		if (pairp(cl) == nil) {
+			return xaRstlCaseCls(pfx, alCons(cl, done), alTail(todo), rmap, kstk)
+		} else {
+			return xaRstlList(alTail(cl), rmap, alCons([]any{5, pfx, done, alTail(todo), rmap, alHead(cl)}, kstk))
+		}
+	}
+}
+
+// Rewrites `cond` clauses, where the test and every body form is an ordinary expression.
+func xaRstlCondCls(pfx any, done any, todo any, rmap any, kstk any) any {
+	if (pairp(todo) == nil) {
+		return xaRstlCont(xaAppendFast(pfx, reverse(done)), kstk)
+	} else {
+		cl := alHead(todo)
+		if (pairp(cl) == nil) {
+			return xaRstlCondCls(pfx, alCons(cl, done), alTail(todo), rmap, kstk)
+		} else {
+			return xaRstlList(cl, rmap, alCons([]any{7, pfx, done, alTail(todo), rmap}, kstk))
+		}
+	}
+}
+
+// Fixed-parameter count of a `funcall`/`apply` callee expression, or `-1` when it is not variadic.
+func xaRstlCalleeK(e any, rmap any) any {
+	if symbolp(e) {
+		return xaRstlK(xaRstlGet(alStr(e), rmap))
+	} else if pairp(e) {
+		return xaRstlLamRidx(e)
+	} else {
+		return -1
+	}
+}
+
+// Call shape a rewritten variadic callee rebuilds into: a direct call for a module function named by a
+// symbol, otherwise a shadow-proof `funcall` on the closure value.
+func xaRstlCalleeShape(orig any, rewritten any, rmap any) any {
+	ent := func() any { if symbolp(orig) { return xaRstlGet(alStr(orig), rmap) }; return nil }()
+	if (symbolp(orig) && (!(ent == nil)) && (alTail(ent) == nil)) {
+		return alCons("d", orig)
+	} else {
+		return alCons("f", alCons(alSym("__xa_b_funcall"), rewritten))
+	}
+}
+
+// Rejects a `&rest` function used as a `->>` pipeline step, where the threaded value would silently
+// become one more fixed argument instead of a packed rest element.
+func xaRstlThreadChk(steps any, rmap any) any {
+	if (pairp(steps) == nil) {
+		return true
+	} else {
+		s := alHead(steps)
+		nm := func() any {
+			if symbolp(s) {
+				return alStr(s)
+			} else if (pairp(s) && symbolp(alHead(s))) {
+				return alStr(alHead(s))
+			} else {
+				return nil
+			}
+		}()
+		if ((!(nm == nil)) && (xaRstlK(xaRstlGet(nm, rmap)) >= 0)) {
+			panic(alCat("Type error: &rest function ", alCat(nm, " cannot be a ->> pipeline step")))
+		} else {
+			return xaRstlThreadChk(alTail(steps), rmap)
+		}
+	}
+}
+
+// Rewrites one expression, packing every statically known variadic call site it contains. A `&rest`
+// lambda literal in head position is an immediate application, so it packs like a `funcall` instead of
+// being walked as an escaping operand.
+func xaRstlExpr(e any, rmap any, kstk any) any {
+	if symbolp(e) {
+		if (xaRstlK(xaRstlGet(alStr(e), rmap)) >= 0) {
+			return xaRstlEscapeErr()
+		} else {
+			return xaRstlCont(e, kstk)
+		}
+	} else if (pairp(e) == nil) {
+		return xaRstlCont(e, kstk)
+	} else if (xaProperListP(e) == nil) {
+		return xaRstlCont(e, kstk)
+	} else if (xaRstlLamRidx(alHead(e)) >= 0) {
+		return xaRstlCallee(
+			alHead(e),
+			rmap,
+			alCons([]any{8, alTail(e), rmap, xaRstlLamRidx(alHead(e)), nil, alHead(e)}, kstk),
+		)
+	} else if (symbolp(alHead(e)) == nil) {
+		return xaRstlList(e, rmap, kstk)
+	} else {
+		return xaRstlForm(alHead(e), alStr(alHead(e)), alTail(e), rmap, kstk)
+	}
+}
+
+// True when a name is bound by an enclosing binder, so a head spelled `funcall` or `apply` names that
+// local value instead of the builtin.
+func xaRstlShadowedP(nm any, rmap any) any {
+	return (!(xaSbGet(nm, rmap) == nil))
+}
+
+// Dispatches one compound form: binding forms rescope the rest map, `funcall`/`apply` resolve their
+// callee first, and every other head falls through to a plain argument rewrite. A lexically shadowed
+// `funcall`/`apply` is an ordinary call of the bound value, whose first operand still sits in callee
+// position, so it neither packs against the builtin's contract nor rejects a `&rest` name there.
+func xaRstlForm(hd any, hn any, args any, rmap any, kstk any) any {
+	if alEqual(hn, "quote") {
+		return xaRstlCont(alCons(hd, args), kstk)
+	} else if alEqual(hn, "lambda") {
+		if (xaRestMarkerIdx(func() any { if pairp(args) { return alHead(args) }; return nil }(), 0) >= 0) {
+			return xaRstlEscapeErr()
+		} else {
+			return xaRstlLambda(alCons(hd, args), rmap, kstk)
+		}
+	} else if ((alEqual(hn, "let") || alEqual(hn, "let*")) && pairp(args)) {
+		return xaRstlLet(hd, alHead(args), alTail(args), rmap, rmap, alEqual(hn, "let*"), kstk)
+	} else if ((alEqual(hn, "bind") || alEqual(hn, "mv-let")) && pairp(args) && pairp(alTail(args))) {
+		return xaRstlExpr(
+			nth(1, args),
+			rmap,
+			alCons([]any{6, hd, alHead(args), alTail(alTail(args)), rmap}, kstk),
+		)
+	} else if (alEqual(hn, "case") && pairp(args)) {
+		return xaRstlExpr(alHead(args), rmap, alCons([]any{4, hd, alTail(args), rmap}, kstk))
+	} else if alEqual(hn, "cond") {
+		return xaRstlCondCls([]any{hd}, nil, args, rmap, kstk)
+	} else if alEqual(hn, "->>") {
+		_ok := xaRstlThreadChk(func() any { if pairp(args) { return alTail(args) }; return nil }(), rmap)
+		return xaRstlList(args, rmap, alCons([]any{1, []any{hd}}, kstk))
+	} else if ((alEqual(hn, "funcall") || alEqual(hn, "apply")) &&
+		pairp(args) &&
+		alTruthy(xaRstlShadowedP(hn, rmap)) &&
+		(xaRstlK(xaRstlGet(hn, rmap)) < 0)) {
+		return xaRstlCallee(alHead(args), rmap, alCons([]any{10, hd, alTail(args), rmap}, kstk))
+	} else if ((alEqual(hn, "funcall") || alEqual(hn, "apply")) &&
+		pairp(args) &&
+		(xaRstlShadowedP(hn, rmap) == nil) &&
+		(xaRstlCalleeK(alHead(args), rmap) >= 0) &&
+		(alEqual(hn, "funcall") || pairp(alTail(args)))) {
+		return xaRstlCallee(
+			alHead(args),
+			rmap,
+			alCons([]any{
+				8,
+				alTail(args),
+				rmap,
+				xaRstlCalleeK(alHead(args), rmap),
+				alEqual(hn, "apply"),
+				alHead(args),
+			}, kstk),
+		)
+	} else {
+		k := xaRstlK(xaRstlGet(hn, rmap))
+		if (k < 0) {
+			return xaRstlList(args, rmap, alCons([]any{1, []any{hd}}, kstk))
+		} else {
+			return xaRstlList(args, rmap, alCons([]any{3, alCons("d", hd), k, nil, rmap}, kstk))
+		}
+	}
+}
+
+// Continuation handler rebuilding each rewritten form and packing the variadic call sites.
+func xaRstlCont(val any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		kind := alHead(fr)
+		if alEqual(kind, 0) {
+			ndone := alCons(val, nth(1, fr))
+			todo := nth(2, fr)
+			if (pairp(todo) == nil) {
+				return xaRstlCont(reverse(ndone), rem)
+			} else {
+				return xaRstlExpr(alHead(todo), nth(3, fr), alCons([]any{0, ndone, alTail(todo), nth(3, fr)}, rem))
+			}
+		} else if alEqual(kind, 1) {
+			return xaRstlCont(xaAppendFast(nth(1, fr), val), rem)
+		} else if alEqual(kind, 2) {
+			hd := nth(1, fr)
+			bvar := nth(8, fr)
+			ndone := alCons([]any{bvar, val}, nth(2, fr))
+			btodo := nth(3, fr)
+			body := nth(4, fr)
+			star := nth(7, fr)
+			nbodyMap := xaRstlBindVar(bvar, nth(9, fr), nth(6, fr))
+			ninitMap := func() any { if alTruthy(star) { return nbodyMap }; return nth(5, fr) }()
+			if (pairp(btodo) == nil) {
+				return xaRstlList(body, nbodyMap, alCons([]any{1, []any{hd, reverse(ndone)}}, rem))
+			} else {
+				return xaRstlInit(
+					nth(1, alHead(btodo)),
+					ninitMap,
+					alCons([]any{
+						2,
+						hd,
+						ndone,
+						alTail(btodo),
+						body,
+						ninitMap,
+						nbodyMap,
+						star,
+						alHead(alHead(btodo)),
+						xaRstlInitRidx(nth(1, alHead(btodo))),
+					}, rem),
+				)
+			}
+		} else if alEqual(kind, 3) {
+			return xaRstlCont(
+				func() any { if (nth(3, fr) == nil) { return xaRstlMkCall(nth(1, fr), val, nth(2, fr)) }; return xaRstlMkApply(nth(1, fr), val, nth(2, fr), nth(4, fr)) }(),
+				rem,
+			)
+		} else if alEqual(kind, 4) {
+			return xaRstlCaseCls([]any{nth(1, fr), val}, nil, nth(2, fr), nth(3, fr), rem)
+		} else if alEqual(kind, 5) {
+			return xaRstlCaseCls(
+				nth(1, fr),
+				alCons(alCons(nth(5, fr), val), nth(2, fr)),
+				nth(3, fr),
+				nth(4, fr),
+				rem,
+			)
+		} else if alEqual(kind, 6) {
+			return xaRstlList(
+				nth(3, fr),
+				xaRstlMaskBinders(nth(2, fr), nth(4, fr)),
+				alCons([]any{1, []any{nth(1, fr), nth(2, fr), val}}, rem),
+			)
+		} else if alEqual(kind, 7) {
+			return xaRstlCondCls(nth(1, fr), alCons(val, nth(2, fr)), nth(3, fr), nth(4, fr), rem)
+		} else if alEqual(kind, 8) {
+			return xaRstlList(
+				nth(1, fr),
+				nth(2, fr),
+				alCons([]any{3, xaRstlCalleeShape(nth(5, fr), val, nth(2, fr)), nth(3, fr), nth(4, fr), nth(2, fr)}, rem),
+			)
+		} else if alEqual(kind, 9) {
+			return xaRstlCont(xaAppendFast(nth(1, fr), alCons(val, nth(2, fr))), rem)
+		} else {
+			return xaRstlList(nth(2, fr), nth(3, fr), alCons([]any{1, []any{nth(1, fr), val}}, rem))
+		}
+	}
+}
+
+// Rewrites one top-level expression or function body form list.
+func xaRstlBody(body any, rmap any) any {
+	return xaRstlList(body, rmap, nil)
+}
+
+// Collects variadic functions as rest-map entries keyed by function name, reading the fixed-parameter
+// counts `xa-scan-record-rest` (own definitions) and `xa-xif-apply-sig-if` (imported sibling signatures)
+// stored under `" ?rest:<name>"`. A name already in `acc` that carries no entry is masked, so a local
+// non-variadic definition shadows a same-named imported variadic one instead of packing its call sites.
+func xaRstlCollect(names any, st0 any, acc any) any {
+	if (names == nil) {
+		return acc
+	} else {
+		fn := alHead(names)
+		rhit := xaSbGet(alCat(" ?rest:", fn), st0)
+		return xaRstlCollect(
+			alTail(names),
+			st0,
+			func() any {
+				if (!(rhit == nil)) {
+					return xaSbPut(fn, alCons(alTail(rhit), nil), acc)
+				} else if (xaRstlGet(fn, acc) == nil) {
+					return acc
+				} else {
+					return xaRstlMask(fn, acc)
+				}
+			}(),
+		)
+	}
+}
+
+// Cheap structural pre-check for a `&rest` marker anywhere in a form, so a module with no variadic
+// function and no `&rest` lambda skips the rewrite entirely.
+func xaRstlHasRestLoop(stk any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		e := alHead(stk)
+		rem := alTail(stk)
+		if alTruthy(xaRestMarkerP(e)) {
+			return true
+		} else if pairp(e) {
+			return xaRstlHasRestLoop(alCons(alHead(e), alCons(alTail(e), rem)))
+		} else {
+			return xaRstlHasRestLoop(rem)
+		}
+	}
+}
+
+// True when any function body or top-level form still contains a `&rest` lambda.
+func xaRstlAnyLamRestP(names any, funs any, tops any) any {
+	if alTruthy(xaRstlHasRestLoop(tops)) {
+		return true
+	} else if (names == nil) {
+		return nil
+	} else {
+		frec := xaSbGetVal(alHead(names), funs)
+		if ((!(frec == nil)) && alTruthy(xaRstlHasRestLoop(nth(3, frec)))) {
+			return true
+		} else {
+			return xaRstlAnyLamRestP(alTail(names), funs, tops)
+		}
+	}
+}
+
+// Lowers one function record: compiled parameters lose the `&rest` marker, the recorded arity becomes
+// `fixed + 1`, and the body's variadic call sites pack their extra arguments.
+func xaRstlFnLoop(names any, funs any, rmap any) any {
+	if (names == nil) {
+		return funs
+	} else {
+		fn := alHead(names)
+		frec := xaSbGetVal(fn, funs)
+		if (frec == nil) {
+			return xaRstlFnLoop(alTail(names), funs, rmap)
+		} else {
+			ps := xaRstlStripParams(nth(2, frec))
+			nbody := xaRstlBody(nth(3, frec), xaRstlMaskBinders(nth(2, frec), rmap))
+			nrec := []any{nth(0, frec), xaListLen(ps), ps, nbody}
+			return xaRstlFnLoop(alTail(names), xaSbPut(fn, nrec, funs), rmap)
+		}
+	}
+}
+
+// Lowers every `&rest` function, lambda and call site of a scanned module to fixed arity, leaving the
+// module unchanged when it declares no variadic function, imports none, and contains no `&rest` lambda.
+// Imported variadic siblings (` ?rest_ext`, filled from their XIF1 stubs) are collected first so a
+// cross-unit call packs exactly like a same-file one; the module's own definitions override them. The
+// pass is idempotent: `" ?rest_lowered"` records that a module's variadic call sites are already packed,
+// so the safety-net call in `xa-air-l-scan-cmod` never packs a second rest list around the first.
+func xaRstlLowerCmod(cmod any) any {
+	names := xaCmodXcmfunord(cmod)
+	funs := xaCmodXcmfuns(cmod)
+	tt := xaCmodTyptbl(cmod)
+	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
+	st0 := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	done := (!(xaSbGet(" ?rest_lowered", st0) == nil))
+	ext := func() any { if alTruthy(done) { return nil }; return xaSbGetVal(" ?rest_ext", st0) }()
+	rmap := func() any { if alTruthy(done) { return nil }; return xaRstlCollect(names, st0, xaRstlCollect(ext, st0, nil)) }()
+	tops := xaCmodXcmtops(cmod)
+	if ((rmap == nil) && (xaRstlAnyLamRestP(names, funs, tops) == nil)) {
+		return cmod
+	} else {
+		return xaCmodUpd(
+			xaCmodSetTyptbl(cmod, []any{ft, xaSbPut(" ?rest_lowered", true, st0)}),
+			_funs,
+			xaRstlFnLoop(names, funs, rmap),
+			_tops,
+			xaRstlBody(tops, rmap),
+		)
 	}
 }
 

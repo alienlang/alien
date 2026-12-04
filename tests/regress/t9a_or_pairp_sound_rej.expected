@@ -1,0 +1,1 @@
+COMPILE-ERROR: return expected f64, got (or (list i64) f64)

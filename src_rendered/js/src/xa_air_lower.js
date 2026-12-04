@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 827 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 854 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3326,113 +3326,312 @@ function xaAirLEmitPlainVecGuardBr(v, bok, btr, st) {
   return xaAirLCloseBlk(xaAirLEmitBrPlain(head(i104), bok, btr), tail(i104));
 }
 
-/** Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`. */
-function xaAirLEmitTupRetguard(v, n, st) {
+/** Mint a guard's success block, reusing the caller's block when a union member supplies one. */
+function xaAirLGuardOkBlk(pfx, bok0, st) {
+  if ((bok0 === null)) {
+    return xaAirLFreshBlk(pfx, st);
+  } else {
+    return cons(bok0, st);
+  }
+}
+
+/** Mint a guard's failure block: the caller's next-member block for a union member, else a private trap block. */
+function xaAirLGuardFailBlk(pfx, bfail, st) {
+  if ((bfail === null)) {
+    return xaAirLFreshBlk(pfx, st);
+  } else {
+    return cons(bfail, st);
+  }
+}
+
+/**
+ * Close a guard emitted in trapping mode by raising `Type error` on the cold failure block and opening the
+ * success block; a union member (non-nil `bfail`) leaves both blocks to the chain that owns them.
+ */
+function xaAirLFinishGuardBlks(bok, btr, bfail, st) {
+  if ((bfail === null)) {
+    const __th_1 = st;
+    const __th_2 = xaAirLOpenBlk(btr, null, ["cold"], __th_1);
+    const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
+    return xaAirLOpenBlk(bok, null, null, __th_3);
+  } else {
+    return st;
+  }
+}
+
+/**
+ * Emit a runtime return guard validating a `(tuple ...)` plain boxed vector (subtag 104) of exact length `n`.
+ * `bok0`/`bfail` are nil for a standalone guard (own success block, trap on failure) and name the chain's
+ * blocks when this is one member of a `(or ...)` union guard.
+ */
+function xaAirLEmitTupRetguard(v, n, bok0, bfail, st) {
   const bl = xaAirLFreshBlk("tgl_", st);
-  const bok = xaAirLFreshBlk("tgok_", tail(bl));
-  const btr = xaAirLFreshBlk("tgtr_", tail(bok));
-  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr));
+  const okr = xaAirLGuardOkBlk("tgok_", bok0, tail(bl));
+  const trr = xaAirLGuardFailBlk("tgtr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr));
   const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
   const vvr = xaAirLEmit1("tgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
   const lnr = xaAirLEmit1("tgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
   const lck = xaAirLEmit1("tglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), n]], tail(lnr));
-  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bok), head(btr)), tail(lck));
-  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
-  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
-  const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-  return cons(head(vvr), __th_4);
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), bok, btr), tail(lck));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(head(vvr), __th_2);
 }
 
-/** Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, or `tup`) on `v`. */
+/**
+ * Emit a runtime guard validating an ADT value: a plain boxed vector whose slot-0 fixnum tag lies in
+ * `[base, base + nvars)`. Returns the `vec`-refined value so field reads inside the guarded region stay in bounds.
+ */
+function xaAirLEmitAdtRetguard(v, base, nvars, bok0, bfail, st) {
+  const bl = xaAirLFreshBlk("agl_", st);
+  const bt = xaAirLFreshBlk("agt_", tail(bl));
+  const blo = xaAirLFreshBlk("aglo_", tail(bt));
+  const bhi = xaAirLFreshBlk("aghi_", tail(blo));
+  const okr = xaAirLGuardOkBlk("agok_", bok0, tail(bhi));
+  const trr = xaAirLGuardFailBlk("agtr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr));
+  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+  const vvr = xaAirLEmit1("agv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
+  const lnr = xaAirLEmit1("agln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
+  const lck = xaAirLEmit1("aglk", "b1", "l.ge", [[sym("var"), head(lnr)], [sym("imm-i"), 1n]], tail(lnr));
+  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), btr), tail(lck));
+  const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
+  const t0r = xaAirLEmit1("agtg", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 11n]], st4);
+  const fkr = xaAirLEmit1("agfk", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(t0r)]], tail(t0r));
+  const st5 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(fkr), head(blo), btr), tail(fkr));
+  const st6 = xaAirLOpenBlk(head(blo), null, null, st5);
+  const tfr = xaAirLEmit1("agtf", "val", "h.refine", [[sym("var"), head(t0r)], [sym("imm-fact"), "fix"]], st6);
+  const cbr = xaAirLEmitInt(base, tail(tfr));
+  const g1r = xaAirLEmit1("agg1", "b1", "h.fx.ge", [[sym("var"), head(tfr)], [sym("var"), head(cbr)]], tail(cbr));
+  const st7 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(g1r), head(bhi), btr), tail(g1r));
+  const st8 = xaAirLOpenBlk(head(bhi), null, null, st7);
+  const cer = xaAirLEmitInt(al_wrap((base + nvars)), st8);
+  const g2r = xaAirLEmit1("agg2", "b1", "h.fx.lt", [[sym("var"), head(tfr)], [sym("var"), head(cer)]], tail(cer));
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(g2r), bok, btr), tail(g2r));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(head(vvr), __th_2);
+}
+
+/**
+ * Emit a runtime guard validating a boxed (`struct`) or raw (`raw-f64-struct` / `raw-i64-struct`) struct value:
+ * its kind, its exact field count, and its slot-0 tag symbol. The field reads go through an `h.refine` justified
+ * by the kind test just branched on, so the header and slot offsets stay in bounds for `xa-air-verify-mod` even
+ * when `v` still carries a disjoint fact such as `(kind pair)` (a union member sees exactly that).
+ */
+function xaAirLEmitStructRetguard(v, gk, bok0, bfail, st) {
+  const isBoxed = al_eq(head(gk), sym("struct"));
+  const kstr = (al_eq(head(gk), sym("raw-f64-struct")) ? "raw-f64-struct" : (al_eq(head(gk), sym("raw-i64-struct")) ? "raw-i64-struct" : "vec"));
+  const nf = nth(1n, gk);
+  const tsymStr = nth(2n, gk);
+  const bl = xaAirLFreshBlk("sgl_", st);
+  const bt = xaAirLFreshBlk("sgt_", tail(bl));
+  const okr = xaAirLGuardOkBlk("sgok_", bok0, tail(bt));
+  const trr = xaAirLGuardFailBlk("sgtr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const st1 = (
+    al_truthy(isBoxed)
+      ? xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr))
+      : (() => {
+        const kr = xaAirLEmit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], tail(trr));
+        return xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), head(bl), btr), tail(kr));
+      })()
+  );
+  const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
+  const vvr = xaAirLEmit1("sgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kstr]]], st2);
+  const sv = head(vvr);
+  const rawP = al_bool((!(al_eq(head(gk), sym("struct")))));
+  const lck = (
+    al_truthy(rawP)
+      ? (() => {
+        const hdr = xaAirLEmit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), sv], [sym("imm-i"), -5n]], tail(vvr));
+        const szr = xaAirLEmit1("sgsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
+        return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
+      })()
+      : (() => {
+        const lnr = xaAirLEmit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), sv], [sym("imm-i"), 3n]], tail(vvr));
+        return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), al_wrap((nf + 1n))]], tail(lnr));
+      })()
+  );
+  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), btr), tail(lck));
+  const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
+  const t0r = xaAirLEmit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), sv], [sym("imm-i"), (al_truthy(rawP) ? 3n : 11n)]], st4);
+  const tgr = xaAirLQuoteEval(stringToSymbol(tsymStr), tail(t0r));
+  const tck = xaAirLEmit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), bok, btr), tail(tck));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(sv, __th_2);
+}
+
+/**
+ * Emit one non-optional return-type guard (scalar `h.check`, boxed/raw struct, ADT, `pvec`, `tup`, or `(or ...)`
+ * union) on `v`; a nested `(opt ...)` descriptor goes back through the nullable wrapper.
+ */
 function xaAirLEmitOneRetguardNonopt(v, gk, st) {
   if (stringp(gk)) {
     return xaAirLEmit1("rg", "val", "h.check", [[sym("imm-kind"), gk], [sym("var"), v]], st);
+  } else if (al_truthy(xaAirLGkOrP(gk))) {
+    return xaAirLEmitOrRetguard(v, tail(gk), st);
+  } else if ((pairp(gk) && al_eq(head(gk), sym("opt")))) {
+    return xaAirLEmitOneRetguard(v, gk, st);
   } else if ((pairp(gk) && al_eq(head(gk), sym("adt")))) {
-    const base = nth(1n, gk);
-    const nvars = nth(2n, gk);
-    const bl = xaAirLFreshBlk("agl_", st);
-    const bt = xaAirLFreshBlk("agt_", tail(bl));
-    const blo = xaAirLFreshBlk("aglo_", tail(bt));
-    const bhi = xaAirLFreshBlk("aghi_", tail(blo));
-    const bok = xaAirLFreshBlk("agok_", tail(bhi));
-    const btr = xaAirLFreshBlk("agtr_", tail(bok));
-    const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr));
-    const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
-    const vvr = xaAirLEmit1("agv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", "vec"]]], st2);
-    const lnr = xaAirLEmit1("agln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], tail(vvr));
-    const lck = xaAirLEmit1("aglk", "b1", "l.ge", [[sym("var"), head(lnr)], [sym("imm-i"), 1n]], tail(lnr));
-    const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), head(btr)), tail(lck));
-    const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
-    const t0r = xaAirLEmit1("agtg", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 11n]], st4);
-    const fkr = xaAirLEmit1("agfk", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(t0r)]], tail(t0r));
-    const st5 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(fkr), head(blo), head(btr)), tail(fkr));
-    const st6 = xaAirLOpenBlk(head(blo), null, null, st5);
-    const tfr = xaAirLEmit1("agtf", "val", "h.refine", [[sym("var"), head(t0r)], [sym("imm-fact"), "fix"]], st6);
-    const cbr = xaAirLEmitInt(base, tail(tfr));
-    const g1r = xaAirLEmit1("agg1", "b1", "h.fx.ge", [[sym("var"), head(tfr)], [sym("var"), head(cbr)]], tail(cbr));
-    const st7 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(g1r), head(bhi), head(btr)), tail(g1r));
-    const st8 = xaAirLOpenBlk(head(bhi), null, null, st7);
-    const cer = xaAirLEmitInt(al_wrap((base + nvars)), st8);
-    const g2r = xaAirLEmit1("agg2", "b1", "h.fx.lt", [[sym("var"), head(tfr)], [sym("var"), head(cer)]], tail(cer));
-    const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(g2r), head(bok), head(btr)), tail(g2r));
-    const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
-    const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
-    const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-    return cons(head(vvr), __th_4);
+    return xaAirLEmitAdtRetguard(v, nth(1n, gk), nth(2n, gk), null, null, st);
   } else if ((pairp(gk) &&
     (al_eq(head(gk), sym("struct")) ||
       al_eq(head(gk), sym("raw-f64-struct")) ||
       al_eq(head(gk), sym("raw-i64-struct"))))) {
-    const isBoxed = al_eq(head(gk), sym("struct"));
-    const kstr = (al_eq(head(gk), sym("raw-f64-struct")) ? "raw-f64-struct" : (al_eq(head(gk), sym("raw-i64-struct")) ? "raw-i64-struct" : "vec"));
-    const nf = nth(1n, gk);
-    const tsymStr = nth(2n, gk);
-    const bl = xaAirLFreshBlk("sgl_", st);
-    const bt = xaAirLFreshBlk("sgt_", tail(bl));
-    const bok = xaAirLFreshBlk("sgok_", tail(bt));
-    const btr = xaAirLFreshBlk("sgtr_", tail(bok));
-    const st1 = (
-      al_truthy(isBoxed)
-        ? xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr))
-        : (() => {
-          const kr = xaAirLEmit1("sgk", "b1", "h.is", [[sym("imm-kind"), kstr], [sym("var"), v]], tail(btr));
-          return xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), head(bl), head(btr)), tail(kr));
-        })()
-    );
-    const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
-    const vvr = xaAirLEmit1("sgv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kstr]]], st2);
-    const rv = head(vvr);
-    const st2b = tail(vvr);
-    const rawP = al_bool((!(al_eq(head(gk), sym("struct")))));
-    const lck = (
-      al_truthy(rawP)
-        ? (() => {
-          const hdr = xaAirLEmit1("sghd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), -5n]], st2b);
-          const szr = xaAirLEmit1("sgsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
-          return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
-        })()
-        : (() => {
-          const lnr = xaAirLEmit1("sgln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), rv], [sym("imm-i"), 3n]], st2b);
-          return xaAirLEmit1("sglk", "b1", "l.eq", [[sym("var"), head(lnr)], [sym("imm-i"), al_wrap((nf + 1n))]], tail(lnr));
-        })()
-    );
-    const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), head(btr)), tail(lck));
-    const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
-    const t0r = xaAirLEmit1("sgt0", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), rv], [sym("imm-i"), (al_truthy(rawP) ? 3n : 11n)]], st4);
-    const tgr = xaAirLQuoteEval(stringToSymbol(tsymStr), tail(t0r));
-    const tck = xaAirLEmit1("sgtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
-    const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), head(bok), head(btr)), tail(tck));
-    const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
-    const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
-    const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-    return cons(rv, __th_4);
+    return xaAirLEmitStructRetguard(v, gk, null, null, st);
   } else if ((pairp(gk) && al_eq(head(gk), sym("pvec")))) {
-    return xaAirLEmitPvecRetguard(v, st);
+    return xaAirLEmitPvecRetguard(v, null, null, st);
   } else if ((pairp(gk) && al_eq(head(gk), sym("tup")))) {
-    return xaAirLEmitTupRetguard(v, nth(1n, gk), st);
+    return xaAirLEmitTupRetguard(v, nth(1n, gk), null, null, st);
   } else {
     return cons(v, st);
   }
+}
+
+/** True for a union guard descriptor `(cons 'or members)`: the value must satisfy at least one member. */
+function xaAirLGkOrP(gk) {
+  return (pairp(gk) && al_eq(head(gk), sym("or")));
+}
+
+/**
+ * True for the head symbol of a composite guard descriptor, so a descriptor carried as the cdr of a dotted
+ * `(cons 'opt inner)` is recognized as the whole inner descriptor and never read as a one-element list.
+ */
+function xaAirLGkHeadP(h) {
+  return (
+    al_eq(h, sym("or")) ||
+    (
+      al_eq(h, sym("opt")) ||
+      (
+        al_eq(h, sym("pvec")) ||
+        (
+          al_eq(h, sym("tup")) ||
+          (
+            al_eq(h, sym("adt")) ||
+            (
+              al_eq(h, sym("struct")) ||
+              (al_eq(h, sym("raw-f64-struct")) || al_eq(h, sym("raw-i64-struct")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Inner descriptor of a nullable guard descriptor, accepting the canonical `(list 'opt inner)` spelling and the
+ * dotted `(cons 'opt inner)` one a normalized `(? T)` type carries.
+ */
+function xaAirLGkOptInner(gk) {
+  const d = tail(gk);
+  if ((!pairp(d))) {
+    return d;
+  } else if (al_truthy(xaAirLGkHeadP(head(d)))) {
+    return d;
+  } else if ((tail(d) === null)) {
+    return head(d);
+  } else {
+    return d;
+  }
+}
+
+/**
+ * True for an AIR kind name `h.is` can test (exactly the names `xa-air-h2l-kind-spec` lowers); an unknown name
+ * would lower to a constant-false test, so a guard naming one is elided instead of rejecting every value.
+ */
+function xaAirLKindTestableP(k) {
+  return (stringp(k) && al_bool((!(xaAirH2lKindSpec(k) === null))));
+}
+
+/** Emit an unconditional jump to `blk`, used when a guard descriptor carries no runtime check. */
+function xaAirLEmitGuardJump(v, blk, st) {
+  return cons(v, xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), blk, null]], null, null), st));
+}
+
+/** Emit a scalar kind test on `v` branching to `bok` or `bfail` (the non-trapping `h.is` form of `h.check`). */
+function xaAirLEmitKindTestBr(v, k, bok, bfail, st) {
+  if ((xaAirLKindTestableP(k) === null)) {
+    return xaAirLEmitGuardJump(v, bok, st);
+  } else {
+    const kr = xaAirLEmit1("mgk", "b1", "h.is", [[sym("imm-kind"), k], [sym("var"), v]], st);
+    return cons(v, xaAirLCloseBlk(xaAirLEmitBrPlain(head(kr), bok, bfail), tail(kr)));
+  }
+}
+
+/** Emit a nullable guard test: `nil` short-circuits to `bok`, any other value must satisfy `inner`. */
+function xaAirLEmitOptTestBr(v, inner, bok, bfail, st) {
+  const knil = xaAirLEmit1("ogn", "b1", "h.null?", [[sym("var"), v]], st);
+  const bchk = xaAirLFreshBlk("ogc_", tail(knil));
+  const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(knil), bok, head(bchk)), tail(bchk));
+  return xaAirLEmitGuardTestBr(v, inner, bok, bfail, xaAirLOpenBlk(head(bchk), null, null, st1));
+}
+
+/**
+ * Emit one guard descriptor as a test on `v` branching to `bok` (passes) or `bfail` (fails), never trapping:
+ * the building block union members chain through. An unrecognized descriptor jumps to `bok` (no check).
+ */
+function xaAirLEmitGuardTestBr(v, gk, bok, bfail, st) {
+  if (al_equal(gk, 1n)) {
+    return xaAirLEmitKindTestBr(v, "fix", bok, bfail, st);
+  } else if (stringp(gk)) {
+    return xaAirLEmitKindTestBr(v, gk, bok, bfail, st);
+  } else if ((!pairp(gk))) {
+    return xaAirLEmitGuardJump(v, bok, st);
+  } else if (al_eq(head(gk), sym("or"))) {
+    return xaAirLEmitOrMembersBr(v, tail(gk), bok, bfail, st);
+  } else if (al_eq(head(gk), sym("opt"))) {
+    return xaAirLEmitOptTestBr(v, xaAirLGkOptInner(gk), bok, bfail, st);
+  } else if (al_eq(head(gk), sym("adt"))) {
+    return xaAirLEmitAdtRetguard(v, nth(1n, gk), nth(2n, gk), bok, bfail, st);
+  } else if ((al_eq(head(gk), sym("struct")) ||
+    al_eq(head(gk), sym("raw-f64-struct")) ||
+    al_eq(head(gk), sym("raw-i64-struct")))) {
+    return xaAirLEmitStructRetguard(v, gk, bok, bfail, st);
+  } else if (al_eq(head(gk), sym("pvec"))) {
+    return xaAirLEmitPvecRetguard(v, bok, bfail, st);
+  } else if (al_eq(head(gk), sym("tup"))) {
+    return xaAirLEmitTupRetguard(v, nth(1n, gk), bok, bfail, st);
+  } else {
+    return xaAirLEmitGuardJump(v, bok, st);
+  }
+}
+
+/**
+ * Emit a short-circuiting chain of union member tests: the first member that accepts `v` jumps to `bok`, and
+ * the last member's failure falls through to `bfail`. An empty member list carries no check.
+ */
+function xaAirLEmitOrMembersBr(v, ms, bok, bfail, st) {
+  if ((ms === null)) {
+    return xaAirLEmitGuardJump(v, bok, st);
+  } else if ((tail(ms) === null)) {
+    return xaAirLEmitGuardTestBr(v, head(ms), bok, bfail, st);
+  } else {
+    const bn = xaAirLFreshBlk("orn_", st);
+    const r = xaAirLEmitGuardTestBr(v, head(ms), bok, head(bn), tail(bn));
+    return xaAirLEmitOrMembersBr(v, tail(ms), bok, bfail, xaAirLOpenBlk(head(bn), null, null, tail(r)));
+  }
+}
+
+/**
+ * Emit a union return guard: `v` must satisfy at least one member descriptor, else it raises `Type error`.
+ * The result keeps the unrefined value because each member proves a different kind on its own edge.
+ */
+function xaAirLEmitOrRetguard(v, ms, st) {
+  const bok = xaAirLFreshBlk("orok_", st);
+  const btr = xaAirLFreshBlk("ortr_", tail(bok));
+  const r = xaAirLEmitOrMembersBr(v, ms, head(bok), head(btr), tail(btr));
+  const __th_1 = tail(r);
+  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
+  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
+  const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
+  return cons(v, __th_4);
 }
 
 /** Emit one return-type guard on `v`, handling optional `(? T)` (`(opt inner-gk)`) by short-circuiting `nil`. */
@@ -3443,7 +3642,7 @@ function xaAirLEmitOneRetguard(v, gk, st) {
     const bok = xaAirLFreshBlk("ogok_", tail(bchk));
     const st1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(knil), head(bok), head(bchk)), tail(bok));
     const st2 = xaAirLOpenBlk(head(bchk), null, null, st1);
-    const ir = xaAirLEmitOneRetguardNonopt(v, nth(1n, gk), st2);
+    const ir = xaAirLEmitOneRetguardNonopt(v, xaAirLGkOptInner(gk), st2);
     const __th_1 = xaAirLCloseBlk(xaAirMkTerm("jump", [[sym("blk-ref"), head(bok), null]], null, null), tail(ir));
     const __th_2 = xaAirLOpenBlk(head(bok), null, null, __th_1);
     return cons(v, __th_2);
@@ -3455,9 +3654,10 @@ function xaAirLEmitOneRetguard(v, gk, st) {
 /**
  * Emit a full AIR-H return guard validating all `xa-pvec-ok-p` invariants (N-10) on value `v`:
  * 5-slot plain vec tagged `'__pvec`, fixnum `cnt >= 0`, fixnum `shift` in `{5,10,...,60}`,
- * 32-slot `tail` vec, and `nil` or 32-slot `root` vec.
+ * 32-slot `tail` vec, and `nil` or 32-slot `root` vec. `bok0`/`bfail` name the chain's blocks when this is
+ * one member of a `(or ...)` union guard, and are nil for a standalone trapping guard.
  */
-function xaAirLEmitPvecRetguard(v, st) {
+function xaAirLEmitPvecRetguard(v, bok0, bfail, st) {
   const bl = xaAirLFreshBlk("pvl_", st);
   const bt = xaAirLFreshBlk("pvt_", tail(bl));
   const bc = xaAirLFreshBlk("pvc_", tail(bt));
@@ -3471,42 +3671,44 @@ function xaAirLEmitPvecRetguard(v, st) {
   const br = xaAirLFreshBlk("pvr_", tail(btll));
   const brv = xaAirLFreshBlk("pvrv_", tail(br));
   const brvl = xaAirLFreshBlk("pvrvl_", tail(brv));
-  const bok = xaAirLFreshBlk("pvok_", tail(brvl));
-  const btr = xaAirLFreshBlk("pvtr_", tail(bok));
-  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), head(btr), tail(btr));
+  const okr = xaAirLGuardOkBlk("pvok_", bok0, tail(brvl));
+  const trr = xaAirLGuardFailBlk("pvtr_", bfail, tail(okr));
+  const bok = head(okr);
+  const btr = head(trr);
+  const st1 = xaAirLEmitPlainVecGuardBr(v, head(bl), btr, tail(trr));
   const st2 = xaAirLOpenBlk(head(bl), null, null, st1);
   const lnr = xaAirLEmit1("pvln", "val", "h.vec.len", [[sym("var"), v]], st2);
   const c5 = xaAirLEmitInt(5n, tail(lnr));
   const lck = xaAirLEmit1("pvlk", "b1", "h.fx.eq", [[sym("var"), head(lnr)], [sym("var"), head(c5)]], tail(c5));
-  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), head(btr)), tail(lck));
+  const st3 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(lck), head(bt), btr), tail(lck));
   const st4 = xaAirLOpenBlk(head(bt), null, null, st3);
   const c0 = xaAirLEmitInt(0n, st4);
   const t0r = xaAirLEmit1("pvt0", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c0)]], tail(c0));
   const tgr = xaAirLQuoteEval(sym("__pvec"), tail(t0r));
   const tck = xaAirLEmit1("pvtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
-  const st5 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), head(bc), head(btr)), tail(tck));
+  const st5 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tck), head(bc), btr), tail(tck));
   const st6 = xaAirLOpenBlk(head(bc), null, null, st5);
   const c1 = xaAirLEmitInt(1n, st6);
   const cntr = xaAirLEmit1("pvcnt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c1)]], tail(c1));
   const cfix = xaAirLEmit1("pvcf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(cntr)]], tail(cntr));
-  const st7 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cfix), head(bcg), head(btr)), tail(cfix));
+  const st7 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cfix), head(bcg), btr), tail(cfix));
   const st8 = xaAirLOpenBlk(head(bcg), null, null, st7);
   const z0 = xaAirLEmitInt(0n, st8);
   const cge = xaAirLEmit1("pvcg", "b1", "h.fx.ge", [[sym("var"), head(cntr)], [sym("var"), head(z0)]], tail(z0));
-  const st9 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cge), head(bs), head(btr)), tail(cge));
+  const st9 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(cge), head(bs), btr), tail(cge));
   const st10 = xaAirLOpenBlk(head(bs), null, null, st9);
   const c2 = xaAirLEmitInt(2n, st10);
   const shfr = xaAirLEmit1("pvshf", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c2)]], tail(c2));
   const sfix = xaAirLEmit1("pvsf", "b1", "h.is", [[sym("imm-kind"), "fix"], [sym("var"), head(shfr)]], tail(shfr));
-  const st11 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sfix), head(bsg), head(btr)), tail(sfix));
+  const st11 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sfix), head(bsg), btr), tail(sfix));
   const st12 = xaAirLOpenBlk(head(bsg), null, null, st11);
   const k5 = xaAirLEmitInt(5n, st12);
   const sge5 = xaAirLEmit1("pvsg5", "b1", "h.fx.ge", [[sym("var"), head(shfr)], [sym("var"), head(k5)]], tail(k5));
-  const st13 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sge5), head(bsl), head(btr)), tail(sge5));
+  const st13 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sge5), head(bsl), btr), tail(sge5));
   const st14 = xaAirLOpenBlk(head(bsl), null, null, st13);
   const k60 = xaAirLEmitInt(60n, st14);
   const sle60 = xaAirLEmit1("pvsl60", "b1", "h.fx.le", [[sym("var"), head(shfr)], [sym("var"), head(k60)]], tail(k60));
-  const st15 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sle60), head(bsm), head(btr)), tail(sle60));
+  const st15 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(sle60), head(bsm), btr), tail(sle60));
   const st16 = xaAirLOpenBlk(head(bsm), null, null, st15);
   const k60b = xaAirLEmitInt(60n, st16);
   const seq60 = xaAirLEmit1("pvse60", "b1", "h.fx.eq", [[sym("var"), head(shfr)], [sym("var"), head(k60b)]], tail(k60b));
@@ -3518,34 +3720,32 @@ function xaAirLEmitPvecRetguard(v, st) {
   const shr1 = xaAirLEmit1("pvshr", "val", "h.fx.shr", [[sym("var"), head(km)], [sym("var"), head(shfr)]], tail(k1));
   const and1 = xaAirLEmit1("pvand", "val", "h.fx.and", [[sym("var"), head(shr1)], [sym("var"), head(k1)]], tail(shr1));
   const meq1 = xaAirLEmit1("pvmeq", "b1", "h.fx.eq", [[sym("var"), head(and1)], [sym("var"), head(k1)]], tail(and1));
-  const st19 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(meq1), head(btl), head(btr)), tail(meq1));
+  const st19 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(meq1), head(btl), btr), tail(meq1));
   const st20 = xaAirLOpenBlk(head(btl), null, null, st19);
   const c4 = xaAirLEmitInt(4n, st20);
   const tlr = xaAirLEmit1("pvtl", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c4)]], tail(c4));
   const tlvec = xaAirLEmit1("pvtlv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(tlr)]], tail(tlr));
-  const st21 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tlvec), head(btll), head(btr)), tail(tlvec));
+  const st21 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tlvec), head(btll), btr), tail(tlvec));
   const st22 = xaAirLOpenBlk(head(btll), null, null, st21);
   const tlln = xaAirLEmit1("pvtll", "val", "h.vec.len", [[sym("var"), head(tlr)]], st22);
   const k32a = xaAirLEmitInt(32n, tail(tlln));
   const tllck = xaAirLEmit1("pvtlk", "b1", "h.fx.eq", [[sym("var"), head(tlln)], [sym("var"), head(k32a)]], tail(k32a));
-  const st23 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tllck), head(br), head(btr)), tail(tllck));
+  const st23 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(tllck), head(br), btr), tail(tllck));
   const st24 = xaAirLOpenBlk(head(br), null, null, st23);
   const c3 = xaAirLEmitInt(3n, st24);
   const rtr = xaAirLEmit1("pvrt", "val", "h.vec.ref", [[sym("var"), v], [sym("var"), head(c3)]], tail(c3));
   const rtnil = xaAirLEmit1("pvrn", "b1", "h.null?", [[sym("var"), head(rtr)]], tail(rtr));
-  const st25 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtnil), head(bok), head(brv)), tail(rtnil));
+  const st25 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtnil), bok, head(brv)), tail(rtnil));
   const st26 = xaAirLOpenBlk(head(brv), null, null, st25);
   const rtvec = xaAirLEmit1("pvrv", "b1", "h.is", [[sym("imm-kind"), "vec"], [sym("var"), head(rtr)]], st26);
-  const st27 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtvec), head(brvl), head(btr)), tail(rtvec));
+  const st27 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtvec), head(brvl), btr), tail(rtvec));
   const st28 = xaAirLOpenBlk(head(brvl), null, null, st27);
   const rtln = xaAirLEmit1("pvrl", "val", "h.vec.len", [[sym("var"), head(rtr)]], st28);
   const k32b = xaAirLEmitInt(32n, tail(rtln));
   const rtlck = xaAirLEmit1("pvrlk", "b1", "h.fx.eq", [[sym("var"), head(rtln)], [sym("var"), head(k32b)]], tail(k32b));
-  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtlck), head(bok), head(btr)), tail(rtlck));
-  const __th_2 = xaAirLOpenBlk(head(btr), null, ["cold"], __th_1);
-  const __th_3 = xaAirLCloseBlk(xaAirMkTerm("trap", [[sym("imm-sym"), "type"]], null, null), __th_2);
-  const __th_4 = xaAirLOpenBlk(head(bok), null, null, __th_3);
-  return cons(v, __th_4);
+  const __th_1 = xaAirLCloseBlk(xaAirLEmitBrPlain(head(rtlck), bok, btr), tail(rtlck));
+  const __th_2 = xaAirLFinishGuardBlks(bok, btr, bfail, __th_1);
+  return cons(v, __th_2);
 }
 
 /** Emit return type guards for each non-nil guard slot before a function returns. */
@@ -3562,7 +3762,8 @@ function xaAirLApplyRetguardsLoop(rvars, rguards, st, acc) {
 
 /**
  * Classify the current function's tail-call return guard for `rt_tail_guard`: nil (var-results, direct tailcall),
- * `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation), or `'unsupported` (struct/ADT/MV).
+ * `"any"` (MV truncation only), `"<kind>"` (primitive type guard + truncation, which `(pid M)` normalizes into),
+ * or `'unsupported` (struct/ADT/`pvec`/tuple/union/MV, all composite checks that need a full post-call guard).
  */
 function xaAirLTailRetguardKind(st) {
   const rcnt = xaAirLStRetcnt(st);
@@ -7778,6 +7979,8 @@ function xaAirLEmitPlainVecP(v, inTail, wantMv, rem, st) {
 /**
  * Lower `__xa_raw_{f64,i64}_struct_p`: emit short-circuiting kind (`h.is`, foldable by facts), exact header size
  * (`8 * (nf + 2)` bytes, i.e. `nf + 1` slots) and slot-0 tag checks, reading the object directly; returns `t` or `nil`.
+ * The header and slot reads go through an `h.refine` justified by the kind test just branched on, so their negative
+ * and positive offsets stay in bounds for `xa-air-verify-mod` even when `v` still carries a disjoint static kind.
  */
 function xaAirLEmitRawStructP(v, sub, nf, tagSym, inTail, wantMv, rem, st) {
   const kindStr = ((sub === 120n) ? "raw-f64-struct" : "raw-i64-struct");
@@ -7790,12 +7993,13 @@ function xaAirLEmitRawStructP(v, sub, nf, tagSym, inTail, wantMv, rem, st) {
   const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(kr), head(bl), head(bf), tail(bj)), tail(bj));
   const st2 = xaAirLOpenBlkMut(head(bl), null, null, st1);
   const vvr = xaAirLEmit1("rsv", "val", "h.refine", [[sym("var"), v], [sym("imm-fact"), ["kind", kindStr]]], st2);
-  const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5n]], tail(vvr));
+  const sv = head(vvr);
+  const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), sv], [sym("imm-i"), -5n]], tail(vvr));
   const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
   const lck = xaAirLEmit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
   const st3 = xaAirLCloseBlk(xaAirLBrTerm(head(lck), head(bt), head(bf), tail(lck)), tail(lck));
   const st4 = xaAirLOpenBlkMut(head(bt), null, null, st3);
-  const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], st4);
+  const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), sv], [sym("imm-i"), 3n]], st4);
   const tgr = xaAirLQuoteEval(tagSym, tail(t0r));
   const tck = xaAirLEmit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
   const st5 = xaAirLCloseBlk(xaAirLBrTerm(head(tck), head(bok), head(bf), tail(tck)), tail(tck));
@@ -8032,12 +8236,13 @@ function xaAirLCont(vres, kstk, st) {
       const st1 = xaAirLCloseBlk(xaAirLBrTerm(head(kr), head(bl), fb, tail(bt)), tail(bt));
       const st2 = xaAirLOpenBlkMut(head(bl), null, null, st1);
       const vvr = xaAirLEmit1("rsv", "val", "h.refine", [[sym("var"), va], [sym("imm-fact"), ["kind", kindStr]]], st2);
-      const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), head(vvr)], [sym("imm-i"), -5n]], tail(vvr));
+      const sv = head(vvr);
+      const hdr = xaAirLEmit1("rhd", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), sv], [sym("imm-i"), -5n]], tail(vvr));
       const szr = xaAirLEmit1("rsz", "i64", "l.shr", [[sym("var"), head(hdr)], [sym("imm-i"), 8n]], tail(hdr));
       const lck = xaAirLEmit1("rlk", "b1", "l.eq", [[sym("var"), head(szr)], [sym("imm-i"), al_wrap((8n * al_wrap((nf + 2n))))]], tail(szr));
       const st3 = xaAirLCloseBlk(xaAirLBrTerm(head(lck), head(bt), fb, tail(lck)), tail(lck));
       const st4 = xaAirLOpenBlkMut(head(bt), null, null, st3);
-      const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), head(vvr)], [sym("imm-i"), 3n]], st4);
+      const t0r = xaAirLEmit1("rt0_", "val", "l.load", [[sym("imm-type"), "val"], [sym("var"), sv], [sym("imm-i"), 3n]], st4);
       const tgr = xaAirLQuoteEval(tagSym, tail(t0r));
       const tck = xaAirLEmit1("rtk", "b1", "h.eq", [[sym("var"), head(t0r)], [sym("var"), head(tgr)]], tail(tgr));
       const st5 = xaAirLCloseBlk(xaAirLBrTerm(head(tck), tb, fb, tail(tck)), tail(tck));
@@ -9709,14 +9914,101 @@ function xaAirLCmodStructGuardNonopt(varSym, pt, cmod) {
   }
 }
 
+/** True for a normalized union type `(cons 'or members)`: a value satisfying any member satisfies the union. */
+function xaAirLTyOrP(pt) {
+  return (pairp(pt) && al_eq(head(pt), sym("or")));
+}
+
+/** True for a normalized nullable type `(cons 'opt inner)`. */
+function xaAirLTyOptP(pt) {
+  return (pairp(pt) && al_eq(head(pt), sym("opt")));
+}
+
 /**
- * Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
- * `tup:<N>`, or `opt:<inner>` value.
+ * Inner type of a normalized nullable type, accepting both the dotted `(cons 'opt inner)` spelling and the
+ * `(list 'opt inner)` one.
  */
-function xaAirLCmodStructGuardExpr(varSym, pt, cmod) {
-  if ((!stringp(pt))) {
+function xaAirLTyOptInner(pt) {
+  const d = tail(pt);
+  if ((!pairp(d))) {
+    return d;
+  } else if ((al_eq(head(d), sym("or")) || al_eq(head(d), sym("opt")))) {
+    return d;
+  } else if ((tail(d) === null)) {
+    return head(d);
+  } else {
+    return d;
+  }
+}
+
+/**
+ * Worklist flattening of a normalized union or nullable type into `(nullable . member-types)`: nested
+ * `(or ...)` members collapse into one list and every `(opt ...)` or `"opt:<inner>"` member contributes a
+ * single `nil` short-circuit, so one guard chain covers the whole type.
+ */
+function xaAirLTyFlattenLoop(stk, nullable, acc) {
+  if ((stk === null)) {
+    return cons(nullable, reverse(acc));
+  } else if (al_truthy(xaAirLTyOrP(head(stk)))) {
+    const ms = tail(head(stk));
+    if (al_truthy(xaAirProperListP(ms))) {
+      return xaAirLTyFlattenLoop(xaAppendFast(ms, tail(stk)), nullable, acc);
+    } else {
+      return xaAirLTyFlattenLoop(tail(stk), nullable, cons(0n, acc));
+    }
+  } else if (al_truthy(xaAirLTyOptP(head(stk)))) {
+    return xaAirLTyFlattenLoop(cons(xaAirLTyOptInner(head(stk)), tail(stk)), true, acc);
+  } else if ((stringp(head(stk)) && (al_len(head(stk)) >= 5n) && al_equal(al_sub(head(stk), 0n, 4n), "opt:"))) {
+    return xaAirLTyFlattenLoop(cons(xaAirLStripOptPfx(head(stk)), tail(stk)), true, acc);
+  } else {
+    return xaAirLTyFlattenLoop(tail(stk), nullable, cons(head(stk), acc));
+  }
+}
+
+/** Flatten a normalized union or nullable type into `(nullable . member-types)`. */
+function xaAirLTyFlatten(pt) {
+  return xaAirLTyFlattenLoop([pt], null, null);
+}
+
+/**
+ * Source-level guard expression for one flattened union member: `1` is a fixnum, a primitive type its own
+ * predicate (a `!T` unique annotation guards as its base type), and anything else its struct, ADT, `pvec` or
+ * tuple shape check (nil when it has no guard).
+ */
+function xaAirLCmodMemberGuardExpr(varSym, m, cmod) {
+  if (al_equal(m, 1n)) {
+    return [sym("__xa_fixp"), varSym];
+  } else if ((!stringp(m))) {
     return null;
-  } else if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "opt:"))) {
+  } else {
+    const b = (((al_len(m) > 1n) && (al_at(m, 0n) === 33n)) ? al_sub(m, 1n, al_len(m)) : m);
+    return al_or(xaAirLCmodPrimGuardExpr(varSym, b), () => xaAirLCmodStructGuardNonopt(varSym, b, cmod));
+  }
+}
+
+/**
+ * Guard expressions of all union members in order, or nil as soon as one member has no synthesizable guard:
+ * an unguardable member makes the union unconstrained, so no guard may be emitted for it at all.
+ */
+function xaAirLCmodOrGuardLoop(varSym, ms, cmod, acc) {
+  if ((ms === null)) {
+    return reverse(acc);
+  } else {
+    const g = xaAirLCmodMemberGuardExpr(varSym, head(ms), cmod);
+    if ((g === null)) {
+      return null;
+    } else {
+      return xaAirLCmodOrGuardLoop(varSym, tail(ms), cmod, cons(g, acc));
+    }
+  }
+}
+
+/**
+ * Synthesize a source-level runtime guard expression for a normalized string type code (`opt:<inner>`,
+ * `tup:<N>`, `pvec`, struct or ADT).
+ */
+function xaAirLCmodStrGuardExpr(varSym, pt, cmod) {
+  if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "opt:"))) {
     const inner = xaAirLStripOptPfx(pt);
     const ig = al_or(
       xaAirLCmodPrimGuardExpr(varSym, inner),
@@ -9729,6 +10021,32 @@ function xaAirLCmodStructGuardExpr(varSym, pt, cmod) {
     }
   } else {
     return xaAirLCmodStructGuardNonopt(varSym, pt, cmod);
+  }
+}
+
+/**
+ * Synthesize a source-level runtime guard expression validating a struct, ADT, `pvec`, `future`,
+ * `tup:<N>`, `opt:<inner>`, `(or ...)` union, or `(opt ...)` nullable value.
+ */
+function xaAirLCmodStructGuardExpr(varSym, pt, cmod) {
+  if (stringp(pt)) {
+    return xaAirLCmodStrGuardExpr(varSym, pt, cmod);
+  } else if ((al_truthy(xaAirLTyOrP(pt)) || al_truthy(xaAirLTyOptP(pt)))) {
+    const fl = xaAirLTyFlatten(pt);
+    const gs = xaAirLCmodOrGuardLoop(varSym, tail(fl), cmod, null);
+    if ((gs === null)) {
+      return null;
+    } else if ((head(fl) === null)) {
+      if ((tail(gs) === null)) {
+        return head(gs);
+      } else {
+        return cons(sym("or"), gs);
+      }
+    } else {
+      return cons(sym("or"), cons([sym("__xa_b_null"), varSym], gs));
+    }
+  } else {
+    return null;
   }
 }
 
@@ -9749,7 +10067,7 @@ function xaAirLCmodWrapRetGuard(body, rtype, cmod) {
 }
 
 /**
- * Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT
+ * Check whether any parameter in a compiler-module function signature requires a synthesized struct/ADT/union
  * runtime guard.
  */
 function xaAirLCmodHasStructParamP(ptypes, cmod) {
@@ -9757,7 +10075,7 @@ function xaAirLCmodHasStructParamP(ptypes, cmod) {
     return null;
   } else {
     const pt = head(ptypes);
-    if ((stringp(pt) && (!(xaAirLCmodStructGuardExpr(sym("p"), pt, cmod) === null)))) {
+    if ((!(xaAirLCmodStructGuardExpr(sym("p"), pt, cmod) === null))) {
       return true;
     } else {
       return xaAirLCmodHasStructParamP(tail(ptypes), cmod);
@@ -10027,9 +10345,57 @@ function xaAirLCmodStructRetGuardNonopt(pt, cmod) {
   }
 }
 
-/** Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, or ADT return type. */
+/**
+ * Structured guard descriptor for one flattened union member: a scalar AIR kind name, or the composite
+ * descriptor of a struct, ADT, `pvec` or tuple member (nil when the member has no runtime guard).
+ */
+function xaAirLCmodMemberRetGuard(m, cmod) {
+  if (al_equal(m, 1n)) {
+    return "fix";
+  } else if ((!stringp(m))) {
+    return null;
+  } else {
+    return al_or(xaAirLCmodStructRetGuardNonopt(m, cmod), () => xaAirLCmodGuardKindStr(m));
+  }
+}
+
+/**
+ * Member descriptors of a union in order, or nil as soon as one member has no guard (which leaves the union
+ * unconstrained, so no guard may be emitted for it).
+ */
+function xaAirLCmodOrRetGuardLoop(ms, cmod, acc) {
+  if ((ms === null)) {
+    return reverse(acc);
+  } else {
+    const d = xaAirLCmodMemberRetGuard(head(ms), cmod);
+    if ((d === null)) {
+      return null;
+    } else {
+      return xaAirLCmodOrRetGuardLoop(tail(ms), cmod, cons(d, acc));
+    }
+  }
+}
+
+/**
+ * Build a structured return-guard descriptor for a struct, `pvec`, `future`, `tup:<N>`, `opt:<inner>`, ADT,
+ * `(or ...)` union, or `(opt ...)` nullable return type.
+ */
 function xaAirLCmodStructRetGuard(pt, cmod) {
-  if ((!stringp(pt))) {
+  if ((al_truthy(xaAirLTyOrP(pt)) || al_truthy(xaAirLTyOptP(pt)))) {
+    const fl = xaAirLTyFlatten(pt);
+    const ds = xaAirLCmodOrRetGuardLoop(tail(fl), cmod, null);
+    if ((ds === null)) {
+      return null;
+    } else if ((head(fl) === null)) {
+      if ((tail(ds) === null)) {
+        return head(ds);
+      } else {
+        return cons(sym("or"), ds);
+      }
+    } else {
+      return [sym("opt"), ((tail(ds) === null) ? head(ds) : cons(sym("or"), ds))];
+    }
+  } else if ((!stringp(pt))) {
     return null;
   } else if (((al_len(pt) >= 5n) && al_equal(al_sub(pt, 0n, 4n), "opt:"))) {
     const inner = xaAirLStripOptPfx(pt);
@@ -10109,7 +10475,10 @@ function xaAirLCmodBuildDef(fname, frec, cmod, ftypes, fncaps, tfn) {
         return cr;
       } else {
         const pinfo = xaAirLFinalizeParamsLoop(head(tail(pr)), tail(tail(pr)), 0n, null, null, null);
-        const rsymStr = ((!(sguard === null)) ? null : ((al_equal(rtype, 1n) && al_truthy(xaAirLCmodRawI64RefP(fname, obody1, cmod))) ? null : (((al_equal(rtype, 0n) || al_equal(rtype, "bool")) &&
+        const rsymStr = ((!(sguard === null)) ? null : ((al_equal(rtype, 1n) && al_truthy(xaAirLCmodRawI64RefP(fname, obody1, cmod))) ? null : (((al_equal(rtype, 0n) ||
+            al_equal(rtype, "bool") ||
+            al_truthy(xaAirLTyOrP(rtype)) ||
+            al_truthy(xaAirLTyOptP(rtype))) &&
           al_equal(xaCmodDeclaredRetcnt(fname, cmod), 1n)) ? "any" : xaAirLCmodTypeSymName(rtype, null))));
         const hasRet = (al_bool((!(sguard === null))) || al_bool((!(rsymStr === null))));
         const rgk = ((!(sguard === null)) ? sguard : (al_truthy(hasRet) ? xaAirLCmodGuardKindStr(rsymStr) : null));
@@ -10330,10 +10699,16 @@ function xaAirLCwStBase(k) {
   }
 }
 
-/** Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else `'none`. */
+/**
+ * Closed-world kind of a non-optional structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`), else
+ * `'none`. A `(or ...)` union admits values of several kinds at once, so it is deliberately unknown here: no
+ * caller may read one concrete kind out of it, and no guard of it is ever proven redundant.
+ */
 function xaAirLCwDescKindNonopt(d) {
   if (stringp(d)) {
     return d;
+  } else if (al_truthy(xaAirLGkOrP(d))) {
+    return sym("none");
   } else if ((pairp(d) &&
     (al_eq(head(d), sym("raw-f64-struct")) ||
       al_eq(head(d), sym("raw-i64-struct")) ||
@@ -10350,7 +10725,7 @@ function xaAirLCwDescKindNonopt(d) {
 /** Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `opt`), else `'none`. */
 function xaAirLCwDescKind(d) {
   if ((pairp(d) && al_eq(head(d), sym("opt")))) {
-    const ik = xaAirLCwDescKindNonopt(nth(1n, d));
+    const ik = xaAirLCwDescKindNonopt(xaAirLGkOptInner(d));
     if ((al_eq(ik, sym("none")) || al_equal(ik, "nil"))) {
       return sym("none");
     } else {
@@ -12782,7 +13157,8 @@ function xaAirLCwApply(sd, cmod, tfn) {
  * Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
  * and resolve return arities.
  */
-function xaAirLScanCmod(cmod, topFn, extSigs) {
+function xaAirLScanCmod(cmod0, topFn, extSigs) {
+  const cmod = xaRstlLowerCmod(cmod0);
   const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
     const ts = xaAirIdentStr(topFn);
     if (stringp(ts)) {
@@ -13514,6 +13890,23 @@ function xaAirH2lInstKind(op, args, facts, kindMap, dataMap) {
   }
 }
 
+/**
+ * True when an `h.refine` re-proves a heap kind contradicting the static kind its input already carries, so
+ * collapsing the refinement into that input would strip the justification a guarded header or field read at a
+ * negative offset needs to pass `xa-air-verify-mod` on the AIR-L module. Such a refinement is lowered as a
+ * real AIR-L instruction (both backend kits emit it as a move) instead of being substituted away.
+ */
+function xaAirH2lRefineNarrowsP(args, kindMap) {
+  if (((!pairp(args)) || (!pairp(tail(args))) || (!(al_eq(xaAirVOpTag(head(args)), sym("var")))))) {
+    return null;
+  } else {
+    const f1 = xaAirVOpArg1(nth(1n, args));
+    const rk = ((f1 === null) ? null : xaAirH2lExtractFactKind([f1]));
+    const pk = xaSbGetVal(xaAirVOpArg1(head(args)), kindMap);
+    return (al_bool((!(rk === null))) && (al_bool((!(pk === null))) && al_bool((!(al_equal(rk, pk))))));
+  }
+}
+
 /** Seed the kind map from function and block parameter facts, in lowering order. */
 // local
 function xaAirH2lSeedParams(ps, kindMap) {
@@ -13580,7 +13973,11 @@ function xaAirH2lSeedInsts(insts, i, n, b, subst, kindMap, sites, localf, dataMa
       const op0 = xaAirInstOp(ins);
       const op = (stringp(op0) ? op0 : String(op0));
       const args = xaAirInstArgs(ins);
-      const ns = ((al_equal(op, "h.refine") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? mapPut(subst, dnm, xaAirVOpArg1(head(args))) : ((al_equal(op, "h.check") && pairp(tail(args)) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))) ? mapPut(subst, dnm, xaAirVOpArg1(nth(1n, args))) : subst));
+      const ns = ((al_equal(op, "h.refine") && pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("var"))) ? (
+        al_truthy(xaAirH2lRefineNarrowsP(args, kindMap))
+          ? subst
+          : mapPut(subst, dnm, xaAirVOpArg1(head(args)))
+      ) : ((al_equal(op, "h.check") && pairp(tail(args)) && al_eq(xaAirVOpTag(nth(1n, args)), sym("var"))) ? mapPut(subst, dnm, xaAirVOpArg1(nth(1n, args))) : subst));
       const ik = xaAirH2lInstKind(op, args, xaAirInstFacts(ins), kindMap, dataMap);
       const nkm = ((ik === null) ? kindMap : mapPut(kindMap, dnm, ik));
       const nl = (al_equal(op, "h.f64.unbox") ? mapPut(localf, dnm, b) : localf);
@@ -14116,6 +14513,21 @@ function xaAirH2lKindSpec(k) {
 }
 
 /**
+ * Refine a value on the edge where its 3-bit pointer tag was just proven to be 5, so the header read at `-5`
+ * stays inside the window `xa-air-verify-mod` checks even when the value still carries a disjoint static kind
+ * fact. A union member guard reaches exactly that: `(or f64 str)` tests the `f64` subtag on a value the
+ * compiler already knows is a string. Non-variable operands carry no facts and pass through unchanged.
+ */
+function xaAirH2lRefineTag5(xOp, st) {
+  if ((!(al_eq(xaAirVOpTag(xOp), sym("var"))))) {
+    return cons(xOp, st);
+  } else {
+    const rr = xaAirH2lEmitFresh("val", "h.refine", [xOp, [sym("imm-fact"), ["tag", 5n]]], st);
+    return cons([sym("var"), head(rr)], tail(rr));
+  }
+}
+
+/**
  * Emit a short-circuiting chain of `l.eq` branches checking an object's masked header subtag against one
  * or more valid subtag codes.
  */
@@ -14210,7 +14622,8 @@ function xaAirH2lEmitIs(kind, xOp, dstOpt, st) {
     const jblk = head(brj);
     const st2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(isT5, hblk, null, jblk, [isT5], src), tail(brj));
     const st3 = xaAirH2lOpenBlk(hblk, null, null, st2);
-    const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), -5n]], st3);
+    const rfr = xaAirH2lRefineTag5(xOp, st3);
+    const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5n]], tail(rfr));
     const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
     const st4 = xaAirH2lEmitSubtagLoop(head(sr), tail(spec), jblk, src, tail(sr));
     const rr = xaAirH2lEmitIsJoinRes(dstOpt, st4);
@@ -14237,7 +14650,8 @@ function xaAirH2lEmitIs(kind, xOp, dstOpt, st) {
     const t5r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), tg], [sym("imm-i"), 5n]], st5);
     const st6 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(t5r), hblk, null, jblk, [head(t5r)], src), tail(t5r));
     const st7 = xaAirH2lOpenBlk(hblk, null, null, st6);
-    const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], xOp, [sym("imm-i"), -5n]], st7);
+    const rfr = xaAirH2lRefineTag5(xOp, st7);
+    const hr = xaAirH2lEmitFresh("i64", "l.load", [[sym("imm-type"), "i64"], head(rfr), [sym("imm-i"), -5n]], tail(rfr));
     const sr = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(hr)], [sym("imm-i"), 248n]], tail(hr));
     const f64r = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(sr)], [sym("imm-i"), 216n]], tail(sr));
     const st8 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(f64r)], src), tail(f64r));
@@ -16543,7 +16957,11 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
     return xaAirH2lEmitInst((al_eq(args, origArgs) ? ins : xaAirMkInst(dsts, op0, args, facts, src, attrs)), st0);
   } else if (al_equal(op, "h.refine")) {
     const a0 = nth(0n, args);
-    if (al_eq(xaAirVOpTag(a0), sym("var"))) {
+    if ((al_eq(xaAirVOpTag(a0), sym("var")) &&
+      pairp(dsts) &&
+      (xaSbGetVal(head(head(dsts)), subst) === null))) {
+      return xaAirH2lEmitInst((al_eq(args, origArgs) ? ins : xaAirMkInst(dsts, op0, args, facts, src, attrs)), st0);
+    } else if (al_eq(xaAirVOpTag(a0), sym("var"))) {
       return st0;
     } else {
       const d0ty = (pairp(dsts) ? xaAirVDstType(head(dsts)) : null);
