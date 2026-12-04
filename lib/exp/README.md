@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (12 modules total: 6 data/protocol/confinement modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (12 top-level modules: 6 data/protocol/confinement modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -30,6 +30,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - `get-str` / `json-get-str`: `(get-str m key fallback) -> str`
   - `get-int` / `json-get-int`: `(get-int m key fallback) -> i64` (strictly guards 61-bit fixnum range `[-1152921504606846976, 1152921504606846975]` so arbitrary-precision bignums never trigger `-> i64` runtime overflow).
   - `get-bool` / `json-get-bool`: `(get-bool m key fallback) -> bool`
+- `parse-array-item`: like `parse`, but counts the surrounding array toward the nesting limit. Used when parsing an array item separately, as in a JSON-RPC batch.
 - **Safe Serializer**:
   - `stringify` / `json-stringify`: serializes maps, vectors, strings, numbers, booleans, and nulls. Converts non-finite floats to `null`. Bytes that are not valid UTF-8 are escaped as `\u00XX` (lossy). Non-string keys are coerced with `str`, and colliding decoded member names are emitted only once. The serializer enforces the parser's limits of 128 nesting levels and 4300 integer digits.
 - **Value Helpers**:

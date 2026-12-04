@@ -2190,7 +2190,9 @@ func xaAcrRtSchedRoutines() any {
 					[]any{alSym("pooled"), alSym("i64"), 0},
 				},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 24, 0},
+				[]any{alSym("call-void"), "rt_spin_lock", []any{alSym("+"), alSym("act"), 64}},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 32, 0},
+				[]any{alSym("call-void"), "rt_spin_unlock", []any{alSym("+"), alSym("act"), 64}},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 40, 0},
 				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("act")}, 48, 0},
 				[]any{

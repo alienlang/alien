@@ -6972,28 +6972,30 @@
 (def xa-be-a64-pick-fpr-temp ((forbid xa-be-a64-i64-list)) -> i64
   (xa-be-a64-pick-temp-loop '(29 28 27 26 25 24 23 22 0 1 2 3 4 5) forbid))
 
-;; Load a resolved GPR, `x29`-relative stack slot, or FPR operand into GPR `reg`.
+;; Load a resolved GPR, any `x29`-relative slot (8 bytes, the low lane of a 16-byte `mem-simd`/`mem-16tmp` slot such as
+;; a parcopy FP cycle temp), or FPR operand into GPR `reg`; a dead (nil) location is a no-op, anything else fails closed.
 (def xa-be-a64-load-gpr (xloc reg st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
     (cond
       ((eq tag 'gpr)
        (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr reg val) st)))
-      ((eq tag 'mem)
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
        (xa-be-a64-emit-load-off 'x reg 29 val (if (fx= reg 17) 16 17) st))
       ((eq tag 'fpr)
        (xa-be-a64-emit (list 'fmov-xd reg val) st))
-      (t st))))
+      ((null tag) st)
+      (t (error (cat "a64: GPR load from unsupported location " (format-sexp xloc)))))))
 
-;; Store GPR `reg` into a resolved GPR, `x29`-relative stack slot, or FPR, preserving `x16`
-;; via a temporary stack push if storing `x17` to a deep frame offset.
+;; Store GPR `reg` into a resolved GPR, any `x29`-relative slot (8 bytes, including `mem-simd`/`mem-16tmp`), or FPR,
+;; preserving `x16` via a temporary stack push if storing `x17` to a deep frame offset; nil is a no-op, else fail closed.
 (def xa-be-a64-store-gpr (xloc reg st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
     (cond
       ((eq tag 'gpr)
        (if (fx= val reg) st (xa-be-a64-emit (list 'mov-rr val reg) st)))
-      ((eq tag 'mem)
+      ((or (eq tag 'mem) (eq tag 'mem-simd) (eq tag 'mem-16tmp))
        (if (and (fx= reg 17) (not (xa-be-a64-off-direct-p val 8)))
          (->> st
            (xa-be-a64-emit (list 'sub-i 31 31 16))
@@ -7005,9 +7007,11 @@
          (xa-be-a64-emit-store-off 'x reg 29 val (if (fx= reg 17) 16 17) st)))
       ((eq tag 'fpr)
        (xa-be-a64-emit (list 'fmov-dx val reg) st))
-      (t st))))
+      ((null tag) st)
+      (t (error (cat "a64: GPR store to unsupported location " (format-sexp xloc)))))))
 
-;; Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active.
+;; Load a resolved operand into FPR `freg`; FPR->FPR copies keep all 128 bits (`v-mov`) when SIMD is active. A dead
+;; (nil) location is a no-op and any unknown location fails closed.
 (def xa-be-a64-load-fpr (xloc freg fr st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
@@ -7023,7 +7027,8 @@
        (xa-be-a64-emit-load-off 'q freg 29 val 17 st))
       ((eq tag 'gpr)
        (xa-be-a64-emit (list 'fmov-dx freg val) st))
-      (t st))))
+      ((null tag) st)
+      (t (error (cat "a64: FPR load from unsupported location " (format-sexp xloc)))))))
 
 ;; Save an FPR to `[base + off]` using 16B `str-q`/`stur-q` when SIMD is active, else 8B `str-d`/`stur-d`.
 (def xa-be-a64-fpr-save-st (fr base off freg st)
@@ -7033,7 +7038,8 @@
 (def xa-be-a64-fpr-rest-st (fr freg base off st)
   (xa-be-a64-emit-load-off (if (xa-be-a64-fr-has-simd fr) 'q 'd) freg base off 17 st))
 
-;; Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active.
+;; Store FPR `freg` into a resolved destination, preserving full 128-bit lanes when SIMD is active. A dead (nil)
+;; location is a no-op and any unknown location fails closed.
 (def xa-be-a64-store-fpr (xloc freg fr st)
   (let ((tag (car xloc))
         (val (cdr xloc)))
@@ -7049,7 +7055,8 @@
        (xa-be-a64-emit-store-off 'q freg 29 val 17 st))
       ((eq tag 'gpr)
        (xa-be-a64-emit (list 'fmov-xd val freg) st))
-      (t st))))
+      ((null tag) st)
+      (t (error (cat "a64: FPR store to unsupported location " (format-sexp xloc)))))))
 
 ;; Never clobbers x16 (parcopy cycle temp)!
 ;; Emit a move between any two resolved AArch64 locations (routing mem-to-mem via x17 or q30)
@@ -21278,17 +21285,18 @@
 ;; Validate AST depth/purity/capabilities and compile untrusted forms into a fuel-checked AArch64 sandbox JIT image.
 (def xa-be-a64-compile-jit-sandbox (forms0 symalist jitvbase caps) !io
   (let* ((forms (xa-norm-vec-lits forms0))
-         (_dchk (xa-sbx-check-depth forms))
+         (mscratch (xa-macro-scratch-caps-p caps))
+         (_dchk (if mscratch t (xa-sbx-check-depth forms)))
          (_chk (xa-check-no-internal-ops forms))
          (_pchk (xa-check-pure-syntax forms))
-         (_sbok (xa-sb-validate-ast forms))
+         (_sbok (if mscratch t (xa-sb-validate-ast forms)))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (if (xa-mod-has-forms-p forms) (xa-expand-modules forms) forms))
          (_nomac (if (xa-umac-has-defmacro-p mforms)
                    (error "defmacro is not supported inside xa-jit-sandbox; pre-expand macros first")
                    t))
-         (expanded (xa-expand-macros-lim mforms 20000))
-         (_dchk2 (xa-sbx-check-depth expanded))
+         (expanded (xa-expand-macros-lim mforms (if mscratch 0 20000)))
+         (_dchk2 (if mscratch t (xa-sbx-check-depth expanded)))
          (_nstd (xa-sb-check-no-std-redef expanded))
          (pforms (xa-append-fast (xa-prep-std-forms expanded) expanded))
          (cspec (xa-sandbox-caps-spec caps))
@@ -22920,6 +22928,86 @@
                        (stp-q-off 31 31 29 -5) (stur-x 16 29 -88)))
          (equal wide-edge '((v-dup-gpr d2 31 16) (stp-q-off 31 31 29 -62) (stp-q-off 31 31 29 -64))))))
 
+;; Seed parcopy simulator state `(cons regs mem)`: register location `"xN"`/`"dN"` or `(raw-slot k)` (via frame `fr`)
+;; initially holds the location itself as a unique token.
+(def xa-be-a64-pcmix-seed (loc regs mem fr)
+  (if (stringp loc)
+    (cons (put regs loc loc) mem)
+    (cons regs (put mem (get (xa-be-a64-fr-raw-map fr) (nth 1 loc)) loc))))
+
+;; Seed every destination and source location of a parallel copy `copies` (`(dst . src)` pairs) with its own token.
+(def xa-be-a64-pcmix-init (copies regs mem fr)
+  (if (null copies)
+    (cons regs mem)
+    (let* ((s1 (xa-be-a64-pcmix-seed (car (car copies)) regs mem fr))
+           (s2 (xa-be-a64-pcmix-seed (cdr (car copies)) (car s1) (cdr s1) fr)))
+      (xa-be-a64-pcmix-init (cdr copies) (car s2) (cdr s2) fr))))
+
+;; Execute the `x29`-relative move subset a lowered parallel copy may contain over register map `regs` and 8-byte slot
+;; map `mem` (a 16-byte `q` store also writes `hi` into the upper lane); returns `(cons regs mem)`, or nil on other ops.
+(def xa-be-a64-pcmix-sim (xs regs mem)
+  (if (null xs)
+    (cons regs mem)
+    (let* ((ins (car xs))
+           (op (car ins))
+           (a (nth 1 ins))
+           (b (nth 2 ins))
+           (off (if (pairp (cdr (cdr (cdr ins)))) (nth 3 ins) 0))
+           (mem-p (equal b 29)))
+      (case op
+        (mov-rr (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "x" (str a)) (get regs (cat "x" (str b)))) mem))
+        ((fmov-dd v-mov) (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "d" (str a)) (get regs (cat "d" (str b)))) mem))
+        (fmov-xd (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "x" (str a)) (get regs (cat "d" (str b)))) mem))
+        (fmov-dx (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "d" (str a)) (get regs (cat "x" (str b)))) mem))
+        ((ldur-x ldr-x)
+         (if mem-p (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "x" (str a)) (get mem off)) mem) nil))
+        ((stur-x str-x)
+         (if mem-p (xa-be-a64-pcmix-sim (cdr xs) regs (put mem off (get regs (cat "x" (str a))))) nil))
+        ((ldur-d ldr-d ldur-q ldr-q)
+         (if mem-p (xa-be-a64-pcmix-sim (cdr xs) (put regs (cat "d" (str a)) (get mem off)) mem) nil))
+        ((stur-d str-d)
+         (if mem-p (xa-be-a64-pcmix-sim (cdr xs) regs (put mem off (get regs (cat "d" (str a))))) nil))
+        ((stur-q str-q)
+         (if mem-p
+           (xa-be-a64-pcmix-sim (cdr xs) regs (put (put mem off (get regs (cat "d" (str a)))) (fx+ off 8) 'hi))
+           nil))
+        (else nil)))))
+
+;; True when every `(dst . src)` copy in `rem` finds `src`'s initial token at `dst` in the final simulator state.
+(def xa-be-a64-pcmix-check (rem regs mem fr)
+  (cond
+    ((null rem) t)
+    ((let ((d (car (car rem))))
+       (equal (if (stringp d) (get regs d) (get mem (get (xa-be-a64-fr-raw-map fr) (nth 1 d)))) (cdr (car rem))))
+     (xa-be-a64-pcmix-check (cdr rem) regs mem fr))
+    (t nil)))
+
+;; Resolve, lower and simulate one AArch64 parallel copy, returning true when it delivers every source to its destination.
+(def xa-be-a64-pcmix-run (copies fr)
+  (let* ((movs (xa-air-ra-resolve-parcopy copies "x16"))
+         (ins (reverse (car (xa-be-a64-emit-parcopy-movs movs fr (list nil nil nil)))))
+         (init (xa-be-a64-pcmix-init copies (map) (map) fr))
+         (fin (xa-be-a64-pcmix-sim ins (car init) (cdr init))))
+    (and (not (null fin)) (xa-be-a64-pcmix-check copies (car fin) (cdr fin) fr))))
+
+;; Regression: GPR moves to or from the 16-byte FP parcopy temps (`mem-16tmp`/`mem-simd`) lower to 8-byte `ldur`/`stur`
+;; instead of being dropped, so mixed GPR/FP cycles closed through shared raw slots deliver every value.
+(def xa-be-a64-parcopy-mixed-selftest ()
+  (let* ((fr (vec 'a64-frame nil nil 0 0 0 0 nil nil nil nil (put (put (map) 0 -96) 1 -104) -32 -48 -64 -80 112 (map) nil
+                  (map) nil nil nil nil nil (map)))
+         (s0 (list nil nil nil))
+         (c1 (list (cons "d3" (list 'raw-slot 0)) (cons (list 'raw-slot 0) "x5") (cons "x5" "d3")))
+         (c2 (list (cons "x5" (list 'raw-slot 0)) (cons (list 'raw-slot 0) "d3") (cons "d3" "x5")))
+         (c3 (list (cons "x5" (list 'raw-slot 1)) (cons (list 'raw-slot 1) "d2") (cons "d2" (list 'raw-slot 0))
+                   (cons (list 'raw-slot 0) "x5") (cons "x6" "x7") (cons "x7" "x6"))))
+    (and (equal (car (xa-be-a64-mov-xloc (cons 'gpr 5) (cons 'mem-16tmp -32) fr s0)) '((ldur-x 5 29 -32)))
+         (equal (car (xa-be-a64-mov-xloc (cons 'mem-16tmp -48) (cons 'gpr 6) fr s0)) '((stur-x 6 29 -48)))
+         (equal (car (xa-be-a64-mov-xloc (cons 'gpr 7) (cons 'mem-simd -64) fr s0)) '((ldur-x 7 29 -64)))
+         (equal (car (xa-be-a64-mov-xloc (cons 'mem-simd -80) (cons 'gpr 8) fr s0)) '((stur-x 8 29 -80)))
+         (xa-be-a64-pcmix-run c1 fr)
+         (xa-be-a64-pcmix-run c2 fr)
+         (xa-be-a64-pcmix-run c3 fr))))
+
 ;; Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
 (def xa-be-a64-cmp0-tst-case (tail)
   (xa-be-a64-peephole
@@ -23388,6 +23476,7 @@
 (def xa-be-a64-selftest ()
   (let* ((_tail-frame-check (xa-be-x64-tail-frame-selftest t))
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
+         (_pc-mixed-check (if (xa-be-a64-parcopy-mixed-selftest) t (error "a64 mixed GPR/FP parcopy selftest failed")))
          (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
          (_r11-peep-fail (xa-be-a64-r11-peep-edge-selftest))
          (_r11-peep-check (if (null _r11-peep-fail) t (error (cat "a64 R11 peephole edge selftest failed: " _r11-peep-fail))))

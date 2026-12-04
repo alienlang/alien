@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 26 fns, 0 structs | 19 effectful]
-// effects: spawn=3
+// [Alien pure view (go) | 30 fns, 0 structs | 20 effectful]
+// effects: spawn=2
 package acr_supervisor
 
 // Alien semantics helpers used below
@@ -14,6 +14,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -186,7 +187,7 @@ func trapExit(flag bool) bool {
 	return __acr_rt_trap_exit(flag)
 }
 
-// Send an supervision exit signal with reason to target pid p.
+// Send a supervision exit signal with reason to target pid p.
 // !caps: !actors
 func exitActor[A any](p AlPid[any], reason A) bool {
 	return __acr_rt_exit_signal(p, reason)
@@ -208,7 +209,49 @@ func supSpawnChild[F any, A any](fn F, args A) AlPid[any] {
 	return p
 }
 
-// Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples.
+// Check that apply can consume the argument list before starting any actors.
+// local
+func supProperListP[A any](xs0 A) bool {
+	xs := func() any { if (0 == 1) { return alSym("xs") }; return xs0 }()
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		return supProperListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// A child spec is exactly three fields, with a callable and proper argument list.
+// local
+func supChildSpecP[A any](spec0 A) bool {
+	spec := func() any { if (0 == 1) { return alSym("spec") }; return spec0 }()
+	__xar_m := spec
+	if (alIsPair(__xar_m) &&
+		(alIsPair(alTail(__xar_m)) &&
+			(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+		fn := alHead(alTail(__xar_m))
+		_ = fn
+		args := alHead(alTail(alTail(__xar_m)))
+		_ = args
+		return alAnd(functionp(fn), func() any { return supProperListP(args) })
+	}
+	return nil
+}
+
+// Reject a malformed child spec before starting the supervisor or any of its children.
+// local
+func supCheckChildSpecs[E any](specs []E) bool {
+	if (specs == nil) {
+		return true
+	} else if alTruthy(supChildSpecP(alHead(specs))) {
+		return supCheckChildSpecs(alTail(specs))
+	} else {
+		panic("supervisor: child spec must be (list id fn args)")
+	}
+}
+
+// Spawn and link every validated child spec (list id fn args), preserving order.
 // local
 // !caps: (!actors !dyn)
 func supSpawnAll[E any](specs []E, acc []ChildEntry[E]) []ChildEntry[E] {
@@ -547,18 +590,24 @@ func supEntry[E any](parent AlPid[any], strategy AlSym, childSpecs []E, maxResta
 	return supLoop(parent, strategy, children, nil, maxRestarts, maxSeconds)
 }
 
+// Validate the complete child list in the caller, then spawn with the requested notification parent.
+// local
+// !caps: (!io !actors !dyn)
+func supStart[E any](parent AlPid[any], strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[any] {
+	supCheckChildSpecs(childSpecs)
+	return spawn(
+		func() any {
+			return supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds)
+		},
+		nil,
+	)
+}
+
 // Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
 // child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
 // !caps: (!io !actors !dyn)
 func startSupervisorOpts[E any](strategy AlSym, childSpecs []E, maxRestarts int64, maxSeconds int64) AlPid[any] {
-	strat := supCheckStrategy(strategy)
-	parent := self()
-	return spawn(
-		func() any {
-			return supEntry(parent, strat, childSpecs, maxRestarts, maxSeconds)
-		},
-		nil,
-	)
+	return supStart(self(), supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds)
 }
 
 // Start a supervisor actor with a default 60-second sliding restart-intensity window.
@@ -567,12 +616,7 @@ func startSupervisorOpts[E any](strategy AlSym, childSpecs []E, maxRestarts int6
 func startSupervisor[S any, E any](strategyOrParent S, childSpecs []E, maxRestarts int64) AlPid[any] {
 	if alTruthy(pidp(strategyOrParent)) {
 		var parent AlPid[any] = nth(0, []any{strategyOrParent, alSym("pid")})
-		return spawn(
-			func() any {
-				return supEntry(parent, alSym("one-for-one"), childSpecs, maxRestarts, 60)
-			},
-			nil,
-		)
+		return supStart(parent, alSym("one-for-one"), childSpecs, maxRestarts, 60)
 	} else if symbolp(strategyOrParent) {
 		return startSupervisorOpts(alSym(alStr(strategyOrParent)), childSpecs, maxRestarts, 60)
 	} else {

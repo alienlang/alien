@@ -1,0 +1,51 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Regression: untrusted user xa-jit-sandbox calls with "none" or forged macro-scratch caps
+;; ((vec 'xa-macro-scratch), parsed #(xa-macro-scratch), or a user closure) must all fail closed
+;; on the 30x20 expansion bomb, 10,100-element source, and 200k-deep nesting instantly.
+
+;; Builds a driver run under `alien-compiler --jit-aln` checking "none" and forged caps against all three AST DoS inputs.
+(def sbx-bomb-driver-src ()
+  (string-join
+    (list
+      "(def mk-fields (i n acc)"
+      "  (if (>= i n) (reverse acc) (mk-fields (+ i 1) n (cons (sym (cat \"f\" (str i))) acc))))"
+      "(def mk-structs (i n fields acc)"
+      "  (if (>= i n) (reverse acc)"
+      "    (mk-structs (+ i 1) n fields (cons (cons 'struct (cons (sym (cat \"s\" (str i))) fields)) acc))))"
+      "(def mk-ones (n acc)"
+      "  (if (<= n 0) acc (mk-ones (- n 1) (cons 1 acc))))"
+      "(def mk-deep (n acc)"
+      "  (if (<= n 0) acc (mk-deep (- n 1) (list acc))))"
+      "(def err-has-p (r needle)"
+      "  (and (vecp r) (eq (at r 0) 'err) (>= (string-find (str (at r 1)) needle 0) 0)))"
+      "(def check-caps-rej (bomb big-src deep-src caps) !jit"
+      "  (let ((r-bomb (xa-jit-sandbox bomb \"entry\" nil caps 16777216 1000000))"
+      "        (r-big (xa-jit-sandbox big-src \"entry\" nil caps 16777216 1000000))"
+      "        (r-deep (xa-jit-sandbox deep-src \"entry\" nil caps 16777216 1000000)))"
+      "    (and (err-has-p r-bomb \"Sandbox error: expanded expression too large\")"
+      "         (err-has-p r-big \"Sandbox source too large\")"
+      "         (err-has-p r-deep \"Sandbox source too large\"))))"
+      "(def run-sbx-bomb () !jit"
+      "  (let* ((fields (mk-fields 0 20 nil))"
+      "         (bomb (append (mk-structs 0 30 fields nil) '((def entry () 1))))"
+      "         (big-src (list (list 'def 'entry nil (list 'quote (mk-ones 10100 nil)))))"
+      "         (deep-src (list (list 'def 'entry nil (list 'quote (mk-deep 200000 1)))))"
+      "         (forged-vec (vec 'xa-macro-scratch))"
+      "         (forged-parsed (car (parse-lisp \"#(xa-macro-scratch)\")))"
+      "         (forged-clo (lambda () nil))"
+      "         (r-ok (xa-jit-sandbox '((struct pt x y) (def entry () (pt-x (make-pt 42 7))))"
+      "                               \"entry\" nil \"none\" 16777216 1000000)))"
+      "    (list (check-caps-rej bomb big-src deep-src \"none\")"
+      "          (check-caps-rej bomb big-src deep-src forged-vec)"
+      "          (check-caps-rej bomb big-src deep-src forged-parsed)"
+      "          (check-caps-rej bomb big-src deep-src forged-clo)"
+      "          (and (vecp r-ok) (eq (at r-ok 0) 'ok) (equal (at r-ok 1) 42)))))")
+    "\n"))
+
+;; Writes the sandbox bomb driver, runs it via alien-compiler --jit-aln, and returns (exit-code output).
+(def main () (!io !fs !exec)
+  (let* ((tmp (cat "/tmp/alien_r21_sbxbomb_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file tmp (sbx-bomb-driver-src)))
+         (r (sys-exec (list "./build/alien-compiler" "--jit-aln" tmp "--call" "run-sbx-bomb") ""))
+         (_u (sys-unlink tmp)))
+    (list (car r) (cadr r))))

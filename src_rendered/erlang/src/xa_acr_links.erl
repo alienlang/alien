@@ -113,7 +113,7 @@ xa_acr_links_routines() ->
                                                 [
                                                     'let',
                                                     [[child_pid, i64, ['load-acq', i64, ['i64->ptr', job], 120]]],
-                                                    ['if', ['>', child_pid, 1], ['sys-void', kill, ['-', 0, child_pid], 9]]
+                                                    ['if', ['>', child_pid, 1], ['sys-void', kill, child_pid, 9]]
                                                 ]
                                             ]
                                         ]

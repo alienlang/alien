@@ -6,20 +6,20 @@
 (import acr_supervisor)
 
 ;; Assert that cond-ok is truthy, aborting with a descriptive failure message otherwise.
-(def- assert-ok ((label str) cond-ok)
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
   (if cond-ok
     t
     (error (cat "t12 FAIL: " label))))
 
 ;; Actor that waits for 'boom and crashes with an uncaught error.
-(def- crash-on-cmd () !actors
+(def- crash-on-cmd () -> sym !actors
   (let ((cmd (recv)))
     (if (eq cmd 'boom)
       (error "t12-intentional-crash")
       'normal-exit)))
 
 ;; Actor that enables trap-exit, links a crashing child, and reports the received exit signal to parent.
-(def- trapper-actor ((parent pid)) !actors
+(def- trapper-actor ((parent pid)) -> bool !actors
   (acr_supervisor/trap-exit t)
   (let ((child (spawn crash-on-cmd nil)))
     (acr_supervisor/link child)
@@ -34,7 +34,7 @@
         (send parent (list 'trap-ok reason))))))
 
 ;; Actor that links then unlinks a crashing child, proving unlink prevents cascading death.
-(def- unlinker-actor ((parent pid)) !actors
+(def- unlinker-actor ((parent pid)) -> bool !actors
   (let ((child (spawn crash-on-cmd nil)))
     (acr_supervisor/link child)
     (acr_supervisor/unlink child)
@@ -49,13 +49,14 @@
         (send parent 'unlink-pong)))))
 
 ;; Non-trapping actor linked to peer; must die via cascading kill when peer crashes.
-(def- cascade-victim ((parent pid) (peer pid)) !actors
+(def- cascade-victim ((parent pid) (peer pid)) -> bool !actors
   (acr_supervisor/link peer)
   (send parent 'cascade-linked)
-  (recv))
+  (recv)
+  t)
 
 ;; Supervised healthy sibling that announces its PID and replies to ping messages.
-(def- sup-sibling-loop ((parent pid)) !actors
+(def- sup-sibling-loop ((parent pid)) -> sym !actors
   (let ((msg (recv)))
     (cond
       ((eq msg 'stop) 'bye)
@@ -65,12 +66,12 @@
       (t (sup-sibling-loop parent)))))
 
 ;; Entry point for supervised healthy sibling child.
-(def- sup-sibling ((parent pid)) !actors
+(def- sup-sibling ((parent pid)) -> sym !actors
   (send parent (list 'sib-started (self)))
   (sup-sibling-loop parent))
 
 ;; Entry point for supervised crashing child that announces its PID and crashes on 'crash.
-(def- sup-flaky ((parent pid)) !actors
+(def- sup-flaky ((parent pid)) -> sym !actors
   (send parent (list 'flaky-started (self)))
   (let ((cmd (recv)))
     (if (eq cmd 'crash)
@@ -78,7 +79,7 @@
       'flaky-exit)))
 
 ;; Stateful named supervised worker tracking a local counter to distinguish fresh restarts from surviving actors.
-(def- named-worker-loop ((parent pid) name (cnt i64)) !actors
+(def- named-worker-loop ((parent pid) (name sym) (cnt i64)) -> sym !actors
   (let ((msg (recv)))
     (cond
       ((eq msg 'stop) 'bye)
@@ -93,17 +94,17 @@
       (t (named-worker-loop parent name cnt)))))
 
 ;; Entry point for stateful named supervised worker announcing (worker-started name pid).
-(def- named-worker ((parent pid) name) !actors
+(def- named-worker ((parent pid) (name sym)) -> sym !actors
   (send parent (list 'worker-started name (self)))
   (named-worker-loop parent name 0))
 
 ;; Dedicated sleeper actor that waits ms milliseconds via recv-timeout and notifies parent.
-(def- sleeper-actor ((parent pid) (ms i64)) !actors
+(def- sleeper-actor ((parent pid) (ms i64)) -> bool !actors
   (recv-timeout ms)
   (send parent 'sleep-done))
 
 ;; Sleep for ms milliseconds using a dedicated sleeper actor so parent mailbox traffic never truncates the delay.
-(def- sleep-exact ((me pid) (ms i64)) !actors
+(def- sleep-exact ((me pid) (ms i64)) -> bool !actors
   (spawn sleeper-actor (list me ms))
   (let ((r (recv-match
              ('sleep-done 'ok)
@@ -127,40 +128,39 @@
     (cdr r)))
 
 ;; Wait for a (worker-started name pid) message matching target-name and return its PID.
-(def- await-worker-start (target-name (label str)) -> pid !actors
+(def- await-worker-start ((target-name sym) (label str)) -> pid !actors
   (let ((r (recv-match
              ((list 'worker-started nm p) :when (eq nm target-name) (cons t p))
              ((:after 5000) nil))))
     (assert-ok label (pairp r))
     (cdr r)))
 
-;; Wait for a (down target-pid reason) monitor message and return the exit reason symbol.
-(def- await-down ((target-pid pid) (label str)) !actors
+;; Wait for the target monitor notice and distinguish normal exits from all abnormal reasons.
+(def- await-normal-down-p ((target-pid pid) (label str)) -> bool !actors
   (let ((r (recv-match
-             ((list 'down p reason) :when (equal p target-pid) (cons t reason))
-             ((:after 5000) nil))))
-    (assert-ok label (pairp r))
-    (cdr r)))
+             ((list 'down p reason) :when (equal p target-pid) (if (eq reason 'normal) 'normal 'abnormal))
+             ((:after 5000) 'timeout))))
+    (assert-ok label (not (eq r 'timeout)))
+    (eq r 'normal)))
 
 ;; Wait for (sup-stopped sup) confirmation after stopping a supervisor cleanly.
-(def- stop-supervisor ((sup pid) (label str)) !actors
+(def- stop-supervisor ((sup pid) (label str)) -> bool !actors
   (send sup 'stop)
   (let ((r (recv-match
              ((list 'sup-stopped p) :when (equal p sup) 'ok)
              ((:after 5000) 'timeout))))
     (assert-ok label (eq r 'ok))))
 
-;; Query supervisor which-children list and return the summary ((id pid) ...).
-(def- query-children ((sup pid) (me pid) (label str)) !actors
+;; Query the supervisor's ordered roster and check the full ((id pid) ...) reply.
+(def- (check-children e) ((sup pid) (me pid) (label str) (expected (list e))) -> bool !actors
   (send sup (list 'which-children me))
-  (let ((r (recv-match
-             ((list 'children xs) (cons t xs))
-             ((:after 5000) nil))))
-    (assert-ok label (pairp r))
-    (cdr r)))
+  (assert-ok label
+    (recv-match
+      ((list 'children xs) (equal xs expected))
+      ((:after 5000) nil))))
 
 ;; Increment a named worker's internal counter and verify the reported (inc-ok name pid expected) reply.
-(def- inc-worker ((wpid pid) name (expected i64) (label str)) !actors
+(def- inc-worker ((wpid pid) (name sym) (expected i64) (label str)) -> bool !actors
   (send wpid 'inc)
   (let ((r (recv-match
              ((list 'inc-ok nm p v) :when (and (eq nm name) (equal p wpid)) (cons t v))
@@ -168,7 +168,7 @@
     (assert-ok label (and (pairp r) (fx= (cdr r) expected)))))
 
 ;; Query a named worker's internal counter and verify it matches expected state on the exact wpid.
-(def- check-worker-state ((wpid pid) name (expected i64) (label str)) !actors
+(def- check-worker-state ((wpid pid) (name sym) (expected i64) (label str)) -> bool !actors
   (send wpid 'get-state)
   (let ((r (recv-match
              ((list 'worker-state nm p v) :when (and (eq nm name) (equal p wpid)) (cons t v))
@@ -176,7 +176,7 @@
     (assert-ok label (and (pairp r) (fx= (cdr r) expected)))))
 
 ;; Verify healthy sibling responds to (ping n) with (sib-pong n+1).
-(def- check-sibling-alive ((sib pid) (n i64) (label str)) !actors
+(def- check-sibling-alive ((sib pid) (n i64) (label str)) -> bool !actors
   (send sib (list 'ping n))
   (let ((r (recv-match
              ((list 'sib-pong v) :when (fx= v (fx+ n 1)) 'ok)
@@ -184,11 +184,11 @@
     (assert-ok label (eq r 'ok))))
 
 ;; A child that can return before its supervisor's next scheduling checkpoint.
-(def- sup-quick-child () !actors
+(def- sup-quick-child () -> sym
   'done)
 
 ;; Verify an immediate normal exit is not mistaken for a failed spawn or restarted.
-(def- check-quick-child ((parent pid)) (!io !actors !dyn)
+(def- check-quick-child ((parent pid)) -> bool (!io !actors !dyn)
   (let* ((handle (acr_supervisor/start-supervisor parent (list (list 'quick sup-quick-child nil)) 0))
          (ready (recv-match
                   ((list 'sup-ready p _) :when (equal p handle) t)
@@ -206,7 +206,7 @@
         ((:after 5000) nil)))))
 
 ;; Phase 1: verify link, trap-exit, unlink, and cascading kill behavior.
-(def- test-phase1-links ((me pid)) !actors
+(def- test-phase1-links ((me pid)) -> bool !actors
   (let* ((trapper (spawn trapper-actor (list me)))
          (r-trap (recv-timeout 5000))
          (_chk-trap (assert-ok "phase1-trap-exit"
@@ -223,12 +223,12 @@
          (r-lnk (recv-timeout 5000))
          (_chk-lnk (assert-ok "phase1-cascade-linked" (and (pairp r-lnk) (eq (cdr r-lnk) 'cascade-linked))))
          (_boom (send doom 'boom))
-         (casc-reason (await-down victim "phase1-cascade-killed")))
+         (casc-normal (await-normal-down-p victim "phase1-cascade-killed")))
     (assert-ok "phase1-trapper-pid" (not (null trapper)))
-    (assert-ok "phase1-cascade-non-normal" (not (eq casc-reason 'normal)))))
+    (assert-ok "phase1-cascade-non-normal" (not casc-normal))))
 
 ;; Phase 2: verify one-for-one restarts crashed child twice while healthy sibling stays alive.
-(def- test-phase2-one-for-one ((me pid)) (!io !actors !dyn)
+(def- test-phase2-one-for-one ((me pid)) -> bool (!io !actors !dyn)
   (let* ((specs (list (list 'sibling sup-sibling (list me))
                       (list 'flaky sup-flaky (list me))))
          (sup (acr_supervisor/start-supervisor 'one-for-one specs 5))
@@ -246,7 +246,7 @@
     (stop-supervisor sup "phase2-sup-stopped")))
 
 ;; Phase 3: verify one-for-all restarts BOTH child 0 and child 1 in spec order when child 1 crashes.
-(def- test-phase3-one-for-all ((me pid)) (!io !actors !dyn)
+(def- test-phase3-one-for-all ((me pid)) -> bool (!io !actors !dyn)
   (let* ((specs (list (list 'oa0 named-worker (list me 'oa0))
                       (list 'oa1 named-worker (list me 'oa1))))
          (sup (acr_supervisor/start-supervisor 'one-for-all specs 5))
@@ -255,25 +255,19 @@
          (_m0 (monitor w0-a))
          (_inc0 (inc-worker w0-a 'oa0 1 "phase3-oa0-inc"))
          (_crash1 (send w1-a 'crash))
-         (d0-reason (await-down w0-a "phase3-oa0-killed-by-sup"))
+         (d0-normal (await-normal-down-p w0-a "phase3-oa0-killed-by-sup"))
          (w0-b (await-worker-start 'oa0 "phase3-oa0-restarted"))
-         (w1-b (await-worker-start 'oa1 "phase3-oa1-restarted"))
-         (kids (query-children sup me "phase3-which-children")))
-    (assert-ok "phase3-oa0-down-non-normal" (not (eq d0-reason 'normal)))
+         (w1-b (await-worker-start 'oa1 "phase3-oa1-restarted")))
+    (assert-ok "phase3-oa0-down-non-normal" (not d0-normal))
     (assert-ok "phase3-oa0-new-pid" (not (equal w0-a w0-b)))
     (assert-ok "phase3-oa1-new-pid" (not (equal w1-a w1-b)))
     (check-worker-state w0-b 'oa0 0 "phase3-oa0-fresh-state")
     (check-worker-state w1-b 'oa1 0 "phase3-oa1-fresh-state")
-    (assert-ok "phase3-spec-order"
-      (and (fx= (length kids) 2)
-           (eq (nth 0 (nth 0 kids)) 'oa0)
-           (equal (nth 1 (nth 0 kids)) w0-b)
-           (eq (nth 0 (nth 1 kids)) 'oa1)
-           (equal (nth 1 (nth 1 kids)) w1-b)))
+    (check-children sup me "phase3-spec-order" (list (list 'oa0 w0-b) (list 'oa1 w1-b)))
     (stop-supervisor sup "phase3-sup-stopped")))
 
 ;; Phase 4: verify rest-for-one keeps child 0 alive with same pid/state while restarting child 1 and child 2.
-(def- test-phase4-rest-for-one ((me pid)) (!io !actors !dyn)
+(def- test-phase4-rest-for-one ((me pid)) -> bool (!io !actors !dyn)
   (let* ((specs (list (list 'rf0 named-worker (list me 'rf0))
                       (list 'rf1 named-worker (list me 'rf1))
                       (list 'rf2 named-worker (list me 'rf2))))
@@ -286,30 +280,22 @@
          (_i0b (inc-worker r0-a 'rf0 2 "phase4-rf0-inc2"))
          (_i2a (inc-worker r2-a 'rf2 1 "phase4-rf2-inc1"))
          (_crash1 (send r1-a 'crash))
-         (d2-reason (await-down r2-a "phase4-rf2-killed-by-sup"))
+         (d2-normal (await-normal-down-p r2-a "phase4-rf2-killed-by-sup"))
          (r1-b (await-worker-start 'rf1 "phase4-rf1-restarted"))
-         (r2-b (await-worker-start 'rf2 "phase4-rf2-restarted"))
-         (kids (query-children sup me "phase4-which-children")))
-    (assert-ok "phase4-rf2-down-non-normal" (not (eq d2-reason 'normal)))
+         (r2-b (await-worker-start 'rf2 "phase4-rf2-restarted")))
+    (assert-ok "phase4-rf2-down-non-normal" (not d2-normal))
     (assert-ok "phase4-rf1-new-pid" (not (equal r1-a r1-b)))
     (assert-ok "phase4-rf2-new-pid" (not (equal r2-a r2-b)))
     ;; Child 0 must remain untouched with the exact same PID and preserved counter state (2).
     (check-worker-state r0-a 'rf0 2 "phase4-rf0-preserved-state")
     (check-worker-state r1-b 'rf1 0 "phase4-rf1-fresh-state")
     (check-worker-state r2-b 'rf2 0 "phase4-rf2-fresh-state")
-    (assert-ok "phase4-spec-order"
-      (and (fx= (length kids) 3)
-           (eq (nth 0 (nth 0 kids)) 'rf0)
-           (equal (nth 1 (nth 0 kids)) r0-a)
-           (eq (nth 0 (nth 1 kids)) 'rf1)
-           (equal (nth 1 (nth 1 kids)) r1-b)
-           (eq (nth 0 (nth 2 kids)) 'rf2)
-           (equal (nth 1 (nth 2 kids)) r2-b)))
+    (check-children sup me "phase4-spec-order" (list (list 'rf0 r0-a) (list 'rf1 r1-b) (list 'rf2 r2-b)))
     (stop-supervisor sup "phase4-sup-stopped")))
 
 ;; Phase 5: verify sliding restart-intensity window (exceeding max-restarts exits supervisor cleanly;
 ;; restarts spaced beyond max-seconds window succeed).
-(def- test-phase5-sliding-window ((me pid)) (!io !actors !dyn)
+(def- test-phase5-sliding-window ((me pid)) -> bool (!io !actors !dyn)
   ;; 5a: max-restarts=2 within 5s -> 2 restarts succeed, 3rd rapid crash exits supervisor cleanly.
   (let* ((specs-a (list (list 'wasib named-worker (list me 'wasib))
                         (list 'wa0 named-worker (list me 'wa0))))
@@ -326,11 +312,11 @@
          (max-msg (recv-match
                     ((list 'sup-max-restarts cid dp cnt) :when (and (eq cid 'wa0) (equal dp p3)) (cons t cnt))
                     ((:after 5000) nil)))
-         (sup-dn (await-down sup-a "phase5a-sup-down"))
-         (sib-dn (await-down sib-a "phase5a-sib-killed")))
+         (sup-normal (await-normal-down-p sup-a "phase5a-sup-down"))
+         (sib-normal (await-normal-down-p sib-a "phase5a-sib-killed")))
     (assert-ok "phase5a-max-restarts-notified" (and (pairp max-msg) (fx= (cdr max-msg) 2)))
-    (assert-ok "phase5a-sup-clean-exit" (eq sup-dn 'normal))
-    (assert-ok "phase5a-sib-non-normal" (not (eq sib-dn 'normal))))
+    (assert-ok "phase5a-sup-clean-exit" sup-normal)
+    (assert-ok "phase5a-sib-non-normal" (not sib-normal)))
   ;; 5b: max-restarts=1 within 1s -> 1st crash restarts, sleep 1150ms > 1s window, 2nd crash ALSO succeeds!
   (let* ((specs-b (list (list 'wb0 named-worker (list me 'wb0))))
          (sup-b (acr_supervisor/start-supervisor-opts 'one-for-one specs-b 1 1))
@@ -341,17 +327,33 @@
          (_wait (sleep-exact me 1150))
          (_c2 (send q2 'crash))
          (q3 (await-worker-start 'wb0 "phase5b-wb0-restart-2-after-window"))
-         (_d2 (assert-ok "phase5b-new-pid-2" (not (equal q2 q3))))
-         (kids-b (query-children sup-b me "phase5b-which-children")))
+         (_d2 (assert-ok "phase5b-new-pid-2" (not (equal q2 q3)))))
     (check-worker-state q3 'wb0 0 "phase5b-wb0-alive-after-window")
-    (assert-ok "phase5b-sup-still-alive"
-      (and (fx= (length kids-b) 1) (equal (nth 1 (nth 0 kids-b)) q3)))
+    (check-children sup-b me "phase5b-sup-still-alive" (list (list 'wb0 q3)))
     (stop-supervisor sup-b "phase5b-sup-stopped")))
+
+;; Reject malformed specs synchronously, including when a valid child precedes the bad one.
+(def- check-child-specs ((me pid)) -> bool (!io !actors !dyn !try)
+  (let* ((valid (list 'quick sup-quick-child nil))
+         (long (list 'extra sup-quick-child nil 'unexpected))
+         (short (list 'missing-args sup-quick-child))
+         (not-fn (list 'not-fn 7 nil))
+         (dotted (list 'dotted sup-quick-child (cons 1 2)))
+         (strategy-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor 'one-for-one (list valid long) 0))))
+         (opts-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor-opts 'one-for-all (list short) 0 1))))
+         (legacy-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor me (list not-fn) 0))))
+         (args-result (xa-try (lambda () -> pid (acr_supervisor/start-supervisor me (list dotted) 0)))))
+    (assert-ok "four-field child spec rejected" (eq (at strategy-result 0) 'err))
+    (assert-ok "missing child args rejected" (eq (at opts-result 0) 'err))
+    (assert-ok "non-callable child rejected" (eq (at legacy-result 0) 'err))
+    (assert-ok "dotted child args rejected" (eq (at args-result 0) 'err))
+    t))
 
 ;; Entry point testing links, trap-exit, unlink, cascading kill, all 3 supervision strategies,
 ;; and sliding restart-intensity windows.
-(def xa-cli-main () (!io !actors !dyn)
+(def xa-cli-main () -> i64 (!io !actors !dyn !try)
   (let ((me (self)))
+    (check-child-specs me)
     (check-quick-child me)
     (test-phase1-links me)
     (test-phase2-one-for-one me)

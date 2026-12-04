@@ -142,11 +142,7 @@ function xaAcrLinksRoutines() {
                         [
                           sym("let"),
                           [[sym("child_pid"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120n]]],
-                          [
-                            sym("if"),
-                            [sym(">"), sym("child_pid"), 1n],
-                            [sym("sys-void"), sym("kill"), [sym("-"), 0n, sym("child_pid")], 9n]
-                          ]
+                          [sym("if"), [sym(">"), sym("child_pid"), 1n], [sym("sys-void"), sym("kill"), sym("child_pid"), 9n]]
                         ]
                       ]
                     ]

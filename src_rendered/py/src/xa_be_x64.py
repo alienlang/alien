@@ -21532,10 +21532,11 @@ def xa_be_x64_compile_jit(forms, symalist, jitvbase):
 # !caps: !io
 def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     forms = xa_norm_vec_lits(forms0)
-    _dchk = xa_sbx_check_depth(forms)
+    mscratch = xa_macro_scratch_caps_p(caps)
+    _dchk = (True if al_truthy(mscratch) else xa_sbx_check_depth(forms))
     _chk = xa_check_no_internal_ops(forms)
     _pchk = xa_check_pure_syntax(forms)
-    _sbok = xa_sb_validate_ast(forms)
+    _sbok = (True if al_truthy(mscratch) else xa_sb_validate_ast(forms))
     _nchk = xa_mod_chk_nested_modimp(forms)
     mforms = (xa_expand_modules(forms) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
     _nomac = (
@@ -21543,8 +21544,8 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
         if al_truthy(xa_umac_has_defmacro_p(mforms))
         else True
     )
-    expanded = xa_expand_macros_lim(mforms, 20000)
-    _dchk2 = xa_sbx_check_depth(expanded)
+    expanded = xa_expand_macros_lim(mforms, (0 if al_truthy(mscratch) else 20000))
+    _dchk2 = (True if al_truthy(mscratch) else xa_sbx_check_depth(expanded))
     _nstd = xa_sb_check_no_std_redef(expanded)
     pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
     cspec = xa_sandbox_caps_spec(caps)

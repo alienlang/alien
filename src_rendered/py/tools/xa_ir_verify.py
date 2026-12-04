@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 353 fns, 0 structs | 49 effectful]
+# [Alien pure view (python) | 390 fns, 0 structs | 49 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -526,10 +526,13 @@ def xav_rslots_merge_val(va, vb):
         return sym("uninit")
     elif (al_eq(va, sym("nfx")) or al_eq(vb, sym("nfx"))):
         return sym("nfx")
+    elif (al_eq(va, sym("fx")) and al_eq(vb, sym("fx"))):
+        return sym("fx")
     else:
         return None
 
-# Update only left-hand slots whose taint changes in the join.
+# Update only left-hand slots whose taint changes in the join; a slot that becomes clean (nil) is removed, since every
+# reader treats a present key with an unknown tag as raw.
 def xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
     if (ks is None):
         return a
@@ -537,15 +540,16 @@ def xav_rslots_merge_left(ks: XaiIntList, a: XaiRslotsMap, b: XaiRslotsMap) -> X
         k = head(ks)
         old = a.get(k)
         v = xav_rslots_merge_val(old, b.get(k))
-        return xav_rslots_merge_left(tail(ks), (a if al_eq(v, old) else map_put(a, k, v)), b)
+        return xav_rslots_merge_left(tail(ks), (a if al_eq(v, old) else (map_del(a, k) if (v is None) else map_put(a, k, v))), b)
 
-# Add right-only slots, demoting allocation pointers that lack left-hand proof.
+# Add right-only slots, demoting allocation pointers that lack left-hand proof (a right-only 'fx slot joins clean).
 def xav_rslots_merge_right(ks: XaiIntList, acc: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
     if (ks is None):
         return acc
     else:
         k = head(ks)
-        return xav_rslots_merge_right(tail(ks), (acc if (k in acc) else map_put(acc, k, xav_rslots_merge_val(None, b.get(k)))), b)
+        v = (None if (k in acc) else xav_rslots_merge_val(None, b.get(k)))
+        return xav_rslots_merge_right(tail(ks), (acc if (v is None) else map_put(acc, k, v)), b)
 
 # Reuse an equal slot map, or update a persistent input only at changed slots.
 def xav_rslots_merge(a: XaiRslotsMap, b: XaiRslotsMap) -> XaiRslotsMap:
@@ -2102,7 +2106,7 @@ def xav_frame_load_kind(roff: int, top: int, rslots: XaiRslotsMap, gc_p: bool) -
             return 3
     else:
         rtag = rslots.get(roff)
-        if al_eq(rtag, sym("nfx")):
+        if (al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("fx"))):
             return 1
         elif al_eq(rtag, sym("uninit")):
             if al_truthy(gc_p):
@@ -2734,10 +2738,298 @@ def xav_vid_match_mask_loop(vids: XaiIntIntMap, v1: int, v2: int, r: int, acc: i
         vr = al_map_get_or(vids, r, r)
         return xav_vid_match_mask_loop(vids, v1, v2, al_wrap((r + 1)), ((acc | xav_bit(r)) if (al_num_eq(vr, v1) or al_num_eq(vr, v2)) else acc))
 
+# Copy-equivalence partitions: a list of 16 class representatives (the lowest-numbered GPR holding the same 64-bit
+# value), so `(0 1 ... 15)` means no two registers are known equal.
+def xav_eq_identity() -> list[Any]:
+    return [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+# Seed vid map for a partition (each register mapped to its representative, singletons left implicit); nil is identity.
+def xav_eq_to_vids(eq0, r: int, m: XaiIntIntMap) -> XaiIntIntMap:
+    if (not pairp(eq0)):
+        return m
+    elif al_num_eq(head(eq0), r):
+        return xav_eq_to_vids(tail(eq0), al_wrap((r + 1)), m)
+    else:
+        return xav_eq_to_vids(tail(eq0), al_wrap((r + 1)), map_put(m, r, head(eq0)))
+
+# Canonical partition of a simulated vid map: each register maps to the lowest register sharing its vid (`first`
+# remembers the first register seen per vid), in one pass.
+def xav_eq_canon(vids: XaiIntIntMap, r: int, first: XaiIntIntMap, acc: list[Any]) -> list[Any]:
+    if (r >= 16):
+        return reverse(acc)
+    else:
+        id = al_map_get_or(vids, r, r)
+        f = first.get(id)
+        if (f is None):
+            return xav_eq_canon(vids, al_wrap((r + 1)), map_put(first, id, r), cons(r, acc))
+        else:
+            return xav_eq_canon(vids, al_wrap((r + 1)), first, cons(f, acc))
+
+# One-pass meet of two partitions keyed by the representative pair `16 * a + b`: registers stay equal only when equal
+# in both.
+def xav_eq_meet_loop(a: list[Any], b: list[Any], r: int, first: XaiIntIntMap, acc: list[Any]) -> list[Any]:
+    if ((a is None) or (b is None)):
+        return reverse(acc)
+    else:
+        k = al_wrap((al_wrap((head(a) * 16)) + head(b)))
+        f = first.get(k)
+        if (f is None):
+            return xav_eq_meet_loop(tail(a), tail(b), al_wrap((r + 1)), map_put(first, k, r), cons(r, acc))
+        else:
+            return xav_eq_meet_loop(tail(a), tail(b), al_wrap((r + 1)), first, cons(f, acc))
+
+# Meet (intersection) of two copy partitions at a CFG join.
+def xav_eq_meet(a: list[Any], b: list[Any]) -> list[Any]:
+    if al_equal(a, b):
+        return a
+    else:
+        return xav_eq_meet_loop(a, b, 0, {}, None)
+
+# Fixnum-test implications: an alist of `(f . w)` sorted by `f`, each meaning register `f` nonzero proves register `w`
+# a fixnum (the flag a `(1 t w) (31 t 7) (140 "e" f) (141 f)` test leaves for a later `test f, f` branch).
+def xav_impl_kill(impl: list[Any], wm: int, acc: list[Any]) -> list[Any]:
+    if (impl is None):
+        return reverse(acc)
+    elif ((not al_num_eq((wm & xav_bit(head(head(impl)))), 0)) or
+        (not al_num_eq((wm & xav_bit(tail(head(impl)))), 0))):
+        return xav_impl_kill(tail(impl), wm, acc)
+    else:
+        return xav_impl_kill(tail(impl), wm, cons(head(impl), acc))
+
+# Insert implication `(f . w)` into a sorted alist that holds no entry for `f`.
+def xav_impl_add(impl: list[Any], f: int, w: int, acc: list[Any]) -> list[Any]:
+    if ((impl is None) or (head(head(impl)) > f)):
+        return xav_append_fast(reverse(acc), cons(cons(f, w), impl))
+    else:
+        return xav_impl_add(tail(impl), f, w, cons(head(impl), acc))
+
+# Witness register an implication alist records for flag `f`, or -1.
+def xav_impl_get(impl: list[Any], f: int) -> int:
+    if (impl is None):
+        return -1
+    elif al_num_eq(head(head(impl)), f):
+        return tail(head(impl))
+    else:
+        return xav_impl_get(tail(impl), f)
+
+# Meet of sorted implication alists at a CFG join: keep the entries both paths carry.
+def xav_impl_meet(a: list[Any], b: list[Any], acc: list[Any]) -> list[Any]:
+    if ((a is None) or (b is None)):
+        return reverse(acc)
+    elif (head(head(a)) < head(head(b))):
+        return xav_impl_meet(tail(a), b, acc)
+    elif (head(head(a)) > head(head(b))):
+        return xav_impl_meet(a, tail(b), acc)
+    elif al_num_eq(tail(head(a)), tail(head(b))):
+        return xav_impl_meet(tail(a), tail(b), cons(head(a), acc))
+    else:
+        return xav_impl_meet(tail(a), tail(b), acc)
+
+# Witness `w` when the `(141 f)` at `idx` completes `(1 t w) (31 t 7) (140 "e" f) (141 f)` inside the block range that
+# starts at `lo` (so f = 1 exactly when `w & 7 == 0`), else -1. `w` must survive the test (w != t, w != f).
+def xav_impl_idiom_w(imap: XaiInstVec, lo: int, idx: int, f: int) -> int:
+    if (al_wrap((idx - 3)) < lo):
+        return -1
+    else:
+        i1 = al_at(imap, al_wrap((idx - 1)))
+        i2 = al_at(imap, al_wrap((idx - 2)))
+        i3 = al_at(imap, al_wrap((idx - 3)))
+        if (al_num_eq(head(i1), 140) and
+            al_equal(nth(1, i1), "e") and
+            al_equal(nth(2, i1), f) and
+            al_num_eq(head(i2), 31) and
+            al_equal(nth(2, i2), 7) and
+            al_num_eq(head(i3), 1) and
+            al_equal(nth(1, i3), nth(1, i2)) and
+            numberp(nth(2, i3)) and
+            (not al_equal(nth(2, i3), nth(1, i2))) and
+            (not al_equal(nth(2, i3), f))):
+            return nth(2, i3)
+        else:
+            return -1
+
+# Forward-simulate copy vids and implications together over `[idx, limit)` of the block range starting at `lo`
+# (copies as in xav-vid-sim-loop; every write, by the fail-closed xav-gpr-write-superset, kills the implications it
+# touches before a completed fixnum test adds one), returning `(values vids impl)`.
+def xav_eqi_sim_loop(imap: XaiInstVec, lo: int, idx: int, limit: int, vids: XaiIntIntMap, nid: int, impl: list[Any]):
+    if (idx >= limit):
+        return (vids, impl)
+    else:
+        ins = al_at(imap, idx)
+        op = head(ins)
+        if al_num_eq(op, 1):
+            d = nth(1, ins)
+            s = nth(2, ins)
+            return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, map_put(vids, d, al_map_get_or(vids, s, s)), nid, (impl if (impl is None) else xav_impl_kill(impl, xav_bit(d), None)))
+        else:
+            wm = xav_gpr_write_superset(ins)
+            if al_num_eq(wm, 0):
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, vids, nid, impl)
+            elif al_num_eq(wm, 65535):
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, {}, 16, None)
+            else:
+                v2, nid2 = xav_vid_kill_mask(vids, wm, 0, nid)
+                k = (impl if (impl is None) else xav_impl_kill(impl, wm, None))
+                w = (
+                    xav_impl_idiom_w(imap, lo, idx, nth(1, ins))
+                    if (al_num_eq(op, 141) and numberp(nth(1, ins)))
+                    else -1
+                )
+                return xav_eqi_sim_loop(imap, lo, al_wrap((idx + 1)), limit, v2, nid2, (k if (w < 0) else xav_impl_add(k, nth(1, ins), w, None)))
+
+# Entry facts of the must pre-pass: the identity copy partition paired with no implications.
+def xav_eqi_identity() -> list[Any]:
+    return cons(xav_eq_identity(), None)
+
+# Meet of pre-pass facts `(partition . implications)` at a CFG join.
+def xav_eqi_meet(a: list[Any], b: list[Any]) -> list[Any]:
+    if al_equal(a, b):
+        return a
+    else:
+        return cons(xav_eq_meet(head(a), head(b)), xav_impl_meet(tail(a), tail(b), None))
+
+# Exit facts of block `[s, e)` entered with pre-pass facts `st`.
+def xav_eqi_transfer(imap: XaiInstVec, s: int, e: int, st: list[Any]) -> list[Any]:
+    vids, impl = xav_eqi_sim_loop(imap, s, s, e, xav_eq_to_vids(head(st), 0, {}), 16, tail(st))
+    return cons((xav_eq_identity() if al_num_eq(al_len(vids), 0) else xav_eq_canon(vids, 0, {}, None)), impl)
+
+# Edge on which the flag tested by a block-ending `(28 f f) (5|6 cc tgt)` is nonzero ("e": the fall-through, "ne": a
+# local target), as `(values blk mask)` with the bit of the witness that the implications reaching the test prove a
+# fixnum there; `(values -1 0)` when the block has no such test or no implication covers `f`.
+def xav_impl_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, impl0):
+    i0 = al_wrap((e - 1))
+    if ((not pairp(impl0)) or (al_wrap((i0 - 1)) < s)):
+        return (-1, 0)
+    else:
+        ins0 = al_at(imap, i0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
+        if (not ((al_num_eq(head(ins0), 5) or al_num_eq(head(ins0), 6)) and
+            al_num_eq(head(ins1), 28) and
+            numberp(nth(1, ins1)) and
+            al_equal(nth(1, ins1), nth(2, ins1)))):
+            return (-1, 0)
+        else:
+            f = nth(1, ins1)
+            cc = nth(1, ins0)
+            tgt = nth(2, ins0)
+            tk = xav_lbl_key(tgt)
+            blk = ((
+                fall_blk
+                if (al_truthy(xav_trap_label_p(tgt)) or ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))))
+                else -1
+            ) if al_equal(cc, "e") else ((l2b.get(tk) if ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))) else -1) if al_equal(cc, "ne") else -1))
+            if (blk < 0):
+                return (-1, 0)
+            else:
+                _vids, impl = xav_eqi_sim_loop(imap, s, s, al_wrap((i0 - 1)), {}, 16, impl0)
+                w = xav_impl_get(impl, f)
+                if (w < 0):
+                    return (-1, 0)
+                else:
+                    return (blk, xav_bit(w))
+
+# Blocks entered through lea-rip-taken local labels (catch handlers and any other address-taken target): their
+# entry facts stay identity because such edges carry no register copies or tests the pre-pass can see.
+def xav_eq_addr_blks(imap: XaiInstVec, i: int, n: int, l2b: XaiStrIntMap, acc: XaiIntSet) -> XaiIntSet:
+    if (i >= n):
+        return acc
+    else:
+        ins = al_at(imap, i)
+        return xav_eq_addr_blks(imap, al_wrap((i + 1)), n, l2b, (
+            map_put(acc, l2b.get(xav_lbl_key(nth(2, ins))), True)
+            if (al_num_eq(head(ins), 15) and (xav_lbl_key(nth(2, ins)) in l2b))
+            else acc
+        ))
+
+# True when the function holds a fixnum tag test (`(13 r 7)` or `(31 r 7)`), the only shapes whose guard edges read
+# the pre-pass facts; other functions skip the pre-pass.
+def xav_eq_has_fx_test_p(imap: XaiInstVec, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    else:
+        ins = al_at(imap, i)
+        if ((al_num_eq(head(ins), 13) or al_num_eq(head(ins), 31)) and al_equal(nth(2, ins), 7)):
+            return True
+        else:
+            return xav_eq_has_fx_test_p(imap, al_wrap((i + 1)), n)
+
+# Propagate block exit facts `out` to successors, meeting at joins and pinning address-taken blocks to identity.
+def xav_eq_prop(succs: XaiIntList, out: list[Any], addr: XaiIntSet, in_m: dict[Any, Any], wl: XaiIntList):
+    if (succs is None):
+        return (in_m, wl)
+    else:
+        sb = head(succs)
+        old = in_m.get(sb)
+        new = (xav_eqi_identity() if (sb in addr) else (out if (old is None) else xav_eqi_meet(old, out)))
+        if al_equal(new, old):
+            return xav_eq_prop(tail(succs), out, addr, in_m, wl)
+        else:
+            return xav_eq_prop(tail(succs), out, addr, map_put(in_m, sb, new), cons(sb, wl))
+
+# Worklist for the must pre-pass; on a step-budget overrun it returns an empty map (every block identity).
+def xav_eq_wl(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, addr: XaiIntSet, in_m: dict[Any, Any], steps: int):
+    if (wl is None):
+        return in_m
+    elif (steps <= 0):
+        return {}
+    else:
+        b = head(wl)
+        br = bmap.get(b)
+        out = xav_eqi_transfer(imap, nth(0, br), nth(1, br), in_m.get(b))
+        succs, _is_jtbl, err, _disp = xav_amir_block_succs(b, nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map)
+        if (not (err is None)):
+            return xav_eq_wl(tail(wl), nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map, addr, in_m, al_wrap((steps - 1)))
+        else:
+            in2, wl2 = xav_eq_prop(succs, out, addr, in_m, tail(wl))
+            return xav_eq_wl(wl2, nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map, addr, in2, al_wrap((steps - 1)))
+
+# Seed the pre-pass with identity facts at every block in `bs` (the address-taken roots).
+def xav_eq_seed_roots(bs: XaiIntList, in_m: dict[Any, Any]) -> dict[Any, Any]:
+    if (bs is None):
+        return in_m
+    else:
+        return xav_eq_seed_roots(tail(bs), map_put(in_m, head(bs), xav_eqi_identity()))
+
+# Must pre-pass for one MIR function: block -> `(partition . implications)`, the GPRs proven bit-identical and the
+# fixnum-test flags valid on every path into the block (meet = intersection). The entry and every address-taken block
+# (catch handlers, entered by unwinding rather than by a CFG edge) are roots with identity facts, so a handler's
+# successors meet the handler path too. Only fixnum-guard edges consume the result.
+def xav_amir_copy_eq(n: int, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, fn_name: str, has_jtbl_meta: bool, jtbl_map: XaiJtblMap) -> dict[Any, Any]:
+    if (not al_truthy(xav_eq_has_fx_test_p(imap, 0, n))):
+        return {}
+    else:
+        addr = xav_eq_addr_blks(imap, 0, n, l2b, {})
+        roots = map_keys(addr)
+        return xav_eq_wl(cons(0, roots), nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map, addr, xav_eq_seed_roots(roots, map_put({}, 0, xav_eqi_identity())), al_wrap((1000 + al_wrap((64 * nb)))))
+
+# rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
+# ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
+# slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
+    i0 = al_wrap((e - 1))
+    if (al_wrap((i0 - 2)) < s):
+        return None
+    else:
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
+        ins2 = al_at(imap, al_wrap((i0 - 2)))
+        if (al_num_eq(head(ins1), 13) and
+            al_num_eq(nth(2, ins1), 7) and
+            al_num_eq(head(ins2), 2) and
+            al_num_eq(nth(1, ins2), nth(1, ins1)) and
+            (not al_num_eq(nth(1, ins2), 5)) and
+            al_num_eq(nth(2, ins2), 5) and
+            numberp(nth(3, ins2)) and
+            al_num_eq((nth(3, ins2) & 7), 0) and
+            (nth(3, ins2) <= -16)):
+            return nth(3, ins2)
+        else:
+            return None
+
 # Identify a fixnum tag-guard exit on basic block `[s, e)` proving `(reg & 7) == 0` along a single outgoing edge.
 # Handles `(5|6 "ne"|"e" tgt)` preceded by `[or tr r2] (13 tr 7)` or `[or tmp r2] (31 tmp 7) (28 tmp tmp | 10 tmp 0)`.
-# Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none).
-def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int):
+# Returns `(values fx-blk fx-mask)` where `fx-blk` is the ZF=1 successor block ID (`-1` if none); `eq0` seeds the copy
+# simulation with the registers proven equal at block entry (xav-amir-copy-eq), so copies made in predecessors count.
+def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, eq0):
     i0 = al_wrap((e - 1))
     if (i0 < al_wrap((s + 1))):
         return (-1, 0)
@@ -2776,12 +3068,12 @@ def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_
                     )(al_at(imap, al_wrap((i0 - 2)))))):
                     ins2 = al_at(imap, al_wrap((i0 - 2)))
                     r2 = nth(2, ins2)
-                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), {}, 16)
+                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), xav_eq_to_vids(eq0, 0, {}), 16)
                     v1 = al_map_get_or(vids, tr, tr)
                     v2 = al_map_get_or(vids, r2, r2)
                     return (fx_blk, xav_vid_match_mask_loop(vids, v1, v2, 0, 0))
                 else:
-                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), {}, 16)
+                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
                     v1 = al_map_get_or(vids, tr, tr)
                     return (fx_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
             elif ((i0 >= al_wrap((s + 2))) and
@@ -2802,16 +3094,45 @@ def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_
                     )(al_at(imap, al_wrap((i0 - 3)))))):
                     ins3 = al_at(imap, al_wrap((i0 - 3)))
                     r2 = nth(2, ins3)
-                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 3)), {}, 16)
+                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 3)), xav_eq_to_vids(eq0, 0, {}), 16)
                     v1 = al_map_get_or(vids, tmp, tmp)
                     v2 = al_map_get_or(vids, r2, r2)
                     return (fx_blk, xav_vid_match_mask_loop(vids, v1, v2, 0, 0))
                 else:
-                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), {}, 16)
+                    vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 2)), xav_eq_to_vids(eq0, 0, {}), 16)
                     v1 = al_map_get_or(vids, tmp, tmp)
                     return (fx_blk, xav_vid_match_mask_loop(vids, v1, v1, 0, 0))
             else:
                 return (-1, 0)
+
+# Identify a 64-bit zero-equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`) or `(10 r 0)` (`cmpq r, 0`)
+# followed by `(5|6 "e"|"ne" tgt)`. On the ZF=1 successor edge (`z-blk`), `r` is provably 64-bit 0 (Alien tagged
+# fixnum 0), returning `(values z-blk (xav-bit r))` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int):
+    i0 = al_wrap((e - 1))
+    if (i0 < al_wrap((s + 1))):
+        return (-1, 0)
+    else:
+        ins0 = al_at(imap, i0)
+        op0 = head(ins0)
+        ins1 = al_at(imap, al_wrap((i0 - 1)))
+        op1 = head(ins1)
+        r = (nth(1, ins1) if (al_num_eq(op1, 28) and numberp(nth(1, ins1)) and al_equal(nth(1, ins1), nth(2, ins1))) else (nth(1, ins1) if (al_num_eq(op1, 10) and numberp(nth(1, ins1)) and al_equal(nth(2, ins1), 0)) else -1))
+        if ((r < 0) or (r >= 16) or (not (al_num_eq(op0, 5) or al_num_eq(op0, 6)))):
+            return (-1, 0)
+        else:
+            cc = nth(1, ins0)
+            tgt = nth(2, ins0)
+            tk = xav_lbl_key(tgt)
+            z_blk = ((
+                fall_blk
+                if (al_truthy(xav_trap_label_p(tgt)) or ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))))
+                else -1
+            ) if al_equal(cc, "ne") else ((l2b.get(tk) if ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))) else -1) if al_equal(cc, "e") else -1))
+            if (z_blk < 0):
+                return (-1, 0)
+            else:
+                return (z_blk, xav_bit(r))
 
 # Format a single raw IR instruction as S-expression text (tail-recursive, zero-overhead)
 # Escape quotes, backslashes, and newlines when serializing IR string operands.
@@ -4657,6 +4978,12 @@ def xav_air_term_is_safepoint_p(term: list[Any], fn_eff_map: XaiStrSet) -> bool:
     else:
         return None
 
+# Worklist step budget for the Rule P1 dataflow of an `nblks`-block function. The union lattice is monotone, so the
+# budget only guards against runaway input; it grows with the function (a 1047-block recv-match-heavy `xa-cli-main`
+# converges in about 25k block visits) instead of a flat 20000 that falsely rejected valid large functions.
+def xav_air_p1_step_bound(nblks: int) -> int:
+    return al_wrap((20000 + al_wrap((64 * nblks))))
+
 # Worklist dataflow driver verifying Rule P1 and Alloc-Init-Tag across all reachable blocks, terminators, and handler edges of an AIR function.
 def xav_air_p1_wl_loop(wl: XaiIntList, blk_m: XaiInstMap, b2i: XaiStrIntMap, fn_eff_map: XaiStrSet, in_m: XaiP1StateMap, fn_name: str, steps: int):
     if (wl is None):
@@ -4758,7 +5085,7 @@ def xav_air_verify_fn_form(fform, fn_eff_map: XaiStrSet):
                                     blk_m = xav_air_index_blks_m(blks, {})
                                     e_defd = xav_air_p1_add_param_ptrs(fparams, {})
                                     in0 = map_put({}, 0, [e_defd, {}, {}])
-                                    p1_err = xav_air_p1_wl_loop([0], blk_m, b2i, fn_eff_map, in0, fn_name, 20000)
+                                    p1_err = xav_air_p1_wl_loop([0], blk_m, b2i, fn_eff_map, in0, fn_name, xav_air_p1_step_bound(xav_list_len(blks)))
                                     if (not (p1_err is None)):
                                         return (None, p1_err)
                                     else:
@@ -4887,6 +5214,11 @@ def xav_air_eff_fixpt(fns: list[Any], fn_eff_map: XaiStrSet, iters: int):
 
 # Verify a parsed (air-module ...) S-expression
 def xav_air_verify_mod(mod_form):
+    return xav_air_verify_mod_opts(mod_form, None)
+
+# Verify a parsed (air-module ...) S-expression; `allow-empty` accepts a well-formed module with zero functions (a
+# macro-only source whose dump has no MIR either, so nothing is left unverified) instead of rejecting it.
+def xav_air_verify_mod_opts(mod_form, allow_empty: bool):
     if ((not pairp(mod_form)) or
         (not al_equal(xav_air_id(head(mod_form)), "air-module")) or
         (xav_list_len(mod_form) < 2)):
@@ -4895,6 +5227,8 @@ def xav_air_verify_mod(mod_form):
         ok_s, fns, fn_eff0, err_s = xav_air_scan_mod_items(tail(tail(mod_form)), None, {})
         if (ok_s is None):
             return (None, err_s, 0)
+        elif ((fns is None) and al_truthy(allow_empty)):
+            return (True, "OK", 0)
         elif (fns is None):
             return (None, "air-module contains zero functions", 0)
         else:
@@ -5249,6 +5583,22 @@ def xav_amir_step_aux(ins: list[Any], prev_ins, prev_aux: int, aux: int, vk: int
         al_truthy(xav_amir_hdr_has_p(prev_aux, nth(2, ins)))) else fx0)))))))))))))
     return xav_amir_pack_aux(h1, fx1, u1)
 
+# Proven-fixnum provenance through the frame: an 8-byte `mov-rm` reload of an aligned slot tagged 'fx (last written
+# with a proven fixnum, see the AIR mov-mr rule) sets the destination's `fx` bit in packed provenance mask `aux`.
+def xav_amir_fx_slot_load(aux: int, ins: list[Any], rsp: int, framed: bool, rslots: XaiRslotsMap, fpm: XaiFpMap) -> int:
+    if ((not al_truthy(framed)) or (not al_num_eq(head(ins), 2)) or al_num_eq(al_len(rslots), 0)):
+        return aux
+    else:
+        be = xav_fp_base_ea(nth(2, ins), rsp, framed, fpm)
+        if (not numberp(be)):
+            return aux
+        else:
+            roff = al_wrap((al_wrap((be + nth(3, ins))) + 8))
+            if (al_num_eq((roff & 7), 0) and al_eq(rslots.get(roff), sym("fx"))):
+                return (aux | al_wrap((xav_bit(nth(1, ins)) << 16)))
+            else:
+                return aux
+
 # Map a callee-saved root register (`rbx`=3, `r14`=14, `r15`=15) to its saved-status bit in the MIR abstract state flags.
 def xav_amir_cs_saved_bit(r: int) -> int:
     __xar_case_k = r
@@ -5311,6 +5661,7 @@ def xav_amir_rslots_has_gc_loop(ks: XaiIntList, rslots: XaiRslotsMap, framed: bo
     if (ks is None):
         return None
     elif ((not al_eq(rslots.get(head(ks)), sym("nfx"))) and
+        (not al_eq(rslots.get(head(ks)), sym("fx"))) and
         al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nslots, head(ks)))):
         return True
     else:
@@ -5441,7 +5792,7 @@ def xav_amir_rslots_bad_loop(ks, rslots, framed, has_pushi, lo, hi):
         return None
     elif al_truthy((
         lambda v:
-            (None if al_eq(v, sym("nfx")) else (xav_amir_is_gc_slot_p(framed, has_pushi, lo, head(ks)) if al_eq(v, sym("uninit")) else xav_amir_is_gc_slot_p(framed, has_pushi, hi, head(ks))))
+            (None if (al_eq(v, sym("nfx")) or al_eq(v, sym("fx"))) else (xav_amir_is_gc_slot_p(framed, has_pushi, lo, head(ks)) if al_eq(v, sym("uninit")) else xav_amir_is_gc_slot_p(framed, has_pushi, hi, head(ks))))
     )(rslots.get(head(ks)))):
         return True
     else:
@@ -5654,7 +6005,7 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
                 if al_equal(imm, 7):
                     return (vk, map_put(rslots, roff, sym("nfx")), nfx)
                 elif al_equal((imm % 8), 0):
-                    return (vk, (map_del(rslots, roff) if (roff in rslots) else rslots), nfx)
+                    return (vk, map_put(rslots, roff, sym("fx")), nfx)
                 else:
                     return (vk, map_put(rslots, roff, True), nfx)
             else:
@@ -5750,7 +6101,9 @@ def xav_amir_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int,
             roff = al_wrap((al_wrap((be + off)) + 8))
             if (al_num_eq((roff & 7), 0) and (roff <= -16)):
                 sk = xav_vk_get(vk, src)
-                if (al_num_eq(sk, 2) or al_num_eq(sk, 0)):
+                if (al_num_eq(sk, 1) and al_truthy(xav_amir_fx_has_p(aux, src))):
+                    return (vk, map_put(rslots, roff, sym("fx")), nfx)
+                elif (al_num_eq(sk, 2) or al_num_eq(sk, 0)):
                     return (vk, map_put(rslots, roff, True), nfx)
                 elif al_truthy(xav_nfx_p(nfx, src)):
                     return (vk, map_put(rslots, roff, sym("nfx")), nfx)
@@ -6064,7 +6417,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                                 (not al_num_eq((r12b & xav_bit(nth(1, ins))), 0)))) else b0))
                 )((r12b & notw))
             )
-            aux1 = xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask)
+            aux1 = xav_amir_fx_slot_load(xav_amir_step_aux(ins, prev_ins, prev_aux, aux, vk, amask, wmask), ins, rsp, framed, rslots, fpm)
             fpm1 = xav_step_fpm(ins, rsp, framed, fpm, wmask)
             if al_num_eq(op, 18):
                 r = nth(1, ins)
@@ -6171,7 +6524,7 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     nfl = (xav_flag_clr(f4, 2623) if al_num_eq(r, 5) else xav_flag_clr(f4, 512))
                     nsoffs = ({} if al_num_eq(r, 5) else soffs1)
                     nrslots = (map_del(rslots, poff) if (al_truthy(framed) and (poff in rslots)) else rslots)
-                    pop_vk = (2 if (al_num_eq(r, 5) or (not al_truthy(framed))) else (2 if (poff > -16) else (1 if al_eq(rtag, sym("nfx")) else ((
+                    pop_vk = (2 if (al_num_eq(r, 5) or (not al_truthy(framed))) else (2 if (poff > -16) else (1 if (al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("fx"))) else ((
                         2
                         if ((not al_truthy(xav_flag_p(f4, 1024))) or
                             al_truthy(xav_amir_is_gc_slot_p(framed, has_pushi, nhi, poff)))
@@ -6354,6 +6707,29 @@ def xav_amir_step_inst(ins: list[Any], prev_ins, prev_vk: int, prev_aux: int, pr
                     nvk = (xav_vk_set(nvk0, xav_amir_load_dst(ins), 2) if al_truthy(raw_ld) else nvk0)
                     nnfx = (xav_nfx_clr(nnfx0, xav_amir_load_dst(ins)) if al_truthy(raw_ld) else nnfx0)
                     return (True, xav_amir_mk_st(rsp, nslots, xav_flag_clr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1), None)
+
+# Mark every GPR whose bit is set in `mask` tagged (`1`): on a fixnum-guard edge those registers are proven to hold a
+# value with its low 3 bits clear, i.e. a valid fixnum, whatever raw producer (imul by an odd constant, add of a raw
+# operand) last wrote them, so R1 may root them and arithmetic on two of them stays tagged.
+def xav_vk_fx_mask_loop(vk: int, mask: int, r: int) -> int:
+    if (r >= 16):
+        return vk
+    else:
+        return xav_vk_fx_mask_loop((vk if al_num_eq((mask & xav_bit(r)), 0) else xav_vk_set(vk, r, 1)), mask, al_wrap((r + 1)))
+
+# Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
+# frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+def xav_fx_vk_mask(mask: int, st: list[Any]) -> int:
+    return xav_fx_vk_mask_loop((mask & ((12336 ^ 65535) & ((nth(3, st) & 65535) ^ 65535))), nth(10, st), 0)
+
+# Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
+def xav_fx_vk_mask_loop(mask: int, fpm: XaiFpMap, r: int) -> int:
+    if ((r >= 16) or al_num_eq(al_len(fpm), 0)):
+        return mask
+    elif ((not al_num_eq((mask & xav_bit(r)), 0)) and (r in fpm)):
+        return xav_fx_vk_mask_loop((mask ^ xav_bit(r)), fpm, al_wrap((r + 1)))
+    else:
+        return xav_fx_vk_mask_loop(mask, fpm, al_wrap((r + 1)))
 
 # Set the value-kind of every GPR whose bit is set in `mask` to raw (`2`) after a call or exception clobber.
 def xav_vk_clobber_mask_loop(vk: int, mask: int, r: int) -> int:
@@ -6588,8 +6964,69 @@ def xav_amir_catch_ret_tail_p(imap: XaiInstVec, idx: int, end: int) -> bool:
         else None
     )
 
+# Raw-slot map without its 'fx proofs (they become clean, i.e. tagged): a catch handler sees the frame as it is at the
+# throw, not at the lea that registered it, so it gets no fixnum proof a later store in the region could have voided.
+def xav_rslots_drop_fx(rslots: XaiRslotsMap) -> XaiRslotsMap:
+    if al_num_eq(al_len(rslots), 0):
+        return rslots
+    else:
+        return xav_rslots_drop_fx_loop(map_keys(rslots), rslots)
+
+# Delete the 'fx entries among keys `ks` of `rslots`.
+def xav_rslots_drop_fx_loop(ks: XaiIntList, rslots: XaiRslotsMap) -> XaiRslotsMap:
+    if (ks is None):
+        return rslots
+    elif al_eq(rslots.get(head(ks)), sym("fx")):
+        return xav_rslots_drop_fx_loop(tail(ks), map_del(rslots, head(ks)))
+    else:
+        return xav_rslots_drop_fx_loop(tail(ks), rslots)
+
+# Static data label whose raw address register `r` still holds from an earlier same-block `lea-rip`, or nil.
+def xav_amir_lrip_get(lrip: list[Any], r: int):
+    if (lrip is None):
+        return None
+    elif al_num_eq(head(head(lrip)), r):
+        return tail(head(lrip))
+    else:
+        return xav_amir_lrip_get(tail(lrip), r)
+
+# Keep the lea-rip provenance entries whose register is outside the write mask `wm`.
+def xav_amir_lrip_kill(lrip: list[Any], wm: int, acc: list[Any]) -> list[Any]:
+    if (lrip is None):
+        return reverse(acc)
+    elif al_num_eq((wm & xav_bit(head(head(lrip)))), 0):
+        return xav_amir_lrip_kill(tail(lrip), wm, cons(head(lrip), acc))
+    else:
+        return xav_amir_lrip_kill(tail(lrip), wm, acc)
+
+# Advance same-block lea-rip provenance across `ins`: drop every register `ins` may write (fail-closed superset, all
+# registers on calls and unknown ops), then record `(15 r L)` as `r` holding label L's raw address.
+def xav_amir_lrip_step(ins: list[Any], lrip: list[Any]) -> list[Any]:
+    wm = xav_gpr_write_superset(ins)
+    kept = (lrip if ((lrip is None) or al_num_eq(wm, 0)) else xav_amir_lrip_kill(lrip, wm, None))
+    if (al_num_eq(head(ins), 15) and numberp(nth(1, ins)) and stringp(nth(2, ins))):
+        return cons(cons(nth(1, ins), nth(2, ins)), kept)
+    else:
+        return kept
+
+# Previous instruction handed to the static-object tagging rules: when `ins` tags (lea-rm 14 / add-ri 11) a register
+# that still holds a lea-rip raw address from earlier in the block (a scheduler or the Rule-5d move commute may slot
+# independent instructions in between), the synthetic adjacent `(15 r L)`; otherwise the real previous instruction.
+def xav_amir_lrip_prev(ins: list[Any], prev_ins, lrip: list[Any]):
+    if (lrip is None):
+        return prev_ins
+    else:
+        op = head(ins)
+        r = (nth(2, ins) if al_num_eq(op, 14) else (nth(1, ins) if al_num_eq(op, 11) else -1))
+        lbl = (None if (r < 0) else xav_amir_lrip_get(lrip, r))
+        if (lbl is None):
+            return prev_ins
+        else:
+            return [15, r, lbl]
+
 # Abstractly execute all MIR instructions in basic block `[idx, end)`, also emitting conservative exception-catch edges whenever a local handler address is loaded via `lea`.
-def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_name: str, meta_ngc, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int):
+# `lrip` tracks registers still holding a same-block lea-rip address (see xav-amir-lrip-step); it starts empty per block.
+def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_name: str, meta_ngc, is_jtbl: bool, l2b: XaiStrIntMap, rt_tbls: list[Any], code_lbls: XaiStrSet, catch_edges: XaiEdgeList, prev_ins, prev_vk: int, prev_aux: int, prev_nfx: int, lrip: list[Any]):
     if (idx >= end):
         return (True, st, catch_edges, None)
     elif (al_truthy(xav_amir_catch_arena_unwind_p(imap, idx, end)) and
@@ -6647,7 +7084,7 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_na
         cur_vk = nth(5, st)
         cur_aux = nth(8, st)
         cur_nfx = nth(9, st)
-        ok, nst, err = xav_amir_step_inst(ins, prev_ins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (is_jtbl if al_truthy(is_last) else None), l2b, rt_tbls, code_lbls)
+        ok, nst, err = xav_amir_step_inst(ins, xav_amir_lrip_prev(ins, prev_ins, lrip), prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (is_jtbl if al_truthy(is_last) else None), l2b, rt_tbls, code_lbls)
         if (ok is None):
             return (None, st, catch_edges, err)
         else:
@@ -6659,13 +7096,13 @@ def xav_amir_exec_blk(idx: int, end: int, imap: XaiInstVec, st: list[Any], fn_na
                                 (
                                     lambda hst:
                                         cons(cons(hblk, hst), catch_edges)
-                                )(xav_amir_mk_st(nth(0, nst), nth(1, nst), xav_flag_set(xav_flag_clr(nth(2, nst), 14848), 16384), 4096, 0, hvk, nth(6, nst), nth(7, nst), xav_amir_pack_aux(0, ((nth(8, nst) >> 16) & 49160), 0), (nth(9, nst) & 53256), xav_fpm_del_mask(nth(10, nst), 4039)))
+                                )(xav_amir_mk_st(nth(0, nst), nth(1, nst), xav_flag_set(xav_flag_clr(nth(2, nst), 14848), 16384), 4096, 0, hvk, xav_rslots_drop_fx(nth(6, nst)), nth(7, nst), xav_amir_pack_aux(0, ((nth(8, nst) >> 16) & 49160), 0), (nth(9, nst) & 53256), xav_fpm_del_mask(nth(10, nst), 4039)))
                         )(xav_vk_set(xav_vk_clobber_mask_loop(nth(5, nst), 4038, 0), 0, 1))
                 )(l2b.get(xav_lbl_key(nth(2, ins))))
                 if (al_num_eq(head(ins), 15) and (xav_lbl_key(nth(2, ins)) in l2b))
                 else catch_edges
             )
-            return xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx)
+            return xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, nst, fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, ce2, ins, cur_vk, cur_aux, cur_nfx, xav_amir_lrip_step(ins, lrip))
 
 # Merge outgoing MIR abstract states into target blocks and push any block whose entry state widened onto the worklist.
 def xav_amir_prop_edges(edges: XaiEdgeList, in_states: XaiStateMap, wl: XaiIntList, fn_name: str):
@@ -6819,14 +7256,21 @@ def xav_amir_block_succs(b: int, nb: int, bmap: XaiIntListMap, imap: XaiInstVec,
         succs, is_jtbl, fall_err = xav_block_succs(b, nb, bmap, imap, llist, l2b, fn_name)
         return (succs, is_jtbl, fall_err, None)
 
-# Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance and `nfx` along the ZF=1 edge (`fx-blk`)
-# and setting `r9-catch-ptr` (2048) / `mv-marker-ok` (4096) along `fall-blk` when proven on the block exit.
-def xav_amir_make_edges_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_blk: int, fx_mask: int, catch_fall_p: bool, mv_fall_p: bool, acc: XaiEdgeList) -> XaiEdgeList:
+# Pair MIR CFG successors with outgoing state, refining `aux` fixnum provenance, `nfx`, value kinds and the re-tested frame
+# slot `fx-slot` along the fixnum-guard edge (`fx-blk`) and zero-equality edge (`z-blk`), and setting `r9-catch-ptr` (2048)
+# / `mv-marker-ok` (4096) along `fall-blk`.
+def xav_amir_make_edges_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_blk: int, fx_mask: int, fx_slot, z_blk: int, z_mask: int, catch_fall_p: bool, mv_fall_p: bool, acc: XaiEdgeList) -> XaiEdgeList:
     if (succs is None):
         return acc
     else:
         sb = head(succs)
-        do_fx = (al_bool((not al_num_eq(fx_mask, 0))) and al_bool(al_num_eq(sb, fx_blk)))
+        do_fx1 = (al_bool((not al_num_eq(fx_mask, 0))) and al_bool(al_num_eq(sb, fx_blk)))
+        do_z = (
+            al_bool((not al_truthy(do_fx1))) and
+            (al_bool((not al_num_eq(z_mask, 0))) and al_bool(al_num_eq(sb, z_blk)))
+        )
+        do_fx = (do_fx1 if al_truthy(do_fx1) else do_z)
+        em = (fx_mask if al_truthy(do_fx1) else (z_mask if al_truthy(do_z) else 0))
         do_cp = (al_bool(al_num_eq(sb, fall_blk)) if al_truthy(catch_fall_p) else None)
         do_mv = (al_bool(al_num_eq(sb, fall_blk)) if al_truthy(mv_fall_p) else None)
         est = (
@@ -6839,19 +7283,43 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_b
                                     (
                                         lambda aux:
                                             (
-                                                lambda nfxm:
+                                                lambda fvm:
                                                     (
-                                                        lambda naux:
+                                                        lambda nfxm:
                                                             (
-                                                                lambda nnfx:
-                                                                    xav_amir_mk_st(nth(0, st), nth(1, st), nfl, nth(3, st), nth(4, st), nth(5, st), nth(6, st), nth(7, st), naux, nnfx, nth(10, st))
-                                                            )(((nth(9, st) & nfxm) if al_truthy(do_fx) else nth(9, st)))
-                                                    )((
-                                                            xav_amir_pack_aux((aux & 65535), (((aux >> 16) & 65535) | fx_mask), (((aux >> 32) & 65535) & nfxm))
-                                                            if al_truthy(do_fx)
-                                                            else aux
-                                                        ))
-                                            )(((fx_mask ^ 65535) & 65535))
+                                                                lambda naux:
+                                                                    (
+                                                                        lambda nnfx:
+                                                                            (
+                                                                                lambda nvk:
+                                                                                    (
+                                                                                        lambda rtag:
+                                                                                            (
+                                                                                                lambda nrs:
+                                                                                                    xav_amir_mk_st(nth(0, st), nth(1, st), nfl, nth(3, st), nth(4, st), nvk, nrs, nth(7, st), naux, nnfx, nth(10, st))
+                                                                                            )((
+                                                                                                    map_put(nth(6, st), fx_slot, sym("fx"))
+                                                                                                    if (al_truthy(do_fx1) and
+                                                                                                        (not al_num_eq(fvm, 0)) and
+                                                                                                        (not (fx_slot is None)) and
+                                                                                                        al_truthy(xav_flag_p(fl0, 1)) and
+                                                                                                        ((rtag is None) or al_eq(rtag, sym("nfx")) or al_eq(rtag, sym("fx"))))
+                                                                                                    else nth(6, st)
+                                                                                                ))
+                                                                                    )((
+                                                                                            (nth(6, st)).get(fx_slot)
+                                                                                            if (al_truthy(do_fx1) and (not al_num_eq(fvm, 0)) and (not (fx_slot is None)))
+                                                                                            else True
+                                                                                        ))
+                                                                            )((xav_vk_fx_mask_loop(nth(5, st), fvm, 0) if al_truthy(do_fx) else nth(5, st)))
+                                                                    )(((nth(9, st) & nfxm) if al_truthy(do_fx) else nth(9, st)))
+                                                            )((
+                                                                    xav_amir_pack_aux((aux & 65535), (((aux >> 16) & 65535) | fvm), (((aux >> 32) & 65535) & nfxm))
+                                                                    if al_truthy(do_fx)
+                                                                    else aux
+                                                                ))
+                                                    )(((fvm ^ 65535) & 65535))
+                                            )((xav_fx_vk_mask(em, st) if al_truthy(do_fx) else 0))
                                     )(nth(8, st))
                             )((xav_flag_set(fl1, 4096) if al_truthy(do_mv) else fl1))
                     )((xav_flag_set(fl0, 2048) if al_truthy(do_cp) else fl0))
@@ -6859,10 +7327,10 @@ def xav_amir_make_edges_fx(succs: XaiIntList, st: list[Any], fall_blk: int, fx_b
             if (al_truthy(do_fx) or al_truthy(do_cp) or al_truthy(do_mv))
             else st
         )
-        return xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_blk, fx_mask, catch_fall_p, mv_fall_p, cons(cons(sb, est), acc))
+        return xav_amir_make_edges_fx(tail(succs), st, fall_blk, fx_blk, fx_mask, fx_slot, z_blk, z_mask, catch_fall_p, mv_fall_p, cons(cons(sb, est), acc))
 
 # Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: str, meta_ngc, rt_tbls: list[Any], code_lbls: XaiStrSet, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, seen_jtbls: XaiStrSet, steps: int):
+def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInstVec, llist: list[Any], l2b: XaiStrIntMap, in_states: XaiStateMap, fn_name: str, meta_ngc, rt_tbls: list[Any], code_lbls: XaiStrSet, has_jtbl_meta: bool, jtbl_map: XaiJtblMap, seen_jtbls: XaiStrSet, steps: int, eq_m: dict[Any, Any]):
     if (wl is None):
         if al_truthy(has_jtbl_meta):
             uerr = xav_amir_check_unreached_jtbls(map_keys(jtbl_map), seen_jtbls, fn_name)
@@ -6885,19 +7353,36 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiIntListMap, imap: XaiInst
             return (None, fall_err)
         else:
             seen2 = (seen_jtbls if (disp_tlbl is None) else map_put(seen_jtbls, disp_tlbl, True))
-            ok_b, out_st, cedges, err_b = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, None, None, 0, 0, 0)
+            ok_b, out_st, cedges, err_b = xav_amir_exec_blk(s, e, imap, in_states.get(b), fn_name, meta_ngc, is_jtbl, l2b, rt_tbls, code_lbls, None, None, 0, 0, 0, None)
             if (ok_b is None):
                 return (None, err_b)
             else:
-                fx_blk, fx_mask = xav_fx_guard_edge(imap, s, e, l2b, al_wrap((b + 1)))
+                fx_blk, fx_mask, z_blk, z_mask = (
+    lambda pre:
+        (
+            lambda gb, gm:
+                (
+                    (gb, gm, -1, 0)
+                    if (gb >= 0)
+                    else (
+                        lambda ib, im:
+                            (
+                                lambda zb, zm:
+                                    ((ib, im, zb, zm) if (ib >= 0) else (zb, zm, -1, 0))
+                            )(*(xav_zero_guard_edge(imap, s, e, l2b, al_wrap((b + 1)))))
+                    )(*(xav_impl_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (tail(pre) if pairp(pre) else None))))
+                )
+        )(*(xav_fx_guard_edge(imap, s, e, l2b, al_wrap((b + 1)), (head(pre) if pairp(pre) else None))))
+)(eq_m.get(b))
                 catch_fall_p = xav_amir_fallthrough_catch_ptr_p(imap, s, e)
                 mv_fall_p = xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, al_wrap((b + 1)))
-                all_edges = xav_append_fast(xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_blk, fx_mask, catch_fall_p, mv_fall_p, None), cedges)
+                fx_slot = (None if (fx_blk < 0) else xav_fx_guard_slot(imap, s, e))
+                all_edges = xav_append_fast(xav_amir_make_edges_fx(succs, out_st, al_wrap((b + 1)), fx_blk, fx_mask, fx_slot, z_blk, z_mask, catch_fall_p, mv_fall_p, None), cedges)
                 ok_p, is2, wl2, err_p = xav_amir_prop_edges(all_edges, in_states, rem, fn_name)
                 if (ok_p is None):
                     return (None, err_p)
                 else:
-                    return xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, has_jtbl_meta, jtbl_map, seen2, al_wrap((steps - 1)))
+                    return xav_amir_wl_loop(wl2, nb, bmap, imap, llist, l2b, is2, fn_name, meta_ngc, rt_tbls, code_lbls, has_jtbl_meta, jtbl_map, seen2, al_wrap((steps - 1)), eq_m)
 
 # Check entry stack guard covering `min-frame` bytes: fast 3-instruction `gs:[504]` guard for frames <= 4096 B,
 # or the 7-instruction frame-sized guard (or 4-instruction huge-frame trap) with verified size and skip target.
@@ -7020,13 +7505,13 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
                         if (not (cerr is None)):
                             return (None, cerr, n)
                         else:
-                            ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, True, jtbl_map, {}, 40000)
+                            ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, True, jtbl_map, {}, 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, True, jtbl_map))
                             if al_truthy(ok):
                                 return (True, "OK", n)
                             else:
                                 return (None, msg, n)
                 else:
-                    ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, None, {}, {}, 40000)
+                    ok, msg = xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, None, {}, {}, 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, None, {}))
                     if al_truthy(ok):
                         return (True, "OK", n)
                     else:
@@ -7149,11 +7634,19 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
             hmod = nth(2, form)
             lmod = nth(3, form)
             mir_fns = nth(4, form)
-            ok_h, msg_h, nf_h = ((True, "OK", 0) if (hmod is None) else xav_air_verify_mod(hmod))
+            ok_h, msg_h, nf_h = (
+    (True, "OK", 0)
+    if (hmod is None)
+    else xav_air_verify_mod_opts(hmod, al_bool((mir_fns is None)))
+)
             if (ok_h is None):
                 return (None, ("[" + str(mode) + " AIR-H] " + msg_h), 0, 0, 0)
             else:
-                ok_l, msg_l, nf_l = ((True, "OK", 0) if (lmod is None) else xav_air_verify_mod(lmod))
+                ok_l, msg_l, nf_l = (
+    (True, "OK", 0)
+    if (lmod is None)
+    else xav_air_verify_mod_opts(lmod, al_bool((mir_fns is None)))
+)
                 if (ok_l is None):
                     return (None, ("[" + str(mode) + " AIR-L] " + msg_l), nf_h, 0, 0)
                 elif ((not (mir_fns is None)) and (xav_list_len(mir_fns) < 0)):
@@ -7813,8 +8306,95 @@ def xav_air_negative_tests():
         xav_amir_neg("air-mir-neg-cpuid-launder", "xfn_aneg132", 2, True, [0, "xfn_aneg132"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 0], [103], [3, 5, -24, 2], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-rdtsc-launder", "xfn_aneg133", 2, True, [0, "xfn_aneg133"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [68], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
         xav_amir_neg("air-mir-neg-pop-rbp-launder", "xfn_aneg134", 2, True, [0, "xfn_aneg134"], [18, 5], [1, 5, 4], [1, 4, 5], [19, 5], [1, 10, 5], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
-        xav_amir_neg("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135", 2, True, [0, "xfn_aneg135"], [2, 10, 4, 8], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+        xav_amir_neg("air-mir-neg-unframed-caller-arg-launder", "xfn_aneg135", 2, True, [0, "xfn_aneg135"], [2, 10, 4, 8], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -24, 10], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-vk-other-reg", "xfn_aneg123", 2, True, [0, "xfn_aneg123"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [4, 11, 3], [37, 0, 11], [13, 1, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-lea-rip-base-overwritten", "xfn_aneg124", 2, True, [0, "xfn_aneg124"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 1, "xstr_pos2"], [4, 1, 328], [14, 6, 1, 2], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-copy-eq-one-pred", "xfn_aneg125", 2, True, [0, "xfn_aneg125"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [10, 6, 0], [5, "e", 1], [1, 0, 2], [7, 2], [0, 1], [1, 0, 1], [0, 2], [13, 2, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-slot-overwritten-raw", "xfn_aneg126", 2, True, [0, "xfn_aneg126"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [13, 2, 7], [5, "ne", 9], [3, 5, -56, 2], [1, 1, 7], [4, 11, 3], [37, 1, 11], [3, 5, -56, 1], [9, "rt_b_cons"], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-slot-merge-tagged", "xfn_aneg127", 2, True, [0, "xfn_aneg127"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [13, 2, 7], [5, "ne", 9], [10, 6, 0], [5, "e", 1], [3, 5, -56, 2], [7, 2], [0, 1], [3, 5, -56, 7], [0, 2], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-slot-other-slot", "xfn_aneg128", 2, True, [0, "xfn_aneg128"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -56, 7], [2, 1, 5, -64], [13, 1, 7], [5, "ne", 9], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-flag-polarity", "xfn_aneg129", 2, True, [0, "xfn_aneg129"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "e", 2], [141, 2], [10, 6, 0], [5, "e", 1], [4, 1, 5], [7, 2], [0, 1], [4, 8, 9], [0, 2], [28, 2, 2], [5, "ne", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-flag-witness-killed", "xfn_aneg130", 2, True, [0, "xfn_aneg130"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "e", 2], [141, 2], [10, 6, 0], [5, "e", 1], [4, 1, 5], [7, 2], [0, 1], [1, 0, 6], [0, 2], [28, 2, 2], [5, "e", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-flag-sete-ne", "xfn_aneg131", 2, True, [0, "xfn_aneg131"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "ne", 2], [141, 2], [10, 6, 0], [5, "e", 1], [4, 1, 5], [7, 2], [0, 1], [4, 8, 9], [0, 2], [28, 2, 2], [5, "e", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-flag-redefined", "xfn_aneg132", 2, True, [0, "xfn_aneg132"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "e", 2], [141, 2], [10, 6, 0], [5, "e", 1], [4, 1, 5], [7, 2], [0, 1], [4, 2, 1], [0, 2], [28, 2, 2], [5, "e", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        cons(
+            "air-mir-neg-empty-air-with-mir",
+            [
+                sym("xa-air-mir-dump"),
+                "neg",
+                [sym("air-module"), sym("m")],
+                None,
+                [
+                    [
+                        "xfn_aneg133",
+                        2,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_aneg133"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 2],
+                            [18, 3],
+                            [20, 7],
+                            [12, 4, 64],
+                            [9, "rt_b_cons"],
+                            [2, 3, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        xav_amir_neg("air-mir-neg-fx-guard-rbp-copy", "xfn_aneg134", 2, True, [0, "xfn_aneg134"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [13, 0, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-alloc-copy", "xfn_aneg135", 2, True, [0, "xfn_aneg135"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 12], [13, 0, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-slot-rbp-copy", "xfn_aneg136", 2, True, [0, "xfn_aneg136"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [13, 0, 7], [5, "ne", 9], [3, 5, -56, 0], [2, 1, 5, -56], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-slot-raw-slot", "xfn_aneg137", 2, True, [0, "xfn_aneg137"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 1, 7], [4, 11, 3], [37, 1, 11], [3, 5, -56, 1], [2, 1, 5, -56], [13, 1, 7], [5, "ne", 9], [2, 0, 5, -56], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-copy-eq-handler-path", "xfn_aneg138", 2, True, [0, "xfn_aneg138"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [15, 1, 77], [1, 0, 2], [7, 2], [0, 77], [4, 11, 3], [37, 0, 11], [7, 2], [0, 2], [13, 2, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-flag-handler-path", "xfn_aneg139", 2, True, [0, "xfn_aneg139"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "e", 2], [141, 2], [15, 1, 77], [7, 2], [0, 77], [4, 11, 3], [37, 0, 11], [7, 2], [0, 2], [28, 2, 2], [5, "e", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-slot-stale-at-handler", "xfn_aneg140", 2, True, [0, "xfn_aneg140"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [13, 2, 7], [5, "ne", 9], [3, 5, -56, 2], [15, 1, 77], [3, 5, -56, 7], [9, "rt_b_cons"], [7, 9], [0, 77], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-rbp-imul-launder", "xfn_aneg141", 2, True, [0, "xfn_aneg141"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [13, 0, 7], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-guard-alloc-imul-launder", "xfn_aneg142", 2, True, [0, "xfn_aneg142"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 12], [13, 0, 7], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-fx-slot-rbp-imul-launder", "xfn_aneg143", 2, True, [0, "xfn_aneg143"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [13, 0, 7], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -56, 0], [2, 1, 5, -56], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-zero-guard-polarity", "xfn_aneg144", 2, True, [0, "xfn_aneg144"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 0], [141, 0], [28, 0, 0], [5, "e", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_neg("air-mir-neg-zero-guard-rbp-copy", "xfn_aneg145", 2, True, [0, "xfn_aneg145"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 5], [28, 0, 0], [5, "ne", 9], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
+
+# Helper for AIR positive MIR cases: a one-function (xa-air-mir-dump "pos" ...) like xav-amir-neg that must verify.
+# macro
+def xav_amir_pos(name, fn_lbl, meta_ngc, noguard, *insts):
+    return [sym("cons"), name, [sym("list"), [sym("quote"), sym("xa-air-mir-dump")], "pos", None, None, [sym("list"), [sym("list"), fn_lbl, meta_ngc, 80, noguard, [sym("list"), *insts]]]]]
+
+# Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
+# --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
+def xav_air_mir_positive_tests():
+    return [
+        xav_amir_pos("air-mir-pos-fx-guard-raw-producer", "xfn_apos1", 2, True, [0, "xfn_apos1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [4, 11, 3], [37, 0, 11], [13, 0, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-lea-rip-commuted", "xfn_apos2", 2, True, [0, "xfn_apos2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [15, 1, "xstr_pos2"], [4, 2, 328], [14, 6, 1, 2], [3, 5, -24, 6], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-copy-eq-join", "xfn_apos3", 2, True, [0, "xfn_apos3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [10, 6, 0], [5, "e", 1], [1, 0, 2], [7, 2], [0, 1], [1, 0, 2], [0, 2], [13, 2, 7], [5, "ne", 9], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-fx-slot-roundtrip", "xfn_apos4", 2, True, [0, "xfn_apos4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 2, 7], [4, 11, 3], [37, 2, 11], [13, 2, 7], [5, "ne", 9], [3, 5, -56, 2], [9, "rt_b_cons"], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-fx-guard-slot-retest", "xfn_apos5", 2, True, [0, "xfn_apos5"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [3, 5, -56, 7], [2, 1, 5, -56], [13, 1, 7], [5, "ne", 9], [2, 0, 5, -56], [4, 11, 4], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-fx-flag-join", "xfn_apos6", 2, True, [0, "xfn_apos6"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [1, 0, 7], [1, 1, 0], [31, 1, 7], [140, "e", 2], [141, 2], [10, 6, 0], [5, "e", 1], [4, 1, 5], [7, 2], [0, 1], [4, 8, 9], [0, 2], [28, 2, 2], [5, "e", 9], [4, 11, 3], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        cons(
+            "air-mir-pos-empty-dump",
+            [sym("xa-air-mir-dump"), "m4b", [sym("air-module"), sym("m")], [sym("air-module"), sym("m")], None]
+        ),
+        xav_amir_pos("air-mir-pos-zero-guard-reuse", "xfn_apos8", 2, True, [0, "xfn_apos8"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [10, 7, 7], [140, "e", 0], [141, 0], [28, 0, 0], [5, "e", 1], [7, 9], [0, 1], [3, 5, -24, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+    ]
+
+# Verify every positive MIR fixture, failing on the first false rejection.
+def xav_run_air_pos_rt_loop(tests: XaiNegCaseList, rt_tbls: list[Any], verbose, logs_rev: XaiStrList):
+    if (tests is None):
+        return (True, reverse(logs_rev), None)
+    else:
+        name = head(head(tests))
+        ok, msg, _af, _mf, _mi = xav_verify_air_form_rt(tail(head(tests)), rt_tbls)
+        if (ok is None):
+            return (None, reverse(logs_rev), ("AIR positive MIR test falsely rejected: " + name + " (" + msg + ")"))
+        else:
+            return xav_run_air_pos_rt_loop(tail(tests), rt_tbls, verbose, (cons(("  [ACCEPT OK] " + name), logs_rev) if al_truthy(verbose) else logs_rev))
 
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 # case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
@@ -8181,6 +8761,95 @@ def xav_air_neg_expected() -> XaiStrPairList:
         cons(
             "air-mir-neg-unframed-caller-arg-launder",
             "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-vk-other-reg",
+            "xfn_aneg123@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-lea-rip-base-overwritten",
+            "xfn_aneg124@11: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-copy-eq-one-pred",
+            "xfn_aneg125@20: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-slot-overwritten-raw",
+            "xfn_aneg126@22: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-slot-merge-tagged",
+            "xfn_aneg127@23: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-slot-other-slot",
+            "xfn_aneg128@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-flag-polarity",
+            "xfn_aneg129@24: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-flag-witness-killed",
+            "xfn_aneg130@24: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-flag-sete-ne",
+            "xfn_aneg131@24: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-flag-redefined",
+            "xfn_aneg132@24: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons("air-mir-neg-empty-air-with-mir", "[neg AIR-H] air-module contains zero functions"),
+        cons(
+            "air-mir-neg-fx-guard-rbp-copy",
+            "xfn_aneg134@11: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-alloc-copy",
+            "xfn_aneg135@11: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-slot-rbp-copy",
+            "xfn_aneg136@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-slot-raw-slot",
+            "xfn_aneg137@16: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-copy-eq-handler-path",
+            "xfn_aneg138@21: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-flag-handler-path",
+            "xfn_aneg139@24: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-slot-stale-at-handler",
+            "xfn_aneg140@22: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-rbp-imul-launder",
+            "xfn_aneg141@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-guard-alloc-imul-launder",
+            "xfn_aneg142@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-fx-slot-rbp-imul-launder",
+            "xfn_aneg143@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-zero-guard-polarity",
+            "xfn_aneg144@13: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-zero-guard-rbp-copy",
+            "xfn_aneg145@13: R1 violation: raw/uninit value live in GC-root slot"
         )
     ]
 
@@ -8244,8 +8913,8 @@ def xav_st_crash_res(kind, msg: str):
     else:
         return [None, msg, 0, 0, 0]
 
-# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`) using shared runtime
-# tables.
+# Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
+# the positive MIR fixtures) using shared runtime tables.
 # !caps: (!fs !exec !try)
 def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     kind = al_at(job, 0)
@@ -8276,7 +8945,11 @@ def xav_st_run_one_raw(job, comp: str, td: str, rt_tbls: list[Any], verbose):
     elif al_eq(kind, sym("neg-air")):
         negs = xav_air_negative_tests()
         ok, ncnt, logs, err = xav_run_air_neg_rt_loop(negs, rt_tbls, 0, verbose, None)
-        return [ok, ncnt, xav_list_len(negs), logs, err]
+        if (ok is None):
+            return [ok, ncnt, xav_list_len(negs), logs, err]
+        else:
+            pok, plogs, perr = xav_run_air_pos_rt_loop(xav_air_mir_positive_tests(), rt_tbls, verbose, None)
+            return [pok, ncnt, xav_list_len(negs), xav_append_fast(logs, plogs), perr]
     else:
         return [None, ("unknown self-test job kind: " + str(kind))]
 

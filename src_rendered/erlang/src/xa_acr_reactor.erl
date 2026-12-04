@@ -3822,7 +3822,8 @@ xa_acr_reactor_node_routines() ->
                     ],
                     [store, i64, ['i64->ptr', ['+', tc, 122928]], 0, 2],
                     [store, i64, ['i64->ptr', ['+', tc, 122936]], 0, wake_ns],
-                    ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc]
+                    ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc],
+                    ['call-void', "rt_acr_finish_handoff"]
                 ]
             ]
         ],
@@ -6090,20 +6091,21 @@ xa_acr_reactor_rt_dep_sigs(Sigs) ->
     _Th4 = xa_sb_put("rt_acr_wake_from_io", nil, _Th3),
     _Th5 = xa_sb_put("rt_acr_desc_release", nil, _Th4),
     _Th6 = xa_sb_put("rt_acr_ctx_switch", nil, _Th5),
-    _Th7 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], _Th6),
-    _Th8 = xa_sb_put("rt_acr_deliver_msg", ["i64"], _Th7),
-    _Th9 = xa_sb_put("rt_acr_ensure_sched", nil, _Th8),
-    _Th10 = xa_sb_put("rt_acr_conn_alloc", ["i64"], _Th9),
-    _Th11 = xa_sb_put("rt_acr_conn_close", nil, _Th10),
-    _Th12 = xa_sb_put("rt_acr_conn_release", nil, _Th11),
-    _Th13 = xa_sb_put("rt_acr_rmon_add", ["i64"], _Th12),
-    _Th14 = xa_sb_put("rt_acr_rmon_handle_down", nil, _Th13),
-    _Th15 = xa_sb_put("rt_acr_rmon_flush_node_gen", nil, _Th14),
-    _Th16 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], _Th15),
-    _Th17 = xa_sb_put("rt_acr_rwatch_remove", nil, _Th16),
-    _Th18 = xa_sb_put("rt_acr_rwatch_purge_conn", nil, _Th17),
-    _Th19 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], _Th18),
-    xa_sb_put("rt_w2p_cpend_claim", ["i64"], _Th19).
+    _Th7 = xa_sb_put("rt_acr_finish_handoff", nil, _Th6),
+    _Th8 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], _Th7),
+    _Th9 = xa_sb_put("rt_acr_deliver_msg", ["i64"], _Th8),
+    _Th10 = xa_sb_put("rt_acr_ensure_sched", nil, _Th9),
+    _Th11 = xa_sb_put("rt_acr_conn_alloc", ["i64"], _Th10),
+    _Th12 = xa_sb_put("rt_acr_conn_close", nil, _Th11),
+    _Th13 = xa_sb_put("rt_acr_conn_release", nil, _Th12),
+    _Th14 = xa_sb_put("rt_acr_rmon_add", ["i64"], _Th13),
+    _Th15 = xa_sb_put("rt_acr_rmon_handle_down", nil, _Th14),
+    _Th16 = xa_sb_put("rt_acr_rmon_flush_node_gen", nil, _Th15),
+    _Th17 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], _Th16),
+    _Th18 = xa_sb_put("rt_acr_rwatch_remove", nil, _Th17),
+    _Th19 = xa_sb_put("rt_acr_rwatch_purge_conn", nil, _Th18),
+    _Th20 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], _Th19),
+    xa_sb_put("rt_w2p_cpend_claim", ["i64"], _Th20).
 
 %% Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 %% ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.

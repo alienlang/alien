@@ -3090,7 +3090,7 @@ def xae_validate_match_clauses(cls, genv, is_adt):
 def xae_eval_match_clauses_d(scrut, cls, lenv, genv, is_adt, d: int):
     if (cls is None):
         if al_truthy(is_adt):
-            return xae_raise("Match failure")
+            return xae_raise_nonl("Match failure")
         else:
             return (None, genv)
     elif (not pairp(cls)):
@@ -5834,7 +5834,7 @@ def xae_data_fields_loop(vlow, fields, idx, nf, vtag, genv, pts, tpt):
             sym("if"),
             chk,
             [sym("__xae_b_vec-ref"), sym("v"), idx],
-            [sym("__xa_b_error"), (vlow + "-" + fstr + ": wrong variant")]
+            [sym("__xa_b_error"), ("ADT accessor tag mismatch: " + vlow + "-" + fstr)]
         ]
         g1 = xae_env_define_global(accsym, xae_make_clo_t([sym("v")], [body], None, genv, str(accsym), None, None, None, [tpt], head(pts)), genv)
         return xae_data_fields_loop(vlow, tail(fields), al_wrap((idx + 1)), nf, vtag, g1, tail(pts), tpt)
@@ -7991,8 +7991,8 @@ xae_def_b_ref(xae_b_char_code_at, "char-code-at", str, idx, len, at)
 def xae_b_string_eq_at(args, genv):
     xae_arity3(args, "string-eq-at")
     s = xae_expect_str(head(args), "string-eq-at")
-    off = xae_expect_int(head(tail(args)), "string-eq-at")
     pat = xae_expect_str(nth(2, args), "string-eq-at")
+    off = xae_expect_int(head(tail(args)), "string-eq-at")
     if ((off < 0) or (not al_truthy(xae_fix61p(off)))):
         return None
     else:

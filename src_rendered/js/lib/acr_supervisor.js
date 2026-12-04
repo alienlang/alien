@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 26 fns, 0 structs | 19 effectful]
-// effects: spawn=3
+// [Alien pure view (js) | 30 fns, 0 structs | 20 effectful]
+// effects: spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -117,7 +117,7 @@ function acr_supervisor__trapExit(flag) {
   return acr_supervisor____acr_rt_trap_exit(flag);
 }
 
-/** Send an supervision exit signal with reason to target pid p. */
+/** Send a supervision exit signal with reason to target pid p. */
 /** @template A @param {Pid} p @param {A} reason @caps !actors @returns {boolean} */
 function acr_supervisor__exitActor(p, reason) {
   return acr_supervisor____acr_rt_exit_signal(p, reason);
@@ -139,7 +139,48 @@ function acr_supervisor__supSpawnChild(fn, args) {
   return p;
 }
 
-/** Spawn and link every child spec (list id fn args), returning list of ChildEntry tuples. */
+/** Check that apply can consume the argument list before starting any actors. */
+// local
+/** @template A @param {A} xs0 @returns {boolean} */
+function acr_supervisor__supProperListP(xs0) {
+  const xs = ((0n === 1n) ? sym("xs") : xs0);
+  if ((xs === null)) {
+    return true;
+  } else if (pairp(xs)) {
+    return acr_supervisor__supProperListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** A child spec is exactly three fields, with a callable and proper argument list. */
+// local
+/** @template A @param {A} spec0 @returns {boolean} */
+function acr_supervisor__supChildSpecP(spec0) {
+  const spec = ((0n === 1n) ? sym("spec") : spec0);
+  const __xar_m = spec;
+  if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+    const fn = head(tail(__xar_m));
+    const args = head(tail(tail(__xar_m)));
+    return (al_truthy(functionp(fn)) ? acr_supervisor__supProperListP(args) : null);
+  }
+  return null;
+}
+
+/** Reject a malformed child spec before starting the supervisor or any of its children. */
+// local
+/** @template E @param {readonly E[]} specs @returns {boolean} */
+function acr_supervisor__supCheckChildSpecs(specs) {
+  if ((specs === null)) {
+    return true;
+  } else if (al_truthy(acr_supervisor__supChildSpecP(head(specs)))) {
+    return acr_supervisor__supCheckChildSpecs(tail(specs));
+  } else {
+    throw new Error("supervisor: child spec must be (list id fn args)");
+  }
+}
+
+/** Spawn and link every validated child spec (list id fn args), preserving order. */
 // local
 /** @template E @param {readonly E[]} specs @param {readonly AcrSupervisor__ChildEntry<E>[]} acc @caps (!actors !dyn) @returns {readonly AcrSupervisor__ChildEntry<E>[]} */
 function acr_supervisor__supSpawnAll(specs, acc) {
@@ -460,20 +501,26 @@ function acr_supervisor__supEntry(parent, strategy, childSpecs, maxRestarts, max
   return acr_supervisor__supLoop(parent, strategy, children, null, maxRestarts, maxSeconds);
 }
 
+/** Validate the complete child list in the caller, then spawn with the requested notification parent. */
+// local
+/** @template E @param {Pid} parent @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid} */
+function acr_supervisor__supStart(parent, strategy, childSpecs, maxRestarts, maxSeconds) {
+  acr_supervisor__supCheckChildSpecs(childSpecs);
+  return spawn(
+    (() => {
+      return acr_supervisor__supEntry(parent, strategy, childSpecs, maxRestarts, maxSeconds);
+    }),
+    null
+  );
+}
+
 /**
  * Start a supervisor actor with strategy ('one-for-one, 'one-for-all, or 'rest-for-one),
  * child-specs (list of (list id fn args)), and sliding intensity window (max-restarts in max-seconds).
  */
 /** @template E @param {string} strategy @param {readonly E[]} childSpecs @param {bigint} maxRestarts @param {bigint} maxSeconds @caps (!io !actors !dyn) @returns {Pid} */
 function acr_supervisor__startSupervisorOpts(strategy, childSpecs, maxRestarts, maxSeconds) {
-  const strat = acr_supervisor__supCheckStrategy(strategy);
-  const parent = self();
-  return spawn(
-    (() => {
-      return acr_supervisor__supEntry(parent, strat, childSpecs, maxRestarts, maxSeconds);
-    }),
-    null
-  );
+  return acr_supervisor__supStart(self(), acr_supervisor__supCheckStrategy(strategy), childSpecs, maxRestarts, maxSeconds);
 }
 
 /**
@@ -484,12 +531,7 @@ function acr_supervisor__startSupervisorOpts(strategy, childSpecs, maxRestarts, 
 function acr_supervisor__startSupervisor(strategyOrParent, childSpecs, maxRestarts) {
   if (al_truthy(pidp(strategyOrParent))) {
     const parent = nth(0n, [strategyOrParent, sym("pid")]);
-    return spawn(
-      (() => {
-        return acr_supervisor__supEntry(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
-      }),
-      null
-    );
+    return acr_supervisor__supStart(parent, sym("one-for-one"), childSpecs, maxRestarts, 60n);
   } else if (symbolp(strategyOrParent)) {
     return acr_supervisor__startSupervisorOpts(stringToSymbol(String(strategyOrParent)), childSpecs, maxRestarts, 60n);
   } else {

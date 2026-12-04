@@ -276,7 +276,11 @@
     (assert-equal "EXP-10 two colliding invalid UTF-8 keys emit one member" -1 (string-find s-two-bad "," 0))
     (assert-true "EXP-10 two colliding invalid keys parse" (car (json/parse s-two-bad)))
     (assert-equal "EXP-10 invalid string key beats colliding symbol key" "{\"\\u00ff\":\"str-bad\"}" s-bad-sym)
-    (assert-equal "EXP-10 valid string key beats invalid-UTF-8 symbol key" (cat "{\"" k-good "\":\"str-good\"}") s-good-sym)))
+    (assert-equal "EXP-10 valid string key beats invalid-UTF-8 symbol key" (cat "{\"" k-good "\":\"str-good\"}") s-good-sym))
+  ;; R17/R23: json/parse-unique rejects duplicate JSON object keys (including Unicode-escaped aliases and nested objects)
+  (assert-false "R17 dup key top-level rejected" (car (json/parse-unique "{\"a\":1,\"a\":2}")))
+  (assert-false "R17 dup key unicode escape rejected" (car (json/parse-unique "{\"id\":1,\"\\u0069d\":2}")))
+  (assert-false "R17 dup key nested object rejected" (car (json/parse-unique "{\"outer\":{\"k\":1,\"k\":2}}"))))
 
 ;; ---------------------------------------------------------------------------
 ;; 2. exp.path Tests

@@ -11,7 +11,7 @@ Alien compiles standalone, zero-libc native ELF64 binaries fast enough to use di
 - **Opt-in library modules**: Everything under `lib/exp/` is pure Alien source code resolved via `(import exp.<name>)` and `--lib-dir lib` (auto-detected by `build/alien-run` whenever `<repo>/lib` exists). Nothing in `lib/exp/` is embedded in `src/xa_stdlib.aln` or the runtime binary.
 - **Zero external dependencies**: Both `build/alien-run` (`tools/xa_run.aln`) and the compiled scripts it runs are standalone zero-libc ELF64 binaries requiring only the Linux kernel (plus standard POSIX utilities when invoking shell/cache helpers).
 - **Capability-enforced isolation**: Pure helper modules compile under `--caps none` and are safe in `par-let`/`pmap-vec` (for `--sandbox`/`--safe-jit`, amalgamate the module source into the program: those modes cannot resolve `lib/` imports); OS-facing scripting modules explicitly declare only the capabilities each function uses (`!io`, `!fs-ro`, `!fs`, `!exec`, `!actors`, `!try`, with zero `!dyn` thanks to effect-polymorphic `sh/with-temp-dir`). Importing an OS module into a build restricted with `--caps` requires every capability the module declares, even if you only call its pure helpers.
-- **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory. Warm cache hits execute with zero extra forks (`~11 ms` warm latency) and inject the canonical `ALIEN_SCRIPT_PATH` environment variable into the running script.
+- **Transitive SHA-256 caching**: `build/alien-run` parses `(import ...)` forms recursively via builtin `parse-lisp`, hashes the script, every transitively imported module, compile flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`), and compiler/CLI fingerprints with builtin `sha256`, and caches compiled ELF64 binaries atomically in a mode-`0700` user-owned directory. A warm hit skips compilation and launches the cached binary with the canonical `ALIEN_SCRIPT_PATH` environment variable.
 
 ---
 
@@ -23,7 +23,8 @@ Write a script defining `(def xa-cli-main () ...)`: its integer return value is 
 
 ```lisp
 ;; hello_script.aln
-(def xa-cli-main () !io
+;; Minimal script that prints all forwarded arguments verbatim.
+(def xa-cli-main () -> i64 !io
   (let ((args (cdr (sys-argv))))
     (print (cat "args=" (format-sexp args)))
     0))
@@ -46,13 +47,14 @@ build/alien-run --no-cache hello_script.aln --dry-run
 
 ### 2. Importing Modules from `lib/`
 
-`build/alien-run` auto-detects `<repo>/lib` as `--lib-dir`, so scripts can import `macros` or `exp.*` modules directly:
+`build/alien-run` auto-detects `<repo>/lib` as `--lib-dir`, so scripts can import `macros` or `exp.*` modules directly. `--strict-types` checks imported runtime definitions too; use normal mode for gradual modules such as `exp.str` in the shebang example below.
 
 ```lisp
 ;; greet.aln
 (import macros)
 
-(def xa-cli-main () !io
+;; Greet the first forwarded argument, or use a default when none was passed.
+(def xa-cli-main () -> i64 !io
   (let ((args (cdr (sys-argv))))
     (if-let (who (if (pairp args) (car args) nil))
       (print (cat "hello, " who))
@@ -75,7 +77,8 @@ Alien's reader (across `alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `ali
 #!/usr/bin/env alien-run
 (import exp.str :as s)
 
-(def xa-cli-main () !io
+;; Print a greeting with empty arguments omitted.
+(def xa-cli-main () -> i64 !io
   (let ((args (cdr (sys-argv))))
     (print (s/join-nonempty (cons "hi" args) " "))
     0))
@@ -114,8 +117,8 @@ Options:
 
 **Key guarantees & runtime notes**:
 
-- **Zero-fork warm cache hit (`~11 ms`)**: Warm runs verify the SHA-256 sidecar and launch the cached ELF64 binary directly with zero extra forks, maintaining separate cache entries across flag combinations (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`).
-- **`ALIEN_SCRIPT_PATH` injection**: Injects the canonical absolute script path into the `ALIEN_SCRIPT_PATH` environment variable for the executed script without adding an extra fork.
+- **Warm cache hit**: A hit verifies the SHA-256 sidecar and reuses the cached ELF64 binary without invoking the compiler. Compiler flags (`-O2`, `--caps`, `--check-contracts`, `--shake`, `--fast`, `--no-typecheck`, `--strict-types`) maintain separate cache entries.
+- **`ALIEN_SCRIPT_PATH` injection**: Sets the canonical absolute script path in the environment of the executed script. The launcher still runs the binary as a subprocess; a warm lookup may also run helper commands.
 - **Option-parsing stop rule**: `alien-run` stops parsing its own flags at the first non-option `<script.aln>` (or after `--`). Any subsequent tokens (including `-h`, `--help`, `-j`, `--check`, or `--`) are forwarded verbatim to the compiled script. *(Runtime note: Alien's ELF `_start` stub still pre-scans `argv[1..]` before `--` for `--gc-size`/`--gc-thresh` and intercepts a leading `argv[1] == "--sandbox-worker"`; pass `--` before user arguments if those flags may appear.)*
 - **Exit code & I/O propagation**: Captures child stdout/stderr via `sys-exec`, emits zero bytes for empty streams, preserves newline-terminated output without extra blank lines, and normalizes signal deaths to POSIX `128 + sig`. *(Runtime note: `print`/`print-err` append a trailing `\n` to non-empty output lacking one, and `sys-exec` supplies empty stdin `""`; for raw binary stdout/stderr or piped `stdin` streaming, run the compiled binary path printed by `--build-only` directly.)*
 - **Safe binary cache**: Refuses symlinked cache directories (including symlinked parent prefixes or relative paths inside a symlinked CWD) and directories not owned by the current user; enforces mode `0700` (clearing any inherited setgid bit); publishes verified `.sha256` sidecars before binaries via atomic same-filesystem `sys-rename`; and rebuilds automatically if an entry's sidecar is missing or corrupt. Setting `ALIEN_SCRIPT_NO_CACHE=1` bypasses the cache like `--no-cache` (unless `--build-only` is passed).
@@ -132,7 +135,7 @@ Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name>
 | `exp.str` | [`lib/exp/str.aln`](str.aln) | `pure` (`--caps none`) | String predicates/search (`starts-with`, `ends-with`, `contains`, `index-of`, `last-index-of`, `blank-p`, `digits-p`), trimming (`trim`, `trim-left`, `trim-right`, `rstrip-nl`), splitting/replacing (`split-lines`, `split-char`, `split-ws`, `split-str`, `replace-all`, `join-nonempty`), formatting (`repeat`, `pad-left`, `pad-right`, `trunc`, `fmt-commas`, `fmt-f64-1`, `fmt-f64-2`, `fmt-ms-from-ns`, `fmt-table`), strict int parsing (`parse-uint`, `parse-pos-int`, `parse-int-strict`), sorting/dedup/stats (`sort-strings`, `sort-ints`, `sort-f64s`, `uniq-sorted`, `median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`, `max-f64`), and hex (`bytes-to-hex`, `hex-to-bytes`) |
 | `exp.sjson` | [`lib/exp/sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON with reserved symbols for the `null`, `true`, and `false` literals, distinct from any decoded string or container (`SJNull`, `SJTrue`, `SJFalse` constructors, `sjsonatom-p`, `sjnull-p`, `sjtrue-p`, `sjfalse-p`, `json-null`, `json-true`, `json-false`, `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`, `json-bool`), encoding/decoding (`json-escape`, `encode`, `encode-pretty`, `decode`), and safe typed object accessors (`jget-str`, `jget-int`, `jget-f64`, `jget-bool`, `jget-map`, `jget-vec`) |
 | `exp.cli` | [`lib/exp/cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`, `err`, `ok-p`, `unwrap-or`), declarative typed option parsing (`parse-args` for `flag`, `str`, `int`, `pos-int`, `f64`, `multi-str`, `--`, `_pos`, built-in `--help`/`-h`), and help formatting (`format-usage`) |
-| `exp.sh` | [`lib/exp/sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try` | Env (`getenv`, `getenv-or`, `getenv-many`), pure paths (`dirname`, `basename`, `path-join`), filesystem/temp (`cwd` `-> (? str)`, `realpath`, `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `files-equal-p`, `read-file-or`, `write-atomic`, `mkdir-p`, `rm-rf`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-dir`, `mktemp-file` `-> (? str)`, effect-polymorphic `with-temp-dir` `(!fs-ro !exec !try !e)`), host/tool discovery & CSPRNG (`sys-which`/`which`/`find-qemu-aarch64`/`find-gnu-time` `-> (? str)`, `nproc`, `find-lean`, `rand-hex`), and typed tuple process execution / monitored parallel actor pool (`norm-rc`, `exec-cmd`/`exec-env`/`exec-in-dir`/`exec-timeout`/`exec-ulimit-v` `-> (tuple i64 str str)`, `exec-timed` `-> (tuple i64 str str i64)`, `exec-timed-rss` `-> (tuple i64 str str i64 any)`, `run-parallel` `-> (list (tuple any i64 str str i64))`) |
+| `exp.sh` | [`lib/exp/sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try` | Env (`getenv`, `getenv-or`, `getenv-many`), pure paths (`dirname`, `basename`, `path-join`), filesystem/temp (`cwd` `-> (? str)`, `realpath` (allows a missing final component), `realpath-existing` (requires the full path to exist), `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `files-equal-p`, `read-file-or`, `write-atomic`, `mkdir-p`, `rm-rf`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-dir`, `mktemp-file` `-> (? str)`, effect-polymorphic `with-temp-dir` `(!fs-ro !exec !try !e)`), host/tool discovery & CSPRNG (`sys-which`/`which`/`find-qemu-aarch64`/`find-gnu-time` `-> (? str)`, `nproc`, `find-lean`, `rand-hex`), and typed tuple process execution / monitored parallel actor pool (`norm-rc`, `exec-cmd`/`exec-env`/`exec-in-dir`/`exec-timeout`/`exec-ulimit-v` `-> (tuple i64 str str)`, `exec-timed` `-> (tuple i64 str str i64)`, `exec-timed-rss` `-> (tuple i64 str str i64 any)`, `run-parallel` `-> (list (tuple any i64 str str i64))`) |
 | `exp.bench` | [`lib/exp/bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 stats (`median-i64`, `min-i64`, `max-i64`, `median-f64`, `min-f64`), exact fixed-decimal formatting & ratio gates (`fmt-f64-1`, `fmt-f64-2`, `ratio-str`, `exceeds-limit-p`), command repetition timing (`time-cmd-reps` `-> (tuple bool f64 f64 str str)`: `!io !exec`), and interleaved A/B compiler benchmarking (`run-ab-bench` `-> (tuple bool (list (tuple str f64 f64 f64 f64 str i64)) str)`: `!io !fs !exec`) |
 | `exp.testkit` | [`lib/exp/testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork Makefile/assembly freshness check (`check-assembled`: `!fs-ro !try`), backend entrypoint mapping & compilation (`backend-entry` `-> (? str)`: pure, `compile-aln` `-> (tuple i64 str str)`: `!exec`), `[SKIP]` log extraction (`skip-scan`, `skip-tools`: pure), and structured assertions (`expect-eq`, `expect-contains`, `expect-rc` `-> (tuple bool str str)`: pure) |
 
@@ -140,7 +143,7 @@ Import any module via `(import exp.<name>)` (unqualified) or `(import exp.<name>
 
 1. **Pure modules (`exp.str`, `exp.sjson`, `exp.cli`)**: require zero capabilities (`--caps none`) and can be imported into pure logic and parallel `par-let`/`pmap-vec` pipelines. They are not Lean-extractable with `--lean`: for example, `exp.str` uses f64 literals and `exp.sjson` uses unmodelled byte operations. Sandboxed code (`--sandbox`/`--safe-jit`) needs the module source amalgamated into the program.
 2. **OS scripting modules (`exp.sh`, `exp.bench`, `exp.testkit`)**: keep pure helpers capability-free at the function level (`dirname`, `basename`, `path-join`, `norm-rc`, `median-*`, `min-*`, `max-*`, `fmt-f64-*`, `ratio-str`, `exceeds-limit-p`, `backend-entry`, `skip-scan`, `skip-tools`, `expect-*`; importing the module into a `--caps`-restricted build still requires the capabilities the module declares) and annotate each effectful entrypoint with its minimal capability set (`!fs-ro`, `!fs`, `!io`, `!exec`, `!actors`, `!try`, zero `!dyn`):
-   - `exp.sh`: `!fs-ro` (`cwd`, `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `rand-hex`; `cwd`, `abs-path`, and `symlink-p` are zero-fork syscalls), `!fs-ro !try` (`files-equal-p`, `read-file-or`), `!fs` (`mkdir-p`), `!fs !try` (`write-atomic`), `!exec` (`getenv*`, `realpath`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-*`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-ulimit-v`), `!fs-ro !exec` (`rm-rf`, `sys-which`, `which`, `nproc`, `find-*`, `exec-timeout`), `!io !exec` (`exec-timed`), `!io !fs !exec !try` (`exec-timed-rss`), `!fs-ro !exec !try !e` (effect-polymorphic `with-temp-dir`, propagating the thunk's effects without `!dyn`), `!io !fs-ro !exec !actors !try` (`run-parallel`). *(Note: Alien's `xa-try` is nestable outside sandboxes on both compiled targets and in `alien-eval`, so `!try` helpers such as `read-file-or` and `write-atomic` work safely inside `with-temp-dir` thunks; `xa-try` remains disallowed inside `xa-jit-sandbox*`.)*
+   - `exp.sh`: `!fs-ro` (`cwd`, `abs-path`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `symlink-p`, `file-size`, `rand-hex`; `cwd`, `abs-path`, and `symlink-p` are zero-fork syscalls), `!fs-ro !try` (`files-equal-p`, `read-file-or`), `!fs` (`mkdir-p`), `!fs !try` (`write-atomic`), `!exec` (`getenv*`, `realpath`, `realpath-existing`, `cp-file`, `copy-tree`, `chmod`, `hardlink`, `mktemp-*`, `exec-cmd`, `exec-env`, `exec-in-dir`, `exec-ulimit-v`), `!fs-ro !exec` (`rm-rf`, `sys-which`, `which`, `nproc`, `find-*`, `exec-timeout`), `!io !exec` (`exec-timed`), `!io !fs !exec !try` (`exec-timed-rss`), `!fs-ro !exec !try !e` (effect-polymorphic `with-temp-dir`, propagating the thunk's effects without `!dyn`), `!io !fs-ro !exec !actors !try` (`run-parallel`). *(Note: Alien's `xa-try` is nestable outside sandboxes on both compiled targets and in `alien-eval`, so `!try` helpers such as `read-file-or` and `write-atomic` work safely inside `with-temp-dir` thunks; `xa-try` remains disallowed inside `xa-jit-sandbox*`.)*
    - `exp.bench`: `!io !exec` (`time-cmd-reps`), `!io !fs !exec` (`run-ab-bench`).
    - `exp.testkit`: `!fs-ro !try` (`check-assembled`), `!exec` (`compile-aln`).
 

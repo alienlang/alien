@@ -1624,7 +1624,9 @@ function xaAcrRtSchedRoutines() {
           [sym("pooled"), sym("i64"), 0n]
         ],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 24n, 0n],
+        [sym("call-void"), "rt_spin_lock", [sym("+"), sym("act"), 64n]],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 32n, 0n],
+        [sym("call-void"), "rt_spin_unlock", [sym("+"), sym("act"), 64n]],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 40n, 0n],
         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("act")], 48n, 0n],
         [

@@ -3675,7 +3675,7 @@ xae_validate_match_clauses(Cls, Genv, IsAdt) ->
 xae_eval_match_clauses_d(Scrut, Cls, Lenv, Genv, IsAdt, D) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> case al_truthy(IsAdt) of
-            true -> xae_raise("Match failure");
+            true -> xae_raise_nonl("Match failure");
             false -> {values, nil, Genv}
         end;
         false -> case (not (is_list(Cls) andalso Cls =/= [])) of
@@ -6932,7 +6932,7 @@ xae_data_fields_loop(Vlow, Fields, Idx, Nf, Vtag, Genv, Pts, Tpt) ->
                 'if',
                 Chk,
                 ['__xae_b_vec-ref', v, Idx],
-                ['__xa_b_error', (Vlow ++ "-" ++ Fstr ++ ": wrong variant")]
+                ['__xa_b_error', ("ADT accessor tag mismatch: " ++ Vlow ++ "-" ++ Fstr)]
             ],
             G1 = xae_env_define_global(
                 Accsym,
@@ -9437,8 +9437,8 @@ xae_b_symbol_to_string(Args, Genv) ->
 xae_b_string_eq_at(Args, Genv) ->
     xae_arity3(Args, "string-eq-at"),
     S = xae_expect_str(al_car(Args), "string-eq-at"),
-    Off = xae_expect_int(al_car(al_cdr(Args)), "string-eq-at"),
     Pat = xae_expect_str(al_nth(2, Args), "string-eq-at"),
+    Off = xae_expect_int(al_car(al_cdr(Args)), "string-eq-at"),
     case ((Off < 0) orelse (not al_truthy(xae_fix61p(Off)))) of
         true -> nil;
         false -> string_eq_at(S, Off, Pat)

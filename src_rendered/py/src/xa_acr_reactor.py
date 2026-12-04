@@ -5536,7 +5536,8 @@ def xa_acr_reactor_node_routines():
                         [sym("+"), sym("act"), 24],
                         sym("sched_rsp"),
                         sym("sched_tc")
-                    ]
+                    ],
+                    [sym("call-void"), "rt_acr_finish_handoff"]
                 ]
             ]
         ],
@@ -8720,20 +8721,21 @@ def xa_acr_reactor_rt_dep_sigs(sigs):
     __th_4 = xa_sb_put("rt_acr_wake_from_io", None, __th_3)
     __th_5 = xa_sb_put("rt_acr_desc_release", None, __th_4)
     __th_6 = xa_sb_put("rt_acr_ctx_switch", None, __th_5)
-    __th_7 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], __th_6)
-    __th_8 = xa_sb_put("rt_acr_deliver_msg", ["i64"], __th_7)
-    __th_9 = xa_sb_put("rt_acr_ensure_sched", None, __th_8)
-    __th_10 = xa_sb_put("rt_acr_conn_alloc", ["i64"], __th_9)
-    __th_11 = xa_sb_put("rt_acr_conn_close", None, __th_10)
-    __th_12 = xa_sb_put("rt_acr_conn_release", None, __th_11)
-    __th_13 = xa_sb_put("rt_acr_rmon_add", ["i64"], __th_12)
-    __th_14 = xa_sb_put("rt_acr_rmon_handle_down", None, __th_13)
-    __th_15 = xa_sb_put("rt_acr_rmon_flush_node_gen", None, __th_14)
-    __th_16 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], __th_15)
-    __th_17 = xa_sb_put("rt_acr_rwatch_remove", None, __th_16)
-    __th_18 = xa_sb_put("rt_acr_rwatch_purge_conn", None, __th_17)
-    __th_19 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], __th_18)
-    return xa_sb_put("rt_w2p_cpend_claim", ["i64"], __th_19)
+    __th_7 = xa_sb_put("rt_acr_finish_handoff", None, __th_6)
+    __th_8 = xa_sb_put("rt_acr_tbl_lookup", ["i64"], __th_7)
+    __th_9 = xa_sb_put("rt_acr_deliver_msg", ["i64"], __th_8)
+    __th_10 = xa_sb_put("rt_acr_ensure_sched", None, __th_9)
+    __th_11 = xa_sb_put("rt_acr_conn_alloc", ["i64"], __th_10)
+    __th_12 = xa_sb_put("rt_acr_conn_close", None, __th_11)
+    __th_13 = xa_sb_put("rt_acr_conn_release", None, __th_12)
+    __th_14 = xa_sb_put("rt_acr_rmon_add", ["i64"], __th_13)
+    __th_15 = xa_sb_put("rt_acr_rmon_handle_down", None, __th_14)
+    __th_16 = xa_sb_put("rt_acr_rmon_flush_node_gen", None, __th_15)
+    __th_17 = xa_sb_put("rt_acr_rwatch_attach", ["i64"], __th_16)
+    __th_18 = xa_sb_put("rt_acr_rwatch_remove", None, __th_17)
+    __th_19 = xa_sb_put("rt_acr_rwatch_purge_conn", None, __th_18)
+    __th_20 = xa_sb_put("rt_w2p_tcl_reserve", ["i64"], __th_19)
+    return xa_sb_put("rt_w2p_cpend_claim", ["i64"], __th_20)
 
 # Verify reactor manifest validation, dual-arch (x86-64 & aarch64) Alien-S v2 lowering,
 # ASM root signatures, AArch64 ASM labels, bclo mappings, and privileged AIR verification.

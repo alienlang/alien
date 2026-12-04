@@ -126,16 +126,16 @@
       ((and (pairp xs) (stringp (car xs))) (validate-args-strings (cdr xs)))
       (t nil)))
 
-  ;; Tests whether option name bytes contain no '=' or ASCII whitespace.
+  ;; Tests whether option name bytes are printable non-whitespace ASCII or UTF-8 without '=' or controls.
   (def- valid-opt-name-chars-p ((name str) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (byte name i)))
-        (if (or (fx= b 61) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12))
+        (if (or (fx<= b 32) (fx= b 61) (fx= b 127))
           nil
           (valid-opt-name-chars-p name (fx+ i 1) n)))))
 
-  ;; Tests whether name is a valid long option name (non-empty, not "_pos", no leading '-', '=', or whitespace).
+  ;; Tests whether name is a valid long option name (non-empty, not "_pos", no leading '-', '=', whitespace, or controls).
   (def- valid-opt-name-p (name) -> bool
     (and (stringp name)
          (fx> (len name) 0)
@@ -152,6 +152,10 @@
         (eq k 'f64)
         (eq k 'multi-str)))
 
+  ;; Tests whether a short-flag byte is printable non-whitespace ASCII excluding '-' and '='.
+  (def- valid-short-byte-p ((b i64)) -> bool
+    (and (fx> b 32) (fx< b 127) (not (fx= b 45)) (not (fx= b 61))))
+
   ;; Normalizes a spec short flag (nil/"" -> nil, "-x" -> "-x", "x" -> "-x") or returns (err . msg).
   (def- normalize-short (short (name str)) -> CliResult
     (cond
@@ -160,9 +164,9 @@
        (err (cat "invalid short flag for --" name ": expected string or nil")))
       ((and (fx= (len short) 2)
             (fx= (byte short 0) 45)
-            (not (fx= (byte short 1) 45)))
+            (valid-short-byte-p (byte short 1)))
        (ok short))
-      ((and (fx= (len short) 1) (not (fx= (byte short 0) 45)))
+      ((and (fx= (len short) 1) (valid-short-byte-p (byte short 0)))
        (ok (cat "-" short)))
       (t (err (cat "invalid short flag for --" name ": " short)))))
 
