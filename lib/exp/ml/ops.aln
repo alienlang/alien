@@ -16,7 +16,7 @@
           t-sum t-mean t-reduce-max
           t-embedding t-scatter-add t-concat t-tril-mask
           t-softmax t-log-softmax t-rmsnorm t-layernorm
-          t-cross-entropy t-rope t-causal-sdpa)
+          t-cross-entropy t-rope t-rope-offset t-causal-sdpa)
 
   ;; ---------------------------------------------------------------------------
   ;; Internal validation and shape helpers
@@ -528,8 +528,8 @@
                 (denom (t-max valid-count (ten/tensor-full '() acc-dt 1.0))))
            (t-cast (t-div total-loss denom) dt))))))
 
-  ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
-  (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor
+  ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D starting at pos-offset.
+  (def t-rope-offset ((x ten/Tensor) (base f64) (pos-offset i64)) -> ten/Tensor
     (let* ((sh (ten/tensor-shape x))
            (dt (ten/tensor-dtype x)))
       (cond
@@ -537,6 +537,8 @@
          (error "t-rope: input must have rank 4 (B, H, S, D)"))
         ((not (float-dtype-p dt))
          (error "t-rope: requires floating-point tensor"))
+        ((fx< pos-offset 0)
+         (error "t-rope-offset: pos-offset must be non-negative"))
         (t
          (let* ((s (nth-i64 sh 2))
                 (d (nth-i64 sh 3)))
@@ -549,13 +551,21 @@
                     (exp-arg (t-div (t-mul idx (ten/tensor-full '() dt -2.0))
                                     (ten/tensor-full '() dt (f64 d))))
                     (inv-freq (t-pow (ten/tensor-full '() dt base) exp-arg))
-                    (pos (ten/t-unsqueeze (ten/tensor-arange s dt) -1))
+                    (raw-pos (ten/tensor-arange s dt))
+                    (pos-1d (if (fx= pos-offset 0)
+                              raw-pos
+                              (t-add raw-pos (ten/tensor-full '() dt (f64 pos-offset)))))
+                    (pos (ten/t-unsqueeze pos-1d -1))
                     (angles (t-mul pos (ten/t-unsqueeze inv-freq 0)))
                     (cos-t (t-cos angles))
                     (sin-t (t-sin angles))
                     (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
                     (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
                (t-concat (list out1 out2) -1))))))))
+
+  ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
+  (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor
+    (t-rope-offset x base 0))
 
   ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
   (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
