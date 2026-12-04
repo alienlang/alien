@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 985 fns, 0 structs | 141 effectful]
+# [Alien pure view (python) | 989 fns, 0 structs | 141 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -233,6 +233,26 @@ def xae_make_clo_t(params, body, lenv: XaeLenv, genv: list[Any], name, reqs, ens
         ptypes,
         rt,
         xae_clo_flags(reqs, ens, decs, ptypes, rt)
+    ]
+    return (lambda : desc)
+
+# Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
+# code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+def xae_make_lam_clo(params, body, lenv: XaeLenv, genv: list[Any], ptypes, rt) -> XaeCallable:
+    f0 = xae_clo_flags(None, None, None, ptypes, rt)
+    desc = [
+        sym("xae-clo"),
+        params,
+        body,
+        lenv,
+        genv,
+        "<lambda>",
+        None,
+        None,
+        None,
+        ptypes,
+        rt,
+        (f0 if (ptypes is None) else (f0 | 8))
     ]
     return (lambda : desc)
 
@@ -2315,7 +2335,10 @@ def xae_apply_tail_d(fn, arg_vals, genv, d: int):
                 has_rt = al_bool((not al_num_eq((flags & 4), 0)))
                 call_lenv = xae_bind_params_fast(params, arg_vals, clenv, cname)
                 if (not al_num_eq((flags & 2), 0)):
-                    xae_check_ptypes(ptypes, arg_vals, xae_genv_structs(use_genv), cname)
+                    if al_num_eq((flags & 8), 0):
+                        xae_check_ptypes(ptypes, arg_vals, xae_genv_structs(use_genv), cname)
+                    else:
+                        xae_check_lam_ptypes(params, ptypes, arg_vals, xae_genv_structs(use_genv))
                 if (((chk_ctr is None) or al_num_eq((flags & 1), 0)) and al_truthy(same_env)):
                     if al_truthy(has_rt):
                         return xae_eval_seq_rt_d(body, call_lenv, use_genv, rt, cname, d)
@@ -3890,6 +3913,7 @@ def xae_validate_expr_types(expr, smap, tpset, effset):
                     if al_truthy(has_ret):
                         if (pairp(tail(after)) and pairp(tail(tail(after)))):
                             xae_validate_type_nobang(head(tail(after)), smap, tpset, effset)
+                            xae_check_ret_values_arity(head(tail(after)), smap, tpset)
                             return xae_validate_exprs_types(tail(tail(after)), smap, tpset, effset)
                         else:
                             return xae_raise("lambda -> requires return type and body")
@@ -3900,9 +3924,18 @@ def xae_validate_expr_types(expr, smap, tpset, effset):
             elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                 if pairp(args):
                     xae_parse_lambda_bind_params(head(args), hn, smap, tpset, effset)
+                    if (xae_proper_list_len_loop(head(args), 0) > 8):
+                        xae_raise("air-lower: mv-let/bind exceeds max 8 values")
+                    else:
+                        True
                     return xae_validate_exprs_types(tail(args), smap, tpset, effset)
                 else:
                     return True
+            elif al_equal(hn, "values"):
+                if (xae_proper_list_len_loop(args, 0) > 8):
+                    return xae_raise("values: more than 8 return values not supported")
+                else:
+                    return xae_validate_exprs_types(args, smap, tpset, effset)
             elif al_equal(hn, "case"):
                 if pairp(args):
                     xae_validate_expr_types(head(args), smap, tpset, effset)
@@ -4743,13 +4776,14 @@ def xae_type_ok_p(pt, v, smap):
     else:
         return True
 
-# Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors.
+# Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
+# plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
 def xae_check_ptypes(pts, vals, smap, cname):
     if ((pts is None) or (vals is None)):
         return True
     elif al_truthy(xae_type_ok_p(head(pts), head(vals), smap)):
         return xae_check_ptypes(tail(pts), tail(vals), smap, cname)
-    elif (al_equal(head(pts), 1) or al_equal(head(pts), "opt:i64")):
+    elif al_equal(head(pts), 1):
         if (numberp(head(vals)) and (not f64p(head(vals)))):
             return xae_raise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
         else:
@@ -4761,6 +4795,30 @@ def xae_check_ptypes(pts, vals, smap, cname):
             return xae_raise(("Type error: expected i64, got " + xae_type_name(head(vals))))
     else:
         return xae_raise("Runtime type error")
+
+# Checks a typed lambda's arguments: any failure raises compiled code's newline-free
+# "Type error: lambda parameter <name> failed runtime type check".
+def xae_check_lam_ptypes(names, pts, vals, smap):
+    if ((pts is None) or (vals is None) or (not pairp(names))):
+        return True
+    elif al_truthy(xae_type_ok_p(head(pts), head(vals), smap)):
+        return xae_check_lam_ptypes(tail(names), tail(pts), tail(vals), smap)
+    else:
+        return xae_raise_nonl(("Type error: lambda parameter " + str(head(names)) + " failed runtime type check"))
+
+# Compiled lambdas support at most 8 return values: reject a lambda's `-> (values ...)` return type (after alias expansion)
+# with more slots at load time like the compiler, also in code that never runs (a def's declared type is not limited).
+def xae_check_ret_values_arity(typ, smap, tpset):
+    x = xae_expand_type(typ, smap, tpset, {}, {})
+    if (al_truthy(xae_values_type_p(x)) and (xae_proper_list_len_loop(tail(x), 0) > 8)):
+        return xae_raise("values: more than 8 return values not supported")
+    else:
+        return True
+
+# Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
+# report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
+def xae_lamrt_p(pt) -> bool:
+    return (pairp(pt) and (al_eq(head(pt), sym("lamrt")) or al_eq(head(pt), sym("lamrt1"))))
 
 # Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 def xae_mv_pt_p(pt) -> bool:
@@ -4776,7 +4834,7 @@ def xae_check_mv_slots(pts, mvals, idx: int, smap):
         if al_truthy(xae_type_ok_p(head(pts), v, smap)):
             return xae_check_mv_slots(tail(pts), rest, al_wrap((idx + 1)), smap)
         else:
-            return xae_raise(("Type error: lambda return slot " + str(idx) + " failed runtime type check"))
+            return xae_raise_nonl(("Type error: lambda return slot " + str(idx) + " failed runtime type check"))
 
 # Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a single-value marker.
 def xae_check_rets(pend, v, smap, cname):
@@ -4784,7 +4842,21 @@ def xae_check_rets(pend, v, smap, cname):
         return v
     else:
         pt = head(pend)
-        if al_truthy(xae_mv_pt_p(pt)):
+        if al_truthy(xae_lamrt_p(pt)):
+            ipt = tail(pt)
+            if al_truthy(xae_mv_pt_p(ipt)):
+                mvals = (tail(v) if al_truthy(xae_mvp(v)) else [v])
+                xae_check_mv_slots(tail(ipt), mvals, 0, smap)
+                return xae_check_rets(tail(pend), v, smap, cname)
+            else:
+                sv = xae_single(v)
+                if al_truthy(xae_type_ok_p(ipt, sv, smap)):
+                    return xae_check_rets(tail(pend), sv, smap, cname)
+                elif al_eq(head(pt), sym("lamrt1")):
+                    return xae_raise_nonl("Type error: lambda return slot 0 failed runtime type check")
+                else:
+                    return xae_raise_nonl("Type error: lambda return failed runtime type check")
+        elif al_truthy(xae_mv_pt_p(pt)):
             mvals = (tail(v) if al_truthy(xae_mvp(v)) else [v])
             xae_check_mv_slots(tail(pt), mvals, 0, smap)
             return xae_check_rets(tail(pend), v, smap, cname)
@@ -5923,10 +5995,18 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
                 else None
             )
             _rchk = (xae_validate_type_nobang(rawret, smap, tpset, effset) if al_truthy(has_ret) else True)
+            _mvchk = (xae_check_ret_values_arity(rawret, smap, tpset) if al_truthy(has_ret) else True)
             body = (tail(tail(after)) if al_truthy(has_ret) else after)
             ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap))
-            rt = (xae_lam_ret_marker(rawret, tpset, smap) if al_truthy(has_ret) else None)
-            return (xae_make_clo_t(params, body, lenv, genv, "<lambda>", None, None, None, ptypes, rt), genv)
+            rt0 = (xae_lam_ret_marker(rawret, tpset, smap) if al_truthy(has_ret) else None)
+            xret = (xae_expand_type(rawret, smap, tpset, {}, {}) if al_truthy(has_ret) else None)
+            slot1 = (
+                (pairp(tail(xret)) and al_bool((tail(tail(xret)) is None)))
+                if al_truthy(xae_values_type_p(xret))
+                else None
+            )
+            rt = (rt0 if (rt0 is None) else (cons(sym("lamrt1"), rt0) if al_truthy(slot1) else (rt0 if al_equal(rt0, "any") else cons(sym("lamrt"), rt0))))
+            return (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt), genv)
     elif al_equal(__xar_case_k, sym("let*")):
         if ((not pairp(args)) or (not pairp(tail(args)))):
             return xae_raise("let* requires bindings and body")
@@ -18697,13 +18777,13 @@ def xae_parity_t7_types():
                                                                                                                                                                                                                                                                                                 ], xae_make_env()))
                                                                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-l2-opt-i64-param-non-int", "(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")", "Type error: expected i64, got string", xae_make_env()))
+                                                                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-l2-opt-i64-param-non-int", "(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")", "Runtime type error", xae_make_env()))
                                                                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                         if al_truthy(xae_assert_err_msg("t7-l2-opt-i64-ret-bigint-ovf", "(def f (x) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xae_make_env()))
                                                                                                                                                                                                                                                                                         else None
                                                                                                                                                                                                                                                                                     )
-                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t7-l2-opt-i64-param-bigint-ovf", "(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xae_make_env()))
+                                                                                                                                                                                                                                                                                    if al_truthy(xae_assert_err_msg("t7-l2-opt-i64-param-bigint-ovf", "(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)", "Runtime type error", xae_make_env()))
                                                                                                                                                                                                                                                                                     else None
                                                                                                                                                                                                                                                                                 )
                                                                                                                                                                                                                                                                                 if al_truthy(xae_assert_run("t7-h2-raw-struct-and-tup-valid", "(struct Pt (x i64) (y i64))\n       (struct V2 (x f64) (y f64))\n       (struct Boxed (s str) (n i64))\n       (def fp ((p Pt)) -> i64 (pt-y p))\n       (def fv ((v V2)) -> f64 (v2-x v))\n       (def ft ((t (tuple any any any))) -> i64 (vec-len t))\n       (list (fp (make-pt 2000000000000000000 7))\n             (f64->int (fv (make-v2 3.0 4.0)))\n             (ft (vec 'tag 1 2))\n             (ft (make-boxed \"a\" 1)))", [7, 3, 3, 3], xae_make_env()))
@@ -18733,7 +18813,7 @@ def xae_parity_t7_types():
                                                                                                                                                                                                                                                 if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-tail-in-def", "(def f (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))\n       (f 42 123)", "Type error: lambda return slot 1 failed runtime type check", xae_make_env()))
                                                                                                                                                                                                                                                 else None
                                                                                                                                                                                                                                             )
-                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: expected i64", xae_make_env()))
+                                                                                                                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: lambda return slot 0 failed runtime type check", xae_make_env()))
                                                                                                                                                                                                                                             else None
                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                         if al_truthy(xae_assert_err_msg("t7-h1-lam-mv-ret-missing-slot", "(def mk (x) (funcall (lambda () -> (values i64 str) x)))\n       (bind (a b) (mk 42) a)", "Type error: lambda return slot 1 failed runtime type check", xae_make_env()))
@@ -18802,10 +18882,10 @@ def xae_parity_t7_types():
                                                                                                                                                     if al_truthy(xae_assert_err("t7-typed-lambda-tuple-guard", "(let ((f (lambda ((t (tuple i64 str))) (vec-ref t 0)))) (f #(1)))", xae_make_env()))
                                                                                                                                                     else None
                                                                                                                                                 )
-                                                                                                                                                if al_truthy(xae_assert_err_msg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: expected i64", xae_make_env()))
+                                                                                                                                                if al_truthy(xae_assert_err_msg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: lambda return failed runtime type check", xae_make_env()))
                                                                                                                                                 else None
                                                                                                                                             )
-                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: expected i64", xae_make_env()))
+                                                                                                                                            if al_truthy(xae_assert_err_msg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: lambda parameter x failed runtime type check", xae_make_env()))
                                                                                                                                             else None
                                                                                                                                         )
                                                                                                                                         if al_truthy(xae_assert_run("t7-typed-lambda-core", "(type Score i64)\n       (module LM\n         (export Pt make-pt pt-x mk-adder)\n         (struct Pt (x i64))\n         (def mk-adder () -> (fn (Pt) Pt)\n           (lambda ((p Pt)) -> Pt (make-pt (+ (pt-x p) 1)))))\n       (import LM :as lm)\n       (def (wrap-lam a !e) ((x a) (f (fn (a) a !e))) -> a !e\n         (let ((g (lambda ((y a)) -> a (f y))))\n           (g x)))\n       (let* ((f1 (lambda ((x Score) y) -> Score (+ x y)))\n              (f2 (lambda ((x i64)) -> (values i64 str) (values (+ x 1) \"ok\")))\n              (f3 (lambda ((x (? i64))) -> (? i64) x))\n              (adder (lm/mk-adder)))\n         (bind ((a i64) (b str)) (f2 41)\n           (list (f1 10 20) a b (f3 nil) (f3 7) (lm/pt-x (adder (lm/make-pt 9)))\n                 (wrap-lam 5 (lambda ((n i64)) -> i64 (* n 4))))))", [30, 42, "ok", None, 7, 10, 20], xae_make_env()))
@@ -19023,6 +19103,17 @@ def xae_cli_eval_file(path, call_fn, args_str, raw_flag, contracts: bool):
         elif (call_fn is None):
             xae_print_result(load_val, raw_flag)
             return 0
+        elif (sym("xa-cli-main") in xae_genv_bindings(env1)):
+            call_r = xae_try_call(env1, "xa-cli-main", None)
+            if (not al_truthy(head(call_r))):
+                print("LispError:", tail(call_r))
+                return 1
+            else:
+                v = tail(call_r)
+                if (numberp(v) and (v >= -1152921504606846976) and (v <= 1152921504606846975)):
+                    return (v & 255)
+                else:
+                    return 0
         else:
             parsed_a = (cons(True, None) if (args_str is None) else xae_try_parse_args(args_str))
             if (not al_truthy(head(parsed_a))):

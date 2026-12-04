@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 657 fns, 0 structs | 176 effectful]
-// effects: sys-exec=33, spawn=7, pmap=2
+// [Alien pure view (go) | 669 fns, 0 structs | 186 effectful]
+// effects: sys-exec=37, spawn=7, pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -919,10 +919,67 @@ func xalMacPath(path string) string {
 	return alCat(path, ".mac")
 }
 
+// sys-lstat under xa-try: the stat record, nil when the path is missing, or 'err when the probe itself traps
+// (EACCES, ENOTDIR, ELOOP, ENAMETOOLONG), so native path walkers fail closed instead of dying with a raw LispError.
+// !caps: (!fs-ro !try)
+func xalLstatOrErr(p string) any {
+	r := xaTry(
+		func() any {
+			return sysLstat(p)
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return alSym("err")
+	}
+}
+
+// sys-stat under xa-try that reports an inaccessible path (EACCES, ENOTDIR, ELOOP) like a missing one (nil).
+// !caps: (!fs-ro !try)
+func xalStatQuiet(p string) any {
+	r := xaTry(
+		func() any {
+			return sysStat(p)
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
+// sys-lstat under xa-try that reports an inaccessible path like a missing one (nil).
+// !caps: (!fs-ro !try)
+func xalLstatQuiet(p string) any {
+	r := xalLstatOrErr(p)
+	if alEq(r, alSym("err")) {
+		return nil
+	} else {
+		return r
+	}
+}
+
+// sys-readlink under xa-try, returning nil when the link cannot be read.
+// !caps: (!fs-ro !try)
+func xalReadlinkQuiet(p string) any {
+	r := xaTry(
+		func() any {
+			return sysReadlink(p)
+		},
+	)
+	if alEq(alAt(r, 0), alSym("ok")) {
+		return alAt(r, 1)
+	} else {
+		return nil
+	}
+}
+
 // Read a non-directory file under xa-try, returning nil if missing or unreadable.
 // !caps: (!fs-ro !try)
 func xalReadRegular(path string) any {
-	st := sysStat(path)
+	st := xalStatQuiet(path)
 	if ((st == nil) || alTruthy(nth(3, st))) {
 		return nil
 	} else {
@@ -4730,7 +4787,7 @@ func xalFormatExterns(externs []XalStrAnyPair) string {
 }
 
 // Parse non-comment manifest lines, resolving each entry relative to CWD or the manifest directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalReadManifestLoop(text string, pos int64, n int64, manDir string, acc XalStrList) (any, any) {
 	if (pos >= n) {
 		return reverse(acc), nil
@@ -4744,11 +4801,11 @@ func xalReadManifestLoop(text string, pos int64, n int64, manDir string, acc Xal
 			return xalReadManifestLoop(text, nxt, n, manDir, acc)
 		} else {
 			line := alSub(text, l0, l1)
-			if alTruthy(sysStat(line)) {
+			if alTruthy(xalStatQuiet(line)) {
 				return xalReadManifestLoop(text, nxt, n, manDir, alCons(line, acc))
 			} else {
 				rel := xalPathJoin(manDir, line)
-				if alTruthy(sysStat(rel)) {
+				if alTruthy(xalStatQuiet(rel)) {
 					return xalReadManifestLoop(text, nxt, n, manDir, alCons(rel, acc))
 				} else {
 					return nil, alCat("Manifest entry not found: ", line)
@@ -5209,12 +5266,12 @@ func xalManifestDupErr(paths XalStrList) any {
 }
 
 // Read and resolve all source file paths from an Alien manifest file.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalReadManifest(manifestPath string) (any, any) {
-	if (sysStat(manifestPath) == nil) {
-		return nil, alCat("Manifest file not found: ", manifestPath)
+	text := func() any { if (xalStatQuiet(manifestPath) == nil) { return nil }; return xalReadInput(manifestPath) }()
+	if (text == nil) {
+		return nil, alCat("Manifest file not found or unreadable: ", manifestPath)
 	} else {
-		text := readFile(manifestPath)
 		return xalReadManifestLoop(text, 0, alLen(text), xalPathDirname(manifestPath), nil)
 	}
 }
@@ -7426,43 +7483,26 @@ func xalCollectCapInfo(iobjs []XalIdxObjPair, allCexp XalUniqOwnerMaskMap, anyEe
 	}
 }
 
-// Verify one candidate function name against global CAP_EXPORT masks and !dyn closure-escape rules.
+// Verify one external call or closure reference against the global CAP_EXPORT masks. A cross-unit reference must
+// carry the target's exact mask in CAP_CHECKED (the unit was compiled against it, so the effect was charged).
+// Whether a closure escapes is the compiler's per-unit decision, exported as EFF_ESCAPE for the global
+// EFF_ESCAPE/PURE_IND_CALL rule: a closure passed to a typed-effect `(fn ... eff)` parameter or used as a
+// `spawn` target is charged to its caller like a direct call (the callee flags any escape of it), so it needs
+// neither EFF_ESCAPE nor !dyn, exactly as in a whole-program build. An effectful closure taken without a
+// CAP_CHECKED entry or EFF_ESCAPE flag is an unaccounted escape and fails closed.
 func xalCheckOneCap(kind AlSym, fn string, oi int64, objEe bool, objCchk XalIntMap, allCexp XalOwnerMaskMap) any {
 	exp := alGet(allCexp, fn)
-	if (exp == nil) {
+	if ((exp == nil) || (alHead(exp) == oi)) {
 		return nil
 	} else {
-		owner := alHead(exp)
 		cmask := alTail(exp)
-		if alEq(kind, alSym("clo")) {
-			if (owner == oi) {
-				if ((cmask > 0) && (!alTruthy(objEe))) {
-					return alCat("Link error: effectful function ", fn, " cannot escape as closure across .xao2 without !dyn")
-				} else {
-					return nil
-				}
-			} else {
-				got := alGet(objCchk, fn)
-				if (cmask > 0) {
-					if (alTruthy(objEe) && alEqual(got, cmask)) {
-						return nil
-					} else {
-						return alCat("Link error: effectful function ", fn, " cannot escape as closure across .xao2 without !dyn")
-					}
-				} else if alEqual(got, cmask) {
-					return nil
-				} else {
-					return alCat("Link error: cross-unit capability mismatch for ", fn)
-				}
-			}
-		} else if (!(owner == oi)) {
-			if alEqual(alGet(objCchk, fn), cmask) {
-				return nil
-			} else {
-				return alCat("Link error: cross-unit capability mismatch for ", fn)
-			}
-		} else {
+		got := alGet(objCchk, fn)
+		if alEqual(got, cmask) {
 			return nil
+		} else if (alEq(kind, alSym("clo")) && (got == nil) && (!alTruthy(objEe)) && (cmask > 0)) {
+			return alCat("Link error: effectful function ", fn, " cannot escape as closure across .xao2 without !dyn")
+		} else {
+			return alCat("Link error: cross-unit capability mismatch for ", fn)
 		}
 	}
 }
@@ -7839,9 +7879,9 @@ func xalHashBatchLoop(items []XalIntStrPair, acc XalVecList) []any {
 		it := alHead(items)
 		idx := alHead(it)
 		p := alTail(it)
-		st := sysStat(p)
+		st := xalStatQuiet(p)
 		if (st == nil) {
-			return []any{alSym("err"), alCat("Source file not found: ", p)}
+			return []any{alSym("err"), alCat("Source file not found or inaccessible: ", p)}
 		} else {
 			sz := alHead(st)
 			mt := alHead(alTail(st))
@@ -7959,9 +7999,9 @@ func xalHashSeqFstatsSrcs(paths XalStrList, idx int64, acc XalVecList, srcMap an
 		return reverse(acc), srcMap, nil
 	} else {
 		p := alHead(paths)
-		st := sysStat(p)
+		st := xalStatQuiet(p)
 		if (st == nil) {
-			return nil, nil, alCat("Source file not found: ", p)
+			return nil, nil, alCat("Source file not found or inaccessible: ", p)
 		} else {
 			sz := alHead(st)
 			mt := alHead(alTail(st))
@@ -11646,25 +11686,20 @@ func xalAnyHasDefmacroLoop(fstats any) any {
 	return xalAnyHasDefmacroLoopWith(fstats, nil)
 }
 
-// Serialize all manifest unit sources as quoted S-expression strings while retaining raw sources and precomputed SHA-256 digests.
+// Read every manifest unit source (verified against its scan-time SHA-256), returning the digests and sources in order.
 // !caps: (!fs-ro !try)
-func xalPackageUnitSrcsLoop(fstats XalVecList, acc XalStrList, shasRev XalStrList, srcsRev XalStrList) (any, any, any, any) {
+func xalPackageUnitSrcsLoop(fstats XalVecList, shasRev XalStrList, srcsRev XalStrList) (any, any, any) {
 	if (fstats == nil) {
-		return bytesConcat(reverse(acc)), reverse(shasRev), reverse(srcsRev), nil
+		return reverse(shasRev), reverse(srcsRev), nil
 	} else {
 		fs := alHead(fstats)
 		p := alAt(fs, 1)
 		h16 := alAt(fs, 4)
 		src := xalReadMatchingSource(p, h16)
 		if (src == nil) {
-			return nil, nil, nil, alCat("Source changed during XAO build: ", p)
+			return nil, nil, alCat("Source changed during XAO build: ", p)
 		} else {
-			return xalPackageUnitSrcsLoop(
-				alTail(fstats),
-				alCons("\n", alCons(formatSexp(src), acc)),
-				alCons(h16, shasRev),
-				alCons(src, srcsRev),
-			)
+			return xalPackageUnitSrcsLoop(alTail(fstats), alCons(h16, shasRev), alCons(src, srcsRev))
 		}
 	}
 }
@@ -11890,105 +11925,123 @@ func xalPrepareMacroFstatsWith(userPaths any, fstats any, srcMap any, compKey an
 	}
 }
 
-// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme).
-// !caps: (!io !fs !exec !actors !try)
-func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey string, cacheDir string, compilerBin string, secret string, nw int64) any {
-	hasMac, herr := xalAnyHasDefmacroLoop(fstats)
-	if alTruthy(herr) {
-		return alValues(nil, nil, herr)
-	} else if (hasMac == nil) {
-		return alValues(userPaths, fstats, nil)
+// Path of the authenticated memo of the macro prelude extracted from one exact ordered list of unit sources: the
+// extraction is a pure function of the compiler and those sources, so a plan miss over unchanged sources (warm objects)
+// skips re-parsing every unit in a compiler process.
+func xalPreludeMemoPath(cacheDir string, compKey string, srcShas XalStrList) string {
+	return xalPathJoin(
+		cacheDir,
+		alCat("xmq_", xalSha256MultiHex(alCons(compKey, alCons("xmpq1", srcShas))), ".xmq"),
+	)
+}
+
+// Package the unit sources (one quoted string per unit, in manifest order) as the macro-prelude extractor's input.
+func xalPackageAllSrc(srcs XalStrList, acc XalStrList) string {
+	if (srcs == nil) {
+		return bytesConcat(reverse(acc))
 	} else {
-		allSrc, srcShas, srcs, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil, nil)
-		if alTruthy(cerr) {
-			return alValues(nil, nil, cerr)
-		} else {
-			ts := alStr(sysTimeNs())
-			allTmp := xalPathJoin(cacheDir, alCat(".tmp_mall_", ts, ".aln"))
-			preTmp := xalPathJoin(cacheDir, alCat(".tmp_mpre_out_", ts, ".aln"))
-			wr := xaTry(
-				func() any {
-					return bytesWriteFile(allSrc, allTmp, 420)
+		return xalPackageAllSrc(alTail(srcs), alCons("\n", alCons(formatSexp(alHead(srcs)), acc)))
+	}
+}
+
+// Run the compiler's whole-manifest macro-prelude extraction over the packaged unit sources, returning
+// (values prelude-text nil) or (values nil error).
+// !caps: (!fs !exec !try)
+func xalExtractMacroPrelude(srcs XalStrList, compilerBin string, cacheDir string, ts string) (any, any) {
+	allTmp := xalPathJoin(cacheDir, alCat(".tmp_mall_", ts, ".aln"))
+	preTmp := xalPathJoin(cacheDir, alCat(".tmp_mpre_out_", ts, ".aln"))
+	wr := xaTry(
+		func() any {
+			return bytesWriteFile(xalPackageAllSrc(srcs, nil), allTmp, 420)
+		},
+	)
+	if (!(alEq(alAt(wr, 0), alSym("ok")))) {
+		sysUnlink(allTmp)
+		return nil, alCat("Failed writing macro prelude input: ", alAt(wr, 1))
+	} else {
+		res := sysExec(
+			[]any{
+				compilerBin,
+				"--call",
+				"xa-xao-macro-prelude-srcs",
+				"--aln-file-arg",
+				allTmp,
+				"--format-program",
+				"--out",
+				preTmp,
+			},
+			"",
+		)
+		rc := alHead(res)
+		sysUnlink(allTmp)
+		if (!(rc == 0)) {
+			sysUnlink(preTmp)
+			return nil, bytesConcat(
+				[]any{
+					"Compiler failed extracting manifest macro prelude (rc=",
+					alStr(rc),
+					"):\nstdout: ",
+					xalTailStr(alHead(alTail(res)), 800),
+					"\nstderr: ",
+					xalTailStr(nth(2, res), 800),
 				},
 			)
-			if (!(alEq(alAt(wr, 0), alSym("ok")))) {
-				sysUnlink(allTmp)
-				return alValues(nil, nil, alCat("Failed writing macro prelude input: ", alAt(wr, 1)))
+		} else {
+			st := sysStat(preTmp)
+			if ((st == nil) || (alHead(st) < 0)) {
+				sysUnlink(preTmp)
+				return nil, "Compiler produced no macro prelude output"
 			} else {
-				res := sysExec(
-					[]any{
-						compilerBin,
-						"--call",
-						"xa-xao-macro-prelude-srcs",
-						"--aln-file-arg",
-						allTmp,
-						"--format-program",
-						"--out",
-						preTmp,
-					},
-					"",
-				)
-				rc := alHead(res)
-				sysUnlink(allTmp)
-				if (!(rc == 0)) {
-					sysUnlink(preTmp)
-					return alValues(nil, nil, bytesConcat(
-						[]any{
-							"Compiler failed extracting manifest macro prelude (rc=",
-							alStr(rc),
-							"):\nstdout: ",
-							xalTailStr(alHead(alTail(res)), 800),
-							"\nstderr: ",
-							xalTailStr(nth(2, res), 800),
-						},
-					))
-				} else {
-					st := sysStat(preTmp)
-					if ((st == nil) || (alHead(st) < 0)) {
-						sysUnlink(preTmp)
-						return alValues(nil, nil, "Compiler produced no macro prelude output")
+				rd := func() any {
+					if (alHead(st) == 0) {
+						return []any{alSym("ok"), ""}
 					} else {
-						rd := func() any {
-							if (alHead(st) == 0) {
-								return []any{alSym("ok"), ""}
-							} else {
-								return xaTry(
-									func() any {
-										return readFile(preTmp)
-									},
-								)
-							}
-						}()
-						sysUnlink(preTmp)
-						if (!(alEq(alAt(rd, 0), alSym("ok")))) {
-							return alValues(nil, nil, alCat("Failed reading macro prelude output: ", alAt(rd, 1)))
-						} else {
-							preTxt := alAt(rd, 1)
-							if (alLen(preTxt) == 0) {
-								return alValues(userPaths, fstats, nil)
-							} else {
-								preSha := xalSha256MultiHex([]any{compKey, "xmac2", preTxt})
-								prePath := xalPathJoin(cacheDir, alCat("xmp_", preSha, ".xmp"))
-								existingPre := xalReadAuthentic(secret, prePath)
-								preRes := func() any {
-									if ((!(existingPre == nil)) && alEqual(existingPre, preTxt)) {
-										return []any{alSym("ok"), true}
-									} else {
-										return xaTry(
-											func() any {
-												return xalAtomicWriteAuthTs(secret, preTxt, prePath, 420, "xmp", ts)
-											},
-										)
-									}
-								}()
-								if (!(alEq(alAt(preRes, 0), alSym("ok")))) {
-									xalCleanupAtomicTmps(prePath, "xmp", ts)
-									return alValues(nil, nil, alCat("Failed writing macro prelude cache: ", prePath, " (", alAt(preRes, 1), ")"))
-								} else if (!(alTruthy(alAt(preRes, 1)))) {
-									return alValues(nil, nil, alCat("Failed writing macro prelude cache: ", prePath))
-								} else {
-									pmset := xalPreludeMacroNames(preTxt)
-									jobs, entries := xalXmeCollectLoop(
+						return xaTry(
+							func() any {
+								return readFile(preTmp)
+							},
+						)
+					}
+				}()
+				sysUnlink(preTmp)
+				if (!(alEq(alAt(rd, 0), alSym("ok")))) {
+					return nil, alCat("Failed reading macro prelude output: ", alAt(rd, 1))
+				} else {
+					return alAt(rd, 1), nil
+				}
+			}
+		}
+	}
+}
+
+// Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
+// !caps: (!io !fs !exec !actors !try)
+func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVecList, srcShas XalStrList, srcs XalStrList, compKey string, cacheDir string, compilerBin string, secret string, nw int64, ts string) (any, any, any) {
+	if (alLen(preTxt) == 0) {
+		return userPaths, fstats, nil
+	} else {
+		preSha := xalSha256MultiHex([]any{compKey, "xmac2", preTxt})
+		prePath := xalPathJoin(cacheDir, alCat("xmp_", preSha, ".xmp"))
+		existingPre := xalReadAuthentic(secret, prePath)
+		preRes := func() any {
+			if ((!(existingPre == nil)) && alEqual(existingPre, preTxt)) {
+				return []any{alSym("ok"), true}
+			} else {
+				return xaTry(
+					func() any {
+						return xalAtomicWriteAuthTs(secret, preTxt, prePath, 420, "xmp", ts)
+					},
+				)
+			}
+		}()
+		if (!(alEq(alAt(preRes, 0), alSym("ok")))) {
+			xalCleanupAtomicTmps(prePath, "xmp", ts)
+			return nil, nil, alCat("Failed writing macro prelude cache: ", prePath, " (", alAt(preRes, 1), ")")
+		} else if (!(alTruthy(alAt(preRes, 1)))) {
+			return nil, nil, alCat("Failed writing macro prelude cache: ", prePath)
+		} else {
+			pmset := xalPreludeMacroNames(preTxt)
+			jobs, entries := xalXmeCollectLoop(
 	fstats,
 	srcShas,
 	srcs,
@@ -12003,21 +12056,80 @@ func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey stri
 	nil,
 	nil,
 )
-									jerr := xalRunCompileJobs(jobs, nw)
-									if alTruthy(jerr) {
-										return alValues(nil, nil, jerr)
-									} else {
-										effPaths, effFstats, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil)
-										if alTruthy(lerr) {
-											return alValues(nil, nil, lerr)
-										} else {
-											return alValues(effPaths, effFstats, nil)
-										}
-									}
-								}
-							}
-						}
+			jerr := xalRunCompileJobs(jobs, nw)
+			if alTruthy(jerr) {
+				return nil, nil, jerr
+			} else {
+				effPaths, effFstats, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil)
+				if alTruthy(lerr) {
+					return nil, nil, lerr
+				} else {
+					return effPaths, effFstats, nil
+				}
+			}
+		}
+	}
+}
+
+// When any manifest file has a defmacro, extract (or reuse the memoized) shared macro prelude (.xmp) and expand only
+// affected units in parallel (.xme).
+// !caps: (!io !fs !exec !actors !try)
+func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey string, cacheDir string, compilerBin string, secret string, nw int64) any {
+	hasMac, herr := xalAnyHasDefmacroLoop(fstats)
+	if alTruthy(herr) {
+		return alValues(nil, nil, herr)
+	} else if (hasMac == nil) {
+		return alValues(userPaths, fstats, nil)
+	} else {
+		srcShas, srcs, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil)
+		if alTruthy(cerr) {
+			return alValues(nil, nil, cerr)
+		} else {
+			ts := alStr(sysTimeNs())
+			memoPath := xalPreludeMemoPath(cacheDir, compKey, srcShas)
+			memo := xalReadAuthentic(secret, memoPath)
+			if (!(memo == nil)) {
+				return xalMacroFstatsFromPrelude(
+					memo,
+					userPaths,
+					fstats,
+					srcShas,
+					srcs,
+					compKey,
+					cacheDir,
+					compilerBin,
+					secret,
+					nw,
+					ts,
+				)
+			} else {
+				preTxt, perr := xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts)
+				if alTruthy(perr) {
+					return alValues(nil, nil, perr)
+				} else {
+					mw := xaTry(
+						func() any {
+							return xalAtomicWriteAuthTs(secret, preTxt, memoPath, 420, "xmq", ts)
+						},
+					)
+					if (alEq(alAt(mw, 0), alSym("ok")) && alTruthy(alAt(mw, 1))) {
+						_ = nil
+					} else {
+						xalCleanupAtomicTmps(memoPath, "xmq", ts)
 					}
+					return xalMacroFstatsFromPrelude(
+						preTxt,
+						userPaths,
+						fstats,
+						srcShas,
+						srcs,
+						compKey,
+						cacheDir,
+						compilerBin,
+						secret,
+						nw,
+						ts,
+					)
 				}
 			}
 		}
@@ -12365,7 +12477,7 @@ func xalCacheReapNeeds(dir any) (any, any) {
 // POSIX shell snippet verifying every direct child of $directory is a regular, user-owned, non-group/world-writable, nlink==1 file
 // using one batched stat call (<=200 entries) with automatic /usr/bin/find fallback for large directories or concurrent races.
 func xalCheckCacheEntriesScript() any {
-	return alCat("_ce_find() { bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 ", "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; ", "set --; _cnt=0; _over=0; ", "for _e in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_cnt=$((_cnt+1)); if [ \"$_cnt\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then _ce_find; ", "elif [ $# -gt 0 ]; then ", "if _cs=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null); then ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "while [ -n \"$_cs\" ]; do ", "_ln=${_cs%%\"$_nl\"*}; case \"$_cs\" in *\"$_nl\"*) _cs=${_cs#*\"$_nl\"} ;; *) _cs= ;; esac; ", "_eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; ", "done; else _ce_find; fi; fi; ")
+	return alCat("_ce_find() { bad=$(/usr/bin/find \"$directory\" -ignore_readdir_race -mindepth 1 -maxdepth 1 ", "\\( ! -type f -o ! -uid \"$me\" -o -perm /022 -o -links +1 \\) -print -quit); [ -z \"$bad\" ]; }; ", "set --; _cnt=0; _over=0; ", "for _e in \"$directory\"/* \"$directory\"/.[!.]* \"$directory\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_cnt=$((_cnt+1)); if [ \"$_cnt\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then _ce_find; ", "elif [ $# -gt 0 ]; then ", "if _cs=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null); then ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "set -f; IFS=$_nl; for _ln in $_cs; do ", "_eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 1; ", "done; unset IFS; set +f; else _ce_find; fi; fi; ")
 }
 
 // Tail-recursively scan a string for disallowed ASCII control bytes (NUL..US or DEL).
@@ -12404,17 +12516,18 @@ func xalHasDotSegP(segs any) any {
 	}
 }
 
-// Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK).
-// !caps: !fs-ro
+// Check via sys-lstat whether a path entry itself is a symbolic link (S_IFLNK); an entry that cannot be probed
+// (EACCES, ENOTDIR, ELOOP) counts as one, so prefix walks over user-supplied cache paths fail closed.
+// !caps: (!fs-ro !try)
 func xalLstatSymlinkP(p any) any {
-	st := sysLstat(p)
-	return ((!(st == nil)) && ((nth(2, st) & 61440) == 40960))
+	st := xalLstatOrErr(p)
+	return (alEq(st, alSym("err")) || ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)))
 }
 
 // Check via sys-stat whether a path exists and resolves to a directory.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalDirP(p any) any {
-	st := sysStat(p)
+	st := xalStatQuiet(p)
 	return ((!(st == nil)) && (!(nth(3, st) == nil)))
 }
 
@@ -12489,15 +12602,16 @@ func xalCurrentDir() any {
 	}
 }
 
-// Iteratively resolve path segments via sys-lstat and sys-readlink up to 40 symlink hops (matching readlink -f).
-// !caps: !fs-ro
+// Iteratively resolve path segments via sys-lstat and sys-readlink up to 40 symlink hops (matching readlink -f);
+// a component that cannot be probed resolves to nil like a missing one.
+// !caps: (!fs-ro !try)
 func xalRealpathFLoop(cur any, segs any, hops any, wantDir any) any {
 	if (hops > 40) {
 		return nil
 	} else if (segs == nil) {
 		if (alTruthy(wantDir) &&
 			alTruthy(func() any {
-				st := sysLstat(cur)
+				st := xalLstatQuiet(cur)
 				return ((st == nil) || (nth(3, st) == nil))
 			}())) {
 			return nil
@@ -12510,7 +12624,7 @@ func xalRealpathFLoop(cur any, segs any, hops any, wantDir any) any {
 		if (alEqual(seg, "") || alEqual(seg, ".")) {
 			return xalRealpathFLoop(cur, rem, hops, wantDir)
 		} else if alEqual(seg, "..") {
-			cst := sysLstat(cur)
+			cst := xalLstatQuiet(cur)
 			if ((cst == nil) || (nth(3, cst) == nil)) {
 				return nil
 			} else {
@@ -12518,9 +12632,9 @@ func xalRealpathFLoop(cur any, segs any, hops any, wantDir any) any {
 			}
 		} else {
 			next := func() any { if alEqual(cur, "/") { return alCat("/", seg) }; return alCat(cur, "/", seg) }()
-			st := sysLstat(next)
+			st := xalLstatQuiet(next)
 			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
-				tgt := sysReadlink(next)
+				tgt := xalReadlinkQuiet(next)
 				if ((tgt == nil) || (alLen(tgt) == 0) || alTruthy(xalHasBadCtrlP(tgt))) {
 					return nil
 				} else {
@@ -12596,7 +12710,7 @@ func xalLogicalCwd() any {
 }
 
 // Incrementally walk an absolute path's segments with a normalized prefix stack, lstat-checking every pushed component before any '..' can pop it.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalWalkAbsSymlinkStack(segs any, stk any) any {
 	if (segs == nil) {
 		return nil
@@ -12619,7 +12733,7 @@ func xalWalkAbsSymlinkStack(segs any, stk any) any {
 }
 
 // Check every incrementally-pushed prefix of an absolute path so ghost/../sym/.. traversal cannot bypass symlink checks.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalCheckAbsSymlinkHit(absPath any) any {
 	return xalWalkAbsSymlinkStack(xalSplitSegs(absPath), nil)
 }
@@ -12656,12 +12770,12 @@ func xalPrepareCacheDir(path any) any {
 		return nil
 	} else {
 		cpath := xalStripTrailSlashes(path)
-		lst := sysLstat(cpath)
-		if (alTruthy(lst) && ((nth(2, lst) & 61440) == 40960)) {
+		lst := xalLstatOrErr(cpath)
+		if (alEq(lst, alSym("err")) || (alTruthy(lst) && ((nth(2, lst) & 61440) == 40960))) {
 			return nil
 		} else {
 			needTmp, needOld := func() any { if (alTruthy(lst) && alTruthy(nth(3, lst))) { return xalCacheReapNeeds(cpath) }; return alValues(nil, nil) }()
-			check := alCat("set -eu; umask 077; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); chk_pfx \"$directory\"; ", xalShMeScript(), xalCheckAncestorsScript(), "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; ", "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; ", xalCheckCacheEntriesScript(), func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "printf %s \"$directory\"")
+			check := alCat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(/usr/bin/realpath -m -- \"$1\"); chk_pfx \"$directory\"; ", xalShMeScript(), xalCheckAncestorsScript(), "[ -d \"$directory\" ] || /usr/bin/mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; ", "_ds=$(/usr/bin/stat -c '%u %a' -- \"$directory\"); set -- $_ds; [ \"$1\" = \"$me\" ]; [ \"$2\" = 700 ]; ", xalCheckCacheEntriesScript(), func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "printf %s \"$directory\"")
 			res := sysExec([]any{"/bin/sh", "-c", check, "_", cpath}, "")
 			if (alHead(res) == 0) {
 				return alHead(alTail(res))
@@ -12723,8 +12837,9 @@ func xalAbsParent(cur any) any {
 	}
 }
 
-// Walk canonical path segments via sys-lstat and sys-readlink (up to 40 symlink hops), matching realpath -m.
-// !caps: !fs-ro
+// Walk canonical path segments via sys-lstat and sys-readlink (up to 40 symlink hops), matching realpath -m; a
+// component that cannot be probed (EACCES, ENOTDIR, ELOOP) yields nil, so callers take the /bin/sh fallback.
+// !caps: (!fs-ro !try)
 func xalRealpathMLoop(cur any, segs any, hops any) any {
 	if (hops > 40) {
 		return nil
@@ -12739,9 +12854,11 @@ func xalRealpathMLoop(cur any, segs any, hops any) any {
 			return xalRealpathMLoop(xalAbsParent(cur), rem, hops)
 		} else {
 			nextP := func() any { if alEqual(cur, "/") { return alCat("/", seg) }; return alCat(cur, "/", seg) }()
-			st := sysLstat(nextP)
-			if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
-				target := sysReadlink(nextP)
+			st := xalLstatOrErr(nextP)
+			if alEq(st, alSym("err")) {
+				return nil
+			} else if ((!(st == nil)) && ((nth(2, st) & 61440) == 40960)) {
+				target := xalReadlinkQuiet(nextP)
 				if ((target == nil) || (alLen(target) == 0) || alTruthy(xalHasNulP(target, 0, alLen(target)))) {
 					return nil
 				} else {
@@ -12755,8 +12872,9 @@ func xalRealpathMLoop(cur any, segs any, hops any) any {
 	}
 }
 
-// Canonicalize path using native syscalls without forking (matching realpath -m), returning nil on symlink loop or NUL.
-// !caps: !fs-ro
+// Canonicalize path using native syscalls without forking (matching realpath -m), returning nil on symlink loop, NUL,
+// an unreadable working directory, or a component that cannot be probed.
+// !caps: (!fs-ro !try)
 func xalRealpathMissing(path any) any {
 	if ((path == nil) || (alLen(path) == 0) || alTruthy(xalHasNulP(path, 0, alLen(path)))) {
 		return nil
@@ -12765,7 +12883,7 @@ func xalRealpathMissing(path any) any {
 			if (alAt(path, 0) == 47) {
 				return path
 			} else {
-				cwd := sysGetcwd()
+				cwd := xalCurrentDir()
 				if ((cwd == nil) || (alLen(cwd) == 0)) {
 					return nil
 				} else if alEqual(cwd, "/") {
@@ -12784,7 +12902,7 @@ func xalRealpathMissing(path any) any {
 }
 
 // Natively compute (values out_r out_p out_d) matching xal-sh-resolve-out-script without forking.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalResolveOutNative(out any) (any, any, any) {
 	if ((out == nil) || (alLen(out) == 0)) {
 		return nil, nil, nil
@@ -12984,14 +13102,14 @@ func xalOutputCacheAliasSh(output any, cacheDir any, keyPath any, planPath any, 
 }
 
 // Check whether a single target path aliases output natively (returns 'yes, 'no, or 'fallback for hardlink/symlink-loop).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalNativeSameP(outR any, outD any, outSt any, target any) any {
 	tr := xalRealpathMissing(target)
 	if (tr == nil) {
 		return alSym("fallback")
 	} else if (alEqual(outR, tr) || alEqual(outD, tr)) {
 		return alSym("yes")
-	} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, sysStat(target)))) {
+	} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, xalStatQuiet(target)))) {
 		return alSym("fallback")
 	} else {
 		return alSym("no")
@@ -12999,7 +13117,7 @@ func xalNativeSameP(outR any, outD any, outSt any, target any) any {
 }
 
 // Check whether a directory target aliases or encloses output natively (returns (values 'yes|'no|'fallback canon-dir)).
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalNativeInDirP(outR any, outP any, outD any, outSt any, dir any) any {
 	dr := xalRealpathMissing(dir)
 	if (dr == nil) {
@@ -13008,7 +13126,7 @@ func xalNativeInDirP(outR any, outP any, outD any, outSt any, dir any) any {
 		alTruthy(xalInDirP(outD, dr)) ||
 		alTruthy(xalInDirP(outP, dr))) {
 		return alValues(alSym("yes"), dr)
-	} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, sysStat(dir)))) {
+	} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, xalStatQuiet(dir)))) {
 		return alValues(alSym("fallback"), dr)
 	} else {
 		return alValues(alSym("no"), dr)
@@ -13041,7 +13159,7 @@ func xalOutputCacheAlias(output any, cacheDir any, keyPath any, planPath any, st
 		if (kf == nil) {
 			return xalOutputCacheAliasSh(output, cacheDir, keyPath, planPath, stagingDir)
 		} else {
-			outSt := sysStat(output)
+			outSt := xalStatQuiet(output)
 			kres := func() any { if (alLen(kf) > 0) { return xalNativeSameP(outR, outD, outSt, kf) }; return alSym("no") }()
 			if alEq(kres, alSym("yes")) {
 				return alValues(xalFormatCacheAlias(alCat("key:", kf)), nil)
@@ -13097,7 +13215,7 @@ func xalOutputInputAliasLoop(output string, inputs XalStrList, batchSize int64) 
 }
 
 // Scan input paths natively against resolved output path, collecting only hardlink stat-collision candidates for shell -ef verification.
-// !caps: !fs-ro
+// !caps: (!fs-ro !try)
 func xalOutputInputAliasNativeLoop(inputs any, outR any, outD any, outSt any, needEf any) (any, any, any) {
 	if (inputs == nil) {
 		return nil, reverse(needEf), nil
@@ -13108,7 +13226,7 @@ func xalOutputInputAliasNativeLoop(inputs any, outR any, outD any, outSt any, ne
 			return nil, inputs, true
 		} else if (alEqual(outR, inR) || alEqual(outD, inR)) {
 			return inp, nil, nil
-		} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, sysStat(inp)))) {
+		} else if (alTruthy(outSt) && alTruthy(xalStatMayBeEfP(outSt, xalStatQuiet(inp)))) {
 			return xalOutputInputAliasNativeLoop(alTail(inputs), outR, outD, outSt, alCons(inp, needEf))
 		} else {
 			return xalOutputInputAliasNativeLoop(alTail(inputs), outR, outD, outSt, needEf)
@@ -13117,13 +13235,13 @@ func xalOutputInputAliasNativeLoop(inputs any, outR any, outD any, outSt any, ne
 }
 
 // Verify --out-elf does not alias the compiler binary, manifest, or any manifest source file (zero forks unless hardlink stat match or symlink loop).
-// !caps: (!fs-ro !exec)
+// !caps: (!fs-ro !exec !try)
 func xalOutputInputAlias(output any, inputs any) any {
 	outR, _outP, outD := xalResolveOutNative(output)
 	if (outR == nil) {
 		return xalOutputInputAliasLoop(output, inputs, 16)
 	} else {
-		hit, needEf, fullFb := xalOutputInputAliasNativeLoop(inputs, outR, outD, sysStat(output), nil)
+		hit, needEf, fullFb := xalOutputInputAliasNativeLoop(inputs, outR, outD, xalStatQuiet(output), nil)
 		if alTruthy(hit) {
 			return alValues(hit, nil)
 		} else if alTruthy(fullFb) {
@@ -13159,23 +13277,23 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 	} else {
 		envBuf := xalReadProcEnv()
 		cdirClean := xalStripTrailSlashes(cacheDir)
-		cdirLst := sysLstat(cdirClean)
+		cdirLst := xalLstatOrErr(cdirClean)
 		if (envBuf == nil) {
 			return alSym("fallback"), nil, nil, nil, nil
-		} else if (alTruthy(cdirLst) && ((nth(2, cdirLst) & 61440) == 40960)) {
+		} else if (alEq(cdirLst, alSym("err")) || (alTruthy(cdirLst) && ((nth(2, cdirLst) & 61440) == 40960))) {
 			return alSym("bad-cache"), nil, nil, nil, nil
 		} else {
 			rawKf, _expKf := xalDefaultKeyFromEnv(envBuf)
 			rawKd := func() any { if (alTruthy(rawKf) && (alLen(rawKf) > 1) && (alAt(rawKf, 0) == 47)) { return xalStripTrailSlashes(xalPathDirname(rawKf)) }; return nil }()
 			rawOd := xalPathDirname(outElf)
 			cdirR := func() any { if (alTruthy(cdirLst) && alTruthy(nth(3, cdirLst))) { return xalRealpathMissing(cdirClean) }; return nil }()
-			kdLst := func() any { if alTruthy(rawKd) { return sysLstat(rawKd) }; return nil }()
+			kdLst := func() any { if alTruthy(rawKd) { return xalLstatQuiet(rawKd) }; return nil }()
 			kdSym := alAnd(kdLst, func() any { return ((nth(2, kdLst) & 61440) == 40960) })
 			kdirR := func() any { if (alTruthy(kdLst) && alTruthy(nth(3, kdLst)) && (!alTruthy(kdSym))) { return xalRealpathMissing(rawKd) }; return nil }()
 			kfR := func() any { if alTruthy(kdirR) { return xalPathJoin(kdirR, xalPathBasename(rawKf)) }; return nil }()
-			kfLst := func() any { if alTruthy(kfR) { return sysLstat(kfR) }; return nil }()
+			kfLst := func() any { if alTruthy(kfR) { return xalLstatQuiet(kfR) }; return nil }()
 			odR := xalRealpathMissing(rawOd)
-			odSt := func() any { if alTruthy(odR) { return sysStat(odR) }; return nil }()
+			odSt := func() any { if alTruthy(odR) { return xalStatQuiet(odR) }; return nil }()
 			if alTruthy(kdSym) {
 				return alSym("bad-key"), nil, nil, nil, nil
 			} else if ((cdirR == nil) ||
@@ -13189,7 +13307,7 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 				return alSym("fallback"), nil, nil, nil, nil
 			} else {
 				needTmp, needOld := xalCacheReapNeeds(cdirR)
-				script := alCat("set -eu; umask 077; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xalShMeScript(), xalPgsafeDefsScript(), "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "next_ln() { _ln=${_st%%\"$_nl\"*}; case \"$_st\" in *\"$_nl\"*) _st=${_st#*\"$_nl\"} ;; *) _st= ;; esac; }; ", "chk_anc() { next_ln; _u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "[ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "next_ln; _cu=${_ln%% *}; _r=${_ln#* }; _ca=${_r%% *}; _r=${_r#* }; _ch=${_r%% *}; _cf=${_r#* }; ", "[ \"$_cf\" = directory ] && [ \"$_cu\" = \"$me\" ] && [ \"$_ca\" = 700 ] || exit 11; ", "next_ln; _ku=${_ln%% *}; _r=${_ln#* }; _ka=${_r%% *}; _r=${_r#* }; _kh=${_r%% *}; _kf=${_r#* }; ", "[ \"$_kf\" = directory ] && [ \"$_ku\" = \"$me\" ] && [ $((0$_ka & 022)) -eq 0 ] || exit 12; ", "next_ln; _fu=${_ln%% *}; _r=${_ln#* }; _fa=${_r%% *}; _r=${_r#* }; _fh=${_r%% *}; _ff=${_r#* }; ", "[ \"$_fu\" = \"$me\" ] && [ $((0$_fa & 077)) -eq 0 ] && [ \"$_fh\" = 1 ] && { [ \"$_ff\" = 'regular file' ] || [ \"$_ff\" = 'regular empty file' ]; } || exit 12; ", "next_ln; _ou=${_ln%% *}; _r=${_ln#* }; _oa=${_r%% *}; _r=${_r#* }; _oh=${_r%% *}; _of=${_r#* }; ", "[ \"$_of\" = directory ] || exit 13; ", "shift 4; ", "_i=0; while [ \"$_i\" -lt \"$_n_c\" ]; do chk_anc \"$1\" 11; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_k\" ]; do chk_anc \"$1\" 12; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_o\" ]; do chk_anc \"$1\" 13; shift; _i=$((_i+1)); done; ", "_i=0; while [ \"$_i\" -lt \"$_n_e\" ]; do ", "next_ln; _eu=${_ln%% *}; _r=${_ln#* }; _ea=${_r%% *}; _r=${_r#* }; _eh=${_r%% *}; _ef=${_r#* }; ", "[ \"$_eu\" = \"$me\" ] && [ $((0$_ea & 022)) -eq 0 ] && [ \"$_eh\" = 1 ] && ", "{ [ \"$_ef\" = 'regular file' ] || [ \"$_ef\" = 'regular empty file' ]; } || exit 11; ", "shift; _i=$((_i+1)); done; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
+				script := alCat("set -eu; umask 077; LC_ALL=C; export LC_ALL; ", "rc=$1; cdir=$2; rkd=$3; kdir=$4; kf=$5; odir=$6; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", xalShMeScript(), xalPgsafeDefsScript(), "chk_pfx \"$rc\" && chk_pfx \"$cdir\" || exit 11; ", "[ ! -L \"$rc\" ] && [ -d \"$cdir\" ] && [ ! -L \"$cdir\" ] || exit 11; ", "[ ! -L \"$rkd\" ] && [ -d \"$kdir\" ] && [ ! -L \"$kdir\" ] && [ -f \"$kf\" ] && [ ! -L \"$kf\" ] || exit 12; ", "[ -d \"$odir\" ] && [ ! -L \"$odir\" ] || exit 10; ", "set -- \"$cdir\" \"$kdir\" \"$kf\" \"$odir\"; ", "_n_c=0; _p=$cdir; while :; do set -- \"$@\" \"$_p\"; _n_c=$((_n_c+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_k=0; _p=$kdir; while :; do set -- \"$@\" \"$_p\"; _n_k=$((_n_k+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_o=0; _p=$odir; while :; do set -- \"$@\" \"$_p\"; _n_o=$((_n_o+1)); [ \"$_p\" != / ] || break; _p=${_p%/*}; _p=${_p:-/}; done; ", "_n_e=0; _over=0; ", "for _e in \"$cdir\"/* \"$cdir\"/.[!.]* \"$cdir\"/..?*; do ", "[ -e \"$_e\" ] || [ -L \"$_e\" ] || continue; ", "_n_e=$((_n_e+1)); if [ \"$_n_e\" -gt 200 ]; then _over=1; break; fi; ", "set -- \"$@\" \"$_e\"; done; ", "if [ \"$_over\" -eq 1 ]; then exit 10; fi; ", "_st=$(/usr/bin/stat -c '%u %a %h %F' -- \"$@\" 2>/dev/null) || exit 10; ", "_nl=$(printf '\\n_'); _nl=${_nl%_}; ", "_k=0; _e1=$((4+_n_c)); _e2=$((_e1+_n_k)); _e3=$((_e2+_n_o)); _ou=; _oa=; ", "chk_anc() { [ \"$_f\" = directory ] || exit $2; ", "[ \"$_u\" = \"$me\" ] || [ \"$_u\" = 0 ] || exit $2; ", "[ $((0$_a & 022)) -eq 0 ] || [ $((0$_a & 01000)) -ne 0 ] || pgsafe \"$1\" \"$_a\" || exit $2; }; ", "set -f; IFS=$_nl; for _ln in $_st; do _k=$((_k+1)); [ $# -gt 0 ] || exit 10; ", "_u=${_ln%% *}; _r=${_ln#* }; _a=${_r%% *}; _r=${_r#* }; _h=${_r%% *}; _f=${_r#* }; ", "if [ \"$_k\" -eq 1 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ \"$_a\" = 700 ] || exit 11; ", "elif [ \"$_k\" -eq 2 ]; then [ \"$_f\" = directory ] && [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] || exit 12; ", "elif [ \"$_k\" -eq 3 ]; then [ \"$_u\" = \"$me\" ] && [ $((0$_a & 077)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 12; ", "elif [ \"$_k\" -eq 4 ]; then [ \"$_f\" = directory ] || exit 13; _ou=$_u; _oa=$_a; ", "elif [ \"$_k\" -le \"$_e1\" ]; then chk_anc \"$1\" 11; ", "elif [ \"$_k\" -le \"$_e2\" ]; then chk_anc \"$1\" 12; ", "elif [ \"$_k\" -le \"$_e3\" ]; then chk_anc \"$1\" 13; ", "else [ \"$_u\" = \"$me\" ] && [ $((0$_a & 022)) -eq 0 ] && [ \"$_h\" = 1 ] && ", "{ [ \"$_f\" = 'regular file' ] || [ \"$_f\" = 'regular empty file' ]; } || exit 11; fi; ", "shift; done; unset IFS; set +f; ", "[ \"$_k\" -eq $((_e3+_n_e)) ] && [ $# -eq 0 ] || exit 10; ", "directory=$cdir; ", func() any { if alTruthy(needTmp) { return xalReapStaleTmpsScript() }; return "" }(), func() any { if alTruthy(needOld) { return xalReapOldFormatScript() }; return "" }(), "if [ \"$_ou\" = \"$me\" ] && [ $((0$_oa & 022)) -eq 0 ]; then ", "printf 'P%s' \"$odir\"; ", "else _sd=$(/usr/bin/mktemp -d -- \"$odir/.alien-xao.XXXXXXXX\") || exit 13; printf 'S%s' \"$_sd\"; fi")
 				res := sysExec([]any{"/bin/sh", "-c", script, "_", cdirClean, cdirR, rawKd, kdirR, kfR, odR}, "")
 				rc := alHead(res)
 				out := alHead(alTail(res))
@@ -13219,40 +13337,58 @@ func xalPreflightBuild(cacheDir any, outElf any) (any, any, any, any, any) {
 	}
 }
 
+// Diagnose a --cache-dir that exists but cannot be searched, or that sits below a directory that cannot be searched,
+// returning a clear error string (nil when the directory is accessible or does not exist yet).
+// !caps: (!fs-ro !try)
+func xalCacheDirAccessErr(cacheDir string) any {
+	c := xalStripTrailSlashes(cacheDir)
+	st := xalLstatOrErr(c)
+	if alEq(st, alSym("err")) {
+		return alCat("Cannot access XAO cache directory (permission denied or not a directory): ", cacheDir)
+	} else if (alTruthy(st) && alTruthy(nth(3, st)) && alEq(xalLstatOrErr(xalPathJoin(c, ".")), alSym("err"))) {
+		return alCat("Cannot access XAO cache directory (permission denied): ", cacheDir)
+	} else {
+		return nil
+	}
+}
+
 // Top-level incremental manifest builder: check aliases natively, run single-stat preflight (with fallback), retain compiler bytes in RAM, and run the build pipeline.
 // !caps: (!io !fs !exec !actors !try)
-func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any) (any, any) {
+func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cacheDir any, wbPair any, target any) any {
 	ntgt := xalNormTarget(func() any { if ((target == nil) || alEqual(target, "")) { return "x86_64-linux" }; return target }())
+	cacc := func() any { if ((cacheDir == nil) || alEqual(cacheDir, "")) { return nil }; return xalCacheDirAccessErr(cacheDir) }()
 	if (ntgt == nil) {
-		return nil, alCat("Invalid target (expected x86_64-linux or aarch64-linux): ", target)
+		return alValues(nil, alCat("Invalid target (expected x86_64-linux or aarch64-linux): ", target))
+	} else if alTruthy(cacc) {
+		return alValues(nil, cacc)
 	} else {
 		bytes := xalReadInput(compilerBin)
 		if (bytes == nil) {
-			return nil, alCat("Cannot read native compiler: ", compilerBin)
+			return alValues(nil, alCat("Cannot read native compiler: ", compilerBin))
 		} else {
 			prePlan := xalPathJoin(cacheDir, xalPlanFileNameFor(ntgt))
 			calias, cerr := xalOutputCacheAlias(outElf, cacheDir, nil, prePlan, nil)
 			if alTruthy(cerr) {
-				return nil, cerr
+				return alValues(nil, cerr)
 			} else if alTruthy(calias) {
-				return nil, calias
+				return alValues(nil, calias)
 			} else {
 				upaths, merr := xalReadManifest(manifestPath)
 				ialias, ierr := func() any { if (!alTruthy(merr)) { return xalOutputInputAlias(outElf, alCons(compilerBin, alCons(manifestPath, upaths))) }; return alValues(nil, nil) }()
 				if alTruthy(merr) {
-					return nil, merr
+					return alValues(nil, merr)
 				} else if alTruthy(ierr) {
-					return nil, ierr
+					return alValues(nil, ierr)
 				} else if alTruthy(ialias) {
-					return nil, alCat("XAO output aliases a build input: ", ialias)
+					return alValues(nil, alCat("XAO output aliases a build input: ", ialias))
 				} else {
 					pstat, pdir, kp, sec, sinfo := xalPreflightBuild(cacheDir, outElf)
 					if alEq(pstat, alSym("bad-cache")) {
-						return nil, "XAO cache must be a private, user-owned directory containing regular cache files"
+						return alValues(nil, "XAO cache must be a private, user-owned directory containing regular cache files")
 					} else if alEq(pstat, alSym("bad-key")) {
-						return nil, "Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory)"
+						return alValues(nil, "Cannot establish the private XAO cache authentication key (set ALIEN_XAO_KEY_FILE to a 0600 user-owned file in a private directory)")
 					} else if alEq(pstat, alSym("bad-out")) {
-						return nil, "Cannot stage XAO output under an untrusted or inaccessible directory"
+						return alValues(nil, "Cannot stage XAO output under an untrusted or inaccessible directory")
 					} else if alEq(pstat, alSym("ok")) {
 						key := xalCompilerCacheKey(ntgt, bytes)
 						sdir := func() any { if (alTruthy(sinfo) && alEq(alAt(sinfo, 0), alSym("stage"))) { return alAt(sinfo, 1) }; return nil }()
@@ -13266,11 +13402,11 @@ func xalBuildManifestTarget(manifestPath any, outElf any, compilerBin any, cache
 					} else {
 						privateDir := xalPrepareCacheDir(cacheDir)
 						if (privateDir == nil) {
-							return nil, "XAO cache must be a private, user-owned directory containing regular cache files"
+							return alValues(nil, "XAO cache must be a private, user-owned directory containing regular cache files")
 						} else {
 							secret, keyPath, serr := xalResolveCacheSecretWithPath()
 							if alTruthy(serr) {
-								return nil, serr
+								return alValues(nil, serr)
 							} else {
 								key := xalCompilerCacheKey(ntgt, bytes)
 								return xalBuildManifestPrivate(
@@ -14559,7 +14695,7 @@ func xalStDollarUChecks() any {
 	qc1, ec1 := xalStCapRoundtrip("XAO1 o_dc1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:evil$u 0\nTEXT_DEF xfn:evil$u$u 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT evil$u 17\nEND\n")
 	qc2m, ec2m := xalStCapRoundtrip("XAO1 o_dc2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
 	qc2u, ec2u := xalStCapRoundtrip("XAO1 o_dc2u_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n")
-	qc2c, ec2c := xalStCapRoundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
+	qc2c, ec2c := xalStCapRoundtrip("XAO1 o_dc2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u$u 17\nEND\n")
 	qc2k, ec2k := xalStCapRoundtrip("XAO1 o_dc2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:evil$u\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED evil$u 17\nEND\n")
 	if (alTruthy(eu1) ||
 		alTruthy(eu2m) ||
@@ -14621,13 +14757,15 @@ func xalStCapLinkChecks() any {
 	c2mXao1 := "XAO1 o_c2m_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"
 	c2bXao1 := "XAO1 o_c2b_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 2\nEND\n"
 	c2cXao1 := "XAO1 o_c2c_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 1\nEND\n"
+	c2cnXao1 := "XAO1 o_c2cn_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"
 	c2c2Xao1 := "XAO1 o_c2c2_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED log1 2\nEND\n"
 	c2kXao1 := "XAO1 o_c2k_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED log1 1\nEND\n"
 	c2ckXao1 := "XAO1 o_c2ck_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED log1 1\nEND\n"
 	cselfXao1 := "XAO1 o_cs_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF xfn:log1 0\nTEXT_REL32 3 xclo:log1\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT log1 1\nEFF_ESCAPE 1\nEND\n"
 	cpicXao1 := "XAO1 o_cpic_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF _start 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nPURE_IND_CALL 1\nEND\n"
 	cdyn1Xao1 := "XAO1 o_cd1_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:dyn_fn 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT dyn_fn 256\nEND\n"
-	cdyn2bXao1 := "XAO1 o_cd2b_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED dyn_fn 256\nEND\n"
+	cdyn2bXao1 := "XAO1 o_cd2b_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEND\n"
+	cdyn2tXao1 := "XAO1 o_cd2t_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF _start 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_CHECKED dyn_fn 256\nEND\n"
 	cdynSbXao1 := "XAO1 o_cdsb_\nINIT NONE\nTEXT_LEN 7\nTEXT_HEX 488d0500000000\nTEXT_DEF xfn:dyn_fn 0\nTEXT_REL32 3 xclo:dyn_fn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT dyn_fn 256\nEND\n"
 	cdynU1Xao1 := "XAO1 o_cdu1_\nINIT NONE\nTEXT_LEN 5\nTEXT_HEX e800000000\nTEXT_DEF _start 0\nTEXT_REL32 1 xfn:apply-dyn\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nEFF_ESCAPE 1\nCAP_CHECKED apply-dyn 256\nEND\n"
 	cdynU2Xao1 := "XAO1 o_cdu2_\nINIT NONE\nTEXT_LEN 1\nTEXT_HEX c3\nTEXT_DEF xfn:apply-dyn 0\nGDATA_LEN 0\nGDATA_HEX \nCDATA_LEN 0\nCDATA_HEX \nCAP_EXPORT apply-dyn 256\nEND\n"
@@ -14635,6 +14773,7 @@ func xalStCapLinkChecks() any {
 	q2m, e2m := xalStCapRoundtrip(c2mXao1)
 	q2b, e2b := xalStCapRoundtrip(c2bXao1)
 	q2c, e2c := xalStCapRoundtrip(c2cXao1)
+	q2cn, e2cn := xalStCapRoundtrip(c2cnXao1)
 	q2c2, e2c2 := xalStCapRoundtrip(c2c2Xao1)
 	q2k, e2k := xalStCapRoundtrip(c2kXao1)
 	q2ck, e2ck := xalStCapRoundtrip(c2ckXao1)
@@ -14642,6 +14781,7 @@ func xalStCapLinkChecks() any {
 	qpic, epic := xalStCapRoundtrip(cpicXao1)
 	qd1, ed1 := xalStCapRoundtrip(cdyn1Xao1)
 	qd2b, ed2b := xalStCapRoundtrip(cdyn2bXao1)
+	qd2t, ed2t := xalStCapRoundtrip(cdyn2tXao1)
 	qdsb, edsb := xalStCapRoundtrip(cdynSbXao1)
 	qu1, eu1 := xalStCapRoundtrip(cdynU1Xao1)
 	qu2, eu2 := xalStCapRoundtrip(cdynU2Xao1)
@@ -14649,6 +14789,7 @@ func xalStCapLinkChecks() any {
 		alTruthy(e2m) ||
 		alTruthy(e2b) ||
 		alTruthy(e2c) ||
+		alTruthy(e2cn) ||
 		alTruthy(e2c2) ||
 		alTruthy(e2k) ||
 		alTruthy(e2ck) ||
@@ -14656,56 +14797,87 @@ func xalStCapLinkChecks() any {
 		alTruthy(epic) ||
 		alTruthy(ed1) ||
 		alTruthy(ed2b) ||
+		alTruthy(ed2t) ||
 		alTruthy(edsb) ||
 		alTruthy(eu1) ||
 		alTruthy(eu2)) {
 		return "Self-test failed: XAO1/XAO7 round-trip error in cap test"
 	} else {
-		s1 := xalSerializeXao1(q1)
-		s2ck := xalSerializeXao1(q2ck)
-		spic := xalSerializeXao1(qpic)
-		if ((stringFind(s1, "CAP_EXPORT log1 1\n", 0) < 0) ||
-			(stringFind(s2ck, "CAP_CHECKED log1 1\n", 0) < 0) ||
-			(stringFind(s2ck, "EFF_ESCAPE 1\n", 0) < 0) ||
-			(stringFind(spic, "PURE_IND_CALL 1\n", 0) < 0)) {
-			return "Self-test failed: cap directive missing from XAO1 serialization"
+		return xalStCapLinkVerdicts(
+			q1,
+			q2m,
+			q2b,
+			q2c,
+			q2cn,
+			q2c2,
+			q2k,
+			q2ck,
+			qself,
+			qpic,
+			qd1,
+			qd2b,
+			qd2t,
+			qdsb,
+			qu1,
+			qu2,
+		)
+	}
+}
+
+// Link-rule verdicts for the cap self-test objects: cross-unit references need the exact CAP_CHECKED mask, a closure
+// with neither CAP_CHECKED nor EFF_ESCAPE is an unaccounted escape, and same-unit closures are the compiler's call.
+// !caps: (!fs !exec !actors !try)
+func xalStCapLinkVerdicts(q1 any, q2m any, q2b any, q2c any, q2cn any, q2c2 any, q2k any, q2ck any, qself any, qpic any, qd1 any, qd2b any, qd2t any, qdsb any, qu1 any, qu2 any) any {
+	s1 := xalSerializeXao1(q1)
+	s2ck := xalSerializeXao1(q2ck)
+	spic := xalSerializeXao1(qpic)
+	if ((stringFind(s1, "CAP_EXPORT log1 1\n", 0) < 0) ||
+		(stringFind(s2ck, "CAP_CHECKED log1 1\n", 0) < 0) ||
+		(stringFind(s2ck, "EFF_ESCAPE 1\n", 0) < 0) ||
+		(stringFind(spic, "PURE_IND_CALL 1\n", 0) < 0)) {
+		return "Self-test failed: cap directive missing from XAO1 serialization"
+	} else {
+		_l1, errM := xalLinkXaoObjects([]any{q1, q2m}, "/dev/null", 0, 1)
+		_l2, errB := xalLinkXaoObjects([]any{q1, q2b}, "/dev/null", 0, 1)
+		_l3, errC := xalLinkXaoObjects([]any{q1, q2cn}, "/dev/null", 0, 1)
+		_l4, errC2 := xalLinkXaoObjects([]any{q1, q2c2}, "/dev/null", 0, 1)
+		_l5, errPic := xalLinkXaoObjects([]any{q2ck, qpic}, "/dev/null", 0, 1)
+		_l6, errDynEsc := xalLinkXaoObjects([]any{qd1, qd2b}, "/dev/null", 0, 1)
+		errOk := xalVerifyCapLinks(xalIdxList([]any{q1, q2k}, 0, nil))
+		errCok := xalVerifyCapLinks(xalIdxList([]any{q1, q2ck}, 0, nil))
+		errTok := xalVerifyCapLinks(xalIdxList([]any{q1, q2c}, 0, nil))
+		errSok := xalVerifyCapLinks(xalIdxList([]any{qself}, 0, nil))
+		errDynTok := xalVerifyCapLinks(xalIdxList([]any{qd1, qd2t}, 0, nil))
+		errDynSelf := xalVerifyCapLinks(xalIdxList([]any{qdsb}, 0, nil))
+		errDynOk := xalVerifyCapLinks(xalIdxList([]any{qu1, qu2}, 0, nil))
+		if (!(alEqual(errM, "Link error: cross-unit capability mismatch for log1"))) {
+			return alCat("Self-test failed: missing CAP_CHECKED not caught: ", func() any { if alTruthy(errM) { return errM }; return "nil" }())
+		} else if (!(alEqual(errB, "Link error: cross-unit capability mismatch for log1"))) {
+			return alCat("Self-test failed: mismatched CAP_CHECKED not caught: ", func() any { if alTruthy(errB) { return errB }; return "nil" }())
+		} else if (!(alEqual(errC, "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn"))) {
+			return alCat("Self-test failed: unaccounted cap closure escape not caught: ", func() any { if alTruthy(errC) { return errC }; return "nil" }())
+		} else if (!(alEqual(errC2, "Link error: cross-unit capability mismatch for log1"))) {
+			return alCat("Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: ", func() any { if alTruthy(errC2) { return errC2 }; return "nil" }())
+		} else if (!(alEqual(errPic, "Link error: cannot link pure dynamic closure call with escaping effectful closure"))) {
+			return alCat("Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: ", func() any { if alTruthy(errPic) { return errPic }; return "nil" }())
+		} else if (!(alTruthy(errDynEsc) && (stringFind(errDynEsc, "Link error", 0) >= 0))) {
+			return alCat("Self-test failed: unaccounted !dyn closure escape not caught: ", func() any { if alTruthy(errDynEsc) { return errDynEsc }; return "nil" }())
+		} else if alTruthy(errOk) {
+			return alCat("Self-test failed: valid CAP_CHECKED rejected: ", errOk)
+		} else if alTruthy(errCok) {
+			return alCat("Self-test failed: valid !dyn CAP_CHECKED closure rejected: ", errCok)
+		} else if alTruthy(errTok) {
+			return alCat("Self-test failed: valid typed-effect/spawn closure (exact CAP_CHECKED, no EFF_ESCAPE) rejected: ", errTok)
+		} else if alTruthy(errSok) {
+			return alCat("Self-test failed: valid same-unit !dyn closure rejected: ", errSok)
+		} else if alTruthy(errDynTok) {
+			return alCat("Self-test failed: valid typed-effect !dyn(256) closure rejected: ", errDynTok)
+		} else if alTruthy(errDynSelf) {
+			return alCat("Self-test failed: same-unit closure without EFF_ESCAPE rejected: ", errDynSelf)
+		} else if alTruthy(errDynOk) {
+			return alCat("Self-test failed: valid EFF_ESCAPE + CAP_EXPORT !dyn(256) rejected: ", errDynOk)
 		} else {
-			_l1, errM := xalLinkXaoObjects([]any{q1, q2m}, "/dev/null", 0, 1)
-			_l2, errB := xalLinkXaoObjects([]any{q1, q2b}, "/dev/null", 0, 1)
-			_l3, errC := xalLinkXaoObjects([]any{q1, q2c}, "/dev/null", 0, 1)
-			_l4, errC2 := xalLinkXaoObjects([]any{q1, q2c2}, "/dev/null", 0, 1)
-			_l5, errPic := xalLinkXaoObjects([]any{q2ck, qpic}, "/dev/null", 0, 1)
-			_l6, errDynEsc := xalLinkXaoObjects([]any{qd1, qd2b}, "/dev/null", 0, 1)
-			_l7, errDynSelf := xalLinkXaoObjects([]any{qdsb}, "/dev/null", 0, 1)
-			errOk := xalVerifyCapLinks(xalIdxList([]any{q1, q2k}, 0, nil))
-			errCok := xalVerifyCapLinks(xalIdxList([]any{q1, q2ck}, 0, nil))
-			errSok := xalVerifyCapLinks(xalIdxList([]any{qself}, 0, nil))
-			errDynOk := xalVerifyCapLinks(xalIdxList([]any{qu1, qu2}, 0, nil))
-			if (!(alEqual(errM, "Link error: cross-unit capability mismatch for log1"))) {
-				return alCat("Self-test failed: missing CAP_CHECKED not caught: ", func() any { if alTruthy(errM) { return errM }; return "nil" }())
-			} else if (!(alEqual(errB, "Link error: cross-unit capability mismatch for log1"))) {
-				return alCat("Self-test failed: mismatched CAP_CHECKED not caught: ", func() any { if alTruthy(errB) { return errB }; return "nil" }())
-			} else if (!(alEqual(errC, "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn"))) {
-				return alCat("Self-test failed: cap closure escape without !dyn not caught: ", func() any { if alTruthy(errC) { return errC }; return "nil" }())
-			} else if (!(alEqual(errC2, "Link error: effectful function log1 cannot escape as closure across .xao2 without !dyn"))) {
-				return alCat("Self-test failed: cap closure escape CAP_CHECKED mismatch not caught: ", func() any { if alTruthy(errC2) { return errC2 }; return "nil" }())
-			} else if (!(alEqual(errPic, "Link error: cannot link pure dynamic closure call with escaping effectful closure"))) {
-				return alCat("Self-test failed: EFF_ESCAPE + PURE_IND_CALL not caught: ", func() any { if alTruthy(errPic) { return errPic }; return "nil" }())
-			} else if (!(alTruthy(errDynEsc) && (stringFind(errDynEsc, "Link error", 0) >= 0))) {
-				return alCat("Self-test failed: !dyn closure escape without EFF_ESCAPE not caught: ", func() any { if alTruthy(errDynEsc) { return errDynEsc }; return "nil" }())
-			} else if (!(alTruthy(errDynSelf) && (stringFind(errDynSelf, "Link error", 0) >= 0))) {
-				return alCat("Self-test failed: same-unit !dyn closure escape without EFF_ESCAPE not caught: ", func() any { if alTruthy(errDynSelf) { return errDynSelf }; return "nil" }())
-			} else if alTruthy(errOk) {
-				return alCat("Self-test failed: valid CAP_CHECKED rejected: ", errOk)
-			} else if alTruthy(errCok) {
-				return alCat("Self-test failed: valid !dyn CAP_CHECKED closure rejected: ", errCok)
-			} else if alTruthy(errSok) {
-				return alCat("Self-test failed: valid same-unit !dyn closure rejected: ", errSok)
-			} else if alTruthy(errDynOk) {
-				return alCat("Self-test failed: valid EFF_ESCAPE + CAP_EXPORT !dyn(256) rejected: ", errDynOk)
-			} else {
-				return nil
-			}
+			return nil
 		}
 	}
 }
@@ -16196,6 +16368,54 @@ func xalStCacheAliasChecks(td string) any {
 	}
 }
 
+// Create n regular cache-entry fixtures `e<k>.bin` (mode 0600) in dir.
+// !caps: (!fs !try)
+func xalStMkEntries(dir string, k int64, n int64) any {
+	if (k > n) {
+		return true
+	} else {
+		w := xaTry(
+			func() any {
+				return bytesWriteFile("x", xalPathJoin(dir, alCat("e", alStr(k), ".bin")), 384)
+			},
+		)
+		if alEq(alAt(w, 0), alSym("ok")) {
+			return xalStMkEntries(dir, alWrap((k + 1)), n)
+		} else {
+			return nil
+		}
+	}
+}
+
+// The single-pass cache-entry check (stat lines split once instead of popped one by one) must still vet every entry:
+// a private dir of 150 files passes, and one group-writable or hard-linked entry near the end fails it.
+// !caps: (!fs !exec !try)
+func xalStCacheEntryChecks(td string) any {
+	dir := xalPathJoin(td, "entries")
+	_mk := sysMkdir(dir)
+	_ch := sysExec([]any{"/bin/chmod", "700", dir}, "")
+	ok := xalStMkEntries(dir, 1, 150)
+	e149 := xalPathJoin(dir, "e149.bin")
+	if (!alTruthy(ok)) {
+		return "cache entry self-test: cannot create fixtures"
+	} else if (xalPrepareCacheDir(dir) == nil) {
+		return "cache entry self-test: 150 private entries rejected"
+	} else {
+		_g := sysExec([]any{"/bin/chmod", "660", e149}, "")
+		rGw := xalPrepareCacheDir(dir)
+		_r := sysExec([]any{"/bin/chmod", "600", e149}, "")
+		_l := sysExec([]any{"/bin/ln", "--", e149, xalPathJoin(dir, "zz-hard.bin")}, "")
+		rHl := xalPrepareCacheDir(dir)
+		if (!(rGw == nil)) {
+			return "cache entry self-test: group-writable entry accepted"
+		} else if (!(rHl == nil)) {
+			return "cache entry self-test: hard-linked entry accepted"
+		} else {
+			return nil
+		}
+	}
+}
+
 // Orchestrate all cache identity, directory reaping, refused-dir, and output-aliasing self-tests in a temp directory.
 // !caps: (!io !fs !exec !actors !try)
 func xalStCacheChecks() any {
@@ -16208,7 +16428,8 @@ func xalStCacheChecks() any {
 			return tdErr
 		} else {
 			e2a := xalStCacheDirChecks(td)
-			e2b := func() any { if alTruthy(e2a) { return e2a }; return xalStRefusedDirCheck(td) }()
+			e2c := func() any { if alTruthy(e2a) { return e2a }; return xalStCacheEntryChecks(td) }()
+			e2b := func() any { if alTruthy(e2c) { return e2c }; return xalStRefusedDirCheck(td) }()
 			e2 := func() any { if alTruthy(e2b) { return e2b }; return xalStCacheAliasChecks(td) }()
 			xalRmTempDir(td)
 			return e2

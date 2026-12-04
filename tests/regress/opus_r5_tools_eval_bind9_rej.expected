@@ -1,0 +1,1 @@
+COMPILE-ERROR: air-lower: mv-let/bind exceeds max 8 values

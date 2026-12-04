@@ -146,6 +146,14 @@
                    (xae-clo-flags reqs ens decs ptypes rt))))
     (lambda () desc)))
 
+;; Builds an anonymous `lambda` closure: flags bit 3 (8) marks a typed lambda, whose parameter guards fail with compiled
+;; code's lambda-specific message (a def may itself be named |<lambda>|, so the name cannot tell them apart).
+(def xae-make-lam-clo (params body (lenv xae-lenv) (genv vec) ptypes rt) -> xae-callable
+  (let* ((f0 (xae-clo-flags nil nil nil ptypes rt))
+         (desc (vec 'xae-clo params body lenv genv "<lambda>" nil nil nil ptypes rt
+                    (if (null ptypes) f0 (fxor f0 8)))))
+    (lambda () desc)))
+
 ;; Builds an interpreted closure with requires, ensures, and decreases contracts (no runtime type guards).
 (def xae-make-clo-cd (params body (lenv xae-lenv) (genv vec) name reqs ens decs) -> xae-callable
   (xae-make-clo-t params body lenv genv name reqs ens decs nil nil))
@@ -1792,7 +1800,9 @@
                     (has-rt (not (fx= (fxand flags 4) 0)))
                     (call-lenv (xae-bind-params-fast params arg-vals clenv cname)))
                (if (not (fx= (fxand flags 2) 0))
-                 (xae-check-ptypes ptypes arg-vals (xae-genv-structs use-genv) cname)
+                 (if (fx= (fxand flags 8) 0)
+                   (xae-check-ptypes ptypes arg-vals (xae-genv-structs use-genv) cname)
+                   (xae-check-lam-ptypes params ptypes arg-vals (xae-genv-structs use-genv)))
                  nil)
                (if (and (or (null chk-ctr) (fx= (fxand flags 1) 0)) same-env)
                  (if has-rt
@@ -2929,6 +2939,7 @@
                    (if (and (pairp (cdr after)) (pairp (cddr after)))
                      (progn
                        (xae-validate-type-nobang (cadr after) smap tpset effset)
+                       (xae-check-ret-values-arity (cadr after) smap tpset)
                        (xae-validate-exprs-types (cddr after) smap tpset effset))
                      (xae-raise "lambda -> requires return type and body"))
                    (xae-validate-exprs-types after smap tpset effset)))
@@ -2937,8 +2948,16 @@
              (if (pairp args)
                (progn
                  (xae-parse-lambda-bind-params (car args) hn smap tpset effset)
+                 (if (fx> (xae-proper-list-len-loop (car args) 0) 8)
+                   (xae-raise "air-lower: mv-let/bind exceeds max 8 values")
+                   t)
                  (xae-validate-exprs-types (cdr args) smap tpset effset))
                t))
+            ;; Compiled code supports at most 8 values (rejected at compile time, even in unused code)
+            ((equal hn "values")
+             (if (fx> (xae-proper-list-len-loop args 0) 8)
+               (xae-raise "values: more than 8 return values not supported")
+               (xae-validate-exprs-types args smap tpset effset)))
             ((equal hn "case")
              (if (pairp args)
                (progn
@@ -3453,13 +3472,14 @@
            (t (xae-type-ok-p in-s v smap))))))
     (t t)))
 
-;; Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors.
+;; Checks all typed call arguments against parameter descriptors, raising compiler-parity overflow or type errors (only a
+;; plain i64 parameter reports the i64-specific message; a nullable (? i64) one fails with "Runtime type error" like compiled code).
 (def xae-check-ptypes (pts vals smap cname)
   (cond
     ((or (null pts) (null vals)) t)
     ((xae-type-ok-p (car pts) (car vals) smap)
      (xae-check-ptypes (cdr pts) (cdr vals) smap cname))
-    ((or (equal (car pts) 1) (equal (car pts) "opt:i64"))
+    ((equal (car pts) 1)
      (if (and (numberp (car vals)) (not (f64p (car vals))))
        (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
        (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
@@ -3468,6 +3488,28 @@
        (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
        (xae-raise (cat "Type error: expected i64, got " (xae-type-name (car vals))))))
     (t (xae-raise "Runtime type error"))))
+
+;; Checks a typed lambda's arguments: any failure raises compiled code's newline-free
+;; "Type error: lambda parameter <name> failed runtime type check".
+(def xae-check-lam-ptypes (names pts vals smap)
+  (cond
+    ((or (null pts) (null vals) (not (pairp names))) t)
+    ((xae-type-ok-p (car pts) (car vals) smap)
+     (xae-check-lam-ptypes (cdr names) (cdr pts) (cdr vals) smap))
+    (t (xae-raise-nonl (cat "Type error: lambda parameter " (str (car names)) " failed runtime type check")))))
+
+;; Compiled lambdas support at most 8 return values: reject a lambda's `-> (values ...)` return type (after alias expansion)
+;; with more slots at load time like the compiler, also in code that never runs (a def's declared type is not limited).
+(def xae-check-ret-values-arity (typ smap tpset)
+  (let ((x (xae-expand-type typ smap tpset (map) (map))))
+    (if (and (xae-values-type-p x) (fx> (xae-proper-list-len-loop (cdr x) 0) 8))
+      (xae-raise "values: more than 8 return values not supported")
+      t)))
+
+;; Recognizes a typed lambda's return marker (lamrt . pt), or (lamrt1 . pt) for a one-slot -> (values T): compiled lambdas
+;; report their own return-guard failures ("lambda return failed", resp. "lambda return slot 0 failed").
+(def xae-lamrt-p (pt) -> bool
+  (and (pairp pt) (or (eq (car pt) 'lamrt) (eq (car pt) 'lamrt1))))
 
 ;; Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs.
 (def xae-mv-pt-p (pt) -> bool
@@ -3481,30 +3523,43 @@
           (rest (if (pairp mvals) (cdr mvals) nil)))
       (if (xae-type-ok-p (car pts) v smap)
         (xae-check-mv-slots (cdr pts) rest (fx+ idx 1) smap)
-        (xae-raise (cat "Type error: lambda return slot " (str idx) " failed runtime type check"))))))
+        (xae-raise-nonl (cat "Type error: lambda return slot " (str idx) " failed runtime type check"))))))
 
 ;; Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a single-value marker.
 (def xae-check-rets (pend v smap cname)
   (if (null pend)
     v
     (let ((pt (car pend)))
-      (if (xae-mv-pt-p pt)
-        (let ((mvals (if (xae-mvp v) (cdr v) (list v))))
-          (xae-check-mv-slots (cdr pt) mvals 0 smap)
-          (xae-check-rets (cdr pend) v smap cname))
-        (let ((sv (xae-single v)))
-          (cond
-            ((xae-type-ok-p pt sv smap)
-             (xae-check-rets (cdr pend) sv smap cname))
-            ((or (equal pt 1) (equal pt "opt:i64"))
-             (if (and (numberp sv) (not (f64p sv)))
-               (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
-               (xae-raise (cat "Type error: expected i64, got " (xae-type-name sv)))))
-            ((equal pt "i64raw")
-             (if (and (numberp sv) (not (f64p sv)))
-               (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
-               (xae-raise (cat "Type error: expected i64, got " (xae-type-name sv)))))
-            (t (xae-raise "Runtime type error"))))))))
+      (cond
+        ((xae-lamrt-p pt)
+         (let ((ipt (cdr pt)))
+           (if (xae-mv-pt-p ipt)
+             (let ((mvals (if (xae-mvp v) (cdr v) (list v))))
+               (xae-check-mv-slots (cdr ipt) mvals 0 smap)
+               (xae-check-rets (cdr pend) v smap cname))
+             (let ((sv (xae-single v)))
+               (cond
+                 ((xae-type-ok-p ipt sv smap) (xae-check-rets (cdr pend) sv smap cname))
+                 ((eq (car pt) 'lamrt1) (xae-raise-nonl "Type error: lambda return slot 0 failed runtime type check"))
+                 (t (xae-raise-nonl "Type error: lambda return failed runtime type check")))))))
+        ((xae-mv-pt-p pt)
+         (let ((mvals (if (xae-mvp v) (cdr v) (list v))))
+           (xae-check-mv-slots (cdr pt) mvals 0 smap)
+           (xae-check-rets (cdr pend) v smap cname)))
+        (t
+         (let ((sv (xae-single v)))
+           (cond
+             ((xae-type-ok-p pt sv smap)
+              (xae-check-rets (cdr pend) sv smap cname))
+             ((or (equal pt 1) (equal pt "opt:i64"))
+              (if (and (numberp sv) (not (f64p sv)))
+                (xae-raise "i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)")
+                (xae-raise (cat "Type error: expected i64, got " (xae-type-name sv)))))
+             ((equal pt "i64raw")
+              (if (and (numberp sv) (not (f64p sv)))
+                (xae-raise "i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)")
+                (xae-raise (cat "Type error: expected i64, got " (xae-type-name sv)))))
+             (t (xae-raise "Runtime type error")))))))))
 
 ;; Identifies type descriptors (nil, any/0, bool) that impose no runtime representation check.
 (def xae-pt-trivial-p (pt) -> bool
@@ -4385,10 +4440,18 @@
                           (xae-raise "lambda -> requires return type and body"))
                         nil))
               (_rchk (if has-ret (xae-validate-type-nobang rawret smap tpset effset) t))
+              (_mvchk (if has-ret (xae-check-ret-values-arity rawret smap tpset) t))
               (body (if has-ret (cddr after) after))
               (ptypes (xae-opt-pts (xae-params-ptypes (car args) tpset smap)))
-              (rt (if has-ret (xae-lam-ret-marker rawret tpset smap) nil)))
-         (values (xae-make-clo-t params body lenv genv "<lambda>" nil nil nil ptypes rt) genv))))
+              (rt0 (if has-ret (xae-lam-ret-marker rawret tpset smap) nil))
+              (xret (if has-ret (xae-expand-type rawret smap tpset (map) (map)) nil))
+              (slot1 (and (xae-values-type-p xret) (pairp (cdr xret)) (null (cddr xret))))
+              (rt (cond
+                    ((null rt0) rt0)
+                    (slot1 (cons 'lamrt1 rt0))
+                    ((equal rt0 "any") rt0)
+                    (t (cons 'lamrt rt0)))))
+         (values (xae-make-lam-clo params body lenv genv ptypes rt) genv))))
     (let*
      (if (or (not (pairp args)) (not (pairp (cdr args))))
        (xae-raise "let* requires bindings and body")
@@ -14720,11 +14783,11 @@
       (xae-make-env))
     (xae-assert-err-msg "t7-typed-lambda-param-guard"
       "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))"
-      "Type error: expected i64"
+      "Type error: lambda parameter x failed runtime type check"
       (xae-make-env))
     (xae-assert-err-msg "t7-typed-lambda-ret-guard"
       "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))"
-      "Type error: expected i64"
+      "Type error: lambda return failed runtime type check"
       (xae-make-env))
     (xae-assert-err "t7-typed-lambda-tuple-guard"
       "(let ((f (lambda ((t (tuple i64 str))) (vec-ref t 0)))) (f #(1)))"
@@ -14854,7 +14917,7 @@
     (xae-assert-err-msg "t7-h1-lam-mv-1slot-bad"
       "(def mk (x) (funcall (lambda () -> (values i64) x)))
        (mk \"bad\")"
-      "Type error: expected i64"
+      "Type error: lambda return slot 0 failed runtime type check"
       (xae-make-env))
     (xae-assert-err-msg "t7-h1-lam-mv-tail-in-def"
       "(def f (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))
@@ -14925,7 +14988,7 @@
     (xae-assert-err-msg "t7-l2-opt-i64-param-bigint-ovf"
       "(def f ((x (? i64))) -> (? i64) x)
        (f 2000000000000000000)"
-      "i64 overflow:"
+      "Runtime type error"
       (xae-make-env))
     (xae-assert-err-msg "t7-l2-opt-i64-ret-bigint-ovf"
       "(def f (x) -> (? i64) x)
@@ -14935,7 +14998,7 @@
     (xae-assert-err-msg "t7-l2-opt-i64-param-non-int"
       "(def f ((x (? i64))) -> (? i64) x)
        (f \"bad\")"
-      "Type error: expected i64, got string"
+      "Runtime type error"
       (xae-make-env))
     ;; 9. MEDIUM-3 regressions: exact AOT parity for raw structs vs forged boxed vectors in BOTH directions
     (xae-assert-run "t7-m3-raw-vs-boxed-both-directions"
@@ -15134,6 +15197,14 @@
         (cond
           ((not load-ok) (progn (print "LispError:" load-val) 1))
           ((null call-fn) (progn (xae-print-result load-val raw-flag) 0))
+          ;; Like a compiled binary: a program defining the CLI entry xa-cli-main runs it whatever --call names, prints
+          ;; nothing itself and exits with the low 8 bits of a fixnum result (0 for any other result).
+          ((has (xae-genv-bindings env1) 'xa-cli-main)
+           (let ((call-r (xae-try-call env1 "xa-cli-main" nil)))
+             (if (not (car call-r))
+               (progn (print "LispError:" (cdr call-r)) 1)
+               (let ((v (cdr call-r)))
+                 (if (and (numberp v) (>= v -1152921504606846976) (<= v 1152921504606846975)) (fxand v 255) 0)))))
           (t
            (let ((parsed-a (if (null args-str) (cons t nil) (xae-try-parse-args args-str))))
              (if (not (car parsed-a))

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Raw-struct map keys use structural equality everywhere (also against equal boxed vectors and inside pairs/vectors),
+;; and map-keys hands back usable struct values (alien-air-eval parity is checked by the r5 tool parity script).
+(struct Pt (x i64) (y i64))
+(struct Fp (x f64) (y f64))
+(def main ()
+  (let* ((m1 (put (map) (cons (make-pt 1 2) 3) 'a))
+         (m2 (put (map) (vec (make-pt 1 2) (make-pt 3 4)) 'b))
+         (m3 (put (map) (make-pt 5 6) 'c))
+         (m4 (put (put (map) (make-fp 0.0 1.0) 'z) (make-fp -0.0 1.0) 'nz))
+         (m5 (map-from-pairs (list (cons (make-pt 7 8) 'p) (cons (make-pt 7 8) 'q))))
+         (m6 (map-merge m3 (put (map) (make-pt 5 6) 'd)))
+         (m7 (del (put m3 (make-pt 9 9) 'e) (make-pt 5 6)))
+         (k (car (map-keys m7))))
+    (list (get m1 (cons (make-pt 1 2) 3)) (get m2 (vec (make-pt 1 2) (make-pt 3 4))) (get m3 '#(__struct_pt 5 6))
+          (has m3 (make-pt 5 6)) (len m4) (get m4 (make-fp 0.0 1.0)) (len m5) (get m5 (make-pt 7 8)) (len m6)
+          (get m6 (make-pt 5 6)) (map-keys m7) (pt-p k) (pt-x k) (get-or m3 (make-pt 5 6) 'none)
+          (equal (put (map) (make-pt 1 2) 'a) (put (map) '#(__struct_pt 1 2) 'a)))))
