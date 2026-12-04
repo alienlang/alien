@@ -1,0 +1,50 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Lambda effect inference must count a call to an `extern-c` binding as `!ffi`, as the function capability check
+;; does: a lambda calling one cannot be typed pure `(fn (i64) i64 ())`. `extern-c` needs `--out-obj`, which the
+;; regress harness cannot pass to a case, so each source is built here by `./build/alien --out-obj`, plain and with
+;; `--strict-types`, at -O1 and -O2: the pure-typed lambda is rejected, the `!ffi`-typed one still builds.
+
+;; Source declaring `c-abs` and a lambda over it typed with effect list `eff`.
+(def- ffi-src ((eff str)) -> str
+  (string-join
+    (list
+      "(extern-c c-abs \"labs\" ((x i64)) -> i64)"
+      (cat "(def mk () -> (fn (i64) i64 " eff ") (!ffi !dyn) (lambda ((x i64)) -> i64 (c-abs x)))")
+      "(def run ((x i64)) -> i64 (!ffi !dyn) ((mk) x))"
+      "(export-c \"alien_run\" run ((x i64)) -> i64)")
+    "\n"))
+
+;; `(rc . stdout+stderr)` of building `path` to an object file with the `extra` flags.
+(def- build ((path str) (obj str) (extra (list str))) -> list !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj))) "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; `t` when building `path` with each flag set in `sets` fails with the `!ffi` lambda effect diagnostic.
+(def- rejects-all-p ((path str) (obj str) (sets (list (list str)))) -> bool !exec
+  (if (null sets)
+    t
+    (let ((r (build path obj (car sets))))
+      (and (not (fx= (car r) 0))
+           (fx>= (string-find (cdr r) "function effect !ffi exceeds expected ()" 0) 0)
+           (rejects-all-p path obj (cdr sets))))))
+
+;; `t` when building `path` with each flag set in `sets` succeeds.
+(def- builds-all-p ((path str) (obj str) (sets (list (list str)))) -> bool !exec
+  (if (null sets)
+    t
+    (and (fx= (car (build path obj (car sets))) 0) (builds-all-p path obj (cdr sets)))))
+
+;; Builds the pure-typed and `!ffi`-typed lambdas under every flag set.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (bad (cat "/tmp/alien_r14_ffi_bad_" tag ".aln"))
+         (good (cat "/tmp/alien_r14_ffi_good_" tag ".aln"))
+         (obj (cat "/tmp/alien_r14_ffi_" tag ".o"))
+         (sets (list nil (list "-O2") (list "--strict-types") (list "--strict-types" "-O2")))
+         (_w1 (write-file bad (ffi-src "()")))
+         (_w2 (write-file good (ffi-src "!ffi")))
+         (res (list (rejects-all-p bad obj sets) (builds-all-p good obj sets)))
+         (_u1 (sys-unlink bad))
+         (_u2 (sys-unlink good))
+         (_u3 (sys-unlink obj)))
+    res))

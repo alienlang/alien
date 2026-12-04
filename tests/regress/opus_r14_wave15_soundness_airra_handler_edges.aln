@@ -1,11 +1,12 @@
 ;; regress: modes=o1,o2,gc64k,noa64
-;; a262ae14 arena-CFG refusal, live through the allocators: each hand-built MIR fixture of
-;; `xa-air-ra-arena-edge-fixture` (src/xa_air_ra.aln) is allocated by `./build/alien-compiler --call
-;; xa-air-ra-arena-edge-refusal`. A normal jump, branch or back edge into a snapshot-seeded handler with another
-;; region stack (after its frame closed, or from inside it with no call to unwind from), and a merge into a handler
-;; only an unreachable `h.catch.enter` names, must make linear scan (x86-64 and AArch64) and the fast allocator raise
-;; the refusal naming the handler block; a block that unwinds there and closes the frame with the stack restored
-;; still allocates and passes the post-RA checker on all three.
+;; a262ae14 arena-CFG refusal, live through the allocators: each MIR fixture of `xa-air-ra-arena-edge-fixture`
+;; (src/xa_air_ra.aln), hand-built or (`air-`) lowered from AIR by the AIR-to-MIR bridge, is allocated by
+;; `./build/alien-compiler --call xa-air-ra-arena-edge-refusal`. Only abnormal catch edges skip the region-stack
+;; check: a normal jump, branch or back edge into a snapshot-seeded handler with another region stack (after its
+;; frame closed, or from inside it, m3 and m4), and a merge into a handler only an unreachable `h.catch.enter` names,
+;; must make linear scan (x86-64, AArch64) and the fast allocator refuse the function, naming the handler. Unwind
+;; edges whose block exit stack differs from the handler's snapshot (closed, m1, m2) must allocate and pass the
+;; post-RA checker on all three.
 
 ;; Output of the refusal entry point for fixture `which`, as `(rc . stdout+stderr)`.
 (def- run-fixture ((which str)) -> list !exec
@@ -23,11 +24,18 @@
   (let ((r (run-fixture which)))
     (and (fx= (car r) 0) (equal (cdr r) "(t nil)\n"))))
 
+;; `t` when fixture `which` is refused naming `blk` by linear scan (x86-64 and AArch64) and the fast allocator.
+(def- refused-all-p ((which str) (blk str)) -> bool !exec
+  (and (refused-p which blk) (refused-p (cat "a64-" which) blk) (refused-p (cat "fast-" which) blk)))
+
+;; `t` when fixture `which` is accepted by linear scan (x86-64 and AArch64) and the fast allocator.
+(def- accepted-all-p ((which str)) -> bool !exec
+  (and (accepted-p which) (accepted-p (cat "a64-" which)) (accepted-p (cat "fast-" which))))
+
 ;; Runs every fixture through the allocators that must refuse or accept it.
 (def main () -> (list bool) !exec
-  (list (refused-p "diamond" "3") (refused-p "a64-diamond" "3") (refused-p "fast-diamond" "3")
-        (refused-p "loop" "1") (refused-p "a64-loop" "1") (refused-p "fast-loop" "1")
-        (refused-p "open" "3") (refused-p "fast-open" "3")
-        (refused-p "reenter" "1") (refused-p "a64-reenter" "1")
-        (refused-p "unreached" "3") (refused-p "fast-unreached" "3")
-        (accepted-p "closed") (accepted-p "a64-closed") (accepted-p "fast-closed")))
+  (list (refused-all-p "diamond" "3") (refused-all-p "loop" "1") (refused-all-p "open" "3")
+        (refused-all-p "reenter" "1") (refused-all-p "unreached" "3")
+        (refused-all-p "m3" "1") (refused-all-p "m4" "1") (refused-all-p "air-m3" "1") (refused-all-p "air-m4" "1")
+        (accepted-all-p "closed") (accepted-all-p "m1") (accepted-all-p "m2")
+        (accepted-all-p "air-m1") (accepted-all-p "air-m2")))

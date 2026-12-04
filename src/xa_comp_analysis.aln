@@ -20428,7 +20428,8 @@
                             (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))))))))
                 (t
                  (let* ((bn (xa-bi-name hn))
-                        (rc (xa-op-required-cap bn))
+                        (rc (or (xa-op-required-cap bn)
+                                (if (xa-sb-has-p (cat " ?extern_c:" hn) (vec-ref state 3)) "ffi" nil)))
                         (hk (xa-fncap-ho-kind bn)))
                    (cond
                      ((equal hk 3)
