@@ -50,12 +50,50 @@ pub fn xa_air_err_p(res: XaAirRes) -> bool {
     head(res).is_none()
 }
 
-/// Converts a Lisp list into a fixed-length vector, handling the empty-list case.
+/// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+/// vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 pub fn xa_air_list_to_vec(xs: Vec<Val>) -> Vec<Val> {
     if xs.is_none() {
         vec![]
     } else {
-        apply(vec, xs)
+        let t1 = tail(xs);
+        if t1.is_none() {
+            vec![head(xs)]
+        } else {
+            let t2 = tail(t1);
+            if t2.is_none() {
+                vec![head(xs), head(t1)]
+            } else {
+                let t3 = tail(t2);
+                if t3.is_none() {
+                    vec![head(xs), head(t1), head(t2)]
+                } else {
+                    let t4 = tail(t3);
+                    if t4.is_none() {
+                        vec![head(xs), head(t1), head(t2), head(t3)]
+                    } else {
+                        let t5 = tail(t4);
+                        if t5.is_none() {
+                            vec![head(xs), head(t1), head(t2), head(t3), head(t4)]
+                        } else {
+                            let t6 = tail(t5);
+                            if t6.is_none() {
+                                vec![head(xs), head(t1), head(t2), head(t3), head(t4), head(t5)]
+                            } else {
+                                let t7 = tail(t6);
+                                if t7.is_none() {
+                                    vec![head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6)]
+                                } else if tail(t7).is_none() {
+                                    vec![head(xs), head(t1), head(t2), head(t3), head(t4), head(t5), head(t6), head(t7)]
+                                } else {
+                                    apply(vec, xs)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -200,7 +238,7 @@ pub fn xa_air_mod_funcs(m: Val) -> Val {
 
 /// Extracts the module-level attribute list from an air-mod record.
 pub fn xa_air_mod_attrs(m: Val) -> Val {
-    nth(4, m)
+    nth(3, (if pairp(m) { tail(m) } else { None }))
 }
 
 /// Function: (list 'air-fn name params rets effects caps blocks valtbl valord blkidx attrs)
@@ -225,37 +263,64 @@ pub fn xa_air_fn_rets(f: Val) -> Val {
 
 /// Extracts the declared effect bitmask from an air-fn record.
 pub fn xa_air_fn_effects(f: Val) -> Val {
-    nth(4, f)
+    nth(3, (if pairp(f) { tail(f) } else { None }))
 }
 
 /// Extracts the declared capability bitmask from an air-fn record.
 pub fn xa_air_fn_caps(f: Val) -> Val {
-    nth(5, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    nth(3, t2)
 }
 
 /// Extracts the ordered list of air-blk basic blocks from an air-fn record.
 pub fn xa_air_fn_blocks(f: Val) -> Val {
-    nth(6, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    nth(3, t3)
 }
 
 /// Extracts the SSA value table mapping names to type and definition metadata.
 pub fn xa_air_fn_valtbl(f: Val) -> Val {
-    nth(7, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    let t4 = (if pairp(t3) { tail(t3) } else { None });
+    nth(3, t4)
 }
 
 /// Extracts the canonical definition-order list of SSA value names in a function.
 pub fn xa_air_fn_valord(f: Val) -> Val {
-    nth(8, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    let t4 = (if pairp(t3) { tail(t3) } else { None });
+    let t5 = (if pairp(t4) { tail(t4) } else { None });
+    nth(3, t5)
 }
 
 /// Extracts the block-name-to-index map used for fast CFG target lookups.
 pub fn xa_air_fn_blkidx(f: Val) -> Val {
-    nth(9, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    let t4 = (if pairp(t3) { tail(t3) } else { None });
+    let t5 = (if pairp(t4) { tail(t4) } else { None });
+    let t6 = (if pairp(t5) { tail(t5) } else { None });
+    nth(3, t6)
 }
 
 /// Extracts the function-level attribute list from an air-fn record.
 pub fn xa_air_fn_attrs(f: Val) -> Val {
-    nth(10, f)
+    let t1 = (if pairp(f) { tail(f) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    let t4 = (if pairp(t3) { tail(t3) } else { None });
+    let t5 = (if pairp(t4) { tail(t4) } else { None });
+    let t6 = (if pairp(t5) { tail(t5) } else { None });
+    let t7 = (if pairp(t6) { tail(t6) } else { None });
+    nth(3, t7)
 }
 
 /// Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
@@ -289,17 +354,22 @@ pub fn xa_air_blk_params(b: Val) -> Val {
 
 /// Extracts the sequential air-inst instruction list from an air-blk record.
 pub fn xa_air_blk_insts(b: Val) -> Val {
-    nth(4, b)
+    nth(3, (if pairp(b) { tail(b) } else { None }))
 }
 
 /// Extracts the terminating air-term record that ends a basic block.
 pub fn xa_air_blk_term(b: Val) -> Val {
-    nth(5, b)
+    let t1 = (if pairp(b) { tail(b) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    nth(3, t2)
 }
 
 /// Extracts the block-level attribute list from an air-blk record.
 pub fn xa_air_blk_attrs(b: Val) -> Val {
-    nth(6, b)
+    let t1 = (if pairp(b) { tail(b) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    nth(3, t3)
 }
 
 /// Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
@@ -325,17 +395,22 @@ pub fn xa_air_inst_args(ins: Val) -> Val {
 
 /// Extracts the refinement facts attached to an instruction's result.
 pub fn xa_air_inst_facts(ins: Val) -> Val {
-    nth(4, ins)
+    nth(3, (if pairp(ins) { tail(ins) } else { None }))
 }
 
 /// Extracts the optional source-location span tag from an air-inst record.
 pub fn xa_air_inst_src(ins: Val) -> Val {
-    nth(5, ins)
+    let t1 = (if pairp(ins) { tail(ins) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    nth(3, t2)
 }
 
 /// Extracts the trailing (key value) attribute alist from an air-inst record.
 pub fn xa_air_inst_attrs(ins: Val) -> Val {
-    nth(6, ins)
+    let t1 = (if pairp(ins) { tail(ins) } else { None });
+    let t2 = (if pairp(t1) { tail(t1) } else { None });
+    let t3 = (if pairp(t2) { tail(t2) } else { None });
+    nth(3, t3)
 }
 
 /// Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
@@ -361,7 +436,7 @@ pub fn xa_air_term_src(tm: Val) -> Val {
 
 /// Extracts the trailing (key value) attribute alist from an air-term record.
 pub fn xa_air_term_attrs(tm: Val) -> Val {
-    nth(4, tm)
+    nth(3, (if pairp(tm) { tail(tm) } else { None }))
 }
 
 /// Maximum object byte size (32 KiB) eligible for young-generation nursery allocation.
@@ -4331,19 +4406,23 @@ pub fn xa_air_v_ordered_vars(fn_: Val) -> Val {
     }
 }
 
-/// Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl.
+/// Looks up an SSA variable's metadata tuple (vid ty facts blk idx op) in valtbl (nil when absent or without a table).
 pub fn xa_air_v_val_entry(vname: Val, valtbl: Val) -> Val {
-    xa_sb_get_val(vname, valtbl)
+    if valtbl.is_none() {
+        None
+    } else {
+        valtbl.get(vname)
+    }
 }
 
 /// Looks up an SSA variable's declared AIR type from valtbl; nth already handles an absent entry.
 pub fn xa_air_v_val_type(vname: Val, valtbl: Val) -> Val {
-    nth(1, xa_air_v_val_entry(vname, valtbl))
+    nth(1, (if valtbl.is_none() { None } else { valtbl.get(vname) }))
 }
 
 /// Looks up an SSA variable's declared refinement facts from valtbl.
 pub fn xa_air_v_val_facts(vname: Val, valtbl: Val) -> Val {
-    nth(2, xa_air_v_val_entry(vname, valtbl))
+    nth(2, (if valtbl.is_none() { None } else { valtbl.get(vname) }))
 }
 
 /// Infers an operand's AIR type from valtbl for SSA vars or from immediate literal tags.
@@ -4589,8 +4668,13 @@ pub fn xa_air_v_term_vars(term: Val) -> Val {
 
 /// Extracts the flags bitmask (field 5) from an xa-air-op-info descriptor.
 pub fn xa_air_v_op_flags(info: Val) -> Val {
-    if (pairp(info) && pairp(tail(tail(tail(tail(tail(info))))))) {
-        nth(5, info)
+    if pairp(info) {
+        let t5 = tail(tail(tail(tail(tail(info)))));
+        if pairp(t5) {
+            head(t5)
+        } else {
+            0
+        }
     } else {
         0
     }
@@ -4598,8 +4682,13 @@ pub fn xa_air_v_op_flags(info: Val) -> Val {
 
 /// Extracts the default effect bitmask (field 4) from an xa-air-op-info descriptor.
 pub fn xa_air_v_op_eff(info: Val) -> Val {
-    if (pairp(info) && pairp(tail(tail(tail(tail(info)))))) {
-        nth(4, info)
+    if pairp(info) {
+        let t4 = tail(tail(tail(tail(info))));
+        if pairp(t4) {
+            head(t4)
+        } else {
+            0
+        }
     } else {
         0
     }
@@ -4607,10 +4696,13 @@ pub fn xa_air_v_op_eff(info: Val) -> Val {
 
 /// Extracts an optional extra capability tag (field 6) from an op descriptor if present.
 pub fn xa_air_v_op_extra_cap(info: Val) -> Val {
-    if (pairp(info) &&
-        pairp(tail(tail(tail(tail(tail(info)))))) &&
-        pairp(tail(tail(tail(tail(tail(tail(info)))))))) {
-        nth(6, info)
+    if pairp(info) {
+        let t5 = tail(tail(tail(tail(tail(info)))));
+        if (pairp(t5) && pairp(tail(t5))) {
+            head(tail(t5))
+        } else {
+            None
+        }
     } else {
         None
     }

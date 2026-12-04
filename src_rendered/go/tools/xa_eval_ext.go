@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1037 fns, 0 structs | 142 effectful]
+// [Alien pure view (go) | 1043 fns, 0 structs | 142 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 package alien
 
@@ -549,8 +549,10 @@ func xaeFuturep(v any) bool {
 	)
 }
 
-// genv = (vec bindings node peers crashed is-child structs stash env-id depth ctr chk fcache barrier try-depth nest-try)
+// genv slots: bindings, node, peers, crashed, child, structs, stash, env-id, depth, contracts,
+// pending return guards, future cache, barrier, try-depth, nest-try, arena-depth, hot-redef, map mode.
 // Reads the global symbol-to-value binding map from evaluator state.
+// local
 func xaeGenvBindings(genv []any) XaeSymMap {
 	return alAt(genv, 0)
 }
@@ -580,11 +582,6 @@ func xaeGenvStructs(genv []any) XaeSymMap {
 	return alAt(genv, 5)
 }
 
-// Tests whether the current evaluator environment has registered any unboxed raw-i64 or raw-f64 struct type.
-func xaeGenvHasRawP(genv []any) bool {
-	return alHas(xaeGenvStructs(genv), alSym("__xae_has_raw_struct__"))
-}
-
 // Reads the selective-receive mailbox stash of unmatched actor messages.
 func xaeGenvStash(genv []any) []any {
 	return alAt(genv, 6)
@@ -602,6 +599,7 @@ func xaeGenvPureP(genv []any) bool {
 }
 
 // Reads the current non-tail evaluation nesting depth for recursion-limit enforcement.
+// local
 func xaeGenvDepth(genv []any) int64 {
 	return alAt(genv, 8)
 }
@@ -642,8 +640,15 @@ func xaeGenvArenaDepth(genv []any) int64 {
 }
 
 // Returns non-zero once any hot pure builtin has been globally redefined, disabling direct fast paths.
+// local
 func xaeGenvHotRedef(genv []any) int64 {
 	return alAt(genv, 16)
+}
+
+// Only certified closed CLI programs may omit raw-wrapper reconciliation in native HAMT operations.
+// local
+func xaeGenvPlainMapsP(genv []any) bool {
+	return alEq(alAt(genv, 17), alSym("plain-maps"))
 }
 
 // Returns updated evaluator state with a replaced global binding map.
@@ -744,6 +749,7 @@ func xaeUnboundSentinel() any {
 }
 
 // Resolves lexical and global bindings before falling back to the unbound t/nil constants.
+// local
 func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 	ent := xaeLenvFind(sym, lenv)
 	if alTruthy(ent) {
@@ -766,7 +772,7 @@ func xaeEnvLookup(sym AlSym, lenv XaeLenv, genv []any) any {
 func xaeHotBiP(sym AlSym) bool {
 	__xar_case_k := sym
 	switch __xar_case_k {
-	case alSym("="), alSym("-"), alSym("+"), alSym("*"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("cons"), alSym("car"), alSym("cdr"), alSym("list"), alSym("apply"), alSym("funcall"), alSym("null"), alSym("not"), alSym("eq"), alSym("fx+"), alSym("fx-"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"):
+	case alSym("="), alSym("-"), alSym("+"), alSym("*"), alSym("<"), alSym(">"), alSym("<="), alSym(">="), alSym("cons"), alSym("car"), alSym("cdr"), alSym("list"), alSym("apply"), alSym("funcall"), alSym("null"), alSym("not"), alSym("eq"), alSym("fx+"), alSym("fx-"), alSym("fx="), alSym("fx<"), alSym("fx>"), alSym("fx<="), alSym("fx>="), alSym("f64+"), alSym("f64-"), alSym("byte"):
 		return true
 	default:
 		return nil
@@ -1439,12 +1445,12 @@ func xaeScanStr(s string, idx int64, n int64, segStart int64, acc XaeStrList, te
 }
 
 // Token kinds: 1=LPAREN, 2=RPAREN, 3=QUOTE, 4=STR, 5=ATOM, 6=HASH_LPAREN, 7=QUASIQUOTE, 8=UNQUOTE, 9=UNQUOTE_SPLICING, 10=|SYMBOL|
-// Lexes complete input before parsing so a later lexical error still takes precedence over a structural error.
+// Lexes complete input in reverse order so lexical errors still take precedence over structural errors.
 // local
 func xaeTokLoop(s string, start int64, n int64, acc XaeTaggedList) XaeTaggedList {
 	idx := bytesSkipWs(s, start)
 	if (idx >= n) {
-		return reverse(acc)
+		return acc
 	} else {
 		cc := alAt(s, idx)
 		next := alWrap((idx + 1))
@@ -1682,16 +1688,20 @@ func xaeCloseFrame(fkind int64, ritems []any) any {
 }
 
 // Wraps a completed datum in any pending prefix quotes and appends it to the active parser frame.
+// local
 func xaeParseAttach(val any, stk [][]any, kstk []int64, qstk [][]int64, toks XaeTaggedList) []any {
 	qs := alHead(qstk)
-	w := xaeWrapQuotes(func() any { if (!(qs == nil)) { return xaeUndot(val) }; return val }(), qs)
-	nstk := alCons(alCons(w, alHead(stk)), alTail(stk))
-	nqstk := alCons(nil, alTail(qstk))
-	return xaeParseLoop(toks, nstk, kstk, nqstk)
+	if (qs == nil) {
+		return xaeParseLoop(toks, alCons(alCons(val, alHead(stk)), alTail(stk)), kstk, qstk)
+	} else {
+		w := xaeWrapQuotes(xaeUndot(val), qs)
+		return xaeParseLoop(toks, alCons(alCons(w, alHead(stk)), alTail(stk)), kstk, alCons(nil, alTail(qstk)))
+	}
 }
 
 // kstk kinds: 0=TOP, 1=LIST, 2=VEC
 // Iterative shift-reduce S-expression parser enforcing balanced frames, quotes, and dotted-pair rules.
+// local
 func xaeParseLoop(toks XaeTaggedList, stk [][]any, kstk []int64, qstk [][]int64) []any {
 	if (toks == nil) {
 		if (pairp(alTail(stk)) || (!(alHead(qstk) == nil))) {
@@ -1737,11 +1747,11 @@ func xaeParseLoop(toks XaeTaggedList, stk [][]any, kstk []int64, qstk [][]int64)
 	}
 }
 
-// The compiler merges identical string / BigInt literals into one constant, so
-// (eq "ab" "ab") is t in compiled code: intern literals per source text.
+// Interns string and BigInt literals for eq parity while restoring the reversed tokens to source order.
+// local
 func xaeInternToks(toks XaeTaggedList, m map[any]any, acc XaeTaggedList) XaeTaggedList {
 	if (toks == nil) {
-		return reverse(acc)
+		return acc
 	} else {
 		tok := alHead(toks)
 		kind := alHead(tok)
@@ -2626,6 +2636,7 @@ func xaeEvalNtRaw(expr any, lenv any, genv any) any {
 }
 
 // Fast single-value non-tail evaluation threading unboxed depth `d` (bound variables never hold multi-value envelopes).
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalNtD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
@@ -2716,6 +2727,7 @@ func xaeEvalArgsLoopD(exprs any, lenv any, genv any, d int64, acc any) any {
 }
 
 // Builds short (0..3) call argument lists directly with unboxed depth `d`, preserving left-to-right effects and errors.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalArgsD(exprs any, lenv any, genv any, d int64) any {
 	if (exprs == nil) {
@@ -3134,6 +3146,7 @@ func xaeBindParamsFast(params XaeSymList, args []any, lenv XaeLenv, fnName any) 
 }
 
 // Dispatches the hottest pure builtins directly without syncing depth into genv, falling back to xae-dispatch-builtin.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 	__xar_case_k := bname
@@ -3212,6 +3225,7 @@ func xaeDispatchBuiltinD(bname AlSym, argVals any, genv any, d int64) any {
 }
 
 // Tail-applies builtins or interpreted closures with explicit unboxed depth `d` and single descriptor lookup.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeApplyTailD(fn any, argVals any, genv any, d int64) any {
 	if (!alTruthy(functionp(fn))) {
@@ -6422,14 +6436,7 @@ func xaeEvalDefstruct(args any, genv any) (any, any) {
 		predsym := alSym(alCat(nstr, "-p"))
 		_rm := xaeChkReservedName(mksym)
 		_rp := xaeChkReservedName(predsym)
-		smap1 := func() any {
-			s0 := alPut(alPut(alPut(smap0, sname, alCons(tag, nf)), alSym(alCat("__raw_tag:", alStr(tag))), rawKind), alSym(alCat("__stype:", nstr)), true)
-			if (rawKind == nil) {
-				return s0
-			} else {
-				return alPut(s0, alSym("__xae_has_raw_struct__"), true)
-			}
-		}()
+		smap1 := alPut(alPut(alPut(smap0, sname, alCons(tag, nf)), alSym(alCat("__raw_tag:", alStr(tag))), rawKind), alSym(alCat("__stype:", nstr)), true)
 		g1 := xaeGenvWithStructs(genv, smap1)
 		g2 := xaeEnvDefineGlobal(
 			mksym,
@@ -7078,6 +7085,7 @@ func xaeShieldedBiAliasName(s string) any {
 }
 
 // Standard symbol-head function call path (used when a hot builtin is shadowed, redefined, or called with non-fast arity).
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
 	bn := xaeShieldedBiAliasName(alStr(hd))
@@ -7096,15 +7104,32 @@ func xaeEvalCallSlow(hd any, args any, lenv any, genv any, d int64) any {
 }
 
 // Returns t iff hot builtin symbol hd has neither been globally redefined nor lexically shadowed in lenv.
+// local
 func xaeHotUnshadowedP(hd AlSym, lenv XaeLenv, genv []any) bool {
 	return ((xaeGenvHotRedef(genv) == 0) && (xaeLenvFind(hd, lenv) == nil))
 }
 
 // Dispatches Alien special forms via O(1) `case` with explicit unboxed depth `d`, preserving Wave 1+2 typing and direct unshadowed hot-builtin fast paths.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 	__xar_case_k := hd
 	switch __xar_case_k {
+	case alSym("byte"):
+		if (pairp(args) &&
+			pairp(alTail(args)) &&
+			(alTail(alTail(args)) == nil) &&
+			alTruthy(xaeHotUnshadowedP(alSym("byte"), lenv, genv))) {
+			a, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
+			b, ng2 := xaeEvalNtD(alHead(alTail(args)), lenv, ng1, d)
+			if (stringp(a) && numberp(b) && (b >= 0) && (b < alLen(a))) {
+				return alValues(alAt(a, b), ng2)
+			} else {
+				return alValues(xaeBByte([]any{a, b}, ng2), ng2)
+			}
+		} else {
+			return xaeEvalCallSlow(hd, args, lenv, genv, d)
+		}
 	case alSym("if"):
 		if ((!pairp(args)) ||
 			(!pairp(alTail(args))) ||
@@ -8004,6 +8029,7 @@ func xaeEvalThreadSteps(steps any, val any, lenv any, genv any) any {
 }
 
 // Core tail-position expression evaluator threading unboxed depth `d` without per-subexpression genv copies.
+// local
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeEvalRawD(expr any, lenv any, genv any, d int64) any {
 	if symbolp(expr) {
@@ -8368,6 +8394,7 @@ func xaeF32VecHasNanP(v []float32, i int64, n int64) bool {
 }
 
 // Iteratively tests whether a value graph contains any IEEE NaN (DAG-safe via an eq-identity table).
+// local
 func xaeHasNanLoop(stk []any, seen map[any]any) bool {
 	if (stk == nil) {
 		return nil
@@ -8417,7 +8444,9 @@ func xaeHasNanLoop(stk []any, seen map[any]any) bool {
 	}
 }
 
-// Fast-path check for whether a value contains any IEEE NaN (O(1) for non-float scalars, plain host maps, and nan-maps).
+// The root of the walk has no pending siblings. Peel unary spines without building an identity table;
+// a real fork still uses the DAG-aware worklist so repeated branches are not expanded exponentially.
+// local
 func xaeHasNanP(v any) bool {
 	if ((v == nil) ||
 		numberp(v) ||
@@ -8433,6 +8462,12 @@ func xaeHasNanP(v any) bool {
 		return nil
 	} else if f64p(v) {
 		return (!(v == v))
+	} else if (pairp(v) && (alTail(v) == nil)) {
+		return xaeHasNanP(alHead(v))
+	} else if (vecp(v) && (alLen(v) == 1)) {
+		return xaeHasNanP(alAt(v, 0))
+	} else if (vecp(v) && (alLen(v) == 2) && numberp(alAt(v, 1))) {
+		return xaeHasNanP(alAt(v, 0))
 	} else if alTruthy(xaeNanMapP(v)) {
 		return true
 	} else {
@@ -8452,10 +8487,12 @@ func xaeHostMapValsHaveNanP(m map[any]any, ks []any) bool {
 }
 
 // Looks up non-NaN key k in a host map m with raw-struct-vs-vec structural key parity, returning default on miss.
-func xaeHostMapGetEq(m map[any]any, k any, default_ any) any {
+func xaeHostMapGetEq(m map[any]any, k any, default_ any, plain bool) any {
 	hit := alMapGetOr(m, k, xaeUnboundSentinel)
 	if (!(alEq(hit, xaeUnboundSentinel))) {
 		return hit
+	} else if alTruthy(plain) {
+		return default_
 	} else if alTruthy(xaeRawStructP(k)) {
 		h2 := alMapGetOr(m, xaeRawStructInner(k), xaeUnboundSentinel)
 		if (!(alEq(h2, xaeUnboundSentinel))) {
@@ -8476,7 +8513,7 @@ func xaeHostMapGetEq(m map[any]any, k any, default_ any) any {
 }
 
 // Looks up key k in map m (host map or nan-map) with raw-struct-vs-vec and IEEE NaN key parity.
-func xaeMapGetEq(m any, k any, default_ any) any {
+func xaeMapGetEq(m any, k any, default_ any, plain bool) any {
 	if alTruthy(xaeHasNanP(k)) {
 		return default_
 	} else {
@@ -8484,18 +8521,21 @@ func xaeMapGetEq(m any, k any, default_ any) any {
 			func() any { if alTruthy(xaeNanMapP(m)) { return xaeNanMapBase(m) }; return m }(),
 			k,
 			default_,
+			plain,
 		)
 	}
 }
 
 // Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs).
-func xaeMapHasEq(m any, k any) bool {
-	return (!(alEq(xaeMapGetEq(m, k, xaeUnboundSentinel), xaeUnboundSentinel)))
+func xaeMapHasEq(m any, k any, plain bool) bool {
+	return (!(alEq(xaeMapGetEq(m, k, xaeUnboundSentinel, plain), xaeUnboundSentinel)))
 }
 
 // Inserts non-NaN key k -> v into host map m while replacing any existing key structurally equal to k.
-func xaeHostMapPutEq(m map[any]any, k any, v any) map[any]any {
-	if alHas(m, k) {
+func xaeHostMapPutEq(m map[any]any, k any, v any, plain bool) map[any]any {
+	if (alTruthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
+		return alPut(m, k, v)
+	} else if alHas(m, k) {
 		return alPut(m, k, v)
 	} else if alTruthy(xaeRawStructP(k)) {
 		iv := xaeRawStructInner(k)
@@ -8517,7 +8557,7 @@ func xaeHostMapPutEq(m map[any]any, k any, v any) map[any]any {
 }
 
 // Inserts k -> v into map m, maintaining the invariant that a map is a nan-map iff it contains any NaN key or value.
-func xaeMapPutEq(m any, k any, v any) any {
+func xaeMapPutEq(m any, k any, v any, plain bool) any {
 	if alTruthy(xaeHasNanP(k)) {
 		if alTruthy(xaeNanMapP(m)) {
 			return xaeMakeNanMap(xaeNanMapBase(m), alCons(alCons(k, v), xaeNanMapEntries(m)))
@@ -8525,7 +8565,7 @@ func xaeMapPutEq(m any, k any, v any) any {
 			return xaeMakeNanMap(m, []any{alCons(k, v)})
 		}
 	} else if alTruthy(xaeNanMapP(m)) {
-		nbase := xaeHostMapPutEq(xaeNanMapBase(m), k, v)
+		nbase := xaeHostMapPutEq(xaeNanMapBase(m), k, v, plain)
 		entries := xaeNanMapEntries(m)
 		if ((!(entries == nil)) ||
 			alTruthy(xaeHasNanP(v)) ||
@@ -8535,15 +8575,17 @@ func xaeMapPutEq(m any, k any, v any) any {
 			return nbase
 		}
 	} else if alTruthy(xaeHasNanP(v)) {
-		return xaeMakeNanMap(xaeHostMapPutEq(m, k, v), nil)
+		return xaeMakeNanMap(xaeHostMapPutEq(m, k, v, plain), nil)
 	} else {
-		return xaeHostMapPutEq(m, k, v)
+		return xaeHostMapPutEq(m, k, v, plain)
 	}
 }
 
 // Removes any key structurally equal to non-NaN key k from host map m.
-func xaeHostMapDelEq(m map[any]any, k any) map[any]any {
-	if alHas(m, k) {
+func xaeHostMapDelEq(m map[any]any, k any, plain bool) map[any]any {
+	if (alTruthy(plain) || (!(pairp(k) || vecp(k) || mapp(k)))) {
+		return alDel(m, k)
+	} else if alHas(m, k) {
 		return alDel(m, k)
 	} else if alTruthy(xaeRawStructP(k)) {
 		iv := xaeRawStructInner(k)
@@ -8565,13 +8607,13 @@ func xaeHostMapDelEq(m map[any]any, k any) map[any]any {
 }
 
 // Removes any key structurally equal to k from map m, unwrapping a value-only nan-map if no NaN values remain.
-func xaeMapDelEq(m any, k any) any {
+func xaeMapDelEq(m any, k any, plain bool) any {
 	if alTruthy(xaeHasNanP(k)) {
 		return m
 	} else if alTruthy(xaeNanMapP(m)) {
 		base := xaeNanMapBase(m)
 		entries := xaeNanMapEntries(m)
-		nbase := xaeHostMapDelEq(base, k)
+		nbase := xaeHostMapDelEq(base, k, plain)
 		if alEq(nbase, base) {
 			return m
 		} else if ((!(entries == nil)) || alTruthy(xaeHostMapValsHaveNanP(nbase, mapKeys(nbase)))) {
@@ -8580,21 +8622,21 @@ func xaeMapDelEq(m any, k any) any {
 			return nbase
 		}
 	} else {
-		return xaeHostMapDelEq(m, k)
+		return xaeHostMapDelEq(m, k, plain)
 	}
 }
 
 // Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key.
-func xaePushEqMap(ma map[any]any, mb map[any]any, ks []any, nd int64, stk []any) any {
+func xaePushEqMap(ma map[any]any, mb map[any]any, ks []any, nd int64, stk []any, plain bool) any {
 	if (ks == nil) {
 		return alCons(true, stk)
 	} else {
 		k := alHead(ks)
-		vb := xaeMapGetEq(mb, k, xaeUnboundSentinel)
+		vb := func() any { if alTruthy(plain) { return alMapGetOr(mb, k, xaeUnboundSentinel) }; return xaeMapGetEq(mb, k, xaeUnboundSentinel, nil) }()
 		if alEq(vb, xaeUnboundSentinel) {
 			return nil
 		} else {
-			return xaePushEqMap(ma, mb, alTail(ks), nd, alCons(alCons(nd, alCons(alGet(ma, k), vb)), stk))
+			return xaePushEqMap(ma, mb, alTail(ks), nd, alCons(alCons(nd, alCons(alGet(ma, k), vb)), stk), plain)
 		}
 	}
 }
@@ -8612,7 +8654,7 @@ func xaeMemq(x any, xs []any) bool {
 
 // Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
 // IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
-func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
+func xaeEqualLoop(stk []any, okSelf []any, okCnt int64, plain bool) bool {
 	if (stk == nil) {
 		return true
 	} else {
@@ -8622,9 +8664,9 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 		p := alTail(ent)
 		if (d < 0) {
 			if (okCnt < 1024) {
-				return xaeEqualLoop(rem, alCons(p, okSelf), alWrap((okCnt + 1)))
+				return xaeEqualLoop(rem, alCons(p, okSelf), alWrap((okCnt + 1)), plain)
 			} else {
-				return xaeEqualLoop(rem, okSelf, okCnt)
+				return xaeEqualLoop(rem, okSelf, okCnt, plain)
 			}
 		} else if (d > 512) {
 			return xaeRaise("Maximum recursion depth exceeded")
@@ -8632,9 +8674,9 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 			a := alHead(p)
 			b := alTail(p)
 			if (alEq(a, b) && ((a == nil) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a))))) {
-				return xaeEqualLoop(rem, okSelf, okCnt)
+				return xaeEqualLoop(rem, okSelf, okCnt, plain)
 			} else if (alEq(a, b) && alTruthy(xaeMemq(a, okSelf))) {
-				return xaeEqualLoop(rem, okSelf, okCnt)
+				return xaeEqualLoop(rem, okSelf, okCnt, plain)
 			} else {
 				aa := func() any { if alTruthy(xaeRawStructP(a)) { return xaeRawStructInner(a) }; return a }()
 				bb := func() any { if alTruthy(xaeRawStructP(b)) { return xaeRawStructInner(b) }; return b }()
@@ -8647,6 +8689,7 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 						alCons(alCons(nd, alCons(alHead(aa), alHead(bb))), alCons(alCons(d, alCons(alTail(aa), alTail(bb))), rem2)),
 						okSelf,
 						okCnt,
+						plain,
 					)
 				} else if (vecp(aa) && vecp(bb)) {
 					if (alLen(aa) == alLen(bb)) {
@@ -8654,15 +8697,16 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 							xaePushEqVec(aa, bb, alWrap((alLen(aa) - 1)), alWrap((d + 1)), rem2),
 							okSelf,
 							okCnt,
+							plain,
 						)
 					} else {
 						panic("non-exhaustive")
 					}
 				} else if (mapp(aa) && mapp(bb)) {
 					if (alLen(aa) == alLen(bb)) {
-						pushed := xaePushEqMap(aa, bb, mapKeys(aa), alWrap((d + 1)), rem2)
+						pushed := xaePushEqMap(aa, bb, mapKeys(aa), alWrap((d + 1)), rem2, plain)
 						if alTruthy(pushed) {
-							return xaeEqualLoop(alTail(pushed), okSelf, okCnt)
+							return xaeEqualLoop(alTail(pushed), okSelf, okCnt, plain)
 						} else {
 							panic("non-exhaustive")
 						}
@@ -8670,7 +8714,7 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 						panic("non-exhaustive")
 					}
 				} else if alEqual(aa, bb) {
-					return xaeEqualLoop(rem, okSelf, okCnt)
+					return xaeEqualLoop(rem, okSelf, okCnt, plain)
 				} else {
 					return nil
 				}
@@ -8679,16 +8723,25 @@ func xaeEqualLoop(stk []any, okSelf []any, okCnt int64) bool {
 	}
 }
 
-// Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity).
-// The root pair is depth 0 so a 512-link nested car/vec chain still compares and 513 raises, exactly as AOT does.
+// Avoids setting up an equality worklist for atoms, keeping the depth and NaN rules for compound values.
+// local
+func xaeEqualMode(a any, b any, plain bool) bool {
+	if (pairp(a) || vecp(a) || mapp(a) || pairp(b) || vecp(b) || mapp(b)) {
+		return xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0, plain)
+	} else {
+		return alEqual(a, b)
+	}
+}
+
+// Structural equality uses the conservative raw-struct path when no program provenance is available.
 func xaeEqual(a any, b any) bool {
-	return xaeEqualLoop([]any{alCons(0, alCons(a, b))}, nil, 0)
+	return xaeEqualMode(a, b, nil)
 }
 
 // Builtin handler for equal supporting raw structs, NaN maps, and DAG-safe 512-depth structural equality.
 func xaeBEqual(args any, genv any) any {
 	xaeArity2(args, "equal")
-	return xaeEqual(alHead(args), alHead(alTail(args)))
+	return xaeEqualMode(alHead(args), alHead(alTail(args)), xaeGenvPlainMapsP(genv))
 }
 
 // Validates that all non-final arguments to append are proper lists.
@@ -9299,27 +9352,52 @@ func init() {
 }
 
 // Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence.
+// Raw values can cross an environment boundary even when the current program declares no raw type.
 func xaeBMapGet(args any, genv any) any {
 	xaeArity2(args, "map-get")
 	m := xaeExpectMap(alHead(args), "map-get")
 	k := alHead(alTail(args))
-	if (alTruthy(xaeGenvHasRawP(genv)) || alTruthy(xaeNanMapP(m))) {
-		return xaeMapGetEq(m, k, nil)
+	if alTruthy(xaeNanMapP(m)) {
+		return xaeMapGetEq(m, k, nil, xaeGenvPlainMapsP(genv))
+	} else if (!alTruthy(xaeGenvPlainMapsP(genv))) {
+		return xaeMapGetEq(m, k, nil, nil)
 	} else {
 		return alMapGetOr(m, k, nil)
 	}
 }
 
-func init() {
-	xaeDefB(xaeBMapPut, "map-put", xaeMapPutEq, map_, any, any)
+// Preserves special key representation while allowing certified plain maps to use native HAMT updates.
+// local
+func xaeBMapPut(args any, genv []any) any {
+	xaeArity3(args, "map-put")
+	return xaeMapPutEq(
+		xaeExpectMap(alHead(args), "map-put"),
+		alHead(alTail(args)),
+		nth(2, args),
+		xaeGenvPlainMapsP(genv),
+	)
 }
 
-func init() {
-	xaeDefB(xaeBMapDel, "map-del", xaeMapDelEq, map_, any)
+// Deletes a key, retaining NaN-key behavior and raw-key equivalence when applicable.
+// local
+func xaeBMapDel(args any, genv []any) any {
+	xaeArity2(args, "map-del")
+	return xaeMapDelEq(
+		xaeExpectMap(alHead(args), "map-del"),
+		alHead(alTail(args)),
+		xaeGenvPlainMapsP(genv),
+	)
 }
 
-func init() {
-	xaeDefB(xaeBMapHas, "map-has", xaeMapHasEq, map_, any)
+// Distinguishes a stored nil from a missing key in either map representation.
+// local
+func xaeBMapHas(args any, genv []any) bool {
+	xaeArity2(args, "map-has")
+	return xaeMapHasEq(
+		xaeExpectMap(alHead(args), "map-has"),
+		alHead(alTail(args)),
+		xaeGenvPlainMapsP(genv),
+	)
 }
 
 func init() {
@@ -9505,7 +9583,7 @@ func xaePrependEntryKeys(entries []any, acc []any) []any {
 }
 
 // Returns map keys in canonical AOT order, handling nan-maps and sorting raw-struct keys by unwrapped vector form.
-func xaeMapKeys(m any) []any {
+func xaeMapKeys(m any, plain bool) []any {
 	if alTruthy(xaeNanMapP(m)) {
 		ks := xaePrependEntryKeys(xaeNanMapEntries(m), mapKeys(xaeNanMapBase(m)))
 		if ((ks == nil) || (alTail(ks) == nil)) {
@@ -9515,7 +9593,10 @@ func xaeMapKeys(m any) []any {
 		}
 	} else {
 		ks := mapKeys(m)
-		if ((ks == nil) || (alTail(ks) == nil) || (!(alTruthy(xaeValHasRawLoop(ks, xaeEqtNew()))))) {
+		if (alTruthy(plain) ||
+			(ks == nil) ||
+			(alTail(ks) == nil) ||
+			(!(alTruthy(xaeValHasRawLoop(ks, xaeEqtNew()))))) {
 			return ks
 		} else {
 			return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, nil), nil))
@@ -9523,8 +9604,10 @@ func xaeMapKeys(m any) []any {
 	}
 }
 
-func init() {
-	xaeDefB(xaeBMapKeys, "map-keys", xaeMapKeys, map_)
+// Returns native canonical keys directly if no raw wrapper can change their order.
+// local
+func xaeBMapKeys(args any, genv []any) []any {
+	return xaeMapKeys(xaeExpectMap(xaeArity1(args, "map-keys"), "map-keys"), xaeGenvPlainMapsP(genv))
 }
 
 func init() {
@@ -18876,6 +18959,40 @@ func xaeSmvProgram(forms any, smap any) any {
 	return xaeSmvTop(forms, xaeSmvTable(forms, smap))
 }
 
+// A closed CLI program can only obtain a raw wrapper by constructing one, by receiving a wire value,
+// or by evaluating dynamically supplied code. Scan expanded code and its first-class builtin references;
+// any internal builtin alias is conservatively treated as a possible ingress.
+// local
+func xaePlainMapProgramP(stk []any) bool {
+	if (stk == nil) {
+		return true
+	} else {
+		x := alHead(stk)
+		rest := alTail(stk)
+		if pairp(x) {
+			return xaePlainMapProgramP(alCons(alHead(x), alCons(alTail(x), rest)))
+		} else if vecp(x) {
+			return xaePlainMapProgramP(xaePushVecWork(x, alWrap((alLen(x) - 1)), rest))
+		} else if symbolp(x) {
+			__xar_case_k := x
+			switch __xar_case_k {
+			case alSym("struct"), alSym("defstruct"), alSym("recv"), alSym("recv-timeout"), alSym("recv-match"), alSym("xa-jit-call"):
+				return nil
+			default:
+				name := alStr(x)
+				return alAnd(
+					(!((alLen(name) >= 2) && (alAt(name, 0) == 95) && (alAt(name, 1) == 95))),
+					func() any {
+						return xaePlainMapProgramP(rest)
+					},
+				)
+			}
+		} else {
+			return xaePlainMapProgramP(rest)
+		}
+	}
+}
+
 // Full program pipeline: normalize f64 lits, prevalidate, expand modules & macros, enforce privacy, prescan types, run the
 // compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 // !caps: (!io !fs !net !exec !actors !jit !try)
@@ -18897,7 +19014,8 @@ func xaeEvalProgram(forms0 any, genv any) any {
 	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
 	g1 := xaeGenvWithStructs(genv, smap1)
-	return xaeEvalFormsLoop(expanded, g1, nil)
+	g2 := func() any { if alEq(alAt(genv, 17), alSym("check-maps")) { return alPut(g1, 17, func() any { if ((!alTruthy(hasmac)) && (!alTruthy(hasm)) && alTruthy(xaePlainMapProgramP(expanded))) { return alSym("plain-maps") }; return nil }()) }; return g1 }()
+	return xaeEvalFormsLoop(expanded, g2, nil)
 }
 
 // Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.
@@ -19333,12 +19451,12 @@ func xaeCheckAlist(xs any) any {
 }
 
 // Inserts key-value pairs from a validated alist into acc with raw-struct and NaN key equivalence (stopping on any non-pair tail).
-func xaeMapFromPairsLoop(ps any, acc any) any {
+func xaeMapFromPairsLoop(ps any, acc any, plain bool) any {
 	if (!pairp(ps)) {
 		return acc
 	} else {
 		p := alHead(ps)
-		return xaeMapFromPairsLoop(alTail(ps), xaeMapPutEq(acc, alHead(p), alTail(p)))
+		return xaeMapFromPairsLoop(alTail(ps), xaeMapPutEq(acc, alHead(p), alTail(p), plain), plain)
 	}
 }
 
@@ -19347,29 +19465,29 @@ func xaeBMapFromPairs(args any, genv any) any {
 	ps := xaeArity1(args, "map-from-pairs")
 	if ((ps == nil) || pairp(ps)) {
 		xaeCheckAlist(ps)
-		return xaeMapFromPairsLoop(ps, map[any]any{})
+		return xaeMapFromPairsLoop(ps, map[any]any{}, xaeGenvPlainMapsP(genv))
 	} else {
 		return map[any]any{}
 	}
 }
 
 // Merges entries of host map b over acc with raw-struct and NaN key equivalence.
-func xaeMapMergeLoop(b map[any]any, ks []any, acc any) any {
+func xaeMapMergeLoop(b map[any]any, ks []any, acc any, plain bool) any {
 	if (ks == nil) {
 		return acc
 	} else {
 		k := alHead(ks)
-		return xaeMapMergeLoop(b, alTail(ks), xaeMapPutEq(acc, k, alGet(b, k)))
+		return xaeMapMergeLoop(b, alTail(ks), xaeMapPutEq(acc, k, alGet(b, k), plain), plain)
 	}
 }
 
 // Merges a list of (key . val) NaN-key entries into acc without host map get lookups.
-func xaeMapMergeEntries(entries []any, acc any) any {
+func xaeMapMergeEntries(entries []any, acc any, plain bool) any {
 	if (entries == nil) {
 		return acc
 	} else {
 		e := alHead(entries)
-		return xaeMapMergeEntries(alTail(entries), xaeMapPutEq(acc, alHead(e), alTail(e)))
+		return xaeMapMergeEntries(alTail(entries), xaeMapPutEq(acc, alHead(e), alTail(e), plain), plain)
 	}
 }
 
@@ -19379,9 +19497,10 @@ func xaeBMapMerge(args any, genv any) any {
 	a := xaeExpectMap(alHead(args), "map-merge")
 	b := xaeExpectMap(alHead(alTail(args)), "map-merge")
 	bbase := func() any { if alTruthy(xaeNanMapP(b)) { return xaeNanMapBase(b) }; return b }()
-	acc1 := xaeMapMergeLoop(bbase, mapKeys(bbase), a)
+	plain := xaeGenvPlainMapsP(genv)
+	acc1 := xaeMapMergeLoop(bbase, mapKeys(bbase), a, plain)
 	if alTruthy(xaeNanMapP(b)) {
-		return xaeMapMergeEntries(xaeNanMapEntries(b), acc1)
+		return xaeMapMergeEntries(xaeNanMapEntries(b), acc1, plain)
 	} else {
 		return acc1
 	}
@@ -19910,19 +20029,19 @@ func xaeBXaPvecRef(args any, genv any) any {
 }
 
 // Builds a persistent map from flat alternating key/value arguments, raising on odd argument counts.
-func xaeMapKvLoop(xs any, acc any) any {
+func xaeMapKvLoop(xs any, acc any, plain bool) any {
 	if (xs == nil) {
 		return acc
 	} else if (alTail(xs) == nil) {
 		return xaeRaise("map expects even number of key/value arguments")
 	} else {
-		return xaeMapKvLoop(alTail(alTail(xs)), xaeMapPutEq(acc, alHead(xs), alHead(alTail(xs))))
+		return xaeMapKvLoop(alTail(alTail(xs)), xaeMapPutEq(acc, alHead(xs), alHead(alTail(xs)), plain), plain)
 	}
 }
 
 // Builtin handler for variadic (map k1 v1 ...) map construction.
 func xaeBMap(args any, genv any) any {
-	return xaeMapKvLoop(args, map[any]any{})
+	return xaeMapKvLoop(args, map[any]any{}, xaeGenvPlainMapsP(genv))
 }
 
 // Builtin handler for polymorphic len across nil, strings, vecs, packed vecs, maps, slices, pvecs, and lists.
@@ -19996,7 +20115,7 @@ func xaeBPut(args any, genv any) any {
 	xaeArity3(args, "put")
 	col := alHead(args)
 	if alTruthy(xaeMapp(col)) {
-		return xaeMapPutEq(col, alHead(alTail(args)), nth(2, args))
+		return xaeMapPutEq(col, alHead(alTail(args)), nth(2, args), xaeGenvPlainMapsP(genv))
 	} else if vecp(col) {
 		return xaeBVecSet(args, genv)
 	} else if i64Vecp(col) {
@@ -20081,7 +20200,7 @@ func xaeBMapGetOr(args any, genv any) any {
 	if (!alTruthy(xaeMapp(m))) {
 		return xaeRaiseNonl("map-get-or: expected map")
 	} else {
-		return xaeMapGetEq(m, k, default_)
+		return xaeMapGetEq(m, k, default_, xaeGenvPlainMapsP(genv))
 	}
 }
 
@@ -21063,6 +21182,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 		0,
 		0,
 		0,
+		nil,
 	}
 }
 
@@ -25611,7 +25731,7 @@ func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any, contracts bo
 		return 1
 	} else {
 		src := readFile(path)
-		env := func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
+		env := alPut(func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }(), 17, alSym("check-maps"))
 		loadOk, loadVal, env1 := xaeTryRunEx(src, env)
 		if (!alTruthy(loadOk)) {
 			print("LispError:", loadVal)
@@ -25654,7 +25774,7 @@ func xaeCliEvalFile(path any, callFn any, argsStr any, rawFlag any, contracts bo
 // Evaluates an inline --eval expression string (honoring --check-contracts and --raw) and returns a process exit code.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaeCliEvalExpr(src any, rawFlag any, contracts bool) any {
-	env := func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }()
+	env := alPut(func() any { if alTruthy(contracts) { return xaeMakeEnvCt() }; return xaeMakeEnv() }(), 17, alSym("check-maps"))
 	r := xaeTryRun(src, env)
 	if alTruthy(alHead(r)) {
 		xaePrintResult(alTail(r), rawFlag)

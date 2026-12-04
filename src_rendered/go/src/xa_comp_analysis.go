@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1951 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 1961 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -16759,6 +16759,94 @@ func xaTaRwBndLhs(b any, submap any, sdmap any, tamap any, tlim any) any {
 	}
 }
 
+// Tests whether a binding list holds only proper untyped `(name init)` pairs, which `xa-ta-rw-expr-eval` rebuilds
+// unchanged (a typed `((x T) init)` binder or any other shape may be rewritten or rejected).
+func xaTaRwBndsPlainP(bnds any) any {
+	if (bnds == nil) {
+		return true
+	} else if (pairp(bnds) == nil) {
+		return nil
+	} else {
+		b := alHead(bnds)
+		if (pairp(b) &&
+			pairp(alTail(b)) &&
+			(alTail(alTail(b)) == nil) &&
+			(!(pairp(alHead(b)) && pairp(alTail(alHead(b)))))) {
+			return xaTaRwBndsPlainP(alTail(bnds))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Compound-expression step of `xa-rw-need-loop` mode 1, dispatching on the head exactly as `xa-ta-rw-expr-eval` does
+// (symbols are interned case-folded); every form that can carry a type (typed binders, `lambda`, `mv-let`, `bind`,
+// `recv-match`) counts as needing the rewrite.
+func xaTaRwNeedExpr(x any, kind any, rest any, stk any) any {
+	hd := alHead(x)
+	args := alTail(x)
+	if (symbolp(hd) == nil) {
+		return xaRwNeedLoop(0, x, xaRwNeedPush(kind, rest, stk), 1)
+	} else {
+		__xar_case_k := hd
+		switch __xar_case_k {
+		case alSym("quote"), alSym("quasiquote"):
+			return xaRwNeedLoop(kind, rest, stk, 1)
+		case alSym("let"), alSym("let*"):
+			return xaTaRwNeedLet(args, kind, rest, stk)
+		case alSym("par-let"):
+			if (pairp(args) && alTruthy(xaModBndsPairListP(alHead(args)))) {
+				return xaTaRwNeedLet(args, kind, rest, stk)
+			} else {
+				return xaRwNeedLoop(0, args, xaRwNeedPush(kind, rest, stk), 1)
+			}
+		case alSym("lambda"), alSym("mv-let"), alSym("bind"):
+			if pairp(args) {
+				return true
+			} else {
+				return xaRwNeedLoop(kind, rest, stk, 1)
+			}
+		case alSym("cond"):
+			if (args == nil) {
+				return xaRwNeedLoop(kind, rest, stk, 1)
+			} else {
+				return xaRwNeedLoop(2, args, xaRwNeedPush(kind, rest, stk), 1)
+			}
+		case alSym("case"), alSym("match"):
+			if pairp(args) {
+				return xaRwNeedLoop(4, args, xaRwNeedPush(kind, rest, stk), 1)
+			} else {
+				return xaRwNeedLoop(kind, rest, stk, 1)
+			}
+		case alSym("recv-match"):
+			return true
+		default:
+			hn := alStr(hd)
+			if alEqual(hn, "__xa_vec_lit") {
+				return xaRwNeedLoop(kind, rest, stk, 1)
+			} else if alEqual(hn, "__xa_setq") {
+				if pairp(args) {
+					return xaRwNeedLoop(0, alTail(args), xaRwNeedPush(kind, rest, stk), 1)
+				} else {
+					return xaRwNeedLoop(kind, rest, stk, 1)
+				}
+			} else {
+				return xaRwNeedLoop(0, args, xaRwNeedPush(kind, rest, stk), 1)
+			}
+		}
+	}
+}
+
+// `let`/`let*`/`par-let` step of `xa-ta-rw-need-expr`: plain bindings are scanned (initializers, then the body),
+// anything else needs the rewrite.
+func xaTaRwNeedLet(args any, kind any, rest any, stk any) any {
+	if (pairp(args) && alTruthy(xaTaRwBndsPlainP(alHead(args)))) {
+		return xaRwNeedLoop(1, alHead(args), xaRwNeedPush(0, alTail(args), xaRwNeedPush(kind, rest, stk)), 1)
+	} else {
+		return true
+	}
+}
+
 // Explicit-stack expression walker expanding type aliases in typed `let`/`let*`/`par-let` bindings across function bodies.
 func xaTaRwExprEval(expr any, submap any, sdmap any, tamap any, tlim any, kstk any) any {
 	if (pairp(expr) == nil) {
@@ -17202,7 +17290,8 @@ func xaTaRwTopLoop(forms any, sdmap any, declstbl any, tamap any, tlim any, acc 
 				nret := func() any { if alTruthy(hasret) { return xaTaRwRet(nth(1, sig), sub0, sdmap, tamap, tlim) }; return nil }()
 				hascap := nth(2, sig)
 				rawcap := nth(3, sig)
-				nbody := xaTaRwExprList(nth(4, sig), sub0, sdmap, tamap, tlim, nil)
+				body := nth(4, sig)
+				nbody := func() any { if alTruthy(xaRwNeedLoop(0, body, nil, 1)) { return xaTaRwExprList(body, sub0, sdmap, tamap, tlim, nil) }; return body }()
 				withcap := func() any { if alTruthy(hascap) { return alCons(rawcap, nbody) }; return nbody }()
 				nrest := func() any { if alTruthy(hasret) { return alCons(alSym("->"), alCons(nret, withcap)) }; return withcap }()
 				return xaTaRwTopLoop(
@@ -23968,10 +24057,20 @@ func xaGtypUvsFromTmap(tps any, tmap any, acc any) any {
 	}
 }
 
+// Substitution key of unification variable id `id`: the fixnum itself (hashed and compared without building a
+// string), else its printed form as before.
+func xaGtypUvKey(id any) any {
+	if (numberp(id) && (!f64p(id))) {
+		return id
+	} else {
+		return alStr(id)
+	}
+}
+
 // Follows unification-variable chains without a presence pair; a stored nil still means `any`.
 func xaGtypDeref(tp any, subst any) any {
 	if (alTruthy(subst) && pairp(tp) && alEqual(alHead(tp), "uv")) {
-		key := alStr(nth(1, tp))
+		key := xaGtypUvKey(nth(1, tp))
 		val := alGet(subst, key)
 		if alTruthy(val) {
 			return xaGtypDeref(val, subst)
@@ -24046,9 +24145,22 @@ func xaGtypSizeN(stk any, subst any, n any, lim any) any {
 	}
 }
 
-// Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index.
+// Checker state slots: fn, funs, ft2, st0, mset, grtbl, isinf, skolem map, wlim, raw-signature index, and the
+// `" ?strict_tc"` flag of `st0` (looked up once per state rather than at every call site).
 func xaGtypMakeState(fn any, funs any, ft2 any, st0 any, mset any, grtbl any, isinf any, sktmap any, wlim any) any {
-	return []any{fn, funs, ft2, st0, mset, grtbl, isinf, sktmap, wlim, xaSbGetVal(" ?gfn-index", st0)}
+	return []any{
+		fn,
+		funs,
+		ft2,
+		st0,
+		mset,
+		grtbl,
+		isinf,
+		sktmap,
+		wlim,
+		xaSbGetVal(" ?gfn-index", st0),
+		((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil))),
+	}
 }
 
 // Charges a sub-expression's type size (capped by `xa-gtyp-size-lim`) to the work clock kept in the fresh-id counter
@@ -24710,19 +24822,19 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			if (pairp(t2) && alEqual(alHead(t2), "uv") && alEqual(nth(1, t1), nth(1, t2))) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else if alEqual(t2, "__het__") {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(alStr(nth(1, t1)), nil, subst), n)
+				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t1)), nil, subst), n)
 			} else if alTruthy(xaGtypOccursP(nth(1, t1), []any{t2}, subst)) {
 				return alCons(nil, subst)
 			} else {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(alStr(nth(1, t1)), xaGtypStripVecTp(t2), subst), n)
+				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t1)), xaGtypStripVecTp(t2), subst), n)
 			}
 		} else if (pairp(t2) && alEqual(alHead(t2), "uv")) {
 			if alEqual(t1, "__het__") {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(alStr(nth(1, t2)), nil, subst), n)
+				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t2)), nil, subst), n)
 			} else if alTruthy(xaGtypOccursP(nth(1, t2), []any{t1}, subst)) {
 				return alCons(nil, subst)
 			} else {
-				return xaGtypUnifyLoopN(rem, xaAvlPut(alStr(nth(1, t2)), xaGtypStripVecTp(t1), subst), n)
+				return xaGtypUnifyLoopN(rem, xaAvlPut(xaGtypUvKey(nth(1, t2)), xaGtypStripVecTp(t1), subst), n)
 			}
 		} else if alEqual(t1, "nil") {
 			if (alEqual(t2, "nil") || alEqual(t2, "bool") || alEqual(t2, "list")) {
@@ -28078,10 +28190,9 @@ func xaGtypHasUvGeP(stk any, min_gid any, subst any) any {
 // Tests whether the current function being checked has no declared parameter or return type annotations
 // and `--strict-types` is not active (gradual untyped legacy mode).
 func xaGtypCurfnUntypedP(state any) any {
-	st0 := alVecRef(state, 3)
 	fn := alVecRef(state, 0)
 	return alAnd(
-		((st0 == nil) || (xaSbGetVal(" ?strict_tc", st0) == nil)),
+		(alVecRef(state, 10) == nil),
 		func() any {
 			return alAnd(
 				(!(alEqual(fn, "<top>"))),
@@ -29367,8 +29478,7 @@ func xaGtypUnwrapOpt(t0 any, subst any) any {
 // Enforces under `--strict-types` that any inline `(lambda ...)` call argument without concrete `(fn (E ...) R)`
 // expected parameter types cannot omit explicit parameter type annotations.
 func xaGtypChkStrictLamArgs(args_orig any, exps any, state any, dyn any) any {
-	st0 := alVecRef(state, 3)
-	if ((st0 == nil) || (xaSbGetVal(" ?strict_tc", st0) == nil) || (args_orig == nil)) {
+	if ((alVecRef(state, 10) == nil) || (args_orig == nil)) {
 		return true
 	} else {
 		ao := alHead(args_orig)
@@ -30951,10 +31061,12 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 					return val
 				}
 			}()
-			st0 := alVecRef(state, 3)
-			strictP := (((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil))) ||
-				alEq(keep, alSym("if2")) ||
-				(alEq(keep, alSym("or")) && (todo == nil)))
+			strictP := alOr(
+				alVecRef(state, 10),
+				func() any {
+					return (alEq(keep, alSym("if2")) || (alEq(keep, alSym("or")) && (todo == nil)))
+				},
+			)
 			jr := xaGtypJoin2Strict(alVecRef(fr, 1), jval, dyn, strictP)
 			nacc := alHead(jr)
 			dyn1 := alTail(jr)
@@ -31096,8 +31208,7 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			eenv := func() any { if alTruthy(next) { return xaGtypIfElseEnv(test, alTail(next), state, dyn) }; return nil }()
 			tonly := alAnd(branch, func() any { return (alTail(cl) == nil) })
 			narms := func() any { if (alTruthy(branch) && (!alTruthy(tonly))) { return alCons(alCons(xaMacMkProgn(alTail(cl)), tenv), arms) }; return arms }()
-			st0 := alVecRef(state, 3)
-			strictP := ((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil)))
+			strictP := alVecRef(state, 10)
 			dt := xaGtypDeref(xaGtypPrimaryType(val, alHead(dyn)), alHead(dyn))
 			vt0 := func() any {
 				if alTruthy(isdef) {
@@ -31248,8 +31359,7 @@ func xaGtypChkRet(expr any, env any, exp any, state any, dyn any) any {
 	} else {
 		dtr := xaGtypDeref(tr, alHead(dyn1))
 		dexp := xaGtypDeref(exp, alHead(dyn1))
-		st0 := alVecRef(state, 3)
-		strictP := ((!(st0 == nil)) && (!(xaSbGetVal(" ?strict_tc", st0) == nil)))
+		strictP := alVecRef(state, 10)
 		chkTr := func() any {
 			if ((strictP == nil) &&
 				pairp(dtr) &&
@@ -31664,19 +31774,57 @@ func xaGtypAlphaEqLoop(stk any, m1 any, m2 any) any {
 	}
 }
 
+// Tests whether a function last inferred at stamp `s` (`nil`: never) read a callee entry that changed after it: some
+// callee in `cs` has a change stamp in `ctm` later than `s`.
+func xaGtypStaleP(cs any, ctm any, s any) any {
+	if (s == nil) {
+		return true
+	} else if (cs == nil) {
+		return nil
+	} else {
+		c := alGet(ctm, alHead(cs))
+		if ((!(c == nil)) && (c > s)) {
+			return true
+		} else {
+			return xaGtypStaleP(alTail(cs), ctm, s)
+		}
+	}
+}
+
 // Runs one inter-procedural generic return-type inference pass over functions without explicit return annotations,
-// returning `(grtbl w changed)`: an entry contradicted by this round (now `any`/bottom), or a self-recursive
+// returning `(grtbl w changed clk itm ctm)`: an entry contradicted by this round (now `any`/bottom), or a self-recursive
 // function whose new type is not a fixed point of its own body (polymorphic recursion), is widened to the sticky
 // `"__any__"` sentinel; `changed` lists the names whose entry was added, altered (modulo uv renaming), or widened.
-// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions.
-func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets any, selfs any, grtbl any, wlim any, w any, chg any) any {
+// With a work budget `wlim` (Tier-1 sandbox) the work clock `w` carries over between functions. Each inference is
+// stamped from clock `clk` in `itm` and each entry change in `ctm`; unless `full`, a function none of whose `deps`
+// callees changed after its last stamp is skipped, since re-inferring it from identical inputs yields an alpha-equal
+// type (its own entry is settled by the self-recursion re-check), so `grtbl` and `changed` match a full round.
+func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets any, selfs any, grtbl any, wlim any, w any, chg any, full any, deps any, clk any, itm any, ctm any) any {
 	if (names == nil) {
-		return []any{grtbl, w, chg}
+		return []any{grtbl, w, chg, clk, itm, ctm}
 	} else {
 		fn := alHead(names)
 		old := xaSbGetVal(fn, grtbl)
-		if alTruthy(xaGtypWidenedP(old)) {
-			return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, chg)
+		if (alTruthy(xaGtypWidenedP(old)) ||
+			((full == nil) && (xaGtypStaleP(alGet(deps, fn), ctm, alGet(itm, fn)) == nil))) {
+			return xaGtypInferRound(
+				alTail(names),
+				funs,
+				ft2,
+				st0,
+				hasGen,
+				msets,
+				selfs,
+				grtbl,
+				wlim,
+				w,
+				chg,
+				full,
+				deps,
+				clk,
+				itm,
+				ctm,
+			)
 		} else {
 			frec := alGet(funs, fn)
 			params := nth(2, frec)
@@ -31719,9 +31867,28 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 			}()
 			w1 := alTail(r2)
 			inf := func() any { if (alTruthy(selfr) && (xaGtypAlphaEqLoop([]any{alCons(inf1, alHead(r2))}, nil, nil) == nil)) { return "__any__" }; return inf1 }()
+			itm1 := alPut(itm, fn, clk)
+			clk1 := alWrap((clk + 1))
 			if (good == nil) {
 				if (old == nil) {
-					return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w1, chg)
+					return xaGtypInferRound(
+						alTail(names),
+						funs,
+						ft2,
+						st0,
+						hasGen,
+						msets,
+						selfs,
+						grtbl,
+						wlim,
+						w1,
+						chg,
+						full,
+						deps,
+						clk1,
+						itm1,
+						ctm,
+					)
 				} else {
 					return xaGtypInferRound(
 						alTail(names),
@@ -31735,10 +31902,32 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 						wlim,
 						w1,
 						alCons(fn, chg),
+						full,
+						deps,
+						clk1,
+						itm1,
+						alPut(ctm, fn, clk),
 					)
 				}
 			} else if (fresh == nil) {
-				return xaGtypInferRound(alTail(names), funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w1, chg)
+				return xaGtypInferRound(
+					alTail(names),
+					funs,
+					ft2,
+					st0,
+					hasGen,
+					msets,
+					selfs,
+					grtbl,
+					wlim,
+					w1,
+					chg,
+					full,
+					deps,
+					clk1,
+					itm1,
+					ctm,
+				)
 			} else {
 				return xaGtypInferRound(
 					alTail(names),
@@ -31752,6 +31941,11 @@ func xaGtypInferRound(names any, funs any, ft2 any, st0 any, hasGen any, msets a
 					wlim,
 					w1,
 					alCons(fn, chg),
+					full,
+					deps,
+					clk1,
+					itm1,
+					alPut(ctm, fn, clk),
 				)
 			}
 		}
@@ -31861,11 +32055,12 @@ func xaGtypInferNames(names any, funs any, st0 any, hasGen any, acc any) any {
 	}
 }
 
-// Builds forward and reverse dependency maps, retaining all vertices that can affect the old postorder.
-// A dependency on a declared function can still order inferred functions through its body.
-func xaGtypCallGraph(ns any, nset any, funs any, deps any, rdeps any, selfs any) any {
+// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
+// A dependency on a declared function can still order inferred functions through its body; the reverse map is
+// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
+func xaGtypCallGraph(ns any, nset any, funs any, deps any, selfs any) any {
 	if (ns == nil) {
-		return []any{deps, rdeps, selfs}
+		return alCons(deps, selfs)
 	} else {
 		fn := alHead(ns)
 		body := nth(3, alGet(funs, fn))
@@ -31876,7 +32071,6 @@ func xaGtypCallGraph(ns any, nset any, funs any, deps any, rdeps any, selfs any)
 			nset,
 			funs,
 			func() any { if alTruthy(cs) { return alPut(deps, fn, cs) }; return deps }(),
-			xaGtypAddCallers(cs, fn, rdeps),
 			func() any { if (alTruthy(rel) && alTruthy(alHead(rel))) { return xaSbPut(fn, true, selfs) }; return selfs }(),
 		)
 	}
@@ -31892,6 +32086,16 @@ func xaGtypAddCallers(cs any, fn any, rdeps any) any {
 			fn,
 			xaSbPut(alHead(cs), alCons(fn, xaSbGetVal(alHead(cs), rdeps)), rdeps),
 		)
+	}
+}
+
+// Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
+// order so every callee's caller list matches an eager build.
+func xaGtypRdepsLoop(ns any, deps any, rdeps any) any {
+	if (ns == nil) {
+		return rdeps
+	} else {
+		return xaGtypRdepsLoop(alTail(ns), deps, xaGtypAddCallers(alGet(deps, alHead(ns)), alHead(ns), rdeps))
 	}
 }
 
@@ -31970,12 +32174,30 @@ func xaGtypWidenDeps(work any, rdeps any, grtbl any, seen any) any {
 
 // Re-runs inference rounds (in call-graph postorder) from `grtbl` until a round changes nothing (a consistent fixed
 // point, so no stale round-1 type survives a later widening); after `left` more rounds without convergence the last
-// round's changes and their transitive dependents are widened. Returns `(grtbl . w)`.
-func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any, selfs any, grtbl any, wlim any, w any, left any, rdeps any, chg any) any {
+// round's changes and their transitive dependents (through the reverse map of `deps` over `cgnames`) are widened.
+// Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
+func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any, selfs any, grtbl any, wlim any, w any, left any, cgnames any, deps any, chg any, full any, clk any, itm any, ctm any) any {
 	if (left <= 0) {
-		return alCons(xaGtypWidenDeps(chg, rdeps, grtbl, nil), w)
+		return alCons(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, nil), grtbl, nil), w)
 	} else {
-		r := xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, nil)
+		r := xaGtypInferRound(
+			names,
+			funs,
+			ft2,
+			st0,
+			hasGen,
+			msets,
+			selfs,
+			grtbl,
+			wlim,
+			w,
+			nil,
+			full,
+			deps,
+			clk,
+			itm,
+			ctm,
+		)
 		if (nth(2, r) == nil) {
 			return alCons(nth(0, r), nth(1, r))
 		} else {
@@ -31991,8 +32213,13 @@ func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any
 				wlim,
 				nth(1, r),
 				(left - 1),
-				rdeps,
+				cgnames,
+				deps,
 				nth(2, r),
+				full,
+				nth(3, r),
+				nth(4, r),
+				nth(5, r),
 			)
 		}
 	}
@@ -32088,13 +32315,19 @@ func xaGtypCheckModLim(names any, funs any, tops any, ft2 any, st0 any, msets an
 	}
 }
 
-// Inference keeps the postorder of the full dependency graph, even through non-inferred definitions.
+// Inference keeps the postorder of the full dependency graph, even through non-inferred definitions. Fixpoint rounds
+// re-infer only stale functions (see `xa-gtyp-infer-round`) except under a sandbox work budget, whose clock must
+// charge every body, or when two definitions share a case-folded name (the case-insensitive edges could then miss a
+// read entry).
 func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen any, msets any, wlim any, f1 any) any {
-	cg := xaGtypCallGraph(names, xaGtypNameSet(names, map[any]any{}), funs, map[any]any{}, nil, nil)
-	active := func() any { if alEq(alLen(eligible), alLen(names)) { return nil }; return xaGtypNameSetExact(eligible, map[any]any{}) }()
-	inames := xaGtypTopoLoop(names, nil, alHead(cg), map[any]any{}, active, nil)
-	rdeps := nth(1, cg)
-	selfs := nth(2, cg)
+	nset := xaGtypNameSet(names, map[any]any{})
+	nn := alLen(names)
+	cg := xaGtypCallGraph(names, nset, funs, map[any]any{}, nil)
+	deps := alHead(cg)
+	selfs := alTail(cg)
+	full := ((!(wlim == nil)) || (!(alLen(nset) == nn)))
+	active := func() any { if alEq(alLen(eligible), nn) { return nil }; return xaGtypNameSetExact(eligible, map[any]any{}) }()
+	inames := xaGtypTopoLoop(names, nil, deps, map[any]any{}, active, nil)
 	r1 := xaGtypInferRound(
 		inames,
 		funs,
@@ -32107,6 +32340,11 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 		wlim,
 		alTail(f1),
 		nil,
+		true,
+		deps,
+		0,
+		map[any]any{},
+		map[any]any{},
 	)
 	gr1 := nth(0, r1)
 	ch1 := nth(2, r1)
@@ -32126,8 +32364,13 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 				wlim,
 				nth(1, r1),
 				4,
-				rdeps,
+				names,
+				deps,
 				ch1,
+				full,
+				nth(3, r1),
+				nth(4, r1),
+				nth(5, r1),
 			)
 		}
 	}()
@@ -32149,6 +32392,11 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 			wlim,
 			alTail(f2),
 			nil,
+			true,
+			deps,
+			0,
+			map[any]any{},
+			map[any]any{},
 		)
 		if (nth(2, r3a) == nil) {
 			return alCons(nth(0, r3a), nth(1, r3a))
@@ -32165,8 +32413,13 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 				wlim,
 				nth(1, r3a),
 				4,
-				rdeps,
+				names,
+				deps,
 				nth(2, r3a),
+				full,
+				nth(3, r3a),
+				nth(4, r3a),
+				nth(5, r3a),
 			)
 		}
 	}
@@ -32751,14 +33004,139 @@ func xaStripLaCont(val any, kstk any, st0 any, tpset any) any {
 	}
 }
 
-// Applies `xa-strip-la-list` across all module `defun` bodies so downstream `-O2` and codegen see clean guarded ASTs.
+// Read-only mirror of an AST rewriter's traversal: walks the current item list `xs` of `kind` (0: expressions,
+// 1: checked `let` bindings, 2: `cond` clauses, 3: `case` clauses, 4: a `case` scrutinee then its clauses) and the
+// suspended `(kind . items)` frames in `stk`, dispatching heads as `xa-strip-la-eval` (mode 0) or
+// `xa-ta-rw-expr-eval` (mode 1) does: returns t when the rewrite could rebuild a node differently (a form it rewrites,
+// a shape it normalizes, or a malformed list it rejects).
+func xaRwNeedLoop(kind any, xs any, stk any, mode any) any {
+	if (xs == nil) {
+		if (stk == nil) {
+			return nil
+		} else {
+			fr := alHead(stk)
+			return xaRwNeedLoop(alHead(fr), alTail(fr), alTail(stk), mode)
+		}
+	} else if (pairp(xs) == nil) {
+		return true
+	} else {
+		x := alHead(xs)
+		rest := alTail(xs)
+		if alEqual(kind, 1) {
+			return xaRwNeedStep(alHead(alTail(x)), 1, rest, stk, mode)
+		} else if alEqual(kind, 2) {
+			if (x == nil) {
+				return xaRwNeedLoop(2, rest, stk, mode)
+			} else if pairp(x) {
+				return xaRwNeedLoop(0, x, xaRwNeedPush(2, rest, stk), mode)
+			} else {
+				return true
+			}
+		} else if alEqual(kind, 3) {
+			if pairp(x) {
+				return xaRwNeedLoop(0, alTail(x), xaRwNeedPush(3, rest, stk), mode)
+			} else {
+				return true
+			}
+		} else if alEqual(kind, 4) {
+			return xaRwNeedStep(x, 3, rest, stk, mode)
+		} else {
+			return xaRwNeedStep(x, 0, rest, stk, mode)
+		}
+	}
+}
+
+// Suspends the remaining items `rest` of `kind` on `stk` (an exhausted list needs no frame).
+func xaRwNeedPush(kind any, rest any, stk any) any {
+	if (rest == nil) {
+		return stk
+	} else {
+		return alCons(alCons(kind, rest), stk)
+	}
+}
+
+// Examines one expression `x` for `xa-rw-need-loop`, then resumes with the remaining items `rest` of `kind`.
+func xaRwNeedStep(x any, kind any, rest any, stk any, mode any) any {
+	if (pairp(x) == nil) {
+		return xaRwNeedLoop(kind, rest, stk, mode)
+	} else if alEqual(mode, 0) {
+		return xaStripLaNeedExpr(x, kind, rest, stk)
+	} else {
+		return xaTaRwNeedExpr(x, kind, rest, stk)
+	}
+}
+
+// Compound-expression step of `xa-rw-need-loop` mode 0, dispatching on the head exactly as `xa-strip-la-eval` does
+// (symbols are interned case-folded, so `case` keys match its name comparisons).
+func xaStripLaNeedExpr(x any, kind any, rest any, stk any) any {
+	hd := alHead(x)
+	args := alTail(x)
+	if (symbolp(hd) == nil) {
+		return xaRwNeedLoop(0, x, xaRwNeedPush(kind, rest, stk), 0)
+	} else {
+		__xar_case_k := hd
+		switch __xar_case_k {
+		case alSym("quote"):
+			return xaRwNeedLoop(kind, rest, stk, 0)
+		case alSym("let"), alSym("let*"):
+			if (pairp(args) && alTruthy(xaModBndsPairListP(alHead(args)))) {
+				return xaRwNeedLoop(1, alHead(args), xaRwNeedPush(0, alTail(args), xaRwNeedPush(kind, rest, stk)), 0)
+			} else {
+				return true
+			}
+		case alSym("cond"):
+			if (args == nil) {
+				return xaRwNeedLoop(kind, rest, stk, 0)
+			} else {
+				return xaRwNeedLoop(2, args, xaRwNeedPush(kind, rest, stk), 0)
+			}
+		case alSym("case"):
+			if pairp(args) {
+				return xaRwNeedLoop(4, args, xaRwNeedPush(kind, rest, stk), 0)
+			} else {
+				return xaRwNeedLoop(kind, rest, stk, 0)
+			}
+		case alSym("mv-let"):
+			if (pairp(args) && pairp(alTail(args))) {
+				return true
+			} else {
+				return xaRwNeedLoop(kind, rest, stk, 0)
+			}
+		case alSym("lambda"):
+			if pairp(args) {
+				return true
+			} else {
+				return xaRwNeedLoop(kind, rest, stk, 0)
+			}
+		default:
+			hn := alStr(hd)
+			if alEqual(hn, "__xa_vec_lit") {
+				return xaRwNeedLoop(kind, rest, stk, 0)
+			} else if (alEqual(hn, "__xa_uniq") || alEqual(hn, "__xa_setq")) {
+				if pairp(alTail(args)) {
+					return true
+				} else {
+					return xaRwNeedLoop(kind, rest, stk, 0)
+				}
+			} else {
+				return xaRwNeedLoop(0, args, xaRwNeedPush(kind, rest, stk), 0)
+			}
+		}
+	}
+}
+
+// Applies `xa-strip-la-list` across all module `defun` bodies so downstream `-O2` and codegen see clean guarded ASTs;
+// a 4-slot record whose body stripping would rebuild unchanged (`xa-rw-need-loop` mode 0) is kept as is.
 func xaStripLaDefuns(names any, funs any, st0 any) any {
 	if (names == nil) {
 		return funs
 	} else {
 		fn := alHead(names)
 		frec := xaSbGetVal(fn, funs)
-		if ((frec == nil) || (nth(3, frec) == nil)) {
+		if ((frec == nil) ||
+			(nth(3, frec) == nil) ||
+			((alTail(alTail(alTail(alTail(frec)))) == nil) &&
+				(xaRwNeedLoop(0, nth(3, frec), nil, 0) == nil))) {
 			return xaStripLaDefuns(alTail(names), funs, st0)
 		} else {
 			fntps := func() any { if (st0 == nil) { return nil }; return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }()
@@ -32781,8 +33159,8 @@ func xaStripLetAnnMod(mod any) any {
 		nfuns := xaStripLaDefuns(names, xaCmodXcmfuns(mod), st)
 		ntops := func() any {
 			ts := xaCmodXcmtops(mod)
-			if (ts == nil) {
-				return nil
+			if ((ts == nil) || (xaRwNeedLoop(0, ts, nil, 0) == nil)) {
+				return ts
 			} else {
 				return xaStripLaList(ts, nil, st, nil)
 			}
@@ -46259,8 +46637,9 @@ func xaO2RwDefunsParMres(names any, funs any, globs any, fseed any, tfn any, typ
 	}
 }
 
-// Top-level `-O2` AST optimization driver reusing precomputed `mres0`, optionally skipping redundant generic
-// pre-check when callers already ran `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
+// Top-level `-O2` AST optimization driver reusing precomputed `mres0` (also after a stripping pass that left the function
+// table and order untouched), optionally skipping redundant generic pre-check when callers already ran
+// `xa-o2-precheck-types-with`, and returning `(list mod2 rwchg mres1)`.
 func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 	tt0 := xaCmodTyptbl(mod0)
 	st0 := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
@@ -46305,7 +46684,14 @@ func xaO2TransformModMresOpts(mod0 any, mres0 any, skipGchk any) any {
 	names := xaCmodXcmfunord(mod)
 	funs0 := xaCmodXcmfuns(mod)
 	sb := xaCmodSandboxP(mod)
-	mr0 := func() any { if ((!(mres0 == nil)) && alEq(mod, mod0)) { return mres0 }; return xaO2MresBuild(names, funs0, nil) }()
+	mr0 := func() any {
+		if ((!(mres0 == nil)) &&
+			(alEq(mod, mod0) || (alEq(funs0, xaCmodXcmfuns(mod0)) && alEq(names, xaCmodXcmfunord(mod0))))) {
+			return mres0
+		} else {
+			return xaO2MresBuild(names, funs0, nil)
+		}
+	}()
 	fseed := xaO2BshadFns(names, nil)
 	totaltbl0 := xaO2ComputeTotaltblWith(mod, mr0)
 	rwTotal := func() any {
