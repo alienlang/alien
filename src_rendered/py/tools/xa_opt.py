@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 761 fns, 0 structs | 70 effectful]
+# [Alien pure view (python) | 766 fns, 0 structs | 71 effectful]
 # effects: sys-exec=26
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -4889,9 +4889,7 @@ def xao_total_expr_ctx_p(expr, shadow, int_vars, tctx):
         op = head(expr)
         args = tail(expr)
         if al_eq(op, sym("quote")):
-            return True
-        elif al_eq(op, sym("lambda")):
-            return xao_valid_lambda_form_with_p(expr, tctx)
+            return xao_list_len_eq(args, 1)
         elif al_eq(op, sym("if")):
             alen = xao_proper_list_len(args)
             return (
@@ -5315,7 +5313,7 @@ def xao_push_ni_cond(clauses, sh, iv, stk, has_ca):
             )
             return xao_push_ni_cond(tail(clauses), sh, iv, cons([xao_last_elem(cl), sh, iv], stk), ca)
 
-# Push result-position case clause tails onto the non-int worklist and report whether an else/otherwise clause was seen.
+# Push result-position case clause tails onto the non-int worklist and report whether an else/t catch-all clause was seen.
 def xao_push_ni_case(clauses, sh, iv, stk, has_ca):
     if (clauses is None):
         return cons(has_ca, stk)
@@ -5324,11 +5322,7 @@ def xao_push_ni_case(clauses, sh, iv, stk, has_ca):
         if (not (pairp(cl) and al_truthy(xao_proper_list_p(cl)) and pairp(tail(cl)))):
             return cons(None, None)
         else:
-            ca = (
-                has_ca
-                if al_truthy(has_ca)
-                else (al_eq(head(cl), sym("else")) or al_eq(head(cl), sym("otherwise")))
-            )
+            ca = (has_ca if al_truthy(has_ca) else (al_eq(head(cl), sym("else")) or al_eq(head(cl), True)))
             return xao_push_ni_case(tail(clauses), sh, iv, cons([xao_last_elem(tail(cl)), sh, iv], stk), ca)
 
 # Push result-position match clause tails onto the non-int worklist, marking pattern vars `'non-int` when scrutinee may be non-int.
@@ -8718,15 +8712,41 @@ def xao_collect_top_shadow(forms: list[Any], acc: XaoUniqShadowSet) -> XaoUniqSh
             else:
                 return xao_collect_top_shadow(tail(forms), acc)
 
-# Add module-qualified (mod/sym) entries for every symbol exported or defined inside a module.
-# Each entry keeps its source kind, so a module's type names stay type-only rather than becoming value bindings.
+# Add module-qualified (mod/sym) shadow-only entries for every symbol defined inside a module.
+# Marked `'type` (non-`t`) so unexported/unimported qualified names block builtin rewrites without becoming droppable total values.
 def xao_shadow_prefix_all(ks: list[Any], sub, mpfx: str, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
     if (ks is None):
         return acc
     else:
         s = head(ks)
         q = string_to_symbol((mpfx + "/" + string_downcase(str(s))))
-        return xao_shadow_prefix_all(tail(ks), sub, mpfx, map_put(acc, q, (sym("type") if al_eq(al_map_get_or(sub, s, None), sym("type")) else True)))
+        return xao_shadow_prefix_all(tail(ks), sub, mpfx, map_put(acc, q, sym("type")))
+
+# Insert shadow-only (`'type`) entries from `ks` into `dst` without downgrading existing proven value bindings (`t`).
+def xao_shadow_merge_op_only_loop(ks: list[Any], dst: XaoShadowSet) -> XaoShadowSet:
+    if (ks is None):
+        return dst
+    else:
+        k = head(ks)
+        return xao_shadow_merge_op_only_loop(tail(ks), (dst if al_eq(al_map_get_or(dst, k, None), True) else map_put(dst, k, sym("type"))))
+
+# Merge operator-shadowing entries from `extra` into `base` without claiming imported/external symbols are droppable values.
+def xao_shadow_merge_op_only(base: XaoShadowSet, extra: XaoShadowSet) -> XaoShadowSet:
+    return xao_shadow_merge_op_only_loop(map_keys(extra), base)
+
+# Insert entries from `src` into `dst`, setting `t` for value bindings and `'type` for shadow-only entries without downgrading existing `t` bindings.
+def xao_shadow_merge_preserve_loop(ks: list[Any], src: XaoShadowSet, dst: XaoShadowSet) -> XaoShadowSet:
+    if (ks is None):
+        return dst
+    else:
+        k = head(ks)
+        v = src.get(k)
+        ndst = (map_put(dst, k, True) if al_eq(v, True) else (dst if al_eq(al_map_get_or(dst, k, None), True) else map_put(dst, k, sym("type"))))
+        return xao_shadow_merge_preserve_loop(tail(ks), src, ndst)
+
+# Merge shadow entries from `extra` into `base`, preserving existing `t` value bindings while keeping shadow-only `'type` entries non-`t`.
+def xao_shadow_merge_preserve_val(base: XaoShadowSet, extra: XaoShadowSet) -> XaoShadowSet:
+    return xao_shadow_merge_preserve_loop(map_keys(extra), extra, base)
 
 # Copy all entries from one map into another over an explicit key list.
 def xao_shadow_merge_loop[K, V](ks: list[K], src: dict[K, V], dst: dict[K, V]) -> dict[K, V]:
@@ -8790,14 +8810,14 @@ def xao_append_syms_to_map(xs: list[Any], acc: XaoShadowSet) -> XaoShadowSet:
     else:
         return xao_append_syms_to_map(tail(xs), acc)
 
-# Re-kind one explicit export/import name against the defining module's own shadow map, so a struct/ADT type name
-# stays type-only ('type) and everything else keeps its value binding (t).
+# Re-kind one explicit export/import name against the defining module's own shadow map, returning `t` only for
+# genuine defined value bindings and `'type` (shadow-only) for types or missing names.
 def xao_export_kind(s, own):
-    if (al_eq(al_map_get_or(own, s, None), sym("type")) or
-        al_eq(al_map_get_or(own, string_to_symbol(string_downcase(str(s))), None), sym("type"))):
-        return sym("type")
-    else:
+    if (al_eq(al_map_get_or(own, s, None), True) or
+        al_eq(al_map_get_or(own, string_to_symbol(string_downcase(str(s))), None), True)):
         return True
+    else:
+        return sym("type")
 
 # Carry each key of an explicit (export ...) map over at the kind the module body actually defines it with.
 def xao_rekind_exports_loop(ks: list[Any], own, acc: XaoUniqShadowSet) -> XaoUniqShadowSet:
@@ -8812,19 +8832,22 @@ def xao_rekind_exports_loop(ks: list[Any], own, acc: XaoUniqShadowSet) -> XaoUni
 def xao_rekind_exports(exps, own) -> XaoShadowSet:
     return xao_rekind_exports_loop(map_keys(exps), own, {})
 
-# Insert an (import ... :only (...)) name list into a shadow map, taking each name's kind from the module's export
-# table so a type-only export never becomes a bound value at the import site.
+# Insert an (import ... :only (...)) name list into a shadow map, marking a symbol as a bound value (`t`) only
+# when the module explicitly exports it as a value; otherwise adding a shadow-only `'type` entry.
 def xao_append_only_syms(xs: list[Any], emap, acc: XaoShadowSet) -> XaoShadowSet:
     if (xs is None):
         return acc
     elif symbolp(head(xs)):
         s = head(xs)
-        kind = (True if (emap is None) else xao_export_kind(s, emap))
-        return xao_append_only_syms(tail(xs), emap, map_put(map_put(acc, s, kind), string_to_symbol(string_downcase(str(s))), kind))
+        low = string_to_symbol(string_downcase(str(s)))
+        is_val = (al_bool((not (emap is None))) and al_eq(xao_export_kind(s, emap), True))
+        a1 = (map_put(acc, s, True) if al_truthy(is_val) else (acc if al_eq(al_map_get_or(acc, s, None), True) else map_put(acc, s, sym("type"))))
+        a2 = (map_put(a1, low, True) if al_truthy(is_val) else (a1 if al_eq(al_map_get_or(a1, low, None), True) else map_put(a1, low, sym("type"))))
+        return xao_append_only_syms(tail(xs), emap, a2)
     else:
         return xao_append_only_syms(tail(xs), emap, acc)
 
-# Collect per-module exported symbol sets while applying imports in modules without an explicit export list.
+# Collect per-module exported symbol sets while keeping exportless modules shadow-only (`'type`).
 def xao_collect_mod_exports_with_imps(forms: list[Any], acc: XaoModExports) -> XaoModExports:
     if (forms is None):
         return acc
@@ -8839,7 +8862,7 @@ def xao_collect_mod_exports_with_imps(forms: list[Any], acc: XaoModExports) -> X
             emap = (
                 xao_rekind_exports(tail(er), xao_collect_top_shadow(tail(tail(f)), {}))
                 if al_truthy(head(er))
-                else xao_apply_imports_in_body(tail(tail(f)), acc, xao_collect_top_shadow(tail(tail(f)), {}))
+                else xao_shadow_merge_op_only({}, xao_apply_imports_in_body(tail(tail(f)), acc, xao_collect_top_shadow(tail(tail(f)), {})))
             )
             return xao_collect_mod_exports_with_imps(tail(forms), map_put(acc, mname, emap))
         else:
@@ -8869,11 +8892,11 @@ def xao_collect_ext_mod_exports(ext_forms: list[Any], mname: str, mod_exps: XaoM
         emap = (
             xao_rekind_exports(tail(er), xao_collect_top_shadow(ext_forms, {}))
             if al_truthy(head(er))
-            else xao_apply_imports_in_body(ext_forms, me1, xao_collect_top_shadow(ext_forms, {}))
+            else xao_shadow_merge_op_only({}, xao_apply_imports_in_body(ext_forms, me1, xao_collect_top_shadow(ext_forms, {})))
         )
         return map_put(me1, mname, emap)
 
-# Map each in-file module name to its exported symbol table (defaulting to all module definitions if no export form).
+# Map each in-file module name to its exported symbol table (keeping exportless modules shadow-only `'type`).
 def xao_collect_mod_exports(forms: list[Any], acc: XaoModExports) -> XaoModExports:
     if (forms is None):
         return acc
@@ -8886,7 +8909,11 @@ def xao_collect_mod_exports(forms: list[Any], acc: XaoModExports) -> XaoModExpor
             mname = string_downcase(str(head(tail(f))))
             er = xao_collect_mod_body_exps(tail(tail(f)), {}, None)
             own = xao_collect_top_shadow(tail(tail(f)), {})
-            emap = (xao_rekind_exports(tail(er), own) if al_truthy(head(er)) else own)
+            emap = (
+                xao_rekind_exports(tail(er), own)
+                if al_truthy(head(er))
+                else xao_shadow_merge_op_only({}, own)
+            )
             return xao_collect_mod_exports(tail(forms), map_put(acc, mname, emap))
         else:
             return xao_collect_mod_exports(tail(forms), acc)
@@ -9034,7 +9061,7 @@ def xao_apply_import_shadow(imp_form, mod_exps: XaoModExports, shadow: XaoShadow
             if (emap is None):
                 return shadow
             else:
-                return xao_shadow_merge(shadow, emap)
+                return xao_shadow_merge_preserve_val(shadow, emap)
 
 # Apply all (import ...) forms inside a module body to build its effective shadow map.
 def xao_apply_imports_in_body(body: list[Any], mod_exps: XaoModExports, shadow: XaoShadowSet) -> XaoShadowSet:
@@ -9249,8 +9276,7 @@ def xao_opt_one_top_form_a(f, laws, max_iters, node_cap, impure_fns, top_shadow,
         if (head(mar) is None):
             return (f, xao_count_defuns(tail(tail(f)), 0), 0, 0, None)
         else:
-            mod_shadow0 = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), {}))
-            mod_shadow = xao_apply_imports_in_body(tail(tail(f)), mod_exps, mod_shadow0)
+            mod_shadow = xao_shadow_merge(top_shadow, xao_collect_top_shadow(tail(tail(f)), {}))
             mobody, mcnts, mcrecs = xao_opt_program_loop_ex_a(tail(tail(f)), laws, max_iters, node_cap, impure_fns, mod_shadow, mod_exps, require_lean_cert, bmap, allow_par, tail(mar))
             return (cons(sym("module"), cons(head(tail(f)), mobody)), al_at(mcnts, 0), al_at(mcnts, 1), al_at(mcnts, 2), mcrecs)
     elif (pairp(f) and
@@ -10203,11 +10229,14 @@ def xao_cert_infer_pred(expr, pmap: XaoSymAnyMap, shadow: XaoShadowSet):
                 return None
         elif (al_eq(op, sym("+")) or al_eq(op, sym("-")) or al_eq(op, sym("*"))):
             if al_truthy(xao_list_len_eq(args, 2)):
-                if (al_truthy(xao_pred_is_tint_p(xao_cert_infer_pred(nth(0, args), pmap, shadow))) and
-                    al_truthy(xao_pred_is_tint_p(xao_cert_infer_pred(nth(1, args), pmap, shadow)))):
+                p0 = xao_cert_infer_pred(nth(0, args), pmap, shadow)
+                p1 = xao_cert_infer_pred(nth(1, args), pmap, shadow)
+                if (al_truthy(xao_pred_is_tint_p(p0)) and al_truthy(xao_pred_is_tint_p(p1))):
                     return sym("tint")
-                else:
+                elif (al_truthy(xao_pred_is_int_p(p0)) and al_truthy(xao_pred_is_int_p(p1))):
                     return sym("int")
+                else:
+                    return None
             else:
                 return None
         elif al_eq(op, sym("list")):
@@ -16642,6 +16671,56 @@ def xao_st_test_t9a(laws, tmp_dir):
         else None
     )
 
+# R29 adversarial soundness regressions: quote arity, lambda totality, module/import visibility, case catch-all, and cert float arith.
+# !caps: (!io !fs !try)
+def xao_st_test_r29_soundness(laws, tmp_dir):
+    _wext = write_file(
+        xao_path_join(tmp_dir, "r29ext.aln"),
+        "(module r29ext (export pub) (def pub () 1) (def priv () 2))\n"
+    )
+    ok_q2 = xao_st_kept_guarded("r29-quote-2arg-kept", "(def f () (if (quote 1 2) 1 1))", tmp_dir, laws)
+    ok_q0 = xao_st_kept_guarded("r29-quote-0arg-kept", "(def f () (if (quote) 1 1))", tmp_dir, laws)
+    ok_lam_tot = al_bool((xao_total_expr_p([sym("lambda"), [sym("x")], sym("unbound-r29")], {}, {}) is None))
+    ok_lam_ver = al_bool((xao_verify_rewrite([sym("if"), [sym("lambda"), [sym("x")], sym("unbound-r29")], 1, 1], 1, [[[sym("if"), [sym("lambda"), [sym("x")], sym("unbound-r29")], 1, 1], 1, sym("if-same"), sym("fwd")]], laws) is None))
+    ok_mod_priv = xao_st_kept_guarded("r29-mod-private-kept", "(module m (export a) (def a () 1) (def secret () 2)) (def f () (if m/secret 1 1))", tmp_dir, laws)
+    ok_ext_as = xao_st_kept_guarded("r29-ext-alias-kept", "(import r29ext :as em) (def f () (if r29ext/priv 1 1)) (def g () (if r29ext/pub 1 1))", tmp_dir, laws)
+    ok_imp_ord = xao_st_kept_guarded("r29-forward-import-kept", "(module m (export a) (def a () 1)) (def f () (if a 1 1)) (import m)", tmp_dir, laws)
+    ok_no_exp = xao_st_kept_guarded("r29-no-export-mod-kept", "(module m (def secret () 2)) (import m) (def f () (if secret 1 1))", tmp_dir, laws)
+    ok_case_ni = (
+        al_bool((not al_truthy(xao_expr_may_be_non_int_p([sym("case"), sym("x"), [1, 5], [True, 6]], {}, map_put({}, sym("x"), sym("fix"))))))
+        if al_truthy(xao_expr_may_be_non_int_p([sym("case"), sym("x"), [1, 5], [sym("otherwise"), 6]], {}, map_put({}, sym("x"), sym("fix"))))
+        else None
+    )
+    ok_cert_fl = (
+        al_bool((xao_cert_infer_pred([sym("+"), sym("a"), sym("b")], map_put(map_put({}, sym("a"), sym("total")), sym("b"), sym("total")), {}) is None)) and
+        (
+            al_eq(xao_cert_infer_pred([sym("+"), sym("a"), sym("b")], map_put(map_put({}, sym("a"), sym("int")), sym("b"), sym("int")), {}), sym("int")) and
+            al_eq(xao_cert_infer_pred([sym("+"), sym("a"), sym("b")], map_put(map_put({}, sym("a"), sym("tint")), sym("b"), sym("tint")), {}), sym("tint"))
+        )
+    )
+    ok_extra = xao_st_report("r29-totality-case-cert-guards", (
+        ((ok_cert_fl if al_truthy(ok_case_ni) else None) if al_truthy(ok_lam_ver) else None)
+        if al_truthy(ok_lam_tot)
+        else None
+    ), "lambda totality/verifier, case otherwise vs t non-int, and cert float + guard verified")
+    return (
+        (
+            (
+                (
+                    ((ok_extra if al_truthy(ok_no_exp) else None) if al_truthy(ok_imp_ord) else None)
+                    if al_truthy(ok_ext_as)
+                    else None
+                )
+                if al_truthy(ok_mod_priv)
+                else None
+            )
+            if al_truthy(ok_q0)
+            else None
+        )
+        if al_truthy(ok_q2)
+        else None
+    )
+
 # Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
 # !caps: (!io !fs !exec !try)
 def xao_run_self_test_in(tmp_dir):
@@ -16773,7 +16852,7 @@ def xao_run_self_test_in(tmp_dir):
             [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]],
             [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]]]
         ]
-    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), (
+    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), xao_st_test_r29_soundness(laws, tmp_dir), (
         lambda bad_ver:
             (print(("  [" + ("PASS" if (bad_ver is None) else "FAIL") + "] thread-last-verify-reject")), al_bool((bad_ver is None)))[-1]
     )(xao_verify_one_step_ctx([sym("->>"), 5, [sym("-"), sym("x"), 0]], [sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), {}, {}, map_put({}, sym("x"), True))))
@@ -17137,7 +17216,7 @@ def xao_mg_import_loop(imps: list[Any], forms: list[Any], search_roots: XaoStrLi
                             es3 = head(sc_ext)
                             m3 = tail(sc_ext)
                             et_local = xao_apply_imports_in_body(ext_forms, me3, xao_collect_top_shadow(ext_forms, {}))
-                            et3 = xao_shadow_merge(et2, et_local)
+                            et3 = xao_shadow_merge_op_only(et2, et_local)
                             return xao_mg_import_loop(tail(imps), forms, search_roots, m3, unres2, me3, et3, es3, vis2)
 
 # Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
@@ -17360,8 +17439,7 @@ def xao_optimize_program_guarded_res(forms: list[Any], laws, max_iters: int, nod
             return xao_guard_keep_all(forms)
         else:
             mod_exps1 = xao_collect_mod_exports_with_imps(forms, al_at(res, 2))
-            top0 = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, {}))
-            shadow = xao_apply_imports_in_body(forms, mod_exps1, top0)
+            shadow = xao_shadow_merge(al_at(res, 3), xao_collect_top_shadow(forms, {}))
             if al_num_eq(al_len(macros), 0):
                 return xao_optimize_program_cert_with_shadow_ex(forms, laws, max_iters, node_cap, require_lean_cert, shadow, mod_exps1)
             else:
