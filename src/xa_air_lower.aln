@@ -3976,6 +3976,27 @@
           nil
           (list sel1 sel2 (car sol) (nth 1 sol) (nth 2 sol) (nth 3 sol) sel3))))))
 
+;; Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
+(def xa-air-l-symcase-prefix-slots (syms mask slots)
+  (if (null syms)
+    slots
+    (let* ((it (car syms))
+           (s (car it))
+           (k (fxand (fx+ (char-code-at s 0) (fxshl (len s) 2)) mask))
+           (bucket (xa-sb-get-val k slots)))
+      (if (and (pairp bucket) (pairp (cdr bucket)) (pairp (cddr bucket)))
+        nil
+        (xa-air-l-symcase-prefix-slots (cdr syms) mask
+          (xa-sb-put k (cons (cdr it) bucket) slots))))))
+
+;; Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
+(def xa-air-l-symcase-prefix (syms cnt)
+  (if (and (fx>= cnt 12) (fx<= cnt 64))
+    (let* ((n (xa-air-l-symcase-next-pow2 (fx* cnt 2) 32))
+           (slots (xa-air-l-symcase-prefix-slots syms (fx- n 1) (map))))
+      (if (null slots) nil (list 'prefix n slots)))
+    nil))
+
 ;; Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
 (def xa-air-l-case-scan-keys (keys arm-idx pst kept-p)
   (if (null keys)
@@ -4118,9 +4139,12 @@
              (fx-min (nth 2 fi))
              (fx-max (nth 3 fi))
              (all-items (reverse (nth 7 pst)))
-             (sol (if (and (fx>= phf-cnt 4) (fx<= phf-cnt 256))
-                    (xa-air-l-symcase-solve phf-syms phf-cnt phf-min phf-max)
-                    nil))
+             (prefix (xa-air-l-symcase-prefix phf-syms phf-cnt))
+             (sol (cond
+                    (prefix prefix)
+                    ((and (fx>= phf-cnt 4) (fx<= phf-cnt 256))
+                     (xa-air-l-symcase-solve phf-syms phf-cnt phf-min phf-max))
+                    (t nil)))
              (use-sym (not (null sol)))
              (use-fx (fx>= fx-cnt 4)))
         (if (and (not use-sym) (not use-fx))
@@ -4243,20 +4267,45 @@
           (xa-air-l-open-blk-mut nb nil nil)
           (xa-air-l-symcase-emit-nonphf rem subj ab-map def-b))))))
 
-;; Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+;; Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback.
+(def xa-air-l-symcase-prefix-arms (idx n slots miss-b margs arms checks st)
+  (if (fx>= idx n)
+    (list (reverse arms) checks st)
+    (let* ((bucket (xa-sb-get-val idx slots))
+           (b (if (null bucket) (cons miss-b st) (xa-air-l-fresh-blk "csp_" st))))
+      (xa-air-l-symcase-prefix-arms (fx+ idx 1) n slots miss-b margs
+        (cons (list 'sw-arm idx (list 'blk-ref (car b) margs)) arms)
+        (if (null bucket) checks (cons (cons (car b) bucket) checks)) (cdr b)))))
+
+;; Compare the interned symbol, not just the hash, so an unlisted name can never select a case body.
+(def xa-air-l-symcase-prefix-checks (checks subj ab-map miss-b st)
+  (if (null checks)
+    st
+    (let ((entry (car checks)))
+      (->> st
+        (xa-air-l-open-blk-mut (car entry) nil nil)
+        (xa-air-l-symcase-emit-nonphf (reverse (cdr entry)) subj ab-map miss-b)
+        (xa-air-l-symcase-prefix-checks (cdr checks) subj ab-map miss-b)))))
+
+;; Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero.
+(def xa-air-l-symcase-emit-prefix (nm ln subj sol ab-map miss-b st)
+  (let* ((n (nth 1 sol))
+         (br (xa-air-l-symcase-emit-byte nm ln nil 0 st))
+         (lr (xa-air-l-emit1 "cspl" "i64" "l.shl" (list (list 'var ln) (list 'imm-i 2)) (cdr br)))
+         (kr (xa-air-l-emit1 "cspk" "i64" "l.add" (list (list 'var (car br)) (list 'var (car lr))) (cdr lr)))
+         (sr (xa-air-l-emit1 "csps" "i64" "l.and" (list (list 'var (car kr)) (list 'imm-i (fx- n 1))) (cdr kr)))
+         (margs (xa-air-l-mut-blk-args (cdr sr)))
+         (ar (xa-air-l-symcase-prefix-arms 0 n (nth 2 sol) miss-b margs nil nil (cdr sr)))
+         (sw (xa-air-mk-term "switch"
+               (cons (list 'var (car sr)) (xa-append-fast (nth 0 ar) (list (list 'blk-ref miss-b margs)))) nil nil))
+         (st1 (xa-air-l-close-blk sw (nth 2 ar))))
+    (xa-air-l-symcase-prefix-checks (nth 1 ar) subj ab-map miss-b st1)))
+
+;; Emit the O(1) symbol dispatch subgraph and check its candidate names by identity.
 (def xa-air-l-symcase-emit (sym-b subj sym-spec ab-map def-b st)
   (let* ((sol (nth 0 sym-spec))
-         (minlen (nth 1 sym-spec))
-         (maxlen (nth 2 sym-spec))
          (t-arm (nth 3 sym-spec))
          (nonphf (nth 4 sym-spec))
-         (sel1 (nth 0 sol))
-         (sel2 (nth 1 sol))
-         (msz (nth 2 sol))
-         (mult (nth 3 sol))
-         (sh (nth 4 sol))
-         (smap (nth 5 sol))
-         (sel3 (nth 6 sol))
          (mr (if (null nonphf) (cons def-b st) (xa-air-l-fresh-blk "csnp_" st)))
          (miss-b (car mr))
          (st0 (xa-air-l-open-blk-mut sym-b nil nil (cdr mr)))
@@ -4274,10 +4323,29 @@
          (nm (car nmr))
          (lnr (xa-air-l-emit1 "csln" "i64" "l.load" (list (list 'imm-type "i64") (list 'var nm) (list 'imm-i 6)) (cdr nmr)))
          (ln (car lnr))
+         (st2 (if (eq (car sol) 'prefix)
+                (xa-air-l-symcase-emit-prefix nm ln subj sol ab-map miss-b (cdr lnr))
+                (xa-air-l-symcase-emit-phf nm ln subj sym-spec ab-map miss-b (cdr lnr)))))
+    (if (null nonphf)
+      st2
+      (xa-air-l-symcase-emit-nonphf nonphf subj ab-map def-b (xa-air-l-open-blk-mut miss-b nil nil st2)))))
+
+;; Emit the multiplicative PHF when the bounded prefix buckets are unsuitable.
+(def xa-air-l-symcase-emit-phf (nm ln subj sym-spec ab-map miss-b st)
+  (let* ((sol (nth 0 sym-spec))
+         (minlen (nth 1 sym-spec))
+         (maxlen (nth 2 sym-spec))
+         (sel1 (nth 0 sol))
+         (sel2 (nth 1 sol))
+         (msz (nth 2 sol))
+         (mult (nth 3 sol))
+         (sh (nth 4 sol))
+         (smap (nth 5 sol))
+         (sel3 (nth 6 sol))
          (lres (if (fx= minlen maxlen)
-                 (let ((r (xa-air-l-emit1 "cslk" "b1" "l.eq" (list (list 'var ln) (list 'imm-i minlen)) (cdr lnr))))
+                 (let ((r (xa-air-l-emit1 "cslk" "b1" "l.eq" (list (list 'var ln) (list 'imm-i minlen)) st)))
                    (list nil (car r) (cdr r)))
-                 (let* ((dr (xa-air-l-emit1 "csld" "i64" "l.sub" (list (list 'var ln) (list 'imm-i minlen)) (cdr lnr)))
+                 (let* ((dr (xa-air-l-emit1 "csld" "i64" "l.sub" (list (list 'var ln) (list 'imm-i minlen)) st))
                         (r (xa-air-l-emit1 "cslk" "b1" "l.ule"
                              (list (list 'var (car dr)) (list 'imm-i (fx- maxlen minlen))) (cdr dr))))
                    (list (if (fx= minlen 1) (car dr) nil) (car r) (cdr r)))))
@@ -4305,11 +4373,8 @@
          (sw-term (xa-air-mk-term "switch"
                     (cons (list 'var (car slr)) (xa-append-fast sw-arms (list (list 'blk-ref miss-b margs))))
                     nil nil))
-         (st3 (xa-air-l-close-blk sw-term (nth 2 slb)))
-         (st4 (xa-air-l-symcase-emit-slot-blks sblks subj miss-b st3)))
-    (if (null nonphf)
-      st4
-      (xa-air-l-symcase-emit-nonphf nonphf subj ab-map def-b (xa-air-l-open-blk-mut miss-b nil nil st4)))))
+         (st3 (xa-air-l-close-blk sw-term (nth 2 slb))))
+    (xa-air-l-symcase-emit-slot-blks sblks subj miss-b st3)))
 
 ;; Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
 (def xa-air-l-case-fx-runs (xs acc)
@@ -10245,6 +10310,46 @@
        (->> (xa-air-h2l-close-blk (xa-air-h2l-jump-term jblk (list (car rnr)) src) (cdr rnr))
          (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil))))))
 
+;; For a proven pair-or-nil, branch on nil alone and retain the nil result without touching memory.
+(def xa-air-h2l-emit-list-field (off x-op dst st)
+  (let* ((src (xa-air-h2l-st-src st))
+         (wr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list x-op) st))
+         (nr (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car wr)) (list 'imm-i 7)) (cdr wr)))
+         (p (xa-air-h2l-fresh-blk (cdr nr)))
+         (n (xa-air-h2l-fresh-blk (cdr p)))
+         (j (xa-air-h2l-fresh-blk (cdr n)))
+         (ps (->> (cdr j)
+               (xa-air-h2l-close-blk (xa-air-h2l-br-term (car nr) (car n) nil (car p) nil src))
+               (xa-air-h2l-open-blk (car p) nil nil)))
+         (lr (xa-air-h2l-emit-fresh "val" "l.load" (list (list 'imm-type "val") x-op (list 'imm-i off)) ps))
+         (ns (->> (cdr lr)
+               (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car j) (list (car lr)) src))
+               (xa-air-h2l-open-blk (car n) nil (list "cold"))))
+         (nv (xa-air-h2l-emit-fresh "val" "h.const" (list (list 'imm-nil)) ns)))
+    (->> (cdr nv)
+      (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car j) (list (car nv)) src))
+      (xa-air-h2l-open-blk (car j) (list (list dst "val" nil)) nil))))
+
+;; Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts.
+(def xa-air-h2l-lower-car-cdr (op dsts orig-args args attrs st)
+  (let* ((x (car args))
+         (o (car orig-args))
+         (kmap (xa-air-h2l-st-kmap st))
+         (k (xa-air-v-get-attr attrs "k0"))
+         (nn (not (null (xa-air-v-get-attr attrs "non-nil"))))
+         (dst (if (pairp dsts) (car (car dsts)) nil))
+         (off (if (equal op "h.car") 7 15))
+         (kp (or (equal (cdr k) "pair")
+                 (xa-air-h2l-op-is-kind-p o kmap "pair")
+                 (xa-air-h2l-op-is-kind-p x kmap "pair")))
+         (kl (and (not kp)
+                  (or (equal (cdr k) "list")
+                      (xa-air-h2l-op-is-kind-p o kmap "list")
+                      (xa-air-h2l-op-is-kind-p x kmap "list")))))
+    (if (and kl (not nn))
+      (xa-air-h2l-emit-list-field off x dst st)
+      (xa-air-h2l-emit-car-cdr off x dst (or kp (and kl nn)) nn st))))
+
 ;; Lower `(at x i)` of unknown kind: a plain vector (tag 5, subtag 104) with a fixnum 0 <= i < len loads inline; any
 ;; other value or index takes a cold `rt_b_at` call, so results and errors are unchanged.
 (def xa-air-h2l-emit-at-fast (x-op i-op const-k known-fix dst st)
@@ -11488,6 +11593,8 @@
             (let* ((srr (xa-air-h2l-emit-fresh "val" "call.rt" (cons (list 'imm-sym "rt_b_equal") args) st0))
                    (swr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list (list 'var (car srr))) (cdr srr))))
               (xa-air-h2l-emit-dst dst "b1" "l.ne" (list (list 'var (car swr)) (list 'imm-i 7)) attrs (cdr swr)))))))
+      ((or (equal op "h.car") (equal op "h.cdr"))
+       (xa-air-h2l-lower-car-cdr op dsts orig-args args attrs st0))
       ((and (equal op "h.vec.new") (fx<= (xa-list-len args) 12))
        (xa-air-h2l-emit-vec-new args (if (pairp dsts) (nth 0 (car dsts)) nil) facts attrs st0))
       (t
@@ -11498,7 +11605,6 @@
   (let* ((kmap (xa-air-h2l-st-kmap st0))
          (dst (if (pairp dsts) (nth 0 (car dsts)) nil))
          (d0ty (if (pairp dsts) (xa-air-v-dst-type (car dsts)) nil))
-         (rtn (xa-air-h2l-rt-op-name op (xa-list-len args)))
          (gai (xa-air-h2l-gen-arith-info op))
          (gci (xa-air-h2l-gen-cmp-info op))
          (has-a0 (pairp args))
@@ -11533,16 +11639,6 @@
        (xa-air-h2l-emit-gen-cmp gci (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
       ((or (equal op "h.div") (equal op "h.mod"))
        (xa-air-h2l-emit-gen-divmod (equal op "h.div") (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
-      ((or (equal op "h.car") (equal op "h.cdr"))
-       (let* ((nn (not (null (xa-air-v-get-attr attrs "non-nil"))))
-              ;; A `list` value proven non-nil is a pair.
-              (kp (or (equal ak0 "pair")
-                      (and (pairp orig-args) (xa-air-h2l-op-is-kind-p (nth 0 orig-args) kmap "pair"))
-                      (and has-a0 (xa-air-h2l-op-is-kind-p (nth 0 args) kmap "pair"))
-                      (and nn (or (equal ak0 "list")
-                                  (and (pairp orig-args) (xa-air-h2l-op-is-kind-p (nth 0 orig-args) kmap "list"))
-                                  (and has-a0 (xa-air-h2l-op-is-kind-p (nth 0 args) kmap "list")))))))
-         (xa-air-h2l-emit-car-cdr (if (equal op "h.car") 7 15) (nth 0 args) dst kp nn st0)))
       ((equal op "h.vec.len")
        (let* ((kvn (xa-air-h2l-known-vec-new-p (nth 0 args) valtbl))
               (kv (or kvn (equal ak0 "vec")
@@ -11743,14 +11839,15 @@
               (xa-air-h2l-emit-f64-cmp cpred cname (nth 1 args) (nth 2 args) ka kb dst st0)))
            (t
             (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
-      ((not (null rtn))
-       (let* ((br (xa-air-h2l-box-i64-idx-op op args valtbl st0))
-              (rargs (car br))
-              (st1 (cdr br))
-              (rattrs (xa-air-h2l-reuse-attrs op attrs)))
-         (xa-air-h2l-emit-facts dsts "call.rt" (cons (list 'imm-sym rtn) rargs) facts rattrs st1)))
       (t
-       (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
+       (let ((rtn (xa-air-h2l-rt-op-name op (xa-list-len args))))
+         (if (null rtn)
+           (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)
+           (let* ((br (xa-air-h2l-box-i64-idx-op op args valtbl st0))
+                  (rargs (car br))
+                  (st1 (cdr br))
+                  (rattrs (xa-air-h2l-reuse-attrs op attrs)))
+             (xa-air-h2l-emit-facts dsts "call.rt" (cons (list 'imm-sym rtn) rargs) facts rattrs st1))))))))
 
 ;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
 ;; `'bin`) that can read `f64-unbox-map` directly.

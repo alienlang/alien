@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 789 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 797 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -7147,6 +7147,38 @@ func xaAirLSymcaseSolve(syms any, cnt any, minlen any, maxlen any) any {
 	}
 }
 
+// Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
+func xaAirLSymcasePrefixSlots(syms any, mask any, slots any) any {
+	if (syms == nil) {
+		return slots
+	} else {
+		it := alHead(syms)
+		s := alHead(it)
+		k := (alWrap((alAt(s, 0) + alWrap(alShl(alLen(s), 2)))) & mask)
+		bucket := xaSbGetVal(k, slots)
+		if (pairp(bucket) && pairp(alTail(bucket)) && pairp(alTail(alTail(bucket)))) {
+			return nil
+		} else {
+			return xaAirLSymcasePrefixSlots(alTail(syms), mask, xaSbPut(k, alCons(alTail(it), bucket), slots))
+		}
+	}
+}
+
+// Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
+func xaAirLSymcasePrefix(syms any, cnt any) any {
+	if ((cnt >= 12) && (cnt <= 64)) {
+		n := xaAirLSymcaseNextPow2(alWrap((cnt * 2)), 32)
+		slots := xaAirLSymcasePrefixSlots(syms, alWrap((n - 1)), map[any]any{})
+		if (slots == nil) {
+			return nil
+		} else {
+			return []any{alSym("prefix"), n, slots}
+		}
+	} else {
+		return nil
+	}
+}
+
 // Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
 func xaAirLCaseScanKeys(keys any, armIdx any, pst any, keptP any) any {
 	if (keys == nil) {
@@ -7431,7 +7463,16 @@ func xaAirLCasePlan(cls any) any {
 		fxMin := nth(2, fi)
 		fxMax := nth(3, fi)
 		allItems := reverse(nth(7, pst))
-		sol := func() any { if ((phfCnt >= 4) && (phfCnt <= 256)) { return xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax) }; return nil }()
+		prefix := xaAirLSymcasePrefix(phfSyms, phfCnt)
+		sol := func() any {
+			if alTruthy(prefix) {
+				return prefix
+			} else if ((phfCnt >= 4) && (phfCnt <= 256)) {
+				return xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax)
+			} else {
+				return nil
+			}
+		}()
 		useSym := (!(sol == nil))
 		useFx := (fxCnt >= 4)
 		if ((!alTruthy(useSym)) && (!alTruthy(useFx))) {
@@ -7749,20 +7790,81 @@ func xaAirLSymcaseEmitNonphf(items any, subj any, abMap any, defB any, st any) a
 	}
 }
 
-// Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+// Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback.
+func xaAirLSymcasePrefixArms(idx any, n any, slots any, missB any, margs any, arms any, checks any, st any) any {
+	if (idx >= n) {
+		return []any{reverse(arms), checks, st}
+	} else {
+		bucket := xaSbGetVal(idx, slots)
+		b := func() any { if (bucket == nil) { return alCons(missB, st) }; return xaAirLFreshBlk("csp_", st) }()
+		return xaAirLSymcasePrefixArms(
+			alWrap((idx + 1)),
+			n,
+			slots,
+			missB,
+			margs,
+			alCons([]any{alSym("sw-arm"), idx, []any{alSym("blk-ref"), alHead(b), margs}}, arms),
+			func() any { if (bucket == nil) { return checks }; return alCons(alCons(alHead(b), bucket), checks) }(),
+			alTail(b),
+		)
+	}
+}
+
+// Compare the interned symbol, not just the hash, so an unlisted name can never select a case body.
+func xaAirLSymcasePrefixChecks(checks any, subj any, abMap any, missB any, st any) any {
+	if (checks == nil) {
+		return st
+	} else {
+		entry := alHead(checks)
+		__th_1 := st
+		__th_2 := xaAirLOpenBlkMut(alHead(entry), nil, nil, __th_1)
+		__th_3 := xaAirLSymcaseEmitNonphf(reverse(alTail(entry)), subj, abMap, missB, __th_2)
+		return xaAirLSymcasePrefixChecks(alTail(checks), subj, abMap, missB, __th_3)
+	}
+}
+
+// Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero.
+func xaAirLSymcaseEmitPrefix(nm any, ln any, subj any, sol any, abMap any, missB any, st any) any {
+	n := nth(1, sol)
+	br := xaAirLSymcaseEmitByte(nm, ln, nil, 0, st)
+	lr := xaAirLEmit1(
+		"cspl",
+		"i64",
+		"l.shl",
+		[]any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), 2}},
+		alTail(br),
+	)
+	kr := xaAirLEmit1(
+		"cspk",
+		"i64",
+		"l.add",
+		[]any{[]any{alSym("var"), alHead(br)}, []any{alSym("var"), alHead(lr)}},
+		alTail(lr),
+	)
+	sr := xaAirLEmit1(
+		"csps",
+		"i64",
+		"l.and",
+		[]any{[]any{alSym("var"), alHead(kr)}, []any{alSym("imm-i"), alWrap((n - 1))}},
+		alTail(kr),
+	)
+	margs := xaAirLMutBlkArgs(alTail(sr))
+	ar := xaAirLSymcasePrefixArms(0, n, nth(2, sol), missB, margs, nil, nil, alTail(sr))
+	sw := xaAirMkTerm(
+		"switch",
+		alCons([]any{alSym("var"), alHead(sr)}, xaAppendFast(nth(0, ar), []any{[]any{alSym("blk-ref"), missB, margs}})),
+		nil,
+		nil,
+	)
+	st1 := xaAirLCloseBlk(sw, nth(2, ar))
+	return xaAirLSymcasePrefixChecks(nth(1, ar), subj, abMap, missB, st1)
+}
+
+// Emit the O(1) symbol dispatch subgraph and check its candidate names by identity.
 func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st any) any {
 	sol := nth(0, symSpec)
-	minlen := nth(1, symSpec)
-	maxlen := nth(2, symSpec)
 	tArm := nth(3, symSpec)
 	nonphf := nth(4, symSpec)
-	sel1 := nth(0, sol)
-	sel2 := nth(1, sol)
-	msz := nth(2, sol)
-	mult := nth(3, sol)
-	sh := nth(4, sol)
-	smap := nth(5, sol)
-	sel3 := nth(6, sol)
 	mr := func() any { if (nonphf == nil) { return alCons(defB, st) }; return xaAirLFreshBlk("csnp_", st) }()
 	missB := alHead(mr)
 	st0 := xaAirLOpenBlkMut(symB, nil, nil, alTail(mr))
@@ -7802,6 +7904,26 @@ func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st 
 		alTail(nmr),
 	)
 	ln := alHead(lnr)
+	st2 := func() any { if alEq(alHead(sol), alSym("prefix")) { return xaAirLSymcaseEmitPrefix(nm, ln, subj, sol, abMap, missB, alTail(lnr)) }; return xaAirLSymcaseEmitPhf(nm, ln, subj, symSpec, abMap, missB, alTail(lnr)) }()
+	if (nonphf == nil) {
+		return st2
+	} else {
+		return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, nil, nil, st2))
+	}
+}
+
+// Emit the multiplicative PHF when the bounded prefix buckets are unsuitable.
+func xaAirLSymcaseEmitPhf(nm any, ln any, subj any, symSpec any, abMap any, missB any, st any) any {
+	sol := nth(0, symSpec)
+	minlen := nth(1, symSpec)
+	maxlen := nth(2, symSpec)
+	sel1 := nth(0, sol)
+	sel2 := nth(1, sol)
+	msz := nth(2, sol)
+	mult := nth(3, sol)
+	sh := nth(4, sol)
+	smap := nth(5, sol)
+	sel3 := nth(6, sol)
 	lres := func() any {
 		if (minlen == maxlen) {
 			r := xaAirLEmit1(
@@ -7809,7 +7931,7 @@ func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st 
 				"b1",
 				"l.eq",
 				[]any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), minlen}},
-				alTail(lnr),
+				st,
 			)
 			return []any{nil, alHead(r), alTail(r)}
 		} else {
@@ -7818,7 +7940,7 @@ func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st 
 				"i64",
 				"l.sub",
 				[]any{[]any{alSym("var"), ln}, []any{alSym("imm-i"), minlen}},
-				alTail(lnr),
+				st,
 			)
 			r := xaAirLEmit1(
 				"cslk",
@@ -7888,12 +8010,7 @@ func xaAirLSymcaseEmit(symB any, subj any, symSpec any, abMap any, defB any, st 
 		nil,
 	)
 	st3 := xaAirLCloseBlk(swTerm, nth(2, slb))
-	st4 := xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3)
-	if (nonphf == nil) {
-		return st4
-	} else {
-		return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, nil, nil, st4))
-	}
+	return xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3)
 }
 
 // Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
@@ -17771,6 +17888,91 @@ func xaAirH2lEmitCarCdr(off any, xOp any, dst any, knownPair any, nonNilP any, s
 	}
 }
 
+// For a proven pair-or-nil, branch on nil alone and retain the nil result without touching memory.
+func xaAirH2lEmitListField(off any, xOp any, dst any, st any) any {
+	src := xaAirH2lStSrc(st)
+	wr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{xOp}, st)
+	nr := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(wr)}, []any{alSym("imm-i"), 7}},
+		alTail(wr),
+	)
+	p := xaAirH2lFreshBlk(alTail(nr))
+	n := xaAirH2lFreshBlk(alTail(p))
+	j := xaAirH2lFreshBlk(alTail(n))
+	ps := func() any {
+		__th_1 := alTail(j)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(nr), alHead(n), nil, alHead(p), nil, src), __th_1)
+		return xaAirH2lOpenBlk(alHead(p), nil, nil, __th_2)
+	}()
+	lr := xaAirH2lEmitFresh(
+		"val",
+		"l.load",
+		[]any{[]any{alSym("imm-type"), "val"}, xOp, []any{alSym("imm-i"), off}},
+		ps,
+	)
+	ns := func() any {
+		__th_1 := alTail(lr)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(j), []any{alHead(lr)}, src), __th_1)
+		return xaAirH2lOpenBlk(alHead(n), nil, []any{"cold"}, __th_2)
+	}()
+	nv := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-nil")}}, ns)
+	__th_1 := alTail(nv)
+	__th_2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(j), []any{alHead(nv)}, src), __th_1)
+	return xaAirH2lOpenBlk(alHead(j), []any{[]any{dst, "val", nil}}, nil, __th_2)
+}
+
+// Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts.
+func xaAirH2lLowerCarCdr(op any, dsts any, origArgs any, args any, attrs any, st any) any {
+	x := alHead(args)
+	o := alHead(origArgs)
+	kmap := xaAirH2lStKmap(st)
+	k := xaAirVGetAttr(attrs, "k0")
+	nn := (!(xaAirVGetAttr(attrs, "non-nil") == nil))
+	dst := func() any { if pairp(dsts) { return alHead(alHead(dsts)) }; return nil }()
+	off := func() any { if alEqual(op, "h.car") { return 7 }; return 15 }()
+	kp := alOr(
+		alEqual(alTail(k), "pair"),
+		func() any {
+			return alOr(
+				xaAirH2lOpIsKindP(o, kmap, "pair"),
+				func() any {
+					return xaAirH2lOpIsKindP(x, kmap, "pair")
+				},
+			)
+		},
+	)
+	kl := alAnd(
+		(!alTruthy(kp)),
+		func() any {
+			return alOr(
+				alEqual(alTail(k), "list"),
+				func() any {
+					return alOr(
+						xaAirH2lOpIsKindP(o, kmap, "list"),
+						func() any {
+							return xaAirH2lOpIsKindP(x, kmap, "list")
+						},
+					)
+				},
+			)
+		},
+	)
+	if (alTruthy(kl) && (!alTruthy(nn))) {
+		return xaAirH2lEmitListField(off, x, dst, st)
+	} else {
+		return xaAirH2lEmitCarCdr(
+			off,
+			x,
+			dst,
+			alOr(kp, func() any { return alAnd(kl, func() any { return nn }) }),
+			nn,
+			st,
+		)
+	}
+}
+
 // Lower `(at x i)` of unknown kind: a plain vector (tag 5, subtag 104) with a fixnum 0 <= i < len loads inline; any
 // other value or index takes a cold `rt_b_at` call, so results and errors are unchanged.
 func xaAirH2lEmitAtFast(xOp any, iOp any, constK any, knownFix any, dst any, st any) any {
@@ -20406,6 +20608,8 @@ func xaAirH2lInst(ins any, valtbl any, blocks any, st any) any {
 				alTail(swr),
 			)
 		}
+	} else if (alEqual(op, "h.car") || alEqual(op, "h.cdr")) {
+		return xaAirH2lLowerCarCdr(op, dsts, origArgs, args, attrs, st0)
 	} else if (alEqual(op, "h.vec.new") && (xaListLen(args) <= 12)) {
 		return xaAirH2lEmitVecNew(
 			args,
@@ -20424,7 +20628,6 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 	kmap := xaAirH2lStKmap(st0)
 	dst := func() any { if pairp(dsts) { return nth(0, alHead(dsts)) }; return nil }()
 	d0ty := func() any { if pairp(dsts) { return xaAirVDstType(alHead(dsts)) }; return nil }()
-	rtn := xaAirH2lRtOpName(op, xaListLen(args))
 	gai := xaAirH2lGenArithInfo(op)
 	gci := xaAirH2lGenCmpInfo(op)
 	hasA0 := pairp(args)
@@ -20513,47 +20716,6 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 			kfix1,
 			aConst,
 			bConst,
-			st0,
-		)
-	} else if (alEqual(op, "h.car") || alEqual(op, "h.cdr")) {
-		nn := (!(xaAirVGetAttr(attrs, "non-nil") == nil))
-		kp := alOr(
-			alEqual(ak0, "pair"),
-			func() any {
-				return alOr(
-					alAnd(pairp(origArgs), func() any { return xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "pair") }),
-					func() any {
-						return alOr(
-							alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "pair") }),
-							func() any {
-								return alAnd(
-									nn,
-									func() any {
-										return alOr(
-											alEqual(ak0, "list"),
-											func() any {
-												return alOr(
-													alAnd(pairp(origArgs), func() any { return xaAirH2lOpIsKindP(nth(0, origArgs), kmap, "list") }),
-													func() any {
-														return alAnd(hasA0, func() any { return xaAirH2lOpIsKindP(nth(0, args), kmap, "list") })
-													},
-												)
-											},
-										)
-									},
-								)
-							},
-						)
-					},
-				)
-			},
-		)
-		return xaAirH2lEmitCarCdr(
-			func() any { if alEqual(op, "h.car") { return 7 }; return 15 }(),
-			nth(0, args),
-			dst,
-			kp,
-			nn,
 			st0,
 		)
 	} else if alEqual(op, "h.vec.len") {
@@ -21051,21 +21213,24 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		} else {
 			return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
 		}
-	} else if (!(rtn == nil)) {
-		br := xaAirH2lBoxI64IdxOp(op, args, valtbl, st0)
-		rargs := alHead(br)
-		st1 := alTail(br)
-		rattrs := xaAirH2lReuseAttrs(op, attrs)
-		return xaAirH2lEmitFacts(
-			dsts,
-			"call.rt",
-			alCons([]any{alSym("imm-sym"), rtn}, rargs),
-			facts,
-			rattrs,
-			st1,
-		)
 	} else {
-		return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
+		rtn := xaAirH2lRtOpName(op, xaListLen(args))
+		if (rtn == nil) {
+			return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0)
+		} else {
+			br := xaAirH2lBoxI64IdxOp(op, args, valtbl, st0)
+			rargs := alHead(br)
+			st1 := alTail(br)
+			rattrs := xaAirH2lReuseAttrs(op, attrs)
+			return xaAirH2lEmitFacts(
+				dsts,
+				"call.rt",
+				alCons([]any{alSym("imm-sym"), rtn}, rargs),
+				facts,
+				rattrs,
+				st1,
+			)
+		}
 	}
 }
 
