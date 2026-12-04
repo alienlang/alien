@@ -1,0 +1,1083 @@
+;;; tests/ml/m8_triton_dsl_test.aln -- M8 Certifying Triton-Like Tile DSL, Auto-Optimizer,
+;;; Translation Validation, and Real ptxas -v / nvdisasm Occupancy Auto-Tuner Test Suite.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m8_triton_dsl_test.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.num :as num)
+(import exp.ml.math_pure :as mp)
+(import exp.ml.bin_codec :as bc)
+(import exp.ml.gpu_ir :as ir)
+(import exp.ml.gpu_verify :as gv)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.ptx_emit :as pe)
+(import exp.ml.ptx_interp :as pi)
+(import exp.ml.cpu_emit :as ce)
+(import exp.ml.runtime :as rt)
+(import exp.ml.triton :as tr)
+(import exp.ml.triton_autotune :as ta)
+
+;; ---------------------------------------------------------------------------
+;; Staged (deftile ...) macro kernel definitions (tested at compile & run time)
+;; ---------------------------------------------------------------------------
+
+;; Custom 1D fused SwiGLU elementwise kernel written directly via (deftile ...).
+(tr/deftile custom-fused-swiglu-1d
+  (((x (slice f32 global))
+    (gate (slice f32 global))
+    (bias (slice f32 global))
+    (out (slice f32 global mut))
+    (n i32))
+   :meta (BLOCK_N))
+  (tl-let ((pid (tl-program-id 0))
+           (offs (tl-add (tl-mul pid BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (xv (tl-load x (offs) :mask (< offs n) :other 0.0))
+           (gv (tl-load gate (offs) :mask (< offs n) :other 0.0))
+           (bv (tl-load bias (offs) :mask (< offs n) :other 0.0))
+           (y (tl-mul (tl-silu (tl-bias-add xv bv)) gv)))
+    (tl-store out (offs) y :mask (< offs n))))
+
+;; Custom 2D matmul + bias + ReLU kernel written directly via (deftile ...).
+(tr/deftile custom-matmul-relu
+  (((a (slice f32 global))
+    (b (slice f32 global))
+    (bias (slice f32 global))
+    (out (slice f32 global mut))
+    (m i32)
+    (n i32)
+    (k i32))
+   :meta (BLOCK_M BLOCK_N BLOCK_K))
+  (tl-let ((pid-m (tl-program-id 0))
+           (pid-n (tl-program-id 1))
+           (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+           (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+           (offs-k (tl-arange 0 BLOCK_K))
+           (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+    (tl-for (kt 0 k BLOCK_K)
+      (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+               (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+        (tl-set! acc (tl-dot a-tile b-tile :acc acc :mma t))))
+    (tl-let ((b-vec (tl-load bias (offs-n) :mask (< offs-n n) :other 0.0))
+             (y (tl-relu (tl-bias-add acc b-vec))))
+      (tl-store out (offs-m offs-n) y :mask (and (< offs-m m) (< offs-n n))))))
+
+;; ---------------------------------------------------------------------------
+;; Assertion, math, and buffer helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert expected equals actual structurally.
+(def assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Assert res is (ok . val) and return val.
+(def assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Assert haystack contains needle substring.
+(def assert-contains ((name str) (haystack str) (needle str)) -> bool
+  (if (strx/contains haystack needle)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
+
+;; Return absolute difference |a - b|.
+(def abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Assert two f32 lists match bit-for-bit via IEEE-754 f32-to-bits.
+(def- assert-f32-bits-loop ((name str) (xs (list any)) (ys (list any)) (idx i64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) (error (cat "ASSERTION FAILED in " name ": length mismatch")))
+    (t
+     (let ((bx (bc/f32-to-bits (car xs)))
+           (by (bc/f32-to-bits (car ys))))
+       (if (fx= bx by)
+         (assert-f32-bits-loop name (cdr xs) (cdr ys) (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": bits " (str bx) " (" (str (car xs)) ") != " (str by) " (" (str (car ys)) ")")))))))
+
+;; Assert two f32 lists match bit-for-bit.
+(def assert-f32-bits-eq ((name str) (expected (list any)) (actual (list any))) -> bool
+  (assert-f32-bits-loop name expected actual 0))
+
+;; Assert two float lists agree within absolute tolerance tol.
+(def- assert-f32-close-loop ((name str) (xs (list any)) (ys (list any)) (tol f64) (idx i64)) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) (error (cat "ASSERTION FAILED in " name ": length mismatch")))
+    (t
+     (let ((d (abs-diff (car xs) (car ys))))
+       (if (and (num/f64-finite-p d) (not (f64> d tol)))
+         (assert-f32-close-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": expected " (str (car xs)) " got " (str (car ys))
+                     " (diff=" (str d) " > tol=" (str tol) ")")))))))
+
+;; Assert two float lists agree within tol.
+(def assert-f32-close ((name str) (expected (list any)) (actual (list any)) (tol f64)) -> bool
+  (assert-f32-close-loop name expected actual tol 0))
+
+;; Generate n deterministic pseudo-random f32 values in [-scale, scale].
+(def- gen-f32-loop ((i i64) (n i64) (seed i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s0 (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (s1 (if (fx< s0 0) (fx- 0 s0) s0))
+           (u (f64/ (f64 (fxmod s1 2001)) 1000.0))
+           (v (num/f32-round (f64* (f64- u 1.0) scale))))
+      (gen-f32-loop (fx+ i 1) n s1 scale (cons v acc)))))
+
+;; Generate n deterministic pseudo-random f32 floats.
+(def gen-f32-list ((n i64) (seed i64) (scale f64)) -> (list f64)
+  (gen-f32-loop 0 n seed scale nil))
+
+;; Generate n BF16-exact quarter-integer floats for exact MMA vs FP32 validation.
+(def- gen-bf16-exact-loop ((i i64) (n i64) (seed i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s0 (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (s1 (if (fx< s0 0) (fx- 0 s0) s0))
+           (q (fx- (fxmod s1 9) 4))
+           (v (num/f32-round (f64* (f64 q) 0.25))))
+      (gen-bf16-exact-loop (fx+ i 1) n s1 (cons v acc)))))
+
+;; Generate n exact quarter-integer floats representable without rounding in BF16.
+(def gen-bf16-exact-list ((n i64) (seed i64)) -> (list f64)
+  (gen-bf16-exact-loop 0 n seed nil))
+
+;; Build a list of n zeros.
+(def- zero-list-loop ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zero-list-loop (fx- n 1) (cons 0.0 acc))))
+
+;; Allocate an f64-vec of length n initialized to 0.0.
+(def f64-vec-zeros ((n i64)) -> f64-vec
+  (f64-vec-from-list (zero-list-loop n nil)))
+
+;; Convert an f64-vec or f32-vec to a list.
+(def- vec-to-list-loop ((v any) (i i64) (n i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (vec-to-list-loop v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Convert vector v to a list.
+(def vec-to-list ((v any)) -> (list any)
+  (vec-to-list-loop v 0 (len v) nil))
+
+;; Extract a named output buffer from a simulator output map.
+(def get-out-buf ((name str) (out-map any) (param-name str)) -> sim/SimBuf
+  (let ((b (map-get-or out-map param-name nil)))
+    (assert-true (cat name " has out buf " param-name) (not (null b)))
+    b))
+
+;; ---------------------------------------------------------------------------
+;; Pure f64 reference implementations
+;; ---------------------------------------------------------------------------
+
+;; Reference tanh-GELU in f64 matching the GPU kernel formula.
+(def ref-gelu ((x f64)) -> f64
+  (let* ((u (f64* 0.7978845608028654 (f64+ x (f64* 0.044715 (f64* x (f64* x x))))))
+         (au (if (f64< u 0.0) (f64- 0.0 u) u))
+         (e (mp/exp (f64* -2.0 au)))
+         (tp (f64/ (f64- 1.0 e) (f64+ 1.0 e)))
+         (tv (if (not (f64< u 0.0)) tp (f64- 0.0 tp))))
+    (f64* 0.5 (f64* x (f64+ 1.0 tv)))))
+
+;; Reference SiLU(x) = x / (1 + exp(-x)) in f64.
+(def ref-silu ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+
+;; Reference ReLU(x) = max(x, 0.0) in f64.
+(def ref-relu ((x f64)) -> f64
+  (if (f64> x 0.0) x 0.0))
+
+;; Reference dot product for cell (i, j) of A[M,K] @ B[K,N].
+(def- ref-gemm-dot ((av f64-vec) (bv f64-vec) (i i64) (j i64) (k i64) (n i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= kk k)
+    acc
+    (ref-gemm-dot av bv i j k n (fx+ kk 1)
+                  (f64+ acc (f64* (at av (fx+ (fx* i k) kk))
+                                  (at bv (fx+ (fx* kk n) j)))))))
+
+;; Reference C = GELU(A @ B + bias) + residual in pure f64.
+(def- ref-matmul-epi-loop ((av f64-vec) (bv f64-vec) (biasv f64-vec) (resv f64-vec)
+                           (m i64) (n i64) (k i64) (i i64) (j i64) (outv f64-vec)) -> (list any)
+  (cond
+    ((fx>= i m) (vec-to-list outv))
+    ((fx>= j n) (ref-matmul-epi-loop av bv biasv resv m n k (fx+ i 1) 0 outv))
+    (t
+     (let* ((idx (fx+ (fx* i n) j))
+            (dot (ref-gemm-dot av bv i j k n 0 0.0))
+            (y (f64+ (ref-gelu (f64+ dot (at biasv j))) (at resv idx))))
+       (ref-matmul-epi-loop av bv biasv resv m n k i (fx+ j 1) (put outv idx y))))))
+
+;; Compute reference C = GELU(A @ B + bias) + residual.
+(def ref-matmul-epilogue ((a (list f64)) (b (list f64)) (bias (list f64)) (res (list f64))
+                          (m i64) (n i64) (k i64)) -> (list any)
+  (ref-matmul-epi-loop (f64-vec-from-list a) (f64-vec-from-list b)
+                       (f64-vec-from-list bias) (f64-vec-from-list res)
+                       m n k 0 0 (f64-vec-zeros (fx* m n))))
+
+;; Reference C = ReLU(A @ B + bias) in pure f64.
+(def- ref-matmul-relu-loop ((av f64-vec) (bv f64-vec) (biasv f64-vec)
+                            (m i64) (n i64) (k i64) (i i64) (j i64) (outv f64-vec)) -> (list any)
+  (cond
+    ((fx>= i m) (vec-to-list outv))
+    ((fx>= j n) (ref-matmul-relu-loop av bv biasv m n k (fx+ i 1) 0 outv))
+    (t
+     (let* ((idx (fx+ (fx* i n) j))
+            (dot (ref-gemm-dot av bv i j k n 0 0.0))
+            (y (ref-relu (f64+ dot (at biasv j)))))
+       (ref-matmul-relu-loop av bv biasv m n k i (fx+ j 1) (put outv idx y))))))
+
+;; Compute reference C = ReLU(A @ B + bias).
+(def ref-matmul-relu ((a (list f64)) (b (list f64)) (bias (list f64))
+                      (m i64) (n i64) (k i64)) -> (list any)
+  (ref-matmul-relu-loop (f64-vec-from-list a) (f64-vec-from-list b) (f64-vec-from-list bias)
+                        m n k 0 0 (f64-vec-zeros (fx* m n))))
+
+;; Sum of squares over row r in xv[rows, cols].
+(def- ref-row-sq-sum ((xv f64-vec) (off i64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols)
+    acc
+    (let ((v (at xv (fx+ off c))))
+      (ref-row-sq-sum xv off (fx+ c 1) cols (f64+ acc (f64* v v))))))
+
+;; Write one row of RMSNorm + SiLU-gate reference.
+(def- ref-rmsnorm-row-write ((xv f64-vec) (wv f64-vec) (gv f64-vec) (off i64)
+                             (inv-rms f64) (c i64) (cols i64) (outv f64-vec)) -> f64-vec
+  (if (fx>= c cols)
+    outv
+    (let* ((idx (fx+ off c))
+           (normed (f64* (f64* (at xv idx) inv-rms) (at wv c)))
+           (y (f64* (ref-silu normed) (at gv idx))))
+      (ref-rmsnorm-row-write xv wv gv off inv-rms (fx+ c 1) cols (put outv idx y)))))
+
+;; Loop over all rows for reference RMSNorm + SiLU-gate.
+(def- ref-rmsnorm-rows ((xv f64-vec) (wv f64-vec) (gv f64-vec)
+                        (r i64) (rows i64) (cols i64) (eps f64) (outv f64-vec)) -> (list any)
+  (if (fx>= r rows)
+    (vec-to-list outv)
+    (let* ((off (fx* r cols))
+           (ss (ref-row-sq-sum xv off 0 cols 0.0))
+           (inv-rms (mp/rsqrt (f64+ (f64/ ss (f64 cols)) eps)))
+           (out1 (ref-rmsnorm-row-write xv wv gv off inv-rms 0 cols outv)))
+      (ref-rmsnorm-rows xv wv gv (fx+ r 1) rows cols eps out1))))
+
+;; Compute reference RMSNorm + SiLU-gate in pure f64.
+(def ref-rmsnorm-silu ((x (list f64)) (w (list f64)) (gate (list f64))
+                       (rows i64) (cols i64) (eps f64)) -> (list any)
+  (ref-rmsnorm-rows (f64-vec-from-list x) (f64-vec-from-list w) (f64-vec-from-list gate)
+                    0 rows cols eps (f64-vec-zeros (fx* rows cols))))
+
+;; Find row max in xv[off .. off+cols-1].
+(def- ref-row-max ((xv f64-vec) (off i64) (c i64) (cols i64) (best f64)) -> f64
+  (if (fx>= c cols)
+    best
+    (let ((v (at xv (fx+ off c))))
+      (ref-row-max xv off (fx+ c 1) cols (if (f64> v best) v best)))))
+
+;; Sum exp(x - m) over row.
+(def- ref-row-exp-sum ((xv f64-vec) (off i64) (m f64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols)
+    acc
+    (ref-row-exp-sum xv off m (fx+ c 1) cols (f64+ acc (mp/exp (f64- (at xv (fx+ off c)) m))))))
+
+;; Write normalized softmax probabilities for one row.
+(def- ref-softmax-row-write ((xv f64-vec) (off i64) (m f64) (inv-s f64)
+                             (c i64) (cols i64) (outv f64-vec)) -> f64-vec
+  (if (fx>= c cols)
+    outv
+    (let* ((idx (fx+ off c))
+           (p (f64* (mp/exp (f64- (at xv idx) m)) inv-s)))
+      (ref-softmax-row-write xv off m inv-s (fx+ c 1) cols (put outv idx p)))))
+
+;; Compute reference softmax across all rows.
+(def- ref-softmax-rows ((xv f64-vec) (r i64) (rows i64) (cols i64) (outv f64-vec)) -> (list any)
+  (if (fx>= r rows)
+    (vec-to-list outv)
+    (let* ((off (fx* r cols))
+           (m (ref-row-max xv off 1 cols (at xv off)))
+           (s (ref-row-exp-sum xv off m 0 cols 0.0))
+           (out1 (ref-softmax-row-write xv off m (f64/ 1.0 s) 0 cols outv)))
+      (ref-softmax-rows xv (fx+ r 1) rows cols out1))))
+
+;; Compute reference online softmax in pure f64.
+(def ref-softmax ((x (list f64)) (rows i64) (cols i64)) -> (list any)
+  (ref-softmax-rows (f64-vec-from-list x) 0 rows cols (f64-vec-zeros (fx* rows cols))))
+
+;; Reference dot product of two rows of length d.
+(def- ref-attn-dot ((va f64-vec) (off-a i64) (vb f64-vec) (off-b i64) (d i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k d)
+    acc
+    (ref-attn-dot va off-a vb off-b d (fx+ k 1)
+                  (f64+ acc (f64* (at va (fx+ off-a k)) (at vb (fx+ off-b k)))))))
+
+;; Compute scaled attention scores for one query row.
+(def- ref-sdpa-scores ((qv f64-vec) (kv f64-vec) (bh-off i64) (q-off i64) (d i64)
+                       (scale f64) (j i64) (j-end i64) (scores f64-vec)) -> f64-vec
+  (if (fx>= j j-end)
+    scores
+    (let* ((k-off (fx+ bh-off (fx* j d)))
+           (s (f64* (ref-attn-dot qv q-off kv k-off d 0 0.0) scale)))
+      (ref-sdpa-scores qv kv bh-off q-off d scale (fx+ j 1) j-end (put scores j s)))))
+
+;; Compute exp(scores[j] - m) and return (cons sum probs).
+(def- ref-sdpa-exp ((scores f64-vec) (probs f64-vec) (m f64) (j i64) (j-end i64) (acc f64)) -> (pair f64 f64-vec)
+  (if (fx>= j j-end)
+    (cons acc probs)
+    (let ((p (mp/exp (f64- (at scores j) m))))
+      (ref-sdpa-exp scores (put probs j p) m (fx+ j 1) j-end (f64+ acc p)))))
+
+;; Accumulate weighted V for one head dimension index.
+(def- ref-sdpa-wv ((probs f64-vec) (sum-p f64) (vv f64-vec) (bh-off i64)
+                   (j i64) (j-end i64) (d i64) (di i64) (acc f64)) -> f64
+  (if (fx>= j j-end)
+    (f64/ acc sum-p)
+    (ref-sdpa-wv probs sum-p vv bh-off (fx+ j 1) j-end d di
+                 (f64+ acc (f64* (at probs j) (at vv (fx+ bh-off (fx+ (fx* j d) di))))))))
+
+;; Write output row for one SDPA query.
+(def- ref-sdpa-write ((probs f64-vec) (sum-p f64) (vv f64-vec) (bh-off i64)
+                      (q-off i64) (j-end i64) (d i64) (di i64) (outv f64-vec)) -> f64-vec
+  (if (fx>= di d)
+    outv
+    (let ((val (ref-sdpa-wv probs sum-p vv bh-off 0 j-end d di 0.0)))
+      (ref-sdpa-write probs sum-p vv bh-off q-off j-end d (fx+ di 1) (put outv (fx+ q-off di) val)))))
+
+;; Compute reference naive SDPA forward across all (b, i).
+(def- ref-sdpa-loop ((qv f64-vec) (kv f64-vec) (vv f64-vec) (bh i64) (seq-len i64)
+                     (d i64) (scale f64) (causal-p bool) (b i64) (i i64)
+                     (outv f64-vec) (lsev f64-vec)) -> (list any)
+  (cond
+    ((fx>= b bh) (list (vec-to-list outv) (vec-to-list lsev)))
+    ((fx>= i seq-len) (ref-sdpa-loop qv kv vv bh seq-len d scale causal-p (fx+ b 1) 0 outv lsev))
+    (t
+     (let* ((bh-off (fx* (fx* b seq-len) d))
+            (q-off (fx+ bh-off (fx* i d)))
+            (j-end (if causal-p (fx+ i 1) seq-len))
+            (scores (ref-sdpa-scores qv kv bh-off q-off d scale 0 j-end (f64-vec-zeros j-end)))
+            (m (ref-row-max scores 0 1 j-end (at scores 0)))
+            (ep (ref-sdpa-exp scores (f64-vec-zeros j-end) m 0 j-end 0.0))
+            (sum-p (car ep))
+            (probs (cdr ep))
+            (lse-val (f64+ m (mp/log sum-p)))
+            (out1 (ref-sdpa-write probs sum-p vv bh-off q-off j-end d 0 outv))
+            (lse1 (put lsev (fx+ (fx* b seq-len) i) lse-val)))
+       (ref-sdpa-loop qv kv vv bh seq-len d scale causal-p b (fx+ i 1) out1 lse1)))))
+
+;; Compute reference SDPA forward (O, LSE) in pure f64.
+(def ref-sdpa-fwd ((q (list f64)) (k (list f64)) (v (list f64))
+                   (bh i64) (seq-len i64) (d i64) (scale f64) (causal-p bool)) -> (list any)
+  (ref-sdpa-loop (f64-vec-from-list q) (f64-vec-from-list k) (f64-vec-from-list v)
+                 bh seq-len d scale causal-p 0 0
+                 (f64-vec-zeros (fx* (fx* bh seq-len) d))
+                 (f64-vec-zeros (fx* bh seq-len))))
+
+;; Reference 1D fused SwiGLU: silu(x[i] + bias[i]) * gate[i].
+(def- ref-swiglu-1d-loop ((xs (list f64)) (gs (list f64)) (bs (list f64)) (acc (list f64))) -> (list any)
+  (if (null xs)
+    (reverse acc)
+    (let ((y (f64* (ref-silu (f64+ (car xs) (car bs))) (car gs))))
+      (ref-swiglu-1d-loop (cdr xs) (cdr gs) (cdr bs) (cons y acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Test 1: Staged (deftile ...) macro (custom 1D & 2D kernels)
+;; ---------------------------------------------------------------------------
+
+;; Verify staged (deftile ...) macro compilation, gpu_verify, simt_sim, ptx_interp, and f64 parity.
+(def test-deftile-macro () -> bool !io
+  ;; 1a. Custom 1D fused SwiGLU written via (deftile custom-fused-swiglu-1d ...)
+  (let* ((n 45)
+         (cfg-1d (tr/make-tileoptconfig 1 32 1 1 1 0 nil t 1))
+         (cr (assert-ok "deftile 1D compile" (custom-fused-swiglu-1d cfg-1d)))
+         (k1d (nth 0 cr))
+         (rep1d (nth 1 cr))
+         (ptx80 (assert-ok "deftile 1D ptx sm_80" (pe/emit-ptx k1d 'sm_80)))
+         (ptx90 (assert-ok "deftile 1D ptx sm_90" (pe/emit-ptx k1d 'sm_90)))
+         (xs (gen-f32-list n 11 1.5))
+         (gs (gen-f32-list n 22 1.5))
+         (bs (gen-f32-list n 33 0.5))
+         (ref (ref-swiglu-1d-loop xs gs bs nil))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list gs))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bs))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                     (sim/sim-arg-scalar 'i32 n)))
+         (grid (tr/tile-1d-grid n cfg-1d))
+         (r-sim (assert-ok "deftile 1D sim" (sim/sim-launch k1d grid args 200000)))
+         (r-p80 (assert-ok "deftile 1D ptx80" (pi/ptx-launch-for-kernel ptx80 k1d grid args 200000)))
+         (r-p90 (assert-ok "deftile 1D ptx90" (pi/ptx-launch-for-kernel ptx90 k1d grid args 200000)))
+         (sim-out (sim/buf-f32-to-list (get-out-buf "deftile 1D sim" (cadr r-sim) "out"))))
+    (assert-true "deftile 1D epilogue fused" (tr/tileoptreport-pass5-epilogue-fused rep1d))
+    (assert-eq "deftile 1D sim err" 0 (car r-sim))
+    (assert-f32-bits-eq "deftile 1D ptx80 == sim" sim-out (sim/buf-f32-to-list (get-out-buf "deftile 1D p80" (cadr r-p80) "out")))
+    (assert-f32-bits-eq "deftile 1D ptx90 == sim" sim-out (sim/buf-f32-to-list (get-out-buf "deftile 1D p90" (cadr r-p90) "out")))
+    (assert-f32-close "deftile 1D vs ref" ref sim-out 1.0e-4))
+  ;; 1b. Custom 2D matmul + bias + ReLU written via (deftile custom-matmul-relu ...)
+  (let* ((spec (custom-matmul-relu nil))
+         (m 16) (n 16) (k 32)
+         (cfg (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+         (a (gen-f32-list (fx* m k) 41 1.0))
+         (b (gen-f32-list (fx* k n) 42 1.0))
+         (bias (gen-f32-list n 43 0.5))
+         (ref (ref-matmul-relu a b bias m n k))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list a))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list b))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bias))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m n) 0.0))
+                     (sim/sim-arg-scalar 'i32 m)
+                     (sim/sim-arg-scalar 'i32 n)
+                     (sim/sim-arg-scalar 'i32 k)))
+         (grid (tr/tile-matmul-grid m n cfg))
+         (eqv (assert-ok "deftile 2D translation validation"
+                         (tr/verify-tile-opt-equiv spec cfg grid args (list "out") 0.0 'sm_80 2000000)))
+         (r-opt (assert-ok "deftile 2D sim opt" (sim/sim-launch (tr/tileequivresult-k-opt eqv) grid args 2000000)))
+         (sim-out (sim/buf-f32-to-list (get-out-buf "deftile 2D" (cadr r-opt) "out"))))
+    (assert-true "deftile 2D bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv))
+    (assert-true "deftile 2D bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv))
+    (assert-f32-close "deftile 2D vs f64 ref" ref sim-out 1.0e-4))
+  (print "  [OK] M8-1: staged (deftile ...) macro (custom 1D SwiGLU + 2D matmul-ReLU, bit-exact TV)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Test 2: Pass 2 Bank-Conflict Elimination & Pass 3/4 Codegen Proof
+;; ---------------------------------------------------------------------------
+
+;; Prove bank-conflict elimination (16x->1x and 32x->1x), cp.async pipelining, and mma.sync lowering.
+(def test-passes-bank-cpasync-mma () -> bool !io
+  (let* ((spec (tr/tile-fused-matmul-epilogue))
+         ;; 16x -> 1x bank-conflict elimination
+         (cfg-16-nopad (tr/make-tileoptconfig 16 16 16 2 1 0 nil t 1))
+         (cfg-16-pad1 (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+         (r16-no (assert-ok "compile 16 nopad" (tr/compile-tile-kernel spec cfg-16-nopad)))
+         (r16-ok (assert-ok "compile 16 pad1" (tr/compile-tile-kernel spec cfg-16-pad1)))
+         (rep16-no (nth 1 r16-no))
+         (rep16-ok (nth 1 r16-ok))
+         (k16-ok (nth 0 r16-ok))
+         (ptx-pipe (assert-ok "ptx 2-stage cp.async" (pe/emit-ptx k16-ok 'sm_80)))
+         ;; 32x -> 1x bank-conflict elimination
+         (cfg-32-pad1 (tr/make-tileoptconfig 32 32 32 4 2 1 nil t 1))
+         (r32-ok (assert-ok "compile 32 pad1" (tr/compile-tile-kernel spec cfg-32-pad1)))
+         (rep32-ok (nth 1 r32-ok))
+         ;; Tensor Core mma.sync + cp.async + swizzle-pad
+         (cfg-mma (tr/make-tileoptconfig 16 16 16 2 2 1 t t 1))
+         (r-mma (assert-ok "compile mma 16x16x16" (tr/compile-tile-kernel spec cfg-mma)))
+         (k-mma (nth 0 r-mma))
+         (rep-mma (nth 1 r-mma))
+         (ptx-mma (assert-ok "ptx mma sm_80" (pe/emit-ptx k-mma 'sm_80))))
+    ;; Pass 2 bank conflict checks
+    (assert-eq "16 nopad bc-before" 16 (tr/tileoptreport-pass2-bank-conflicts-before rep16-no))
+    (assert-eq "16 nopad bc-after" 16 (tr/tileoptreport-pass2-bank-conflicts-after rep16-no))
+    (assert-eq "16 pad1 bc-before" 16 (tr/tileoptreport-pass2-bank-conflicts-before rep16-ok))
+    (assert-eq "16 pad1 bc-after" 1 (tr/tileoptreport-pass2-bank-conflicts-after rep16-ok))
+    (assert-eq "16 pad1 swizzle-pad" 1 (tr/tileoptreport-pass2-swizzle-pad rep16-ok))
+    (assert-eq "32 pad1 bc-before" 32 (tr/tileoptreport-pass2-bank-conflicts-before rep32-ok))
+    (assert-eq "32 pad1 bc-after" 1 (tr/tileoptreport-pass2-bank-conflicts-after rep32-ok))
+    ;; Pass 3 cp.async pipelining checks
+    (assert-true "2-stage cp.async enabled" (tr/tileoptreport-pass3-cp-async-enabled rep16-ok))
+    (assert-eq "2-stage num-stages" 2 (tr/tileoptreport-pass3-num-stages rep16-ok))
+    (assert-contains "ptx cp.async" ptx-pipe "cp.async.ca.shared.global")
+    (assert-contains "ptx cp.async.commit_group" ptx-pipe "cp.async.commit_group")
+    (assert-contains "ptx cp.async.wait_group" ptx-pipe "cp.async.wait_group")
+    ;; Pass 4 Tensor Core mma.sync checks
+    (assert-true "mma enabled" (tr/tileoptreport-pass4-mma-enabled rep-mma))
+    (assert-true "mma epilogue fused" (tr/tileoptreport-pass5-epilogue-fused rep-mma))
+    (assert-eq "mma saved HBM roundtrips" 3 (tr/tileoptreport-pass5-saved-hbm-roundtrips rep-mma))
+    (assert-contains "ptx mma.sync" ptx-mma "mma.sync.aligned.m16n8k16")
+    (assert-contains "ptx mma cp.async" ptx-mma "cp.async.ca.shared.global")
+    (print "  [OK] M8-2: Pass 2 bank-conflict elim (16x->1x, 32x->1x), Pass 3 cp.async, Pass 4 mma.sync, Pass 5 epilogue fusion")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Test 3: Built-in Translation Validation on All 4 Built-in Tile Kernels
+;; ---------------------------------------------------------------------------
+
+;; Test tile-fused-matmul-epilogue (FMA aligned, FMA non-aligned, and MMA Tensor Core), returning (k-opt args grid sim-out).
+(def test-matmul-epilogue-tv () -> (list any) !io
+  (let* ((spec (tr/tile-fused-matmul-epilogue))
+         ;; 3a. Aligned 16x16x32 FMA with 2-stage cp.async + swizzle-pad=1
+         (m 16) (n 16) (k 32)
+         (cfg-fma (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+         (a (gen-f32-list (fx* m k) 101 0.8))
+         (b (gen-f32-list (fx* k n) 102 0.8))
+         (bias (gen-f32-list n 103 0.5))
+         (res (gen-f32-list (fx* m n) 104 0.5))
+         (ref (ref-matmul-epilogue a b bias res m n k))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list a))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list b))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bias))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list res))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m n) 0.0))
+                     (sim/sim-arg-scalar 'i32 m)
+                     (sim/sim-arg-scalar 'i32 n)
+                     (sim/sim-arg-scalar 'i32 k)))
+         (grid (tr/tile-matmul-grid m n cfg-fma))
+         (eqv-fma (assert-ok "matmul FMA TV sm_80"
+                             (tr/verify-tile-opt-equiv spec cfg-fma grid args (list "out") 0.0 'sm_80 2500000)))
+         (r-sim (assert-ok "matmul FMA sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv-fma) grid args 2500000)))
+         (sim-out (sim/buf-f32-to-list (get-out-buf "matmul FMA" (cadr r-sim) "out"))))
+    (assert-true "matmul FMA bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv-fma))
+    (assert-true "matmul FMA bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv-fma))
+    (assert-f32-close "matmul FMA vs f64 ref" ref sim-out 1.0e-4)
+    ;; 3b. Non-aligned 13x11x20 FMA with 2-stage cp.async + swizzle-pad=1
+    (let* ((m2 13) (n2 11) (k2 20)
+           (a2 (gen-f32-list (fx* m2 k2) 111 0.8))
+           (b2 (gen-f32-list (fx* k2 n2) 112 0.8))
+           (bias2 (gen-f32-list n2 113 0.5))
+           (res2 (gen-f32-list (fx* m2 n2) 114 0.5))
+           (ref2 (ref-matmul-epilogue a2 b2 bias2 res2 m2 n2 k2))
+           (args2 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list a2))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list b2))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bias2))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list res2))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m2 n2) 0.0))
+                        (sim/sim-arg-scalar 'i32 m2)
+                        (sim/sim-arg-scalar 'i32 n2)
+                        (sim/sim-arg-scalar 'i32 k2)))
+           (grid2 (tr/tile-matmul-grid m2 n2 cfg-fma))
+           (eqv-na (assert-ok "matmul non-aligned TV sm_90"
+                              (tr/verify-tile-opt-equiv spec cfg-fma grid2 args2 (list "out") 0.0 'sm_90 2500000)))
+           (r-na (assert-ok "matmul na sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv-na) grid2 args2 2500000)))
+           (sim-na (sim/buf-f32-to-list (get-out-buf "matmul na" (cadr r-na) "out"))))
+      (assert-true "matmul na bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv-na))
+      (assert-true "matmul na bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv-na))
+      (assert-f32-close "matmul na vs f64 ref" ref2 sim-na 1.0e-4))
+    ;; 3c. Tensor Core MMA (use-mma=t, num-stages=2, swizzle-pad=1) with BF16-exact inputs -> exact TV!
+    (let* ((cfg-mma (tr/make-tileoptconfig 16 16 16 2 2 1 t t 1))
+           (am (gen-bf16-exact-list (fx* m k) 201))
+           (bm (gen-bf16-exact-list (fx* k n) 202))
+           (biasm (gen-bf16-exact-list n 203))
+           (resm (gen-bf16-exact-list (fx* m n) 204))
+           (refm (ref-matmul-epilogue am bm biasm resm m n k))
+           (argsm (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list am))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list biasm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list resm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m n) 0.0))
+                        (sim/sim-arg-scalar 'i32 m)
+                        (sim/sim-arg-scalar 'i32 n)
+                        (sim/sim-arg-scalar 'i32 k)))
+           (gridm (tr/tile-matmul-grid m n cfg-mma))
+           (eqv-mma (assert-ok "matmul MMA TV sm_80"
+                               (tr/verify-tile-opt-equiv spec cfg-mma gridm argsm (list "out") 1.0e-4 'sm_80 2500000)))
+           (r-mma (assert-ok "matmul MMA sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv-mma) gridm argsm 2500000)))
+           (sim-mma (sim/buf-f32-to-list (get-out-buf "matmul MMA" (cadr r-mma) "out"))))
+      (assert-true "matmul MMA bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv-mma))
+      (assert-f32-close "matmul MMA vs f64 ref" refm sim-mma 1.0e-4)
+      (print "  [OK] M8-3a: tile-fused-matmul-epilogue TV passed (FMA aligned, FMA 13x11x20, & Tensor Core MMA)")
+      (list (tr/tileequivresult-k-opt eqv-fma) a b bias res m n k sim-out
+            (tr/tileequivresult-k-opt eqv-mma) am bm biasm resm sim-mma))))
+
+;; Test tile-fused-rmsnorm-silu (1-warp & 2-warp warp-shuffle tree reductions + TV).
+(def test-rmsnorm-silu-tv () -> (list any) !io
+  (let* ((spec (tr/tile-fused-rmsnorm-silu))
+         (rows 4) (cols 72) (eps 1.0e-5)
+         (x (gen-f32-list (fx* rows cols) 301 1.5))
+         (w (gen-f32-list cols 302 1.2))
+         (gate (gen-f32-list (fx* rows cols) 303 1.0))
+         (ref (ref-rmsnorm-silu x w gate rows cols eps))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list w))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list gate))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* rows cols) 0.0))
+                     (sim/sim-arg-scalar 'i32 rows)
+                     (sim/sim-arg-scalar 'i32 cols)
+                     (sim/sim-arg-scalar 'f32 (num/f32-round eps))))
+         (grid (tr/tile-row-grid rows))
+         ;; 1-warp (pure register shfl.sync.bfly, 0 SMEM)
+         (cfg1 (tr/make-tileoptconfig 1 64 1 1 1 0 nil t 1))
+         (eqv1 (assert-ok "rmsnorm 1w TV"
+                          (tr/verify-tile-opt-equiv spec cfg1 grid args (list "out") 0.0 'sm_80 1500000)))
+         ;; 2-warp (warp shfl.sync + cross-warp SMEM tree reduction)
+         (cfg2 (tr/make-tileoptconfig 1 64 1 2 1 0 nil t 1))
+         (eqv2 (assert-ok "rmsnorm 2w TV"
+                          (tr/verify-tile-opt-equiv spec cfg2 grid args (list "out") 0.0 'sm_90 1500000)))
+         (r2 (assert-ok "rmsnorm 2w sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv2) grid args 1500000)))
+         (sim-out (sim/buf-f32-to-list (get-out-buf "rmsnorm 2w" (cadr r2) "out"))))
+    (assert-true "rmsnorm 1w shfl reduction" (fx>= (tr/tileoptreport-pass4-shfl-reductions (tr/tileequivresult-report-opt eqv1)) 1))
+    (assert-contains "rmsnorm ptx shfl.sync.bfly" (tr/tileequivresult-ptx-opt eqv1) "shfl.sync.bfly.b32")
+    (assert-true "rmsnorm 1w bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv1))
+    (assert-true "rmsnorm 2w bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv2))
+    (assert-f32-close "rmsnorm 2w vs f64 ref" ref sim-out 2.0e-4)
+    (print "  [OK] M8-3b: tile-fused-rmsnorm-silu TV passed (1-warp & 2-warp shfl.sync.bfly)")
+    (list (tr/tileequivresult-k-opt eqv2) (tr/tileequivresult-ptx-opt eqv1) x w gate rows cols eps sim-out)))
+
+;; Test tile-softmax-online (tl-max + tl-sum warp shfl.sync reductions + TV).
+(def test-softmax-online-tv () -> (list any) !io
+  (let* ((spec (tr/tile-softmax-online))
+         (rows 4) (cols 50)
+         (x (gen-f32-list (fx* rows cols) 401 3.0))
+         (ref (ref-softmax x rows cols))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* rows cols) 0.0))
+                     (sim/sim-arg-scalar 'i32 rows)
+                     (sim/sim-arg-scalar 'i32 cols)))
+         (grid (tr/tile-row-grid rows))
+         (cfg (tr/make-tileoptconfig 1 64 1 2 1 0 nil t 1))
+         (eqv (assert-ok "softmax TV"
+                         (tr/verify-tile-opt-equiv spec cfg grid args (list "out") 0.0 'sm_80 1500000)))
+         (r-opt (assert-ok "softmax sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv) grid args 1500000)))
+         (sim-out (sim/buf-f32-to-list (get-out-buf "softmax" (cadr r-opt) "out"))))
+    (assert-true "softmax >= 2 shfl reductions" (fx>= (tr/tileoptreport-pass4-shfl-reductions (tr/tileequivresult-report-opt eqv)) 2))
+    (assert-true "softmax bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv))
+    (assert-true "softmax bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv))
+    (assert-f32-close "softmax vs f64 ref" ref sim-out 1.0e-4)
+    (print "  [OK] M8-3c: tile-softmax-online TV passed (tl-max + tl-sum warp shuffle, bit-exact)")
+    (list (tr/tileequivresult-k-opt eqv) x rows cols sim-out)))
+
+;; Test tile-flash-attn-fwd (non-causal & causal, 2-stage cp.async + swizzle-pad=1 + TV).
+(def test-flash-attn-fwd-tv () -> (list any) !io
+  (let* ((bh 2) (seq-len 7) (br 4) (bc 4) (d 8)
+         (scale (mp/rsqrt (f64 d)))
+         (n-elem (fx* (fx* bh seq-len) d))
+         (n-lse (fx* bh seq-len))
+         (q (gen-f32-list n-elem 501 1.0))
+         (k (gen-f32-list n-elem 502 1.0))
+         (v (gen-f32-list n-elem 503 1.0))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list q))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list k))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list v))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-elem 0.0))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-lse 0.0))
+                     (sim/sim-arg-scalar 'i32 seq-len)
+                     (sim/sim-arg-scalar 'f32 (num/f32-round scale))))
+         (cfg (tr/make-tileoptconfig br bc d 1 2 1 nil t 1))
+         (grid (tr/tile-flash-grid bh seq-len cfg))
+         ;; Non-causal
+         (spec-nc (tr/tile-flash-attn-fwd nil))
+         (eqv-nc (assert-ok "flash-attn non-causal TV"
+                            (tr/verify-tile-opt-equiv spec-nc cfg grid args (list "out" "lse") 0.0 'sm_80 3000000)))
+         (r-nc (assert-ok "flash-attn nc sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv-nc) grid args 3000000)))
+         (sim-out-nc (sim/buf-f32-to-list (get-out-buf "flash nc out" (cadr r-nc) "out")))
+         (sim-lse-nc (sim/buf-f32-to-list (get-out-buf "flash nc lse" (cadr r-nc) "lse")))
+         (ref-nc (ref-sdpa-fwd q k v bh seq-len d scale nil))
+         ;; Causal
+         (spec-c (tr/tile-flash-attn-fwd t))
+         (eqv-c (assert-ok "flash-attn causal TV"
+                           (tr/verify-tile-opt-equiv spec-c cfg grid args (list "out" "lse") 0.0 'sm_90 3000000)))
+         (r-c (assert-ok "flash-attn c sim" (sim/sim-launch (tr/tileequivresult-k-opt eqv-c) grid args 3000000)))
+         (sim-out-c (sim/buf-f32-to-list (get-out-buf "flash c out" (cadr r-c) "out")))
+         (sim-lse-c (sim/buf-f32-to-list (get-out-buf "flash c lse" (cadr r-c) "lse")))
+         (ref-c (ref-sdpa-fwd q k v bh seq-len d scale t)))
+    (assert-eq "flash bc-before 8" 8 (tr/tileoptreport-pass2-bank-conflicts-before (tr/tileequivresult-report-opt eqv-nc)))
+    (assert-eq "flash bc-after 1" 1 (tr/tileoptreport-pass2-bank-conflicts-after (tr/tileequivresult-report-opt eqv-nc)))
+    (assert-true "flash cp.async enabled" (tr/tileoptreport-pass3-cp-async-enabled (tr/tileequivresult-report-opt eqv-nc)))
+    (assert-true "flash nc bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv-nc))
+    (assert-true "flash nc bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv-nc))
+    (assert-true "flash c bit-exact ref==opt" (tr/tileequivresult-bit-exact-ref-opt eqv-c))
+    (assert-true "flash c bit-exact sim==ptx" (tr/tileequivresult-bit-exact-sim-ptx eqv-c))
+    (assert-f32-close "flash nc out vs SDPA" (nth 0 ref-nc) sim-out-nc 1.0e-4)
+    (assert-f32-close "flash nc lse vs SDPA" (nth 1 ref-nc) sim-lse-nc 1.0e-4)
+    (assert-f32-close "flash c out vs SDPA" (nth 0 ref-c) sim-out-c 1.0e-4)
+    (assert-f32-close "flash c lse vs SDPA" (nth 1 ref-c) sim-lse-c 1.0e-4)
+    (print "  [OK] M8-3d: tile-flash-attn-fwd TV passed (non-causal & causal, swizzle-pad + cp.async, bit-exact)")
+    (list (tr/tileequivresult-k-opt eqv-nc) q k v bh seq-len br d scale sim-out-nc sim-lse-nc)))
+
+;; ---------------------------------------------------------------------------
+;; Test 4: cpu_emit Native Execution Parity on alien-ml-rt for All 4 Kernels
+;; ---------------------------------------------------------------------------
+
+;; Return t iff bin is an executable file path.
+(def- exe-path-p ((bin any)) -> bool !fs-ro
+  (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
+
+;; Resolve prebuilt ext/ml/build/alien-ml-rt or compile a scratch copy in tmpdir.
+(def ensure-rt-bin ((tmpdir str)) -> str (!fs !fs-ro !exec)
+  (let ((prebuilt "ext/ml/build/alien-ml-rt"))
+    (if (exe-path-p prebuilt)
+      prebuilt
+      (let* ((out-bin (sh/path-join tmpdir "alien-ml-rt"))
+             (cc (let ((c1 (sh/which "cc"))) (if (exe-path-p c1) c1 "gcc")))
+             (res (sh/exec-cmd (list cc "-O2" "-std=c11" "-pthread" "-Iext/ml"
+                                     "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl") "")))
+        (if (not (fx= (at res 0) 0))
+          (error (cat "Failed to build alien-ml-rt: " (at res 1) "\n" (at res 2)))
+          out-bin)))))
+
+;; Convert a list of f64 into an f32-vec.
+(def- list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
+  (if (null xs)
+    out
+    (let (((out1 !f32-vec) (put out i (car xs))))
+      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
+
+;; Allocate an f32-vec from a list of floats.
+(def list->f32-vec ((xs (list f64))) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
+    (list->f32-vec-loop xs out 0)))
+
+;; Upload an f32 list into an alien-ml-rt session.
+(def upload-f32 ((sess rt/RtSession) (xs (list f64))) -> (pair sym any) (!io !fs !net !try)
+  (rt/rt-upload-f32 sess (list->f32-vec xs)))
+
+;; Build read-only slice kernel argument descriptor.
+(def arg-ro ((dtype sym) (handle i64)) -> (list any)
+  (list 'slice dtype handle nil))
+
+;; Build mutable slice kernel argument descriptor.
+(def arg-mut ((dtype sym) (handle i64)) -> (list any)
+  (list 'slice dtype handle t))
+
+;; Build scalar kernel argument descriptor.
+(def arg-scalar ((dtype sym) (val any)) -> (list any)
+  (list 'scalar dtype val))
+
+;; Execute all 4 auto-optimized tile kernels natively via cpu_emit on alien-ml-rt and assert parity with simt_sim.
+(def test-cpu-emit-parity ((tmpdir str) (mm-info (list any)) (rms-info (list any))
+                           (sm-info (list any)) (fa-info (list any))) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((k-mm-fma (nth 0 mm-info))
+         (mm-a (nth 1 mm-info))
+         (mm-b (nth 2 mm-info))
+         (mm-bias (nth 3 mm-info))
+         (mm-res (nth 4 mm-info))
+         (mm-m (nth 5 mm-info))
+         (mm-n (nth 6 mm-info))
+         (mm-k (nth 7 mm-info))
+         (sim-mm-fma (nth 8 mm-info))
+         (k-mm-mma (nth 9 mm-info))
+         (mm-am (nth 10 mm-info))
+         (mm-bm (nth 11 mm-info))
+         (mm-biasm (nth 12 mm-info))
+         (mm-resm (nth 13 mm-info))
+         (sim-mm-mma (nth 14 mm-info))
+         (k-rms (nth 0 rms-info))
+         (rms-x (nth 2 rms-info))
+         (rms-w (nth 3 rms-info))
+         (rms-g (nth 4 rms-info))
+         (rms-rows (nth 5 rms-info))
+         (rms-cols (nth 6 rms-info))
+         (rms-eps (nth 7 rms-info))
+         (sim-rms (nth 8 rms-info))
+         (k-sm (nth 0 sm-info))
+         (sm-x (nth 1 sm-info))
+         (sm-rows (nth 2 sm-info))
+         (sm-cols (nth 3 sm-info))
+         (sim-sm (nth 4 sm-info))
+         (k-fa (nth 0 fa-info))
+         (fa-q (nth 1 fa-info))
+         (fa-k (nth 2 fa-info))
+         (fa-v (nth 3 fa-info))
+         (fa-bh (nth 4 fa-info))
+         (fa-seq (nth 5 fa-info))
+         (fa-br (nth 6 fa-info))
+         (fa-d (nth 7 fa-info))
+         (fa-scale (nth 8 fa-info))
+         (sim-fa-out (nth 9 fa-info))
+         (sim-fa-lse (nth 10 fa-info)))
+    (assert-contains "cpu_emit matmul-fma" (assert-ok "c11 mm-fma" (ce/emit-c11 k-mm-fma)) "alien_kernel_block")
+    (assert-contains "cpu_emit matmul-mma" (assert-ok "c11 mm-mma" (ce/emit-c11 k-mm-mma)) "alien_kernel_block")
+    (assert-contains "cpu_emit rmsnorm" (assert-ok "c11 rms" (ce/emit-c11 k-rms)) "alien_kernel_block")
+    (assert-contains "cpu_emit softmax" (assert-ok "c11 sm" (ce/emit-c11 k-sm)) "alien_kernel_block")
+    (assert-contains "cpu_emit flash" (assert-ok "c11 fa" (ce/emit-c11 k-fa)) "alien_kernel_block")
+    (let* ((rt-bin (ensure-rt-bin tmpdir))
+           (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+           (tr-res
+            (xa-try
+              (lambda ()
+                (let ((kid-mm-fma (assert-ok "load mm-fma" (rt/rt-kernel-load sess k-mm-fma)))
+                      (kid-mm-mma (assert-ok "load mm-mma" (rt/rt-kernel-load sess k-mm-mma)))
+                      (kid-rms (assert-ok "load rms" (rt/rt-kernel-load sess k-rms)))
+                      (kid-sm (assert-ok "load sm" (rt/rt-kernel-load sess k-sm)))
+                      (kid-fa (assert-ok "load fa" (rt/rt-kernel-load sess k-fa))))
+                  (rt/with-ml-epoch sess
+                    (lambda ()
+                      ;; 1. Matmul epilogue FMA
+                      (let* ((ha (assert-ok "up a" (upload-f32 sess mm-a)))
+                             (hb (assert-ok "up b" (upload-f32 sess mm-b)))
+                             (hbi (assert-ok "up bias" (upload-f32 sess mm-bias)))
+                             (hr (assert-ok "up res" (upload-f32 sess mm-res)))
+                             (ho (assert-ok "alloc out" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
+                             (ef1 (assert-ok "launch mm-fma"
+                                    (rt/rt-kernel-launch sess kid-mm-fma '(1 1 1) '(64 1 1) nil
+                                      (list (arg-ro 'f32 ha) (arg-ro 'f32 hb) (arg-ro 'f32 hbi)
+                                            (arg-ro 'f32 hr) (arg-mut 'f32 ho)
+                                            (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
+                             (cpu-mm-fma (vec-to-list (assert-ok "dl mm-fma" (rt/rt-download-f32 sess ho))))
+                             ;; 2. Matmul epilogue MMA
+                             (ham (assert-ok "up am" (upload-f32 sess mm-am)))
+                             (hbm (assert-ok "up bm" (upload-f32 sess mm-bm)))
+                             (hbim (assert-ok "up biasm" (upload-f32 sess mm-biasm)))
+                             (hrm (assert-ok "up resm" (upload-f32 sess mm-resm)))
+                             (hom (assert-ok "alloc outm" (rt/rt-fill sess "f32" (fx* mm-m mm-n) 0.0)))
+                             (ef2 (assert-ok "launch mm-mma"
+                                    (rt/rt-kernel-launch sess kid-mm-mma '(1 1 1) '(64 1 1) nil
+                                      (list (arg-ro 'f32 ham) (arg-ro 'f32 hbm) (arg-ro 'f32 hbim)
+                                            (arg-ro 'f32 hrm) (arg-mut 'f32 hom)
+                                            (arg-scalar 'i32 mm-m) (arg-scalar 'i32 mm-n) (arg-scalar 'i32 mm-k)))))
+                             (cpu-mm-mma (vec-to-list (assert-ok "dl mm-mma" (rt/rt-download-f32 sess hom))))
+                             ;; 3. RMSNorm + SiLU
+                             (hrx (assert-ok "up rms x" (upload-f32 sess rms-x)))
+                             (hrw (assert-ok "up rms w" (upload-f32 sess rms-w)))
+                             (hrg (assert-ok "up rms g" (upload-f32 sess rms-g)))
+                             (hro (assert-ok "alloc rms o" (rt/rt-fill sess "f32" (fx* rms-rows rms-cols) 0.0)))
+                             (ef3 (assert-ok "launch rms"
+                                    (rt/rt-kernel-launch sess kid-rms (list rms-rows 1 1) '(64 1 1) nil
+                                      (list (arg-ro 'f32 hrx) (arg-ro 'f32 hrw) (arg-ro 'f32 hrg)
+                                            (arg-mut 'f32 hro)
+                                            (arg-scalar 'i32 rms-rows) (arg-scalar 'i32 rms-cols)
+                                            (arg-scalar 'f32 (num/f32-round rms-eps))))))
+                             (cpu-rms (vec-to-list (assert-ok "dl rms" (rt/rt-download-f32 sess hro))))
+                             ;; 4. Softmax online
+                             (hsx (assert-ok "up sm x" (upload-f32 sess sm-x)))
+                             (hso (assert-ok "alloc sm o" (rt/rt-fill sess "f32" (fx* sm-rows sm-cols) 0.0)))
+                             (ef4 (assert-ok "launch sm"
+                                    (rt/rt-kernel-launch sess kid-sm (list sm-rows 1 1) '(64 1 1) nil
+                                      (list (arg-ro 'f32 hsx) (arg-mut 'f32 hso)
+                                            (arg-scalar 'i32 sm-rows) (arg-scalar 'i32 sm-cols)))))
+                             (cpu-sm (vec-to-list (assert-ok "dl sm" (rt/rt-download-f32 sess hso))))
+                             ;; 5. FlashAttention-2 fwd
+                             (hfq (assert-ok "up fa q" (upload-f32 sess fa-q)))
+                             (hfk (assert-ok "up fa k" (upload-f32 sess fa-k)))
+                             (hfv (assert-ok "up fa v" (upload-f32 sess fa-v)))
+                             (hfo (assert-ok "alloc fa o" (rt/rt-fill sess "f32" (fx* (fx* fa-bh fa-seq) fa-d) 0.0)))
+                             (hfl (assert-ok "alloc fa l" (rt/rt-fill sess "f32" (fx* fa-bh fa-seq) 0.0)))
+                             (ef5 (assert-ok "launch fa"
+                                    (rt/rt-kernel-launch sess kid-fa (list 2 fa-bh 1) (list fa-br 1 1) nil
+                                      (list (arg-ro 'f32 hfq) (arg-ro 'f32 hfk) (arg-ro 'f32 hfv)
+                                            (arg-mut 'f32 hfo) (arg-mut 'f32 hfl)
+                                            (arg-scalar 'i32 fa-seq) (arg-scalar 'f32 (num/f32-round fa-scale))))))
+                             (cpu-fa-out (vec-to-list (assert-ok "dl fa o" (rt/rt-download-f32 sess hfo))))
+                             (cpu-fa-lse (vec-to-list (assert-ok "dl fa l" (rt/rt-download-f32 sess hfl)))))
+                        (assert-eq "cpu mm-fma ef" 0 ef1)
+                        (assert-eq "cpu mm-mma ef" 0 ef2)
+                        (assert-eq "cpu rms ef" 0 ef3)
+                        (assert-eq "cpu sm ef" 0 ef4)
+                        (assert-eq "cpu fa ef" 0 ef5)
+                        (assert-f32-close "cpu mm-fma == simt" sim-mm-fma cpu-mm-fma 1.0e-5)
+                        (assert-f32-close "cpu mm-mma == simt" sim-mm-mma cpu-mm-mma 1.0e-5)
+                        (assert-f32-close "cpu rms == simt" sim-rms cpu-rms 1.0e-5)
+                        (assert-f32-close "cpu sm == simt" sim-sm cpu-sm 1.0e-5)
+                        (assert-f32-close "cpu fa out == simt" sim-fa-out cpu-fa-out 1.0e-5)
+                        (assert-f32-close "cpu fa lse == simt" sim-fa-lse cpu-fa-lse 1.0e-5)
+                        t))
+                    nil)
+                  t))))
+           (stop-res (rt/rt-stop sess)))
+      (assert-ok "rt-stop cpu" stop-res)
+      (if (and (vecp tr-res) (eq (at tr-res 0) 'ok))
+        (progn
+          (print "  [OK] M8-4: cpu_emit native parity on alien-ml-rt passed for all 4 tile kernels (+ MMA)")
+          t)
+        (error (cat "cpu_emit parity failed: " (format-sexp tr-res)))))))
+
+;; ---------------------------------------------------------------------------
+;; Test 5: Real ptxas -v + nvdisasm Occupancy & Spill Auto-Tuner (sm_80 & sm_90)
+;; ---------------------------------------------------------------------------
+
+;; Verify all valid candidates in an AutotuneResult have 0 spills, valid regs/smem, and valid occupancy.
+(def- check-autotune-cands-loop ((xs (list ta/AutotuneCandidate)) (arch-s str) (saw-filtered bool)) -> bool
+  (if (null xs)
+    (assert-true (cat arch-s " filtered bank-conflict nopad candidate") saw-filtered)
+    (let* ((c (car xs))
+           (ps (ta/autotunecandidate-ptxas c))
+           (occ (ta/autotunecandidate-occ c)))
+      (assert-true (cat arch-s " " (ta/autotunecandidate-label c) " has ptxas stats") (not (null ps)))
+      (assert-true (cat arch-s " " (ta/autotunecandidate-label c) " regs > 0") (fx> (ta/ptxasstats-regs ps) 0))
+      (assert-true (cat arch-s " " (ta/autotunecandidate-label c) " smem > 0") (fx> (ta/ptxasstats-smem-bytes ps) 0))
+      (assert-eq (cat arch-s " " (ta/autotunecandidate-label c) " 0 spill stores") 0 (ta/ptxasstats-spill-stores ps))
+      (assert-eq (cat arch-s " " (ta/autotunecandidate-label c) " 0 spill loads") 0 (ta/ptxasstats-spill-loads ps))
+      (if (ta/autotunecandidate-valid-p c)
+        (progn
+          (assert-true (cat arch-s " valid occ > 0") (f64> (ta/occupancyinfo-occupancy occ) 0.0))
+          (assert-true (cat arch-s " valid occ <= 1") (not (f64> (ta/occupancyinfo-occupancy occ) 1.0)))
+          (check-autotune-cands-loop (cdr xs) arch-s saw-filtered))
+        (let ((is-bc (strx/contains (ta/autotunecandidate-reject-reason c) "bank_conflicts")))
+          (check-autotune-cands-loop (cdr xs) arch-s (or saw-filtered is-bc)))))))
+
+;; Run real ptxas -v + nvdisasm auto-tuner on sm_80 and sm_90 + verify SHFL SASS on RMSNorm.
+(def test-real-ptxas-nvdisasm-autotuner ((tmpdir str) (rms-ptx-80 str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ptxas-probe (ta/resolve-cuda-tool "ptxas"))
+        (nvdisasm-probe (ta/resolve-cuda-tool "nvdisasm")))
+    (if (null ptxas-probe)
+      (progn
+        (print "  [SKIP] M8-5: ptxas not found")
+        t)
+      (let* ((has-nvdisasm (not (null nvdisasm-probe)))
+             (spec (tr/tile-fused-matmul-epilogue))
+             (grid (ta/default-matmul-autotune-grid))
+             (res-80 (assert-ok "autotune sm_80" (ta/autotune-tile-kernel spec grid 'sm_80 tmpdir)))
+             (res-90 (assert-ok "autotune sm_90" (ta/autotune-tile-kernel spec grid 'sm_90 tmpdir)))
+             (w80 (ta/autotuneresult-winner res-80))
+             (w90 (ta/autotuneresult-winner res-90)))
+        (assert-true "grid has >= 6 candidates" (fx>= (length grid) 6))
+        (assert-true "sm_80 winner non-nil" (not (null w80)))
+        (assert-true "sm_90 winner non-nil" (not (null w90)))
+        (check-autotune-cands-loop (ta/autotuneresult-ranked res-80) "sm_80" nil)
+        (check-autotune-cands-loop (ta/autotuneresult-ranked res-90) "sm_90" nil)
+        (assert-eq "sm_80 winner 1x bank conflict" 1 (tr/tileoptreport-pass2-bank-conflicts-after (ta/autotunecandidate-opt-report w80)))
+        (assert-eq "sm_90 winner 1x bank conflict" 1 (tr/tileoptreport-pass2-bank-conflicts-after (ta/autotunecandidate-opt-report w90)))
+        ;; Assert winning config emits real HMMA and LDGSTS SASS when nvdisasm is available.
+        (if has-nvdisasm
+          (progn
+            (assert-true "sm_80 winner HMMA > 0" (fx> (ta/sassstats-hmma (ta/autotunecandidate-sass w80)) 0))
+            (assert-true "sm_80 winner LDGSTS > 0" (fx> (ta/sassstats-ldgsts (ta/autotunecandidate-sass w80)) 0))
+            (assert-true "sm_90 winner HMMA > 0" (fx> (ta/sassstats-hmma (ta/autotunecandidate-sass w90)) 0))
+            (assert-true "sm_90 winner LDGSTS > 0" (fx> (ta/sassstats-ldgsts (ta/autotunecandidate-sass w90)) 0)))
+          (print "  [SKIP] M8-5: nvdisasm not found (skipping SASS HMMA/LDGSTS/SHFL assertions)"))
+        ;; Also verify RMSNorm ptxas spills and (when nvdisasm is present) SHFL SASS!
+        (let* ((ptxas-bin (ta/autotuneresult-ptxas-bin res-80))
+               (nvdisasm-bin (if has-nvdisasm (ta/autotuneresult-nvdisasm-bin res-80) nil))
+               (rms-meas (assert-ok "ptxas+nvdisasm rmsnorm"
+                                    (ta/compile-and-measure-ptxas ptxas-bin nvdisasm-bin tmpdir 'sm_80 "rmsnorm_silu" rms-ptx-80)))
+               (rms-ps (nth 0 rms-meas))
+               (rms-ss (nth 1 rms-meas)))
+          (assert-eq "rmsnorm 0 spill stores" 0 (ta/ptxasstats-spill-stores rms-ps))
+          (assert-eq "rmsnorm 0 spill loads" 0 (ta/ptxasstats-spill-loads rms-ps))
+          (if has-nvdisasm
+            (assert-true "rmsnorm real SHFL SASS > 0" (fx> (ta/sassstats-shfl rms-ss) 0))
+            t))
+        ;; Test optional live GPU benchmark callback hook (autotune-tile-kernel-live)
+        (let* ((live-grid (list (cons "fma_2s" (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+                                (cons "mma_2s" (tr/make-tileoptconfig 16 16 16 2 2 1 t   t 1))))
+               (res-live (assert-ok "autotune live hook"
+                                    (ta/autotune-tile-kernel-live spec live-grid 'sm_80 tmpdir
+                                      (lambda (_k cfg) (if (tr/tileoptconfig-use-mma cfg) 0.125 0.5))))))
+          (assert-eq "live hook winner is mma_2s" "mma_2s" (ta/autotunecandidate-label (ta/autotuneresult-winner res-live))))
+        (print "")
+        (print (ta/format-autotune-leaderboard res-80))
+        (print "")
+        (print (ta/format-autotune-leaderboard res-90))
+        (print "")
+        (print (cat "  [OK] M8-5: Real ptxas -v + nvdisasm auto-tuner passed on sm_80 & sm_90 (winner="
+                    (ta/autotunecandidate-label w80) ", HMMA="
+                    (str (ta/sassstats-hmma (ta/autotunecandidate-sass w80))) ", LDGSTS="
+                    (str (ta/sassstats-ldgsts (ta/autotunecandidate-sass w80))) ", 0 spills)"))
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Test 6: Regressions (Unfused Epilogue Preservation, 4-Subpartition Occupancy, f64 Pad, Validation)
+;; ---------------------------------------------------------------------------
+
+;; Verify unfused vs fused epilogue bit-exactness, 4-subpartition occupancy, f64 padding, and flash-attn validation.
+(def test-review-regressions () -> bool !io
+  ;; 6a. Unfused epilogue (fuse-epilogue = nil) vs fused epilogue (fuse-epilogue = t) on GELU(A @ B + bias) + residual
+  (let* ((spec (tr/tile-fused-matmul-epilogue))
+         (m 16) (n 16) (k 32)
+         (a (gen-f32-list (fx* m k) 601 0.8))
+         (b (gen-f32-list (fx* k n) 602 0.8))
+         (bias (gen-f32-list n 603 0.5))
+         (res (gen-f32-list (fx* m n) 604 0.5))
+         (ref (ref-matmul-epilogue a b bias res m n k))
+         (args (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list a))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list b))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bias))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list res))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m n) 0.0))
+                     (sim/sim-arg-scalar 'i32 m)
+                     (sim/sim-arg-scalar 'i32 n)
+                     (sim/sim-arg-scalar 'i32 k)))
+         ;; FMA: unfused vs fused
+         (cfg-unfused (tr/make-tileoptconfig 16 16 16 2 2 1 nil nil 1))
+         (cfg-fused (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+         (grid (tr/tile-matmul-grid m n cfg-fused))
+         (c-unfused (assert-ok "compile unfused FMA" (tr/compile-tile-kernel spec cfg-unfused)))
+         (c-fused (assert-ok "compile fused FMA" (tr/compile-tile-kernel spec cfg-fused)))
+         (k-unfused (nth 0 c-unfused))
+         (rep-unfused (nth 1 c-unfused))
+         (k-fused (nth 0 c-fused))
+         (rep-fused (nth 1 c-fused))
+         (ptx-unfused (assert-ok "ptx unfused FMA" (pe/emit-ptx k-unfused 'sm_80)))
+         (r-unfused (assert-ok "sim unfused FMA" (sim/sim-launch k-unfused grid args 2500000)))
+         (r-unfused-ptx (assert-ok "ptx_interp unfused FMA" (pi/ptx-launch-for-kernel ptx-unfused k-unfused grid args 2500000)))
+         (r-fused (assert-ok "sim fused FMA" (sim/sim-launch k-fused grid args 2500000)))
+         (out-unfused (sim/buf-f32-to-list (get-out-buf "unfused FMA" (cadr r-unfused) "out")))
+         (out-unfused-ptx (sim/buf-f32-to-list (get-out-buf "unfused FMA ptx" (cadr r-unfused-ptx) "out")))
+         (out-fused (sim/buf-f32-to-list (get-out-buf "fused FMA" (cadr r-fused) "out"))))
+    (assert-eq "unfused pass5-epilogue-fused is nil" nil (tr/tileoptreport-pass5-epilogue-fused rep-unfused))
+    (assert-eq "unfused saved HBM roundtrips == 0" 0 (tr/tileoptreport-pass5-saved-hbm-roundtrips rep-unfused))
+    (assert-eq "fused pass5-epilogue-fused is t" t (tr/tileoptreport-pass5-epilogue-fused rep-fused))
+    (assert-eq "fused saved HBM roundtrips == 3" 3 (tr/tileoptreport-pass5-saved-hbm-roundtrips rep-fused))
+    (assert-f32-bits-eq "unfused FMA == fused FMA" out-fused out-unfused)
+    (assert-f32-bits-eq "unfused FMA sim == ptx" out-unfused out-unfused-ptx)
+    (assert-f32-close "unfused FMA vs f64 ref" ref out-unfused 1.0e-4)
+    ;; MMA: unfused vs fused on BF16-exact inputs
+    (let* ((am (gen-bf16-exact-list (fx* m k) 611))
+           (bm (gen-bf16-exact-list (fx* k n) 612))
+           (biasm (gen-bf16-exact-list n 613))
+           (resm (gen-bf16-exact-list (fx* m n) 614))
+           (refm (ref-matmul-epilogue am bm biasm resm m n k))
+           (argsm (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list am))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list biasm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list resm))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* m n) 0.0))
+                        (sim/sim-arg-scalar 'i32 m)
+                        (sim/sim-arg-scalar 'i32 n)
+                        (sim/sim-arg-scalar 'i32 k)))
+           (cfg-mma-unfused (tr/make-tileoptconfig 16 16 16 2 2 1 t nil 1))
+           (cfg-mma-fused (tr/make-tileoptconfig 16 16 16 2 2 1 t t 1))
+           (k-mu (nth 0 (assert-ok "compile unfused MMA" (tr/compile-tile-kernel spec cfg-mma-unfused))))
+           (k-mf (nth 0 (assert-ok "compile fused MMA" (tr/compile-tile-kernel spec cfg-mma-fused))))
+           (r-mu (assert-ok "sim unfused MMA" (sim/sim-launch k-mu grid argsm 2500000)))
+           (r-mf (assert-ok "sim fused MMA" (sim/sim-launch k-mf grid argsm 2500000)))
+           (out-mu (sim/buf-f32-to-list (get-out-buf "unfused MMA" (cadr r-mu) "out")))
+           (out-mf (sim/buf-f32-to-list (get-out-buf "fused MMA" (cadr r-mf) "out"))))
+      (assert-f32-bits-eq "unfused MMA == fused MMA" out-mf out-mu)
+      (assert-f32-close "unfused MMA vs f64 ref" refm out-mu 1.0e-4)))
+  ;; 6b. Exact 4-subpartition SM occupancy (sm_80, 64 threads, 48 regs, 0 smem -> 20 blocks, 62.5%)
+  (let ((occ-subp (ta/compute-sm-occupancy 'sm_80 64 48 0))
+        (occ-over (ta/compute-sm-occupancy 'sm_80 1056 32 0))
+        (occ-zero (ta/compute-sm-occupancy 'sm_80 0 32 0)))
+    (assert-eq "sm_80 64t 48r active blocks == 20" 20 (ta/occupancyinfo-active-blocks occ-subp))
+    (assert-eq "sm_80 64t 48r active warps == 40" 40 (ta/occupancyinfo-active-warps occ-subp))
+    (assert-true "sm_80 64t 48r occ == 0.625" (f64< (abs-diff (ta/occupancyinfo-occupancy occ-subp) 0.625) 1.0e-12))
+    (assert-eq "threads > 1024 -> 0 active blocks" 0 (ta/occupancyinfo-active-blocks occ-over))
+    (assert-eq "threads > 1024 -> 0 active warps" 0 (ta/occupancyinfo-active-warps occ-over))
+    (assert-eq "threads <= 0 -> 0 active blocks" 0 (ta/occupancyinfo-active-blocks occ-zero)))
+  ;; 6c. f64 (words == 2) bank-conflict padding & flash-attn-fwd dimension validation
+  (assert-eq "f64 stride 16 optimal pad == 1" 1 (tr/smem-optimal-pad 16 'f64 1))
+  (assert-eq "f64 stride 17 optimal pad == 0" 0 (tr/smem-optimal-pad 17 'f64 1))
+  (let ((bad-fa (tr/compile-tile-kernel (tr/tile-flash-attn-fwd nil) (tr/make-tileoptconfig 0 4 8 1 1 0 nil t 1))))
+    (assert-eq "flash-attn br<=0 returns err" 'err (car bad-fa)))
+  (print "  [OK] M8-6: Regressions passed (unfused==fused epilogue bit-exact, 4-subp occ=20/62.5%, f64 pad, flash-attn validation)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Main entry point
+;; ---------------------------------------------------------------------------
+
+;; Run the complete M8 Certifying Triton-Like Tile DSL & Auto-Tuner verification suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m8-triton-dsl"))
+         (_chk (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (run-res
+          (xa-try
+            (lambda ()
+              (print "M8-1: Staged (deftile ...) macro (custom 1D SwiGLU + 2D matmul-ReLU)...")
+              (test-deftile-macro)
+              (print "M8-2: 5 Pure GPU Optimization Passes (bank-conflict elim, cp.async, mma.sync, fusion)...")
+              (test-passes-bank-cpasync-mma)
+              (print "M8-3: Built-in Translation Validation on all 4 built-in tile kernels...")
+              (let* ((mm-info (test-matmul-epilogue-tv))
+                     (rms-info (test-rmsnorm-silu-tv))
+                     (sm-info (test-softmax-online-tv))
+                     (fa-info (test-flash-attn-fwd-tv)))
+                (print "M8-4: cpu_emit native execution parity on alien-ml-rt...")
+                (test-cpu-emit-parity tmpdir mm-info rms-info sm-info fa-info)
+                (print "M8-5: Real ptxas -v + nvdisasm Occupancy & Spill Auto-Tuner (sm_80 & sm_90)...")
+                (test-real-ptxas-nvdisasm-autotuner tmpdir (nth 1 rms-info))
+                (print "M8-6: Review Regressions (unfused epilogue, 4-subp occupancy, f64 pad, flash-attn validation)...")
+                (test-review-regressions)
+                0)))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      (progn
+        (print "M8_TRITON_DSL_ALL_PASSED")
+        0)
+      (error (cat "M8_TRITON_DSL TEST FAILED: " (format-sexp run-res))))))

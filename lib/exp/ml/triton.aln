@@ -1,0 +1,1719 @@
+;;; lib/exp/ml/triton.aln -- Pure Certifying Triton-Like Tile-Level GPU DSL & Auto-Optimizing Compiler.
+;;;
+;;; 100% pure (--caps none). Provides:
+;;;   - High-level Triton-style Tile IR & staged hygienic (deftile ...) macro
+;;;   - TileOptConfig & TileOptReport structs
+;;;   - 5 pure automatic GPU optimization passes:
+;;;       Pass 1: Coalesced lane mapping & masked load/store lowering
+;;;       Pass 2: Automatic shared-memory bank-conflict elimination (swizzle / +1-padding)
+;;;       Pass 3: Automatic cp.async 2-stage double-buffered software pipelining
+;;;       Pass 4: Automatic Tensor Core mma.sync.aligned.m16n8k16 & warp shfl.sync lowering
+;;;       Pass 5: Automatic register epilogue fusion (bias, GELU, SiLU, ReLU, residual, etc.)
+;;;   - 4 built-in high-level tile kernels written in ~15-30 lines of tile DSL
+;;;   - Built-in pure translation validation (verify-tile-opt-equiv)
+
+(module exp.ml.triton
+  (import exp.ml.num :as num)
+  (import exp.ml.bin_codec :as bc)
+  (import exp.ml.gpu_ir :as ir)
+  (import exp.ml.gpu_fe :as fe)
+  (import exp.ml.gpu_verify :as gv)
+  (import exp.ml.simt_sim :as sim)
+  (import exp.ml.ptx_emit :as pe)
+  (import exp.ml.ptx_interp :as pi)
+  (export TileOptConfig make-tileoptconfig tileoptconfig-p
+          tileoptconfig-block-m tileoptconfig-block-n tileoptconfig-block-k
+          tileoptconfig-num-warps tileoptconfig-num-stages tileoptconfig-swizzle-pad
+          tileoptconfig-use-mma tileoptconfig-fuse-epilogue tileoptconfig-vectorize
+          tileoptconfig-with-block-m tileoptconfig-with-block-n tileoptconfig-with-block-k
+          tileoptconfig-with-num-warps tileoptconfig-with-num-stages tileoptconfig-with-swizzle-pad
+          tileoptconfig-with-use-mma tileoptconfig-with-fuse-epilogue tileoptconfig-with-vectorize
+          default-tile-config make-unopt-config tile-config-threads
+          TileOptReport make-tileoptreport tileoptreport-p
+          tileoptreport-kernel-name
+          tileoptreport-pass1-coalesced-loads tileoptreport-pass1-masked-ops
+          tileoptreport-pass2-smem-tiles
+          tileoptreport-pass2-bank-conflicts-before tileoptreport-pass2-bank-conflicts-after
+          tileoptreport-pass2-swizzle-pad
+          tileoptreport-pass3-num-stages tileoptreport-pass3-cp-async-enabled
+          tileoptreport-pass3-double-buffered-bytes
+          tileoptreport-pass4-mma-enabled tileoptreport-pass4-shfl-reductions
+          tileoptreport-pass5-epilogue-fused tileoptreport-pass5-fused-ops
+          tileoptreport-pass5-saved-hbm-roundtrips
+          tileoptreport-passes-applied
+          TileSpec make-tilespec tilespec-p
+          tilespec-name tilespec-params tilespec-meta-names tilespec-kind tilespec-body
+          TileEquivResult make-tileequivresult tileequivresult-p
+          tileequivresult-k-ref tileequivresult-k-opt
+          tileequivresult-report-ref tileequivresult-report-opt
+          tileequivresult-ptx-opt
+          tileequivresult-max-diff-ref-opt tileequivresult-max-diff-sim-ptx
+          tileequivresult-bit-exact-ref-opt tileequivresult-bit-exact-sim-ptx
+          smem-bank-conflict-degree smem-optimal-pad
+          make-tile-spec-from-ast compile-tile-kernel
+          deftile
+          tile-fused-matmul-epilogue tile-fused-rmsnorm-silu
+          tile-softmax-online tile-flash-attn-fwd
+          tile-matmul-grid tile-row-grid tile-flash-grid tile-1d-grid
+          verify-tile-opt-equiv)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration, report, IR spec, and translation-validation structs
+  ;; ---------------------------------------------------------------------------
+
+  (struct TileOptConfig
+    (block-m i64)
+    (block-n i64)
+    (block-k i64)
+    (num-warps i64)
+    (num-stages i64)
+    (swizzle-pad i64)
+    (use-mma bool)
+    (fuse-epilogue bool)
+    (vectorize i64))
+
+  (struct TileOptReport
+    (kernel-name str)
+    (pass1-coalesced-loads i64)
+    (pass1-masked-ops i64)
+    (pass2-smem-tiles i64)
+    (pass2-bank-conflicts-before i64)
+    (pass2-bank-conflicts-after i64)
+    (pass2-swizzle-pad i64)
+    (pass3-num-stages i64)
+    (pass3-cp-async-enabled bool)
+    (pass3-double-buffered-bytes i64)
+    (pass4-mma-enabled bool)
+    (pass4-shfl-reductions i64)
+    (pass5-epilogue-fused bool)
+    (pass5-fused-ops (list sym))
+    (pass5-saved-hbm-roundtrips i64)
+    (passes-applied (list str)))
+
+  (struct TileSpec
+    (name str)
+    (params (list any))
+    (meta-names (list sym))
+    (kind sym)
+    (body (list any)))
+
+  (struct TileEquivResult
+    (k-ref ir/GirKernel)
+    (k-opt ir/GirKernel)
+    (report-ref TileOptReport)
+    (report-opt TileOptReport)
+    (ptx-opt str)
+    (max-diff-ref-opt f64)
+    (max-diff-sim-ptx f64)
+    (bit-exact-ref-opt bool)
+    (bit-exact-sim-ptx bool))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure utility helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps value v in an ok result pair.
+  (def- ok ((v any)) -> (pair sym any)
+    (cons 'ok v))
+
+  ;; Wraps error message msg in an err result pair.
+  (def- err ((msg str)) -> (pair sym any)
+    (cons 'err msg))
+
+  ;; Returns t iff r is an ok result pair.
+  (def- ok-p ((r any)) -> bool
+    (and (pairp r) (eq (car r) 'ok)))
+
+  ;; Computes greatest common divisor of two non-negative integers.
+  (def- gcd-i64 ((a i64) (b i64)) -> i64
+    (if (fx= b 0)
+      (if (fx< a 0) (fx- 0 a) a)
+      (gcd-i64 b (fxmod a b))))
+
+  ;; Computes ceiling division ceil(a / b) for positive b.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (if (fx<= a 0)
+      1
+      (fx/ (fx+ a (fx- b 1)) b)))
+
+  ;; Returns the maximum of two integers.
+  (def- max-i64 ((a i64) (b i64)) -> i64
+    (if (fx>= a b) a b))
+
+  ;; Returns the minimum of two integers.
+  (def- min-i64 ((a i64) (b i64)) -> i64
+    (if (fx<= a b) a b))
+
+  ;; Returns the absolute difference |a - b| for two f64 numbers.
+  (def- abs-f64 ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Returns the default balanced TileOptConfig.
+  (def default-tile-config () -> TileOptConfig
+    (make-tileoptconfig 16 16 16 2 2 1 nil t 1))
+
+  ;; Derives the unoptimized reference TileOptConfig (num-stages=1, swizzle-pad=0, use-mma=nil, fuse-epilogue=nil).
+  (def make-unopt-config ((cfg TileOptConfig)) -> TileOptConfig
+    (make-tileoptconfig
+      (tileoptconfig-block-m cfg)
+      (tileoptconfig-block-n cfg)
+      (tileoptconfig-block-k cfg)
+      (tileoptconfig-num-warps cfg)
+      1
+      0
+      nil
+      nil
+      1))
+
+  ;; Returns total threads per block for cfg (num-warps * 32).
+  (def tile-config-threads ((cfg TileOptConfig)) -> i64
+    (fx* (max-i64 1 (tileoptconfig-num-warps cfg)) 32))
+
+  ;; Computes 3D grid dimensions for a 2D tiled matmul kernel.
+  (def tile-matmul-grid ((m i64) (n i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div m (tileoptconfig-block-m cfg))
+          (ceil-div n (tileoptconfig-block-n cfg))
+          1))
+
+  ;; Computes 3D grid dimensions for a row-wise tile kernel (RMSNorm, Softmax).
+  (def tile-row-grid ((rows i64)) -> (list i64)
+    (list (max-i64 1 rows) 1 1))
+
+  ;; Computes 3D grid dimensions for a block-tiled FlashAttention-2 forward kernel.
+  (def tile-flash-grid ((bh i64) (seq-len i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div seq-len (tileoptconfig-block-m cfg))
+          (max-i64 1 bh)
+          1))
+
+  ;; Computes 3D grid dimensions for a 1D elementwise tile kernel.
+  (def tile-1d-grid ((n i64) (cfg TileOptConfig)) -> (list i64)
+    (list (ceil-div n (tileoptconfig-block-n cfg)) 1 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 2 analytical shared-memory bank-conflict model (32-bank SMEM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the static 32-bank conflict degree gcd(stride * words_per_elem, 32).
+  (def smem-bank-conflict-degree ((stride i64) (elem-ty sym)) -> i64
+    (let* ((bytes (max-i64 4 (ir/ty-bytes elem-ty)))
+           (words (max-i64 1 (fx/ bytes 4)))
+           (word-stride (fx* (max-i64 1 stride) words)))
+      (gcd-i64 word-stride 32)))
+
+  ;; Returns the minimum achievable 32-bank conflict degree gcd(words_per_elem, 32) for elem-ty.
+  (def- smem-min-bank-degree ((elem-ty sym)) -> i64
+    (let* ((bytes (max-i64 4 (ir/ty-bytes elem-ty)))
+           (words (max-i64 1 (fx/ bytes 4))))
+      (gcd-i64 words 32)))
+
+  ;; Searches for the smallest pad >= cand such that (stride + pad) achieves minimal bank conflicts.
+  (def- find-conflict-free-pad ((stride i64) (elem-ty sym) (cand i64) (limit i64) (min-gcd i64)) -> i64
+    (cond
+      ((fx> cand limit) cand)
+      ((fx<= (smem-bank-conflict-degree (fx+ stride cand) elem-ty) min-gcd) cand)
+      (t (find-conflict-free-pad stride elem-ty (fx+ cand 1) limit min-gcd))))
+
+  ;; Computes the swizzle/+1 padding applied to a shared-memory row stride.
+  (def smem-optimal-pad ((stride i64) (elem-ty sym) (requested-pad i64)) -> i64
+    (let ((min-gcd (smem-min-bank-degree elem-ty)))
+      (cond
+        ((fx<= requested-pad 0) 0)
+        ((fx<= (smem-bank-conflict-degree stride elem-ty) min-gcd) 0)
+        (t (find-conflict-free-pad stride elem-ty requested-pad 32 min-gcd)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Tile AST normalization, scanning, and classification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwraps compiler macro-expanded float literals (quote <f64>) back to bare f64 atoms.
+  (def- tl-normalize-ast ((x any)) -> any
+    (cond
+      ((not (pairp x)) x)
+      ((and (eq (car x) 'quote)
+            (pairp (cdr x))
+            (null (cddr x))
+            (f64p (cadr x)))
+       (cadr x))
+      (t (cons (tl-normalize-ast (car x))
+               (tl-normalize-ast (cdr x))))))
+
+  ;; Counts occurrences of symbol tag as list head anywhere inside tree x.
+  (def- count-tag-in-ast ((x any) (tag sym)) -> i64
+    (cond
+      ((not (pairp x)) 0)
+      ((eq (car x) tag)
+       (fx+ 1 (count-tag-in-ast (cdr x) tag)))
+      (t (fx+ (count-tag-in-ast (car x) tag)
+              (count-tag-in-ast (cdr x) tag)))))
+
+  ;; Returns t iff symbol s appears anywhere inside tree x.
+  (def- ast-contains-sym-p ((x any) (s sym)) -> bool
+    (cond
+      ((eq x s) t)
+      ((pairp x) (or (ast-contains-sym-p (car x) s)
+                     (ast-contains-sym-p (cdr x) s)))
+      (t nil)))
+
+  ;; Returns t iff symbol s appears in list xs.
+  (def- sym-member-p ((s sym) (xs (list sym))) -> bool
+    (cond
+      ((null xs) nil)
+      ((eq s (car xs)) t)
+      (t (sym-member-p s (cdr xs)))))
+
+  ;; Appends symbol s to list xs only if not already present.
+  (def- sym-adjoin-end ((xs (list sym)) (s sym)) -> (list sym)
+    (if (sym-member-p s xs) xs (append xs (list s))))
+
+  ;; Returns t iff sym op is a fusible elementwise/epilogue tile op.
+  (def- epilogue-op-p ((op any)) -> bool
+    (and (symbolp op)
+         (or (eq op 'tl-bias-add) (eq op 'tl-residual-add)
+             (eq op 'tl-relu) (eq op 'tl-silu) (eq op 'tl-gelu)
+             (eq op 'tl-add) (eq op 'tl-sub) (eq op 'tl-mul) (eq op 'tl-div)
+             (eq op 'tl-exp) (eq op 'tl-sqrt) (eq op 'tl-rsqrt))))
+
+  ;; Collects ordered unique fusible epilogue ops present in AST x.
+  (def- collect-epilogue-ops ((x any) (acc (list sym))) -> (list sym)
+    (cond
+      ((not (pairp x)) acc)
+      ((epilogue-op-p (car x))
+       (let* ((a1 (collect-epilogue-ops (cdr x) acc)))
+         (sym-adjoin-end a1 (car x))))
+      (t (collect-epilogue-ops (cdr x) (collect-epilogue-ops (car x) acc)))))
+
+  ;; Counts masked load/store ops (:mask keyword occurrences) inside AST x.
+  (def- count-masked-ops ((x any)) -> i64
+    (cond
+      ((not (pairp x)) 0)
+      ((eq (car x) ':mask) (fx+ 1 (count-masked-ops (cdr x))))
+      (t (fx+ (count-masked-ops (car x)) (count-masked-ops (cdr x))))))
+
+  ;; Counts total tl-load calls inside AST x.
+  (def- count-loads ((x any)) -> i64
+    (count-tag-in-ast x 'tl-load))
+
+  ;; Looks up a keyword option value in a flat option tail list.
+  (def- kw-get ((xs any) (key sym) (default any)) -> any
+    (cond
+      ((or (not (pairp xs)) (not (pairp (cdr xs)))) default)
+      ((eq (car xs) key) (cadr xs))
+      (t (kw-get (cdr xs) key default))))
+
+  ;; Classifies a Tile IR body into its lowered tile family.
+  (def- classify-tile-body ((name str) (params (list any)) (body (list any))) -> sym
+    (let ((dots (count-tag-in-ast body 'tl-dot))
+          (sums (count-tag-in-ast body 'tl-sum))
+          (maxs (count-tag-in-ast body 'tl-max))
+          (rsqrts (count-tag-in-ast body 'tl-rsqrt))
+          (exps (count-tag-in-ast body 'tl-exp)))
+      (cond
+        ((and (fx>= dots 2) (fx>= maxs 1) (fx>= exps 1)) 'flash-attn-fwd)
+        ((fx>= dots 1) 'matmul-epilogue)
+        ((and (fx>= sums 1) (fx>= rsqrts 1)) 'rmsnorm-silu)
+        ((and (fx>= maxs 1) (fx>= sums 1) (fx>= exps 1)) 'softmax-online)
+        (t 'generic-tile))))
+
+  ;; Constructs a normalized TileSpec from name, params, meta-names, and body AST.
+  (def make-tile-spec-from-ast ((name any) (params any) (meta-names any) (body any)) -> TileSpec
+    (let* ((nm (if (stringp name) name (str name)))
+           (nparams (tl-normalize-ast params))
+           (nmeta (tl-normalize-ast meta-names))
+           (nbody (tl-normalize-ast body))
+           (kind (classify-tile-body nm nparams nbody)))
+      (make-tilespec nm nparams nmeta kind nbody)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared activation & scalar expression builders (GPU-FE AST fragments)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits a numerically stable GPU-FE expression for exp(x) via exp2-approx(x * log2(e)).
+  (def- gpu-exp-expr ((x-e any)) -> any
+    (list 'exp2-approx (list '* x-e 1.4426950408889634)))
+
+  ;; Emits a GPU-FE expression for ReLU(x) = max(x, 0.0).
+  (def- gpu-relu-expr ((x-e any)) -> any
+    (list 'max x-e 0.0))
+
+  ;; Emits a GPU-FE expression for SiLU(x) = x / (1 + exp(-x)).
+  (def- gpu-silu-expr ((x-e any)) -> any
+    (list 'let (list (list '_sx 'f32 x-e))
+      (list '/ '_sx (list '+ 1.0 (gpu-exp-expr (list 'neg '_sx))))))
+
+  ;; Emits a numerically stable overflow-free tanh-GELU GPU-FE expression.
+  (def- gpu-gelu-expr ((x-e any)) -> any
+    (list 'let*
+      (list (list '_gx 'f32 x-e)
+            (list '_gx3 'f32 (list '* (list '* '_gx '_gx) '_gx))
+            (list '_gu 'f32 (list '* 0.7978845608028654 (list 'fma 0.044715 '_gx3 '_gx)))
+            (list '_gau 'f32 (list 'abs '_gu))
+            (list '_ge 'f32 (list 'exp2-approx (list '* (list '* -2.0 '_gau) 1.4426950408889634)))
+            (list '_gtpos 'f32 (list '/ (list '- 1.0 '_ge) (list '+ 1.0 '_ge)))
+            (list '_gt 'f32 (list 'if (list '>= '_gu 0.0) '_gtpos (list 'neg '_gtpos))))
+      (list '* 0.5 (list '* '_gx (list '+ 1.0 '_gt)))))
+
+  ;; Generates a fresh indexed symbol name (e.g. "acc" 3 -> acc-3).
+  (def- idx-sym ((prefix str) (i i64)) -> sym
+    (sym (cat prefix "-" (str i))))
+
+  ;; Builds a list of integer indices [start .. end-1].
+  (def- range-i64 ((start i64) (end i64)) -> (list i64)
+    (if (fx>= start end)
+      nil
+      (cons start (range-i64 (fx+ start 1) end))))
+
+  ;; Maps function f over a list in order.
+  (def- map-list-loop ((f (fn (any) any)) (xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs)
+      (reverse acc)
+      (map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Maps function f over a list.
+  (def- map-list ((f (fn (any) any)) (xs (list any))) -> (list any)
+    (map-list-loop f xs nil))
+
+  ;; Returns t iff parameter list params declares a parameter with symbol name pname.
+  (def- has-param-p ((params (list any)) (pname sym)) -> bool
+    (cond
+      ((null params) nil)
+      ((and (pairp (car params)) (eq (car (car params)) pname)) t)
+      (t (has-param-p (cdr params) pname))))
+
+  ;; Finds the first slice parameter with matching mutability flag, returning its symbol name or nil.
+  (def- find-slice-param-by-mut ((params (list any)) (want-mut bool)) -> any
+    (if (null params)
+      nil
+      (let* ((p (car params))
+             (nm (car p))
+             (ty (cadr p))
+             (is-slice (and (pairp ty) (eq (car ty) 'slice)))
+             (is-mut (and is-slice (fx= (length ty) 4) (eq (nth 3 ty) 'mut))))
+        (if (and is-slice (eq is-mut want-mut))
+          nm
+          (find-slice-param-by-mut (cdr params) want-mut)))))
+
+  ;; Filters a list of tile op symbols keeping only matmul epilogue transforms.
+  (def- filter-matmul-epilogue-ops ((xs (list sym)) (acc (list sym))) -> (list sym)
+    (if (null xs)
+      (reverse acc)
+      (let ((op (car xs)))
+        (if (or (eq op 'tl-bias-add) (eq op 'tl-gelu)
+                (eq op 'tl-silu) (eq op 'tl-relu)
+                (eq op 'tl-residual-add))
+          (filter-matmul-epilogue-ops (cdr xs) (cons op acc))
+          (filter-matmul-epilogue-ops (cdr xs) acc)))))
+
+  ;; Extracts the ordered list of epilogue transform tags applied after tl-dot in a matmul body.
+  (def- extract-matmul-epilogue-chain ((body (list any))) -> (list sym)
+    (filter-matmul-epilogue-ops (collect-epilogue-ops body nil) nil))
+
+  ;; Applies a single matmul epilogue op to register expression cur-e at (g-row, g-col).
+  (def- apply-matmul-epilogue-op ((op sym) (cur-e any) (g-row-e any) (g-col-e any)
+                                  (n-sym sym) (bias-sym any) (res-sym any)) -> any
+    (cond
+      ((and (eq op 'tl-bias-add) (not (null bias-sym)))
+       (list '+ cur-e (list 'at bias-sym (list 'cast 'i64 g-col-e))))
+      ((eq op 'tl-gelu) (gpu-gelu-expr cur-e))
+      ((eq op 'tl-silu) (gpu-silu-expr cur-e))
+      ((eq op 'tl-relu) (gpu-relu-expr cur-e))
+      ((and (eq op 'tl-residual-add) (not (null res-sym)))
+       (list '+ cur-e (list 'at res-sym
+                            (list '+ (list '* (list 'cast 'i64 g-row-e) (list 'cast 'i64 n-sym))
+                                  (list 'cast 'i64 g-col-e)))))
+      (t cur-e)))
+
+  ;; Folds an entire epilogue op chain into a single register expression (Pass 5).
+  (def- apply-matmul-epilogue-chain ((ops (list sym)) (cur-e any) (g-row-e any) (g-col-e any)
+                                     (n-sym sym) (bias-sym any) (res-sym any)) -> any
+    (if (null ops)
+      cur-e
+      (apply-matmul-epilogue-chain
+        (cdr ops)
+        (apply-matmul-epilogue-op (car ops) cur-e g-row-e g-col-e n-sym bias-sym res-sym)
+        g-row-e g-col-e n-sym bias-sym res-sym)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 1: Tiled 2D GEMM + Fused Epilogue (FMA or Tensor Core MMA, 1/2-stage)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a coalesced 2D tile loader statement list (either regular SMEM or cp.async).
+  (def- build-2d-tile-loader ((smem-sym sym) (gmem-sym sym)
+                              (rows i64) (cols i64) (ld-s i64)
+                              (stage-off-e any) (row-base-e any) (col-base-e any)
+                              (row-lim-e any) (col-lim-e any) (g-stride-e any)
+                              (block-threads i64) (use-cp-async bool)) -> (list any)
+    (let* ((total (fx* rows cols))
+           (idx-sym-v '_ld-i))
+      (if (not use-cp-async)
+        ;; Single-stage coalesced global-to-shared load with mask -> 0.0.
+        (list
+          (list 'let (list (list idx-sym-v 'i32 '(tid-x)))
+            (list 'while (list '< idx-sym-v total)
+              (list 'let*
+                (list (list '_lr 'i32 (list '/ idx-sym-v cols))
+                      (list '_lc 'i32 (list '% idx-sym-v cols))
+                      (list '_gr 'i32 (list '+ row-base-e '_lr))
+                      (list '_gc 'i32 (list '+ col-base-e '_lc))
+                      (list '_sidx 'i32 (list '+ stage-off-e (list '+ (list '* '_lr ld-s) '_lc))))
+                (list 'if (list 'and (list '< '_gr row-lim-e) (list '< '_gc col-lim-e))
+                  (list 'shared-put! smem-sym '_sidx
+                        (list 'at gmem-sym
+                              (list '+ (list '* (list 'cast 'i64 '_gr) (list 'cast 'i64 g-stride-e))
+                                    (list 'cast 'i64 '_gc))))
+                  (list 'shared-put! smem-sym '_sidx 0.0)))
+              (list 'set! idx-sym-v (list '+ idx-sym-v block-threads)))))
+        ;; Pass 3: Async cp.async global-to-shared copy (emits LDGSTS).
+        (list
+          (list 'let (list (list idx-sym-v 'i32 '(tid-x)))
+            (list 'while (list '< idx-sym-v total)
+              (list 'let*
+                (list (list '_lr 'i32 (list '/ idx-sym-v cols))
+                      (list '_lc 'i32 (list '% idx-sym-v cols))
+                      (list '_gr 'i32 (list '+ row-base-e '_lr))
+                      (list '_gc 'i32 (list '+ col-base-e '_lc))
+                      (list '_sidx 'i32 (list '+ stage-off-e (list '+ (list '* '_lr ld-s) '_lc))))
+                (list 'if (list 'and (list '< '_gr row-lim-e) (list '< '_gc col-lim-e))
+                  (list 'cp-async smem-sym '_sidx gmem-sym
+                        (list '+ (list '* (list 'cast 'i64 '_gr) (list 'cast 'i64 g-stride-e))
+                              (list 'cast 'i64 '_gc)))))
+              (list 'set! idx-sym-v (list '+ idx-sym-v block-threads))))))))
+
+  ;; Builds an OOB zero-fill loop executed after cp-async-wait 0 before sync-threads.
+  (def- build-2d-oob-zerofill ((smem-sym sym) (rows i64) (cols i64) (ld-s i64)
+                               (stage-off-e any) (row-base-e any) (col-base-e any)
+                               (row-lim-e any) (col-lim-e any) (block-threads i64)) -> (list any)
+    (let ((total (fx* rows cols))
+          (idx-sym-v '_zf-i))
+      (list
+        (list 'let (list (list idx-sym-v 'i32 '(tid-x)))
+          (list 'while (list '< idx-sym-v total)
+            (list 'let*
+              (list (list '_lr 'i32 (list '/ idx-sym-v cols))
+                    (list '_lc 'i32 (list '% idx-sym-v cols))
+                    (list '_gr 'i32 (list '+ row-base-e '_lr))
+                    (list '_gc 'i32 (list '+ col-base-e '_lc))
+                    (list '_sidx 'i32 (list '+ stage-off-e (list '+ (list '* '_lr ld-s) '_lc))))
+              (list 'if (list 'not (list 'and (list '< '_gr row-lim-e) (list '< '_gc col-lim-e)))
+                (list 'shared-put! smem-sym '_sidx 0.0)))
+            (list 'set! idx-sym-v (list '+ idx-sym-v block-threads)))))))
+
+  ;; Builds both A and B tile load statements for a given k-base and stage-off pair.
+  (def- build-ab-stage-load ((bm i64) (bn i64) (bk i64) (ld-a i64) (ld-b i64)
+                             (stage-a-e any) (stage-b-e any) (k-base-e any)
+                             (block-threads i64) (use-cp-async bool)) -> (list any)
+    (let ((ld-a-stmts (build-2d-tile-loader 'sa 'a bm bk ld-a stage-a-e 'm-base k-base-e 'm 'k 'k block-threads use-cp-async))
+          (ld-b-stmts (build-2d-tile-loader 'sb 'b bk bn ld-b stage-b-e k-base-e 'n-base 'k 'n 'n block-threads use-cp-async)))
+      (if (not use-cp-async)
+        (append ld-a-stmts ld-b-stmts)
+        (let ((zf-a (build-2d-oob-zerofill 'sa bm bk ld-a stage-a-e 'm-base k-base-e 'm 'k block-threads))
+              (zf-b (build-2d-oob-zerofill 'sb bk bn ld-b stage-b-e k-base-e 'n-base 'k 'n block-threads)))
+          (append ld-a-stmts
+                  (append ld-b-stmts
+                          (append (list '(cp-async-commit) '(cp-async-wait 0))
+                                  (append zf-a zf-b))))))))
+
+  ;; Builds FMA accumulator update statements for cells owned by tid across one K-tile.
+  (def- build-fma-k-updates ((p-list (list i64)) (block-threads i64) (total-cells i64)
+                             (bn i64) (ld-a i64) (ld-b i64)) -> (list any)
+    (if (null p-list)
+      nil
+      (let* ((p (car p-list))
+             (acc-s (idx-sym "_acc" p))
+             (cell-e (if (fx= p 0) 'tid (list '+ 'tid (fx* p block-threads))))
+             (stmt
+              (list 'let (list (list '_cidx 'i32 cell-e))
+                (list 'if (list '< '_cidx total-cells)
+                  (list 'let*
+                    (list (list '_rr 'i32 (list '/ '_cidx bn))
+                          (list '_cc 'i32 (list '% '_cidx bn))
+                          (list '_av 'f32 (list 'shared-at 'sa (list '+ 'sa-off (list '+ (list '* '_rr ld-a) 'kk))))
+                          (list '_bv 'f32 (list 'shared-at 'sb (list '+ 'sb-off (list '+ (list '* 'kk ld-b) '_cc)))))
+                    (list 'set! acc-s (list 'fma '_av '_bv acc-s)))))))
+        (cons stmt (build-fma-k-updates (cdr p-list) block-threads total-cells bn ld-a ld-b)))))
+
+  ;; Builds FMA fused epilogue & masked global store statements for cells owned by tid.
+  (def- build-fma-stores ((p-list (list i64)) (block-threads i64) (total-cells i64) (bn i64)
+                          (epi-ops (list sym)) (bias-sym any) (res-sym any) (out-sym sym)) -> (list any)
+    (if (null p-list)
+      nil
+      (let* ((p (car p-list))
+             (acc-s (idx-sym "_acc" p))
+             (cell-e (if (fx= p 0) 'tid (list '+ 'tid (fx* p block-threads))))
+             (val-e (apply-matmul-epilogue-chain epi-ops acc-s '_gr '_gc 'n bias-sym res-sym))
+             (stmt
+              (list 'let (list (list '_cidx 'i32 cell-e))
+                (list 'if (list '< '_cidx total-cells)
+                  (list 'let*
+                    (list (list '_rr 'i32 (list '/ '_cidx bn))
+                          (list '_cc 'i32 (list '% '_cidx bn))
+                          (list '_gr 'i32 (list '+ 'm-base '_rr))
+                          (list '_gc 'i32 (list '+ 'n-base '_cc)))
+                    (list 'if (list 'and (list '< '_gr 'm) (list '< '_gc 'n))
+                      (list 'put! out-sym
+                            (list '+ (list '* (list 'cast 'i64 '_gr) (list 'cast 'i64 'n))
+                                  (list 'cast 'i64 '_gc))
+                            val-e)))))))
+        (cons stmt (build-fma-stores (cdr p-list) block-threads total-cells bn epi-ops bias-sym res-sym out-sym)))))
+
+  ;; Builds warp Tensor Core MMA (m16n8k16) compute statements for sub-tile slots owned by each warp.
+  (def- build-mma-compute-slots ((slot-list (list i64)) (num-warps i64) (total-sub i64)
+                                 (n-sub i64) (k-sub i64) (ld-a i64) (ld-b i64)) -> (list any)
+    (if (null slot-list)
+      nil
+      (let* ((sl (car slot-list))
+             (d0 (idx-sym "_md0" sl))
+             (d1 (idx-sym "_md1" sl))
+             (d2 (idx-sym "_md2" sl))
+             (d3 (idx-sym "_md3" sl))
+             (sub-raw (if (fx= sl 0) 'warp-id (list '+ 'warp-id (fx* sl num-warps))))
+             (sub-safe (list 'if (list '< sub-raw total-sub) sub-raw 0))
+             (slot-stmt
+              (list 'let*
+                (list (list '_sub 'i32 sub-safe)
+                      (list '_wm 'i32 (list '/ '_sub n-sub))
+                      (list '_wn 'i32 (list '% '_sub n-sub))
+                      (list '_rm 'i32 (list '* '_wm 16))
+                      (list '_rn 'i32 (list '* '_wn 8))
+                      (list '_ks 'i32 0))
+                (list 'while (list '< '_ks k-sub)
+                  (list 'let*
+                    (list (list '_rk 'i32 (list '* '_ks 16))
+                          (list '_ar0 'i32 (list '+ 'sa-off (list '+ (list '* (list '+ '_rm 'mg) ld-a) '_rk)))
+                          (list '_ar1 'i32 (list '+ 'sa-off (list '+ (list '* (list '+ (list '+ '_rm 'mg) 8) ld-a) '_rk)))
+                          (list '_bc 'i32 (list '+ '_rn 'mg))
+                          (list '_a0 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar0 'mt2)))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar0 (list '+ 'mt2 1)))) 'sh16)))
+                          (list '_a1 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar1 'mt2)))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar1 (list '+ 'mt2 1)))) 'sh16)))
+                          (list '_a2 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar0 (list '+ 'mt2 8))))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar0 (list '+ 'mt2 9)))) 'sh16)))
+                          (list '_a3 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar1 (list '+ 'mt2 8))))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sa (list '+ '_ar1 (list '+ 'mt2 9)))) 'sh16)))
+                          (list '_b0 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sb (list '+ 'sb-off (list '+ (list '* (list '+ '_rk 'mt2) ld-b) '_bc))))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sb (list '+ 'sb-off (list '+ (list '* (list '+ '_rk (list '+ 'mt2 1)) ld-b) '_bc)))) 'sh16)))
+                          (list '_b1 'u32 (list 'bit-or
+                                            (list 'f32-to-bf16-u32 (list 'shared-at 'sb (list '+ 'sb-off (list '+ (list '* (list '+ '_rk (list '+ 'mt2 8)) ld-b) '_bc))))
+                                            (list 'shl (list 'f32-to-bf16-u32 (list 'shared-at 'sb (list '+ 'sb-off (list '+ (list '* (list '+ '_rk (list '+ 'mt2 9)) ld-b) '_bc)))) 'sh16))))
+                    (list 'mma-bf16-m16n8k16! '_a0 '_a1 '_a2 '_a3 '_b0 '_b1 d0 d1 d2 d3 d0 d1 d2 d3))
+                  (list 'set! '_ks (list '+ '_ks 1))))))
+        (cons slot-stmt (build-mma-compute-slots (cdr slot-list) num-warps total-sub n-sub k-sub ld-a ld-b)))))
+
+  ;; Builds fused register epilogue & masked global store statements for one MMA output fragment.
+  (def- build-mma-one-frag-store ((d-sym sym) (row-e any) (col-e any)
+                                  (epi-ops (list sym)) (bias-sym any) (res-sym any) (out-sym sym)) -> any
+    (let ((val-e (apply-matmul-epilogue-chain epi-ops d-sym '_fr '_fc 'n bias-sym res-sym)))
+      (list 'let* (list (list '_fr 'i32 row-e) (list '_fc 'i32 col-e))
+        (list 'if (list 'and (list '< '_fr 'm) (list '< '_fc 'n))
+          (list 'put! out-sym
+                (list '+ (list '* (list 'cast 'i64 '_fr) (list 'cast 'i64 'n))
+                      (list 'cast 'i64 '_fc))
+                val-e)))))
+
+  ;; Builds MMA epilogue & store statements for all warp sub-tile slots.
+  (def- build-mma-store-slots ((slot-list (list i64)) (num-warps i64) (total-sub i64) (n-sub i64)
+                               (epi-ops (list sym)) (bias-sym any) (res-sym any) (out-sym sym)) -> (list any)
+    (if (null slot-list)
+      nil
+      (let* ((sl (car slot-list))
+             (d0 (idx-sym "_md0" sl))
+             (d1 (idx-sym "_md1" sl))
+             (d2 (idx-sym "_md2" sl))
+             (d3 (idx-sym "_md3" sl))
+             (sub-raw (if (fx= sl 0) 'warp-id (list '+ 'warp-id (fx* sl num-warps))))
+             (stmt
+              (list 'let (list (list '_sub 'i32 sub-raw))
+                (list 'if (list '< '_sub total-sub)
+                  (list 'let*
+                    (list (list '_wm 'i32 (list '/ '_sub n-sub))
+                          (list '_wn 'i32 (list '% '_sub n-sub))
+                          (list '_r0 'i32 (list '+ 'm-base (list '+ (list '* '_wm 16) 'mg)))
+                          (list '_r1 'i32 (list '+ '_r0 8))
+                          (list '_c0 'i32 (list '+ 'n-base (list '+ (list '* '_wn 8) 'mt2)))
+                          (list '_c1 'i32 (list '+ '_c0 1)))
+                    (build-mma-one-frag-store d0 '_r0 '_c0 epi-ops bias-sym res-sym out-sym)
+                    (build-mma-one-frag-store d1 '_r0 '_c1 epi-ops bias-sym res-sym out-sym)
+                    (build-mma-one-frag-store d2 '_r1 '_c0 epi-ops bias-sym res-sym out-sym)
+                    (build-mma-one-frag-store d3 '_r1 '_c1 epi-ops bias-sym res-sym out-sym))))))
+        (cons stmt (build-mma-store-slots (cdr slot-list) num-warps total-sub n-sub epi-ops bias-sym res-sym out-sym)))))
+
+  ;; Builds an explicit unfused epilogue pass (sync-threads, reload from out, apply epi-ops, store back to out).
+  (def- build-unfused-epilogue-pass ((total-cells i64) (bn i64) (block-threads i64)
+                                     (epi-ops (list sym)) (bias-sym any) (res-sym any) (out-sym sym)) -> (list any)
+    (let ((val-e (apply-matmul-epilogue-chain epi-ops '_raw '_gr '_gc 'n bias-sym res-sym)))
+      (list
+        '(sync-threads)
+        (list 'let '((_ei i32 tid))
+          (list 'while (list '< '_ei total-cells)
+            (list 'let*
+              (list (list '_rr 'i32 (list '/ '_ei bn))
+                    (list '_cc 'i32 (list '% '_ei bn))
+                    (list '_gr 'i32 (list '+ 'm-base '_rr))
+                    (list '_gc 'i32 (list '+ 'n-base '_cc)))
+              (list 'if (list 'and (list '< '_gr 'm) (list '< '_gc 'n))
+                (list 'let*
+                  (list (list '_gidx 'i64 (list '+ (list '* (list 'cast 'i64 '_gr) (list 'cast 'i64 'n))
+                                                (list 'cast 'i64 '_gc)))
+                        (list '_raw 'f32 (list 'at out-sym '_gidx)))
+                  (list 'put! out-sym '_gidx val-e))))
+            (list 'set! '_ei (list '+ '_ei block-threads)))))))
+
+  ;; Builds MMA accumulator register binding declarations (_md0.._md3) for each warp slot.
+  (def- build-mma-acc-decls ((ss (list i64)) (acc (list any))) -> (list any)
+    (if (null ss)
+      (reverse acc)
+      (let ((sl (car ss)))
+        (build-mma-acc-decls
+          (cdr ss)
+          (cons (list (idx-sym "_md3" sl) 'f32 0.0)
+                (cons (list (idx-sym "_md2" sl) 'f32 0.0)
+                      (cons (list (idx-sym "_md1" sl) 'f32 0.0)
+                            (cons (list (idx-sym "_md0" sl) 'f32 0.0) acc))))))))
+
+  ;; Lowers a matmul-epilogue TileSpec through all 5 optimization passes to (def-kernel AST + TileOptReport).
+  (def- lower-matmul-epilogue ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((bm (tileoptconfig-block-m cfg))
+           (bn (tileoptconfig-block-n cfg))
+           (bk (tileoptconfig-block-k cfg))
+           (num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+           (block-threads (fx* num-warps 32))
+           (stages (if (fx>= (tileoptconfig-num-stages cfg) 2) 2 1))
+           (use-cp-async (fx>= stages 2))
+           (use-mma (tileoptconfig-use-mma cfg))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (fuse-epi (tileoptconfig-fuse-epilogue cfg)))
+      (cond
+        ((or (fx<= bm 0) (fx<= bn 0) (fx<= bk 0))
+         (err "tile-matmul requires positive block-m, block-n, block-k"))
+        ((and use-mma (or (not (fx= (fxmod bm 16) 0))
+                          (not (fx= (fxmod bn 8) 0))
+                          (not (fx= (fxmod bk 16) 0))))
+         (err "tile-matmul with use-mma=t requires block-m % 16 == 0, block-n % 8 == 0, block-k % 16 == 0"))
+        (t
+         (let* (;; Pass 2: bank-conflict analysis and automatic swizzle/+1 padding.
+                (bc-a-before (smem-bank-conflict-degree bk 'f32))
+                (bc-b-before (smem-bank-conflict-degree bn 'f32))
+                (bc-before (max-i64 bc-a-before bc-b-before))
+                (pad-a (smem-optimal-pad bk 'f32 req-pad))
+                (pad-b (smem-optimal-pad bn 'f32 req-pad))
+                (ld-a (fx+ bk pad-a))
+                (ld-b (fx+ bn pad-b))
+                (bc-a-after (smem-bank-conflict-degree ld-a 'f32))
+                (bc-b-after (smem-bank-conflict-degree ld-b 'f32))
+                (bc-after (max-i64 bc-a-after bc-b-after))
+                (sa-stage-elems (fx* bm ld-a))
+                (sb-stage-elems (fx* bk ld-b))
+                (sa-total (fx* stages sa-stage-elems))
+                (sb-total (fx* stages sb-stage-elems))
+                (total-smem-bytes (fx* (fx+ sa-total sb-total) 4)))
+           (if (fx> total-smem-bytes 49152)
+             (err (cat "tile-matmul shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+             (let* ((params (tilespec-params spec))
+                    (bias-sym (if (has-param-p params 'bias) 'bias nil))
+                    (res-sym (if (has-param-p params 'residual) 'residual nil))
+                    (out-sym (let ((s (find-slice-param-by-mut params t))) (if (null s) 'out s)))
+                    (all-epi-ops (extract-matmul-epilogue-chain (tilespec-body spec)))
+                    (fused-epi-ops (if fuse-epi all-epi-ops nil))
+                    ;; Prepare compute & store AST segments for FMA vs Tensor Core MMA.
+                    (total-cells (fx* bm bn))
+                    (cells-per-thr (ceil-div total-cells block-threads))
+                    (p-list (range-i64 0 cells-per-thr))
+                    (m-sub (fx/ bm 16))
+                    (n-sub (fx/ bn 8))
+                    (k-sub (fx/ bk 16))
+                    (total-sub (fx* m-sub n-sub))
+                    (slots-per-warp (ceil-div total-sub num-warps))
+                    (slot-list (range-i64 0 slots-per-warp))
+                    (acc-decls
+                     (if use-mma
+                       (build-mma-acc-decls slot-list nil)
+                       (map-list (lambda (p) (list (idx-sym "_acc" p) 'f32 0.0)) p-list)))
+                    (compute-body
+                     (if use-mma
+                       (build-mma-compute-slots slot-list num-warps total-sub n-sub k-sub ld-a ld-b)
+                       (list
+                         (list 'let '((kk i32 0))
+                           (cons 'while
+                                 (cons (list '< 'kk bk)
+                                       (append (build-fma-k-updates p-list block-threads total-cells bn ld-a ld-b)
+                                               (list '(set! kk (+ kk 1))))))))))
+                    (base-store-stmts
+                     (if use-mma
+                       (build-mma-store-slots slot-list num-warps total-sub n-sub fused-epi-ops bias-sym res-sym out-sym)
+                       (build-fma-stores p-list block-threads total-cells bn fused-epi-ops bias-sym res-sym out-sym)))
+                    (store-stmts
+                     (if (and (not fuse-epi) (not (null all-epi-ops)))
+                       (append base-store-stmts
+                               (build-unfused-epilogue-pass total-cells bn block-threads all-epi-ops bias-sym res-sym out-sym))
+                       base-store-stmts))
+                    ;; Pass 3: Single-stage vs 2-stage double-buffered cp.async K-loop.
+                    (k-loop-stmts
+                     (if (not use-cp-async)
+                       (list
+                         (list 'let '((kt i32 0)
+                                      (sa-off i32 0)
+                                      (sb-off i32 0))
+                           (cons 'while
+                                 (cons '(< kt k-tiles)
+                                       (append
+                                         (list (list 'let (list (list 'k-base 'i32 (list '* 'kt bk)))
+                                                 (cons 'progn
+                                                       (build-ab-stage-load bm bn bk ld-a ld-b 0 0 'k-base block-threads nil))))
+                                         (cons '(sync-threads)
+                                               (append compute-body
+                                                       (list '(sync-threads)
+                                                             '(set! kt (+ kt 1))))))))))
+                       ;; 2-stage double-buffered cp.async software pipeline (single bar.sync per K-tile!).
+                       (list
+                         (list 'if '(> k-tiles 0)
+                           (cons 'progn
+                                 (append
+                                   (build-ab-stage-load bm bn bk ld-a ld-b 0 0 0 block-threads t)
+                                   (list '(sync-threads)))))
+                         (list 'let '((kt i32 0)
+                                      (stage i32 0))
+                           (cons 'while
+                                 (cons '(< kt k-tiles)
+                                       (list
+                                         (cons 'let*
+                                               (cons (list (list 'sa-off 'i32 (list '* 'stage sa-stage-elems))
+                                                           (list 'sb-off 'i32 (list '* 'stage sb-stage-elems))
+                                                           (list 'next-stage 'i32 (list '- 1 'stage)))
+                                                     (append
+                                                       compute-body
+                                                       (list
+                                                         (list 'if '(< (+ kt 1) k-tiles)
+                                                           (list 'let*
+                                                             (list (list 'next-sa 'i32 (list '* 'next-stage sa-stage-elems))
+                                                                   (list 'next-sb 'i32 (list '* 'next-stage sb-stage-elems))
+                                                                   (list 'next-k 'i32 (list '* '(+ kt 1) bk)))
+                                                             (cons 'progn
+                                                                   (append
+                                                                     (build-ab-stage-load bm bn bk ld-a ld-b 'next-sa 'next-sb 'next-k block-threads t)
+                                                                     (list '(sync-threads))))))
+                                                         '(set! stage next-stage)
+                                                         '(set! kt (+ kt 1)))))))))))))
+                    (hdr-bindings
+                     (append
+                       (list '(tid i32 (tid-x))
+                             '(warp-id i32 (shr tid 5))
+                             '(lane i32 (bit-and tid 31))
+                             '(mg i32 (shr lane 2))
+                             '(mt2 i32 (shl (bit-and lane 3) 1))
+                             '(sh16 u32 (cast u32 16))
+                             (list 'm-base 'i32 (list '* '(bid-x) bm))
+                             (list 'n-base 'i32 (list '* '(bid-y) bn))
+                             (list 'k-tiles 'i32 (list 'div-ceil 'k bk)))
+                       acc-decls))
+                    (kname-sym (sym (tilespec-name spec)))
+                    (ast
+                     (list 'def-kernel kname-sym params
+                           (list ':block (list block-threads 1 1)
+                                 ':smem (list (list 'sa 'f32 sa-total)
+                                              (list 'sb 'f32 sb-total)))
+                           (cons 'let* (cons hdr-bindings (append k-loop-stmts store-stmts)))))
+                    (passes
+                     (append
+                       (list "pass1:coalesced-lane-mapping")
+                       (append
+                         (if (fx> (max-i64 pad-a pad-b) 0) (list "pass2:smem-bank-conflict-elim") nil)
+                         (append
+                           (if use-cp-async (list "pass3:cp-async-2stage-pipeline") nil)
+                           (append
+                             (if use-mma (list "pass4:tensor-core-mma-m16n8k16") nil)
+                             (if (and fuse-epi (not (null all-epi-ops))) (list "pass5:register-epilogue-fusion") nil))))))
+                    (report
+                     (make-tileoptreport
+                       (tilespec-name spec)
+                       (count-loads (tilespec-body spec))
+                       (count-masked-ops (tilespec-body spec))
+                       2
+                       bc-before
+                       bc-after
+                       (max-i64 pad-a pad-b)
+                       stages
+                       use-cp-async
+                       (if use-cp-async total-smem-bytes 0)
+                       use-mma
+                       0
+                       (and fuse-epi (not (null all-epi-ops)))
+                       fused-epi-ops
+                       (if fuse-epi (length all-epi-ops) 0)
+                       passes)))
+               (ok (list ast report)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pass 4 helper: Warp shfl.sync + cross-warp SMEM tree reduction builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds a block-wide warp-shuffle tree reduction (op = 'add or 'max) storing final value into out-var.
+  (def- build-block-reduce ((val-var sym) (out-var sym) (op sym) (num-warps i64) (smem-sym sym)) -> (list any)
+    (let* ((comb (lambda (a b) (if (eq op 'max) (list 'max a b) (list '+ a b))))
+           (warp-shfls
+            (list
+              (list 'set! val-var (comb val-var (list 'warp-shfl-xor val-var 16)))
+              (list 'set! val-var (comb val-var (list 'warp-shfl-xor val-var 8)))
+              (list 'set! val-var (comb val-var (list 'warp-shfl-xor val-var 4)))
+              (list 'set! val-var (comb val-var (list 'warp-shfl-xor val-var 2)))
+              (list 'set! val-var (comb val-var (list 'warp-shfl-xor val-var 1))))))
+      (if (fx<= num-warps 1)
+        (append warp-shfls (list (list 'set! out-var val-var)))
+        (append
+          warp-shfls
+          (list
+            (list 'if '(= lane 0)
+              (list 'shared-put! smem-sym 'warp-id val-var))
+            '(sync-threads)
+            (list 'let (list (list '_rv 'f32 (list 'shared-at smem-sym 0))
+                             (list '_wi 'i32 1))
+              (list 'while (list '< '_wi num-warps)
+                (list 'set! '_rv (comb '_rv (list 'shared-at smem-sym '_wi)))
+                (list 'set! '_wi '(+ _wi 1)))
+              (list 'set! out-var '_rv))
+            '(sync-threads))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 2: Row-wise Fused RMSNorm + SwiGLU/SiLU (tl-sum warp shfl.sync)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers a fused RMSNorm + SiLU-gate TileSpec using Pass 1, Pass 4 (shfl.sync), and Pass 5 (fusion).
+  (def- lower-rmsnorm-silu ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+           (block-threads (fx* num-warps 32))
+           (has-gate (has-param-p (tilespec-params spec) 'gate))
+           (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (red-stmts (build-block-reduce 'p-sum 'row-sum 'add num-warps 'sred))
+           (norm-e (list '* (list '* 'xv 'inv-rms) (list 'at 'w 'ci64)))
+           (act-e (if (ast-contains-sym-p (tilespec-body spec) 'tl-silu)
+                    (gpu-silu-expr norm-e)
+                    norm-e))
+           (final-e (if has-gate
+                      (list '* act-e (list 'at 'gate 'gidx))
+                      act-e))
+           (kname-sym (sym (tilespec-name spec)))
+           (opts (if (null smem-decl)
+                   (list ':block (list block-threads 1 1))
+                   (list ':block (list block-threads 1 1) ':smem smem-decl)))
+           (ast
+            (list 'def-kernel kname-sym (tilespec-params spec) opts
+              (cons 'let*
+                    (cons (list '(tid i32 (tid-x))
+                                '(warp-id i32 (shr tid 5))
+                                '(lane i32 (bit-and tid 31))
+                                '(row i32 (bid-x))
+                                '(row-off i64 (* (cast i64 row) (cast i64 cols)))
+                                '(p-sum f32 0.0)
+                                '(row-sum f32 0.0)
+                                '(c i32 tid))
+                          (append
+                            (list
+                              (list 'if '(< row rows)
+                                (list 'while '(< c cols)
+                                  '(let ((xv f32 (at x (+ row-off (cast i64 c)))))
+                                     (set! p-sum (fma xv xv p-sum)))
+                                  (list 'set! 'c (list '+ 'c block-threads)))))
+                            (append
+                              red-stmts
+                              (list
+                                (list 'if '(< row rows)
+                                  (list 'let*
+                                    (list '(mean-sq f32 (/ row-sum (cast f32 cols)))
+                                          '(inv-rms f32 (rsqrt-approx (+ mean-sq eps)))
+                                          '(c2 i32 tid))
+                                    (list 'while '(< c2 cols)
+                                      (list 'let*
+                                        (list '(ci64 i64 (cast i64 c2))
+                                              '(gidx i64 (+ row-off ci64))
+                                              '(xv f32 (at x gidx)))
+                                        (list 'put! 'out 'gidx final-e))
+                                      (list 'set! 'c2 (list '+ 'c2 block-threads))))))))))))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              (if (fx> num-warps 1) 1 0)
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              1
+              t
+              epi-ops
+              (length epi-ops)
+              (list "pass1:coalesced-lane-mapping"
+                    "pass4:warp-shfl-tree-reduction"
+                    "pass5:register-epilogue-fusion"))))
+      (ok (list ast report))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 3: Online Softmax Row Kernel (tl-max + tl-sum warp shfl.sync)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers an online softmax TileSpec using warp shfl.sync reductions for both max and sum.
+  (def- lower-softmax-online ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+           (block-threads (fx* num-warps 32))
+           (smem-decl (if (fx> num-warps 1) (list (list 'sred 'f32 num-warps)) nil))
+           (max-stmts (build-block-reduce 'p-max 'row-max 'max num-warps 'sred))
+           (sum-stmts (build-block-reduce 'p-sum 'row-sum 'add num-warps 'sred))
+           (kname-sym (sym (tilespec-name spec)))
+           (opts (if (null smem-decl)
+                   (list ':block (list block-threads 1 1))
+                   (list ':block (list block-threads 1 1) ':smem smem-decl)))
+           (ast
+            (list 'def-kernel kname-sym (tilespec-params spec) opts
+              (cons 'let*
+                    (cons (list '(tid i32 (tid-x))
+                                '(warp-id i32 (shr tid 5))
+                                '(lane i32 (bit-and tid 31))
+                                '(row i32 (bid-x))
+                                '(row-off i64 (* (cast i64 row) (cast i64 cols)))
+                                '(neg-max f32 -3.4028234663852886e38)
+                                '(log2e f32 1.4426950408889634)
+                                '(p-max f32 neg-max)
+                                '(row-max f32 neg-max)
+                                '(p-sum f32 0.0)
+                                '(row-sum f32 0.0)
+                                '(c i32 tid))
+                          (append
+                            (list
+                              (list 'if '(< row rows)
+                                (list 'while '(< c cols)
+                                  '(let ((xv f32 (at x (+ row-off (cast i64 c)))))
+                                     (set! p-max (max p-max xv)))
+                                  (list 'set! 'c (list '+ 'c block-threads)))))
+                            (append
+                              max-stmts
+                              (append
+                                (list
+                                  '(set! c tid)
+                                  (list 'if '(< row rows)
+                                    (list 'while '(< c cols)
+                                      '(let* ((xv f32 (at x (+ row-off (cast i64 c))))
+                                              (ev f32 (exp2-approx (* (- xv row-max) log2e))))
+                                         (set! p-sum (+ p-sum ev)))
+                                      (list 'set! 'c (list '+ 'c block-threads)))))
+                                (append
+                                  sum-stmts
+                                  (list
+                                    (list 'if '(< row rows)
+                                      (list 'let '((inv-sum f32 (/ 1.0 row-sum))
+                                                   (c2 i32 tid))
+                                        (list 'while '(< c2 cols)
+                                          '(let* ((gidx i64 (+ row-off (cast i64 c2)))
+                                                  (xv f32 (at x gidx))
+                                                  (ev f32 (exp2-approx (* (- xv row-max) log2e))))
+                                             (put! out gidx (* ev inv-sum)))
+                                          (list 'set! 'c2 (list '+ 'c2 block-threads))))))))))))))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              (if (fx> num-warps 1) 1 0)
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              2
+              t
+              epi-ops
+              (length epi-ops)
+              (list "pass1:coalesced-lane-mapping"
+                    "pass4:warp-shfl-tree-reduction"
+                    "pass5:register-epilogue-fusion"))))
+      (ok (list ast report))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 4: Block-Tiled FlashAttention-2 Forward (swizzle-pad + cp.async!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds cooperative KV tile load statements (single-stage or cp.async) with padded stride ld-d.
+  (def- build-kv-stage-load ((bc i64) (head-dim i64) (ld-d i64) (br i64)
+                             (stage-off-e any) (kv-start-e any) (use-cp-async bool)) -> (list any)
+    (let ((kv-elems (fx* bc head-dim)))
+      (if (not use-cp-async)
+        (list
+          (list 'let '((ld-idx i32 tid))
+            (list 'while (list '< 'ld-idx kv-elems)
+              (list 'let*
+                (list (list 'kc 'i32 (list '/ 'ld-idx head-dim))
+                      (list 'kd 'i32 (list '% 'ld-idx head-dim))
+                      (list 'k-row 'i32 (list '+ kv-start-e 'kc))
+                      (list 'sidx 'i32 (list '+ stage-off-e (list '+ (list '* 'kc ld-d) 'kd))))
+                '(if (< k-row seq-len)
+                   (let ((gidx i64 (+ bh-off (+ (* (cast i64 k-row) d64) (cast i64 kd)))))
+                     (shared-put! sk sidx (at k gidx))
+                     (shared-put! sv sidx (at v gidx)))
+                   (progn
+                     (shared-put! sk sidx zero)
+                     (shared-put! sv sidx zero))))
+              (list 'set! 'ld-idx (list '+ 'ld-idx br)))))
+        (list
+          (list 'let '((ld-idx i32 tid))
+            (list 'while (list '< 'ld-idx kv-elems)
+              (list 'let*
+                (list (list 'kc 'i32 (list '/ 'ld-idx head-dim))
+                      (list 'kd 'i32 (list '% 'ld-idx head-dim))
+                      (list 'k-row 'i32 (list '+ kv-start-e 'kc))
+                      (list 'sidx 'i32 (list '+ stage-off-e (list '+ (list '* 'kc ld-d) 'kd))))
+                '(if (< k-row seq-len)
+                   (let ((gidx i64 (+ bh-off (+ (* (cast i64 k-row) d64) (cast i64 kd)))))
+                     (cp-async sk sidx k gidx)
+                     (cp-async sv sidx v gidx))))
+              (list 'set! 'ld-idx (list '+ 'ld-idx br))))
+          '(cp-async-commit)
+          '(cp-async-wait 0)
+          (list 'let '((zf-idx i32 tid))
+            (list 'while (list '< 'zf-idx kv-elems)
+              (list 'let*
+                (list (list 'kc 'i32 (list '/ 'zf-idx head-dim))
+                      (list 'kd 'i32 (list '% 'zf-idx head-dim))
+                      (list 'k-row 'i32 (list '+ kv-start-e 'kc))
+                      (list 'sidx 'i32 (list '+ stage-off-e (list '+ (list '* 'kc ld-d) 'kd))))
+                '(if (not (< k-row seq-len))
+                   (progn
+                     (shared-put! sk sidx zero)
+                     (shared-put! sv sidx zero))))
+              (list 'set! 'zf-idx (list '+ 'zf-idx br))))))))
+
+  ;; Lowers a block-tiled FlashAttention-2 forward TileSpec through Passes 1, 2, 3, and 5.
+  (def- lower-flash-attn-fwd ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((br (tileoptconfig-block-m cfg))
+           (bc (tileoptconfig-block-n cfg))
+           (head-dim (tileoptconfig-block-k cfg))
+           (stages (if (fx>= (tileoptconfig-num-stages cfg) 2) 2 1))
+           (use-cp-async (fx>= stages 2))
+           (req-pad (tileoptconfig-swizzle-pad cfg))
+           (causal-p (ast-contains-sym-p (tilespec-body spec) 'tl-causal-mask)))
+      (if (or (fx<= br 0) (fx<= bc 0) (fx<= head-dim 0))
+        (err "tile-flash-attn-fwd requires positive block-m (Br), block-n (Bc), and block-k (head-dim)")
+        (let* ((bc-before (smem-bank-conflict-degree head-dim 'f32))
+               (pad-d (smem-optimal-pad head-dim 'f32 req-pad))
+               (ld-d (fx+ head-dim pad-d))
+               (bc-after (smem-bank-conflict-degree ld-d 'f32))
+               (q-smem (fx* br ld-d))
+               (kv-stage-elems (fx* bc ld-d))
+               (kv-smem (fx* stages kv-stage-elems))
+               (total-smem-bytes (fx* (fx+ (fx* 2 q-smem) (fx* 2 kv-smem)) 4)))
+          (if (fx> total-smem-bytes 49152)
+            (err (cat "tile-flash-attn-fwd shared memory exceeds 49152 bytes: " (str total-smem-bytes)))
+        (let* ((kv-limit-expr (if causal-p
+                                (list 'min 'seq-len (list '* (list '+ '(bid-x) 1) br))
+                                'seq-len))
+               (valid-k-cond (if causal-p
+                               '(and (< k-row seq-len) (<= k-row q-row))
+                               '(< k-row seq-len)))
+               (compute-tile
+                (list 'if '(< q-row seq-len)
+                  (list 'let '((j i32 0))
+                    (list 'while (list '< 'j bc)
+                      (list 'let '((k-row i32 (+ kv-start j)))
+                        (list 'if valid-k-cond
+                          (list 'let (list (list 'k-smem-base 'i32 (list '+ 'kv-off (list '* 'j ld-d)))
+                                           '(dot f32 zero)
+                                           '(d i32 0))
+                            '(while (< d d-i32)
+                               (set! dot (fma (shared-at sq (+ q-smem-base d))
+                                              (shared-at sk (+ k-smem-base d))
+                                              dot))
+                               (set! d (+ d 1)))
+                            '(let ((s f32 (* dot scale)))
+                               (if (not (< s neg-flt-max))
+                                 (let* ((empty-row bool (= l-i zero))
+                                        (m-new f32 (if empty-row s (max m-i s)))
+                                        (alpha f32 (if empty-row zero (exp2-approx (* (- m-i m-new) log2e))))
+                                        (p f32 (exp2-approx (* (- s m-new) log2e)))
+                                        (l-new f32 (fma l-i alpha p)))
+                                   (set! d 0)
+                                   (while (< d d-i32)
+                                     (let ((osidx i32 (+ q-smem-base d)))
+                                       (shared-put! so osidx
+                                                    (fma (shared-at so osidx) alpha
+                                                         (* p (shared-at sv (+ k-smem-base d))))))
+                                     (set! d (+ d 1)))
+                                   (set! m-i m-new)
+                                   (set! l-i l-new)))))))
+                      '(set! j (+ j 1))))))
+               (kv-loop-stmts
+                (if (not use-cp-async)
+                  (list
+                    (list 'let '((kv-start i32 0) (kv-off i32 0))
+                      (cons 'while
+                            (cons '(< kv-start kv-limit)
+                                  (append
+                                    (build-kv-stage-load bc head-dim ld-d br 0 'kv-start nil)
+                                    (list '(sync-threads)
+                                          compute-tile
+                                          '(sync-threads)
+                                          (list 'set! 'kv-start (list '+ 'kv-start bc))))))))
+                  ;; 2-stage double-buffered cp.async KV pipeline.
+                  (list
+                    (list 'if '(> kv-limit 0)
+                      (cons 'progn
+                            (append
+                              (build-kv-stage-load bc head-dim ld-d br 0 0 t)
+                              (list '(sync-threads)))))
+                    (list 'let '((kv-start i32 0) (stage i32 0))
+                      (list 'while '(< kv-start kv-limit)
+                        (list 'let*
+                          (list (list 'kv-off 'i32 (list '* 'stage kv-stage-elems))
+                                '(next-stage i32 (- 1 stage))
+                                (list 'next-kv 'i32 (list '+ 'kv-start bc)))
+                          compute-tile
+                          (list 'if '(< next-kv kv-limit)
+                            (list 'let (list (list 'next-off 'i32 (list '* 'next-stage kv-stage-elems)))
+                              (cons 'progn
+                                    (append
+                                      (build-kv-stage-load bc head-dim ld-d br 'next-off 'next-kv t)
+                                      (list '(sync-threads))))))
+                          '(set! stage next-stage)
+                          '(set! kv-start next-kv)))))))
+               (kname-sym (sym (tilespec-name spec)))
+               (ast
+                (list 'def-kernel kname-sym (tilespec-params spec)
+                  (list ':block (list br 1 1)
+                        ':smem (list (list 'sq 'f32 q-smem)
+                                     (list 'so 'f32 q-smem)
+                                     (list 'sk 'f32 kv-smem)
+                                     (list 'sv 'f32 kv-smem)))
+                  (cons 'let*
+                        (cons
+                          (list '(tid i32 (tid-x))
+                                (list 'q-row 'i32 (list '+ (list '* '(bid-x) br) 'tid))
+                                '(bh i32 (bid-y))
+                                (list 'd-i32 'i32 head-dim)
+                                (list 'd64 'i64 (list 'cast 'i64 head-dim))
+                                '(seq64 i64 (cast i64 seq-len))
+                                '(bh-seq-off i64 (* (cast i64 bh) seq64))
+                                '(bh-off i64 (* bh-seq-off d64))
+                                (list 'q-smem-base 'i32 (list '* 'tid ld-d))
+                                '(q-gmem-base i64 (+ bh-off (* (cast i64 q-row) d64)))
+                                (list 'kv-limit 'i32 kv-limit-expr)
+                                '(log2e f32 1.4426950408889634)
+                                '(ln2 f32 0.6931471805599453)
+                                '(neg-flt-max f32 -3.4028234663852886e38)
+                                '(zero f32 0.0)
+                                '(one f32 1.0)
+                                '(m-i f32 0.0)
+                                '(l-i f32 0.0)
+                                '(d-init i32 0))
+                          (append
+                            (list
+                              '(while (< d-init d-i32)
+                                 (let ((sidx i32 (+ q-smem-base d-init)))
+                                   (if (< q-row seq-len)
+                                     (shared-put! sq sidx (at q (+ q-gmem-base (cast i64 d-init))))
+                                     (shared-put! sq sidx zero))
+                                   (shared-put! so sidx zero))
+                                 (set! d-init (+ d-init 1))))
+                            (append
+                              kv-loop-stmts
+                              (list
+                                '(if (< q-row seq-len)
+                                   (let* ((inv-l f32 (/ one l-i))
+                                          (lse-val f32 (+ m-i (* (log2-approx l-i) ln2)))
+                                          (d-out i32 0))
+                                     (while (< d-out d-i32)
+                                       (put! out (+ q-gmem-base (cast i64 d-out))
+                                             (* (shared-at so (+ q-smem-base d-out)) inv-l))
+                                       (set! d-out (+ d-out 1)))
+                                     (put! lse (+ bh-seq-off (cast i64 q-row)) lse-val))))))))))
+               (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+               (passes
+                (append
+                  (list "pass1:coalesced-lane-mapping")
+                  (append
+                    (if (fx> pad-d 0) (list "pass2:smem-bank-conflict-elim") nil)
+                    (append
+                      (if use-cp-async (list "pass3:cp-async-2stage-pipeline") nil)
+                      (list "pass5:register-epilogue-fusion")))))
+               (report
+                (make-tileoptreport
+                  (tilespec-name spec)
+                  (count-loads (tilespec-body spec))
+                  (count-masked-ops (tilespec-body spec))
+                  4
+                  bc-before
+                  bc-after
+                  pad-d
+                  stages
+                  use-cp-async
+                  (if use-cp-async (fx* 2 (fx* kv-smem 4)) 0)
+                  nil
+                  0
+                  t
+                  epi-ops
+                  (length epi-ops)
+                  passes)))
+            (ok (list ast report))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Lowering 5: Generic 1D Fused Tile Kernel Lowerer (arbitrary user deftile!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lowers a Tile IR expression in a generic 1D fused tile body into a GPU-FE expression.
+  (def- lower-generic-expr ((expr any) (env any) (idx-sym-v sym) (n-sym sym)) -> any
+    (cond
+      ((f64p expr) expr)
+      ((numberp expr) (f64 expr))
+      ((symbolp expr)
+       (if (has env (str expr))
+         (get env (str expr))
+         expr))
+      ((not (pairp expr)) expr)
+      (t
+       (let ((op (car expr))
+             (args (cdr expr)))
+         (cond
+           ((eq op 'tl-load)
+            (let* ((ptr (car args))
+                   (other (kw-get (cddr args) ':other 0.0)))
+              (list 'if (list '< idx-sym-v n-sym)
+                (list 'at ptr (list 'cast 'i64 idx-sym-v))
+                other)))
+           ((eq op 'tl-add)
+            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-sub)
+            (list '- (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-mul)
+            (list '* (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-div)
+            (list '/ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-exp)
+            (gpu-exp-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-sqrt)
+            (list 'sqrt (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-rsqrt)
+            (list 'rsqrt-approx (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-relu)
+            (gpu-relu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-silu)
+            (gpu-silu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-gelu)
+            (gpu-gelu-expr (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-bias-add)
+            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           ((eq op 'tl-residual-add)
+            (list '+ (lower-generic-expr (nth 0 args) env idx-sym-v n-sym)
+                  (lower-generic-expr (nth 1 args) env idx-sym-v n-sym)))
+           (t expr))))))
+
+  ;; Lowers a sequence of tl-let bindings in a generic 1D tile kernel.
+  (def- lower-generic-let-binds ((bs (list any)) (e1 any) (rev-lets (list any))
+                                 (inner (list any)) (rest-stmts (list any))
+                                 (outer-env any) (idx-sym-v sym) (n-sym sym)
+                                 (acc (list any))) -> (list any)
+    (if (null bs)
+      (let ((sub (lower-generic-stmts inner e1 idx-sym-v n-sym nil)))
+        (if (null rev-lets)
+          (lower-generic-stmts rest-stmts outer-env idx-sym-v n-sym (append (reverse sub) acc))
+          (let ((let-form (cons 'let* (cons (reverse rev-lets) sub))))
+            (lower-generic-stmts rest-stmts outer-env idx-sym-v n-sym (cons let-form acc)))))
+      (let* ((b (car bs))
+             (vname (car b))
+             (rhs (cadr b)))
+        (if (and (pairp rhs)
+                 (or (eq (car rhs) 'tl-program-id)
+                     (eq (car rhs) 'tl-arange)
+                     (and (or (eq (car rhs) 'tl-add) (eq (car rhs) 'tl-mul))
+                          (or (ast-contains-sym-p rhs 'tl-program-id)
+                              (ast-contains-sym-p rhs 'tl-arange)))))
+          (lower-generic-let-binds (cdr bs) e1 rev-lets inner rest-stmts outer-env idx-sym-v n-sym acc)
+          (let ((le (lower-generic-expr rhs e1 idx-sym-v n-sym)))
+            (lower-generic-let-binds (cdr bs) (put e1 (str vname) vname)
+                                     (cons (list vname 'f32 le) rev-lets)
+                                     inner rest-stmts outer-env idx-sym-v n-sym acc))))))
+
+  ;; Walks tl-let / tl-store statements in a generic 1D tile body, returning lowered GPU-FE statements.
+  (def- lower-generic-stmts ((stmts (list any)) (env any) (idx-sym-v sym) (n-sym sym) (acc (list any))) -> (list any)
+    (if (null stmts)
+      (reverse acc)
+      (let ((s (car stmts)))
+        (cond
+          ((and (pairp s) (eq (car s) 'tl-let))
+           (lower-generic-let-binds (cadr s) env nil (cddr s) (cdr stmts) env idx-sym-v n-sym acc))
+          ((and (pairp s) (eq (car s) 'tl-store))
+           (let* ((ptr (nth 1 s))
+                  (val-e (lower-generic-expr (nth 3 s) env idx-sym-v n-sym))
+                  (st-stmt (list 'if (list '< idx-sym-v n-sym)
+                             (list 'put! ptr (list 'cast 'i64 idx-sym-v) val-e))))
+             (lower-generic-stmts (cdr stmts) env idx-sym-v n-sym (cons st-stmt acc))))
+          (t (lower-generic-stmts (cdr stmts) env idx-sym-v n-sym acc))))))
+
+  ;; Finds the first i32 scalar parameter name in params (fallback 'n).
+  (def- find-i32-param ((params (list any))) -> sym
+    (if (null params)
+      'n
+      (let ((p (car params)))
+        (if (and (pairp p) (eq (cadr p) 'i32))
+          (car p)
+          (find-i32-param (cdr params))))))
+
+  ;; Lowers an arbitrary generic 1D fused tile kernel written with deftile.
+  (def- lower-generic-tile ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let* ((bn (max-i64 1 (tileoptconfig-block-n cfg)))
+           (num-warps (max-i64 1 (tileoptconfig-num-warps cfg)))
+           (block-threads (fx* num-warps 32))
+           (n-sym (find-i32-param (tilespec-params spec)))
+           (inner-stmts (lower-generic-stmts (tilespec-body spec) (map) '_gid n-sym nil))
+           (epi-ops (collect-epilogue-ops (tilespec-body spec) nil))
+           (kname-sym (sym (tilespec-name spec)))
+           (ast
+            (list 'def-kernel kname-sym (tilespec-params spec)
+              (list ':block (list block-threads 1 1))
+              (list 'let*
+                (list (list '_base 'i32 (list '* '(bid-x) bn))
+                      '(tid i32 (tid-x))
+                      '(_off i32 tid))
+                (list 'while (list '< '_off bn)
+                  (cons 'let
+                        (cons (list (list '_gid 'i32 (list '+ '_base '_off)))
+                              inner-stmts))
+                  (list 'set! '_off (list '+ '_off block-threads))))))
+           (report
+            (make-tileoptreport
+              (tilespec-name spec)
+              (count-loads (tilespec-body spec))
+              (count-masked-ops (tilespec-body spec))
+              0
+              1
+              1
+              0
+              1
+              nil
+              0
+              nil
+              0
+              (not (null epi-ops))
+              epi-ops
+              (length epi-ops)
+              (if (null epi-ops)
+                (list "pass1:coalesced-lane-mapping")
+                (list "pass1:coalesced-lane-mapping" "pass5:register-epilogue-fusion")))))
+      (ok (list ast report))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Top-level Pure Auto-Optimizing Tile Compiler Entrypoint
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles a TileSpec with TileOptConfig through all 5 optimization passes,
+  ;; gpu_fe parsing, and gpu_verify static verification, returning (ok (list GirKernel TileOptReport)).
+  (def compile-tile-kernel ((spec TileSpec) (cfg TileOptConfig)) -> (pair sym any)
+    (let ((lowered
+           (cond
+             ((eq (tilespec-kind spec) 'matmul-epilogue) (lower-matmul-epilogue spec cfg))
+             ((eq (tilespec-kind spec) 'rmsnorm-silu) (lower-rmsnorm-silu spec cfg))
+             ((eq (tilespec-kind spec) 'softmax-online) (lower-softmax-online spec cfg))
+             ((eq (tilespec-kind spec) 'flash-attn-fwd) (lower-flash-attn-fwd spec cfg))
+             (t (lower-generic-tile spec cfg)))))
+      (if (not (ok-p lowered))
+        lowered
+        (let* ((ast (car (cdr lowered)))
+               (report (cadr (cdr lowered)))
+               (pr (fe/parse-kernel ast)))
+          (if (not (ok-p pr))
+            (err (cat "triton gpu_fe parse error in " (tilespec-name spec) ": " (str (cdr pr))))
+            (let ((vr (gv/verify-kernel (cdr pr))))
+              (if (not (ok-p vr))
+                (err (cat "triton gpu_verify error in " (tilespec-name spec) ": " (str (cdr vr))))
+                (ok (list (cdr vr) report)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Staged Hygienic (deftile ...) Macro (sandbox-compact compile-time validation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff xs is a proper nil-terminated list (macro-time helper).
+  (def- dt-proper-list-p (xs)
+    (cond
+      ((null xs) t)
+      ((pairp xs) (dt-proper-list-p (cdr xs)))
+      (t nil)))
+
+  ;; Returns t iff s is a valid identifier symbol (macro-time helper).
+  (def- dt-valid-ident-p (s)
+    (and (symbolp s) (not (null s)) (not (eq s t))
+         (not (eq s 'true)) (not (eq s 'false))))
+
+  ;; Extracts (params meta) from a deftile signature form ((params...) :meta (M1 ...)) or (params...).
+  (def- dt-parse-sig (sig who)
+    (cond
+      ((null (dt-proper-list-p sig))
+       (error (cat who ": signature must be a proper list")))
+      ((and (pairp sig) (pairp (cdr sig)) (eq (cadr sig) ':meta))
+       (if (or (null (cddr sig)) (not (null (cdr (cddr sig)))))
+         (error (cat who ": expected ((params...) :meta (META...))"))
+         (let ((ps (car sig))
+               (ms (nth 2 sig)))
+           (if (and (dt-proper-list-p ps) (dt-proper-list-p ms))
+             (list ps ms)
+             (error (cat who ": params and :meta must be proper lists"))))))
+      (t (list sig nil))))
+
+  ;; Defines a tile-level GPU kernel via Triton-style syntax:
+  ;;   (deftile name ((params...) :meta (BLOCK_M BLOCK_N ...)) body...)
+  ;; Calling (name nil) returns its TileSpec; calling (name cfg) compiles, optimizes,
+  ;; and verifies it, returning (ok (list GirKernel TileOptReport)).
+  (defmacro deftile (name sig &rest body)
+    (let* ((_n (if (dt-valid-ident-p name)
+                 t
+                 (error (cat "deftile: invalid kernel name " (format-sexp name)))))
+           (parsed (dt-parse-sig sig "deftile"))
+           (params (nth 0 parsed))
+           (meta (nth 1 parsed))
+           (_b (if (and (dt-proper-list-p body) (not (null body)))
+                 t
+                 (error "deftile: body must be a non-empty proper list"))))
+      `(def ,name ((cfg any)) -> any
+         (let ((spec (make-tile-spec-from-ast ',name ',params ',meta ',body)))
+           (if (null cfg)
+             spec
+             (compile-tile-kernel spec cfg))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Built-in High-Level Tile Kernels (~15-30 lines of clean tile DSL each!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Built-in TileSpec for fused GEMM + bias + GELU + residual: C = GELU(A @ B + bias) + residual.
+  (def tile-fused-matmul-epilogue () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-fused-matmul-epilogue
+      '((a (slice f32 global))
+        (b (slice f32 global))
+        (bias (slice f32 global))
+        (residual (slice f32 global))
+        (out (slice f32 global mut))
+        (m i32)
+        (n i32)
+        (k i32))
+      '(BLOCK_M BLOCK_N BLOCK_K)
+      '((tl-let ((pid-m (tl-program-id 0))
+                 (pid-n (tl-program-id 1))
+                 (offs-m (tl-add (tl-mul pid-m BLOCK_M) (tl-arange 0 BLOCK_M)))
+                 (offs-n (tl-add (tl-mul pid-n BLOCK_N) (tl-arange 0 BLOCK_N)))
+                 (offs-k (tl-arange 0 BLOCK_K))
+                 (acc (tl-zeros BLOCK_M BLOCK_N f32)))
+          (tl-for (kt 0 k BLOCK_K)
+            (tl-let ((a-tile (tl-load a (offs-m (+ kt offs-k))
+                                      :mask (and (< offs-m m) (< (+ kt offs-k) k)) :other 0.0))
+                     (b-tile (tl-load b ((+ kt offs-k) offs-n)
+                                      :mask (and (< (+ kt offs-k) k) (< offs-n n)) :other 0.0)))
+              (tl-set! acc (tl-dot a-tile b-tile :acc acc :mma t))))
+          (tl-let ((b-vec (tl-load bias (offs-n) :mask (< offs-n n) :other 0.0))
+                   (r-tile (tl-load residual (offs-m offs-n)
+                                    :mask (and (< offs-m m) (< offs-n n)) :other 0.0))
+                   (y0 (tl-bias-add acc b-vec))
+                   (y1 (tl-gelu y0))
+                   (y2 (tl-residual-add y1 r-tile)))
+            (tl-store out (offs-m offs-n) y2 :mask (and (< offs-m m) (< offs-n n))))))))
+
+  ;; Built-in TileSpec for fused row-wise RMSNorm + SwiGLU/SiLU gate using tl-sum warp reduction.
+  (def tile-fused-rmsnorm-silu () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-fused-rmsnorm-silu
+      '((x (slice f32 global))
+        (w (slice f32 global))
+        (gate (slice f32 global))
+        (out (slice f32 global mut))
+        (rows i32)
+        (cols i32)
+        (eps f32))
+      '(BLOCK_N)
+      '((tl-let ((row (tl-program-id 0))
+                 (offs (tl-arange 0 BLOCK_N))
+                 (x-tile (tl-load x (row offs) :mask (< offs cols) :other 0.0))
+                 (w-tile (tl-load w (offs) :mask (< offs cols) :other 0.0))
+                 (g-tile (tl-load gate (row offs) :mask (< offs cols) :other 0.0))
+                 (sq (tl-mul x-tile x-tile))
+                 (sum-sq (tl-sum sq :axis 0))
+                 (mean-sq (tl-div sum-sq cols))
+                 (inv-rms (tl-rsqrt (tl-add mean-sq eps)))
+                 (normed (tl-mul (tl-mul x-tile inv-rms) w-tile))
+                 (gated (tl-mul (tl-silu normed) g-tile)))
+          (tl-store out (row offs) gated :mask (< offs cols))))))
+
+  ;; Built-in TileSpec for numerically stable online softmax row kernel (tl-max + tl-sum).
+  (def tile-softmax-online () -> TileSpec
+    (make-tile-spec-from-ast
+      'tile-softmax-online
+      '((x (slice f32 global))
+        (out (slice f32 global mut))
+        (rows i32)
+        (cols i32))
+      '(BLOCK_N)
+      '((tl-let ((row (tl-program-id 0))
+                 (offs (tl-arange 0 BLOCK_N))
+                 (x-tile (tl-load x (row offs) :mask (< offs cols) :other -3.4028234663852886e38))
+                 (row-max (tl-max x-tile :axis 0))
+                 (shifted (tl-sub x-tile row-max))
+                 (exps (tl-exp shifted))
+                 (denom (tl-sum exps :axis 0))
+                 (probs (tl-div exps denom)))
+          (tl-store out (row offs) probs :mask (< offs cols))))))
+
+  ;; Built-in TileSpec for block-tiled FlashAttention-2 forward (causal-p toggles causal masking).
+  (def tile-flash-attn-fwd ((causal-p bool)) -> TileSpec
+    (make-tile-spec-from-ast
+      (if causal-p 'tile-flash-attn-fwd-causal 'tile-flash-attn-fwd)
+      '((q (slice f32 global))
+        (k (slice f32 global))
+        (v (slice f32 global))
+        (out (slice f32 global mut))
+        (lse (slice f32 global mut))
+        (seq-len i32)
+        (scale f32))
+      '(BLOCK_M BLOCK_N HEAD_DIM)
+      (list
+        (list 'tl-let
+          '((pid-q (tl-program-id 0))
+            (pid-bh (tl-program-id 1))
+            (offs-m (tl-add (tl-mul pid-q BLOCK_M) (tl-arange 0 BLOCK_M)))
+            (offs-d (tl-arange 0 HEAD_DIM))
+            (q-tile (tl-load q (pid-bh offs-m offs-d) :mask (< offs-m seq-len) :other 0.0))
+            (acc (tl-zeros BLOCK_M HEAD_DIM f32))
+            (m-i (tl-full BLOCK_M -3.4028234663852886e38 f32))
+            (l-i (tl-zeros BLOCK_M f32)))
+          (list 'tl-for '(kv-start 0 seq-len BLOCK_N)
+            (list 'tl-let
+              (list '(offs-n (tl-add kv-start (tl-arange 0 BLOCK_N)))
+                    '(k-tile (tl-load k (pid-bh offs-n offs-d) :mask (< offs-n seq-len) :other 0.0))
+                    '(v-tile (tl-load v (pid-bh offs-n offs-d) :mask (< offs-n seq-len) :other 0.0))
+                    (list 'qk (if causal-p
+                                '(tl-causal-mask (tl-mul (tl-dot q-tile k-tile :transpose-b t) scale))
+                                '(tl-mul (tl-dot q-tile k-tile :transpose-b t) scale)))
+                    '(m-ij (tl-max qk :axis 1))
+                    '(m-new (tl-max m-i m-ij))
+                    '(alpha (tl-exp (tl-sub m-i m-new)))
+                    '(p (tl-exp (tl-sub qk m-new)))
+                    '(l-new (tl-add (tl-mul l-i alpha) (tl-sum p :axis 1))))
+              '(tl-set! acc (tl-add (tl-mul acc alpha) (tl-dot p v-tile)))
+              '(tl-set! m-i m-new)
+              '(tl-set! l-i l-new)))
+          '(tl-store out (pid-bh offs-m offs-d) (tl-div acc l-i) :mask (< offs-m seq-len))
+          '(tl-store lse (pid-bh offs-m) (tl-add m-i (tl-log l-i)) :mask (< offs-m seq-len))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Built-in Pure Translation Validation (verify-tile-opt-equiv)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compares two f32 lists, returning (list max-diff bit-exact-p).
+  (def- compare-f32-lists-loop ((xs (list any)) (ys (list any)) (max-d f64) (exact-p bool)) -> (pair sym any)
+    (cond
+      ((and (null xs) (null ys)) (ok (list max-d exact-p)))
+      ((or (null xs) (null ys)) (err "output buffer length mismatch during translation validation"))
+      (t
+       (let* ((a (car xs))
+              (b (car ys))
+              (ba (bc/f32-to-bits a))
+              (bb (bc/f32-to-bits b))
+              (eq-b (fx= ba bb))
+              (d (abs-f64 (f64- a b))))
+         (if (not (num/f64-finite-p d))
+           (err (cat "non-finite diff during translation validation: " (str a) " vs " (str b)))
+           (compare-f32-lists-loop (cdr xs) (cdr ys)
+                                   (if (f64> d max-d) d max-d)
+                                   (and exact-p eq-b)))))))
+
+  ;; Compares all named output buffers across two launch output maps against tol.
+  (def- compare-out-maps-loop ((names (list str)) (m1 any) (m2 any) (tol f64)
+                               (max-d f64) (exact-p bool) (tag str)) -> (pair sym any)
+    (if (null names)
+      (ok (list max-d exact-p))
+      (let* ((nm (car names))
+             (b1 (map-get-or m1 nm nil))
+             (b2 (map-get-or m2 nm nil)))
+        (cond
+          ((or (null b1) (null b2))
+           (err (cat tag ": missing output buffer " nm)))
+          (t
+           (let ((cr (compare-f32-lists-loop (sim/buf-f32-to-list b1) (sim/buf-f32-to-list b2) max-d exact-p)))
+             (if (not (ok-p cr))
+               cr
+               (let ((md (nth 0 (cdr cr)))
+                     (ep (nth 1 (cdr cr))))
+                 (cond
+                   ((and (not (f64> tol 0.0)) (not ep))
+                    (err (cat tag " on " nm ": expected bit-exact match, got max-diff=" (str md))))
+                   ((f64> md tol)
+                    (err (cat tag " on " nm ": max-diff " (str md) " exceeds tol " (str tol))))
+                   (t (compare-out-maps-loop (cdr names) m1 m2 tol md ep tag)))))))))))
+
+  ;; Compiles both unoptimized reference (num-stages=1, swizzle-pad=0, use-mma=nil) and
+  ;; auto-optimized opt-cfg, verifies both with gpu_verify, runs simt_sim on both, runs
+  ;; ptx_emit -> ptx_parse -> ptx_interp on opt, and certifies exact numerical equivalence.
+  (def verify-tile-opt-equiv ((spec TileSpec) (opt-cfg TileOptConfig) (grid (list i64))
+                              (args (list any)) (out-names (list str))
+                              (ref-opt-tol f64) (arch sym) (max-steps i64)) -> (pair sym any)
+    (let* ((ref-cfg (make-unopt-config opt-cfg))
+           (c-ref (compile-tile-kernel spec ref-cfg))
+           (c-opt (compile-tile-kernel spec opt-cfg)))
+      (cond
+        ((not (ok-p c-ref)) (err (cat "verify-tile-opt-equiv ref compile failed: " (str (cdr c-ref)))))
+        ((not (ok-p c-opt)) (err (cat "verify-tile-opt-equiv opt compile failed: " (str (cdr c-opt)))))
+        (t
+         (let* ((k-ref (nth 0 (cdr c-ref)))
+                (rep-ref (nth 1 (cdr c-ref)))
+                (k-opt (nth 0 (cdr c-opt)))
+                (rep-opt (nth 1 (cdr c-opt)))
+                (v-ref (gv/verify-kernel k-ref))
+                (v-opt (gv/verify-kernel k-opt)))
+           (cond
+             ((not (ok-p v-ref)) (err (cat "verify-tile-opt-equiv ref gpu_verify failed: " (str (cdr v-ref)))))
+             ((not (ok-p v-opt)) (err (cat "verify-tile-opt-equiv opt gpu_verify failed: " (str (cdr v-opt)))))
+             (t
+              (let ((ep (pe/emit-ptx k-opt arch)))
+                (if (not (ok-p ep))
+                  (err (cat "verify-tile-opt-equiv ptx_emit failed: " (str (cdr ep))))
+                  (let* ((ptx-opt (cdr ep))
+                         (pp-res (pi/ptx-parse ptx-opt)))
+                    (if (not (ok-p pp-res))
+                      (err (cat "verify-tile-opt-equiv ptx_parse failed: " (str (cdr pp-res))))
+                      (let ((r-ref (sim/sim-launch k-ref grid args max-steps))
+                            (r-opt (sim/sim-launch k-opt grid args max-steps))
+                            (r-ptx (pi/ptx-launch-for-kernel ptx-opt k-opt grid args max-steps)))
+                        (cond
+                          ((not (ok-p r-ref)) (err (cat "verify-tile-opt-equiv sim(ref) failed: " (str (cdr r-ref)))))
+                          ((not (ok-p r-opt)) (err (cat "verify-tile-opt-equiv sim(opt) failed: " (str (cdr r-opt)))))
+                          ((not (ok-p r-ptx)) (err (cat "verify-tile-opt-equiv ptx_interp(opt) failed: " (str (cdr r-ptx)))))
+                          ((not (fx= (car (cdr r-ref)) 0)) (err "verify-tile-opt-equiv sim(ref) nonzero err-flag"))
+                          ((not (fx= (car (cdr r-opt)) 0)) (err "verify-tile-opt-equiv sim(opt) nonzero err-flag"))
+                          ((not (fx= (car (cdr r-ptx)) 0)) (err "verify-tile-opt-equiv ptx_interp(opt) nonzero err-flag"))
+                          (t
+                           (let* ((m-ref (cadr (cdr r-ref)))
+                                  (m-opt (cadr (cdr r-opt)))
+                                  (m-ptx (cadr (cdr r-ptx)))
+                                  (cmp-ro (compare-out-maps-loop out-names m-ref m-opt ref-opt-tol 0.0 t "sim(ref) vs sim(opt)"))
+                                  (cmp-sp (compare-out-maps-loop out-names m-opt m-ptx 0.0 0.0 t "sim(opt) vs ptx_interp(opt)")))
+                             (cond
+                               ((not (ok-p cmp-ro)) cmp-ro)
+                               ((not (ok-p cmp-sp)) cmp-sp)
+                               (t
+                                (ok (make-tileequivresult
+                                      k-ref
+                                      k-opt
+                                      rep-ref
+                                      rep-opt
+                                      ptx-opt
+                                      (nth 0 (cdr cmp-ro))
+                                      (nth 0 (cdr cmp-sp))
+                                      (nth 1 (cdr cmp-ro))
+                                      (nth 1 (cdr cmp-sp)))))))))))))))))))))
+)
