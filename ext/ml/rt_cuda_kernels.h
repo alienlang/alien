@@ -320,6 +320,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
+        /* A poisoned session already failed its sync; retrying cannot help. */
         if (st->cu.stream && !st->poisoned) (void)rt_cuda_sync(st);
         st->cu.cuMemFree_v2(ptr);
     }
@@ -409,6 +410,84 @@ static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
     return memcmp(expected, actual, 64) == 0;
 }
 
+/* Returns true when c may continue a PTX identifier. */
+static bool rt_ptx_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_' || c == '$';
+}
+
+/* Returns the first byte after the PTX comment starting at p, p itself when no
+ * comment starts there, or NULL for an unterminated block comment. */
+static const char *rt_ptx_skip_comment(const char *p) {
+    if (p[0] == '/' && p[1] == '/') {
+        while (*p && *p != '\n') p++;
+        return p;
+    }
+    if (p[0] == '/' && p[1] == '*') {
+        const char *end = strstr(p + 2, "*/");
+        return end ? end + 2 : NULL;
+    }
+    return p;
+}
+
+/* Skips whitespace and comments; NULL on an unterminated block comment. */
+static const char *rt_ptx_skip_ws(const char *p) {
+    for (;;) {
+        while (isspace((unsigned char)*p)) p++;
+        const char *q = rt_ptx_skip_comment(p);
+        if (!q || q == p) return q;
+        p = q;
+    }
+}
+
+/* Counts the .param declarations of `.entry <name>` in a PTX module so a launch
+ * can be checked against the kernel's parameter list before cuLaunchKernel
+ * reads it. Comments and quoted strings are skipped; returns -1 when the entry
+ * cannot be found. */
+static int rt_ptx_entry_param_count(const char *ptx, const char *name) {
+    size_t nlen = strlen(name);
+    const char *p = ptx;
+    while (*p) {
+        const char *q = rt_ptx_skip_comment(p);
+        if (!q) return -1;
+        if (q != p) {
+            p = q;
+            continue;
+        }
+        if (*p == '"') {
+            for (p++; *p && *p != '"' && *p != '\n'; p++) {}
+            if (*p == '"') p++;
+            continue;
+        }
+        if (strncmp(p, ".entry", 6) != 0 || (p > ptx && rt_ptx_ident_char(p[-1])) ||
+            !isspace((unsigned char)p[6])) {
+            p++;
+            continue;
+        }
+        const char *n = rt_ptx_skip_ws(p + 6);
+        if (!n) return -1;
+        if (strncmp(n, name, nlen) != 0 || rt_ptx_ident_char(n[nlen])) {
+            p += 6;
+            continue;
+        }
+        const char *s = rt_ptx_skip_ws(n + nlen);
+        if (!s) return -1;
+        if (*s != '(') return 0;
+        int count = 0;
+        for (s++;;) {
+            s = rt_ptx_skip_ws(s);
+            if (!s || !*s) return -1;
+            if (*s == ')') return count;
+            if (strncmp(s, ".param", 6) == 0 && !rt_ptx_ident_char(s[6])) {
+                count++;
+                s += 6;
+            } else {
+                s++;
+            }
+        }
+    }
+    return -1;
+}
+
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
                           int naliases, const RtAlias *aliases,
@@ -486,6 +565,7 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         }
         if (code_len > 0) memcpy(ptx_cstr, code, code_len);
         ptx_cstr[code_len] = '\0';
+        int ptx_nparams = rt_ptx_entry_param_count(ptx_cstr, name);
 
         CUmodule mod = NULL;
         CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx_cstr, 0, NULL, NULL);
@@ -507,6 +587,8 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
 
         k->cu_mod = mod;
         k->cu_fn = fn;
+        k->ptx_nparams = ptx_nparams;
+        k->cpu_nargs = -1;
     } else {
         if (code_len > 0 &&
             (memmem(code, code_len, "#include", 8) != NULL ||
@@ -672,6 +754,14 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         memcpy(&fn, &sym, sizeof(fn));
         k->dl_handle = h;
         k->cpu_fn = fn;
+        k->cpu_nargs = -1;
+        k->ptx_nparams = -1;
+        void *nsym = dlsym(h, "alien_kernel_nparams");
+        if (nsym) {
+            int32_t np = 0;
+            memcpy(&np, nsym, sizeof(np));
+            if (np >= 0 && np <= RT_MAX_KERNEL_ARGS) k->cpu_nargs = np;
+        }
     }
 
     k->in_use = true;
@@ -745,6 +835,30 @@ static bool rt_kernel_launch(RtState *st, int kid,
         if (errcode) strcpy(errcode, "ERR_INVALID");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "invalid nargs");
         return false;
+    }
+
+    /* The kernel reads exactly its declared parameters: a C11 kernel one
+     * AlienArg each, PTX one .param per scalar, two per slice, plus the error
+     * flag in checked mode. Supplying fewer would make it (or the driver) read
+     * arguments that were never provided. */
+    if (!k->is_ptx && k->cpu_nargs >= 0 && nargs != k->cpu_nargs) {
+        if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "kernel %s takes %d args, launch supplied %d", k->name, k->cpu_nargs, nargs);
+        }
+        return false;
+    }
+    if (k->is_ptx && k->ptx_nparams >= 0) {
+        int supplied = checked ? 1 : 0;
+        for (int i = 0; i < nargs; ++i) supplied += (args[i].kind == 1 || args[i].kind == 2) ? 2 : 1;
+        if (supplied != k->ptx_nparams) {
+            if (errcode) strcpy(errcode, "ERR_INVALID_ARG");
+            if (errbuf && errsz > 0) {
+                snprintf(errbuf, errsz, "kernel %s declares %d PTX params, launch supplied %d%s",
+                         k->name, k->ptx_nparams, supplied, checked ? " (checked)" : " (unchecked)");
+            }
+            return false;
+        }
     }
 
     /* Enforce backend match between kernel (c11 vs ptx) and slice args */

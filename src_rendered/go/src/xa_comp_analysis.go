@@ -2870,7 +2870,7 @@ func xaTypCompatCoreP(t1 any, t2 any) any {
 }
 
 // Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
 func xaTypCompatP(t1 any, t2 any) any {
 	if (alEqual(t1, 0) || alEqual(t2, 0)) {
 		return true
@@ -17266,7 +17266,7 @@ func xaTaOwnMetas(forms any, ifm any) any {
 	}
 }
 
-// `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+// `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 // take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
 func xaTaXifExpandIf(forms any, ifm any) any {
 	if (xaTaHasAliasP(forms, ifm) == nil) {
@@ -18588,13 +18588,13 @@ func xaPrepFormsOpts(forms0 any, embed any, allowStash any) any {
 	}
 }
 
-// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 func xaPrepFormsWith(forms0 any, embed any) any {
 	return xaPrepFormsOpts(forms0, embed, nil)
 }
 
 // Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
-// constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+// constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
 func xaRawTypeHasParamLoop(stk any) any {
 	if (stk == nil) {
 		return nil
@@ -18677,7 +18677,7 @@ func xaScanPreDefunHasParamP(f any, stypes any) any {
 	}
 }
 
-// Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`.
+// Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`.
 func xaScanPreMarkGen(mod any) any {
 	tt := xaCmodTyptbl(mod)
 	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
@@ -19001,7 +19001,7 @@ func xaScanPreDefunHo(f any) any {
 	}
 }
 
-// Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`.
+// Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`.
 func xaScanPreMarkHo(mod any) any {
 	tt := xaCmodTyptbl(mod)
 	ft := func() any { if (tt == nil) { return nil }; return alHead(tt) }()
@@ -19218,8 +19218,8 @@ func xaScanTopLoop(forms any, mod any) any {
 	return xaScanTopLoopIf(forms, mod, nil)
 }
 
-// Fast entry when FORMS is already the exact output of xa-prep-forms /
-// xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+// Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+// xa-prep-forms-with (pure-syntax, nested-modimp,
 // module expansion, and macro expansion have already run).
 func xaScanTopLoopPre(forms any, mod any) any {
 	return xaScanTopRaw(forms, xaScanPreMetas(forms, mod))
@@ -23179,8 +23179,8 @@ func xaTypChkPushAll0(exprs any, env any, stk any) any {
 	}
 }
 
-// Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
-// because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+// Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+// because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 func xaTypOptDeferP(ta any, exp any, stypes any) any {
 	return alAnd(
 		xaTypIsOptP(ta),
@@ -23364,7 +23364,7 @@ func xaTypChkBiArgs(hn any, argc any, args any, idx any, env any, state any) any
 }
 
 // Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
-// (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+// (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
 func xaTypChkRet(expr any, env any, exp any, state any) any {
 	if alEqual(exp, 0) {
 		return true
@@ -48524,7 +48524,7 @@ func xaFncapStPmaplam(st any, nbnd any, lbody any) any {
 }
 
 // Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
-// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
 func xaFncapStUniqBit(st any, bit any) any {
 	old := nth(10, st)
 	if (!(alEqual((old & bit), 0))) {

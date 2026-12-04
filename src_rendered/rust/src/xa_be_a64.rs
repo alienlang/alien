@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 843 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 847 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5975,8 +5975,84 @@ pub fn xa_be_a64_peep_bwd_fold_add_mem(ins: Val, ins1: Val, d_dead1: Val) -> Val
     }
 }
 
-/// Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`.
-pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
+/// True when condition `cc` ignores the carry flag (every code except cs/cc/hi/ls), so its outcome is the same after
+/// `cmp x, #0` (C=1, V=0) and after `tst`/`ands` (C=0, V=0) of operands with equal N and Z.
+pub fn xa_be_a64_peep_c_free_cc_p(cc: Val) -> Val {
+    let code = xa_be_a64_cc_code(cc);
+    (!((code == 2) || (code == 3) || (code == 8) || (code == 9)))
+}
+
+/// Scan up to `fuel` instructions after a `cmp x, #0` that would become `tst`, proving every NZCV reader before the
+/// next flag sink uses a carry-free condition and no control transfer carries the flags to an unknown reader
+/// (local targets must be in `flag-m`; falling off the block end needs `ft-fdead`). nil when unsure.
+pub fn xa_be_a64_peep_c_free_readers_p(rest: Val, flag_m: Val, ft_fdead: Val, fuel: Val) -> Val {
+    if rest.is_none() {
+        ft_fdead
+    } else if (fuel <= 0) {
+        None
+    } else {
+        let ins = head(rest);
+        let op = head(ins);
+        if al_truthy(xa_be_a64_peep_flag_sink_p(op)) {
+            true
+        } else if (al_eq(op, sym("bcond")) || al_eq(op, sym("bcond-far"))) {
+            if (al_truthy(xa_be_a64_peep_c_free_cc_p(nth(1, ins))) &&
+                ((!(al_truthy(xa_be_a64_peep_local_lbl_p(nth(2, ins))))) ||
+                    ((!flag_m.is_none()) && flag_m.contains_key(nth(2, ins))))) {
+                xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if al_eq(op, sym("cset")) {
+            if al_truthy(xa_be_a64_peep_c_free_cc_p(nth(2, ins))) {
+                xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("csel")) ||
+            al_eq(op, sym("csinc")) ||
+            al_eq(op, sym("csinv")) ||
+            al_eq(op, sym("csneg"))) {
+            if al_truthy(xa_be_a64_peep_c_free_cc_p(nth(4, ins))) {
+                xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if al_truthy(xa_be_a64_peep_flag_reader_p(op)) {
+            None
+        } else if al_eq(op, sym("b")) {
+            ((!flag_m.is_none()) && flag_m.contains_key(nth(1, ins)))
+        } else if (al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("cbz-far")) ||
+            al_eq(op, sym("cbnz-far"))) {
+            if ((!flag_m.is_none()) &&
+                ((!(al_truthy(xa_be_a64_peep_local_lbl_p(nth(2, ins))))) || flag_m.contains_key(nth(2, ins)))) {
+                xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz")) ||
+            al_eq(op, sym("tbz-far")) ||
+            al_eq(op, sym("tbnz-far"))) {
+            if ((!flag_m.is_none()) &&
+                ((!(al_truthy(xa_be_a64_peep_local_lbl_p(nth(3, ins))))) || flag_m.contains_key(nth(3, ins)))) {
+                xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+            } else {
+                None
+            }
+        } else if (al_eq(op, sym("b-far")) || al_eq(op, sym("br")) || al_eq(op, sym("lbl"))) {
+            None
+        } else {
+            xa_be_a64_peep_c_free_readers_p(tail(rest), flag_m, ft_fdead, al_wrap((fuel - 1)))
+        }
+    }
+}
+
+/// Attempt 2-instruction backward dead-temp fusion between `ins` and `ins1` (`(car out)`), given `d-dead1`; `rest`
+/// (the instructions after `ins1`), `flag-m` and `ft-fdead` let flag-changing folds prove the readers unaffected.
+pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val, rest: Val, flag_m: Val, ft_fdead: Val) -> Val {
     let op = head(ins);
     let op1 = head(ins1);
     let d = nth(1, ins);
@@ -6344,7 +6420,10 @@ pub fn xa_be_a64_peep_bwd_fuse2(ins: Val, ins1: Val, d_dead1: Val) -> Val {
                     None
                 }
             } else if __xar_case_k_2 == sym("cmp-i") {
-                if (al_truthy(d_dead1) && (nth(1, ins1) == d) && (nth(2, ins1) == 0)) {
+                if (al_truthy(d_dead1) &&
+                    (nth(1, ins1) == d) &&
+                    (nth(2, ins1) == 0) &&
+                    al_truthy(xa_be_a64_peep_c_free_readers_p(rest, flag_m, ft_fdead, 16))) {
                     vec![(if al_eq(op, sym("and-bm")) { sym("tst-bm") } else { sym("tst-bm0") }), rn, immr, imms]
                 } else {
                     None
@@ -6650,7 +6729,7 @@ pub fn xa_be_a64_peep_bwd_fold_addr_middle(ins: Val, mid: Val, mem: Val, laft: V
         ((!xa_be_a64_peep_load_wk(op).is_none()) || (!(nth(3, mid) == d))) &&
         pairp(tail(tail(mem))) &&
         (nth(2, mem) == d)) {
-        xa_be_a64_peep_bwd_fuse2(ins, mem, ((laft & xa_be_a64_peep_gbit(d)) == 0))
+        xa_be_a64_peep_bwd_fuse2(ins, mem, ((laft & xa_be_a64_peep_gbit(d)) == 0), None, None, None)
     } else {
         None
     }
@@ -6827,7 +6906,7 @@ pub fn xa_be_a64_peep_bwd_blk(rev_insns: Val, live: Val, out: Val, lout: Val, bl
                             }) &&
                             (nth(1, ins) >= 0) &&
                             (nth(1, ins) <= 25)) {
-                        xa_be_a64_peep_bwd_fuse2(ins, head(out), ((head(lout) & xa_be_a64_peep_gbit(nth(1, ins))) == 0))
+                        xa_be_a64_peep_bwd_fuse2(ins, head(out), ((head(lout) & xa_be_a64_peep_gbit(nth(1, ins))) == 0), tail(out), flag_m, ft_fdead)
                     } else {
                         None
                     };
@@ -22735,6 +22814,7 @@ pub fn xa_be_a64_rt_data_strs() -> Val {
             xa_be_a64_rt_cstr_data("a64_msg_dot", "."),
             xa_be_a64_rt_cstr_data("a64_msg_nl", "\n"),
             xa_be_a64_rt_cstr_data("a64_msg_bad_call", "Unknown --call function\n"),
+            xa_be_a64_rt_cstr_data("a64_msg_init_oom", "Out of memory: cannot map the GC heap (try a smaller --gc-size)\n"),
             xa_be_a64_rt_cstr_data("a64_msg_bad_cli", "Invalid CLI option\n")
         ], None)
     )
@@ -23999,6 +24079,9 @@ pub fn xa_be_a64_tramp_start_ir() -> Val {
         vec![sym("movz"), 8, 94, 0],
         vec![sym("svc"), 0],
         vec![sym("lbl"), ".La_m4a_oom"],
+        vec![sym("movz"), 0, 2, 0],
+        vec![sym("adr-lbl"), 1, "a64_msg_init_oom"],
+        vec![sym("bl"), "a64_write_cstr_raw"],
         vec![sym("movz"), 0, 1, 0],
         vec![sym("movz"), 8, 94, 0],
         vec![sym("svc"), 0]
@@ -28725,6 +28808,48 @@ pub fn xa_be_a64_r5_local_peep_selftest() -> Val {
     )
 }
 
+/// Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit).
+pub fn xa_be_a64_cmp0_tst_case(tail_2: Val) -> Val {
+    xa_be_a64_peephole(append(
+        vec![vec![sym("lbl"), "cmp0_fn"], vec![sym("and-bm"), 9, 10, 0, 0], vec![sym("cmp-i"), 9, 0]],
+        tail_2
+    ))
+}
+
+/// Regression: `and-bm d; cmp-i d 0` -> `tst-bm` clears C (cmp #0 leaves C=1), so it must not fire before a
+/// carry-dependent reader (b.hi/b.ls/b.hs/b.lo, cset/csel) or a branch whose local target reads the flags.
+pub fn xa_be_a64_cmp0_tst_selftest() -> Val {
+    let exit_tail = vec![
+        vec![sym("movz"), 0, 1, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lc0"],
+        vec![sym("movz"), 0, 2, 0],
+        vec![sym("ret")]
+    ];
+    let r_hi = xa_be_a64_cmp0_tst_case(cons(vec![sym("bcond"), "hi", ".Lc0"], exit_tail));
+    let r_ls = xa_be_a64_cmp0_tst_case(cons(vec![sym("bcond"), "ls", ".Lc0"], exit_tail));
+    let r_hs = xa_be_a64_cmp0_tst_case(cons(vec![sym("bcond"), "hs", ".Lc0"], exit_tail));
+    let r_lo = xa_be_a64_cmp0_tst_case(cons(vec![sym("bcond"), "lo", ".Lc0"], exit_tail));
+    let r_cset = xa_be_a64_cmp0_tst_case(vec![vec![sym("cset"), 0, "hs"], vec![sym("ret")]]);
+    let r_csel = xa_be_a64_cmp0_tst_case(vec![vec![sym("csel"), 0, 1, 2, "hi"], vec![sym("ret")]]);
+    let r_tgt = xa_be_a64_cmp0_tst_case(vec![
+        vec![sym("bcond"), "gt", ".Lc1"],
+        vec![sym("movz"), 0, 1, 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), ".Lc1"],
+        vec![sym("cset"), 0, "hi"],
+        vec![sym("ret")]
+    ]);
+    let r_gt = xa_be_a64_cmp0_tst_case(cons(vec![sym("bcond"), "gt", ".Lc0"], exit_tail));
+    let r_cs_ne = xa_be_a64_cmp0_tst_case(vec![vec![sym("cset"), 0, "ne"], vec![sym("ret")]]);
+    let bad = (if al_truthy(xa_be_a64_ir_has_op_p(r_hi, sym("tst-bm"))) { sym("hi") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_ls, sym("tst-bm"))) { sym("ls") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_hs, sym("tst-bm"))) { sym("hs") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_lo, sym("tst-bm"))) { sym("lo") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_cset, sym("tst-bm"))) { sym("cset-hs") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_csel, sym("tst-bm"))) { sym("csel-hi") } else { (if al_truthy(xa_be_a64_ir_has_op_p(r_tgt, sym("tst-bm"))) { sym("target-hi") } else { (if (!(al_truthy(xa_be_a64_ir_has_exact_op_p(r_gt, vec![sym("tst-bm"), 10, 0, 0])))) { sym("gt-fold") } else { (if (!(al_truthy(xa_be_a64_ir_has_exact_op_p(r_cs_ne, vec![sym("tst-bm"), 10, 0, 0])))) { sym("cset-ne-fold") } else { None }) }) }) }) }) }) }) }) });
+    if bad.is_none() {
+        true
+    } else {
+        panic!("{}", concat("a64 cmp0->tst carry selftest failed: ", format_sexp(vec![bad, r_hi, r_ls, r_hs, r_lo, r_cset, r_csel, r_tgt, r_gt, r_cs_ne])));
+    }
+}
+
 /// Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 /// full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 pub fn xa_be_a64_selftest() -> Val {
@@ -28734,6 +28859,7 @@ pub fn xa_be_a64_selftest() -> Val {
     } else {
         panic!("{}", "a64 R5 local peephole selftest failed")
     };
+    let _cmp0_tst_check = xa_be_a64_cmp0_tst_selftest();
     let w_ret = xa_be_a64_inst_word(vec![sym("ret")], 4194480, None);
     let w_svc = xa_be_a64_inst_word(vec![sym("svc"), 0], 4194480, None);
     let w_cmp_asr63 = xa_be_a64_inst_word(vec![sym("cmp-r-asr63"), 16, 0], 4194480, None);
@@ -30334,6 +30460,7 @@ pub fn xa_be_a64_selftest() -> Val {
         al_truthy(xa_be_a64_p4_codegen_selftest()) &&
         al_truthy(xa_be_a64_r2_codegen_selftest()) &&
         al_truthy(xa_be_a64_r3_codegen_selftest()) &&
+        al_truthy(xa_be_a64_cmp0_tst_selftest()) &&
         head(bad_chk).is_none() &&
         head(bad_big).is_none() &&
         head(bad_stl).is_none() &&

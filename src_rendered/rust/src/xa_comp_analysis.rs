@@ -2576,7 +2576,7 @@ pub fn xa_typ_compat_core_p(t1: Val, t2: Val) -> Val {
 }
 
 /// Coarse gradual type compatibility predicate for the legacy mono pass: enforces `"nil"` vs non-nullable
-/// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod`.
+/// types while unwrapping `opt:` so flow-sensitive narrowing is enforced by `xa-gtyp-check-mod-lim`.
 pub fn xa_typ_compat_p(t1: Val, t2: Val) -> Val {
     if ((t1 == 0) || (t2 == 0)) {
         true
@@ -15655,7 +15655,7 @@ pub fn xa_ta_own_metas(forms: Val, ifm: Val) -> Val {
     }
 }
 
-/// `xa-ta-xif-expand` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
+/// `xa-ta-xif-expand-if` seeded with sibling XIF metas `ifm` (interface phase 2): foreign aliases and struct/data names
 /// take part in expansion and single-field struct parsing, while only the unit's own aliases are returned as metas.
 pub fn xa_ta_xif_expand_if(forms: Val, ifm: Val) -> Val {
     if (xa_ta_has_alias_p(forms, ifm)).is_none() {
@@ -16972,13 +16972,13 @@ pub fn xa_prep_forms_opts(forms0: Val, embed: Val, allow_stash: Val) -> Val {
     }
 }
 
-/// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
+/// Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms-opts`, optionally embedding the stdlib.
 pub fn xa_prep_forms_with(forms0: Val, embed: Val) -> Val {
     xa_prep_forms_opts(forms0, embed, None)
 }
 
 /// Explicit-stack scan testing whether a raw type expression tree contains any parameterized container
-/// constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod`.
+/// constructor (`vec`, `list`, `pvec`, `map`, `pair`, `!vec`, `!map`) that requires `xa-gtyp-check-mod-lim`.
 pub fn xa_raw_type_has_param_loop(stk: Val) -> Val {
     if stk.is_none() {
         None
@@ -17061,7 +17061,7 @@ pub fn xa_scan_pre_defun_has_param_p(f: Val, stypes: Val) -> Val {
     }
 }
 
-/// Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod`.
+/// Idempotently sets the `" ?has_gen"` flag in `mod`'s `stypes` table to enable `xa-gtyp-check-mod-lim`.
 pub fn xa_scan_pre_mark_gen(mod_: Val) -> Val {
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
@@ -17341,7 +17341,7 @@ pub fn xa_scan_pre_defun_ho(f: Val) -> Val {
     }
 }
 
-/// Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod`.
+/// Records `" ?has_ho"` in the module's struct table so typed modules with lambdas/non-sym calls run `xa-gtyp-check-mod-lim`.
 pub fn xa_scan_pre_mark_ho(mod_: Val) -> Val {
     let tt = xa_cmod_typtbl(mod_);
     let ft = (if tt.is_none() { None } else { head(tt) });
@@ -17553,8 +17553,8 @@ pub fn xa_scan_top_loop(forms: Val, mod_: Val) -> Val {
     xa_scan_top_loop_if(forms, mod_, None)
 }
 
-/// Fast entry when FORMS is already the exact output of xa-prep-forms /
-/// xa-prep-forms-with / xa-prep-forms-sandbox (pure-syntax, nested-modimp,
+/// Fast entry when FORMS is already the exact output of xa-prep-forms-opts /
+/// xa-prep-forms-with (pure-syntax, nested-modimp,
 /// module expansion, and macro expansion have already run).
 pub fn xa_scan_top_loop_pre(forms: Val, mod_: Val) -> Val {
     xa_scan_top_raw(forms, xa_scan_pre_metas(forms, mod_))
@@ -21277,8 +21277,8 @@ pub fn xa_typ_chk_push_all0(exprs: Val, env: Val, stk: Val) -> Val {
     }
 }
 
-/// Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod` when `?has_gen` is set,
-/// because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod` rather than the legacy mono pass.
+/// Defers an `opt:*` mismatch against a nil-accepting target to `xa-gtyp-check-mod-lim` when `?has_gen` is set,
+/// because flow-sensitive nullable narrowing runs in `xa-gtyp-check-mod-lim` rather than the legacy mono pass.
 pub fn xa_typ_opt_defer_p(ta: Val, exp: Val, stypes: Val) -> Val {
     if al_truthy(xa_typ_is_opt_p(ta)) {
         if al_truthy(al_or(xa_typ_is_opt_p(exp), || ((exp == "nil") || ((exp == "bool") || (exp == "list"))))) {
@@ -21446,7 +21446,7 @@ pub fn xa_typ_chk_bi_args(hn: Val, argc: Val, args: Val, idx: Val, env: Val, sta
 }
 
 /// Verifies an expression's inferred gradual type is compatible with its expected return type `exp`
-/// (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod`).
+/// (skipping `"__err__"` and deferring `opt:*` narrowing mismatches to `xa-gtyp-check-mod-lim`).
 pub fn xa_typ_chk_ret(expr: Val, env: Val, exp: Val, state: Val) -> Val {
     if (exp == 0) {
         true
@@ -42453,7 +42453,7 @@ pub fn xa_fncap_st_pmaplam(st: Val, nbnd: Val, lbody: Val) -> Val {
 }
 
 /// Sets bitmask flags in `hasu` (slot 10): bit 1 marks real uniqueness/arena use, bit 2 marks a typed
-/// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod` and post-typecheck stripping.
+/// `let`/`let*`/`lambda`/`bind` annotation wrapper requiring `xa-gtyp-check-mod-lim` and post-typecheck stripping.
 pub fn xa_fncap_st_uniq_bit(st: Val, bit: Val) -> Val {
     let old = nth(10, st);
     if (!((old & bit) == 0)) {

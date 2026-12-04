@@ -327,11 +327,11 @@
           (if (!= wake_head 0)
             (call-void "rt_acr_reactor_wake_list" wake_head)))))
 
-    ;; Cancel and wake (-EBADF) every waiter registered under close_key (e.g. a closed TCP/Unix handle
-    ;; whose dup'd fds differ from the original OS fd stored in the handle table).
-    (routine "rt_acr_reactor_cancel_key" ((close_key i64)) -> ()
+    ;; Complete and wake, with ready value res, every waiter whose i64 field at byte offset off equals key
+    ;; (+64 close_key or +40 actor_ptr), re-arming or deleting each EPOLLONESHOT fd it leaves idle.
+    (routine "rt_acr_reactor_cancel_where" ((off i64) (key i64) (res i64)) -> ()
       (attrs noguard)
-      (if (or (== close_key 0) (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0)) (ret))
+      (if (== (load-acq i64 (i64->ptr (sym-addr "acr_reactor_inited")) 0) 0) (ret))
       (let ((epfd i64 (load-acq i64 (i64->ptr (sym-addr "acr_reactor_epfd")) 0)))
         (if (< epfd 0) (ret))
         (let ((rlk i64 (sym-addr "acr_reactor_lock"))
@@ -341,18 +341,32 @@
           (let ((cur i64 (load i64 (i64->ptr whd) 0)))
             (while (!= cur 0)
               (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-                (if (== (load i64 (i64->ptr cur) 64) close_key)
+                (if (== (load i64 (i64->ptr (+ cur off)) 0) key)
                   (let ((wfd i64 (load i64 (i64->ptr cur) 16)))
                     (call-void "rt_acr_reactor_unlink_locked" cur)
                     (if (== (call "rt_acr_reactor_fd_et_locked" wfd) 0)
                       (call-void "rt_acr_reactor_rearm_or_del_locked" epfd wfd))
-                    (store i64 (i64->ptr cur) 48 -9)
+                    (store i64 (i64->ptr cur) 48 res)
                     (store i64 (i64->ptr cur) 0 wake_head)
                     (set! wake_head cur)))
                 (set! cur nxt))))
           (call-void "rt_spin_unlock" rlk)
           (if (!= wake_head 0)
             (call-void "rt_acr_reactor_wake_list" wake_head)))))
+
+    ;; Cancel and wake (-EBADF) every waiter registered under close_key (e.g. a closed TCP/Unix handle
+    ;; whose dup'd fds differ from the original OS fd stored in the handle table).
+    (routine "rt_acr_reactor_cancel_key" ((close_key i64)) -> ()
+      (attrs noguard)
+      (if (!= close_key 0)
+        (call-void "rt_acr_reactor_cancel_where" 64 close_key -9)))
+
+    ;; Cancel and wake (-EINTR) every reactor wait act is parked in, so a forced exit (rt_acr_otp_force_exit)
+    ;; never waits for readiness that may never come. Dirty-I/O jobs are not reactor waits and still finish.
+    (routine "rt_acr_reactor_cancel_actor" ((act i64)) -> ()
+      (attrs noguard)
+      (if (!= act 0)
+        (call-void "rt_acr_reactor_cancel_where" 40 act -4)))
 
     ;; Dedicated single epoll + eventfd2 reactor OS thread entry loop.
     ;; Ordering: (1) drain evfd, (2) scan deadlines & compute min_tmo_ms under lock,
@@ -608,14 +622,19 @@
           (let ((need_evfd i64 0)
                 (pers i64 persist))
             (call-void "rt_spin_lock" rlk)
+            ;; A forced exit already pending for this actor cancels the wait up front (-EINTR): the
+            ;; rt_acr_reactor_cancel_actor sweep of rt_acr_otp_force_exit may have run before this waiter
+            ;; could be linked, and the actor must not park again on its way to the exit poll.
+            (if (== (load-acq i64 (i64->ptr act) 192) 2)
+              (progn (call-void "rt_spin_unlock" rlk) (ret -4)))
             ;; Verify close_key's handle is still live under acr_reactor_lock, so a close that already ran
             ;; its cancel_key (under this lock) cannot leave a later waiter parked forever: TCP/UDP keys
-            ;; (handle + 1 < 2^31) must name an open, not CLOSING, handle; Unix keys (bit 62 | handle + 1)
+            ;; (handle + 1 <= 2^60) must name an open, not CLOSING, handle; Unix keys (bit 62 | handle + 1)
             ;; must still own their rt_unix_fd_tab slot. Otherwise return -EBADF without linking.
             (if (!= close_key 0)
               (let ((ux_bit i64 (shl 1 62)))
                 (if (== (and close_key ux_bit) 0)
-                  (if (or (< close_key 4097) (> close_key 2147483648)
+                  (if (or (< close_key 4097) (u> close_key 1152921504606846976)
                           (== (call "rt_acr_tcp_fd_live_p" (- close_key 1)) 0))
                     (progn (call-void "rt_spin_unlock" rlk) (ret -9)))
                   (let ((uh i64 (- (and close_key (- ux_bit 1)) 1)))
@@ -938,9 +957,11 @@
                           (break))))
                     (if (< rc 0)
                       (progn (set! failed 1) (break)))
+                    ;; EOF before LF: the unbounded reader returns the partial final line, but the bounded
+                    ;; (framed) reader rejects an unterminated frame, so a truncated peer message never parses.
                     (if (== rc 0)
                       (progn
-                        (if (and (>= deadline 0) (== got 0))
+                        (if (>= deadline 0)
                           (set! failed 1))
                         (break)))
                     (let ((j i64 0)
@@ -1106,13 +1127,14 @@
 (def- xa-acr-reactor-tcp-routines ()
   '(
     ;; Owned TCP/UDP handle table: 4096 16-byte slots, lazily mmap'd at acr_tcp_fd_tbl.
-    ;;   +0  fd + 1 while the socket is open (0 = free slot)
-    ;;   +8  meta: bits 0..31 in-flight reference count, bit 32 CLOSING, bits 40..58 generation
-    ;; A handle is slot | (generation << 12) with generation 1..524287: a closed handle can never alias a
-    ;; newer socket that reused its slot, and handles stay below 2^31 so close keys (h + 1) never collide
-    ;; with the bit-62-tagged Unix socket keys. Operations borrow the raw fd under a reference instead of
-    ;; dup'ing it, so the fd number (and its persistent epoll registration) is stable until the last
-    ;; reference to a closed handle is released.
+    ;;   +0  generation of the slot's newest handle (0 = never published), bumped by every publish
+    ;;   +8  state: bits 0..16 fd + 1 (0 = free slot), bit 17 CLOSING, bits 20..51 in-flight reference count
+    ;; A handle is slot | (generation << 12) with generation 1..2^48-1, a fixnum below 2^60: a closed handle
+    ;; cannot alias a newer socket that reused its slot until 2^48 - 1 later publishes of that slot (a 19-bit
+    ;; generation wrapped after 524287, letting a stale handle reach an unrelated socket), and close keys
+    ;; (h + 1 <= 2^60) never collide with the bit-62-tagged Unix socket keys. Operations borrow the raw fd
+    ;; under a reference instead of dup'ing it, so the fd number (and its persistent epoll registration) is
+    ;; stable until the last reference to a closed handle is released.
     ;; Register an owned socket fd in a free slot (bumping that slot's generation).
     ;; Returns the fixnum handle, or nil (closing fd) if the table is full or allocation fails.
     (routine "rt_acr_tcp_fd_publish" ((fd i64)) -> (val)
@@ -1136,11 +1158,11 @@
                 (h i64 -1))
             (while (< i 4096)
               (let ((ep i64 (+ tbl (shl i 4))))
-                (if (== (load i64 (i64->ptr ep) 0) 0)
-                  (let ((gen i64 (and (+ (shr (load i64 (i64->ptr ep) 8) 40) 1) 524287)))
+                (if (== (load i64 (i64->ptr ep) 8) 0)
+                  (let ((gen i64 (and (+ (load i64 (i64->ptr ep) 0) 1) 281474976710655)))
                     (if (== gen 0) (set! gen 1))
-                    (store i64 (i64->ptr ep) 8 (shl gen 40))
-                    (store i64 (i64->ptr ep) 0 (+ fd 1))
+                    (store i64 (i64->ptr ep) 0 gen)
+                    (store i64 (i64->ptr ep) 8 (+ fd 1))
                     (set! h (or i (shl gen 12)))
                     (break))))
               (set! i (+ i 1)))
@@ -1153,14 +1175,14 @@
     ;; Caller MUST hold acr_tcp_fd_lock.
     (routine "rt_acr_tcp_fd_slot_locked" ((h i64)) -> (i64)
       (attrs noguard)
-      (if (or (< h 4096) (u>= h 2147483648)) (ret 0))
+      (if (or (< h 4096) (u>= h 1152921504606846976)) (ret 0))
       (let ((tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
         (if (== tbl 0) (ret 0))
         (let* ((ep i64 (+ tbl (shl (and h 4095) 4)))
-               (meta i64 (load i64 (i64->ptr ep) 8)))
-          (if (or (<= (load i64 (i64->ptr ep) 0) 0)
-                  (!= (and meta 4294967296) 0)
-                  (!= (shr meta 40) (shr h 12)))
+               (st i64 (load i64 (i64->ptr ep) 8)))
+          (if (or (== (and st 131071) 0)
+                  (!= (and st 131072) 0)
+                  (!= (load i64 (i64->ptr ep) 0) (shr h 12)))
             (ret 0))
           (ret ep))))
 
@@ -1183,10 +1205,10 @@
         (let ((ep i64 (call "rt_acr_tcp_fd_slot_locked" h)))
           (if (== ep 0)
             (progn (call-void "rt_spin_unlock" lk) (ret -1)))
-          (store i64 (i64->ptr ep) 8 (+ (load i64 (i64->ptr ep) 8) 1))
-          (let ((fd i64 (- (load i64 (i64->ptr ep) 0) 1)))
+          (let ((st i64 (+ (load i64 (i64->ptr ep) 8) 1048576)))
+            (store i64 (i64->ptr ep) 8 st)
             (call-void "rt_spin_unlock" lk)
-            (ret fd)))))
+            (ret (- (and st 131071) 1))))))
 
     ;; Mark live handle h CLOSING (new rt_acr_tcp_fd_get calls fail) and take the closer's reference,
     ;; released with rt_acr_tcp_fd_put. Returns the OS fd, or -1 if h is not live.
@@ -1197,32 +1219,30 @@
         (let ((ep i64 (call "rt_acr_tcp_fd_slot_locked" h)))
           (if (== ep 0)
             (progn (call-void "rt_spin_unlock" lk) (ret -1)))
-          (store i64 (i64->ptr ep) 8 (+ (or (load i64 (i64->ptr ep) 8) 4294967296) 1))
-          (let ((fd i64 (- (load i64 (i64->ptr ep) 0) 1)))
+          (let ((st i64 (+ (or (load i64 (i64->ptr ep) 8) 131072) 1048576)))
+            (store i64 (i64->ptr ep) 8 st)
             (call-void "rt_spin_unlock" lk)
-            (ret fd)))))
+            (ret (- (and st 131071) 1))))))
 
     ;; Drop one reference on handle h. The last reference to a CLOSING handle frees the slot (keeping its
     ;; generation for the next publish), then deletes the fd from epoll and closes it outside the lock.
     (routine "rt_acr_tcp_fd_put" ((h i64)) -> ()
       (attrs noguard)
-      (if (or (< h 4096) (u>= h 2147483648)) (ret))
+      (if (or (< h 4096) (u>= h 1152921504606846976)) (ret))
       (let ((lk i64 (sym-addr "acr_tcp_fd_lock"))
             (cfd i64 -1))
         (call-void "rt_spin_lock" lk)
         (let ((tbl i64 (load i64 (i64->ptr (sym-addr "acr_tcp_fd_tbl")) 0)))
           (if (!= tbl 0)
             (let* ((ep i64 (+ tbl (shl (and h 4095) 4)))
-                   (fdw i64 (load i64 (i64->ptr ep) 0))
-                   (meta i64 (load i64 (i64->ptr ep) 8)))
-              (if (and (> fdw 0) (== (shr meta 40) (shr h 12)) (!= (and meta 4294967295) 0))
-                (let ((m2 i64 (- meta 1)))
-                  (if (and (!= (and m2 4294967296) 0) (== (and m2 4294967295) 0))
-                    (progn
-                      (set! cfd (- fdw 1))
-                      (store i64 (i64->ptr ep) 0 0)
-                      (store i64 (i64->ptr ep) 8 (shl (shr m2 40) 40)))
-                    (store i64 (i64->ptr ep) 8 m2)))))))
+                   (st i64 (load i64 (i64->ptr ep) 8))
+                   (refs i64 (and (shr st 20) 4294967295)))
+              (if (and (!= (and st 131071) 0) (== (load i64 (i64->ptr ep) 0) (shr h 12)) (!= refs 0))
+                (if (and (!= (and st 131072) 0) (== refs 1))
+                  (progn
+                    (set! cfd (- (and st 131071) 1))
+                    (store i64 (i64->ptr ep) 8 0))
+                  (store i64 (i64->ptr ep) 8 (- st 1048576)))))))
         (call-void "rt_spin_unlock" lk)
         (if (>= cfd 0)
           (progn
@@ -2595,7 +2615,9 @@
     (list "rt_acr_reactor_fd_et_locked" (list "i64") (list "i64"))
     (list "rt_acr_reactor_wake_list" (list "i64") nil)
     (list "rt_acr_reactor_del_fd" (list "i64") nil)
+    (list "rt_acr_reactor_cancel_where" (list "i64" "i64" "i64") nil)
     (list "rt_acr_reactor_cancel_key" (list "i64") nil)
+    (list "rt_acr_reactor_cancel_actor" (list "i64") nil)
     (list "rt_acr_reactor_entry" (list "i64") nil)
     (list "rt_acr_reactor_ensure" nil nil)
     (list "rt_acr_reactor_wait_fd_key" (list "i64" "i64" "i64" "i64") (list "i64"))

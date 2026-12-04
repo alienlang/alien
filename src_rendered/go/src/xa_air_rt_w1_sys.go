@@ -18638,11 +18638,7 @@ func xaAirRtW1sUnixRoutines() any {
 												alSym("progn"),
 												[]any{
 													alSym("if"),
-													[]any{
-														alSym("and"),
-														[]any{alSym(">="), alSym("deadline"), 0},
-														[]any{alSym("=="), alSym("got"), 0},
-													},
+													[]any{alSym(">="), alSym("deadline"), 0},
 													[]any{alSym("set!"), alSym("failed"), 1},
 												},
 												[]any{alSym("break")},

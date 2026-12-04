@@ -13,12 +13,9 @@
 (def- impure-fn () -> sym !actors
   (let ((_me (self))) 'ok))
 
-;; Entry: has `!dyn` (escapes `impure-fn`), but calls `apply-pure` with a pure lambda.
-(def xa-cli-main () -> i64 (!io !actors !dyn)
+;; Entry (`main`, the regress convention, so the eval mode can call it): has `!dyn` (escapes `impure-fn`), but
+;; calls `apply-pure` with a pure lambda.
+(def main () -> i64 (!io !actors !dyn)
   (let ((_xs (list impure-fn)))
     (print (apply-pure (lambda ((x i64)) -> i64 (fx+ x 1)) 41))
     0))
-
-;; Regress entry: alien-eval has no implicit xa-cli-main dispatch, so `--call main` runs the CLI entry explicitly.
-(def main () -> i64 (!io !actors !dyn)
-  (xa-cli-main))

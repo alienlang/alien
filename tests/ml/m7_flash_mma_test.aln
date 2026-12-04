@@ -719,17 +719,17 @@
 (def upload-f32 (sess xs) (!io !fs !net !try)
   (rt/rt-upload-f32 sess (list->f32-vec xs)))
 
-;; Build a read-only slice kernel argument descriptor for rt-kernel-launch.
+;; Build a read-only slice kernel argument descriptor (kind dtype handle) for rt-kernel-launch.
 (def arg-ro (dtype handle)
-  (list 'slice dtype handle nil))
+  (list 'r dtype handle))
 
-;; Build a mutable slice kernel argument descriptor for rt-kernel-launch.
+;; Build a mutable slice kernel argument descriptor (kind dtype handle) for rt-kernel-launch.
 (def arg-mut (dtype handle)
-  (list 'slice dtype handle t))
+  (list 'w dtype handle))
 
-;; Build a scalar kernel argument descriptor for rt-kernel-launch.
+;; Build a scalar kernel argument descriptor (kind dtype value) for rt-kernel-launch.
 (def arg-scalar (dtype val)
-  (list 'scalar dtype val))
+  (list 's dtype val))
 
 ;; Execute flash-attn-fwd-kernel and mma-bf16-gemm-kernel natively via cpu_emit on alien-ml-rt and compare to simt_sim.
 (def test-cpu-emit-rt (tmpdir k-fwd-nc k-fwd-c q-list k-list v-list bh seq-len br d scale
@@ -749,7 +749,7 @@
                         (blk-fwd (list br 1 1))
                         (n-elem (fx* (fx* bh seq-len) d))
                         (n-lse (fx* bh seq-len)))
-                    (rt/with-ml-epoch sess
+                    (assert-ok "cpu_emit rt epoch" (rt/with-ml-epoch sess
                       (lambda ()
                         ;; FlashAttention-2 forward non-causal on CPU
                         (let* ((hq (assert-ok "up q" (upload-f32 sess q-list)))
@@ -803,7 +803,7 @@
                           (assert-f32-close "cpu fwd-c lse == simt" sim-lse-c cpu-lse-c 1.0e-5)
                           (assert-f32-close "cpu mma d == simt" sim-mma-d cpu-mma-d 1.0e-5)
                           t))
-                      (lambda (_r) nil))
+                      (lambda (_r) nil)))
                     t))))
           (stop-res (rt/rt-stop sess)))
       (assert-ok "rt-stop cpu" stop-res)

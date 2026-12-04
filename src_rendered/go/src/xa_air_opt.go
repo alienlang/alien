@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 509 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 529 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2465,8 +2465,9 @@ func xaAirOptHInterPredsMeta(rpreds any, exitMetaM any, cur any) any {
 	}
 }
 
-// Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null?, proves shr1+small-const
-// fixnum ops, tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
+// Intra-block AIR-H fact propagation: elides redundant h.check, folds h.is/h.null? (recording each folded test as
+// ('k truth) in cond-m, so the block loop can tell which branch edges are dead), proves shr1+small-const fixnum ops,
+// tracks h.car/h.cdr provenance, and snapshots pre-h.catch.enter facts.
 func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, carcdrM any, cintM any, shr1M any, subst any, preFm any, preChk any, hasCe any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{
@@ -2605,7 +2606,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					n,
 					fm,
 					chkM,
-					condM,
+					alPut(condM, d0, []any{alSym("k"), true}),
 					carcdrM,
 					cintM,
 					shr1M,
@@ -2624,7 +2625,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					n,
 					fm,
 					chkM,
-					condM,
+					alPut(condM, d0, []any{alSym("k"), nil}),
 					carcdrM,
 					cintM,
 					shr1M,
@@ -2666,7 +2667,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					n,
 					fm,
 					chkM,
-					condM,
+					alPut(condM, d0, []any{alSym("k"), true}),
 					carcdrM,
 					cintM,
 					shr1M,
@@ -2685,7 +2686,7 @@ func xaAirOptHFactsInsts(insts any, i any, n any, fm any, chkM any, condM any, c
 					n,
 					fm,
 					chkM,
-					condM,
+					alPut(condM, d0, []any{alSym("k"), nil}),
 					carcdrM,
 					cintM,
 					shr1M,
@@ -3366,9 +3367,75 @@ func xaAirOptHHasHandlerInEdgeP(inEdges any) any {
 	}
 }
 
+// Tests whether the edge from processed predecessor `p` into block `bname` can be taken: `live-m` maps a block whose
+// `br` condition this fact pass folded to its only live successor's name, and a block entered only over dead edges to
+// 'none (all its out-edges are dead).
+func xaAirOptHEdgeLiveP(p any, liveM any, bname any) any {
+	lv := alGet(liveM, p)
+	return ((lv == nil) || (stringp(lv) && alEqual(lv, bname)))
+}
+
+// Keeps the predecessors in `ps` whose edge into block `bname` can still be taken (xa-air-opt-h-edge-live-p).
+func xaAirOptHLivePreds(ps any, liveM any, bname any, acc any) any {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHLivePreds(
+			alTail(ps),
+			liveM,
+			bname,
+			func() any { if alTruthy(xaAirOptHEdgeLiveP(alHead(ps), liveM, bname)) { return alCons(alHead(ps), acc) }; return acc }(),
+		)
+	}
+}
+
+// Keeps the incoming edges `(pred args handler-p)` of block `bname` that can still be taken.
+func xaAirOptHLiveInEdges(eds any, liveM any, bname any, acc any) any {
+	if (eds == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptHLiveInEdges(
+			alTail(eds),
+			liveM,
+			bname,
+			func() any { if alTruthy(xaAirOptHEdgeLiveP(alHead(alHead(eds)), liveM, bname)) { return alCons(alHead(eds), acc) }; return acc }(),
+		)
+	}
+}
+
+// Name of the only successor a two-way `br` can take once the fact pass folded its condition (('k truth) in
+// cond-m), or nil while both edges stay live.
+func xaAirOptHDecidedSucc(term any, condM any) any {
+	if ((!(term == nil)) && alEqual(alStr(xaAirTermOp(term)), "br")) {
+		targs := xaAirTermArgs(term)
+		cOp := nth(0, targs)
+		tRef := nth(1, targs)
+		fRef := nth(2, targs)
+		if (alEq(xaAirVOpTag(cOp), alSym("var")) &&
+			alEq(xaAirVOpTag(tRef), alSym("blk-ref")) &&
+			alEq(xaAirVOpTag(fRef), alSym("blk-ref")) &&
+			(!(alEqual(xaAirVOpArg1(tRef), xaAirVOpArg1(fRef))))) {
+			ci := alGet(condM, xaAirVOpArg1(cOp))
+			if (!(pairp(ci) && alEq(alHead(ci), alSym("k")))) {
+				return nil
+			} else if alTruthy(nth(1, ci)) {
+				return xaAirVOpArg1(tRef)
+			} else {
+				return xaAirVOpArg1(fRef)
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Drives AIR-H forward fact propagation in RPO order, joining predecessors, isolating catch handlers,
-// and falling back to pre-catch immediate-dominator facts at loop headers.
-func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, exitChkM any, exitMetaM any, preM any, preChkM any, condM any, carcdrM any, subst any, blksM any) any {
+// and falling back to pre-catch immediate-dominator facts at loop headers. Value, parameter and fixnum facts join
+// only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
+// reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
+func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum any, idom any, lhPfacts any, exitM any, exitChkM any, exitMetaM any, preM any, preChkM any, condM any, carcdrM any, subst any, blksM any, liveM any) any {
 	if (rpo == nil) {
 		return []any{subst, blksM}
 	} else {
@@ -3381,31 +3448,43 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 		bparams := alHead(ap)
 		pchg := alTail(ap)
 		insts := xaAirBlkInsts(blk)
-		inEdges := alGet(inEdgesM, b)
+		inEdges0 := alGet(inEdgesM, b)
 		isHandler := alOr(
-			xaAirOptHHasHandlerInEdgeP(inEdges),
+			xaAirOptHHasHandlerInEdgeP(inEdges0),
 			func() any {
 				return xaAirOptTagsHasP(xaAirBlkAttrs(blk), "handler")
 			},
 		)
 		rpreds := func() any { if ((b == 0) || alTruthy(isHandler)) { return nil }; return xaAirOptHFilterRpreds(alGet(predsM, b), rpoNum, nil) }()
 		allDone := func() any { if (rpreds == nil) { return nil }; return xaAirOptHAllDoneP(rpreds, exitM) }()
+		lpreds := func() any { if (alTruthy(allDone) && (alLen(liveM) > 0)) { return xaAirOptHLivePreds(rpreds, liveM, bname, nil) }; return rpreds }()
+		deadP := alAnd(allDone, func() any { return (lpreds == nil) })
+		fpreds := func() any {
+			if (alTruthy(deadP) || alEq(lpreds, rpreds)) {
+				return rpreds
+			} else if (xaListLen(lpreds) == xaListLen(rpreds)) {
+				return rpreds
+			} else {
+				return lpreds
+			}
+		}()
+		inEdges := func() any { if alEq(fpreds, rpreds) { return inEdges0 }; return xaAirOptHLiveInEdges(inEdges0, liveM, bname, nil) }()
 		inMeta := func() any {
 			if ((b == 0) || alTruthy(isHandler)) {
 				return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
-			} else if (pairp(rpreds) && (alTail(rpreds) == nil) && alTruthy(allDone)) {
-				pm := alGet(exitMetaM, alHead(rpreds))
+			} else if (pairp(fpreds) && (alTail(fpreds) == nil) && alTruthy(allDone)) {
+				pm := alGet(exitMetaM, alHead(fpreds))
 				if (pm == nil) {
 					return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 				} else {
 					return pm
 				}
-			} else if (pairp(rpreds) && alTruthy(allDone)) {
-				pm0 := alGet(exitMetaM, alHead(rpreds))
+			} else if (pairp(fpreds) && alTruthy(allDone)) {
+				pm0 := alGet(exitMetaM, alHead(fpreds))
 				if (pm0 == nil) {
 					return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
 				} else {
-					return xaAirOptHInterPredsMeta(alTail(rpreds), exitMetaM, pm0)
+					return xaAirOptHInterPredsMeta(alTail(fpreds), exitMetaM, pm0)
 				}
 			} else {
 				return alCons(xaAirOptPmapEmpty(), xaAirOptPmapEmpty())
@@ -3418,20 +3497,19 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 				epf := xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil)
 				pfm := xaAirOptHApplyEdgePfacts(bparams, epf, xaAirOptFmapEmpty())
 				return alCons(xaAirOptHSeedParams(bparams, pfm), xaAirOptFmapEmpty())
-			} else if (pairp(rpreds) && (alTail(rpreds) == nil) && alTruthy(allDone)) {
-				p := alHead(rpreds)
+			} else if (pairp(fpreds) && (alTail(fpreds) == nil) && alTruthy(allDone)) {
+				p := alHead(fpreds)
 				pfm := alGet(exitM, p)
-				pchk := alGet(exitChkM, p)
+				pchk := func() any { if (alTail(rpreds) == nil) { return alGet(exitChkM, p) }; return xaAirOptHInterPredsChk(alTail(rpreds), exitChkM, alGet(exitChkM, alHead(rpreds))) }()
 				pfm1 := xaAirOptHBranchEdgeFact(alVecRef(blocks, p), bname, condM, carcdrM, pfm)
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				pfm2 := func() any { if (bparams == nil) { return pfm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, pfm1) }()
 				return alCons(func() any { if (bparams == nil) { return pfm2 }; return xaAirOptHSeedParams(bparams, pfm2) }(), pchk)
-			} else if (pairp(rpreds) && alTruthy(allDone)) {
-				p0 := alHead(rpreds)
+			} else if (pairp(fpreds) && alTruthy(allDone)) {
+				p0 := alHead(fpreds)
 				fm0 := alGet(exitM, p0)
-				ck0 := alGet(exitChkM, p0)
-				fm1 := xaAirOptHInterPredsFm(alTail(rpreds), exitM, fm0)
-				ck1 := xaAirOptHInterPredsChk(alTail(rpreds), exitChkM, ck0)
+				fm1 := xaAirOptHInterPredsFm(alTail(fpreds), exitM, fm0)
+				ck1 := xaAirOptHInterPredsChk(alTail(rpreds), exitChkM, alGet(exitChkM, alHead(rpreds)))
 				epf := func() any { if (bparams == nil) { return map[any]any{} }; return xaAirOptHCollectInParamFacts(inEdges, bparams, exitM, map[any]any{}, nil) }()
 				fm2 := func() any { if (bparams == nil) { return fm1 }; return xaAirOptHApplyEdgePfacts(bparams, epf, fm1) }()
 				return alCons(func() any { if (bparams == nil) { return fm2 }; return xaAirOptHSeedParams(bparams, fm2) }(), ck1)
@@ -3480,6 +3558,18 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 		nterm := xaAirOptSubstTerm(term0, nsubst)
 		bchg := alOr(pchg, func() any { return alOr(ichg, func() any { return (!(alEq(nterm, term0))) }) })
 		nblksM := func() any { if alTruthy(bchg) { return alPut(blksM, b, xaAirMkBlk(b, bname, bparams, ninsts, nterm, xaAirBlkAttrs(blk))) }; return blksM }()
+		nlive := func() any {
+			if alTruthy(deadP) {
+				return alPut(liveM, b, alSym("none"))
+			} else {
+				ls := xaAirOptHDecidedSucc(nterm, ncond)
+				if (ls == nil) {
+					return liveM
+				} else {
+					return alPut(liveM, b, ls)
+				}
+			}
+		}()
 		return xaAirOptHFactsRpoLoop(
 			alTail(rpo),
 			blocks,
@@ -3497,6 +3587,7 @@ func xaAirOptHFactsRpoLoop(rpo any, blocks any, predsM any, inEdgesM any, rpoNum
 			ncarcdr,
 			nsubst,
 			nblksM,
+			nlive,
 		)
 	}
 }
@@ -3600,6 +3691,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},
+					map[any]any{},
 				)
 			} else {
 				predsM := nth(1, hcfg)
@@ -3616,6 +3708,7 @@ func xaAirOptHFactsWithRpo(blocks any, blkidx any) any {
 					rpoNum,
 					idom,
 					lhPfacts,
+					map[any]any{},
 					map[any]any{},
 					map[any]any{},
 					map[any]any{},
@@ -5664,7 +5757,8 @@ func xaAirOptHPreBlkidx(blocks any, i any, nb any, blkidx any) any {
 }
 
 // Runs the full AIR-H optimization pipeline on a single function (passthrough cleanup, fact narrowing,
-// GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, and DCE).
+// GVN + jump threading, read-only PRE on threaded joins, constant folding, pruning, DCE, and iterative
+// refolding over any CFG whose joins lost predecessors until no further branch folds).
 func xaAirOptHFn(fn any) any {
 	blocks0 := xaAirFnBlocks(fn)
 	blkidx0 := xaAirFnBlkidx(fn)
@@ -5691,7 +5785,20 @@ func xaAirOptHFn(fn any) any {
 		func() any { if (alTruthy(preChg) || alTruthy(alTail(cr))) { return nil }; return gvRr }(),
 	)
 	dr := xaAirOptDceWithRpo(nth(0, pr), nth(1, pr), nth(3, pr))
-	if (alTruthy(alTail(pt)) ||
+	rf := func() any {
+		if (alTruthy(alTail(pt)) ||
+			alTruthy(nth(2, gv)) ||
+			alTruthy(preChg) ||
+			alTruthy(alTail(cr)) ||
+			alTruthy(nth(2, pr))) {
+			return xaAirOptHRefold(alHead(dr), nth(1, pr))
+		} else {
+			return nil
+		}
+	}()
+	if (pairp(rf) && alTruthy(alTail(rf))) {
+		return xaAirOptRebuildFn(fn, alHead(rf))
+	} else if (alTruthy(alTail(pt)) ||
 		alTruthy(nth(1, fr)) ||
 		alTruthy(nth(1, gv)) ||
 		alTruthy(preChg) ||
@@ -5701,6 +5808,58 @@ func xaAirOptHFn(fn any) any {
 		return xaAirOptRebuildFn(fn, alHead(dr))
 	} else {
 		return fn
+	}
+}
+
+// Further AIR-H fact rounds over a CFG that the first round threaded, folded or pruned: a join that lost predecessors
+// gives its parameters the facts of the remaining edge arguments, so type tests that only now became decidable fold,
+// and cfold, pruning and DCE drop their dead tag-dispatch blocks (whose header or field loads on a now statically known
+// kind the AIR verifier rejects). Returns (blocks . changed).
+func xaAirOptHRefold(blocks any, blkidx any) any {
+	return xaAirOptHRefoldLoop(blocks, blkidx, alWrap((alLen(blocks) + 2)), nil)
+}
+
+// One refold round (facts, cfold, pruning, DCE), repeated while its cfold turns a `br` into a `jump` (pruning only
+// follows such a fold): a join that fold strips of a predecessor gets its new facts from the next round's fact pass.
+// Each repeat removes a `br`, so the rounds stay below the block count `fuel` starts from and reach the fixed point.
+// Returns (blocks . changed), `chg` saying an earlier round changed them.
+func xaAirOptHRefoldLoop(blocks any, blkidx any, fuel int64, chg any) any {
+	fr := xaAirOptHFactsWithRpo(blocks, blkidx)
+	rr := nth(2, fr)
+	if (nth(1, fr) == nil) {
+		return alCons(blocks, chg)
+	} else {
+		fb := nth(0, fr)
+		cr := xaAirOptHCfoldWithRpo(
+			fb,
+			blkidx,
+			func() any { if (rr == nil) { return nil }; return alHead(rr) }(),
+		)
+		pr := xaAirOptPruneUnreachableWithRpo(
+			alHead(cr),
+			blkidx,
+			func() any { if alTruthy(alTail(cr)) { return nil }; return rr }(),
+		)
+		dr := xaAirOptDceWithRpo(nth(0, pr), nth(1, pr), nth(3, pr))
+		if ((fuel > 0) &&
+			(alTruthy(nth(2, pr)) ||
+				(alTruthy(alTail(cr)) && alTruthy(xaAirOptHTermFoldedP(fb, alHead(cr), 0, alLen(fb)))))) {
+			return xaAirOptHRefoldLoop(alHead(dr), nth(1, pr), alWrap((fuel - 1)), true)
+		} else {
+			return alCons(alHead(dr), true)
+		}
+	}
+}
+
+// Tests whether AIR-H constant folding turned a terminator of blocks `b`..`nb`-1 into a jump: cfold keeps every
+// terminator it does not fold `eq` to the one it read, so an identity change marks a removed CFG edge.
+func xaAirOptHTermFoldedP(old any, new_2 any, b int64, nb int64) any {
+	if (b >= nb) {
+		return nil
+	} else if (!(alEq(xaAirBlkTerm(alVecRef(old, b)), xaAirBlkTerm(alVecRef(new_2, b))))) {
+		return true
+	} else {
+		return xaAirOptHTermFoldedP(old, new_2, alWrap((b + 1)), nb)
 	}
 }
 
@@ -11112,7 +11271,7 @@ func xaAirOptJtMinRpo(decs any, rpoNum any, m int64) any {
 	}
 }
 
-// Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+// Tests whether some decided edge bypasses a join whose names are used outside it (a dominance check is then needed).
 func xaAirOptJtNeedDomP(decs any, usesM any) any {
 	if (decs == nil) {
 		return nil
@@ -11263,21 +11422,26 @@ func xaAirOptJtDomOkP(b any, o any, s any, us any, dm any) any {
 		(!(o == nil)),
 		func() any {
 			return alAnd(
-				(!(s == nil)),
+				(!(o == 0)),
 				func() any {
 					return alAnd(
-						pairp(ops),
+						(!(s == nil)),
 						func() any {
 							return alAnd(
-								(alTail(ops) == nil),
+								pairp(ops),
 								func() any {
 									return alAnd(
-										(alHead(ops) == b),
+										(alTail(ops) == nil),
 										func() any {
 											return alAnd(
-												(!(alTruthy(xaAirOptJtDomP(o, s, idom, fuel)))),
+												(alHead(ops) == b),
 												func() any {
-													return xaAirOptJtAllDomP(us, o, idom, fuel)
+													return alAnd(
+														(!(alTruthy(xaAirOptJtDomP(o, s, idom, fuel)))),
+														func() any {
+															return xaAirOptJtAllDomP(us, o, idom, fuel)
+														},
+													)
 												},
 											)
 										},
@@ -13968,6 +14132,220 @@ func xaAirOptStJtNarrowP() any {
 		(xaAirOptJtEvalOp("l.eq", cmp, nil, cst, "b1", "i8") == nil))
 }
 
+// Builds the test-chain blocks of the wide-join self-test: block t<i> compares x with i and on a match jumps to the
+// join with y, else falls through to t<i+1>; the last block passes nil, the only edge the join's null test decides.
+func xaAirOptStWideBlks(i int64, n int64, acc any) any {
+	if (i > n) {
+		return acc
+	} else {
+		si := alStr(i)
+		line := func() any { if (i == n) { return alCat("    (block t", si, " ()\n      (= (nv val) (h.const nil))\n      (jump (j nv)))\n") }; return alCat("    (block t", si, " ()\n      (= (k", si, " val) (h.const (i ", si, ")))\n      (= (c", si, " b1) (h.eq x k", si, "))\n      (br c", si, " (j y) t", alStr(alWrap((i + 1))), "))\n") }()
+		return xaAirOptStWideBlks(alWrap((i + 1)), n, alCat(acc, line))
+	}
+}
+
+// Self-test helper running the jump-threading dominance check for bypassing join `bn` toward `sn` (other successor
+// `on`, names used in block `un`) over a parsed function's own CFG; returns (ok . fuel-left).
+func xaAirOptStJtDom(fn any, bn any, on any, sn any, un any, fuel int64) any {
+	blocks := xaAirFnBlocks(fn)
+	blkidx := xaAirFnBlkidx(fn)
+	rr := xaAirOptBlksRpoOpt(blocks, blkidx, nil)
+	pm := xaAirOptGvnPredsOpt(alHead(rr), blocks, blkidx, map[any]any{}, true)
+	idom := xaAirOptJtIdom(alHead(rr), pm, alTail(rr), map[any]any{}, 6)
+	return alCons(alAnd(
+		(!(idom == nil)),
+		func() any {
+			return xaAirOptJtDomOkP(
+				alGet(blkidx, bn),
+				alGet(blkidx, on),
+				alGet(blkidx, sn),
+				[]any{alGet(blkidx, un)},
+				alCons(idom, pm),
+			)
+		},
+	), fuel)
+}
+
+// Self-test: a join fed by a 600-deep test chain threads its decided nil edge (the unused entry test only makes the
+// function big enough for GVN), and the dominance check behind that bypass walks only the other successor's own region
+// (no fuel spent) instead of the whole dominator chain.
+func xaAirOptStJtWideJoinP() any {
+	n := 600
+	src := alCat("(air-module jt_wide\n  (func w ((x val) (y val)) -> (val)\n    (attrs (effects trap))\n", "    (block entry ((x val) (y val))\n      (= (q b1) (h.is (kind fix) x))\n      (jump t0))\n", xaAirOptStWideBlks(0, n, ""), "    (block j ((v val))\n      (= (z b1) (h.null? v))\n      (br z none some))\n", "    (block none ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n", "    (block some () (ret v))))\n")
+	pr := xaAirParseStr(src)
+	fn0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return xaAirOptStFindFn(alTail(pr), "w") }()
+	dr := func() any { if (fn0 == nil) { return nil }; return xaAirOptStJtDom(fn0, "j", "some", "none", "some", 100) }()
+	or1 := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptHMod(alTail(pr)) }()
+	fn := func() any { if alTruthy(xaAirErrP(or1)) { return nil }; return xaAirOptStFindFn(alTail(or1), "w") }()
+	return (pairp(dr) &&
+		alEq(alHead(dr), true) &&
+		(alTail(dr) == 100) &&
+		(!(fn == nil)) &&
+		alEqual(xaAirOptStJumpTarget(fn, alCat("t", alStr(n))), "none"))
+}
+
+// Self-test: a decided edge is not threaded past a join whose parameter is used where the other successor's path
+// merges with the taken one, and a use behind a diamond inside the other successor's region still threads.
+func xaAirOptStJtMergeUseP() any {
+	src := alCat("(air-module jt_merge\n", "  (func m ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap))\n", "    (block entry ((x val) (y val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 isp notp))\n", "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n", "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n", "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n", "    (block empty () (= (e0 val) (h.const (i 1))) (jump (tail e0)))\n", "    (block full () (= (e1 val) (h.const (i 2))) (jump (tail e1)))\n", "    (block tail ((k val)) (ret v)))\n", "  (func d ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap))\n", "    (block entry ((x val) (y val))\n", "      (= (c0 b1) (h.is (kind pair) x))\n", "      (br c0 isp notp))\n", "    (block isp ()\n      (= (hd val) (h.car x))\n      (jump (join hd)))\n", "    (block notp ()\n      (= (nv val) (h.const nil))\n      (jump (join nv)))\n", "    (block join ((v val))\n      (= (z b1) (h.null? v))\n      (br z empty full))\n", "    (block empty ()\n      (= (e val) (h.const (i 0)))\n      (ret e))\n", "    (block full ()\n      (= (c1 b1) (h.is (kind fix) y))\n      (br c1 fa fb))\n", "    (block fa () (= (a0 val) (h.const (i 1))) (jump (fj a0)))\n", "    (block fb () (= (b0 val) (h.const (i 2))) (jump (fj b0)))\n", "    (block fj ((k val)) (ret v))))\n")
+	pr := xaAirParseStr(src)
+	m0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return xaAirOptStFindFn(alTail(pr), "m") }()
+	d0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return xaAirOptStFindFn(alTail(pr), "d") }()
+	mr := func() any { if (m0 == nil) { return nil }; return xaAirOptStJtDom(m0, "join", "full", "empty", "tail", 100) }()
+	dr := func() any { if (d0 == nil) { return nil }; return xaAirOptStJtDom(d0, "join", "full", "empty", "fj", 100) }()
+	or1 := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptHMod(alTail(pr)) }()
+	vr := func() any { if alTruthy(xaAirErrP(or1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(or1)) }()
+	m1 := func() any { if alTruthy(xaAirErrP(or1)) { return nil }; return xaAirOptStFindFn(alTail(or1), "m") }()
+	d1 := func() any { if alTruthy(xaAirErrP(or1)) { return nil }; return xaAirOptStFindFn(alTail(or1), "d") }()
+	return (pairp(mr) &&
+		(alHead(mr) == nil) &&
+		pairp(dr) &&
+		alEq(alHead(dr), true) &&
+		(!(alHead(vr) == nil)) &&
+		(!(m1 == nil)) &&
+		(!(d1 == nil)) &&
+		alEqual(xaAirOptStJumpTarget(m1, "notp"), "join") &&
+		alEqual(xaAirOptStJumpTarget(d1, "notp"), "empty"))
+}
+
+// Self-test: after jump threading leaves a join with one predecessor, the second fact round folds the type tests on
+// its parameter, so AIR-L carries no header load on the now statically known pair for the verifier to reject.
+func xaAirOptStRefoldE2eP() any {
+	h0 := xaAirLowerStr(
+		"opt_refold",
+		alCat("(def rf (x) (let ((v (if x nil (cons x x)))) (if (null v) 0 (list (i64-vecp v) (mapp v) (pairp v)))))", " (rf 1)"),
+	)
+	h1 := func() any { if alTruthy(xaAirErrP(h0)) { return h0 }; return xaAirOptHMod(alTail(h0)) }()
+	hv := func() any { if alTruthy(xaAirErrP(h1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(h1)) }()
+	l0 := func() any { if alTruthy(xaAirErrP(h1)) { return h1 }; return xaAirH2lMod(alTail(h1)) }()
+	l1 := func() any { if alTruthy(xaAirErrP(l0)) { return l0 }; return xaAirOptLMod(alTail(l0)) }()
+	lv := func() any { if alTruthy(xaAirErrP(l1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(l1)) }()
+	fn := func() any { if alTruthy(xaAirErrP(h1)) { return nil }; return xaAirOptStFindFn(alTail(h1), "rf") }()
+	return ((!(alHead(hv) == nil)) &&
+		(!(alHead(lv) == nil)) &&
+		(!(fn == nil)) &&
+		(xaAirOptStCountOp(fn, "h.is") == 0))
+}
+
+// Self-test helper: lowers `src` to AIR-H, optimizes it, and reports whether AIR-H and the optimized AIR-L both
+// verify and function `fname` keeps no h.is type test.
+func xaAirOptStSrcFoldsP(modName any, src any, fname any) any {
+	h0 := xaAirLowerStr(modName, src)
+	h1 := func() any { if alTruthy(xaAirErrP(h0)) { return h0 }; return xaAirOptHMod(alTail(h0)) }()
+	hv := func() any { if alTruthy(xaAirErrP(h1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(h1)) }()
+	l0 := func() any { if alTruthy(xaAirErrP(h1)) { return h1 }; return xaAirH2lMod(alTail(h1)) }()
+	l1 := func() any { if alTruthy(xaAirErrP(l0)) { return l0 }; return xaAirOptLMod(alTail(l0)) }()
+	lv := func() any { if alTruthy(xaAirErrP(l1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(l1)) }()
+	fn := func() any { if alTruthy(xaAirErrP(h1)) { return nil }; return xaAirOptStFindFn(alTail(h1), fname) }()
+	return ((!(alHead(hv) == nil)) &&
+		(!(alHead(lv) == nil)) &&
+		(!(fn == nil)) &&
+		(xaAirOptStCountOp(fn, "h.is") == 0))
+}
+
+// Builds stages `i`..`n` of a refold cascade: stage i joins y with (cons v<i-1> z) on (i64-vecp v<i-1>), so its join
+// keeps a single live predecessor only once the previous stage's test folds.
+func xaAirOptStCascadeLets(i int64, n int64, acc any) any {
+	if (i > n) {
+		return acc
+	} else {
+		pv := alCat("v", alStr(alWrap((i - 1))))
+		return xaAirOptStCascadeLets(
+			alWrap((i + 1)),
+			n,
+			alCat(acc, " (let ((v", alStr(i), " (if (i64-vecp ", pv, ") y (cons ", pv, " z))))"),
+		)
+	}
+}
+
+// Appends `k` copies of `s` to `acc` (the closing parentheses of a generated cascade).
+func xaAirOptStRepeatStr(s any, k int64, acc any) any {
+	if (k <= 0) {
+		return acc
+	} else {
+		return xaAirOptStRepeatStr(s, alWrap((k - 1)), alCat(acc, s))
+	}
+}
+
+// Source of an `n`-stage refold cascade function `casc` (threading the nil edge of v0 starts it).
+func xaAirOptStCascadeSrc(n int64) any {
+	vn := alCat("v", alStr(n))
+	return alCat("(def casc (x y z) (let ((v0 (if x nil (cons x x)))) (if (null v0) 0", xaAirOptStCascadeLets(1, n, ""), " (if (i64-vecp ", vn, ") 1 (if (pairp ", vn, ") (car ", vn, ") 3))", xaAirOptStRepeatStr(")", n, ""), "))) (casc nil 1 2)")
+}
+
+// Self-test (rev-2 R21 HIGH-1): joins left with one predecessor in a cascade (the second only once the first one's
+// type test folds and its dead arm goes) fold every type test, for the two-stage reproducer and a 24-stage chain, so
+// AIR-L verifies instead of rejecting a header load on a statically known pair.
+func xaAirOptStRefoldCascadeP() any {
+	return alAnd(
+		xaAirOptStSrcFoldsP(
+			"opt_refold2",
+			alCat("(def worker (x y z) (let ((v1 (if x nil (cons x x)))) (if (null v1) 0", " (let ((v2 (if (i64-vecp v1) y (cons v1 z)))) (if (i64-vecp v2) 1 (if (pairp v2) (car v2) 3))))))", " (worker nil 1 2)"),
+			"worker",
+		),
+		func() any {
+			return xaAirOptStSrcFoldsP("opt_refold24", xaAirOptStCascadeSrc(24), "casc")
+		},
+	)
+}
+
+// Self-test: one fact pass folds a type test that only a dead edge kept open. Entry's test on the pair `p` folds
+// false, so join `j` takes `v` only from `b` and folds its own test in the same pass, the two-block dead arm `a`/`a2`
+// included; `j`'s check on `z` is elided to `z` itself, not to b's check result (which does not dominate `j` while
+// `a2` still enters it), so the pass output verifies. In `g` the first test stays open and nothing folds.
+func xaAirOptStFactsDeadEdgeP() any {
+	src := alCat("(air-module dedge\n", "  (func f ((x val) (y val) (z val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val) (z val))\n", "      (= (p val) (h.cons x y))\n", "      (= (c1 b1) (h.is (kind i64-vec) p))\n", "      (br c1 a b))\n", "    (block a () (jump a2))\n", "    (block a2 () (jump (j y)))\n", "    (block b ()\n", "      (= (k val) (h.check (kind pair) z))\n", "      (= (q val) (h.cons p k))\n", "      (jump (j q)))\n", "    (block j ((v val))\n", "      (= (k2 val) (h.check (kind pair) z))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret k2))\n", "    (block f2 () (ret v)))\n", "  (func g ((x val) (y val) (z val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val) (z val))\n", "      (= (c1 b1) (h.is (kind i64-vec) x))\n", "      (br c1 a b))\n", "    (block a () (jump (j y)))\n", "    (block b ()\n", "      (= (q val) (h.cons x z))\n", "      (jump (j q)))\n", "    (block j ((v val))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret y))\n", "    (block f2 () (ret v))))\n")
+	pr := xaAirParseStr(src)
+	m0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return alTail(pr) }()
+	f0 := func() any { if (m0 == nil) { return nil }; return xaAirOptStFindFn(m0, "f") }()
+	g0 := func() any { if (m0 == nil) { return nil }; return xaAirOptStFindFn(m0, "g") }()
+	f1 := func() any { if (f0 == nil) { return nil }; return xaAirOptHFacts(f0) }()
+	g1 := func() any { if (g0 == nil) { return nil }; return xaAirOptHFacts(g0) }()
+	vr := func() any { if ((f1 == nil) || (g1 == nil)) { return []any{nil, nil} }; return xaAirVerifyMod(xaAirMkMod(xaAirModName(m0), xaAirModData(m0), []any{f1, g1}, xaAirModAttrs(m0))) }()
+	return ((!(alHead(vr) == nil)) &&
+		(xaAirOptStCountOp(f1, "h.is") == 0) &&
+		(xaAirOptStCountOp(f1, "h.check") == 1) &&
+		(xaAirOptStCountOp(g1, "h.is") == 2))
+}
+
+// Self-test: refold repeats its round while one folds a branch. The entry branch on `(h.eq k1 k2)` of two distinct
+// constants is left to cfold (the fact pass only folds `cp`), and only the round after that fold sees join `j` with
+// one predecessor and folds its test on the pair `p`; a single round left that h.is for the AIR-L verifier.
+func xaAirOptStRefoldRepeatP() any {
+	src := alCat("(air-module rrep\n", "  (func g ((x val) (y val)) -> (val)\n", "    (attrs (effects read alloc move hp trap))\n", "    (block entry ((x val) (y val))\n", "      (= (p val) (h.cons x y))\n", "      (= (cp b1) (h.is (kind pair) p))\n", "      (= (k1 val) (h.const (i 1)))\n", "      (= (k2 val) (h.const (i 2)))\n", "      (= (c b1) (h.eq k1 k2))\n", "      (br c a b))\n", "    (block a () (jump (j y)))\n", "    (block b () (jump (j p)))\n", "    (block j ((v val))\n", "      (= (c2 b1) (h.is (kind i64-vec) v))\n", "      (br c2 t2 f2))\n", "    (block t2 () (ret y))\n", "    (block f2 () (ret v))))\n")
+	pr := xaAirParseStr(src)
+	m0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return alTail(pr) }()
+	f0 := func() any { if (m0 == nil) { return nil }; return xaAirOptStFindFn(m0, "g") }()
+	rf := func() any { if (f0 == nil) { return nil }; return xaAirOptHRefold(xaAirFnBlocks(f0), xaAirFnBlkidx(f0)) }()
+	f1 := func() any { if pairp(rf) { return xaAirOptRebuildFn(f0, alHead(rf)) }; return nil }()
+	vr := func() any { if (f1 == nil) { return []any{nil, nil} }; return xaAirVerifyMod(xaAirMkMod(xaAirModName(m0), xaAirModData(m0), []any{f1}, xaAirModAttrs(m0))) }()
+	return (pairp(rf) &&
+		alEq(alTail(rf), true) &&
+		(!(alHead(vr) == nil)) &&
+		(xaAirOptStCountOp(f1, "h.is") == 0) &&
+		(alGet(xaAirFnBlkidx(f1), "a") == nil))
+}
+
+// Self-test (rev-2 R21 CRIT-1): a decided edge is not threaded past a join whose other successor is the entry block,
+// here the target of a self-TCO jump from the join. The call enters it with no CFG edge, so it dominates the taken
+// successor and every use, and threading `notp` to `s` would leave u's use of `v` undominated.
+func xaAirOptStJtEntryOtherP() any {
+	src := alCat("(air-module ce1\n", "  (func bad_entry ((x val) (y val)) -> (val)\n", "    (attrs (effects read trap div))\n", "    (block entry ((x val) (y val)) (= (c0 b1) (h.is (kind pair) x)) (br c0 isp notp))\n", "    (block isp () (= (hd val) (h.car x)) (jump (join hd)))\n", "    (block notp () (= (nv val) (h.const nil)) (jump (join nv)))\n", "    (block join ((v val)) (= (k val) (h.car v)) (= (z b1) (h.null? v)) (br z s (entry v y)))\n", "    (block s () (= (t0 val) (h.const (i 1))) (jump u))\n", "    (block u () (ret k))))\n")
+	pr := xaAirParseStr(src)
+	v0 := func() any { if alTruthy(xaAirErrP(pr)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(pr)) }()
+	f0 := func() any { if alTruthy(xaAirErrP(pr)) { return nil }; return xaAirOptStFindFn(alTail(pr), "bad_entry") }()
+	dr := func() any { if (f0 == nil) { return nil }; return xaAirOptStJtDom(f0, "join", "entry", "s", "u", 100) }()
+	or1 := func() any { if alTruthy(xaAirErrP(pr)) { return pr }; return xaAirOptHMod(alTail(pr)) }()
+	v1 := func() any { if alTruthy(xaAirErrP(or1)) { return []any{nil, nil} }; return xaAirVerifyMod(alTail(or1)) }()
+	f1 := func() any { if alTruthy(xaAirErrP(or1)) { return nil }; return xaAirOptStFindFn(alTail(or1), "bad_entry") }()
+	return ((!(alHead(v0) == nil)) &&
+		pairp(dr) &&
+		(alHead(dr) == nil) &&
+		(!(alHead(v1) == nil)) &&
+		(!(f1 == nil)) &&
+		alEqual(xaAirOptStJumpTarget(f1, "notp"), "join"))
+}
+
 // Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 func xaAirOptStCheck(ok any, name any) any {
 	if alTruthy(ok) {
@@ -14702,6 +15080,13 @@ func xaAirOptSelftest() any {
 		xaAirOptStCheck(xaAirOptStJtBigintP(), "jt-bigint-words"),
 		xaAirOptStCheck(xaAirOptStJtFixWordP(), "jt-fix-word-masks"),
 		xaAirOptStCheck(xaAirOptStJtNarrowP(), "jt-narrow-int-no-fold"),
+		xaAirOptStCheck(xaAirOptStJtWideJoinP(), "jt-wide-join-region-walk"),
+		xaAirOptStCheck(xaAirOptStJtMergeUseP(), "jt-merge-use-not-threaded"),
+		xaAirOptStCheck(xaAirOptStRefoldE2eP(), "h-refold-single-pred-kind"),
+		xaAirOptStCheck(xaAirOptStJtEntryOtherP(), "jt-entry-other-not-threaded"),
+		xaAirOptStCheck(xaAirOptStRefoldCascadeP(), "h-refold-cascade-fixpoint"),
+		xaAirOptStCheck(xaAirOptStRefoldRepeatP(), "h-refold-repeat-after-cfold"),
+		xaAirOptStCheck(xaAirOptStFactsDeadEdgeP(), "h-facts-dead-edge-joins"),
 		xaAirOptStCheck(
 			alAnd(
 				fnZb,

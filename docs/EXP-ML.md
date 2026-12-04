@@ -182,7 +182,7 @@ GPU-IR preserves structured uniform/divergent regions (`seq`, `if-uniform`, `if-
   - **Hard Static Rejections**: `sync-threads` or `warp-shfl-*` inside any divergent control region or after any divergent early exit; `warp-shfl-*` with `bx*by*bz % 32 != 0`; static `.shared > 49152 B`; `bx*by*bz > 1024` or `bz > 64` or `<= 0`; RO writes; addr-space mismatch; non-`i64` global index; SSA dominance/type errors.
 - **Explicit Verification Responsibility Matrix**:
   - **Statically verified (`gpu_verify`)**: types, address spaces, `i64` global index, RO immutability, control-dependence barrier/warp uniformity, static SMEM & block-dim limits, SSA dominance.
-  - **Launch-checked (`alien_ml_rt`)**: `(session, slot, gen)` validity, slice `len` vs true allocation byte range, dtype & alignment, strict non-overlap of RO/mut slices unless `:alias` declared, exact `:block` dim match, `_err_flag` inspection on completion.
+  - **Launch-checked (`alien_ml_rt`)**: `(session, slot, gen)` validity, slice `len` vs true allocation byte range, dtype & alignment, strict non-overlap of RO/mut slices unless `:alias` declared, exact `:block` dim match, launch ABI arity (the argument count must match the C11 kernel's exported `alien_kernel_nparams`, or the PTX `.entry` parameter list counting two `.param`s per slice plus `p__err_flag` in checked mode), `_err_flag` inspection on completion.
   - **Simulator-checked (`simt_sim`)**: intra-block RAW/WAR/WAW shared-memory races across barrier epochs, uninitialized SMEM reads, intra-block & cross-block global RAW/WAR/WAW and mixed atomic/non-atomic races on backing byte ranges, dynamic barrier divergence, step budget.
   - **PTX-checked (`ptxas` + `ptx_interp`)**: PTX ISA syntax, 0-spill check (`ptxas --verbose`), SASS inspection (`nvdisasm`), and `ptx_interp == simt_sim` emitter faithfulness.
   - **Hardware-conformance (post-M5 physical GPU)**: real NVIDIA driver JIT & silicon execution.
@@ -248,7 +248,7 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
    - Note on CUDA without `nvcc`: on CUDA, `GEMM`/`BMM` call `cuBLAS`, and all non-GEMM compute ops execute via pre-compiled `ptx_emit` Alien-S-GPU PTX kernels loaded through `KERNEL_LOAD`!
 5. **Programmable Kernels**:
    - `KERNEL_LOAD <kind:ptx|c11> <name> <block-x> <block-y> <block-z> <smem-bytes> <alias-pairs> <code-blob-id>` -> `OK <req-id> <kernel-id>`
-   - `KERNEL_LAUNCH <kernel-id> <gx> <gy> <gz> <bx> <by> <bz> <args...>`
+   - `KERNEL_LAUNCH <kernel-id> <gx> <gy> <gz> <bx> <by> <bz> <args...>` (a launch whose arguments do not match the kernel's declared parameters, including a checked launch of an unchecked PTX build or vice versa, fails with `ERR_INVALID_ARG` before anything is submitted)
 6. **Distributed Collectives (M5)**:
    - `DIST_INIT <pg-id> <rank> <world-size> <backend> <master-host> <master-port> <auth-token-hex> <timeout-ms>`
    - `DIST_ALLREDUCE`, `DIST_ALLGATHER`, `DIST_REDUCESCATTER`, `DIST_BROADCAST`, `DIST_BARRIER` (with explicit `<pg-id>` and `<seq-num>`).
@@ -267,7 +267,7 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
 - **Exact Failure & Poisoning Contract**:
   - Pre-dispatch validation error: zero writes occurred; all state unchanged.
   - Runtime error before any donated buffer is overwritten: all provisional outputs freed cleanly; session stays healthy.
-  - Runtime error *after* a donated buffer is overwritten, any asynchronous CUDA error (`cuStreamSynchronize` / `_err_flag`), or any ambiguous I/O timeout: output handles are not published and the session is marked **poisoned** (`ERR_SESSION_POISONED`), preventing blind retry of an optimizer step.
+  - Runtime error *after* a donated buffer is overwritten, any asynchronous CUDA error (`cuStreamSynchronize` / `_err_flag`), or any ambiguous I/O timeout: output handles are not published and the session is marked **poisoned** (`ERR_SESSION_POISONED`), preventing blind retry of an optimizer step. The response to the request whose stream synchronization failed already carries `ERR_SESSION_POISONED` (never `OK`, `ERR_OOM`, or `ERR_CUDA`), including synchronizations triggered internally by a full free pool (`FREE`, `EPOCH_POP`, donated frees) or by draining the pool to retry an allocation.
   - Checkpoints (`CKPT_SAVE`) and distributed collectives (`DIST_*`) are external side effects outside local buffer rollback (see Section 8.1 for distributed failure recovery).
 
 ---
@@ -375,7 +375,7 @@ These functions return `(ok . payload)` or `(err . message)`. Thread the returne
   2. **`daemon-tcp` (`cpu-rt` default)**: Alien coordinates rendezvous (`127.0.0.1` default; opt-in non-loopback on trusted networks), while **`alien-ml-rt` owns the binary TCP ring directly** with bounded `poll()` deadlines and verifies `(pg-id, rank, auth-token)` on every peer connection (preventing local-user injection on shared multi-user devvms!).
   3. **`alien-actors` (`cpu-pure` / small tests)**: Native Alien `!actors` ring (loopback / trusted-network only; chunked transfers with `:after timeout-ms`).
 - **Exact Non-Divisible Ring Chunking**: `chunk_i = [floor(i*N/W), floor((i+1)*N/W))`, handling empty chunks (`N < W`) cleanly. `'mean` divides once after summing.
-- **Conservative v1 Distributed Failure Rule**: If any rank fails preflight, drops out, times out (`ERR_DIST_TIMEOUT` / `ERR_DIST_PEER_CLOSED`), or fails after collective dispatch, the **entire process group is invalidated** (`ERR_DIST_GROUP_ABORTED`) and training recovers by restarting from the last common checkpoint (never blindly retrying one rank locally!).
+- **Conservative v1 Distributed Failure Rule**: If any rank fails preflight, drops out, times out (`ERR_DIST_TIMEOUT` / `ERR_DIST_PEER_CLOSED`), or fails after collective dispatch, the **entire process group is invalidated** (`ERR_DIST_GROUP_ABORTED`) and training recovers by restarting from the last common checkpoint (never blindly retrying one rank locally!). A local failure after preflight (host staging allocation, device-to-host copy, output allocation) also closes the rank's ring sockets, so peers fail fast with `ERR_DIST_GROUP_ABORTED` instead of reading the next collective's frames as data.
 
 ### 8.2 Parallelism Strategies
 

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 88 fns, 0 structs | 30 effectful]
+% [Alien pure view (erlang) | 90 fns, 0 structs | 30 effectful]
 % effects: spawn=3
 -module(acr_http).
 -export([acr_http_response/3, acr_http_json/2, acr_http_text/2, acr_http_stream_start/3, acr_http_stream_chunk/2, acr_http_stream_end/1, acr_http_router/1, acr_http_start/3, acr_http_listen/2, acr_http_serve/2, acr_http_port/1, acr_http_stop/1, acr_http_request/7, acr_http_get/3, acr_http_post/5]).
@@ -402,7 +402,10 @@ intern_header_name(Raw, Lo, Hi) ->
                     true -> "connection";
                     false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "user-agent")) of
                         true -> "user-agent";
-                        false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                        false -> case al_truthy(eq_ci_slice_p(Raw, Lo, Hi, "set-cookie")) of
+                            true -> "set-cookie";
+                            false -> ascii_lower(al_sub(Raw, Lo, Hi))
+                        end
                     end
                 end;
                 false -> case (N =:= 12) of
@@ -550,23 +553,28 @@ dup_chunks_loop(RevExtras, Acc) ->
         false -> dup_chunks_loop(al_cdr(RevExtras), [", " | al_cons(al_car(RevExtras), Acc)])
     end.
 
-%% Rewrites each duplicated field in acc to its first value joined with later values by ", ".
+%% Rewrites each duplicated field in acc to its values joined by ", " in arrival order; Set-Cookie becomes
+%% a list instead, since a cookie's Expires attribute holds a comma (RFC 9110 5.3).
 % local
-% -spec merge_dups_loop(#{string() => string()}, #{string() => list(string())}, list(string())) -> #{string() => string()}.
-merge_dups_loop(Acc, Dups, Keys) ->
+% -spec merge_dups_loop(#{string() => V}, #{string() => list(string())}, list(string())) -> #{string() => V}.
+merge_dups_loop(Acc0, Dups, Keys) ->
+    Acc = case (0 =:= 1) of
+        true -> acc;
+        false -> Acc0
+    end,
     case (Keys =:= nil orelse Keys =:= []) of
         true -> Acc;
         false ->
             K = al_car(Keys),
-            merge_dups_loop(
-                al_put(Acc, K, bytes_concat(al_cons(maps:get(K, Acc, nil), dup_chunks_loop(maps:get(K, Dups, nil), nil)))),
-                Dups,
-                al_cdr(Keys)
-            )
+            Nv = case (K =:= "set-cookie") of
+                true -> al_cons(maps:get(K, Acc, nil), lists:reverse(maps:get(K, Dups, nil)));
+                false -> bytes_concat(al_cons(maps:get(K, Acc, nil), dup_chunks_loop(maps:get(K, Dups, nil), nil)))
+            end,
+            merge_dups_loop(al_put(Acc, K, Nv), Dups, al_cdr(Keys))
     end.
 
 %% Parses header lines from raw[pos..n) into a map keyed by interned lowercase names, joining repeated
-%% fields with ", " in arrival order (repeats are buffered newest-first in dups so joining stays linear).
+%% fields as merge-dups-loop does (repeats are buffered newest-first in dups so joining stays linear).
 %% Strict mode (requests) returns nil on obs-fold, a missing colon, a non-token name (including
 %% whitespace before the colon), or a control byte in a value; lenient mode (client responses)
 %% skips lines without a colon and trims whitespace around names.
@@ -1101,47 +1109,85 @@ sanitize_hdr_str(S) ->
         false -> strip_crlf_loop(S, 0, al_len(S), nil)
     end.
 
-%% Serializes a headers map into reversed "Name: Value\r\n" chunks while tracking standard header presence.
-%% Returns #(chunks has-cl has-conn has-te has-host).
+%% Serializes one reversed "Name: cookie" line per element of cookies (none for an empty list), because a
+%% cookie's Expires attribute holds a comma and repeated Set-Cookie fields cannot be joined.
 % local
-% -spec format_headers_tracked(#{K => U}, list(K), list(string()), boolean(), boolean(), boolean(), boolean()) -> hdrstate().
-format_headers_tracked(Hdrs, Keys, Acc, HasCl, HasConn, HasTe, HasHost) ->
+% -spec format_cookies_loop(string(), C, list(string())) -> list(string()).
+format_cookies_loop(Ks, Cookies0, Acc) ->
+    Cookies = case (0 =:= 1) of
+        true -> cs;
+        false -> Cookies0
+    end,
+    case (is_list(Cookies) andalso Cookies =/= []) of
+        true ->
+            format_cookies_loop(
+                Ks,
+                al_cdr(Cookies),
+                al_cons((Ks ++ ": " ++ sanitize_hdr_str(al_str(al_car(Cookies))) ++ "\r\n"), Acc)
+            );
+        false -> Acc
+    end.
+
+%% Serializes a headers map into reversed "Name: Value\r\n" chunks, one line per cookie for a Set-Cookie list,
+%% and returns #(chunks has-cl has-conn has-te has-host). drop-cl / drop-te omit Content-Length /
+%% Transfer-Encoding fields (names compared OWS-trimmed) of a message whose framing the caller writes itself.
+% local
+% -spec format_headers_tracked(#{K => U}, list(K), list(string()), boolean(), boolean(), boolean(), boolean(), boolean(), boolean()) -> hdrstate().
+format_headers_tracked(Hdrs, Keys, Acc, HasCl, HasConn, HasTe, HasHost, DropCl, DropTe) ->
     case (Keys =:= nil orelse Keys =:= []) of
         true -> al_vec([Acc, HasCl, HasConn, HasTe, HasHost]);
         false ->
             K0 = al_car(Keys),
             Ks = sanitize_hdr_str(al_str(K0)),
-            Vs = sanitize_hdr_str(al_str(maps:get(K0, Hdrs, nil))),
+            V = case (0 =:= 1) of
+                true -> v;
+                false -> maps:get(K0, Hdrs, nil)
+            end,
             Klen = al_len(Ks),
-            Cl1 = case HasCl of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (Klen =:= 14) of true -> eq_ci_slice_p(Ks, 0, 14, "content-length"); false -> nil end
-            end,
-            Cn1 = case HasConn of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    case (Klen =:= 10) of true -> eq_ci_slice_p(Ks, 0, 10, "connection"); false -> nil end
-            end,
-            Te1 = case HasTe of
-                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                _ ->
-                    case (Klen =:= 17) of true -> eq_ci_slice_p(Ks, 0, 17, "transfer-encoding"); false -> nil end
-            end,
-            Hs1 = case HasHost of
-                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                _ ->
-                    case (Klen =:= 4) of true -> eq_ci_slice_p(Ks, 0, 4, "host"); false -> nil end
-            end,
-            format_headers_tracked(
-                Hdrs,
-                al_cdr(Keys),
-                al_cons((Ks ++ ": " ++ Vs ++ "\r\n"), Acc),
-                Cl1,
-                Cn1,
-                Te1,
-                Hs1
-            )
+            Kt = trim_ows(Ks),
+            Ktlen = al_len(Kt),
+            case ((al_truthy(DropCl) andalso
+                    (Ktlen =:= 14) andalso
+                    al_truthy(eq_ci_slice_p(Kt, 0, 14, "content-length"))) orelse
+                (al_truthy(DropTe) andalso
+                    (Ktlen =:= 17) andalso
+                    al_truthy(eq_ci_slice_p(Kt, 0, 17, "transfer-encoding")))) of
+                true -> format_headers_tracked(Hdrs, al_cdr(Keys), Acc, HasCl, HasConn, HasTe, HasHost, DropCl, DropTe);
+                false ->
+                    Lines = case ((Klen =:= 10) andalso
+                        al_truthy(eq_ci_slice_p(Ks, 0, 10, "set-cookie")) andalso
+                        ((V =:= nil orelse V =:= []) orelse (is_list(V) andalso V =/= []))) of
+                        true -> format_cookies_loop(Ks, V, Acc);
+                        false -> al_cons((Ks ++ ": " ++ sanitize_hdr_str(al_str(V)) ++ "\r\n"), Acc)
+                    end,
+                    format_headers_tracked(
+                        Hdrs,
+                        al_cdr(Keys),
+                        Lines,
+                        case HasCl of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (Klen =:= 14) of true -> eq_ci_slice_p(Ks, 0, 14, "content-length"); false -> nil end
+                        end,
+                        case HasConn of
+                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                            _ ->
+                                case (Klen =:= 10) of true -> eq_ci_slice_p(Ks, 0, 10, "connection"); false -> nil end
+                        end,
+                        case HasTe of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                case (Klen =:= 17) of true -> eq_ci_slice_p(Ks, 0, 17, "transfer-encoding"); false -> nil end
+                        end,
+                        case HasHost of
+                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                            _ ->
+                                case (Klen =:= 4) of true -> eq_ci_slice_p(Ks, 0, 4, "host"); false -> nil end
+                        end,
+                        DropCl,
+                        DropTe
+                    )
+            end
     end.
 
 %% Returns t if status forbids a response body and an implied Content-Length (1xx, 204, 304).
@@ -1155,6 +1201,16 @@ status_no_body_p(Status) ->
     (is_number(S) andalso
         (not is_float(S)) andalso
         (((S >= 100) andalso (S < 200)) orelse (S =:= 204) orelse (S =:= 304))).
+
+%% Returns t if status is informational (1xx), which a client never takes as the final response to a request.
+% local
+% -spec status_interim_p(A) -> boolean().
+status_interim_p(Status) ->
+    S = case (0 =:= 1) of
+        true -> status;
+        false -> Status
+    end,
+    (is_number(S) andalso (not is_float(S)) andalso (S >= 100) andalso (S < 200)).
 
 %% Returns t if any header entry in hdrs specifies Connection containing exact token "close".
 % local
@@ -1195,7 +1251,7 @@ resp_closes_conn_p(Resp0) ->
 %% Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write. For HEAD
 %% requests (head-p) the body is omitted while Content-Length still reports its size; 1xx/204/304 never
 %% carry a body or an implied Content-Length, so a keep-alive peer cannot read body bytes as the next
-%% response.
+%% response; a handler's Transfer-Encoding (and Content-Length, except on HEAD and 304) is dropped.
 % local
 % !caps: !io
 % -spec write_http_response(integer(), #{atom() => V}, boolean(), integer(), boolean()) -> boolean().
@@ -1235,7 +1291,22 @@ write_http_response(Fd, Resp0, KeepAlive, TimeoutMs, HeadP) ->
         true -> (StatusLine ++ ClLine ++ ConnHdr ++ Body);
         false -> case ((Hlen =:= 1) andalso maps:is_key("content-type", Hdrs)) of
             true -> (StatusLine ++ "content-type: " ++ sanitize_hdr_str(al_str(maps:get("content-type", Hdrs, nil))) ++ "\r\n" ++ ClLine ++ ConnHdr ++ Body);
-            false -> Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil),
+            false -> KeepCl = case HeadP of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (is_number(Status) andalso (not is_float(Status)) andalso (Status =:= 304))
+            end,
+            Ft = format_headers_tracked(
+                Hdrs,
+                maps:keys(Hdrs),
+                [StatusLine],
+                nil,
+                nil,
+                nil,
+                nil,
+                (not al_truthy(KeepCl)),
+                true
+            ),
             H1 = al_at(Ft, 0),
             HasCl = al_at(Ft, 1),
             HasConn = al_at(Ft, 2),
@@ -1262,8 +1333,9 @@ end, H2)
     Nw = acr_net:acr_tcp_write_opt(Fd, Wire, TimeoutMs),
     ((not (Nw =:= nil orelse Nw =:= [])) andalso (Nw =:= al_len(Wire))).
 
-%% Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately.
-%% Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
+%% Starts a chunked HTTP/1.1 or SSE response stream on req (or raw socket fd), writing headers immediately
+%% (handler Content-Length / Transfer-Encoding are replaced by chunked framing; a 1xx status never keeps the
+%% connection alive). Returns a stream handle map to pass to acr-http-stream-chunk and acr-http-stream-end.
 % !caps: !io
 % -spec acr_http_stream_start(A, integer(), #{K => U} | nil) -> #{atom() => V}.
 acr_http_stream_start(ReqOrFd, Status, Headers) ->
@@ -1276,7 +1348,9 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
         true -> maps:get(':fd', Rq, nil);
         false -> Rq
     end,
-    Ka = case (al_truthy(IsReq) andalso maps:is_key(':keep-alive', Rq)) of
+    Ka = case (al_truthy(IsReq) andalso
+        maps:is_key(':keep-alive', Rq) andalso
+        (not al_truthy(status_interim_p(Status)))) of
         true -> maps:get(':keep-alive', Rq, nil);
         false -> nil
     end,
@@ -1290,14 +1364,10 @@ acr_http_stream_start(ReqOrFd, Status, Headers) ->
     end,
     KaEff = case al_truthy(Ka) of true -> (not al_truthy(headers_closes_conn_p(Hdrs))); false -> nil end,
     StatusLine = format_status_line(Status),
-    Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil),
+    Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [StatusLine], nil, nil, nil, nil, true, true),
     H1 = al_at(Ft, 0),
     HasConn = al_at(Ft, 2),
-    HasTe = al_at(Ft, 3),
-    H2 = case al_truthy(HasTe) of
-        true -> H1;
-        false -> al_cons("transfer-encoding: chunked\r\n", H1)
-    end,
+    H2 = al_cons("transfer-encoding: chunked\r\n", H1),
     H3 = case al_truthy(HasConn) of
         true -> H2;
         false ->
@@ -1513,7 +1583,8 @@ read_http_request(Fd, Buf, Cfg) ->
             end
     end.
 
-%% Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection.
+%% Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
+%% ends it, or the peer would take the answer to its next pipelined request as this one's final response.
 % local
 % !caps: (!io !actors !dyn)
 % -spec conn_serve_loop(integer(), string(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => integer()}, integer()) -> atom().
@@ -1561,7 +1632,12 @@ conn_serve_loop(Fd, Buf, Handler, Cfg, RemReqs) ->
                             false -> 'stream-done'
                         end;
                         false -> case is_map(Resp) of
-                            true -> Ka2 = case al_truthy(Ka) of true -> (not al_truthy(resp_closes_conn_p(Resp))); false -> nil end,
+                            true -> Ka2 = case al_truthy(Ka) of
+                                true ->
+                                    ((not al_truthy(status_interim_p(maps:get(':status', Resp, nil)))) andalso
+                                        (not al_truthy(resp_closes_conn_p(Resp))));
+                                false -> nil
+                            end,
                             Wok = write_http_response(Fd, Resp, Ka2, WrTmo_1, HeadP),
                             case (al_truthy(Wok) andalso al_truthy(Ka2)) of
                                 true -> conn_serve_loop(Fd, NextBuf, Handler, Cfg, al_wrap((RemReqs - 1)));
@@ -1725,12 +1801,40 @@ acr_http_stop(Handle0) ->
     end,
     true.
 
-%% Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-%% responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+%% Reads a final response body from buf then fd: none for HEAD/101/204/304, else chunked, Content-Length,
+%% or until EOF. Returns #(ok body rest) or #(err msg "").
 % local
 % !caps: !io
-% -spec read_http_response_loop(integer(), string(), string(), integer(), integer()) -> #{atom() => V} | nil.
-read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
+% -spec read_response_body(integer(), string(), integer(), #{string() => string()}, string(), integer()) -> {atom(), string(), string()}.
+read_response_body(Fd, Method, Status, Headers, Buf, TimeoutMs) ->
+    Te = case maps:is_key("transfer-encoding", Headers) of
+        true -> maps:get("transfer-encoding", Headers, nil);
+        false -> ""
+    end,
+    case ((Method =:= "HEAD") orelse (Status =:= 101) orelse (Status =:= 204) orelse (Status =:= 304)) of
+        true -> al_vec([ok, "", Buf]);
+        false -> case ((al_len(Te) > 0) andalso al_truthy(str_contains_ci(Te, "chunked"))) of
+            true -> read_chunked_loop(Fd, Buf, 16777216, TimeoutMs, 0, nil);
+            false -> case maps:is_key("content-length", Headers) of
+                true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
+                case ((Cl < 0) orelse (Cl > 16777216)) of
+                    true -> al_vec([err, "invalid content-length", ""]);
+                    false -> read_exact_body(Fd, Buf, Cl, TimeoutMs)
+                end;
+                false -> case (al_len(Buf) > 0) of
+                    true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Buf), [Buf]);
+                    false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
+                end
+            end
+        end
+    end.
+
+%% Reads the final HTTP/1.1 response from buf then fd, skipping up to remaining 1xx interim responses (100,
+%% 103, ...) and keeping the bytes after each; 101 is final with no body. Returns the response map or nil.
+% local
+% !caps: !io
+% -spec read_http_response(integer(), string(), integer(), string(), integer()) -> #{atom() => V} | nil.
+read_http_response(Fd, Method, TimeoutMs, Buf, Remaining) ->
     Hr = read_header_block(Fd, Buf, 65536, TimeoutMs, 0),
     case (not (al_at(Hr, 0) =:= ok)) of
         true -> nil;
@@ -1750,67 +1854,25 @@ read_http_response_loop(Fd, Buf, Method, TimeoutMs, Rem1xx) ->
             Sl = parse_status_line(Sline),
             case (not (al_at(Sl, 0) =:= ok)) of
                 true -> nil;
-                false ->
-                    Version = al_at(Sl, 1),
-                    Status = al_at(Sl, 2),
-                    Reason = al_at(Sl, 3),
+                false -> case ((al_at(Sl, 2) < 200) andalso (not (al_at(Sl, 2) =:= 101))) of
+                    true -> case (Remaining > 0) of
+                        true -> read_http_response(Fd, Method, TimeoutMs, Rest0, al_wrap((Remaining - 1)));
+                        false -> nil
+                    end;
+                    false -> Status = al_at(Sl, 2),
                     Headers0 = parse_headers_loop(HdrBlock, HdrStart, Hblen, #{}, #{}, 0, nil),
                     Headers = case (Headers0 =:= nil orelse Headers0 =:= []) of
                         true -> #{};
                         false -> Headers0
                     end,
-                    Te = case maps:is_key("transfer-encoding", Headers) of
-                        true -> maps:get("transfer-encoding", Headers, nil);
-                        false -> ""
-                    end,
-                    HasCl = maps:is_key("content-length", Headers),
-                    IsInterim = ((Status >= 100) andalso (Status < 200) andalso (not (Status =:= 101))),
-                    NoBody = ((Method =:= "HEAD") orelse (Status =:= 101) orelse (Status =:= 204) orelse (Status =:= 304)),
-                    case al_truthy(IsInterim) of
-                        true -> case (Rem1xx =< 0) of
-                            true -> nil;
-                            false -> read_http_response_loop(Fd, Rest0, Method, TimeoutMs, al_wrap((Rem1xx - 1)))
-                        end;
-                        false -> case al_truthy(NoBody) of
-                            true -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => ""});
-                            false -> case ((al_len(Te) > 0) andalso al_truthy(str_contains_ci(Te, "chunked"))) of
-                                true -> Br = read_chunked_loop(Fd, Rest0, 16777216, TimeoutMs, 0, nil),
-                                case (not (al_at(Br, 0) =:= ok)) of
-                                    true -> nil;
-                                    false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br, 1)})
-                                end;
-                                false -> case al_truthy(HasCl) of
-                                    true -> Cl = parse_nonneg_int(maps:get("content-length", Headers, nil)),
-                                    case ((Cl < 0) orelse (Cl > 16777216)) of
-                                        true -> nil;
-                                        false ->
-                                            Br_1 = read_exact_body(Fd, Rest0, Cl, TimeoutMs),
-                                            case (not (al_at(Br_1, 0) =:= ok)) of
-                                                true -> nil;
-                                                false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_1, 1)})
-                                            end
-                                    end;
-                                    false -> Br_2 = case (al_len(Rest0) > 0) of
-                                        true -> read_until_eof_loop(Fd, 16777216, TimeoutMs, al_len(Rest0), [Rest0]);
-                                        false -> read_until_eof_loop(Fd, 16777216, TimeoutMs, 0, nil)
-                                    end,
-                                    case (not (al_at(Br_2, 0) =:= ok)) of
-                                        true -> nil;
-                                        false -> hrec(#{':status' => Status, ':reason' => Reason, ':version' => Version, ':headers' => Headers, ':body' => al_at(Br_2, 1)})
-                                    end
-                                end
-                            end
-                        end
+                    Br = read_response_body(Fd, Method, Status, Headers, Rest0, TimeoutMs),
+                    case (al_at(Br, 0) =:= ok) of
+                        true -> hrec(#{':status' => Status, ':reason' => al_at(Sl, 3), ':version' => al_at(Sl, 1), ':headers' => Headers, ':body' => al_at(Br, 1)});
+                        false -> nil
                     end
+                end
             end
     end.
-
-%% Reads and parses an HTTP/1.1 response from connected socket fd, returning response map or nil.
-% local
-% !caps: !io
-% -spec read_http_response(integer(), string(), integer()) -> #{atom() => V} | nil.
-read_http_response(Fd, Method, TimeoutMs) ->
-    read_http_response_loop(Fd, "", Method, TimeoutMs, 16).
 
 %% Validates the request target and performs the request for acr-http-request, returning the response or nil.
 % local
@@ -1861,7 +1923,7 @@ acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
                 false -> ""
             end,
             ReqLine = (Method ++ " " ++ ReqPath ++ " HTTP/1.1\r\n"),
-            Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [ReqLine], nil, nil, nil, nil),
+            Ft = format_headers_tracked(Hdrs, maps:keys(Hdrs), [ReqLine], nil, nil, nil, nil, true, nil),
             H1 = al_at(Ft, 0),
             HasCl = al_at(Ft, 1),
             HasConn = al_at(Ft, 2),
@@ -1892,7 +1954,7 @@ acr_http_send_request(Host, Port, Method, ReqPath, Headers, Body, TimeoutMs) ->
                     acr_net:acr_tcp_close(Fd),
                     nil;
                 false ->
-                    Resp = read_http_response(Fd, Method, TimeoutMs),
+                    Resp = read_http_response(Fd, Method, TimeoutMs, "", 16),
                     acr_net:acr_tcp_close(Fd),
                     Resp
             end

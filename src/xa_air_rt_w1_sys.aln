@@ -4266,9 +4266,11 @@
                           (break))))
                     (if (< rc 0)
                       (progn (set! failed 1) (break)))
+                    ;; EOF before LF: the unbounded reader returns the partial final line, but the bounded
+                    ;; (framed) reader rejects an unterminated frame, so a truncated peer message never parses.
                     (if (== rc 0)
                       (progn
-                        (if (and (>= deadline 0) (== got 0))
+                        (if (>= deadline 0)
                           (set! failed 1))
                         (break)))
                     (let ((j i64 0)

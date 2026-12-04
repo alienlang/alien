@@ -1047,7 +1047,7 @@ def xa_acr_cfg_step_jtbl(op, ins, jst):
     if al_num_eq(op, 15):
         r = nth(1, ins)
         lbl = nth(2, ins)
-        if al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_")):
+        if (stringp(lbl) and al_truthy(xa_acr_p_starts_with_p(lbl, "xjtbl_"))):
             return [sym("lea"), r, lbl]
         else:
             return None

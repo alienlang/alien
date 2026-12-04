@@ -62,7 +62,7 @@ func xaAcrLinksRoutines() any {
 			"rt_acr_otp_link_remove_locked",
 			[]any{[]any{alSym("act"), alSym("i64")}, []any{alSym("peer"), alSym("i64")}},
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
@@ -103,13 +103,14 @@ func xaAcrLinksRoutines() any {
 								},
 								[]any{alSym("call-void"), "rt_w2p_mon_free", alSym("cur")},
 								[]any{alSym("call-void"), "rt_acr_desc_release", alSym("peer")},
-								[]any{alSym("ret")},
+								[]any{alSym("ret"), 1},
 							},
 						},
 						[]any{alSym("set!"), alSym("prev"), alSym("cur")},
 						[]any{alSym("set!"), alSym("cur"), alSym("nxt")},
 					},
 				},
+				[]any{alSym("ret"), 0},
 			},
 		},
 		[]any{
@@ -150,6 +151,7 @@ func xaAcrLinksRoutines() any {
 							[]any{alSym("mlk"), alSym("i64"), []any{alSym("+"), alSym("target"), 64}},
 							[]any{alSym("w"), alSym("i64"), 0},
 							[]any{alSym("need_wake"), alSym("i64"), 0},
+							[]any{alSym("marked"), alSym("i64"), 0},
 						},
 						[]any{alSym("call-void"), "rt_spin_lock", alSym("mlk")},
 						[]any{
@@ -162,6 +164,7 @@ func xaAcrLinksRoutines() any {
 							[]any{
 								alSym("progn"),
 								[]any{alSym("store-rel"), alSym("i64"), []any{alSym("i64->ptr"), alSym("target")}, 192, 2},
+								[]any{alSym("set!"), alSym("marked"), 1},
 								[]any{
 									alSym("set!"),
 									alSym("widx"),
@@ -232,6 +235,11 @@ func xaAcrLinksRoutines() any {
 							alSym("if"),
 							[]any{alSym("!="), alSym("need_wake"), 0},
 							[]any{alSym("sys-void"), alSym("futex"), []any{alSym("+"), alSym("w"), 32}, 129, 1, 0, 0, 0},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("!="), alSym("marked"), 0},
+							[]any{alSym("call-void"), "rt_acr_reactor_cancel_actor", alSym("target")},
 						},
 					},
 				},
@@ -681,10 +689,23 @@ func xaAcrLinksRoutines() any {
 									},
 									[]any{alSym("call-void"), "rt_spin_lock", alSym("lo_lk")},
 									[]any{alSym("call-void"), "rt_spin_lock", alSym("hi_lk")},
-									[]any{alSym("call-void"), "rt_acr_otp_link_remove_locked", alSym("self_act"), alSym("target")},
-									[]any{alSym("call-void"), "rt_acr_otp_link_remove_locked", alSym("target"), alSym("self_act")},
-									[]any{alSym("call-void"), "rt_spin_unlock", alSym("hi_lk")},
-									[]any{alSym("call-void"), "rt_spin_unlock", alSym("lo_lk")},
+									[]any{
+										alSym("let"),
+										[]any{
+											[]any{
+												alSym("_r1"),
+												alSym("i64"),
+												[]any{alSym("call"), "rt_acr_otp_link_remove_locked", alSym("self_act"), alSym("target")},
+											},
+											[]any{
+												alSym("_r2"),
+												alSym("i64"),
+												[]any{alSym("call"), "rt_acr_otp_link_remove_locked", alSym("target"), alSym("self_act")},
+											},
+										},
+										[]any{alSym("call-void"), "rt_spin_unlock", alSym("hi_lk")},
+										[]any{alSym("call-void"), "rt_spin_unlock", alSym("lo_lk")},
+									},
 								},
 							},
 							[]any{
@@ -742,7 +763,7 @@ func xaAcrLinksRoutines() any {
 			[]any{[]any{alSym("target_pid_val"), alSym("val")}, []any{alSym("reason_val"), alSym("val")}},
 			alSym("->"),
 			[]any{alSym("val")},
-			[]any{alSym("call-void"), "rt_w1s_chk_cap", 64},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 32},
 			[]any{
 				alSym("let"),
 				[]any{[]any{alSym("wp"), alSym("i64"), []any{alSym("val->i64"), alSym("target_pid_val")}}},
@@ -976,16 +997,53 @@ func xaAcrLinksRoutines() any {
 											[]any{
 												alSym("progn"),
 												[]any{
-													alSym("set!"),
-													alSym("delivered"),
-													[]any{alSym("call"), "rt_acr_deliver_msg", alSym("dst"), alSym("enc"), 0},
+													alSym("if"),
+													[]any{
+														alSym("!="),
+														[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("dst")}, 184},
+														0,
+													},
+													[]any{
+														alSym("set!"),
+														alSym("delivered"),
+														[]any{alSym("call"), "rt_acr_deliver_msg", alSym("dst"), alSym("enc"), 0},
+													},
+													[]any{
+														alSym("if"),
+														[]any{alSym("=="), alSym("is_norm"), 0},
+														[]any{
+															alSym("if"),
+															[]any{
+																alSym("and"),
+																[]any{alSym("=="), alSym("dst"), alSym("self_act")},
+																[]any{
+																	alSym(">="),
+																	[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("dst")}, 8},
+																	0,
+																},
+															},
+															[]any{
+																alSym("progn"),
+																[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("enc")},
+																[]any{alSym("set!"), alSym("enc"), 0},
+																[]any{alSym("call-void"), "rt_acr_desc_release", alSym("dst")},
+																[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_killed"}},
+																[]any{alSym("ret"), []any{alSym("true")}},
+															},
+															[]any{alSym("call-void"), "rt_acr_otp_force_exit", alSym("dst")},
+														},
+													},
 												},
 												[]any{alSym("call-void"), "rt_acr_desc_release", alSym("dst")},
 											},
 										},
 										[]any{
 											alSym("if"),
-											[]any{alSym("<="), alSym("delivered"), 0},
+											[]any{
+												alSym("and"),
+												[]any{alSym("!="), alSym("enc"), 0},
+												[]any{alSym("<="), alSym("delivered"), 0},
+											},
 											[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("enc")},
 										},
 									},
@@ -1077,11 +1135,16 @@ func xaAcrLinksRoutines() any {
 									alSym("let"),
 									[]any{
 										[]any{alSym("plk"), alSym("i64"), []any{alSym("+"), alSym("peer"), 64}},
+										[]any{alSym("removed"), alSym("i64"), 0},
 										[]any{alSym("palive"), alSym("i64"), 0},
 										[]any{alSym("ptrap"), alSym("i64"), 0},
 									},
 									[]any{alSym("call-void"), "rt_spin_lock", alSym("plk")},
-									[]any{alSym("call-void"), "rt_acr_otp_link_remove_locked", alSym("peer"), alSym("dying_act")},
+									[]any{
+										alSym("set!"),
+										alSym("removed"),
+										[]any{alSym("call"), "rt_acr_otp_link_remove_locked", alSym("peer"), alSym("dying_act")},
+									},
 									[]any{
 										alSym("set!"),
 										alSym("palive"),
@@ -1095,7 +1158,11 @@ func xaAcrLinksRoutines() any {
 									[]any{alSym("call-void"), "rt_spin_unlock", alSym("plk")},
 									[]any{
 										alSym("if"),
-										[]any{alSym("!="), alSym("palive"), 0},
+										[]any{
+											alSym("and"),
+											[]any{alSym("!="), alSym("removed"), 0},
+											[]any{alSym("!="), alSym("palive"), 0},
+										},
 										[]any{
 											alSym("if"),
 											[]any{alSym("!="), alSym("ptrap"), 0},
@@ -1129,7 +1196,7 @@ func xaAcrLinksRoutines() any {
 func xaAcrLinksExpectedSigs() any {
 	return []any{
 		[]any{"rt_acr_otp_link_has_locked", []any{"i64", "i64"}, []any{"i64"}},
-		[]any{"rt_acr_otp_link_remove_locked", []any{"i64", "i64"}, nil},
+		[]any{"rt_acr_otp_link_remove_locked", []any{"i64", "i64"}, []any{"i64"}},
 		[]any{"rt_acr_otp_force_exit", []any{"i64"}, nil},
 		[]any{"rt_acr_otp_deliver_exit_sym", []any{"i64", "i64", "i64"}, nil},
 		[]any{"rt_acr_link", []any{"val"}, []any{"val"}},

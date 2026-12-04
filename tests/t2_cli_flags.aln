@@ -1003,6 +1003,42 @@
     (chk (s/contains (combined-out r5) "ERR Strict type error")
          "eval daemon worker (--eval-fast --strict-types) rejects a forged __xam_expand_batch program" f4)))
 
+;; Run group 26: a private XAO cache under a setgid parent is mode 2700 (setgid inherited); alien-link and
+;; `alien --auto-xao` must accept it (setgid grants nothing while group bits are 0) and reuse it on the next build.
+(def run-xao-setgid-group (alien alien-link comp tdir env-base fail) (!io !fs !exec)
+  (let* ((d (sh/path-join tdir "xao_sgid"))
+         (_mk (sh/mkdir-p d))
+         (_c1 (sh/chmod "700" d))
+         (_c2 (sh/exec-cmd (list "chmod" "g+s" "--" d) ""))
+         (mode (s/rstrip-nl (at (sh/exec-cmd (list "stat" "-c" "%a" "--" d) "") 1))))
+    (if (not (equal mode "2700"))
+      (progn
+        (print (cat "[SKIP] setgid XAO cache directory: chmod g+s did not stick (mode " mode ")"))
+        fail)
+      (let* ((src (sh/path-join d "sg.aln"))
+             (man (sh/path-join d "sg.manifest"))
+             (cache (sh/path-join d "cache"))
+             (out1 (sh/path-join d "sg1.elf"))
+             (out2 (sh/path-join d "sg2.elf"))
+             (_ws (write-file src "(def xa-cli-main () 7)\n"))
+             (_wm (write-file man (cat src "\n")))
+             (r1 (sh/exec-env env-base
+                   (list alien-link "--manifest" man "--out-elf" out1 "--compiler" comp "--cache-dir" cache) ""))
+             (r2 (sh/exec-env env-base
+                   (list alien-link "--manifest" man "--out-elf" out2 "--compiler" comp "--cache-dir" cache) ""))
+             (o2 (combined-out r2))
+             (cmode (s/rstrip-nl (at (sh/exec-cmd (list "stat" "-c" "%a" "--" cache) "") 1)))
+             (run2 (sh/exec-cmd (list out2) ""))
+             (f1 (chk (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal cmode "2700")
+                           (s/contains o2 " hits") (not (s/contains o2 "cache 0/")) (fx= (at run2 0) 7))
+                      "alien-link accepts and reuses a private setgid (2700) XAO cache directory"
+                      fail))
+             (r3 (sh/exec-in-dir d env-base
+                   (list alien "--compiler" comp "--xao-linker" alien-link "--auto-xao" "--file" src "--run" "xa-cli-main") "")))
+        (chk (and (fx= (at r3 0) 7) (not (s/contains (combined-out r3) "XAO cache must be")))
+             "alien --auto-xao builds in a setgid directory"
+             f1)))))
+
 ;; Entry point creating an isolated scratch directory and executing the CLI/tool regression groups.
 (def xa-cli-main () (!io !fs !exec !try)
   (let* ((b-env (env-nonempty "BUILD" "build"))
@@ -1054,6 +1090,7 @@
              (f23 (run-assemble-parity alien tdir env-base f22))
              (f24 (run-strict-macro-group alien tdir env-base f23))
              (f25 (run-strict-sandbox-group alien comp tdir env-base f24))
+             (f26 (run-xao-setgid-group alien alien-link comp tdir env-base f25))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f25 0) 0 1)))))
+        (if (fx= f26 0) 0 1)))))

@@ -8631,11 +8631,7 @@ xa_air_rt_w1s_unix_routines() ->
                                             ]
                                         ],
                                         ['if', ['<', rc, 0], [progn, ['set!', failed, 1], [break]]],
-                                        [
-                                            'if',
-                                            ['==', rc, 0],
-                                            [progn, ['if', ['and', ['>=', deadline, 0], ['==', got, 0]], ['set!', failed, 1]], [break]]
-                                        ],
+                                        ['if', ['==', rc, 0], [progn, ['if', ['>=', deadline, 0], ['set!', failed, 1]], [break]]],
                                         [
                                             'let',
                                             [[j, i64, 0], [found_nl, i64, 0]],
