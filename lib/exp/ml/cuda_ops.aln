@@ -560,7 +560,7 @@
                                           '(set! pw_out 0.0)
                                           (list 'if (list '< b 0.0)
                                                 '(set! pw_out (/ 1.0 0.0))
-                                                '(set! pw_out 1.0)))
+                                                '(set! pw_out (/ 0.0 0.0))))
                                     (list 'if (list '< a 0.0)
                                           (list 'if (list 'and (list '>= b -1073741824.0) (list '<= b 1073741824.0))
                                                 (list 'let (list (list 'pw_bi 'i32 (list 'cast 'i32 b)))
