@@ -1,0 +1,263 @@
+;;; tests/ml/m10_shm_ipc_test.aln -- M10 POSIX SHM SPSC Ring IPC functional, safety, and latency tests.
+;;; Run from repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m10_shm_ipc_test.aln
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.runtime :as rt)
+
+;; Asserts cond-val is truthy or raises an error naming the failed check.
+(def assert-true ((name str) (cond-val any)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts expected equals actual structurally or raises a descriptive error.
+(def assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Asserts res is (ok . val) and returns val.
+(def assert-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Repeats chunk until the byte string reaches target length n via doubling.
+(def- repeat-bytes-loop ((acc str) (n i64)) -> str
+  (let ((cur (len acc)))
+    (if (fx>= cur n)
+      (sub acc 0 n)
+      (repeat-bytes-loop (cat acc acc) n))))
+
+;; Constructs a deterministic n-byte test payload from a repeating pattern.
+(def- make-test-bytes ((n i64)) -> str
+  (if (fx<= n 0)
+    ""
+    (repeat-bytes-loop "0123456789abcdefABCDEF!@#$%^&*()" n)))
+
+;; Formats nanoseconds per iteration as a fixed-point microsecond string with 2 decimals.
+(def- fmt-us ((total-ns i64) (iters i64)) -> str
+  (let* ((us100 (fx/ total-ns (fx* iters 10)))
+         (whole (fx/ us100 100))
+         (frac (fxmod us100 100))
+         (frac-s (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+    (cat (str whole) "." frac-s)))
+
+;; Runs n consecutive PING RPCs on sess, asserting PONG on each iteration.
+(def- ping-loop ((sess rt/RtSession) (i i64) (n i64)) -> bool (!io !net !try)
+  (if (fx>= i n)
+    t
+    (let ((r (rt/rt-ping sess)))
+      (if (and (pairp r) (eq (car r) 'ok))
+        (ping-loop sess (fx+ i 1) n)
+        (error (cat "ping-loop failed at iter " (str i) ": " (format-sexp r)))))))
+
+;; Runs n consecutive PLAN_RUN RPCs on sess, freeing the output handle each iteration.
+(def- plan-loop ((sess rt/RtSession) (plan-id i64) (in-hs (list i64)) (i i64) (n i64)) -> bool (!io !net !try)
+  (if (fx>= i n)
+    t
+    (let ((r (rt/rt-plan-run sess plan-id in-hs nil)))
+      (if (and (pairp r) (eq (car r) 'ok))
+        (let* ((outs (cdr r))
+               (_fr (if (pairp outs) (rt/rt-free sess (car outs)) nil)))
+          (plan-loop sess plan-id in-hs (fx+ i 1) n))
+        (error (cat "plan-loop failed at iter " (str i) ": " (format-sexp r)))))))
+
+;; Benchmarks 5000 PINGs and 1000 PLAN_RUNs on an already-started session, returning (ping-ns . plan-ns).
+(def- bench-session ((sess rt/RtSession) (n-ping i64) (n-plan i64)) -> (pair i64 i64) (!io !fs !net !try)
+  (let* ((_w1 (ping-loop sess 0 50))
+         (t0 (sys-time-ns))
+         (_p (ping-loop sess 0 n-ping))
+         (t1 (sys-time-ns))
+         (ping-ns (fx- t1 t0))
+         (fv (f32-vec-make 16 1.5))
+         (h-a (assert-ok "bench upload a" (rt/rt-upload-f32 sess fv)))
+         (h-b (assert-ok "bench upload b" (rt/rt-upload-f32 sess fv)))
+         (plan-id (assert-ok "bench plan create"
+                             (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (_w2 (plan-loop sess plan-id (list h-a h-b) 0 20))
+         (t2 (sys-time-ns))
+         (_pl (plan-loop sess plan-id (list h-a h-b) 0 n-plan))
+         (t3 (sys-time-ns))
+         (plan-ns (fx- t3 t2))
+         (_pf (assert-ok "bench plan free" (rt/rt-plan-free sess plan-id)))
+         (_fa (assert-ok "bench free a" (rt/rt-free sess h-a)))
+         (_fb (assert-ok "bench free b" (rt/rt-free sess h-b))))
+    (cons ping-ns plan-ns)))
+
+;; Verifies functional parity across PING, INFO, small/medium/>4MiB upload/download, OP, and PLAN_RUN.
+(def- test-functional-parity ((sess rt/RtSession) (expect-shm bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((shm-h (rt/rtsession-shm-handle sess))
+         (_chk-mode (if expect-shm
+                      (assert-true "shm handle active" (fx> shm-h 0))
+                      (assert-eq "shm disabled in fallback mode" 0 shm-h)))
+         (_ping (assert-eq "PING" "PONG" (assert-ok "rt-ping" (rt/rt-ping sess))))
+         (info (assert-ok "rt-info" (rt/rt-info sess)))
+         (_be (assert-eq "INFO backend" "cpu" (map-get-or info "backend" "")))
+         ;; Small (16 B) round-trip
+         (b-small (make-test-bytes 16))
+         (h-small (assert-ok "upload small" (rt/rt-upload-bytes sess "u8" 16 b-small)))
+         (d-small (assert-ok "download small" (rt/rt-download-bytes sess h-small)))
+         (_eq-small (assert-eq "small bytes parity" b-small d-small))
+         (_fr-small (assert-ok "free small" (rt/rt-free sess h-small)))
+         ;; Medium (64 KiB) binary zero-copy SHM round-trip
+         (b-med (make-test-bytes 65536))
+         (h-med (assert-ok "upload med" (rt/rt-upload-bytes sess "u8" 65536 b-med)))
+         (d-med (assert-ok "download med" (rt/rt-download-bytes sess h-med)))
+         (_eq-med (assert-eq "medium bytes parity" b-med d-med))
+         (_fr-med (assert-ok "free med" (rt/rt-free sess h-med)))
+         ;; Large (>4 MiB = 5 MiB) blob fallback round-trip
+         (n-big 5242880)
+         (b-big (make-test-bytes n-big))
+         (h-big (assert-ok "upload big" (rt/rt-upload-bytes sess "u8" n-big b-big)))
+         (d-big (assert-ok "download big" (rt/rt-download-bytes sess h-big)))
+         (_eq-big (assert-eq "big bytes len" n-big (len d-big)))
+         (_eq-big2 (assert-true "big bytes content parity" (equal b-big d-big)))
+         (_fr-big (assert-ok "free big" (rt/rt-free sess h-big)))
+         ;; Compute OP + PLAN_CREATE / PLAN_RUN parity
+         (va (f32-vec-make 8 2.5))
+         (vb (f32-vec-make 8 3.5))
+         (ha (assert-ok "upload f32 a" (rt/rt-upload-f32 sess va)))
+         (hb (assert-ok "upload f32 b" (rt/rt-upload-f32 sess vb)))
+         (hsum (assert-ok "ew-binary add" (rt/rt-ew-binary sess "add" ha hb)))
+         (vsum (assert-ok "download sum" (rt/rt-download-f32 sess hsum)))
+         (_sum0 (assert-eq "ew-binary add[0]" 6.0 (f32-vec-ref vsum 0)))
+         (_sum7 (assert-eq "ew-binary add[7]" 6.0 (f32-vec-ref vsum 7)))
+         (pid (assert-ok "plan create" (rt/rt-plan-create sess 2 (list 0) (list "EW_BINARY add p:0 p:1"))))
+         (pouts (assert-ok "plan run" (rt/rt-plan-run sess pid (list ha hb) nil)))
+         (vp (assert-ok "download plan out" (rt/rt-download-f32 sess (car pouts))))
+         (_p0 (assert-eq "plan out[0]" 6.0 (f32-vec-ref vp 0)))
+         (_p7 (assert-eq "plan out[7]" 6.0 (f32-vec-ref vp 7)))
+         (_pf (assert-ok "plan free" (rt/rt-plan-free sess pid)))
+         (_fa (assert-ok "free a" (rt/rt-free sess ha)))
+         (_fb (assert-ok "free b" (rt/rt-free sess hb)))
+         (_fs (assert-ok "free sum" (rt/rt-free sess hsum)))
+         (_fp (assert-ok "free plan out" (rt/rt-free sess (car pouts)))))
+    t))
+
+;; Builds a valid 64-byte XALNSHM1 header followed by zeroed req/resp regions (65536 bytes total).
+(def- make-valid-shm-file-bytes () -> str
+  (let* ((hdr (cat (bytes-u32 1313620312)
+                   (bytes-u32 827148371)
+                   (bytes-u32 1)
+                   (bytes-u32 0)
+                   (bytes-u32 64)
+                   (bytes-u32 32704)
+                   (bytes-u32 32768)
+                   (bytes-u32 32768)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)
+                   (bytes-u32 0)))
+         (z64 (repeat-bytes-loop (bytes-byte 0) 64))
+         (body (repeat-bytes-loop z64 (fx- 65536 64))))
+    (cat hdr body)))
+
+;; Tests error and safety edge cases for shm-ring-attach, shm-ring-call, and shm-ring-close.
+(def- test-safety-and-errors ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* (;; 1. Invalid path
+         (_inv (assert-eq "attach nonexistent path" nil (shm-ring-attach "/nonexistent/alien_shm_test_xyz")))
+         ;; 2. Truncated file (< 65536 bytes)
+         (p-trunc "/tmp/alien_m10_trunc.shm")
+         (_wt (write-file p-trunc "XALNSHM1short"))
+         (a-trunc (shm-ring-attach p-trunc))
+         (_ut (xa-try (lambda () (sys-unlink p-trunc))))
+         (_ct (assert-eq "attach truncated file" nil a-trunc))
+         ;; 3. Bad magic in 65536-byte file
+         (p-bad "/tmp/alien_m10_badmagic.shm")
+         (_wb (write-file p-bad (make-test-bytes 65536)))
+         (a-bad (shm-ring-attach p-bad))
+         (_ub (xa-try (lambda () (sys-unlink p-bad))))
+         (_cb (assert-eq "attach bad magic" nil a-bad))
+         ;; 4. Oversized payload on live SHM handle
+         (shm-h (rt/rtsession-shm-handle sess))
+         (big-req (make-test-bytes (fx+ (rt/rtsession-shm-cap sess) 128)))
+         (_ov (assert-eq "oversized shm-ring-call" nil (shm-ring-call shm-h big-req 100)))
+         ;; 5. Timeout on valid SHM file with no daemon + double close safety
+         (p-tmo "/tmp/alien_m10_timeout.shm")
+         (_wm (write-file p-tmo (make-valid-shm-file-bytes)))
+         (h-tmo (shm-ring-attach p-tmo))
+         (_um (xa-try (lambda () (sys-unlink p-tmo))))
+         (_ht (assert-true "attach valid standalone shm" (and (numberp h-tmo) (fx> h-tmo 0))))
+         (t0 (sys-time-ns))
+         (r-tmo (shm-ring-call h-tmo "V1 1 PING" 25))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_rt (assert-eq "timeout returns nil" nil r-tmo))
+         (_dt (assert-true "timeout waited >= 15ms" (fx>= dt-ms 15)))
+         (_c1 (assert-eq "first shm-ring-close" t (shm-ring-close h-tmo)))
+         (_c2 (assert-eq "double shm-ring-close" nil (shm-ring-close h-tmo)))
+         (_c0 (assert-eq "close invalid handle 0" nil (shm-ring-close 0))))
+    t))
+
+;; Parses --daemon <path> or --unix-mode from cli-args, returning (daemon-path . unix-mode-p).
+(def- parse-args-loop ((args (list str)) (daemon str) (unix-mode bool)) -> (pair str bool)
+  (if (null args)
+    (cons daemon unix-mode)
+    (let ((a (car args)))
+      (cond
+        ((and (equal a "--daemon") (pairp (cdr args)))
+         (parse-args-loop (cddr args) (cadr args) unix-mode))
+        ((equal a "--unix-mode")
+         (parse-args-loop (cdr args) daemon t))
+        (t
+         (parse-args-loop (cdr args) daemon unix-mode))))))
+
+;; Runs the M10 SHM IPC test suite and AF_UNIX vs SHM Ring latency benchmark.
+(def xa-cli-main () -> any (!io !fs !fs-ro !net !exec !try)
+  (let* ((parsed (parse-args-loop (cli-args) "" nil))
+         (daemon-arg (car parsed))
+         (unix-mode (cdr parsed))
+         (env-daemon (sh/getenv "ALIEN_ML_SHM_DAEMON"))
+         (rt-bin (cond
+                   ((fx> (len daemon-arg) 0) daemon-arg)
+                   ((and (not (null env-daemon)) (fx> (len env-daemon) 0)) env-daemon)
+                   (t (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+         (n-ping 5000)
+         (n-plan 1000))
+    (if unix-mode
+      (let* ((sess (assert-ok "rt-start unix" (rt/rt-start rt-bin "cpu")))
+             (_fp (test-functional-parity sess nil))
+             (bm (bench-session sess n-ping n-plan))
+             (_st (assert-ok "rt-stop unix" (rt/rt-stop sess))))
+        (print (cat "UNIX_BENCH " (str (car bm)) " " (str (cdr bm)))))
+      (let* ((sess (assert-ok "rt-start shm" (rt/rt-start rt-bin "cpu")))
+             (_fp (test-functional-parity sess t))
+             (_se (test-safety-and-errors sess))
+             (bm-shm (bench-session sess n-ping n-plan))
+             (_st (assert-ok "rt-stop shm" (rt/rt-stop sess)))
+             (shm-ping-ns (car bm-shm))
+             (shm-plan-ns (cdr bm-shm))
+             (shm-ping-us (fmt-us shm-ping-ns n-ping))
+             (shm-plan-us (fmt-us shm-plan-ns n-plan))
+             ;; Run AF_UNIX fallback parity + benchmark in child with ALIEN_ML_SHM=0
+             (sub-res (sh/exec-env (list (cons "ALIEN_ML_SHM" "0"))
+                                   (list "./build/alien-run" "--lib-dir" "lib"
+                                         "tests/ml/m10_shm_ipc_test.aln" "--"
+                                         "--unix-mode" "--daemon" rt-bin)
+                                   ""))
+             (_sub-ok (assert-eq "ALIEN_ML_SHM=0 fallback child rc" 0 (at sub-res 0)))
+             (sub-out (strx/trim (at sub-res 1)))
+             (parts (strx/split-ws sub-out))
+             (_p-ok (assert-true "UNIX_BENCH output" (and (fx>= (len parts) 3) (equal (nth 0 parts) "UNIX_BENCH"))))
+             (unix-ping-ns (assert-true "parse unix ping ns" (strx/parse-int-strict (nth 1 parts))))
+             (unix-plan-ns (assert-true "parse unix plan ns" (strx/parse-int-strict (nth 2 parts))))
+             (unix-ping-v (strx/parse-int-strict (nth 1 parts)))
+             (unix-plan-v (strx/parse-int-strict (nth 2 parts)))
+             (unix-ping-us (fmt-us unix-ping-v n-ping))
+             (unix-plan-us (fmt-us unix-plan-v n-plan))
+             (is-asan (strx/contains rt-bin "asan")))
+        (print (cat "[BENCH] AF_UNIX  PING (" (str n-ping) " iters): " unix-ping-us " us/call"))
+        (print (cat "[BENCH] SHM_RING PING (" (str n-ping) " iters): " shm-ping-us " us/call"))
+        (print (cat "[BENCH] AF_UNIX  PLAN_RUN (" (str n-plan) " iters): " unix-plan-us " us/call"))
+        (print (cat "[BENCH] SHM_RING PLAN_RUN (" (str n-plan) " iters): " shm-plan-us " us/call"))
+        (if (not is-asan)
+          (assert-true (cat "SHM PING avg RTT < 10 us (got " shm-ping-us " us)")
+                       (fx< shm-ping-ns (fx* n-ping 10000)))
+          t)
+        (print "[PASS] m10_shm_ipc_test: all functional, safety, fallback, and latency checks passed!")))))

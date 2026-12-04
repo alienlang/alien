@@ -14,6 +14,7 @@
   (import exp.ml.cpu_emit :as cpu)
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
+          rtsession-shm-handle rtsession-shm-cap
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
@@ -44,6 +45,8 @@
   ;; Session struct and pure formatting/parsing helpers
   ;; ---------------------------------------------------------------------------
 
+  ;; Active daemon session holding process handle, AF_UNIX socket, cached device capabilities,
+  ;; and optional POSIX shared-memory SPSC ring handle/capacity (0 when using AF_UNIX).
   (struct RtSession
     (proc i64)
     (sock i64)
@@ -51,7 +54,9 @@
     (dir str)
     (arch sym)
     (has-cublas bool)
-    (has-cublas-gemm-ex bool))
+    (has-cublas-gemm-ex bool)
+    (shm-handle i64)
+    (shm-cap i64))
 
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-req-id () -> i64 !io
@@ -494,7 +499,42 @@
                         (equal (map-get-or kv "cublas" "0") "1")
                         (equal (map-get-or kv "cublas_gemm_ex" "0") "1"))))))))))
 
-  ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX.
+  ;; Negotiates SHM_INIT + shm-ring-attach + SHM_ENTER over AF_UNIX, returning (handle . cap) or (0 . 0).
+  (def- try-enable-shm ((fd i64)) -> (pair i64 i64) (!net !try)
+    (let ((wr1 (xa-try (lambda () (unix-write-bounded fd "V1 2 SHM_INIT 4194304\n" 30000)))))
+      (if (or (not (eq (at wr1 0) 'ok)) (null (at wr1 1)))
+        (cons 0 0)
+        (let ((rd1 (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+          (if (or (not (eq (at rd1 0) 'ok)) (null (at rd1 1)))
+            (cons 0 0)
+            (let* ((resp1 (s/rstrip-nl (at rd1 1)))
+                   (parts (s/split-ws resp1)))
+              (if (or (not (fx= (len parts) 5))
+                      (not (equal (nth 0 parts) "OK"))
+                      (not (equal (nth 1 parts) "2"))
+                      (not (equal (nth 2 parts) "SHM")))
+                (cons 0 0)
+                (let* ((shm-path (nth 3 parts))
+                       (att (xa-try (lambda () (shm-ring-attach shm-path)))))
+                  (if (or (not (eq (at att 0) 'ok))
+                          (null (at att 1))
+                          (not (numberp (at att 1)))
+                          (fx<= (at att 1) 0))
+                    (cons 0 0)
+                    (let* ((shm-h (at att 1))
+                           (wr2 (xa-try (lambda () (unix-write-bounded fd "V1 3 SHM_ENTER\n" 30000)))))
+                      (if (or (not (eq (at wr2 0) 'ok)) (null (at wr2 1)))
+                        (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+                          (cons 0 0))
+                        (let ((rd2 (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+                          (if (and (eq (at rd2 0) 'ok)
+                                   (stringp (at rd2 1))
+                                   (equal (s/rstrip-nl (at rd2 1)) "OK 3 SHM_READY"))
+                            (cons shm-h 4194304)
+                            (let ((_cl (xa-try (lambda () (shm-ring-close shm-h)))))
+                              (cons 0 0)))))))))))))))
+
+  ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX/SHM.
   (def- rt-start-args ((rt-bin str) (backend str) (device-id (? i64))) -> (pair sym any) (!net !exec !try)
     (let* ((argv (if (null device-id)
                    (list rt-bin "--backend" backend)
@@ -528,9 +568,14 @@
                     (let* ((fd (at conn 1))
                            (caps (if (equal actual-be "cuda")
                                    (probe-cuda-session-caps fd)
-                                   (list 'sm_80 nil nil))))
+                                   (list 'sm_80 nil nil)))
+                           (shm-env (sh/getenv "ALIEN_ML_SHM"))
+                           (shm-info (if (equal shm-env "0")
+                                       (cons 0 0)
+                                       (try-enable-shm fd))))
                       (cons 'ok (make-rtsession ph fd actual-be sess-dir
-                                                (nth 0 caps) (nth 1 caps) (nth 2 caps)))))))))))))
+                                                (nth 0 caps) (nth 1 caps) (nth 2 caps)
+                                                (car shm-info) (cdr shm-info)))))))))))))
 
   ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
   (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
@@ -542,20 +587,27 @@
   (def rt-start ((rt-bin str) (backend str)) -> (pair sym any) (!net !exec !try)
     (rt-start-args rt-bin backend nil))
 
-  ;; Sends one raw ASCII protocol line over AF_UNIX and reads one bounded response line.
+  ;; Sends one raw ASCII protocol line over SHM (when active) or AF_UNIX and reads one response line.
   (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
-    (let* ((n (len line))
-           (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
-           (fd (rtsession-sock sess))
-           (wr (xa-try (lambda () (unix-write-bounded fd wire 30000)))))
-      (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
-        (cons 'err (cat "rt-raw-rpc: write failed: "
-                        (if (eq (at wr 0) 'ok) "timeout/closed" (str (at wr 1)))))
-        (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
-          (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
-            (cons 'err (cat "rt-raw-rpc: read failed: "
-                            (if (eq (at rd 0) 'ok) "EOF/timeout" (str (at rd 1)))))
-            (cons 'ok (s/rstrip-nl (at rd 1))))))))
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (fx> shm-h 0)
+        (let ((rr (xa-try (lambda () (shm-ring-call shm-h line 30000)))))
+          (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
+            (cons 'err (cat "rt-raw-rpc: shm call failed: "
+                            (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
+            (cons 'ok (s/rstrip-nl (at rr 1)))))
+        (let* ((n (len line))
+               (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
+               (fd (rtsession-sock sess))
+               (wr (xa-try (lambda () (unix-write-bounded fd wire 30000)))))
+          (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
+            (cons 'err (cat "rt-raw-rpc: write failed: "
+                            (if (eq (at wr 0) 'ok) "timeout/closed" (str (at wr 1)))))
+            (let ((rd (xa-try (lambda () (unix-read-line-bounded fd 8388608 30000)))))
+              (if (or (not (eq (at rd 0) 'ok)) (null (at rd 1)))
+                (cons 'err (cat "rt-raw-rpc: read failed: "
+                                (if (eq (at rd 0) 'ok) "EOF/timeout" (str (at rd 1)))))
+                (cons 'ok (s/rstrip-nl (at rd 1))))))))))
 
   ;; Sends a pre-validated V1 framed command (caller guarantees no NUL/LF/CR) and returns payload.
   (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
@@ -593,9 +645,11 @@
         r
         (parse-i64-res (cdr r) ctx))))
 
-  ;; Sends SHUTDOWN, closes the AF_UNIX socket, and reaps the daemon via proc-wait.
+  ;; Sends SHUTDOWN, detaches SHM if active, closes the AF_UNIX socket, and reaps the daemon via proc-wait.
   (def rt-stop ((sess RtSession)) -> (pair sym any) (!io !net !exec !try)
     (let* ((_sd (rt-rpc sess "SHUTDOWN"))
+           (shm-h (rtsession-shm-handle sess))
+           (_sh (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
            (_cl (xa-try (lambda () (unix-close (rtsession-sock sess)))))
            (wt (xa-try (lambda () (proc-wait (rtsession-proc sess))))))
       (if (eq (at wt 0) 'ok)
@@ -703,6 +757,44 @@
                   (cons 'err (cat "blob write-file failed: " (str (at wr 1)))))
                 (cons 'ok blob-id))))))))
 
+  ;; Maps a V1 dtype name string to its binary SHM RtDtype code, or -1 if unknown.
+  (def- shm-dtype-code ((dt-s str)) -> i64
+    (cond
+      ((equal dt-s "f32") 0)
+      ((equal dt-s "f64") 1)
+      ((equal dt-s "i32") 2)
+      ((equal dt-s "u32") 3)
+      ((equal dt-s "i64") 4)
+      ((equal dt-s "u64") 5)
+      ((equal dt-s "bool") 6)
+      ((equal dt-s "f16") 7)
+      ((equal dt-s "bf16") 8)
+      ((equal dt-s "u8") 9)
+      (t -1)))
+
+  ;; Encodes a non-negative fixnum as an 8-byte little-endian unsigned integer string.
+  (def- shm-encode-u64-le ((n i64)) -> str
+    (let ((u (num/u64-from-fixnum n)))
+      (cat (bytes-u32 (car u)) (bytes-u32 (cdr u)))))
+
+  ;; Uploads raw bytes via binary zero-copy SHM framing (0x01 header), returning (ok . handle) or (err . msg).
+  (def- rt-upload-bytes-shm ((shm-h i64) (dt-code i64) (numel i64) (raw-str str)) -> (pair sym any) (!net !try)
+    (let* ((hdr (cat (bytes-byte 1) (bytes-byte dt-code) (bytes-byte 0) (bytes-byte 0)
+                     (shm-encode-u64-le numel)))
+           (req (if (fx= (len raw-str) 0) hdr (cat hdr raw-str)))
+           (rr (xa-try (lambda () (shm-ring-call shm-h req 30000)))))
+      (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
+        (cons 'err (cat "rt-upload-bytes: shm call failed: "
+                        (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
+        (let ((resp (s/rstrip-nl (at rr 1))))
+          (cond
+            ((s/starts-with resp "OK ")
+             (parse-i64-res (sub resp 3 (len resp)) "rt-upload-bytes"))
+            ((s/starts-with resp "ERR ")
+             (cons 'err resp))
+            (t
+             (cons 'err (cat "rt-upload-bytes: unexpected shm response: " resp))))))))
+
   ;; Uploads raw bytes (str or u8-vec) as a typed buffer of numel elements, returning (ok . handle).
   (def rt-upload-bytes ((sess RtSession) (dtype any) (numel i64) (raw any)) -> (pair sym any) (!io !fs !net !try)
     (let ((raw-str (cond
@@ -711,27 +803,37 @@
                      (t nil))))
       (if (null raw-str)
         (cons 'err "rt-upload-bytes: expected str or u8-vec")
-        (let ((rlen (len raw-str)))
-          (if (fx<= rlen 256)
-            (let* ((dt-s (sym-or-str dtype))
-                   (cmd (if (fx= rlen 0)
+        (let* ((rlen (len raw-str))
+               (dt-s (sym-or-str dtype))
+               (shm-h (rtsession-shm-handle sess))
+               (shm-cap (rtsession-shm-cap sess))
+               (dt-code (if (fx> shm-h 0) (shm-dtype-code dt-s) -1)))
+          (cond
+            ((and (fx> shm-h 0)
+                  (fx>= dt-code 0)
+                  (fx>= numel 0)
+                  (fx<= (fx+ 12 rlen) (fx- shm-cap 64)))
+             (rt-upload-bytes-shm shm-h dt-code numel raw-str))
+            ((fx<= rlen 256)
+             (let ((cmd (if (fx= rlen 0)
                           (cat "UPLOAD_INLINE " dt-s " " (str numel))
                           (cat "UPLOAD_INLINE " dt-s " " (str numel) " " (s/bytes-to-hex raw-str)))))
-              (rt-rpc-i64 sess cmd "rt-upload-bytes"))
-            (let ((rb (alloc-and-write-blob sess raw-str)))
-              (if (eq (car rb) 'err)
-                rb
-                (let* ((blob-id (cdr rb))
-                       (ru (rt-rpc-i64 sess
-                                       (cat "UPLOAD " blob-id " " (sym-or-str dtype) " " (str numel))
-                                       "rt-upload-bytes")))
-                  (if (eq (car ru) 'err)
-                    (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                      ru)
-                    ru)))))))))
+               (rt-rpc-i64 sess cmd "rt-upload-bytes")))
+            (t
+             (let ((rb (alloc-and-write-blob sess raw-str)))
+               (if (eq (car rb) 'err)
+                 rb
+                 (let* ((blob-id (cdr rb))
+                        (ru (rt-rpc-i64 sess
+                                        (cat "UPLOAD " blob-id " " dt-s " " (str numel))
+                                        "rt-upload-bytes")))
+                   (if (eq (car ru) 'err)
+                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                       ru)
+                     ru))))))))))
 
-  ;; Downloads a buffer handle to a binary-safe byte string via DOWNLOAD_INLINE (inline hex or blob mmap).
-  (def rt-download-bytes ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+  ;; Downloads a buffer handle via DOWNLOAD_INLINE (inline hex or blob mmap fallback).
+  (def- rt-download-bytes-rpc ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
     (let ((rd (rt-rpc-checked sess (cat "DOWNLOAD_INLINE " (str h)))))
       (if (eq (car rd) 'err)
         rd
@@ -780,6 +882,35 @@
                                                  (str nbytes) " got " (str (len data))))
                                  (cons 'ok data))))))))))))
             (t (cons 'err (cat "rt-download-bytes: malformed DOWNLOAD_INLINE payload: " payload))))))))
+
+  ;; Downloads a buffer handle to a binary-safe byte string via SHM binary fast path or DOWNLOAD_INLINE fallback.
+  (def rt-download-bytes ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((shm-h (rtsession-shm-handle sess)))
+      (if (and (fx> shm-h 0) (fx>= h 0))
+        (let* ((req (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (shm-encode-u64-le h)))
+               (rr (xa-try (lambda () (shm-ring-call shm-h req 30000)))))
+          (if (or (not (eq (at rr 0) 'ok)) (null (at rr 1)) (not (stringp (at rr 1))))
+            (cons 'err (cat "rt-download-bytes: shm call failed: "
+                            (if (eq (at rr 0) 'ok) "timeout/closed" (str (at rr 1)))))
+            (let* ((resp (at rr 1))
+                   (rlen (len resp)))
+              (cond
+                ((and (fx>= rlen 12) (fx= (byte resp 0) 0))
+                 (let* ((lo (bytes-u32-at resp 4))
+                        (hi (bytes-u32-at resp 8))
+                        (opt (num/u64-to-fixnum-opt (cons lo hi))))
+                   (if (or (null opt) (not (fx= rlen (fx+ 12 (cdr opt)))))
+                     (cons 'err "rt-download-bytes: malformed shm binary payload")
+                     (cons 'ok (if (fx= (cdr opt) 0) "" (sub resp 12 rlen))))))
+                ((and (fx>= rlen 1) (fx= (byte resp 0) 255))
+                 (let ((emsg (sub resp 1 rlen)))
+                   (if (s/starts-with emsg "ERR_TOO_LARGE")
+                     (rt-download-bytes-rpc sess h)
+                     (cons 'err emsg))))
+                (t
+                 (cons 'err "rt-download-bytes: malformed shm binary response"))))))
+        (rt-download-bytes-rpc sess h))))
 
   ;; Uploads an f32-vec, f64-vec, or numeric list as little-endian IEEE f16 or bf16 buffer.
   (def- rt-upload-half ((sess RtSession) (vals any) (dt str) (is-bf16 bool)) -> (pair sym any) (!io !fs !net !try)

@@ -5,6 +5,7 @@
 #include "rt_dist.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
+#include "rt_shm.h"
 
 /* Forward decl for 64-bit async stream fill */
 static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
@@ -437,6 +438,7 @@ static bool rt_create_session_dir(RtState *st, char *errbuf, size_t errsz) {
 static void rt_plans_free_all(RtState *st);
 
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
+    rt_shm_cleanup(st);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
     rt_plans_free_all(st);
@@ -478,13 +480,26 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
  * request (pool-drain allocation, pool-full frees, checked launches), so no
  * response sent after that point may claim success or a recoverable
  * ERR_OOM/ERR_CUDA: the client must stop reusing the session. */
-static const RtState *g_wire_st = NULL;
+static RtState *g_wire_st = NULL;
 
 static bool rt_wire_poisoned(void) {
     return g_wire_st && g_wire_st->poisoned;
 }
 
 static bool send_all(int fd, const char *buf, size_t len) {
+    if (g_wire_st && g_wire_st->shm_resp_capture) {
+        if (g_wire_st->shm_resp_overflow) return false;
+        if (len > (size_t)g_wire_st->shm_resp_cap - g_wire_st->shm_resp_pos) {
+            g_wire_st->shm_resp_overflow = true;
+            return false;
+        }
+        if (len > 0) {
+            unsigned char *dst = (unsigned char *)g_wire_st->shm_base + g_wire_st->shm_resp_off;
+            memcpy(dst + g_wire_st->shm_resp_pos, buf, len);
+            g_wire_st->shm_resp_pos += len;
+        }
+        return true;
+    }
     size_t off = 0;
     while (off < len) {
         ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
@@ -2150,6 +2165,52 @@ static bool handle_line(RtState *st, int fd, char *line) {
     if (strcmp(verb, "SHUTDOWN") == 0) {
         send_ok_raw(fd, req_id, "BYE");
         return false;
+    }
+    if (strcmp(verb, "SHM_INIT") == 0) {
+        if (st->shm_active) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SHM_INIT cannot be called while SHM is active");
+            return true;
+        }
+        uint64_t cap = RT_SHM_DEFAULT_CAP;
+        if (ntoks == 4) {
+            if (!rt_parse_u64(toks[3], &cap)) {
+                send_err(fd, req_id, 0, "ERR_PARSE", "SHM_INIT cap_bytes must be an integer");
+                return true;
+            }
+        } else if (ntoks != 3) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SHM_INIT expects optional cap_bytes");
+            return true;
+        }
+        char errbuf[256] = {0};
+        if (!rt_shm_init(st, cap, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, "ERR_IO", errbuf);
+            return true;
+        }
+        char payload[PATH_MAX + 64];
+        snprintf(payload, sizeof(payload), "SHM %s %zu", st->shm_path, st->shm_size);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "SHM_ENTER") == 0) {
+        if (ntoks != 3) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "SHM_ENTER takes no args");
+            return true;
+        }
+        if (st->shm_base == NULL || st->shm_active) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SHM ring not initialized or already active");
+            return true;
+        }
+        send_ok(fd, req_id, "SHM_READY");
+        return rt_shm_serve_loop(st, fd, &g_stop, handle_line);
+    }
+    if (strcmp(verb, "SHM_DETACH") == 0) {
+        if (!st->shm_active) {
+            send_err(fd, req_id, 0, "ERR_INVALID_ARG", "SHM_DETACH requires active SHM session");
+            return true;
+        }
+        st->shm_detach_requested = true;
+        send_ok(fd, req_id, "SHM_DETACHED");
+        return true;
     }
     if (strcmp(verb, "BLOB_ALLOC") == 0) {
         uint64_t nbytes = 0;
