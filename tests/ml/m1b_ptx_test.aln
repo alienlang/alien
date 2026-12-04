@@ -989,7 +989,7 @@
 (def test-parity-f64-ops ()
   (let* ((k (parse-and-verify "f64-ops"
               '(def-kernel test-f64-ops
-                 ((a f64) (b f64) (c f64) (nanv f64) (out (slice f64 global mut)))
+                 ((a f64) (b f64) (c f64) (nanv f64) (nz f64) (pz f64) (out (slice f64 global mut)))
                  (:block (1 1 1))
                  (put! out (cast i64 0) (+ a b))
                  (put! out (cast i64 1) (- a b))
@@ -1002,7 +1002,11 @@
                  (put! out (cast i64 8) (min nanv a))
                  (put! out (cast i64 9) (min a nanv))
                  (put! out (cast i64 10) (max nanv a))
-                 (put! out (cast i64 11) (max a nanv)))))
+                 (put! out (cast i64 11) (max a nanv))
+                 (put! out (cast i64 12) (min nz pz))
+                 (put! out (cast i64 13) (min pz nz))
+                 (put! out (cast i64 14) (max nz pz))
+                 (put! out (cast i64 15) (max pz nz)))))
          (spec (emit-pair-spec "f64-ops" k))
          (p (cadr spec))
          (out-b (run-parity-f64 "f64-ops" k p (list 1 1 1)
@@ -1010,7 +1014,9 @@
                         (sim/sim-arg-scalar 'f64 2.0)
                         (sim/sim-arg-scalar 'f64 1.5)
                         (sim/sim-arg-scalar 'f64 (num/f64-nan))
-                        (sim/sim-arg-slice 'f64 (buf-f64-make 12 0.0)))
+                        (sim/sim-arg-scalar 'f64 (num/f64-neg-zero))
+                        (sim/sim-arg-scalar 'f64 0.0)
+                        (sim/sim-arg-slice 'f64 (buf-f64-make 16 0.0)))
                   "out" 0 10000)))
     (assert-true "f64 add" (f64= (buf-f64-ref out-b 0) 6.0))
     (assert-true "f64 sub" (f64= (buf-f64-ref out-b 1) 2.0))
@@ -1024,6 +1030,10 @@
     (assert-true "f64 min(a, nan) is NaN" (num/f64-nan-p (buf-f64-ref out-b 9)))
     (assert-true "f64 max(nan, a) is NaN" (num/f64-nan-p (buf-f64-ref out-b 10)))
     (assert-true "f64 max(a, nan) is NaN" (num/f64-nan-p (buf-f64-ref out-b 11)))
+    (assert-true "f64 min(-0, +0) is -0" (num/f64-neg-zero-p (buf-f64-ref out-b 12)))
+    (assert-true "f64 min(+0, -0) is -0" (num/f64-neg-zero-p (buf-f64-ref out-b 13)))
+    (assert-true "f64 max(-0, +0) is +0" (not (num/f64-neg-zero-p (buf-f64-ref out-b 14))))
+    (assert-true "f64 max(+0, -0) is +0" (not (num/f64-neg-zero-p (buf-f64-ref out-b 15))))
     (list spec)))
 
 ;; Verify bool slice loads/stores parity (ptx_interp == simt_sim) and emit specs for ptxas.

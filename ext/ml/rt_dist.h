@@ -16,33 +16,6 @@
  * Minimal Dynamic NCCL ABI (zero NCCL SDK header dependency)
  * ------------------------------------------------------------------------- */
 
-typedef int ncclResult_t;
-typedef void *ncclComm_t;
-typedef struct { char internal[128]; } ncclUniqueId;
-
-typedef enum {
-    ncclInt8 = 0,
-    ncclUint8 = 1,
-    ncclInt32 = 2,
-    ncclUint32 = 3,
-    ncclInt64 = 4,
-    ncclUint64 = 5,
-    ncclFloat16 = 6,
-    ncclFloat32 = 7,
-    ncclFloat64 = 8,
-    ncclBfloat16 = 9
-} ncclDataType_t;
-
-typedef enum {
-    ncclSum = 0,
-    ncclProd = 1,
-    ncclMax = 2,
-    ncclMin = 3,
-    ncclAvg = 4
-} ncclRedOp_t;
-
-#define ncclSuccess 0
-
 typedef struct {
     void *dl_handle;
     bool loaded;

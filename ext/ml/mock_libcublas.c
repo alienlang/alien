@@ -7,45 +7,13 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef int cublasStatus_t;
-typedef struct MockCublasHandle *cublasHandle_t;
-typedef void *CUstream;
+#include "rt_device_abi.h"
 
-typedef enum {
-    CUBLAS_OP_N = 0,
-    CUBLAS_OP_T = 1,
-    CUBLAS_OP_C = 2
-} cublasOperation_t;
-
-typedef enum {
-    CUBLAS_DEFAULT_MATH = 0,
-    CUBLAS_PEDANTIC_MATH = 2
-} cublasMath_t;
-
-typedef enum {
-    CUDA_R_32F = 0,
-    CUDA_R_64F = 1,
-    CUDA_R_16F = 2,
-    CUDA_R_16BF = 14
-} cudaDataType_t;
-
-typedef enum {
-    CUBLAS_COMPUTE_32F = 68,
-    CUBLAS_COMPUTE_32F_PEDANTIC = 69,
-    CUBLAS_COMPUTE_64F = 70
-} cublasComputeType_t;
-
-typedef enum {
-    CUBLAS_GEMM_DEFAULT = -1,
-    CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
-} cublasGemmAlgo_t;
-
-#define CUBLAS_STATUS_SUCCESS 0
 #define CUBLAS_STATUS_NOT_INITIALIZED 1
 #define CUBLAS_STATUS_ALLOC_FAILED 3
 #define CUBLAS_STATUS_INVALID_VALUE 7
 
-struct MockCublasHandle {
+struct cublasContext {
     CUstream stream;
 };
 
@@ -167,7 +135,7 @@ cublasStatus_t cublasCreate_v2(cublasHandle_t *handle) {
     if (!handle) {
         return CUBLAS_STATUS_INVALID_VALUE;
     }
-    struct MockCublasHandle *h = (struct MockCublasHandle *)calloc(1, sizeof(*h));
+    struct cublasContext *h = (struct cublasContext *)calloc(1, sizeof(*h));
     if (!h) {
         return CUBLAS_STATUS_ALLOC_FAILED;
     }

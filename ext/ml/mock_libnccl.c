@@ -7,14 +7,10 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef int ncclResult_t;
-typedef void *ncclComm_t;
-typedef struct { char internal[128]; } ncclUniqueId;
-typedef int ncclDataType_t;
-typedef int ncclRedOp_t;
-typedef void *cudaStream_t;
+#include "rt_device_abi.h"
 
-#define ncclSuccess 0
+typedef CUstream cudaStream_t;
+
 #define ncclInvalidArgument 4
 
 static size_t mock_dtype_size(ncclDataType_t dt) {
@@ -161,7 +157,7 @@ static void mock_log(const char *msg) {
     close(fd);
 }
 
-typedef struct {
+typedef struct ncclComm {
     int nranks;
     int rank;
 } MockComm;

@@ -96,6 +96,17 @@
         (if (null b) y (ops/t-add y b)))
       (ops/t-linear x w b)))
 
+  ;; Uses HuggingFace GPT-2's tanh-based gelu_new rather than exact erf-based GELU.
+  (def- gpt2-gelu-new ((x ten/Tensor)) -> ten/Tensor
+    (let* ((dt (ten/tensor-dtype x))
+           (half (ten/tensor-full nil dt 0.5))
+           (one (ten/tensor-full nil dt 1.0))
+           (cubic (ten/tensor-full nil dt 0.044715))
+           (sqrt-two-over-pi (ten/tensor-full nil dt 0.7978845608028654))
+           (x3 (ops/t-mul (ops/t-mul x x) x))
+           (u (ops/t-mul sqrt-two-over-pi (ops/t-add x (ops/t-mul cubic x3)))))
+      (ops/t-mul (ops/t-mul half x) (ops/t-add one (ops/t-tanh u)))))
+
   ;; Normalizes token-ids (rank-2 Tensor, rank-1 Tensor, or list of i64) into a rank-2 (B, T) Tensor.
   (def- normalize-token-ids ((token-ids any)) -> ten/Tensor
     (cond
@@ -415,7 +426,7 @@
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layernorm x1 ln2-w ln2-b eps))
-           (fc (ops/t-gelu (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
+           (fc (gpt2-gelu-new (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
            (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
       (cons x2 (cons kh vh))))
 
@@ -526,7 +537,7 @@
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b 1 d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layernorm x1 ln2-w ln2-b eps))
-           (fc (ops/t-gelu (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
+           (fc (gpt2-gelu-new (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
            (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
       (cons x2 (cons k-full v-full))))
 
@@ -541,6 +552,18 @@
       (let* ((res (gpt2-block-decode-step cfg params li x (car past-layers))))
         (gpt2-blocks-decode-loop cfg params (fx+ li 1) n-layer (car res)
                                  (cdr past-layers) (cons (cdr res) new-kv-rev)))))
+
+  ;; Rejects mismatched K/V shapes before cache metadata is used for a positional embedding.
+  (def- validate-kvcache-layers ((layers (list (pair ten/Tensor ten/Tensor)))
+                                (shape (list i64))) -> bool
+    (if (null layers)
+      t
+      (let ((kv (car layers)))
+        (if (and (equal (ten/tensor-shape (car kv)) shape)
+                 (equal (ten/tensor-shape (cdr kv)) shape)
+                 (eq (ten/tensor-dtype (car kv)) (ten/tensor-dtype (cdr kv))))
+          (validate-kvcache-layers (cdr layers) shape)
+          (error "gpt2-decode-step: KV layer shape or dtype does not match the cache")))))
 
   ;; Runs one KV-cached decode step for next-token-id, returning (next-logits . new-kv-cache).
   (def gpt2-decode-step ((cfg Gpt2Config) (params (map str ten/Tensor))
@@ -559,7 +582,10 @@
         ((or (fx< past-len 0) (fx>= past-len (gpt2config-n-positions cfg)))
          (error "gpt2-decode-step: kv-cache seq-len out of range for n-positions"))
         (t
-         (let* ((step-ids (normalize-step-token next-token-id batch-size))
+         (let* ((nh (gpt2config-n-head cfg))
+                (dh (fx/ (gpt2config-n-embd cfg) nh))
+                (_kv (validate-kvcache-layers layers (list batch-size nh past-len dh)))
+                (step-ids (normalize-step-token next-token-id batch-size))
                 (wte (param-get params "transformer.wte.weight"))
                 (wpe (param-get params "transformer.wpe.weight"))
                 (ln-f-w (param-get params "transformer.ln_f.weight"))
