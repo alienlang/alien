@@ -97,11 +97,11 @@ Use pure fork-join constructs for CPU-bound work with deterministic results and,
       (list f35 f36 sum-sq mapped (force fut)))))
 ```
 
-Save as `pure_par.aln`, then run with `--caps none` on both runtimes:
+Save as `pure_par.aln`. The stock command uses `--caps none` to check the pure example. The ACR command runs the same program on the green-actor scheduler and omits `--caps none`, which [ACR does not accept](ACR.md#4-cli-flags-and-runtime-configuration-knobs).
 
 ```bash
 build/alien --file pure_par.aln --caps none --run main
-build/alien --acr -O2 --acr-workers 4 --file pure_par.aln --caps none --run main
+build/alien --acr -O2 --acr-workers 4 --no-actor-fastpath --file pure_par.aln --run main
 # => (9227465 14930352 204 #(11 12 13 14) 832040)
 ```
 
@@ -595,8 +595,8 @@ build/alien --acr --target aarch64-linux -O2 --lib-dir lib \
   --file tcp_echo.aln --out-elf build/tcp_echo_arm64
 
 # Run the full ACR test gates and benchmarks
-make test-acr      # x86-64 strict test suite (92 checks)
-make test-acr-a64  # AArch64 QEMU test suite (22 checks)
+make test-acr      # x86-64 strict test suite (119 checks)
+make test-acr-a64  # AArch64 QEMU test suite (29 checks)
 make bench-acr     # head-to-head ACR vs stock benchmark suite
 ```
 
@@ -639,8 +639,8 @@ These historical measurements were reported in `a0fb6f3` (Linux x86-64, `-O2`). 
 - **Work stealing (`t09_work_stealing`)**: Exercises CPU-bound workloads on 4 workers on both x86-64 and AArch64 QEMU.
 - **Single-thread `epoll` reactor (`t13_tcp_epoll_reactor`)**: 64 simultaneous IPv4 TCP clients + 16 concurrent Unix domain socket clients + concurrent CPU ticker + 20 dirty file reads + accept/read timeouts **PASS** on both x86-64 (`W=1`/`W=4`, `-O1`/`-O2`) and AArch64 QEMU (`W=2`, `-O1`).
 - **Verification gates**:
-  - x86-64 `tests/acr/run-acr-tests.aln --strict`: **111/111 passed, 0 failures, 0 skips** (including `t20_acr_dist_nodes`, `t21_acr_tls_https` with OpenSSL 3.x interop, and `t22_acr_wave_t7_types` `--strict-types`).
-  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **27/27 passed, 0 failures** under QEMU.
+  - x86-64 `tests/acr/run-acr-tests.aln --strict`: **119/119 passed, 0 failures, 0 skips** (including `t20_acr_dist_nodes`, `t21_acr_tls_https` with OpenSSL 3.x interop, `t22_acr_wave_t7_types` `--strict-types`, `t21_tc_lifetime_stress`, and `t25_reactor_dio_handoff`).
+  - AArch64 `tests/acr/run-acr-a64-tests.aln`: **29/29 passed, 0 failures** under QEMU.
 
 ---
 

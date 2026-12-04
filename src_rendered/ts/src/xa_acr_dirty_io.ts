@@ -3312,7 +3312,10 @@ function xaAcrDioPoolRoutines(): unknown {
               sym("let"),
               [[sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 8n]]],
               [sym("call-void"), "rt_acr_dio_exec_job", sym("job")],
-              [sym("call-void"), "rt_acr_wake_from_io", sym("act")]
+              [sym("xadd"), sym("i64"), [sym("i64->ptr"), sym("act")], 208n, 1n],
+              [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("job")], 120n, 1n],
+              [sym("call-void"), "rt_acr_wake_from_io", sym("act")],
+              [sym("call-void"), "rt_acr_desc_release", sym("act")]
             ]
           ]
         ]
@@ -3468,6 +3471,7 @@ function xaAcrDioPoolRoutines(): unknown {
       [sym("call-void"), "rt_acr_dio_ensure"],
       [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 0n, 0n],
       [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 8n, sym("act")],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 120n, 0n],
       [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n, 0n],
       [
         sym("let"),
@@ -3500,7 +3504,11 @@ function xaAcrDioPoolRoutines(): unknown {
         [sym("call-void"), "rt_spin_unlock", sym("qlk")],
         [sym("sys-void"), sym("futex"), sym("qft"), 129n, 1n, 0n, 0n, 0n]
       ],
-      [sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+      [
+        sym("while"),
+        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120n], 0n],
+        [sym("call-void"), "rt_acr_park_wait_io", sym("act")]
+      ]
     ]
   ];
 }

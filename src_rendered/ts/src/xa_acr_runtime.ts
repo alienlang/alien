@@ -2101,7 +2101,7 @@ function xaAcrRtSchedRoutines(): unknown {
       [sym("attrs"), sym("noguard")],
       [
         sym("while"),
-        [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n], 0n],
+        [sym("=="), [sym("xchg"), sym("i64"), [sym("i64->ptr"), sym("act")], 216n, 0n], 0n],
         [
           sym("if"),
           [sym("<"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 8n], 0n],
@@ -4313,11 +4313,7 @@ function xaAcrRtAbiRoutines(): unknown {
             [
               sym("if"),
               [sym("!="), sym("dst_node"), sym("my_node")],
-              [
-                sym("progn"),
-                [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_net_err"]],
-                [sym("ret"), [null]]
-              ]
+              [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
             ],
             [
               sym("let*"),

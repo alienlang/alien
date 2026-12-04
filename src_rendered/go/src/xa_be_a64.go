@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 804 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 817 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4277,8 +4277,317 @@ func xaBeA64PeepCsigKill(d any, cmpSig any) any {
 	}
 }
 
-// Single-pass O(n) local peephole optimizer core with unpacked label maps and `[x28+224]` clear tracking.
-func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any, hasJtblP any, copyM any, andM any, slotM any, qslotM any, extM any, cmpSig any, mvclrP any, acc any) any {
+// Sets (when `derived-p`) or clears GPR `d` in the mask `fpd` (x29, x30, SP and XZR are never tracked).
+func xaBeA64PeepFpdSet(d any, derivedP any, fpd any) any {
+	bit := xaBeA64PeepGbit(d)
+	if alTruthy(derivedP) {
+		return (fpd | bit)
+	} else {
+		return (fpd ^ (fpd & bit))
+	}
+}
+
+// True when GPR operand `r` is x29 itself or may hold an x29-derived frame address per `fpd`.
+func xaBeA64PeepFpdSrcP(r any, fpd any) any {
+	return ((r == 29) || (!((fpd & xaBeA64PeepGbit(r)) == 0)))
+}
+
+// True when the single-source ALU result of `ins` may be a frame address: its source is derived, or it is x29 and
+// the result is not provably `x29 + k` with `k < ssm` (an `l.alloca` buffer, outside the forwarded slot range).
+func xaBeA64PeepFpdAlu1P(ins any, op any, fpd any, ssm any) any {
+	s := nth(2, ins)
+	if (!(s == 29)) {
+		return (!((fpd & xaBeA64PeepGbit(s)) == 0))
+	} else if alEq(op, alSym("mov-rr")) {
+		return (0 >= ssm)
+	} else if (alEq(op, alSym("add-i")) || alEq(op, alSym("adds-i"))) {
+		return (nth(3, ins) >= ssm)
+	} else if (alEq(op, alSym("sub-i")) || alEq(op, alSym("subs-i"))) {
+		return (alWrap((0 - nth(3, ins))) >= ssm)
+	} else if (alEq(op, alSym("add-i12")) || alEq(op, alSym("adds-i12"))) {
+		return (alWrap((nth(3, ins) * 4096)) >= ssm)
+	} else if (alEq(op, alSym("sub-i12")) || alEq(op, alSym("subs-i12"))) {
+		return (alWrap((0 - alWrap((nth(3, ins) * 4096)))) >= ssm)
+	} else {
+		return true
+	}
+}
+
+// Mask entering label `l` per tracker env `(vec in-m gbr gcall addr-m entry esc)`: direct-branch sources, `br` sources
+// at non-entry non-local or address-taken labels, and call sources (catch-handler entries) at address-taken labels.
+func xaBeA64PeepFpdLblIn(env any, l any) any {
+	in0 := alGet(alVecRef(env, 0), l)
+	in := func() any { if (in0 == nil) { return 0 }; return in0 }()
+	addrP := alHas(alVecRef(env, 3), l)
+	in1 := func() any { if (alTruthy(addrP) || ((!alTruthy(xaBeA64PeepLocalLblP(l))) && (!(alEqual(l, alVecRef(env, 4)))))) { return (in | alVecRef(env, 1)) }; return in }()
+	if alTruthy(addrP) {
+		return (in1 | alVecRef(env, 2))
+	} else {
+		return in1
+	}
+}
+
+// Advances `fpd` over one IR instruction: results computed from x29 or a derived register become derived, loads clear
+// theirs (unless `env` escaped), labels merge their entry mask, transfers end fallthrough, calls clobber x0..x17.
+func xaBeA64PeepFpdStep(ins any, fpd any, env any, ssm any) any {
+	op := alHead(ins)
+	esc := alVecRef(env, 5)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("lbl"):
+		if alTruthy(esc) {
+			return 536870911
+		} else {
+			return (fpd | xaBeA64PeepFpdLblIn(env, nth(1, ins)))
+		}
+	case alSym("b"), alSym("b-far"), alSym("br"), alSym("ret"), alSym("brk"):
+		return 0
+	case alSym("mov-rr"), alSym("mvn-r"), alSym("neg-r"), alSym("clz"), alSym("rbit"), alSym("rev"), alSym("rev32"), alSym("ror-i32"), alSym("add-i"), alSym("sub-i"), alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("and-bm"), alSym("and-bm0"), alSym("orr-bm"), alSym("orr-bm0"), alSym("eor-bm"), alSym("eor-bm0"), alSym("ubfm"), alSym("sbfm"):
+		return xaBeA64PeepFpdSet(nth(1, ins), xaBeA64PeepFpdAlu1P(ins, op, fpd, ssm), fpd)
+	case alSym("movk"):
+		return xaBeA64PeepFpdSet(nth(1, ins), xaBeA64PeepFpdSrcP(nth(1, ins), fpd), fpd)
+	case alSym("add-r"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-ext"), alSym("sub-ext"), alSym("add-r-lsl"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"), alSym("and-r"), alSym("bic-r"), alSym("orr-r"), alSym("eor-r"), alSym("orn-r"), alSym("and-r-lsl"), alSym("and-r-lsr"), alSym("and-r-asr"), alSym("orr-r-lsl"), alSym("orr-r-lsr"), alSym("orr-r-asr"), alSym("eor-r-lsl"), alSym("eor-r-lsr"), alSym("eor-r-asr"), alSym("mul"), alSym("smulh"), alSym("umulh"), alSym("sdiv"), alSym("udiv"), alSym("lslv"), alSym("lsrv"), alSym("asrv"), alSym("rorv"), alSym("rorv32"), alSym("csel"), alSym("csinc"), alSym("csinv"), alSym("csneg"):
+		return xaBeA64PeepFpdSet(
+			nth(1, ins),
+			alOr(
+				xaBeA64PeepFpdSrcP(nth(2, ins), fpd),
+				func() any {
+					return xaBeA64PeepFpdSrcP(nth(3, ins), fpd)
+				},
+			),
+			fpd,
+		)
+	case alSym("madd"), alSym("msub"):
+		return xaBeA64PeepFpdSet(
+			nth(1, ins),
+			alOr(
+				xaBeA64PeepFpdSrcP(nth(2, ins), fpd),
+				func() any {
+					return alOr(
+						xaBeA64PeepFpdSrcP(nth(3, ins), fpd),
+						func() any {
+							return xaBeA64PeepFpdSrcP(nth(4, ins), fpd)
+						},
+					)
+				},
+			),
+			fpd,
+		)
+	case alSym("movz"), alSym("movn"), alSym("adr-lbl"), alSym("adr-lbl-add"), alSym("cset"), alSym("mrs-cntvct"), alSym("mrs-tpidr"), alSym("mrs-ctr-el0"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+		return xaBeA64PeepFpdSet(nth(1, ins), nil, fpd)
+	case alSym("adr-str-x"):
+		return xaBeA64PeepFpdSet(nth(2, ins), nil, fpd)
+	case alSym("ldr-x"), alSym("ldur-x"), alSym("ldr-w"), alSym("ldur-w"), alSym("ldrsw-x"), alSym("ldursw-x"), alSym("ldr-h"), alSym("ldur-h"), alSym("ldrsh-x"), alSym("ldursh-x"), alSym("ldr-b"), alSym("ldur-b"), alSym("ldrsb-x"), alSym("ldursb-x"), alSym("ldar-x"), alSym("ldar-w"), alSym("ldar-h"), alSym("ldar-b"), alSym("ldaxr-x"), alSym("ldaxr-w"), alSym("ldaxr-h"), alSym("ldaxr-b"), alSym("ldr-rx"), alSym("ldr-rw"), alSym("ldrsw-rx"), alSym("ldr-rh"), alSym("ldrsh-rx"), alSym("ldr-rb"), alSym("ldrsb-rx"), alSym("adr-ldr-x"), alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
+		return xaBeA64PeepFpdSet(nth(1, ins), esc, fpd)
+	case alSym("ldp-off"), alSym("ldp-post"):
+		return xaBeA64PeepFpdSet(nth(2, ins), esc, xaBeA64PeepFpdSet(nth(1, ins), esc, fpd))
+	case alSym("bl"), alSym("blr"):
+		if alTruthy(esc) {
+			return (fpd | 262143)
+		} else {
+			return (fpd ^ (fpd & 262143))
+		}
+	case alSym("svc"):
+		return xaBeA64PeepFpdSet(0, esc, fpd)
+	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"), alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"), alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"), alSym("nop"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("isb"), alSym("yield"), alSym("clrex"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("msr-tpidr"), alSym("cmp-r"), alSym("cmp-r-lsl"), alSym("cmp-r-lsr"), alSym("cmp-r-asr"), alSym("cmp-r-asr63"), alSym("cmp-i"), alSym("cmp-i12"), alSym("cmn-i"), alSym("cmn-i12"), alSym("cmp-sp"), alSym("tst-r"), alSym("tst-r-lsl"), alSym("tst-r-lsr"), alSym("tst-r-asr"), alSym("tst-bm"), alSym("tst-bm0"), alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fcmp-d"), alSym("fmov-dd"), alSym("fmov-dx"), alSym("scvtf-dx"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fcmp-s"), alSym("fmov-ss"), alSym("fmov-sx"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("ldr-d"), alSym("ldur-d"), alSym("ldr-s"), alSym("ldur-s"), alSym("ldr-q"), alSym("ldur-q"), alSym("ldr-rd"), alSym("ldr-rs"), alSym("ldr-rq"), alSym("ldp-d-off"), alSym("ldp-q-off"), alSym("cnt-8b"), alSym("addv-8b"), alSym("v-add"), alSym("v-mul"), alSym("v-mla"), alSym("v-cmeq"), alSym("v-fadd"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-orr"), alSym("v-mov"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-sxtl"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-addp-d"), alSym("v-faddp-d"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-dup-s"), alSym("v-dup-d"), alSym("v-movi0"), alSym("align8"), alSym("align16"), alSym("zeros"), alSym("bytes"), alSym("u64"), alSym("u64-lbl"), alSym("addr"):
+		return fpd
+	default:
+		return 536870911
+	}
+}
+
+// True when store `ins` addresses memory through a base or index register that may hold an x29-derived address.
+func xaBeA64PeepFpdStoreHitP(ins any, fpd any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("str-d"), alSym("stur-d"), alSym("str-s"), alSym("stur-s"), alSym("str-q"), alSym("stur-q"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"):
+		return (!((fpd & xaBeA64PeepGbit(nth(2, ins))) == 0))
+	case alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"), alSym("str-rd"), alSym("str-rs"), alSym("str-rq"):
+		return (!((fpd & (xaBeA64PeepGbit(nth(2, ins)) | xaBeA64PeepGbit(nth(3, ins)))) == 0))
+	case alSym("stp-off"), alSym("stp-pre"), alSym("stp-d-off"), alSym("stp-q-off"), alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+		return (!((fpd & xaBeA64PeepGbit(nth(3, ins))) == 0))
+	default:
+		return nil
+	}
+}
+
+// True when storing data register `r` through base `b` may let a frame address escape: a derived register anywhere, or
+// x29 itself into this frame (via x29, SP or a derived base). The runtime alone reloads x29 kept in TC/catch records.
+func xaBeA64PeepFpdEscDataP(r any, b any, fpd any) any {
+	if (!((fpd & xaBeA64PeepGbit(r)) == 0)) {
+		return true
+	} else if (!(r == 29)) {
+		return nil
+	} else {
+		return ((b == 29) || (b == 31) || (!((fpd & xaBeA64PeepGbit(b)) == 0)))
+	}
+}
+
+// True when `ins` lets a frame address escape to memory, FP/SIMD or TPIDR where a later load could return it; the
+// `stp x29, x30, [sp]` frame-record save is exempt (it holds the caller's frame pointer).
+func xaBeA64PeepFpdEscapeP(ins any, fpd any) any {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case alSym("str-x"), alSym("stur-x"), alSym("str-w"), alSym("stur-w"), alSym("str-h"), alSym("stur-h"), alSym("str-b"), alSym("stur-b"), alSym("stlr-x"), alSym("stlr-w"), alSym("stlr-h"), alSym("stlr-b"), alSym("str-rx"), alSym("str-rw"), alSym("str-rh"), alSym("str-rb"):
+		return xaBeA64PeepFpdEscDataP(nth(1, ins), nth(2, ins), fpd)
+	case alSym("stlxr-x"), alSym("stlxr-w"), alSym("stlxr-h"), alSym("stlxr-b"):
+		return xaBeA64PeepFpdEscDataP(nth(2, ins), nth(3, ins), fpd)
+	case alSym("stp-off"), alSym("stp-pre"):
+		return alAnd(
+			(!((nth(1, ins) == 29) && (nth(2, ins) == 30) && (nth(3, ins) == 31))),
+			func() any {
+				return alOr(
+					xaBeA64PeepFpdEscDataP(nth(1, ins), nth(3, ins), fpd),
+					func() any {
+						return xaBeA64PeepFpdEscDataP(nth(2, ins), nth(3, ins), fpd)
+					},
+				)
+			},
+		)
+	case alSym("adr-str-x"), alSym("msr-tpidr"):
+		return xaBeA64PeepFpdSrcP(nth(1, ins), fpd)
+	case alSym("fmov-dx"), alSym("fmov-sx"), alSym("scvtf-dx"):
+		return xaBeA64PeepFpdSrcP(nth(2, ins), fpd)
+	case alSym("v-dup-gpr"):
+		return xaBeA64PeepFpdSrcP(nth(3, ins), fpd)
+	default:
+		return nil
+	}
+}
+
+// Collects the labels whose address is taken (`adr-lbl`, `adr-lbl-add`, `u64-lbl`, `addr`): indirect-entry points.
+func xaBeA64PeepFpdAddrLbls(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		ins := alHead(xs)
+		return xaBeA64PeepFpdAddrLbls(
+			alTail(xs),
+			func() any {
+				__xar_case_k := alHead(ins)
+				switch __xar_case_k {
+				case alSym("adr-lbl"), alSym("adr-lbl-add"):
+					return alPut(acc, nth(2, ins), true)
+				case alSym("u64-lbl"), alSym("addr"):
+					return alPut(acc, nth(1, ins), true)
+				default:
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Joins `fpd` into the entry mask of label `l` in `r` = `(vec in-m gbr gcall changed)`, flagging growth.
+func xaBeA64PeepFpdJoin(r any, l any, fpd any) any {
+	inM := alVecRef(r, 0)
+	old0 := alGet(inM, l)
+	old := func() any { if (old0 == nil) { return 0 }; return old0 }()
+	new_2 := (old | fpd)
+	if (new_2 == old) {
+		return r
+	} else {
+		return []any{alPut(inM, l, new_2), alVecRef(r, 1), alVecRef(r, 2), true}
+	}
+}
+
+// One linear pass of the tracker over `xs` under `env`: joins the mask at every branch into its target label (`br`
+// and calls into the indirect-entry masks); returns `(vec in-m gbr gcall changed)`, or nil when an address escapes.
+func xaBeA64PeepFpdScan(xs any, fpd any, env any, ssm any, r any) any {
+	if (xs == nil) {
+		return r
+	} else {
+		ins := alHead(xs)
+		if alTruthy(xaBeA64PeepFpdEscapeP(ins, fpd)) {
+			return nil
+		} else {
+			return xaBeA64PeepFpdScan(
+				alTail(xs),
+				xaBeA64PeepFpdStep(ins, fpd, env, ssm),
+				env,
+				ssm,
+				func() any {
+					if (fpd == 0) {
+						return r
+					} else {
+						__xar_case_k := alHead(ins)
+						switch __xar_case_k {
+						case alSym("b"), alSym("b-far"):
+							return xaBeA64PeepFpdJoin(r, nth(1, ins), fpd)
+						case alSym("bcond"), alSym("bcond-far"), alSym("cbz"), alSym("cbz-far"), alSym("cbnz"), alSym("cbnz-far"):
+							return xaBeA64PeepFpdJoin(r, nth(2, ins), fpd)
+						case alSym("tbz"), alSym("tbz-far"), alSym("tbnz"), alSym("tbnz-far"):
+							return xaBeA64PeepFpdJoin(r, nth(3, ins), fpd)
+						case alSym("br"):
+							if ((alVecRef(r, 1) | fpd) == alVecRef(r, 1)) {
+								return r
+							} else {
+								return []any{alVecRef(r, 0), (alVecRef(r, 1) | fpd), alVecRef(r, 2), true}
+							}
+						case alSym("bl"), alSym("blr"):
+							if ((alVecRef(r, 2) | fpd) == alVecRef(r, 2)) {
+								return r
+							} else {
+								return []any{alVecRef(r, 0), alVecRef(r, 1), (alVecRef(r, 2) | fpd), true}
+							}
+						default:
+							return r
+						}
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// Iterates the pre-scan until every label's entry mask is stable (masks only grow over 29 bits), returning the env
+// for `xa-be-a64-peep-run-loop`; an escape or the bound yields the escape env, where every register counts as derived.
+func xaBeA64PeepFpdFix(xs any, env any, ssm any, iters any) any {
+	r := xaBeA64PeepFpdScan(
+		xs,
+		0,
+		env,
+		ssm,
+		[]any{alVecRef(env, 0), alVecRef(env, 1), alVecRef(env, 2), nil},
+	)
+	if ((r == nil) || (alTruthy(alVecRef(r, 3)) && (iters <= 0))) {
+		return []any{map[any]any{}, 536870911, 536870911, alVecRef(env, 3), alVecRef(env, 4), true}
+	} else if (!(alTruthy(alVecRef(r, 3)))) {
+		return env
+	} else {
+		return xaBeA64PeepFpdFix(
+			xs,
+			[]any{alVecRef(r, 0), alVecRef(r, 1), alVecRef(r, 2), alVecRef(env, 3), alVecRef(env, 4), nil},
+			ssm,
+			alWrap((iters - 1)),
+		)
+	}
+}
+
+// Builds the frame-address tracker env for `xs` (nil when slot forwarding is off, `ssm >= 0`).
+func xaBeA64PeepFpdEnv(xs any, ssm any) any {
+	if (ssm >= 0) {
+		return nil
+	} else {
+		return xaBeA64PeepFpdFix(
+			xs,
+			[]any{
+				map[any]any{},
+				0,
+				0,
+				xaBeA64PeepFpdAddrLbls(xs, map[any]any{}),
+				func() any { if (pairp(xs) && alEq(alHead(alHead(xs)), alSym("lbl"))) { return nth(1, alHead(xs)) }; return nil }(),
+				nil,
+			},
+			ssm,
+			64,
+		)
+	}
+}
+
+// Single-pass O(n) local peephole optimizer core with unpacked label maps, `[x28+224]` clear tracking, and x29-derived
+// register tracking (`fpd` under `fpd-env`, nil when slot forwarding is off) so aliasing stores drop the slot caches.
+func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any, hasJtblP any, fpdEnv any, fpd any, copyM any, andM any, slotM0 any, qslotM0 any, extM any, cmpSig any, mvclrP any, acc any) any {
 	if (xs == nil) {
 		return reverse(acc)
 	} else {
@@ -4286,6 +4595,10 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 		ins := func() any { if (copyM == nil) { return ins0 }; return xaBeA64PeepCopyProp(ins0, copyM) }()
 		r1 := alTail(xs)
 		op := alHead(ins)
+		fpdHit := alAnd((!(fpd == 0)), func() any { return xaBeA64PeepFpdStoreHitP(ins, fpd) })
+		slotM := func() any { if alTruthy(fpdHit) { return nil }; return slotM0 }()
+		qslotM := func() any { if alTruthy(fpdHit) { return nil }; return qslotM0 }()
+		fpd1 := func() any { if (fpdEnv == nil) { return 0 }; return xaBeA64PeepFpdStep(ins, fpd, fpdEnv, safeSlotMin) }()
 		__xar_case_k := op
 		switch __xar_case_k {
 		case alSym("lbl"):
@@ -4299,6 +4612,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4316,6 +4631,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					nil,
 					nil,
 					nil,
@@ -4350,6 +4667,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4367,6 +4686,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4384,6 +4705,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4401,6 +4724,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4425,6 +4750,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4437,7 +4764,17 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 			} else if ((d < 31) && (s < 31)) {
 				cm1 := alCons(alCons(d, s), func() any { if (copyM == nil) { return nil }; return xaBeA64PeepAlDelCopy(d, copyM, nil) }())
 				am1 := func() any { if (andM == nil) { return nil }; return xaBeA64PeepAlDelAnd(d, andM, nil) }()
-				sm1 := func() any { if (slotM == nil) { return nil }; return xaBeA64PeepAlDelSlotReg(d, slotM, nil) }()
+				fpRef := (s == 29)
+				sm1 := func() any {
+					if alTruthy(fpRef) {
+						return nil
+					} else if (slotM == nil) {
+						return nil
+					} else {
+						return xaBeA64PeepAlDelSlotReg(d, slotM, nil)
+					}
+				}()
+				qsm1 := func() any { if alTruthy(fpRef) { return nil }; return qslotM }()
 				sext := func() any { if (extM == nil) { return nil }; return xaBeA64PeepAlGet(s, extM) }()
 				em0 := func() any { if (extM == nil) { return nil }; return xaBeA64PeepAlDelExt(d, extM, nil) }()
 				em1 := func() any { if (sext == nil) { return em0 }; return alCons(alCons(d, sext), em0) }()
@@ -4449,10 +4786,12 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					cm1,
 					am1,
 					sm1,
-					qslotM,
+					qsm1,
 					em1,
 					cs1,
 					mvclrP,
@@ -4466,6 +4805,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					nil,
 					nil,
 					nil,
@@ -4485,6 +4826,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4517,6 +4860,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						nil,
 						nil,
 						nil,
@@ -4534,6 +4879,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						nil,
 						nil,
 						nil,
@@ -4552,6 +4899,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					nil,
 					nil,
 					nil,
@@ -4573,6 +4922,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4595,6 +4946,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -4612,6 +4965,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -4630,6 +4985,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4670,6 +5027,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4687,6 +5046,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4704,6 +5065,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4734,6 +5097,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4751,6 +5116,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4768,6 +5135,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4787,6 +5156,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4804,6 +5175,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4823,6 +5196,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4840,6 +5215,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4860,6 +5237,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4877,6 +5256,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -4896,6 +5277,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -4913,6 +5296,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -4932,6 +5317,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 							ret1M,
 							safeSlotMin,
 							hasJtblP,
+							fpdEnv,
+							fpd1,
 							copyM,
 							andM,
 							slotM,
@@ -4955,6 +5342,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 								ret1M,
 								safeSlotMin,
 								hasJtblP,
+								fpdEnv,
+								fpd1,
 								copyM,
 								andM,
 								slotM,
@@ -4988,6 +5377,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 								ret1M,
 								safeSlotMin,
 								hasJtblP,
+								fpdEnv,
+								fpd1,
 								cm1,
 								am1,
 								sm1,
@@ -5018,6 +5409,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5040,6 +5433,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5057,6 +5452,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5072,6 +5469,7 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				(rn < 31) &&
 				pairp(r1) &&
 				alEq(alHead(alHead(r1)), alSym("and-bm")) &&
+				(nth(1, alHead(r1)) < 31) &&
 				alEqual(nth(2, alHead(r1)), d) &&
 				(nth(3, alHead(r1)) >= 1) &&
 				(nth(4, alHead(r1)) == alWrap((nth(3, alHead(r1)) - 1))) &&
@@ -5084,6 +5482,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5109,6 +5509,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5135,6 +5537,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5161,6 +5565,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5178,6 +5584,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5201,6 +5609,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					cm1,
 					am1,
 					sm1,
@@ -5225,6 +5635,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5248,6 +5660,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5265,6 +5679,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5286,6 +5702,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5310,6 +5728,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						cm1,
 						am1,
 						sm1,
@@ -5334,6 +5754,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					cm1,
 					am1,
 					sm1,
@@ -5351,6 +5773,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5372,6 +5796,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5389,6 +5815,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5412,6 +5840,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					cm1,
 					am1,
 					sm1,
@@ -5432,6 +5862,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5455,6 +5887,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 							ret1M,
 							safeSlotMin,
 							hasJtblP,
+							fpdEnv,
+							fpd1,
 							copyM,
 							andM,
 							slotM,
@@ -5472,6 +5906,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 							ret1M,
 							safeSlotMin,
 							hasJtblP,
+							fpdEnv,
+							fpd1,
 							copyM,
 							andM,
 							slotM,
@@ -5495,6 +5931,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 							ret1M,
 							safeSlotMin,
 							hasJtblP,
+							fpdEnv,
+							fpd1,
 							cm1,
 							am1,
 							sm1,
@@ -5518,6 +5956,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						cm1,
 						am1,
 						sm1,
@@ -5541,6 +5981,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5560,6 +6002,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5579,6 +6023,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						sm1,
@@ -5597,6 +6043,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -5621,6 +6069,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5639,6 +6089,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5658,6 +6110,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5677,6 +6131,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5699,6 +6155,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5718,6 +6176,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5737,6 +6197,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						nil,
@@ -5755,6 +6217,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -5773,6 +6237,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				copyM,
 				andM,
 				slotM,
@@ -5790,6 +6256,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				copyM,
 				andM,
 				slotM,
@@ -5808,6 +6276,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				copyM,
 				andM,
 				slotM,
@@ -5826,6 +6296,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				copyM,
 				andM,
 				slotM,
@@ -5845,6 +6317,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				copyM,
 				andM,
 				slotM,
@@ -5873,6 +6347,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				cm1,
 				am1,
 				sm1,
@@ -5896,6 +6372,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				cm1,
 				am1,
 				sm1,
@@ -5918,6 +6396,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5935,6 +6415,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -5953,6 +6435,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -5970,6 +6454,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -5989,6 +6475,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6006,6 +6494,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -6025,6 +6515,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -6042,6 +6534,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6061,6 +6555,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6078,6 +6574,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					nil,
@@ -6098,6 +6596,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6121,6 +6621,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -6146,6 +6648,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						cm1,
 						am1,
 						sm1,
@@ -6167,6 +6671,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6186,6 +6692,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						copyM,
 						andM,
 						slotM,
@@ -6219,6 +6727,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 						ret1M,
 						safeSlotMin,
 						hasJtblP,
+						fpdEnv,
+						fpd1,
 						cm1,
 						am1,
 						sm1,
@@ -6240,6 +6750,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					copyM,
 					andM,
 					slotM,
@@ -6253,12 +6765,38 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				d := nth(1, ins)
 				cm1 := func() any { if ((d < 31) && (!(copyM == nil))) { return xaBeA64PeepAlDelCopy(d, copyM, nil) }; return copyM }()
 				am1 := func() any { if ((d < 31) && (!(andM == nil))) { return xaBeA64PeepAlDelAnd(d, andM, nil) }; return andM }()
-				fpRef := (((alEq(op, alSym("add-r")) ||
-							alEq(op, alSym("sub-r")) ||
-							alEq(op, alSym("add-i12")) ||
-							alEq(op, alSym("sub-i12"))) &&
-						alEqual(nth(2, ins), 29)) ||
-					(alEq(op, alSym("add-r")) && alEqual(nth(3, ins), 29)))
+				fpRef := alOr(
+					alAnd(
+						func() any {
+							__xar_case_k_2 := op
+							switch __xar_case_k_2 {
+							case alSym("add-i12"), alSym("sub-i12"), alSym("adds-i"), alSym("subs-i"), alSym("adds-i12"), alSym("subs-i12"), alSym("sub-r"), alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"):
+								return true
+							default:
+								return nil
+							}
+						}(),
+						func() any {
+							return alEqual(nth(2, ins), 29)
+						},
+					),
+					func() any {
+						return alAnd(
+							func() any {
+								__xar_case_k_2 := op
+								switch __xar_case_k_2 {
+								case alSym("adds-r"), alSym("subs-r"), alSym("add-r-lsr"), alSym("add-r-asr"), alSym("sub-r-lsl"), alSym("sub-r-lsr"), alSym("sub-r-asr"):
+									return true
+								default:
+									return nil
+								}
+							}(),
+							func() any {
+								return alEqual(nth(3, ins), 29)
+							},
+						)
+					},
+				)
 				sm1 := func() any {
 					if alTruthy(fpRef) {
 						return nil
@@ -6288,6 +6826,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 					ret1M,
 					safeSlotMin,
 					hasJtblP,
+					fpdEnv,
+					fpd1,
 					cm1,
 					am1,
 					sm1,
@@ -6306,6 +6846,8 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 				ret1M,
 				safeSlotMin,
 				hasJtblP,
+				fpdEnv,
+				fpd1,
 				nil,
 				nil,
 				nil,
@@ -6320,6 +6862,7 @@ func xaBeA64PeepRunLoop(xs any, refM any, flagM any, ret1M any, safeSlotMin any,
 }
 
 // Single-pass O(n) local peephole optimizer over lowered AArch64 IR tracking copies, CSE, frame slots, Q-slots, extensions, and NZCV cmp-sig.
+// With slot forwarding on (`safe-slot-min < 0`) a pre-scan fixes which registers may hold x29-derived addresses at each label.
 func xaBeA64PeepRun(xs any, info any, safeSlotMin any, hasJtblP any, copyM any, andM any, slotM any, qslotM any, extM any, cmpSig any, acc any) any {
 	return xaBeA64PeepRunLoop(
 		xs,
@@ -6328,6 +6871,8 @@ func xaBeA64PeepRun(xs any, info any, safeSlotMin any, hasJtblP any, copyM any, 
 		nth(2, info),
 		safeSlotMin,
 		hasJtblP,
+		xaBeA64PeepFpdEnv(xs, safeSlotMin),
+		0,
 		copyM,
 		andM,
 		slotM,
@@ -6538,8 +7083,8 @@ func xaBeA64PeepNoreturnTrapP(lbl any) any {
 			alEqual(lbl, "rt_err_catch_depth")))
 }
 
-// Compute the 29-bit GPR use mask of `(bl lbl)`, honoring noreturn traps, `rt_tail_guard_chk` (`x0, x11`),
-// and exact per-callee argument masks in `call-use-m` while always preserving `x26..x28` (and `x19..x25` when `ladr-p`).
+// Compute the 29-bit GPR use mask of `(bl lbl)`, honoring noreturn traps, `rt_tail_guard_chk` (`x0, x11`), and exact
+// per-callee argument masks in `call-use-m` while always preserving GC roots `x19..x22`, `x26..x28` (`x23..x25` if `ladr-p`).
 func xaBeA64PeepBlUse(lbl any, blUse any, trapLive any, callUseM any) any {
 	if alTruthy(xaBeA64PeepNoreturnTrapP(lbl)) {
 		return trapLive
@@ -7122,7 +7667,9 @@ func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any) any {
 				dst := nth(1, ins1)
 				a := nth(2, ins1)
 				b := nth(3, ins1)
-				if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
+				if (!(dst < 31)) {
+					return nil
+				} else if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
 					return []any{alSym("mov-rr"), dst, b}
 				} else if (alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
 					return []any{alSym("mov-rr"), dst, a}
@@ -7148,7 +7695,7 @@ func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any) any {
 				dst := nth(1, ins1)
 				a := nth(2, ins1)
 				b := nth(3, ins1)
-				if (!(alTruthy(dDead1) || alEqual(dst, d))) {
+				if ((!(dst < 31)) || (!(alTruthy(dDead1) || alEqual(dst, d)))) {
 					return nil
 				} else if (alEqual(a, d) && (!(alEqual(b, d))) && (b < 31)) {
 					if (imm == 0) {
@@ -7169,7 +7716,11 @@ func xaBeA64PeepBwdFuse2(ins any, ins1 any, dDead1 any) any {
 				dst := nth(1, ins1)
 				a := nth(2, ins1)
 				b := nth(3, ins1)
-				if ((alTruthy(dDead1) || alEqual(dst, d)) && alEqual(b, d) && (!(alEqual(a, d))) && (a < 31)) {
+				if ((dst < 31) &&
+					(alTruthy(dDead1) || alEqual(dst, d)) &&
+					alEqual(b, d) &&
+					(!(alEqual(a, d))) &&
+					(a < 31)) {
 					if (imm == 0) {
 						return []any{alSym("mov-rr"), dst, a}
 					} else {
@@ -7984,8 +8535,8 @@ func xaBeA64PeepBwdAll(revBlks any, lblM any, linM any, blUse any, trapLive any,
 	}
 }
 
-// Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion pass.
-// `bl`/`blr` always keep `x26..x28` (HL/HP/TC) live (`469766143`); local `adr-lbl` (catch) also keeps `x19..x25` live.
+// Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion pass. Non-catch `bl`/`blr`/traps
+// keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
 func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 	sp0 := xaBeA64PeepSplitBlks(
 		ir,
@@ -7995,16 +8546,16 @@ func xaBeA64PeepDceRetarget(ir any, flagM any, callUseM any) any {
 		nil,
 		0,
 		0,
-		469766143,
-		469762049,
+		477630463,
+		477626369,
 		callUseM,
 		nil,
 		map[any]any{},
 		nil,
 	)
 	ladrP := nth(2, sp0)
-	blUse := func() any { if alTruthy(ladrP) { return 536350719 }; return 469766143 }()
-	trapLive := func() any { if alTruthy(ladrP) { return 536346625 }; return 469762049 }()
+	blUse := func() any { if alTruthy(ladrP) { return 536350719 }; return 477630463 }()
+	trapLive := func() any { if alTruthy(ladrP) { return 536346625 }; return 477626369 }()
 	sp := func() any {
 		if alTruthy(ladrP) {
 			return xaBeA64PeepSplitBlks(
@@ -14788,7 +15339,7 @@ func xaBeA64DstsNeedMvP(dsts any, useCntM any, seenG0 any) any {
 
 // Cycle-free multi-value GPR receiver shared by calls and catch handlers: checks `[x28+224] == x29`,
 // nil-clamps only live `x1..x{min(n-1,7)}`, runs unified `x0..x7` parcopy (zero tmp0 spill), loads 8..11 if present, and clears marker.
-// When no lane beyond lane 0 is live, skips the MV check/clamp diamond and emits only the lane-0 store + marker clear.
+// When no lane beyond lane 0 is live and n <= 12 (so >12 lanes still hit the overflow error), emits only the lane-0 store + marker clear.
 func xaBeA64EmitMvGprRecvCore(raLocs any, xlocs any, liveFlags any, fr any, skipClearMarkerP any, st any) any {
 	n := xaListLen(xlocs)
 	xloc0 := alHead(xlocs)
@@ -14796,7 +15347,7 @@ func xaBeA64EmitMvGprRecvCore(raLocs any, xlocs any, liveFlags any, fr any, skip
 	maxReg := func() any { if (n > 8) { return 7 }; return alWrap((n - 1)) }()
 	rest8 := xaBeA64DropFirstN(xlocs, 8)
 	rest8L := xaBeA64DropFirstN(liveFlags, 8)
-	need8plus := xaBeA64AnyLiveInNP(rest8L, 4)
+	need8plus := alOr((xaListLen(rest8) > 4), func() any { return xaBeA64AnyLiveInNP(rest8L, 4) })
 	needClamp := xaBeA64AnyLiveInNP(alTail(liveFlags), maxReg)
 	if ((!alTruthy(needClamp)) && (!alTruthy(need8plus))) {
 		st1 := func() any { if alTruthy(live0) { return xaBeA64StoreGpr(xloc0, 0, st) }; return st }()
@@ -30607,6 +31158,202 @@ func xaBeA64R2CodegenSelftest() any {
 			[]any{alSym("ret")},
 		},
 	)
+	revGcBl := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_gc_bl"},
+			[]any{alSym("movz"), 19, 7, 0},
+			[]any{alSym("movz"), 20, 7, 0},
+			[]any{alSym("bl"), "rt_arena_exit"},
+			[]any{alSym("ldp-off"), 19, 20, 29, -4},
+			[]any{alSym("mov-rr"), 31, 29},
+			[]any{alSym("ldp-post"), 29, 30, 31, 2},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revGcTr := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_gc_tr"},
+			[]any{alSym("movz"), 21, 7, 0},
+			[]any{alSym("b"), "rt_err_type"},
+		},
+	)
+	revFpMv := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_mv"},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("mov-rr"), 2, 29},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 2, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpSub := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_sub"},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("subs-i"), 2, 29, 16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 2, 0},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revXzr := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_xzr"},
+			[]any{alSym("ubfm"), 1, 0, 61, 60},
+			[]any{alSym("and-bm"), 31, 1, 61, 60},
+			[]any{alSym("mov-rr"), 0, 1},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpAlias := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_alias"},
+			[]any{alSym("mov-rr"), 2, 29},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 2, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpOff := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_off"},
+			[]any{alSym("sub-i"), 2, 29, 16},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 2, 0},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpLoop := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_loop"},
+			[]any{alSym("movz"), 19, 0, 0},
+			[]any{alSym("lbl"), 13},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 19, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("mov-rr"), 19, 29},
+			[]any{alSym("cbnz"), 0, 13},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpEsc := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_esc"},
+			[]any{alSym("sub-i"), 2, 29, 16},
+			[]any{alSym("str-x"), 2, 5, 0},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("ldr-x"), 4, 5, 0},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 4, 0},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpCs := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_cs"},
+			[]any{alSym("mov-rr"), 19, 29},
+			[]any{alSym("bl"), "rt_fp_any"},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 19, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpBr := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_br"},
+			[]any{alSym("mov-rr"), 19, 29},
+			[]any{alSym("ldr-x"), 16, 28, 8},
+			[]any{alSym("br"), 16},
+			[]any{alSym("lbl"), "rev_fp_br_t"},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 19, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpCatch := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_catch"},
+			[]any{alSym("mov-rr"), 19, 29},
+			[]any{alSym("adr-lbl"), 0, ".Lrev_fp_h"},
+			[]any{alSym("bl"), "rt_fp_try"},
+			[]any{alSym("b"), ".Lrev_fp_out"},
+			[]any{alSym("lbl"), ".Lrev_fp_h"},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("stur-x"), 3, 19, -16},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("lbl"), ".Lrev_fp_out"},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
+	revFpAlloca := xaBeA64PeepholeEx(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_alloca"},
+			[]any{alSym("sub-i"), 2, 29, 128},
+			[]any{alSym("sub-i"), 4, 29, 16},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("str-x"), 3, 2, 0},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("stur-x"), 3, 4, -8},
+			[]any{alSym("ldur-x"), 5, 29, -16},
+			[]any{alSym("add-r"), 0, 0, 5},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+		-64,
+		true,
+	)
+	revFpHeap := xaBeA64Peephole(
+		[]any{
+			[]any{alSym("lbl"), "rev_fp_heap"},
+			[]any{alSym("sub-i12"), 17, 29, 1},
+			[]any{alSym("stur-x"), 6, 17, -16},
+			[]any{alSym("add-i"), 17, 5, 8},
+			[]any{alSym("movz"), 1, 11, 0},
+			[]any{alSym("stur-x"), 1, 29, -16},
+			[]any{alSym("movz"), 3, 22, 0},
+			[]any{alSym("str-x"), 3, 17, 0},
+			[]any{alSym("str-x"), 3, 7, 8},
+			[]any{alSym("ldur-x"), 0, 29, -16},
+			[]any{alSym("str-x"), 31, 28, 224},
+			[]any{alSym("ret")},
+		},
+	)
 	revOk := alAnd(
 		xaBeA64IrHasExactOpP(revHp, []any{alSym("add-i"), 27, 27, 24}),
 		func() any {
@@ -30649,7 +31396,87 @@ func xaBeA64R2CodegenSelftest() any {
 																											return alAnd(
 																												xaBeA64IrHasExactOpP(revAl, []any{alSym("adr-lbl"), 0, "rt_gc_run"}),
 																												func() any {
-																													return xaBeA64IrHasExactOpP(revTr, []any{alSym("add-i"), 19, 0, 5})
+																													return alAnd(
+																														xaBeA64IrHasExactOpP(revTr, []any{alSym("add-i"), 19, 0, 5}),
+																														func() any {
+																															return alAnd(
+																																xaBeA64IrHasExactOpP(revGcBl, []any{alSym("movz"), 19, 7, 0}),
+																																func() any {
+																																	return alAnd(
+																																		xaBeA64IrHasExactOpP(revGcBl, []any{alSym("movz"), 20, 7, 0}),
+																																		func() any {
+																																			return alAnd(
+																																				xaBeA64IrHasExactOpP(revGcTr, []any{alSym("movz"), 21, 7, 0}),
+																																				func() any {
+																																					return alAnd(
+																																						xaBeA64IrHasExactOpP(revFpMv, []any{alSym("ldur-x"), 0, 29, -16}),
+																																						func() any {
+																																							return alAnd(
+																																								xaBeA64IrHasExactOpP(revFpSub, []any{alSym("ldur-x"), 0, 29, -16}),
+																																								func() any {
+																																									return alAnd(
+																																										(!(alTruthy(xaBeA64IrHasExactOpP(revXzr, []any{alSym("mov-rr"), 31, 1})))),
+																																										func() any {
+																																											return alAnd(
+																																												xaBeA64IrHasExactOpP(revFpAlias, []any{alSym("ldur-x"), 0, 29, -16}),
+																																												func() any {
+																																													return alAnd(
+																																														xaBeA64IrHasExactOpP(revFpOff, []any{alSym("ldur-x"), 0, 29, -16}),
+																																														func() any {
+																																															return alAnd(
+																																																xaBeA64IrHasExactOpP(revFpLoop, []any{alSym("ldur-x"), 0, 29, -16}),
+																																																func() any {
+																																																	return alAnd(
+																																																		xaBeA64IrHasExactOpP(revFpEsc, []any{alSym("ldur-x"), 0, 29, -16}),
+																																																		func() any {
+																																																			return alAnd(
+																																																				xaBeA64IrHasExactOpP(revFpCs, []any{alSym("ldur-x"), 0, 29, -16}),
+																																																				func() any {
+																																																					return alAnd(
+																																																						xaBeA64IrHasExactOpP(revFpBr, []any{alSym("ldur-x"), 0, 29, -16}),
+																																																						func() any {
+																																																							return alAnd(
+																																																								xaBeA64IrHasExactOpP(revFpCatch, []any{alSym("ldur-x"), 0, 29, -16}),
+																																																								func() any {
+																																																									return alAnd(
+																																																										(!(alTruthy(xaBeA64IrHasExactOpP(revFpAlloca, []any{alSym("ldur-x"), 0, 29, -16})))),
+																																																										func() any {
+																																																											return alAnd(
+																																																												xaBeA64IrHasExactOpP(revFpAlloca, []any{alSym("ldur-x"), 5, 29, -16}),
+																																																												func() any {
+																																																													return (!(alTruthy(xaBeA64IrHasExactOpP(revFpHeap, []any{alSym("ldur-x"), 0, 29, -16}))))
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
 																												},
 																											)
 																										},

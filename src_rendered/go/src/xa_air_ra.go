@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 613 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 628 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4683,7 +4683,7 @@ func xaAirRaRnglTransfer(vid any, h any, rng any) any {
 	if (ent == nil) {
 		return alPut(rng, vid, []any{true, h, nil, h})
 	} else {
-		return alPut(rng, vid, []any{true, h, alVecRef(ent, 2), alVecRef(ent, 3)})
+		return alPut(rng, vid, []any{true, h, alVecRef(ent, 2), xaAirRaMax2(h, alVecRef(ent, 3))})
 	}
 }
 
@@ -7681,6 +7681,278 @@ func xaAirRaBuildScrubPlan(aeList any, ivs any, locMap any, target any, acc any)
 	}
 }
 
+// Returns the suffix of `ord` whose first block's linear span `[lo, hi)` contains `pos` (nil when none does).
+// Arena exits are visited in ascending position order, so each lookup resumes from the previous suffix (O(B + E)).
+func xaAirRaFindPosBlkRest(ord any, blkSpans any, pos any) any {
+	if (ord == nil) {
+		return nil
+	} else {
+		sp := alGet(blkSpans, alHead(ord))
+		if ((!(sp == nil)) && (pos >= alHead(sp)) && (pos < alTail(sp))) {
+			return ord
+		} else {
+			return xaAirRaFindPosBlkRest(alTail(ord), blkSpans, pos)
+		}
+	}
+}
+
+// Moves the pending arena-exit candidates read by `opnds` from `pend` into `live`; returns `(vec pend live)`.
+func xaAirRaAeMarkUses(opnds any, pend any, live any) any {
+	if (opnds == nil) {
+		return []any{pend, live}
+	} else {
+		v := xaAirRaOpndVid(alHead(opnds))
+		if alHas(pend, v) {
+			return xaAirRaAeMarkUses(alTail(opnds), alDel(pend, v), alPut(live, v, true))
+		} else {
+			return xaAirRaAeMarkUses(alTail(opnds), pend, live)
+		}
+	}
+}
+
+// Drops the pending candidates redefined by `opnds` (block params or defs): they are dead on this path.
+func xaAirRaAeKillVids(vids any, pend any) any {
+	if (vids == nil) {
+		return pend
+	} else if alHas(pend, alHead(vids)) {
+		return xaAirRaAeKillVids(alTail(vids), alDel(pend, alHead(vids)))
+	} else {
+		return xaAirRaAeKillVids(alTail(vids), pend)
+	}
+}
+
+// Scans `minsts[i..n-1]` once for every pending candidate (uses before defs, like the exact checker), stopping early
+// when nothing is pending; returns `(vec pend live steps)`.
+func xaAirRaAeMscan(minsts any, i any, n any, pend any, live any, steps any) any {
+	if ((i >= n) || (alLen(pend) == 0)) {
+		return []any{pend, live, steps}
+	} else {
+		mi := alVecRef(minsts, i)
+		ul := xaAirRaAeMarkUses(xaAirRaMinstUses(mi), pend, live)
+		p1 := xaAirRaAeKillVids(xaAirRaLivOpndsVids(xaAirRaMinstDefs(mi), nil), alVecRef(ul, 0))
+		return xaAirRaAeMscan(minsts, alWrap((i + 1)), n, p1, alVecRef(ul, 1), alWrap((steps + 1)))
+	}
+}
+
+// Moves pending candidates read as sources by the outgoing edge-copy pairs `pairs` into `live`; returns `(vec pend live)`.
+func xaAirRaAeMarkEcPairs(pairs any, pend any, live any) any {
+	if (pairs == nil) {
+		return []any{pend, live}
+	} else {
+		v := alTail(alHead(pairs))
+		if alHas(pend, v) {
+			return xaAirRaAeMarkEcPairs(alTail(pairs), alDel(pend, v), alPut(live, v, true))
+		} else {
+			return xaAirRaAeMarkEcPairs(alTail(pairs), pend, live)
+		}
+	}
+}
+
+// Applies every outgoing edge-copy list of a block (they read at block end) to the pending set; returns `(vec pend live)`.
+func xaAirRaAeMarkEcs(ecs any, pend any, live any) any {
+	if (ecs == nil) {
+		return []any{pend, live}
+	} else {
+		r := xaAirRaAeMarkEcPairs(nth(1, alHead(ecs)), pend, live)
+		return xaAirRaAeMarkEcs(alTail(ecs), alVecRef(r, 0), alVecRef(r, 1))
+	}
+}
+
+// Pushes `(succ . pend)` worklist entries for every successor of a block that still has pending candidates.
+func xaAirRaAePushSuccs(succs any, pend any, wl any) any {
+	if (succs == nil) {
+		return wl
+	} else {
+		return xaAirRaAePushSuccs(alTail(succs), pend, alCons(alCons(alHead(succs), pend), wl))
+	}
+}
+
+// Returns the keys `ks` of a pending set that were not yet propagated through a block entry (`seen-b` may be nil).
+func xaAirRaAeUnseen(ks any, seenB any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else if ((!(seenB == nil)) && alHas(seenB, alHead(ks))) {
+		return xaAirRaAeUnseen(alTail(ks), seenB, acc)
+	} else {
+		return xaAirRaAeUnseen(alTail(ks), seenB, alPut(acc, alHead(ks), true))
+	}
+}
+
+// Adds the keys `ks` to the per-block seen set `seen-b` (nil when empty).
+func xaAirRaAeSeenAdd(ks any, seenB any) any {
+	if (ks == nil) {
+		return seenB
+	} else {
+		return xaAirRaAeSeenAdd(
+			alTail(ks),
+			alPut(func() any { if (seenB == nil) { return map[any]any{} }; return seenB }(), alHead(ks), true),
+		)
+	}
+}
+
+// Forward worklist of one arena exit's liveness pass: each `(bid . pend)` entry only propagates candidates not yet seen
+// at that block entry, so every (block, candidate) pair is scanned at most once. Returns `(vec live steps)`, or nil once
+// `steps` exceeds `budget` (the caller then falls back to the linear-span check).
+func xaAirRaAePassLoop(blks any, wl any, seen any, live any, ncand any, steps any, budget any) any {
+	if ((wl == nil) || (alLen(live) >= ncand)) {
+		return []any{live, steps}
+	} else if (steps > budget) {
+		return nil
+	} else {
+		ent := alHead(wl)
+		b := alHead(ent)
+		seenB := alGet(seen, b)
+		new_2 := xaAirRaAeUnseen(mapKeys(alTail(ent)), seenB, map[any]any{})
+		if (alLen(new_2) == 0) {
+			return xaAirRaAePassLoop(blks, alTail(wl), seen, live, ncand, alWrap((steps + 1)), budget)
+		} else {
+			blk := alVecRef(blks, b)
+			seen1 := alPut(seen, b, xaAirRaAeSeenAdd(mapKeys(new_2), seenB))
+			p0 := xaAirRaAeKillVids(xaAirRaMblkParams(blk), new_2)
+			minsts := xaAirRaMblkMinsts(blk)
+			sc := xaAirRaAeMscan(minsts, 0, alLen(minsts), p0, live, alWrap((steps + 1)))
+			ec := xaAirRaAeMarkEcs(xaAirRaMblkEdgeCopies(blk), alVecRef(sc, 0), alVecRef(sc, 1))
+			pend := alVecRef(ec, 0)
+			return xaAirRaAePassLoop(
+				blks,
+				func() any { if (alLen(pend) == 0) { return alTail(wl) }; return xaAirRaAePushSuccs(xaAirRaMblkSuccs(blk), pend, alTail(wl)) }(),
+				seen1,
+				alVecRef(ec, 1),
+				ncand,
+				alVecRef(sc, 2),
+				budget,
+			)
+		}
+	}
+}
+
+// One exact forward liveness pass for ALL candidates `cands` (vid -> t) of the arena exit at `ae-pos` in block `ae-bid`:
+// scans the rest of the exit block from the instruction after the exit, then the reachable CFG. Returns `(vec live steps)`
+// with `live` the candidates used before redefinition on some path, or nil when the step budget runs out.
+func xaAirRaAeLivePass(blks any, aeBid any, aeBs any, aePos any, cands any, steps any, budget any) any {
+	blk := alVecRef(blks, aeBid)
+	minsts := xaAirRaMblkMinsts(blk)
+	n := alLen(minsts)
+	i0 := alWrap(alDiv(alWrap((aePos - aeBs)), 2))
+	sc := xaAirRaAeMscan(
+		minsts,
+		func() any { if (i0 < 0) { return 0 }; return i0 }(),
+		n,
+		cands,
+		map[any]any{},
+		alWrap((steps + 1)),
+	)
+	ec := xaAirRaAeMarkEcs(xaAirRaMblkEdgeCopies(blk), alVecRef(sc, 0), alVecRef(sc, 1))
+	pend := alVecRef(ec, 0)
+	if (alLen(pend) == 0) {
+		return []any{alVecRef(ec, 1), alVecRef(sc, 2)}
+	} else {
+		return xaAirRaAePassLoop(
+			blks,
+			xaAirRaAePushSuccs(xaAirRaMblkSuccs(blk), pend, nil),
+			map[any]any{},
+			alVecRef(ec, 1),
+			alLen(cands),
+			alVecRef(sc, 2),
+			budget,
+		)
+	}
+}
+
+// Collects the `val` vregs whose linear span crosses `ae-pos` as `(vec cands vid->loc)` liveness candidates.
+func xaAirRaAeSpanCands(ivs any, aePos any, locMap any, cands any, locs any) any {
+	if (ivs == nil) {
+		return []any{cands, locs}
+	} else {
+		iv := alHead(ivs)
+		vid := xaAirRaIvVid(iv)
+		s := xaAirRaIvStart(iv)
+		loc := alGet(locMap, vid)
+		if ((s >= 0) &&
+			(s < aePos) &&
+			alEq(xaAirRaRepKind(xaAirRaIvRep(iv)), alSym("val")) &&
+			(!(loc == nil)) &&
+			alTruthy(xaAirRaRangesAcrossP(xaAirRaIvRanges(iv), aePos))) {
+			return xaAirRaAeSpanCands(alTail(ivs), aePos, locMap, alPut(cands, vid, true), alPut(locs, vid, loc))
+		} else {
+			return xaAirRaAeSpanCands(alTail(ivs), aePos, locMap, cands, locs)
+		}
+	}
+}
+
+// Maps the live candidate vids `ks` to the set of their locations.
+func xaAirRaAeLiveLocs(ks any, locs any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirRaAeLiveLocs(alTail(ks), locs, alPut(acc, alGet(locs, alHead(ks)), true))
+	}
+}
+
+// Total MIR instruction count of `blks[i..n-1]`, sizing the fast scrub-plan step budget.
+func xaAirRaAeCountInsts(blks any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAirRaAeCountInsts(
+			blks,
+			alWrap((i + 1)),
+			n,
+			alWrap((acc + alWrap((1 + alLen(xaAirRaMblkMinsts(alVecRef(blks, i))))))),
+		)
+	}
+}
+
+// Builds the `(ae-pos scrub-locs)` scrub plan for the fast allocator with one exact forward liveness pass per arena exit,
+// so cold/catch siblings laid out after an exit never suppress its scrubs. All passes share one step budget linear in the
+// function size (keeping the fallback allocator strictly O(N)); exits left once it runs out use the linear-span check.
+func xaAirRaBuildScrubPlanFast(aeList any, blks any, ordRem any, blkSpans any, ivs any, locMap any, target any, steps any, budget any, acc any) any {
+	if (aeList == nil) {
+		return reverse(acc)
+	} else {
+		ae := alHead(aeList)
+		aePos := nth(0, ae)
+		resVids := nth(1, ae)
+		closingRid := nth(2, ae)
+		ord1 := xaAirRaFindPosBlkRest(ordRem, blkSpans, aePos)
+		aeBid := func() any { if (ord1 == nil) { return nil }; return alHead(ord1) }()
+		cl := xaAirRaAeSpanCands(ivs, aePos, locMap, map[any]any{}, map[any]any{})
+		cands := alVecRef(cl, 0)
+		pass := func() any { if ((aeBid == nil) || (steps > budget) || (alLen(cands) == 0)) { return nil }; return xaAirRaAeLivePass(blks, aeBid, alHead(alGet(blkSpans, aeBid)), aePos, cands, steps, budget) }()
+		liveLocs := func() any {
+			if (!(pass == nil)) {
+				return xaAirRaAeLiveLocs(mapKeys(alVecRef(pass, 0)), alVecRef(cl, 1), map[any]any{})
+			} else if (alLen(cands) == 0) {
+				return map[any]any{}
+			} else {
+				return xaAirRaLiveAcrossAeLocs(ivs, aePos, locMap, map[any]any{})
+			}
+		}()
+		steps1 := func() any {
+			if (!(pass == nil)) {
+				return alVecRef(pass, 1)
+			} else if ((aeBid == nil) || (alLen(cands) == 0)) {
+				return steps
+			} else {
+				return alWrap((budget + 1))
+			}
+		}()
+		scrubLocs := xaAirRaScrubLocsForAe(ivs, closingRid, resVids, liveLocs, locMap, target, map[any]any{}, nil)
+		return xaAirRaBuildScrubPlanFast(
+			alTail(aeList),
+			blks,
+			func() any { if (ord1 == nil) { return ordRem }; return ord1 }(),
+			blkSpans,
+			ivs,
+			locMap,
+			target,
+			steps1,
+			budget,
+			alCons([]any{aePos, scrubLocs}, acc),
+		)
+	}
+}
+
 // Resolve edge-copies on all blocks using loc-map, tagging SIMD slots for class-safe cycle breaking
 // Re-tags raw stack slots belonging to `simd` vregs as `simd-slot` so parallel-copy resolution uses 16-byte temps.
 func xaAirRaParcopyTagLoc(vid any, loc any, vrepM any) any {
@@ -8095,7 +8367,26 @@ func xaAirRaFinalizeFrameAndResUsed(mode any, mfn any, target any, order any, iv
 	blkSpans := xaAirRaIvinfoBlkSpans(ivinfo)
 	moves := func() any { if alTruthy(needMovesP) { return xaAirRaLowerConstraintsBlks(blks, order, blkSpans, finalLocMap, flagRanges, nil) }; return nil }()
 	aeList := xaAirRaIvinfoArenaExits(ivinfo)
-	scrubPlan := func() any { if (aeList == nil) { return nil }; return xaAirRaBuildScrubPlan(aeList, ivs, finalLocMap, target, nil) }()
+	scrubPlan := func() any {
+		if (aeList == nil) {
+			return nil
+		} else if alEq(mode, alSym("fast")) {
+			return xaAirRaBuildScrubPlanFast(
+				aeList,
+				blks,
+				order,
+				blkSpans,
+				ivs,
+				finalLocMap,
+				target,
+				0,
+				alWrap((4096 + alWrap((64 * xaAirRaAeCountInsts(blks, 0, alLen(blks), 0))))),
+				nil,
+			)
+		} else {
+			return xaAirRaBuildScrubPlan(aeList, ivs, finalLocMap, target, nil)
+		}
+	}()
 	parcopies := func() any {
 		if (alTruthy(skipParcopyP) || (!(alTruthy(xaAirRaHasAnyEcsP(order, blks))))) {
 			return nil
@@ -12129,6 +12420,117 @@ func xaAirRaBenchSuite() any {
 			)
 		},
 	)
+	fastAeMfn := xaAirRaMkMfn(
+		"fast_ae_cold",
+		xaAirListToVec([]any{xaAirRaMkVreg(0, "a", "val"), xaAirRaMkVreg(1, "b", "val"), xaAirRaMkVreg(2, "r", "val")}),
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					nil,
+					xaAirListToVec(
+						[]any{
+							xaAirRaMkMinst("h.arena.enter", nil, nil, nil, 16),
+							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(0, alSym("any"))}, nil, 257),
+							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(1, alSym("any"))}, nil, 257),
+							xaAirRaMkMinst("br", []any{xaAirRaMkUse(0, alSym("any"))}, nil, nil, 0),
+						},
+					),
+					[]any{1, 2},
+					nil,
+				),
+				xaAirRaMkMblk(
+					1,
+					"mid",
+					nil,
+					nil,
+					xaAirListToVec(
+						[]any{
+							xaAirRaMkMinst(
+								"h.arena.exit",
+								[]any{xaAirRaMkUse(0, alSym("any"))},
+								[]any{xaAirRaMkDef(2, alSym("any"))},
+								nil,
+								33,
+							),
+							xaAirRaMkMinst("jmp", nil, nil, nil, 0),
+						},
+					),
+					[]any{3},
+					nil,
+				),
+				xaAirRaMkMblk(
+					2,
+					"cold",
+					true,
+					nil,
+					xaAirListToVec([]any{xaAirRaMkMinst("ret", []any{xaAirRaMkUse(1, alSym("any"))}, nil, nil, 0)}),
+					nil,
+					nil,
+				),
+				xaAirRaMkMblk(
+					3,
+					"exit",
+					nil,
+					nil,
+					xaAirListToVec([]any{xaAirRaMkMinst("ret", []any{xaAirRaMkUse(2, alSym("any"))}, nil, nil, 0)}),
+					nil,
+					nil,
+				),
+			},
+		),
+		true,
+		nil,
+		nil,
+	)
+	fastAeX64 := xaAirRaAllocateFast(fastAeMfn, tx64)
+	fastAeA64 := xaAirRaAllocateFast(fastAeMfn, ta64)
+	fastAeChkX64 := xaAirRaCheckResult(fastAeMfn, tx64, fastAeX64)
+	fastAeChkA64 := xaAirRaCheckResult(fastAeMfn, ta64, fastAeA64)
+	fastAeIv := xaAirRaResIvinfo(fastAeX64)
+	fastAeLinPlan := xaAirRaBuildScrubPlan(
+		xaAirRaIvinfoArenaExits(fastAeIv),
+		xaAirRaIvinfoIvs(fastAeIv),
+		xaAirRaResLocMap(fastAeX64),
+		tx64,
+		nil,
+	)
+	fastAeB0Plan := xaAirRaBuildScrubPlanFast(
+		xaAirRaIvinfoArenaExits(fastAeIv),
+		xaAirRaMfnBlks(fastAeMfn),
+		xaAirRaResOrder(fastAeX64),
+		xaAirRaIvinfoBlkSpans(fastAeIv),
+		xaAirRaIvinfoIvs(fastAeIv),
+		xaAirRaResLocMap(fastAeX64),
+		tx64,
+		0,
+		0,
+		nil,
+	)
+	fastAeOk := alAnd(
+		alEqual(xaAirRaResOrder(fastAeX64), []any{0, 1, 3, 2}),
+		func() any {
+			return alAnd(
+				alEqual(xaAirRaResOrder(fastAeA64), []any{0, 1, 3, 2}),
+				func() any {
+					return alAnd(
+						nth(0, fastAeChkX64),
+						func() any {
+							return alAnd(
+								nth(0, fastAeChkA64),
+								func() any {
+									return (alEqual(fastAeB0Plan, fastAeLinPlan) &&
+										(!(alEqual(xaAirRaResScrubPlan(fastAeX64), fastAeLinPlan))))
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 	return []any{
 		alAnd(
 			pc1,
@@ -12191,24 +12593,29 @@ func xaAirRaBenchSuite() any {
 																																									ccChainOk,
 																																									func() any {
 																																										return alAnd(
-																																											xaAirRaSpillHomesTest(),
+																																											fastAeOk,
 																																											func() any {
 																																												return alAnd(
-																																													xaAirRaCompactCrossingTest(tx64),
+																																													xaAirRaSpillHomesTest(),
 																																													func() any {
 																																														return alAnd(
-																																															xaAirRaCompactCrossingTest(ta64),
+																																															xaAirRaCompactCrossingTest(tx64),
 																																															func() any {
 																																																return alAnd(
-																																																	(nth(0, negChk) == nil),
+																																																	xaAirRaCompactCrossingTest(ta64),
 																																																	func() any {
 																																																		return alAnd(
-																																																			nth(0, bStressX64),
+																																																			(nth(0, negChk) == nil),
 																																																			func() any {
 																																																				return alAnd(
-																																																					nth(1, bStressX64),
+																																																					nth(0, bStressX64),
 																																																					func() any {
-																																																						return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																						return alAnd(
+																																																							nth(1, bStressX64),
+																																																							func() any {
+																																																								return alAnd(nth(0, bStressA64), func() any { return nth(1, bStressA64) })
+																																																							},
+																																																						)
 																																																					},
 																																																				)
 																																																			},
@@ -12273,6 +12680,7 @@ func xaAirRaBenchSuite() any {
 		[]any{alSym("raw-root"), rawRootOk},
 		[]any{alSym("liv-bm-eq"), livEqOk},
 		[]any{alSym("cc-chain"), ccChainOk},
+		[]any{alSym("fast-ae"), fastAeOk, fastAeChkX64, fastAeChkA64},
 		[]any{alSym("neg-caught"), (nth(0, negChk) == nil)},
 		[]any{alSym("stress-x64"), bStressX64},
 		[]any{alSym("stress-a64"), bStressA64},

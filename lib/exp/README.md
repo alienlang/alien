@@ -6,7 +6,7 @@ Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new
 
 1. **Zero Runtime Bloat**: Code in `lib/exp/` adds ZERO bytes to embedded standard library images, runtime binaries, compiler builtins, or runtime primitives.
 2. **Opt-in via `--lib-dir lib`**: Modules are only loaded when explicitly imported using `(import exp.<name>)` or `(import exp.<name> :as <alias>)` with compiler flag `--lib-dir lib`. Unimported modules are never parsed or compiled.
-3. **Pure & Static Capabilities**: Packages are pure by default and strictly capability-checked (`--caps none` compatible where stated). Only `exp.path` is extractable to Lean 4 via `alien --lean` (checked by `./tests/run_exp_pkg_test.aln` / `make test-exp`); `exp.str` contains f64 literals, so it and its importers (`exp.cli`, `exp.bench`) fail closed in `--lean`/`--verify`. `--sandbox`/`--safe-jit` cannot resolve `lib/` modules: amalgamate the module source into the program first.
+3. **Pure & Static Capabilities**: Packages are pure by default and strictly capability-checked (`--caps none` compatible where stated). Only `exp.path` is extractable to Lean 4 via `alien --lean` (checked by `./tests/run_exp_pkg_test.aln` / `make test-exp`); `exp.str` contains f64 literals, so `--lean` of it or its importers (such as `exp.cli`) fails closed. A `--verify` run reporting zero contracts and zero theorems does not certify the module's exports. `--sandbox`/`--safe-jit` cannot resolve `lib/` modules: amalgamate the module source into the program first.
 4. **Evolving Surface**: APIs in `lib/exp/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
 
 ## Available Modules

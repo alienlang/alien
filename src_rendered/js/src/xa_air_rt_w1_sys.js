@@ -18634,7 +18634,6 @@ function xaAirRtW1sProcRoutines() {
                       [sym("dbuf"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 2048n]]],
                       [sym("pfd"), sym("ptr"), [sym("alloca"), 8n]],
                       [sym("ts"), sym("ptr"), [sym("alloca"), 16n]],
-                      [sym("drained"), sym("i64"), 0n],
                       [sym("poll_ms"), sym("i64"), 5n]
                     ],
                     [
@@ -18695,9 +18694,7 @@ function xaAirRtW1sProcRoutines() {
                             sym("let"),
                             [[sym("rc"), sym("i64"), [sym("sys"), sym("read"), sym("out_r"), sym("dbuf"), 2048n]]],
                             [sym("if"), [sym("=="), sym("rc"), -4n], [sym("continue")]],
-                            [sym("if"), [sym("<="), sym("rc"), 0n], [sym("break")]],
-                            [sym("set!"), sym("drained"), [sym("+"), sym("drained"), sym("rc")]],
-                            [sym("if"), [sym(">="), sym("drained"), 2097152n], [sym("break")]]
+                            [sym("if"), [sym("<="), sym("rc"), 0n], [sym("break")]]
                           ]
                         ]
                       ]
