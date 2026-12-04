@@ -20542,12 +20542,156 @@
       (error (cat "a64 cmp0->tst carry selftest failed: "
                (format-sexp (list bad r-hi r-ls r-hs r-lo r-cset r-csel r-tgt r-gt r-cs-ne)))))))
 
+;; Add one write to each of `k` consecutive 8-byte frame slots starting at offset `off` in the write-count map `m`.
+(def xa-be-a64-r11-nil-bump (m off k)
+  (if (fx<= k 0)
+    m
+    (let ((c (get m off)))
+      (xa-be-a64-r11-nil-bump (put m off (if (null c) 1 (fx+ c 1))) (fx+ off 8) (fx- k 1)))))
+
+;; Record the slots one entry nil-init store writes, tracking the `x17 = x29 - k` base of large offsets; returns
+;; `(cons m x17)`, or nil for a form, register or out-of-range immediate the prologue must never emit.
+(def xa-be-a64-r11-nil-mark (ins m x17)
+  (let ((op (car ins)))
+    (cond
+      ((and (eq op 'stur-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 29) (fx>= (nth 3 ins) -256) (fx<= (nth 3 ins) 255))
+       (cons (xa-be-a64-r11-nil-bump m (nth 3 ins) 1) x17))
+      ((and (eq op 'stp-off) (equal (nth 1 ins) 16) (equal (nth 2 ins) 16) (equal (nth 3 ins) 29)
+            (fx>= (nth 4 ins) -64) (fx<= (nth 4 ins) 63))
+       (cons (xa-be-a64-r11-nil-bump m (fx* (nth 4 ins) 8) 2) x17))
+      ((and (eq op 'stp-q-off) (equal (nth 1 ins) 31) (equal (nth 2 ins) 31) (equal (nth 3 ins) 29)
+            (fx>= (nth 4 ins) -64) (fx<= (nth 4 ins) 63))
+       (cons (xa-be-a64-r11-nil-bump m (fx* (nth 4 ins) 16) 4) x17))
+      ((and (eq op 'sub-i) (equal (nth 1 ins) 17) (equal (nth 2 ins) 29))
+       (cons m (fx- 0 (nth 3 ins))))
+      ((and (eq op 'str-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 17) (not (null x17)))
+       (cons (xa-be-a64-r11-nil-bump m (fx+ x17 (nth 3 ins)) 1) x17))
+      (t nil))))
+
+;; Walk emitted nil-init instructions in order, requiring the nil broadcast before any vector pair store.
+;; Returns the slot write-count map, or nil when any instruction is rejected.
+(def xa-be-a64-r11-nil-walk (xs m x17 dup)
+  (cond
+    ((null xs) m)
+    ((equal (car xs) '(v-dup-gpr d2 31 16)) (xa-be-a64-r11-nil-walk (cdr xs) m x17 t))
+    ((and (eq (car (car xs)) 'stp-q-off) (not dup)) nil)
+    (t
+     (let ((r (xa-be-a64-r11-nil-mark (car xs) m x17)))
+       (if (null r) nil (xa-be-a64-r11-nil-walk (cdr xs) (car r) (cdr r) dup))))))
+
+;; True when counted slots `idx..lim-1` each have exactly one write in `m`.
+(def xa-be-a64-r11-nil-once-p (m idx lim)
+  (cond
+    ((fx>= idx lim) t)
+    ((equal (get m (xa-be-a64-gc-slot-off idx)) 1) (xa-be-a64-r11-nil-once-p m (fx+ idx 1) lim))
+    (t nil)))
+
+;; True when nil initialization of slots `idx..lim-1` writes each slot once and nothing else: no `N % 4` tail is
+;; missed and no store lands past the counted frame.
+(def xa-be-a64-r11-nil-exact-p (idx lim)
+  (let ((m (xa-be-a64-r11-nil-walk (reverse (nth 0 (xa-be-a64-init-nil-slots idx lim (list nil nil nil)))) (map) nil nil)))
+    (and (not (null m)) (fx= (map-len m) (fx- lim idx)) (xa-be-a64-r11-nil-once-p m idx lim))))
+
+;; Check every root-slot start `idx..9` against every frame size from `lim` through 140 (past the 127-slot imm7 edge).
+(def xa-be-a64-r11-nil-sweep (idx lim)
+  (cond
+    ((fx> idx 9) t)
+    ((fx> lim 140) (xa-be-a64-r11-nil-sweep (fx+ idx 1) (fx+ idx 1)))
+    ((xa-be-a64-r11-nil-exact-p idx lim) (xa-be-a64-r11-nil-sweep idx (fx+ lim 1)))
+    (t nil)))
+
+;; Build `n` placeholder instructions so latch-search bounds can be exercised.
+(def xa-be-a64-r11-nops (n acc)
+  (if (fx<= n 0) acc (xa-be-a64-r11-nops (fx- n 1) (cons '(nop) acc))))
+
+;; Exercise branch-to-select acceptance for every arm form and each rejection guard (al/nv, cbz, non-unit or SP
+;; adds, shifted or wide constants, SP destinations and arms longer than one instruction).
+(def xa-be-a64-r11-select-edge-p ()
+  (let ((j '((lbl 12))))
+    (and (equal (xa-be-a64-peep-branch-select '(bcond "lt" 12) (cons '(mov-rr 3 4) j) 12) '(csel 3 3 4 "lt"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "hi" 12) (cons '(neg-r 3 4) j) 12) '(csneg 3 3 4 "hi"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "vs" 12) (cons '(mvn-r 3 3) j) 12) '(csinv 3 3 3 "vs"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "mi" 12) (cons '(movz 5 0 0) j) 12) '(csel 5 5 31 "mi"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "pl" 12) (cons '(movz 5 1 0) j) 12) '(csinc 5 5 31 "pl"))
+         (equal (xa-be-a64-peep-branch-select '(bcond "ne" 12) '((mov-rr 3 4) (lbl 13) (lbl 12)) 12) '(csel 3 3 4 "ne"))
+         (null (xa-be-a64-peep-branch-select '(bcond "al" 12) (cons '(mov-rr 3 4) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "nv" 12) (cons '(mov-rr 3 4) j) 12))
+         (null (xa-be-a64-peep-branch-select '(cbz 3 12) (cons '(mov-rr 3 4) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(add-i 3 4 2) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(add-i 3 31 1) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(mov-rr 31 4) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(movz 3 1 1) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(movz 3 2 0) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(movn 3 1 0) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) (cons '(sub-i 3 4 1) j) 12))
+         (null (xa-be-a64-peep-branch-select '(bcond "eq" 12) '((mov-rr 3 4) (add-i 3 3 1) (lbl 12)) 12)))))
+
+;; Exercise loop rotation for cbz tests and terminator predecessors, and its al, compare-fuel, foreign-label,
+;; latch-adjacency and latch-distance guards.
+(def xa-be-a64-r11-rotate-edge-p ()
+  (let* ((cbz-ir '((lbl "f") (movz 0 3 0) (lbl 10) (cbz 0 12) (lbl 11) (sub-i 0 0 1) (b 10) (lbl 12) (ret)))
+         (cbz-out '((lbl "f") (movz 0 3 0) (b 10) (lbl 11) (sub-i 0 0 1) (lbl 10) (cbnz 0 11) (lbl 12) (ret)))
+         (ret-ir '((lbl "f") (ret) (lbl 10) (cmp-i 0 3) (bcond "ge" 12) (lbl 11) (add-i 0 0 1) (b 10) (lbl 12) (ret)))
+         (ret-out '((lbl "f") (ret) (lbl 11) (add-i 0 0 1) (lbl 10) (cmp-i 0 3) (bcond "lt" 11) (lbl 12) (ret)))
+         (al-ir '((lbl "f") (lbl 10) (cmp-i 0 3) (bcond "al" 12) (lbl 11) (add-i 0 0 1) (b 10) (lbl 12) (ret)))
+         (fuel-ir '((lbl "f") (lbl 10) (cmp-i 0 3) (cmp-i 1 3) (tst-r 0 1) (bcond "ge" 12) (lbl 11) (b 10) (lbl 12) (ret)))
+         (ext-ir '((lbl "f") (lbl 10) (cmp-i 0 3) (bcond "ge" 12) (lbl 11) (lbl "g") (b 10) (lbl 12) (ret)))
+         (gap-ir '((lbl "f") (lbl 10) (cmp-i 0 3) (bcond "ge" 12) (lbl 11) (b 10) (nop) (lbl 12) (ret)))
+         (far-ir (cons '(lbl "f") (cons '(lbl 10) (cons '(cbz 0 12) (cons '(lbl 11)
+                   (xa-be-a64-r11-nops 96 '((b 10) (lbl 12) (ret)))))))))
+    (and (equal (xa-be-a64-peep-rotate-loops cbz-ir nil) cbz-out)
+         (equal (xa-be-a64-peep-rotate-loops ret-ir nil) ret-out)
+         (equal (xa-be-a64-peep-rotate-loops al-ir nil) al-ir)
+         (equal (xa-be-a64-peep-rotate-loops fuel-ir nil) fuel-ir)
+         (equal (xa-be-a64-peep-rotate-loops ext-ir nil) ext-ir)
+         (equal (xa-be-a64-peep-rotate-loops gap-ir nil) gap-ir)
+         (equal (xa-be-a64-peep-rotate-loops far-ir nil) far-ir))))
+
+;; Exercise address folding across an independent load against aliasing middles (writes to an address component,
+;; index reads of the temporary, stores), a stored address, nonzero displacements and a shift/width mismatch.
+(def xa-be-a64-r11-addr-edge-p ()
+  (let ((adr '(add-r 13 8 12))
+        (mem '(ldur-x 15 13 0)))
+    (and (equal (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldur-x 14 9 8) mem 0) '(ldr-rx 15 8 12 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldur-x 12 9 8) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldur-x 13 9 8) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldr-rx 14 9 13 1) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(str-x 14 9 8) mem 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldur-x 14 9 8) '(stur-x 13 13 0) 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle adr '(ldur-x 14 9 8) '(ldur-x 15 13 8) 0))
+         (null (xa-be-a64-peep-bwd-fold-addr-middle '(add-r-lsl 13 8 12 2) '(ldur-x 14 9 8) mem 0)))))
+
+;; Exercise adjacent frame reload removal against register, width, pair-slot, header-word and alloca-floor mismatches.
+(def xa-be-a64-r11-reload-edge-p ()
+  (let ((keep '((stur-x 0 29 -24) (ldur-x 1 29 -24) (stur-w 2 29 -32) (ldur-x 2 29 -32)
+                (stp-off 3 4 29 -6) (ldur-x 3 29 -40) (stur-x 5 29 -8) (ldur-x 5 29 -8)
+                (stur-x 6 29 -72) (ldur-x 6 29 -72) (ret)))
+        (drop '((stp-off 3 3 29 -6) (ldur-x 3 29 -40) (ldur-x 3 29 -48) (ret))))
+    (and (equal (xa-be-a64-peep-final-reloads keep -64 nil) keep)
+         (equal (xa-be-a64-peep-final-reloads drop -64 nil) '((stp-off 3 3 29 -6) (ret))))))
+
+;; Exhaustive and edge-case checks for the R5 late peepholes; returns the name of the first failing family, or nil.
+(def xa-be-a64-r11-peep-edge-selftest ()
+  (cond
+    ((not (xa-be-a64-r11-nil-sweep 0 0)) "nil-init sweep")
+    ((not (and (xa-be-a64-r11-nil-exact-p 0 257) (xa-be-a64-r11-nil-exact-p 3 300) (xa-be-a64-r11-nil-exact-p 119 127)
+               (xa-be-a64-r11-nil-exact-p 122 140) (xa-be-a64-r11-nil-exact-p 126 131) (xa-be-a64-r11-nil-exact-p 127 135)))
+     "nil-init edges")
+    ((not (xa-be-a64-r11-select-edge-p)) "branch-select")
+    ((not (xa-be-a64-r11-rotate-edge-p)) "loop rotation")
+    ((not (xa-be-a64-r11-addr-edge-p)) "address folding")
+    ((not (xa-be-a64-r11-reload-edge-p)) "frame reloads")
+    (t nil)))
+
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
 (def xa-be-a64-selftest ()
   (let* ((_tail-frame-check (xa-be-x64-tail-frame-selftest t))
          (_local-peep-check (if (xa-be-a64-r5-local-peep-selftest) t (error "a64 R5 local peephole selftest failed")))
          (_cmp0-tst-check (xa-be-a64-cmp0-tst-selftest))
+
+         (_r11-peep-fail (xa-be-a64-r11-peep-edge-selftest))
+         (_r11-peep-check (if (null _r11-peep-fail) t (error (cat "a64 R11 peephole edge selftest failed: " _r11-peep-fail))))
          ;; 1. Encoder bit-pattern spot checks
          (w-ret (xa-be-a64-inst-word (list 'ret) 4194480 nil))
          (w-svc (xa-be-a64-inst-word (list 'svc 0) 4194480 nil))

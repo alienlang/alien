@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1949 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 1951 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -39235,6 +39235,40 @@ export function xaO2ComputeTotaltblWith(mod: unknown, mresTbl: unknown): unknown
 }
 
 /**
+ * True iff no declared parameter type in `ptypes` carries a runtime guard: absent or `0` is `any`, and `bool`
+ * accepts every value, so the compiled entry checks nothing.
+ */
+export function xaO2PtypesGuardFreeP(ptypes: unknown): unknown {
+  if ((ptypes === null)) {
+    return true;
+  } else if (((head(ptypes) === null) || al_equal(head(ptypes), 0n) || al_equal(head(ptypes), "bool"))) {
+    return xaO2PtypesGuardFreeP(tail(ptypes));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Restricts `totaltbl` to callees whose declared parameters carry no runtime guard. A `--no-typecheck` rewriter
+ * runs without a type table, so it cannot match call arguments against parameter guards that every compiled
+ * build still emits; a call to a guarded total function stays (its guard may trap) instead of being dropped.
+ */
+export function xaO2TotalGuardFree(names: unknown, totaltbl: unknown, ftypes: unknown, acc: unknown): unknown {
+  if ((names === null)) {
+    return acc;
+  } else {
+    const fn = head(names);
+    const fhit = xaSbGetVal(fn, ftypes);
+    const keep = (
+      al_truthy(xaSbHasP(fn, totaltbl))
+        ? xaO2PtypesGuardFreeP(((fhit === null) ? null : head(fhit)))
+        : null
+    );
+    return xaO2TotalGuardFree(tail(names), totaltbl, ftypes, (al_truthy(keep) ? xaSbPut(fn, true, acc) : acc));
+  }
+}
+
+/**
  * Recognizes indexed container types (`str`, `vec`, typed numeric vecs, `slice`) tracked by `-O2`
  * bounds-check elimination.
  */
@@ -41471,10 +41505,18 @@ export function xaO2TransformModMresOpts(mod0: unknown, mres0: unknown, skipGchk
   const mr0 = (((!(mres0 === null)) && al_eq(mod, mod0)) ? mres0 : xaO2MresBuild(names, funs0, null));
   const fseed = xaO2BshadFns(names, null);
   const totaltbl0 = xaO2ComputeTotaltblWith(mod, mr0);
+  const rwTotal = (
+    al_truthy(notc)
+      ? (() => {
+        const tt = xaCmodTyptbl(mod);
+        return xaO2TotalGuardFree(names, totaltbl0, ((tt === null) ? null : head(tt)), null);
+      })()
+      : totaltbl0
+  );
   const hasraw = xaO2ModHasRawStructP(mod);
   const sr0 = xaO2NoallocSeedWith(names, funs0, hasraw, mr0, null, null);
   const noalloc0 = xaO2NoallocFixpt(tail(sr0), funs0, head(sr0), hasraw);
-  const rwr = xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), (al_truthy(notc) ? null : xaCmodTyptbl(mod)), totaltbl0, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5n, xaCmodCflags(mod)), mr0, sb, xaCmodUtbl(mod));
+  const rwr = xaO2RwDefunsParMres(names, funs0, xaCmodXcmglobs(mod), fseed, xaCmodTraceFn(mod), (al_truthy(notc) ? null : xaCmodTyptbl(mod)), rwTotal, noalloc0, xaCmodFncaps(mod), hasraw, xaNthSafe(5n, xaCmodCflags(mod)), mr0, sb, xaCmodUtbl(mod));
   const nfuns = nth(0n, rwr);
   const rwchg = nth(1n, rwr);
   const mres1 = nth(2n, rwr);

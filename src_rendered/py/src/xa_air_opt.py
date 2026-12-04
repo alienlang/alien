@@ -11119,6 +11119,7 @@ def xa_air_opt_st_w8_fd_joins_kept_p(m, names):
         else:
             return xa_air_opt_st_w8_fd_joins_kept_p(m, tail(names))
 
+# Filters a list of self-test check outcomes to collect only non-nil failure names.
 def xa_air_opt_st_collect_fails(xs, acc):
     if (xs is None):
         return reverse(acc)

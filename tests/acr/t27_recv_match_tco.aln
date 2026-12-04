@@ -127,7 +127,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Collects n result messages from spawned actors, returning them in arrival order.
-(def- collect-results ((n i64) (acc list)) -> list !actors
+(def- collect-results ((n i64) (acc (list (pair symbol i64)))) -> (list (pair symbol i64)) !actors
   (if (fx= n 0)
     (reverse acc)
     (recv-match

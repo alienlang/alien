@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 500 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 510 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4831,6 +4831,91 @@ def xa_air_v_check_tc_idx(idx_op, opstr, sname, qwords, priv_p, valtbl, fn_name,
     else:
         return e0
 
+# Loads that copy a memory word into their destination (plain, indexed, ordered, TC, and atomic old-value reads).
+def xa_air_v_ptr_mem_load_op_p(opstr):
+    return (
+        al_equal(opstr, "l.load") or
+        (
+            al_equal(opstr, "l.load.imm") or
+            (
+                al_equal(opstr, "l.load.vol") or
+                (
+                    al_equal(opstr, "l.load.acq") or
+                    (
+                        al_equal(opstr, "l.load.sc") or
+                        (
+                            al_equal(opstr, "l.loadx") or
+                            (
+                                al_equal(opstr, "l.tc.load") or
+                                (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Stores and atomics whose last operand is the word written to memory (plain, indexed, ordered, and TC stores).
+def xa_air_v_ptr_mem_store_op_p(opstr):
+    return (
+        al_equal(opstr, "l.store") or
+        (
+            al_equal(opstr, "l.storex") or
+            (
+                al_equal(opstr, "l.store.rel") or
+                (
+                    al_equal(opstr, "l.store.sc") or
+                    (
+                        al_equal(opstr, "l.tc.store") or
+                        (al_equal(opstr, "l.cas") or (al_equal(opstr, "l.xchg") or al_equal(opstr, "l.xadd")))
+                    )
+                )
+            )
+        )
+    )
+
+# Returns the last operand of an operand list (the value a store or atomic writes), or nil when empty.
+def xa_air_v_last_arg(args):
+    if (not pairp(args)):
+        return None
+    elif (tail(args) is None):
+        return head(args)
+    else:
+        return xa_air_v_last_arg(tail(args))
+
+# True when any instruction destination is declared with type `ptr`.
+def xa_air_v_any_ptr_dst_p(dsts):
+    if (dsts is None):
+        return None
+    elif al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(head(dsts)), "ptr")):
+        return True
+    else:
+        return xa_air_v_any_ptr_dst_p(tail(dsts))
+
+# Rejects a raw `ptr` moved through memory (a `(type ptr)` access, a ptr loaded into a dst, or a ptr operand stored)
+# outside privileged modules: Rule P1 sees only SSA values there (mirrors alien-ir-verify; lowering never emits one).
+def xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, errs):
+    if (al_truthy(priv_p) or
+        (not (al_truthy(xa_air_v_ptr_mem_load_op_p(opstr)) or al_truthy(xa_air_v_ptr_mem_store_op_p(opstr))))):
+        return errs
+    else:
+        mty = (
+            xa_air_v_op_arg1(head(args))
+            if (pairp(args) and al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")))
+            else None
+        )
+        ld_ptr = (xa_air_v_any_ptr_dst_p(dsts) if al_truthy(xa_air_v_ptr_mem_load_op_p(opstr)) else None)
+        st_ptr = (
+            xa_air_v_type_is_p(xa_air_v_op_type(xa_air_v_last_arg(args), valtbl), "ptr")
+            if al_truthy(xa_air_v_ptr_mem_store_op_p(opstr))
+            else None
+        )
+        if (al_truthy(xa_air_v_type_is_p(mty, "ptr")) or al_truthy(ld_ptr) or al_truthy(st_ptr)):
+            return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " moves a raw ptr through memory, which requires a privileged module (Rule P1 cannot track it)"))
+        else:
+            return errs
+
 # Verifies l.tc.load/l.tc.store slot existence, privilege level, GC-scanned val typing, and index bounds.
 # Sandboxed builtin fast paths may read the sandbox mode, but only privileged code can write it.
 def xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, errs):
@@ -6921,10 +7006,11 @@ def xa_air_v_check_insts_struct(insts, i, n, b, seen_non_refine, blocks, blkidx,
             else e6
         )
         __th_2 = xa_air_v_check_tc_op(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_1)
-        __th_3 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_2)
-        __th_4 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_3)
-        __th_5 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_4)
-        return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_5)
+        __th_3 = xa_air_v_check_ptr_mem(opstr, args, dsts, valtbl, priv_p, fn_name, blk_name, src, __th_2)
+        __th_4 = xa_air_v_check_const_offset(opstr, args, valtbl, blocks, fn_name, blk_name, src, __th_3)
+        __th_5 = xa_air_v_check_atomic(opstr, flags, args, attrs, valtbl, blocks, fn_name, blk_name, src, __th_4)
+        __th_6 = xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, __th_5)
+        return xa_air_v_check_insts_struct(insts, al_wrap((i + 1)), n, b, next_non_refine, blocks, blkidx, valtbl, data_map, fn_map, ns, nmask, fn_name, blk_name, priv_p, __th_6)
 
 # Returns true when every element of a return/parameter type list is tagged `val`.
 def xa_air_v_all_val_types_p(ts):
@@ -8584,6 +8670,22 @@ def xa_air_v_poison_ptr_dsts(dsts, poisoned):
         )
         return xa_air_v_poison_ptr_dsts(tail(dsts), np)
 
+# Rule P1 pseudo-root standing for every memory word that may hold a stored raw ptr: a safepoint poisons it like a
+# live SSA ptr, and a ptr reloaded from memory afterwards inherits that poison ("(mem)" is never an AIR SSA name).
+def xa_air_v_p1_mem_key():
+    return "(mem)"
+
+# True when a store or atomic writes a live SSA ptr (a member of `defd`) into memory.
+def xa_air_v_p1_stores_ptr_p(opstr, args, defd):
+    return (
+        (
+            lambda v:
+                (xa_sb_has_p(xa_air_v_op_arg1(v), defd) if al_eq(xa_air_v_op_tag(v), sym("var")) else None)
+        )(xa_air_v_last_arg(args))
+        if al_truthy(xa_air_v_ptr_mem_store_op_p(opstr))
+        else None
+    )
+
 # Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
 def xa_air_v_step_p1_insts(insts, i, n, rstk, defd, poisoned, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, errs, handler_states):
     if (i >= n):
@@ -8624,10 +8726,17 @@ def xa_air_v_step_p1_insts(insts, i, n, rstk, defd, poisoned, fn_map, priv_p, or
         )
         p2 = xa_air_v_set_del_dsts(dsts, p1)
         defd_base = ({} if al_truthy(sp_p) else defd)
-        d1 = xa_air_v_add_ptr_dsts(dsts, defd_base)
+        d0 = xa_air_v_add_ptr_dsts(dsts, defd_base)
+        d1 = (
+            xa_sb_put(xa_air_v_p1_mem_key(), True, d0)
+            if al_truthy(xa_air_v_p1_stores_ptr_p(opstr, args, defd))
+            else d0
+        )
         p3 = (
             xa_air_v_poison_ptr_dsts(dsts, p2)
-            if al_truthy(xa_air_v_args_any_in_map_p(args, poisoned))
+            if (al_truthy(xa_air_v_args_any_in_map_p(args, poisoned)) or
+                (al_truthy(xa_air_v_ptr_mem_load_op_p(opstr)) and
+                    al_truthy(xa_sb_has_p(xa_air_v_p1_mem_key(), poisoned))))
             else p2
         )
         cf = xa_air_v_stack_catch_frame(rstk)
@@ -10455,6 +10564,81 @@ def xa_air_m4a_check_parse_reject(cases, errs):
         e1 = (errs if (head(pr) is None) else cons((tag + ": expected parse reject, got pass"), errs))
         return xa_air_m4a_check_parse_reject(tail(cases), e1)
 
+# True when some verifier error string in `vr-errs` contains `needle`.
+def xa_air_m4a_errs_have_p(vr_errs, needle):
+    if (not pairp(vr_errs)):
+        return None
+    elif (stringp(head(vr_errs)) and (string_find(head(vr_errs), needle, 0) >= 0)):
+        return True
+    else:
+        return xa_air_m4a_errs_have_p(tail(vr_errs), needle)
+
+# Self-test helper asserting each `(tag src needle)` case is rejected with an error containing `needle`, so an
+# unrelated rejection cannot mask a missing check.
+def xa_air_m4a_check_reject_msg(cases, priv_opt, errs):
+    if (cases is None):
+        return errs
+    else:
+        c = head(cases)
+        tag = head(c)
+        pr = xa_air_parse_str(nth(1, c))
+        e1 = (
+            cons((tag + ": parse failed"), errs)
+            if (head(pr) is None)
+            else (
+                lambda vr:
+                    (cons((tag + ": expected reject, got pass"), errs) if al_truthy(head(vr)) else (errs if al_truthy(xa_air_m4a_errs_have_p(nth(1, vr), nth(2, c))) else cons(xa_cat3(tag, ": rejected without the expected error: ", str(nth(1, vr))), errs)))
+            )(xa_air_verify_mod_opts(tail(pr), priv_opt))
+        )
+        return xa_air_m4a_check_reject_msg(tail(cases), priv_opt, e1)
+
+# Raw ptr moved through memory: unprivileged rejects at the access, privileged Rule P1 poisons the reload after a
+# safepoint, and a reload before any safepoint (or as a laundered i64) stays legal privileged runtime code.
+def xa_air_m4a_ptr_mem_errs(errs):
+    helper = "(func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps)) (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))"
+    sig = "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) "
+    via_mem = (sig + "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) " + "(= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w)))")
+    neg_unpriv = [
+        [
+            "unpriv-ptr-through-memory",
+            ("(air-module m " + helper + " " + via_mem + ")"),
+            "moves a raw ptr through memory"
+        ],
+        [
+            "unpriv-ptr-loadx",
+            ("(air-module m " + sig + "(= (q ptr) (l.loadx (type ptr) x (i 0) (i 8) (i 7))) " + "(= (w i64) (l.load (type i64) q (i 0))) (ret w))))"),
+            "l.loadx moves a raw ptr"
+        ],
+        [
+            "unpriv-ptr-storex",
+            ("(air-module m " + sig + "(= (p ptr) (l.addr x)) (l.storex (type ptr) x (i 0) (i 8) (i 7) p) (ret (i 0)))))"),
+            "l.storex moves a raw ptr"
+        ]
+    ]
+    neg_priv = [
+        [
+            "p1-ptr-through-memory",
+            ("(air-module m (attrs privileged) " + helper + " " + via_mem + ")"),
+            "Rule P1 violation: ptr p2 used after a safepoint"
+        ],
+        [
+            "p1-ptr-through-memory-join",
+            ("(air-module m (attrs privileged) " + helper + " " + "(func f ((x val) (k i64)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) " + "(block entry ((x val) (k i64)) (= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) " + "(= (c b1) (l.eq k (i 0))) (br c sp nosp)) " + "(block sp () (= (_c val) (call helper x)) (jump j)) (block nosp () (jump j)) " + "(block j () (= (p2 ptr) (l.load (type ptr) x (i 8))) (= (w i64) (l.load (type i64) p2 (i 0))) (ret w))))"),
+            "Rule P1 violation: ptr p2 used after a safepoint"
+        ]
+    ]
+    pos_priv = [
+        [
+            "p1-ptr-memory-before-safepoint",
+            ("(air-module m (attrs privileged) " + helper + " " + sig + "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (p2 ptr) (l.load (type ptr) x (i 8))) " + "(= (w i64) (l.load (type i64) p2 (i 0))) (= (_c val) (call helper x)) (ret w))))")
+        ],
+        [
+            "p1-ptr-memory-laundered-i64",
+            ("(air-module m (attrs privileged) " + helper + " " + sig + "(= (p ptr) (l.addr x)) (l.store (type ptr) x (i 8) p) (= (_c val) (call helper x)) " + "(= (w i64) (l.load (type i64) x (i 8))) (ret w))))")
+        ]
+    ]
+    return xa_air_m4a_check_pass_all(pos_priv, True, xa_air_m4a_check_reject_msg(neg_priv, True, xa_air_m4a_check_reject_msg(neg_unpriv, None, errs)))
+
 # End-to-end M4a self-test covering privileged ops, round-trip printing, and negative privilege/P1/TC/data/entry cases.
 def xa_air_m4a_selftest():
     e0 = xa_air_m4a_check_tc_slots([
@@ -10699,7 +10883,7 @@ def xa_air_m4a_selftest():
             "(air-module m (attrs privileged)\n                  (func helper ((x val)) -> (val) (attrs (effects alloc move hp) (caps)) (block entry ((x val)) (= (c val) (h.cons x x)) (ret c)))\n                  (func f ((x val)) -> (i64)\n                    (attrs (effects read alloc move hp trap) (caps))\n                    (block entry ((x val))\n                      (= (p ptr) (l.alloca (i 16)))\n                      (= (_c val) (call helper x))\n                      (= (w i64) (l.load i64 p (i 0)))\n                      (ret w))))"
         ]
     ]
-    e3 = xa_air_m4a_check_reject_all(neg_priv, True, e2)
+    e3 = xa_air_m4a_ptr_mem_errs(xa_air_m4a_check_reject_all(neg_priv, True, e2))
     bad_data_parse = [
         [
             "bad-bytes-int",

@@ -907,14 +907,66 @@
                    has1)))
       (xa-acr-cfg-collect-indeg raw-vec succs-v (fx+ i 1) nb has2))))
 
-;; Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads).
-(def- xa-acr-cfg-collect-roots (raw-vec i nb has-in acc)
+;; True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
+;; function) or a ".L" string. Any other string label is global and can be entered from outside.
+(def- xa-acr-cfg-local-lbl-p (lbl)
+  (or (numberp lbl) (xa-acr-p-starts-with-p lbl ".L")))
+
+;; True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
+;; is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+(def- xa-acr-cfg-lbls-global-p (lbls)
+  (cond
+    ((null lbls) nil)
+    ((and (not (xa-acr-cfg-local-lbl-p (car lbls)))
+          (not (xa-acr-p-starts-with-p (car lbls) "xjta_"))
+          (not (xa-acr-p-starts-with-p (car lbls) "xjtd_")))
+     t)
+    (t (xa-acr-cfg-lbls-global-p (cdr lbls)))))
+
+;; Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
+;; op is a register or an immediate that the encoder never resolves as a label.
+(def- xa-acr-cfg-add-str-operands (ops refs)
+  (cond
+    ((null ops) refs)
+    ((stringp (car ops)) (xa-acr-cfg-add-str-operands (cdr ops) (xa-sb-put (car ops) t refs)))
+    (t (xa-acr-cfg-add-str-operands (cdr ops) refs))))
+
+;; Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
+;; label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
+;; catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
+;; edges, not entries, and label definitions (op 0) are not references.
+(def- xa-acr-cfg-addr-refs (xs refs)
+  (if (null xs)
+    refs
+    (let* ((ins (car xs))
+           (op (if (pairp ins) (car ins) -1)))
+      (cond
+        ((or (fx<= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8))
+         (xa-acr-cfg-addr-refs (cdr xs) refs))
+        ((or (fx= op 15) (fx= op 16))
+         (xa-acr-cfg-addr-refs (cdr xs) (xa-sb-put (nth 2 ins) t refs)))
+        ((or (fx= op 9) (fx= op 17) (fx= op 47))
+         (xa-acr-cfg-addr-refs (cdr xs) (xa-sb-put (nth 1 ins) t refs)))
+        (t (xa-acr-cfg-addr-refs (cdr xs) (xa-acr-cfg-add-str-operands (cdr ins) refs)))))))
+
+;; True iff any label in lbls is in the address-taken label set refs.
+(def- xa-acr-cfg-lbls-in-refs-p (lbls refs)
+  (cond
+    ((null lbls) nil)
+    ((xa-sb-has-p (car lbls) refs) t)
+    (t (xa-acr-cfg-lbls-in-refs-p (cdr lbls) refs))))
+
+;; Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+;; address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
+;; landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
+;; jump threading) never executes, so its block is not a root.
+(def- xa-acr-cfg-collect-roots (raw-vec i nb refs acc)
   (if (fx>= i nb)
     (reverse acc)
     (let ((lbls (nth 6 (at raw-vec i))))
-      (if (or (fx= i 0) (and (not (null lbls)) (not (xa-sb-has-p i has-in))))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb has-in (cons i acc))
-        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb has-in acc)))))
+      (if (or (fx= i 0) (xa-acr-cfg-lbls-global-p lbls) (xa-acr-cfg-lbls-in-refs-p lbls refs))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs (cons i acc))
+        (xa-acr-cfg-collect-roots raw-vec (fx+ i 1) nb refs acc)))))
 
 ;; Fail closed if any xjta_/xjtd_ jump-table target block was not claimed by at least one jtbl edge.
 (def- xa-acr-cfg-check-jtbl-covered (raw-vec i nb has-in fn-name)
@@ -1002,7 +1054,7 @@
                  (ext-v (nth 2 rr))
                  (has-in (xa-acr-cfg-collect-indeg raw-vec succs-v 0 nb (map)))
                  (_jcov (xa-acr-cfg-check-jtbl-covered raw-vec 0 nb has-in fn-name))
-                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb has-in nil))
+                 (roots (xa-acr-cfg-collect-roots raw-vec 0 nb (xa-acr-cfg-addr-refs insts (map)) nil))
                  (_e (xa-acr-cfg-check-entry-tail roots (map) succs-v ext-v fn-name))
                  (mx (xa-acr-cfg-all-paths 0 nb nil 0 icnt-v succs-v fn-name
                        "acr-cfg: poll-free cycle detected in ")))
@@ -1053,7 +1105,11 @@
 
 ;; Run xa-acr-verify-post-ra-cfg on a mutant IR list and assert that acr-cfg fails closed.
 (def- xa-acr-st-expect-cfg-err (label fn-name ir) !try
-  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg fn-name ir)))))
+  (xa-acr-st-expect-cfg-err-jt label fn-name ir nil))
+
+;; Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed.
+(def- xa-acr-st-expect-cfg-err-jt (label fn-name ir jm) !try
+  (let ((r (xa-try (lambda () (xa-acr-verify-post-ra-cfg-opts fn-name ir jm)))))
     (if (and (eq (at r 0) 'err) (xa-acr-p-starts-with-p (at r 1) "acr-cfg:"))
       t
       (error (cat "acr-pass-selftest FAILED (expected acr-cfg reject for "
@@ -1094,8 +1150,10 @@
            (r (xa-acr-st-scan-blks blks 0 (xa-air-v-nblks blks) rt-m clo-m)))
       (xa-acr-st-scan-mod (cdr fns) (car r) (cdr r)))))
 
-;; Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG.
-(def- xa-acr-st-compile-and-verify (fns fn-lbl-map data-map cmod cnt max-np)
+;; Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+;; else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+;; xa-acr-c-compile-user-fns does.
+(def- xa-acr-st-compile-and-verify (fns fn-lbl-map data-map cmod o2-p cnt max-np)
   (if (null fns)
     (cons cnt max-np)
     (let* ((fn (car fns))
@@ -1104,13 +1162,14 @@
            (cr (xa-be-x64-compile-fn fn fn-lbl-map data-map cmod nil)))
       (if (xa-air-err-p cr)
         (error (xa-cat4 "acr-pass-selftest: x64 compile failed for " fname ": " (cdr cr)))
-        (let* ((ir (nth 0 (cdr cr)))
+        (let* ((ir0 (nth 0 (cdr cr)))
                (ncmod (nth 1 (cdr cr)))
+               (ir (if o2-p (xa-peephole-o2 ir0) (xa-peephole-for-mod ir0 ncmod)))
                (jtbl-map (xa-acr-extract-jtbls (xa-cmod-xcmdata ncmod) old-data nil (map)))
                (vr (xa-acr-verify-post-ra-cfg-opts fname ir jtbl-map)))
           (if (or (null (car vr)) (fx<= (cdr vr) 0))
             (error (cat "acr-pass-selftest: bad CFG verifier result for " fname))
-            (xa-acr-st-compile-and-verify (cdr fns) fn-lbl-map data-map ncmod
+            (xa-acr-st-compile-and-verify (cdr fns) fn-lbl-map data-map ncmod o2-p
               (fx+ cnt 1) (if (fx> (cdr vr) max-np) (cdr vr) max-np))))))))
 
 ;; Assert that condition cond-p holds, otherwise abort selftest with msg.
@@ -1161,6 +1220,10 @@
                (let ((a (case x (0 10) (1 20) (2 30) (3 40) (4 50) (5 60) (else 99)))
                      (b (case y (0 1) (1 2) (2 3) (3 4) (4 5) (5 6) (else 7))))
                  (fx+ a b)))
+             ;; Dense switch mixing copy-free arms (table entries naming the target block) with copying trampolines.
+             (def mixed-switch (x y)
+               (let ((r (case x (0 (fx+ y 1)) (1 y) (2 (fx* y 2)) (3 7) (4 y) (5 (fx- y 3)) (else 0))))
+                 (fx+ r 1)))
              (def make-adder (k)
                (lambda (x) (fx+ x k)))
              (def ping (n)
@@ -1237,13 +1300,24 @@
     (xa-acr-st-assert (xa-sb-has-p "__acr_b_recv_timeout" clo-seen) "missing __acr_b_recv_timeout")
     (xa-acr-st-assert (xa-sb-has-p "__acr_b_monitor" clo-seen) "missing __acr_b_monitor")
     ;; Compile every rewritten function with xa-be-x64-compile-fn and run xa-acr-verify-post-ra-cfg!
-    (let* ((cv (xa-acr-st-compile-and-verify (xa-air-mod-funcs lmod-new) fn-lbl-map data-map cmod0b 0 0))
+    (let* ((cv (xa-acr-st-compile-and-verify (xa-air-mod-funcs lmod-new) fn-lbl-map data-map cmod0b nil 0 0))
            ;; Also verify the full pipeline at -O2!
            (s1-o2 (xa-air-m4b-stage1-user forms "all" t nil t))
            (pre-o2 (xa-acr-audit-and-rewrite-mod (nth 4 s1-o2) (nth 2 s1-o2) (nth 6 s1-o2) t))
            (cv-o2 (xa-acr-st-compile-and-verify (xa-air-mod-funcs (nth 0 pre-o2))
-                    (xa-acr-st-add-acr-bclos (nth 1 s1-o2)) (nth 3 s1-o2) (nth 2 s1-o2) 0 0)))
+                    (xa-acr-st-add-acr-bclos (nth 1 s1-o2)) (nth 3 s1-o2) (nth 2 s1-o2) t 0 0))
+           ;; Real `--acr -O2` program whose xa-peephole-o2 jump threading leaves a dead local trampoline label in
+           ;; f (stage 1 exactly as xa-acr-compile-user-forms runs it); that dead block must not become a root.
+           (dt-s1 (xa-air-m4b-stage1-user
+                    '((def g (b x n) (list b x n))
+                      (def- f ((b str) (m map)) (g b (get m 51) 3))
+                      (def use-f (b m) (f b m)))
+                    "all" t t t))
+           (dt-pre (xa-acr-audit-and-rewrite-mod (nth 4 dt-s1) (nth 2 dt-s1) (nth 6 dt-s1) t))
+           (dt-cv (xa-acr-st-compile-and-verify (xa-air-mod-funcs (nth 0 dt-pre))
+                    (xa-acr-st-add-acr-bclos (nth 1 dt-s1)) (nth 3 dt-s1) (nth 2 dt-s1) t 0 0)))
       (xa-acr-st-assert (fx> (car cv-o2) 0) "-O2 compile-and-verify returned 0 funcs")
+      (xa-acr-st-assert (fx> (car dt-cv) 0) "-O2 dead-trampoline program returned 0 funcs")
       ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
       (let* ((ptr-fn
                (xa-air-opt-rebuild-fn
@@ -1279,6 +1353,68 @@
       (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
         (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
               (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
+      ;; An address-taken landing pad (catch-frame handler lea) is an entry root with 0 indegree...
+      (xa-acr-st-expect-cfg-err "address-taken-pad-ext-tail-jmp" "mut_pad"
+        (list (list 0 "xfn_mut_pad") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+              (list 0 90000002) (list 7 "xfn_other")))
+      ;; ...when a dead unreferenced block jumps into it (rev-1 R26 MED-1 `shield_bypass`)...
+      (xa-acr-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "shield_bypass"
+        (list (list 0 "xfn_shield") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+              (list 0 90000001) (list 7 90000002) (list 0 90000002) (list 7 "xfn_other")))
+      ;; ...and when a polled path reaches it, since runtime unwind enters it without crossing that poll.
+      (xa-acr-st-expect-cfg-err "polled-edge-into-pad" "mut_polled_pad"
+        (list (list 0 "xfn_mut_pp") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 7 90000002)
+              (list 0 90000002) (list 7 "xfn_other")))
+      ;; A RIP-relative load or a direct call naming a local code label also takes it as an entry, and a global
+      ;; label is enterable from outside the function even after a poll.
+      (xa-acr-st-expect-cfg-err "rip-load-addr-taken-pad" "mut_rip_pad"
+        (list (list 0 "xfn_mut_rp") (list 16 1 90000002) (list 9 "rt_acr_poll")
+              (list 0 90000002) (list 7 "xfn_other")))
+      (xa-acr-st-expect-cfg-err "local-call-target-entry" "mut_lcall"
+        (list (list 0 "xfn_mut_lc") (list 9 "rt_acr_poll") (list 9 90000002) (list 21)
+              (list 0 90000002) (list 7 "xfn_other")))
+      (xa-acr-st-expect-cfg-err "global-entry-after-poll" "mut_global"
+        (list (list 0 "xfn_mut_ge") (list 9 "rt_acr_poll") (list 0 "xfn_mut_ge_alt") (list 7 "xfn_other")))
+      ;; -O2 jump threading leaves an unreferenced local trampoline label behind (`dead_tramp`). That dead block is
+      ;; not a root, so the polled tail call it would reach still verifies, also when a numeric immediate or
+      ;; register coincides with a label (the encoder resolves labels only in label-taking operand positions).
+      (let ((dead-r (xa-acr-verify-post-ra-cfg "dead_tramp"
+                      (list (list 0 "xfn_dead_tramp") (list 9 "rt_acr_poll") (list 10 1 7) (list 5 "ne" 90000040)
+                            (list 7 90000042)
+                            (list 0 90000039) (list 7 90000040)
+                            (list 0 90000042) (list 7 "xfn_other")
+                            (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042))))
+            (imm-r (xa-acr-verify-post-ra-cfg "dead_tramp_imm"
+                     (list (list 0 "xfn_dead_imm") (list 9 "rt_acr_poll") (list 4 1 90000042) (list 10 1 90000039)
+                           (list 5 "ne" 90000040) (list 7 90000042)
+                           (list 0 90000039) (list 7 90000040)
+                           (list 0 90000042) (list 7 "xfn_other")
+                           (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042)))))
+        (xa-acr-st-assert (eq (car dead-r) t) "dead -O2 trampoline label wrongly treated as an entry root")
+        (xa-acr-st-assert (eq (car imm-r) t) "numeric immediate wrongly treated as a label reference"))
+      ;; A jump-table dispatch is wired to exactly the targets its emitted table lists: a copy-free target laid out
+      ;; away from the dispatch that loops back to it poll-free is rejected even when another edge also reaches it,
+      ;; and a non-local table target or a dispatch without emitted table entries fails closed.
+      (let* ((jt-ir (list (list 0 "xfn_jt") (list 9 "rt_acr_poll")
+                          (list 10 0 0) (list 5 "e" "xjta_b_1")
+                          (list 0 ".Ldisp") (list 15 11 "xjtbl_7") (list 44 11 11 0) (list 60 11)
+                          (list 0 "xjta_b_2") (list 21)
+                          (list 4 0 1) (list 21)
+                          (list 0 "xjta_b_1") (list 7 ".Ldisp")))
+             (jt-ok-ir (list (list 0 "xfn_jt_ok") (list 9 "rt_acr_poll")
+                             (list 15 11 "xjtbl_8") (list 44 11 11 0) (list 60 11)
+                             (list 0 "xjta_b_3") (list 21)
+                             (list 4 0 1) (list 21)
+                             (list 0 "xjta_b_4") (list 4 0 2) (list 21)))
+             (jt-ok (xa-acr-verify-post-ra-cfg-opts "jt_ok" jt-ok-ir
+                      (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xjta_b_4") (map)))))
+        (xa-acr-st-expect-cfg-err-jt "jtbl-exact-target-poll-free-cycle" "jt_cycle" jt-ir
+          (xa-sb-put "xjtbl_7" (list "xjta_b_2" "xjta_b_1") (map)))
+        (xa-acr-st-expect-cfg-err-jt "jtbl-nonlocal-target" "jt_ext" jt-ok-ir
+          (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xfn_other") (map)))
+        (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
+          (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
+        (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch"))
       (cat "acr-pass-selftest ok: funcs=" (str (car cv))
         " rewrites=" (str (nth 1 stats))
         " polls=" (str (nth 2 stats))

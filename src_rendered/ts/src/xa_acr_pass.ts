@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 66 fns, 0 structs | 3 effectful]
+// [Alien pure view (ts) | 72 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1418,17 +1418,102 @@ function xaAcrCfgCollectIndeg(rawVec: unknown, succsV: unknown, i: unknown, nb: 
   }
 }
 
-/** Collect entry block 0 plus any labeled 0-indegree root blocks (such as runtime catch landing pads). */
+/**
+ * True iff lbl is function-local: a number (the encoder resolves numeric labels only inside their own
+ * function) or a ".L" string. Any other string label is global and can be entered from outside.
+ */
 // local
-function xaAcrCfgCollectRoots(rawVec: unknown, i: unknown, nb: unknown, hasIn: unknown, acc: unknown): unknown {
+function xaAcrCfgLocalLblP(lbl: unknown): unknown {
+  return (numberp(lbl) ? true : xaAcrPStartsWithP(lbl, ".L"));
+}
+
+/**
+ * True iff a block's labels include a global entry label other than an xjta_/xjtd_ jump-table target, which
+ * is entered only through a jtbl edge (enforced by xa-acr-cfg-check-jtbl-covered).
+ */
+// local
+function xaAcrCfgLblsGlobalP(lbls: unknown): unknown {
+  if ((lbls === null)) {
+    return null;
+  } else if (((!al_truthy(xaAcrCfgLocalLblP(head(lbls)))) &&
+    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjta_")))) &&
+    (!(al_truthy(xaAcrPStartsWithP(head(lbls), "xjtd_")))))) {
+    return true;
+  } else {
+    return xaAcrCfgLblsGlobalP(tail(lbls));
+  }
+}
+
+/**
+ * Add every string operand of one instruction to refs. A string always names a label; a number in a non-label
+ * op is a register or an immediate that the encoder never resolves as a label.
+ */
+// local
+function xaAcrCfgAddStrOperands(ops: unknown, refs: unknown): unknown {
+  if ((ops === null)) {
+    return refs;
+  } else if (stringp(head(ops))) {
+    return xaAcrCfgAddStrOperands(tail(ops), xaSbPut(head(ops), true, refs));
+  } else {
+    return xaAcrCfgAddStrOperands(tail(ops), refs);
+  }
+}
+
+/**
+ * Collect address-taken labels over every instruction, dead blocks included: the label operand of each non-branch
+ * label op (call 9, lea/load/store-rip 15-17, quad-label 47) plus any string operand of other non-label ops. A
+ * catch frame's handler lea makes its landing pad enterable by runtime unwind. Branch targets (ops 5-8) are CFG
+ * edges, not entries, and label definitions (op 0) are not references.
+ */
+// local
+function xaAcrCfgAddrRefs(xs: unknown, refs: unknown): unknown {
+  if ((xs === null)) {
+    return refs;
+  } else {
+    const ins = head(xs);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    if (((op <= 0n) || (op === 5n) || (op === 6n) || (op === 7n) || (op === 8n))) {
+      return xaAcrCfgAddrRefs(tail(xs), refs);
+    } else if (((op === 15n) || (op === 16n))) {
+      return xaAcrCfgAddrRefs(tail(xs), xaSbPut(nth(2n, ins), true, refs));
+    } else if (((op === 9n) || (op === 17n) || (op === 47n))) {
+      return xaAcrCfgAddrRefs(tail(xs), xaSbPut(nth(1n, ins), true, refs));
+    } else {
+      return xaAcrCfgAddrRefs(tail(xs), xaAcrCfgAddStrOperands(tail(ins), refs));
+    }
+  }
+}
+
+/** True iff any label in lbls is in the address-taken label set refs. */
+// local
+function xaAcrCfgLblsInRefsP(lbls: unknown, refs: unknown): unknown {
+  if ((lbls === null)) {
+    return null;
+  } else if (al_truthy(xaSbHasP(head(lbls), refs))) {
+    return true;
+  } else {
+    return xaAcrCfgLblsInRefsP(tail(lbls), refs);
+  }
+}
+
+/**
+ * Collect the poll-free entry roots: block 0, every block with a global entry label, and every block with an
+ * address-taken label, regardless of incoming edges. An edge from a dead block or a polled path never shields a
+ * landing pad that runtime unwind enters directly. An unreferenced local label (dead code left behind by -O2
+ * jump threading) never executes, so its block is not a root.
+ */
+// local
+function xaAcrCfgCollectRoots(rawVec: unknown, i: unknown, nb: unknown, refs: unknown, acc: unknown): unknown {
   if ((i >= nb)) {
     return reverse(acc);
   } else {
     const lbls = nth(6n, al_at(rawVec, i));
-    if (((i === 0n) || ((!(lbls === null)) && (!(al_truthy(xaSbHasP(i, hasIn))))))) {
-      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, cons(i, acc));
+    if (((i === 0n) ||
+      al_truthy(xaAcrCfgLblsGlobalP(lbls)) ||
+      al_truthy(xaAcrCfgLblsInRefsP(lbls, refs)))) {
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, cons(i, acc));
     } else {
-      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, hasIn, acc);
+      return xaAcrCfgCollectRoots(rawVec, al_wrap((i + 1n)), nb, refs, acc);
     }
   }
 }
@@ -1542,7 +1627,7 @@ export function xaAcrVerifyPostRaCfgNorm(fnName: unknown, insts: unknown, jtblMa
       const extV = nth(2n, rr);
       const hasIn = xaAcrCfgCollectIndeg(rawVec, succsV, 0n, nb, new Map());
       const _jcov = xaAcrCfgCheckJtblCovered(rawVec, 0n, nb, hasIn, fnName);
-      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, hasIn, null);
+      const roots = xaAcrCfgCollectRoots(rawVec, 0n, nb, xaAcrCfgAddrRefs(insts_2, new Map()), null);
       const _e = xaAcrCfgCheckEntryTail(roots, new Map(), succsV, extV, fnName);
       const mx = xaAcrCfgAllPaths(0n, nb, null, 0n, icntV, succsV, fnName, "acr-cfg: poll-free cycle detected in ");
       if ((mx > 100000n)) {
@@ -1606,9 +1691,16 @@ function xaAcrStExpectAuditErr(label: unknown, forms: unknown): unknown {
 // local
 /** @caps !try */
 function xaAcrStExpectCfgErr(label: unknown, fnName: unknown, ir: unknown): unknown {
+  return xaAcrStExpectCfgErrJt(label, fnName, ir, null);
+}
+
+/** Run xa-acr-verify-post-ra-cfg-opts with jump-table map jm on a mutant IR list and assert that acr-cfg fails closed. */
+// local
+/** @caps !try */
+function xaAcrStExpectCfgErrJt(label: unknown, fnName: unknown, ir: unknown, jm: unknown): unknown {
   const r = xaTry(
     (() => {
-      return xaAcrVerifyPostRaCfg(fnName, ir);
+      return xaAcrVerifyPostRaCfgOpts(fnName, ir, jm);
     })
   );
   if ((al_eq(al_at(r, 0n), sym("err")) && al_truthy(xaAcrPStartsWithP(al_at(r, 1n), "acr-cfg:")))) {
@@ -1668,9 +1760,13 @@ function xaAcrStScanMod(fns: unknown, rtM: unknown, cloM: unknown): unknown {
   }
 }
 
-/** Compile every AIR-L function via xa-be-x64-compile-fn and verify its post-RA machine CFG. */
+/**
+ * Compile every AIR-L function via xa-be-x64-compile-fn, apply the production peephole (xa-peephole-o2 when o2-p,
+ * else the module's tier) and verify its post-RA machine CFG with its exact jump tables, as
+ * xa-acr-c-compile-user-fns does.
+ */
 // local
-function xaAcrStCompileAndVerify(fns: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, cnt: unknown, maxNp: unknown): unknown {
+function xaAcrStCompileAndVerify(fns: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, o2P: unknown, cnt: unknown, maxNp: unknown): unknown {
   if ((fns === null)) {
     return cons(cnt, maxNp);
   } else {
@@ -1681,14 +1777,15 @@ function xaAcrStCompileAndVerify(fns: unknown, fnLblMap: unknown, dataMap: unkno
     if (al_truthy(xaAirErrP(cr))) {
       throw new Error(xaCat4("acr-pass-selftest: x64 compile failed for ", fname, ": ", tail(cr)));
     } else {
-      const ir = nth(0n, tail(cr));
+      const ir0 = nth(0n, tail(cr));
       const ncmod = nth(1n, tail(cr));
+      const ir = (al_truthy(o2P) ? xaPeepholeO2(ir0) : xaPeepholeForMod(ir0, ncmod));
       const jtblMap = xaAcrExtractJtbls(xaCmodXcmdata(ncmod), oldData, null, new Map());
       const vr = xaAcrVerifyPostRaCfgOpts(fname, ir, jtblMap);
       if (((head(vr) === null) || (tail(vr) <= 0n))) {
         throw new Error(("acr-pass-selftest: bad CFG verifier result for " + fname));
       } else {
-        return xaAcrStCompileAndVerify(tail(fns), fnLblMap, dataMap, ncmod, al_wrap((cnt + 1n)), ((tail(vr) > maxNp) ? tail(vr) : maxNp));
+        return xaAcrStCompileAndVerify(tail(fns), fnLblMap, dataMap, ncmod, o2P, al_wrap((cnt + 1n)), ((tail(vr) > maxNp) ? tail(vr) : maxNp));
       }
     }
   }
@@ -1851,6 +1948,31 @@ export function xaAcrSelftestPass(): unknown {
     ],
     [
       sym("def"),
+      sym("mixed-switch"),
+      [sym("x"), sym("y")],
+      [
+        sym("let"),
+        [
+          [
+            sym("r"),
+            [
+              sym("case"),
+              sym("x"),
+              [0n, [sym("fx+"), sym("y"), 1n]],
+              [1n, sym("y")],
+              [2n, [sym("fx*"), sym("y"), 2n]],
+              [3n, 7n],
+              [4n, sym("y")],
+              [5n, [sym("fx-"), sym("y"), 3n]],
+              [sym("else"), 0n]
+            ]
+          ]
+        ],
+        [sym("fx+"), sym("r"), 1n]
+      ]
+    ],
+    [
+      sym("def"),
       sym("make-adder"),
       [sym("k")],
       [sym("lambda"), [sym("x")], [sym("fx+"), sym("x"), sym("k")]]
@@ -2009,11 +2131,30 @@ export function xaAcrSelftestPass(): unknown {
   xaAcrStAssert(xaSbHasP("__acr_b_recv", cloSeen), "missing __acr_b_recv");
   xaAcrStAssert(xaSbHasP("__acr_b_recv_timeout", cloSeen), "missing __acr_b_recv_timeout");
   xaAcrStAssert(xaSbHasP("__acr_b_monitor", cloSeen), "missing __acr_b_monitor");
-  const cv = xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, 0n, 0n);
+  const cv = xaAcrStCompileAndVerify(xaAirModFuncs(lmodNew), fnLblMap, dataMap, cmod0b, null, 0n, 0n);
   const s1O2 = xaAirM4bStage1User(forms, "all", true, null, true);
   const preO2 = xaAcrAuditAndRewriteMod(nth(4n, s1O2), nth(2n, s1O2), nth(6n, s1O2), true);
-  const cvO2 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, preO2)), xaAcrStAddAcrBclos(nth(1n, s1O2)), nth(3n, s1O2), nth(2n, s1O2), 0n, 0n);
+  const cvO2 = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, preO2)), xaAcrStAddAcrBclos(nth(1n, s1O2)), nth(3n, s1O2), nth(2n, s1O2), true, 0n, 0n);
+  const dtS1 = xaAirM4bStage1User(
+    [
+      [sym("def"), sym("g"), [sym("b"), sym("x"), sym("n")], [sym("list"), sym("b"), sym("x"), sym("n")]],
+      [
+        sym("def-"),
+        sym("f"),
+        [[sym("b"), sym("str")], [sym("m"), sym("map")]],
+        [sym("g"), sym("b"), [sym("get"), sym("m"), 51n], 3n]
+      ],
+      [sym("def"), sym("use-f"), [sym("b"), sym("m")], [sym("f"), sym("b"), sym("m")]]
+    ],
+    "all",
+    true,
+    true,
+    true
+  );
+  const dtPre = xaAcrAuditAndRewriteMod(nth(4n, dtS1), nth(2n, dtS1), nth(6n, dtS1), true);
+  const dtCv = xaAcrStCompileAndVerify(xaAirModFuncs(nth(0n, dtPre)), xaAcrStAddAcrBclos(nth(1n, dtS1)), nth(3n, dtS1), nth(2n, dtS1), true, 0n, 0n);
   xaAcrStAssert(al_bool((head(cvO2) > 0n)), "-O2 compile-and-verify returned 0 funcs");
+  xaAcrStAssert(al_bool((head(dtCv) > 0n)), "-O2 dead-trampoline program returned 0 funcs");
   {
     const ptrFn = xaAirOptRebuildFn(
       xaAirMkFn("ptr_hdr_bad", [["p", "ptr", null]], ["val"], 0n, 0n, null, null, null, null, null),
@@ -2070,6 +2211,112 @@ export function xaAcrSelftestPass(): unknown {
     [21n]
   ]);
   xaAcrStExpectCfgErr("backedge-lands-after-poll", "mut_after_poll", [[0n, "xfn_mut_ap"], [9n, "rt_acr_poll"], [0n, ".Lafter"], [11n, 7n, 8n], [7n, ".Lafter"]]);
+  xaAcrStExpectCfgErr("address-taken-pad-ext-tail-jmp", "mut_pad", [
+    [0n, "xfn_mut_pad"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [21n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("shield-bypass-dead-edge-into-pad", "shield_bypass", [
+    [0n, "xfn_shield"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [21n],
+    [0n, 90000001n],
+    [7n, 90000002n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("polled-edge-into-pad", "mut_polled_pad", [
+    [0n, "xfn_mut_pp"],
+    [15n, 0n, 90000002n],
+    [9n, "rt_acr_poll"],
+    [7n, 90000002n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("rip-load-addr-taken-pad", "mut_rip_pad", [[0n, "xfn_mut_rp"], [16n, 1n, 90000002n], [9n, "rt_acr_poll"], [0n, 90000002n], [7n, "xfn_other"]]);
+  xaAcrStExpectCfgErr("local-call-target-entry", "mut_lcall", [
+    [0n, "xfn_mut_lc"],
+    [9n, "rt_acr_poll"],
+    [9n, 90000002n],
+    [21n],
+    [0n, 90000002n],
+    [7n, "xfn_other"]
+  ]);
+  xaAcrStExpectCfgErr("global-entry-after-poll", "mut_global", [[0n, "xfn_mut_ge"], [9n, "rt_acr_poll"], [0n, "xfn_mut_ge_alt"], [7n, "xfn_other"]]);
+  {
+    const deadR = xaAcrVerifyPostRaCfg("dead_tramp", [
+      [0n, "xfn_dead_tramp"],
+      [9n, "rt_acr_poll"],
+      [10n, 1n, 7n],
+      [5n, "ne", 90000040n],
+      [7n, 90000042n],
+      [0n, 90000039n],
+      [7n, 90000040n],
+      [0n, 90000042n],
+      [7n, "xfn_other"],
+      [0n, 90000040n],
+      [9n, "rt_b_map_get_raw"],
+      [7n, 90000042n]
+    ]);
+    const immR = xaAcrVerifyPostRaCfg("dead_tramp_imm", [
+      [0n, "xfn_dead_imm"],
+      [9n, "rt_acr_poll"],
+      [4n, 1n, 90000042n],
+      [10n, 1n, 90000039n],
+      [5n, "ne", 90000040n],
+      [7n, 90000042n],
+      [0n, 90000039n],
+      [7n, 90000040n],
+      [0n, 90000042n],
+      [7n, "xfn_other"],
+      [0n, 90000040n],
+      [9n, "rt_b_map_get_raw"],
+      [7n, 90000042n]
+    ]);
+    xaAcrStAssert(al_eq(head(deadR), true), "dead -O2 trampoline label wrongly treated as an entry root");
+    xaAcrStAssert(al_eq(head(immR), true), "numeric immediate wrongly treated as a label reference");
+  }
+  {
+    const jtIr = [
+      [0n, "xfn_jt"],
+      [9n, "rt_acr_poll"],
+      [10n, 0n, 0n],
+      [5n, "e", "xjta_b_1"],
+      [0n, ".Ldisp"],
+      [15n, 11n, "xjtbl_7"],
+      [44n, 11n, 11n, 0n],
+      [60n, 11n],
+      [0n, "xjta_b_2"],
+      [21n],
+      [4n, 0n, 1n],
+      [21n],
+      [0n, "xjta_b_1"],
+      [7n, ".Ldisp"]
+    ];
+    const jtOkIr = [
+      [0n, "xfn_jt_ok"],
+      [9n, "rt_acr_poll"],
+      [15n, 11n, "xjtbl_8"],
+      [44n, 11n, 11n, 0n],
+      [60n, 11n],
+      [0n, "xjta_b_3"],
+      [21n],
+      [4n, 0n, 1n],
+      [21n],
+      [0n, "xjta_b_4"],
+      [4n, 0n, 2n],
+      [21n]
+    ];
+    const jtOk = xaAcrVerifyPostRaCfgOpts("jt_ok", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xjta_b_4"], new Map()));
+    xaAcrStExpectCfgErrJt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jtIr, xaSbPut("xjtbl_7", ["xjta_b_2", "xjta_b_1"], new Map()));
+    xaAcrStExpectCfgErrJt("jtbl-nonlocal-target", "jt_ext", jtOkIr, xaSbPut("xjtbl_8", ["xjta_b_3", "xfn_other"], new Map()));
+    xaAcrStExpectCfgErrJt("jtbl-missing-table", "jt_missing", jtOkIr, xaSbPut("xjtbl_9", ["xjta_b_3"], new Map()));
+    xaAcrStAssert(al_eq(head(jtOk), true), "exact jump-table wiring rejected a valid dispatch");
+  }
   return ("acr-pass-selftest ok: funcs=" + String(head(cv)) + " rewrites=" + String(nth(1n, stats)) + " polls=" + String(nth(2n, stats)) + " max_nonpoll=" + String(tail(cv)));
 }
 

@@ -6027,23 +6027,43 @@ xav_amir_step_aux(Ins, PrevIns, PrevAux, Aux, Vk, Amask, Wmask) ->
                                 (al_truthy(xav_amir_fx_has_p(Aux, al_nth(1, Ins))) orelse
                                     al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins))))) of
                                 true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                false -> case ((Op =:= 12) andalso
-                                    (al_nth(2, Ins) =:= 8) andalso
-                                    (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
-                                    (al_car(PrevIns) =:= 35) andalso
-                                    (al_nth(1, PrevIns) =:= al_nth(1, Ins)) andalso
-                                    (al_nth(2, PrevIns) =:= 8) andalso
-                                    al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(1, Ins)))) of
+                                false -> case ((Op =:= 26) andalso
+                                    (al_truthy(xav_amir_fx_has_p(Aux, al_nth(1, Ins))) orelse
+                                        al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins))))) of
                                     true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                    false -> case ((Op =:= 14) andalso
-                                        (al_nth(3, Ins) =:= -8) andalso
-                                        (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
-                                        (al_car(PrevIns) =:= 35) andalso
-                                        (al_nth(1, PrevIns) =:= al_nth(2, Ins)) andalso
-                                        (al_nth(2, PrevIns) =:= 8) andalso
-                                        al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(2, Ins)))) of
+                                    false -> case (((Op =:= 23) orelse (Op =:= 24) orelse (Op =:= 25) orelse (Op =:= 27)) andalso
+                                        al_truthy(xav_amir_fx_has_p(Aux, al_nth(1, Ins))) andalso
+                                        al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins)))) of
                                         true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
-                                        false -> Fx0
+                                        false -> case (((Op =:= 11) orelse (Op =:= 12)) andalso
+                                            ((al_nth(2, Ins) band 7) =:= 0) andalso
+                                            al_truthy(xav_amir_fx_has_p(Aux, al_nth(1, Ins)))) of
+                                            true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                            false -> case ((Op =:= 14) andalso
+                                                ((al_nth(3, Ins) band 7) =:= 0) andalso
+                                                al_truthy(xav_amir_fx_has_p(Aux, al_nth(2, Ins)))) of
+                                                true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                                false -> case ((Op =:= 12) andalso
+                                                    (al_nth(2, Ins) =:= 8) andalso
+                                                    (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+                                                    (al_car(PrevIns) =:= 35) andalso
+                                                    (al_nth(1, PrevIns) =:= al_nth(1, Ins)) andalso
+                                                    (al_nth(2, PrevIns) =:= 8) andalso
+                                                    al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(1, Ins)))) of
+                                                    true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                                    false -> case ((Op =:= 14) andalso
+                                                        (al_nth(3, Ins) =:= -8) andalso
+                                                        (not (PrevIns =:= nil orelse PrevIns =:= [])) andalso
+                                                        (al_car(PrevIns) =:= 35) andalso
+                                                        (al_nth(1, PrevIns) =:= al_nth(2, Ins)) andalso
+                                                        (al_nth(2, PrevIns) =:= 8) andalso
+                                                        al_truthy(xav_amir_hdr_has_p(PrevAux, al_nth(2, Ins)))) of
+                                                        true -> (Fx0 bor xav_bit(al_nth(1, Ins)));
+                                                        false -> Fx0
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -8840,6 +8860,20 @@ xav_air_negative_tests() ->
             [[0, "xfn_aneg24"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [4, 11, 2], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_neg(
+            "air-mir-neg-launder-or-fx-nil",
+            "xfn_aneg24b",
+            2,
+            true,
+            [[0, "xfn_aneg24b"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [4, 1, 7], [25, 0, 1], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-launder-lea-fx-disp",
+            "xfn_aneg24c",
+            2,
+            true,
+            [[0, "xfn_aneg24c"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 8], [14, 0, 0, 3], [4, 11, 1], [37, 0, 11], [3, 5, -24, 0], [9, "rt_b_cons"], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]]
+        ),
+        xav_amir_neg(
             "air-mir-neg-jtbl-clobber-spoof",
             "xfn_aneg25",
             1,
@@ -9640,6 +9674,8 @@ xav_air_neg_expected() ->
         al_cons("air-mir-neg-r4-nslots-oob", "xfn_aneg22@5: R4 violation: nslots=40 exceeds allocated stack"),
         al_cons("air-mir-neg-launder-shr8-sub8", "xfn_aneg23@11: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-launder-nil-imul", "xfn_aneg24@11: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-launder-or-fx-nil", "xfn_aneg24b@13: R1 violation: raw/uninit value live in GC-root slot"),
+        al_cons("air-mir-neg-launder-lea-fx-disp", "xfn_aneg24c@12: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-jtbl-clobber-spoof", "xfn_aneg25@9: R3 violation: indirect tail jmp-r with rsp=-88"),
         al_cons("air-mir-neg-fx-guard-self-fallthrough", "xfn_aneg26@16: R1 violation: raw/uninit value live in GC-root slot"),
         al_cons("air-mir-neg-r1-atomic-gc-slot", "xfn_aneg27@9: R1 violation: raw/uninit value live in GC-root slot"),

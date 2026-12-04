@@ -2403,6 +2403,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "jit" "--jit-aln does not support --bench" 1 t0))
       ((get opts "profile")
        (xac-err-opts opts "jit" "--jit-aln does not support --profile / --profile-json" 1 t0))
+      ((not (null (get opts "trace")))
+       (xac-err-opts opts "jit" "--jit-aln does not support --trace" 1 t0))
       ((get opts "format-program")
        (xac-err-opts opts "jit" "--jit-aln does not support --format-program" 1 t0))
       ((and a64 safe-jit (not (xac-jit-host-a64-p)))
@@ -3163,11 +3165,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (t (xac-acr-no-needles-p src (cdr needles)))))
 
 ;; Conservatively check whether single-file source path is strictly actor-free for stock delegation under --acr.
+;; The reader folds ASCII case in every symbol (`SPAWN`, `|Import|` and `DefMacro` name the lowercase forms), so the
+;; lowercase needles are matched against an ASCII-lowercased copy of the source.
 (def xac-acr-source-actor-free-p ((path str)) -> bool (!fs-ro !try)
   (let ((r (xa-try (lambda () (read-file path)))))
     (if (not (eq (at r 0) 'ok))
       nil
-      (xac-acr-no-needles-p (at r 1)
+      (xac-acr-no-needles-p (string-downcase (at r 1))
         (list "import" "load" "include" "require" "defmacro"
               "spawn" "self" "send" "recv" "receive"
               "monitor" "!actors" "supervisor" "link" "unlink" "trap-exit" "exit-actor" "epoll"
@@ -3349,7 +3353,59 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (xac-manifest-dup-paths (read-file manifest) 0 (xac-dirname manifest) nil)
     (map) strict))
 
-;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, and output aliasing before building.
+;; Name defined by a top-level `def`/`defun`/`def-`/`defun-local` form (plain or generic `(name tp ...)` header), or nil.
+(def xac-top-def-name ((f any)) -> any
+  (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+           (xac-str-list-contains-p (list "def" "defun" "def-" "defun-local") (str (car f))))
+    (let ((nm (nth 1 f)))
+      (cond
+        ((symbolp nm) (str nm))
+        ((and (pairp nm) (symbolp (car nm)) (pairp (cdr nm))) (str (car nm)))
+        (t nil)))
+    nil))
+
+;; True when a top-level `(export ...)` form's symbol list names `nm`.
+(def xac-export-names-p ((syms any) (nm str)) -> bool
+  (cond
+    ((not (pairp syms)) nil)
+    ((and (symbolp (car syms)) (equal (str (car syms)) nm)) t)
+    (t (xac-export-names-p (cdr syms) nm))))
+
+;; Scan top-level forms into `#(cli-main-public fn-defined exports-seen cli-main-listed)` for `xac-run-shadowed-p`.
+(def xac-run-shadow-scan ((forms any) (fn str) (acc (vec any))) -> (vec any)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hd (if (and (pairp f) (symbolp (car f))) (str (car f)) ""))
+           (nm (xac-top-def-name f)))
+      (xac-run-shadow-scan (cdr forms) fn
+        (cond
+          ((equal hd "export")
+           (vec (at acc 0) (at acc 1) t (or (at acc 3) (xac-export-names-p (cdr f) "xa-cli-main"))))
+          ((null nm) acc)
+          (t
+           (vec (or (at acc 0) (and (equal nm "xa-cli-main") (or (equal hd "def") (equal hd "defun"))))
+                (or (at acc 1) (equal nm fn))
+                (at acc 2)
+                (at acc 3))))))))
+
+;; A compiled program whose exported `xa-cli-main` owns argv ignores `--call`, so `--run <fn>` naming another
+;; top-level function of the entry file would silently run `xa-cli-main` instead (`--jit-aln` calls `fn`).
+(def xac-run-shadowed-p ((path str) (fn any)) -> bool (!fs-ro !try)
+  (if (or (not (stringp fn)) (equal (string-downcase fn) "xa-cli-main"))
+    nil
+    (let* ((r (xa-try (lambda () (read-file path))))
+           (txt (if (eq (at r 0) 'ok) (at r 1) "")))
+      (if (fx< (string-find (string-downcase txt) "xa-cli-main" 0) 0)
+        nil
+        (let ((pr (try-parse-lisp txt)))
+          (if (not (eq (at pr 0) 'ok))
+            nil
+            (let ((acc (xac-run-shadow-scan (at pr 1) (string-downcase fn) (vec nil nil nil nil))))
+              (and (at acc 0) (at acc 1) (or (not (at acc 2)) (at acc 3))))))))))
+
+;; Top-level compile mode dispatcher: validate inputs, duplicate definitions, --lib-dir, --run shadowing and output
+;; aliasing before building.
 (def xac-do-compile ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
   (let ((file-p (get opts "file"))
         (man-p (get opts "manifest")))
@@ -3364,6 +3420,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "cli" (cat "input file not found: " file-p) 1 t0))
       ((and (not (null man-p)) (not (xac-regular-file-p man-p)))
        (xac-err-opts opts "cli" (cat "manifest file not found: " man-p) 1 t0))
+      ((and (not (null file-p)) (xac-run-shadowed-p file-p (get opts "run")))
+       (xac-err-opts opts "run"
+         (cat "--run " (get opts "run") " would run xa-cli-main instead: the program exports xa-cli-main, which owns argv"
+              " and ignores --call (pass --run xa-cli-main to run the script entry, or use --jit-aln to call "
+              (get opts "run") ")")
+         1 t0))
       (t
        (let ((dup-err (if (null man-p) nil (xac-manifest-dup-err man-p (null (get opts "xao-cache"))))))
          (if (stringp dup-err)
@@ -6592,6 +6654,48 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                        "--acr does not support --profile")))
     (t nil)))
 
+;; Name the batch-compile, daemon-control or warm-eval mode selected in opts (the CLI stage label), or nil.
+(def xac-daemon-like-mode ((opts xac-Opts)) -> any
+  (cond
+    ((get opts "compile-daemon") "compile-daemon")
+    ((get opts "daemon-start") "daemon-start")
+    ((get opts "daemon-stop") "daemon-stop")
+    ((get opts "daemon-status") "daemon-status")
+    ((not (null (get opts "eval-fast"))) "eval-fast")
+    (t nil)))
+
+;; First per-build flag in opts that mode cannot honor, as it would be spelled on the command line, or nil:
+;; `--compile-daemon` serves every batch request with the default packed x86-64 `-O1` shaken build and all capabilities,
+;; the daemon controls build nothing, and `--eval-fast` runs in the daemon's sandboxed eval worker (which validates
+;; `--caps` itself).
+(def xac-daemon-dropped-flag ((opts xac-Opts) (mode str)) -> any
+  (let ((caps (get opts "caps")))
+    (cond
+      ((and (not (null caps)) (not (equal mode "eval-fast")) (not (equal caps "all"))) (cat "--caps " caps))
+      ((get opts "check-contracts") "--check-contracts")
+      ((not (null (get opts "trace"))) "--trace")
+      ((get opts "profile") (if (get opts "profile-json") "--profile-json" "--profile"))
+      ((get opts "o2") "-O2")
+      ((xac-a64-target-p opts) "--target aarch64-linux")
+      ((get opts "no-shake") "--no-shake")
+      ((and (get opts "shake") (not (equal mode "compile-daemon"))) "--shake")
+      (t nil))))
+
+;; Fail closed instead of silently dropping a capability restriction, contract checks, tracing, profiling, -O2, an
+;; AArch64 target or a shake setting that the batch compile daemon, the daemon controls or `--eval-fast` cannot apply.
+(def xac-daemon-flags-conflict-err ((opts xac-Opts)) -> any
+  (let* ((mode (xac-daemon-like-mode opts))
+         (bad (if (null mode) nil (xac-daemon-dropped-flag opts mode))))
+    (cond
+      ((null bad) nil)
+      ((equal mode "compile-daemon")
+       (cons mode (cat "--compile-daemon does not support " bad
+                       " (batch requests always build the default x86-64 -O1 binary with all capabilities)")))
+      ((equal mode "eval-fast")
+       (cons mode (cat "--eval-fast does not support " bad)))
+      (t
+       (cons mode (cat "--" mode " does not support " bad " (pass build flags per request on --fast)"))))))
+
 ;; Reject --no-typecheck in verification, extraction, rendering, daemon-control, and non-compiling modes.
 (def xac-no-typecheck-conflict-err ((opts xac-Opts)) -> any
   (cond
@@ -6652,6 +6756,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                     (xac-strict-types-conflict-err opts0))
                    ((not (null (xac-acr-conflict-err opts0)))
                     (xac-acr-conflict-err opts0))
+                   ((not (null (xac-daemon-flags-conflict-err opts0)))
+                    (xac-daemon-flags-conflict-err opts0))
                    ((not (null (xac-no-typecheck-conflict-err opts0)))
                     (xac-no-typecheck-conflict-err opts0))
                    ((not (null (xac-fmt-only-opt-err opts0)))

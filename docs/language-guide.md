@@ -180,7 +180,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4832) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L4889) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -1027,7 +1027,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L9978); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10081); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1083,6 +1083,11 @@ Emitting any other `__mg_*` symbol (such as synthesizing a sibling binding name 
 - **Proper-list check for `,@`**: `unquote-splicing` (`@`) requires a proper list at runtime in **every** pipeline, including ordinary non-macro code (`unquote-splicing: expected proper list, got X`).
 - **Name clashes**: A `def`/`defmacro` collision, a `defmacro`/`defmacro` collision, or a local definition sharing the name of an imported macro is a **compile error** (as is a top-level definition sharing the name of any unqualified import; see [Modules & Imports](#modules--imports)). (A local *variable* binding with the same name as a macro, including a `match`/`recv-match` pattern variable bound at any nesting depth, simply shadows/suppresses expansion in its scope.)
 - **Reserved user names**: Defining a user `def` named `__xam_*` is rejected.
+- **Macro output is source syntax**: symbols, numbers, strings, lists (dotted pairs included) and plain vectors. A map, packed vector, closure or future anywhere in an expansion, even under `quote`, is a compile error (`Macro output cannot contain a value with no source syntax: #<map:1>`) in every pipeline, `alien-eval` included.
+- **Declarations resolved before expansion**: a macro cannot emit `(module ...)` or `(import ...)` (`Macro expansion cannot emit (import ...) declarations`).
+- **`defmacro` placement**: a `defmacro` must be a top-level form or sit directly in a module body; one inside a user-written `(progn ...)` is rejected (`defmacro must be a top-level form, not inside (progn ...): m`). A macro may still emit a `(progn ...)` holding a `defmacro`, which the next expansion wave collects.
+- **Types are never expanded**: `(type ...)` aliases, parameter, binder and field types, `lambda` `-> RetType` annotations and `def` return types stay untouched, so a user macro named `vec` cannot retype `(vec i64)`. Only the predicate of a return refinement `-> (T pred)` (one that mentions `result` or starts with a comparison or type predicate) expands as code, exactly as in `alien-eval`.
+- **No nesting limit**: an expanded top-level form may nest deeper than the 256 levels the sandbox result copy accepts; such a batch is rerun with a flat postfix encoding of its result.
 - **Expansion limits**:
 
   | Limit | Value | Notes |

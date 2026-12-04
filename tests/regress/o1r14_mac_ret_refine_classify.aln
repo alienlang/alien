@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Def return types are walked for macros only when they are refinements (the alien-eval classification): `(? (vec i64))`
+;; stays a type even when a user macro is named `vec`, while `(list (nonempty result))` is a refinement and expands.
+(defmacro vec (&rest xs) `(list ,@xs))
+(defmacro nonempty (x) `(> (len ,x) 0))
+(def f ((b bool)) -> (? (vec i64)) (if b #(1 2) nil))
+(def g ((n i64)) -> (list (nonempty result)) (list n n))
+(def main () (list (f t) (f nil) (g 4) (vec 7)))

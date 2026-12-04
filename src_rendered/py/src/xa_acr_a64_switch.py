@@ -347,20 +347,51 @@ def xa_acr_a64_desc_release_ir():
         [sym("ret")]
     ]
 
-# Clear a retired descriptor or TC in 16-byte pairs before publishing it for reuse.
+# Clear a retired descriptor or only the live control/root regions of a TC before reuse.
 # local
 def xa_acr_a64_clear_ir():
     return [
         [sym("lbl"), "rt_acr_clear_desc"],
         [sym("movz"), 1, 14, 0],
-        [sym("b"), "rt_acr_clear_zero"],
-        [sym("lbl"), "rt_acr_clear_tc"],
-        [sym("movz"), 1, 8192, 0],
-        [sym("lbl"), "rt_acr_clear_zero"],
+        [sym("lbl"), "rt_acr_clear_desc.loop"],
         [sym("stp-off"), 31, 31, 0, 0],
         [sym("add-i"), 0, 0, 16],
         [sym("subs-i"), 1, 1, 1],
-        [sym("bcond"), "ne", "rt_acr_clear_zero"],
+        [sym("bcond"), "ne", "rt_acr_clear_desc.loop"],
+        [sym("ret")],
+        [sym("lbl"), "rt_acr_clear_tc"],
+        [sym("mov-rr"), 9, 0],
+        [sym("movz"), 1, 32, 0],
+        [sym("lbl"), "rt_acr_clear_tc.fixed"],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("add-i"), 0, 0, 16],
+        [sym("subs-i"), 1, 1, 1],
+        [sym("bcond"), "ne", "rt_acr_clear_tc.fixed"],
+        [sym("add-i12"), 0, 9, 15],
+        [sym("add-i"), 0, 0, 1952],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("stp-off"), 31, 31, 0, 2],
+        [sym("add-i12"), 0, 9, 15],
+        [sym("add-i"), 0, 0, 4032],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("stp-off"), 31, 31, 0, 2],
+        [sym("stp-off"), 31, 31, 0, 4],
+        [sym("stp-off"), 31, 31, 0, 6],
+        [sym("add-i12"), 0, 9, 17],
+        [sym("movz"), 1, 10, 0],
+        [sym("lbl"), "rt_acr_clear_tc.cache"],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("add-i"), 0, 0, 16],
+        [sym("subs-i"), 1, 1, 1],
+        [sym("bcond"), "ne", "rt_acr_clear_tc.cache"],
+        [sym("str-x"), 31, 0, 0],
+        [sym("add-i12"), 0, 9, 30],
+        [sym("movz"), 1, 7, 0],
+        [sym("lbl"), "rt_acr_clear_tc.acr"],
+        [sym("stp-off"), 31, 31, 0, 0],
+        [sym("add-i"), 0, 0, 16],
+        [sym("subs-i"), 1, 1, 1],
+        [sym("bcond"), "ne", "rt_acr_clear_tc.acr"],
         [sym("ret")]
     ]
 

@@ -12438,6 +12438,7 @@ pub fn xa_air_opt_st_w8_fd_joins_kept_p(m: Val, names: Val) -> Val {
     }
 }
 
+/// Filters a list of self-test check outcomes to collect only non-nil failure names.
 pub fn xa_air_opt_st_collect_fails(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         reverse(acc)
