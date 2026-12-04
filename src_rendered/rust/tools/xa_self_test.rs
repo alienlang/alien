@@ -8045,11 +8045,7 @@ pub fn xat_rtfix_err_cases() -> Val {
             "(addi 1152921504606846975 (hide 1))",
             "i64 overflow: value is outside the 61-bit i64 range"
         ],
-        vec![
-            "jit-call",
-            "(xa-jit-call \"(def f () 1)\" \"f\" nil)",
-            "JIT compiler is not available in this binary"
-        ],
+        vec!["jit-call", "(xa-jit-call \"(def f () 1)\" \"f\" nil)", "JIT compiler not available in binary"],
         vec!["funcall-arity", "(funcall (hide sq) 1)", "Arity mismatch: sq expects 2 arguments, got 1"],
         vec![
             "apply-arity",
