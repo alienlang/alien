@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 789 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 797 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5860,6 +5860,38 @@ function xaAirLSymcaseSolve(syms, cnt, minlen, maxlen) {
   }
 }
 
+/** Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search. */
+function xaAirLSymcasePrefixSlots(syms, mask, slots) {
+  if ((syms === null)) {
+    return slots;
+  } else {
+    const it = head(syms);
+    const s = head(it);
+    const k = (al_wrap((al_at(s, 0n) + al_wrap((al_len(s) << 2n)))) & mask);
+    const bucket = xaSbGetVal(k, slots);
+    if ((pairp(bucket) && pairp(tail(bucket)) && pairp(tail(tail(bucket))))) {
+      return null;
+    } else {
+      return xaAirLSymcasePrefixSlots(tail(syms), mask, xaSbPut(k, cons(tail(it), bucket), slots));
+    }
+  }
+}
+
+/** Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names. */
+function xaAirLSymcasePrefix(syms, cnt) {
+  if (((cnt >= 12n) && (cnt <= 64n))) {
+    const n = xaAirLSymcaseNextPow2(al_wrap((cnt * 2n)), 32n);
+    const slots = xaAirLSymcasePrefixSlots(syms, al_wrap((n - 1n)), new Map());
+    if ((slots === null)) {
+      return null;
+    } else {
+      return [sym("prefix"), n, slots];
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match. */
 function xaAirLCaseScanKeys(keys, armIdx, pst, keptP) {
   if ((keys === null)) {
@@ -6019,11 +6051,8 @@ function xaAirLCasePlan(cls) {
     const fxMin = nth(2n, fi);
     const fxMax = nth(3n, fi);
     const allItems = reverse(nth(7n, pst));
-    const sol = (
-      ((phfCnt >= 4n) && (phfCnt <= 256n))
-        ? xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax)
-        : null
-    );
+    const prefix = xaAirLSymcasePrefix(phfSyms, phfCnt);
+    const sol = (al_truthy(prefix) ? prefix : (((phfCnt >= 4n) && (phfCnt <= 256n)) ? xaAirLSymcaseSolve(phfSyms, phfCnt, phfMin, phfMax) : null));
     const useSym = al_bool((!(sol === null)));
     const useFx = al_bool((fxCnt >= 4n));
     if (((!al_truthy(useSym)) && (!al_truthy(useFx)))) {
@@ -6184,20 +6213,54 @@ function xaAirLSymcaseEmitNonphf(items, subj, abMap, defB, st) {
   }
 }
 
-/** Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks. */
+/** Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback. */
+function xaAirLSymcasePrefixArms(idx, n, slots, missB, margs, arms, checks, st) {
+  if ((idx >= n)) {
+    return [reverse(arms), checks, st];
+  } else {
+    const bucket = xaSbGetVal(idx, slots);
+    const b = ((bucket === null) ? cons(missB, st) : xaAirLFreshBlk("csp_", st));
+    return xaAirLSymcasePrefixArms(al_wrap((idx + 1n)), n, slots, missB, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), head(b), margs]], arms), ((bucket === null) ? checks : cons(cons(head(b), bucket), checks)), tail(b));
+  }
+}
+
+/** Compare the interned symbol, not just the hash, so an unlisted name can never select a case body. */
+function xaAirLSymcasePrefixChecks(checks, subj, abMap, missB, st) {
+  if ((checks === null)) {
+    return st;
+  } else {
+    const entry = head(checks);
+    const __th_1 = st;
+    const __th_2 = xaAirLOpenBlkMut(head(entry), null, null, __th_1);
+    const __th_3 = xaAirLSymcaseEmitNonphf(reverse(tail(entry)), subj, abMap, missB, __th_2);
+    return xaAirLSymcasePrefixChecks(tail(checks), subj, abMap, missB, __th_3);
+  }
+}
+
+/** Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero. */
+function xaAirLSymcaseEmitPrefix(nm, ln, subj, sol, abMap, missB, st) {
+  const n = nth(1n, sol);
+  const br = xaAirLSymcaseEmitByte(nm, ln, null, 0n, st);
+  const lr = xaAirLEmit1("cspl", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 2n]], tail(br));
+  const kr = xaAirLEmit1("cspk", "i64", "l.add", [[sym("var"), head(br)], [sym("var"), head(lr)]], tail(lr));
+  const sr = xaAirLEmit1("csps", "i64", "l.and", [[sym("var"), head(kr)], [sym("imm-i"), al_wrap((n - 1n))]], tail(kr));
+  const margs = xaAirLMutBlkArgs(tail(sr));
+  const ar = xaAirLSymcasePrefixArms(0n, n, nth(2n, sol), missB, margs, null, null, tail(sr));
+  const sw = xaAirMkTerm(
+    "switch",
+    cons([sym("var"), head(sr)], xaAppendFast(nth(0n, ar), [[sym("blk-ref"), missB, margs]])),
+    null,
+    null
+  );
+  const st1 = xaAirLCloseBlk(sw, nth(2n, ar));
+  return xaAirLSymcasePrefixChecks(nth(1n, ar), subj, abMap, missB, st1);
+}
+
+/** Emit the O(1) symbol dispatch subgraph and check its candidate names by identity. */
 function xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, st) {
   const sol = nth(0n, symSpec);
-  const minlen = nth(1n, symSpec);
-  const maxlen = nth(2n, symSpec);
   const tArm = nth(3n, symSpec);
   const nonphf = nth(4n, symSpec);
-  const sel1 = nth(0n, sol);
-  const sel2 = nth(1n, sol);
-  const msz = nth(2n, sol);
-  const mult = nth(3n, sol);
-  const sh = nth(4n, sol);
-  const smap = nth(5n, sol);
-  const sel3 = nth(6n, sol);
   const mr = ((nonphf === null) ? cons(defB, st) : xaAirLFreshBlk("csnp_", st));
   const missB = head(mr);
   const st0 = xaAirLOpenBlkMut(symB, null, null, tail(mr));
@@ -6219,14 +6282,38 @@ function xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, st) {
   const nm = head(nmr);
   const lnr = xaAirLEmit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6n]], tail(nmr));
   const ln = head(lnr);
+  const st2 = (
+    al_eq(head(sol), sym("prefix"))
+      ? xaAirLSymcaseEmitPrefix(nm, ln, subj, sol, abMap, missB, tail(lnr))
+      : xaAirLSymcaseEmitPhf(nm, ln, subj, symSpec, abMap, missB, tail(lnr))
+  );
+  if ((nonphf === null)) {
+    return st2;
+  } else {
+    return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, null, null, st2));
+  }
+}
+
+/** Emit the multiplicative PHF when the bounded prefix buckets are unsuitable. */
+function xaAirLSymcaseEmitPhf(nm, ln, subj, symSpec, abMap, missB, st) {
+  const sol = nth(0n, symSpec);
+  const minlen = nth(1n, symSpec);
+  const maxlen = nth(2n, symSpec);
+  const sel1 = nth(0n, sol);
+  const sel2 = nth(1n, sol);
+  const msz = nth(2n, sol);
+  const mult = nth(3n, sol);
+  const sh = nth(4n, sol);
+  const smap = nth(5n, sol);
+  const sel3 = nth(6n, sol);
   const lres = (
     (minlen === maxlen)
       ? (() => {
-        const r = xaAirLEmit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr));
+        const r = xaAirLEmit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], st);
         return [null, head(r), tail(r)];
       })()
       : (() => {
-        const dr = xaAirLEmit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr));
+        const dr = xaAirLEmit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], st);
         const r = xaAirLEmit1("cslk", "b1", "l.ule", [[sym("var"), head(dr)], [sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr));
         return [((minlen === 1n) ? head(dr) : null), head(r), tail(r)];
       })()
@@ -6269,12 +6356,7 @@ function xaAirLSymcaseEmit(symB, subj, symSpec, abMap, defB, st) {
     null
   );
   const st3 = xaAirLCloseBlk(swTerm, nth(2n, slb));
-  const st4 = xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3);
-  if ((nonphf === null)) {
-    return st4;
-  } else {
-    return xaAirLSymcaseEmitNonphf(nonphf, subj, abMap, defB, xaAirLOpenBlkMut(missB, null, null, st4));
-  }
+  return xaAirLSymcaseEmitSlotBlks(sblks, subj, missB, st3);
 }
 
 /** Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort. */
@@ -14623,6 +14705,61 @@ function xaAirH2lEmitCarCdr(off, xOp, dst, knownPair, nonNilP, st) {
   }
 }
 
+/** For a proven pair-or-nil, branch on nil alone and retain the nil result without touching memory. */
+function xaAirH2lEmitListField(off, xOp, dst, st) {
+  const src = xaAirH2lStSrc(st);
+  const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st);
+  const nr = xaAirH2lEmitFresh("b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
+  const p = xaAirH2lFreshBlk(tail(nr));
+  const n = xaAirH2lFreshBlk(tail(p));
+  const j = xaAirH2lFreshBlk(tail(n));
+  const ps = (() => {
+    const __th_1 = tail(j);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lBrTerm(head(nr), head(n), null, head(p), null, src), __th_1);
+    return xaAirH2lOpenBlk(head(p), null, null, __th_2);
+  })();
+  const lr = xaAirH2lEmitFresh("val", "l.load", [[sym("imm-type"), "val"], xOp, [sym("imm-i"), off]], ps);
+  const ns = (() => {
+    const __th_1 = tail(lr);
+    const __th_2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(j), [head(lr)], src), __th_1);
+    return xaAirH2lOpenBlk(head(n), null, ["cold"], __th_2);
+  })();
+  const nv = xaAirH2lEmitFresh("val", "h.const", [[sym("imm-nil")]], ns);
+  const __th_1 = tail(nv);
+  const __th_2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(j), [head(nv)], src), __th_1);
+  return xaAirH2lOpenBlk(head(j), [[dst, "val", null]], null, __th_2);
+}
+
+/** Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts. */
+function xaAirH2lLowerCarCdr(op, dsts, origArgs, args, attrs, st) {
+  const x = head(args);
+  const o = head(origArgs);
+  const kmap = xaAirH2lStKmap(st);
+  const k = xaAirVGetAttr(attrs, "k0");
+  const nn = al_bool((!(xaAirVGetAttr(attrs, "non-nil") === null)));
+  const dst = (pairp(dsts) ? head(head(dsts)) : null);
+  const off = (al_equal(op, "h.car") ? 7n : 15n);
+  const kp = (
+    al_equal(tail(k), "pair")
+      ? true
+      : al_or(xaAirH2lOpIsKindP(o, kmap, "pair"), () => xaAirH2lOpIsKindP(x, kmap, "pair"))
+  );
+  const kl = (
+    (!al_truthy(kp))
+      ? (
+        al_equal(tail(k), "list")
+          ? true
+          : al_or(xaAirH2lOpIsKindP(o, kmap, "list"), () => xaAirH2lOpIsKindP(x, kmap, "list"))
+      )
+      : null
+  );
+  if ((al_truthy(kl) && (!al_truthy(nn)))) {
+    return xaAirH2lEmitListField(off, x, dst, st);
+  } else {
+    return xaAirH2lEmitCarCdr(off, x, dst, (al_truthy(kp) ? kp : (al_truthy(kl) ? nn : null)), nn, st);
+  }
+}
+
 /**
  * Lower `(at x i)` of unknown kind: a plain vector (tag 5, subtag 104) with a fixnum 0 <= i < len loads inline; any
  * other value or index takes a cold `rt_b_at` call, so results and errors are unchanged.
@@ -16182,6 +16319,8 @@ function xaAirH2lInst(ins, valtbl, blocks, st) {
       const swr = xaAirH2lEmitFresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr));
       return xaAirH2lEmitDst(dst, "b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7n]], attrs, tail(swr));
     }
+  } else if ((al_equal(op, "h.car") || al_equal(op, "h.cdr"))) {
+    return xaAirH2lLowerCarCdr(op, dsts, origArgs, args, attrs, st0);
   } else if ((al_equal(op, "h.vec.new") && (xaListLen(args) <= 12n))) {
     return xaAirH2lEmitVecNew(args, (pairp(dsts) ? nth(0n, head(dsts)) : null), facts, attrs, st0);
   } else {
@@ -16194,7 +16333,6 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
   const kmap = xaAirH2lStKmap(st0);
   const dst = (pairp(dsts) ? nth(0n, head(dsts)) : null);
   const d0ty = (pairp(dsts) ? xaAirVDstType(head(dsts)) : null);
-  const rtn = xaAirH2lRtOpName(op, xaListLen(args));
   const gai = xaAirH2lGenArithInfo(op);
   const gci = xaAirH2lGenCmpInfo(op);
   const hasA0 = pairp(args);
@@ -16257,31 +16395,6 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
     return xaAirH2lEmitGenCmp(gci, nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);
   } else if ((al_equal(op, "h.div") || al_equal(op, "h.mod"))) {
     return xaAirH2lEmitGenDivmod(al_equal(op, "h.div"), nth(0n, args), nth(1n, args), dst, kfix0, kfix1, aConst, bConst, st0);
-  } else if ((al_equal(op, "h.car") || al_equal(op, "h.cdr"))) {
-    const nn = al_bool((!(xaAirVGetAttr(attrs, "non-nil") === null)));
-    const kp = (
-      al_equal(ak0, "pair")
-        ? true
-        : al_or(
-          (pairp(origArgs) ? xaAirH2lOpIsKindP(nth(0n, origArgs), kmap, "pair") : null),
-          () => al_or(
-            (al_truthy(hasA0) ? xaAirH2lOpIsKindP(nth(0n, args), kmap, "pair") : null),
-            () => (
-              al_truthy(nn)
-                ? (
-                  al_equal(ak0, "list")
-                    ? true
-                    : al_or(
-                      (pairp(origArgs) ? xaAirH2lOpIsKindP(nth(0n, origArgs), kmap, "list") : null),
-                      () => (al_truthy(hasA0) ? xaAirH2lOpIsKindP(nth(0n, args), kmap, "list") : null)
-                    )
-                )
-                : null
-            )
-          )
-        )
-    );
-    return xaAirH2lEmitCarCdr((al_equal(op, "h.car") ? 7n : 15n), nth(0n, args), dst, kp, nn, st0);
   } else if (al_equal(op, "h.vec.len")) {
     const kvn = xaAirH2lKnownVecNewP(nth(0n, args), valtbl);
     const kv = (
@@ -16636,14 +16749,17 @@ function xaAirH2lInstSlow(ins, op, dsts, origArgs, args, facts, src, attrs, valt
     } else {
       return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0);
     }
-  } else if ((!(rtn === null))) {
-    const br = xaAirH2lBoxI64IdxOp(op, args, valtbl, st0);
-    const rargs = head(br);
-    const st1 = tail(br);
-    const rattrs = xaAirH2lReuseAttrs(op, attrs);
-    return xaAirH2lEmitFacts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1);
   } else {
-    return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0);
+    const rtn = xaAirH2lRtOpName(op, xaListLen(args));
+    if ((rtn === null)) {
+      return xaAirH2lEmitInst(xaAirMkInst(dsts, xaAirInstOp(ins), args, facts, src, attrs), st0);
+    } else {
+      const br = xaAirH2lBoxI64IdxOp(op, args, valtbl, st0);
+      const rargs = head(br);
+      const st1 = tail(br);
+      const rattrs = xaAirH2lReuseAttrs(op, attrs);
+      return xaAirH2lEmitFacts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1);
+    }
   }
 }
 

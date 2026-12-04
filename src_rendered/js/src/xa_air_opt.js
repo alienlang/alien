@@ -2352,14 +2352,23 @@ function xaAirOptHFactsInsts(insts, i, n, fm, chkM, condM, carcdrM, cintM, shr1M
       const nfacts = ((pf === null) ? facts0 : xaAirOptFactsAdd(facts0, pf));
       const er = xaAirOptHEnrichConsumer(opstr, args, attrs, fm);
       const nattrs = head(er);
-      const refPairV = tail(er);
+      const postFact = tail(er);
       const fchg = (al_bool((!(al_equal(nfacts, facts0)))) || al_bool((!(al_equal(nattrs, attrs)))));
       const nins = (al_truthy(fchg) ? xaAirMkInst(dsts, op, args, nfacts, src, nattrs) : ins0);
       const fm1 = (stringp(d0) ? xaAirOptFmapAddList(fm, d0, nfacts) : fm);
       const fm1p = (
-        stringp(refPairV)
-          ? xaAirOptHAddCarcdrParents(refPairV, carcdrM, xaAirOptFmapAdd(fm1, refPairV, ["kind", "pair"]), 0n)
-          : fm1
+        (postFact === null)
+          ? fm1
+          : (() => {
+            const v = head(postFact);
+            const k = tail(postFact);
+            const f = xaAirOptFmapAdd(fm1, v, ["kind", k]);
+            if (al_equal(k, "pair")) {
+              return xaAirOptHAddCarcdrParents(v, carcdrM, f, 0n);
+            } else {
+              return f;
+            }
+          })()
       );
       const nfm = (
         (al_equal(opstr, "h.refine") &&
@@ -2479,7 +2488,8 @@ function xaAirOptHFix2OpP(opstr) {
 
 /**
  * Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
- * consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+ * consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+ * with the optional kind fact valid only after the instruction completes normally.
  */
 function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
   if (((args === null) || (al_len(opstr) < 3n))) {
@@ -2519,17 +2529,17 @@ function xaAirOptHEnrichConsumer(opstr, args, attrs, fm) {
       return cons(attrs, null);
     } else if ((c2 === 99n)) {
       if ((al_equal(opstr, "h.car") || al_equal(opstr, "h.cdr"))) {
-        const a0 = nth(0n, args);
+        const a0 = head(args);
         const f0 = xaAirOptHOpFacts(a0, fm);
+        const v = (al_eq(xaAirVOpTag(a0), sym("var")) ? xaAirVOpArg1(a0) : null);
         if (al_truthy(xaAirOptHFactsSatisfyP(f0, "pair"))) {
           return cons(xaAirOptAttrsSet(attrs, "k0", "pair"), null);
         } else if (al_truthy(xaAirOptHFactsNonNilP(f0))) {
-          return cons(
-            xaAirOptAttrsSet(attrs, "non-nil", true),
-            (al_eq(xaAirVOpTag(a0), sym("var")) ? xaAirVOpArg1(a0) : null)
-          );
+          return cons(xaAirOptAttrsSet(attrs, "non-nil", true), ((v === null) ? null : cons(v, "pair")));
+        } else if (al_truthy(xaAirOptHFactsSatisfyP(f0, "list"))) {
+          return cons(xaAirOptAttrsSet(attrs, "k0", "list"), null);
         } else {
-          return cons(attrs, null);
+          return cons(attrs, ((v === null) ? null : cons(v, "list")));
         }
       } else {
         return cons(attrs, null);

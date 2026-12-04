@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 789 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 797 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -5179,6 +5179,32 @@ def xa_air_l_symcase_solve(syms, cnt, minlen, maxlen):
         else:
             return [sel1, sel2, head(sol), nth(1, sol), nth(2, sol), nth(3, sol), sel3]
 
+# Bucket canonical symbol names by first byte and length. Reject skewed tables rather than growing a linear search.
+def xa_air_l_symcase_prefix_slots(syms, mask, slots):
+    if (syms is None):
+        return slots
+    else:
+        it = head(syms)
+        s = head(it)
+        k = (al_wrap((al_at(s, 0) + al_wrap((al_len(s) << 2)))) & mask)
+        bucket = xa_sb_get_val(k, slots)
+        if (pairp(bucket) and pairp(tail(bucket)) and pairp(tail(tail(bucket)))):
+            return None
+        else:
+            return xa_air_l_symcase_prefix_slots(tail(syms), mask, xa_sb_put(k, cons(tail(it), bucket), slots))
+
+# Prefer a cheap bounded prefix dispatch on medium-sized, well-distributed cases; keep the PHF for skewed names.
+def xa_air_l_symcase_prefix(syms, cnt):
+    if ((cnt >= 12) and (cnt <= 64)):
+        n = xa_air_l_symcase_next_pow2(al_wrap((cnt * 2)), 32)
+        slots = xa_air_l_symcase_prefix_slots(syms, al_wrap((n - 1)), {})
+        if (slots is None):
+            return None
+        else:
+            return [sym("prefix"), n, slots]
+    else:
+        return None
+
 # Classify and deduplicate one `case` clause's keys (nil, t, PHF/non-PHF symbol, fixnum, other), keeping first match.
 def xa_air_l_case_scan_keys(keys, arm_idx, pst, kept_p):
     if (keys is None):
@@ -5318,11 +5344,8 @@ def xa_air_l_case_plan(cls):
         fx_min = nth(2, fi)
         fx_max = nth(3, fi)
         all_items = reverse(nth(7, pst))
-        sol = (
-            xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max)
-            if ((phf_cnt >= 4) and (phf_cnt <= 256))
-            else None
-        )
+        prefix = xa_air_l_symcase_prefix(phf_syms, phf_cnt)
+        sol = (prefix if al_truthy(prefix) else (xa_air_l_symcase_solve(phf_syms, phf_cnt, phf_min, phf_max) if ((phf_cnt >= 4) and (phf_cnt <= 256)) else None))
         use_sym = al_bool((not (sol is None)))
         use_fx = al_bool((fx_cnt >= 4))
         if ((not al_truthy(use_sym)) and (not al_truthy(use_fx))):
@@ -5468,20 +5491,49 @@ def xa_air_l_symcase_emit_nonphf(items, subj, ab_map, def_b, st):
         __th_4 = xa_air_l_open_blk_mut(nb, None, None, __th_3)
         return xa_air_l_symcase_emit_nonphf(rem, subj, ab_map, def_b, __th_4)
 
-# Emit the O(1) symbol PHF dispatch subgraph: optional `t` check, name/len load, range check, hash, dense switch, and slot checks.
+# Build a dense switch with one exact-match chain per nonempty bucket; misses keep the non-PHF fallback.
+def xa_air_l_symcase_prefix_arms(idx, n, slots, miss_b, margs, arms, checks, st):
+    if (idx >= n):
+        return [reverse(arms), checks, st]
+    else:
+        bucket = xa_sb_get_val(idx, slots)
+        b = (cons(miss_b, st) if (bucket is None) else xa_air_l_fresh_blk("csp_", st))
+        return xa_air_l_symcase_prefix_arms(al_wrap((idx + 1)), n, slots, miss_b, margs, cons([sym("sw-arm"), idx, [sym("blk-ref"), head(b), margs]], arms), (checks if (bucket is None) else cons(cons(head(b), bucket), checks)), tail(b))
+
+# Compare the interned symbol, not just the hash, so an unlisted name can never select a case body.
+def xa_air_l_symcase_prefix_checks(checks, subj, ab_map, miss_b, st):
+    if (checks is None):
+        return st
+    else:
+        entry = head(checks)
+        __th_1 = st
+        __th_2 = xa_air_l_open_blk_mut(head(entry), None, None, __th_1)
+        __th_3 = xa_air_l_symcase_emit_nonphf(reverse(tail(entry)), subj, ab_map, miss_b, __th_2)
+        return xa_air_l_symcase_prefix_checks(tail(checks), subj, ab_map, miss_b, __th_3)
+
+# Dispatch on a canonical name's first byte and length. Even an empty name has a NUL byte at offset zero.
+def xa_air_l_symcase_emit_prefix(nm, ln, subj, sol, ab_map, miss_b, st):
+    n = nth(1, sol)
+    br = xa_air_l_symcase_emit_byte(nm, ln, None, 0, st)
+    lr = xa_air_l_emit1("cspl", "i64", "l.shl", [[sym("var"), ln], [sym("imm-i"), 2]], tail(br))
+    kr = xa_air_l_emit1("cspk", "i64", "l.add", [[sym("var"), head(br)], [sym("var"), head(lr)]], tail(lr))
+    sr = xa_air_l_emit1("csps", "i64", "l.and", [[sym("var"), head(kr)], [sym("imm-i"), al_wrap((n - 1))]], tail(kr))
+    margs = xa_air_l_mut_blk_args(tail(sr))
+    ar = xa_air_l_symcase_prefix_arms(0, n, nth(2, sol), miss_b, margs, None, None, tail(sr))
+    sw = xa_air_mk_term(
+        "switch",
+        cons([sym("var"), head(sr)], xa_append_fast(nth(0, ar), [[sym("blk-ref"), miss_b, margs]])),
+        None,
+        None
+    )
+    st1 = xa_air_l_close_blk(sw, nth(2, ar))
+    return xa_air_l_symcase_prefix_checks(nth(1, ar), subj, ab_map, miss_b, st1)
+
+# Emit the O(1) symbol dispatch subgraph and check its candidate names by identity.
 def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
     sol = nth(0, sym_spec)
-    minlen = nth(1, sym_spec)
-    maxlen = nth(2, sym_spec)
     t_arm = nth(3, sym_spec)
     nonphf = nth(4, sym_spec)
-    sel1 = nth(0, sol)
-    sel2 = nth(1, sol)
-    msz = nth(2, sol)
-    mult = nth(3, sol)
-    sh = nth(4, sol)
-    smap = nth(5, sol)
-    sel3 = nth(6, sol)
     mr = (cons(def_b, st) if (nonphf is None) else xa_air_l_fresh_blk("csnp_", st))
     miss_b = head(mr)
     st0 = xa_air_l_open_blk_mut(sym_b, None, None, tail(mr))
@@ -5515,11 +5567,33 @@ def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
     nm = head(nmr)
     lnr = xa_air_l_emit1("csln", "i64", "l.load", [[sym("imm-type"), "i64"], [sym("var"), nm], [sym("imm-i"), 6]], tail(nmr))
     ln = head(lnr)
+    st2 = (
+        xa_air_l_symcase_emit_prefix(nm, ln, subj, sol, ab_map, miss_b, tail(lnr))
+        if al_eq(head(sol), sym("prefix"))
+        else xa_air_l_symcase_emit_phf(nm, ln, subj, sym_spec, ab_map, miss_b, tail(lnr))
+    )
+    if (nonphf is None):
+        return st2
+    else:
+        return xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st2))
+
+# Emit the multiplicative PHF when the bounded prefix buckets are unsuitable.
+def xa_air_l_symcase_emit_phf(nm, ln, subj, sym_spec, ab_map, miss_b, st):
+    sol = nth(0, sym_spec)
+    minlen = nth(1, sym_spec)
+    maxlen = nth(2, sym_spec)
+    sel1 = nth(0, sol)
+    sel2 = nth(1, sol)
+    msz = nth(2, sol)
+    mult = nth(3, sol)
+    sh = nth(4, sol)
+    smap = nth(5, sol)
+    sel3 = nth(6, sol)
     lres = (
         (
             lambda r:
                 [None, head(r), tail(r)]
-        )(xa_air_l_emit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr)))
+        )(xa_air_l_emit1("cslk", "b1", "l.eq", [[sym("var"), ln], [sym("imm-i"), minlen]], st))
         if al_num_eq(minlen, maxlen)
         else (
             lambda dr:
@@ -5527,7 +5601,7 @@ def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
                     lambda r:
                         [(head(dr) if al_num_eq(minlen, 1) else None), head(r), tail(r)]
                 )(xa_air_l_emit1("cslk", "b1", "l.ule", [[sym("var"), head(dr)], [sym("imm-i"), al_wrap((maxlen - minlen))]], tail(dr)))
-        )(xa_air_l_emit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], tail(lnr)))
+        )(xa_air_l_emit1("csld", "i64", "l.sub", [[sym("var"), ln], [sym("imm-i"), minlen]], st))
     )
     lm1_opt = nth(0, lres)
     lok_v = nth(1, lres)
@@ -5577,11 +5651,7 @@ def xa_air_l_symcase_emit(sym_b, subj, sym_spec, ab_map, def_b, st):
         None
     )
     st3 = xa_air_l_close_blk(sw_term, nth(2, slb))
-    st4 = xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3)
-    if (nonphf is None):
-        return st4
-    else:
-        return xa_air_l_symcase_emit_nonphf(nonphf, subj, ab_map, def_b, xa_air_l_open_blk_mut(miss_b, None, None, st4))
+    return xa_air_l_symcase_emit_slot_blks(sblks, subj, miss_b, st3)
 
 # Wrap each `(key . arm-idx)` pair into a singleton sorted run for bottom-up tail-recursive merge sort.
 def xa_air_l_case_fx_runs(xs, acc):
@@ -12750,6 +12820,68 @@ def xa_air_h2l_emit_car_cdr(off, x_op, dst, known_pair, non_nil_p, st):
         __th_1 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, [head(rnr)], src), tail(rnr))
         return xa_air_h2l_open_blk(jblk, [[dst, "val", None]], None, __th_1)
 
+# For a proven pair-or-nil, branch on nil alone and retain the nil result without touching memory.
+def xa_air_h2l_emit_list_field(off, x_op, dst, st):
+    src = xa_air_h2l_st_src(st)
+    wr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [x_op], st)
+    nr = xa_air_h2l_emit_fresh("b1", "l.eq", [[sym("var"), head(wr)], [sym("imm-i"), 7]], tail(wr))
+    p = xa_air_h2l_fresh_blk(tail(nr))
+    n = xa_air_h2l_fresh_blk(tail(p))
+    j = xa_air_h2l_fresh_blk(tail(n))
+    ps = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(p), None, None, __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_br_term(head(nr), head(n), None, head(p), None, src), __th_1))
+    )(tail(j))
+    lr = xa_air_h2l_emit_fresh("val", "l.load", [[sym("imm-type"), "val"], x_op, [sym("imm-i"), off]], ps)
+    ns = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_air_h2l_open_blk(head(n), None, ["cold"], __th_2)
+            )(xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(j), [head(lr)], src), __th_1))
+    )(tail(lr))
+    nv = xa_air_h2l_emit_fresh("val", "h.const", [[sym("imm-nil")]], ns)
+    __th_1 = tail(nv)
+    __th_2 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(j), [head(nv)], src), __th_1)
+    return xa_air_h2l_open_blk(head(j), [[dst, "val", None]], None, __th_2)
+
+# Lower pair access without computing arithmetic metadata, selecting the weakest check needed by the operand facts.
+def xa_air_h2l_lower_car_cdr(op, dsts, orig_args, args, attrs, st):
+    x = head(args)
+    o = head(orig_args)
+    kmap = xa_air_h2l_st_kmap(st)
+    k = xa_air_v_get_attr(attrs, "k0")
+    nn = al_bool((not (xa_air_v_get_attr(attrs, "non-nil") is None)))
+    dst = (head(head(dsts)) if pairp(dsts) else None)
+    off = (7 if al_equal(op, "h.car") else 15)
+    kp = (
+        True
+        if al_equal(tail(k), "pair")
+        else al_or(
+            xa_air_h2l_op_is_kind_p(o, kmap, "pair"),
+            lambda: xa_air_h2l_op_is_kind_p(x, kmap, "pair")
+        )
+    )
+    kl = (
+        (
+            True
+            if al_equal(tail(k), "list")
+            else al_or(
+                xa_air_h2l_op_is_kind_p(o, kmap, "list"),
+                lambda: xa_air_h2l_op_is_kind_p(x, kmap, "list")
+            )
+        )
+        if (not al_truthy(kp))
+        else None
+    )
+    if (al_truthy(kl) and (not al_truthy(nn))):
+        return xa_air_h2l_emit_list_field(off, x, dst, st)
+    else:
+        return xa_air_h2l_emit_car_cdr(off, x, dst, (kp if al_truthy(kp) else (nn if al_truthy(kl) else None)), nn, st)
+
 # Lower `(at x i)` of unknown kind: a plain vector (tag 5, subtag 104) with a fixnum 0 <= i < len loads inline; any
 # other value or index takes a cold `rt_b_at` call, so results and errors are unchanged.
 def xa_air_h2l_emit_at_fast(x_op, i_op, const_k, known_fix, dst, st):
@@ -14418,6 +14550,8 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             srr = xa_air_h2l_emit_fresh("val", "call.rt", cons([sym("imm-sym"), "rt_b_equal"], args), st0)
             swr = xa_air_h2l_emit_fresh("i64", "l.val.bits", [[sym("var"), head(srr)]], tail(srr))
             return xa_air_h2l_emit_dst(dst, "b1", "l.ne", [[sym("var"), head(swr)], [sym("imm-i"), 7]], attrs, tail(swr))
+    elif (al_equal(op, "h.car") or al_equal(op, "h.cdr")):
+        return xa_air_h2l_lower_car_cdr(op, dsts, orig_args, args, attrs, st0)
     elif (al_equal(op, "h.vec.new") and (xa_list_len(args) <= 12)):
         return xa_air_h2l_emit_vec_new(args, (nth(0, head(dsts)) if pairp(dsts) else None), facts, attrs, st0)
     else:
@@ -14428,7 +14562,6 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
     kmap = xa_air_h2l_st_kmap(st0)
     dst = (nth(0, head(dsts)) if pairp(dsts) else None)
     d0ty = (xa_air_v_dst_type(head(dsts)) if pairp(dsts) else None)
-    rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args))
     gai = xa_air_h2l_gen_arith_info(op)
     gci = xa_air_h2l_gen_cmp_info(op)
     has_a0 = pairp(args)
@@ -14491,31 +14624,6 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
         return xa_air_h2l_emit_gen_cmp(gci, nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
     elif (al_equal(op, "h.div") or al_equal(op, "h.mod")):
         return xa_air_h2l_emit_gen_divmod(al_equal(op, "h.div"), nth(0, args), nth(1, args), dst, kfix0, kfix1, a_const, b_const, st0)
-    elif (al_equal(op, "h.car") or al_equal(op, "h.cdr")):
-        nn = al_bool((not (xa_air_v_get_attr(attrs, "non-nil") is None)))
-        kp = (
-            True
-            if al_equal(ak0, "pair")
-            else al_or(
-                (xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "pair") if pairp(orig_args) else None),
-                lambda: al_or(
-                    (xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "pair") if al_truthy(has_a0) else None),
-                    lambda: (
-                        (
-                            True
-                            if al_equal(ak0, "list")
-                            else al_or(
-                                (xa_air_h2l_op_is_kind_p(nth(0, orig_args), kmap, "list") if pairp(orig_args) else None),
-                                lambda: (xa_air_h2l_op_is_kind_p(nth(0, args), kmap, "list") if al_truthy(has_a0) else None)
-                            )
-                        )
-                        if al_truthy(nn)
-                        else None
-                    )
-                )
-            )
-        )
-        return xa_air_h2l_emit_car_cdr((7 if al_equal(op, "h.car") else 15), nth(0, args), dst, kp, nn, st0)
     elif al_equal(op, "h.vec.len"):
         kvn = xa_air_h2l_known_vec_new_p(nth(0, args), valtbl)
         kv = (
@@ -14893,14 +15001,16 @@ def xa_air_h2l_inst_slow(ins, op, dsts, orig_args, args, facts, src, attrs, valt
             return xa_air_h2l_emit_f64_cmp(cpred, cname, nth(1, args), nth(2, args), ka, kb, dst, st0)
         else:
             return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
-    elif (not (rtn is None)):
-        br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0)
-        rargs = head(br)
-        st1 = tail(br)
-        rattrs = xa_air_h2l_reuse_attrs(op, attrs)
-        return xa_air_h2l_emit_facts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
     else:
-        return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
+        rtn = xa_air_h2l_rt_op_name(op, xa_list_len(args))
+        if (rtn is None):
+            return xa_air_h2l_emit_inst(xa_air_mk_inst(dsts, xa_air_inst_op(ins), args, facts, src, attrs), st0)
+        else:
+            br = xa_air_h2l_box_i64_idx_op(op, args, valtbl, st0)
+            rargs = head(br)
+            st1 = tail(br)
+            rattrs = xa_air_h2l_reuse_attrs(op, attrs)
+            return xa_air_h2l_emit_facts(dsts, "call.rt", cons([sym("imm-sym"), rtn], rargs), facts, rattrs, st1)
 
 # Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
 # `'bin`) that can read `f64-unbox-map` directly.

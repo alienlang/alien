@@ -2241,14 +2241,23 @@ pub fn xa_air_opt_h_facts_insts(insts: Val, i: Val, n: Val, fm: Val, chk_m: Val,
             let nfacts = (if pf.is_none() { facts0 } else { xa_air_opt_facts_add(facts0, pf) });
             let er = xa_air_opt_h_enrich_consumer(opstr, args, attrs, fm);
             let nattrs = head(er);
-            let ref_pair_v = tail(er);
+            let post_fact = tail(er);
             let fchg = ((!(nfacts == facts0)) || (!(nattrs == attrs)));
             let nins = (if al_truthy(fchg) { xa_air_mk_inst(dsts, op, args, nfacts, src, nattrs) } else { ins0 });
             let fm1 = (if stringp(d0) { xa_air_opt_fmap_add_list(fm, d0, nfacts) } else { fm });
-            let fm1p = if stringp(ref_pair_v) {
-                xa_air_opt_h_add_carcdr_parents(ref_pair_v, carcdr_m, xa_air_opt_fmap_add(fm1, ref_pair_v, vec!["kind", "pair"]), 0)
-            } else {
+            let fm1p = if post_fact.is_none() {
                 fm1
+            } else {
+                {
+                    let v = head(post_fact);
+                    let k = tail(post_fact);
+                    let f = xa_air_opt_fmap_add(fm1, v, vec!["kind", k]);
+                    if (k == "pair") {
+                        xa_air_opt_h_add_carcdr_parents(v, carcdr_m, f, 0)
+                    } else {
+                        f
+                    }
+                }
             };
             let nfm = if ((opstr == "h.refine") &&
                     stringp(d0) &&
@@ -2367,7 +2376,8 @@ pub fn xa_air_opt_h_fix2_op_p(opstr: Val) -> Val {
 }
 
 /// Attaches flow-sensitive operand-kind attributes (`k0`/`k1`/`k2`/`non-nil`) from `fm` onto H-level
-/// consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . refined-pair-var)`.
+/// consumer instructions so H-to-L lowering elides redundant tag checks; returns `(attrs . (var . kind))`,
+/// with the optional kind fact valid only after the instruction completes normally.
 pub fn xa_air_opt_h_enrich_consumer(opstr: Val, args: Val, attrs: Val, fm: Val) -> Val {
     if (args.is_none() || (opstr.len() < 3)) {
         cons(attrs, None)
@@ -2406,17 +2416,20 @@ pub fn xa_air_opt_h_enrich_consumer(opstr: Val, args: Val, attrs: Val, fm: Val) 
             cons(attrs, None)
         } else if (c2 == 99) {
             if ((opstr == "h.car") || (opstr == "h.cdr")) {
-                let a0 = nth(0, args);
+                let a0 = head(args);
                 let f0 = xa_air_opt_h_op_facts(a0, fm);
+                let v = (if al_eq(xa_air_v_op_tag(a0), sym("var")) { xa_air_v_op_arg1(a0) } else { None });
                 if al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "pair")) {
                     cons(xa_air_opt_attrs_set(attrs, "k0", "pair"), None)
                 } else if al_truthy(xa_air_opt_h_facts_non_nil_p(f0)) {
                     cons(
                         xa_air_opt_attrs_set(attrs, "non-nil", true),
-                        (if al_eq(xa_air_v_op_tag(a0), sym("var")) { xa_air_v_op_arg1(a0) } else { None })
+                        (if v.is_none() { None } else { cons(v, "pair") })
                     )
+                } else if al_truthy(xa_air_opt_h_facts_satisfy_p(f0, "list")) {
+                    cons(xa_air_opt_attrs_set(attrs, "k0", "list"), None)
                 } else {
-                    cons(attrs, None)
+                    cons(attrs, (if v.is_none() { None } else { cons(v, "list") }))
                 }
             } else {
                 cons(attrs, None)
