@@ -320,7 +320,8 @@
          (out-ext (sim/buf-f32-to-list (map-get (cadr r-ext) "out")))
          (lse-ext (sim/buf-f32-to-list (map-get (cadr r-ext) "lse")))
          (_fin1 (assert-true "flash-attn extreme logits out all finite (no NaN)" (all-finite-p out-ext)))
-         (_fin2 (assert-true "flash-attn extreme logits lse all finite (no NaN)" (all-finite-p lse-ext))))
+         (_lse (assert-eq "all-negative-infinity logits retain negative-infinity LSE"
+                         (const-f32-list 4 (num/f64-ninf) nil) lse-ext)))
     t))
 
 ;; ---------------------------------------------------------------------------
