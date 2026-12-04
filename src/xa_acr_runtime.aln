@@ -1674,8 +1674,9 @@
           (let ((dst_node i64 (shr raw_pid 32))
                 (dst_local i64 (and raw_pid 4294967295))
                 (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
+            ;; [cap-acr-node] dispatch remote PIDs to rt_acr_node_send_remote
             (if (!= dst_node my_node)
-              (progn (call-void "rt_fatal_str" (data "acr_d_msg_net_err")) (ret (nil))))
+              (tailcall "rt_acr_node_send_remote" raw_pid dst_node msg))
             (let* ((mw i64 (val->i64 msg))
                    (imm i64 (if (or (== (and mw 7) 0) (== (and mw 7) 3) (== mw 7) (== mw (val->i64 (true)))) 1 0))
                    ;; Raw sentinel 6 encodes t without sharing a heap pointer.

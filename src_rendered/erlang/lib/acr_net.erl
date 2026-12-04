@@ -1,6 +1,19 @@
-% [Alien pure view (erlang) | 71 fns, 0 structs | 31 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 41 effectful]
 -module(acr_net).
--export([acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2]).
+-export([acr_tcp_listen_opt/1, acr_tcp_accept_opt/2, acr_tcp_connect_opt/3, acr_tcp_read_opt/3, acr_tcp_write_opt/3, acr_tcp6_listen_opt/1, acr_tcp6_connect_opt/3, acr_udp_bind_opt/2, acr_udp_send_to_opt/5, acr_udp_recv_from_opt/3, acr_tcp_listen/1, acr_tcp_accept/2, acr_tcp_connect/3, acr_tcp_read/3, acr_tcp_write/3, acr_tcp_close/1, acr_tcp6_listen/1, acr_tcp6_connect/3, acr_udp_bind/2, acr_udp_send_to/5, acr_udp_recv_from/3, acr_udp_close/1, acr_dns_query_server/5, acr_dns_resolve/2]).
+-export_type([fdport/0, udpdatagram/0, parseposval/0, dnsparsedresp/0]).
+
+%% Bound socket descriptor and port pair returned by TCP/UDP listen and bind calls.
+-type fdport() :: {integer(), integer()}.
+
+%% UDP datagram list carrying payload string, peer IP string, and peer port integer.
+-type udpdatagram() :: {string(), {string(), list(integer())}}.
+
+%% Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
+-type parseposval() :: {integer(), integer()}.
+
+%% Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
+-type dnsparsedresp() :: {atom(), list(string())}.
 
 % module acr_net
 
@@ -8,6 +21,7 @@
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_listen(integer()) -> fdport() | nil.
 a___acr_rt_tcp_listen(Port) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -19,6 +33,7 @@ a___acr_rt_tcp_listen(Port) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_accept(integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp_accept(Lfd, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -33,6 +48,7 @@ a___acr_rt_tcp_accept(Lfd, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_connect(string(), integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp_connect(Host, Port, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -47,6 +63,7 @@ a___acr_rt_tcp_connect(Host, Port, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_read(integer(), integer(), integer()) -> string() | nil.
 a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -61,6 +78,7 @@ a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_write(integer(), string(), integer()) -> integer() | nil.
 a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -75,6 +93,7 @@ a___acr_rt_tcp_write(Fd, Data, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp_close(integer()) -> boolean().
 a___acr_rt_tcp_close(Fd) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -86,6 +105,7 @@ a___acr_rt_tcp_close(Fd) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp6_listen(integer()) -> fdport() | nil.
 a___acr_rt_tcp6_listen(Port) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -97,6 +117,7 @@ a___acr_rt_tcp6_listen(Port) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_tcp6_connect(string(), integer(), integer()) -> integer() | nil.
 a___acr_rt_tcp6_connect(Host, Port, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -111,6 +132,7 @@ a___acr_rt_tcp6_connect(Host, Port, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_udp_bind(string(), integer()) -> fdport() | nil.
 a___acr_rt_udp_bind(Host, Port) ->
     _T = sys_time_ns(),
     case ((_T =:= 0) orelse (not is_list(Host))) of
@@ -122,6 +144,7 @@ a___acr_rt_udp_bind(Host, Port) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_udp_send_to(integer(), string(), integer(), string(), integer()) -> integer() | nil.
 a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -140,12 +163,13 @@ a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_udp_recv_from(integer(), integer(), integer()) -> udpdatagram() | nil.
 a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
         true -> nil;
         false -> case ((Fd >= 0) andalso (MaxBytes >= 0) andalso (TimeoutMs >= -1)) of
-            true -> ["", "", 0];
+            true -> ["" | ["" | [0]]];
             false -> nil
         end
     end.
@@ -154,6 +178,7 @@ a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
 %% Calls (sys-time-ns) so stock -O2 leaf inlining never eliminates the direct call site.
 % local
 % !caps: !io
+% -spec a___acr_rt_udp_close(integer()) -> boolean().
 a___acr_rt_udp_close(Fd) ->
     _T = sys_time_ns(),
     case (_T =:= 0) of
@@ -162,90 +187,200 @@ a___acr_rt_udp_close(Fd) ->
     end.
 
 %% Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
+%% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+% !caps: !io
+% -spec acr_tcp_listen_opt(integer()) -> fdport() | nil.
+acr_tcp_listen_opt(Port) ->
+    a___acr_rt_tcp_listen(Port).
+
+%% Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
+%% Strict Wave-T7 nullable variant returning (? i64).
+% !caps: !io
+% -spec acr_tcp_accept_opt(integer(), integer()) -> integer() | nil.
+acr_tcp_accept_opt(Lfd, TimeoutMs) ->
+    a___acr_rt_tcp_accept(Lfd, TimeoutMs).
+
+%% Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
+%% Strict Wave-T7 nullable variant returning (? i64).
+% !caps: !io
+% -spec acr_tcp_connect_opt(string(), integer(), integer()) -> integer() | nil.
+acr_tcp_connect_opt(Host, Port, TimeoutMs) ->
+    a___acr_rt_tcp_connect(Host, Port, TimeoutMs).
+
+%% Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
+%% Strict Wave-T7 nullable variant returning (? str) ("" on EOF, nil on timeout/error).
+% !caps: !io
+% -spec acr_tcp_read_opt(integer(), integer(), integer()) -> string() | nil.
+acr_tcp_read_opt(Fd, MaxBytes, TimeoutMs) ->
+    a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs).
+
+%% Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
+%% Strict Wave-T7 nullable variant returning (? i64).
+% !caps: !io
+% -spec acr_tcp_write_opt(integer(), string(), integer()) -> integer() | nil.
+acr_tcp_write_opt(Fd, Data, TimeoutMs) ->
+    a___acr_rt_tcp_write(Fd, Data, TimeoutMs).
+
+%% Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
+%% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+% !caps: !io
+% -spec acr_tcp6_listen_opt(integer()) -> fdport() | nil.
+acr_tcp6_listen_opt(Port) ->
+    a___acr_rt_tcp6_listen(Port).
+
+%% Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
+%% Strict Wave-T7 nullable variant returning (? i64).
+% !caps: !io
+% -spec acr_tcp6_connect_opt(string(), integer(), integer()) -> integer() | nil.
+acr_tcp6_connect_opt(Host, Port, TimeoutMs) ->
+    a___acr_rt_tcp6_connect(Host, Port, TimeoutMs).
+
+%% Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
+%% Strict Wave-T7 nullable variant returning (? (pair i64 i64)).
+% !caps: !io
+% -spec acr_udp_bind_opt(string(), integer()) -> fdport() | nil.
+acr_udp_bind_opt(Host, Port) ->
+    a___acr_rt_udp_bind(Host, Port).
+
+%% Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
+%% Strict Wave-T7 nullable variant returning (? i64).
+% !caps: !io
+% -spec acr_udp_send_to_opt(integer(), string(), integer(), string(), integer()) -> integer() | nil.
+acr_udp_send_to_opt(Fd, Host, Port, Data, TimeoutMs) ->
+    a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs).
+
+%% Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
+%% Strict Wave-T7 nullable variant returning (? (pair str (pair str (list i64)))).
+% !caps: !io
+% -spec acr_udp_recv_from_opt(integer(), integer(), integer()) -> udpdatagram() | nil.
+acr_udp_recv_from_opt(Fd, MaxBytes, TimeoutMs) ->
+    a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs).
+
+%% Listen on IPv4 TCP 127.0.0.1:port (or 0.0.0.0:abs(port) when port < 0; 0 picks an ephemeral port).
 %% Returns (cons listener-fd bound-port) on success, or nil on error.
 % !caps: !io
-% -spec acr_tcp_listen(integer()) -> any().
+% -spec acr_tcp_listen(integer()) -> R.
 acr_tcp_listen(Port) ->
-    a___acr_rt_tcp_listen(Port).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp_listen(Port)
+    end,
+    V.
 
 %% Accept one IPv4/IPv6 TCP client on listener fd lfd with timeout-ms (< 0 waits indefinitely).
 %% Returns client fd on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_tcp_accept(integer(), integer()) -> any().
+% -spec acr_tcp_accept(integer(), integer()) -> R.
 acr_tcp_accept(Lfd, TimeoutMs) ->
-    a___acr_rt_tcp_accept(Lfd, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp_accept(Lfd, TimeoutMs)
+    end,
+    V.
 
 %% Connect non-blockingly to IPv4 dotted address (or "localhost") host:port with timeout-ms (< 0 infinite).
 %% Returns connected client fd on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_tcp_connect(string(), integer(), integer()) -> any().
+% -spec acr_tcp_connect(string(), integer(), integer()) -> R.
 acr_tcp_connect(Host, Port, TimeoutMs) ->
-    a___acr_rt_tcp_connect(Host, Port, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp_connect(Host, Port, TimeoutMs)
+    end,
+    V.
 
 %% Read up to max-bytes from TCP socket fd with timeout-ms (< 0 infinite).
 %% Returns a string ("" on EOF), or nil on timeout/error.
 % !caps: !io
-% -spec acr_tcp_read(integer(), integer(), integer()) -> any().
+% -spec acr_tcp_read(integer(), integer(), integer()) -> R.
 acr_tcp_read(Fd, MaxBytes, TimeoutMs) ->
-    a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp_read(Fd, MaxBytes, TimeoutMs)
+    end,
+    V.
 
 %% Write all bytes of data to TCP socket fd with timeout-ms (< 0 infinite), suppressing SIGPIPE.
 %% Returns total bytes written on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_tcp_write(integer(), string(), integer()) -> any().
+% -spec acr_tcp_write(integer(), string(), integer()) -> R.
 acr_tcp_write(Fd, Data, TimeoutMs) ->
-    a___acr_rt_tcp_write(Fd, Data, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp_write(Fd, Data, TimeoutMs)
+    end,
+    V.
 
 %% Remove TCP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 % !caps: !io
-% -spec acr_tcp_close(integer()) -> any().
+% -spec acr_tcp_close(integer()) -> boolean().
 acr_tcp_close(Fd) ->
     a___acr_rt_tcp_close(Fd).
 
 %% Listen on IPv6 TCP [::1]:port (or [::]:abs(port) when port < 0; 0 picks an ephemeral port).
 %% Returns (cons listener-fd bound-port) on success, or nil on error.
 % !caps: !io
-% -spec acr_tcp6_listen(integer()) -> any().
+% -spec acr_tcp6_listen(integer()) -> R.
 acr_tcp6_listen(Port) ->
-    a___acr_rt_tcp6_listen(Port).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp6_listen(Port)
+    end,
+    V.
 
 %% Connect non-blockingly to IPv6 literal (or "localhost" -> ::1) host:port with timeout-ms (< 0 infinite).
 %% Returns connected client fd on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_tcp6_connect(string(), integer(), integer()) -> any().
+% -spec acr_tcp6_connect(string(), integer(), integer()) -> R.
 acr_tcp6_connect(Host, Port, TimeoutMs) ->
-    a___acr_rt_tcp6_connect(Host, Port, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_tcp6_connect(Host, Port, TimeoutMs)
+    end,
+    V.
 
 %% Bind a non-blocking IPv4/IPv6 UDP socket on host:port ("" -> 0.0.0.0; port 0 picks an ephemeral port).
 %% Returns (cons fd bound-port) on success, or nil on error.
 % !caps: !io
-% -spec acr_udp_bind(string(), integer()) -> any().
+% -spec acr_udp_bind(string(), integer()) -> R.
 acr_udp_bind(Host, Port) ->
-    a___acr_rt_udp_bind(Host, Port).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_udp_bind(Host, Port)
+    end,
+    V.
 
 %% Send one UDP datagram to host:port on socket fd with timeout-ms (< 0 infinite).
 %% Returns bytes sent on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_udp_send_to(integer(), string(), integer(), string(), integer()) -> any().
+% -spec acr_udp_send_to(integer(), string(), integer(), string(), integer()) -> R.
 acr_udp_send_to(Fd, Host, Port, Data, TimeoutMs) ->
-    a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_udp_send_to(Fd, Host, Port, Data, TimeoutMs)
+    end,
+    V.
 
 %% Receive one UDP datagram up to max-bytes on socket fd with timeout-ms (< 0 infinite).
 %% Returns (list payload-str peer-ip-str peer-port) on success, or nil on timeout/error.
 % !caps: !io
-% -spec acr_udp_recv_from(integer(), integer(), integer()) -> any().
+% -spec acr_udp_recv_from(integer(), integer(), integer()) -> R.
 acr_udp_recv_from(Fd, MaxBytes, TimeoutMs) ->
-    a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs).
+    V = case (0 =:= 1) of
+        true -> compat;
+        false -> a___acr_rt_udp_recv_from(Fd, MaxBytes, TimeoutMs)
+    end,
+    V.
 
 %% Remove UDP socket fd from the reactor and close it, returning t on success or nil on invalid fd.
 % !caps: !io
-% -spec acr_udp_close(integer()) -> any().
+% -spec acr_udp_close(integer()) -> boolean().
 acr_udp_close(Fd) ->
     a___acr_rt_udp_close(Fd).
 
 %% Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
 % local
-% -spec ipv4_parse_oct(string(), integer(), integer(), integer(), integer()) -> any().
+% -spec ipv4_parse_oct(string(), integer(), integer(), integer(), integer()) -> parseposval() | nil.
 ipv4_parse_oct(S, Pos, N, Acc, Nd) ->
     case (Pos >= N) of
         true ->
@@ -306,7 +441,7 @@ hex_digit_p(C) ->
 
 %% Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
 % local
-% -spec ipv6_scan_hex(string(), integer(), integer(), integer()) -> any().
+% -spec ipv6_scan_hex(string(), integer(), integer(), integer()) -> parseposval() | nil.
 ipv6_scan_hex(S, Pos, N, Nd) ->
     case (Pos >= N) of
         true -> case (Nd > 0) of
@@ -595,7 +730,7 @@ dns_read_u16(Pkt, Off) ->
 
 %% Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
 % local
-% -spec dns_encode_labels(string(), integer(), integer(), list(string())) -> any().
+% -spec dns_encode_labels(string(), integer(), integer(), list(string())) -> string() | nil.
 dns_encode_labels(S, Pos, N, Acc) ->
     case (Pos >= N) of
         true -> bytes_concat(lists:reverse(al_cons(bytes_byte(0), Acc)));
@@ -619,7 +754,7 @@ dns_encode_labels(S, Pos, N, Acc) ->
 
 %% Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname.
 % local
-% -spec dns_encode_qname(string()) -> any().
+% -spec dns_encode_qname(string()) -> string() | nil.
 dns_encode_qname(Host) ->
     N0 = al_len(Host),
     N = case ((N0 > 0) andalso (al_at(Host, al_wrap((N0 - 1))) =:= 46)) of
@@ -633,7 +768,7 @@ dns_encode_qname(Host) ->
 
 %% Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
 % local
-% -spec dns_build_query(integer(), string(), integer()) -> any().
+% -spec dns_build_query(integer(), string(), integer()) -> string() | nil.
 dns_build_query(Txid, Host, Qtype) ->
     Qname = dns_encode_qname(Host),
     case (Qname =:= nil orelse Qname =:= []) of
@@ -769,7 +904,7 @@ dns_ipv6_words(Pkt, Off, I, Acc) ->
 
 %% Find the longest zero-word run of length >= 2 in ws, returning (cons best-pos best-len).
 % local
-% -spec dns_ipv6_best_run(list(integer()), integer(), integer(), integer(), integer(), integer()) -> any().
+% -spec dns_ipv6_best_run(list(integer()), integer(), integer(), integer(), integer(), integer()) -> parseposval().
 dns_ipv6_best_run(Ws, I, CurPos, CurLen, BestPos, BestLen) ->
     case (Ws =:= nil orelse Ws =:= []) of
         true -> al_cons(BestPos, BestLen);
@@ -874,7 +1009,7 @@ dns_parse_answers(Pkt, Off, Plen, Rem, WantQtype, Acc) ->
 
 %% Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
 % local
-% -spec dns_parse_response(string(), integer(), integer()) -> any().
+% -spec dns_parse_response(string(), integer(), integer()) -> dnsparsedresp() | nil.
 dns_parse_response(Pkt, ExpectedTxid, WantQtype) ->
     Plen = al_len(Pkt),
     case (Plen < 12) of
@@ -929,44 +1064,63 @@ dns_prepend_zeros(N, Acc) ->
 % -spec dns_parse_ipv4_words(string(), integer(), integer()) -> list(integer()).
 dns_parse_ipv4_words(S, Pos, N) ->
     R0 = ipv4_parse_oct(S, Pos, N, 0, 0),
-    R1 = ipv4_parse_oct(S, al_wrap((al_car(R0) + 1)), N, 0, 0),
-    R2 = ipv4_parse_oct(S, al_wrap((al_car(R1) + 1)), N, 0, 0),
-    R3 = ipv4_parse_oct(S, al_wrap((al_car(R2) + 1)), N, 0, 0),
-    [(al_wrap((al_cdr(R0) bsl 8)) bor al_cdr(R1)), (al_wrap((al_cdr(R2) bsl 8)) bor al_cdr(R3))].
+    case (R0 =:= nil orelse R0 =:= []) of
+        true -> [0, 0];
+        false ->
+            R1 = ipv4_parse_oct(S, al_wrap((al_car(R0) + 1)), N, 0, 0),
+            case (R1 =:= nil orelse R1 =:= []) of
+                true -> [0, 0];
+                false ->
+                    R2 = ipv4_parse_oct(S, al_wrap((al_car(R1) + 1)), N, 0, 0),
+                    case (R2 =:= nil orelse R2 =:= []) of
+                        true -> [0, 0];
+                        false ->
+                            R3 = ipv4_parse_oct(S, al_wrap((al_car(R2) + 1)), N, 0, 0),
+                            case (R3 =:= nil orelse R3 =:= []) of
+                                true -> [0, 0];
+                                false -> [(al_wrap((al_cdr(R0) bsl 8)) bor al_cdr(R1)), (al_wrap((al_cdr(R2) bsl 8)) bor al_cdr(R3))]
+                            end
+                    end
+            end
+    end.
 
 %% Parse colon-separated IPv6 groups in s[pos..n) into (cons head-words-rev tail-words-rev).
 % local
-% -spec dns_parse_ipv6_groups(string(), integer(), integer(), boolean(), list(integer()), list(integer())) -> any().
+% -spec dns_parse_ipv6_groups(string(), integer(), integer(), boolean(), list(integer()), list(integer())) -> {list(integer()), list(integer())}.
 dns_parse_ipv6_groups(S, Pos, N, InTail, Head, Tail) ->
     case (Pos >= N) of
         true -> al_cons(Head, Tail);
         false ->
             R = ipv6_scan_hex(S, Pos, N, 0),
-            Npos = al_car(R),
-            case ((Npos < N) andalso (al_at(S, Npos) =:= 46)) of
-                true -> Ws = dns_parse_ipv4_words(S, Pos, N),
-                W0 = al_nth(0, Ws),
-                W1 = al_nth(1, Ws),
-                case al_truthy(InTail) of
-                    true -> [Head | [W1 | al_cons(W0, Tail)]];
-                    false -> al_cons([W1 | al_cons(W0, Head)], Tail)
-                end;
-                false -> W = dns_parse_hex_val(S, Pos, Npos, 0),
-                Head1 = case al_truthy(InTail) of
-                    true -> Head;
-                    false -> al_cons(W, Head)
-                end,
-                Tail1 = case al_truthy(InTail) of
-                    true -> al_cons(W, Tail);
-                    false -> Tail
-                end,
-                case (Npos >= N) of
-                    true -> al_cons(Head1, Tail1);
-                    false -> case ((al_wrap((Npos + 1)) < N) andalso (al_at(S, al_wrap((Npos + 1))) =:= 58)) of
-                        true -> dns_parse_ipv6_groups(S, al_wrap((Npos + 2)), N, true, Head1, Tail1);
-                        false -> dns_parse_ipv6_groups(S, al_wrap((Npos + 1)), N, InTail, Head1, Tail1)
+            case (R =:= nil orelse R =:= []) of
+                true -> al_cons(Head, Tail);
+                false ->
+                    Npos = al_car(R),
+                    case ((Npos < N) andalso (al_at(S, Npos) =:= 46)) of
+                        true -> Ws = dns_parse_ipv4_words(S, Pos, N),
+                        W0 = al_nth(0, Ws),
+                        W1 = al_nth(1, Ws),
+                        case al_truthy(InTail) of
+                            true -> [Head | [W1 | al_cons(W0, Tail)]];
+                            false -> al_cons([W1 | al_cons(W0, Head)], Tail)
+                        end;
+                        false -> W = dns_parse_hex_val(S, Pos, Npos, 0),
+                        Head1 = case al_truthy(InTail) of
+                            true -> Head;
+                            false -> al_cons(W, Head)
+                        end,
+                        Tail1 = case al_truthy(InTail) of
+                            true -> al_cons(W, Tail);
+                            false -> Tail
+                        end,
+                        case (Npos >= N) of
+                            true -> al_cons(Head1, Tail1);
+                            false -> case ((al_wrap((Npos + 1)) < N) andalso (al_at(S, al_wrap((Npos + 1))) =:= 58)) of
+                                true -> dns_parse_ipv6_groups(S, al_wrap((Npos + 2)), N, true, Head1, Tail1);
+                                false -> dns_parse_ipv6_groups(S, al_wrap((Npos + 1)), N, InTail, Head1, Tail1)
+                            end
+                        end
                     end
-                end
             end
     end.
 
@@ -1015,7 +1169,7 @@ dns_recv_loop(Fd, Txid, Qtype, ServerIp, ServerPort, DeadlineNs) ->
                 true -> 1;
                 false -> RemMs0
             end,
-            Rec = acr_udp_recv_from(Fd, 4096, RemMs),
+            Rec = acr_udp_recv_from_opt(Fd, 4096, RemMs),
             case (Rec =:= nil orelse Rec =:= []) of
                 true -> nil;
                 false ->
@@ -1057,12 +1211,12 @@ acr_dns_query_server(Host, ServerIp, ServerPort, Qtype, TimeoutMs) ->
                 true -> "::";
                 false -> "0.0.0.0"
             end,
-            Bp = acr_udp_bind(BindHost, 0),
+            Bp = acr_udp_bind_opt(BindHost, 0),
             case (Bp =:= nil orelse Bp =:= []) of
                 true -> nil;
                 false ->
                     Fd = al_car(Bp),
-                    Sent = acr_udp_send_to(Fd, ServerIp, ServerPort, Pkt, Tmo),
+                    Sent = acr_udp_send_to_opt(Fd, ServerIp, ServerPort, Pkt, Tmo),
                     case (Sent =:= nil orelse Sent =:= []) of
                         true ->
                             acr_udp_close(Fd),
