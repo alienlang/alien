@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 469 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 470 fns, 0 structs | 28 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3929,6 +3929,20 @@ def xaire_parse_dsts(dst_form: Any) -> XaaeParseRes:
     else:
         return xaire_err("malformed dst list")
 
+# Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations.
+# local
+def xaire_inst_tag(head_2, op: str | None):
+    if symbolp(head_2):
+        return head_2
+    elif (op is None):
+        return None
+    else:
+        tag = string_to_symbol(op)
+        if al_equal(str(tag), op):
+            return tag
+        else:
+            return None
+
 # Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses.
 def xaire_parse_inst(form: Any) -> XaaeParseRes:
     if (not (pairp(form) and al_truthy(xaire_proper_list_p(form)))):
@@ -3956,7 +3970,7 @@ def xaire_parse_inst(form: Any) -> XaaeParseRes:
                         return cr
                     else:
                         ci = tail(cr)
-                        return xaire_ok([sym("inst"), tail(dr), op, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+                        return xaire_ok([xaire_inst_tag(head(opform), op), tail(dr), op, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
         else:
             split = xaire_split_tail_clauses(reverse(tail(form)), None)
             raw_args = head(split)
@@ -3969,7 +3983,7 @@ def xaire_parse_inst(form: Any) -> XaaeParseRes:
                 return cr
             else:
                 ci = tail(cr)
-                return xaire_ok([sym("inst"), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
+                return xaire_ok([xaire_inst_tag(head(form), hd), None, hd, tail(ar), nth(0, ci), nth(1, ci), nth(2, ci)])
 
 # Splits flat ungrouped `switch` arms from the mandatory `(default target)` clause.
 def xaire_split_switch_flat(xs: XaaeAnyList, acc: XaaeAnyList) -> XaaeParseRes:
@@ -9323,7 +9337,8 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
     chkf = xaire_st_chkf(st)
     mdata = xaire_st_data(st)
     fmap = xaire_st_fmap(st)
-    if al_equal(op, "h.const"):
+    __xar_case_k = head(inst)
+    if al_equal(__xar_case_k, sym("h.const")):
         if (args is None):
             return (None, [sym("trap"), "arity", "h.const expects 1 arg"])
         else:
@@ -9351,7 +9366,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.null?"):
+    elif al_equal(__xar_case_k, sym("h.null?")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.null? expects 1 arg"])
         else:
@@ -9368,7 +9383,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.is"):
+    elif al_equal(__xar_case_k, sym("h.is")):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(0, args)), sym("imm-kind")))):
             return (None, [sym("trap"), "arity", "h.is expects kind and val"])
         else:
@@ -9386,7 +9401,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.check"):
+    elif al_equal(__xar_case_k, sym("h.check")):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(0, args)), sym("imm-kind")))):
             return (None, [sym("trap"), "arity", "h.check expects kind and val"])
         else:
@@ -9406,7 +9421,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.refine"):
+    elif al_equal(__xar_case_k, sym("h.refine")):
         if ((xaire_list_len(args) < 2) or (not al_eq(head(nth(1, args)), sym("imm-fact")))):
             return (None, [sym("trap"), "arity", "h.refine expects val and fact"])
         else:
@@ -9428,11 +9443,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "h.add") or
-        al_equal(op, "h.sub") or
-        al_equal(op, "h.mul") or
-        al_equal(op, "h.div") or
-        al_equal(op, "h.mod")):
+    elif al_equal(__xar_case_k, sym("h.add")) or al_equal(__xar_case_k, sym("h.sub")) or al_equal(__xar_case_k, sym("h.mul")) or al_equal(__xar_case_k, sym("h.div")) or al_equal(__xar_case_k, sym("h.mod")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -9457,16 +9468,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "h.fx.add") or
-        al_equal(op, "h.fx.sub") or
-        al_equal(op, "h.fx.mul") or
-        al_equal(op, "h.fx.div") or
-        al_equal(op, "h.fx.mod") or
-        al_equal(op, "h.fx.and") or
-        al_equal(op, "h.fx.or") or
-        al_equal(op, "h.fx.xor") or
-        al_equal(op, "h.fx.shl") or
-        al_equal(op, "h.fx.shr")):
+    elif al_equal(__xar_case_k, sym("h.fx.add")) or al_equal(__xar_case_k, sym("h.fx.sub")) or al_equal(__xar_case_k, sym("h.fx.mul")) or al_equal(__xar_case_k, sym("h.fx.div")) or al_equal(__xar_case_k, sym("h.fx.mod")) or al_equal(__xar_case_k, sym("h.fx.and")) or al_equal(__xar_case_k, sym("h.fx.or")) or al_equal(__xar_case_k, sym("h.fx.xor")) or al_equal(__xar_case_k, sym("h.fx.shl")) or al_equal(__xar_case_k, sym("h.fx.shr")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -9487,19 +9489,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "h.lt") or
-        al_equal(op, "h.le") or
-        al_equal(op, "h.gt") or
-        al_equal(op, "h.ge") or
-        al_equal(op, "h.num.eq") or
-        al_equal(op, "h.fx.eq") or
-        al_equal(op, "h.fx.lt") or
-        al_equal(op, "h.fx.le") or
-        al_equal(op, "h.fx.gt") or
-        al_equal(op, "h.fx.ge") or
-        al_equal(op, "h.eq") or
-        al_equal(op, "h.ne") or
-        al_equal(op, "h.equal")):
+    elif al_equal(__xar_case_k, sym("h.lt")) or al_equal(__xar_case_k, sym("h.le")) or al_equal(__xar_case_k, sym("h.gt")) or al_equal(__xar_case_k, sym("h.ge")) or al_equal(__xar_case_k, sym("h.num.eq")) or al_equal(__xar_case_k, sym("h.fx.eq")) or al_equal(__xar_case_k, sym("h.fx.lt")) or al_equal(__xar_case_k, sym("h.fx.le")) or al_equal(__xar_case_k, sym("h.fx.gt")) or al_equal(__xar_case_k, sym("h.fx.ge")) or al_equal(__xar_case_k, sym("h.eq")) or al_equal(__xar_case_k, sym("h.ne")) or al_equal(__xar_case_k, sym("h.equal")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -9520,7 +9510,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.f64.box"):
+    elif al_equal(__xar_case_k, sym("h.f64.box")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.box expects 1 arg"])
         else:
@@ -9538,7 +9528,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.f64.unbox"):
+    elif al_equal(__xar_case_k, sym("h.f64.unbox")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"])
         else:
@@ -9559,7 +9549,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.cons"):
+    elif al_equal(__xar_case_k, sym("h.cons")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.cons expects 2 args"])
         else:
@@ -9573,7 +9563,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "h.car") or al_equal(op, "h.cdr")):
+    elif al_equal(__xar_case_k, sym("h.car")) or al_equal(__xar_case_k, sym("h.cdr")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
@@ -9599,7 +9589,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.vec.new"):
+    elif al_equal(__xar_case_k, sym("h.vec.new")):
         ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
@@ -9610,7 +9600,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.vec.len"):
+    elif al_equal(__xar_case_k, sym("h.vec.len")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.vec.len expects 1 arg"])
         else:
@@ -9647,7 +9637,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                 else:
                     return (None, [sym("trap"), "type", "h.vec.len expects vec or struct"])
-    elif al_equal(op, "h.vec.ref"):
+    elif al_equal(__xar_case_k, sym("h.vec.ref")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.vec.ref expects 2 args"])
         else:
@@ -9712,7 +9702,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, [sym("trap"), "type", "h.vec.ref expects vec or struct"])
                 else:
                     return (None, [sym("trap"), "type", "h.vec.ref expects vec or struct"])
-    elif (al_equal(op, "h.vec.set") or al_equal(op, "h.vec.set.reuse")):
+    elif al_equal(__xar_case_k, sym("h.vec.set")) or al_equal(__xar_case_k, sym("h.vec.set.reuse")):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
@@ -9748,7 +9738,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                 else:
                     return (None, [sym("trap"), "type", (op + " expects vec or struct")])
-    elif al_equal(op, "h.str.len"):
+    elif al_equal(__xar_case_k, sym("h.str.len")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.str.len expects 1 arg"])
         else:
@@ -9767,7 +9757,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.str.byte"):
+    elif al_equal(__xar_case_k, sym("h.str.byte")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.str.byte expects 2 args"])
         else:
@@ -9790,7 +9780,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.str.cat"):
+    elif al_equal(__xar_case_k, sym("h.str.cat")):
         ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
             return (None, vals)
@@ -9807,7 +9797,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.map.get"):
+    elif al_equal(__xar_case_k, sym("h.map.get")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "h.map.get expects 2 args"])
         else:
@@ -9834,7 +9824,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "h.map.put") or al_equal(op, "h.map.put.reuse")):
+    elif al_equal(__xar_case_k, sym("h.map.put")) or al_equal(__xar_case_k, sym("h.map.put.reuse")):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", (op + " expects 3 args")])
         else:
@@ -9862,7 +9852,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.rev.reuse"):
+    elif al_equal(__xar_case_k, sym("h.rev.reuse")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"])
         else:
@@ -9881,7 +9871,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.struct.new"):
+    elif al_equal(__xar_case_k, sym("h.struct.new")):
         has_k = (pairp(args) and al_eq(head(nth(0, args)), sym("imm-kind")))
         kname = (nth(1, nth(0, args)) if al_truthy(has_k) else "vec")
         fargs = (tail(args) if al_truthy(has_k) else args)
@@ -9895,7 +9885,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.struct.get"):
+    elif al_equal(__xar_case_k, sym("h.struct.get")):
         has_k = (pairp(args) and al_eq(head(nth(0, args)), sym("imm-kind")))
         kname = (nth(1, nth(0, args)) if al_truthy(has_k) else None)
         rem = (tail(args) if al_truthy(has_k) else args)
@@ -9937,7 +9927,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
                     else:
                         return (None, [sym("trap"), "type", "h.struct.get expects struct or vec"])
-    elif al_equal(op, "h.clo.new"):
+    elif al_equal(__xar_case_k, sym("h.clo.new")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "h.clo.new expects closure fn name"])
         else:
@@ -9957,7 +9947,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.catch.enter"):
+    elif al_equal(__xar_case_k, sym("h.catch.enter")):
         if ((xaire_list_len(args) < 1) or (not al_eq(head(nth(0, args)), sym("blk-ref")))):
             return (None, [sym("trap"), "arity", "h.catch.enter expects handler block"])
         else:
@@ -9995,7 +9985,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     st[20],
                     st[21]
                 ])
-    elif al_equal(op, "h.catch.exit"):
+    elif al_equal(__xar_case_k, sym("h.catch.exit")):
         kstk = xaire_st_kstk(st)
         if ((kstk is None) or (not al_num_eq(nth(0, head(kstk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"])
@@ -10036,7 +10026,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         st[20],
                         st[21]
                     ])
-    elif al_equal(op, "h.arena.enter"):
+    elif al_equal(__xar_case_k, sym("h.arena.enter")):
         nastk = cons(cons(ngen, xaire_st_cfid(st)), astk)
         return (True, [
             fn,
@@ -10062,7 +10052,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             st[20],
             st[21]
         ])
-    elif al_equal(op, "h.arena.exit"):
+    elif al_equal(__xar_case_k, sym("h.arena.exit")):
         if ((astk is None) or (not al_num_eq(tail(head(astk)), xaire_st_cfid(st)))):
             return (None, [sym("trap"), "user", "h.arena.exit without active arena in current frame"])
         else:
@@ -10119,7 +10109,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             nasize,
                             st[21]
                         ])
-    elif al_equal(op, "h.fuel"):
+    elif al_equal(__xar_case_k, sym("h.fuel")):
         ok1, amt = (
     (True, 1)
     if (args is None)
@@ -10169,7 +10159,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     st[20],
                     st[21]
                 ])
-    elif al_equal(op, "h.case"):
+    elif al_equal(__xar_case_k, sym("h.case")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.case expects scrutinee"])
         else:
@@ -10186,7 +10176,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, [sym("trap"), "bounds", "h.case: no matching arm and no default"])
                     else:
                         return xaire_jump_to_blk(st, fn, nth(1, bref), nth(2, bref))
-    elif (al_equal(op, "call") or al_equal(op, "call.u")):
+    elif al_equal(__xar_case_k, sym("call")) or al_equal(__xar_case_k, sym("call.u")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", (op + " expects callee")])
         else:
@@ -10200,7 +10190,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, vals)
                 else:
                     return xaire_exec_call(callee, vals, dsts, None, st)
-    elif al_equal(op, "call.clo"):
+    elif al_equal(__xar_case_k, sym("call.clo")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "call.clo expects closure"])
         else:
@@ -10209,7 +10199,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, vals)
             else:
                 return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
-    elif al_equal(op, "call.rt"):
+    elif al_equal(__xar_case_k, sym("call.rt")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "call.rt expects runtime fn"])
         else:
@@ -10250,7 +10240,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "h.mv.call"):
+    elif al_equal(__xar_case_k, sym("h.mv.call")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "h.mv.call expects target"])
         else:
@@ -10272,22 +10262,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, vals)
                 else:
                     return xaire_exec_clo_call(head(vals), tail(vals), dsts, None, st)
-    elif (al_equal(op, "l.add") or
-        al_equal(op, "l.sub") or
-        al_equal(op, "l.mul") or
-        al_equal(op, "l.and") or
-        al_equal(op, "l.or") or
-        al_equal(op, "l.xor") or
-        al_equal(op, "l.shl") or
-        al_equal(op, "l.shr") or
-        al_equal(op, "l.sar") or
-        al_equal(op, "l.sdiv") or
-        al_equal(op, "l.udiv") or
-        al_equal(op, "l.srem") or
-        al_equal(op, "l.urem") or
-        al_equal(op, "l.mulh") or
-        al_equal(op, "l.umulh") or
-        al_equal(op, "l.rotr32")):
+    elif al_equal(__xar_case_k, sym("l.add")) or al_equal(__xar_case_k, sym("l.sub")) or al_equal(__xar_case_k, sym("l.mul")) or al_equal(__xar_case_k, sym("l.and")) or al_equal(__xar_case_k, sym("l.or")) or al_equal(__xar_case_k, sym("l.xor")) or al_equal(__xar_case_k, sym("l.shl")) or al_equal(__xar_case_k, sym("l.shr")) or al_equal(__xar_case_k, sym("l.sar")) or al_equal(__xar_case_k, sym("l.sdiv")) or al_equal(__xar_case_k, sym("l.udiv")) or al_equal(__xar_case_k, sym("l.srem")) or al_equal(__xar_case_k, sym("l.urem")) or al_equal(__xar_case_k, sym("l.mulh")) or al_equal(__xar_case_k, sym("l.umulh")) or al_equal(__xar_case_k, sym("l.rotr32")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -10313,11 +10288,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "l.add.ovf") or
-        al_equal(op, "l.sub.ovf") or
-        al_equal(op, "l.mul.ovf") or
-        al_equal(op, "l.add.c") or
-        al_equal(op, "l.sub.c")):
+    elif al_equal(__xar_case_k, sym("l.add.ovf")) or al_equal(__xar_case_k, sym("l.sub.ovf")) or al_equal(__xar_case_k, sym("l.mul.ovf")) or al_equal(__xar_case_k, sym("l.add.c")) or al_equal(__xar_case_k, sym("l.sub.c")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -10342,12 +10313,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                                 return (None, nenv)
                             else:
                                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "l.not") or
-        al_equal(op, "l.neg") or
-        al_equal(op, "l.popcnt") or
-        al_equal(op, "l.clz") or
-        al_equal(op, "l.ctz") or
-        al_equal(op, "l.bswap")):
+    elif al_equal(__xar_case_k, sym("l.not")) or al_equal(__xar_case_k, sym("l.neg")) or al_equal(__xar_case_k, sym("l.popcnt")) or al_equal(__xar_case_k, sym("l.clz")) or al_equal(__xar_case_k, sym("l.ctz")) or al_equal(__xar_case_k, sym("l.bswap")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", (op + " expects 1 arg")])
         else:
@@ -10367,16 +10333,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "l.eq") or
-        al_equal(op, "l.ne") or
-        al_equal(op, "l.lt") or
-        al_equal(op, "l.le") or
-        al_equal(op, "l.gt") or
-        al_equal(op, "l.ge") or
-        al_equal(op, "l.ult") or
-        al_equal(op, "l.ule") or
-        al_equal(op, "l.ugt") or
-        al_equal(op, "l.uge")):
+    elif al_equal(__xar_case_k, sym("l.eq")) or al_equal(__xar_case_k, sym("l.ne")) or al_equal(__xar_case_k, sym("l.lt")) or al_equal(__xar_case_k, sym("l.le")) or al_equal(__xar_case_k, sym("l.gt")) or al_equal(__xar_case_k, sym("l.ge")) or al_equal(__xar_case_k, sym("l.ult")) or al_equal(__xar_case_k, sym("l.ule")) or al_equal(__xar_case_k, sym("l.ugt")) or al_equal(__xar_case_k, sym("l.uge")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", (op + " expects 2 args")])
         else:
@@ -10398,7 +10355,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.select"):
+    elif al_equal(__xar_case_k, sym("l.select")):
         if (xaire_list_len(args) < 3):
             return (None, [sym("trap"), "arity", "l.select expects 3 args"])
         else:
@@ -10412,7 +10369,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "l.zext") or al_equal(op, "l.sext") or al_equal(op, "l.trunc")):
+    elif al_equal(__xar_case_k, sym("l.zext")) or al_equal(__xar_case_k, sym("l.sext")) or al_equal(__xar_case_k, sym("l.trunc")):
         dty = (nth(1, head(dsts)) if pairp(dsts) else "i64")
         mr = xaire_extract_mty_and_rest(args, dty)
         mty = head(mr)
@@ -10438,7 +10395,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.bitcast"):
+    elif al_equal(__xar_case_k, sym("l.bitcast")):
         dty = (nth(1, head(dsts)) if pairp(dsts) else "i64")
         mr = xaire_extract_mty_and_rest(args, dty)
         mty = head(mr)
@@ -10494,7 +10451,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.val.bits"):
+    elif al_equal(__xar_case_k, sym("l.val.bits")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.bits expects 1 operand"])
         else:
@@ -10526,7 +10483,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.fix.word"):
+    elif al_equal(__xar_case_k, sym("l.fix.word")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.fix.word expects 1 operand"])
         else:
@@ -10543,16 +10500,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif (al_equal(op, "l.fadd") or
-        al_equal(op, "l.fsub") or
-        al_equal(op, "l.fmul") or
-        al_equal(op, "l.fdiv") or
-        al_equal(op, "l.fsqrt") or
-        al_equal(op, "l.fma") or
-        al_equal(op, "l.cvt.i64.f64") or
-        al_equal(op, "l.cvt.f64.i64") or
-        al_equal(op, "l.cvt.f32.f64") or
-        al_equal(op, "l.cvt.f64.f32")):
+    elif al_equal(__xar_case_k, sym("l.fadd")) or al_equal(__xar_case_k, sym("l.fsub")) or al_equal(__xar_case_k, sym("l.fmul")) or al_equal(__xar_case_k, sym("l.fdiv")) or al_equal(__xar_case_k, sym("l.fsqrt")) or al_equal(__xar_case_k, sym("l.fma")) or al_equal(__xar_case_k, sym("l.cvt.i64.f64")) or al_equal(__xar_case_k, sym("l.cvt.f64.i64")) or al_equal(__xar_case_k, sym("l.cvt.f32.f64")) or al_equal(__xar_case_k, sym("l.cvt.f64.f32")):
         d0ty = (nth(1, head(dsts)) if pairp(dsts) else "f64")
         ok, vals = xaire_eval_ops(args, env, mdata, vt)
         if (ok is None):
@@ -10567,7 +10515,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nenv)
                 else:
                     return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.fcmp"):
+    elif al_equal(__xar_case_k, sym("l.fcmp")):
         has_p = (pairp(args) and al_eq(head(head(args)), sym("imm-sym")))
         pred = (nth(1, head(args)) if al_truthy(has_p) else "eq")
         rem = (tail(args) if al_truthy(has_p) else args)
@@ -10592,13 +10540,13 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.cycles"):
+    elif al_equal(__xar_case_k, sym("l.cycles")):
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(xaire_st_cyc(st))], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.clo.self"):
+    elif al_equal(__xar_case_k, sym("l.clo.self")):
         cclo = xaire_st_cur_clo(st)
         if (cclo is None):
             return (None, [sym("trap"), "type", "l.clo.self called outside closure invocation"])
@@ -10608,7 +10556,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.cpu.has"):
+    elif al_equal(__xar_case_k, sym("l.cpu.has")):
         if ((xaire_list_len(args) < 1) or (nth(1, nth(0, args)) is None)):
             return (None, [sym("trap"), "arity", "l.cpu.has expects feature name"])
         else:
@@ -10618,7 +10566,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.ptr.to.i64"):
+    elif al_equal(__xar_case_k, sym("l.ptr.to.i64")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"])
         else:
@@ -10635,7 +10583,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.i64.to.ptr"):
+    elif al_equal(__xar_case_k, sym("l.i64.to.ptr")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"])
         else:
@@ -10652,7 +10600,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.ptr.add"):
+    elif al_equal(__xar_case_k, sym("l.ptr.add")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.ptr.add expects 2 operands"])
         else:
@@ -10673,7 +10621,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                             return (None, nenv)
                         else:
                             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.val.from.i64"):
+    elif al_equal(__xar_case_k, sym("l.val.from.i64")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"])
         else:
@@ -10690,13 +10638,13 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.hp.get"):
+    elif al_equal(__xar_case_k, sym("l.hp.get")):
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(xaire_st_hp(st))], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.hp.set"):
+    elif al_equal(__xar_case_k, sym("l.hp.set")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hp.set expects 1 operand"])
         else:
@@ -10709,7 +10657,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                     return (None, nhp)
                 else:
                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_uwrap(nhp, 64), xaire_st_tc(st), 1, xaire_st_asize(st)))
-    elif al_equal(op, "l.hl.get"):
+    elif al_equal(__xar_case_k, sym("l.hl.get")):
         tc = xaire_st_tc(st)
         hl0 = tc.get(-1)
         hl = (hl0 if numberp(hl0) else (lambda ne: (ne if numberp(ne) else 268500992))(tc.get(24)))
@@ -10718,7 +10666,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.hl.set"):
+    elif al_equal(__xar_case_k, sym("l.hl.set")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.hl.set expects 1 operand"])
         else:
@@ -10732,14 +10680,14 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 else:
                     ntc = map_put(xaire_st_tc(st), -1, xaire_uwrap(nhl, 64))
                     return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), env, xaire_st_agen(st), mem, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
-    elif al_equal(op, "l.fp.get"):
+    elif al_equal(__xar_case_k, sym("l.fp.get")):
         fp = (140737488355328 - ((1 + xaire_st_cfid(st)) * 64))
         ok2, nenv = xaire_bind_dsts_loop(dsts, [xaire_mk_i64(fp)], env, facts, chkf, dgen, mem, nth(1, fn))
         if (ok2 is None):
             return (None, nenv)
         else:
             return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.sym.addr"):
+    elif al_equal(__xar_case_k, sym("l.sym.addr")):
         if ((xaire_list_len(args) < 1) or
             (not al_eq(head(nth(0, args)), sym("imm-sym"))) or
             (not stringp(nth(1, nth(0, args))))):
@@ -10752,7 +10700,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                 return (None, nenv)
             else:
                 return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), nenv))
-    elif al_equal(op, "l.alloca"):
+    elif al_equal(__xar_case_k, sym("l.alloca")):
         if (xaire_list_len(args) < 1):
             return (None, [sym("trap"), "arity", "l.alloca expects 1 operand"])
         else:
@@ -10778,7 +10726,7 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, nenv)
                     else:
                         return (True, xaire_st_with_mem(st, al_wrap((pc + 1)), nenv, xaire_st_agen(st), m1, xaire_st_hp(st), ntc, 1, xaire_st_asize(st)))
-    elif al_equal(op, "l.icache.flush"):
+    elif al_equal(__xar_case_k, sym("l.icache.flush")):
         if (xaire_list_len(args) < 2):
             return (None, [sym("trap"), "arity", "l.icache.flush expects 2 operands"])
         else:
@@ -10795,47 +10743,14 @@ def xaire_exec_inst(inst: XaaeAnyList, st: XaaeState):
                         return (None, _l)
                     else:
                         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env))
-    elif (al_equal(op, "l.fence") or al_equal(op, "l.spin-hint")):
+    elif al_equal(__xar_case_k, sym("l.fence")) or al_equal(__xar_case_k, sym("l.spin-hint")):
         return (True, xaire_st_with_pc(st, fn, blk, al_wrap((pc + 1)), env))
-    elif al_equal(op, "l.sys"):
+    elif al_equal(__xar_case_k, sym("l.sys")):
         sname = (nth(1, nth(0, args)) if (pairp(args) and stringp(nth(1, nth(0, args)))) else "")
         return (None, [sym("trap"), "cap", ("l.sys syscall not permitted in interpreter: " + sname)])
-    elif (al_equal(op, "l.alloc") or
-        al_equal(op, "l.alloc.fill") or
-        al_equal(op, "l.tag") or
-        al_equal(op, "l.addr") or
-        al_equal(op, "l.load") or
-        al_equal(op, "l.load.imm") or
-        al_equal(op, "l.load.vol") or
-        al_equal(op, "l.store") or
-        al_equal(op, "l.loadx") or
-        al_equal(op, "l.storex") or
-        al_equal(op, "l.store.wb") or
-        al_equal(op, "l.memcpy") or
-        al_equal(op, "l.memset") or
-        al_equal(op, "l.tc.load") or
-        al_equal(op, "l.tc.store") or
-        al_equal(op, "l.load.acq") or
-        al_equal(op, "l.load.sc") or
-        al_equal(op, "l.store.rel") or
-        al_equal(op, "l.store.sc") or
-        al_equal(op, "l.cas") or
-        al_equal(op, "l.xchg") or
-        al_equal(op, "l.xadd")):
+    elif al_equal(__xar_case_k, sym("l.alloc")) or al_equal(__xar_case_k, sym("l.alloc.fill")) or al_equal(__xar_case_k, sym("l.tag")) or al_equal(__xar_case_k, sym("l.addr")) or al_equal(__xar_case_k, sym("l.load")) or al_equal(__xar_case_k, sym("l.load.imm")) or al_equal(__xar_case_k, sym("l.load.vol")) or al_equal(__xar_case_k, sym("l.store")) or al_equal(__xar_case_k, sym("l.loadx")) or al_equal(__xar_case_k, sym("l.storex")) or al_equal(__xar_case_k, sym("l.store.wb")) or al_equal(__xar_case_k, sym("l.memcpy")) or al_equal(__xar_case_k, sym("l.memset")) or al_equal(__xar_case_k, sym("l.tc.load")) or al_equal(__xar_case_k, sym("l.tc.store")) or al_equal(__xar_case_k, sym("l.load.acq")) or al_equal(__xar_case_k, sym("l.load.sc")) or al_equal(__xar_case_k, sym("l.store.rel")) or al_equal(__xar_case_k, sym("l.store.sc")) or al_equal(__xar_case_k, sym("l.cas")) or al_equal(__xar_case_k, sym("l.xchg")) or al_equal(__xar_case_k, sym("l.xadd")):
         return xaire_eval_l_mem(inst, st)
-    elif (al_equal(op, "v.load") or
-        al_equal(op, "v.store") or
-        al_equal(op, "v.add") or
-        al_equal(op, "v.mul") or
-        al_equal(op, "v.fma") or
-        al_equal(op, "v.broadcast") or
-        al_equal(op, "v.cmpeq") or
-        al_equal(op, "v.movemask") or
-        al_equal(op, "v.reduce") or
-        al_equal(op, "v.or") or
-        al_equal(op, "v.widen") or
-        al_equal(op, "v.extract") or
-        al_equal(op, "v.zeroupper")):
+    elif al_equal(__xar_case_k, sym("v.load")) or al_equal(__xar_case_k, sym("v.store")) or al_equal(__xar_case_k, sym("v.add")) or al_equal(__xar_case_k, sym("v.mul")) or al_equal(__xar_case_k, sym("v.fma")) or al_equal(__xar_case_k, sym("v.broadcast")) or al_equal(__xar_case_k, sym("v.cmpeq")) or al_equal(__xar_case_k, sym("v.movemask")) or al_equal(__xar_case_k, sym("v.reduce")) or al_equal(__xar_case_k, sym("v.or")) or al_equal(__xar_case_k, sym("v.widen")) or al_equal(__xar_case_k, sym("v.extract")) or al_equal(__xar_case_k, sym("v.zeroupper")):
         return xaire_eval_simd(inst, st)
     else:
         return (None, [sym("trap"), "user", ("unsupported instruction: " + op)])

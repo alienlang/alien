@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 469 fns, 0 structs | 28 effectful]
+// [Alien pure view (ts) | 470 fns, 0 structs | 28 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4566,6 +4566,23 @@ export function xaireParseDsts(dstForm: unknown): XaaeParseRes {
   }
 }
 
+/** Cache the opcode for case dispatch while retaining the spelling for traps and sub-operations. */
+// local
+function xaireInstTag(head_2: unknown, op: string | null): unknown {
+  if (symbolp(head_2)) {
+    return head_2;
+  } else if ((op === null)) {
+    return null;
+  } else {
+    const tag = stringToSymbol(op);
+    if (al_equal(String(tag), op)) {
+      return tag;
+    } else {
+      return null;
+    }
+  }
+}
+
 /** Parses a non-terminator AIR instruction (`(= dsts (op ...))` or void `(op ...)`) with trailing clauses. */
 export function xaireParseInst(form: unknown): XaaeParseRes {
   if ((!(pairp(form) && al_truthy(xaireProperListP(form))))) {
@@ -4593,7 +4610,7 @@ export function xaireParseInst(form: unknown): XaaeParseRes {
             return cr;
           } else {
             const ci = tail(cr);
-            return xaireOk([sym("inst"), tail(dr), op, tail(ar), nth(0n, ci), nth(1n, ci), nth(2n, ci)]);
+            return xaireOk([xaireInstTag(head(opform), op), tail(dr), op, tail(ar), nth(0n, ci), nth(1n, ci), nth(2n, ci)]);
           }
         }
       }
@@ -4609,7 +4626,7 @@ export function xaireParseInst(form: unknown): XaaeParseRes {
         return cr;
       } else {
         const ci = tail(cr);
-        return xaireOk([sym("inst"), null, hd, tail(ar), nth(0n, ci), nth(1n, ci), nth(2n, ci)]);
+        return xaireOk([xaireInstTag(head(form), hd), null, hd, tail(ar), nth(0n, ci), nth(1n, ci), nth(2n, ci)]);
       }
     }
   }
@@ -10987,154 +11004,204 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
   const chkf = xaireStChkf(st);
   const mdata = xaireStData(st);
   const fmap = xaireStFmap(st);
-  if (al_equal(op, "h.const")) {
-    if ((args === null)) {
-      return [null, [sym("trap"), "arity", "h.const expects 1 arg"]];
-    } else {
-      const op0 = nth(0n, args);
-      const t0 = head(op0);
-      if (al_eq(t0, sym("imm-i"))) {
-        const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(1n, op0)], env, facts, chkf, dgen, mem, nth(1n, fn));
-        if ((ok2 === null)) {
-          return [null, nenv];
+  switch (head(inst)) {
+    case sym("h.const"):
+    {
+      if ((args === null)) {
+        return [null, [sym("trap"), "arity", "h.const expects 1 arg"]];
+      } else {
+        const op0 = nth(0n, args);
+        const t0 = head(op0);
+        if (al_eq(t0, sym("imm-i"))) {
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(1n, op0)], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        } else if (al_eq(t0, sym("imm-f"))) {
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(1n, op0)], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
         } else {
-          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+          if ((ok === null)) {
+            return [null, vals];
+          } else {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
         }
-      } else if (al_eq(t0, sym("imm-f"))) {
-        const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(1n, op0)], env, facts, chkf, dgen, mem, nth(1n, fn));
-        if ((ok2 === null)) {
-          return [null, nenv];
-        } else {
-          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-        }
+      }
+    }
+    case sym("h.null?"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.null? expects 1 arg"]];
       } else {
         const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
           return [null, vals];
         } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
+          if ((okd === null)) {
+            return [null, dv];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(al_bool((dv === null)))], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "h.null?")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.null? expects 1 arg"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.is"):
+    {
+      if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(0n, args)), sym("imm-kind")))))) {
+        return [null, [sym("trap"), "arity", "h.is expects kind and val"]];
       } else {
-        const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
-        if ((okd === null)) {
-          return [null, dv];
+        const kname = nth(1n, nth(0n, args));
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(al_bool((dv === null)))], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          const [okk, res] = xaireValIsKindP(nth(0n, vals), kname, dgen, mem);
+          if ((okk === null)) {
+            return [null, res];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(res)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "h.is")) {
-    if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(0n, args)), sym("imm-kind")))))) {
-      return [null, [sym("trap"), "arity", "h.is expects kind and val"]];
-    } else {
-      const kname = nth(1n, nth(0n, args));
-      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.check"):
+    {
+      if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(0n, args)), sym("imm-kind")))))) {
+        return [null, [sym("trap"), "arity", "h.check expects kind and val"]];
       } else {
-        const [okk, res] = xaireValIsKindP(nth(0n, vals), kname, dgen, mem);
-        if ((okk === null)) {
-          return [null, res];
+        const kname = nth(1n, nth(0n, args));
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(res)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          const [okk, res] = xaireValIsKindP(nth(0n, vals), kname, dgen, mem);
+          if ((okk === null)) {
+            return [null, res];
+          } else if ((res === null)) {
+            return [null, [sym("trap"), "type", ("h.check failed: expected " + kname)]];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "h.check")) {
-    if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(0n, args)), sym("imm-kind")))))) {
-      return [null, [sym("trap"), "arity", "h.check expects kind and val"]];
-    } else {
-      const kname = nth(1n, nth(0n, args));
-      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.refine"):
+    {
+      if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(1n, args)), sym("imm-fact")))))) {
+        return [null, [sym("trap"), "arity", "h.refine expects val and fact"]];
       } else {
-        const [okk, res] = xaireValIsKindP(nth(0n, vals), kname, dgen, mem);
-        if ((okk === null)) {
-          return [null, res];
-        } else if ((res === null)) {
-          return [null, [sym("trap"), "type", ("h.check failed: expected " + kname)]];
+        const rfact = nth(1n, nth(1n, args));
+        const [ok, val0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, val0];
         } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.refine")) {
-    if (((xaireListLen(args) < 2n) || (!(al_eq(head(nth(1n, args)), sym("imm-fact")))))) {
-      return [null, [sym("trap"), "arity", "h.refine expects val and fact"]];
-    } else {
-      const rfact = nth(1n, nth(1n, args));
-      const [ok, val0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, val0];
-      } else {
-        const [okc, err] = (
+          const [okc, err] = (
   al_truthy(chkf)
     ? xaireCheckFact(val0, rfact, env, dgen, mem, (nth(1n, fn) + " h.refine"))
     : [true, null]
 );
-        if ((okc === null)) {
-          return [null, err];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [val0], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          if ((okc === null)) {
+            return [null, err];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [val0], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if ((al_equal(op, "h.add") ||
-    al_equal(op, "h.sub") ||
-    al_equal(op, "h.mul") ||
-    al_equal(op, "h.div") ||
-    al_equal(op, "h.mod"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.add"):
+    case sym("h.sub"):
+    case sym("h.mul"):
+    case sym("h.div"):
+    case sym("h.mod"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
       } else {
-        const [ok1, dv0] = xaireDerefMem(nth(0n, vals), dgen, mem);
-        if ((ok1 === null)) {
-          return [null, dv0];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok2, dv1] = xaireDerefMem(nth(1n, vals), dgen, mem);
-          if ((ok2 === null)) {
-            return [null, dv1];
+          const [ok1, dv0] = xaireDerefMem(nth(0n, vals), dgen, mem);
+          if ((ok1 === null)) {
+            return [null, dv0];
           } else {
-            const [ok3, res] = xaireEvalHNumOp(op, dv0, dv1, astk);
+            const [ok2, dv1] = xaireDerefMem(nth(1n, vals), dgen, mem);
+            if ((ok2 === null)) {
+              return [null, dv1];
+            } else {
+              const [ok3, res] = xaireEvalHNumOp(op, dv0, dv1, astk);
+              if ((ok3 === null)) {
+                return [null, res];
+              } else {
+                const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok4 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("h.fx.add"):
+    case sym("h.fx.sub"):
+    case sym("h.fx.mul"):
+    case sym("h.fx.div"):
+    case sym("h.fx.mod"):
+    case sym("h.fx.and"):
+    case sym("h.fx.or"):
+    case sym("h.fx.xor"):
+    case sym("h.fx.shl"):
+    case sym("h.fx.shr"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dvals] = xaireDerefList(vals, dgen, null);
+          if ((okd === null)) {
+            return [null, dvals];
+          } else {
+            const [ok3, res] = xaireEvalHFxOp(op, nth(0n, dvals), nth(1n, dvals));
             if ((ok3 === null)) {
               return [null, res];
             } else {
@@ -11149,118 +11216,61 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if ((al_equal(op, "h.fx.add") ||
-    al_equal(op, "h.fx.sub") ||
-    al_equal(op, "h.fx.mul") ||
-    al_equal(op, "h.fx.div") ||
-    al_equal(op, "h.fx.mod") ||
-    al_equal(op, "h.fx.and") ||
-    al_equal(op, "h.fx.or") ||
-    al_equal(op, "h.fx.xor") ||
-    al_equal(op, "h.fx.shl") ||
-    al_equal(op, "h.fx.shr"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.lt"):
+    case sym("h.le"):
+    case sym("h.gt"):
+    case sym("h.ge"):
+    case sym("h.num.eq"):
+    case sym("h.fx.eq"):
+    case sym("h.fx.lt"):
+    case sym("h.fx.le"):
+    case sym("h.fx.gt"):
+    case sym("h.fx.ge"):
+    case sym("h.eq"):
+    case sym("h.ne"):
+    case sym("h.equal"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
       } else {
-        const [okd, dvals] = xaireDerefList(vals, dgen, null);
-        if ((okd === null)) {
-          return [null, dvals];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok3, res] = xaireEvalHFxOp(op, nth(0n, dvals), nth(1n, dvals));
-          if ((ok3 === null)) {
-            return [null, res];
+          const [okd, dvals] = xaireDerefList(vals, dgen, null);
+          if ((okd === null)) {
+            return [null, dvals];
           } else {
-            const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok4 === null)) {
-              return [null, nenv];
+            const [ok3, res] = xaireEvalHCmp(op, nth(0n, dvals), nth(1n, dvals), dgen, mem);
+            if ((ok3 === null)) {
+              return [null, res];
             } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok4 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
             }
           }
         }
       }
     }
-  } else if ((al_equal(op, "h.lt") ||
-    al_equal(op, "h.le") ||
-    al_equal(op, "h.gt") ||
-    al_equal(op, "h.ge") ||
-    al_equal(op, "h.num.eq") ||
-    al_equal(op, "h.fx.eq") ||
-    al_equal(op, "h.fx.lt") ||
-    al_equal(op, "h.fx.le") ||
-    al_equal(op, "h.fx.gt") ||
-    al_equal(op, "h.fx.ge") ||
-    al_equal(op, "h.eq") ||
-    al_equal(op, "h.ne") ||
-    al_equal(op, "h.equal"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.f64.box"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.f64.box expects 1 arg"]];
       } else {
-        const [okd, dvals] = xaireDerefList(vals, dgen, null);
-        if ((okd === null)) {
-          return [null, dvals];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok3, res] = xaireEvalHCmp(op, nth(0n, dvals), nth(1n, dvals), dgen, mem);
-          if ((ok3 === null)) {
-            return [null, res];
-          } else {
-            const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok4 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.f64.box")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.f64.box expects 1 arg"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const fv = xaireUnwrapF64(nth(0n, vals));
-        if ((!f64p(fv))) {
-          return [null, [sym("trap"), "type", "h.f64.box expects f64"]];
-        } else {
-          const res = xaireWrapArena(fv, astk);
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.f64.unbox")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
-        if ((okd === null)) {
-          return [null, dv];
-        } else {
-          const fv = (f64p(dv) ? dv : (numberp(dv) ? f64(dv) : null));
+          const fv = xaireUnwrapF64(nth(0n, vals));
           if ((!f64p(fv))) {
-            return [null, [sym("trap"), "type", "h.f64.unbox expects boxed f64 or int"]];
+            return [null, [sym("trap"), "type", "h.f64.box expects f64"]];
           } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkF64(fv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            const res = xaireWrapArena(fv, astk);
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
             if ((ok2 === null)) {
               return [null, nenv];
             } else {
@@ -11270,15 +11280,94 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "h.cons")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "h.cons expects 2 args"]];
-    } else {
+    case sym("h.f64.unbox"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.f64.unbox expects 1 arg"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
+          if ((okd === null)) {
+            return [null, dv];
+          } else {
+            const fv = (f64p(dv) ? dv : (numberp(dv) ? f64(dv) : null));
+            if ((!f64p(fv))) {
+              return [null, [sym("trap"), "type", "h.f64.unbox expects boxed f64 or int"]];
+            } else {
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkF64(fv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("h.cons"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "h.cons expects 2 args"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const res = xaireWrapArena(cons(nth(0n, vals), nth(1n, vals)), astk);
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        }
+      }
+    }
+    case sym("h.car"):
+    case sym("h.cdr"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if ((dv === null)) {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [null], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          } else if (((!pairp(dv)) || al_truthy(xaireRawP(dv)) || al_truthy(xaireSpecialValP(dv)))) {
+            return [null, [sym("trap"), "type", (op + ": expected pair")]];
+          } else {
+            const res = (al_equal(op, "h.car") ? head(dv) : tail(dv));
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("h.vec.new"):
+    {
       const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
-        const res = xaireWrapArena(cons(nth(0n, vals), nth(1n, vals)), astk);
+        const res = xaireWrapArena(xaireListToVec(vals), astk);
         const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
         if ((ok2 === null)) {
           return [null, nenv];
@@ -11287,345 +11376,154 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if ((al_equal(op, "h.car") || al_equal(op, "h.cdr"))) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.vec.len"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.vec.len expects 1 arg"]];
       } else {
-        const [okd, dv] = xaireDerefMem(nth(0n, vals), dgen, mem);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if ((dv === null)) {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [null], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        } else if (((!pairp(dv)) || al_truthy(xaireRawP(dv)) || al_truthy(xaireSpecialValP(dv)))) {
-          return [null, [sym("trap"), "type", (op + ": expected pair")]];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const res = (al_equal(op, "h.car") ? head(dv) : tail(dv));
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if (vecp(dv)) {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_len(dv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireListLen(nth(2n, dv))], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (nth(2n, dv) === 5n))) {
+            const addr = nth(1n, dv);
+            const hk = xaireHrefHdrKind(addr, mem);
+            const vlen = ((numberp(hk) && (hk === 104n)) ? xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64")) : ((numberp(hk) && ((hk === 120n) || (hk === 152n))) ? al_div((xaireHrefTotb(addr, mem) - 8n), 8n) : null));
+            if ((vlen === null)) {
+              return [null, [sym("trap"), "type", "h.vec.len expects vec or struct"]];
+            } else {
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [vlen], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.vec.new")) {
-    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-    if ((ok === null)) {
-      return [null, vals];
-    } else {
-      const res = xaireWrapArena(xaireListToVec(vals), astk);
-      const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-      if ((ok2 === null)) {
-        return [null, nenv];
-      } else {
-        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-      }
-    }
-  } else if (al_equal(op, "h.vec.len")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.vec.len expects 1 arg"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if (vecp(dv)) {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_len(dv)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireListLen(nth(2n, dv))], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (nth(2n, dv) === 5n))) {
-          const addr = nth(1n, dv);
-          const hk = xaireHrefHdrKind(addr, mem);
-          const vlen = ((numberp(hk) && (hk === 104n)) ? xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64")) : ((numberp(hk) && ((hk === 120n) || (hk === 152n))) ? al_div((xaireHrefTotb(addr, mem) - 8n), 8n) : null));
-          if ((vlen === null)) {
             return [null, [sym("trap"), "type", "h.vec.len expects vec or struct"]];
-          } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [vlen], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
           }
-        } else {
-          return [null, [sym("trap"), "type", "h.vec.len expects vec or struct"]];
         }
       }
     }
-  } else if (al_equal(op, "h.vec.ref")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "h.vec.ref expects 2 args"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.vec.ref"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "h.vec.ref expects 2 args"]];
       } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if (vecp(dv)) {
-          const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), "h.vec.ref");
-          if ((oki === null)) {
-            return [null, idx];
-          } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_vec_ref(dv, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
-          const fs = nth(2n, dv);
-          const [oki, idx] = xaireResolveIdx(nth(1n, vals), xaireListLen(fs), "h.vec.ref");
-          if ((oki === null)) {
-            return [null, idx];
-          } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (nth(2n, dv) === 5n))) {
-          const addr = nth(1n, dv);
-          const hk = xaireHrefHdrKind(addr, mem);
-          if ((numberp(hk) && (hk === 104n))) {
-            const vlen = xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64"));
-            const [oki, idx] = xaireResolveIdx(nth(1n, vals), vlen, "h.vec.ref");
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if (vecp(dv)) {
+            const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), "h.vec.ref");
             if ((oki === null)) {
               return [null, idx];
             } else {
-              const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMemLoad(mem, (addr + 16n + (idx * 8n)), "val")], env, facts, chkf, dgen, mem, nth(1n, fn));
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_vec_ref(dv, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
               if ((ok2 === null)) {
                 return [null, nenv];
               } else {
                 return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
               }
             }
-          } else if ((numberp(hk) && ((hk === 120n) || (hk === 152n)))) {
-            const nfields = al_div((xaireHrefTotb(addr, mem) - 8n), 8n);
-            const [oki, idx] = xaireResolveIdx(nth(1n, vals), nfields, "h.vec.ref");
+          } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
+            const fs = nth(2n, dv);
+            const [oki, idx] = xaireResolveIdx(nth(1n, vals), xaireListLen(fs), "h.vec.ref");
             if ((oki === null)) {
               return [null, idx];
             } else {
-              const rv = ((idx === 0n) ? xaireMemLoad(mem, (addr + 8n), "val") : ((hk === 120n) ? xaireWrapArena(xaireUnwrapF64(xaireMemLoad(mem, (addr + 16n + ((idx - 1n) * 8n)), "f64")), astk) : (() => {
-                const iv = xaireUnwrapInt(xaireMemLoad(mem, (addr + 16n + ((idx - 1n) * 8n)), "i64"));
-                if (al_truthy(xaireFixnumP(iv))) {
-                  return iv;
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          } else if ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) && (nth(2n, dv) === 5n))) {
+            const addr = nth(1n, dv);
+            const hk = xaireHrefHdrKind(addr, mem);
+            if ((numberp(hk) && (hk === 104n))) {
+              const vlen = xaireUnwrapInt(xaireMemLoad(mem, (addr + 8n), "i64"));
+              const [oki, idx] = xaireResolveIdx(nth(1n, vals), vlen, "h.vec.ref");
+              if ((oki === null)) {
+                return [null, idx];
+              } else {
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMemLoad(mem, (addr + 16n + (idx * 8n)), "val")], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
                 } else {
-                  return xaireWrapArena(iv, astk);
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
                 }
-              })()));
-              const [ok2, nenv] = xaireBindDstsLoop(dsts, [rv], env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok2 === null)) {
-                return [null, nenv];
-              } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
               }
+            } else if ((numberp(hk) && ((hk === 120n) || (hk === 152n)))) {
+              const nfields = al_div((xaireHrefTotb(addr, mem) - 8n), 8n);
+              const [oki, idx] = xaireResolveIdx(nth(1n, vals), nfields, "h.vec.ref");
+              if ((oki === null)) {
+                return [null, idx];
+              } else {
+                const rv = ((idx === 0n) ? xaireMemLoad(mem, (addr + 8n), "val") : ((hk === 120n) ? xaireWrapArena(xaireUnwrapF64(xaireMemLoad(mem, (addr + 16n + ((idx - 1n) * 8n)), "f64")), astk) : (() => {
+                  const iv = xaireUnwrapInt(xaireMemLoad(mem, (addr + 16n + ((idx - 1n) * 8n)), "i64"));
+                  if (al_truthy(xaireFixnumP(iv))) {
+                    return iv;
+                  } else {
+                    return xaireWrapArena(iv, astk);
+                  }
+                })()));
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [rv], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            } else {
+              return [null, [sym("trap"), "type", "h.vec.ref expects vec or struct"]];
             }
           } else {
             return [null, [sym("trap"), "type", "h.vec.ref expects vec or struct"]];
           }
-        } else {
-          return [null, [sym("trap"), "type", "h.vec.ref expects vec or struct"]];
         }
       }
     }
-  } else if ((al_equal(op, "h.vec.set") || al_equal(op, "h.vec.set.reuse"))) {
-    if ((xaireListLen(args) < 3n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.vec.set"):
+    case sym("h.vec.set.reuse"):
+    {
+      if ((xaireListLen(args) < 3n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
       } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if (vecp(dv)) {
-          const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), op);
-          if ((oki === null)) {
-            return [null, idx];
-          } else {
-            const res = xaireWrapArena(vecSet(dv, idx, nth(2n, vals)), astk);
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if (vecp(dv)) {
+            const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), op);
+            if ((oki === null)) {
+              return [null, idx];
             } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
-          const fs = nth(2n, dv);
-          const [oki, idx] = xaireResolveIdx(nth(1n, vals), xaireListLen(fs), op);
-          if ((oki === null)) {
-            return [null, idx];
-          } else {
-            const res = xaireWrapArena(xaireMkStruct(nth(1n, dv), xaireListSet(fs, idx, nth(2n, vals))), astk);
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        } else {
-          return [null, [sym("trap"), "type", (op + " expects vec or struct")]];
-        }
-      }
-    }
-  } else if (al_equal(op, "h.str.len")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.str.len expects 1 arg"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if ((!stringp(dv))) {
-          return [null, [sym("trap"), "type", "h.str.len expects string"]];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_len(dv)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.str.byte")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "h.str.byte expects 2 args"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else if ((!stringp(dv))) {
-          return [null, [sym("trap"), "type", "h.str.byte expects string"]];
-        } else {
-          const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), "h.str.byte");
-          if ((oki === null)) {
-            return [null, idx];
-          } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_at(dv, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok2 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "h.str.cat")) {
-    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-    if ((ok === null)) {
-      return [null, vals];
-    } else {
-      const [okd, dvals] = xaireDerefList(vals, dgen, null);
-      if ((okd === null)) {
-        return [null, dvals];
-      } else if ((!al_truthy(xaireAllStrsP(dvals)))) {
-        return [null, [sym("trap"), "type", "h.str.cat expects strings"]];
-      } else {
-        const res = xaireWrapArena(bytesConcat(dvals), astk);
-        const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-        if ((ok2 === null)) {
-          return [null, nenv];
-        } else {
-          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-        }
-      }
-    }
-  } else if (al_equal(op, "h.map.get")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "h.map.get expects 2 args"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dm] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dm];
-        } else {
-          const [okc, err] = xaireCheckNoDeadWl([nth(1n, vals)], dgen, xaireStAgen(st));
-          if ((okc === null)) {
-            return [null, err];
-          } else {
-            const [okd2, dk] = xaireDeref(nth(1n, vals), dgen);
-            if ((okd2 === null)) {
-              return [null, dk];
-            } else if ((!mapp(dm))) {
-              return [null, [sym("trap"), "type", "h.map.get expects map"]];
-            } else {
-              const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMapGetKey(dm, dk, mem)], env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok2 === null)) {
-                return [null, nenv];
-              } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-              }
-            }
-          }
-        }
-      }
-    }
-  } else if ((al_equal(op, "h.map.put") || al_equal(op, "h.map.put.reuse"))) {
-    if ((xaireListLen(args) < 3n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dm] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dm];
-        } else {
-          const [okc, err] = xaireCheckNoDeadWl([nth(1n, vals)], dgen, xaireStAgen(st));
-          if ((okc === null)) {
-            return [null, err];
-          } else {
-            const [okd2, dk] = xaireDeref(nth(1n, vals), dgen);
-            if ((okd2 === null)) {
-              return [null, dk];
-            } else if ((!mapp(dm))) {
-              return [null, [sym("trap"), "type", (op + " expects map")]];
-            } else {
-              const res = xaireWrapArena(xaireMapPutKey(dm, dk, nth(2n, vals), mem), astk);
+              const res = xaireWrapArena(vecSet(dv, idx, nth(2n, vals)), astk);
               const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
               if ((ok2 === null)) {
                 return [null, nenv];
@@ -11633,24 +11531,94 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
                 return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
               }
             }
+          } else if (al_truthy(xaireTagHeadP(dv, sym("xaire-struct")))) {
+            const fs = nth(2n, dv);
+            const [oki, idx] = xaireResolveIdx(nth(1n, vals), xaireListLen(fs), op);
+            if ((oki === null)) {
+              return [null, idx];
+            } else {
+              const res = xaireWrapArena(xaireMkStruct(nth(1n, dv), xaireListSet(fs, idx, nth(2n, vals))), astk);
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          } else {
+            return [null, [sym("trap"), "type", (op + " expects vec or struct")]];
           }
         }
       }
     }
-  } else if (al_equal(op, "h.rev.reuse")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"]];
-    } else {
+    case sym("h.str.len"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.str.len expects 1 arg"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if ((!stringp(dv))) {
+            return [null, [sym("trap"), "type", "h.str.len expects string"]];
+          } else {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_len(dv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("h.str.byte"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "h.str.byte expects 2 args"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else if ((!stringp(dv))) {
+            return [null, [sym("trap"), "type", "h.str.byte expects string"]];
+          } else {
+            const [oki, idx] = xaireResolveIdx(nth(1n, vals), al_len(dv), "h.str.byte");
+            if ((oki === null)) {
+              return [null, idx];
+            } else {
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_at(dv, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("h.str.cat"):
+    {
       const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
-        const tail_2 = ((xaireListLen(vals) >= 2n) ? nth(1n, vals) : null);
-        const [okr, revl] = xaireRevAppendDeref(nth(0n, vals), tail_2, dgen);
-        if ((okr === null)) {
-          return [null, revl];
+        const [okd, dvals] = xaireDerefList(vals, dgen, null);
+        if ((okd === null)) {
+          return [null, dvals];
+        } else if ((!al_truthy(xaireAllStrsP(dvals)))) {
+          return [null, [sym("trap"), "type", "h.str.cat expects strings"]];
         } else {
-          const res = xaireWrapArena(revl, astk);
+          const res = xaireWrapArena(bytesConcat(dvals), astk);
           const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
           if ((ok2 === null)) {
             return [null, nenv];
@@ -11660,49 +11628,30 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "h.struct.new")) {
-    const hasK = (pairp(args) && al_eq(head(nth(0n, args)), sym("imm-kind")));
-    const kname = (al_truthy(hasK) ? nth(1n, nth(0n, args)) : "vec");
-    const fargs = (al_truthy(hasK) ? tail(args) : args);
-    const [ok, vals] = xaireEvalOps(fargs, env, mdata, vt);
-    if ((ok === null)) {
-      return [null, vals];
-    } else {
-      const res = xaireWrapArena(xaireMkStruct(kname, vals), astk);
-      const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-      if ((ok2 === null)) {
-        return [null, nenv];
+    case sym("h.map.get"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "h.map.get expects 2 args"]];
       } else {
-        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-      }
-    }
-  } else if (al_equal(op, "h.struct.get")) {
-    const hasK = (pairp(args) && al_eq(head(nth(0n, args)), sym("imm-kind")));
-    const kname = (al_truthy(hasK) ? nth(1n, nth(0n, args)) : null);
-    const rem = (al_truthy(hasK) ? tail(args) : args);
-    if ((xaireListLen(rem) < 2n)) {
-      return [null, [sym("trap"), "arity", "h.struct.get expects struct and index"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, ds] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, ds];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const idx = xaireUnwrapStrictInt(nth(1n, vals));
-          if ((idx === null)) {
-            return [null, [sym("trap"), "type", "h.struct.get expects int index"]];
-          } else if (al_truthy(xaireTagHeadP(ds, sym("xaire-struct")))) {
-            if (((!(kname === null)) && (!(al_equal(kname, nth(1n, ds)))))) {
-              return [null, [sym("trap"), "type", ("h.struct.get kind mismatch: expected " + kname)]];
+          const [okd, dm] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dm];
+          } else {
+            const [okc, err] = xaireCheckNoDeadWl([nth(1n, vals)], dgen, xaireStAgen(st));
+            if ((okc === null)) {
+              return [null, err];
             } else {
-              const fs = nth(2n, ds);
-              if (((idx < 0n) || (idx >= xaireListLen(fs)))) {
-                return [null, [sym("trap"), "bounds", "h.struct.get index out of bounds"]];
+              const [okd2, dk] = xaireDeref(nth(1n, vals), dgen);
+              if ((okd2 === null)) {
+                return [null, dk];
+              } else if ((!mapp(dm))) {
+                return [null, [sym("trap"), "type", "h.map.get expects map"]];
               } else {
-                const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1n, fn));
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMapGetKey(dm, dk, mem)], env, facts, chkf, dgen, mem, nth(1n, fn));
                 if ((ok2 === null)) {
                   return [null, nenv];
                 } else {
@@ -11710,38 +11659,82 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
                 }
               }
             }
-          } else if (vecp(ds)) {
-            if (((idx < 0n) || (idx >= al_len(ds)))) {
-              return [null, [sym("trap"), "bounds", "h.struct.get index out of bounds"]];
-            } else {
-              const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_vec_ref(ds, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok2 === null)) {
-                return [null, nenv];
-              } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-              }
-            }
-          } else {
-            return [null, [sym("trap"), "type", "h.struct.get expects struct or vec"]];
           }
         }
       }
     }
-  } else if (al_equal(op, "h.clo.new")) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", "h.clo.new expects closure fn name"]];
-    } else {
-      const cname = nth(1n, nth(0n, args));
-      const [ok, caps] = xaireEvalOps(tail(args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, caps];
+    case sym("h.map.put"):
+    case sym("h.map.put.reuse"):
+    {
+      if ((xaireListLen(args) < 3n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 3 args")]];
       } else {
-        const clo = (
-          (stringp(cname) && (al_len(cname) > 7n) && al_equal(al_sub(cname, 0n, 7n), "__xa_b_"))
-            ? [sym("xaire-clo"), al_sub(cname, 7n, al_len(cname)), caps, sym("builtin")]
-            : xaireMkClo(cname, caps)
-        );
-        const res = xaireWrapArena(clo, astk);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dm] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dm];
+          } else {
+            const [okc, err] = xaireCheckNoDeadWl([nth(1n, vals)], dgen, xaireStAgen(st));
+            if ((okc === null)) {
+              return [null, err];
+            } else {
+              const [okd2, dk] = xaireDeref(nth(1n, vals), dgen);
+              if ((okd2 === null)) {
+                return [null, dk];
+              } else if ((!mapp(dm))) {
+                return [null, [sym("trap"), "type", (op + " expects map")]];
+              } else {
+                const res = xaireWrapArena(xaireMapPutKey(dm, dk, nth(2n, vals), mem), astk);
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("h.rev.reuse"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.rev.reuse expects 1 or 2 args"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const tail_2 = ((xaireListLen(vals) >= 2n) ? nth(1n, vals) : null);
+          const [okr, revl] = xaireRevAppendDeref(nth(0n, vals), tail_2, dgen);
+          if ((okr === null)) {
+            return [null, revl];
+          } else {
+            const res = xaireWrapArena(revl, astk);
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("h.struct.new"):
+    {
+      const hasK = (pairp(args) && al_eq(head(nth(0n, args)), sym("imm-kind")));
+      const kname = (al_truthy(hasK) ? nth(1n, nth(0n, args)) : "vec");
+      const fargs = (al_truthy(hasK) ? tail(args) : args);
+      const [ok, vals] = xaireEvalOps(fargs, env, mdata, vt);
+      if ((ok === null)) {
+        return [null, vals];
+      } else {
+        const res = xaireWrapArena(xaireMkStruct(kname, vals), astk);
         const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
         if ((ok2 === null)) {
           return [null, nenv];
@@ -11750,70 +11743,106 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "h.catch.enter")) {
-    if (((xaireListLen(args) < 1n) || (!(al_eq(head(nth(0n, args)), sym("blk-ref")))))) {
-      return [null, [sym("trap"), "arity", "h.catch.enter expects handler block"]];
-    } else {
-      const bref = nth(0n, args);
-      const hname = nth(1n, bref);
-      const hargOps = nth(2n, bref);
-      const [ok, hargs] = xaireEvalOps(hargOps, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, hargs];
+    case sym("h.struct.get"):
+    {
+      const hasK = (pairp(args) && al_eq(head(nth(0n, args)), sym("imm-kind")));
+      const kname = (al_truthy(hasK) ? nth(1n, nth(0n, args)) : null);
+      const rem = (al_truthy(hasK) ? tail(args) : args);
+      if ((xaireListLen(rem) < 2n)) {
+        return [null, [sym("trap"), "arity", "h.struct.get expects struct and index"]];
       } else {
-        const nenv = xaireSaveResultCount(env, sym("xaire-catch-results"), hname, null);
-        const cf = [xaireStCfid(st), fn, hname, nenv, xaireListLen(astk), hargs, xaireStCurClo(st)];
-        const nkstk = cons(cf, xaireStKstk(st));
-        return [true, [
-          fn,
-          blk,
-          al_wrap((pc + 1n)),
-          nenv,
-          al_vec_ref(st, 4n),
-          nkstk,
-          astk,
-          ngen,
-          dgen,
-          al_vec_ref(st, 9n),
-          mem,
-          al_vec_ref(st, 11n),
-          al_vec_ref(st, 12n),
-          (al_vec_ref(st, 13n) - 1n),
-          (al_vec_ref(st, 14n) + 1n),
-          mdata,
-          fmap,
-          chkf,
-          al_vec_ref(st, 18n),
-          al_vec_ref(st, 19n),
-          al_vec_ref(st, 20n),
-          al_vec_ref(st, 21n)
-        ]];
+        const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, ds] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, ds];
+          } else {
+            const idx = xaireUnwrapStrictInt(nth(1n, vals));
+            if ((idx === null)) {
+              return [null, [sym("trap"), "type", "h.struct.get expects int index"]];
+            } else if (al_truthy(xaireTagHeadP(ds, sym("xaire-struct")))) {
+              if (((!(kname === null)) && (!(al_equal(kname, nth(1n, ds)))))) {
+                return [null, [sym("trap"), "type", ("h.struct.get kind mismatch: expected " + kname)]];
+              } else {
+                const fs = nth(2n, ds);
+                if (((idx < 0n) || (idx >= xaireListLen(fs)))) {
+                  return [null, [sym("trap"), "bounds", "h.struct.get index out of bounds"]];
+                } else {
+                  const [ok2, nenv] = xaireBindDstsLoop(dsts, [nth(idx, fs)], env, facts, chkf, dgen, mem, nth(1n, fn));
+                  if ((ok2 === null)) {
+                    return [null, nenv];
+                  } else {
+                    return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                  }
+                }
+              }
+            } else if (vecp(ds)) {
+              if (((idx < 0n) || (idx >= al_len(ds)))) {
+                return [null, [sym("trap"), "bounds", "h.struct.get index out of bounds"]];
+              } else {
+                const [ok2, nenv] = xaireBindDstsLoop(dsts, [al_vec_ref(ds, idx)], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok2 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            } else {
+              return [null, [sym("trap"), "type", "h.struct.get expects struct or vec"]];
+            }
+          }
+        }
       }
     }
-  } else if (al_equal(op, "h.catch.exit")) {
-    const kstk = xaireStKstk(st);
-    if (((kstk === null) || (!(nth(0n, head(kstk)) === xaireStCfid(st))))) {
-      return [null, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.clo.new"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", "h.clo.new expects closure fn name"]];
       } else {
-        const [ok2, nenv] = (
-  (dsts === null)
-    ? [true, env]
-    : xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn))
-);
-        if ((ok2 === null)) {
-          return [null, nenv];
+        const cname = nth(1n, nth(0n, args));
+        const [ok, caps] = xaireEvalOps(tail(args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, caps];
         } else {
+          const clo = (
+            (stringp(cname) && (al_len(cname) > 7n) && al_equal(al_sub(cname, 0n, 7n), "__xa_b_"))
+              ? [sym("xaire-clo"), al_sub(cname, 7n, al_len(cname)), caps, sym("builtin")]
+              : xaireMkClo(cname, caps)
+          );
+          const res = xaireWrapArena(clo, astk);
+          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok2 === null)) {
+            return [null, nenv];
+          } else {
+            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          }
+        }
+      }
+    }
+    case sym("h.catch.enter"):
+    {
+      if (((xaireListLen(args) < 1n) || (!(al_eq(head(nth(0n, args)), sym("blk-ref")))))) {
+        return [null, [sym("trap"), "arity", "h.catch.enter expects handler block"]];
+      } else {
+        const bref = nth(0n, args);
+        const hname = nth(1n, bref);
+        const hargOps = nth(2n, bref);
+        const [ok, hargs] = xaireEvalOps(hargOps, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, hargs];
+        } else {
+          const nenv = xaireSaveResultCount(env, sym("xaire-catch-results"), hname, null);
+          const cf = [xaireStCfid(st), fn, hname, nenv, xaireListLen(astk), hargs, xaireStCurClo(st)];
+          const nkstk = cons(cf, xaireStKstk(st));
           return [true, [
             fn,
             blk,
             al_wrap((pc + 1n)),
-            xaireSaveResultCount(nenv, sym("xaire-catch-results"), nth(2n, head(kstk)), xaireResultCountAttr(nth(6n, inst), args, env)),
+            nenv,
             al_vec_ref(st, 4n),
-            tail(kstk),
+            nkstk,
             astk,
             ngen,
             dgen,
@@ -11834,62 +11863,21 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "h.arena.enter")) {
-    const nastk = cons(cons(ngen, xaireStCfid(st)), astk);
-    return [true, [
-      fn,
-      blk,
-      al_wrap((pc + 1n)),
-      env,
-      al_vec_ref(st, 4n),
-      al_vec_ref(st, 5n),
-      nastk,
-      (ngen + 1n),
-      dgen,
-      al_vec_ref(st, 9n),
-      mem,
-      al_vec_ref(st, 11n),
-      al_vec_ref(st, 12n),
-      (al_vec_ref(st, 13n) - 1n),
-      (al_vec_ref(st, 14n) + 1n),
-      mdata,
-      fmap,
-      chkf,
-      al_vec_ref(st, 18n),
-      al_vec_ref(st, 19n),
-      al_vec_ref(st, 20n),
-      al_vec_ref(st, 21n)
-    ]];
-  } else if (al_equal(op, "h.arena.exit")) {
-    if (((astk === null) || (!(tail(head(astk)) === xaireStCfid(st))))) {
-      return [null, [sym("trap"), "user", "h.arena.exit without active arena in current frame"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.catch.exit"):
+    {
+      const kstk = xaireStKstk(st);
+      if (((kstk === null) || (!(nth(0n, head(kstk)) === xaireStCfid(st))))) {
+        return [null, [sym("trap"), "user", "h.catch.exit without active catch frame in current call"]];
       } else {
-        const curGen = head(head(astk));
-        const restAstk = tail(astk);
-        const outerGen = ((restAstk === null) ? 0n : head(head(restAstk)));
-        const evst = [mem, xaireStHp(st), xaireStAgen(st), xaireStAsize(st)];
-        const [oke, eres] = xaireEvacuateList(vals, dgen, outerGen, evst, null);
-        if ((oke === null)) {
-          return [null, eres];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const evacVals = head(eres);
-          const nev = tail(eres);
-          const nmem = nth(0n, nev);
-          const nhp = nth(1n, nev);
-          const nagen = nth(2n, nev);
-          const nasize = nth(3n, nev);
-          const ndgen = mapPut(dgen, curGen, true);
-          const count = xaireResultCountAttr(nth(6n, inst), args, env);
-          const renv = (
-            (pairp(dsts) && pairp(tail(dsts)))
-              ? xaireSaveResultCount(env, sym("xaire-call-results"), nth(0n, head(dsts)), count)
-              : env
-          );
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, evacVals, renv, facts, chkf, ndgen, nmem, nth(1n, fn));
+          const [ok2, nenv] = (
+  (dsts === null)
+    ? [true, env]
+    : xaireBindDstsLoop(dsts, vals, env, facts, chkf, dgen, mem, nth(1n, fn))
+);
           if ((ok2 === null)) {
             return [null, nenv];
           } else {
@@ -11897,15 +11885,15 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
               fn,
               blk,
               al_wrap((pc + 1n)),
-              nenv,
+              xaireSaveResultCount(nenv, sym("xaire-catch-results"), nth(2n, head(kstk)), xaireResultCountAttr(nth(6n, inst), args, env)),
               al_vec_ref(st, 4n),
-              al_vec_ref(st, 5n),
-              restAstk,
+              tail(kstk),
+              astk,
               ngen,
-              ndgen,
-              nagen,
-              nmem,
-              nhp,
+              dgen,
+              al_vec_ref(st, 9n),
+              mem,
+              al_vec_ref(st, 11n),
               al_vec_ref(st, 12n),
               (al_vec_ref(st, 13n) - 1n),
               (al_vec_ref(st, 14n) + 1n),
@@ -11914,15 +11902,107 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
               chkf,
               al_vec_ref(st, 18n),
               al_vec_ref(st, 19n),
-              nasize,
+              al_vec_ref(st, 20n),
               al_vec_ref(st, 21n)
             ]];
           }
         }
       }
     }
-  } else if (al_equal(op, "h.fuel")) {
-    const [ok1, amt] = (
+    case sym("h.arena.enter"):
+    {
+      const nastk = cons(cons(ngen, xaireStCfid(st)), astk);
+      return [true, [
+        fn,
+        blk,
+        al_wrap((pc + 1n)),
+        env,
+        al_vec_ref(st, 4n),
+        al_vec_ref(st, 5n),
+        nastk,
+        (ngen + 1n),
+        dgen,
+        al_vec_ref(st, 9n),
+        mem,
+        al_vec_ref(st, 11n),
+        al_vec_ref(st, 12n),
+        (al_vec_ref(st, 13n) - 1n),
+        (al_vec_ref(st, 14n) + 1n),
+        mdata,
+        fmap,
+        chkf,
+        al_vec_ref(st, 18n),
+        al_vec_ref(st, 19n),
+        al_vec_ref(st, 20n),
+        al_vec_ref(st, 21n)
+      ]];
+    }
+    case sym("h.arena.exit"):
+    {
+      if (((astk === null) || (!(tail(head(astk)) === xaireStCfid(st))))) {
+        return [null, [sym("trap"), "user", "h.arena.exit without active arena in current frame"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const curGen = head(head(astk));
+          const restAstk = tail(astk);
+          const outerGen = ((restAstk === null) ? 0n : head(head(restAstk)));
+          const evst = [mem, xaireStHp(st), xaireStAgen(st), xaireStAsize(st)];
+          const [oke, eres] = xaireEvacuateList(vals, dgen, outerGen, evst, null);
+          if ((oke === null)) {
+            return [null, eres];
+          } else {
+            const evacVals = head(eres);
+            const nev = tail(eres);
+            const nmem = nth(0n, nev);
+            const nhp = nth(1n, nev);
+            const nagen = nth(2n, nev);
+            const nasize = nth(3n, nev);
+            const ndgen = mapPut(dgen, curGen, true);
+            const count = xaireResultCountAttr(nth(6n, inst), args, env);
+            const renv = (
+              (pairp(dsts) && pairp(tail(dsts)))
+                ? xaireSaveResultCount(env, sym("xaire-call-results"), nth(0n, head(dsts)), count)
+                : env
+            );
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, evacVals, renv, facts, chkf, ndgen, nmem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, [
+                fn,
+                blk,
+                al_wrap((pc + 1n)),
+                nenv,
+                al_vec_ref(st, 4n),
+                al_vec_ref(st, 5n),
+                restAstk,
+                ngen,
+                ndgen,
+                nagen,
+                nmem,
+                nhp,
+                al_vec_ref(st, 12n),
+                (al_vec_ref(st, 13n) - 1n),
+                (al_vec_ref(st, 14n) + 1n),
+                mdata,
+                fmap,
+                chkf,
+                al_vec_ref(st, 18n),
+                al_vec_ref(st, 19n),
+                nasize,
+                al_vec_ref(st, 21n)
+              ]];
+            }
+          }
+        }
+      }
+    }
+    case sym("h.fuel"):
+    {
+      const [ok1, amt] = (
   (args === null)
     ? [true, 1n]
     : (() => {
@@ -11939,149 +12019,76 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
       }
     })()
 );
-    if ((ok1 === null)) {
-      return [null, amt];
-    } else if ((amt < 0n)) {
-      return [null, [sym("trap"), "bounds", "h.fuel negative amount"]];
-    } else {
-      const cost = ((amt > 0n) ? amt : 1n);
-      const nf = (xaireStFuel(st) - cost);
-      if ((nf < 0n)) {
-        return [null, [sym("trap"), "fuel", "h.fuel exhausted"]];
+      if ((ok1 === null)) {
+        return [null, amt];
+      } else if ((amt < 0n)) {
+        return [null, [sym("trap"), "bounds", "h.fuel negative amount"]];
       } else {
-        return [true, [
-          fn,
-          blk,
-          al_wrap((pc + 1n)),
-          env,
-          al_vec_ref(st, 4n),
-          al_vec_ref(st, 5n),
-          astk,
-          ngen,
-          dgen,
-          al_vec_ref(st, 9n),
-          mem,
-          al_vec_ref(st, 11n),
-          al_vec_ref(st, 12n),
-          nf,
-          (al_vec_ref(st, 14n) + cost),
-          mdata,
-          fmap,
-          chkf,
-          al_vec_ref(st, 18n),
-          al_vec_ref(st, 19n),
-          al_vec_ref(st, 20n),
-          al_vec_ref(st, 21n)
-        ]];
-      }
-    }
-  } else if (al_equal(op, "h.case")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.case expects scrutinee"]];
-    } else {
-      const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, v0];
-      } else {
-        const [okd, dv] = xaireDeref(v0, dgen);
-        if ((okd === null)) {
-          return [null, dv];
+        const cost = ((amt > 0n) ? amt : 1n);
+        const nf = (xaireStFuel(st) - cost);
+        if ((nf < 0n)) {
+          return [null, [sym("trap"), "fuel", "h.fuel exhausted"]];
         } else {
-          const bref = xaireMatchCaseArms(dv, tail(args), dgen);
-          if ((bref === null)) {
-            return [null, [sym("trap"), "bounds", "h.case: no matching arm and no default"]];
-          } else {
-            return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
-          }
+          return [true, [
+            fn,
+            blk,
+            al_wrap((pc + 1n)),
+            env,
+            al_vec_ref(st, 4n),
+            al_vec_ref(st, 5n),
+            astk,
+            ngen,
+            dgen,
+            al_vec_ref(st, 9n),
+            mem,
+            al_vec_ref(st, 11n),
+            al_vec_ref(st, 12n),
+            nf,
+            (al_vec_ref(st, 14n) + cost),
+            mdata,
+            fmap,
+            chkf,
+            al_vec_ref(st, 18n),
+            al_vec_ref(st, 19n),
+            al_vec_ref(st, 20n),
+            al_vec_ref(st, 21n)
+          ]];
         }
       }
     }
-  } else if ((al_equal(op, "call") || al_equal(op, "call.u"))) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", (op + " expects callee")]];
-    } else {
-      const cname = nth(1n, nth(0n, args));
-      const callee = fmap.get(cname);
-      if ((callee === null)) {
-        return [null, [sym("trap"), "user", ("unknown function: " + cname)]];
+    case sym("h.case"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.case expects scrutinee"]];
       } else {
-        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        const [ok, v0] = xaireEvalOp(nth(0n, args), env, mdata, vt);
         if ((ok === null)) {
-          return [null, vals];
+          return [null, v0];
         } else {
-          return xaireExecCall(callee, vals, dsts, null, st);
-        }
-      }
-    }
-  } else if (al_equal(op, "call.clo")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "call.clo expects closure"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        return xaireExecCloCall(head(vals), tail(vals), dsts, null, st);
-      }
-    }
-  } else if (al_equal(op, "call.rt")) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", "call.rt expects runtime fn"]];
-    } else {
-      const rname = nth(1n, nth(0n, args));
-      const cfn = fmap.get(nth(1n, nth(0n, args)));
-      const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else if ((!(cfn === null))) {
-        return xaireExecCall(cfn, vals, dsts, null, st);
-      } else if (al_equal(rname, "rt_b_funcall")) {
-        if ((xaireListLen(vals) < 1n)) {
-          return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
-        } else {
-          return xaireExecCloCall(head(vals), tail(vals), dsts, null, st);
-        }
-      } else if (al_equal(rname, "rt_b_apply")) {
-        if ((xaireListLen(vals) < 2n)) {
-          return [null, [sym("trap"), "arity", "rt_b_apply expects closure and args"]];
-        } else {
-          const [oka, fargs] = xaireFlattenApplyArgs(tail(vals), dgen, mem, null);
-          if ((oka === null)) {
-            return [null, fargs];
+          const [okd, dv] = xaireDeref(v0, dgen);
+          if ((okd === null)) {
+            return [null, dv];
           } else {
-            return xaireExecCloCall(head(vals), fargs, dsts, null, st);
-          }
-        }
-      } else if (al_equal(rname, "rt_b_write_stdout")) {
-        return xaireExecWriteStdout(vals, dsts, null, st);
-      } else if (al_equal(rname, "rt_b_xa_try")) {
-        return xaireExecXaTry(vals, dsts, null, st);
-      } else if (al_equal(rname, "rt_b_force")) {
-        return xaireExecForce(vals, dsts, null, st);
-      } else {
-        const [okr, rvals] = xaireCallRt(rname, vals, st);
-        if ((okr === null)) {
-          return [null, rvals];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, rvals, env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            const bref = xaireMatchCaseArms(dv, tail(args), dgen);
+            if ((bref === null)) {
+              return [null, [sym("trap"), "bounds", "h.case: no matching arm and no default"]];
+            } else {
+              return xaireJumpToBlk(st, fn, nth(1n, bref), nth(2n, bref));
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "h.mv.call")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "h.mv.call expects target"]];
-    } else {
-      const a0 = nth(0n, args);
-      if ((al_eq(head(a0), sym("imm-sym")) || al_eq(head(a0), sym("imm-str")))) {
-        const cname = nth(1n, a0);
+    case sym("call"):
+    case sym("call.u"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", (op + " expects callee")]];
+      } else {
+        const cname = nth(1n, nth(0n, args));
         const callee = fmap.get(cname);
         if ((callee === null)) {
-          return [null, [sym("trap"), "user", ("h.mv.call unknown fn: " + cname)]];
+          return [null, [sym("trap"), "user", ("unknown function: " + cname)]];
         } else {
           const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
           if ((ok === null)) {
@@ -12090,6 +12097,12 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
             return xaireExecCall(callee, vals, dsts, null, st);
           }
         }
+      }
+    }
+    case sym("call.clo"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "call.clo expects closure"]];
       } else {
         const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
         if ((ok === null)) {
@@ -12099,145 +12112,48 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if ((al_equal(op, "l.add") ||
-    al_equal(op, "l.sub") ||
-    al_equal(op, "l.mul") ||
-    al_equal(op, "l.and") ||
-    al_equal(op, "l.or") ||
-    al_equal(op, "l.xor") ||
-    al_equal(op, "l.shl") ||
-    al_equal(op, "l.shr") ||
-    al_equal(op, "l.sar") ||
-    al_equal(op, "l.sdiv") ||
-    al_equal(op, "l.udiv") ||
-    al_equal(op, "l.srem") ||
-    al_equal(op, "l.urem") ||
-    al_equal(op, "l.mulh") ||
-    al_equal(op, "l.umulh") ||
-    al_equal(op, "l.rotr32"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("call.rt"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", "call.rt expects runtime fn"]];
       } else {
-        const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, ia];
-        } else {
-          const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
-          if ((ok2 === null)) {
-            return [null, ib];
+        const rname = nth(1n, nth(0n, args));
+        const cfn = fmap.get(nth(1n, nth(0n, args)));
+        const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else if ((!(cfn === null))) {
+          return xaireExecCall(cfn, vals, dsts, null, st);
+        } else if (al_equal(rname, "rt_b_funcall")) {
+          if ((xaireListLen(vals) < 1n)) {
+            return [null, [sym("trap"), "arity", "rt_b_funcall expects closure"]];
           } else {
-            const [ok3, res] = xaireEvalLInt2(op, ia, ib, w);
-            if ((ok3 === null)) {
-              return [null, res];
+            return xaireExecCloCall(head(vals), tail(vals), dsts, null, st);
+          }
+        } else if (al_equal(rname, "rt_b_apply")) {
+          if ((xaireListLen(vals) < 2n)) {
+            return [null, [sym("trap"), "arity", "rt_b_apply expects closure and args"]];
+          } else {
+            const [oka, fargs] = xaireFlattenApplyArgs(tail(vals), dgen, mem, null);
+            if ((oka === null)) {
+              return [null, fargs];
             } else {
-              const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok4 === null)) {
-                return [null, nenv];
-              } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-              }
+              return xaireExecCloCall(head(vals), fargs, dsts, null, st);
             }
           }
-        }
-      }
-    }
-  } else if ((al_equal(op, "l.add.ovf") ||
-    al_equal(op, "l.sub.ovf") ||
-    al_equal(op, "l.mul.ovf") ||
-    al_equal(op, "l.add.c") ||
-    al_equal(op, "l.sub.c"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, ia];
+        } else if (al_equal(rname, "rt_b_write_stdout")) {
+          return xaireExecWriteStdout(vals, dsts, null, st);
+        } else if (al_equal(rname, "rt_b_xa_try")) {
+          return xaireExecXaTry(vals, dsts, null, st);
+        } else if (al_equal(rname, "rt_b_force")) {
+          return xaireExecForce(vals, dsts, null, st);
         } else {
-          const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
-          if ((ok2 === null)) {
-            return [null, ib];
+          const [okr, rvals] = xaireCallRt(rname, vals, st);
+          if ((okr === null)) {
+            return [null, rvals];
           } else {
-            const [ok3, res] = xaireEvalLOvf(op, ia, ib);
-            if ((ok3 === null)) {
-              return [null, res];
-            } else {
-              const [ok4, nenv] = xaireBindDstsLoop(dsts, res, env, facts, chkf, dgen, mem, nth(1n, fn));
-              if ((ok4 === null)) {
-                return [null, nenv];
-              } else {
-                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-              }
-            }
-          }
-        }
-      }
-    }
-  } else if ((al_equal(op, "l.not") ||
-    al_equal(op, "l.neg") ||
-    al_equal(op, "l.popcnt") ||
-    al_equal(op, "l.clz") ||
-    al_equal(op, "l.ctz") ||
-    al_equal(op, "l.bswap"))) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
-    } else {
-      const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [ok1, a] = xaireReqInt(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, a];
-        } else {
-          const rv = (al_equal(op, "l.not") ? xaireIntWrap(xaireU64Not(a, w), w) : (al_equal(op, "l.neg") ? xaireIntWrap((0n - a), w) : (al_equal(op, "l.popcnt") ? xairePopcnt(a, w) : (al_equal(op, "l.clz") ? xaireClz64(a) : (al_equal(op, "l.ctz") ? xaireCtz64(a) : xaireBswap(a, w))))));
-          const res = xaireMkIntTyped(rv, (pairp(dsts) ? nth(1n, head(dsts)) : "i64"));
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if ((al_equal(op, "l.eq") ||
-    al_equal(op, "l.ne") ||
-    al_equal(op, "l.lt") ||
-    al_equal(op, "l.le") ||
-    al_equal(op, "l.gt") ||
-    al_equal(op, "l.ge") ||
-    al_equal(op, "l.ult") ||
-    al_equal(op, "l.ule") ||
-    al_equal(op, "l.ugt") ||
-    al_equal(op, "l.uge"))) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, ia];
-        } else {
-          const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
-          if ((ok2 === null)) {
-            return [null, ib];
-          } else {
-            const res = xaireEvalLCmp(op, ia, ib);
-            const [ok3, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok3 === null)) {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, rvals, env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
               return [null, nenv];
             } else {
               return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
@@ -12246,44 +12162,200 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "l.select")) {
-    if ((xaireListLen(args) < 3n)) {
-      return [null, [sym("trap"), "arity", "l.select expects 3 args"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("h.mv.call"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "h.mv.call expects target"]];
       } else {
-        const res = (al_truthy(xaireB1TrueP(nth(0n, vals))) ? nth(1n, vals) : nth(2n, vals));
-        const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-        if ((ok2 === null)) {
-          return [null, nenv];
+        const a0 = nth(0n, args);
+        if ((al_eq(head(a0), sym("imm-sym")) || al_eq(head(a0), sym("imm-str")))) {
+          const cname = nth(1n, a0);
+          const callee = fmap.get(cname);
+          if ((callee === null)) {
+            return [null, [sym("trap"), "user", ("h.mv.call unknown fn: " + cname)]];
+          } else {
+            const [ok, vals] = xaireEvalOps(tail(args), env, mdata, vt);
+            if ((ok === null)) {
+              return [null, vals];
+            } else {
+              return xaireExecCall(callee, vals, dsts, null, st);
+            }
+          }
         } else {
-          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+          const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+          if ((ok === null)) {
+            return [null, vals];
+          } else {
+            return xaireExecCloCall(head(vals), tail(vals), dsts, null, st);
+          }
         }
       }
     }
-  } else if ((al_equal(op, "l.zext") || al_equal(op, "l.sext") || al_equal(op, "l.trunc"))) {
-    const dty = (pairp(dsts) ? nth(1n, head(dsts)) : "i64");
-    const mr = xaireExtractMtyAndRest(args, dty);
-    const mty = head(mr);
-    const rem = tail(mr);
-    if ((xaireListLen(rem) < 1n)) {
-      return [null, [sym("trap"), "arity", (op + " expects 1 operand")]];
-    } else {
-      const sty = xaireOpValType(head(rem), vt);
-      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("l.add"):
+    case sym("l.sub"):
+    case sym("l.mul"):
+    case sym("l.and"):
+    case sym("l.or"):
+    case sym("l.xor"):
+    case sym("l.shl"):
+    case sym("l.shr"):
+    case sym("l.sar"):
+    case sym("l.sdiv"):
+    case sym("l.udiv"):
+    case sym("l.srem"):
+    case sym("l.urem"):
+    case sym("l.mulh"):
+    case sym("l.umulh"):
+    case sym("l.rotr32"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
       } else {
-        const [ok1, raw] = xaireReqInt(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, raw];
+        const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const sw = xaireTypeBits(sty);
-          const dw = xaireTypeBits(mty);
-          const rv = (al_equal(op, "l.zext") ? xaireIntWrap(xaireUwrap(raw, sw), dw) : (al_equal(op, "l.sext") ? xaireIntWrap(xaireIntWrap(raw, sw), dw) : xaireIntWrap(xaireUwrap(raw, dw), dw)));
-          const res = xaireMkIntTyped(rv, mty);
+          const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, ia];
+          } else {
+            const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
+            if ((ok2 === null)) {
+              return [null, ib];
+            } else {
+              const [ok3, res] = xaireEvalLInt2(op, ia, ib, w);
+              if ((ok3 === null)) {
+                return [null, res];
+              } else {
+                const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok4 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("l.add.ovf"):
+    case sym("l.sub.ovf"):
+    case sym("l.mul.ovf"):
+    case sym("l.add.c"):
+    case sym("l.sub.c"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, ia];
+          } else {
+            const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
+            if ((ok2 === null)) {
+              return [null, ib];
+            } else {
+              const [ok3, res] = xaireEvalLOvf(op, ia, ib);
+              if ((ok3 === null)) {
+                return [null, res];
+              } else {
+                const [ok4, nenv] = xaireBindDstsLoop(dsts, res, env, facts, chkf, dgen, mem, nth(1n, fn));
+                if ((ok4 === null)) {
+                  return [null, nenv];
+                } else {
+                  return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("l.not"):
+    case sym("l.neg"):
+    case sym("l.popcnt"):
+    case sym("l.clz"):
+    case sym("l.ctz"):
+    case sym("l.bswap"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 1 arg")]];
+      } else {
+        const w = (pairp(dsts) ? xaireTypeBits(nth(1n, head(dsts))) : 64n);
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [ok1, a] = xaireReqInt(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, a];
+          } else {
+            const rv = (al_equal(op, "l.not") ? xaireIntWrap(xaireU64Not(a, w), w) : (al_equal(op, "l.neg") ? xaireIntWrap((0n - a), w) : (al_equal(op, "l.popcnt") ? xairePopcnt(a, w) : (al_equal(op, "l.clz") ? xaireClz64(a) : (al_equal(op, "l.ctz") ? xaireCtz64(a) : xaireBswap(a, w))))));
+            const res = xaireMkIntTyped(rv, (pairp(dsts) ? nth(1n, head(dsts)) : "i64"));
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.eq"):
+    case sym("l.ne"):
+    case sym("l.lt"):
+    case sym("l.le"):
+    case sym("l.gt"):
+    case sym("l.ge"):
+    case sym("l.ult"):
+    case sym("l.ule"):
+    case sym("l.ugt"):
+    case sym("l.uge"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 2 args")]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [ok1, ia] = xaireReqInt(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, ia];
+          } else {
+            const [ok2, ib] = xaireReqInt(nth(1n, vals), op);
+            if ((ok2 === null)) {
+              return [null, ib];
+            } else {
+              const res = xaireEvalLCmp(op, ia, ib);
+              const [ok3, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok3 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("l.select"):
+    {
+      if ((xaireListLen(args) < 3n)) {
+        return [null, [sym("trap"), "arity", "l.select expects 3 args"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const res = (al_truthy(xaireB1TrueP(nth(0n, vals))) ? nth(1n, vals) : nth(2n, vals));
           const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
           if ((ok2 === null)) {
             return [null, nenv];
@@ -12293,21 +12365,56 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "l.bitcast")) {
-    const dty = (pairp(dsts) ? nth(1n, head(dsts)) : "i64");
-    const mr = xaireExtractMtyAndRest(args, dty);
-    const mty = head(mr);
-    const rem = tail(mr);
-    if ((xaireListLen(rem) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.bitcast expects 1 operand"]];
-    } else {
-      const sty = xaireOpValType(head(rem), vt);
-      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("l.zext"):
+    case sym("l.sext"):
+    case sym("l.trunc"):
+    {
+      const dty = (pairp(dsts) ? nth(1n, head(dsts)) : "i64");
+      const mr = xaireExtractMtyAndRest(args, dty);
+      const mty = head(mr);
+      const rem = tail(mr);
+      if ((xaireListLen(rem) < 1n)) {
+        return [null, [sym("trap"), "arity", (op + " expects 1 operand")]];
       } else {
-        const v0 = nth(0n, vals);
-        const [okr, res] = ((al_equal(mty, "f64") &&
+        const sty = xaireOpValType(head(rem), vt);
+        const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [ok1, raw] = xaireReqInt(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, raw];
+          } else {
+            const sw = xaireTypeBits(sty);
+            const dw = xaireTypeBits(mty);
+            const rv = (al_equal(op, "l.zext") ? xaireIntWrap(xaireUwrap(raw, sw), dw) : (al_equal(op, "l.sext") ? xaireIntWrap(xaireIntWrap(raw, sw), dw) : xaireIntWrap(xaireUwrap(raw, dw), dw)));
+            const res = xaireMkIntTyped(rv, mty);
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.bitcast"):
+    {
+      const dty = (pairp(dsts) ? nth(1n, head(dsts)) : "i64");
+      const mr = xaireExtractMtyAndRest(args, dty);
+      const mty = head(mr);
+      const rem = tail(mr);
+      if ((xaireListLen(rem) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.bitcast expects 1 operand"]];
+      } else {
+        const sty = xaireOpValType(head(rem), vt);
+        const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const v0 = nth(0n, vals);
+          const [okr, res] = ((al_equal(mty, "f64") &&
   (al_equal(sty, "i64") || al_truthy(xaireTagHeadP(v0, sym("xaire-i64"))))) ? (() => {
   const [oki, iv] = xaireReqInt(v0, op);
   if ((oki === null)) {
@@ -12373,222 +12480,10 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
     return [true, xaireWord64ToVal(xaireUwrap(iv, 64n))];
   }
 })() : [true, v0]))))))));
-        if ((okr === null)) {
-          return [null, res];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          if ((okr === null)) {
+            return [null, res];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "l.val.bits")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.val.bits expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
-        if ((okd === null)) {
-          return [null, dv];
-        } else {
-          const w64 = ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) ||
-            al_truthy(xaireTagHeadP(dv, sym("xaire-ptr"))) ||
-            al_truthy(xaireTagHeadP(dv, sym("xaire-i64"))) ||
-            al_truthy(xaireTagHeadP(dv, sym("xaire-f64"))) ||
-            al_truthy(xaireTagHeadP(dv, sym("xaire-b1"))) ||
-            (dv === null) ||
-            al_eq(dv, true) ||
-            al_truthy(xaireFixnumP(dv))) ? xaireValToWord64(dv) : (numberp(dv) ? ((xaireStrHash56(("B:" + String(dv))) * 8n) + 6n) : (symbolp(dv) ? ((xaireStrHash56(("S:" + symbolToString(dv))) * 8n) + 3n) : (stringp(dv) ? ((xaireStrHash56(("T:" + dv)) * 8n) + 2n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? ((xaireStrHash56(("C:" + formatSexp(dv))) * 8n) + 4n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 341n : (f64p(dv) ? ((xaireStrHash56(("F:" + String(xaireF64ToBits(dv)))) * 8n) + 5n) : ((pairp(dv) && (!al_truthy(xaireRawP(dv))) && (!al_truthy(xaireSpecialValP(dv)))) ? ((xaireStrHash56(("P:" + xaireFormatVal(dv))) * 8n) + 1n) : (() => {
-            const [okt, tg] = xaireValTag(dv, dgen, mem);
-            if ((al_truthy(okt) && numberp(tg) && (tg >= 1n) && (tg <= 6n))) {
-              return ((xaireStrHash56(("V:" + xaireFormatVal(dv))) * 8n) + tg);
-            } else {
-              return 0n;
-            }
-          })()))))))));
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(w64)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "l.fix.word")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.fix.word expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [oki, w] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, w];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireFixWordToVal(w)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if ((al_equal(op, "l.fadd") ||
-    al_equal(op, "l.fsub") ||
-    al_equal(op, "l.fmul") ||
-    al_equal(op, "l.fdiv") ||
-    al_equal(op, "l.fsqrt") ||
-    al_equal(op, "l.fma") ||
-    al_equal(op, "l.cvt.i64.f64") ||
-    al_equal(op, "l.cvt.f64.i64") ||
-    al_equal(op, "l.cvt.f32.f64") ||
-    al_equal(op, "l.cvt.f64.f32"))) {
-    const d0ty = (pairp(dsts) ? nth(1n, head(dsts)) : "f64");
-    const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-    if ((ok === null)) {
-      return [null, vals];
-    } else {
-      const [ok3, res] = xaireEvalLFloat(op, vals, d0ty);
-      if ((ok3 === null)) {
-        return [null, res];
-      } else {
-        const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-        if ((ok4 === null)) {
-          return [null, nenv];
-        } else {
-          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-        }
-      }
-    }
-  } else if (al_equal(op, "l.fcmp")) {
-    const hasP = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
-    const pred = (al_truthy(hasP) ? nth(1n, head(args)) : "eq");
-    const rem = (al_truthy(hasP) ? tail(args) : args);
-    if ((xaireListLen(rem) < 2n)) {
-      return [null, [sym("trap"), "arity", "l.fcmp expects 2 float args"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [ok1, fa] = xaireReqF64(nth(0n, vals), op);
-        if ((ok1 === null)) {
-          return [null, fa];
-        } else {
-          const [ok2, fb] = xaireReqF64(nth(1n, vals), op);
-          if ((ok2 === null)) {
-            return [null, fb];
-          } else {
-            const res = xaireMkB1(xaireFcmp(pred, fa, fb));
-            const [ok3, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
-            if ((ok3 === null)) {
-              return [null, nenv];
-            } else {
-              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-            }
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "l.cycles")) {
-    const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(xaireStCyc(st))], env, facts, chkf, dgen, mem, nth(1n, fn));
-    if ((ok2 === null)) {
-      return [null, nenv];
-    } else {
-      return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-    }
-  } else if (al_equal(op, "l.clo.self")) {
-    const cclo = xaireStCurClo(st);
-    if ((cclo === null)) {
-      return [null, [sym("trap"), "type", "l.clo.self called outside closure invocation"]];
-    } else {
-      const [ok2, nenv] = xaireBindDstsLoop(dsts, [cclo], env, facts, chkf, dgen, mem, nth(1n, fn));
-      if ((ok2 === null)) {
-        return [null, nenv];
-      } else {
-        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-      }
-    }
-  } else if (al_equal(op, "l.cpu.has")) {
-    if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
-      return [null, [sym("trap"), "arity", "l.cpu.has expects feature name"]];
-    } else {
-      const feat = nth(1n, nth(0n, args));
-      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(xaireCpuHasP(feat))], env, facts, chkf, dgen, mem, nth(1n, fn));
-      if ((ok2 === null)) {
-        return [null, nenv];
-      } else {
-        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-      }
-    }
-  } else if (al_equal(op, "l.ptr.to.i64")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [oki, iv] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, iv];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(iv)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "l.i64.to.ptr")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [oki, iv] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, iv];
-        } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkPtr(iv)], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
-          } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-          }
-        }
-      }
-    }
-  } else if (al_equal(op, "l.ptr.add")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "l.ptr.add expects 2 operands"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [okb, b] = xaireReqInt(nth(0n, vals), op);
-        if ((okb === null)) {
-          return [null, b];
-        } else {
-          const [oko, off] = xaireReqInt(nth(1n, vals), op);
-          if ((oko === null)) {
-            return [null, off];
-          } else {
-            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkPtr((b + off))], env, facts, chkf, dgen, mem, nth(1n, fn));
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
             if ((ok2 === null)) {
               return [null, nenv];
             } else {
@@ -12598,20 +12493,89 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "l.val.from.i64")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"]];
-    } else {
+    case sym("l.val.bits"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.val.bits expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okd, dv] = xaireDeref(nth(0n, vals), dgen);
+          if ((okd === null)) {
+            return [null, dv];
+          } else {
+            const w64 = ((al_truthy(xaireTagHeadP(dv, sym("xaire-href"))) ||
+              al_truthy(xaireTagHeadP(dv, sym("xaire-ptr"))) ||
+              al_truthy(xaireTagHeadP(dv, sym("xaire-i64"))) ||
+              al_truthy(xaireTagHeadP(dv, sym("xaire-f64"))) ||
+              al_truthy(xaireTagHeadP(dv, sym("xaire-b1"))) ||
+              (dv === null) ||
+              al_eq(dv, true) ||
+              al_truthy(xaireFixnumP(dv))) ? xaireValToWord64(dv) : (numberp(dv) ? ((xaireStrHash56(("B:" + String(dv))) * 8n) + 6n) : (symbolp(dv) ? ((xaireStrHash56(("S:" + symbolToString(dv))) * 8n) + 3n) : (stringp(dv) ? ((xaireStrHash56(("T:" + dv)) * 8n) + 2n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-clo"))) ? ((xaireStrHash56(("C:" + formatSexp(dv))) * 8n) + 4n) : (al_truthy(xaireTagHeadP(dv, sym("xaire-hamt-fallback"))) ? 341n : (f64p(dv) ? ((xaireStrHash56(("F:" + String(xaireF64ToBits(dv)))) * 8n) + 5n) : ((pairp(dv) && (!al_truthy(xaireRawP(dv))) && (!al_truthy(xaireSpecialValP(dv)))) ? ((xaireStrHash56(("P:" + xaireFormatVal(dv))) * 8n) + 1n) : (() => {
+              const [okt, tg] = xaireValTag(dv, dgen, mem);
+              if ((al_truthy(okt) && numberp(tg) && (tg >= 1n) && (tg <= 6n))) {
+                return ((xaireStrHash56(("V:" + xaireFormatVal(dv))) * 8n) + tg);
+              } else {
+                return 0n;
+              }
+            })()))))))));
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(w64)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.fix.word"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.fix.word expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [oki, w] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, w];
+          } else {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireFixWordToVal(w)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.fadd"):
+    case sym("l.fsub"):
+    case sym("l.fmul"):
+    case sym("l.fdiv"):
+    case sym("l.fsqrt"):
+    case sym("l.fma"):
+    case sym("l.cvt.i64.f64"):
+    case sym("l.cvt.f64.i64"):
+    case sym("l.cvt.f32.f64"):
+    case sym("l.cvt.f64.f32"):
+    {
+      const d0ty = (pairp(dsts) ? nth(1n, head(dsts)) : "f64");
       const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
       if ((ok === null)) {
         return [null, vals];
       } else {
-        const [oki, w] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, w];
+        const [ok3, res] = xaireEvalLFloat(op, vals, d0ty);
+        if ((ok3 === null)) {
+          return [null, res];
         } else {
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireWord64ToVal(xaireUwrap(w, 64n))], env, facts, chkf, dgen, mem, nth(1n, fn));
-          if ((ok2 === null)) {
+          const [ok4, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+          if ((ok4 === null)) {
             return [null, nenv];
           } else {
             return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
@@ -12619,185 +12583,378 @@ export function xaireExecInst(inst: XaaeAnyList, st: XaaeState): unknown {
         }
       }
     }
-  } else if (al_equal(op, "l.hp.get")) {
-    const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(xaireStHp(st))], env, facts, chkf, dgen, mem, nth(1n, fn));
-    if ((ok2 === null)) {
-      return [null, nenv];
-    } else {
-      return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-    }
-  } else if (al_equal(op, "l.hp.set")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.hp.set expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("l.fcmp"):
+    {
+      const hasP = (pairp(args) && al_eq(head(head(args)), sym("imm-sym")));
+      const pred = (al_truthy(hasP) ? nth(1n, head(args)) : "eq");
+      const rem = (al_truthy(hasP) ? tail(args) : args);
+      if ((xaireListLen(rem) < 2n)) {
+        return [null, [sym("trap"), "arity", "l.fcmp expects 2 float args"]];
       } else {
-        const [oki, nhp] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, nhp];
+        const [ok, vals] = xaireEvalOps(rem, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, xaireStAgen(st), mem, xaireUwrap(nhp, 64n), xaireStTc(st), 1n, xaireStAsize(st))];
-        }
-      }
-    }
-  } else if (al_equal(op, "l.hl.get")) {
-    const tc = xaireStTc(st);
-    const hl0 = tc.get(-1n);
-    const hl = (
-      numberp(hl0)
-        ? hl0
-        : (() => {
-          const ne = tc.get(24n);
-          if (numberp(ne)) {
-            return ne;
+          const [ok1, fa] = xaireReqF64(nth(0n, vals), op);
+          if ((ok1 === null)) {
+            return [null, fa];
           } else {
-            return 268500992n;
+            const [ok2, fb] = xaireReqF64(nth(1n, vals), op);
+            if ((ok2 === null)) {
+              return [null, fb];
+            } else {
+              const res = xaireMkB1(xaireFcmp(pred, fa, fb));
+              const [ok3, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok3 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
           }
-        })()
-    );
-    const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(hl)], env, facts, chkf, dgen, mem, nth(1n, fn));
-    if ((ok2 === null)) {
-      return [null, nenv];
-    } else {
-      return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-    }
-  } else if (al_equal(op, "l.hl.set")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.hl.set expects 1 operand"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
-      } else {
-        const [oki, nhl] = xaireReqInt(nth(0n, vals), op);
-        if ((oki === null)) {
-          return [null, nhl];
-        } else {
-          const ntc = mapPut(xaireStTc(st), -1n, xaireUwrap(nhl, 64n));
-          return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, xaireStAgen(st), mem, xaireStHp(st), ntc, 1n, xaireStAsize(st))];
         }
       }
     }
-  } else if (al_equal(op, "l.fp.get")) {
-    const fp = (140737488355328n - ((1n + xaireStCfid(st)) * 64n));
-    const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(fp)], env, facts, chkf, dgen, mem, nth(1n, fn));
-    if ((ok2 === null)) {
-      return [null, nenv];
-    } else {
-      return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
-    }
-  } else if (al_equal(op, "l.sym.addr")) {
-    if (((xaireListLen(args) < 1n) ||
-      (!(al_eq(head(nth(0n, args)), sym("imm-sym")))) ||
-      (!(stringp(nth(1n, nth(0n, args))))))) {
-      return [null, [sym("trap"), "arity", "l.sym.addr expects (sym LABEL)"]];
-    } else {
-      const sname = nth(1n, nth(0n, args));
-      const addr = (4194304n + (xaireStrHash56(("SYM:" + sname)) * 8n));
-      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(addr)], env, facts, chkf, dgen, mem, nth(1n, fn));
+    case sym("l.cycles"):
+    {
+      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(xaireStCyc(st))], env, facts, chkf, dgen, mem, nth(1n, fn));
       if ((ok2 === null)) {
         return [null, nenv];
       } else {
         return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
       }
     }
-  } else if (al_equal(op, "l.alloca")) {
-    if ((xaireListLen(args) < 1n)) {
-      return [null, [sym("trap"), "arity", "l.alloca expects 1 operand"]];
-    } else {
-      const a0 = nth(0n, args);
-      if ((!(al_eq(head(a0), sym("imm-i"))))) {
-        return [null, [sym("trap"), "type", "l.alloca expects immediate integer size"]];
+    case sym("l.clo.self"):
+    {
+      const cclo = xaireStCurClo(st);
+      if ((cclo === null)) {
+        return [null, [sym("trap"), "type", "l.clo.self called outside closure invocation"]];
       } else {
-        const sz = nth(1n, a0);
-        if (((!numberp(sz)) || f64p(sz) || (sz < 1n) || (sz > 65536n))) {
-          return [null, [sym("trap"), "bounds", "l.alloca size must be in 1..65536"]];
-        } else if (((xaireStFuel(st) - 1n) < 0n)) {
-          return [null, [sym("trap"), "fuel", "l.alloca fuel limit exhausted"]];
+        const [ok2, nenv] = xaireBindDstsLoop(dsts, [cclo], env, facts, chkf, dgen, mem, nth(1n, fn));
+        if ((ok2 === null)) {
+          return [null, nenv];
         } else {
-          const asz = (al_div((sz + 15n), 16n) * 16n);
-          const tc = xaireStTc(st);
-          const base = al_map_get_or(tc, -2n, 536870912n);
-          const nsp = (base + asz);
-          const m1 = xaireZeroMemLoop(mem, base, 0n, asz);
-          const ntc = mapPut(tc, -2n, nsp);
-          const res = xaireMkPtr(base);
-          const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, m1, nth(1n, fn));
-          if ((ok2 === null)) {
-            return [null, nenv];
+          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+        }
+      }
+    }
+    case sym("l.cpu.has"):
+    {
+      if (((xaireListLen(args) < 1n) || (nth(1n, nth(0n, args)) === null))) {
+        return [null, [sym("trap"), "arity", "l.cpu.has expects feature name"]];
+      } else {
+        const feat = nth(1n, nth(0n, args));
+        const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkB1(xaireCpuHasP(feat))], env, facts, chkf, dgen, mem, nth(1n, fn));
+        if ((ok2 === null)) {
+          return [null, nenv];
+        } else {
+          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+        }
+      }
+    }
+    case sym("l.ptr.to.i64"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.ptr.to.i64 expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [oki, iv] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, iv];
           } else {
-            return [true, xaireStWithMem(st, al_wrap((pc + 1n)), nenv, xaireStAgen(st), m1, xaireStHp(st), ntc, 1n, xaireStAsize(st))];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(iv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if (al_equal(op, "l.icache.flush")) {
-    if ((xaireListLen(args) < 2n)) {
-      return [null, [sym("trap"), "arity", "l.icache.flush expects 2 operands"]];
-    } else {
-      const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
-      if ((ok === null)) {
-        return [null, vals];
+    case sym("l.i64.to.ptr"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.i64.to.ptr expects 1 operand"]];
       } else {
-        const [ok0, _b] = xaireReqInt(nth(0n, vals), op);
-        if ((ok0 === null)) {
-          return [null, _b];
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
         } else {
-          const [ok1, _l] = xaireReqInt(nth(1n, vals), op);
-          if ((ok1 === null)) {
-            return [null, _l];
+          const [oki, iv] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, iv];
           } else {
-            return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), env)];
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkPtr(iv)], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
           }
         }
       }
     }
-  } else if ((al_equal(op, "l.fence") || al_equal(op, "l.spin-hint"))) {
-    return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), env)];
-  } else if (al_equal(op, "l.sys")) {
-    const sname = ((pairp(args) && stringp(nth(1n, nth(0n, args)))) ? nth(1n, nth(0n, args)) : "");
-    return [null, [sym("trap"), "cap", ("l.sys syscall not permitted in interpreter: " + sname)]];
-  } else if ((al_equal(op, "l.alloc") ||
-    al_equal(op, "l.alloc.fill") ||
-    al_equal(op, "l.tag") ||
-    al_equal(op, "l.addr") ||
-    al_equal(op, "l.load") ||
-    al_equal(op, "l.load.imm") ||
-    al_equal(op, "l.load.vol") ||
-    al_equal(op, "l.store") ||
-    al_equal(op, "l.loadx") ||
-    al_equal(op, "l.storex") ||
-    al_equal(op, "l.store.wb") ||
-    al_equal(op, "l.memcpy") ||
-    al_equal(op, "l.memset") ||
-    al_equal(op, "l.tc.load") ||
-    al_equal(op, "l.tc.store") ||
-    al_equal(op, "l.load.acq") ||
-    al_equal(op, "l.load.sc") ||
-    al_equal(op, "l.store.rel") ||
-    al_equal(op, "l.store.sc") ||
-    al_equal(op, "l.cas") ||
-    al_equal(op, "l.xchg") ||
-    al_equal(op, "l.xadd"))) {
-    return xaireEvalLMem(inst, st);
-  } else if ((al_equal(op, "v.load") ||
-    al_equal(op, "v.store") ||
-    al_equal(op, "v.add") ||
-    al_equal(op, "v.mul") ||
-    al_equal(op, "v.fma") ||
-    al_equal(op, "v.broadcast") ||
-    al_equal(op, "v.cmpeq") ||
-    al_equal(op, "v.movemask") ||
-    al_equal(op, "v.reduce") ||
-    al_equal(op, "v.or") ||
-    al_equal(op, "v.widen") ||
-    al_equal(op, "v.extract") ||
-    al_equal(op, "v.zeroupper"))) {
-    return xaireEvalSimd(inst, st);
-  } else {
-    return [null, [sym("trap"), "user", ("unsupported instruction: " + op)]];
+    case sym("l.ptr.add"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "l.ptr.add expects 2 operands"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [okb, b] = xaireReqInt(nth(0n, vals), op);
+          if ((okb === null)) {
+            return [null, b];
+          } else {
+            const [oko, off] = xaireReqInt(nth(1n, vals), op);
+            if ((oko === null)) {
+              return [null, off];
+            } else {
+              const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkPtr((b + off))], env, facts, chkf, dgen, mem, nth(1n, fn));
+              if ((ok2 === null)) {
+                return [null, nenv];
+              } else {
+                return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+              }
+            }
+          }
+        }
+      }
+    }
+    case sym("l.val.from.i64"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.val.from.i64 expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [oki, w] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, w];
+          } else {
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireWord64ToVal(xaireUwrap(w, 64n))], env, facts, chkf, dgen, mem, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.hp.get"):
+    {
+      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(xaireStHp(st))], env, facts, chkf, dgen, mem, nth(1n, fn));
+      if ((ok2 === null)) {
+        return [null, nenv];
+      } else {
+        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+      }
+    }
+    case sym("l.hp.set"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.hp.set expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [oki, nhp] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, nhp];
+          } else {
+            return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, xaireStAgen(st), mem, xaireUwrap(nhp, 64n), xaireStTc(st), 1n, xaireStAsize(st))];
+          }
+        }
+      }
+    }
+    case sym("l.hl.get"):
+    {
+      const tc = xaireStTc(st);
+      const hl0 = tc.get(-1n);
+      const hl = (
+        numberp(hl0)
+          ? hl0
+          : (() => {
+            const ne = tc.get(24n);
+            if (numberp(ne)) {
+              return ne;
+            } else {
+              return 268500992n;
+            }
+          })()
+      );
+      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(hl)], env, facts, chkf, dgen, mem, nth(1n, fn));
+      if ((ok2 === null)) {
+        return [null, nenv];
+      } else {
+        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+      }
+    }
+    case sym("l.hl.set"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.hl.set expects 1 operand"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [oki, nhl] = xaireReqInt(nth(0n, vals), op);
+          if ((oki === null)) {
+            return [null, nhl];
+          } else {
+            const ntc = mapPut(xaireStTc(st), -1n, xaireUwrap(nhl, 64n));
+            return [true, xaireStWithMem(st, al_wrap((pc + 1n)), env, xaireStAgen(st), mem, xaireStHp(st), ntc, 1n, xaireStAsize(st))];
+          }
+        }
+      }
+    }
+    case sym("l.fp.get"):
+    {
+      const fp = (140737488355328n - ((1n + xaireStCfid(st)) * 64n));
+      const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(fp)], env, facts, chkf, dgen, mem, nth(1n, fn));
+      if ((ok2 === null)) {
+        return [null, nenv];
+      } else {
+        return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+      }
+    }
+    case sym("l.sym.addr"):
+    {
+      if (((xaireListLen(args) < 1n) ||
+        (!(al_eq(head(nth(0n, args)), sym("imm-sym")))) ||
+        (!(stringp(nth(1n, nth(0n, args))))))) {
+        return [null, [sym("trap"), "arity", "l.sym.addr expects (sym LABEL)"]];
+      } else {
+        const sname = nth(1n, nth(0n, args));
+        const addr = (4194304n + (xaireStrHash56(("SYM:" + sname)) * 8n));
+        const [ok2, nenv] = xaireBindDstsLoop(dsts, [xaireMkI64(addr)], env, facts, chkf, dgen, mem, nth(1n, fn));
+        if ((ok2 === null)) {
+          return [null, nenv];
+        } else {
+          return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), nenv)];
+        }
+      }
+    }
+    case sym("l.alloca"):
+    {
+      if ((xaireListLen(args) < 1n)) {
+        return [null, [sym("trap"), "arity", "l.alloca expects 1 operand"]];
+      } else {
+        const a0 = nth(0n, args);
+        if ((!(al_eq(head(a0), sym("imm-i"))))) {
+          return [null, [sym("trap"), "type", "l.alloca expects immediate integer size"]];
+        } else {
+          const sz = nth(1n, a0);
+          if (((!numberp(sz)) || f64p(sz) || (sz < 1n) || (sz > 65536n))) {
+            return [null, [sym("trap"), "bounds", "l.alloca size must be in 1..65536"]];
+          } else if (((xaireStFuel(st) - 1n) < 0n)) {
+            return [null, [sym("trap"), "fuel", "l.alloca fuel limit exhausted"]];
+          } else {
+            const asz = (al_div((sz + 15n), 16n) * 16n);
+            const tc = xaireStTc(st);
+            const base = al_map_get_or(tc, -2n, 536870912n);
+            const nsp = (base + asz);
+            const m1 = xaireZeroMemLoop(mem, base, 0n, asz);
+            const ntc = mapPut(tc, -2n, nsp);
+            const res = xaireMkPtr(base);
+            const [ok2, nenv] = xaireBindDstsLoop(dsts, [res], env, facts, chkf, dgen, m1, nth(1n, fn));
+            if ((ok2 === null)) {
+              return [null, nenv];
+            } else {
+              return [true, xaireStWithMem(st, al_wrap((pc + 1n)), nenv, xaireStAgen(st), m1, xaireStHp(st), ntc, 1n, xaireStAsize(st))];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.icache.flush"):
+    {
+      if ((xaireListLen(args) < 2n)) {
+        return [null, [sym("trap"), "arity", "l.icache.flush expects 2 operands"]];
+      } else {
+        const [ok, vals] = xaireEvalOps(args, env, mdata, vt);
+        if ((ok === null)) {
+          return [null, vals];
+        } else {
+          const [ok0, _b] = xaireReqInt(nth(0n, vals), op);
+          if ((ok0 === null)) {
+            return [null, _b];
+          } else {
+            const [ok1, _l] = xaireReqInt(nth(1n, vals), op);
+            if ((ok1 === null)) {
+              return [null, _l];
+            } else {
+              return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), env)];
+            }
+          }
+        }
+      }
+    }
+    case sym("l.fence"):
+    case sym("l.spin-hint"):
+    {
+      return [true, xaireStWithPc(st, fn, blk, al_wrap((pc + 1n)), env)];
+    }
+    case sym("l.sys"):
+    {
+      const sname = ((pairp(args) && stringp(nth(1n, nth(0n, args)))) ? nth(1n, nth(0n, args)) : "");
+      return [null, [sym("trap"), "cap", ("l.sys syscall not permitted in interpreter: " + sname)]];
+    }
+    case sym("l.alloc"):
+    case sym("l.alloc.fill"):
+    case sym("l.tag"):
+    case sym("l.addr"):
+    case sym("l.load"):
+    case sym("l.load.imm"):
+    case sym("l.load.vol"):
+    case sym("l.store"):
+    case sym("l.loadx"):
+    case sym("l.storex"):
+    case sym("l.store.wb"):
+    case sym("l.memcpy"):
+    case sym("l.memset"):
+    case sym("l.tc.load"):
+    case sym("l.tc.store"):
+    case sym("l.load.acq"):
+    case sym("l.load.sc"):
+    case sym("l.store.rel"):
+    case sym("l.store.sc"):
+    case sym("l.cas"):
+    case sym("l.xchg"):
+    case sym("l.xadd"):
+    {
+      return xaireEvalLMem(inst, st);
+    }
+    case sym("v.load"):
+    case sym("v.store"):
+    case sym("v.add"):
+    case sym("v.mul"):
+    case sym("v.fma"):
+    case sym("v.broadcast"):
+    case sym("v.cmpeq"):
+    case sym("v.movemask"):
+    case sym("v.reduce"):
+    case sym("v.or"):
+    case sym("v.widen"):
+    case sym("v.extract"):
+    case sym("v.zeroupper"):
+    {
+      return xaireEvalSimd(inst, st);
+    }
+    default:
+    {
+      return [null, [sym("trap"), "user", ("unsupported instruction: " + op)]];
+    }
   }
 }
 
