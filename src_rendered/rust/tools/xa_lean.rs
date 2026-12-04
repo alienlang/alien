@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 831 fns, 0 structs | 58 effectful]
+// [Alien pure view (rust) | 857 fns, 0 structs | 60 effectful]
 // effects: sys-exec=6, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -536,171 +536,226 @@ pub fn xal_impure_op_p(sym_2: Val) -> Val {
         } else {
             raw
         };
-        if (s == "defvar") {
-            true
-        } else {
-            if (s == "setq") {
-                true
-            } else {
-                if (s == "while") {
-                    true
-                } else {
-                    if (s == "print") {
-                        true
-                    } else {
-                        if (s == "print-err") {
-                            true
-                        } else {
-                            if (s == "write-stdout") {
-                                true
-                            } else {
-                                if (s == "read-file") {
-                                    true
-                                } else {
-                                    if (s == "write-file") {
-                                        true
-                                    } else {
-                                        if (s == "append-file") {
-                                            true
-                                        } else {
-                                            if (s == "bytes-write-file") {
-                                                true
-                                            } else {
-                                                if (s == "bytes-patch-u32") {
-                                                    true
-                                                } else {
-                                                    if (s == "read-line") {
-                                                        true
-                                                    } else {
-                                                        if (s == "mmap-file") {
-                                                            true
-                                                        } else {
-                                                            if (s == "cli-args") {
-                                                                true
-                                                            } else {
-                                                                if (s == "spawn") {
-                                                                    true
-                                                                } else {
-                                                                    if (s == "pmap") {
-                                                                        true
-                                                                    } else {
-                                                                        if (s == "pmap-vec") {
-                                                                            true
-                                                                        } else {
-                                                                            if (s == "pfold") {
-                                                                                true
-                                                                            } else {
-                                                                                if (s == "future") {
-                                                                                    true
-                                                                                } else {
-                                                                                    if (s == "force") {
-                                                                                        true
-                                                                                    } else {
-                                                                                        if (s == "futurep") {
-                                                                                            true
-                                                                                        } else {
-                                                                                            if (s == "self") {
-                                                                                                true
-                                                                                            } else {
-                                                                                                if (s == "send") {
-                                                                                                    true
-                                                                                                } else {
-                                                                                                    if (s == "recv") {
-                                                                                                        true
-                                                                                                    } else {
-                                                                                                        if (s == "recv-timeout") {
-                                                                                                            true
-                                                                                                        } else {
-                                                                                                            if (s == "monitor") {
-                                                                                                                true
-                                                                                                            } else {
-                                                                                                                if (s == "make-pid") {
-                                                                                                                    true
-                                                                                                                } else {
-                                                                                                                    if (s == "xa-write-elf-raw") {
-                                                                                                                        true
-                                                                                                                    } else {
-                                                                                                                        if (s == "xa-try") {
-                                                                                                                            true
-                                                                                                                        } else {
-                                                                                                                            if (s == "error") {
-                                                                                                                                true
-                                                                                                                            } else {
-                                                                                                                                if (s == "return-val") {
-                                                                                                                                    true
-                                                                                                                                } else {
-                                                                                                                                    if (s == "catch-return") {
-                                                                                                                                        true
-                                                                                                                                    } else {
-                                                                                                                                        if (s == "apply") {
-                                                                                                                                            true
-                                                                                                                                        } else {
-                                                                                                                                            if (s == "funcall") {
-                                                                                                                                                true
-                                                                                                                                            } else {
-                                                                                                                                                al_or(
-                                                                                                                                                    xal_str_starts_with_p(s, "sys-"),
-                                                                                                                                                    || if (s == "proc-spawn") {
-                                                                                                                                                        true
-                                                                                                                                                    } else {
-                                                                                                                                                        if (s == "proc-write") {
-                                                                                                                                                            true
-                                                                                                                                                        } else {
-                                                                                                                                                            if (s == "proc-read-line") {
-                                                                                                                                                                true
-                                                                                                                                                            } else {
-                                                                                                                                                                if (s == "proc-wait") {
-                                                                                                                                                                    true
-                                                                                                                                                                } else {
-                                                                                                                                                                    al_or(
-                                                                                                                                                                        xal_str_starts_with_p(s, "unix-"),
-                                                                                                                                                                        || al_or(
-                                                                                                                                                                            xal_str_starts_with_p(s, "node-"),
-                                                                                                                                                                            || al_or(
-                                                                                                                                                                                xal_str_starts_with_p(s, "xa-jit-"),
-                                                                                                                                                                                || al_or(xal_str_starts_with_p(s, "f64-vec-"), || ((s == "f32-vec-dot") || (s == "f32-vec-sum")))
+        (
+            (s == "defvar") ||
+            (
+                (s == "setq") ||
+                (
+                    (s == "while") ||
+                    (
+                        (s == "print") ||
+                        (
+                            (s == "print-err") ||
+                            (
+                                (s == "write-stdout") ||
+                                (
+                                    (s == "read-file") ||
+                                    (
+                                        (s == "write-file") ||
+                                        (
+                                            (s == "append-file") ||
+                                            (
+                                                (s == "bytes-write-file") ||
+                                                (
+                                                    (s == "bytes-patch-u32") ||
+                                                    (
+                                                        (s == "read-line") ||
+                                                        (
+                                                            (s == "mmap-file") ||
+                                                            (
+                                                                (s == "cli-args") ||
+                                                                (
+                                                                    (s == "spawn") ||
+                                                                    (
+                                                                        (s == "pmap") ||
+                                                                        (
+                                                                            (s == "pmap-vec") ||
+                                                                            (
+                                                                                (s == "pfold") ||
+                                                                                (
+                                                                                    (s == "future") ||
+                                                                                    (
+                                                                                        (s == "force") ||
+                                                                                        (
+                                                                                            (s == "futurep") ||
+                                                                                            (
+                                                                                                (s == "self") ||
+                                                                                                (
+                                                                                                    (s == "send") ||
+                                                                                                    (
+                                                                                                        (s == "recv") ||
+                                                                                                        (
+                                                                                                            (s == "recv-timeout") ||
+                                                                                                            (
+                                                                                                                (s == "monitor") ||
+                                                                                                                (
+                                                                                                                    (s == "make-pid") ||
+                                                                                                                    (
+                                                                                                                        (s == "xa-write-elf-raw") ||
+                                                                                                                        (
+                                                                                                                            (s == "xa-try") ||
+                                                                                                                            (
+                                                                                                                                (s == "error") ||
+                                                                                                                                (
+                                                                                                                                    (s == "return-val") ||
+                                                                                                                                    (
+                                                                                                                                        (s == "catch-return") ||
+                                                                                                                                        (
+                                                                                                                                            (s == "apply") ||
+                                                                                                                                            (
+                                                                                                                                                (s == "funcall") ||
+                                                                                                                                                (
+                                                                                                                                                    (s == "sys-argv") ||
+                                                                                                                                                    (
+                                                                                                                                                        (s == "sys-stat") ||
+                                                                                                                                                        (
+                                                                                                                                                            (s == "sys-lstat") ||
+                                                                                                                                                            (
+                                                                                                                                                                (s == "sys-readlink") ||
+                                                                                                                                                                (
+                                                                                                                                                                    (s == "sys-getcwd") ||
+                                                                                                                                                                    (
+                                                                                                                                                                        (s == "sys-mkdir") ||
+                                                                                                                                                                        (
+                                                                                                                                                                            (s == "sys-rename") ||
+                                                                                                                                                                            (
+                                                                                                                                                                                (s == "sys-unlink") ||
+                                                                                                                                                                                (
+                                                                                                                                                                                    (s == "sys-time-ns") ||
+                                                                                                                                                                                    (
+                                                                                                                                                                                        (s == "sys-readdir") ||
+                                                                                                                                                                                        (
+                                                                                                                                                                                            (s == "sys-exec") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (s == "proc-spawn") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (s == "proc-write") ||
+                                                                                                                                                                                                    (
+                                                                                                                                                                                                        (s == "proc-read-line") ||
+                                                                                                                                                                                                        (
+                                                                                                                                                                                                            (s == "proc-wait") ||
+                                                                                                                                                                                                            (
+                                                                                                                                                                                                                (s == "unix-listen") ||
+                                                                                                                                                                                                                (
+                                                                                                                                                                                                                    (s == "unix-accept") ||
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        (s == "unix-connect") ||
+                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                            (s == "unix-read-line") ||
+                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                (s == "unix-read-line-bounded") ||
+                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                    (s == "unix-write") ||
+                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                        (s == "unix-write-bounded") ||
+                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                            (s == "unix-close") ||
+                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                (s == "node-listen") ||
+                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                    (s == "node-connect") ||
+                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                        (s == "xa-jit-call") ||
+                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                            (s == "xa-jit-sandbox") ||
+                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                (s == "xa-jit-sandbox-stats") ||
+                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                    (s == "xa-jit-sandbox-isolated") ||
+                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                        (s == "f64-vec-make") ||
+                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                            (s == "f64-vec-from-list") ||
+                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                (s == "f64-vec-len") ||
+                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                    (s == "f64-vec-ref") ||
+                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                        (s == "f64-vec-set") ||
+                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                            (s == "f64-vec-add") ||
+                                                                                                                                                                                                                                                                                            (
+                                                                                                                                                                                                                                                                                                (s == "f64-vec-mul") ||
+                                                                                                                                                                                                                                                                                                (
+                                                                                                                                                                                                                                                                                                    (s == "f64-vec-scale") ||
+                                                                                                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                                                                                                        (s == "f64-vec-axpy") ||
+                                                                                                                                                                                                                                                                                                        (
+                                                                                                                                                                                                                                                                                                            (s == "f64-vec-dot") ||
+                                                                                                                                                                                                                                                                                                            ((s == "f64-vec-sum") || ((s == "f32-vec-dot") || (s == "f32-vec-sum")))
+                                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                            )
+                                                                                                                                                                                                                        )
+                                                                                                                                                                                                                    )
+                                                                                                                                                                                                                )
+                                                                                                                                                                                                            )
+                                                                                                                                                                                                        )
+                                                                                                                                                                                                    )
+                                                                                                                                                                                                )
+                                                                                                                                                                                            )
+                                                                                                                                                                                        )
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
                                                                                                                                                                             )
                                                                                                                                                                         )
                                                                                                                                                                     )
-                                                                                                                                                                }
-                                                                                                                                                            }
-                                                                                                                                                        }
-                                                                                                                                                    }
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
                                                                                                                                                 )
-                                                                                                                                            }
-                                                                                                                                        }
-                                                                                                                                    }
-                                                                                                                                }
-                                                                                                                            }
-                                                                                                                        }
-                                                                                                                    }
-                                                                                                                }
-                                                                                                            }
-                                                                                                        }
-                                                                                                    }
-                                                                                                }
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                }
-                                                                            }
-                                                                        }
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
     }
 }
 
@@ -5868,6 +5923,75 @@ pub fn xal_emit_or_guard_alts(alts: Val, guard: Val, body: Val, nf: Val, int_var
     }
 }
 
+/// Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`).
+pub fn xal_dist_pat_or(pat: Val, cap: Val) -> Val {
+    if (cap <= 0) {
+        vec![pat]
+    } else if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_eq(head(pat), sym("or"))) {
+        xal_dist_pat_or_alts(tail(pat), cap, None)
+    } else if (pairp(pat) &&
+        al_truthy(xal_proper_list_p(pat)) &&
+        symbolp(head(pat)) &&
+        (!(al_eq(head(pat), sym("quote")))) &&
+        (!(al_eq(head(pat), sym("__xa_vec_lit"))))) {
+        let arg_lists = xal_dist_pat_args(tail(pat), cap);
+        xal_wrap_ctor_arg_lists(head(pat), arg_lists, None)
+    } else {
+        vec![pat]
+    }
+}
+
+/// Flattens alternatives of an `(or ...)` pattern during nested-`or` distribution.
+pub fn xal_dist_pat_or_alts(alts: Val, cap: Val, acc: Val) -> Val {
+    if (alts.is_none() || (cap <= 0)) {
+        reverse(acc)
+    } else {
+        let xs = xal_dist_pat_or(head(alts), cap);
+        let n = xal_proper_list_len(xs);
+        xal_dist_pat_or_alts(tail(alts), al_wrap((cap - n)), xal_rev_append(xs, acc))
+    }
+}
+
+/// Cartesian-expands constructor argument lists containing nested `(or ...)` patterns up to `cap`.
+pub fn xal_dist_pat_args(args: Val, cap: Val) -> Val {
+    if args.is_none() {
+        vec![None]
+    } else {
+        let heads = xal_dist_pat_or(head(args), cap);
+        let tails = xal_dist_pat_args(tail(args), cap);
+        xal_cart_cons_pats(heads, tails, cap, None)
+    }
+}
+
+/// Prepends each head pattern onto every tail pattern list up to `cap` total rows.
+pub fn xal_cart_cons_pats(heads: Val, tails: Val, cap: Val, acc: Val) -> Val {
+    if (heads.is_none() || (cap <= 0)) {
+        reverse(acc)
+    } else {
+        let row = xal_cons_each_tail(head(heads), tails, cap, None);
+        let n = xal_proper_list_len(row);
+        xal_cart_cons_pats(tail(heads), tails, al_wrap((cap - n)), xal_rev_append(row, acc))
+    }
+}
+
+/// Prepends one head pattern onto each tail list up to `cap` entries.
+pub fn xal_cons_each_tail(h: Val, tails: Val, cap: Val, acc: Val) -> Val {
+    if (tails.is_none() || (cap <= 0)) {
+        reverse(acc)
+    } else {
+        xal_cons_each_tail(h, tail(tails), al_wrap((cap - 1)), cons(cons(h, head(tails)), acc))
+    }
+}
+
+/// Wraps each distributed constructor argument list back with its constructor head symbol.
+pub fn xal_wrap_ctor_arg_lists(hd: Val, arg_lists: Val, acc: Val) -> Val {
+    if arg_lists.is_none() {
+        reverse(acc)
+    } else {
+        xal_wrap_ctor_arg_lists(hd, tail(arg_lists), cons(cons(hd, head(arg_lists)), acc))
+    }
+}
+
 /// Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks.
 pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, bvars: Val, is_adt: Val) -> Val {
     if clauses.is_none() {
@@ -5885,13 +6009,20 @@ pub fn xal_emit_match_clauses(clauses: Val, nf: Val, int_vars: Val, tenv: Val, b
             let guard = al_at(sr, 3);
             let body0 = al_at(sr, 4);
             let body = (if body0.is_none() { vec![None] } else { body0 });
-            if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
-                if tail(pat).is_none() {
+            let top_or = if pairp(pat) {
+                (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
+            } else {
+                None
+            };
+            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
+            if (al_truthy(top_or) || al_truthy(nested_or)) {
+                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+                if alts.is_none() {
                     xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
                 } else if al_truthy(hasg) {
-                    concat("(let __xal_ofall := fun (_ : Unit) => ", xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt), "; ", xal_emit_or_guard_alts(xal_or_pat_flat_alts(tail(pat), None), guard, body, nf, int_vars, tenv, bvars), ")")
+                    concat("(let __xal_ofall := fun (_ : Unit) => ", xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt), "; ", xal_emit_or_guard_alts(xal_or_pat_flat_alts(alts, None), guard, body, nf, int_vars, tenv, bvars), ")")
                 } else {
-                    xal_emit_match_clauses(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(clauses)), nf, int_vars, tenv, bvars, is_adt)
+                    xal_emit_match_clauses(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), nf, int_vars, tenv, bvars, is_adt)
                 }
             } else {
                 let vmap = xal_tenv_vmap(tenv);
@@ -9537,7 +9668,13 @@ pub fn xal_typed_cond_default_p(test: Val, vt: Val, tenv: Val) -> Val {
 /// Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements.
 pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
     if clauses.is_none() {
-        None
+        if ((!expected_k.is_none()) && al_truthy(xal_list_kind_p(expected_k))) {
+            cons(expected_k, concat("([] : ", xal_kind_lean_type(expected_k), ")"))
+        } else if al_eq(expected_k, sym("bool")) {
+            cons(sym("bool"), "false")
+        } else {
+            None
+        }
     } else {
         let cl = head(clauses);
         if (!(pairp(cl) && al_truthy(xal_proper_list_p(cl)))) {
@@ -9579,6 +9716,127 @@ pub fn xal_typed_cond(clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: 
                     )
                 } else {
                     None
+                }
+            }
+        }
+    }
+}
+
+/// Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
+pub fn xal_typed_case_one_key(k: Val, svar: Val, sk: Val) -> Val {
+    if (al_eq(sk, sym("int")) && numberp(k) && al_truthy(xal_safe_const_for_cmp(k, None))) {
+        concat("(", svar, " = ", if (k < 0) {
+            concat("(", k.to_string(), " : Int)")
+        } else {
+            concat("(", k.to_string(), " : Int)")
+        }, ")")
+    } else if (al_eq(sk, sym("str")) && stringp(k)) {
+        concat("(", svar, " = ", xal_lean_str(k), ")")
+    } else if (al_eq(sk, sym("bool")) && (k.is_none() || al_eq(k, true))) {
+        concat("(", svar, " = ", (if k.is_none() { "false" } else { "true" }), ")")
+    } else {
+        None
+    }
+}
+
+/// Builds a Lean `∨`-disjunction matching `svar` against every datum in `ks` (or nil on type mismatch).
+pub fn xal_typed_case_keys_cond(ks: Val, svar: Val, sk: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        let xs = reverse(acc);
+        if xs.is_none() {
+            None
+        } else {
+            xal_fold_infix("∨", tail(xs), head(xs))
+        }
+    } else {
+        let c = xal_typed_case_one_key(head(ks), svar, sk);
+        if c.is_none() {
+            None
+        } else {
+            xal_typed_case_keys_cond(tail(ks), svar, sk, cons(c, acc))
+        }
+    }
+}
+
+/// Translates typed `case` clauses sequentially into Lean dependent `if _h : ...` chains with int refinements.
+pub fn xal_typed_case_clauses(clauses: Val, svar: Val, sref: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
+    if clauses.is_none() {
+        if ((!expected_k.is_none()) && al_truthy(xal_list_kind_p(expected_k))) {
+            cons(expected_k, concat("([] : ", xal_kind_lean_type(expected_k), ")"))
+        } else if al_eq(expected_k, sym("bool")) {
+            cons(sym("bool"), "false")
+        } else {
+            None
+        }
+    } else {
+        let cl = head(clauses);
+        let keys = head(cl);
+        let body = tail(cl);
+        if (al_eq(keys, sym("else")) || al_eq(keys, true)) {
+            xal_typed_progn(body, vt, tsigs, tenv, expected_k)
+        } else if keys.is_none() {
+            xal_typed_case_clauses(tail(clauses), svar, sref, sk, vt, tsigs, tenv, expected_k)
+        } else {
+            let klist = (if (pairp(keys) && al_truthy(xal_proper_list_p(keys))) { keys } else { vec![keys] });
+            let cstr = xal_typed_case_keys_cond(klist, svar, sk, None);
+            if cstr.is_none() {
+                None
+            } else {
+                let single_int = (al_eq(sk, sym("int")) && (symbolp(sref) && (tail(klist).is_none() && numberp(head(klist)))));
+                let vt_then = if al_truthy(single_int) {
+                    xal_vt_add_nz_from_pred(vec![sym("="), sref, head(klist)], vt)
+                } else {
+                    vt
+                };
+                let vt_else = if al_truthy(single_int) {
+                    xal_vt_add_nz_from_pred(vec![sym("not"), vec![sym("="), sref, head(klist)]], vt)
+                } else {
+                    vt
+                };
+                let rb0 = xal_typed_progn(body, vt_then, tsigs, tenv, expected_k);
+                let exp_rest = (if (!expected_k.is_none()) { expected_k } else { (if rb0.is_none() { None } else { head(rb0) }) });
+                let rr = xal_typed_case_clauses(tail(clauses), svar, sref, sk, vt_else, tsigs, tenv, exp_rest);
+                let rb = if (rb0.is_none() && (!rr.is_none()) && expected_k.is_none()) {
+                    xal_typed_progn(body, vt_then, tsigs, tenv, head(rr))
+                } else {
+                    rb0
+                };
+                if ((!rb.is_none()) && (!rr.is_none()) && (!(xal_kind_join(head(rb), head(rr))).is_none())) {
+                    cons(
+                        xal_kind_join(head(rb), head(rr)),
+                        concat("(if _h : ", cstr, " then ", tail(rb), " else ", tail(rr), ")")
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
+pub fn xal_typed_case(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
+    if (clauses.is_none() || (!(al_truthy(xal_valid_case_clauses_p(clauses, None))))) {
+        None
+    } else {
+        let rs = xal_typed_expr(scrut, vt, tsigs, tenv, None, None);
+        if rs.is_none() {
+            None
+        } else {
+            let sk = head(rs);
+            if (!(al_eq(sk, sym("int")) || al_eq(sk, sym("str")) || al_eq(sk, sym("bool")))) {
+                None
+            } else {
+                let use_let = (!(symbolp(scrut) && vt.contains_key(scrut)));
+                let svar = (if al_truthy(use_let) { "__xal_tc" } else { tail(rs) });
+                let sref = (if al_truthy(use_let) { None } else { scrut });
+                let res = xal_typed_case_clauses(clauses, svar, sref, sk, vt, tsigs, tenv, expected_k);
+                if res.is_none() {
+                    None
+                } else if al_truthy(use_let) {
+                    cons(head(res), concat("(let __xal_tc := ", tail(rs), "; ", tail(res), ")"))
+                } else {
+                    res
                 }
             }
         }
@@ -9973,95 +10231,96 @@ pub fn xal_pats_any_ctor_refut_p(ps: Val, tenv: Val) -> Val {
     }
 }
 
-/// Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
-pub fn xal_pat_mark_nested_ctors(pat: Val, tenv: Val, marks: Val) -> Val {
+/// Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives.
+pub fn xal_prescan_nested_pat(pat: Val, tenv: Val, marks: Val) -> Val {
     let vmap = xal_tenv_vmap(tenv);
     let smap = xal_tenv_smap(tenv);
-    if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
-        xal_pat_mark_nested_or(tail(pat), tenv, marks)
-    } else if (pairp(pat) &&
+    if (pairp(pat) &&
         al_truthy(xal_proper_list_p(pat)) &&
         symbolp(head(pat)) &&
         (((!vmap.is_none()) && vmap.contains_key(head(pat))) ||
             ((!smap.is_none()) && smap.contains_key(head(pat))))) {
-        xal_pat_mark_nested_args(head(pat).to_string(), tail(pat), 0, tenv, marks)
+        xal_prescan_ctor_args(head(pat).to_string(), tail(pat), 0, tenv, marks)
     } else {
-        marks
+        cons(true, marks)
     }
 }
 
-/// Fold `xal-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
-pub fn xal_pat_mark_nested_or(ps: Val, tenv: Val, marks: Val) -> Val {
-    if (!pairp(ps)) {
-        marks
+/// Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
+pub fn xal_prescan_ctor_arg(k: Val, a: Val, tenv: Val, marks: Val) -> Val {
+    if (pairp(a) && al_truthy(xal_proper_list_p(a)) && al_truthy(xaln_tag_p(a, sym("or")))) {
+        xal_prescan_arg_or(k, tail(a), tenv, marks)
+    } else if (marks.contains_key(k) && al_truthy(xal_pat_wild_or_p(a, tenv))) {
+        cons(None, true)
     } else {
-        xal_pat_mark_nested_or(tail(ps), tenv, xal_pat_mark_nested_ctors(head(ps), tenv, marks))
-    }
-}
-
-/// Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
-pub fn xal_pat_mark_nested_args(cname: Val, args: Val, idx: Val, tenv: Val, marks: Val) -> Val {
-    if (!pairp(args)) {
-        marks
-    } else {
-        let a = head(args);
-        let __th_1 = if al_truthy(xal_pat_ctor_refut_p(a, tenv)) {
-            map_put(marks, concat(cname, concat(":", idx.to_string())), true)
+        let r = xal_prescan_nested_pat(a, tenv, marks);
+        if head(r).is_none() {
+            r
         } else {
-            marks
-        };
-        let __th_2 = xal_pat_mark_nested_ctors(a, tenv, __th_1);
-        xal_pat_mark_nested_args(cname, tail(args), al_wrap((idx + 1)), tenv, __th_2)
-    }
-}
-
-/// Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
-pub fn xal_pat_hits_marked_wild_p(pat: Val, tenv: Val, marks: Val) -> Val {
-    let vmap = xal_tenv_vmap(tenv);
-    let smap = xal_tenv_smap(tenv);
-    if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
-        xal_pats_any_marked_wild_p(tail(pat), tenv, marks)
-    } else if (pairp(pat) &&
-        al_truthy(xal_proper_list_p(pat)) &&
-        symbolp(head(pat)) &&
-        (((!vmap.is_none()) && vmap.contains_key(head(pat))) ||
-            ((!smap.is_none()) && smap.contains_key(head(pat))))) {
-        xal_pat_args_marked_wild_p(head(pat).to_string(), tail(pat), 0, tenv, marks)
-    } else {
-        None
-    }
-}
-
-/// True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
-pub fn xal_pats_any_marked_wild_p(ps: Val, tenv: Val, marks: Val) -> Val {
-    if (!pairp(ps)) {
-        None
-    } else if al_truthy(xal_pat_hits_marked_wild_p(head(ps), tenv, marks)) {
-        true
-    } else {
-        xal_pats_any_marked_wild_p(tail(ps), tenv, marks)
-    }
-}
-
-/// Walk constructor sub-patterns `args`, returning t if position `idx` is marked and wild-like (or recursively inside).
-pub fn xal_pat_args_marked_wild_p(cname: Val, args: Val, idx: Val, tenv: Val, marks: Val) -> Val {
-    if (!pairp(args)) {
-        None
-    } else {
-        let a = head(args);
-        let k = concat(cname, concat(":", idx.to_string()));
-        if (marks.contains_key(k) && al_truthy(xal_pat_wild_or_p(a, tenv))) {
-            true
-        } else if al_truthy(xal_pat_hits_marked_wild_p(a, tenv, marks)) {
-            true
-        } else {
-            xal_pat_args_marked_wild_p(cname, tail(args), al_wrap((idx + 1)), tenv, marks)
+            cons(
+                true,
+                (if al_truthy(xal_pat_ctor_refut_p(a, tenv)) { map_put(tail(r), k, true) } else { tail(r) })
+            )
         }
     }
 }
 
-/// Return t iff a match clause list has a catch-all arm (outer or nested) after a refutable nested ADT/struct pattern
-/// over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean's inductive model.
+/// Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative.
+pub fn xal_prescan_arg_or(k: Val, alts: Val, tenv: Val, marks: Val) -> Val {
+    if (!pairp(alts)) {
+        cons(true, marks)
+    } else {
+        let r = xal_prescan_ctor_arg(k, head(alts), tenv, marks);
+        if head(r).is_none() {
+            r
+        } else {
+            xal_prescan_arg_or(k, tail(alts), tenv, tail(r))
+        }
+    }
+}
+
+/// Walk constructor sub-patterns `args` left-to-right, rejecting marked catch-alls and updating `marks`.
+pub fn xal_prescan_ctor_args(cname: Val, args: Val, idx: Val, tenv: Val, marks: Val) -> Val {
+    if (!pairp(args)) {
+        cons(true, marks)
+    } else {
+        let k = concat(cname, concat(":", idx.to_string()));
+        let r = xal_prescan_ctor_arg(k, head(args), tenv, marks);
+        if head(r).is_none() {
+            r
+        } else {
+            xal_prescan_ctor_args(cname, tail(args), al_wrap((idx + 1)), tenv, tail(r))
+        }
+    }
+}
+
+/// Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
+pub fn xal_prescan_top_pat(pat: Val, tenv: Val, marks: Val) -> Val {
+    if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
+        xal_prescan_top_or(tail(pat), tenv, marks)
+    } else if ((marks.len() > 0) && al_truthy(xal_pat_wild_or_p(pat, tenv))) {
+        cons(None, true)
+    } else {
+        xal_prescan_nested_pat(pat, tenv, marks)
+    }
+}
+
+/// Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed.
+pub fn xal_prescan_top_or(alts: Val, tenv: Val, marks: Val) -> Val {
+    if (!pairp(alts)) {
+        cons(true, marks)
+    } else {
+        let r = xal_prescan_top_pat(head(alts), tenv, marks);
+        if head(r).is_none() {
+            r
+        } else {
+            xal_prescan_top_or(tail(alts), tenv, tail(r))
+        }
+    }
+}
+
+/// Return t iff a match clause list has a catch-all arm (outer, nested, or later inside an `(or ...)`) after a refutable
+/// nested ADT/struct pattern over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean.
 pub fn xal_match_has_unsafe_nested_catchall_p(clauses: Val, tenv: Val, marks: Val) -> Val {
     if clauses.is_none() {
         None
@@ -10072,14 +10331,11 @@ pub fn xal_match_has_unsafe_nested_catchall_p(clauses: Val, tenv: Val, marks: Va
         if ((al_at(sr, 0)).is_none() || (al_at(sr, 4)).is_none()) {
             None
         } else {
-            let pat = al_at(sr, 1);
-            let wild_p = xal_pat_wild_or_p(pat, tenv);
-            if ((marks.len() > 0) && al_truthy(wild_p)) {
-                true
-            } else if ((marks.len() > 0) && al_truthy(xal_pat_hits_marked_wild_p(pat, tenv, marks))) {
+            let r = xal_prescan_top_pat(al_at(sr, 1), tenv, marks);
+            if head(r).is_none() {
                 true
             } else {
-                xal_match_has_unsafe_nested_catchall_p(tail(clauses), tenv, xal_pat_mark_nested_ctors(pat, tenv, marks))
+                xal_match_has_unsafe_nested_catchall_p(tail(clauses), tenv, tail(r))
             }
         }
     }
@@ -10240,6 +10496,147 @@ pub fn xal_match_clauses_bind_sym_p(clauses: Val, sym_2: Val, vmap: Val) -> Val 
     }
 }
 
+/// Repeats pattern `x` `n` times for Maranget wildcard specialization rows.
+pub fn xal_repeat_pat(n: Val, x: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xal_repeat_pat(al_wrap((n - 1)), x, cons(x, acc))
+    }
+}
+
+/// Extracts the first pattern of every matrix row.
+pub fn xal_map_car_pats(rows: Val, acc: Val) -> Val {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        xal_map_car_pats(tail(rows), cons(head(head(rows)), acc))
+    }
+}
+
+/// Finds the first ADT type referenced in a column of patterns.
+pub fn xal_first_adt_in_pats(pats: Val, vmap: Val) -> Val {
+    if pats.is_none() {
+        None
+    } else {
+        let a = xal_pat_adt_type(head(pats), vmap);
+        if (!a.is_none()) {
+            a
+        } else {
+            xal_first_adt_in_pats(tail(pats), vmap)
+        }
+    }
+}
+
+/// Checks whether any row in a pattern matrix has exclusively irrefutable field patterns.
+pub fn xal_any_all_irref_row_p(rows: Val, tenv: Val) -> Val {
+    if rows.is_none() {
+        None
+    } else if al_truthy(xal_pat_list_irrefutable_p(head(rows), tenv)) {
+        true
+    } else {
+        xal_any_all_irref_row_p(tail(rows), tenv)
+    }
+}
+
+/// Specializes a pattern matrix on column-0 ADT constructor `vn` of arity `nf`.
+pub fn xal_spec_rows_ctor(vn: Val, nf: Val, rows: Val, tenv: Val, acc: Val) -> Val {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        let row = head(rows);
+        let p0 = head(row);
+        let rest = tail(row);
+        if ((nf == 0) && al_eq(p0, vn)) {
+            xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(rest, acc))
+        } else if (pairp(p0) && al_eq(head(p0), vn) && (xal_proper_list_len(tail(p0)) == nf)) {
+            xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(tail(p0), rest), acc))
+        } else if al_truthy(xal_pat_irrefutable_p(p0, tenv)) {
+            xal_spec_rows_ctor(vn, nf, tail(rows), tenv, cons(xal_append_fast(xal_repeat_pat(nf, sym("_"), None), rest), acc))
+        } else {
+            xal_spec_rows_ctor(vn, nf, tail(rows), tenv, acc)
+        }
+    }
+}
+
+/// Filters matrix rows to those with an irrefutable column-0 pattern, dropping column 0.
+pub fn xal_filter_irref_col0(rows: Val, tenv: Val, acc: Val) -> Val {
+    if rows.is_none() {
+        reverse(acc)
+    } else {
+        let row = head(rows);
+        if al_truthy(xal_pat_irrefutable_p(head(row), tenv)) {
+            xal_filter_irref_col0(tail(rows), tenv, cons(tail(row), acc))
+        } else {
+            xal_filter_irref_col0(tail(rows), tenv, acc)
+        }
+    }
+}
+
+/// Verifies that every variant of an ADT has an exhaustive specialized pattern matrix.
+pub fn xal_all_variants_rows_cov_p(vlist: Val, rows: Val, tenv: Val, depth: Val) -> Val {
+    if vlist.is_none() {
+        true
+    } else {
+        let v = head(vlist);
+        let vn = al_at(v, 0);
+        let nf = xal_proper_list_len(al_at(v, 1));
+        let srows = xal_spec_rows_ctor(vn, nf, rows, tenv, None);
+        if al_truthy(xal_subpat_rows_exhaustive_p(srows, tenv, al_wrap((depth + 1)))) {
+            xal_all_variants_rows_cov_p(tail(vlist), rows, tenv, depth)
+        } else {
+            None
+        }
+    }
+}
+
+/// Recursively checks whether a multi-column pattern matrix is exhaustive over nested ADTs (depth capped at 12).
+pub fn xal_subpat_rows_exhaustive_p(rows: Val, tenv: Val, depth: Val) -> Val {
+    if ((depth > 12) || rows.is_none()) {
+        None
+    } else if head(rows).is_none() {
+        true
+    } else if al_truthy(xal_any_all_irref_row_p(rows, tenv)) {
+        true
+    } else {
+        let col0 = xal_map_car_pats(rows, None);
+        let dname = xal_first_adt_in_pats(col0, xal_tenv_vmap(tenv));
+        let dmap = xal_tenv_dmap(tenv);
+        if ((!dname.is_none()) && (!dmap.is_none()) && dmap.contains_key(dname)) {
+            xal_all_variants_rows_cov_p(al_at(dmap.get(dname), 1), rows, tenv, depth)
+        } else {
+            xal_subpat_rows_exhaustive_p(xal_filter_irref_col0(rows, tenv, None), tenv, al_wrap((depth + 1)))
+        }
+    }
+}
+
+/// Wraps a list of single-column patterns into 1-column matrix rows for `xal-subpat-rows-exhaustive-p`.
+pub fn xal_pats_to_rows(pats: Val, acc: Val) -> Val {
+    if pats.is_none() {
+        reverse(acc)
+    } else {
+        xal_pats_to_rows(tail(pats), cons(vec![head(pats)], acc))
+    }
+}
+
+/// Returns t iff a list of unguarded patterns exhausts ADT `dname` via nested constructor specialization.
+pub fn xal_adt_pats_exhaustive_p(dname: Val, pats: Val, tenv: Val) -> Val {
+    let dmap = xal_tenv_dmap(tenv);
+    if (!dname.is_none()) {
+        if (!dmap.is_none()) {
+            if dmap.contains_key(dname) {
+                xal_all_variants_rows_cov_p(al_at(dmap.get(dname), 1), xal_pats_to_rows(pats, None), tenv, 0)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
 /// already covers every value of `bk`.
 pub fn xal_typed_match_wrap_acc(acc: Val, scrut_str: Val, bk: Val, syn_ctors: Val, syn_wild: Val, tenv: Val, gexpr: Val) -> Val {
@@ -10317,15 +10714,27 @@ pub fn xal_typed_match_rem_expr(rem0: Val, bk: Val, seen_ung: Val, scrut_str: Va
     } else {
         rem0
     };
-    xal_typed_match_clauses_with(rem_cls, scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, None, HashMap::new(), None, None, HashMap::new(), None)
+    xal_typed_match_clauses_with(rem_cls, scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, None, HashMap::new(), None, None, HashMap::new(), None, None)
 }
 
 /// Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
 /// hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
-pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, ret_k: Val, acc: Val, seen_ctors: Val, seen_ung: Val, cov_wild: Val, syn_ctors: Val, syn_wild: Val) -> Val {
+pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Val, sk: Val, vt: Val, tsigs: Val, tenv: Val, ret_k: Val, acc: Val, seen_ctors: Val, seen_ung: Val, cov_wild: Val, syn_ctors: Val, syn_wild: Val, ung_pats: Val) -> Val {
     let bk = xal_strip_utd(sk);
     if clauses.is_none() {
-        if (ret_k.is_none() || (!(al_truthy(xal_match_cov_complete_p(bk, seen_ctors, cov_wild, tenv))))) {
+        let cov_ok = al_or(
+            xal_match_cov_complete_p(bk, seen_ctors, cov_wild, tenv),
+            || if pairp(bk) {
+                if al_truthy(xaln_tag_p(bk, sym("data"))) {
+                    xal_adt_pats_exhaustive_p(head(tail(bk)), reverse(ung_pats), tenv)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        );
+        if (ret_k.is_none() || (!al_truthy(cov_ok))) {
             cons(None, None)
         } else {
             cons(ret_k, concat("(match ", scrut_str, " with ", xal_join(reverse(acc), " "), ")"))
@@ -10343,19 +10752,26 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
             let hasg = al_at(sr, 2);
             let guard = al_at(sr, 3);
             let body = al_at(sr, 4);
-            let is_or_pat = if pairp(pat) {
+            let top_or = if pairp(pat) {
                 (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
             } else {
                 None
             };
+            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
+            let is_or_pat = (if al_truthy(top_or) { top_or } else { nested_or });
             if (al_truthy(is_or_pat) && hasg.is_none()) {
-                if tail(pat).is_none() {
+                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+                if alts.is_none() {
                     cons(None, None)
                 } else {
-                    xal_typed_match_clauses_with(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(clauses)), scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild)
+                    xal_typed_match_clauses_with(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(clauses)), scrut_str, orig_scrut, sk, vt, tsigs, tenv, ret_k, acc, seen_ctors, seen_ung, cov_wild, syn_ctors, syn_wild, ung_pats)
                 }
             } else if (al_truthy(is_or_pat) && (!hasg.is_none())) {
-                let alts = xal_or_pat_flat_alts(tail(pat), None);
+                let alts = if al_truthy(top_or) {
+                    xal_or_pat_flat_alts(tail(pat), None)
+                } else {
+                    xal_dist_pat_or(pat, 64)
+                };
                 let rem0 = tail(clauses);
                 if (alts.is_none() || rem0.is_none()) {
                     cons(None, None)
@@ -10487,7 +10903,7 @@ pub fn xal_typed_match_clauses_with(clauses: Val, scrut_str: Val, orig_scrut: Va
                             let sc2 = (if cv.is_none() { seen_ctors } else { map_put(seen_ctors, cv, true) });
                             let syc2 = (if cv.is_none() { syn_ctors } else { map_put(syn_ctors, cv, true) });
                             let su2 = (if cv.is_none() { seen_ung } else { cons(cons(cv, item), seen_ung) });
-                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (if al_truthy(cov_wild) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_cov }))
+                            xal_typed_match_clauses_with(tail(clauses), scrut_str, orig_scrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (if al_truthy(cov_wild) { cov_wild } else { is_wild_cov }), syc2, (if al_truthy(syn_wild) { syn_wild } else { is_wild_cov }), cons(pat, ung_pats))
                         }
                     })
                 }
@@ -10520,7 +10936,7 @@ pub fn xal_typed_match(scrut: Val, clauses: Val, vt: Val, tsigs: Val, tenv: Val,
             let cr = if al_truthy(xal_match_has_unsafe_nested_catchall_p(tcls, tenv, HashMap::new())) {
                 cons(None, None)
             } else {
-                xal_typed_match_clauses_with(tcls, sc_id, scrut, head(rs), vt, tsigs, tenv, expected_k, None, HashMap::new(), None, None, HashMap::new(), None)
+                xal_typed_match_clauses_with(tcls, sc_id, scrut, head(rs), vt, tsigs, tenv, expected_k, None, HashMap::new(), None, None, HashMap::new(), None, None)
             };
             if head(cr).is_none() {
                 None
@@ -11225,6 +11641,8 @@ pub fn xal_typed_expr_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, prop_ctx: 
             xal_typed_progn(args, vt, tsigs, tenv, expected_k)
         } else if al_eq(hd, sym("cond")) {
             xal_typed_cond(args, vt, tsigs, tenv, expected_k)
+        } else if (al_eq(hd, sym("case")) && (len_2 >= 2)) {
+            xal_typed_case(head(args), tail(args), vt, tsigs, tenv, expected_k)
         } else if (al_eq(hd, sym("match")) && (len_2 >= 2)) {
             xal_typed_match(head(args), tail(args), vt, tsigs, tenv, expected_k)
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
@@ -11686,6 +12104,48 @@ pub fn xal_contract_let_binds_in(binds: Val, vt: Val, tsigs: Val, tenv: Val, seq
             }
         } else {
             cons(None, None)
+        }
+    }
+}
+
+/// Evaluates a non-empty sequence of pure contract body expressions, returning the final term and discarding prefixes.
+pub fn xal_contract_progn_term(exprs: Val, vt: Val, tsigs: Val, tenv: Val, expected_k: Val) -> Val {
+    if exprs.is_none() {
+        None
+    } else if tail(exprs).is_none() {
+        xal_contract_term(head(exprs), vt, tsigs, tenv, expected_k)
+    } else {
+        let r0 = xal_contract_term(head(exprs), vt, tsigs, tenv, None);
+        if r0.is_none() {
+            None
+        } else {
+            let rr = xal_contract_progn_term(tail(exprs), vt, tsigs, tenv, expected_k);
+            if rr.is_none() {
+                None
+            } else {
+                cons(head(rr), concat("(let _ := ", tail(r0), "; ", tail(rr), ")"))
+            }
+        }
+    }
+}
+
+/// Evaluates a non-empty sequence of pure contract body expressions, returning the final Prop and discarding prefixes.
+pub fn xal_contract_progn_prop(exprs: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
+    if exprs.is_none() {
+        None
+    } else if tail(exprs).is_none() {
+        xal_contract_prop(head(exprs), vt, tsigs, tenv)
+    } else {
+        let r0 = xal_contract_term(head(exprs), vt, tsigs, tenv, None);
+        if r0.is_none() {
+            None
+        } else {
+            let pr = xal_contract_progn_prop(tail(exprs), vt, tsigs, tenv);
+            if pr.is_none() {
+                None
+            } else {
+                concat("(let _ := ", tail(r0), "; ", pr, ")")
+            }
         }
     }
 }
@@ -12199,14 +12659,14 @@ pub fn xal_contract_term_core(expr: Val, vt: Val, tsigs: Val, tenv: Val, expecte
                 None
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
-            (len_2 == 2) &&
+            (len_2 >= 2) &&
             al_truthy(xal_proper_list_p(head(args)))) {
             let seq_p = al_eq(hd, sym("let*"));
             xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), {
                 let pnames = al_at(info, 0);
                 let vstrs = al_at(info, 1);
                 let vt2 = al_at(info, 2);
-                let rbody = xal_contract_term(head(tail(args)), vt2, tsigs, tenv, expected_k);
+                let rbody = xal_contract_progn_term(tail(args), vt2, tsigs, tenv, expected_k);
                 if rbody.is_none() {
                     None
                 } else if (al_truthy(seq_p) || pnames.is_none() || tail(pnames).is_none()) {
@@ -12485,14 +12945,14 @@ pub fn xal_contract_prop(expr: Val, vt: Val, tsigs: Val, tenv: Val) -> Val {
                 }
             }
         } else if ((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
-            (len_2 == 2) &&
+            (len_2 >= 2) &&
             al_truthy(xal_proper_list_p(head(args)))) {
             let seq_p = al_eq(hd, sym("let*"));
             xal_let_ok_nil((info(xal_contract_let_binds(head(args), vt, tsigs, tenv, seq_p, None, None, vt)))(), {
                 let pnames = al_at(info, 0);
                 let vstrs = al_at(info, 1);
                 let vt2 = al_at(info, 2);
-                let pbody = xal_contract_prop(head(tail(args)), vt2, tsigs, tenv);
+                let pbody = xal_contract_progn_prop(tail(args), vt2, tsigs, tenv);
                 if pbody.is_none() {
                     None
                 } else if (al_truthy(seq_p) || pnames.is_none() || tail(pnames).is_none()) {
@@ -13287,11 +13747,18 @@ pub fn xal_expand_match_clauses_chk_work(work: Val, acc: Val) -> Val {
         } else {
             let pat = al_at(sr, 1);
             let hasg = al_at(sr, 2);
-            if (pairp(pat) && al_truthy(xal_proper_list_p(pat)) && al_truthy(xaln_tag_p(pat, sym("or")))) {
-                if tail(pat).is_none() {
+            let top_or = if pairp(pat) {
+                (if al_truthy(xal_proper_list_p(pat)) { xaln_tag_p(pat, sym("or")) } else { None })
+            } else {
+                None
+            };
+            let nested_or = (if (!al_truthy(top_or)) { xal_pat_has_or_p(pat) } else { None });
+            if (al_truthy(top_or) || al_truthy(nested_or)) {
+                let alts = (if al_truthy(top_or) { tail(pat) } else { xal_dist_pat_or(pat, 64) });
+                if alts.is_none() {
                     cons(None, None)
                 } else {
-                    xal_expand_match_clauses_chk_work(xal_match_expand_or_tagged_rev(reverse(tail(pat)), tail(cl), tail(work)), acc)
+                    xal_expand_match_clauses_chk_work(xal_match_expand_or_tagged_rev(reverse(alts), tail(cl), tail(work)), acc)
                 }
             } else {
                 xal_expand_match_clauses_chk_work(tail(work), cons(vec![pat, hasg, from_or], acc))
@@ -13348,8 +13815,8 @@ pub fn xal_pat_adt_type(pat: Val, vmap: Val) -> Val {
     }
 }
 
-/// Walks expanded `match` arms to enforce exhaustiveness for ADTs, booleans, and `:when`-guarded matches.
-pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val, ung_bf: Val, saw_guard: Val, prev_cov: Val, adt_type: Val, mixed_adt: Val, ung_adts: Val, only_bool: Val, tenv: Val) -> Val {
+/// Walks expanded `match` arms to enforce exhaustiveness for ADTs (including nested multi-field ADTs), booleans, and `:when`-guarded matches.
+pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val, ung_bf: Val, saw_guard: Val, prev_cov: Val, adt_type: Val, mixed_adt: Val, ung_adts: Val, ung_pats: Val, only_bool: Val, tenv: Val) -> Val {
     if cls.is_none() {
         let vmap = xal_tenv_vmap(tenv);
         let dmap = xal_tenv_dmap(tenv);
@@ -13357,7 +13824,10 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
             if (!al_truthy(mixed_adt)) {
                 if (!dmap.is_none()) {
                     if dmap.contains_key(adt_type) {
-                        xal_all_variants_covered_p(al_at(dmap.get(adt_type), 1), ung_adts)
+                        al_or(
+                            xal_all_variants_covered_p(al_at(dmap.get(adt_type), 1), ung_adts),
+                            || xal_adt_pats_exhaustive_p(adt_type, reverse(ung_pats), tenv)
+                        )
                     } else {
                         None
                     }
@@ -13411,7 +13881,10 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
                 if (!al_truthy(nmixed)) {
                     if (!dmap.is_none()) {
                         if dmap.contains_key(nadt) {
-                            xal_all_variants_covered_p(al_at(dmap.get(nadt), 1), ung_adts)
+                            al_or(
+                                xal_all_variants_covered_p(al_at(dmap.get(nadt), 1), ung_adts),
+                                || xal_adt_pats_exhaustive_p(nadt, reverse(ung_pats), tenv)
+                            )
                         } else {
                             None
                         }
@@ -13446,7 +13919,7 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
                     } else {
                         None
                     };
-                    xal_match_exhaust_step(tail(cls), has_adt, cov_wild, ung_bt, ung_bf, true, now_prev, nadt, nmixed, ung_adts, nb, tenv)
+                    xal_match_exhaust_step(tail(cls), has_adt, cov_wild, ung_bt, ung_bf, true, now_prev, nadt, nmixed, ung_adts, ung_pats, nb, tenv)
                 }
             } else {
                 let is_wc = if al_truthy(irref) {
@@ -13464,7 +13937,7 @@ pub fn xal_match_exhaust_step(cls: Val, has_adt: Val, cov_wild: Val, ung_bt: Val
                 } else {
                     None
                 };
-                xal_match_exhaust_step(tail(cls), has_adt, (if al_truthy(cov_wild) { cov_wild } else { is_wc }), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, nb, tenv)
+                xal_match_exhaust_step(tail(cls), has_adt, (if al_truthy(cov_wild) { cov_wild } else { is_wc }), nbt, nbf, saw_guard, now_prev, nadt, nmixed, nuadts, cons(pat, ung_pats), nb, tenv)
             }
         }
     }
@@ -13661,7 +14134,7 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
                 if head(er).is_none() {
                     cons(None, "Lean verify error: malformed match clause")
                 } else {
-                    xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, HashMap::new(), true, tenv)))(), {
+                    xal_let_ok((exr(xal_match_exhaust_step(tail(er), xal_match_has_adt_p(cls, vmap), None, None, None, None, None, None, None, HashMap::new(), None, true, tenv)))(), {
                         let stk1 = cons(head(tail(expr)), rem);
                         xal_let_ok((cr(xal_check_match_dups_clauses(cls, vmap, smap, stk1, tenv)))(), xal_check_match_dups_loop(cr, tenv))
                     })
@@ -20037,6 +20510,105 @@ pub fn xal_st_finish_types_audit(lean_bin: Val, tmp_dir: Val, prep: Val, res_map
     }
 }
 
+/// Positive Alien source for the Round-6 Lean 4 regression suite: typed `case` (int/str/multi-key/empty-key/default),
+/// multi-expression `let*` in `ensures`, `cond` bool fallthrough, `Node` ADT variant name, and nested multi-field `(or ...)`.
+pub fn xal_st_r6_pos_src() -> Val {
+    concat("(data (TreeR6 a) (LeafR6 (v a)) (Node (l (TreeR6 a)) (r (TreeR6 a))))\n", "(def tree-leaf-r6 ((t0 (TreeR6 i64))) -> i64\n", "  (ensures (or (= result 0) (= result 1)))\n", "  (match t0 ((LeafR6 _) 1) ((Node _ _) 0)))\n", "(def case-int-r6 ((n i64)) -> i64\n", "  (ensures (and (>= result 0) (<= result 3)))\n", "  (case n (0 0) ((1 2) 1) (() 99) (3 2) (else 3)))\n", "(def case-str-r6 ((s str)) -> i64\n", "  (ensures (and (>= result 0) (<= result 2)))\n", "  (case s (\"a\" 0) ((\"b\" \"c\") 1) (else 2)))\n", "(def cond-bool-r6 ((x i64)) -> bool\n", "  (ensures (or (equal result t) (equal result nil)))\n", "  (cond ((> x 0) t)))\n", "(def letstar-multi-r6 ((x i64)) -> i64\n", "  (requires (and (>= x 0) (<= x 100)))\n", "  (ensures (let* ((a (+ x 1))) a (= result a)))\n", "  (+ x 1))\n", "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n", "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n", "(def wrap-or-r6 ((w WrapR6)) -> i64\n", "  (ensures (and (>= result 0) (<= result 2)))\n", "  (match w\n", "    ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2)\n", "    ((WrR6 (or RedR6 GreenR6) _) 1)\n", "    ((WrR6 BlueR6 _) 0)))\n")
+}
+
+/// Extraction-time negative cases for Round-6 soundness & exhaustiveness checks.
+pub fn xal_st_r6_extract_negs() -> Val {
+    vec![
+        "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))",
+        "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"
+    ]
+}
+
+/// Prepares the Round-6 Lean 4 soundness & regression suite (positive Lean file + extraction-time negatives).
+// !caps: !fs
+pub fn xal_st_prep_r6(lean_bin: Val, tmp_dir: Val, use_pre: Val) -> Val {
+    if lean_bin.is_none() {
+        vec![sym("skip")]
+    } else {
+        let ex_rej = xal_st_all_rejected_p(xal_st_r6_extract_negs());
+        let pres = xal_parse_lisp(xal_st_r6_pos_src());
+        if head(pres).is_none() {
+            vec![sym("done"), None, tail(pres)]
+        } else {
+            let (ok, lean_code, dcnt, _lcnt) = xal_translate_program_opts(tail(pres), "R6AuditTest", use_pre);
+            if ok.is_none() {
+                vec![sym("done"), None, concat("R6 positive suite failed to extract: ", lean_code)]
+            } else {
+                let ppath = concat(tmp_dir, "/r6_audit.lean");
+                let has_specs = if al_truthy(xal_str_contains_p(lean_code, "theorem tree_leaf_r6_spec")) {
+                    if al_truthy(xal_str_contains_p(lean_code, "theorem case_int_r6_spec")) {
+                        if al_truthy(xal_str_contains_p(lean_code, "theorem case_str_r6_spec")) {
+                            if al_truthy(xal_str_contains_p(lean_code, "theorem cond_bool_r6_spec")) {
+                                if al_truthy(xal_str_contains_p(lean_code, "theorem letstar_multi_r6_spec")) {
+                                    xal_str_contains_p(lean_code, "theorem wrap_or_r6_spec")
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let no_sorry_src = (!(al_truthy(xal_str_contains_p(lean_code, "sorry"))));
+                write_file(ppath, lean_code);
+                vec![sym("run"), vec![vec!["r6_audit", ppath]], vec![ppath, dcnt, no_sorry_src, has_specs, ex_rej]]
+            }
+        }
+    }
+}
+
+/// Checks the Round-6 Lean 4 suite: all positive theorems proved with 0 sorry and every extraction negative refused.
+// !caps: (!io !exec)
+pub fn xal_st_finish_r6(lean_bin: Val, tmp_dir: Val, prep: Val, res_map: Val, use_pre: Val) -> Val {
+    let tag = al_at(prep, 0);
+    if al_eq(tag, sym("skip")) {
+        xal_st_skip("r6-soundness-and-regressions-lean4")
+    } else if al_eq(tag, sym("done")) {
+        xal_st_report("r6-soundness-and-regressions-lean4", al_at(prep, 1), al_at(prep, 2))
+    } else {
+        let st = al_at(prep, 2);
+        let ppath = al_at(st, 0);
+        let dcnt = al_at(st, 1);
+        let no_sorry_src = al_at(st, 2);
+        let has_specs = al_at(st, 3);
+        let ex_rej = al_at(st, 4);
+        let rx = xal_st_get_lean_res(lean_bin, tmp_dir, res_map, "r6_audit", ppath, use_pre);
+        let rc = nth(0, rx);
+        let out = nth(1, rx);
+        let err = nth(2, rx);
+        let no_sorry_ax = xal_st_no_sorry_ax_p(out, err);
+        let pass = if (rc == 0) {
+            if al_truthy(no_sorry_src) {
+                (if al_truthy(no_sorry_ax) { (if al_truthy(has_specs) { ex_rej } else { None }) } else { None })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        xal_st_report("r6-soundness-and-regressions-lean4", pass, if al_truthy(pass) {
+            concat("exit=0 sorry=0 defuns=", dcnt.to_string(), " extract_rejected=", xal_proper_list_len(xal_st_r6_extract_negs()).to_string())
+        } else {
+            concat("rc=", rc.to_string(), " has_specs=", (if al_truthy(has_specs) { "t" } else { "nil" }), " extract_rejected=", (if al_truthy(ex_rej) { "t" } else { "nil" }), " err=", err, " out=", out)
+        })
+    }
+}
+
 /// Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 // !caps: (!io !fs !exec)
 pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
@@ -20061,6 +20633,7 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
         let k14 = xal_st_r5_soundness();
         let k15 = xal_st_finish_wave2(lean_bin, tmp_dir, xal_st_prep_wave2(lean_bin, tmp_dir, use_pre), None, use_pre);
         let k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, xal_st_prep_types_audit(lean_bin, tmp_dir, use_pre), None, use_pre);
+        let k17 = xal_st_finish_r6(lean_bin, tmp_dir, xal_st_prep_r6(lean_bin, tmp_dir, use_pre), None, use_pre);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -20075,7 +20648,11 @@ pub fn xal_run_self_test_serial(lean_bin: Val, tmp_dir: Val) -> Val {
                                                     if al_truthy(k11) {
                                                         if al_truthy(k12) {
                                                             if al_truthy(k13) {
-                                                                (if al_truthy(k14) { (if al_truthy(k15) { k16 } else { None }) } else { None })
+                                                                if al_truthy(k14) {
+                                                                    (if al_truthy(k15) { (if al_truthy(k16) { k17 } else { None }) } else { None })
+                                                                } else {
+                                                                    None
+                                                                }
                                                             } else {
                                                                 None
                                                             }
@@ -20142,7 +20719,8 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
         let p13 = xal_st_prep_thread(lean_bin, tmp_dir, true);
         let p15 = xal_st_prep_wave2(lean_bin, tmp_dir, true);
         let p16 = xal_st_prep_types_audit(lean_bin, tmp_dir, true);
-        let all_jobs = xal_st_collect_jobs(vec![p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13], None);
+        let p17 = xal_st_prep_r6(lean_bin, tmp_dir, true);
+        let all_jobs = xal_st_collect_jobs(vec![p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13, p17], None);
         let res_map = xal_st_run_lean_pool(lean_bin, tmp_dir, all_jobs, njobs, wthreads, true);
         let k2 = xal_st_finish_live(lean_bin, tmp_dir, p2, res_map, true);
         let k3 = xal_st_finish_typed(lean_bin, tmp_dir, p3, res_map, true);
@@ -20159,6 +20737,7 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
         let k14 = xal_st_r5_soundness();
         let k15 = xal_st_finish_wave2(lean_bin, tmp_dir, p15, res_map, true);
         let k16 = xal_st_finish_types_audit(lean_bin, tmp_dir, p16, res_map, true);
+        let k17 = xal_st_finish_r6(lean_bin, tmp_dir, p17, res_map, true);
         if al_truthy(xal_st_callgraph_cycles()) {
             if al_truthy(k1) {
                 if al_truthy(k2) {
@@ -20173,7 +20752,11 @@ pub fn xal_run_self_test_parallel(lean_bin: Val, tmp_dir: Val, njobs: Val) -> Va
                                                     if al_truthy(k11) {
                                                         if al_truthy(k12) {
                                                             if al_truthy(k13) {
-                                                                (if al_truthy(k14) { (if al_truthy(k15) { k16 } else { None }) } else { None })
+                                                                if al_truthy(k14) {
+                                                                    (if al_truthy(k15) { (if al_truthy(k16) { k17 } else { None }) } else { None })
+                                                                } else {
+                                                                    None
+                                                                }
                                                             } else {
                                                                 None
                                                             }
@@ -20234,14 +20817,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     print(
         concat("SELF-TEST ", if al_truthy(all_ok) {
             if lean_bin.is_none() {
-                "PASSED WITH 12 SKIPPED CHECKS (lean not found)"
+                "PASSED WITH 13 SKIPPED CHECKS (lean not found)"
             } else {
                 "ALL PASSED"
             }
         } else {
             "FAILED"
         }, " in ", ms, " ms", if lean_bin.is_none() {
-            " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+            " (13 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         } else {
             ""
         })

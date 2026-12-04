@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 288 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 294 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -18417,7 +18417,98 @@ func xaAirRtFnSubsetP(fns any, targetM any) any {
 	}
 }
 
-// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness.
+// True when IR instructions a, b are `(15 r lbl)` (lea-rip) then `(71 360 r)`: lbl becomes the gs:[360] landing pad
+// that rt_sb_longjmp jumps to.
+func xaAirRtM4bPadPairP(a any, b any) any {
+	return (pairp(a) &&
+		pairp(b) &&
+		alEqual(alHead(a), 15) &&
+		alEqual(alHead(b), 71) &&
+		alEqual(nth(1, b), 360) &&
+		alEqual(nth(2, b), nth(1, a)))
+}
+
+// Collects, in order, every rt_sb_longjmp landing-pad label the M4b x86-64 trampoline IR xs publishes in gs:[360].
+func xaAirRtM4bUnwindPads(xs any, acc any) any {
+	if ((xs == nil) || (alTail(xs) == nil)) {
+		return reverse(acc)
+	} else if alTruthy(xaAirRtM4bPadPairP(alHead(xs), alHead(alTail(xs)))) {
+		return xaAirRtM4bUnwindPads(alTail(alTail(xs)), alCons(nth(2, alHead(xs)), acc))
+	} else {
+		return xaAirRtM4bUnwindPads(alTail(xs), acc)
+	}
+}
+
+// Returns the IR instructions after the label `(0 lbl)` in xs, or nil when xs never defines lbl.
+func xaAirRtM4bAfterLabel(xs any, lbl any) any {
+	if (xs == nil) {
+		return nil
+	} else if (pairp(alHead(xs)) && alEqual(alHead(alHead(xs)), 0) && alEqual(nth(1, alHead(xs)), lbl)) {
+		return alTail(xs)
+	} else {
+		return xaAirRtM4bAfterLabel(alTail(xs), lbl)
+	}
+}
+
+// True when the straight-line prefix xs of a landing pad (up to its first label, branch, call, ret or jmp-r) reloads
+// each GC-root callee-saved register rbx/r14/r15 from an rbp frame slot (`(2 reg 5 off)`) and keeps it; flags r3/r14/r15
+// record the reloads seen so far, and a later mov-rr / mov-ri / gs load into that register clears its flag.
+func xaAirRtM4bPadReloadsP(xs any, r3 any, r14 any, r15 any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		stop := (alEqual(op, 0) ||
+			alEqual(op, 5) ||
+			alEqual(op, 7) ||
+			alEqual(op, 9) ||
+			alEqual(op, 21) ||
+			alEqual(op, 60))
+		ld := (alEqual(op, 2) && alEqual(nth(2, ins), 5))
+		wr := (alEqual(op, 1) || alEqual(op, 4) || alEqual(op, 70))
+		dst := func() any { if (alTruthy(ld) || alTruthy(wr)) { return nth(1, ins) }; return -1 }()
+		if alTruthy(stop) {
+			return alAnd(r3, func() any { return alAnd(r14, func() any { return r15 }) })
+		} else {
+			return xaAirRtM4bPadReloadsP(
+				alTail(xs),
+				func() any { if alEqual(dst, 3) { return ld }; return r3 }(),
+				func() any { if alEqual(dst, 14) { return ld }; return r14 }(),
+				func() any { if alEqual(dst, 15) { return ld }; return r15 }(),
+			)
+		}
+	}
+}
+
+// Returns the landing pads in lbls whose straight-line prefix in the trampoline IR ir reaches a call (or any branch)
+// before reloading rbx/r14/r15 from the counted frame. rt_sb_longjmp restores the entry-time TC+376..392 copies,
+// which no GC updates, and rt_gc_entry pushes those registers as roots.
+func xaAirRtM4bStalePads(ir any, lbls any, acc any) any {
+	if (lbls == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirRtM4bStalePads(
+			ir,
+			alTail(lbls),
+			func() any { if alTruthy(xaAirRtM4bPadReloadsP(xaAirRtM4bAfterLabel(ir, alHead(lbls)), nil, nil, nil)) { return acc }; return alCons(alHead(lbls), acc) }(),
+		)
+	}
+}
+
+// True when the string s is an element of the list xs.
+func xaAirRtM4bStrInP(s any, xs any) any {
+	if (xs == nil) {
+		return nil
+	} else if alEqual(alHead(xs), s) {
+		return true
+	} else {
+		return xaAirRtM4bStrInP(s, alTail(xs))
+	}
+}
+
+// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
+// and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
 func xaAirRtM4bSelftest() any {
 	mX64 := xaAirRtFullMod("x86-64")
 	mA64 := xaAirRtFullMod("aarch64")
@@ -18477,10 +18568,23 @@ func xaAirRtM4bSelftest() any {
 			return alCons("shaken-mod parity/verify failed", e2)
 		}
 	}()
-	if (e3 == nil) {
+	trampIr := xaAirM4bTrampolineIr()
+	pads := xaAirRtM4bUnwindPads(trampIr, nil)
+	stale := xaAirRtM4bStalePads(trampIr, pads, nil)
+	e4 := func() any {
+		if (!(alTruthy(xaAirRtM4bStrInP("rt_sb_catch", pads)) &&
+			alTruthy(xaAirRtM4bStrInP("rt_try_catch", pads)))) {
+			return alCons(alCat("m4b unwind landing pads not found: ", alStr(pads)), e3)
+		} else if (stale == nil) {
+			return e3
+		} else {
+			return alCons(alCat("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: ", alStr(stale)), e3)
+		}
+	}()
+	if (e4 == nil) {
 		return []any{true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))}
 	} else {
-		return []any{nil, "xa-air-rt-m4b-selftest", reverse(e3)}
+		return []any{nil, "xa-air-rt-m4b-selftest", reverse(e4)}
 	}
 }
 

@@ -953,7 +953,7 @@
     (print "  --target <x86-64-linux|aarch64-linux>")
     (print "                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     (print "  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
-    (print "  --out-s <path>            Keep GAS .s assembly at <path> (with --backend gas)")
+    (print "  --out-s <path>            Keep GAS .s assembly (requires --backend gas on x86-64 without XAO caching)")
     (print "  --check-contracts         Enable runtime requires/ensures contract checks")
     (print "  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     (print "                            (preserves runtime type/memory safety guards and capability checks)")
@@ -3464,12 +3464,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         t
         (xac-manifest-output-alias-loop text (fx+ end 1) output out-st man-dir)))))
 
-;; Return the effective --out-s path only when GAS assembly will actually be written there.
-(def xac-gas-assembly-destination ((opts xac-Opts)) -> any
+;; Check whether compilation can emit GAS assembly rather than selecting XAO or AArch64.
+(def xac-gas-output-p ((opts xac-Opts)) -> bool
   (and (equal (get opts "backend") "gas")
+       (not (xac-a64-target-p opts))
        (null (get opts "xao-cache"))
-       (not (and (get opts "auto-xao") (get opts "file")))
-       (get opts "out-s")))
+       (null (get opts "auto-xao"))))
 
 ;; Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
 (def xac-build-output-alias-p ((opts xac-Opts) (output any) (compiler str)) -> bool (!exec !fs-ro !try)
@@ -3597,7 +3597,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                (xac-let-ok-with (e (xac-err-opts opts "compile" e 1 t0))
                  ((compiler (xac-resolve-compiler opts self-dir)))
                  (let ((binary (get opts "bin"))
-                       (assembly (xac-gas-assembly-destination opts)))
+                       (assembly (get opts "out-s")))
                    (cond
                      ((or (xac-build-output-alias-p opts binary compiler)
                           (xac-build-output-alias-p opts assembly compiler))
@@ -4688,7 +4688,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (xac-let-ok-with (e (cons 'err e))
                     ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
                     (if (or (xac-module-output-alias-p (get opts "bin") mods)
-                            (xac-module-output-alias-p (xac-gas-assembly-destination opts) mods)
+                            (xac-module-output-alias-p (get opts "out-s") mods)
                             (and (get opts "expand-macros")
                                  (xac-module-output-alias-p (get opts "lean-out") mods)))
                       (cons 'err "output aliases an imported source")
@@ -6437,24 +6437,49 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          nil
          (cat "--fmt cannot be combined with " (xac-flag-for-key opts badk)))))))
 
-;; Check whether another CLI mode or input follows --assemble so assembly can chain into it.
+;; Check for tool modes that bypass AOT compilation, even if a source input is present.
+(def xac-non-compile-mode-p ((opts xac-Opts)) -> bool
+  (or (get opts "reader-self-test")
+      (get opts "verify")
+      (get opts "verify-native")
+      (get opts "compile-daemon")
+      (get opts "daemon-start")
+      (get opts "daemon-stop")
+      (get opts "daemon-status")
+      (get opts "eval-fast")
+      (get opts "setup-git-diff")
+      (get opts "jit-aln")
+      (get opts "lean")
+      (get opts "expand-macros")
+      (get opts "emit-air")
+      (get opts "emit-air-l")
+      (get opts "render")
+      (get opts "fmt")))
+
+;; Check whether assembly can chain into another mode or an AOT compile.
 (def xac-has-action-after-assemble ((opts xac-Opts)) -> bool
-  (or (not (null (get opts "compile-daemon")))
-      (not (null (get opts "daemon-start")))
-      (not (null (get opts "daemon-stop")))
-      (not (null (get opts "daemon-status")))
-      (not (null (get opts "eval-fast")))
-      (not (null (get opts "verify")))
-      (not (null (get opts "verify-native")))
-      (not (null (get opts "setup-git-diff")))
-      (not (null (get opts "jit-aln")))
-      (not (null (get opts "lean")))
-      (not (null (get opts "render")))
-      (not (null (get opts "expand-macros")))
-      (not (null (get opts "emit-air")))
-      (not (null (get opts "emit-air-l")))
-      (not (null (get opts "file")))
-      (not (null (get opts "manifest")))))
+  (or (xac-non-compile-mode-p opts) (get opts "file") (get opts "manifest")))
+
+;; Reject incompatible sources and assembly output before dispatch, stream reads, or other side effects.
+(def xac-source-output-conflict-err ((opts xac-Opts)) -> any
+  (let ((file-p (get opts "file"))
+        (man-p (get opts "manifest"))
+        (out-s (get opts "out-s"))
+        (auto-xao (get opts "auto-xao")))
+    (cond
+      ((and file-p man-p)
+       "--file and --aln-manifest are mutually exclusive")
+      ((and (get opts "jit-aln") (or file-p man-p))
+       "--jit-aln is mutually exclusive with --file and --aln-manifest")
+      ((and auto-xao man-p)
+       "--auto-xao cannot be combined with --aln-manifest (use --file <path>)")
+      ((and auto-xao out-s)
+       "--auto-xao cannot be combined with --out-s")
+      ((and out-s (or (xac-non-compile-mode-p opts)
+                      (not (or file-p man-p))
+                      (not (xac-gas-output-p opts))))
+       "--out-s requires --backend gas on x86-64 without XAO caching (AOT compile only)")
+      (t nil))))
 
 ;; Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
 (def xac-dispatch ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !net !exec !try)
@@ -6752,9 +6777,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                              (xac-err e)))
          ((opts0 (xac-parse-args-loop args (xac-default-opts)))
           (_args (xac-validate-args (get opts0 "args"))))
-         (let ((pre-err
+         (let* ((source-output-err (xac-source-output-conflict-err opts0))
+                (pre-err
                  (cond
                    ((get opts0 "help") nil)
+                   (source-output-err (cons "cli" source-output-err))
                    ((and (get opts0 "native") (null (get opts0 "verify")) (null (get opts0 "verify-native")))
                     (cons "cli" "--native is only valid with --verify (use --verify --native or --verify-native)"))
                    ((or (get opts0 "verify-native") (and (get opts0 "verify") (get opts0 "native")))

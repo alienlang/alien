@@ -1928,10 +1928,13 @@ xa_air_parse_simple_operand(Form) ->
                                     false -> case ((Hd =:= "f") andalso (N =:= 2)) of
                                         true -> xa_air_parse_operand_f(al_nth(1, Form));
                                         false -> case ((Hd =:= "sym") andalso (N =:= 2)) of
-                                            true -> S_1 = xa_air_ident_str(al_nth(1, Form)),
-                                            case (S_1 =:= nil orelse S_1 =:= []) of
-                                                true -> xa_air_err("air-parse: invalid (sym ...) operand");
-                                                false -> xa_air_ok(['imm-sym', S_1])
+                                            true -> V = al_nth(1, Form),
+                                            case is_atom(V) of
+                                                true -> xa_air_ok(['imm-sym', symbol_to_string(V)]);
+                                                false -> case is_list(V) of
+                                                    true -> xa_air_ok(['imm-sym', string:lowercase(V)]);
+                                                    false -> xa_air_err("air-parse: invalid (sym ...) operand")
+                                                end
                                             end;
                                             false -> case ((Hd =:= "str") andalso (N =:= 2) andalso is_list(al_nth(1, Form))) of
                                                 true -> xa_air_ok(['imm-str', al_nth(1, Form)]);
@@ -2273,11 +2276,12 @@ xa_air_parse_sym_arg0(A0) ->
         end
     end.
 
-%% Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
+%% Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
 xa_air_guard_kind_p(K) ->
     (is_list(K) andalso
         (not (K =:= "t")) andalso
         ((K =:= "fix") orelse
+            (K =:= "nil") orelse
             (K =:= "number") orelse
             (K =:= "list") orelse
             (not al_null(xa_air_kind_info(K))))).

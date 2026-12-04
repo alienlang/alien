@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 288 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 294 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -15393,7 +15393,89 @@ pub fn xa_air_rt_fn_subset_p(fns: Val, target_m: Val) -> Val {
     }
 }
 
-/// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, and pre-shaken vs post-shaken soundness.
+/// True when IR instructions a, b are `(15 r lbl)` (lea-rip) then `(71 360 r)`: lbl becomes the gs:[360] landing pad
+/// that rt_sb_longjmp jumps to.
+pub fn xa_air_rt_m4b_pad_pair_p(a: Val, b: Val) -> Val {
+    (
+        pairp(a) &&
+        (
+            pairp(b) &&
+            ((head(a) == 15) && ((head(b) == 71) && ((nth(1, b) == 360) && (nth(2, b) == nth(1, a)))))
+        )
+    )
+}
+
+/// Collects, in order, every rt_sb_longjmp landing-pad label the M4b x86-64 trampoline IR xs publishes in gs:[360].
+pub fn xa_air_rt_m4b_unwind_pads(xs: Val, acc: Val) -> Val {
+    if (xs.is_none() || tail(xs).is_none()) {
+        reverse(acc)
+    } else if al_truthy(xa_air_rt_m4b_pad_pair_p(head(xs), head(tail(xs)))) {
+        xa_air_rt_m4b_unwind_pads(tail(tail(xs)), cons(nth(2, head(xs)), acc))
+    } else {
+        xa_air_rt_m4b_unwind_pads(tail(xs), acc)
+    }
+}
+
+/// Returns the IR instructions after the label `(0 lbl)` in xs, or nil when xs never defines lbl.
+pub fn xa_air_rt_m4b_after_label(xs: Val, lbl: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (pairp(head(xs)) && (head(head(xs)) == 0) && (nth(1, head(xs)) == lbl)) {
+        tail(xs)
+    } else {
+        xa_air_rt_m4b_after_label(tail(xs), lbl)
+    }
+}
+
+/// True when the straight-line prefix xs of a landing pad (up to its first label, branch, call, ret or jmp-r) reloads
+/// each GC-root callee-saved register rbx/r14/r15 from an rbp frame slot (`(2 reg 5 off)`) and keeps it; flags r3/r14/r15
+/// record the reloads seen so far, and a later mov-rr / mov-ri / gs load into that register clears its flag.
+pub fn xa_air_rt_m4b_pad_reloads_p(xs: Val, r3: Val, r14: Val, r15: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else {
+        let ins = head(xs);
+        let op = (if pairp(ins) { head(ins) } else { -1 });
+        let stop = ((op == 0) || ((op == 5) || ((op == 7) || ((op == 9) || ((op == 21) || (op == 60))))));
+        let ld = ((op == 2) && (nth(2, ins) == 5));
+        let wr = ((op == 1) || ((op == 4) || (op == 70)));
+        let dst = (if (al_truthy(ld) || al_truthy(wr)) { nth(1, ins) } else { -1 });
+        if al_truthy(stop) {
+            (if al_truthy(r3) { (if al_truthy(r14) { r15 } else { None }) } else { None })
+        } else {
+            xa_air_rt_m4b_pad_reloads_p(tail(xs), (if (dst == 3) { ld } else { r3 }), (if (dst == 14) { ld } else { r14 }), (if (dst == 15) { ld } else { r15 }))
+        }
+    }
+}
+
+/// Returns the landing pads in lbls whose straight-line prefix in the trampoline IR ir reaches a call (or any branch)
+/// before reloading rbx/r14/r15 from the counted frame. rt_sb_longjmp restores the entry-time TC+376..392 copies,
+/// which no GC updates, and rt_gc_entry pushes those registers as roots.
+pub fn xa_air_rt_m4b_stale_pads(ir: Val, lbls: Val, acc: Val) -> Val {
+    if lbls.is_none() {
+        reverse(acc)
+    } else {
+        xa_air_rt_m4b_stale_pads(ir, tail(lbls), if al_truthy(xa_air_rt_m4b_pad_reloads_p(xa_air_rt_m4b_after_label(ir, head(lbls)), None, None, None)) {
+            acc
+        } else {
+            cons(head(lbls), acc)
+        })
+    }
+}
+
+/// True when the string s is an element of the list xs.
+pub fn xa_air_rt_m4b_str_in_p(s: Val, xs: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (head(xs) == s) {
+        true
+    } else {
+        xa_air_rt_m4b_str_in_p(s, tail(xs))
+    }
+}
+
+/// Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
+/// and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
 pub fn xa_air_rt_m4b_selftest() -> Val {
     let m_x64 = xa_air_rt_full_mod("x86-64");
     let m_a64 = xa_air_rt_full_mod("aarch64");
@@ -15451,10 +15533,15 @@ pub fn xa_air_rt_m4b_selftest() -> Val {
     } else {
         cons("shaken-mod parity/verify failed", e2)
     };
-    if e3.is_none() {
+    let tramp_ir = xa_air_m4b_trampoline_ir();
+    let pads = xa_air_rt_m4b_unwind_pads(tramp_ir, None);
+    let stale = xa_air_rt_m4b_stale_pads(tramp_ir, pads, None);
+    let e4 = (if (!(al_truthy(xa_air_rt_m4b_str_in_p("rt_sb_catch", pads)) &&
+        al_truthy(xa_air_rt_m4b_str_in_p("rt_try_catch", pads)))) { cons(concat("m4b unwind landing pads not found: ", pads.to_string()), e3) } else { (if stale.is_none() { e3 } else { cons(concat("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: ", stale.to_string()), e3) }) });
+    if e4.is_none() {
         vec![true, "xa-air-rt-m4b-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     } else {
-        vec![None, "xa-air-rt-m4b-selftest", reverse(e3)]
+        vec![None, "xa-air-rt-m4b-selftest", reverse(e4)]
     }
 }
 

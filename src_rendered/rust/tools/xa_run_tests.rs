@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 75 effectful]
+// [Alien pure view (rust) | 134 fns, 0 structs | 76 effectful]
 // effects: spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1462,8 +1462,32 @@ pub fn xrt_temp_cmd(repo_root: Val, need_cd: Val, pfx: Val, argv_prefix: Val, en
     }
 }
 
-/// Compile and run examples/remote_jit_tcp.aln on the default ELF backend with a zero-fork CSPRNG cookie.
-// !caps: (!fs-ro !exec)
+/// Run the ELF showcase after delaying the compiler beyond the old fixed startup wait.
+// !caps: (!fs !exec !try)
+pub fn xrt_run_remote_jit_elf(repo_root: Val, need_cd: Val, script_path: Val, bin: Val, work: Val) -> Val {
+    let ck = sh::rand_hex(24);
+    let env = vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)];
+    let sleep_bin = sh::sys_which("sleep");
+    if sleep_bin.is_none() {
+        let r = xrt_exec_in_repo(repo_root, need_cd, env, vec![bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+        vec![
+            al_at(r, 0),
+            concat("[SKIP] delayed remote JIT startup: sleep not found\n", al_at(r, 1)),
+            al_at(r, 2)
+        ]
+    } else {
+        let comp = sh::path_join(work, "remote_jit_delayed_compiler");
+        let wrapper = concat("#!/bin/sh\n", sleep_bin, " 1 || exit $?\nexec build/alien-compiler \"$@\"\n");
+        if al_truthy(sh::write_atomic(comp, wrapper, 448)) {
+            xrt_exec_in_repo(repo_root, need_cd, env, vec![bin, "--call", "demo", "--args", format_sexp(vec![comp])])
+        } else {
+            vec![1, "", "remote_jit_tcp: failed to stage delayed compiler\n"]
+        }
+    }
+}
+
+/// Compile and run the default ELF showcase in the runner's private work directory.
+// !caps: (!fs !exec !try)
 pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: Val) -> Val {
     let bin = sh::path_join(work, "ex_remote_jit");
     let env0 = vec![cons("PATH", script_path)];
@@ -1471,8 +1495,7 @@ pub fn xrt_ex_remote_jit(repo_root: Val, need_cd: Val, script_path: Val, work: V
     if (!(al_at(r1, 0) == 0)) {
         r1
     } else {
-        let ck = sh::rand_hex(24);
-        let r2 = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("ALIEN_NODE_COOKIE", ck)], vec![bin, "--call", "demo", "--args", "(\"build/alien-compiler\")"]);
+        let r2 = xrt_run_remote_jit_elf(repo_root, need_cd, script_path, bin, work);
         vec![
             al_at(r2, 0),
             xrt_combine_output(al_at(r1, 1), al_at(r2, 1)),
@@ -1597,8 +1620,8 @@ pub fn xrt_cmd_job(label: Val, log_save: Val, argv: Val, env_pairs: Val, cwd: Va
     xrt_mk_job(sym("cmd"), label, log_save, vec![argv, env_pairs, cwd, timeout_secs])
 }
 
-/// Execute one tagged job spec without !try (single outer xa-try boundary is owned by the caller/worker).
-// !caps: (!io !fs !exec)
+/// Execute one tagged job; the caller owns the outer error boundary for reporting unhandled failures.
+// !caps: (!io !fs !exec !try)
 pub fn xrt_exec_job(job: Val) -> Val {
     let kind = al_at(job, 0);
     let pay = al_at(job, 3);

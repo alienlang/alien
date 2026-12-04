@@ -430,13 +430,22 @@
           (equal s "xa-write-elf-raw") (equal s "xa-try")
           (equal s "error") (equal s "return-val") (equal s "catch-return")
           (equal s "apply") (equal s "funcall")
-          (xal-str-starts-with-p s "sys-")
+          (equal s "sys-argv") (equal s "sys-stat") (equal s "sys-lstat")
+          (equal s "sys-readlink") (equal s "sys-getcwd") (equal s "sys-mkdir")
+          (equal s "sys-rename") (equal s "sys-unlink") (equal s "sys-time-ns")
+          (equal s "sys-readdir") (equal s "sys-exec")
           (equal s "proc-spawn") (equal s "proc-write")
           (equal s "proc-read-line") (equal s "proc-wait")
-          (xal-str-starts-with-p s "unix-")
-          (xal-str-starts-with-p s "node-")
-          (xal-str-starts-with-p s "xa-jit-")
-          (xal-str-starts-with-p s "f64-vec-")
+          (equal s "unix-listen") (equal s "unix-accept") (equal s "unix-connect")
+          (equal s "unix-read-line") (equal s "unix-read-line-bounded")
+          (equal s "unix-write") (equal s "unix-write-bounded") (equal s "unix-close")
+          (equal s "node-listen") (equal s "node-connect")
+          (equal s "xa-jit-call") (equal s "xa-jit-sandbox")
+          (equal s "xa-jit-sandbox-stats") (equal s "xa-jit-sandbox-isolated")
+          (equal s "f64-vec-make") (equal s "f64-vec-from-list") (equal s "f64-vec-len")
+          (equal s "f64-vec-ref") (equal s "f64-vec-set") (equal s "f64-vec-add")
+          (equal s "f64-vec-mul") (equal s "f64-vec-scale") (equal s "f64-vec-axpy")
+          (equal s "f64-vec-dot") (equal s "f64-vec-sum")
           (equal s "f32-vec-dot")
           (equal s "f32-vec-sum")))))
 
@@ -3994,6 +4003,54 @@
         (cat "(if (" (xal-join conds " && ") ") then " arm " else "
              (xal-emit-or-guard-alts (cdr alts) guard body nf int-vars tenv bvars) ")")))))
 
+;; Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`).
+(def xal-dist-pat-or (pat cap)
+  (cond
+    ((fx<= cap 0) (list pat))
+    ((and (pairp pat) (xal-proper-list-p pat) (eq (car pat) 'or))
+     (xal-dist-pat-or-alts (cdr pat) cap nil))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+          (not (eq (car pat) 'quote)) (not (eq (car pat) '__xa_vec_lit)))
+     (let ((arg-lists (xal-dist-pat-args (cdr pat) cap)))
+       (xal-wrap-ctor-arg-lists (car pat) arg-lists nil)))
+    (t (list pat))))
+
+;; Flattens alternatives of an `(or ...)` pattern during nested-`or` distribution.
+(def xal-dist-pat-or-alts (alts cap acc)
+  (if (or (null alts) (fx<= cap 0))
+    (reverse acc)
+    (let* ((xs (xal-dist-pat-or (car alts) cap))
+           (n (xal-proper-list-len xs)))
+      (xal-dist-pat-or-alts (cdr alts) (fx- cap n) (xal-rev-append xs acc)))))
+
+;; Cartesian-expands constructor argument lists containing nested `(or ...)` patterns up to `cap`.
+(def xal-dist-pat-args (args cap)
+  (if (null args)
+    (list nil)
+    (let ((heads (xal-dist-pat-or (car args) cap))
+          (tails (xal-dist-pat-args (cdr args) cap)))
+      (xal-cart-cons-pats heads tails cap nil))))
+
+;; Prepends each head pattern onto every tail pattern list up to `cap` total rows.
+(def xal-cart-cons-pats (heads tails cap acc)
+  (if (or (null heads) (fx<= cap 0))
+    (reverse acc)
+    (let* ((row (xal-cons-each-tail (car heads) tails cap nil))
+           (n (xal-proper-list-len row)))
+      (xal-cart-cons-pats (cdr heads) tails (fx- cap n) (xal-rev-append row acc)))))
+
+;; Prepends one head pattern onto each tail list up to `cap` entries.
+(def xal-cons-each-tail (h tails cap acc)
+  (if (or (null tails) (fx<= cap 0))
+    (reverse acc)
+    (xal-cons-each-tail h (cdr tails) (fx- cap 1) (cons (cons h (car tails)) acc))))
+
+;; Wraps each distributed constructor argument list back with its constructor head symbol.
+(def xal-wrap-ctor-arg-lists (hd arg-lists acc)
+  (if (null arg-lists)
+    (reverse acc)
+    (xal-wrap-ctor-arg-lists hd (cdr arg-lists) (cons (cons hd (car arg-lists)) acc))))
+
 ;; Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks.
 (def xal-emit-match-clauses (clauses nf int-vars tenv bvars is-adt)
   (if (null clauses)
@@ -4008,20 +4065,23 @@
                (hasg (at sr 2))
                (guard (at sr 3))
                (body0 (at sr 4))
-               (body (if (null body0) (list nil) body0)))
-          (if (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
-            (cond
-              ((null (cdr pat))
-               (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
-              (hasg
-               (cat "(let __xal_ofall := fun (_ : Unit) => "
-                    (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) "; "
-                    (xal-emit-or-guard-alts (xal-or-pat-flat-alts (cdr pat) nil) guard body nf int-vars tenv bvars)
-                    ")"))
-              (t
-               (xal-emit-match-clauses
-                 (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
-                 nf int-vars tenv bvars is-adt)))
+               (body (if (null body0) (list nil) body0))
+               (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
+               (nested-or (and (not top-or) (xal-pat-has-or-p pat))))
+          (if (or top-or nested-or)
+            (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
+              (cond
+                ((null alts)
+                 (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
+                (hasg
+                 (cat "(let __xal_ofall := fun (_ : Unit) => "
+                      (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) "; "
+                      (xal-emit-or-guard-alts (xal-or-pat-flat-alts alts nil) guard body nf int-vars tenv bvars)
+                      ")"))
+                (t
+                 (xal-emit-match-clauses
+                   (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr clauses))
+                   nf int-vars tenv bvars is-adt))))
             (let* ((vmap (xal-tenv-vmap tenv))
                    (smap (xal-tenv-smap tenv))
                    (is-wild (or (eq pat '_) (and (not from-or) (eq pat t) is-adt)))
@@ -6426,7 +6486,12 @@
 ;; Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements.
 (def xal-typed-cond (clauses vt tsigs tenv expected-k)
   (if (null clauses)
-    nil
+    (cond
+      ((and (not (null expected-k)) (xal-list-kind-p expected-k))
+       (cons expected-k (cat "([] : " (xal-kind-lean-type expected-k) ")")))
+      ((eq expected-k 'bool)
+       (cons 'bool "false"))
+      (t nil))
     (let ((cl (car clauses)))
       (if (not (and (pairp cl) (xal-proper-list-p cl)))
         nil
@@ -6462,6 +6527,81 @@
                     (not (null (xal-kind-join (car rb) (car rr)))))
                 (cons (xal-kind-join (car rb) (car rr)) (cat "(if _h : " (cdr rc) " then " (cdr rb) " else " (cdr rr) ")"))
                 nil))))))))
+
+;; Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`).
+(def xal-typed-case-one-key (k svar sk)
+  (cond
+    ((and (eq sk 'int) (numberp k) (xal-safe-const-for-cmp k nil))
+     (cat "(" svar " = " (if (< k 0) (cat "(" (str k) " : Int)") (cat "(" (str k) " : Int)")) ")"))
+    ((and (eq sk 'str) (stringp k))
+     (cat "(" svar " = " (xal-lean-str k) ")"))
+    ((and (eq sk 'bool) (or (null k) (eq k t)))
+     (cat "(" svar " = " (if (null k) "false" "true") ")"))
+    (t nil)))
+
+;; Builds a Lean `∨`-disjunction matching `svar` against every datum in `ks` (or nil on type mismatch).
+(def xal-typed-case-keys-cond (ks svar sk acc)
+  (if (null ks)
+    (let ((xs (reverse acc)))
+      (if (null xs) nil (xal-fold-infix "∨" (cdr xs) (car xs))))
+    (let ((c (xal-typed-case-one-key (car ks) svar sk)))
+      (if (null c)
+        nil
+        (xal-typed-case-keys-cond (cdr ks) svar sk (cons c acc))))))
+
+;; Translates typed `case` clauses sequentially into Lean dependent `if _h : ...` chains with int refinements.
+(def xal-typed-case-clauses (clauses svar sref sk vt tsigs tenv expected-k)
+  (if (null clauses)
+    (cond
+      ((and (not (null expected-k)) (xal-list-kind-p expected-k))
+       (cons expected-k (cat "([] : " (xal-kind-lean-type expected-k) ")")))
+      ((eq expected-k 'bool)
+       (cons 'bool "false"))
+      (t nil))
+    (let* ((cl (car clauses))
+           (keys (car cl))
+           (body (cdr cl)))
+      (cond
+        ((or (eq keys 'else) (eq keys t))
+         (xal-typed-progn body vt tsigs tenv expected-k))
+        ((null keys)
+         (xal-typed-case-clauses (cdr clauses) svar sref sk vt tsigs tenv expected-k))
+        (t
+         (let* ((klist (if (and (pairp keys) (xal-proper-list-p keys)) keys (list keys)))
+                (cstr (xal-typed-case-keys-cond klist svar sk nil)))
+           (if (null cstr)
+             nil
+             (let* ((single-int (and (eq sk 'int) (symbolp sref) (null (cdr klist)) (numberp (car klist))))
+                    (vt-then (if single-int (xal-vt-add-nz-from-pred (list '= sref (car klist)) vt) vt))
+                    (vt-else (if single-int (xal-vt-add-nz-from-pred (list 'not (list '= sref (car klist))) vt) vt))
+                    (rb0 (xal-typed-progn body vt-then tsigs tenv expected-k))
+                    (exp-rest (cond ((not (null expected-k)) expected-k) ((null rb0) nil) (t (car rb0))))
+                    (rr (xal-typed-case-clauses (cdr clauses) svar sref sk vt-else tsigs tenv exp-rest))
+                    (rb (if (and (null rb0) (not (null rr)) (null expected-k))
+                          (xal-typed-progn body vt-then tsigs tenv (car rr))
+                          rb0)))
+               (if (and (not (null rb)) (not (null rr)) (not (null (xal-kind-join (car rb) (car rr)))))
+                 (cons (xal-kind-join (car rb) (car rr)) (cat "(if _h : " cstr " then " (cdr rb) " else " (cdr rr) ")"))
+                 nil)))))))))
+
+;; Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean.
+(def xal-typed-case (scrut clauses vt tsigs tenv expected-k)
+  (if (or (null clauses) (not (xal-valid-case-clauses-p clauses nil)))
+    nil
+    (let ((rs (xal-typed-expr scrut vt tsigs tenv nil nil)))
+      (if (null rs)
+        nil
+        (let ((sk (car rs)))
+          (if (not (or (eq sk 'int) (eq sk 'str) (eq sk 'bool)))
+            nil
+            (let* ((use-let (not (and (symbolp scrut) (has vt scrut))))
+                   (svar (if use-let "__xal_tc" (cdr rs)))
+                   (sref (if use-let nil scrut))
+                   (res (xal-typed-case-clauses clauses svar sref sk vt tsigs tenv expected-k)))
+              (cond
+                ((null res) nil)
+                (use-let (cons (car res) (cat "(let __xal_tc := " (cdr rs) "; " (cdr res) ")")))
+                (t res)))))))))
 
 ;; Checks whether every sub-pattern in a struct/constructor argument list is irrefutable.
 (def xal-pat-list-irrefutable-p (pats tenv)
@@ -6739,68 +6879,68 @@
     ((xal-pat-ctor-refut-p (car ps) tenv) t)
     (t (xal-pats-any-ctor-refut-p (cdr ps) tenv))))
 
-;; Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
-(def xal-pat-mark-nested-ctors (pat tenv marks)
+;; Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives.
+(def xal-prescan-nested-pat (pat tenv marks)
   (let ((vmap (xal-tenv-vmap tenv))
         (smap (xal-tenv-smap tenv)))
-    (cond
-      ((and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
-       (xal-pat-mark-nested-or (cdr pat) tenv marks))
-      ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
-            (or (and (not (null vmap)) (has vmap (car pat))) (and (not (null smap)) (has smap (car pat)))))
-       (xal-pat-mark-nested-args (str (car pat)) (cdr pat) 0 tenv marks))
-      (t marks))))
+    (if (and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+             (or (and (not (null vmap)) (has vmap (car pat))) (and (not (null smap)) (has smap (car pat)))))
+      (xal-prescan-ctor-args (str (car pat)) (cdr pat) 0 tenv marks)
+      (cons t marks))))
 
-;; Fold `xal-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
-(def xal-pat-mark-nested-or (ps tenv marks)
-  (if (not (pairp ps))
-    marks
-    (xal-pat-mark-nested-or (cdr ps) tenv (xal-pat-mark-nested-ctors (car ps) tenv marks))))
-
-;; Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
-(def xal-pat-mark-nested-args (cname args idx tenv marks)
-  (if (not (pairp args))
-    marks
-    (let ((a (car args)))
-      (->>
-        (if (xal-pat-ctor-refut-p a tenv)
-          (put marks (cat cname (cat ":" (str idx))) t)
-          marks)
-        (xal-pat-mark-nested-ctors a tenv)
-        (xal-pat-mark-nested-args cname (cdr args) (fx+ idx 1) tenv)))))
-
-;; Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
-(def xal-pat-hits-marked-wild-p (pat tenv marks)
-  (let ((vmap (xal-tenv-vmap tenv))
-        (smap (xal-tenv-smap tenv)))
-    (cond
-      ((and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
-       (xal-pats-any-marked-wild-p (cdr pat) tenv marks))
-      ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
-            (or (and (not (null vmap)) (has vmap (car pat))) (and (not (null smap)) (has smap (car pat)))))
-       (xal-pat-args-marked-wild-p (str (car pat)) (cdr pat) 0 tenv marks))
-      (t nil))))
-
-;; True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
-(def xal-pats-any-marked-wild-p (ps tenv marks)
+;; Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
+(def xal-prescan-ctor-arg (k a tenv marks)
   (cond
-    ((not (pairp ps)) nil)
-    ((xal-pat-hits-marked-wild-p (car ps) tenv marks) t)
-    (t (xal-pats-any-marked-wild-p (cdr ps) tenv marks))))
+    ((and (pairp a) (xal-proper-list-p a) (xaln-tag-p a 'or))
+     (xal-prescan-arg-or k (cdr a) tenv marks))
+    ((and (has marks k) (xal-pat-wild-or-p a tenv))
+     (cons nil t))
+    (t
+     (let ((r (xal-prescan-nested-pat a tenv marks)))
+       (if (null (car r))
+         r
+         (cons t (if (xal-pat-ctor-refut-p a tenv) (put (cdr r) k t) (cdr r))))))))
 
-;; Walk constructor sub-patterns `args`, returning t if position `idx` is marked and wild-like (or recursively inside).
-(def xal-pat-args-marked-wild-p (cname args idx tenv marks)
+;; Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative.
+(def xal-prescan-arg-or (k alts tenv marks)
+  (if (not (pairp alts))
+    (cons t marks)
+    (let ((r (xal-prescan-ctor-arg k (car alts) tenv marks)))
+      (if (null (car r))
+        r
+        (xal-prescan-arg-or k (cdr alts) tenv (cdr r))))))
+
+;; Walk constructor sub-patterns `args` left-to-right, rejecting marked catch-alls and updating `marks`.
+(def xal-prescan-ctor-args (cname args idx tenv marks)
   (if (not (pairp args))
-    nil
-    (let ((a (car args))
-          (k (cat cname (cat ":" (str idx)))))
-      (cond
-        ((and (has marks k) (xal-pat-wild-or-p a tenv)) t)
-        ((xal-pat-hits-marked-wild-p a tenv marks) t)
-        (t (xal-pat-args-marked-wild-p cname (cdr args) (fx+ idx 1) tenv marks))))))
+    (cons t marks)
+    (let* ((k (cat cname (cat ":" (str idx))))
+           (r (xal-prescan-ctor-arg k (car args) tenv marks)))
+      (if (null (car r))
+        r
+        (xal-prescan-ctor-args cname (cdr args) (fx+ idx 1) tenv (cdr r))))))
 
-;; Return t iff a match clause list has a catch-all arm (outer or nested) after a refutable nested ADT/struct pattern
-;; over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean's inductive model.
+;; Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
+(def xal-prescan-top-pat (pat tenv marks)
+  (cond
+    ((and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
+     (xal-prescan-top-or (cdr pat) tenv marks))
+    ((and (fx> (map-len marks) 0) (xal-pat-wild-or-p pat tenv))
+     (cons nil t))
+    (t
+     (xal-prescan-nested-pat pat tenv marks))))
+
+;; Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed.
+(def xal-prescan-top-or (alts tenv marks)
+  (if (not (pairp alts))
+    (cons t marks)
+    (let ((r (xal-prescan-top-pat (car alts) tenv marks)))
+      (if (null (car r))
+        r
+        (xal-prescan-top-or (cdr alts) tenv (cdr r))))))
+
+;; Return t iff a match clause list has a catch-all arm (outer, nested, or later inside an `(or ...)`) after a refutable
+;; nested ADT/struct pattern over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean.
 (def xal-match-has-unsafe-nested-catchall-p (clauses tenv marks)
   (if (null clauses)
     nil
@@ -6809,12 +6949,10 @@
            (sr (xal-split-match-clause cl)))
       (if (or (null (at sr 0)) (null (at sr 4)))
         nil
-        (let* ((pat (at sr 1))
-               (wild-p (xal-pat-wild-or-p pat tenv)))
-          (cond
-            ((and (fx> (map-len marks) 0) wild-p) t)
-            ((and (fx> (map-len marks) 0) (xal-pat-hits-marked-wild-p pat tenv marks)) t)
-            (t (xal-match-has-unsafe-nested-catchall-p (cdr clauses) tenv (xal-pat-mark-nested-ctors pat tenv marks)))))))))
+        (let ((r (xal-prescan-top-pat (at sr 1) tenv marks)))
+          (if (null (car r))
+            t
+            (xal-match-has-unsafe-nested-catchall-p (cdr clauses) tenv (cdr r))))))))
 
 ;; Resolve each constructor field type list under `tp-env` for eta-retyping compatibility checks.
 (def xal-eta-field-kinds (ftypes tp-env tenv acc)
@@ -6928,6 +7066,89 @@
         t
         (xal-match-clauses-bind-sym-p (cdr clauses) sym vmap)))))
 
+;; Repeats pattern `x` `n` times for Maranget wildcard specialization rows.
+(def xal-repeat-pat (n x acc)
+  (if (fx<= n 0) acc (xal-repeat-pat (fx- n 1) x (cons x acc))))
+
+;; Extracts the first pattern of every matrix row.
+(def xal-map-car-pats (rows acc)
+  (if (null rows) (reverse acc) (xal-map-car-pats (cdr rows) (cons (car (car rows)) acc))))
+
+;; Finds the first ADT type referenced in a column of patterns.
+(def xal-first-adt-in-pats (pats vmap)
+  (if (null pats)
+    nil
+    (let ((a (xal-pat-adt-type (car pats) vmap)))
+      (if (not (null a)) a (xal-first-adt-in-pats (cdr pats) vmap)))))
+
+;; Checks whether any row in a pattern matrix has exclusively irrefutable field patterns.
+(def xal-any-all-irref-row-p (rows tenv)
+  (cond
+    ((null rows) nil)
+    ((xal-pat-list-irrefutable-p (car rows) tenv) t)
+    (t (xal-any-all-irref-row-p (cdr rows) tenv))))
+
+;; Specializes a pattern matrix on column-0 ADT constructor `vn` of arity `nf`.
+(def xal-spec-rows-ctor (vn nf rows tenv acc)
+  (if (null rows)
+    (reverse acc)
+    (let* ((row (car rows))
+           (p0 (car row))
+           (rest (cdr row)))
+      (cond
+        ((and (fx= nf 0) (eq p0 vn))
+         (xal-spec-rows-ctor vn nf (cdr rows) tenv (cons rest acc)))
+        ((and (pairp p0) (eq (car p0) vn) (fx= (xal-proper-list-len (cdr p0)) nf))
+         (xal-spec-rows-ctor vn nf (cdr rows) tenv (cons (xal-append-fast (cdr p0) rest) acc)))
+        ((xal-pat-irrefutable-p p0 tenv)
+         (xal-spec-rows-ctor vn nf (cdr rows) tenv (cons (xal-append-fast (xal-repeat-pat nf '_ nil) rest) acc)))
+        (t (xal-spec-rows-ctor vn nf (cdr rows) tenv acc))))))
+
+;; Filters matrix rows to those with an irrefutable column-0 pattern, dropping column 0.
+(def xal-filter-irref-col0 (rows tenv acc)
+  (if (null rows)
+    (reverse acc)
+    (let ((row (car rows)))
+      (if (xal-pat-irrefutable-p (car row) tenv)
+        (xal-filter-irref-col0 (cdr rows) tenv (cons (cdr row) acc))
+        (xal-filter-irref-col0 (cdr rows) tenv acc)))))
+
+;; Verifies that every variant of an ADT has an exhaustive specialized pattern matrix.
+(def xal-all-variants-rows-cov-p (vlist rows tenv depth)
+  (if (null vlist)
+    t
+    (let* ((v (car vlist))
+           (vn (at v 0))
+           (nf (xal-proper-list-len (at v 1)))
+           (srows (xal-spec-rows-ctor vn nf rows tenv nil)))
+      (if (xal-subpat-rows-exhaustive-p srows tenv (fx+ depth 1))
+        (xal-all-variants-rows-cov-p (cdr vlist) rows tenv depth)
+        nil))))
+
+;; Recursively checks whether a multi-column pattern matrix is exhaustive over nested ADTs (depth capped at 12).
+(def xal-subpat-rows-exhaustive-p (rows tenv depth)
+  (cond
+    ((or (fx> depth 12) (null rows)) nil)
+    ((null (car rows)) t)
+    ((xal-any-all-irref-row-p rows tenv) t)
+    (t
+     (let* ((col0 (xal-map-car-pats rows nil))
+            (dname (xal-first-adt-in-pats col0 (xal-tenv-vmap tenv)))
+            (dmap (xal-tenv-dmap tenv)))
+       (if (and (not (null dname)) (not (null dmap)) (has dmap dname))
+         (xal-all-variants-rows-cov-p (at (get dmap dname) 1) rows tenv depth)
+         (xal-subpat-rows-exhaustive-p (xal-filter-irref-col0 rows tenv nil) tenv (fx+ depth 1)))))))
+
+;; Wraps a list of single-column patterns into 1-column matrix rows for `xal-subpat-rows-exhaustive-p`.
+(def xal-pats-to-rows (pats acc)
+  (if (null pats) (reverse acc) (xal-pats-to-rows (cdr pats) (cons (list (car pats)) acc))))
+
+;; Returns t iff a list of unguarded patterns exhausts ADT `dname` via nested constructor specialization.
+(def xal-adt-pats-exhaustive-p (dname pats tenv)
+  (let ((dmap (xal-tenv-dmap tenv)))
+    (and (not (null dname)) (not (null dmap)) (has dmap dname)
+         (xal-all-variants-rows-cov-p (at (get dmap dname) 1) (xal-pats-to-rows pats nil) tenv 0))))
+
 ;; Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
 ;; already covers every value of `bk`.
 (def xal-typed-match-wrap-acc (acc scrut-str bk syn-ctors syn-wild tenv gexpr)
@@ -6987,16 +7208,19 @@
                    (let ((rct (xal-clauses-collect-top-ctors rem0 tenv (map))))
                      (xal-append-fast (xal-filter-missing-unguarded (reverse seen-ung) rct nil) rem0))
                    rem0)))
-    (xal-typed-match-clauses-with rem-cls scrut-str orig-scrut sk vt tsigs tenv rk nil (map) nil nil (map) nil)))
+    (xal-typed-match-clauses-with rem-cls scrut-str orig-scrut sk vt tsigs tenv rk nil (map) nil nil (map) nil nil)))
 
 ;; Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
 ;; hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
-(def xal-typed-match-clauses-with (clauses scrut-str orig-scrut sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild)
+(def xal-typed-match-clauses-with (clauses scrut-str orig-scrut sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild ung-pats)
   (let ((bk (xal-strip-utd sk)))
     (if (null clauses)
-      (if (or (null ret-k) (not (xal-match-cov-complete-p bk seen-ctors cov-wild tenv)))
-        (cons nil nil)
-        (cons ret-k (cat "(match " scrut-str " with " (xal-join (reverse acc) " ") ")")))
+      (let ((cov-ok (or (xal-match-cov-complete-p bk seen-ctors cov-wild tenv)
+                        (and (pairp bk) (xaln-tag-p bk 'data)
+                             (xal-adt-pats-exhaustive-p (cadr bk) (reverse ung-pats) tenv)))))
+        (if (or (null ret-k) (not cov-ok))
+          (cons nil nil)
+          (cons ret-k (cat "(match " scrut-str " with " (xal-join (reverse acc) " ") ")"))))
       (let* ((item (car clauses))
              (cl (if (vecp item) (at item 0) item))
              (from-or (if (vecp item) (at item 1) nil))
@@ -7008,16 +7232,19 @@
                  (hasg (at sr 2))
                  (guard (at sr 3))
                  (body (at sr 4))
-                 (is-or-pat (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))))
+                 (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
+                 (nested-or (and (not top-or) (xal-pat-has-or-p pat)))
+                 (is-or-pat (or top-or nested-or)))
             (cond
               ((and is-or-pat (null hasg))
-               (if (null (cdr pat))
-                 (cons nil nil)
-                 (xal-typed-match-clauses-with
-                   (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr clauses))
-                   scrut-str orig-scrut sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild)))
+               (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
+                 (if (null alts)
+                   (cons nil nil)
+                   (xal-typed-match-clauses-with
+                     (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr clauses))
+                     scrut-str orig-scrut sk vt tsigs tenv ret-k acc seen-ctors seen-ung cov-wild syn-ctors syn-wild ung-pats))))
               ((and is-or-pat (not (null hasg)))
-               (let* ((alts (xal-or-pat-flat-alts (cdr pat) nil))
+               (let* ((alts (if top-or (xal-or-pat-flat-alts (cdr pat) nil) (xal-dist-pat-or pat 64)))
                       (rem0 (cdr clauses)))
                  (if (or (null alts) (null rem0))
                    (cons nil nil)
@@ -7130,7 +7357,7 @@
                                 (su2 (if (null cv) seen-ung (cons (cons cv item) seen-ung))))
                            (xal-typed-match-clauses-with (cdr clauses) scrut-str orig-scrut sk vt tsigs tenv rk
                              (cons arm acc) sc2 su2 (or cov-wild is-wild-cov)
-                             syc2 (or syn-wild is-wild-cov))))))))))))))))
+                             syc2 (or syn-wild is-wild-cov) (cons pat ung-pats))))))))))))))))
 
 ;; Translates a typed `match` expression into Lean `match`, binding non-symbol or shadowed guarded scrutinees in `__xal_tm`.
 (def xal-typed-match (scrut clauses vt tsigs tenv expected-k)
@@ -7147,7 +7374,7 @@
                (sc-id (if use-let "__xal_tm" sstr))
                (cr (if (xal-match-has-unsafe-nested-catchall-p tcls tenv (map))
                      (cons nil nil)
-                     (xal-typed-match-clauses-with tcls sc-id scrut (car rs) vt tsigs tenv expected-k nil (map) nil nil (map) nil))))
+                     (xal-typed-match-clauses-with tcls sc-id scrut (car rs) vt tsigs tenv expected-k nil (map) nil nil (map) nil nil))))
           (cond
             ((null (car cr)) nil)
             (use-let
@@ -7716,6 +7943,8 @@
           (xal-typed-progn args vt tsigs tenv expected-k))
          ((eq hd 'cond)
           (xal-typed-cond args vt tsigs tenv expected-k))
+         ((and (eq hd 'case) (fx>= len 2))
+          (xal-typed-case (car args) (cdr args) vt tsigs tenv expected-k))
          ((and (eq hd 'match) (fx>= len 2))
           (xal-typed-match (car args) (cdr args) vt tsigs tenv expected-k))
          ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))
@@ -8024,6 +8253,36 @@
                     (cons (cdr r) vstrs)
                     vt2))))))
         (cons nil nil)))))
+
+;; Evaluates a non-empty sequence of pure contract body expressions, returning the final term and discarding prefixes.
+(def xal-contract-progn-term (exprs vt tsigs tenv expected-k)
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs))
+     (xal-contract-term (car exprs) vt tsigs tenv expected-k))
+    (t
+     (let ((r0 (xal-contract-term (car exprs) vt tsigs tenv nil)))
+       (if (null r0)
+         nil
+         (let ((rr (xal-contract-progn-term (cdr exprs) vt tsigs tenv expected-k)))
+           (if (null rr)
+             nil
+             (cons (car rr) (cat "(let _ := " (cdr r0) "; " (cdr rr) ")")))))))))
+
+;; Evaluates a non-empty sequence of pure contract body expressions, returning the final Prop and discarding prefixes.
+(def xal-contract-progn-prop (exprs vt tsigs tenv)
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs))
+     (xal-contract-prop (car exprs) vt tsigs tenv))
+    (t
+     (let ((r0 (xal-contract-term (car exprs) vt tsigs tenv nil)))
+       (if (null r0)
+         nil
+         (let ((pr (xal-contract-progn-prop (cdr exprs) vt tsigs tenv)))
+           (if (null pr)
+             nil
+             (cat "(let _ := " (cdr r0) "; " pr ")"))))))))
 
 ;; Wrapper around `xal-contract-let-binds-in` collecting the bound-variable set for parallel `let` blocks.
 (def xal-contract-let-binds (binds vt tsigs tenv seq-p pnames vstrs vt-cur)
@@ -8456,13 +8715,13 @@
                      (not (null (xal-kind-join (car rt) (car rf)))))
               (cons (xal-kind-join (car rt) (car rf)) (cat "(if _h : " pc " then " (cdr rt) " else " (cdr rf) ")"))
               nil)))
-         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx= len 2) (xal-proper-list-p (car args)))
+         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))
           (let ((seq-p (eq hd 'let*)))
             (xal-let-ok-nil ((info (xal-contract-let-binds (car args) vt tsigs tenv seq-p nil nil vt)))
               (let* ((pnames (at info 0))
                      (vstrs (at info 1))
                      (vt2 (at info 2))
-                     (rbody (xal-contract-term (cadr args) vt2 tsigs tenv expected-k)))
+                     (rbody (xal-contract-progn-term (cdr args) vt2 tsigs tenv expected-k)))
                 (cond
                   ((null rbody) nil)
                   ((or seq-p (null pnames) (null (cdr pnames)))
@@ -8670,13 +8929,13 @@
                        (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (cdr r1))))
                   (cat s0 " " cop " " s1))
                 nil))))
-         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx= len 2) (xal-proper-list-p (car args)))
+         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))
           (let ((seq-p (eq hd 'let*)))
             (xal-let-ok-nil ((info (xal-contract-let-binds (car args) vt tsigs tenv seq-p nil nil vt)))
               (let* ((pnames (at info 0))
                      (vstrs (at info 1))
                      (vt2 (at info 2))
-                     (pbody (xal-contract-prop (cadr args) vt2 tsigs tenv)))
+                     (pbody (xal-contract-progn-prop (cdr args) vt2 tsigs tenv)))
                 (cond
                   ((null pbody) nil)
                   ((or seq-p (null pnames) (null (cdr pnames)))
@@ -9272,14 +9531,17 @@
            (sr (xal-split-match-clause cl)))
       (if (null (at sr 0))
         (cons nil nil)
-        (let ((pat (at sr 1))
-              (hasg (at sr 2)))
-          (if (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or))
-            (if (null (cdr pat))
-              (cons nil nil)
-              (xal-expand-match-clauses-chk-work
-                (xal-match-expand-or-tagged-rev (reverse (cdr pat)) (cdr cl) (cdr work))
-                acc))
+        (let* ((pat (at sr 1))
+               (hasg (at sr 2))
+               (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
+               (nested-or (and (not top-or) (xal-pat-has-or-p pat))))
+          (if (or top-or nested-or)
+            (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
+              (if (null alts)
+                (cons nil nil)
+                (xal-expand-match-clauses-chk-work
+                  (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr work))
+                  acc)))
             (xal-expand-match-clauses-chk-work (cdr work) (cons (vec pat hasg from-or) acc))))))))
 
 ;; Tags and expands raw `match` clauses before running the static exhaustiveness check.
@@ -9306,13 +9568,14 @@
      (at (get vmap (car pat)) 0))
     (t nil)))
 
-;; Walks expanded `match` arms to enforce exhaustiveness for ADTs, booleans, and `:when`-guarded matches.
-(def xal-match-exhaust-step (cls has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-type mixed-adt ung-adts only-bool tenv)
+;; Walks expanded `match` arms to enforce exhaustiveness for ADTs (including nested multi-field ADTs), booleans, and `:when`-guarded matches.
+(def xal-match-exhaust-step (cls has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-type mixed-adt ung-adts ung-pats only-bool tenv)
   (if (null cls)
     (let* ((vmap (xal-tenv-vmap tenv))
            (dmap (xal-tenv-dmap tenv))
            (adt-cov (and (not (null adt-type)) (not mixed-adt) (not (null dmap)) (has dmap adt-type)
-                         (xal-all-variants-covered-p (at (get dmap adt-type) 1) ung-adts)))
+                         (or (xal-all-variants-covered-p (at (get dmap adt-type) 1) ung-adts)
+                             (xal-adt-pats-exhaustive-p adt-type (reverse ung-pats) tenv))))
            (bool-cov (and only-bool ung-bt ung-bf)))
       (cond
         (saw-guard
@@ -9339,13 +9602,14 @@
                (nadt (if (null adt-type) atp adt-type))
                (nmixed (or mixed-adt (and (not (null adt-type)) (not (null atp)) (not (eq adt-type atp)))))
                (adt-done (and (not (null nadt)) (not nmixed) (not (null dmap)) (has dmap nadt)
-                              (xal-all-variants-covered-p (at (get dmap nadt) 1) ung-adts)))
+                              (or (xal-all-variants-covered-p (at (get dmap nadt) 1) ung-adts)
+                                  (xal-adt-pats-exhaustive-p nadt (reverse ung-pats) tenv))))
                (now-prev (or prev-cov cov-wild adt-done (and only-bool ung-bt ung-bf))))
           (if hasg
             (if (and is-last (not now-prev))
               (cons nil "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
               (let ((nb (and only-bool (or irref (xal-pat-bool-lit-p pat)))))
-                (xal-match-exhaust-step (cdr cls) has-adt cov-wild ung-bt ung-bf t now-prev nadt nmixed ung-adts nb tenv)))
+                (xal-match-exhaust-step (cdr cls) has-adt cov-wild ung-bt ung-bf t now-prev nadt nmixed ung-adts ung-pats nb tenv)))
             (let* ((is-wc (or irref (and has-adt (not from-or) (eq pat t))))
                    (bl (xal-pat-bool-lit pat))
                    (nbt (or ung-bt (eq bl 'bool_true)))
@@ -9354,7 +9618,7 @@
                    (nuadts (if (null cv) ung-adts (put ung-adts cv t)))
                    (nb (and only-bool (or is-wc (not (null bl))))))
               (xal-match-exhaust-step (cdr cls) has-adt (or cov-wild is-wc)
-                nbt nbf saw-guard now-prev nadt nmixed nuadts nb tenv))))))))
+                nbt nbf saw-guard now-prev nadt nmixed nuadts (cons pat ung-pats) nb tenv))))))))
 
 ;; Proves two patterns can never match the same value (different constructors, literals or vector arities at some
 ;; common position); nil means they may overlap.
@@ -9473,7 +9737,7 @@
                  (cons nil "Lean verify error: malformed match clause")
                  (xal-let-ok ((exr (xal-match-exhaust-step
                                      (cdr er) (xal-match-has-adt-p cls vmap)
-                                     nil nil nil nil nil nil nil (map) t tenv)))
+                                     nil nil nil nil nil nil nil (map) nil t tenv)))
                    (let ((stk1 (cons (cadr expr) rem)))
                      (xal-let-ok ((cr (xal-check-match-dups-clauses cls vmap smap stk1 tenv)))
                        (xal-check-match-dups-loop cr tenv)))))))
@@ -14611,6 +14875,97 @@
              (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
                   " kernel_refuted=" (if kern-ok "t" "nil") " err=" err " out=" out))))))))
 
+;; Positive Alien source for the Round-6 Lean 4 regression suite: typed `case` (int/str/multi-key/empty-key/default),
+;; multi-expression `let*` in `ensures`, `cond` bool fallthrough, `Node` ADT variant name, and nested multi-field `(or ...)`.
+(def xal-st-r6-pos-src ()
+  (cat
+    "(data (TreeR6 a) (LeafR6 (v a)) (Node (l (TreeR6 a)) (r (TreeR6 a))))\n"
+    "(def tree-leaf-r6 ((t0 (TreeR6 i64))) -> i64\n"
+    "  (ensures (or (= result 0) (= result 1)))\n"
+    "  (match t0 ((LeafR6 _) 1) ((Node _ _) 0)))\n"
+    "(def case-int-r6 ((n i64)) -> i64\n"
+    "  (ensures (and (>= result 0) (<= result 3)))\n"
+    "  (case n (0 0) ((1 2) 1) (() 99) (3 2) (else 3)))\n"
+    "(def case-str-r6 ((s str)) -> i64\n"
+    "  (ensures (and (>= result 0) (<= result 2)))\n"
+    "  (case s (\"a\" 0) ((\"b\" \"c\") 1) (else 2)))\n"
+    "(def cond-bool-r6 ((x i64)) -> bool\n"
+    "  (ensures (or (equal result t) (equal result nil)))\n"
+    "  (cond ((> x 0) t)))\n"
+    "(def letstar-multi-r6 ((x i64)) -> i64\n"
+    "  (requires (and (>= x 0) (<= x 100)))\n"
+    "  (ensures (let* ((a (+ x 1))) a (= result a)))\n"
+    "  (+ x 1))\n"
+    "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n"
+    "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n"
+    "(def wrap-or-r6 ((w WrapR6)) -> i64\n"
+    "  (ensures (and (>= result 0) (<= result 2)))\n"
+    "  (match w\n"
+    "    ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2)\n"
+    "    ((WrR6 (or RedR6 GreenR6) _) 1)\n"
+    "    ((WrR6 BlueR6 _) 0)))\n"))
+
+;; Extraction-time negative cases for Round-6 soundness & exhaustiveness checks.
+(def xal-st-r6-extract-negs ()
+  (list
+    ;; R6-LEAN-1: intra-clause `(or ...)` V-05 bypasses must be rejected at extraction time!
+    "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))"
+    "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))"
+    "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))"
+    "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))"
+    ;; Non-exhaustive nested multi-field ADT match must still be rejected
+    "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"))
+
+;; Prepares the Round-6 Lean 4 soundness & regression suite (positive Lean file + extraction-time negatives).
+(def xal-st-prep-r6 (lean-bin tmp-dir use-pre) !fs
+  (if (null lean-bin)
+    (vec 'skip)
+    (let* ((ex-rej (xal-st-all-rejected-p (xal-st-r6-extract-negs)))
+           (pres (xal-parse-lisp (xal-st-r6-pos-src))))
+      (if (null (car pres))
+        (vec 'done nil (cdr pres))
+        (bind (ok lean-code dcnt _lcnt) (xal-translate-program-opts (cdr pres) "R6AuditTest" use-pre)
+          (if (null ok)
+            (vec 'done nil (cat "R6 positive suite failed to extract: " lean-code))
+            (let* ((ppath (cat tmp-dir "/r6_audit.lean"))
+                   (has-specs (and (xal-str-contains-p lean-code "theorem tree_leaf_r6_spec")
+                                   (xal-str-contains-p lean-code "theorem case_int_r6_spec")
+                                   (xal-str-contains-p lean-code "theorem case_str_r6_spec")
+                                   (xal-str-contains-p lean-code "theorem cond_bool_r6_spec")
+                                   (xal-str-contains-p lean-code "theorem letstar_multi_r6_spec")
+                                   (xal-str-contains-p lean-code "theorem wrap_or_r6_spec")))
+                   (no-sorry-src (not (xal-str-contains-p lean-code "sorry"))))
+              (progn
+                (write-file ppath lean-code)
+                (vec 'run (list (list "r6_audit" ppath))
+                     (vec ppath dcnt no-sorry-src has-specs ex-rej))))))))))
+
+;; Checks the Round-6 Lean 4 suite: all positive theorems proved with 0 sorry and every extraction negative refused.
+(def xal-st-finish-r6 (lean-bin tmp-dir prep res-map use-pre) (!io !exec)
+  (let ((tag (at prep 0)))
+    (cond
+      ((eq tag 'skip) (xal-st-skip "r6-soundness-and-regressions-lean4"))
+      ((eq tag 'done) (xal-st-report "r6-soundness-and-regressions-lean4" (at prep 1) (at prep 2)))
+      (t
+       (let* ((st (at prep 2))
+              (ppath (at st 0))
+              (dcnt (at st 1))
+              (no-sorry-src (at st 2))
+              (has-specs (at st 3))
+              (ex-rej (at st 4))
+              (rx (xal-st-get-lean-res lean-bin tmp-dir res-map "r6_audit" ppath use-pre))
+              (rc (nth 0 rx))
+              (out (nth 1 rx))
+              (err (nth 2 rx))
+              (no-sorry-ax (xal-st-no-sorry-ax-p out err))
+              (pass (and (fx= rc 0) no-sorry-src no-sorry-ax has-specs ex-rej)))
+         (xal-st-report "r6-soundness-and-regressions-lean4" pass
+           (if pass
+             (cat "exit=0 sorry=0 defuns=" (str dcnt) " extract_rejected="
+                  (str (xal-proper-list-len (xal-st-r6-extract-negs))))
+             (cat "rc=" (str rc) " has_specs=" (if has-specs "t" "nil") " extract_rejected=" (if ex-rej "t" "nil")
+                  " err=" err " out=" out))))))))
+
 ;; Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present).
 (def xal-run-self-test-serial (lean-bin tmp-dir) (!io !fs !exec)
   (let* ((pre-ok (if (null lean-bin) t (xal-st-build-prelude lean-bin tmp-dir 4)))
@@ -14632,8 +14987,9 @@
              (k13 (xal-st-finish-thread lean-bin tmp-dir (xal-st-prep-thread lean-bin tmp-dir use-pre) nil use-pre))
              (k14 (xal-st-r5-soundness))
              (k15 (xal-st-finish-wave2 lean-bin tmp-dir (xal-st-prep-wave2 lean-bin tmp-dir use-pre) nil use-pre))
-             (k16 (xal-st-finish-types-audit lean-bin tmp-dir (xal-st-prep-types-audit lean-bin tmp-dir use-pre) nil use-pre)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16)))))
+             (k16 (xal-st-finish-types-audit lean-bin tmp-dir (xal-st-prep-types-audit lean-bin tmp-dir use-pre) nil use-pre))
+             (k17 (xal-st-finish-r6 lean-bin tmp-dir (xal-st-prep-r6 lean-bin tmp-dir use-pre) nil use-pre)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17)))))
 
 ;; Precompiles AlienPrelude.olean once, prepares all Lean self-test files, verifies them concurrently via bounded-thread workers, and reports in order.
 (def xal-run-self-test-parallel (lean-bin tmp-dir njobs) (!io !fs !exec !actors !try)
@@ -14654,8 +15010,9 @@
              (p13 (xal-st-prep-thread lean-bin tmp-dir t))
              (p15 (xal-st-prep-wave2 lean-bin tmp-dir t))
              (p16 (xal-st-prep-types-audit lean-bin tmp-dir t))
+             (p17 (xal-st-prep-r6 lean-bin tmp-dir t))
              ;; Schedule largest Lean suites first (LPT) so worker pool finishes with minimal tail latency.
-             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p6 p2 p5 p13) nil))
+             (all-jobs (xal-st-collect-jobs (list p8 p15 p9 p12 p3 p4 p7 p16 p6 p2 p5 p13 p17) nil))
              (res-map (xal-st-run-lean-pool lean-bin tmp-dir all-jobs njobs wthreads t))
              (k2 (xal-st-finish-live lean-bin tmp-dir p2 res-map t))
              (k3 (xal-st-finish-typed lean-bin tmp-dir p3 res-map t))
@@ -14671,8 +15028,9 @@
              (k13 (xal-st-finish-thread lean-bin tmp-dir p13 res-map t))
              (k14 (xal-st-r5-soundness))
              (k15 (xal-st-finish-wave2 lean-bin tmp-dir p15 res-map t))
-             (k16 (xal-st-finish-types-audit lean-bin tmp-dir p16 res-map t)))
-        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16)))))
+             (k16 (xal-st-finish-types-audit lean-bin tmp-dir p16 res-map t))
+             (k17 (xal-st-finish-r6 lean-bin tmp-dir p17 res-map t)))
+        (and (xal-st-callgraph-cycles) k1 k2 k3 k4 k5 k6 k7 k8 k9 k10 k11 k12 k13 k14 k15 k16 k17)))))
 
 ;; Resolves Lean, selects serial or parallel self-test execution, and prints the summary banner with elapsed time.
 (def xal-run-self-test-in ((opts (map str any)) (tmp-dir str)) -> i64 (!io !fs !exec !actors !try)
@@ -14684,8 +15042,8 @@
                    (xal-run-self-test-parallel lean-bin tmp-dir njobs)))
          (ms (xal-format-ms (- (sys-time-ns) t0))))
     (progn
-      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 12 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
-                  (if (null lean-bin) " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
+      (print (cat "SELF-TEST " (if all-ok (if (null lean-bin) "PASSED WITH 13 SKIPPED CHECKS (lean not found)" "ALL PASSED") "FAILED") " in " ms " ms"
+                  (if (null lean-bin) " (13 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)" "")))
       (if all-ok 0 1))))
 
 ;; Creates a private `0700` temp directory via `mktemp -d`, runs the self-test under `xa-try`, and cleans up unconditionally.

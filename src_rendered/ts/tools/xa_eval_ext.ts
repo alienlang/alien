@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 793 fns, 0 structs | 139 effectful]
+// [Alien pure view (ts) | 808 fns, 0 structs | 140 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -484,7 +484,7 @@ export function xaeUnboundSentinel(): unknown {
   return null;
 }
 
-/** Resolves lexical bindings first and tests absence with one global HAMT lookup. */
+/** Resolves lexical and global bindings before falling back to the unbound t/nil constants. */
 export function xaeEnvLookup(sym_2: string, lenv: XaeLenv, genv: readonly unknown[]): unknown {
   const ent = xaeLenvFind(sym_2, lenv);
   if (al_truthy(ent)) {
@@ -495,6 +495,8 @@ export function xaeEnvLookup(sym_2: string, lenv: XaeLenv, genv: readonly unknow
       return v;
     } else if (al_eq(sym_2, true)) {
       return true;
+    } else if (al_eq(sym_2, sym("nil"))) {
+      return null;
     } else {
       return xaeRaise(("Unbound symbol: " + String(sym_2)));
     }
@@ -5173,6 +5175,23 @@ export function xaeTparamSet<K>(tps: readonly K[], acc: ReadonlyMap<K, boolean>)
   }
 }
 
+/** Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins. */
+export function xaeChkReservedName(nm: string): boolean {
+  switch (stringToSymbol(stringDowncase(String(nm)))) {
+    case sym("xa-pvec-ok-p"):
+    case sym("xa-pvec-len"):
+    case sym("xa-pvec-ref"):
+    case sym("xa-std-parse-lisp-try"):
+    {
+      return xaeRaise(("Reserved internal name: " + String(nm)));
+    }
+    default:
+    {
+      return true;
+    }
+  }
+}
+
 /** Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope. */
 export function xaeDefstructFieldsLoop(nstr: unknown, fields: unknown, idx: unknown, genv: unknown, pts: unknown, cpts: unknown, rawi64: unknown): unknown {
   if ((fields === null)) {
@@ -5181,6 +5200,8 @@ export function xaeDefstructFieldsLoop(nstr: unknown, fields: unknown, idx: unkn
     const fstr = String(head(fields));
     const accsym = stringToSymbol((nstr + "-" + fstr));
     const updsym = stringToSymbol((nstr + "-with-" + fstr));
+    const _ra = xaeChkReservedName(accsym);
+    const _ru = xaeChkReservedName(updsym);
     const stpt = xaeStructPt(nstr);
     const g1 = xaeEnvDefineGlobal(accsym, xaeMakeCloT([sym("v")], [[sym("vec-ref"), sym("v"), idx]], null, genv, String(accsym), null, null, null, [stpt], (al_truthy(rawi64) ? "i64raw" : head(pts))), genv);
     const g2 = xaeEnvDefineGlobal(updsym, xaeMakeCloT([sym("v"), sym("nv")], [[sym("vec-set"), sym("v"), idx, sym("nv")]], null, g1, String(updsym), null, null, null, [stpt, head(cpts)], null), g1);
@@ -5212,6 +5233,8 @@ export function xaeEvalDefstruct(args: unknown, genv: unknown): unknown {
     const mp = xaeSplitModPrefix(nstr);
     const mksym = stringToSymbol((head(mp) + "make-" + tail(mp)));
     const predsym = stringToSymbol((nstr + "-p"));
+    const _rm = xaeChkReservedName(mksym);
+    const _rp = xaeChkReservedName(predsym);
     const smap1 = mapPut(smap0, sname, cons(tag, nf));
     const g1 = xaeGenvWithStructs(genv, smap1);
     const g2 = xaeEnvDefineGlobal(mksym, xaeMakeCloT(fields, [cons(sym("vec"), cons([sym("quote"), tag], fields))], null, g1, String(mksym), null, null, null, xaeOptPts(cpts), null), g1);
@@ -5253,6 +5276,7 @@ export function xaeDataFieldsLoop(vlow: unknown, fields: unknown, idx: unknown, 
   } else {
     const fstr = stringDowncase(String(head(fields)));
     const accsym = stringToSymbol((vlow + "-" + fstr));
+    const _ra = xaeChkReservedName(accsym);
     const chk = [
       sym("and"),
       [sym("vecp"), sym("v")],
@@ -5318,6 +5342,8 @@ export function xaeDataCommitLoop(vspecs: unknown, baseTag: unknown, k: unknown,
     const nf = xaeProperListLenLoop(fields, 0n);
     const vtag = (baseTag + k);
     const vpredsym = stringToSymbol((vlow + "-p"));
+    const _rv = xaeChkReservedName(vsym);
+    const _rp = xaeChkReservedName(vpredsym);
     const g1 = xaeGenvWithStructs(genv, mapPut(xaeGenvStructs(genv), vsym, cons(vtag, nf)));
     const g2 = xaeEnvDefineGlobal(vsym, xaeMakeCloT(fields, [cons(sym("vec"), cons(vtag, fields))], null, g1, vlow, null, null, null, xaeOptPts(fpts), null), g1);
     const g3 = xaeEnvDefineGlobal(vpredsym, xaeMakeClo([sym("v")], [
@@ -5360,12 +5386,13 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
         return xaeRaise(("Data error: tag hash collision for " + tlow));
       }
     } else {
+      const tpredsym = stringToSymbol((tlow + "-p"));
+      const _rtp = xaeChkReservedName(tpredsym);
       const smap0 = xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2n));
       const vspecs = xaeDataValidateLoop(tlow, tail(args), 0n, smap0, new Map(), null, xaeTparamSet(al_at(hinfo, 2n), new Map()));
       const g1 = xaeGenvWithStructs(genv, mapPut(mapPut(smap0, bkey, tlow), stringToSymbol(("__dtype:" + tlow)), cons(baseTag, xaeProperListLenLoop(vspecs, 0n))));
       const [arities, g2] = xaeDataCommitLoop(vspecs, baseTag, 0n, g1, null, xaeStructPt(tlow));
       const nv = xaeProperListLenLoop(arities, 0n);
-      const tpredsym = stringToSymbol((tlow + "-p"));
       const g3 = (
         (nv === 0n)
           ? xaeEnvDefineGlobal(tpredsym, xaeMakeClo([sym("v")], [null], null, g2, String(tpredsym)), g2)
@@ -6291,6 +6318,7 @@ export function xaeEvalSpecialD(hd: unknown, args: unknown, lenv: unknown, genv:
       } else {
         const hinfo = xaeParseFnHdr(head(args));
         const fname = al_at(hinfo, 0n);
+        const _reserved = xaeChkReservedName(fname);
         const smap = xaeGenvStructs(genv);
         const tpset = (
           (al_at(hinfo, 1n) === null)
@@ -8000,8 +8028,216 @@ export function xaeModRawStructFields(r2: unknown, tpset: unknown, typmap: unkno
   }
 }
 
+/** Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise. */
+export function xaeModSymListLen(xs: unknown, acc: bigint): bigint {
+  if ((xs === null)) {
+    return acc;
+  } else if ((pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)) && (!(al_eq(head(xs), true))))) {
+    return xaeModSymListLen(tail(xs), al_wrap((acc + 1n)));
+  } else {
+    return -1n;
+  }
+}
+
+/** Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil. */
+export function xaeModTryTypeHdr(hdr: unknown): unknown {
+  if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
+    return cons(stringDowncase(String(hdr)), 0n);
+  } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)) && (!(al_eq(head(hdr), true))))) {
+    const n = xaeModSymListLen(tail(hdr), 0n);
+    if ((n >= 0n)) {
+      return cons(stringDowncase(String(head(hdr))), n);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints. */
+export function xaeModPrescanTypesSafe(body: unknown, acc: unknown): unknown {
+  if ((body === null)) {
+    return acc;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if ((al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data") ||
+        al_equal(hn, "type"))) {
+        const hi = xaeModTryTypeHdr(head(tail(f)));
+        if ((hi === null)) {
+          return xaeModPrescanTypesSafe(tail(body), acc);
+        } else {
+          return xaeModPrescanTypesSafe(tail(body), mapPut(acc, head(hi), tail(hi)));
+        }
+      } else {
+        return xaeModPrescanTypesSafe(tail(body), acc);
+      }
+    } else {
+      return xaeModPrescanTypesSafe(tail(body), acc);
+    }
+  }
+}
+
+/** Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items. */
+export function xaeModPrescanExpSyms(syms: unknown, acc: unknown): unknown {
+  if ((syms === null)) {
+    return acc;
+  } else if ((pairp(syms) && symbolp(head(syms)))) {
+    return xaeModPrescanExpSyms(tail(syms), mapPut(acc, stringDowncase(String(head(syms))), true));
+  } else if (pairp(syms)) {
+    return xaeModPrescanExpSyms(tail(syms), acc);
+  } else {
+    return acc;
+  }
+}
+
+/** Walks a module body collecting all declared export names into a map set. */
+export function xaeModPrescanModExports(body: unknown, acc: unknown): unknown {
+  if ((body === null)) {
+    return acc;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "export"))) {
+      return xaeModPrescanModExports(tail(body), xaeModPrescanExpSyms(tail(f), acc));
+    } else {
+      return xaeModPrescanModExports(tail(body), acc);
+    }
+  }
+}
+
+/** Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses. */
+export function xaeModFilterExpTypes(ks: unknown, typmap: unknown, expset: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    if (expset.has(k)) {
+      return xaeModFilterExpTypes(tail(ks), typmap, expset, mapPut(acc, k, typmap.get(k)));
+    } else {
+      return xaeModFilterExpTypes(tail(ks), typmap, expset, acc);
+    }
+  }
+}
+
+/** Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs. */
+export function xaeModPrescanModExptyps(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(String(head(f))), "module") &&
+      pairp(tail(f)) &&
+      symbolp(head(tail(f))) &&
+      al_truthy(xaeProperListP(f)))) {
+      const mname = stringDowncase(String(head(tail(f))));
+      if ((al_truthy(xaeModValidNameP(mname)) && (!acc.has(mname)))) {
+        const body = tail(tail(f));
+        const typs = xaeModPrescanTypesSafe(body, new Map());
+        const exps = xaeModPrescanModExports(body, new Map());
+        const exptyps = xaeModFilterExpTypes(mapKeys(typs), typs, exps, new Map());
+        return xaeModPrescanModExptyps(tail(forms), mapPut(acc, mname, exptyps));
+      } else {
+        return xaeModPrescanModExptyps(tail(forms), acc);
+      }
+    } else {
+      return xaeModPrescanModExptyps(tail(forms), acc);
+    }
+  }
+}
+
+/** Non-throwing option scan for `(import mod ...)` returning `#(has-as has-only onlyset)` for field-type hints. */
+export function xaeModScanImpOpts(opts: unknown, hasas: unknown, hasonly: unknown, onlyset: unknown): unknown {
+  if ((!pairp(opts))) {
+    return [hasas, hasonly, onlyset];
+  } else {
+    const kw = head(opts);
+    if ((!symbolp(kw))) {
+      return [true, null, new Map()];
+    } else {
+      const ks = stringDowncase(String(kw));
+      if (al_equal(ks, ":as")) {
+        if (pairp(tail(opts))) {
+          return xaeModScanImpOpts(tail(tail(opts)), true, hasonly, onlyset);
+        } else {
+          return [true, null, new Map()];
+        }
+      } else if (al_equal(ks, ":only")) {
+        if ((pairp(tail(opts)) && al_truthy(xaeProperListP(head(tail(opts)))))) {
+          return xaeModScanImpOpts(tail(tail(opts)), hasas, true, xaeModPrescanExpSyms(head(tail(opts)), onlyset));
+        } else {
+          return [true, null, new Map()];
+        }
+      } else {
+        return [true, null, new Map()];
+      }
+    }
+  }
+}
+
+/** Merges exported types from an unqualified imported module (filtered by `:only` if present) into `acc`. */
+export function xaeModPutImpTypes(ks: unknown, exptyps: unknown, hasonly: unknown, onlyset: unknown, acc: unknown): unknown {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    if ((al_truthy(hasonly) && (!onlyset.has(k)))) {
+      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, acc);
+    } else {
+      return xaeModPutImpTypes(tail(ks), exptyps, hasonly, onlyset, mapPut(acc, k, exptyps.get(k)));
+    }
+  }
+}
+
+/** Updates a module body's field-type map when an unqualified `(import mod ...)` brings exported types in scope. */
+export function xaeModScanImpTypes(impform: unknown, modExptyps: unknown, fieldTypes: unknown): unknown {
+  if ((al_truthy(xaeProperListP(impform)) && pairp(tail(impform)) && symbolp(head(tail(impform))))) {
+    const tname = stringDowncase(String(head(tail(impform))));
+    if ((!modExptyps.has(tname))) {
+      return fieldTypes;
+    } else {
+      const opts = xaeModScanImpOpts(tail(tail(impform)), null, null, new Map());
+      const hasas = al_at(opts, 0n);
+      const hasonly = al_at(opts, 1n);
+      const onlyset = al_at(opts, 2n);
+      const exptyps = modExptyps.get(tname);
+      if (al_truthy(hasas)) {
+        return fieldTypes;
+      } else {
+        return xaeModPutImpTypes(mapKeys(exptyps), exptyps, hasonly, onlyset, fieldTypes);
+      }
+    }
+  } else {
+    return fieldTypes;
+  }
+}
+
+/** Prescans type headers so forward declarations and outer types disambiguate one-field structs. */
+export function xaeModPrescanTypes(forms: unknown, acc: unknown): unknown {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    const hn = ((pairp(f) && symbolp(head(f)) && pairp(tail(f))) ? stringDowncase(String(head(f))) : "");
+    if (al_equal(hn, "type")) {
+      const hinfo = xaeParseTypeAliasHdr(head(tail(f)));
+      return xaeModPrescanTypes(tail(forms), mapPut(acc, al_at(hinfo, 0n), al_at(hinfo, 1n)));
+    } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct") || al_equal(hn, "data"))) {
+      const hinfo = xaeParseTypeHdr(head(tail(f)), "Type error");
+      return xaeModPrescanTypes(tail(forms), mapPut(acc, al_at(hinfo, 0n), al_at(hinfo, 1n)));
+    } else {
+      return xaeModPrescanTypes(tail(forms), acc);
+    }
+  }
+}
+
 /** Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar. */
-export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, defmap: unknown, typmap: unknown, adtset: unknown): unknown {
+export function xaeModScanBody(fieldTypes: unknown, modExptyps: unknown, body: unknown, mname: unknown, exps: unknown, defmap: unknown, typmap: unknown, adtset: unknown): unknown {
   if ((body === null)) {
     return [reverse(exps), defmap, typmap, adtset];
   } else {
@@ -8010,11 +8246,13 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
       const hn = stringDowncase(String(head(f)));
       if (al_equal(hn, "module")) {
         return xaeRaise("Module error: nested modules are not allowed");
+      } else if (al_equal(hn, "import")) {
+        return xaeModScanBody(xaeModScanImpTypes(f, modExptyps, fieldTypes), modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
       } else if (al_equal(hn, "export")) {
         if ((xaeProperListLenLoop(f, 0n) < 0n)) {
           return xaeRaise(("Module error: invalid export form in module " + mname));
         } else {
-          return xaeModScanBody(tail(body), mname, xaeModAddExportsLoop(tail(f), mname, exps), defmap, typmap, adtset);
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, xaeModAddExportsLoop(tail(f), mname, exps), defmap, typmap, adtset);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
@@ -8025,14 +8263,14 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
         } else {
           const hinfo = xaeParseFnHdr(head(tail(f)));
           const nm = xaeModCheckNoSlashSym(al_at(hinfo, 0n), (hn + " in module " + mname));
-          return xaeModScanBody(tail(body), mname, exps, mapPut(defmap, nm, true), typmap, adtset);
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, mapPut(defmap, nm, true), typmap, adtset);
         }
       } else if (al_equal(hn, "defmacro")) {
         if ((!pairp(tail(f)))) {
           return xaeRaise(("Module error: malformed definition in module " + mname));
         } else {
           const nm = xaeModCheckNoSlashSym(head(tail(f)), (hn + " in module " + mname));
-          return xaeModScanBody(tail(body), mname, exps, mapPut(defmap, nm, true), typmap, adtset);
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, mapPut(defmap, nm, true), typmap, adtset);
         }
       } else if (al_equal(hn, "type")) {
         if ((!(xaeProperListLenLoop(f, 0n) === 3n))) {
@@ -8046,7 +8284,7 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
               ? xaeRaise(("Module error: type alias name cannot contain '/': " + aname))
               : true
           );
-          return xaeModScanBody(tail(body), mname, exps, mapPut(defmap, aname, true), mapPut(typmap, aname, ntparams), adtset);
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, mapPut(defmap, aname, true), mapPut(typmap, aname, ntparams), adtset);
         }
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
@@ -8063,7 +8301,7 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
               : true
           );
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
-          const fields = xaeModRawStructFields(tail(tail(f)), tpset, typmap);
+          const fields = xaeModRawStructFields(tail(tail(f)), tpset, mapMerge(fieldTypes, typmap));
           const _fchk = (
             al_truthy(xaeProperListP(fields))
               ? true
@@ -8071,7 +8309,7 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
           );
           const d0 = mapPut(mapPut(mapPut(defmap, sname, true), ("make-" + sname), true), (sname + "-p"), true);
           const d1 = xaeModAddStructDefs(sname, fields, d0);
-          return xaeModScanBody(tail(body), mname, exps, d1, mapPut(typmap, sname, ntparams), adtset);
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, d1, mapPut(typmap, sname, ntparams), adtset);
         }
       } else if (al_equal(hn, "data")) {
         if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
@@ -8087,13 +8325,13 @@ export function xaeModScanBody(body: unknown, mname: unknown, exps: unknown, def
           );
           const d0 = mapPut(mapPut(defmap, tname, true), (tname + "-p"), true);
           const res = xaeModAddDataVars(tname, tail(tail(f)), d0, adtset);
-          return xaeModScanBody(tail(body), mname, exps, head(res), mapPut(typmap, tname, ntparams), tail(res));
+          return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, head(res), mapPut(typmap, tname, ntparams), tail(res));
         }
       } else {
-        return xaeModScanBody(tail(body), mname, exps, defmap, typmap, adtset);
+        return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
       }
     } else {
-      return xaeModScanBody(tail(body), mname, exps, defmap, typmap, adtset);
+      return xaeModScanBody(fieldTypes, modExptyps, tail(body), mname, exps, defmap, typmap, adtset);
     }
   }
 }
@@ -8131,7 +8369,7 @@ export function xaeModMacroNames(body: unknown, acc: XaeStrSet): XaeStrSet {
 }
 
 /** First pass over a program indexing all modules and top-level definitions/types/ADTs before rewriting. */
-export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unknown, toptypes: unknown, topadt: unknown): unknown {
+export function xaeModCollectLoop(outerTypes: unknown, modExptyps: unknown, forms: unknown, modmap: unknown, topdefs: unknown, toptypes: unknown, topadt: unknown): unknown {
   if ((forms === null)) {
     return [modmap, topdefs, toptypes, topadt];
   } else {
@@ -8148,10 +8386,11 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
           } else if (modmap.has(mname)) {
             return xaeRaise(("Module error: duplicate module " + mname));
           } else {
-            const sc = xaeModScanBody(tail(tail(f)), mname, null, new Map(), new Map(), new Map());
+            const localTypes = xaeModPrescanTypes(tail(tail(f)), new Map());
+            const sc = xaeModScanBody(outerTypes, modExptyps, tail(tail(f)), mname, null, new Map(), localTypes, new Map());
             const expmap = xaeModVerifyExports(al_at(sc, 0n), al_at(sc, 1n), mname, new Map());
             const mrec = [expmap, al_at(sc, 1n), al_at(sc, 2n), al_at(sc, 3n), xaeModMacroNames(tail(tail(f)), new Map())];
-            return xaeModCollectLoop(tail(forms), mapPut(modmap, mname, mrec), topdefs, toptypes, topadt);
+            return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), mapPut(modmap, mname, mrec), topdefs, toptypes, topadt);
           }
         }
       } else if ((al_equal(hn, "def") ||
@@ -8161,16 +8400,16 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
         if (pairp(tail(f))) {
           const hinfo = xaeParseFnHdr(head(tail(f)));
           const nm = xaeModCheckNoSlashSym(al_at(hinfo, 0n), hn);
-          return xaeModCollectLoop(tail(forms), modmap, mapPut(topdefs, nm, true), toptypes, topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, mapPut(topdefs, nm, true), toptypes, topadt);
         } else {
-          return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, toptypes, topadt);
         }
       } else if (al_equal(hn, "defmacro")) {
         if (pairp(tail(f))) {
           const nm = xaeModCheckNoSlashSym(head(tail(f)), hn);
-          return xaeModCollectLoop(tail(forms), modmap, mapPut(topdefs, nm, true), toptypes, topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, mapPut(topdefs, nm, true), toptypes, topadt);
         } else {
-          return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, toptypes, topadt);
         }
       } else if (al_equal(hn, "type")) {
         if ((!(xaeProperListLenLoop(f, 0n) === 3n))) {
@@ -8184,7 +8423,7 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
               ? xaeRaise(("Module error: identifier cannot contain '/': " + aname))
               : true
           );
-          return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, aname, ntparams), topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, mapPut(toptypes, aname, ntparams), topadt);
         }
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
@@ -8200,7 +8439,7 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
               ? xaeRaise(("Module error: identifier cannot contain '/': " + sname))
               : true
           );
-          return xaeModCollectLoop(tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, mapPut(toptypes, sname, ntparams), topadt);
         }
       } else if (al_equal(hn, "data")) {
         if (((!pairp(tail(f))) || (!al_truthy(xaeProperListP(f))))) {
@@ -8215,13 +8454,13 @@ export function xaeModCollectLoop(forms: unknown, modmap: unknown, topdefs: unkn
               : true
           );
           const res = xaeModAddDataVars(tname, tail(tail(f)), topdefs, topadt);
-          return xaeModCollectLoop(tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
+          return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, head(res), mapPut(toptypes, tname, ntparams), tail(res));
         }
       } else {
-        return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+        return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, toptypes, topadt);
       }
     } else {
-      return xaeModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+      return xaeModCollectLoop(outerTypes, modExptyps, tail(forms), modmap, topdefs, toptypes, topadt);
     }
   }
 }
@@ -10055,7 +10294,36 @@ export function xaeModRwCsym(s: unknown, lex: unknown, env: unknown, callp: unkn
   }
 }
 
-/** Rewrites a module expression, qualifying free symbols, handling hygienic macro templates, and rejecting pure violations. */
+/** A let-shaped datum is rewritten as a binding form only if every entry is (lhs rhs). */
+export function xaeModBndsPairListP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else {
+    const b = head(xs);
+    return (
+      pairp(b)
+        ? (pairp(tail(b)) ? ((tail(tail(b)) === null) ? xaeModBndsPairListP(tail(xs)) : null) : null)
+        : null
+    );
+  }
+}
+
+/** Clause walkers require a proper list of nonempty proper clauses, not raw macro data. */
+export function xaeModAllProperPairsP(xs: unknown): unknown {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((pairp(head(xs)) && al_truthy(xaeProperListP(head(xs))))) {
+    return xaeModAllProperPairsP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Rewrites module expressions without applying special-form walkers to opaque macro arguments. */
 export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown {
   if ((!pairp(expr))) {
     if (symbolp(expr)) {
@@ -10063,6 +10331,8 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
     } else {
       return expr;
     }
+  } else if ((!al_truthy(xaeProperListP(tail(expr))))) {
+    return expr;
   } else {
     const hd = head(expr);
     const args = tail(expr);
@@ -10099,12 +10369,17 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
         return xaeRaise("Module error: module must be at top level");
       } else if (al_equal(hn, "import")) {
         return xaeRaise("Module error: import must be at top level");
-      } else if ((al_equal(hn, "let") || al_equal(hn, "par-let") || al_equal(hn, "let*"))) {
+      } else if (((al_equal(hn, "let") || al_equal(hn, "par-let") || al_equal(hn, "let*")) &&
+        pairp(args) &&
+        al_truthy(xaeModBndsPairListP(head(args))))) {
         const br = xaeModRwLetBnds(head(args), lex, lex, al_equal(hn, "let*"), env, null);
         const rbnds = head(br);
         const blex = tail(br);
         return cons(hd, cons(rbnds, xaeModRwExprs(tail(args), blex, env)));
-      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+      } else if (((al_equal(hn, "mv-let") || al_equal(hn, "bind")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        al_truthy(xaeProperListP(head(args))))) {
         const nlex = xaeModAddSymsLex(head(args), lex);
         return cons(
           hd,
@@ -10113,19 +10388,19 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
             cons(xaeModRwExpr(head(tail(args)), lex, env), xaeModRwExprs(tail(tail(args)), nlex, env))
           )
         );
-      } else if (al_equal(hn, "lambda")) {
+      } else if ((al_equal(hn, "lambda") && pairp(args) && al_truthy(xaeProperListP(head(args))))) {
         const pr = xaeModRwParams(head(args), lex, env);
         return cons(hd, cons(head(pr), xaeModRwExprs(tail(args), tail(pr), env)));
-      } else if (al_equal(hn, "case")) {
+      } else if ((al_equal(hn, "case") && pairp(args) && al_truthy(xaeModAllProperPairsP(tail(args))))) {
         return cons(hd, cons(xaeModRwExpr(head(args), lex, env), xaeModRwCaseCls(tail(args), lex, env, null)));
-      } else if (al_equal(hn, "cond")) {
+      } else if ((al_equal(hn, "cond") && al_truthy(xaeModAllProperPairsP(args)))) {
         return cons(hd, xaeModRwCondCls(args, lex, env, null));
-      } else if (al_equal(hn, "match")) {
+      } else if ((al_equal(hn, "match") && pairp(args) && al_truthy(xaeModAllProperPairsP(tail(args))))) {
         return cons(
           hd,
           cons(xaeModRwExpr(head(args), lex, env), xaeModRwMatchCls(tail(args), null, lex, env, null))
         );
-      } else if (al_equal(hn, "recv-match")) {
+      } else if ((al_equal(hn, "recv-match") && al_truthy(xaeModAllProperPairsP(args)))) {
         return cons(hd, xaeModRwMatchCls(args, true, lex, env, null));
       } else if ((al_equal(hn, "if") ||
         al_equal(hn, "and") ||
@@ -10136,7 +10411,17 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
         al_equal(hn, "values") ||
         al_equal(hn, "with-arena") ||
         al_equal(hn, "future") ||
-        al_equal(hn, "->>"))) {
+        al_equal(hn, "->>") ||
+        al_equal(hn, "let") ||
+        al_equal(hn, "let*") ||
+        al_equal(hn, "par-let") ||
+        al_equal(hn, "mv-let") ||
+        al_equal(hn, "bind") ||
+        al_equal(hn, "lambda") ||
+        al_equal(hn, "case") ||
+        al_equal(hn, "cond") ||
+        al_equal(hn, "match") ||
+        al_equal(hn, "recv-match"))) {
         return cons(hd, xaeModRwExprs(args, lex, env));
       } else if ((al_equal(hn, "setq") || al_equal(hn, "defvar") || al_equal(hn, "while"))) {
         return xaeRaise(("Pure error: Alien is strictly pure; " + hn + " is not supported"));
@@ -10528,13 +10813,13 @@ export function xaeModRwDefCopy(f: unknown, env: unknown): unknown {
 }
 
 /** Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers. */
-export function xaeModRwTopList(forms: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
+export function xaeModRwTopList(outerTypes: unknown, forms: unknown, env: unknown, stk: unknown, acc: unknown): unknown {
   if ((forms === null)) {
     if ((stk === null)) {
       return reverse(acc);
     } else {
       const top = head(stk);
-      return xaeModRwTopList(tail(top), head(top), tail(stk), acc);
+      return xaeModRwTopList(outerTypes, tail(top), head(top), tail(stk), acc);
     }
   } else {
     const f = head(forms);
@@ -10558,7 +10843,7 @@ export function xaeModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
           head(mfl),
           ((al_len(head(mfl)) === 0n) ? new Map() : xaeMflCopyset(tail(tail(f)), head(mfl), new Map()))
         ];
-        return xaeModRwTopList(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
+        return xaeModRwTopList(outerTypes, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
         const res = xaeModProcessImport(f, curmod, al_at(env, 1n), al_at(env, 4n), al_at(env, 5n), al_at(env, 6n));
         const nenv = [
@@ -10574,19 +10859,19 @@ export function xaeModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
           al_at(env, 9n),
           al_at(env, 10n)
         ];
-        return xaeModRwTopList(tail(forms), nenv, stk, acc);
+        return xaeModRwTopList(outerTypes, tail(forms), nenv, stk, acc);
       } else if (al_equal(hn, "export")) {
         if ((curmod === null)) {
-          return xaeModRwTopList(tail(forms), env, stk, cons(f, acc));
+          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(f, acc));
         } else {
-          return xaeModRwTopList(tail(forms), env, stk, acc);
+          return xaeModRwTopList(outerTypes, tail(forms), env, stk, acc);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "defun-local"))) {
         const cp = xaeModRwDefCopy(f, env);
-        return xaeModRwTopList(tail(forms), env, stk, (
+        return xaeModRwTopList(outerTypes, tail(forms), env, stk, (
           (cp === null)
             ? cons(xaeModRwDefForm(f, env), acc)
             : cons(cp, cons(xaeModRwDefForm(f, env), acc))
@@ -10603,22 +10888,22 @@ export function xaeModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
           const mlex = xaeMacBindPs(ps, new Map());
           const menv2 = ((curmod === null) ? env : xaeModEnvMt(env));
           const nbody = xaeModRwExprs(tail(tail(tail(f))), mlex, menv2);
-          return xaeModRwTopList(tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc));
+          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(sym("defmacro"), cons(nfnm, cons(ps, nbody))), acc));
         }
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaeParseTypeHdr(head(tail(f)), "Struct error");
         const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
-        const typs = xaeModAllTypesMap(env);
+        const typs = mapMerge(outerTypes, xaeModAllTypesMap(env));
         const fields = xaeModRawStructFields(tail(tail(f)), tpset, typs);
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
         const nfs = xaeModRwStructFields(fields, tpset, env, null);
-        return xaeModRwTopList(tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
+        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
       } else if (al_equal(hn, "data")) {
         const hinfo = xaeParseTypeHdr(head(tail(f)), "Data error");
         const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
         const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
         const nvs = xaeModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
-        return xaeModRwTopList(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
+        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if ((!(xaeProperListLenLoop(f, 0n) === 3n))) {
           return xaeRaise("Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))");
@@ -10627,19 +10912,19 @@ export function xaeModRwTopList(forms: unknown, env: unknown, stk: unknown, acc:
           const tpset = xaeTparamSet(al_at(hinfo, 2n), new Map());
           const nhdr = xaeModRwTopHdr(head(tail(f)), curmod);
           const nrhs = xaeModRwType(nth(2n, f), tpset, env);
-          return xaeModRwTopList(tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc));
+          return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons([sym("type"), nhdr, nrhs], acc));
         }
       } else if (al_equal(hn, "defvar")) {
         return xaeRaise("Pure error: Alien is strictly pure; defvar is not supported");
       } else {
         const rw = xaeModRwExpr(f, new Map(), env);
         const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
-        return xaeModRwTopList(tail(forms), env, stk, cons(outf, acc));
+        return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(outf, acc));
       }
     } else {
       const rw = xaeModRwExpr(f, new Map(), env);
       const outf = ((curmod === null) ? rw : [sym("__xa_mod_top"), curmod, rw]);
-      return xaeModRwTopList(tail(forms), env, stk, cons(outf, acc));
+      return xaeModRwTopList(outerTypes, tail(forms), env, stk, cons(outf, acc));
     }
   }
 }
@@ -10875,7 +11160,9 @@ export function xaeModTopDeclDefs(forms: unknown, modmap: unknown, toptypes: unk
 
 /** Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap). */
 export function xaeExpandModulesWithPrivs(forms: unknown): unknown {
-  const col = xaeModCollectLoop(forms, new Map(), new Map(), new Map(), new Map());
+  const outerTypes = xaeModPrescanTypes(forms, new Map());
+  const modExptyps = xaeModPrescanModExptyps(forms, new Map());
+  const col = xaeModCollectLoop(outerTypes, modExptyps, forms, new Map(), new Map(), new Map(), new Map());
   const modmap = al_at(col, 0n);
   const privmap = xaeModBuildPrivmapLoop(mapKeys(modmap), modmap, new Map());
   const topdefs = xaeModTopDeclDefs(forms, modmap, al_at(col, 2n), al_at(col, 1n));
@@ -10892,7 +11179,7 @@ export function xaeExpandModulesWithPrivs(forms: unknown): unknown {
     new Map(),
     new Map()
   ];
-  const rewritten = xaeModRwTopList(forms, env0, null, null);
+  const rewritten = xaeModRwTopList(outerTypes, forms, env0, null, null);
   return cons(rewritten, privmap);
 }
 
@@ -12301,7 +12588,10 @@ export function xaeMacReservedP(hn: unknown): unknown {
                                                                                                     (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
                                                                                                     (
                                                                                                       (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
-                                                                                                      (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-"))
+                                                                                                      (
+                                                                                                        (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
+                                                                                                        (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
+                                                                                                      )
                                                                                                     )
                                                                                                   )
                                                                                                 )
@@ -17450,271 +17740,334 @@ export function xaeParityErrorWording(): unknown {
   ], xaeMakeEnv());
 }
 
+/** Protect the runtime twins across def/struct/data/defmacro spellings, including mixed-case generic headers. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeTestReservedTwins(): unknown {
+  const env = xaeMakeEnv();
+  return (
+    al_truthy(xaeAssertErrMsg("reserved-pvec-p", "(def xa-pvec-ok-p (x) nil)", "Reserved internal name: xa-pvec-ok-p", env))
+      ? (
+        al_truthy(xaeAssertErrMsg("reserved-pvec-len", "(defun xa-pvec-len (x) nil)", "Reserved internal name: xa-pvec-len", env))
+          ? (
+            al_truthy(xaeAssertErrMsg("reserved-pvec-ref", "(def- xa-pvec-ref (x i) nil)", "Reserved internal name: xa-pvec-ref", env))
+              ? (
+                al_truthy(xaeAssertErrMsg("reserved-parse", "(defun-local (|XA-Std-Parse-Lisp-Try| a) ((x a)) x)", "Reserved internal name:", env))
+                  ? (
+                    al_truthy(xaeAssertErrMsg("reserved-data-parse", "(data Fake (xa-std-parse-lisp-try (x any)))", "Reserved internal name: xa-std-parse-lisp-try", env))
+                      ? (
+                        al_truthy(xaeAssertErrMsg("reserved-data-pvec-len", "(data Fake (xa-pvec-len (x any)))", "Reserved internal name: xa-pvec-len", env))
+                          ? (
+                            al_truthy(xaeAssertErrMsg("reserved-data-pvec-pred", "(data xa-pvec-ok (V))", "Reserved internal name: xa-pvec-ok-p", env))
+                              ? (
+                                al_truthy(xaeAssertErrMsg("reserved-data-var-pred", "(data Fake (xa-pvec-ok (x any)))", "Reserved internal name: xa-pvec-ok-p", env))
+                                  ? (
+                                    al_truthy(xaeAssertErrMsg("reserved-data-field-acc", "(data Fake (xa-pvec (ref any)))", "Reserved internal name: xa-pvec-ref", env))
+                                      ? (
+                                        al_truthy(xaeAssertErrMsg("reserved-struct-pred", "(struct xa-pvec-ok (v i64))", "Reserved internal name: xa-pvec-ok-p", env))
+                                          ? (
+                                            al_truthy(xaeAssertErrMsg("reserved-struct-pvec-acc", "(struct xa-pvec (len i64) (ref i64))", "Reserved internal name: xa-pvec-len", env))
+                                              ? (
+                                                al_truthy(xaeAssertErrMsg("reserved-struct-parse-acc", "(struct xa-std-parse-lisp (try i64))", "Reserved internal name: xa-std-parse-lisp-try", env))
+                                                  ? (
+                                                    al_truthy(xaeAssertErrMsg("reserved-defmacro-pvec", "(defmacro xa-pvec-len (x) 999) (xa-pvec-len (pvec-empty))", "reserved name", env))
+                                                      ? xaeAssertRun("public-pvec-override", "(def pvec-len (pv) 987) (list (pvec-len (pvec-empty)) (xa-pvec-len (pvec-empty)))", [987n, 0n], env)
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeTestParity(): unknown {
   return (
-    al_truthy(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", [97n, 99n, null, 2n, 1n, 0n, 3n, 0n, [2n], [1n, 3n], [1n], null, 0n, 65n, 1n], xaeMakeEnv()))
+    al_truthy(xaeTestReservedTwins())
       ? (
-        al_truthy(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", [
-          12n,
-          0n,
-          0n,
-          12n,
-          12n,
-          0n,
-          1n,
-          5n,
-          0n,
-          12n,
-          0n,
-          99999999999999999999999n,
-          -123456789012345678901234567890n,
-          12n,
-          0n,
-          -5n,
-          5n,
-          1n,
-          0n
-        ], xaeMakeEnv()))
+        al_truthy(xaeAssertRun("par-seq-nonlist", "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))", [97n, 99n, null, 2n, 1n, 0n, 3n, 0n, [2n], [1n, 3n], [1n], null, 0n, 65n, 1n], xaeMakeEnv()))
           ? (
-            al_truthy(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", ["1.0", 7n, f64_2("3.0"), true, true, true, null], xaeMakeEnv()))
+            al_truthy(xaeAssertRun("par-int-lenient", "(list (int \"12\") (int \"abc\") (int \"\") (int \"12abc\") (int \" 12\") (int \"-\") (int \"1.5\") (int \"+5\") (int \"-0\") (int \"00012\") (int \"--5\") (int \"99999999999999999999999\") (int \"-123456789012345678901234567890x\") (string-to-number \"12\") (string-to-number \"abc\") (string-to-number \"-5\") (string-to-number \"+5\") (string-to-number \"1e3\") (string-to-number \"\"))", [
+              12n,
+              0n,
+              0n,
+              12n,
+              12n,
+              0n,
+              1n,
+              5n,
+              0n,
+              12n,
+              0n,
+              99999999999999999999999n,
+              -123456789012345678901234567890n,
+              12n,
+              0n,
+              -5n,
+              5n,
+              1n,
+              0n
+            ], xaeMakeEnv()))
               ? (
-                al_truthy(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv()))
+                al_truthy(xaeAssertRun("par-lenient-lists", "(list (f64->str 1) (f64->int 7) (f64-vec-ref (f64-vec-from-list (list 1 2 3)) -1) (mapp (map-from-pairs 5)) (eq \"ab\" \"ab\") (eq 100000000000000000000 100000000000000000000) (eq (cat \"a\" \"b\") \"ab\"))", ["1.0", 7n, f64_2("3.0"), true, true, true, null], xaeMakeEnv()))
                   ? (
-                    al_truthy(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv()))
+                    al_truthy(xaeAssertErr("par-df10-bytes-concat-nonlist", "(bytes-concat 5)", xaeMakeEnv()))
                       ? (
-                        al_truthy(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv()))
+                        al_truthy(xaeAssertErr("par-df10-bytes-concat-improper", "(bytes-concat (cons \"a\" 5))", xaeMakeEnv()))
                           ? (
-                            al_truthy(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv()))
+                            al_truthy(xaeAssertErr("par-df10-string-join-nonlist", "(string-join 5 \",\")", xaeMakeEnv()))
                               ? (
-                                al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv()))
+                                al_truthy(xaeAssertErr("par-df10-string-join-improper", "(string-join (cons \"a\" 5) \",\")", xaeMakeEnv()))
                                   ? (
-                                    al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv()))
+                                    al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-a", "(slice-eq 1 \"a\")", xaeMakeEnv()))
                                       ? (
-                                        al_truthy(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv()))
+                                        al_truthy(xaeAssertErr("par-df10-slice-eq-nonstring-b", "(slice-eq \"a\" 1)", xaeMakeEnv()))
                                           ? (
-                                            al_truthy(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv()))
+                                            al_truthy(xaeAssertErr("par-bigidx-nth", "(nth 100000000000000000000 (list 1 2))", xaeMakeEnv()))
                                               ? (
-                                                al_truthy(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv()))
+                                                al_truthy(xaeAssertErr("par-bigidx-sub", "(sub \"hello\" 0 100000000000000000000)", xaeMakeEnv()))
                                                   ? (
-                                                    al_truthy(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv()))
+                                                    al_truthy(xaeAssertErr("par-bigidx-substring", "(substring \"hello\" 100000000000000000000 2)", xaeMakeEnv()))
                                                       ? (
-                                                        al_truthy(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv()))
+                                                        al_truthy(xaeAssertErr("par-bigidx-string-find", "(string-find \"hello\" \"l\" 100000000000000000000)", xaeMakeEnv()))
                                                           ? (
-                                                            al_truthy(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv()))
+                                                            al_truthy(xaeAssertErr("par-bigidx-elt", "(elt (list 1) 100000000000000000000)", xaeMakeEnv()))
                                                               ? (
-                                                                al_truthy(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv()))
+                                                                al_truthy(xaeAssertErr("par-bigidx-at", "(at (list 1) 100000000000000000000)", xaeMakeEnv()))
                                                                   ? (
-                                                                    al_truthy(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv()))
+                                                                    al_truthy(xaeAssertErr("par-bigidx-fx+", "(fx+ 1 100000000000000000000)", xaeMakeEnv()))
                                                                       ? (
-                                                                        al_truthy(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8n, xaeMakeEnv()))
+                                                                        al_truthy(xaeAssertErr("par-bigidx-fxshl-dynamic", "(let ((n 100000000000000000000)) (fxshl 1 n))", xaeMakeEnv()))
                                                                           ? (
-                                                                            al_truthy(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1n, xaeMakeEnv()))
+                                                                            al_truthy(xaeAssertRun("par-bigidx-fxshl-literal-masked", "(fxshl 1 100000000000000000003)", 8n, xaeMakeEnv()))
                                                                               ? (
-                                                                                al_truthy(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv()))
+                                                                                al_truthy(xaeAssertRun("par-bigidx-fxshr-literal-neg-masked", "(fxshr -1024 -100000000000000000001)", -1n, xaeMakeEnv()))
                                                                                   ? (
-                                                                                    al_truthy(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv()))
+                                                                                    al_truthy(xaeAssertErr("par-bigidx-fx<", "(fx< 0 100000000000000000000)", xaeMakeEnv()))
                                                                                       ? (
-                                                                                        al_truthy(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv()))
+                                                                                        al_truthy(xaeAssertErr("par-bigidx-bytes-find-byte", "(bytes-find-byte \"hello\" 100000000000000000000 1)", xaeMakeEnv()))
                                                                                           ? (
-                                                                                            al_truthy(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv()))
+                                                                                            al_truthy(xaeAssertErr("par-bigidx-bytes-skip-ws", "(bytes-skip-ws \"hello\" 100000000000000000000)", xaeMakeEnv()))
                                                                                               ? (
-                                                                                                al_truthy(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv()))
+                                                                                                al_truthy(xaeAssertErr("par-f64-vec-scale-int", "(f64-vec-scale (f64-vec-from-list (list (f64 1))) 5)", xaeMakeEnv()))
                                                                                                   ? (
-                                                                                                    al_truthy(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827n, 9223372036854775808n], xaeMakeEnv()))
+                                                                                                    al_truthy(xaeAssertErr("par-f64-vec-axpy-int", "(f64-vec-axpy 1 (f64-vec-from-list (list (f64 1))) (f64-vec-from-list (list (f64 1))))", xaeMakeEnv()))
                                                                                                       ? (
-                                                                                                        al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [
-                                                                                                          5n,
-                                                                                                          1n,
-                                                                                                          "a",
-                                                                                                          f64_2("2.0"),
-                                                                                                          null,
-                                                                                                          [1n],
-                                                                                                          3n,
-                                                                                                          "b",
-                                                                                                          1152921504606846976n,
-                                                                                                          Float64Array.from(null, Number),
-                                                                                                          true
-                                                                                                        ], xaeMakeEnv()))
+                                                                                                        al_truthy(xaeAssertRun("par-i32-dot-exact", "(list (i32-vec-dot (i32-vec-from-list (list 2147483647 2147483647 2147483647)) (i32-vec-from-list (list 2147483647 2147483647 2147483647))) (i32-vec-dot (i32-vec-from-list (list -2147483648 -2147483648)) (i32-vec-from-list (list -2147483648 -2147483648))))", [13835058042397261827n, 9223372036854775808n], xaeMakeEnv()))
                                                                                                           ? (
-                                                                                                            al_truthy(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()))
+                                                                                                            al_truthy(xaeAssertRun("par-typed-ok", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (lit-n (Lit 5)) (lit-n (add-l (Add (Lit 1) (Lit 2)))) (nm-s (Nm \"a\")) (fl-f (Fl (f64 2))) (ls-x (Ls nil)) (ls-x (Ls (list 1))) (pt-x (make-pt 3 \"a\")) (pt-s (pt-with-s (make-pt 3 \"a\") \"b\")) (iq-a (make-iq 1152921504606846976)) (fv-v (make-fv (f64-vec-from-list nil))) (zero-p (Zero)))", [
+                                                                                                              5n,
+                                                                                                              1n,
+                                                                                                              "a",
+                                                                                                              f64_2("2.0"),
+                                                                                                              null,
+                                                                                                              [1n],
+                                                                                                              3n,
+                                                                                                              "b",
+                                                                                                              1152921504606846976n,
+                                                                                                              Float64Array.from(null, Number),
+                                                                                                              true
+                                                                                                            ], xaeMakeEnv()))
                                                                                                               ? (
-                                                                                                                al_truthy(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv()))
+                                                                                                                al_truthy(xaeAssertErr("par-typed-data-ctor-str", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id \"s\"))", xaeMakeEnv()))
                                                                                                                   ? (
-                                                                                                                    al_truthy(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv()))
+                                                                                                                    al_truthy(xaeAssertErr("par-typed-data-ctor-nil", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id nil))", xaeMakeEnv()))
                                                                                                                       ? (
-                                                                                                                        al_truthy(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv()))
+                                                                                                                        al_truthy(xaeAssertErr("par-typed-data-ctor-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Lit (id 1152921504606846976))", xaeMakeEnv()))
                                                                                                                           ? (
-                                                                                                                            al_truthy(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv()))
+                                                                                                                            al_truthy(xaeAssertErr("par-typed-data-ctor-nested", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Add (Lit 1) (id 2))", xaeMakeEnv()))
                                                                                                                               ? (
-                                                                                                                                al_truthy(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv()))
+                                                                                                                                al_truthy(xaeAssertErr("par-typed-data-ctor-str-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Nm (id 5))", xaeMakeEnv()))
                                                                                                                                   ? (
-                                                                                                                                    al_truthy(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv()))
+                                                                                                                                    al_truthy(xaeAssertErr("par-typed-data-ctor-f64", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Fl (id 5))", xaeMakeEnv()))
                                                                                                                                       ? (
-                                                                                                                                        al_truthy(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv()))
+                                                                                                                                        al_truthy(xaeAssertErr("par-typed-data-ctor-list", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (Ls (id 1))", xaeMakeEnv()))
                                                                                                                                           ? (
-                                                                                                                                            al_truthy(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv()))
+                                                                                                                                            al_truthy(xaeAssertErr("par-typed-struct-ctor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt (id \"x\") \"a\")", xaeMakeEnv()))
                                                                                                                                               ? (
-                                                                                                                                                al_truthy(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv()))
+                                                                                                                                                al_truthy(xaeAssertErr("par-typed-struct-ctor2", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-pt 1 (id 2))", xaeMakeEnv()))
                                                                                                                                                   ? (
-                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv()))
+                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-struct-with", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-with-x (make-pt 1 \"a\") (id \"z\"))", xaeMakeEnv()))
                                                                                                                                                       ? (
-                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv()))
+                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-raw-i64-big", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-iq (id 100000000000000000000))", xaeMakeEnv()))
                                                                                                                                                           ? (
-                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv()))
+                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-f64vec-field", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (make-fv (id \"hello\"))", xaeMakeEnv()))
                                                                                                                                                               ? (
-                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv()))
+                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-forged-accessor", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id (vec-set (Lit 5) 1 \"evil\")))", xaeMakeEnv()))
                                                                                                                                                                   ? (
-                                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv()))
+                                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-forged-add", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (add-l (id (vec-set (Add (Lit 1) (Lit 2)) 1 5)))", xaeMakeEnv()))
                                                                                                                                                                       ? (
-                                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv()))
+                                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-forged-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (vec-set (make-pt 1 \"a\") 1 \"evil\")))", xaeMakeEnv()))
                                                                                                                                                                           ? (
-                                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv()))
+                                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-wrong-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (pt-x (id (Lit 1)))", xaeMakeEnv()))
                                                                                                                                                                               ? (
-                                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv()))
+                                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-wrong-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (lit-n (id 5))", xaeMakeEnv()))
                                                                                                                                                                                   ? (
-                                                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv()))
+                                                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-param", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f1 ((x i64)) x) (f1 (id \"a\"))", xaeMakeEnv()))
                                                                                                                                                                                       ? (
-                                                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv()))
+                                                                                                                                                                                        al_truthy(xaeAssertErr("par-typed-param-struct", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f2 ((p Pt)) 1) (f2 (id (Lit 1)))", xaeMakeEnv()))
                                                                                                                                                                                           ? (
-                                                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv()))
+                                                                                                                                                                                            al_truthy(xaeAssertErr("par-typed-param-data", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f3 ((e Expr)) 1) (f3 (id nil))", xaeMakeEnv()))
                                                                                                                                                                                               ? (
-                                                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv()))
+                                                                                                                                                                                                al_truthy(xaeAssertErr("par-typed-return", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f4 (x) -> i64 x) (f4 (id \"a\"))", xaeMakeEnv()))
                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", ["evil", 7n], xaeMakeEnv()))
+                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-typed-return-tail", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def f5 (x) -> i64 (f6 x)) (def f6 (x) -> str x) (f5 (id 5))", xaeMakeEnv()))
                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", [300000n, 1n], xaeMakeEnv()))
+                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-typed-match-unchecked", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (list (match (id (vec-set (Lit 5) 1 \"evil\")) ((Lit n) n) (_ 0)) (let ((p (id 7))) p))", ["evil", 7n], xaeMakeEnv()))
                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000n, xaeMakeEnv()))
+                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-typed-tco", "(data Expr (Lit (n i64)) (Add (l Expr) (r Expr)) (Nm (s str)) (Fl (f f64)) (Ls (x list)) (Zero)) (struct Pt (x i64) (s str)) (struct Iq (a i64)) (struct Fv (v f64-vec)) (def id (x) x) (def lp ((n i64) (acc i64)) -> i64 (if (= n 0) acc (lp (- n 1) (+ acc 1)))) (def ev1 ((n i64)) -> i64 (if (= n 0) 0 (od1 (- n 1)))) (def od1 ((n i64)) -> i64 (if (= n 0) 1 (ev1 (- n 1)))) (list (lp 300000 0) (ev1 300001))", [300000n, 1n], xaeMakeEnv()))
                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()))
+                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-deep-ok", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 3000)", 3000n, xaeMakeEnv()))
                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv()))
+                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-deep-overflow", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()))
                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv()))
+                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-unary-sub-f64", "(- (f64 \"1.5\"))", xaeMakeEnv()))
                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv()))
+                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-if-extra-args", "(if t 1 2 3)", xaeMakeEnv()))
                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()))
+                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-deep-overflow-let", "(def deep (n) (if (= n 0) 0 (let ((r (deep (- n 1)))) (+ r 1)))) (deep 1000000)", xaeMakeEnv()))
                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv()))
+                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-deep-overflow-typed", "(def deep ((n i64)) -> i64 (if (= n 0) 0 (+ 1 (deep (- n 1))))) (deep 1000000)", xaeMakeEnv()))
                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", [sym("err"), 100n], xaeMakeEnv()))
+                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-deep-overflow-pmap", "(def deep (n) (if (= n 0) 0 (+ 1 (car (pmap deep (list (- n 1))))))) (deep 1000000)", xaeMakeEnv()))
                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", [sym("err"), [sym("ok"), 7n], sym("err"), sym("err")], xaeMakeEnv()))
+                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-deep-recovers", "(def deep (n) (if (= n 0) 0 (+ 1 (deep (- n 1))))) (list (vec-ref (xa-try (lambda () (deep 1000000))) 0) (deep 100))", [sym("err"), 100n], xaeMakeEnv()))
                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-xa-try", "(list (vec-ref (xa-try (lambda () (car 5))) 0) (xa-try (lambda () 7)) (vec-ref (xa-try (lambda () (vec-ref (vec 1) 5))) 0) (vec-ref (xa-try (lambda () (nth 100000000000000000000 (list 1)))) 0))", [sym("err"), [sym("ok"), 7n], sym("err"), sym("err")], xaeMakeEnv()))
                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-mod-9seg", "(module a.b.c.d.e.f.g.h.i (export f) (def f () 1))", xaeMakeEnv()))
                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-mac-vec-out-mtop", "(defmacro bad () (vec (sym \"__xa_mod_top\"))) (bad)", xaeMakeEnv()))
                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", [true, true, true, 20n, 10n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-mac-vec-out-vlit", "(defmacro bad2 () (vec (sym \"__xa_vec_lit\"))) (bad2)", xaeMakeEnv()))
                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", [42n, true, 99n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-mac-vec-rw-gs", "(defmacro m (v) `(let ((a# 10)) (list #(a# ,v) a#))) (let ((r (m 20))) (list (vecp (car r)) (symbolp (vec-ref (car r) 0)) (not (equal (vec-ref (car r) 0) 'a#)) (vec-ref (car r) 1) (cadr r)))", [true, true, true, 20n, 10n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", [42n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-mac-max-mg-bigint", "(defmacro m () `(let ((a# 99)) (list 'a# a#))) (let ((__mg_1000000000000000_a 42) (v #(__mg_1000000000000000_a)) (r (m))) (list __mg_1000000000000000_a (not (eq (car r) (vec-ref v 0))) (cadr r)))", [42n, true, 99n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", [1n, 42n, 3n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-mac-uses-code-qq-vec", "(defmacro m1 (x) `(+ ,x 1)) (defmacro m2 (y) `#(,(m1 y))) (m2 41)", [42n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", [42n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-mac-uses-any-vec", "(defmacro inc (x) `(+ ,x 1)) `#(1 ,(inc 41) ,@(list (inc 2)))", [1n, 42n, 3n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-mod-rw-qq-vec", "(module m (export f) (def- h () 42) (def f () `#(,(h)))) (import m) (m/f)", [42n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-preval-unused-mac", "(defmacro unused () __xa_raw_i64_ref) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-preval-drop-mac", "(defmacro drop (x) 42) (drop __xa_raw_i64_ref)", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-preval-qq-vec", "(defmacro id (x) x) `#(,__xa_raw_i64_ref)", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-preval-def-xam", "(def __xam_bad () 1) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-preval-defminus-xam", "(def- __xam_bad () 1) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-preval-vec-xam", "(defmacro id (x) x) #(__xam_bad)", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-mac-param-quote", "(defmacro m (quote) 1) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-mac-param-rest-quote", "(defmacro m (&rest quote) 1) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", [null, null], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-mac-param-dot-quote", "(defmacro m (a . quote) 1) 42", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", [null, true, true], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-mac-f64-ast", "(defmacro m (x) (f64p x)) (list (m 2.0) (m '2.0))", [null, null], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", [
-                                                                                                                                                                                                                                                                                                                              1n,
-                                                                                                                                                                                                                                                                                                                              null,
-                                                                                                                                                                                                                                                                                                                              99n,
-                                                                                                                                                                                                                                                                                                                              1n,
-                                                                                                                                                                                                                                                                                                                              null,
-                                                                                                                                                                                                                                                                                                                              99n,
-                                                                                                                                                                                                                                                                                                                              10n,
-                                                                                                                                                                                                                                                                                                                              30n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              7n,
-                                                                                                                                                                                                                                                                                                                              8n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              5n,
-                                                                                                                                                                                                                                                                                                                              -1n,
-                                                                                                                                                                                                                                                                                                                              9n,
-                                                                                                                                                                                                                                                                                                                              [sym("ok"), [[sym("+"), 1n, 2n], 3n]],
-                                                                                                                                                                                                                                                                                                                              sym("err")
-                                                                                                                                                                                                                                                                                                                            ], xaeMakePureEnv()))
+                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-qq-f64", "(list (f64p (car `(2.0))) (f64p (car `(,2.0))) (f64p (vec-ref `#(2.0) 0)))", [null, true, true], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", [
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "map-get-or: expected map"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "map-get-or: expected map"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "vec-get-or: expected vec"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "vec-get-or: expected integer index"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "pvec-get-or: expected pvec"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "pvec-get-or: expected integer index"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "list-head-or: expected list"],
-                                                                                                                                                                                                                                                                                                                                  [sym("err"), "Expected string\n"],
-                                                                                                                                                                                                                                                                                                                                  true
-                                                                                                                                                                                                                                                                                                                                ], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("par-stdlib-get-or", "(let ((m (map 'a 1 'b nil)) (v #(10 20 30)) (pv (pvec-push (pvec-push (pvec-empty) 7) 8)))\n         (list\n           (map-get-or m 'a 99)\n           (map-get-or m 'b 99)\n           (map-get-or m 'c 99)\n           (get-or m 'a 99)\n           (get-or m 'b 99)\n           (get-or m 'c 99)\n           (vec-get-or v 0 -1)\n           (vec-get-or v -1 -1)\n           (vec-get-or v 3 -1)\n           (vec-get-or v -4 -1)\n           (vec-get-or v 100000000000000000000 -1)\n           (vec-get-or #() 0 -1)\n           (pvec-get-or pv 0 -1)\n           (pvec-get-or pv -1 -1)\n           (pvec-get-or pv 2 -1)\n           (pvec-get-or pv -3 -1)\n           (pvec-get-or (pvec-empty) 0 -1)\n           (list-head-or '(5 6) -1)\n           (list-head-or nil -1)\n           (list-head-or (cons 9 10) -1)\n           (try-parse-lisp \"(+ 1 2) 3\")\n           (vec-ref (try-parse-lisp \"(1 2\") 0)))", [
+                                                                                                                                                                                                                                                                                                                                  1n,
+                                                                                                                                                                                                                                                                                                                                  null,
+                                                                                                                                                                                                                                                                                                                                  99n,
+                                                                                                                                                                                                                                                                                                                                  1n,
+                                                                                                                                                                                                                                                                                                                                  null,
+                                                                                                                                                                                                                                                                                                                                  99n,
+                                                                                                                                                                                                                                                                                                                                  10n,
+                                                                                                                                                                                                                                                                                                                                  30n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  7n,
+                                                                                                                                                                                                                                                                                                                                  8n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  5n,
+                                                                                                                                                                                                                                                                                                                                  -1n,
+                                                                                                                                                                                                                                                                                                                                  9n,
+                                                                                                                                                                                                                                                                                                                                  [sym("ok"), [[sym("+"), 1n, 2n], 3n]],
+                                                                                                                                                                                                                                                                                                                                  sym("err")
+                                                                                                                                                                                                                                                                                                                                ], xaeMakePureEnv()))
                                                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", [
-                                                                                                                                                                                                                                                                                                                                      [sym("ok"), [sym("err"), "inner"]],
-                                                                                                                                                                                                                                                                                                                                      [sym("ok"), [sym("ok"), [sym("ok"), 42n]]],
-                                                                                                                                                                                                                                                                                                                                      [sym("ok"), [[sym("err"), "e1"], [sym("ok"), 7n]]],
-                                                                                                                                                                                                                                                                                                                                      [sym("err"), "outer"],
-                                                                                                                                                                                                                                                                                                                                      [sym("ok"), [sym("err"), "return-val outside catch-return\n"]]
+                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-stdlib-get-or-errs", "(list\n         (xa-try (lambda () (map-get-or 5 'a 0)))\n         (xa-try (lambda () (get-or 5 'a 0)))\n         (xa-try (lambda () (vec-get-or '(1) 0 0)))\n         (xa-try (lambda () (vec-get-or #(1) \"x\" 0)))\n         (xa-try (lambda () (pvec-get-or #(1) 0 0)))\n         (xa-try (lambda () (pvec-get-or (pvec-empty) \"x\" 0)))\n         (xa-try (lambda () (list-head-or 42 0)))\n         (xa-try (lambda () (try-parse-lisp 123)))\n         (equal (vec-ref (try-parse-lisp \"(a b\") 1)\n                (vec-ref (xa-try (lambda () (parse-lisp \"(a b\"))) 1)))", [
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "map-get-or: expected map"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "map-get-or: expected map"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "vec-get-or: expected vec"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "vec-get-or: expected integer index"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "pvec-get-or: expected pvec"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "pvec-get-or: expected integer index"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "list-head-or: expected list"],
+                                                                                                                                                                                                                                                                                                                                      [sym("err"), "Expected string\n"],
+                                                                                                                                                                                                                                                                                                                                      true
                                                                                                                                                                                                                                                                                                                                     ], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", [99n, 7n, 2n, cons("x", 10n), true, true, true], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-xa-try-nested", "(list\n         (xa-try (lambda () (xa-try (lambda () (error \"inner\")))))\n         (xa-try (lambda () (xa-try (lambda () (xa-try (lambda () 42))))))\n         (xa-try (lambda ()\n                   (let ((r1 (xa-try (lambda () (error \"e1\"))))\n                         (r2 (xa-try (lambda () 7))))\n                     (list r1 r2))))\n         (xa-try (lambda ()\n                   (let ((_ (xa-try (lambda () 1))))\n                     (error \"outer\"))))\n         (catch-return\n           (xa-try (lambda ()\n                     (xa-try (lambda () (return-val 99)))))))", [
+                                                                                                                                                                                                                                                                                                                                          [sym("ok"), [sym("err"), "inner"]],
+                                                                                                                                                                                                                                                                                                                                          [sym("ok"), [sym("ok"), [sym("ok"), 42n]]],
+                                                                                                                                                                                                                                                                                                                                          [sym("ok"), [[sym("err"), "e1"], [sym("ok"), 7n]]],
+                                                                                                                                                                                                                                                                                                                                          [sym("err"), "outer"],
+                                                                                                                                                                                                                                                                                                                                          [sym("ok"), [sym("err"), "return-val outside catch-return\n"]]
+                                                                                                                                                                                                                                                                                                                                        ], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-param-containers", "(struct Box (vs (vec i64)) (pv (pvec i64)) (mp (map str i64)) (pr (pair str i64)) (ls (list i64)))\n       (data Cont (CV (v (!vec i64))) (CM (m (!map str i64))) (CP (pv (pvec i64))))\n       (def f-uv ((v (!vec i64))) -> (!vec i64) (vec-set v 0 99))\n       (def f-um ((m (!map str i64))) -> (!map str i64) (map-put m \"k\" 7))\n       (def f-pv ((p (pvec i64))) -> (pvec i64) (pvec-push p 5))\n       (def f-ls ((xs (list i64)) (pr (pair str i64))) -> (pair str i64) (cons (car pr) (list-head-or xs 0)))\n       (let* (((v (!vec i64)) #(1 2))\n              ((m (!map str i64)) (map \"a\" 1))\n              ((p (pvec i64)) (pvec-push (pvec-empty) 3))\n              (b (make-box v p m (cons \"x\" 4) '(10 20))))\n         (list (vec-ref (f-uv v) 0)\n               (map-get (f-um m) \"k\")\n               (pvec-len (f-pv p))\n               (f-ls (box-ls b) (box-pr b))\n               (cv-p (CV v))\n               (cm-p (CM m))\n               (cp-p (CP p))))", [99n, 7n, 2n, cons("x", 10n), true, true, true], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-container-bad-uv", "(def f ((v (!vec i64))) -> (!vec i64) v) (f '(1 2))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-param-container-bad-um", "(def f ((m (!map str i64))) -> (!map str i64) m) (f #(1))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-param-container-bad-pv", "(def f ((p (pvec i64))) -> (pvec i64) p) (f #(1 2))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-param-container-bad-bang-list", "(def f ((xs (!list i64))) xs) (f '(1))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-container-bad-arity-uvec", "(def f ((v (!vec i64 str))) v) (f #(1 2))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-param-container-bad-arity-umap", "(def f ((m (!map i64))) m) (f (map 'a 1))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErr("par-param-container-bad-bang-i64vec", "(def f ((v (!i64-vec i64))) v) (f \"bad\")", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErr("par-param-container-bad-arity-vec", "(def f ((v (vec i64 str))) v) (f #(1 2))", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                               ? (
-                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErr("par-param-container-bad-arity-map", "(struct S (m (map i64))) 1", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                                   ? (
-                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", [15n, 17n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErr("par-param-function-type-check", "(def f ((g (function (i64) i64))) g) (f 123)", xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                                       ? (
-                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", [sym("ok"), [sym("err"), "inner"]], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("par-mod-mac-map-get-or-default", "(module M\n         (def helper (x) (+ x 10))\n         (def- mk (x) `(helper ,x))\n         (defmacro m1 (x) (map-get-or (map 'a 1) 'missing `(helper ,x)))\n         (defmacro m2 (x) (get-or (map 'a 1) 'missing (mk x)))\n         (export helper m1 m2))\n       (import M :only (m1 m2))\n       (list (m1 5) (m2 7))", [15n, 17n], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                                           ? (
-                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeParityStateReuse())
-                                                                                                                                                                                                                                                                                                                                                                                              ? (al_truthy(xaeParityErrorWording()) ? xaeParityWave2Typing() : null)
+                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", [sym("ok"), [sym("err"), "inner"]], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeParityStateReuse())
+                                                                                                                                                                                                                                                                                                                                                                                                  ? (al_truthy(xaeParityErrorWording()) ? xaeParityWave2Typing() : null)
+                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                              )
                                                                                                                                                                                                                                                                                                                                                                                               : null
                                                                                                                                                                                                                                                                                                                                                                                           )
                                                                                                                                                                                                                                                                                                                                                                                           : null

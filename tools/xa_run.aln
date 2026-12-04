@@ -72,6 +72,10 @@
 ;; Output, Exit Code & Diagnostic Helpers
 ;; ---------------------------------------------------------------------------
 
+;; Build an internal shell command without inherited Bash options.
+(def xar-shell-argv ((args xar-StrList)) -> xar-StrList
+  (append (list "env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c") args))
+
 ;; Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
 (def xar-write-stdout ((s str)) -> any (!io !try)
   (if (fx= (len s) 0)
@@ -84,10 +88,8 @@
   (if (fx= (at s (fx- n 1)) 10)
     (print-err (sub s 0 (fx- n 1)))
     (let* ((cat-bin (if (xar-executable-p "/usr/bin/cat") "/usr/bin/cat" "/bin/cat"))
-           (sp (xa-try (lambda ()
-                         (proc-spawn
-                           (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
-                                 "/bin/sh" "-c" (cat "exec " cat-bin " >&2")))))))
+           (cmd (xar-shell-argv (list (cat "exec " cat-bin " >&2"))))
+           (sp (xa-try (lambda () (proc-spawn cmd)))))
       (if (not (eq (at sp 0) 'ok))
         (print-err s)
         (let* ((h (at sp 1))
@@ -387,7 +389,7 @@
            (hit (xar-proc-env-find-loop buf 0 (len buf) name (len name))))
       (if (null hit) nil (cdr hit)))
     (let* ((sh-cmd "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\"")
-           (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+           (ex (sys-exec (xar-shell-argv (list sh-cmd "_" name)) "")))
       (if (fx= (nth 0 ex) 0) (nth 1 ex) nil))))
 
 ;; Split a single line on ASCII space/tab into non-empty tokens for /proc/self/status parsing.
@@ -708,7 +710,7 @@
 
 ;; Verify via shell test -x that the current user actually has execute permission on path.
 (def xar-exec-ok-slow-p ((path str)) -> bool !exec
-  (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" "[ -x \"$1\" ]" "_" path) "")) 0))
+  (fx= (nth 0 (sys-exec (xar-shell-argv (list "[ -x \"$1\" ]" "_" path)) "")) 0))
 
 ;; Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 (def xar-exec-ok-p ((path str) (mnts any)) -> bool (!fs-ro !exec !try)
@@ -1009,9 +1011,9 @@
 ;; Create a mode-0700 private temporary directory under $TMPDIR or /tmp.
 (def xar-mktemp-dir ((pfx str)) -> xar-Result !exec
   (let* ((ex (sys-exec
-               (list "/bin/sh" "-c"
+               (xar-shell-argv (list
                      "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
-                     "_" pfx)
+                     "_" pfx))
                ""))
          (rc (nth 0 ex))
          (out (nth 1 ex)))
@@ -1022,9 +1024,9 @@
 ;; Create a mode-0700 private staging directory inside parent so atomic renames stay on one filesystem.
 (def xar-mktemp-dir-in ((parent str) (pfx str)) -> xar-Result !exec
   (let* ((ex (sys-exec
-               (list "/bin/sh" "-c"
+               (xar-shell-argv (list
                      "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\""
-                     "_" parent pfx)
+                     "_" parent pfx))
                ""))
          (rc (nth 0 ex))
          (out (nth 1 ex)))
@@ -1560,7 +1562,7 @@
                       "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; "
                       "fi; "
                       "readlink -f -- \"$d\""))
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" dir) ""))
+         (ex (sys-exec (xar-shell-argv (list sh-cmd "_" dir)) ""))
          (rc (nth 0 ex))
          (out (xar-strip-one-nl (nth 1 ex))))
     (cond
@@ -1620,7 +1622,7 @@
     (let* ((td-raw (xar-getenv proc-env "TMPDIR"))
            (td (if (and (not (null td-raw)) (fx> (len td-raw) 0)) td-raw "/tmp")))
       (cons t (cat td "/alien-script-cache-" (vec-get-or proc-st 1 ""))))
-    (let* ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"") ""))
+    (let* ((ex (sys-exec (xar-shell-argv (list "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"")) ""))
            (out (nth 1 ex)))
       (if (and (fx= (nth 0 ex) 0) (fx> (len out) 0))
         (cons t out)
@@ -1653,7 +1655,7 @@
                       "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; "
                       "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; "
                       "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0"))
-         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" cache-dir entry sidecar) "")))
+         (ex (sys-exec (xar-shell-argv (list sh-cmd "_" cache-dir entry sidecar)) "")))
     (fx= (nth 0 ex) 0)))
 
 ;; Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
@@ -1712,7 +1714,8 @@
 ;; Invoke the alien CLI to compile script-path into out-bin, returning #(ok nil) or #(err rc out err).
 (def xar-compile-to-bin ((cli str) (compiler str) (lib-dir any) (opts xar-Opts) (script-path str) (out-bin str)) -> xar-VecRes !exec
   (let* ((cmd (xar-build-alien-cmd cli compiler lib-dir opts script-path out-bin))
-         (ex (sys-exec cmd ""))
+         (argv (xar-shell-argv (append (list "exec \"$@\"" "_") cmd)))
+         (ex (sys-exec argv ""))
          (rc (nth 0 ex))
          (out (nth 1 ex))
          (err (nth 2 ex)))
@@ -1813,48 +1816,21 @@
 ;; Execution Modes (Cached, --build-only, --no-cache)
 ;; ---------------------------------------------------------------------------
 
-;; Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
+;; Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 (def xar-build-exec-argv ((bin-path str) (script-path str) (script-args xar-StrList)) -> xar-StrList (!fs-ro !try)
   (let* ((abs-script (xar-realpath script-path))
          (have-script (and (not (null abs-script)) (not (xar-has-bad-ctrl-p abs-script))))
-         (env-bin (cond
-                    ((xar-regular-file-p "/usr/bin/env") "/usr/bin/env")
-                    ((xar-regular-file-p "/bin/env") "/bin/env")
-                    (t nil)))
-         (has-eq (xar-str-contains-p bin-path "=")))
-    (cond
-      ((and have-script (not (null env-bin)))
-       (let ((env-assign (cat "ALIEN_SCRIPT_PATH=" abs-script)))
-         (if has-eq
-           (cons env-bin
-                 (cons "--"
-                       (cons env-assign
-                             (cons "/bin/sh"
-                                   (cons "-c"
-                                         (cons "exec -- \"$@\""
-                                               (cons "_" (cons bin-path script-args))))))))
-           (cons env-bin (cons "--" (cons env-assign (cons bin-path script-args)))))))
-      (have-script
-       (cons "/bin/sh"
-             (cons "-c"
-                   (cons "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\""
-                         (cons "_" (cons abs-script (cons bin-path script-args)))))))
-      ((not (null env-bin))
-       (if has-eq
-         (cons env-bin
-               (cons "-u"
-                     (cons "ALIEN_SCRIPT_PATH"
-                           (cons "--"
-                                 (cons "/bin/sh"
-                                       (cons "-c"
-                                             (cons "exec -- \"$@\""
-                                                   (cons "_" (cons bin-path script-args)))))))))
-         (cons env-bin (cons "-u" (cons "ALIEN_SCRIPT_PATH" (cons "--" (cons bin-path script-args)))))))
-      (t
-       (cons "/bin/sh"
-             (cons "-c"
-                   (cons "unset ALIEN_SCRIPT_PATH; exec -- \"$@\""
-                         (cons "_" (cons bin-path script-args)))))))))
+         ;; A relative TMPDIR can start with '-'; make every executable path explicit.
+         (cmd (cons (if (xar-abs-path-p bin-path) bin-path (cat "./" bin-path)) script-args))
+         ;; Like exp.sh, use nice -n 0 when env would read the executable as an assignment.
+         ;; Unlike a shell, this keeps SHELLOPTS and BASHOPTS as-is for the script itself.
+         (exec-cmd (if (xar-str-contains-p bin-path "=")
+                     (append (list "/usr/bin/nice" "-n" "0" "--") cmd)
+                     cmd))
+         (env-opts (if have-script
+                     (list "env" "--" (cat "ALIEN_SCRIPT_PATH=" abs-script))
+                     (list "env" "-u" "ALIEN_SCRIPT_PATH" "--"))))
+    (append env-opts exec-cmd)))
 
 ;; Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 (def xar-run-compiled ((bin-path str) (script-path str) (script-args xar-StrList)) -> i64 (!io !fs-ro !exec !try)

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 622 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 633 fns, 0 structs | 24 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([xan_write_stdout/1, xan_write_stderr/1, xan_err/1, xan_rev_append/2, xan_append_fast/2, xan_list_all_p/2, xan_list_map_rev/3, xan_list_map/2, xan_proper_list_len_loop/2, xan_proper_list_len/1, xan_proper_list_p/1, xan_all_symbols_p/1, xan_law_form_valid_p/1, xan_abs/1, xan_gcd_loop/2, xan_gcd/2, xan_ceil_div/2, xan_regular_file_p/1, xan_format_ms/1, xan_str_starts_with_p/2, xan_str_contains_p/2, xan_join/2, xan_json_esc_loop/4, xan_json_str/1, xan_vec_to_list_loop/3, xan_vec_to_list/1, xan_fx_min/0, xan_fx_max/0, xan_i64_raw_min/0, xan_i64_raw_max/0, xan_vlen_max/0, xan_i32_min/0, xan_i32_max/0, xan_i64vec_cap/0, xan_i32vec_cap/0, xan_f32vec_cap/0, xan_u8vec_cap/0, xan_has_f64_p/1, xan_parse_lisp/1, xan_bang_base_p/1, xan_unbang_type_str/1, xan_builtin_type_name_p/1, xan_known_prim_type_p/1, xan_arrow_sym_p/1, xan_sym_bang_p/1, xan_cap_name_valid_p/1, xan_cap_form_p/1, xan_parse_one_cap/1, xan_parse_cap_list_loop/3, xan_parse_fn_cap_spec/1, xan_when_kw_p/1, xan_split_match_clause/1, xan_special_head_p/1, xan_pure_special_p/1, xan_impure_op_p/1, xan_pure_builtin_p/1, xan_reserved_op_p/1, xan_mod_seg_start_p/1, xan_mod_seg_char_p/1, xan_mod_valid_name_loop/5, xan_mod_valid_name_p/1, xan_last_slash_loop/3, xan_has_slash_p/1, xan_mod_qual_sym/2, xan_mod_has_forms_p/1, xan_parse_type_header/1, xan_parse_def_header/1, xan_validate_tparams_loop/3, xan_validate_tparams/2, xan_mod_add_struct_names/3, xan_mod_add_data_var_fields/3, xan_mod_add_data_vars/4, xan_mod_collect_exps/4, xan_mod_scan_body/8, xan_mod_verify_exports/4, xan_mod_parse_import_opts/4, xan_mod_list_to_str_set/2, xan_mod_check_only_exported/3, xan_mod_is_nullary_orig_p/2, xan_mod_add_unqual_exps/8, xan_mod_build_impenv/8, xan_mod_cycle_dfs/4, xan_mod_cycle_imps/5, xan_mod_rewrite_sym/7, xan_mod_rw_type/6, xan_mod_rw_type_list/7, xan_mod_rw_expr_list/8, xan_mod_rw_let_binds/10, xan_mod_rw_pat/7, xan_find_last_dunder_loop/4, xan_mod_is_nullary_qual_p/2, xan_mod_rw_pat_list/8, xan_mod_rw_match_clauses/8, xan_mod_rw_cond_clauses/8, xan_mod_rw_case_clauses/8, xan_mod_rw_expr/7, xan_mod_bind_syms/2, xan_mod_rw_params/9, xan_mod_rw_struct_fields/7, xan_mod_rw_data_vars/7, xan_mod_is_type_head_p/5, xan_mod_is_type_qual_p/2, xan_ret_mentions_result_loop/5, xan_ret_mentions_result_p/5, xan_mod_rw_ret_spec/8, xan_mod_rw_clauses_and_body/8, xan_mod_rw_form/6, xan_mod_rw_form_list/7, xan_mod_collect_all/5, xan_mod_check_cycles/3, xan_mod_flatten_mods/3, xan_mod_collect_top_typs/2, xan_mod_collect_top_defs/2, xan_flatten_modules/1, xan_thread_bad_head_p/1, xan_has_thread_loop/1, xan_thread_used_loop/2, xan_thread_fresh/2, xan_thread_apply_step/2, xan_thread_build_letstar/5, xan_thread_pat_bind_list/2, xan_thread_pat_bind/2, xan_thread_expand_list/5, xan_thread_expand_bnds/7, xan_thread_expand_cond/5, xan_thread_expand_case/5, xan_thread_expand_match/5, xan_thread_expand_expr/4, xan_thread_expand_params/5, xan_thread_expand_rest/4, xan_thread_expand_top_loop/4, xan_expand_thread_forms/1, xan_valid_bang_type_p/1, xan_type_expr_list_p/5, xan_type_expr_p_in/5, xan_type_expr_p/3, xan_type_expr_expanded_p/3, xan_type_kind_list_in/6, xan_type_kind_in/5, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_resolve_type_expr/5, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_params/10, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/3, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_let_binds/10, xan_audit_expr_list/8, xan_audit_cond_clauses/8, xan_audit_case_clauses/8, xan_audit_match_clauses/8, xan_audit_expr/8, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3, xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_coeffs_gcd/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_replay_cg/7, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_saturate/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint_inner/4, xan_s_cc_check_disjoint_list/3, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs_inner/5, xan_s_cc_collect_int_eqs_list/4, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/5, xan_s_dedup_active_loop/3, xan_s_dedup_collect/3, xan_s_norm_and_dedup/1, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_find_lin_defs/2, xan_s_find_eq_pairs/3, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_collect_nl_vars/3, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/6, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/10, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/2, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_refute_lia/6, xan_s_collect_tids_loop/3, xan_s_prove_lia_only_ex/5, xan_s_prove_lia_only/4, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/6, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5, xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_with_idepth/2, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_cond_and/5, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/7, xan_vc_bind_results/4, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/6, xan_vc_match_subpat_one/7, xan_vc_match_or_alts/7, xan_vc_match_or_step/8, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_pat_mark_nested_ctors/4, xan_pat_mark_nested_or/4, xan_pat_mark_nested_args/6, xan_pat_hits_marked_wild_p/4, xan_pats_any_marked_wild_p/4, xan_pat_args_marked_wild_p/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/9, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4, xan_vc_eval_measures/5, xan_vc_prove_all_nonneg/3, xan_vc_prove_entry_measures/5, xan_st_with_counts/3, xan_vc_prove_lex_dec/3, xan_vc_collect_adt_sizes/5, xan_vc_prove_adt_dec/3, xan_vc_bind_call_env/6, xan_sig_param_guards/1, xan_sig_ret_bare_tparam_p/1, xan_vc_guard_ret_brs/4, xan_vc_check_arg_kinds/3, xan_vc_eval_vec_lit/2, xan_vc_eval_or_split_brs/3, xan_vc_eval_or_on_sts/6, xan_vc_eval_or/5, xan_vc_eval_and_on_sts/6, xan_vc_eval_and/5, xan_vc_eval/5, xan_vc_sts_to_brs/4, xan_vc_eval_on_sts/6, xan_vc_eval_cond_clauses/6, xan_case_validate_clauses/2, xan_vc_case_match_keys/4, xan_vc_case_match_key_list/5, xan_vc_case_one_key/6, xan_vc_eval_case_clauses/8, xan_vc_case_split_sts/6, xan_vc_eval_case_brs/6, xan_vc_eval_match_brs/6, xan_vc_eval_cons_brs/3, xan_vc_eval_adt_ctor/5, xan_build_sopmap_fields/6, xan_put_sym_list/3, xan_build_sopmap/3, xan_struct_fields_all_int_p/3, xan_struct_is_raw_i64_p/3, xan_vc_eval_struct_op/5, xan_vc_build_updated_fields/10, xan_vc_inst_fn_sig/6, xan_vc_eval_fn_call/5, xan_vc_alloc_params/8, xan_vc_check_ensures_on_brs/8, xan_vc_verify_typed_defun/9, xan_has_adt_kind_p/1, xan_vc_verify_defun_on_req_sts/11, xan_del_syms/2, xan_untyped_f64_lit_p/1, xan_untyped_elem_const_ok_p/2, xan_untyped_elem_list_ok_p/2, xan_untyped_is_fx_lit/1, xan_untyped_int_const_list_p/1, xan_untyped_int_const_expr_p/1, xan_untyped_fx_const_ok_p/2, xan_is_typed_vec_op_p/1, xan_untyped_const_vec_info/2, xan_untyped_match_has_catchall_p/2, xan_untyped_safety_list/8, xan_untyped_safety_binds/11, xan_untyped_safety_expr/8, xan_untyped_safety_cond/8, xan_untyped_safety_case/8, xan_untyped_safety_match/8, xan_vc_verify_law/8, xan_repeat_kind/3, xan_has_any_nonnull_p/1, xan_bind_fn_tparams/2, xan_typed_param_kinds_in/5, xan_try_build_tsig/4, xan_build_tsigs/5, xan_audit_all_defuns/6, xan_audit_all_laws/7, xan_verify_all_defuns/12, xan_verify_all_laws/11, xan_norm_struct_form/1, xan_norm_struct_forms/2, xan_mnorm_clauses/2, xan_mnorm_match_form/1, xan_mnorm_eval/2, xan_mnorm_cont/2, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1, xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_check_equiv_brs2/10, xan_vc_check_equiv_brs1/11, xan_vc_prove_equiv_on_sts/12, xan_vc_prove_defun_equiv/10, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
+-export([xan_write_stdout/1, xan_write_stderr/1, xan_err/1, xan_rev_append/2, xan_append_fast/2, xan_list_all_p/2, xan_list_map_rev/3, xan_list_map/2, xan_proper_list_len_loop/2, xan_proper_list_len/1, xan_proper_list_p/1, xan_all_symbols_p/1, xan_law_form_valid_p/1, xan_abs/1, xan_gcd_loop/2, xan_gcd/2, xan_ceil_div/2, xan_regular_file_p/1, xan_format_ms/1, xan_str_starts_with_p/2, xan_str_contains_p/2, xan_join/2, xan_json_esc_loop/4, xan_json_str/1, xan_vec_to_list_loop/3, xan_vec_to_list/1, xan_fx_min/0, xan_fx_max/0, xan_i64_raw_min/0, xan_i64_raw_max/0, xan_vlen_max/0, xan_i32_min/0, xan_i32_max/0, xan_i64vec_cap/0, xan_i32vec_cap/0, xan_f32vec_cap/0, xan_u8vec_cap/0, xan_has_f64_p/1, xan_parse_lisp/1, xan_bang_base_p/1, xan_unbang_type_str/1, xan_builtin_type_name_p/1, xan_known_prim_type_p/1, xan_arrow_sym_p/1, xan_sym_bang_p/1, xan_cap_name_valid_p/1, xan_cap_form_p/1, xan_parse_one_cap/1, xan_parse_cap_list_loop/3, xan_parse_fn_cap_spec/1, xan_when_kw_p/1, xan_split_match_clause/1, xan_special_head_p/1, xan_pure_special_p/1, xan_impure_op_p/1, xan_pure_builtin_p/1, xan_reserved_op_p/1, xan_mod_seg_start_p/1, xan_mod_seg_char_p/1, xan_mod_valid_name_loop/5, xan_mod_valid_name_p/1, xan_last_slash_loop/3, xan_has_slash_p/1, xan_mod_qual_sym/2, xan_mod_has_forms_p/1, xan_parse_type_header/1, xan_parse_def_header/1, xan_validate_tparams_loop/3, xan_validate_tparams/2, xan_mod_add_struct_names/3, xan_mod_add_data_var_fields/3, xan_mod_add_data_vars/4, xan_mod_collect_exps/4, xan_mod_scan_body/8, xan_mod_verify_exports/4, xan_mod_parse_import_opts/4, xan_mod_list_to_str_set/2, xan_mod_check_only_exported/3, xan_mod_is_nullary_orig_p/2, xan_mod_add_unqual_exps/8, xan_mod_build_impenv/8, xan_mod_cycle_dfs/4, xan_mod_cycle_imps/5, xan_mod_rewrite_sym/7, xan_mod_rw_type/6, xan_mod_rw_type_list/7, xan_mod_rw_expr_list/8, xan_mod_rw_let_binds/10, xan_mod_rw_pat/7, xan_find_last_dunder_loop/4, xan_mod_is_nullary_qual_p/2, xan_mod_rw_pat_list/8, xan_mod_rw_match_clauses/8, xan_mod_rw_cond_clauses/8, xan_mod_rw_case_clauses/8, xan_mod_rw_expr/7, xan_mod_bind_syms/2, xan_mod_rw_params/9, xan_mod_rw_struct_fields/7, xan_mod_rw_data_vars/7, xan_mod_is_type_head_p/5, xan_mod_is_type_qual_p/2, xan_ret_mentions_result_loop/5, xan_ret_mentions_result_p/5, xan_mod_rw_ret_spec/8, xan_mod_rw_clauses_and_body/8, xan_mod_rw_form/6, xan_mod_rw_form_list/7, xan_mod_collect_all/5, xan_mod_check_cycles/3, xan_mod_flatten_mods/3, xan_mod_collect_top_typs/2, xan_mod_collect_top_defs/2, xan_flatten_modules/1, xan_thread_bad_head_p/1, xan_has_thread_loop/1, xan_thread_used_loop/2, xan_thread_fresh/2, xan_thread_apply_step/2, xan_thread_build_letstar/5, xan_thread_pat_bind_list/2, xan_thread_pat_bind/2, xan_thread_expand_list/5, xan_thread_expand_bnds/7, xan_thread_expand_cond/5, xan_thread_expand_case/5, xan_thread_expand_match/5, xan_thread_expand_expr/4, xan_thread_expand_params/5, xan_thread_expand_rest/4, xan_thread_expand_top_loop/4, xan_expand_thread_forms/1, xan_valid_bang_type_p/1, xan_type_expr_list_p/5, xan_type_expr_p_in/5, xan_type_expr_p/3, xan_type_expr_expanded_p/3, xan_type_kind_list_in/6, xan_type_kind_in/5, xan_type_kind/4, xan_vec_kind_p/1, xan_list_kind_p/1, xan_kind_has_any_list_p/1, xan_kind_has_any_p/1, xan_kind_compat_p/2, xan_utd_p/1, xan_strip_utd/1, xan_utd_kind/1, xan_utd_int_p/1, xan_boolish_kind_p/1, xan_kind_guard_compat_p/3, xan_collect_type_arities/5, xan_type_node_count_loop/3, xan_type_size_ok_p/1, xan_subst_type_list/3, xan_subst_type/2, xan_norm_type_expr_list/7, xan_norm_type_expr/6, xan_norm_one_alias/5, xan_check_alias_targets/3, xan_norm_all_aliases/4, xan_validate_and_norm_aliases/3, xan_expand_type_list/4, xan_expand_type/3, xan_resolve_type_expr/5, xan_check_unique_syms/3, xan_parse_field_specs/7, xan_parse_data_variants/7, xan_type_struct_refs/4, xan_type_struct_refs_list/4, xan_struct_fields_refs/4, xan_check_struct_cycle_dfs/4, xan_check_struct_cycle_refs/5, xan_check_all_struct_cycles/3, xan_parse_params/10, xan_parse_clauses/4, xan_cc_ret_mentions_result_loop/1, xan_cc_ret_pred_head_p/1, xan_cc_ret_split_p/3, xan_parse_defun/3, xan_struct_make_syms_loop/4, xan_struct_make_syms/1, xan_struct_field_op_syms/3, xan_struct_op_syms/2, xan_data_var_field_op_syms/3, xan_data_var_op_syms/2, xan_data_op_syms/2, xan_claim_op_syms/4, xan_collect_decls/13, xan_pat_collect_vars/5, xan_pat_collect_vars_list/5, xan_map_same_keys_loop/2, xan_pat_var_list/3, xan_pat_var_list_loop/3, xan_pat_check_or_alts/6, xan_pat_irrefutable_p/2, xan_pat_adt_type/2, xan_pat_top_ctor_covered/2, xan_all_irref_pats_p/2, xan_dist_pat_or/2, xan_dist_pat_or_alts/3, xan_dist_pat_args/2, xan_cart_cons_pats/4, xan_cons_each_tail/4, xan_wrap_ctor_arg_lists/3, xan_push_or_items/4, xan_expand_or_items/4, xan_expand_or_alts/3, xan_expand_match_clauses/2, xan_all_variants_cov_p/2, xan_items_has_adt_p/2, xan_pat_bool_lit/1, xan_unguarded_pats/2, xan_pat_list_exhaustive_p/4, xan_any_irref_in_pats_p/3, xan_first_adt_in_pats/2, xan_collect_ctor_subpats/4, xan_spec_rows_ctor/5, xan_filter_irref_col0/3, xan_all_variants_rows_cov_p/5, xan_subpat_rows_exhaustive_p/4, xan_map_car/2, xan_any_all_irref_row_p/2, xan_all_variants_nested_cov_p/5, xan_check_match_exhaust/14, xan_check_match_exhaust_loop/15, xan_audit_let_binds/10, xan_audit_expr_list/8, xan_audit_cond_clauses/8, xan_audit_case_clauses/8, xan_audit_match_clauses/8, xan_audit_expr/8, xan_collect_calls_expr/4, xan_bind_let_names/2, xan_collect_calls_binds/5, xan_collect_calls_list/4, xan_collect_calls_cond/4, xan_collect_calls_case/4, xan_collect_calls_match/4, xan_dedup_syms/3, xan_build_cg/3, xan_cg_trim_roots/2, xan_cg_close/3, xan_cg_nonterminal_edge_p/2, xan_cg_scan/6, xan_cg_scan_root/4, xan_cg_scan_typed/3, xan_lin_const/1, xan_lin_var/1, xan_lin_var_c/2, xan_lin_scale_coeffs/3, xan_lin_scale/2, xan_lin_merge_coeffs/3, xan_lin_add/2, xan_lin_neg_coeffs/2, xan_lin_neg/1, xan_lin_sub/2, xan_lin_is_contra_p/1, xan_lin_is_taut_p/1, xan_lin_coeff/2, xan_lin_coeffs_gcd/2, xan_lin_all_div_p/2, xan_lin_div_coeffs/3, xan_lin_cg_div/2, xan_term_kind/2, xan_term_is_int_p/2, xan_lin_valid_coeffs_p/3, xan_lin_valid_p/2, xan_mono_cmp/2, xan_mono_mul/3, xan_poly_const/1, xan_poly_var/1, xan_poly_add/3, xan_poly_scale/3, xan_poly_neg/1, xan_poly_sub/2, xan_poly_mul_term/4, xan_poly_mul_loop/3, xan_poly_mul/2, xan_k_poly_valid_binder_p/1, xan_k_poly_of_ast/2, xan_k_poly_fold_add/3, xan_k_poly_fold_mul/3, xan_k_poly_fold_sub/3, xan_k_poly_eval_par_binds/4, xan_k_poly_eval_seq_binds/2, xan_k_poly_progn/2, xan_k_make_poly_env/3, xan_k_check_poly_law/3, xan_k_poly_of_lin_rhs/4, xan_k_poly_lin_loop/4, xan_k_poly_replay_defs/5, xan_k_check_poly_def_eq/6, xan_pair_mem_sym_p/3, xan_exact_int_vec_kind_p/1, xan_terms_disjoint_p/3, xan_k_check_teq_list/7, xan_k_check_teq/7, xan_k_load_bank/3, xan_k_eval_comb/4, xan_k_extract_unit_bound/2, xan_k_replay_cg/7, xan_k_check_refutation/6, xan_s_adj_add_one/4, xan_s_adj_add/4, xan_s_cc_init_hyps/2, xan_s_cc_bfs_step/8, xan_s_cc_find_proof/3, xan_s_cc_add_struct_projs/3, xan_s_cc_group_apps_loop/4, xan_s_cc_multi_buckets/3, xan_s_cc_build_buckets/2, xan_s_cc_args_proofs/4, xan_s_cc_inj_fields/8, xan_s_cc_pair_step/6, xan_s_cc_round_bucket/4, xan_s_cc_round_buckets/4, xan_s_cc_saturate_buckets/4, xan_s_cc_saturate/4, xan_s_cc_check_tne/2, xan_s_cc_check_disjoint_inner/4, xan_s_cc_check_disjoint_list/3, xan_s_cc_check_disjoint/3, xan_s_cc_collect_int_eqs_inner/5, xan_s_cc_collect_int_eqs_list/4, xan_s_cc_collect_int_eqs/4, xan_s_emit_step/3, xan_s_inject_cc_eqs/2, xan_s_find_fdiv_c_pair/4, xan_s_inject_static_nl/4, xan_s_gcd_norm_loop/5, xan_s_dedup_active_loop/3, xan_s_dedup_collect/3, xan_s_norm_and_dedup/1, xan_s_collect_bounds/3, xan_s_emit_one_mccormick/9, xan_s_find_fmod_and_mul/5, xan_s_find_fmod_and_mul_loop/7, xan_s_enrich_nl/7, xan_s_find_lin_defs/2, xan_s_find_eq_pairs/3, xan_s_build_poly_defs/6, xan_s_find_undef_unit_var/2, xan_s_find_undef_unit_loop/3, xan_s_poly_def_pass_eqs/4, xan_s_poly_def_pass_muls/5, xan_s_try_poly_contra/4, xan_s_scan_poly_strict/4, xan_s_collect_nl_vars/3, xan_s_find_unit_eq/2, xan_s_pick_unit_var/3, xan_s_subst_var_loop/10, xan_s_elim_unit_eqs/4, xan_s_count_signs_fused/6, xan_s_pick_best_var/5, xan_s_part_by_var/5, xan_s_fm_cross_inner/10, xan_s_fm_cross/8, xan_s_fm_loop/2, xan_rat_le_p/2, xan_rat_max/2, xan_rat_min/2, xan_eval_other_vars/4, xan_trace_upper/4, xan_trace_lower/4, xan_s_backsub_int/2, xan_s_classify_nl_loop/6, xan_s_classify_nl/2, xan_s_try_bound_comb/7, xan_s_prop_one_ineq_vars/7, xan_s_prop_bounds_pass/5, xan_s_prop_bounds_rounds/5, xan_s_refute_lia_ex/7, xan_s_refute_lia/6, xan_s_collect_tids_loop/3, xan_s_prove_lia_only_ex/5, xan_s_prove_lia_only/4, xan_s_find_vlen_id/3, xan_s_cc_add_vec_axioms/6, xan_s_add_int_args/3, xan_s_add_bucket_int_args/3, xan_s_add_buckets_int_args/3, xan_s_add_tne_ints/3, xan_s_add_adj_ints/3, xan_s_cc_relevant_ints/4, xan_s_cc_add_lia_eqs_inner/9, xan_s_cc_add_lia_eqs_loop/8, xan_prove_refutation_core/5, xan_prove_refutation/5, xan_st_init/0, xan_st_true_id/0, xan_st_false_id/0, xan_st_alloc_fresh/2, xan_st_alloc_cached/3, xan_st_add_le/2, xan_st_add_eq_int/2, xan_st_add_teq/3, xan_st_add_tne/3, xan_st_bump_vc/3, xan_st_int_const/2, xan_st_lit/3, xan_st_assume_range/4, xan_st_vlen/2, xan_st_sizeof/2, xan_ids_key/2, xan_st_app/5, xan_st_check_dead/1, xan_vc_prove_le/3, xan_vc_prove_nz/3, xan_vc_prove_int_eq/4, xan_vc_prove_range/5, xan_vc_refute_all_states/4, xan_vc_prune_states/2, xan_vc_prune_branches/2, xan_ge_smap/1, xan_ge_dmap/1, xan_ge_vmap/1, xan_ge_fnmap/1, xan_ge_tsigs/1, xan_ge_cg/1, xan_ge_cur_fn/1, xan_ge_cur_pids/1, xan_ge_cur_decs/1, xan_ge_cur_adts/1, xan_ge_idepth/1, xan_ge_sopmap/1, xan_ge_with_idepth/2, xan_bind_tparams/3, xan_unify_one/4, xan_unify_list/4, xan_extract_field_types/2, xan_resolve_tp_args/3, xan_lookup_struct_op/3, xan_lookup_struct_field_op/6, xan_vc_eval_args_typed/5, xan_vc_eval_args_typed_loop/5, xan_vc_eval_args_step_k/6, xan_vc_expected_adt_arg_ks/3, xan_vc_expected_struct_arg_ks/3, xan_vc_eval_args/4, xan_vc_eval_args_loop/4, xan_vc_rev_arg_brs/2, xan_vc_eval_args_step/5, xan_vc_append_arg_results/4, xan_vc_prove_pred/5, xan_vc_assume_pred_list/5, xan_vc_assume_preds/4, xan_vc_prove_preds_on_st/5, xan_vc_eval_cond/4, xan_vc_cond_and/5, xan_vc_cond_or/5, xan_vc_cond_map_list/6, xan_vc_cond_over_env_sts/5, xan_vc_cond_from_bool_brs/3, xan_int_operands_ok_p/3, xan_arith_result_kind/3, xan_vc_cond_cmp_brs/5, xan_kind_list_decidable_eq_p/4, xan_data_variants_decidable_eq_p/5, xan_kind_decidable_eq_p/4, xan_kind_runtime_equal_p/1, xan_vc_cond_equal_brs/4, xan_vc_cond_eq_brs/3, xan_vc_cond_list_pred/4, xan_vc_eval_let_binds/5, xan_vc_eval_one_bind/7, xan_vc_bind_results/4, xan_vc_eval_progn/5, xan_vc_eval_progn_rest/6, xan_vc_eval_over_ests/5, xan_vc_known_const/2, xan_vc_known_const_loop/4, xan_pow2_loop/2, xan_vc_prove_int_args_range/6, xan_vc_guard_int_args/8, xan_vc_eval_arith_op/4, xan_vc_vec_cap_for/1, xan_vc_prove_vec_elem_range/4, xan_vc_vec_elem_kind/1, xan_vc_eval_vec_op/3, xan_vc_eval_safe_stdlib/3, xan_vc_ctor_info_of/2, xan_vc_find_bound_ctor_loop/3, xan_vc_find_bound_ctor/2, xan_pat_wild_like_p/2, xan_pats_any_wild_like_p/2, xan_vc_match_pat/8, xan_vc_tag_env/3, xan_vc_field_kinds/5, xan_vc_alloc_adt_fields/4, xan_vc_add_adt_sizeof_eq/4, xan_vc_sum_adt_sizes/4, xan_vc_match_subpats/6, xan_vc_match_subpat_one/7, xan_vc_match_or_alts/7, xan_vc_match_or_step/8, xan_vc_expand_adt_variants/7, xan_vc_expand_adt_sts/5, xan_pat_is_ctor_refut_p/3, xan_pats_any_ctor_refut_p/3, xan_prescan_nested_pat/4, xan_prescan_ctor_arg/5, xan_prescan_arg_or/5, xan_prescan_ctor_args/6, xan_prescan_top_pat/6, xan_prescan_top_or/6, xan_vc_prescan_match_utd/6, xan_vc_eval_match_clauses/9, xan_vc_retype_ctor_brs/4, xan_vc_eval_match_clauses_loop/9, xan_vc_match_arm_sts/9, xan_vc_eval_guard_ests/5, xan_vc_eval_measure_expr/4, xan_vc_eval_measures/5, xan_vc_prove_all_nonneg/3, xan_vc_prove_entry_measures/5, xan_st_with_counts/3, xan_vc_prove_lex_dec/3, xan_vc_collect_adt_sizes/5, xan_vc_prove_adt_dec/3, xan_vc_bind_call_env/6, xan_sig_param_guards/1, xan_sig_ret_bare_tparam_p/1, xan_vc_guard_ret_brs/4, xan_vc_check_arg_kinds/3, xan_vc_eval_vec_lit/2, xan_vc_eval_or_split_brs/3, xan_vc_eval_or_on_sts/6, xan_vc_eval_or/5, xan_vc_eval_and_on_sts/6, xan_vc_eval_and/5, xan_vc_eval/5, xan_vc_sts_to_brs/4, xan_vc_eval_on_sts/6, xan_vc_eval_cond_clauses/6, xan_case_validate_clauses/2, xan_vc_case_match_keys/4, xan_vc_case_match_key_list/5, xan_vc_case_one_key/6, xan_vc_eval_case_clauses/8, xan_vc_case_split_sts/6, xan_vc_eval_case_brs/6, xan_vc_eval_match_brs/6, xan_vc_eval_cons_brs/3, xan_vc_eval_adt_ctor/5, xan_build_sopmap_fields/6, xan_put_sym_list/3, xan_build_sopmap/3, xan_struct_fields_all_int_p/3, xan_struct_is_raw_i64_p/3, xan_vc_eval_struct_op/5, xan_vc_build_updated_fields/10, xan_vc_inst_fn_sig/6, xan_vc_eval_fn_call/5, xan_vc_alloc_params/8, xan_vc_check_ensures_on_brs/8, xan_vc_verify_typed_defun/9, xan_has_adt_kind_p/1, xan_vc_verify_defun_on_req_sts/11, xan_del_syms/2, xan_untyped_f64_lit_p/1, xan_untyped_elem_const_ok_p/2, xan_untyped_elem_list_ok_p/2, xan_untyped_is_fx_lit/1, xan_untyped_int_const_list_p/1, xan_untyped_int_const_expr_p/1, xan_untyped_fx_const_ok_p/2, xan_is_typed_vec_op_p/1, xan_untyped_const_vec_info/2, xan_untyped_match_has_catchall_p/2, xan_untyped_safety_list/8, xan_untyped_safety_binds/11, xan_untyped_safety_expr/8, xan_untyped_safety_cond/8, xan_untyped_safety_case/8, xan_untyped_safety_match/8, xan_vc_verify_law/8, xan_repeat_kind/3, xan_has_any_nonnull_p/1, xan_bind_fn_tparams/2, xan_typed_param_kinds_in/5, xan_try_build_tsig/4, xan_build_tsigs/5, xan_audit_all_defuns/6, xan_audit_all_laws/7, xan_verify_all_defuns/12, xan_verify_all_laws/11, xan_norm_struct_form/1, xan_norm_struct_forms/2, xan_mnorm_clauses/2, xan_mnorm_match_form/1, xan_mnorm_eval/2, xan_mnorm_cont/2, xan_prepare_forms/1, xan_verify_forms/1, xan_verify_source/1, xan_strip_fx_poly_list/2, xan_strip_fx_poly/1, xan_vc_check_equiv_brs2/10, xan_vc_check_equiv_brs1/11, xan_vc_prove_equiv_on_sts/12, xan_vc_prove_defun_equiv/10, xan_defun_sig_equal_p/2, xan_verify_opt_equiv_defuns/7, xan_verify_prepared_prog/1, xan_verify_opt_equiv/2, xan_st_report/3, xan_st_all_rejected/2, xan_st_kernel_forgeries/0, xan_st_contracts/0, xan_st_rec_adt/0, xan_st_call_graph/0, xan_st_modules_laws_parity/0, xan_st_int_gaps/0, xan_st_hardening/0, xan_st_opt_equiv/0, xan_st_reader_agree/1, xan_st_reader/0, xan_st_all_agree/2, xan_st_all_rejected_not/2, xan_st_r5_or_hygiene/0, xan_st_w2_aliases_poly_containers/0, xan_st_types_audit_soundness/0, xan_st_else_or_patterns/0, xan_st_r6_soundness_and_regressions/0, xan_run_self_test/0, xan_print_help/0, xan_parse_args/2, xa_cli_main/0]).
 -export_type([xan_strlist/0, xan_symlist/0, xan_intlist/0, xan_strmap/0, xan_strset/0, xan_symset/0, xan_intset/0, xan_intuset/0, xan_intanyumap/0, xan_intcntumap/0, xan_anyumap/0, xan_strpair/0, xan_respair/0, xan_res/1, xan_pred/1]).
 
 %% Type aliases for common native verifier container, result, and predicate shapes.
@@ -680,179 +680,82 @@ xan_impure_op_p(Sym) ->
                 true -> al_sub(Raw, 7, al_len(Raw));
                 false -> Raw
             end,
-            case (S =:= "defvar") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case (S =:= "setq") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case (S =:= "while") of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    case (S =:= "print") of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            case (S =:= "print-err") of
-                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
-                                                _ ->
-                                                    case (S =:= "write-stdout") of
-                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
-                                                        _ ->
-                                                            case (S =:= "read-file") of
-                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
-                                                                _ ->
-                                                                    case (S =:= "write-file") of
-                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
-                                                                        _ ->
-                                                                            case (S =:= "append-file") of
-                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
-                                                                                _ ->
-                                                                                    case (S =:= "bytes-write-file") of
-                                                                                        AlOr_10 when AlOr_10 =/= nil, AlOr_10 =/= false -> AlOr_10;
-                                                                                        _ ->
-                                                                                            case (S =:= "bytes-patch-u32") of
-                                                                                                AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
-                                                                                                _ ->
-                                                                                                    case (S =:= "read-line") of
-                                                                                                        AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
-                                                                                                        _ ->
-                                                                                                            case (S =:= "mmap-file") of
-                                                                                                                AlOr_13 when AlOr_13 =/= nil, AlOr_13 =/= false -> AlOr_13;
-                                                                                                                _ ->
-                                                                                                                    case (S =:= "cli-args") of
-                                                                                                                        AlOr_14 when AlOr_14 =/= nil, AlOr_14 =/= false -> AlOr_14;
-                                                                                                                        _ ->
-                                                                                                                            case (S =:= "spawn") of
-                                                                                                                                AlOr_15 when AlOr_15 =/= nil, AlOr_15 =/= false -> AlOr_15;
-                                                                                                                                _ ->
-                                                                                                                                    case (S =:= "pmap") of
-                                                                                                                                        AlOr_16 when AlOr_16 =/= nil, AlOr_16 =/= false -> AlOr_16;
-                                                                                                                                        _ ->
-                                                                                                                                            case (S =:= "pmap-vec") of
-                                                                                                                                                AlOr_17 when AlOr_17 =/= nil, AlOr_17 =/= false -> AlOr_17;
-                                                                                                                                                _ ->
-                                                                                                                                                    case (S =:= "pfold") of
-                                                                                                                                                        AlOr_18 when AlOr_18 =/= nil, AlOr_18 =/= false -> AlOr_18;
-                                                                                                                                                        _ ->
-                                                                                                                                                            case (S =:= "future") of
-                                                                                                                                                                AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
-                                                                                                                                                                _ ->
-                                                                                                                                                                    case (S =:= "force") of
-                                                                                                                                                                        AlOr_20 when AlOr_20 =/= nil, AlOr_20 =/= false -> AlOr_20;
-                                                                                                                                                                        _ ->
-                                                                                                                                                                            case (S =:= "futurep") of
-                                                                                                                                                                                AlOr_21 when AlOr_21 =/= nil, AlOr_21 =/= false -> AlOr_21;
-                                                                                                                                                                                _ ->
-                                                                                                                                                                                    case (S =:= "self") of
-                                                                                                                                                                                        AlOr_22 when AlOr_22 =/= nil, AlOr_22 =/= false -> AlOr_22;
-                                                                                                                                                                                        _ ->
-                                                                                                                                                                                            case (S =:= "send") of
-                                                                                                                                                                                                AlOr_23 when AlOr_23 =/= nil, AlOr_23 =/= false -> AlOr_23;
-                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                    case (S =:= "recv") of
-                                                                                                                                                                                                        AlOr_24 when AlOr_24 =/= nil, AlOr_24 =/= false -> AlOr_24;
-                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                            case (S =:= "recv-timeout") of
-                                                                                                                                                                                                                AlOr_25 when AlOr_25 =/= nil, AlOr_25 =/= false -> AlOr_25;
-                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                    case (S =:= "monitor") of
-                                                                                                                                                                                                                        AlOr_26 when AlOr_26 =/= nil, AlOr_26 =/= false -> AlOr_26;
-                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                            case (S =:= "make-pid") of
-                                                                                                                                                                                                                                AlOr_27 when AlOr_27 =/= nil, AlOr_27 =/= false -> AlOr_27;
-                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                    case (S =:= "xa-write-elf-raw") of
-                                                                                                                                                                                                                                        AlOr_28 when AlOr_28 =/= nil, AlOr_28 =/= false -> AlOr_28;
-                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                            case (S =:= "xa-try") of
-                                                                                                                                                                                                                                                AlOr_29 when AlOr_29 =/= nil, AlOr_29 =/= false -> AlOr_29;
-                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                    case (S =:= "error") of
-                                                                                                                                                                                                                                                        AlOr_30 when AlOr_30 =/= nil, AlOr_30 =/= false -> AlOr_30;
-                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                            case (S =:= "return-val") of
-                                                                                                                                                                                                                                                                AlOr_31 when AlOr_31 =/= nil, AlOr_31 =/= false -> AlOr_31;
-                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                    case (S =:= "catch-return") of
-                                                                                                                                                                                                                                                                        AlOr_32 when AlOr_32 =/= nil, AlOr_32 =/= false -> AlOr_32;
-                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                            case (S =:= "apply") of
-                                                                                                                                                                                                                                                                                AlOr_33 when AlOr_33 =/= nil, AlOr_33 =/= false -> AlOr_33;
-                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                    case (S =:= "funcall") of
-                                                                                                                                                                                                                                                                                        AlOr_34 when AlOr_34 =/= nil, AlOr_34 =/= false -> AlOr_34;
-                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                            case xan_str_starts_with_p(S, "sys-") of
-                                                                                                                                                                                                                                                                                                AlOr_35 when AlOr_35 =/= nil, AlOr_35 =/= false -> AlOr_35;
-                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                    case (S =:= "proc-spawn") of
-                                                                                                                                                                                                                                                                                                        AlOr_36 when AlOr_36 =/= nil, AlOr_36 =/= false -> AlOr_36;
-                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                            case (S =:= "proc-write") of
-                                                                                                                                                                                                                                                                                                                AlOr_37 when AlOr_37 =/= nil, AlOr_37 =/= false -> AlOr_37;
-                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                    case (S =:= "proc-read-line") of
-                                                                                                                                                                                                                                                                                                                        AlOr_38 when AlOr_38 =/= nil, AlOr_38 =/= false -> AlOr_38;
-                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                            case (S =:= "proc-wait") of
-                                                                                                                                                                                                                                                                                                                                AlOr_39 when AlOr_39 =/= nil, AlOr_39 =/= false -> AlOr_39;
-                                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                                    case xan_str_starts_with_p(S, "unix-") of
-                                                                                                                                                                                                                                                                                                                                        AlOr_40 when AlOr_40 =/= nil, AlOr_40 =/= false -> AlOr_40;
-                                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                                            case xan_str_starts_with_p(S, "node-") of
-                                                                                                                                                                                                                                                                                                                                                AlOr_41 when AlOr_41 =/= nil, AlOr_41 =/= false -> AlOr_41;
-                                                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                                                    case xan_str_starts_with_p(S, "xa-jit-") of
-                                                                                                                                                                                                                                                                                                                                                        AlOr_42 when AlOr_42 =/= nil, AlOr_42 =/= false -> AlOr_42;
-                                                                                                                                                                                                                                                                                                                                                        _ ->
-                                                                                                                                                                                                                                                                                                                                                            case xan_str_starts_with_p(S, "f64-vec-") of
-                                                                                                                                                                                                                                                                                                                                                                AlOr_43 when AlOr_43 =/= nil, AlOr_43 =/= false -> AlOr_43;
-                                                                                                                                                                                                                                                                                                                                                                _ ->
-                                                                                                                                                                                                                                                                                                                                                                    ((S =:= "f32-vec-dot") orelse (S =:= "f32-vec-sum"))
-                                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                                    end
-                                                                                                                                                                                                                            end
-                                                                                                                                                                                                                    end
-                                                                                                                                                                                                            end
-                                                                                                                                                                                                    end
-                                                                                                                                                                                            end
-                                                                                                                                                                                    end
-                                                                                                                                                                            end
-                                                                                                                                                                    end
-                                                                                                                                                            end
-                                                                                                                                                    end
-                                                                                                                                            end
-                                                                                                                                    end
-                                                                                                                            end
-                                                                                                                    end
-                                                                                                            end
-                                                                                                    end
-                                                                                            end
-                                                                                    end
-                                                                            end
-                                                                    end
-                                                            end
-                                                    end
-                                            end
-                                    end
-                            end
-                    end
-            end
+            ((S =:= "defvar") orelse
+                (S =:= "setq") orelse
+                (S =:= "while") orelse
+                (S =:= "print") orelse
+                (S =:= "print-err") orelse
+                (S =:= "write-stdout") orelse
+                (S =:= "read-file") orelse
+                (S =:= "write-file") orelse
+                (S =:= "append-file") orelse
+                (S =:= "bytes-write-file") orelse
+                (S =:= "bytes-patch-u32") orelse
+                (S =:= "read-line") orelse
+                (S =:= "mmap-file") orelse
+                (S =:= "cli-args") orelse
+                (S =:= "spawn") orelse
+                (S =:= "pmap") orelse
+                (S =:= "pmap-vec") orelse
+                (S =:= "pfold") orelse
+                (S =:= "future") orelse
+                (S =:= "force") orelse
+                (S =:= "futurep") orelse
+                (S =:= "self") orelse
+                (S =:= "send") orelse
+                (S =:= "recv") orelse
+                (S =:= "recv-timeout") orelse
+                (S =:= "monitor") orelse
+                (S =:= "make-pid") orelse
+                (S =:= "xa-write-elf-raw") orelse
+                (S =:= "xa-try") orelse
+                (S =:= "error") orelse
+                (S =:= "return-val") orelse
+                (S =:= "catch-return") orelse
+                (S =:= "apply") orelse
+                (S =:= "funcall") orelse
+                (S =:= "sys-argv") orelse
+                (S =:= "sys-stat") orelse
+                (S =:= "sys-lstat") orelse
+                (S =:= "sys-readlink") orelse
+                (S =:= "sys-getcwd") orelse
+                (S =:= "sys-mkdir") orelse
+                (S =:= "sys-rename") orelse
+                (S =:= "sys-unlink") orelse
+                (S =:= "sys-time-ns") orelse
+                (S =:= "sys-readdir") orelse
+                (S =:= "sys-exec") orelse
+                (S =:= "proc-spawn") orelse
+                (S =:= "proc-write") orelse
+                (S =:= "proc-read-line") orelse
+                (S =:= "proc-wait") orelse
+                (S =:= "unix-listen") orelse
+                (S =:= "unix-accept") orelse
+                (S =:= "unix-connect") orelse
+                (S =:= "unix-read-line") orelse
+                (S =:= "unix-read-line-bounded") orelse
+                (S =:= "unix-write") orelse
+                (S =:= "unix-write-bounded") orelse
+                (S =:= "unix-close") orelse
+                (S =:= "node-listen") orelse
+                (S =:= "node-connect") orelse
+                (S =:= "xa-jit-call") orelse
+                (S =:= "xa-jit-sandbox") orelse
+                (S =:= "xa-jit-sandbox-stats") orelse
+                (S =:= "xa-jit-sandbox-isolated") orelse
+                (S =:= "f64-vec-make") orelse
+                (S =:= "f64-vec-from-list") orelse
+                (S =:= "f64-vec-len") orelse
+                (S =:= "f64-vec-ref") orelse
+                (S =:= "f64-vec-set") orelse
+                (S =:= "f64-vec-add") orelse
+                (S =:= "f64-vec-mul") orelse
+                (S =:= "f64-vec-scale") orelse
+                (S =:= "f64-vec-axpy") orelse
+                (S =:= "f64-vec-dot") orelse
+                (S =:= "f64-vec-sum") orelse
+                (S =:= "f32-vec-dot") orelse
+                (S =:= "f32-vec-sum"))
     end.
 
 %% Allowlist of pure built-in functions permitted during the static purity audit.
@@ -5138,13 +5041,94 @@ xan_all_irref_pats_p(Ps, Vmap) ->
             end
     end.
 
-%% Flatten nested (or ...) match patterns into individual (pat has-guard from-or) coverage items.
+%% Distribute nested `(or ...)` patterns inside constructor arguments into a list of flat patterns (bounded by cap).
+xan_dist_pat_or(Pat, Cap) ->
+    case (Cap =< 0) of
+        true -> [Pat];
+        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+            al_truthy(xan_proper_list_p(Pat)) andalso
+            (al_car(Pat) =:= 'or')) of
+            true -> xan_dist_pat_or_alts(al_cdr(Pat), Cap, nil);
+            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                al_truthy(xan_proper_list_p(Pat)) andalso
+                is_atom(al_car(Pat)) andalso
+                (not (al_car(Pat) =:= quote))) of
+                true -> ArgLists = xan_dist_pat_args(al_cdr(Pat), Cap),
+                xan_wrap_ctor_arg_lists(al_car(Pat), ArgLists, nil);
+                false -> [Pat]
+            end
+        end
+    end.
+
+%% Flatten alternatives of an `(or ...)` pattern for nested exhaustiveness distribution.
+xan_dist_pat_or_alts(Alts, Cap, Acc) ->
+    case ((Alts =:= nil orelse Alts =:= []) orelse (Cap =< 0)) of
+        true -> lists:reverse(Acc);
+        false ->
+            Xs = xan_dist_pat_or(al_car(Alts), Cap),
+            N = xan_proper_list_len(Xs),
+            xan_dist_pat_or_alts(al_cdr(Alts), al_wrap((Cap - N)), xan_rev_append(Xs, Acc))
+    end.
+
+%% Cartesian-expand constructor argument lists that may contain nested `(or ...)` patterns, bounded by cap.
+xan_dist_pat_args(Args, Cap) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> [nil];
+        false ->
+            Heads = xan_dist_pat_or(al_car(Args), Cap),
+            Tails = xan_dist_pat_args(al_cdr(Args), Cap),
+            xan_cart_cons_pats(Heads, Tails, Cap, nil)
+    end.
+
+%% Prepend each head pattern onto every tail pattern list up to cap total combinations.
+xan_cart_cons_pats(Heads, Tails, Cap, Acc) ->
+    case ((Heads =:= nil orelse Heads =:= []) orelse (Cap =< 0)) of
+        true -> lists:reverse(Acc);
+        false ->
+            Row = xan_cons_each_tail(al_car(Heads), Tails, Cap, nil),
+            N = xan_proper_list_len(Row),
+            xan_cart_cons_pats(al_cdr(Heads), Tails, al_wrap((Cap - N)), xan_rev_append(Row, Acc))
+    end.
+
+%% Prepend one head pattern onto each tail list up to cap entries.
+xan_cons_each_tail(H, Tails, Cap, Acc) ->
+    case ((Tails =:= nil orelse Tails =:= []) orelse (Cap =< 0)) of
+        true -> lists:reverse(Acc);
+        false -> xan_cons_each_tail(H, al_cdr(Tails), al_wrap((Cap - 1)), al_cons(al_cons(H, al_car(Tails)), Acc))
+    end.
+
+%% Wrap each expanded constructor argument list back with its constructor head symbol.
+xan_wrap_ctor_arg_lists(Hd, ArgLists, Acc) ->
+    case (ArgLists =:= nil orelse ArgLists =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xan_wrap_ctor_arg_lists(Hd, al_cdr(ArgLists), al_cons(al_cons(Hd, al_car(ArgLists)), Acc))
+    end.
+
+%% Push each distributed pattern as a coverage item into acc.
+xan_push_or_items(Pats, Hasg, FromOr, Acc) ->
+    case (Pats =:= nil orelse Pats =:= []) of
+        true -> Acc;
+        false -> xan_push_or_items(al_cdr(Pats), Hasg, FromOr, al_cons(al_vec([al_car(Pats), Hasg, FromOr]), Acc))
+    end.
+
+%% Flatten top-level and nested (or ...) match patterns into individual (pat has-guard from-or) coverage items.
 xan_expand_or_items(Pat, Hasg, FromOr, Acc) ->
     case ((is_list(Pat) andalso Pat =/= []) andalso
         al_truthy(xan_proper_list_p(Pat)) andalso
         (al_car(Pat) =:= 'or')) of
         true -> xan_expand_or_alts(al_cdr(Pat), Hasg, Acc);
-        false -> al_cons(al_vec([Pat, Hasg, FromOr]), Acc)
+        false ->
+            Dpats = xan_dist_pat_or(Pat, 64),
+            xan_push_or_items(
+                Dpats,
+                Hasg,
+                case FromOr of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        (not al_null(al_cdr(Dpats)))
+                end,
+                Acc
+            )
     end.
 
 %% Flatten each alternative of an (or ...) pattern into the coverage item list.
@@ -5275,15 +5259,84 @@ xan_collect_ctor_subpats(Vn, Nf, Pats, Acc) ->
             end
     end.
 
-%% Check whether specialized sub-pattern rows for one ADT constructor are exhaustive.
-xan_subpat_rows_exhaustive_p(Rows, Dmap, Vmap, Depth) ->
+%% Specialize a multi-column pattern matrix on column-0 ADT constructor `vn` (arity `nf`).
+xan_spec_rows_ctor(Vn, Nf, Rows, Vmap, Acc) ->
     case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Row = al_car(Rows),
+            P0 = al_car(Row),
+            Rest = al_cdr(Row),
+            case ((Nf =:= 0) andalso (P0 =:= Vn)) of
+                true -> xan_spec_rows_ctor(Vn, Nf, al_cdr(Rows), Vmap, al_cons(Rest, Acc));
+                false -> case ((is_list(P0) andalso P0 =/= []) andalso
+                    (al_car(P0) =:= Vn) andalso
+                    (xan_proper_list_len(al_cdr(P0)) =:= Nf)) of
+                    true -> xan_spec_rows_ctor(Vn, Nf, al_cdr(Rows), Vmap, al_cons(xan_append_fast(al_cdr(P0), Rest), Acc));
+                    false -> case al_truthy(xan_pat_irrefutable_p(P0, Vmap)) of
+                        true -> xan_spec_rows_ctor(
+                            Vn,
+                            Nf,
+                            al_cdr(Rows),
+                            Vmap,
+                            al_cons(xan_append_fast(xan_repeat_kind(Nf, '_', nil), Rest), Acc)
+                        );
+                        false -> xan_spec_rows_ctor(Vn, Nf, al_cdr(Rows), Vmap, Acc)
+                    end
+                end
+            end
+    end.
+
+%% Keep only matrix rows whose column-0 pattern is irrefutable, dropping column 0.
+xan_filter_irref_col0(Rows, Vmap, Acc) ->
+    case (Rows =:= nil orelse Rows =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Row = al_car(Rows),
+            case al_truthy(xan_pat_irrefutable_p(al_car(Row), Vmap)) of
+                true -> xan_filter_irref_col0(al_cdr(Rows), Vmap, al_cons(al_cdr(Row), Acc));
+                false -> xan_filter_irref_col0(al_cdr(Rows), Vmap, Acc)
+            end
+    end.
+
+%% Verify that every variant of an ADT has an exhaustive specialized sub-pattern matrix.
+xan_all_variants_rows_cov_p(Vlist, Rows, Dmap, Vmap, Depth) ->
+    case (Vlist =:= nil orelse Vlist =:= []) of
+        true -> true;
+        false ->
+            V = al_car(Vlist),
+            Vn = al_car(V),
+            Nf = xan_proper_list_len(al_cdr(V)),
+            Srows = xan_spec_rows_ctor(Vn, Nf, Rows, Vmap, nil),
+            case al_truthy(xan_subpat_rows_exhaustive_p(Srows, Dmap, Vmap, al_wrap((Depth + 1)))) of
+                true -> xan_all_variants_rows_cov_p(al_cdr(Vlist), Rows, Dmap, Vmap, Depth);
+                false -> nil
+            end
+    end.
+
+%% Check whether specialized sub-pattern rows for one ADT constructor are exhaustive (supports multi-column nested ADTs).
+xan_subpat_rows_exhaustive_p(Rows, Dmap, Vmap, Depth) ->
+    case ((Depth > 12) orelse (Rows =:= nil orelse Rows =:= [])) of
         true -> nil;
         false -> case al_null(al_car(Rows)) of
             true -> true;
             false -> case al_null(al_cdr(al_car(Rows))) of
                 true -> xan_pat_list_exhaustive_p(xan_map_car(Rows, nil), Dmap, Vmap, al_wrap((Depth + 1)));
-                false -> xan_any_all_irref_row_p(Rows, Vmap)
+                false -> case al_truthy(xan_any_all_irref_row_p(Rows, Vmap)) of
+                    true -> true;
+                    false -> Col0 = xan_map_car(Rows, nil),
+                    Dname = xan_first_adt_in_pats(Col0, Vmap),
+                    case ((not (Dname =:= nil orelse Dname =:= [])) andalso maps:is_key(Dname, Dmap)) of
+                        true -> xan_all_variants_rows_cov_p(al_at(maps:get(Dname, Dmap, nil), 1), Rows, Dmap, Vmap, Depth);
+                        false ->
+                            xan_subpat_rows_exhaustive_p(
+                                xan_filter_irref_col0(Rows, Vmap, nil),
+                                Dmap,
+                                Vmap,
+                                al_wrap((Depth + 1))
+                            )
+                    end
+                end
             end
         end
     end.
@@ -12323,86 +12376,81 @@ xan_pats_any_ctor_refut_p(Ps, Vmap, Smap) ->
         end
     end.
 
-%% Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern.
-xan_pat_mark_nested_ctors(Pat, Vmap, Smap, Marks) ->
-    case ((is_list(Pat) andalso Pat =/= []) andalso (al_car(Pat) =:= 'or')) of
-        true -> xan_pat_mark_nested_or(al_cdr(Pat), Vmap, Smap, Marks);
-        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-            is_atom(al_car(Pat)) andalso
-            (maps:is_key(al_car(Pat), Vmap) orelse maps:is_key(al_car(Pat), Smap))) of
-            true -> xan_pat_mark_nested_args(al_str(al_car(Pat)), al_cdr(Pat), 0, Vmap, Smap, Marks);
-            false -> Marks
+%% Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives.
+xan_prescan_nested_pat(Pat, Vmap, Smap, Marks) ->
+    case ((is_list(Pat) andalso Pat =/= []) andalso
+        is_atom(al_car(Pat)) andalso
+        (maps:is_key(al_car(Pat), Vmap) orelse maps:is_key(al_car(Pat), Smap))) of
+        true -> xan_prescan_ctor_args(al_str(al_car(Pat)), al_cdr(Pat), 0, Vmap, Smap, Marks);
+        false -> al_cons(true, Marks)
+    end.
+
+%% Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially.
+xan_prescan_ctor_arg(K, A, Vmap, Smap, Marks) ->
+    case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= 'or')) of
+        true -> xan_prescan_arg_or(K, al_cdr(A), Vmap, Smap, Marks);
+        false -> case (maps:is_key(K, Marks) andalso al_truthy(xan_pat_wild_like_p(A, Vmap))) of
+            true -> al_cons(nil, "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly");
+            false -> xan_let_ok(
+                (m1(xan_prescan_nested_pat(A, Vmap, Smap, Marks)))(),
+                [al_cons(true, case al_truthy(xan_pat_is_ctor_refut_p(A, Vmap, Smap)) of
+                    true -> al_put(m1, K, true);
+                    false -> m1
+                end)]
+            )
         end
     end.
 
-%% Fold `xan-pat-mark-nested-ctors` over `(or ...)` pattern alternatives.
-xan_pat_mark_nested_or(Ps, Vmap, Smap, Marks) ->
-    case (not (is_list(Ps) andalso Ps =/= [])) of
-        true -> Marks;
+%% Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative.
+xan_prescan_arg_or(K, Alts, Vmap, Smap, Marks) ->
+    case (not (is_list(Alts) andalso Alts =/= [])) of
+        true -> al_cons(true, Marks);
         false ->
-            xan_pat_mark_nested_or(
-                al_cdr(Ps),
-                Vmap,
-                Smap,
-                xan_pat_mark_nested_ctors(al_car(Ps), Vmap, Smap, Marks)
+            xan_let_ok(
+                (m1(xan_prescan_ctor_arg(K, al_car(Alts), Vmap, Smap, Marks)))(),
+                [xan_prescan_arg_or(K, al_cdr(Alts), Vmap, Smap, m1)]
             )
     end.
 
-%% Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct.
-xan_pat_mark_nested_args(Cname, Args, Idx, Vmap, Smap, Marks) ->
+%% Walk constructor sub-patterns `args` from left to right, rejecting marked catch-alls and updating `marks`.
+xan_prescan_ctor_args(Cname, Args, Idx, Vmap, Smap, Marks) ->
     case (not (is_list(Args) andalso Args =/= [])) of
-        true -> Marks;
+        true -> al_cons(true, Marks);
         false ->
-            A = al_car(Args),
-            _Th1 = case al_truthy(xan_pat_is_ctor_refut_p(A, Vmap, Smap)) of
-                true -> al_put(Marks, (Cname ++ (":" ++ al_str(Idx))), true);
-                false -> Marks
-            end,
-            _Th2 = xan_pat_mark_nested_ctors(A, Vmap, Smap, _Th1),
-            xan_pat_mark_nested_args(Cname, al_cdr(Args), al_wrap((Idx + 1)), Vmap, Smap, _Th2)
-    end.
-
-%% Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position.
-xan_pat_hits_marked_wild_p(Pat, Vmap, Smap, Marks) ->
-    case ((is_list(Pat) andalso Pat =/= []) andalso (al_car(Pat) =:= 'or')) of
-        true -> xan_pats_any_marked_wild_p(al_cdr(Pat), Vmap, Smap, Marks);
-        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-            is_atom(al_car(Pat)) andalso
-            (maps:is_key(al_car(Pat), Vmap) orelse maps:is_key(al_car(Pat), Smap))) of
-            true -> xan_pat_args_marked_wild_p(al_str(al_car(Pat)), al_cdr(Pat), 0, Vmap, Smap, Marks);
-            false -> nil
-        end
-    end.
-
-%% True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position.
-xan_pats_any_marked_wild_p(Ps, Vmap, Smap, Marks) ->
-    case (not (is_list(Ps) andalso Ps =/= [])) of
-        true -> nil;
-        false -> case al_truthy(xan_pat_hits_marked_wild_p(al_car(Ps), Vmap, Smap, Marks)) of
-            true -> true;
-            false -> xan_pats_any_marked_wild_p(al_cdr(Ps), Vmap, Smap, Marks)
-        end
-    end.
-
-%% Walk constructor sub-patterns `args`, returning t if position `idx` is marked and `wild-like` (or recursively inside).
-xan_pat_args_marked_wild_p(Cname, Args, Idx, Vmap, Smap, Marks) ->
-    case (not (is_list(Args) andalso Args =/= [])) of
-        true -> nil;
-        false ->
-            A = al_car(Args),
             K = (Cname ++ (":" ++ al_str(Idx))),
-            case (maps:is_key(K, Marks) andalso al_truthy(xan_pat_wild_like_p(A, Vmap))) of
-                true -> true;
-                false -> case al_truthy(xan_pat_hits_marked_wild_p(A, Vmap, Smap, Marks)) of
-                    true -> true;
-                    false -> xan_pat_args_marked_wild_p(Cname, al_cdr(Args), al_wrap((Idx + 1)), Vmap, Smap, Marks)
-                end
+            xan_let_ok(
+                (m1(xan_prescan_ctor_arg(K, al_car(Args), Vmap, Smap, Marks)))(),
+                [xan_prescan_ctor_args(Cname, al_cdr(Args), al_wrap((Idx + 1)), Vmap, Smap, m1)]
+            )
+    end.
+
+%% Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives.
+xan_prescan_top_pat(Pat, Sk, UtdAdtP, Vmap, Smap, Marks) ->
+    case ((is_list(Pat) andalso Pat =/= []) andalso (al_car(Pat) =:= 'or')) of
+        true -> xan_prescan_top_or(al_cdr(Pat), Sk, UtdAdtP, Vmap, Smap, Marks);
+        false -> case (al_truthy(UtdAdtP) andalso al_truthy(xan_pat_wild_like_p(Pat, Vmap))) of
+            true -> al_cons(nil, ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " ++ al_str(Sk)));
+            false -> case ((al_len(Marks) > 0) andalso al_truthy(xan_pat_wild_like_p(Pat, Vmap))) of
+                true -> al_cons(nil, "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly");
+                false -> xan_prescan_nested_pat(Pat, Vmap, Smap, Marks)
             end
+        end
+    end.
+
+%% Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed.
+xan_prescan_top_or(Alts, Sk, UtdAdtP, Vmap, Smap, Marks) ->
+    case (not (is_list(Alts) andalso Alts =/= [])) of
+        true -> al_cons(true, Marks);
+        false ->
+            xan_let_ok(
+                (m1(xan_prescan_top_pat(al_car(Alts), Sk, UtdAdtP, Vmap, Smap, Marks)))(),
+                [xan_prescan_top_or(al_cdr(Alts), Sk, UtdAdtP, Vmap, Smap, m1)]
+            )
     end.
 
 %% Pre-scan ALL clauses of a match before state-reduction short-circuiting so V-05 rejects:
 %% (1) any catch-all arm on an unvalidated ADT/struct scrutinee (even trailing after exhaustive constructors), and
-%% (2) any catch-all arm (outer or nested sub-pattern) following a refutable nested ADT/struct constructor pattern.
+%% (2) any catch-all arm (outer, nested, or later inside an `(or ...)`) following a refutable nested ADT/struct pattern.
 xan_vc_prescan_match_utd(Cls, Sk, UtdAdtP, Vmap, Smap, Marks) ->
     case (Cls =:= nil orelse Cls =:= []) of
         true -> [true];
@@ -12411,19 +12459,10 @@ xan_vc_prescan_match_utd(Cls, Sk, UtdAdtP, Vmap, Smap, Marks) ->
             case al_null(al_at(Sr, 0)) of
                 true -> al_cons(nil, "Malformed match clause");
                 false ->
-                    Pat = al_at(Sr, 1),
-                    WildP = xan_pat_wild_like_p(Pat, Vmap),
-                    case (al_truthy(UtdAdtP) andalso al_truthy(WildP)) of
-                        true -> al_cons(nil, ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " ++ al_str(Sk)));
-                        false -> case ((al_len(Marks) > 0) andalso al_truthy(WildP)) of
-                            true -> al_cons(nil, "Catch-all match arm after a nested ADT/struct payload pattern is unmodeled (forged payload fallthrough); match every constructor explicitly");
-                            false -> case ((al_len(Marks) > 0) andalso al_truthy(xan_pat_hits_marked_wild_p(Pat, Vmap, Smap, Marks))) of
-                                true -> al_cons(nil, "Nested catch-all sub-pattern on an unvalidated ADT/struct payload is unmodeled; match every constructor explicitly");
-                                false -> Marks2 = xan_pat_mark_nested_ctors(Pat, Vmap, Smap, Marks),
-                                xan_vc_prescan_match_utd(al_cdr(Cls), Sk, UtdAdtP, Vmap, Smap, Marks2)
-                            end
-                        end
-                    end
+                    xan_let_ok(
+                        (marks2(xan_prescan_top_pat(al_at(Sr, 1), Sk, UtdAdtP, Vmap, Smap, Marks)))(),
+                        [xan_vc_prescan_match_utd(al_cdr(Cls), Sk, UtdAdtP, Vmap, Smap, marks2)]
+                    )
             end
     end.
 
@@ -13054,8 +13093,18 @@ xan_vc_eval(Expr, Env, St, Genv, ExpK) ->
                                                                     end;
                                                                     false -> case ((Hd =:= '-') andalso (Alen =:= 1)) of
                                                                         true -> xan_vc_eval(['-', 0, al_car(Args)], Env, St, Genv, ExpK);
-                                                                        false -> case ((Hd =:= '-') andalso (Alen =:= 2)) of
-                                                                            true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), [xan_vc_eval_arith_op('-', nil, ar, nil)]);
+                                                                        false -> case ((Hd =:= '-') andalso (Alen >= 2)) of
+                                                                            true -> case (Alen =:= 2) of
+                                                                                true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), [xan_vc_eval_arith_op('-', nil, ar, nil)]);
+                                                                                false ->
+                                                                                    xan_vc_eval(
+                                                                                        ['-' | al_cons(['-', al_nth(0, Args), al_nth(1, Args)], al_cdr(al_cdr(Args)))],
+                                                                                        Env,
+                                                                                        St,
+                                                                                        Genv,
+                                                                                        ExpK
+                                                                                    )
+                                                                            end;
                                                                             false -> case (((Hd =:= '/') orelse (Hd =:= mod)) andalso (Alen =:= 2)) of
                                                                                 true -> xan_let_ok((ar(xan_vc_eval_args(Args, Env, St, Genv)))(), [xan_vc_eval_arith_op(Hd, nil, ar, nil)]);
                                                                                 false -> case (((Hd =:= 'fx+') orelse
@@ -13074,8 +13123,52 @@ xan_vc_eval(Expr, Env, St, Genv, ExpK) ->
                                                                                             false -> nil
                                                                                         end,
                                                                                         xan_let_ok(
-                                                                                            (cr(xan_vc_eval_cond(CondE, Env, St, Genv)))(tr(xan_vc_eval_on_sts(TE, Env, al_car(cr), Genv, ExpK, nil)), er(xan_vc_eval_on_sts(EE, Env, al_cdr(cr), Genv, ExpK, nil))),
-                                                                                            [al_cons(true, xan_append_fast(tr, er))]
+                                                                                            (cr(xan_vc_eval_cond(CondE, Env, St, Genv)))(),
+                                                                                            [begin
+                                                                                                Tr0 = xan_vc_eval_on_sts(TE, Env, al_car(cr), Genv, ExpK, nil),
+                                                                                                case al_truthy(al_car(Tr0)) of
+                                                                                                    true ->
+                                                                                                        Tk = case ((ExpK =:= nil orelse ExpK =:= []) andalso
+                                                                                                            al_pairp(al_cdr(Tr0)) andalso
+                                                                                                            (not (al_at(al_car(al_cdr(Tr0)), 1) =:= 'empty-list'))) of
+                                                                                                            true -> xan_strip_utd(al_at(al_car(al_cdr(Tr0)), 1));
+                                                                                                            false -> ExpK
+                                                                                                        end,
+                                                                                                        Er0 = xan_vc_eval_on_sts(EE, Env, al_cdr(cr), Genv, Tk, nil),
+                                                                                                        Er1 = case (al_null(al_car(Er0)) andalso
+                                                                                                            (ExpK =:= nil orelse ExpK =:= []) andalso
+                                                                                                            (not (Tk =:= nil orelse Tk =:= []))) of
+                                                                                                            true -> xan_vc_eval_on_sts(EE, Env, al_cdr(cr), Genv, nil, nil);
+                                                                                                            false -> Er0
+                                                                                                        end,
+                                                                                                        case al_truthy(al_car(Er1)) of
+                                                                                                            true -> al_cons(true, xan_append_fast(al_cdr(Tr0), al_cdr(Er1)));
+                                                                                                            false -> Er1
+                                                                                                        end;
+                                                                                                    false ->
+                                                                                                        case (not (ExpK =:= nil orelse ExpK =:= [])) of
+                                                                                                            true -> Tr0;
+                                                                                                            false ->
+                                                                                                                xan_let_ok(
+                                                                                                                    (er0(xan_vc_eval_on_sts(EE, Env, al_cdr(cr), Genv, nil, nil)))(),
+                                                                                                                    [begin
+                                                                                                                        Ek = case ((is_list(er0) andalso er0 =/= []) andalso (not (al_at(al_car(er0), 1) =:= 'empty-list'))) of
+                                                                                                                            true -> xan_strip_utd(al_at(al_car(er0), 1));
+                                                                                                                            false -> nil
+                                                                                                                        end,
+                                                                                                                        case (Ek =:= nil orelse Ek =:= []) of
+                                                                                                                            true -> Tr0;
+                                                                                                                            false ->
+                                                                                                                                xan_let_ok(
+                                                                                                                                    (tr1(xan_vc_eval_on_sts(TE, Env, al_car(cr), Genv, Ek, nil)))(),
+                                                                                                                                    [al_cons(true, xan_append_fast(tr1, er0))]
+                                                                                                                                )
+                                                                                                                        end
+                                                                                                                    end]
+                                                                                                                )
+                                                                                                        end
+                                                                                                end
+                                                                                            end]
                                                                                         );
                                                                                         false -> case (Hd =:= 'cond') of
                                                                                             true -> xan_vc_eval_cond_clauses(Args, Env, [St], Genv, ExpK, nil);
@@ -13101,13 +13194,20 @@ xan_vc_eval(Expr, Env, St, Genv, ExpK) ->
                                                                                                         false -> case ((Hd =:= progn) orelse (Hd =:= 'with-arena')) of
                                                                                                             true -> xan_vc_eval_progn(Args, Env, St, Genv, ExpK);
                                                                                                             false -> case ((Hd =:= cons) andalso (Alen =:= 2)) of
-                                                                                                                true -> TailEk = case ((not (ExpK =:= nil orelse ExpK =:= [])) andalso al_truthy(xan_list_kind_p(ExpK))) of
-                                                                                                                    true -> ExpK;
-                                                                                                                    false -> 'empty-list'
+                                                                                                                true -> IsPair = ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= pair)),
+                                                                                                                HeadEk = case al_truthy(IsPair) of
+                                                                                                                    true -> al_car(al_cdr(ExpK));
+                                                                                                                    false -> case ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= list)) of
+                                                                                                                        true -> al_cdr(ExpK);
+                                                                                                                        false -> nil
+                                                                                                                    end
                                                                                                                 end,
-                                                                                                                HeadEk = case ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= list)) of
-                                                                                                                    true -> al_cdr(ExpK);
-                                                                                                                    false -> nil
+                                                                                                                TailEk = case al_truthy(IsPair) of
+                                                                                                                    true -> al_cdr(al_cdr(ExpK));
+                                                                                                                    false -> case ((not (ExpK =:= nil orelse ExpK =:= [])) andalso al_truthy(xan_list_kind_p(ExpK))) of
+                                                                                                                        true -> ExpK;
+                                                                                                                        false -> 'empty-list'
+                                                                                                                    end
                                                                                                                 end,
                                                                                                                 xan_let_ok(
                                                                                                                     (ar(xan_vc_eval_args_typed(Args, [HeadEk, TailEk], Env, St, Genv)))(),
@@ -13260,7 +13360,14 @@ xan_vc_eval_cond_clauses(Cls, Env, Sts, Genv, ExpK, Acc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false -> case (Cls =:= nil orelse Cls =:= []) of
-            true -> al_cons(true, xan_rev_append(Acc, xan_vc_sts_to_brs(Sts, xan_st_false_id(), bool, nil)));
+            true -> case ((not (ExpK =:= nil orelse ExpK =:= [])) andalso al_truthy(xan_list_kind_p(ExpK))) of
+                true ->
+                    xan_let_ok(
+                        (fr(xan_vc_eval_on_sts(nil, Env, Sts, Genv, ExpK, nil)))(),
+                        [al_cons(true, xan_rev_append(Acc, fr))]
+                    );
+                false -> al_cons(true, xan_rev_append(Acc, xan_vc_sts_to_brs(Sts, xan_st_false_id(), bool, nil)))
+            end;
             false -> Cl = al_car(Cls),
             Test = al_car(Cl),
             Body = al_cdr(Cl),
@@ -13307,9 +13414,12 @@ xan_case_validate_clauses(Cls, SeenDef) ->
 xan_vc_case_match_keys(Keys, Sv, Sk, St) ->
     case ((Keys =:= 'else') orelse (Keys =:= true)) of
         true -> [true | [[St]]];
-        false -> case ((is_list(Keys) andalso Keys =/= []) andalso al_truthy(xan_proper_list_p(Keys))) of
-            true -> xan_vc_case_match_key_list(Keys, Sv, Sk, [St], nil);
-            false -> xan_vc_case_match_key_list([Keys], Sv, Sk, [St], nil)
+        false -> case (Keys =:= nil orelse Keys =:= []) of
+            true -> [true | [nil | [St]]];
+            false -> case ((is_list(Keys) andalso Keys =/= []) andalso al_truthy(xan_proper_list_p(Keys))) of
+                true -> xan_vc_case_match_key_list(Keys, Sv, Sk, [St], nil);
+                false -> xan_vc_case_match_key_list([Keys], Sv, Sk, [St], nil)
+            end
         end
     end.
 
@@ -13375,7 +13485,14 @@ xan_vc_eval_case_clauses(Cls, Sv, Sk, Env, Sts, Genv, ExpK, Acc) ->
     case (Sts =:= nil orelse Sts =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
         false -> case (Cls =:= nil orelse Cls =:= []) of
-            true -> al_cons(true, xan_rev_append(Acc, xan_vc_sts_to_brs(Sts, xan_st_false_id(), bool, nil)));
+            true -> case ((not (ExpK =:= nil orelse ExpK =:= [])) andalso al_truthy(xan_list_kind_p(ExpK))) of
+                true ->
+                    xan_let_ok(
+                        (fr(xan_vc_eval_on_sts(nil, Env, Sts, Genv, ExpK, nil)))(),
+                        [al_cons(true, xan_rev_append(Acc, fr))]
+                    );
+                false -> al_cons(true, xan_rev_append(Acc, xan_vc_sts_to_brs(Sts, xan_st_false_id(), bool, nil)))
+            end;
             false -> Cl = al_car(Cls),
             Keys = al_car(Cl),
             Body = al_cdr(Cl),
@@ -13428,7 +13545,7 @@ xan_vc_eval_match_brs(Cls, Sbrs, Env, Genv, ExpK, Acc) ->
             )
     end.
 
-%% Symbolically evaluate (cons h t), checking list-tail kind compatibility and constraining vlen(cons) = vlen(t) + 1.
+%% Symbolically evaluate (cons h t), supporting typed `(pair A B)` construction as well as proper lists with vlen(cons) = vlen(t) + 1.
 xan_vc_eval_cons_brs(Brs, ExpK, Acc) ->
     case (Brs =:= nil orelse Brs =:= []) of
         true -> al_cons(true, lists:reverse(Acc));
@@ -13439,41 +13556,68 @@ xan_vc_eval_cons_brs(Brs, ExpK, Acc) ->
             Hk = al_nth(0, al_at(B, 1)),
             Tk = al_nth(1, al_at(B, 1)),
             St = al_at(B, 2),
-            case (not al_truthy(xan_list_kind_p(Tk))) of
-                true -> xan_err_cat("cons tail must be a list in verified function, got ", al_str(Tk));
-                false -> case ((is_list(Tk) andalso Tk =/= []) andalso
-                    (al_car(Tk) =:= list) andalso
-                    (not al_truthy(xan_kind_compat_p(xan_strip_utd(Hk), al_cdr(Tk))))) of
-                    true -> al_cons(nil, ("cons element type mismatch: expected " ++ al_str(al_cdr(Tk)) ++ ", got " ++ al_str(Hk)));
-                    false -> Lk = case (Tk =:= 'empty-list') of
-                        true -> al_cons(list, xan_strip_utd(Hk));
-                        false -> case (Tk =:= list) of
-                            true -> list;
-                            false -> Tk
-                        end
-                    end,
-                    xan_let_ok(
-                        (s0(
-                            case ((is_list(Lk) andalso Lk =/= []) andalso
-                                (al_car(Lk) =:= list) andalso
-                                (al_cdr(Lk) =:= int) andalso
-                                (not al_truthy(xan_utd_p(Hk)))) of
-                                true -> xan_vc_prove_range(St, Hid, xan_fx_min(), xan_fx_max(), "cons i64 element fix61");
-                                false -> al_cons(true, St)
+            case ((is_list(ExpK) andalso ExpK =/= []) andalso (al_car(ExpK) =:= pair)) of
+                true -> Ak = al_car(al_cdr(ExpK)),
+                Bk = al_cdr(al_cdr(ExpK)),
+                case (not al_truthy(xan_kind_compat_p(xan_strip_utd(Hk), Ak))) of
+                    true -> al_cons(nil, ("cons pair car type mismatch: expected " ++ al_str(Ak) ++ ", got " ++ al_str(Hk)));
+                    false -> case (not al_truthy(xan_kind_compat_p(xan_strip_utd(Tk), Bk))) of
+                        true -> al_cons(nil, ("cons pair cdr type mismatch: expected " ++ al_str(Bk) ++ ", got " ++ al_str(Tk)));
+                        false -> xan_let_ok(
+                            (s0(
+                                case ((Ak =:= int) andalso (not al_truthy(xan_utd_p(Hk)))) of
+                                    true -> xan_vc_prove_range(St, Hid, xan_fx_min(), xan_fx_max(), "cons pair car i64 fix61");
+                                    false -> al_cons(true, St)
+                                end
+                            ))(s1(
+                                case ((Bk =:= int) andalso (not al_truthy(xan_utd_p(Tk)))) of
+                                    true -> xan_vc_prove_range(s0, Tid, xan_fx_min(), xan_fx_max(), "cons pair cdr i64 fix61");
+                                    false -> al_cons(true, s0)
+                                end
+                            )),
+                            [begin
+                                Ar = xan_st_app(s1, "cons", cons, [Hid, Tid], ExpK),
+                                xan_vc_eval_cons_brs(al_cdr(Brs), ExpK, al_cons(al_vec([al_car(Ar), ExpK, al_cdr(Ar)]), Acc))
+                            end]
+                        )
+                    end
+                end;
+                false -> case (not al_truthy(xan_list_kind_p(Tk))) of
+                    true -> xan_err_cat("cons tail must be a list in verified function, got ", al_str(Tk));
+                    false -> case ((is_list(Tk) andalso Tk =/= []) andalso
+                        (al_car(Tk) =:= list) andalso
+                        (not al_truthy(xan_kind_compat_p(xan_strip_utd(Hk), al_cdr(Tk))))) of
+                        true -> al_cons(nil, ("cons element type mismatch: expected " ++ al_str(al_cdr(Tk)) ++ ", got " ++ al_str(Hk)));
+                        false -> Lk = case (Tk =:= 'empty-list') of
+                            true -> al_cons(list, xan_strip_utd(Hk));
+                            false -> case (Tk =:= list) of
+                                true -> list;
+                                false -> Tk
                             end
-                        ))(),
-                        [begin
-                            Ar = xan_st_app(s0, "cons", cons, [Hid, Tid], Lk),
-                            Cid = al_car(Ar),
-                            L1 = xan_st_vlen(al_cdr(Ar), Tid),
-                            L2 = xan_st_vlen(al_cdr(L1), Cid),
-                            S3 = xan_st_add_eq_int(
-                                al_cdr(L2),
-                                xan_lin_sub(xan_lin_var(al_car(L2)), xan_lin_add(xan_lin_var(al_car(L1)), xan_lin_const(1)))
-                            ),
-                            xan_vc_eval_cons_brs(al_cdr(Brs), ExpK, al_cons(al_vec([Cid, Lk, S3]), Acc))
-                        end]
-                    )
+                        end,
+                        xan_let_ok(
+                            (s0(
+                                case ((is_list(Lk) andalso Lk =/= []) andalso
+                                    (al_car(Lk) =:= list) andalso
+                                    (al_cdr(Lk) =:= int) andalso
+                                    (not al_truthy(xan_utd_p(Hk)))) of
+                                    true -> xan_vc_prove_range(St, Hid, xan_fx_min(), xan_fx_max(), "cons i64 element fix61");
+                                    false -> al_cons(true, St)
+                                end
+                            ))(),
+                            [begin
+                                Ar_1 = xan_st_app(s0, "cons", cons, [Hid, Tid], Lk),
+                                Cid = al_car(Ar_1),
+                                L1 = xan_st_vlen(al_cdr(Ar_1), Tid),
+                                L2 = xan_st_vlen(al_cdr(L1), Cid),
+                                S3 = xan_st_add_eq_int(
+                                    al_cdr(L2),
+                                    xan_lin_sub(xan_lin_var(al_car(L2)), xan_lin_add(xan_lin_var(al_car(L1)), xan_lin_const(1)))
+                                ),
+                                xan_vc_eval_cons_brs(al_cdr(Brs), ExpK, al_cons(al_vec([Cid, Lk, S3]), Acc))
+                            end]
+                        )
+                    end
                 end
             end
     end.
@@ -16909,8 +17053,37 @@ xan_st_else_or_patterns() ->
         end
     ).
 
-%% Execute all 13 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
-%% CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns).
+%% Round-6 soundness & regression suite: intra-clause `(or ...)` V-05 bypass rejection, exact impure op names
+%% (`Node` ADT variant), n-ary subtraction, `(pair A B)` cons, bidirectional `if` ADT inference, empty `case` keys,
+%% `cond`/`case` list fallthrough, and multi-field nested `(or ...)` ADT exhaustiveness.
+% !caps: (!io !try)
+xan_st_r6_soundness_and_regressions() ->
+    OkSrc = ("(data (Tree a) (Leaf (v a)) (Node (l (Tree a)) (r (Tree a))))\n" ++ "(def tree-leaf-p ((t0 (Tree i64))) -> i64 (ensures (or (= result 0) (= result 1))) (match t0 ((Leaf _) 1) ((Node _ _) 0)))\n" ++ "(type IntOp (fn (i64) i64))\n" ++ "(type BinOp (fn (i64 i64) i64))\n" ++ "(def keep-pair-fn ((f IntOp) (g BinOp)) -> (pair IntOp BinOp) (cons f g))\n" ++ "(def cond-list ((x i64)) -> (list i64) (ensures (>= (len result) 0)) (cond ((> x 0) (list x))))\n" ++ "(def case-list ((x i64)) -> (list i64) (ensures (>= (len result) 0)) (case x (1 (list x)) (() (list 9))))\n" ++ "(data (OptR6 a) (NoneR6) (SomeR6 (v a)))\n" ++ "(def phantom-let ((x i64)) -> (OptR6 i64) (let ((o (if (> x 0) (NoneR6) (SomeR6 x)))) o))\n" ++ "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n" ++ "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n" ++ "(def wrap-score ((w WrapR6)) -> i64 (ensures (and (>= result 0) (<= result 2)))\n" ++ "  (match w ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2) ((WrR6 (or RedR6 GreenR6) _) 1) ((WrR6 BlueR6 _) 0)))\n" ++ "(def sub3 ((a i64) (b i64) (c i64)) -> i64\n" ++ "  (requires (and (>= a 0) (<= a 100) (>= b 0) (<= b 100) (>= c 0) (<= c 100)))\n" ++ "  (ensures (= result (- (- a b) c))) (- a b c))\n"),
+    OkR = xan_verify_source(OkSrc),
+    BadSrcs = [
+        "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))",
+        "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))",
+        "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"
+    ],
+    BadR = xan_st_all_rejected(BadSrcs, 0),
+    Ok = case al_truthy(al_car(OkR)) of true -> al_car(BadR); false -> nil end,
+    xan_st_report(
+        "r6-soundness-and-regressions",
+        Ok,
+        case al_truthy(Ok) of
+            true -> V = al_cdr(OkR),
+            ("defuns=" ++ al_str(al_at(V, 0)) ++ " specs=" ++ al_str(al_at(V, 1)) ++ " rejected=" ++ al_str(al_cdr(BadR)) ++ "/" ++ al_str(xan_proper_list_len(BadSrcs)));
+            false -> case al_null(al_car(OkR)) of
+                true -> ("positive suite failed: " ++ al_str(al_cdr(OkR)));
+                false -> al_cdr(BadR)
+            end
+        end
+    ).
+
+%% Execute all 14 built-in self-test suites (kernel forgeries, contracts, ADTs, modules, gaps, hardening, equiv, reader,
+%% CG, or-hygiene, W2 aliases/poly containers, types-audit soundness, else/or patterns, R6 soundness/regressions).
 % !caps: (!io !try)
 xan_run_self_test() ->
     T0 = sys_time_ns(),
@@ -16927,6 +17100,7 @@ xan_run_self_test() ->
     P11 = xan_st_w2_aliases_poly_containers(),
     P12 = xan_st_types_audit_soundness(),
     P13 = xan_st_else_or_patterns(),
+    P14 = xan_st_r6_soundness_and_regressions(),
     Ok = case al_truthy(P1) of
         true ->
             case al_truthy(P2) of
@@ -16949,7 +17123,11 @@ xan_run_self_test() ->
                                                                                 true ->
                                                                                     case al_truthy(P11) of
                                                                                         true ->
-                                                                                            case al_truthy(P12) of true -> P13; false -> nil end;
+                                                                                            case al_truthy(P12) of
+                                                                                                true ->
+                                                                                                    case al_truthy(P13) of true -> P14; false -> nil end;
+                                                                                                false -> nil
+                                                                                            end;
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil

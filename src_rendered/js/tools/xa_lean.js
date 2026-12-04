@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 831 fns, 0 structs | 58 effectful]
+// [Alien pure view (js) | 857 fns, 0 structs | 60 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -637,172 +637,224 @@ function xalImpureOpP(sym_2) {
         : raw
     );
     return (
-      al_equal(s, "defvar")
-        ? true
-        : (
-          al_equal(s, "setq")
-            ? true
-            : (
-              al_equal(s, "while")
-                ? true
-                : (
-                  al_equal(s, "print")
-                    ? true
-                    : (
-                      al_equal(s, "print-err")
-                        ? true
-                        : (
-                          al_equal(s, "write-stdout")
-                            ? true
-                            : (
-                              al_equal(s, "read-file")
-                                ? true
-                                : (
-                                  al_equal(s, "write-file")
-                                    ? true
-                                    : (
-                                      al_equal(s, "append-file")
-                                        ? true
-                                        : (
-                                          al_equal(s, "bytes-write-file")
-                                            ? true
-                                            : (
-                                              al_equal(s, "bytes-patch-u32")
-                                                ? true
-                                                : (
-                                                  al_equal(s, "read-line")
-                                                    ? true
-                                                    : (
-                                                      al_equal(s, "mmap-file")
-                                                        ? true
-                                                        : (
-                                                          al_equal(s, "cli-args")
-                                                            ? true
-                                                            : (
-                                                              al_equal(s, "spawn")
-                                                                ? true
-                                                                : (
-                                                                  al_equal(s, "pmap")
-                                                                    ? true
-                                                                    : (
-                                                                      al_equal(s, "pmap-vec")
-                                                                        ? true
-                                                                        : (
-                                                                          al_equal(s, "pfold")
-                                                                            ? true
-                                                                            : (
-                                                                              al_equal(s, "future")
-                                                                                ? true
-                                                                                : (
-                                                                                  al_equal(s, "force")
-                                                                                    ? true
-                                                                                    : (
-                                                                                      al_equal(s, "futurep")
-                                                                                        ? true
-                                                                                        : (
-                                                                                          al_equal(s, "self")
-                                                                                            ? true
-                                                                                            : (
-                                                                                              al_equal(s, "send")
-                                                                                                ? true
-                                                                                                : (
-                                                                                                  al_equal(s, "recv")
-                                                                                                    ? true
-                                                                                                    : (
-                                                                                                      al_equal(s, "recv-timeout")
-                                                                                                        ? true
-                                                                                                        : (
-                                                                                                          al_equal(s, "monitor")
-                                                                                                            ? true
-                                                                                                            : (
-                                                                                                              al_equal(s, "make-pid")
-                                                                                                                ? true
-                                                                                                                : (
-                                                                                                                  al_equal(s, "xa-write-elf-raw")
-                                                                                                                    ? true
-                                                                                                                    : (
-                                                                                                                      al_equal(s, "xa-try")
-                                                                                                                        ? true
-                                                                                                                        : (
-                                                                                                                          al_equal(s, "error")
-                                                                                                                            ? true
-                                                                                                                            : (
-                                                                                                                              al_equal(s, "return-val")
-                                                                                                                                ? true
-                                                                                                                                : (
-                                                                                                                                  al_equal(s, "catch-return")
-                                                                                                                                    ? true
-                                                                                                                                    : (
-                                                                                                                                      al_equal(s, "apply")
-                                                                                                                                        ? true
-                                                                                                                                        : (
-                                                                                                                                          al_equal(s, "funcall")
-                                                                                                                                            ? true
-                                                                                                                                            : al_or(
-                                                                                                                                              xalStrStartsWithP(s, "sys-"),
-                                                                                                                                              () => (
-                                                                                                                                                al_equal(s, "proc-spawn")
-                                                                                                                                                  ? true
-                                                                                                                                                  : (
-                                                                                                                                                    al_equal(s, "proc-write")
-                                                                                                                                                      ? true
-                                                                                                                                                      : (
-                                                                                                                                                        al_equal(s, "proc-read-line")
-                                                                                                                                                          ? true
-                                                                                                                                                          : (
-                                                                                                                                                            al_equal(s, "proc-wait")
-                                                                                                                                                              ? true
-                                                                                                                                                              : al_or(
-                                                                                                                                                                xalStrStartsWithP(s, "unix-"),
-                                                                                                                                                                () => al_or(
-                                                                                                                                                                  xalStrStartsWithP(s, "node-"),
-                                                                                                                                                                  () => al_or(
-                                                                                                                                                                    xalStrStartsWithP(s, "xa-jit-"),
-                                                                                                                                                                    () => al_or(
-                                                                                                                                                                      xalStrStartsWithP(s, "f64-vec-"),
-                                                                                                                                                                      () => (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum"))
-                                                                                                                                                                    )
-                                                                                                                                                                  )
-                                                                                                                                                                )
-                                                                                                                                                              )
-                                                                                                                                                          )
-                                                                                                                                                      )
+      al_equal(s, "defvar") ||
+      (
+        al_equal(s, "setq") ||
+        (
+          al_equal(s, "while") ||
+          (
+            al_equal(s, "print") ||
+            (
+              al_equal(s, "print-err") ||
+              (
+                al_equal(s, "write-stdout") ||
+                (
+                  al_equal(s, "read-file") ||
+                  (
+                    al_equal(s, "write-file") ||
+                    (
+                      al_equal(s, "append-file") ||
+                      (
+                        al_equal(s, "bytes-write-file") ||
+                        (
+                          al_equal(s, "bytes-patch-u32") ||
+                          (
+                            al_equal(s, "read-line") ||
+                            (
+                              al_equal(s, "mmap-file") ||
+                              (
+                                al_equal(s, "cli-args") ||
+                                (
+                                  al_equal(s, "spawn") ||
+                                  (
+                                    al_equal(s, "pmap") ||
+                                    (
+                                      al_equal(s, "pmap-vec") ||
+                                      (
+                                        al_equal(s, "pfold") ||
+                                        (
+                                          al_equal(s, "future") ||
+                                          (
+                                            al_equal(s, "force") ||
+                                            (
+                                              al_equal(s, "futurep") ||
+                                              (
+                                                al_equal(s, "self") ||
+                                                (
+                                                  al_equal(s, "send") ||
+                                                  (
+                                                    al_equal(s, "recv") ||
+                                                    (
+                                                      al_equal(s, "recv-timeout") ||
+                                                      (
+                                                        al_equal(s, "monitor") ||
+                                                        (
+                                                          al_equal(s, "make-pid") ||
+                                                          (
+                                                            al_equal(s, "xa-write-elf-raw") ||
+                                                            (
+                                                              al_equal(s, "xa-try") ||
+                                                              (
+                                                                al_equal(s, "error") ||
+                                                                (
+                                                                  al_equal(s, "return-val") ||
+                                                                  (
+                                                                    al_equal(s, "catch-return") ||
+                                                                    (
+                                                                      al_equal(s, "apply") ||
+                                                                      (
+                                                                        al_equal(s, "funcall") ||
+                                                                        (
+                                                                          al_equal(s, "sys-argv") ||
+                                                                          (
+                                                                            al_equal(s, "sys-stat") ||
+                                                                            (
+                                                                              al_equal(s, "sys-lstat") ||
+                                                                              (
+                                                                                al_equal(s, "sys-readlink") ||
+                                                                                (
+                                                                                  al_equal(s, "sys-getcwd") ||
+                                                                                  (
+                                                                                    al_equal(s, "sys-mkdir") ||
+                                                                                    (
+                                                                                      al_equal(s, "sys-rename") ||
+                                                                                      (
+                                                                                        al_equal(s, "sys-unlink") ||
+                                                                                        (
+                                                                                          al_equal(s, "sys-time-ns") ||
+                                                                                          (
+                                                                                            al_equal(s, "sys-readdir") ||
+                                                                                            (
+                                                                                              al_equal(s, "sys-exec") ||
+                                                                                              (
+                                                                                                al_equal(s, "proc-spawn") ||
+                                                                                                (
+                                                                                                  al_equal(s, "proc-write") ||
+                                                                                                  (
+                                                                                                    al_equal(s, "proc-read-line") ||
+                                                                                                    (
+                                                                                                      al_equal(s, "proc-wait") ||
+                                                                                                      (
+                                                                                                        al_equal(s, "unix-listen") ||
+                                                                                                        (
+                                                                                                          al_equal(s, "unix-accept") ||
+                                                                                                          (
+                                                                                                            al_equal(s, "unix-connect") ||
+                                                                                                            (
+                                                                                                              al_equal(s, "unix-read-line") ||
+                                                                                                              (
+                                                                                                                al_equal(s, "unix-read-line-bounded") ||
+                                                                                                                (
+                                                                                                                  al_equal(s, "unix-write") ||
+                                                                                                                  (
+                                                                                                                    al_equal(s, "unix-write-bounded") ||
+                                                                                                                    (
+                                                                                                                      al_equal(s, "unix-close") ||
+                                                                                                                      (
+                                                                                                                        al_equal(s, "node-listen") ||
+                                                                                                                        (
+                                                                                                                          al_equal(s, "node-connect") ||
+                                                                                                                          (
+                                                                                                                            al_equal(s, "xa-jit-call") ||
+                                                                                                                            (
+                                                                                                                              al_equal(s, "xa-jit-sandbox") ||
+                                                                                                                              (
+                                                                                                                                al_equal(s, "xa-jit-sandbox-stats") ||
+                                                                                                                                (
+                                                                                                                                  al_equal(s, "xa-jit-sandbox-isolated") ||
+                                                                                                                                  (
+                                                                                                                                    al_equal(s, "f64-vec-make") ||
+                                                                                                                                    (
+                                                                                                                                      al_equal(s, "f64-vec-from-list") ||
+                                                                                                                                      (
+                                                                                                                                        al_equal(s, "f64-vec-len") ||
+                                                                                                                                        (
+                                                                                                                                          al_equal(s, "f64-vec-ref") ||
+                                                                                                                                          (
+                                                                                                                                            al_equal(s, "f64-vec-set") ||
+                                                                                                                                            (
+                                                                                                                                              al_equal(s, "f64-vec-add") ||
+                                                                                                                                              (
+                                                                                                                                                al_equal(s, "f64-vec-mul") ||
+                                                                                                                                                (
+                                                                                                                                                  al_equal(s, "f64-vec-scale") ||
+                                                                                                                                                  (
+                                                                                                                                                    al_equal(s, "f64-vec-axpy") ||
+                                                                                                                                                    (
+                                                                                                                                                      al_equal(s, "f64-vec-dot") ||
+                                                                                                                                                      (al_equal(s, "f64-vec-sum") || (al_equal(s, "f32-vec-dot") || al_equal(s, "f32-vec-sum")))
+                                                                                                                                                    )
                                                                                                                                                   )
+                                                                                                                                                )
                                                                                                                                               )
                                                                                                                                             )
+                                                                                                                                          )
                                                                                                                                         )
+                                                                                                                                      )
                                                                                                                                     )
+                                                                                                                                  )
                                                                                                                                 )
+                                                                                                                              )
                                                                                                                             )
+                                                                                                                          )
                                                                                                                         )
+                                                                                                                      )
                                                                                                                     )
+                                                                                                                  )
                                                                                                                 )
+                                                                                                              )
                                                                                                             )
+                                                                                                          )
                                                                                                         )
+                                                                                                      )
                                                                                                     )
+                                                                                                  )
                                                                                                 )
+                                                                                              )
                                                                                             )
+                                                                                          )
                                                                                         )
+                                                                                      )
                                                                                     )
+                                                                                  )
                                                                                 )
+                                                                              )
                                                                             )
+                                                                          )
                                                                         )
+                                                                      )
                                                                     )
+                                                                  )
                                                                 )
+                                                              )
                                                             )
+                                                          )
                                                         )
+                                                      )
                                                     )
+                                                  )
                                                 )
+                                              )
                                             )
+                                          )
                                         )
+                                      )
                                     )
+                                  )
                                 )
+                              )
                             )
+                          )
                         )
+                      )
                     )
+                  )
                 )
+              )
             )
+          )
         )
+      )
     );
   }
 }
@@ -6465,6 +6517,75 @@ function xalEmitOrGuardAlts(alts, guard, body, nf, intVars, tenv, bvars) {
   }
 }
 
+/** Distributes nested `(or ...)` patterns inside constructor arguments into flat alternatives (bounded by `cap`). */
+function xalDistPatOr(pat, cap) {
+  if ((cap <= 0n)) {
+    return [pat];
+  } else if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_eq(head(pat), sym("or")))) {
+    return xalDistPatOrAlts(tail(pat), cap, null);
+  } else if ((pairp(pat) &&
+    al_truthy(xalProperListP(pat)) &&
+    symbolp(head(pat)) &&
+    (!(al_eq(head(pat), sym("quote")))) &&
+    (!(al_eq(head(pat), sym("__xa_vec_lit")))))) {
+    const argLists = xalDistPatArgs(tail(pat), cap);
+    return xalWrapCtorArgLists(head(pat), argLists, null);
+  } else {
+    return [pat];
+  }
+}
+
+/** Flattens alternatives of an `(or ...)` pattern during nested-`or` distribution. */
+function xalDistPatOrAlts(alts, cap, acc) {
+  if (((alts === null) || (cap <= 0n))) {
+    return reverse(acc);
+  } else {
+    const xs = xalDistPatOr(head(alts), cap);
+    const n = xalProperListLen(xs);
+    return xalDistPatOrAlts(tail(alts), al_wrap((cap - n)), xalRevAppend(xs, acc));
+  }
+}
+
+/** Cartesian-expands constructor argument lists containing nested `(or ...)` patterns up to `cap`. */
+function xalDistPatArgs(args, cap) {
+  if ((args === null)) {
+    return [null];
+  } else {
+    const heads = xalDistPatOr(head(args), cap);
+    const tails = xalDistPatArgs(tail(args), cap);
+    return xalCartConsPats(heads, tails, cap, null);
+  }
+}
+
+/** Prepends each head pattern onto every tail pattern list up to `cap` total rows. */
+function xalCartConsPats(heads, tails, cap, acc) {
+  if (((heads === null) || (cap <= 0n))) {
+    return reverse(acc);
+  } else {
+    const row = xalConsEachTail(head(heads), tails, cap, null);
+    const n = xalProperListLen(row);
+    return xalCartConsPats(tail(heads), tails, al_wrap((cap - n)), xalRevAppend(row, acc));
+  }
+}
+
+/** Prepends one head pattern onto each tail list up to `cap` entries. */
+function xalConsEachTail(h, tails, cap, acc) {
+  if (((tails === null) || (cap <= 0n))) {
+    return reverse(acc);
+  } else {
+    return xalConsEachTail(h, tail(tails), al_wrap((cap - 1n)), cons(cons(h, head(tails)), acc));
+  }
+}
+
+/** Wraps each distributed constructor argument list back with its constructor head symbol. */
+function xalWrapCtorArgLists(hd, argLists, acc) {
+  if ((argLists === null)) {
+    return reverse(acc);
+  } else {
+    return xalWrapCtorArgLists(hd, tail(argLists), cons(cons(hd, head(argLists)), acc));
+  }
+}
+
 /** Compiles `match` clauses (including `:when` guards and `or` patterns) into Lean conditionals with fallthrough thunks. */
 function xalEmitMatchClauses(clauses, nf, intVars, tenv, bvars, isAdt) {
   if ((clauses === null)) {
@@ -6482,13 +6603,16 @@ function xalEmitMatchClauses(clauses, nf, intVars, tenv, bvars, isAdt) {
       const guard = al_at(sr, 3n);
       const body0 = al_at(sr, 4n);
       const body = ((body0 === null) ? [null] : body0);
-      if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
-        if ((tail(pat) === null)) {
+      const topOr = (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? xalnTagP(pat, sym("or")) : null) : null);
+      const nestedOr = ((!al_truthy(topOr)) ? xalPatHasOrP(pat) : null);
+      if ((al_truthy(topOr) || al_truthy(nestedOr))) {
+        const alts = (al_truthy(topOr) ? tail(pat) : xalDistPatOr(pat, 64n));
+        if ((alts === null)) {
           return xalEmitMatchClauses(tail(clauses), nf, intVars, tenv, bvars, isAdt);
         } else if (al_truthy(hasg)) {
-          return ("(let __xal_ofall := fun (_ : Unit) => " + xalEmitMatchClauses(tail(clauses), nf, intVars, tenv, bvars, isAdt) + "; " + xalEmitOrGuardAlts(xalOrPatFlatAlts(tail(pat), null), guard, body, nf, intVars, tenv, bvars) + ")");
+          return ("(let __xal_ofall := fun (_ : Unit) => " + xalEmitMatchClauses(tail(clauses), nf, intVars, tenv, bvars, isAdt) + "; " + xalEmitOrGuardAlts(xalOrPatFlatAlts(alts, null), guard, body, nf, intVars, tenv, bvars) + ")");
         } else {
-          return xalEmitMatchClauses(xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(clauses)), nf, intVars, tenv, bvars, isAdt);
+          return xalEmitMatchClauses(xalMatchExpandOrTaggedRev(reverse(alts), tail(cl), tail(clauses)), nf, intVars, tenv, bvars, isAdt);
         }
       } else {
         const vmap = xalTenvVmap(tenv);
@@ -10411,7 +10535,13 @@ function xalTypedCondDefaultP(test, vt, tenv) {
 /** Translates typed `cond` into Lean dependent `if _h : ...` chains while propagating branch refinements. */
 function xalTypedCond(clauses, vt, tsigs, tenv, expectedK) {
   if ((clauses === null)) {
-    return null;
+    if (((!(expectedK === null)) && al_truthy(xalListKindP(expectedK)))) {
+      return cons(expectedK, ("([] : " + xalKindLeanType(expectedK) + ")"));
+    } else if (al_eq(expectedK, sym("bool"))) {
+      return cons(sym("bool"), "false");
+    } else {
+      return null;
+    }
   } else {
     const cl = head(clauses);
     if ((!(pairp(cl) && al_truthy(xalProperListP(cl))))) {
@@ -10449,6 +10579,122 @@ function xalTypedCond(clauses, vt, tsigs, tenv, expectedK) {
           );
         } else {
           return null;
+        }
+      }
+    }
+  }
+}
+
+/** Translates one typed `case` datum literal against validated scalar scrutinee kind `sk` (`'int`, `'str`, or `'bool`). */
+function xalTypedCaseOneKey(k, svar, sk) {
+  if ((al_eq(sk, sym("int")) && numberp(k) && al_truthy(xalSafeConstForCmp(k, null)))) {
+    return ("(" + svar + " = " + ((k < 0n) ? ("(" + String(k) + " : Int)") : ("(" + String(k) + " : Int)")) + ")");
+  } else if ((al_eq(sk, sym("str")) && stringp(k))) {
+    return ("(" + svar + " = " + xalLeanStr(k) + ")");
+  } else if ((al_eq(sk, sym("bool")) && ((k === null) || al_eq(k, true)))) {
+    return ("(" + svar + " = " + ((k === null) ? "false" : "true") + ")");
+  } else {
+    return null;
+  }
+}
+
+/** Builds a Lean `∨`-disjunction matching `svar` against every datum in `ks` (or nil on type mismatch). */
+function xalTypedCaseKeysCond(ks, svar, sk, acc) {
+  if ((ks === null)) {
+    const xs = reverse(acc);
+    if ((xs === null)) {
+      return null;
+    } else {
+      return xalFoldInfix("∨", tail(xs), head(xs));
+    }
+  } else {
+    const c = xalTypedCaseOneKey(head(ks), svar, sk);
+    if ((c === null)) {
+      return null;
+    } else {
+      return xalTypedCaseKeysCond(tail(ks), svar, sk, cons(c, acc));
+    }
+  }
+}
+
+/** Translates typed `case` clauses sequentially into Lean dependent `if _h : ...` chains with int refinements. */
+function xalTypedCaseClauses(clauses, svar, sref, sk, vt, tsigs, tenv, expectedK) {
+  if ((clauses === null)) {
+    if (((!(expectedK === null)) && al_truthy(xalListKindP(expectedK)))) {
+      return cons(expectedK, ("([] : " + xalKindLeanType(expectedK) + ")"));
+    } else if (al_eq(expectedK, sym("bool"))) {
+      return cons(sym("bool"), "false");
+    } else {
+      return null;
+    }
+  } else {
+    const cl = head(clauses);
+    const keys = head(cl);
+    const body = tail(cl);
+    if ((al_eq(keys, sym("else")) || al_eq(keys, true))) {
+      return xalTypedProgn(body, vt, tsigs, tenv, expectedK);
+    } else if ((keys === null)) {
+      return xalTypedCaseClauses(tail(clauses), svar, sref, sk, vt, tsigs, tenv, expectedK);
+    } else {
+      const klist = ((pairp(keys) && al_truthy(xalProperListP(keys))) ? keys : [keys]);
+      const cstr = xalTypedCaseKeysCond(klist, svar, sk, null);
+      if ((cstr === null)) {
+        return null;
+      } else {
+        const singleInt = (
+          al_eq(sk, sym("int")) &&
+          (symbolp(sref) && (al_bool((tail(klist) === null)) && numberp(head(klist))))
+        );
+        const vtThen = (al_truthy(singleInt) ? xalVtAddNzFromPred([sym("="), sref, head(klist)], vt) : vt);
+        const vtElse = (
+          al_truthy(singleInt)
+            ? xalVtAddNzFromPred([sym("not"), [sym("="), sref, head(klist)]], vt)
+            : vt
+        );
+        const rb0 = xalTypedProgn(body, vtThen, tsigs, tenv, expectedK);
+        const expRest = ((!(expectedK === null)) ? expectedK : ((rb0 === null) ? null : head(rb0)));
+        const rr = xalTypedCaseClauses(tail(clauses), svar, sref, sk, vtElse, tsigs, tenv, expRest);
+        const rb = (
+          ((rb0 === null) && (!(rr === null)) && (expectedK === null))
+            ? xalTypedProgn(body, vtThen, tsigs, tenv, head(rr))
+            : rb0
+        );
+        if (((!(rb === null)) && (!(rr === null)) && (!(xalKindJoin(head(rb), head(rr)) === null)))) {
+          return cons(
+            xalKindJoin(head(rb), head(rr)),
+            ("(if _h : " + cstr + " then " + tail(rb) + " else " + tail(rr) + ")")
+          );
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Translates a typed `case` expression over a validated scalar scrutinee (`int`, `str`, or `bool`) into Lean. */
+function xalTypedCase(scrut, clauses, vt, tsigs, tenv, expectedK) {
+  if (((clauses === null) || (!(al_truthy(xalValidCaseClausesP(clauses, null)))))) {
+    return null;
+  } else {
+    const rs = xalTypedExpr(scrut, vt, tsigs, tenv, null, null);
+    if ((rs === null)) {
+      return null;
+    } else {
+      const sk = head(rs);
+      if ((!(al_eq(sk, sym("int")) || al_eq(sk, sym("str")) || al_eq(sk, sym("bool"))))) {
+        return null;
+      } else {
+        const useLet = al_bool((!(symbolp(scrut) && vt.has(scrut))));
+        const svar = (al_truthy(useLet) ? "__xal_tc" : tail(rs));
+        const sref = (al_truthy(useLet) ? null : scrut);
+        const res = xalTypedCaseClauses(clauses, svar, sref, sk, vt, tsigs, tenv, expectedK);
+        if ((res === null)) {
+          return null;
+        } else if (al_truthy(useLet)) {
+          return cons(head(res), ("(let __xal_tc := " + tail(rs) + "; " + tail(res) + ")"));
+        } else {
+          return res;
         }
       }
     }
@@ -10843,94 +11089,93 @@ function xalPatsAnyCtorRefutP(ps, tenv) {
   }
 }
 
-/** Record `"C:idx"` keys in `marks` for every constructor field position holding a nested ADT/struct constructor pattern. */
-function xalPatMarkNestedCtors(pat, tenv, marks) {
+/** Pre-scan nested constructor sub-patterns inside `pat`, threading `marks` left-to-right across `(or ...)` alternatives. */
+function xalPrescanNestedPat(pat, tenv, marks) {
   const vmap = xalTenvVmap(tenv);
   const smap = xalTenvSmap(tenv);
-  if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
-    return xalPatMarkNestedOr(tail(pat), tenv, marks);
-  } else if ((pairp(pat) &&
+  if ((pairp(pat) &&
     al_truthy(xalProperListP(pat)) &&
     symbolp(head(pat)) &&
     (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
-    return xalPatMarkNestedArgs(String(head(pat)), tail(pat), 0n, tenv, marks);
+    return xalPrescanCtorArgs(String(head(pat)), tail(pat), 0n, tenv, marks);
   } else {
-    return marks;
+    return cons(true, marks);
   }
 }
 
-/** Fold `xal-pat-mark-nested-ctors` over `(or ...)` pattern alternatives. */
-function xalPatMarkNestedOr(ps, tenv, marks) {
-  if ((!pairp(ps))) {
-    return marks;
+/** Pre-scan one constructor argument at key `k = "ctor:idx"`, walking nested `(or ...)` alternatives sequentially. */
+function xalPrescanCtorArg(k, a, tenv, marks) {
+  if ((pairp(a) && al_truthy(xalProperListP(a)) && al_truthy(xalnTagP(a, sym("or"))))) {
+    return xalPrescanArgOr(k, tail(a), tenv, marks);
+  } else if ((marks.has(k) && al_truthy(xalPatWildOrP(a, tenv)))) {
+    return cons(null, true);
   } else {
-    return xalPatMarkNestedOr(tail(ps), tenv, xalPatMarkNestedCtors(head(ps), tenv, marks));
-  }
-}
-
-/** Walk constructor sub-patterns `args` at position `idx`, marking `"cname:idx"` when a sub-pattern refutes an ADT/struct. */
-function xalPatMarkNestedArgs(cname, args, idx, tenv, marks) {
-  if ((!pairp(args))) {
-    return marks;
-  } else {
-    const a = head(args);
-    const __th_1 = (
-      al_truthy(xalPatCtorRefutP(a, tenv))
-        ? mapPut(marks, (cname + (":" + String(idx))), true)
-        : marks
-    );
-    const __th_2 = xalPatMarkNestedCtors(a, tenv, __th_1);
-    return xalPatMarkNestedArgs(cname, tail(args), al_wrap((idx + 1n)), tenv, __th_2);
-  }
-}
-
-/** Return t iff `pat` places a catch-all-like sub-pattern at any marked `"C:idx"` nested ADT/struct field position. */
-function xalPatHitsMarkedWildP(pat, tenv, marks) {
-  const vmap = xalTenvVmap(tenv);
-  const smap = xalTenvSmap(tenv);
-  if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
-    return xalPatsAnyMarkedWildP(tail(pat), tenv, marks);
-  } else if ((pairp(pat) &&
-    al_truthy(xalProperListP(pat)) &&
-    symbolp(head(pat)) &&
-    (((!(vmap === null)) && vmap.has(head(pat))) || ((!(smap === null)) && smap.has(head(pat)))))) {
-    return xalPatArgsMarkedWildP(String(head(pat)), tail(pat), 0n, tenv, marks);
-  } else {
-    return null;
-  }
-}
-
-/** True iff any alternative in `(or ...)` places a catch-all at a marked nested ADT/struct field position. */
-function xalPatsAnyMarkedWildP(ps, tenv, marks) {
-  if ((!pairp(ps))) {
-    return null;
-  } else if (al_truthy(xalPatHitsMarkedWildP(head(ps), tenv, marks))) {
-    return true;
-  } else {
-    return xalPatsAnyMarkedWildP(tail(ps), tenv, marks);
-  }
-}
-
-/** Walk constructor sub-patterns `args`, returning t if position `idx` is marked and wild-like (or recursively inside). */
-function xalPatArgsMarkedWildP(cname, args, idx, tenv, marks) {
-  if ((!pairp(args))) {
-    return null;
-  } else {
-    const a = head(args);
-    const k = (cname + (":" + String(idx)));
-    if ((marks.has(k) && al_truthy(xalPatWildOrP(a, tenv)))) {
-      return true;
-    } else if (al_truthy(xalPatHitsMarkedWildP(a, tenv, marks))) {
-      return true;
+    const r = xalPrescanNestedPat(a, tenv, marks);
+    if ((head(r) === null)) {
+      return r;
     } else {
-      return xalPatArgsMarkedWildP(cname, tail(args), al_wrap((idx + 1n)), tenv, marks);
+      return cons(true, (al_truthy(xalPatCtorRefutP(a, tenv)) ? mapPut(tail(r), k, true) : tail(r)));
+    }
+  }
+}
+
+/** Walk alternatives of a nested `(or ...)` inside a constructor argument, updating `marks` after each alternative. */
+function xalPrescanArgOr(k, alts, tenv, marks) {
+  if ((!pairp(alts))) {
+    return cons(true, marks);
+  } else {
+    const r = xalPrescanCtorArg(k, head(alts), tenv, marks);
+    if ((head(r) === null)) {
+      return r;
+    } else {
+      return xalPrescanArgOr(k, tail(alts), tenv, tail(r));
+    }
+  }
+}
+
+/** Walk constructor sub-patterns `args` left-to-right, rejecting marked catch-alls and updating `marks`. */
+function xalPrescanCtorArgs(cname, args, idx, tenv, marks) {
+  if ((!pairp(args))) {
+    return cons(true, marks);
+  } else {
+    const k = (cname + (":" + String(idx)));
+    const r = xalPrescanCtorArg(k, head(args), tenv, marks);
+    if ((head(r) === null)) {
+      return r;
+    } else {
+      return xalPrescanCtorArgs(cname, tail(args), al_wrap((idx + 1n)), tenv, tail(r));
+    }
+  }
+}
+
+/** Pre-scan one top-level clause pattern, threading `marks` sequentially across top-level `(or ...)` alternatives. */
+function xalPrescanTopPat(pat, tenv, marks) {
+  if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
+    return xalPrescanTopOr(tail(pat), tenv, marks);
+  } else if (((al_len(marks) > 0n) && al_truthy(xalPatWildOrP(pat, tenv)))) {
+    return cons(null, true);
+  } else {
+    return xalPrescanNestedPat(pat, tenv, marks);
+  }
+}
+
+/** Walk top-level `(or ...)` alternatives sequentially so later catch-alls after refutable patterns fail closed. */
+function xalPrescanTopOr(alts, tenv, marks) {
+  if ((!pairp(alts))) {
+    return cons(true, marks);
+  } else {
+    const r = xalPrescanTopPat(head(alts), tenv, marks);
+    if ((head(r) === null)) {
+      return r;
+    } else {
+      return xalPrescanTopOr(tail(alts), tenv, tail(r));
     }
   }
 }
 
 /**
- * Return t iff a match clause list has a catch-all arm (outer or nested) after a refutable nested ADT/struct pattern
- * over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean's inductive model.
+ * Return t iff a match clause list has a catch-all arm (outer, nested, or later inside an `(or ...)`) after a refutable
+ * nested ADT/struct pattern over an unvalidated payload, which forged payloads can reach at runtime contrary to Lean.
  */
 function xalMatchHasUnsafeNestedCatchallP(clauses, tenv, marks) {
   if ((clauses === null)) {
@@ -10942,14 +11187,11 @@ function xalMatchHasUnsafeNestedCatchallP(clauses, tenv, marks) {
     if (((al_at(sr, 0n) === null) || (al_at(sr, 4n) === null))) {
       return null;
     } else {
-      const pat = al_at(sr, 1n);
-      const wildP = xalPatWildOrP(pat, tenv);
-      if (((al_len(marks) > 0n) && al_truthy(wildP))) {
-        return true;
-      } else if (((al_len(marks) > 0n) && al_truthy(xalPatHitsMarkedWildP(pat, tenv, marks)))) {
+      const r = xalPrescanTopPat(al_at(sr, 1n), tenv, marks);
+      if ((head(r) === null)) {
         return true;
       } else {
-        return xalMatchHasUnsafeNestedCatchallP(tail(clauses), tenv, xalPatMarkNestedCtors(pat, tenv, marks));
+        return xalMatchHasUnsafeNestedCatchallP(tail(clauses), tenv, tail(r));
       }
     }
   }
@@ -11114,6 +11356,147 @@ function xalMatchClausesBindSymP(clauses, sym_2, vmap) {
   }
 }
 
+/** Repeats pattern `x` `n` times for Maranget wildcard specialization rows. */
+function xalRepeatPat(n, x, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xalRepeatPat(al_wrap((n - 1n)), x, cons(x, acc));
+  }
+}
+
+/** Extracts the first pattern of every matrix row. */
+function xalMapCarPats(rows, acc) {
+  if ((rows === null)) {
+    return reverse(acc);
+  } else {
+    return xalMapCarPats(tail(rows), cons(head(head(rows)), acc));
+  }
+}
+
+/** Finds the first ADT type referenced in a column of patterns. */
+function xalFirstAdtInPats(pats, vmap) {
+  if ((pats === null)) {
+    return null;
+  } else {
+    const a = xalPatAdtType(head(pats), vmap);
+    if ((!(a === null))) {
+      return a;
+    } else {
+      return xalFirstAdtInPats(tail(pats), vmap);
+    }
+  }
+}
+
+/** Checks whether any row in a pattern matrix has exclusively irrefutable field patterns. */
+function xalAnyAllIrrefRowP(rows, tenv) {
+  if ((rows === null)) {
+    return null;
+  } else if (al_truthy(xalPatListIrrefutableP(head(rows), tenv))) {
+    return true;
+  } else {
+    return xalAnyAllIrrefRowP(tail(rows), tenv);
+  }
+}
+
+/** Specializes a pattern matrix on column-0 ADT constructor `vn` of arity `nf`. */
+function xalSpecRowsCtor(vn, nf, rows, tenv, acc) {
+  if ((rows === null)) {
+    return reverse(acc);
+  } else {
+    const row = head(rows);
+    const p0 = head(row);
+    const rest = tail(row);
+    if (((nf === 0n) && al_eq(p0, vn))) {
+      return xalSpecRowsCtor(vn, nf, tail(rows), tenv, cons(rest, acc));
+    } else if ((pairp(p0) && al_eq(head(p0), vn) && (xalProperListLen(tail(p0)) === nf))) {
+      return xalSpecRowsCtor(vn, nf, tail(rows), tenv, cons(xalAppendFast(tail(p0), rest), acc));
+    } else if (al_truthy(xalPatIrrefutableP(p0, tenv))) {
+      return xalSpecRowsCtor(vn, nf, tail(rows), tenv, cons(xalAppendFast(xalRepeatPat(nf, sym("_"), null), rest), acc));
+    } else {
+      return xalSpecRowsCtor(vn, nf, tail(rows), tenv, acc);
+    }
+  }
+}
+
+/** Filters matrix rows to those with an irrefutable column-0 pattern, dropping column 0. */
+function xalFilterIrrefCol0(rows, tenv, acc) {
+  if ((rows === null)) {
+    return reverse(acc);
+  } else {
+    const row = head(rows);
+    if (al_truthy(xalPatIrrefutableP(head(row), tenv))) {
+      return xalFilterIrrefCol0(tail(rows), tenv, cons(tail(row), acc));
+    } else {
+      return xalFilterIrrefCol0(tail(rows), tenv, acc);
+    }
+  }
+}
+
+/** Verifies that every variant of an ADT has an exhaustive specialized pattern matrix. */
+function xalAllVariantsRowsCovP(vlist, rows, tenv, depth) {
+  if ((vlist === null)) {
+    return true;
+  } else {
+    const v = head(vlist);
+    const vn = al_at(v, 0n);
+    const nf = xalProperListLen(al_at(v, 1n));
+    const srows = xalSpecRowsCtor(vn, nf, rows, tenv, null);
+    if (al_truthy(xalSubpatRowsExhaustiveP(srows, tenv, al_wrap((depth + 1n))))) {
+      return xalAllVariantsRowsCovP(tail(vlist), rows, tenv, depth);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Recursively checks whether a multi-column pattern matrix is exhaustive over nested ADTs (depth capped at 12). */
+function xalSubpatRowsExhaustiveP(rows, tenv, depth) {
+  if (((depth > 12n) || (rows === null))) {
+    return null;
+  } else if ((head(rows) === null)) {
+    return true;
+  } else if (al_truthy(xalAnyAllIrrefRowP(rows, tenv))) {
+    return true;
+  } else {
+    const col0 = xalMapCarPats(rows, null);
+    const dname = xalFirstAdtInPats(col0, xalTenvVmap(tenv));
+    const dmap = xalTenvDmap(tenv);
+    if (((!(dname === null)) && (!(dmap === null)) && dmap.has(dname))) {
+      return xalAllVariantsRowsCovP(al_at(dmap.get(dname), 1n), rows, tenv, depth);
+    } else {
+      return xalSubpatRowsExhaustiveP(xalFilterIrrefCol0(rows, tenv, null), tenv, al_wrap((depth + 1n)));
+    }
+  }
+}
+
+/** Wraps a list of single-column patterns into 1-column matrix rows for `xal-subpat-rows-exhaustive-p`. */
+function xalPatsToRows(pats, acc) {
+  if ((pats === null)) {
+    return reverse(acc);
+  } else {
+    return xalPatsToRows(tail(pats), cons([head(pats)], acc));
+  }
+}
+
+/** Returns t iff a list of unguarded patterns exhausts ADT `dname` via nested constructor specialization. */
+function xalAdtPatsExhaustiveP(dname, pats, tenv) {
+  const dmap = xalTenvDmap(tenv);
+  return (
+    (!(dname === null))
+      ? (
+        (!(dmap === null))
+          ? (
+            dmap.has(dname)
+              ? xalAllVariantsRowsCovP(al_at(dmap.get(dname), 1n), xalPatsToRows(pats, null), tenv, 0n)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /**
  * Wraps any preceding unguarded arms `acc` around a guarded tail expression `gexpr`, omitting `| _ =>` when `acc`
  * already covers every value of `bk`.
@@ -11200,17 +11583,29 @@ function xalTypedMatchRemExpr(rem0, bk, seenUng, scrutStr, origScrut, sk, vt, ts
       })()
       : rem0
   );
-  return xalTypedMatchClausesWith(remCls, scrutStr, origScrut, sk, vt, tsigs, tenv, rk, null, new Map(), null, null, new Map(), null);
+  return xalTypedMatchClausesWith(remCls, scrutStr, origScrut, sk, vt, tsigs, tenv, rk, null, new Map(), null, null, new Map(), null, null);
 }
 
 /**
  * Lowers typed `match` clauses (including `:when` guards and `or` patterns) into an exhaustive Lean expression,
  * hoisting guarded-arm continuations outside pattern binders so failed guards never read shadowed variables.
  */
-function xalTypedMatchClausesWith(clauses, scrutStr, origScrut, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild) {
+function xalTypedMatchClausesWith(clauses, scrutStr, origScrut, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild, ungPats) {
   const bk = xalStripUtd(sk);
   if ((clauses === null)) {
-    if (((retK === null) || (!(al_truthy(xalMatchCovCompleteP(bk, seenCtors, covWild, tenv)))))) {
+    const covOk = al_or(
+      xalMatchCovCompleteP(bk, seenCtors, covWild, tenv),
+      () => (
+        pairp(bk)
+          ? (
+            al_truthy(xalnTagP(bk, sym("data")))
+              ? xalAdtPatsExhaustiveP(head(tail(bk)), reverse(ungPats), tenv)
+              : null
+          )
+          : null
+      )
+    );
+    if (((retK === null) || (!al_truthy(covOk)))) {
       return cons(null, null);
     } else {
       return cons(retK, ("(match " + scrutStr + " with " + xalJoin(reverse(acc), " ") + ")"));
@@ -11228,15 +11623,18 @@ function xalTypedMatchClausesWith(clauses, scrutStr, origScrut, sk, vt, tsigs, t
       const hasg = al_at(sr, 2n);
       const guard = al_at(sr, 3n);
       const body = al_at(sr, 4n);
-      const isOrPat = (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? xalnTagP(pat, sym("or")) : null) : null);
+      const topOr = (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? xalnTagP(pat, sym("or")) : null) : null);
+      const nestedOr = ((!al_truthy(topOr)) ? xalPatHasOrP(pat) : null);
+      const isOrPat = (al_truthy(topOr) ? topOr : nestedOr);
       if ((al_truthy(isOrPat) && (hasg === null))) {
-        if ((tail(pat) === null)) {
+        const alts = (al_truthy(topOr) ? tail(pat) : xalDistPatOr(pat, 64n));
+        if ((alts === null)) {
           return cons(null, null);
         } else {
-          return xalTypedMatchClausesWith(xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(clauses)), scrutStr, origScrut, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild);
+          return xalTypedMatchClausesWith(xalMatchExpandOrTaggedRev(reverse(alts), tail(cl), tail(clauses)), scrutStr, origScrut, sk, vt, tsigs, tenv, retK, acc, seenCtors, seenUng, covWild, synCtors, synWild, ungPats);
         }
       } else if ((al_truthy(isOrPat) && (!(hasg === null)))) {
-        const alts = xalOrPatFlatAlts(tail(pat), null);
+        const alts = (al_truthy(topOr) ? xalOrPatFlatAlts(tail(pat), null) : xalDistPatOr(pat, 64n));
         const rem0 = tail(clauses);
         if (((alts === null) || (rem0 === null))) {
           return cons(null, null);
@@ -11370,7 +11768,7 @@ function xalTypedMatchClausesWith(clauses, scrutStr, origScrut, sk, vt, tsigs, t
               const sc2 = ((cv === null) ? seenCtors : mapPut(seenCtors, cv, true));
               const syc2 = ((cv === null) ? synCtors : mapPut(synCtors, cv, true));
               const su2 = ((cv === null) ? seenUng : cons(cons(cv, item), seenUng));
-              return xalTypedMatchClausesWith(tail(clauses), scrutStr, origScrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (al_truthy(covWild) ? covWild : isWildCov), syc2, (al_truthy(synWild) ? synWild : isWildCov));
+              return xalTypedMatchClausesWith(tail(clauses), scrutStr, origScrut, sk, vt, tsigs, tenv, rk, cons(arm, acc), sc2, su2, (al_truthy(covWild) ? covWild : isWildCov), syc2, (al_truthy(synWild) ? synWild : isWildCov), cons(pat, ungPats));
             }
           })());
         }
@@ -11403,7 +11801,7 @@ function xalTypedMatch(scrut, clauses, vt, tsigs, tenv, expectedK) {
       const cr = (
         al_truthy(xalMatchHasUnsafeNestedCatchallP(tcls, tenv, new Map()))
           ? cons(null, null)
-          : xalTypedMatchClausesWith(tcls, scId, scrut, head(rs), vt, tsigs, tenv, expectedK, null, new Map(), null, null, new Map(), null)
+          : xalTypedMatchClausesWith(tcls, scId, scrut, head(rs), vt, tsigs, tenv, expectedK, null, new Map(), null, null, new Map(), null, null)
       );
       if ((head(cr) === null)) {
         return null;
@@ -12108,6 +12506,8 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
       return xalTypedProgn(args, vt, tsigs, tenv, expectedK);
     } else if (al_eq(hd, sym("cond"))) {
       return xalTypedCond(args, vt, tsigs, tenv, expectedK);
+    } else if ((al_eq(hd, sym("case")) && (len_2 >= 2n))) {
+      return xalTypedCase(head(args), tail(args), vt, tsigs, tenv, expectedK);
     } else if ((al_eq(hd, sym("match")) && (len_2 >= 2n))) {
       return xalTypedMatch(head(args), tail(args), vt, tsigs, tenv, expectedK);
     } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
@@ -12613,6 +13013,48 @@ function xalContractLetBindsIn(binds, vt, tsigs, tenv, seqP, boundSet, pnames, v
       }
     } else {
       return cons(null, null);
+    }
+  }
+}
+
+/** Evaluates a non-empty sequence of pure contract body expressions, returning the final term and discarding prefixes. */
+function xalContractPrognTerm(exprs, vt, tsigs, tenv, expectedK) {
+  if ((exprs === null)) {
+    return null;
+  } else if ((tail(exprs) === null)) {
+    return xalContractTerm(head(exprs), vt, tsigs, tenv, expectedK);
+  } else {
+    const r0 = xalContractTerm(head(exprs), vt, tsigs, tenv, null);
+    if ((r0 === null)) {
+      return null;
+    } else {
+      const rr = xalContractPrognTerm(tail(exprs), vt, tsigs, tenv, expectedK);
+      if ((rr === null)) {
+        return null;
+      } else {
+        return cons(head(rr), ("(let _ := " + tail(r0) + "; " + tail(rr) + ")"));
+      }
+    }
+  }
+}
+
+/** Evaluates a non-empty sequence of pure contract body expressions, returning the final Prop and discarding prefixes. */
+function xalContractPrognProp(exprs, vt, tsigs, tenv) {
+  if ((exprs === null)) {
+    return null;
+  } else if ((tail(exprs) === null)) {
+    return xalContractProp(head(exprs), vt, tsigs, tenv);
+  } else {
+    const r0 = xalContractTerm(head(exprs), vt, tsigs, tenv, null);
+    if ((r0 === null)) {
+      return null;
+    } else {
+      const pr = xalContractPrognProp(tail(exprs), vt, tsigs, tenv);
+      if ((pr === null)) {
+        return null;
+      } else {
+        return ("(let _ := " + tail(r0) + "; " + pr + ")");
+      }
     }
   }
 }
@@ -13123,14 +13565,14 @@ function xalContractTermCore(expr, vt, tsigs, tenv, expectedK) {
         return null;
       }
     } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
-      (len_2 === 2n) &&
+      (len_2 >= 2n) &&
       al_truthy(xalProperListP(head(args))))) {
       const seqP = al_eq(hd, sym("let*"));
       return xalLetOkNil((info(xalContractLetBinds(head(args), vt, tsigs, tenv, seqP, null, null, vt)))(), (() => {
         const pnames = al_at(info, 0n);
         const vstrs = al_at(info, 1n);
         const vt2 = al_at(info, 2n);
-        const rbody = xalContractTerm(head(tail(args)), vt2, tsigs, tenv, expectedK);
+        const rbody = xalContractPrognTerm(tail(args), vt2, tsigs, tenv, expectedK);
         if ((rbody === null)) {
           return null;
         } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
@@ -13409,14 +13851,14 @@ function xalContractProp(expr, vt, tsigs, tenv) {
         }
       }
     } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let")) || al_eq(hd, sym("let*"))) &&
-      (len_2 === 2n) &&
+      (len_2 >= 2n) &&
       al_truthy(xalProperListP(head(args))))) {
       const seqP = al_eq(hd, sym("let*"));
       return xalLetOkNil((info(xalContractLetBinds(head(args), vt, tsigs, tenv, seqP, null, null, vt)))(), (() => {
         const pnames = al_at(info, 0n);
         const vstrs = al_at(info, 1n);
         const vt2 = al_at(info, 2n);
-        const pbody = xalContractProp(head(tail(args)), vt2, tsigs, tenv);
+        const pbody = xalContractPrognProp(tail(args), vt2, tsigs, tenv);
         if ((pbody === null)) {
           return null;
         } else if ((al_truthy(seqP) || (pnames === null) || (tail(pnames) === null))) {
@@ -14181,11 +14623,14 @@ function xalExpandMatchClausesChkWork(work, acc) {
     } else {
       const pat = al_at(sr, 1n);
       const hasg = al_at(sr, 2n);
-      if ((pairp(pat) && al_truthy(xalProperListP(pat)) && al_truthy(xalnTagP(pat, sym("or"))))) {
-        if ((tail(pat) === null)) {
+      const topOr = (pairp(pat) ? (al_truthy(xalProperListP(pat)) ? xalnTagP(pat, sym("or")) : null) : null);
+      const nestedOr = ((!al_truthy(topOr)) ? xalPatHasOrP(pat) : null);
+      if ((al_truthy(topOr) || al_truthy(nestedOr))) {
+        const alts = (al_truthy(topOr) ? tail(pat) : xalDistPatOr(pat, 64n));
+        if ((alts === null)) {
           return cons(null, null);
         } else {
-          return xalExpandMatchClausesChkWork(xalMatchExpandOrTaggedRev(reverse(tail(pat)), tail(cl), tail(work)), acc);
+          return xalExpandMatchClausesChkWork(xalMatchExpandOrTaggedRev(reverse(alts), tail(cl), tail(work)), acc);
         }
       } else {
         return xalExpandMatchClausesChkWork(tail(work), cons([pat, hasg, fromOr], acc));
@@ -14242,8 +14687,8 @@ function xalPatAdtType(pat, vmap) {
   }
 }
 
-/** Walks expanded `match` arms to enforce exhaustiveness for ADTs, booleans, and `:when`-guarded matches. */
-function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevCov, adtType, mixedAdt, ungAdts, onlyBool, tenv) {
+/** Walks expanded `match` arms to enforce exhaustiveness for ADTs (including nested multi-field ADTs), booleans, and `:when`-guarded matches. */
+function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevCov, adtType, mixedAdt, ungAdts, ungPats, onlyBool, tenv) {
   if ((cls === null)) {
     const vmap = xalTenvVmap(tenv);
     const dmap = xalTenvDmap(tenv);
@@ -14253,7 +14698,14 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
           (!al_truthy(mixedAdt))
             ? (
               (!(dmap === null))
-                ? (dmap.has(adtType) ? xalAllVariantsCoveredP(al_at(dmap.get(adtType), 1n), ungAdts) : null)
+                ? (
+                  dmap.has(adtType)
+                    ? al_or(
+                      xalAllVariantsCoveredP(al_at(dmap.get(adtType), 1n), ungAdts),
+                      () => xalAdtPatsExhaustiveP(adtType, reverse(ungPats), tenv)
+                    )
+                    : null
+                )
                 : null
             )
             : null
@@ -14306,7 +14758,14 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
             (!al_truthy(nmixed))
               ? (
                 (!(dmap === null))
-                  ? (dmap.has(nadt) ? xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts) : null)
+                  ? (
+                    dmap.has(nadt)
+                      ? al_or(
+                        xalAllVariantsCoveredP(al_at(dmap.get(nadt), 1n), ungAdts),
+                        () => xalAdtPatsExhaustiveP(nadt, reverse(ungPats), tenv)
+                      )
+                      : null
+                  )
                   : null
               )
               : null
@@ -14331,7 +14790,7 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
           return cons(null, "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)");
         } else {
           const nb = (al_truthy(onlyBool) ? (al_truthy(irref) ? irref : xalPatBoolLitP(pat)) : null);
-          return xalMatchExhaustStep(tail(cls), hasAdt, covWild, ungBt, ungBf, true, nowPrev, nadt, nmixed, ungAdts, nb, tenv);
+          return xalMatchExhaustStep(tail(cls), hasAdt, covWild, ungBt, ungBf, true, nowPrev, nadt, nmixed, ungAdts, ungPats, nb, tenv);
         }
       } else {
         const isWc = (
@@ -14345,7 +14804,7 @@ function xalMatchExhaustStep(cls, hasAdt, covWild, ungBt, ungBf, sawGuard, prevC
         const cv = xalPatTopCtorCovered(pat, tenv);
         const nuadts = ((cv === null) ? ungAdts : mapPut(ungAdts, cv, true));
         const nb = (al_truthy(onlyBool) ? (al_truthy(isWc) ? isWc : al_bool((!(bl === null)))) : null);
-        return xalMatchExhaustStep(tail(cls), hasAdt, (al_truthy(covWild) ? covWild : isWc), nbt, nbf, sawGuard, nowPrev, nadt, nmixed, nuadts, nb, tenv);
+        return xalMatchExhaustStep(tail(cls), hasAdt, (al_truthy(covWild) ? covWild : isWc), nbt, nbf, sawGuard, nowPrev, nadt, nmixed, nuadts, cons(pat, ungPats), nb, tenv);
       }
     }
   }
@@ -14537,7 +14996,7 @@ function xalCheckMatchDupsLoop(stk, tenv) {
         if ((head(er) === null)) {
           return cons(null, "Lean verify error: malformed match clause");
         } else {
-          return xalLetOk((exr(xalMatchExhaustStep(tail(er), xalMatchHasAdtP(cls, vmap), null, null, null, null, null, null, null, new Map(), true, tenv)))(), (() => {
+          return xalLetOk((exr(xalMatchExhaustStep(tail(er), xalMatchHasAdtP(cls, vmap), null, null, null, null, null, null, null, new Map(), null, true, tenv)))(), (() => {
             const stk1 = cons(head(tail(expr)), rem);
             return xalLetOk((cr(xalCheckMatchDupsClauses(cls, vmap, smap, stk1, tenv)))(), xalCheckMatchDupsLoop(cr, tenv));
           })());
@@ -20831,6 +21290,107 @@ function xalStFinishTypesAudit(leanBin, tmpDir, prep, resMap, usePre) {
   }
 }
 
+/**
+ * Positive Alien source for the Round-6 Lean 4 regression suite: typed `case` (int/str/multi-key/empty-key/default),
+ * multi-expression `let*` in `ensures`, `cond` bool fallthrough, `Node` ADT variant name, and nested multi-field `(or ...)`.
+ */
+function xalStR6PosSrc() {
+  return ("(data (TreeR6 a) (LeafR6 (v a)) (Node (l (TreeR6 a)) (r (TreeR6 a))))\n" + "(def tree-leaf-r6 ((t0 (TreeR6 i64))) -> i64\n" + "  (ensures (or (= result 0) (= result 1)))\n" + "  (match t0 ((LeafR6 _) 1) ((Node _ _) 0)))\n" + "(def case-int-r6 ((n i64)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 3)))\n" + "  (case n (0 0) ((1 2) 1) (() 99) (3 2) (else 3)))\n" + "(def case-str-r6 ((s str)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 2)))\n" + "  (case s (\"a\" 0) ((\"b\" \"c\") 1) (else 2)))\n" + "(def cond-bool-r6 ((x i64)) -> bool\n" + "  (ensures (or (equal result t) (equal result nil)))\n" + "  (cond ((> x 0) t)))\n" + "(def letstar-multi-r6 ((x i64)) -> i64\n" + "  (requires (and (>= x 0) (<= x 100)))\n" + "  (ensures (let* ((a (+ x 1))) a (= result a)))\n" + "  (+ x 1))\n" + "(data ColR6 (RedR6) (GreenR6) (BlueR6))\n" + "(data WrapR6 (WrR6 (c ColR6) (n i64)))\n" + "(def wrap-or-r6 ((w WrapR6)) -> i64\n" + "  (ensures (and (>= result 0) (<= result 2)))\n" + "  (match w\n" + "    ((WrR6 (or RedR6 GreenR6) n) :when (> n 0) 2)\n" + "    ((WrR6 (or RedR6 GreenR6) _) 1)\n" + "    ((WrR6 BlueR6 _) 0)))\n");
+}
+
+/** Extraction-time negative cases for Round-6 soundness & exhaustiveness checks. */
+function xalStR6ExtractNegs() {
+  return [
+    "(data ColE (RedE) (BlueE)) (data (QuadE a) (MkQE (c a) (d ColE) (u i64) (v i64))) (def evil ((q (QuadE ColE))) -> i64 (ensures (= result 1)) (match q ((MkQE c _ _ _) (match (MkQE c (RedE) 1 0) ((or (MkQE RedE RedE x _) (MkQE BlueE RedE x _) (MkQE _ _ _ x)) x)))))",
+    "(data ColE (RedE) (BlueE)) (data (TrioE a) (MkTE (c a) (u i64) (v i64))) (def evil2 ((tr (TrioE ColE))) -> i64 (ensures (= result 1)) (match tr ((MkTE c _ _) (match (MkTE c 1 0) ((or (MkTE RedE x _) (MkTE BlueE x _) (MkTE _ _ x)) x)))))",
+    "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil3 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((or (MkBE RedE) (MkBE BlueE) _) 1)))",
+    "(data ColE (RedE) (BlueE)) (data (BoxE a) (MkBE (c a))) (def evil4 ((b (BoxE ColE))) -> i64 (ensures (= result 1)) (match b ((MkBE (or RedE BlueE _)) 1)))",
+    "(data ColR6 (RedR6) (GreenR6) (BlueR6)) (data WrapR6 (WrR6 (c ColR6) (n i64))) (def bad-wrap ((w WrapR6)) -> i64 (match w ((WrR6 (or RedR6 GreenR6) _) 1)))"
+  ];
+}
+
+/** Prepares the Round-6 Lean 4 soundness & regression suite (positive Lean file + extraction-time negatives). */
+/** @caps !fs */
+function xalStPrepR6(leanBin, tmpDir, usePre) {
+  if ((leanBin === null)) {
+    return [sym("skip")];
+  } else {
+    const exRej = xalStAllRejectedP(xalStR6ExtractNegs());
+    const pres = xalParseLisp(xalStR6PosSrc());
+    if ((head(pres) === null)) {
+      return [sym("done"), null, tail(pres)];
+    } else {
+      const [ok, leanCode, dcnt, _lcnt] = xalTranslateProgramOpts(tail(pres), "R6AuditTest", usePre);
+      if ((ok === null)) {
+        return [sym("done"), null, ("R6 positive suite failed to extract: " + leanCode)];
+      } else {
+        const ppath = (tmpDir + "/r6_audit.lean");
+        const hasSpecs = (
+          al_truthy(xalStrContainsP(leanCode, "theorem tree_leaf_r6_spec"))
+            ? (
+              al_truthy(xalStrContainsP(leanCode, "theorem case_int_r6_spec"))
+                ? (
+                  al_truthy(xalStrContainsP(leanCode, "theorem case_str_r6_spec"))
+                    ? (
+                      al_truthy(xalStrContainsP(leanCode, "theorem cond_bool_r6_spec"))
+                        ? (
+                          al_truthy(xalStrContainsP(leanCode, "theorem letstar_multi_r6_spec"))
+                            ? xalStrContainsP(leanCode, "theorem wrap_or_r6_spec")
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+        const noSorrySrc = al_bool((!(al_truthy(xalStrContainsP(leanCode, "sorry")))));
+        writeFile(ppath, leanCode);
+        return [sym("run"), [["r6_audit", ppath]], [ppath, dcnt, noSorrySrc, hasSpecs, exRej]];
+      }
+    }
+  }
+}
+
+/** Checks the Round-6 Lean 4 suite: all positive theorems proved with 0 sorry and every extraction negative refused. */
+/** @caps (!io !exec) */
+function xalStFinishR6(leanBin, tmpDir, prep, resMap, usePre) {
+  const tag = al_at(prep, 0n);
+  if (al_eq(tag, sym("skip"))) {
+    return xalStSkip("r6-soundness-and-regressions-lean4");
+  } else if (al_eq(tag, sym("done"))) {
+    return xalStReport("r6-soundness-and-regressions-lean4", al_at(prep, 1n), al_at(prep, 2n));
+  } else {
+    const st = al_at(prep, 2n);
+    const ppath = al_at(st, 0n);
+    const dcnt = al_at(st, 1n);
+    const noSorrySrc = al_at(st, 2n);
+    const hasSpecs = al_at(st, 3n);
+    const exRej = al_at(st, 4n);
+    const rx = xalStGetLeanRes(leanBin, tmpDir, resMap, "r6_audit", ppath, usePre);
+    const rc = nth(0n, rx);
+    const out = nth(1n, rx);
+    const err = nth(2n, rx);
+    const noSorryAx = xalStNoSorryAxP(out, err);
+    const pass = (
+      (rc === 0n)
+        ? (
+          al_truthy(noSorrySrc)
+            ? (al_truthy(noSorryAx) ? (al_truthy(hasSpecs) ? exRej : null) : null)
+            : null
+        )
+        : null
+    );
+    return xalStReport("r6-soundness-and-regressions-lean4", pass, (
+      al_truthy(pass)
+        ? ("exit=0 sorry=0 defuns=" + String(dcnt) + " extract_rejected=" + String(xalProperListLen(xalStR6ExtractNegs())))
+        : ("rc=" + String(rc) + " has_specs=" + (al_truthy(hasSpecs) ? "t" : "nil") + " extract_rejected=" + (al_truthy(exRej) ? "t" : "nil") + " err=" + err + " out=" + out)
+    ));
+  }
+}
+
 /** Runs all offline and Lean-kernel self-test suites sequentially using the precompiled AlienPrelude .olean (when Lean is present). */
 /** @caps (!io !fs !exec) */
 function xalRunSelfTestSerial(leanBin, tmpDir) {
@@ -20855,6 +21415,7 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
     const k14 = xalStR5Soundness();
     const k15 = xalStFinishWave2(leanBin, tmpDir, xalStPrepWave2(leanBin, tmpDir, usePre), null, usePre);
     const k16 = xalStFinishTypesAudit(leanBin, tmpDir, xalStPrepTypesAudit(leanBin, tmpDir, usePre), null, usePre);
+    const k17 = xalStFinishR6(leanBin, tmpDir, xalStPrepR6(leanBin, tmpDir, usePre), null, usePre);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -20881,7 +21442,11 @@ function xalRunSelfTestSerial(leanBin, tmpDir) {
                                                   al_truthy(k11)
                                                     ? (
                                                       al_truthy(k12)
-                                                        ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null)
+                                                        ? (
+                                                          al_truthy(k13)
+                                                            ? (al_truthy(k14) ? (al_truthy(k15) ? (al_truthy(k16) ? k17 : null) : null) : null)
+                                                            : null
+                                                        )
                                                         : null
                                                     )
                                                     : null
@@ -20932,7 +21497,8 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
     const p13 = xalStPrepThread(leanBin, tmpDir, true);
     const p15 = xalStPrepWave2(leanBin, tmpDir, true);
     const p16 = xalStPrepTypesAudit(leanBin, tmpDir, true);
-    const allJobs = xalStCollectJobs([p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13], null);
+    const p17 = xalStPrepR6(leanBin, tmpDir, true);
+    const allJobs = xalStCollectJobs([p8, p15, p9, p12, p3, p4, p7, p16, p6, p2, p5, p13, p17], null);
     const resMap = xalStRunLeanPool(leanBin, tmpDir, allJobs, njobs, wthreads, true);
     const k2 = xalStFinishLive(leanBin, tmpDir, p2, resMap, true);
     const k3 = xalStFinishTyped(leanBin, tmpDir, p3, resMap, true);
@@ -20949,6 +21515,7 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
     const k14 = xalStR5Soundness();
     const k15 = xalStFinishWave2(leanBin, tmpDir, p15, resMap, true);
     const k16 = xalStFinishTypesAudit(leanBin, tmpDir, p16, resMap, true);
+    const k17 = xalStFinishR6(leanBin, tmpDir, p17, resMap, true);
     return (
       al_truthy(xalStCallgraphCycles())
         ? (
@@ -20975,7 +21542,11 @@ function xalRunSelfTestParallel(leanBin, tmpDir, njobs) {
                                                   al_truthy(k11)
                                                     ? (
                                                       al_truthy(k12)
-                                                        ? (al_truthy(k13) ? (al_truthy(k14) ? (al_truthy(k15) ? k16 : null) : null) : null)
+                                                        ? (
+                                                          al_truthy(k13)
+                                                            ? (al_truthy(k14) ? (al_truthy(k15) ? (al_truthy(k16) ? k17 : null) : null) : null)
+                                                            : null
+                                                        )
                                                         : null
                                                     )
                                                     : null
@@ -21020,11 +21591,11 @@ function xalRunSelfTestIn(opts, tmpDir) {
   print(
     ("SELF-TEST " + (
       al_truthy(allOk)
-        ? ((leanBin === null) ? "PASSED WITH 12 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
+        ? ((leanBin === null) ? "PASSED WITH 13 SKIPPED CHECKS (lean not found)" : "ALL PASSED")
         : "FAILED"
     ) + " in " + ms + " ms" + (
       (leanBin === null)
-        ? " (12 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
+        ? " (13 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
         : ""
     ))
   );

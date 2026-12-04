@@ -1798,11 +1798,13 @@ export function xaAirParseSimpleOperand(form: unknown): unknown {
     } else if ((al_equal(hd, "f") && al_equal(n, 2n))) {
       return xaAirParseOperandF(nth(1n, form));
     } else if ((al_equal(hd, "sym") && al_equal(n, 2n))) {
-      const s = xaAirIdentStr(nth(1n, form));
-      if ((s === null)) {
-        return xaAirErr("air-parse: invalid (sym ...) operand");
+      const v = nth(1n, form);
+      if (symbolp(v)) {
+        return xaAirOk([sym("imm-sym"), symbolToString(v)]);
+      } else if (stringp(v)) {
+        return xaAirOk([sym("imm-sym"), stringDowncase(v)]);
       } else {
-        return xaAirOk([sym("imm-sym"), s]);
+        return xaAirErr("air-parse: invalid (sym ...) operand");
       }
     } else if ((al_equal(hd, "str") && al_equal(n, 2n) && stringp(nth(1n, form)))) {
       return xaAirOk([sym("imm-str"), nth(1n, form)]);
@@ -2170,7 +2172,7 @@ export function xaAirParseSymArg0(a0: unknown): unknown {
   }
 }
 
-/** Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list). */
+/** Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list). */
 export function xaAirGuardKindP(k: unknown): unknown {
   return (
     stringp(k) &&
@@ -2178,7 +2180,10 @@ export function xaAirGuardKindP(k: unknown): unknown {
       al_bool((!(al_equal(k, "t")))) &&
       (
         al_equal(k, "fix") ||
-        (al_equal(k, "number") || (al_equal(k, "list") || al_bool((!(xaAirKindInfo(k) === null)))))
+        (
+          al_equal(k, "nil") ||
+          (al_equal(k, "number") || (al_equal(k, "list") || al_bool((!(xaAirKindInfo(k) === null)))))
+        )
       )
     )
   );

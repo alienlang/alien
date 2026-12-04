@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 182 fns, 0 structs | 81 effectful]
+# [Alien pure view (python) | 183 fns, 0 structs | 81 effectful]
 # effects: sys-exec=34, io=6
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -118,6 +118,10 @@ type XarTagResult = tuple[str, Any]
 # Tagged tuple vector returned by compilation or self-test helpers.
 type XarVecRes = list[Any]
 
+# Build an internal shell command without inherited Bash options.
+def xar_shell_argv(args: XarStrList) -> XarStrList:
+    return append(["env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c"], args)
+
 # Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
 # !caps: (!io !try)
 def xar_write_stdout(s: str) -> Any:
@@ -134,7 +138,8 @@ def xar_print_err_raw(s: str, n: int) -> Any:
         return print_err(al_sub(s, 0, al_wrap((n - 1))))
     else:
         cat_bin = ("/usr/bin/cat" if al_truthy(xar_executable_p("/usr/bin/cat")) else "/bin/cat")
-        sp = xa_try((lambda : proc_spawn(["/usr/bin/env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c", ("exec " + cat_bin + " >&2")])))
+        cmd = xar_shell_argv([("exec " + cat_bin + " >&2")])
+        sp = xa_try((lambda : proc_spawn(cmd)))
         if (not al_eq(al_at(sp, 0), sym("ok"))):
             return print_err(s)
         else:
@@ -499,7 +504,7 @@ def xar_getenv(proc_env, name):
             return tail(hit)
     else:
         sh_cmd = "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\""
-        ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", name], "")
+        ex = sys_exec(xar_shell_argv([sh_cmd, "_", name]), "")
         if al_num_eq(nth(0, ex), 0):
             return nth(1, ex)
         else:
@@ -913,7 +918,7 @@ def xar_executable_p(path: str) -> bool:
 # Verify via shell test -x that the current user actually has execute permission on path.
 # !caps: !exec
 def xar_exec_ok_slow_p(path: str) -> bool:
-    return al_bool(al_num_eq(nth(0, sys_exec(["/bin/sh", "-c", "[ -x \"$1\" ]", "_", path], "")), 0))
+    return al_bool(al_num_eq(nth(0, sys_exec(xar_shell_argv(["[ -x \"$1\" ]", "_", path]), "")), 0))
 
 # Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
 # !caps: (!fs-ro !exec !try)
@@ -1292,13 +1297,11 @@ def xar_resolve_lib_dir(explicit: Any, repo_root: Any) -> XarResult:
 # !caps: !exec
 def xar_mktemp_dir(pfx: str) -> XarResult:
     ex = sys_exec(
-        [
-            "/bin/sh",
-            "-c",
+        xar_shell_argv([
             "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             "_",
             pfx
-        ],
+        ]),
         ""
     )
     rc = nth(0, ex)
@@ -1312,14 +1315,12 @@ def xar_mktemp_dir(pfx: str) -> XarResult:
 # !caps: !exec
 def xar_mktemp_dir_in(parent: str, pfx: str) -> XarResult:
     ex = sys_exec(
-        [
-            "/bin/sh",
-            "-c",
+        xar_shell_argv([
             "PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
             "_",
             parent,
             pfx
-        ],
+        ]),
         ""
     )
     rc = nth(0, ex)
@@ -1979,7 +1980,7 @@ def xar_compute_cache_key(opts: XarOpts, tool_fp: str, src: str, mods: list[XarV
 # !caps: !exec
 def xar_ensure_cache_dir_slow(dir: str) -> XarResult:
     sh_cmd = ("PATH=/usr/bin:/bin; d=\"$1\"; " + "chk_pfx() { " + "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; " + "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; " + "cur=\"/\"; p=\"${p#/}\"; " + "while [ -n \"$p\" ]; do " + "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; " + "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; " + "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; " + "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; " + "done; return 0; }; " + "chk_pfx \"$d\" || exit 2; " + "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; " + "need_purge=0; me=$(id -u) || exit 1; " + "if [ -e \"$d\" ]; then " + "[ -d \"$d\" ] || exit 3; " + "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; " + "[ \"$ow\" = \"$me\" ] || exit 4; " + "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "else " + "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; " + "need_purge=1; " + "fi; " + "chk_pfx \"$d\" || exit 2; " + "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; " + "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; " + "sent=\"$d/.alien-run-v2-owner\"; " + "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; " + "if [ \"$need_purge\" = 1 ]; then " + "for f in \"$d\"/script-* \"$d\"/.hint-*; do " + "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; " + "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; " + "done; " + "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; " + "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; " + "fi; " + "readlink -f -- \"$d\"")
-    ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", dir], "")
+    ex = sys_exec(xar_shell_argv([sh_cmd, "_", dir]), "")
     rc = nth(0, ex)
     out = xar_strip_one_nl(nth(1, ex))
     if (al_num_eq(rc, 0) and al_truthy(xar_abs_path_p(out))):
@@ -2058,11 +2059,7 @@ def xar_default_tmp_cache(proc_env: Any, proc_st: XarVecRes) -> XarResult:
         return cons(True, (td + "/alien-script-cache-" + al_vec_get_or(proc_st, 1, "")))
     else:
         ex = sys_exec(
-            [
-                "/bin/sh",
-                "-c",
-                "PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""
-            ],
+            xar_shell_argv(["PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""]),
             ""
         )
         out = nth(1, ex)
@@ -2096,7 +2093,7 @@ def xar_resolve_cache_dir(explicit: Any, repo_root: Any, proc_env: Any, proc_st:
 # !caps: !exec
 def xar_cache_check_owners_slow(cache_dir: str, entry: str, sidecar: str) -> bool:
     sh_cmd = ("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; " + "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; " + "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; " + "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0")
-    ex = sys_exec(["/bin/sh", "-c", sh_cmd, "_", cache_dir, entry, sidecar], "")
+    ex = sys_exec(xar_shell_argv([sh_cmd, "_", cache_dir, entry, sidecar]), "")
     return al_bool(al_num_eq(nth(0, ex), 0))
 
 # Verify an existing cached binary and its .sha256 sidecar, enforcing uid ownership and nlink == 1 plus sha256 integrity.
@@ -2182,7 +2179,8 @@ def xar_build_alien_cmd(cli: str, compiler: str, lib_dir: Any, opts: XarOpts, sc
 # !caps: !exec
 def xar_compile_to_bin(cli: str, compiler: str, lib_dir: Any, opts: XarOpts, script_path: str, out_bin: str) -> XarVecRes:
     cmd = xar_build_alien_cmd(cli, compiler, lib_dir, opts, script_path, out_bin)
-    ex = sys_exec(cmd, "")
+    argv = xar_shell_argv(append(["exec \"$@\"", "_"], cmd))
+    ex = sys_exec(argv, "")
     rc = nth(0, ex)
     out = nth(1, ex)
     err = nth(2, ex)
@@ -2310,7 +2308,7 @@ def xar_cache_compile_store(cache_dir: str, key: str, hint_key: Any, cli: str, c
             )(xar_path_join(stage_dir, "script.sha256"))
     )(xar_path_join(stage_dir, "script")))
 
-# Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
+# Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 # !caps: (!fs-ro !try)
 def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList) -> XarStrList:
     abs_script = xar_realpath(script_path)
@@ -2318,56 +2316,18 @@ def xar_build_exec_argv(bin_path: str, script_path: str, script_args: XarStrList
         al_bool((not (abs_script is None))) and
         al_bool((not al_truthy(xar_has_bad_ctrl_p(abs_script))))
     )
-    env_bin = ("/usr/bin/env" if al_truthy(xar_regular_file_p("/usr/bin/env")) else ("/bin/env" if al_truthy(xar_regular_file_p("/bin/env")) else None))
-    has_eq = xar_str_contains_p(bin_path, "=")
-    if (al_truthy(have_script) and (not (env_bin is None))):
-        env_assign = ("ALIEN_SCRIPT_PATH=" + abs_script)
-        if al_truthy(has_eq):
-            return cons(
-                env_bin,
-                cons(
-                    "--",
-                    cons(
-                        env_assign,
-                        cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))
-                    )
-                )
-            )
-        else:
-            return cons(env_bin, cons("--", cons(env_assign, cons(bin_path, script_args))))
-    elif al_truthy(have_script):
-        return cons(
-            "/bin/sh",
-            cons(
-                "-c",
-                cons(
-                    "ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"",
-                    cons("_", cons(abs_script, cons(bin_path, script_args)))
-                )
-            )
-        )
-    elif (not (env_bin is None)):
-        if al_truthy(has_eq):
-            return cons(
-                env_bin,
-                cons(
-                    "-u",
-                    cons(
-                        "ALIEN_SCRIPT_PATH",
-                        cons(
-                            "--",
-                            cons("/bin/sh", cons("-c", cons("exec -- \"$@\"", cons("_", cons(bin_path, script_args)))))
-                        )
-                    )
-                )
-            )
-        else:
-            return cons(env_bin, cons("-u", cons("ALIEN_SCRIPT_PATH", cons("--", cons(bin_path, script_args)))))
-    else:
-        return cons(
-            "/bin/sh",
-            cons("-c", cons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", cons("_", cons(bin_path, script_args))))
-        )
+    cmd = cons((bin_path if al_truthy(xar_abs_path_p(bin_path)) else ("./" + bin_path)), script_args)
+    exec_cmd = (
+        append(["/usr/bin/nice", "-n", "0", "--"], cmd)
+        if al_truthy(xar_str_contains_p(bin_path, "="))
+        else cmd
+    )
+    env_opts = (
+        ["env", "--", ("ALIEN_SCRIPT_PATH=" + abs_script)]
+        if al_truthy(have_script)
+        else ["env", "-u", "ALIEN_SCRIPT_PATH", "--"]
+    )
+    return append(env_opts, exec_cmd)
 
 # Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.
 # !caps: (!io !fs-ro !exec !try)

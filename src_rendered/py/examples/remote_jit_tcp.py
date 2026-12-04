@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 13 fns, 1 structs | 7 effectful]
+# [Alien pure view (python) | 15 fns, 1 structs | 9 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=1
 from __future__ import annotations
 from dataclasses import dataclass
@@ -194,10 +194,11 @@ def srv_loop():
             case _:
                 return srv_loop()
 
-# Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-# !caps: (!actors !net !jit !try)
-def run_server(port: Port):
+# Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop.
+# !caps: (!actors !net !jit !try !fs)
+def run_server(port: Port, ready: str):
     node_listen(1, port)
+    write_file(ready, "ready")
     return srv_loop()
 
 # Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
@@ -242,13 +243,34 @@ def run_client(srv_port: Port, cli_port: Port) -> list[Any]:
     send(remote_main, JitBye())
     return ans
 
-# Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+# Launches the separate JIT server process and reports its exit tuple to the parent.
 # !caps: (!actors !exec)
-def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: Port):
+def spawn_srv(parent: Pid, comp: str, srv_lp: str, port: Port, ready: str):
     return send(
         parent,
-        sys_exec([comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", ("(" + str(port) + ")")], "")
+        sys_exec(
+            [comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", format_sexp([port, ready])],
+            ""
+        )
     )
+
+# Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout.
+# local
+# !caps: (!actors !io !fs-ro !try)
+def wait_srv_ready(ready: str, deadline: int):
+    if (not (sys_lstat(ready) is None)):
+        return True
+    elif (sys_time_ns() >= deadline):
+        raise RuntimeError("remote JIT server did not become ready within 10 seconds")
+    else:
+        __xar_msg = recv_timeout(20)  # recv-match
+        if __xar_msg is None:
+            return wait_srv_ready(ready, deadline)
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case [rc, _out, err]:
+                    raise RuntimeError(("remote JIT server exited before readiness (" + str(rc) + "): " + err))
 
 # Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 # local
@@ -287,18 +309,16 @@ def random_port() -> Port:
     else:
         raise RuntimeError("no random port")
 
-# Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
-# !caps: (!actors !net !fs !exec)
-def demo(compiler_bin: str):
-    p1 = random_port()
-    p2 = parse_port_pair(p1, random_port())
-    td = mk_priv_dir()
+# Runs the client only after the staged server has bound the listener.
+# local
+# !caps: (!actors !io !net !fs !exec !try)
+def run_demo(compiler_bin: str, td: str, p1: Port, p2: Port):
     srv_lp = (td + "/srv.aln")
+    ready = (td + "/ready")
     _w = write_file(srv_lp, read_file("examples/remote_jit_tcp.aln"))
     _l = node_listen(2, p2)
-    me = self()
-    _bg = spawn(spawn_srv, [me, compiler_bin, srv_lp, p1])
-    _wait = recv_timeout(400)
+    _bg = spawn(spawn_srv, [self(), compiler_bin, srv_lp, p1, ready])
+    _wait = wait_srv_ready(ready, (sys_time_ns() + 10000000000))
     res = run_client(p1, p2)
     _srv_done = (
         lambda __xar_msg:
@@ -315,6 +335,18 @@ def demo(compiler_bin: str):
                 )(__xar_msg[1])
             )
     )(recv_timeout(2000))
-    _rm = sys_exec(["/bin/rm", "-rf", "--", td], "")
     return res
+
+# Orchestrates the two-process demo and removes its private staging directory on success or error.
+# !caps: (!actors !io !net !fs !exec !try)
+def demo(compiler_bin: str):
+    p1 = random_port()
+    p2 = parse_port_pair(p1, random_port())
+    td = mk_priv_dir()
+    res = xa_try((lambda : run_demo(compiler_bin, td, p1, p2)))
+    _rm = sys_exec(["/bin/rm", "-rf", "--", td], "")
+    if al_eq(al_at(res, 0), sym("ok")):
+        return al_at(res, 1)
+    else:
+        raise RuntimeError(al_at(res, 1))
 

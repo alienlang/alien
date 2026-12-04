@@ -242,7 +242,7 @@
 ;; Private missing-binding marker keeps bound nil distinct from an absent global.
 (def xae-unbound-sentinel () nil)
 
-;; Resolves lexical bindings first and tests absence with one global HAMT lookup.
+;; Resolves lexical and global bindings before falling back to the unbound t/nil constants.
 (def xae-env-lookup ((sym sym) (lenv xae-lenv) (genv vec))
   (let ((ent (xae-lenv-find sym lenv)))
     (if ent
@@ -251,6 +251,7 @@
         (cond
           ((not (eq v xae-unbound-sentinel)) v)
           ((eq sym 't) t)
+          ((eq sym '|nil|) nil)
           (t (xae-raise (cat "Unbound symbol: " (str sym)))))))))
 
 ;; Returns t iff sym is one of the hot pure builtins eligible for unshadowed direct dispatch in xae-eval-special-d.
@@ -3143,6 +3144,13 @@
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))
 
+;; Rejects top-level definitions and struct/data-generated bindings that would hijack private stdlib twins.
+(def xae-chk-reserved-name ((nm sym)) -> bool
+  (case (sym (string-downcase (str nm)))
+    ((xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try)
+     (xae-raise (cat "Reserved internal name: " (str nm))))
+    (else t)))
+
 ;; Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope.
 (def xae-defstruct-fields-loop (nstr fields idx genv pts cpts rawi64)
   (if (null fields)
@@ -3150,6 +3158,8 @@
     (let* ((fstr (str (car fields)))
            (accsym (sym (cat nstr "-" fstr)))
            (updsym (sym (cat nstr "-with-" fstr)))
+           (_ra (xae-chk-reserved-name accsym))
+           (_ru (xae-chk-reserved-name updsym))
            (stpt (xae-struct-pt nstr))
            (g1 (xae-env-define-global accsym
                  (xae-make-clo-t '(v) (list (list 'vec-ref 'v idx)) nil genv (str accsym) nil nil nil
@@ -3184,6 +3194,8 @@
            (mp (xae-split-mod-prefix nstr))
            (mksym (sym (cat (car mp) "make-" (cdr mp))))
            (predsym (sym (cat nstr "-p")))
+           (_rm (xae-chk-reserved-name mksym))
+           (_rp (xae-chk-reserved-name predsym))
            (smap1 (put smap0 sname (cons tag nf)))
            (g1 (xae-genv-with-structs genv smap1))
            (g2 (xae-env-define-global mksym
@@ -3218,6 +3230,7 @@
     genv
     (let* ((fstr (string-downcase (str (car fields))))
            (accsym (sym (cat vlow "-" fstr)))
+           (_ra (xae-chk-reserved-name accsym))
            (chk (list 'and (list 'vecp 'v)
                       (list 'and (list 'fx= (list 'vec-len 'v) (fx+ nf 1))
                             (list 'and (list 'numberp (list 'vec-ref 'v 0))
@@ -3265,6 +3278,8 @@
            (nf (xae-proper-list-len-loop fields 0))
            (vtag (+ base-tag k))
            (vpredsym (sym (cat vlow "-p")))
+           (_rv (xae-chk-reserved-name vsym))
+           (_rp (xae-chk-reserved-name vpredsym))
            (g1 (xae-genv-with-structs genv (put (xae-genv-structs genv) vsym (cons vtag nf))))
            (g2 (xae-env-define-global vsym
                  (xae-make-clo-t fields (list (cons 'vec (cons vtag fields))) nil g1 vlow nil nil nil
@@ -3297,7 +3312,9 @@
         (if (equal bhit tlow)
           (xae-raise (cat "Data error: duplicate data type " tlow))
           (xae-raise (cat "Data error: tag hash collision for " tlow)))
-        (let* ((smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" tlow)) ntparams) (at hinfo 2)))
+        (let* ((tpredsym (sym (cat tlow "-p")))
+               (_rtp (xae-chk-reserved-name tpredsym))
+               (smap0 (xae-smap-add-all-tparams (put smap (sym (cat "__typ_decl:" tlow)) ntparams) (at hinfo 2)))
                (vspecs (xae-data-validate-loop tlow (cdr args) 0 smap0 (map) nil
                          (xae-tparam-set (at hinfo 2) (map))))
                (g1 (xae-genv-with-structs genv
@@ -3306,7 +3323,6 @@
                           (cons base-tag (xae-proper-list-len-loop vspecs 0))))))
           (bind (arities g2) (xae-data-commit-loop vspecs base-tag 0 g1 nil (xae-struct-pt tlow))
             (let* ((nv (xae-proper-list-len-loop arities 0))
-                   (tpredsym (sym (cat tlow "-p")))
                    (g3 (if (fx= nv 0)
                          (xae-env-define-global tpredsym
                            (xae-make-clo '(v) (list nil) nil g2 (str tpredsym))
@@ -3835,6 +3851,7 @@
        (xae-raise "defun requires name, params, and body")
        (let* ((hinfo (xae-parse-fn-hdr (car args)))
               (fname (at hinfo 0))
+              (_reserved (xae-chk-reserved-name fname))
               (smap (xae-genv-structs genv))
               (tpset (if (null (at hinfo 1)) (get-or smap '__all_tparams (map)) (at hinfo 2)))
               (pinfo (xae-parse-params-with-reqs (cadr args) "defun" smap tpset))
@@ -4949,8 +4966,144 @@
          (t f0))))
     (t r2)))
 
+;; Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+(def xae-mod-sym-list-len (xs (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((and (pairp xs) (symbolp (car xs)) (not (null (car xs))) (not (eq (car xs) t)))
+     (xae-mod-sym-list-len (cdr xs) (fx+ acc 1)))
+    (t -1)))
+
+;; Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+(def xae-mod-try-type-hdr (hdr)
+  (cond
+    ((and (symbolp hdr) (not (null hdr)) (not (eq hdr t)))
+     (cons (string-downcase (str hdr)) 0))
+    ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))) (not (eq (car hdr) t)))
+     (let ((n (xae-mod-sym-list-len (cdr hdr) 0)))
+       (if (fx>= n 0) (cons (string-downcase (str (car hdr))) n) nil)))
+    (t nil)))
+
+;; Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+(def xae-mod-prescan-types-safe (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+        (let ((hn (string-downcase (str (car f)))))
+          (if (or (equal hn "struct") (equal hn "defstruct") (equal hn "data") (equal hn "type"))
+            (let ((hi (xae-mod-try-type-hdr (cadr f))))
+              (if (null hi)
+                (xae-mod-prescan-types-safe (cdr body) acc)
+                (xae-mod-prescan-types-safe (cdr body) (put acc (car hi) (cdr hi)))))
+            (xae-mod-prescan-types-safe (cdr body) acc)))
+        (xae-mod-prescan-types-safe (cdr body) acc)))))
+
+;; Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+(def xae-mod-prescan-exp-syms (syms acc)
+  (cond
+    ((null syms) acc)
+    ((and (pairp syms) (symbolp (car syms)))
+     (xae-mod-prescan-exp-syms (cdr syms) (put acc (string-downcase (str (car syms))) t)))
+    ((pairp syms) (xae-mod-prescan-exp-syms (cdr syms) acc))
+    (t acc)))
+
+;; Walks a module body collecting all declared export names into a map set.
+(def xae-mod-prescan-mod-exports (body acc)
+  (if (null body)
+    acc
+    (let ((f (car body)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "export"))
+        (xae-mod-prescan-mod-exports (cdr body) (xae-mod-prescan-exp-syms (cdr f) acc))
+        (xae-mod-prescan-mod-exports (cdr body) acc)))))
+
+;; Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses.
+(def xae-mod-filter-exp-types (ks typmap expset acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (has expset k)
+        (xae-mod-filter-exp-types (cdr ks) typmap expset (put acc k (get typmap k)))
+        (xae-mod-filter-exp-types (cdr ks) typmap expset acc)))))
+
+;; Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs.
+(def xae-mod-prescan-mod-exptyps (forms acc)
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "module")
+               (pairp (cdr f)) (symbolp (cadr f)) (xae-proper-list-p f))
+        (let ((mname (string-downcase (str (cadr f)))))
+          (if (and (xae-mod-valid-name-p mname) (not (has acc mname)))
+            (let* ((body (cddr f))
+                   (typs (xae-mod-prescan-types-safe body (map)))
+                   (exps (xae-mod-prescan-mod-exports body (map)))
+                   (exptyps (xae-mod-filter-exp-types (map-keys typs) typs exps (map))))
+              (xae-mod-prescan-mod-exptyps (cdr forms) (put acc mname exptyps)))
+            (xae-mod-prescan-mod-exptyps (cdr forms) acc)))
+        (xae-mod-prescan-mod-exptyps (cdr forms) acc)))))
+
+;; Non-throwing option scan for `(import mod ...)` returning `#(has-as has-only onlyset)` for field-type hints.
+(def xae-mod-scan-imp-opts (opts hasas hasonly onlyset)
+  (if (not (pairp opts))
+    (vec hasas hasonly onlyset)
+    (let ((kw (car opts)))
+      (if (not (symbolp kw))
+        (vec t nil (map))
+        (let ((ks (string-downcase (str kw))))
+          (cond
+            ((equal ks ":as")
+             (if (pairp (cdr opts))
+               (xae-mod-scan-imp-opts (cddr opts) t hasonly onlyset)
+               (vec t nil (map))))
+            ((equal ks ":only")
+             (if (and (pairp (cdr opts)) (xae-proper-list-p (cadr opts)))
+               (xae-mod-scan-imp-opts (cddr opts) hasas t (xae-mod-prescan-exp-syms (cadr opts) onlyset))
+               (vec t nil (map))))
+            (t (vec t nil (map)))))))))
+
+;; Merges exported types from an unqualified imported module (filtered by `:only` if present) into `acc`.
+(def xae-mod-put-imp-types (ks exptyps hasonly onlyset acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (if (and hasonly (not (has onlyset k)))
+        (xae-mod-put-imp-types (cdr ks) exptyps hasonly onlyset acc)
+        (xae-mod-put-imp-types (cdr ks) exptyps hasonly onlyset (put acc k (get exptyps k)))))))
+
+;; Updates a module body's field-type map when an unqualified `(import mod ...)` brings exported types in scope.
+(def xae-mod-scan-imp-types (impform mod-exptyps field-types)
+  (if (and (xae-proper-list-p impform) (pairp (cdr impform)) (symbolp (cadr impform)))
+    (let ((tname (string-downcase (str (cadr impform)))))
+      (if (not (has mod-exptyps tname))
+        field-types
+        (let* ((opts (xae-mod-scan-imp-opts (cddr impform) nil nil (map)))
+               (hasas (at opts 0))
+               (hasonly (at opts 1))
+               (onlyset (at opts 2))
+               (exptyps (get mod-exptyps tname)))
+          (if hasas
+            field-types
+            (xae-mod-put-imp-types (map-keys exptyps) exptyps hasonly onlyset field-types)))))
+    field-types))
+
+;; Prescans type headers so forward declarations and outer types disambiguate one-field structs.
+(def xae-mod-prescan-types (forms acc)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (hn (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))) (string-downcase (str (car f))) "")))
+      (cond
+        ((equal hn "type")
+         (let ((hinfo (xae-parse-type-alias-hdr (cadr f))))
+           (xae-mod-prescan-types (cdr forms) (put acc (at hinfo 0) (at hinfo 1)))))
+        ((or (equal hn "struct") (equal hn "defstruct") (equal hn "data"))
+         (let ((hinfo (xae-parse-type-hdr (cadr f) "Type error")))
+           (xae-mod-prescan-types (cdr forms) (put acc (at hinfo 0) (at hinfo 1)))))
+        (t (xae-mod-prescan-types (cdr forms) acc))))))
+
 ;; Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
-(def xae-mod-scan-body (body mname exps defmap typmap adtset)
+(def xae-mod-scan-body (field-types mod-exptyps body mname exps defmap typmap adtset)
   (if (null body)
     (vec (reverse exps) defmap typmap adtset)
     (let ((f (car body)))
@@ -4959,21 +5112,23 @@
           (cond
             ((equal hn "module")
              (xae-raise "Module error: nested modules are not allowed"))
+            ((equal hn "import")
+             (xae-mod-scan-body (xae-mod-scan-imp-types f mod-exptyps field-types) mod-exptyps (cdr body) mname exps defmap typmap adtset))
             ((equal hn "export")
              (if (fx< (xae-proper-list-len-loop f 0) 0)
                (xae-raise (cat "Module error: invalid export form in module " mname))
-               (xae-mod-scan-body (cdr body) mname (xae-mod-add-exports-loop (cdr f) mname exps) defmap typmap adtset)))
+               (xae-mod-scan-body field-types mod-exptyps (cdr body) mname (xae-mod-add-exports-loop (cdr f) mname exps) defmap typmap adtset)))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (if (not (pairp (cdr f)))
                (xae-raise (cat "Module error: malformed definition in module " mname))
                (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
                       (nm (xae-mod-check-no-slash-sym (at hinfo 0) (cat hn " in module " mname))))
-                 (xae-mod-scan-body (cdr body) mname exps (put defmap nm t) typmap adtset))))
+                 (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps (put defmap nm t) typmap adtset))))
             ((equal hn "defmacro")
              (if (not (pairp (cdr f)))
                (xae-raise (cat "Module error: malformed definition in module " mname))
                (let ((nm (xae-mod-check-no-slash-sym (cadr f) (cat hn " in module " mname))))
-                 (xae-mod-scan-body (cdr body) mname exps (put defmap nm t) typmap adtset))))
+                 (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps (put defmap nm t) typmap adtset))))
             ((equal hn "type")
              (if (not (fx= (xae-proper-list-len-loop f 0) 3))
                (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
@@ -4983,7 +5138,7 @@
                       (_chk (if (fx>= (string-find aname "/" 0) 0)
                               (xae-raise (cat "Module error: type alias name cannot contain '/': " aname))
                               t)))
-                 (xae-mod-scan-body (cdr body) mname exps (put defmap aname t) (put typmap aname ntparams) adtset))))
+                 (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps (put defmap aname t) (put typmap aname ntparams) adtset))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -4996,13 +5151,13 @@
                               (xae-raise (cat "Module error: struct name cannot contain '/': " sname))
                               t))
                       (tpset (xae-tparam-set (at hinfo 2) (map)))
-                      (fields (xae-mod-raw-struct-fields (cddr f) tpset typmap))
+                      (fields (xae-mod-raw-struct-fields (cddr f) tpset (map-merge field-types typmap)))
                       (_fchk (if (xae-proper-list-p fields)
                                t
                                (xae-raise (cat "Module error: invalid struct fields in module " mname))))
                       (d0 (put (put (put defmap sname t) (cat "make-" sname) t) (cat sname "-p") t))
                       (d1 (xae-mod-add-struct-defs sname fields d0)))
-                 (xae-mod-scan-body (cdr body) mname exps d1 (put typmap sname ntparams) adtset))))
+                 (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps d1 (put typmap sname ntparams) adtset))))
             ((equal hn "data")
              (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
                (xae-raise (cat "Module error: invalid data type in module " mname))
@@ -5014,10 +5169,10 @@
                               t))
                       (d0 (put (put defmap tname t) (cat tname "-p") t))
                       (res (xae-mod-add-data-vars tname (cddr f) d0 adtset)))
-                 (xae-mod-scan-body (cdr body) mname exps (car res) (put typmap tname ntparams) (cdr res)))))
+                 (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps (car res) (put typmap tname ntparams) (cdr res)))))
             (t
-             (xae-mod-scan-body (cdr body) mname exps defmap typmap adtset))))
-        (xae-mod-scan-body (cdr body) mname exps defmap typmap adtset)))))
+             (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset))))
+        (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps defmap typmap adtset)))))
 
 ;; Verifies every symbol named in (export ...) is actually defined in the module and builds the export map.
 (def xae-mod-verify-exports ((exps xae-str-list) (defmap xae-str-set) (mname str) (acc xae-str-set)) -> xae-str-set
@@ -5039,7 +5194,7 @@
         (xae-mod-macro-names (cdr body) acc)))))
 
 ;; First pass over a program indexing all modules and top-level definitions/types/ADTs before rewriting.
-(def xae-mod-collect-loop (forms modmap topdefs toptypes topadt)
+(def xae-mod-collect-loop (outer-types mod-exptyps forms modmap topdefs toptypes topadt)
   (if (null forms)
     (vec modmap topdefs toptypes topadt)
     (let ((f (car forms)))
@@ -5056,21 +5211,22 @@
                    ((has modmap mname)
                     (xae-raise (cat "Module error: duplicate module " mname)))
                    (t
-                    (let* ((sc (xae-mod-scan-body (cddr f) mname nil (map) (map) (map)))
+                    (let* ((local-types (xae-mod-prescan-types (cddr f) (map)))
+                           (sc (xae-mod-scan-body outer-types mod-exptyps (cddr f) mname nil (map) local-types (map)))
                            (expmap (xae-mod-verify-exports (at sc 0) (at sc 1) mname (map)))
                            (mrec (vec expmap (at sc 1) (at sc 2) (at sc 3) (xae-mod-macro-names (cddr f) (map)))))
-                      (xae-mod-collect-loop (cdr forms) (put modmap mname mrec) topdefs toptypes topadt)))))))
+                      (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) (put modmap mname mrec) topdefs toptypes topadt)))))))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (if (pairp (cdr f))
                (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
                       (nm (xae-mod-check-no-slash-sym (at hinfo 0) hn)))
-                 (xae-mod-collect-loop (cdr forms) modmap (put topdefs nm t) toptypes topadt))
-               (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt)))
+                 (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap (put topdefs nm t) toptypes topadt))
+               (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs toptypes topadt)))
             ((equal hn "defmacro")
              (if (pairp (cdr f))
                (let ((nm (xae-mod-check-no-slash-sym (cadr f) hn)))
-                 (xae-mod-collect-loop (cdr forms) modmap (put topdefs nm t) toptypes topadt))
-               (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt)))
+                 (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap (put topdefs nm t) toptypes topadt))
+               (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs toptypes topadt)))
             ((equal hn "type")
              (if (not (fx= (xae-proper-list-len-loop f 0) 3))
                (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
@@ -5080,7 +5236,7 @@
                       (_chk (if (fx>= (string-find aname "/" 0) 0)
                               (xae-raise (cat "Module error: identifier cannot contain '/': " aname))
                               t)))
-                 (xae-mod-collect-loop (cdr forms) modmap topdefs (put toptypes aname ntparams) topadt))))
+                 (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs (put toptypes aname ntparams) topadt))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             ((or (equal hn "struct") (equal hn "defstruct"))
@@ -5092,7 +5248,7 @@
                       (_chk (if (fx>= (string-find sname "/" 0) 0)
                               (xae-raise (cat "Module error: identifier cannot contain '/': " sname))
                               t)))
-                 (xae-mod-collect-loop (cdr forms) modmap topdefs (put toptypes sname ntparams) topadt))))
+                 (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs (put toptypes sname ntparams) topadt))))
             ((equal hn "data")
              (if (or (not (pairp (cdr f))) (not (xae-proper-list-p f)))
                (xae-raise "Data error: invalid data form")
@@ -5103,10 +5259,10 @@
                               (xae-raise (cat "Module error: identifier cannot contain '/': " tname))
                               t))
                       (res (xae-mod-add-data-vars tname (cddr f) topdefs topadt)))
-                 (xae-mod-collect-loop (cdr forms) modmap (car res) (put toptypes tname ntparams) (cdr res)))))
+                 (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap (car res) (put toptypes tname ntparams) (cdr res)))))
             (t
-             (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt))))
-        (xae-mod-collect-loop (cdr forms) modmap topdefs toptypes topadt)))))
+             (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs toptypes topadt))))
+        (xae-mod-collect-loop outer-types mod-exptyps (cdr forms) modmap topdefs toptypes topadt)))))
 
 ;; Validates every symbol in an import's :only (...) list against the target module's exports.
 (def xae-mod-parse-only-list ((syms (list any)) (tname str) (expmap xae-str-set) (onlyset xae-str-set)) -> xae-str-set
@@ -6267,60 +6423,86 @@
           r))
       r)))
 
-;; Rewrites a module expression, qualifying free symbols, handling hygienic macro templates, and rejecting pure violations.
+;; A let-shaped datum is rewritten as a binding form only if every entry is (lhs rhs).
+(def xae-mod-bnds-pair-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t
+     (let ((b (car xs)))
+       (and (pairp b) (pairp (cdr b)) (null (cddr b))
+            (xae-mod-bnds-pair-list-p (cdr xs)))))))
+
+;; Clause walkers require a proper list of nonempty proper clauses, not raw macro data.
+(def xae-mod-all-proper-pairs-p (xs)
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (pairp (car xs)) (xae-proper-list-p (car xs)))
+     (xae-mod-all-proper-pairs-p (cdr xs)))
+    (t nil)))
+
+;; Rewrites module expressions without applying special-form walkers to opaque macro arguments.
 (def xae-mod-rw-expr (expr lex env)
-  (if (not (pairp expr))
-    (if (symbolp expr) (xae-mod-rw-csym expr lex env t) expr)
-    (let ((hd (car expr))
-          (args (cdr expr)))
-      (if (not (symbolp hd))
-        (xae-mod-rw-exprs expr lex env)
-        (let ((hn (string-downcase (str hd))))
-          (cond
-            ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
-             (if (and (equal hn "quote") (fx> (len env) 7) (not (null (at env 7))) (pairp args) (xae-mfl-memq expr (at env 8)))
-               (list hd (xae-mtp-sym (car args) (map) env))
-               expr))
-            ((equal hn "quasiquote")
-             (if (not (and (pairp args) (null (cdr args))))
-               (xae-raise "Malformed quasiquote: expects 1 argument")
-               (list hd
-                     (if (and (fx> (len env) 7) (not (null (at env 7))) (xae-mfl-memq expr (at env 8)))
-                       (xae-mod-tpl-root (car args) lex env)
-                       (xae-mod-rw-qq (car args) 0 lex env)))))
-            ((equal hn "module") (xae-raise "Module error: module must be at top level"))
-            ((equal hn "import") (xae-raise "Module error: import must be at top level"))
-            ((or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
-             (let* ((br (xae-mod-rw-let-bnds (car args) lex lex (equal hn "let*") env nil))
-                    (rbnds (car br))
-                    (blex (cdr br)))
-               (cons hd (cons rbnds (xae-mod-rw-exprs (cdr args) blex env)))))
-            ((or (equal hn "mv-let") (equal hn "bind"))
-             (let ((nlex (xae-mod-add-syms-lex (car args) lex)))
-               (cons hd (cons (car args) (cons (xae-mod-rw-expr (cadr args) lex env)
-                                               (xae-mod-rw-exprs (cddr args) nlex env))))))
-            ((equal hn "lambda")
-             (let ((pr (xae-mod-rw-params (car args) lex env)))
-               (cons hd (cons (car pr) (xae-mod-rw-exprs (cdr args) (cdr pr) env)))))
-            ((equal hn "case")
-             (cons hd (cons (xae-mod-rw-expr (car args) lex env)
-                            (xae-mod-rw-case-cls (cdr args) lex env nil))))
-            ((equal hn "cond")
-             (cons hd (xae-mod-rw-cond-cls args lex env nil)))
-            ((equal hn "match")
-             (cons hd (cons (xae-mod-rw-expr (car args) lex env)
-                            (xae-mod-rw-match-cls (cdr args) nil lex env nil))))
-            ((equal hn "recv-match")
-             (cons hd (xae-mod-rw-match-cls args t lex env nil)))
-            ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
-                 (equal hn "catch-return") (equal hn "return-val")
-                 (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>"))
-             (cons hd (xae-mod-rw-exprs args lex env)))
-            ((or (equal hn "setq") (equal hn "defvar") (equal hn "while"))
-             (xae-raise (cat "Pure error: Alien is strictly pure; " hn " is not supported")))
-            (t
-             (let ((nhd (xae-mod-rw-csym hd lex env (xae-mfl-memq expr (at env 8)))))
-               (cons nhd (xae-mod-rw-exprs args lex env))))))))))
+  (cond
+    ((not (pairp expr)) (if (symbolp expr) (xae-mod-rw-csym expr lex env t) expr))
+    ((not (xae-proper-list-p (cdr expr))) expr)
+    (t
+     (let ((hd (car expr))
+           (args (cdr expr)))
+       (if (not (symbolp hd))
+         (xae-mod-rw-exprs expr lex env)
+         (let ((hn (string-downcase (str hd))))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit"))
+              (if (and (equal hn "quote") (fx> (len env) 7) (not (null (at env 7))) (pairp args) (xae-mfl-memq expr (at env 8)))
+                (list hd (xae-mtp-sym (car args) (map) env))
+                expr))
+             ((equal hn "quasiquote")
+              (if (not (and (pairp args) (null (cdr args))))
+                (xae-raise "Malformed quasiquote: expects 1 argument")
+                (list hd
+                      (if (and (fx> (len env) 7) (not (null (at env 7))) (xae-mfl-memq expr (at env 8)))
+                        (xae-mod-tpl-root (car args) lex env)
+                        (xae-mod-rw-qq (car args) 0 lex env)))))
+             ((equal hn "module") (xae-raise "Module error: module must be at top level"))
+             ((equal hn "import") (xae-raise "Module error: import must be at top level"))
+             ((and (or (equal hn "let") (equal hn "par-let") (equal hn "let*"))
+                   (pairp args) (xae-mod-bnds-pair-list-p (car args)))
+              (let* ((br (xae-mod-rw-let-bnds (car args) lex lex (equal hn "let*") env nil))
+                     (rbnds (car br))
+                     (blex (cdr br)))
+                (cons hd (cons rbnds (xae-mod-rw-exprs (cdr args) blex env)))))
+             ((and (or (equal hn "mv-let") (equal hn "bind"))
+                   (pairp args) (pairp (cdr args)) (xae-proper-list-p (car args)))
+              (let ((nlex (xae-mod-add-syms-lex (car args) lex)))
+                (cons hd (cons (car args) (cons (xae-mod-rw-expr (cadr args) lex env)
+                                                (xae-mod-rw-exprs (cddr args) nlex env))))))
+             ((and (equal hn "lambda") (pairp args) (xae-proper-list-p (car args)))
+              (let ((pr (xae-mod-rw-params (car args) lex env)))
+                (cons hd (cons (car pr) (xae-mod-rw-exprs (cdr args) (cdr pr) env)))))
+             ((and (equal hn "case") (pairp args) (xae-mod-all-proper-pairs-p (cdr args)))
+              (cons hd (cons (xae-mod-rw-expr (car args) lex env)
+                             (xae-mod-rw-case-cls (cdr args) lex env nil))))
+             ((and (equal hn "cond") (xae-mod-all-proper-pairs-p args))
+              (cons hd (xae-mod-rw-cond-cls args lex env nil)))
+             ((and (equal hn "match") (pairp args) (xae-mod-all-proper-pairs-p (cdr args)))
+              (cons hd (cons (xae-mod-rw-expr (car args) lex env)
+                             (xae-mod-rw-match-cls (cdr args) nil lex env nil))))
+             ((and (equal hn "recv-match") (xae-mod-all-proper-pairs-p args))
+              (cons hd (xae-mod-rw-match-cls args t lex env nil)))
+             ((or (equal hn "if") (equal hn "and") (equal hn "or") (equal hn "progn")
+                  (equal hn "catch-return") (equal hn "return-val")
+                  (equal hn "values") (equal hn "with-arena") (equal hn "future") (equal hn "->>")
+                  (equal hn "let") (equal hn "let*") (equal hn "par-let") (equal hn "mv-let")
+                  (equal hn "bind") (equal hn "lambda") (equal hn "case") (equal hn "cond")
+                  (equal hn "match") (equal hn "recv-match"))
+              (cons hd (xae-mod-rw-exprs args lex env)))
+             ((or (equal hn "setq") (equal hn "defvar") (equal hn "while"))
+              (xae-raise (cat "Pure error: Alien is strictly pure; " hn " is not supported")))
+             (t
+              (let ((nhd (xae-mod-rw-csym hd lex env (xae-mfl-memq expr (at env 8)))))
+                (cons nhd (xae-mod-rw-exprs args lex env)))))))))))
 
 ;; Tail-recursively applies xae-mod-rw-expr across a list of expressions.
 (def xae-mod-rw-exprs-loop (xs lex env acc)
@@ -6573,12 +6755,12 @@
       nil)))
 
 ;; Flattens modules and imports into top-level qualified forms, emitting macro-time helper copies and __xa_mod_top wrappers.
-(def xae-mod-rw-top-list (forms env stk acc)
+(def xae-mod-rw-top-list (outer-types forms env stk acc)
   (if (null forms)
     (if (null stk)
       (reverse acc)
       (let ((top (car stk)))
-        (xae-mod-rw-top-list (cdr top) (car top) (cdr stk) acc)))
+        (xae-mod-rw-top-list outer-types (cdr top) (car top) (cdr stk) acc)))
     (let ((f (car forms))
           (curmod (at env 0)))
       (if (and (pairp f) (symbolp (car f)))
@@ -6590,18 +6772,18 @@
                     (mfl (xae-mfl-module (cddr f)))
                     (menv (vec mname (at mrec 1) (at mrec 2) (at mrec 3) (map) (map) (at env 6) nil (cdr mfl) (car mfl)
                             (if (fx= (len (car mfl)) 0) (map) (xae-mfl-copyset (cddr f) (car mfl) (map))))))
-               (xae-mod-rw-top-list (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
+               (xae-mod-rw-top-list outer-types (cddr f) menv (cons (cons env (cdr forms)) stk) acc)))
             ((equal hn "import")
              (let* ((res (xae-mod-process-import f curmod (at env 1) (at env 4) (at env 5) (at env 6)))
                     (nenv (vec curmod (at env 1) (at env 2) (at env 3) (car res) (cdr res) (at env 6) nil (at env 8) (at env 9) (at env 10))))
-               (xae-mod-rw-top-list (cdr forms) nenv stk acc)))
+               (xae-mod-rw-top-list outer-types (cdr forms) nenv stk acc)))
             ((equal hn "export")
              (if (null curmod)
-               (xae-mod-rw-top-list (cdr forms) env stk (cons f acc))
-               (xae-mod-rw-top-list (cdr forms) env stk acc)))
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons f acc))
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk acc)))
             ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
              (let ((cp (xae-mod-rw-def-copy f env)))
-               (xae-mod-rw-top-list (cdr forms) env stk
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk
                  (if (null cp)
                    (cons (xae-mod-rw-def-form f env) acc)
                    (cons cp (cons (xae-mod-rw-def-form f env) acc))))))
@@ -6616,21 +6798,21 @@
                                env
                                (xae-mod-env-mt env)))
                       (nbody (xae-mod-rw-exprs (cdr (cddr f)) mlex menv2)))
-                 (xae-mod-rw-top-list (cdr forms) env stk (cons (cons 'defmacro (cons nfnm (cons ps nbody))) acc)))))
+                 (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons 'defmacro (cons nfnm (cons ps nbody))) acc)))))
             ((or (equal hn "struct") (equal hn "defstruct"))
              (let* ((hinfo (xae-parse-type-hdr (cadr f) "Struct error"))
                     (tpset (xae-tparam-set (at hinfo 2) (map)))
-                    (typs (xae-mod-all-types-map env))
+                    (typs (map-merge outer-types (xae-mod-all-types-map env)))
                     (fields (xae-mod-raw-struct-fields (cddr f) tpset typs))
                     (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                     (nfs (xae-mod-rw-struct-fields fields tpset env nil)))
-               (xae-mod-rw-top-list (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons (car f) (cons nhdr nfs)) acc))))
             ((equal hn "data")
              (let* ((hinfo (xae-parse-type-hdr (cadr f) "Data error"))
                     (tpset (xae-tparam-set (at hinfo 2) (map)))
                     (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                     (nvs (xae-mod-rw-data-vars (cddr f) curmod tpset env nil)))
-               (xae-mod-rw-top-list (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (cons 'data (cons nhdr nvs)) acc))))
             ((equal hn "type")
              (if (not (fx= (xae-proper-list-len-loop f 0) 3))
                (xae-raise "Type error: malformed type alias (expected (type Name Target) or (type (Name T ...) Target))")
@@ -6638,16 +6820,16 @@
                       (tpset (xae-tparam-set (at hinfo 2) (map)))
                       (nhdr (xae-mod-rw-top-hdr (cadr f) curmod))
                       (nrhs (xae-mod-rw-type (nth 2 f) tpset env)))
-                 (xae-mod-rw-top-list (cdr forms) env stk (cons (list 'type nhdr nrhs) acc)))))
+                 (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons (list 'type nhdr nrhs) acc)))))
             ((equal hn "defvar")
              (xae-raise "Pure error: Alien is strictly pure; defvar is not supported"))
             (t
              (let* ((rw (xae-mod-rw-expr f (map) env))
                     (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
-               (xae-mod-rw-top-list (cdr forms) env stk (cons outf acc))))))
+               (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons outf acc))))))
         (let* ((rw (xae-mod-rw-expr f (map) env))
                (outf (if (null curmod) rw (list '__xa_mod_top curmod rw))))
-          (xae-mod-rw-top-list (cdr forms) env stk (cons outf acc)))))))
+          (xae-mod-rw-top-list outer-types (cdr forms) env stk (cons outf acc)))))))
 
 ;; Records all non-exported module definitions as qualified private keys mapped to their owning module.
 (def xae-mod-add-privs-for ((mname str) (ks xae-str-list) (expmap xae-str-set) (acc xae-str-map)) -> xae-str-map
@@ -6808,12 +6990,14 @@
 
 ;; Runs module collection, rewriting, and privacy-map construction, returning (rewritten-forms . privmap).
 (def xae-expand-modules-with-privs (forms)
-  (let* ((col (xae-mod-collect-loop forms (map) (map) (map) (map)))
+  (let* ((outer-types (xae-mod-prescan-types forms (map)))
+         (mod-exptyps (xae-mod-prescan-mod-exptyps forms (map)))
+         (col (xae-mod-collect-loop outer-types mod-exptyps forms (map) (map) (map) (map)))
          (modmap (at col 0))
          (privmap (xae-mod-build-privmap-loop (map-keys modmap) modmap (map)))
          (topdefs (xae-mod-top-decl-defs forms modmap (at col 2) (at col 1)))
          (env0 (vec nil topdefs (at col 2) (at col 3) (map) (map) modmap nil nil (map) (map)))
-         (rewritten (xae-mod-rw-top-list forms env0 nil nil)))
+         (rewritten (xae-mod-rw-top-list outer-types forms env0 nil nil)))
     (cons rewritten privmap)))
 
 ;; Expands all module/import forms and immediately enforces module export privacy.
@@ -7687,7 +7871,8 @@
       (equal hn "->>")
       (and (fx>= (len hn) 5) (equal (sub hn 0 5) "__xa_"))
       (and (fx>= (len hn) 6) (equal (sub hn 0 6) "__xam_"))
-      (and (fx>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))))
+      (and (fx>= (len hn) 7) (equal (sub hn 0 7) "xa-std-"))
+      (and (fx>= (len hn) 8) (equal (sub hn 0 8) "xa-pvec-"))))
 
 ;; Parses the numeric expansion id out of a __mg_<id>_... gensym name, returning -1 if malformed.
 (def xae-mac-mgid-loop (s i n acc)
@@ -11097,9 +11282,30 @@
       "user boom")
     (xae-make-env)))
 
+;; Protect the runtime twins across def/struct/data/defmacro spellings, including mixed-case generic headers.
+(def xae-test-reserved-twins () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env)))
+    (and (xae-assert-err-msg "reserved-pvec-p" "(def xa-pvec-ok-p (x) nil)" "Reserved internal name: xa-pvec-ok-p" env)
+         (xae-assert-err-msg "reserved-pvec-len" "(defun xa-pvec-len (x) nil)" "Reserved internal name: xa-pvec-len" env)
+         (xae-assert-err-msg "reserved-pvec-ref" "(def- xa-pvec-ref (x i) nil)" "Reserved internal name: xa-pvec-ref" env)
+         (xae-assert-err-msg "reserved-parse" "(defun-local (|XA-Std-Parse-Lisp-Try| a) ((x a)) x)" "Reserved internal name:" env)
+         (xae-assert-err-msg "reserved-data-parse" "(data Fake (xa-std-parse-lisp-try (x any)))" "Reserved internal name: xa-std-parse-lisp-try" env)
+         (xae-assert-err-msg "reserved-data-pvec-len" "(data Fake (xa-pvec-len (x any)))" "Reserved internal name: xa-pvec-len" env)
+         (xae-assert-err-msg "reserved-data-pvec-pred" "(data xa-pvec-ok (V))" "Reserved internal name: xa-pvec-ok-p" env)
+         (xae-assert-err-msg "reserved-data-var-pred" "(data Fake (xa-pvec-ok (x any)))" "Reserved internal name: xa-pvec-ok-p" env)
+         (xae-assert-err-msg "reserved-data-field-acc" "(data Fake (xa-pvec (ref any)))" "Reserved internal name: xa-pvec-ref" env)
+         (xae-assert-err-msg "reserved-struct-pred" "(struct xa-pvec-ok (v i64))" "Reserved internal name: xa-pvec-ok-p" env)
+         (xae-assert-err-msg "reserved-struct-pvec-acc" "(struct xa-pvec (len i64) (ref i64))" "Reserved internal name: xa-pvec-len" env)
+         (xae-assert-err-msg "reserved-struct-parse-acc" "(struct xa-std-parse-lisp (try i64))" "Reserved internal name: xa-std-parse-lisp-try" env)
+         (xae-assert-err-msg "reserved-defmacro-pvec" "(defmacro xa-pvec-len (x) 999) (xa-pvec-len (pvec-empty))" "reserved name" env)
+         (xae-assert-run "public-pvec-override"
+           "(def pvec-len (pv) 987) (list (pvec-len (pvec-empty)) (xa-pvec-len (pvec-empty)))"
+           '(987 0) env))))
+
 ;; Suite 15 self-test covering compiled-runtime parity: non-list tolerance, lenient int, BigInt indices, typed guards, TCO, macros, and error wording.
 (def xae-test-parity () (!io !fs !net !exec !actors !jit !try)
   (and
+    (xae-test-reserved-twins)
     (xae-assert-run "par-seq-nonlist"
       "(list (at \"abc\" 0) (at \"abc\" -1) (at (list 1 2 3) -1) (at (list 1 2 3) 1) (length (cons 1 2)) (length 5) (length \"abc\") (length nil) (append 1 (list 2)) (append (cons 1 2) (list 3)) (reverse (cons 1 2)) (reverse 5) (char-code \"\") (char-code \"A\") (len (cons 1 2)))"
       (list 97 99 nil 2 1 0 3 0 '(2) '(1 3) '(1) nil 0 65 1)

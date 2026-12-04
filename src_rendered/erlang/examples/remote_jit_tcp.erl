@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 13 fns, 1 structs | 7 effectful]
+% [Alien pure view (erlang) | 15 fns, 1 structs | 9 effectful]
 % effects: sys-exec=4, xa-jit-call=1, spawn=1
 -module(alien_mod).
--export([srv_loop/0, run_server/1, run_client/2, spawn_srv/4, demo/1]).
+-export([srv_loop/0, run_server/2, run_client/2, spawn_srv/5, demo/1]).
 -export_type([astworkitem/0, astworkstack/0, payloadmap/0]).
 
 %% TCP port number used for local loopback actor node communication.
@@ -156,11 +156,12 @@ srv_loop() ->
         timeout
     end.
 
-%% Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-% !caps: (!actors !net !jit !try)
-% -spec run_server(port()) -> any().
-run_server(Port) ->
+%% Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop.
+% !caps: (!actors !net !jit !try !fs)
+% -spec run_server(port(), string()) -> any().
+run_server(Port, Ready) ->
     node_listen(1, Port),
+    write_file(Ready, "ready"),
     srv_loop().
 
 %% Connects to node 1, ships a sample AST and payload in JitReq, awaits JitResp, and sends JitBye.
@@ -187,14 +188,31 @@ run_client(SrvPort, CliPort) ->
     (RemoteMain ! {jitbye}),
     Ans.
 
-%% Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+%% Launches the separate JIT server process and reports its exit tuple to the parent.
 % !caps: (!actors !exec)
-% -spec spawn_srv(pid(), string(), string(), port()) -> any().
-spawn_srv(Parent, Comp, SrvLp, Port) ->
+% -spec spawn_srv(pid(), string(), string(), port(), string()) -> any().
+spawn_srv(Parent, Comp, SrvLp, Port, Ready) ->
     (Parent ! sys_exec(
-    [Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", ("(" ++ al_str(Port) ++ ")")],
+    [Comp, "--jit-aln", SrvLp, "--call", "run-server", "--args", format_sexp([Port, Ready])],
     ""
 )).
+
+%% Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout.
+% local
+% !caps: (!actors !io !fs-ro !try)
+% -spec wait_srv_ready(string(), integer()) -> any().
+wait_srv_ready(Ready, Deadline) ->
+    case (not al_null(sys_lstat(Ready))) of
+        true -> true;
+        false -> case (sys_time_ns() >= Deadline) of
+            true -> error("remote JIT server did not become ready within 10 seconds");
+            false -> receive
+                [Rc, _Out, Err] -> error(("remote JIT server exited before readiness (" ++ al_str(Rc) ++ "): " ++ Err))
+            after 20 ->
+                wait_srv_ready(Ready, Deadline)
+            end
+        end
+    end.
 
 %% Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
 % local
@@ -235,27 +253,38 @@ random_port() ->
         false -> error("no random port")
     end.
 
-%% Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
-% !caps: (!actors !net !fs !exec)
-% -spec demo(string()) -> any().
-demo(CompilerBin) ->
-    P1 = random_port(),
-    P2 = parse_port_pair(P1, random_port()),
-    Td = mk_priv_dir(),
+%% Runs the client only after the staged server has bound the listener.
+% local
+% !caps: (!actors !io !net !fs !exec !try)
+% -spec run_demo(string(), string(), port(), port()) -> any().
+run_demo(CompilerBin, Td, P1, P2) ->
     SrvLp = (Td ++ "/srv.aln"),
+    Ready = (Td ++ "/ready"),
     _W = write_file(SrvLp, read_file("examples/remote_jit_tcp.aln")),
     _L = node_listen(2, P2),
-    Me = self(),
-    _Bg = spawn(fun() -> spawn_srv(Me, CompilerBin, SrvLp, P1) end),
-    _Wait = receive AlMsg_1 -> AlMsg_1 after 400 -> nil end,
+    _Bg = spawn(fun() -> spawn_srv(self(), CompilerBin, SrvLp, P1, Ready) end),
+    _Wait = wait_srv_ready(Ready, (sys_time_ns() + 10000000000)),
     Res = run_client(P1, P2),
     _SrvDone = receive
         [_Rc, _Out, _Err] -> true
     after 2000 ->
         nil
     end,
-    _Rm = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
     Res.
+
+%% Orchestrates the two-process demo and removes its private staging directory on success or error.
+% !caps: (!actors !io !net !fs !exec !try)
+% -spec demo(string()) -> any().
+demo(CompilerBin) ->
+    P1 = random_port(),
+    P2 = parse_port_pair(P1, random_port()),
+    Td = mk_priv_dir(),
+    Res = al_try(fun() -> run_demo(CompilerBin, Td, P1, P2) end),
+    _Rm = sys_exec(["/bin/rm", "-rf", "--", Td], ""),
+    case (al_at(Res, 0) =:= ok) of
+        true -> al_at(Res, 1);
+        false -> error(al_at(Res, 1))
+    end.
 
 %% Alien semantics helpers
 
@@ -321,4 +350,8 @@ al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}
     catch _:Reason -> {al_vec, [err, Reason]}
     end.
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

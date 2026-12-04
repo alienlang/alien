@@ -515,7 +515,28 @@
                                   (put coerced ck t)
                                   depth)))))))
 
-  ;; Serializes one value at container depth depth (enclosing arrays/objects), raising past 128 levels like parse.
+  ;; Builds the first unencodable integer via binary squaring, without decimal parsing or formatting.
+  (def- pow-int-loop (base (e i64) acc)
+    (cond
+      ((fx<= e 0) acc)
+      ((fx= e 1) (* acc base))
+      (t
+       (let ((next-acc (if (fx= (fxand e 1) 0) acc (* acc base))))
+         (pow-int-loop (* base base) (fxshr e 1) next-acc)))))
+
+  ;; Integers with magnitude below 2^128 fit; build the exact decimal bound only for larger BigInts.
+  (def- stringify-int (val) -> str
+    (let ((negative (< val 0)))
+      (if (if negative
+            (> val -340282366920938463463374607431768211456)
+            (< val 340282366920938463463374607431768211456))
+        (str val)
+        (let ((bound (pow-int-loop 10 4300 1)))
+          (if (if negative (> val (- 0 bound)) (< val bound))
+            (str val)
+            (error "exp.json/stringify: integer exceeds 4300 digits"))))))
+
+  ;; Serializes one value at container depth depth, enforcing the same depth and integer limits as parse.
   (def- stringify-d (val (depth i64)) -> str
     (cond
       ((eq val 'json-null) "null")
@@ -525,7 +546,7 @@
       ((eq val t) "true")
       ((stringp val) (quote-str val))
       ((f64p val) (if (f64-finite-p val) (f64->str val) "null"))
-      ((numberp val) (str val))
+      ((numberp val) (stringify-int val))
       ((and (or (vecp val) (mapp val)) (fx>= depth 128))
        (error "exp.json/stringify: nesting depth exceeds 128"))
       ((vecp val) (stringify-vec-loop val 0 (len val) nil (fx+ depth 1)))

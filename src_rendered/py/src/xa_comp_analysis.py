@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1870 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 1888 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1767,10 +1767,17 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
 def xa_is_type_expr_p(expr):
     return xa_is_type_expr_loop([cons(expr, None)], None, None, None, None, True)
 
-# Explicit-stack validator enforcing generic arities, `!T` bases, and `struct` specifiers before type normalization.
+# Validates a type expression, leaving a field provisional only in isolated XIF discovery.
 def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
+    return xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, (
+        al_bool((isstypes is None)) and
+        al_bool((not (xa_avl_get("__xif_partial_fields", stbl) is None)))
+    ), None)
+
+# Explicit-stack validation; returns nil if a Phase-1 field refers to any unresolved external type argument.
+def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial, pending):
     if (stk is None):
-        return True
+        return al_bool((pending is None))
     else:
         expr = head(head(stk))
         intarg = tail(head(stk))
@@ -1779,12 +1786,12 @@ def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
             if al_truthy(intarg):
                 raise RuntimeError(("Type error: invalid type argument " + str(expr)))
             else:
-                return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
         elif stringp(expr):
             if al_truthy(intarg):
                 raise RuntimeError(("Type error: invalid type argument " + expr))
             else:
-                return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
         elif symbolp(expr):
             s = string_downcase(str(expr))
             if ((al_len(s) > 0) and al_equal(al_at(s, 0), 33)):
@@ -1792,7 +1799,7 @@ def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
                     raise RuntimeError("Type error: uniqueness annotation ! is only allowed at top level")
                 else:
                     _ub = xa_type_unique_base(s)
-                    return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif al_truthy(xa_builtin_type_name_p(s)):
                 if (al_truthy(intarg) and
                     (al_equal(s, "values") or
@@ -1806,18 +1813,21 @@ def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
                         al_equal(s, "_"))):
                     raise RuntimeError(("Type error: invalid type argument " + s))
                 else:
-                    return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif (((not (tpset is None)) and (not (xa_sb_has_p(s, tpset) is None))) or
                 (al_truthy(allow_alltp) and al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))):
-                return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             else:
                 td = xa_lookup_tdecl_info(s, stbl, isstypes)
                 if ((not (td is None)) and (nth(1, td) > 0)):
                     raise RuntimeError(("Type error: Type " + (s + (" expects " + (str(nth(1, td)) + ((" type argument" if al_equal(nth(1, td), 1) else " type arguments") + ", got 0"))))))
                 elif ((td is None) and al_truthy(intarg)):
-                    raise RuntimeError(("Type error: unknown type argument " + s))
+                    if al_truthy(partial):
+                        return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, True)
+                    else:
+                        raise RuntimeError(("Type error: unknown type argument " + s))
                 else:
-                    return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
         elif (pairp(expr) and al_truthy(xa_proper_list_p(expr)) and symbolp(head(expr))):
             hs = string_downcase(str(head(expr)))
             args = tail(expr)
@@ -1828,44 +1838,46 @@ def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
                     raise RuntimeError("Type error: uniqueness annotation ! is only allowed at top level")
                 else:
                     _ub = xa_type_unique_base(expr)
-                    return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif ((not (td is None)) and (nth(1, td) > 0)):
                 want = nth(1, td)
                 if (not al_equal(want, got)):
                     raise RuntimeError(("Type error: Type " + (hs + (" expects " + (str(want) + ((" type argument, got " if al_equal(want, 1) else " type arguments, got ") + str(got)))))))
                 else:
-                    return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
             elif al_truthy(xa_builtin_type_ctor_p(hs)):
                 if al_equal(hs, "struct"):
                     if ((not al_equal(got, 1)) or (symbolp(head(args)) is None)):
                         raise RuntimeError("Type error: invalid struct type specifier")
                     else:
-                        return xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                        return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif (al_equal(hs, "vec") or al_equal(hs, "list") or al_equal(hs, "pvec")):
                     if (not al_equal(got, 1)):
                         raise RuntimeError(("Type error: Type " + (hs + (" expects 1 type argument, got " + str(got)))))
                     else:
-                        return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                        return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif (al_equal(hs, "map") or al_equal(hs, "pair")):
                     if (not al_equal(got, 2)):
                         raise RuntimeError(("Type error: Type " + (hs + (" expects 2 type arguments, got " + str(got)))))
                     else:
-                        return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                        return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif al_equal(hs, "values"):
                     if (got < 1):
                         raise RuntimeError("Type error: Type values expects at least 1 type argument, got 0")
                     else:
-                        return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                        return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif al_equal(hs, "fn"):
                     if ((not al_equal(got, 2)) or (xa_proper_list_p(head(args)) is None)):
                         raise RuntimeError("Type error: invalid fn type specifier")
                     else:
-                        return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(head(args)), True, cons(cons(nth(1, args), True), rem)), stbl, isstypes, tpset, allow_alltp)
+                        return xa_norm_type_validate_core(xa_push_targs_tag(reverse(head(args)), True, cons(cons(nth(1, args), True), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 else:
                     raise RuntimeError(("Type error: invalid type expression " + str(expr)))
             elif (td is None):
                 if al_truthy(xa_builtin_type_name_p(hs)):
                     raise RuntimeError(("Type error: Type " + (hs + (" expects 0 type arguments, got " + str(got)))))
+                elif al_truthy(partial):
+                    return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, True)
                 else:
                     raise RuntimeError(("Type error: unknown parameterized type " + hs))
             else:
@@ -1873,7 +1885,7 @@ def xa_norm_type_validate_loop(stk, stbl, isstypes, tpset, allow_alltp):
                 if (not al_equal(want, got)):
                     raise RuntimeError(("Type error: Type " + (hs + (" expects " + (str(want) + ((" type argument, got " if al_equal(want, 1) else " type arguments, got ") + str(got)))))))
                 else:
-                    return xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp)
+                    return xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), True, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
         else:
             raise RuntimeError(("Type error: invalid type expression " + str(expr)))
 
@@ -1884,12 +1896,12 @@ def xa_norm_type_val_in(typ, stbl, isstypes, tpset, allow_alltp):
 
 # Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
-    _v = (
-        xa_norm_type_validate_loop([cons(typ, None)], stbl, isstypes, tpset, allow_alltp)
-        if (not (stbl is None))
-        else True
+    resolved = (
+        True
+        if (stbl is None)
+        else xa_norm_type_validate_loop([cons(typ, None)], stbl, isstypes, tpset, allow_alltp)
     )
-    if (typ is None):
+    if ((resolved is None) or (typ is None)):
         return 0
     elif (al_equal(typ, 0) or al_equal(typ, 1)):
         return typ
@@ -7322,12 +7334,15 @@ def xa_check_no_internal_syms_only_opts(forms, allow_stash):
 def xa_check_no_internal_syms_only(forms):
     return xa_check_no_internal_syms_only_opts(forms, None)
 
-# Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine.
+# Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
 def xa_sb_std_or_int_name_p(s):
     low = string_downcase(s)
     return (
         (al_bool((al_len(low) >= 7)) and al_equal(al_sub(low, 0, 7), "xa-std-")) or
-        (al_bool((al_len(low) >= 5)) and al_equal(al_sub(low, 0, 5), "__xa_"))
+        (
+            (al_bool((al_len(low) >= 8)) and al_equal(al_sub(low, 0, 8), "xa-pvec-")) or
+            (al_bool((al_len(low) >= 5)) and al_equal(al_sub(low, 0, 5), "__xa_"))
+        )
     )
 
 # Sandbox preflight rejecting top-level definitions that attempt to shadow `xa-std-*` or `__xa_*` names.
@@ -8277,9 +8292,168 @@ def xa_mod_chk_type_name(tname, mname):
     else:
         return True
 
+# Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+def xa_mod_sym_list_len(xs, acc):
+    if (xs is None):
+        return acc
+    elif (pairp(xs) and symbolp(head(xs)) and (not (head(xs) is None)) and (not al_eq(head(xs), True))):
+        return xa_mod_sym_list_len(tail(xs), (acc + 1))
+    else:
+        return -1
+
+# Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+def xa_mod_try_type_hdr(hdr):
+    if (symbolp(hdr) and (not (hdr is None)) and (not al_eq(hdr, True))):
+        return cons(string_downcase(str(hdr)), 0)
+    elif (pairp(hdr) and
+        symbolp(head(hdr)) and
+        (not (head(hdr) is None)) and
+        (not al_eq(head(hdr), True))):
+        n = xa_mod_sym_list_len(tail(hdr), 0)
+        if (n >= 0):
+            return cons(string_downcase(str(head(hdr))), n)
+        else:
+            return None
+    else:
+        return None
+
+# Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+def xa_mod_prescan_types_safe(body, acc):
+    if (body is None):
+        return acc
+    else:
+        f = head(body)
+        if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+            hn = string_downcase(str(head(f)))
+            if (al_equal(hn, "struct") or
+                al_equal(hn, "defstruct") or
+                al_equal(hn, "data") or
+                al_equal(hn, "type")):
+                hi = xa_mod_try_type_hdr(nth(1, f))
+                if (hi is None):
+                    return xa_mod_prescan_types_safe(tail(body), acc)
+                else:
+                    return xa_mod_prescan_types_safe(tail(body), xa_avl_put(head(hi), tail(hi), acc))
+            else:
+                return xa_mod_prescan_types_safe(tail(body), acc)
+        else:
+            return xa_mod_prescan_types_safe(tail(body), acc)
+
+# Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+def xa_mod_prescan_exp_syms(syms, acc):
+    if (syms is None):
+        return acc
+    elif (pairp(syms) and symbolp(head(syms))):
+        return xa_mod_prescan_exp_syms(tail(syms), xa_avl_put(string_downcase(str(head(syms))), True, acc))
+    elif pairp(syms):
+        return xa_mod_prescan_exp_syms(tail(syms), acc)
+    else:
+        return acc
+
+# Walks a module body collecting all declared export names into an AVL set.
+def xa_mod_prescan_mod_exports(body, acc):
+    if (body is None):
+        return acc
+    else:
+        f = head(body)
+        if (pairp(f) and symbolp(head(f)) and al_equal(string_downcase(str(head(f))), "export")):
+            return xa_mod_prescan_mod_exports(tail(body), xa_mod_prescan_exp_syms(tail(f), acc))
+        else:
+            return xa_mod_prescan_mod_exports(tail(body), acc)
+
+# Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses.
+def xa_mod_filter_exp_types(ks, typmap, expset, acc):
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        if (not (xa_sb_has_p(k, expset) is None)):
+            return xa_mod_filter_exp_types(tail(ks), typmap, expset, xa_avl_put(k, tail(xa_avl_get(k, typmap)), acc))
+        else:
+            return xa_mod_filter_exp_types(tail(ks), typmap, expset, acc)
+
+# Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs.
+def xa_mod_prescan_mod_exptyps(forms, acc):
+    if (forms is None):
+        return acc
+    else:
+        f = head(forms)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_equal(string_downcase(str(head(f))), "module") and
+            pairp(tail(f)) and
+            symbolp(nth(1, f)) and
+            al_truthy(xa_proper_list_p(f))):
+            mname = string_downcase(str(nth(1, f)))
+            if (al_truthy(xa_mod_valid_name_p(mname)) and (xa_avl_get(mname, acc) is None)):
+                body = tail(tail(f))
+                typs = xa_mod_prescan_types_safe(body, None)
+                exps = xa_mod_prescan_mod_exports(body, None)
+                exptyps = xa_mod_filter_exp_types(xa_avl_keys_stk([typs], None), typs, exps, None)
+                return xa_mod_prescan_mod_exptyps(tail(forms), xa_avl_put(mname, exptyps, acc))
+            else:
+                return xa_mod_prescan_mod_exptyps(tail(forms), acc)
+        else:
+            return xa_mod_prescan_mod_exptyps(tail(forms), acc)
+
+# Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+def xa_mod_scan_imp_opts(opts, hasas, hasonly, onlyset):
+    if (pairp(opts) is None):
+        return [hasas, hasonly, onlyset]
+    else:
+        kw = head(opts)
+        if (not symbolp(kw)):
+            return [True, None, None]
+        else:
+            ks = string_downcase(str(kw))
+            if al_equal(ks, ":as"):
+                if pairp(tail(opts)):
+                    return xa_mod_scan_imp_opts(tail(tail(opts)), True, hasonly, onlyset)
+                else:
+                    return [True, None, None]
+            elif al_equal(ks, ":only"):
+                if (pairp(tail(opts)) and al_truthy(xa_proper_list_p(nth(1, opts)))):
+                    return xa_mod_scan_imp_opts(tail(tail(opts)), hasas, True, xa_mod_prescan_exp_syms(nth(1, opts), onlyset))
+                else:
+                    return [True, None, None]
+            else:
+                return [True, None, None]
+
+# Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+def xa_mod_put_imp_tdecls(ks, typmap, hasonly, onlyset, stbl):
+    if (ks is None):
+        return stbl
+    else:
+        k = head(ks)
+        if (al_truthy(hasonly) and (xa_sb_has_p(k, onlyset) is None)):
+            return xa_mod_put_imp_tdecls(tail(ks), typmap, hasonly, onlyset, stbl)
+        else:
+            ar = tail(xa_avl_get(k, typmap))
+            return xa_mod_put_imp_tdecls(tail(ks), typmap, hasonly, onlyset, xa_avl_put(("__typ_decl:" + k), [True, ar, None], stbl))
+
+# Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+def xa_mod_scan_imp_decls(impform, mod_exptyps, decls):
+    if (al_truthy(xa_proper_list_p(impform)) and pairp(tail(impform)) and symbolp(nth(1, impform))):
+        tname = string_downcase(str(nth(1, impform)))
+        mhit = xa_avl_get(tname, mod_exptyps)
+        if (mhit is None):
+            return decls
+        else:
+            opts = xa_mod_scan_imp_opts(tail(tail(impform)), None, None, None)
+            hasas = nth(0, opts)
+            hasonly = nth(1, opts)
+            onlyset = nth(2, opts)
+            exptyps = tail(mhit)
+            if al_truthy(hasas):
+                return decls
+            else:
+                return xa_mod_put_imp_tdecls(xa_avl_keys_stk([exptyps], None), exptyps, hasonly, onlyset, decls)
+    else:
+        return decls
+
 # Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
 # nested modules.
-def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
+def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps):
     if (body is None):
         return [reverse(exps), defmap, typmap, adtset]
     else:
@@ -8288,11 +8462,13 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
             hn = string_downcase(str(head(f)))
             if al_equal(hn, "module"):
                 raise RuntimeError("Module error: nested modules are not allowed")
+            elif al_equal(hn, "import"):
+                return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, xa_mod_scan_imp_decls(f, mod_exptyps, field_decls), mod_exptyps)
             elif al_equal(hn, "export"):
                 if (xa_proper_list_p(f) is None):
                     raise RuntimeError(("Module error: invalid export form in module " + mname))
                 else:
-                    return xa_mod_scan_body(tail(body), mname, xa_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset)
+                    return xa_mod_scan_body(tail(body), mname, xa_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset, field_decls, mod_exptyps)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
@@ -8306,10 +8482,10 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                     if pairp(hdr)
                     else xa_mod_check_no_slash_sym(hdr, (hn + " in module " + mname))
                 )
-                return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, True, defmap), typmap, adtset)
+                return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, True, defmap), typmap, adtset, field_decls, mod_exptyps)
             elif al_equal(hn, "defmacro"):
                 nm = xa_mod_check_no_slash_sym(nth(1, f), (hn + " in module " + mname))
-                return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, True, defmap), typmap, adtset)
+                return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, True, defmap), typmap, adtset, field_decls, mod_exptyps)
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 if (pairp(tail(f)) is None):
                     raise RuntimeError(("Module error: invalid struct in module " + mname))
@@ -8324,7 +8500,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                     _bchk = xa_mod_chk_type_name(sname, mname)
                     mp = xa_split_mod_prefix(sname)
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
-                    stbl = xa_mod_put_tdecls(xa_avl_keys_stk([typmap], None), typmap, None)
+                    stbl = xa_mod_put_tdecls(xa_avl_keys_stk([typmap], None), typmap, field_decls)
                     fields = xa_mac_struct_fields_in_with(f, stbl, tpset)
                     d0 = xa_avl_put(
                         sname,
@@ -8332,7 +8508,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                         xa_avl_put(("make-" + sname), True, xa_avl_put((sname + "-p"), True, defmap))
                     )
                     d1 = xa_mod_add_struct_defs(sname, fields, d0)
-                    return xa_mod_scan_body(tail(body), mname, exps, d1, xa_avl_put(sname, nth(1, hinfo), typmap), adtset)
+                    return xa_mod_scan_body(tail(body), mname, exps, d1, xa_avl_put(sname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
             elif al_equal(hn, "data"):
                 if (pairp(tail(f)) is None):
                     raise RuntimeError(("Module error: invalid data type in module " + mname))
@@ -8347,7 +8523,7 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                     _bchk = xa_mod_chk_type_name(tname, mname)
                     d0 = xa_avl_put(tname, True, xa_avl_put((tname + "-p"), True, defmap))
                     res = xa_mod_add_data_vars(tname, tail(tail(f)), d0, adtset, mname)
-                    return xa_mod_scan_body(tail(body), mname, exps, head(res), xa_avl_put(tname, nth(1, hinfo), typmap), tail(res))
+                    return xa_mod_scan_body(tail(body), mname, exps, head(res), xa_avl_put(tname, nth(1, hinfo), typmap), tail(res), field_decls, mod_exptyps)
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
                     raise RuntimeError("Type error: expected (type Name Target)")
@@ -8360,11 +8536,11 @@ def xa_mod_scan_body(body, mname, exps, defmap, typmap, adtset):
                         else True
                     )
                     _bchk = xa_mod_chk_type_name(tname, mname)
-                    return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, True, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset)
+                    return xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, True, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
             else:
-                return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset)
+                return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
         else:
-            return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset)
+            return xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
 
 # Verifies every symbol listed in `(export ...)` is actually defined in the module and builds its export AVL set.
 def xa_mod_verify_exports(exps, defmap, mname, acc):
@@ -8393,7 +8569,7 @@ def xa_mod_macro_names(body, acc):
             return xa_mod_macro_names(tail(body), acc)
 
 # Pass 1 of module expansion: registers all module interfaces (exports/defs/types/ADTs/macros) and top-level symbols.
-def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
+def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps):
     if (forms is None):
         return [modmap, topdefs, toptypes, topadt]
     else:
@@ -8411,14 +8587,14 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                         raise RuntimeError(("Module error: duplicate module " + mname))
                     else:
                         pretyps = xa_mod_prescan_types(tail(tail(f)), None)
-                        sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None)
+                        sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None, global_decls, mod_exptyps)
                         exps = nth(0, sc)
                         defmap = nth(1, sc)
                         typmap = nth(2, sc)
                         adtset = nth(3, sc)
                         expmap = xa_mod_verify_exports(exps, defmap, mname, None)
                         mrec = [expmap, defmap, typmap, adtset, xa_mod_macro_names(tail(tail(f)), None)]
-                        return xa_mod_collect_loop(tail(forms), xa_avl_put(mname, mrec, modmap), topdefs, toptypes, topadt)
+                        return xa_mod_collect_loop(tail(forms), xa_avl_put(mname, mrec, modmap), topdefs, toptypes, topadt, global_decls, mod_exptyps)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
@@ -8429,10 +8605,10 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                     if pairp(hdr)
                     else xa_mod_check_no_slash_sym(hdr, hn)
                 )
-                return xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, True, topdefs), toptypes, topadt)
+                return xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, True, topdefs), toptypes, topadt, global_decls, mod_exptyps)
             elif al_equal(hn, "defmacro"):
                 nm = xa_mod_check_no_slash_sym(nth(1, f), hn)
-                return xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, True, topdefs), toptypes, topadt)
+                return xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, True, topdefs), toptypes, topadt, global_decls, mod_exptyps)
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 sname = nth(0, hinfo)
@@ -8441,7 +8617,7 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                     if (string_find(sname, "/", 0) >= 0)
                     else True
                 )
-                return xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(sname, nth(1, hinfo), toptypes), topadt)
+                return xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(sname, nth(1, hinfo), toptypes), topadt, global_decls, mod_exptyps)
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tname = nth(0, hinfo)
@@ -8451,7 +8627,7 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                     else True
                 )
                 res = xa_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt, "")
-                return xa_mod_collect_loop(tail(forms), modmap, head(res), xa_avl_put(tname, nth(1, hinfo), toptypes), tail(res))
+                return xa_mod_collect_loop(tail(forms), modmap, head(res), xa_avl_put(tname, nth(1, hinfo), toptypes), tail(res), global_decls, mod_exptyps)
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
                     raise RuntimeError("Type error: expected (type Name Target)")
@@ -8463,11 +8639,11 @@ def xa_mod_collect_loop(forms, modmap, topdefs, toptypes, topadt):
                         if (string_find(tname, "/", 0) >= 0)
                         else True
                     )
-                    return xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(tname, nth(1, hinfo), toptypes), topadt)
+                    return xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(tname, nth(1, hinfo), toptypes), topadt, global_decls, mod_exptyps)
             else:
-                return xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+                return xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps)
         else:
-            return xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+            return xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps)
 
 # Validates an `:only (...)` import list against the target module's export table.
 def xa_mod_parse_only_list(syms, tname, expmap, onlyset):
@@ -8511,28 +8687,28 @@ def xa_mod_parse_imp_opts(opts, tname, expmap, alias, onlyset, hasonly):
             else:
                 raise RuntimeError(("Module error: unknown import option " + ks))
 
-# Binds unqualified imported names, rejecting conflicts with module-local definitions, top-level definitions (the
-# import would otherwise silently replace every reference to the user's own definition), imported macros, or
+# Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
+# isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 # other imports.
-def xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset):
+def xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, macset, partial):
     if (keys is None):
         return unqual
     else:
         k = head(keys)
-        if ((not (curmod is None)) and (not (xa_sb_has_p(k, localdefs) is None))):
+        if ((partial is None) and (not (curmod is None)) and (not (xa_sb_has_p(k, localdefs) is None))):
             raise RuntimeError(("Module error: ambiguous import of " + (k + (" conflicts with local definition in " + curmod))))
         else:
-            _mclash = (True if ((not (curmod is None)) or (xa_sb_has_p(k, localdefs) is None)) else (raise_err(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k)))))) if (not (xa_sb_has_p(k, macset) is None)) else raise_err(("Module error: top-level definition of " + (k + (" conflicts with imported " + (tname + ("/" + k))))))))
+            _mclash = (True if ((not (partial is None)) or (not (curmod is None)) or (xa_sb_has_p(k, localdefs) is None)) else (raise_err(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k)))))) if (not (xa_sb_has_p(k, macset) is None)) else raise_err(("Module error: top-level definition of " + (k + (" conflicts with imported " + (tname + ("/" + k))))))))
             prev = xa_avl_get(k, unqual)
             nq = (tname + ("/" + k))
             if ((not (prev is None)) and (not al_equal(tail(tail(prev)), nq))):
                 raise RuntimeError(("Module error: ambiguous unqualified import of " + (k + (" from " + (head(tail(prev)) + (" and " + tname))))))
             else:
-                return xa_mod_bind_unqual_keys(tail(keys), tname, curmod, localdefs, xa_avl_put(k, cons(tname, nq), unqual), macset)
+                return xa_mod_bind_unqual_keys(tail(keys), tname, curmod, localdefs, xa_avl_put(k, cons(tname, nq), unqual), macset, partial)
 
 # Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 # alias/unqualified maps.
-def xa_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap):
+def xa_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap, partial):
     if ((xa_proper_list_p(impform) is None) or
         (pairp(tail(impform)) is None) or
         (symbolp(nth(1, impform)) is None)):
@@ -8564,7 +8740,7 @@ def xa_mod_process_import(impform, curmod, localdefs, unqual, aliases, modmap):
                     naliases = xa_avl_put(apfx, [tname, qallowed, expmap], aliases)
                     if (alias is None):
                         keys = xa_avl_keys_stk([allowed], None)
-                        nunqual = xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, nth(4, mrec))
+                        nunqual = xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, nth(4, mrec), partial)
                         return cons(nunqual, naliases)
                     else:
                         return cons(unqual, naliases)
@@ -10734,13 +10910,13 @@ def xa_mod_rw_defmacro_form(f, env):
 
 # Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 # copies, and qualifies forms.
-def xa_mod_rw_top_list(forms, env, stk, acc):
+def xa_mod_rw_top_list(global_decls, partial, forms, env, stk, acc):
     if (forms is None):
         if (stk is None):
             return reverse(acc)
         else:
             top = head(stk)
-            return xa_mod_rw_top_list(tail(top), head(top), tail(stk), acc)
+            return xa_mod_rw_top_list(global_decls, partial, tail(top), head(top), tail(stk), acc)
     else:
         f = head(forms)
         curmod = nth(0, env)
@@ -10763,9 +10939,9 @@ def xa_mod_rw_top_list(forms, env, stk, acc):
                     head(mfl),
                     (None if (head(mfl) is None) else xa_mfl_copyset(tail(tail(f)), head(mfl), None))
                 ]
-                return xa_mod_rw_top_list(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                return xa_mod_rw_top_list(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             elif al_equal(hn, "import"):
-                res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env))
+                res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial)
                 nenv = [
                     curmod,
                     nth(1, env),
@@ -10779,39 +10955,39 @@ def xa_mod_rw_top_list(forms, env, stk, acc):
                     nth(9, env),
                     nth(10, env)
                 ]
-                return xa_mod_rw_top_list(tail(forms), nenv, stk, acc)
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), nenv, stk, acc)
             elif al_equal(hn, "export"):
                 if (curmod is None):
-                    return xa_mod_rw_top_list(tail(forms), env, stk, cons(f, acc))
+                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
                 else:
-                    return xa_mod_rw_top_list(tail(forms), env, stk, acc)
+                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, acc)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
                 al_equal(hn, "defun-local")):
                 cp = xa_mod_rw_def_copy(f, env)
-                return xa_mod_rw_top_list(tail(forms), env, stk, (
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, (
                     cons(xa_mod_rw_def_form(f, env), acc)
                     if (cp is None)
                     else cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 ))
             elif al_equal(hn, "defmacro"):
-                return xa_mod_rw_top_list(tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 alltypmap = xa_mod_all_types_env(env)
-                alltyps = xa_mod_put_tdecls(xa_avl_keys_stk([alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, None))
+                alltyps = xa_mod_put_tdecls(xa_avl_keys_stk([alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls))
                 fields = xa_mac_struct_fields_in_with(f, alltyps, tpset)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nfs = xa_mod_rw_struct_fields(fields, tpset, env, None)
-                return xa_mod_rw_top_list(tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                 nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                 nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None)
-                return xa_mod_rw_top_list(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             elif al_equal(hn, "type"):
                 if ((xa_proper_list_p(f) is None) or (not al_equal(xa_list_len(f), 3))):
                     raise RuntimeError("Type error: expected (type Name Target)")
@@ -10820,15 +10996,15 @@ def xa_mod_rw_top_list(forms, env, stk, acc):
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
                     nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod)
                     ntgt = xa_mod_rw_type(nth(2, f), tpset, env)
-                    return xa_mod_rw_top_list(tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
+                    return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc))
             else:
                 nf = xa_mod_rw_expr(f, None, env)
                 outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-                return xa_mod_rw_top_list(tail(forms), env, stk, cons(outf, acc))
+                return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
         else:
             nf = xa_mod_rw_expr(f, None, env)
             outf = (nf if (curmod is None) else [sym("__xa_mod_top"), curmod, nf])
-            return xa_mod_rw_top_list(tail(forms), env, stk, cons(outf, acc))
+            return xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
 
 # Records every non-exported `mod/name` symbol of one module into the module-privacy map.
 def xa_mod_priv_keys_loop(ks, mname, expmap, acc):
@@ -10918,7 +11094,7 @@ def xa_mod_put_exp_keys(tname, gkeys, acc):
 
 # Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
 # to block forged `/` defs.
-def xa_mod_build_authcounts(forms, acc):
+def xa_mod_build_authcounts(stbl, forms, acc):
     if (forms is None):
         return acc
     else:
@@ -10932,28 +11108,28 @@ def xa_mod_build_authcounts(forms, acc):
                 (not (xa_def_hdr_name(nth(1, f)) is None))):
                 low = string_downcase(str(xa_def_hdr_name(nth(1, f))))
                 if (string_find(low, "/", 0) >= 0):
-                    return xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(("fn:" + low), acc))
+                    return xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(("fn:" + low), acc))
                 else:
-                    return xa_mod_build_authcounts(tail(forms), acc)
+                    return xa_mod_build_authcounts(stbl, tail(forms), acc)
             elif (al_equal(hn, "defmacro") and symbolp(nth(1, f))):
                 low = string_downcase(str(nth(1, f)))
                 if (string_find(low, "/", 0) >= 0):
-                    return xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(("mac:" + low), acc))
+                    return xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(("mac:" + low), acc))
                 else:
-                    return xa_mod_build_authcounts(tail(forms), acc)
+                    return xa_mod_build_authcounts(stbl, tail(forms), acc)
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Struct error")
                 sname = nth(0, hinfo)
                 if (string_find(sname, "/", 0) >= 0):
                     tpset = xa_str_list_to_avl(nth(2, hinfo), None)
-                    fields = xa_mac_struct_fields_in_with(f, None, tpset)
+                    fields = xa_mac_struct_fields_in_with(f, stbl, tpset)
                     gkeys = xa_mod_struct_gen_keys(sname, fields)
                     __th_1 = acc
                     __th_2 = xa_mod_ac_inc(("typ:" + sname), __th_1)
                     __th_3 = xa_mod_put_exp_keys(sname, gkeys, __th_2)
-                    return xa_mod_build_authcounts(tail(forms), __th_3)
+                    return xa_mod_build_authcounts(stbl, tail(forms), __th_3)
                 else:
-                    return xa_mod_build_authcounts(tail(forms), acc)
+                    return xa_mod_build_authcounts(stbl, tail(forms), acc)
             elif al_equal(hn, "data"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Data error")
                 tname = nth(0, hinfo)
@@ -10962,20 +11138,20 @@ def xa_mod_build_authcounts(forms, acc):
                     __th_1 = acc
                     __th_2 = xa_mod_ac_inc(("typ:" + tname), __th_1)
                     __th_3 = xa_mod_put_exp_keys(tname, gkeys, __th_2)
-                    return xa_mod_build_authcounts(tail(forms), __th_3)
+                    return xa_mod_build_authcounts(stbl, tail(forms), __th_3)
                 else:
-                    return xa_mod_build_authcounts(tail(forms), acc)
+                    return xa_mod_build_authcounts(stbl, tail(forms), acc)
             elif al_equal(hn, "type"):
                 hinfo = xa_parse_type_hdr(nth(1, f), "Type error")
                 tname = nth(0, hinfo)
                 if (string_find(tname, "/", 0) >= 0):
-                    return xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(("typ:" + tname), acc))
+                    return xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(("typ:" + tname), acc))
                 else:
-                    return xa_mod_build_authcounts(tail(forms), acc)
+                    return xa_mod_build_authcounts(stbl, tail(forms), acc)
             else:
-                return xa_mod_build_authcounts(tail(forms), acc)
+                return xa_mod_build_authcounts(stbl, tail(forms), acc)
         else:
-            return xa_mod_build_authcounts(tail(forms), acc)
+            return xa_mod_build_authcounts(stbl, tail(forms), acc)
 
 # Collects lowercase symbol names from a top-level import's `:only` list without throwing on malformed input.
 def xa_mod_imp_only_set(syms, acc):
@@ -11077,21 +11253,52 @@ def xa_mod_top_decl_defs(forms, modmap, stbl, defs):
         else:
             return xa_mod_top_decl_defs(tail(forms), modmap, stbl, defs)
 
-# Main module-system expander: collects interfaces, qualifies module/import forms, and prepends `__xa_mod_priv_meta`.
-def xa_expand_modules(forms):
-    col = xa_mod_collect_loop(forms, None, None, None, None)
+# Collects XIF type names for field parsing without treating them as local module members.
+def xa_mod_ifm_types(ifm, acc):
+    if (ifm is None):
+        return acc
+    else:
+        m = head(ifm)
+        hn = head(m)
+        nm = string_downcase(nth(1, m))
+        arity = (nth(2, m) if al_equal(hn, sym("__xa_type_meta")) else (nth(4, m) if (pairp(tail(tail(tail(tail(m))))) and numberp(nth(4, m))) else 0))
+        return xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
+
+# Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+def xa_expand_modules_if_opt(forms, ifm, partial):
+    return xa_expand_modules_with_types_opt(forms, xa_mod_ifm_types(ifm, None), partial)
+
+# Module-system expander with optional sibling type metadata for XAO builds.
+def xa_expand_modules_if(forms, ifm):
+    return xa_expand_modules_if_opt(forms, ifm, None)
+
+# Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+# collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+def xa_expand_modules_with_types_opt(forms, outer_types, partial):
+    global_types = xa_mod_prescan_types(forms, outer_types)
+    global_decls = xa_mod_put_tdecls(xa_avl_keys_stk([global_types], None), global_types, None)
+    mod_exptyps = xa_mod_prescan_mod_exptyps(forms, None)
+    col = xa_mod_collect_loop(forms, None, None, None, None, global_decls, mod_exptyps)
     modmap = nth(0, col)
     toptypes = nth(2, col)
     topadt = nth(3, col)
-    topdefs = xa_mod_top_decl_defs(forms, modmap, xa_mod_put_tdecls(xa_avl_keys_stk([toptypes], None), toptypes, None), nth(1, col))
+    topdefs = xa_mod_top_decl_defs(forms, modmap, global_decls, nth(1, col))
     env0 = [None, topdefs, toptypes, topadt, None, None, modmap]
-    rws = xa_mod_rw_top_list(forms, env0, None, None)
+    rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None)
     if (modmap is None):
         return rws
     else:
         privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk([modmap], None), modmap, None)
-        authcounts = xa_mod_build_authcounts(rws, None)
+        authcounts = xa_mod_build_authcounts(global_decls, rws, None)
         return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
+
+# Flatten modules with the outer type namespace available for field syntax, not member qualification.
+def xa_expand_modules_with_types(forms, outer_types):
+    return xa_expand_modules_with_types_opt(forms, outer_types, None)
+
+# Standalone module expansion has no sibling XIF metadata.
+def xa_expand_modules(forms):
+    return xa_expand_modules_if(forms, None)
 
 # Pushes parameter refinement predicates onto a worklist for nested-module or privacy validation.
 def xa_mod_push_param_preds(ps, stk):
@@ -12551,6 +12758,52 @@ def xa_prep_std_forms(expanded):
     )
     return cons([sym("__xa_std_begin")], xa_append_fast(std0, [[sym("__xa_std_end")]]))
 
+# Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+def xa_prep_has_xa_def_p(forms):
+    if (forms is None):
+        return None
+    else:
+        f0 = head(forms)
+        f = (
+            nth(2, f0)
+            if (pairp(f0) and al_equal(head(f0), sym("__xa_mod_top")) and pairp(tail(tail(f0))))
+            else f0
+        )
+        nm = (
+            xa_def_hdr_name(nth(1, f))
+            if (pairp(f) and
+                symbolp(head(f)) and
+                pairp(tail(f)) and
+                al_truthy(xa_prep_def_head_p(string_downcase(str(head(f))))))
+            else None
+        )
+        ns = ("" if (nm is None) else string_downcase(str(nm)))
+        if ((al_len(ns) >= 3) and al_equal(al_sub(ns, 0, 3), "xa-")):
+            return True
+        else:
+            return xa_prep_has_xa_def_p(tail(forms))
+
+# Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
+# `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+def xa_prep_check_reserved_std(expanded):
+    if (xa_prep_has_xa_def_p(expanded) is None):
+        return expanded
+    else:
+        defs = xa_prep_user_std_defs(expanded, None)
+        std = xa_std_embedded_forms()
+        if (defs is None):
+            pdef = xa_prep_first_private_def(expanded, xa_prep_std_private_names(std, None))
+            if (pdef is None):
+                return expanded
+            else:
+                raise RuntimeError(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+        else:
+            miss = xa_prep_std_missing(std, defs)
+            if (miss is None):
+                return expanded
+            else:
+                raise RuntimeError(("Reserved internal name: " + (xa_prep_first_std_def(expanded) + (" (xa-std-* names belong to the embedded stdlib; a program may only define them when it defines the complete stdlib, missing " + (miss + ")")))))
+
 # Prepends the embedded stdlib to expanded user forms (rejecting user redefinitions of its private helpers), or
 # validates a complete self-hosted stdlib when user defines `xa-std-*`.
 def xa_prep_embed_std(expanded):
@@ -13297,7 +13550,7 @@ def xa_prep_forms_opts(forms0, embed, allow_stash):
     if al_truthy(embed):
         return xa_prep_embed_std(expanded)
     else:
-        return expanded
+        return xa_prep_check_reserved_std(expanded)
 
 # Standard frontend pipeline running only the passes flagged by `xa-fe-scan-forms`, optionally embedding the stdlib.
 def xa_prep_forms_with(forms0, embed):
@@ -13651,7 +13904,7 @@ def xa_scan_pre_metas(forms, mod):
 def xa_scan_top_loop_if(forms, mod, ifm):
     _pchk = xa_check_pure_syntax(forms)
     _nchk = xa_mod_chk_nested_modimp(forms)
-    mforms = (xa_expand_modules(forms) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
+    mforms = (xa_expand_modules_if(forms, ifm) if al_truthy(xa_mod_has_forms_p(forms)) else forms)
     xforms = xa_expand_macros_seeded(mforms, ifm)
     return xa_scan_top_raw(xforms, xa_scan_pre_metas(xforms, mod))
 

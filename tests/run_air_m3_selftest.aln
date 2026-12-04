@@ -1242,7 +1242,50 @@
         (neon-peep-first-bad comp (cdr cases))
         (cat (nth 0 c) " " (nth 1 c) " => " o " (expected " (nth 2 c) ")")))))
 
-;; Run Step 6 (all 15 counted audit regression checks 6a..6m), returning final pass-cnt or -1.
+;; Check both emitted AIR dialects against each source fixture and its native expected value.
+(def check-air-eval-fixture (w comp alien eval-bin name mode error-case) (!io !fs-ro !exec)
+  (let* ((base (cat "tests/regress/" name))
+         (air (sh/path-join w (cat name mode)))
+         (expected (read-file (cat base ".expected")))
+         (em (sh/exec-cmd (list alien "--compiler" comp mode "--file" (cat base ".aln") "--out" air) "")))
+    (if (not (fx= (at em 0) 0))
+      (progn
+        (print (cat "FAIL: " name " " mode ": " (at em 1) (at em 2)))
+        nil)
+      (let ((res (sh/exec-cmd (list eval-bin "--file" air "--call" "main") "")))
+        (if (and (fx= (at res 0) 0) (equal (at res 1) expected) (equal (at res 2) ""))
+          (if (null error-case)
+            t
+            (let* ((bad (sh/exec-cmd
+                         (list eval-bin "--file" air "--call" (car error-case) "--args" "(\"not a number or map\")") ""))
+                   (trap (cat "(trap type " (format-sexp (cadr error-case)) ")\n")))
+              (if (and (fx= (at bad 0) 1) (equal (at bad 1) trap) (equal (at bad 2) ""))
+                t
+                (progn
+                  (print (cat "FAIL: " name " " mode " error: rc=" (str (at bad 0)) " " (at bad 1) (at bad 2)))
+                  nil))))
+          (progn
+            (print (cat "FAIL: " name " " mode " value: rc=" (str (at res 0)) " " (at res 1) (at res 2)))
+            nil))))))
+
+;; Check every fixture in both AIR dialects, retaining diagnostics after the first failure.
+(def check-air-eval-cases (w comp alien eval-bin cases) (!io !fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (high (check-air-eval-fixture w comp alien eval-bin (car c) "--emit-air" (cadr c)))
+           (low (check-air-eval-fixture w comp alien eval-bin (car c) "--emit-air-l" (cadr c)))
+           (rest-ok (check-air-eval-cases w comp alien eval-bin (cdr cases))))
+      (and high low rest-ok))))
+
+;; Exercise the compiler-to-interpreter boundary on three independent parity regressions.
+(def check-air-eval-parity (w comp alien eval-bin) (!io !fs-ro !exec)
+  (check-air-eval-cases w comp alien eval-bin
+    (list (list "sol1_air_eval_nil_kind" nil)
+          (list "sol1_air_eval_f64_text" (list "float-text-dynamic" "Expected integer"))
+          (list "sol1_air_eval_map_len" (list "map-count-dynamic" "Expected map")))))
+
+;; Run Step 6 (all 21 counted audit and evaluator parity checks), returning final pass-cnt or -1.
 (def run-m3-phase6 (w comp alien eval-bin pass-cnt) (!io !fs !exec)
   (if (and (check-audit-c2 w comp alien eval-bin)
            (check-audit-h2 w comp alien)
@@ -1255,8 +1298,9 @@
            (check-audit-r3-fbip w comp)
            (check-audit-6k-cgap w comp alien)
            (check-audit-6l-o2audit w comp alien)
-           (check-audit-6m-neon w comp alien))
-    (fx+ pass-cnt 15)
+           (check-audit-6m-neon w comp alien)
+           (check-air-eval-parity w comp alien eval-bin))
+    (fx+ pass-cnt 21)
     -1))
 
 ;; Execute the complete AIR M3 selftest suite inside work-dir w, returning process exit code 0 or 1.

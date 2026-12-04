@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1870 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1888 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2039,10 +2039,15 @@ pub fn xa_is_type_expr_p(expr: Val) -> Val {
     xa_is_type_expr_loop(vec![cons(expr, None)], None, None, None, None, true)
 }
 
-/// Explicit-stack validator enforcing generic arities, `!T` bases, and `struct` specifiers before type normalization.
+/// Validates a type expression, leaving a field provisional only in isolated XIF discovery.
 pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
+    xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, (isstypes.is_none() && (!(xa_avl_get("__xif_partial_fields", stbl)).is_none())), None)
+}
+
+/// Explicit-stack validation; returns nil if a Phase-1 field refers to any unresolved external type argument.
+pub fn xa_norm_type_validate_core(stk: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val, partial: Val, pending: Val) -> Val {
     if stk.is_none() {
-        true
+        pending.is_none()
     } else {
         let expr = head(head(stk));
         let intarg = tail(head(stk));
@@ -2051,13 +2056,13 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
             if al_truthy(intarg) {
                 panic!("{}", concat("Type error: invalid type argument ", expr.to_string()));
             } else {
-                xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             }
         } else if stringp(expr) {
             if al_truthy(intarg) {
                 panic!("{}", concat("Type error: invalid type argument ", expr));
             } else {
-                xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             }
         } else if symbolp(expr) {
             let s = string_downcase(expr.to_string());
@@ -2066,7 +2071,7 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
                 } else {
                     let _ub = xa_type_unique_base(s);
-                    xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if al_truthy(xa_builtin_type_name_p(s)) {
                 if (al_truthy(intarg) &&
@@ -2081,19 +2086,23 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                         (s == "_"))) {
                     panic!("{}", concat("Type error: invalid type argument ", s));
                 } else {
-                    xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if (((!tpset.is_none()) && (!(xa_sb_has_p(s, tpset)).is_none())) ||
                 (al_truthy(allow_alltp) && al_truthy(xa_all_tparams_has_p(s, stbl, isstypes)))) {
-                xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
             } else {
                 let td = xa_lookup_tdecl_info(s, stbl, isstypes);
                 if ((!td.is_none()) && (nth(1, td) > 0)) {
                     panic!("{}", concat("Type error: Type ", concat(s, concat(" expects ", concat((nth(1, td)).to_string(), concat((if (nth(1, td) == 1) { " type argument" } else { " type arguments" }), ", got 0"))))));
                 } else if (td.is_none() && al_truthy(intarg)) {
-                    panic!("{}", concat("Type error: unknown type argument ", s));
+                    if al_truthy(partial) {
+                        xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, true)
+                    } else {
+                        panic!("{}", concat("Type error: unknown type argument ", s));
+                    }
                 } else {
-                    xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             }
         } else if (pairp(expr) && al_truthy(xa_proper_list_p(expr)) && symbolp(head(expr))) {
@@ -2106,45 +2115,45 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                     panic!("{}", "Type error: uniqueness annotation ! is only allowed at top level");
                 } else {
                     let _ub = xa_type_unique_base(expr);
-                    xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if ((!td.is_none()) && (nth(1, td) > 0)) {
                 let want = nth(1, td);
                 if (!(want == got)) {
                     panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
                 } else {
-                    xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             } else if al_truthy(xa_builtin_type_ctor_p(hs)) {
                 if (hs == "struct") {
                     if ((!(got == 1)) || symbolp(head(args)).is_none()) {
                         panic!("{}", "Type error: invalid struct type specifier");
                     } else {
-                        xa_norm_type_validate_loop(rem, stbl, isstypes, tpset, allow_alltp)
+                        xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                 } else if ((hs == "vec") || (hs == "list") || (hs == "pvec")) {
                     if (!(got == 1)) {
                         panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 1 type argument, got ", got.to_string()))));
                     } else {
-                        xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                 } else if ((hs == "map") || (hs == "pair")) {
                     if (!(got == 2)) {
                         panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 2 type arguments, got ", got.to_string()))));
                     } else {
-                        xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                 } else if (hs == "values") {
                     if (got < 1) {
                         panic!("{}", "Type error: Type values expects at least 1 type argument, got 0");
                     } else {
-                        xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                 } else if (hs == "fn") {
                     if ((!(got == 2)) || xa_proper_list_p(head(args)).is_none()) {
                         panic!("{}", "Type error: invalid fn type specifier");
                     } else {
-                        xa_norm_type_validate_loop(xa_push_targs_tag(reverse(head(args)), true, cons(cons(nth(1, args), true), rem)), stbl, isstypes, tpset, allow_alltp)
+                        xa_norm_type_validate_core(xa_push_targs_tag(reverse(head(args)), true, cons(cons(nth(1, args), true), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending)
                     }
                 } else {
                     panic!("{}", concat("Type error: invalid type expression ", expr.to_string()));
@@ -2152,6 +2161,8 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
             } else if td.is_none() {
                 if al_truthy(xa_builtin_type_name_p(hs)) {
                     panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects 0 type arguments, got ", got.to_string()))));
+                } else if al_truthy(partial) {
+                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true)
                 } else {
                     panic!("{}", concat("Type error: unknown parameterized type ", hs));
                 }
@@ -2160,7 +2171,7 @@ pub fn xa_norm_type_validate_loop(stk: Val, stbl: Val, isstypes: Val, tpset: Val
                 if (!(want == got)) {
                     panic!("{}", concat("Type error: Type ", concat(hs, concat(" expects ", concat(want.to_string(), concat((if (want == 1) { " type argument, got " } else { " type arguments, got " }), got.to_string()))))));
                 } else {
-                    xa_norm_type_validate_loop(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp)
+                    xa_norm_type_validate_core(xa_push_targs_tag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
                 }
             }
         } else {
@@ -2177,12 +2188,12 @@ pub fn xa_norm_type_val_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow
 
 /// Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 pub fn xa_norm_type_in(typ: Val, stbl: Val, isstypes: Val, tpset: Val, allow_alltp: Val) -> Val {
-    let _v = if (!stbl.is_none()) {
-        xa_norm_type_validate_loop(vec![cons(typ, None)], stbl, isstypes, tpset, allow_alltp)
-    } else {
+    let resolved = if stbl.is_none() {
         true
+    } else {
+        xa_norm_type_validate_loop(vec![cons(typ, None)], stbl, isstypes, tpset, allow_alltp)
     };
-    if typ.is_none() {
+    if (resolved.is_none() || typ.is_none()) {
         0
     } else if ((typ == 0) || (typ == 1)) {
         typ
@@ -8539,7 +8550,7 @@ pub fn xa_check_no_internal_syms_only(forms: Val) -> Val {
     xa_check_no_internal_syms_only_opts(forms, None)
 }
 
-/// Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine.
+/// Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine.
 pub fn xa_sb_std_or_int_name_p(s: Val) -> Val {
     let low = string_downcase(s);
     (
@@ -8548,8 +8559,14 @@ pub fn xa_sb_std_or_int_name_p(s: Val) -> Val {
             ((&low[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-std-")
         ) ||
         (
-            (low.len() >= 5) &&
-            ((&low[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
+            (
+                (low.len() >= 8) &&
+                ((&low[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-pvec-")
+            ) ||
+            (
+                (low.len() >= 5) &&
+                ((&low[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xa_")
+            )
         )
     )
 }
@@ -9643,9 +9660,197 @@ pub fn xa_mod_chk_type_name(tname: Val, mname: Val) -> Val {
     }
 }
 
+/// Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise.
+pub fn xa_mod_sym_list_len(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else if (pairp(xs) && symbolp(head(xs)) && (!head(xs).is_none()) && (!(al_eq(head(xs), true)))) {
+        xa_mod_sym_list_len(tail(xs), (acc + 1))
+    } else {
+        -1
+    }
+}
+
+/// Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil.
+pub fn xa_mod_try_type_hdr(hdr: Val) -> Val {
+    if (symbolp(hdr) && (!hdr.is_none()) && (!(al_eq(hdr, true)))) {
+        cons(string_downcase(hdr.to_string()), 0)
+    } else if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none()) && (!(al_eq(head(hdr), true)))) {
+        let n = xa_mod_sym_list_len(tail(hdr), 0);
+        if (n >= 0) {
+            cons(string_downcase(head(hdr).to_string()), n)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints.
+pub fn xa_mod_prescan_types_safe(body: Val, acc: Val) -> Val {
+    if body.is_none() {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) && symbolp(head(f)) && pairp(tail(f))) {
+            let hn = string_downcase(head(f).to_string());
+            if ((hn == "struct") || (hn == "defstruct") || (hn == "data") || (hn == "type")) {
+                let hi = xa_mod_try_type_hdr(nth(1, f));
+                if hi.is_none() {
+                    xa_mod_prescan_types_safe(tail(body), acc)
+                } else {
+                    xa_mod_prescan_types_safe(tail(body), xa_avl_put(head(hi), tail(hi), acc))
+                }
+            } else {
+                xa_mod_prescan_types_safe(tail(body), acc)
+            }
+        } else {
+            xa_mod_prescan_types_safe(tail(body), acc)
+        }
+    }
+}
+
+/// Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items.
+pub fn xa_mod_prescan_exp_syms(syms: Val, acc: Val) -> Val {
+    if syms.is_none() {
+        acc
+    } else if (pairp(syms) && symbolp(head(syms))) {
+        xa_mod_prescan_exp_syms(tail(syms), xa_avl_put(string_downcase(head(syms).to_string()), true, acc))
+    } else if pairp(syms) {
+        xa_mod_prescan_exp_syms(tail(syms), acc)
+    } else {
+        acc
+    }
+}
+
+/// Walks a module body collecting all declared export names into an AVL set.
+pub fn xa_mod_prescan_mod_exports(body: Val, acc: Val) -> Val {
+    if body.is_none() {
+        acc
+    } else {
+        let f = head(body);
+        if (pairp(f) && symbolp(head(f)) && (string_downcase(head(f).to_string()) == "export")) {
+            xa_mod_prescan_mod_exports(tail(body), xa_mod_prescan_exp_syms(tail(f), acc))
+        } else {
+            xa_mod_prescan_mod_exports(tail(body), acc)
+        }
+    }
+}
+
+/// Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses.
+pub fn xa_mod_filter_exp_types(ks: Val, typmap: Val, expset: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        if (!(xa_sb_has_p(k, expset)).is_none()) {
+            xa_mod_filter_exp_types(tail(ks), typmap, expset, xa_avl_put(k, tail(xa_avl_get(k, typmap)), acc))
+        } else {
+            xa_mod_filter_exp_types(tail(ks), typmap, expset, acc)
+        }
+    }
+}
+
+/// Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs.
+pub fn xa_mod_prescan_mod_exptyps(forms: Val, acc: Val) -> Val {
+    if forms.is_none() {
+        acc
+    } else {
+        let f = head(forms);
+        if (pairp(f) &&
+            symbolp(head(f)) &&
+            (string_downcase(head(f).to_string()) == "module") &&
+            pairp(tail(f)) &&
+            symbolp(nth(1, f)) &&
+            al_truthy(xa_proper_list_p(f))) {
+            let mname = string_downcase((nth(1, f)).to_string());
+            if (al_truthy(xa_mod_valid_name_p(mname)) && (xa_avl_get(mname, acc)).is_none()) {
+                let body = tail(tail(f));
+                let typs = xa_mod_prescan_types_safe(body, None);
+                let exps = xa_mod_prescan_mod_exports(body, None);
+                let exptyps = xa_mod_filter_exp_types(xa_avl_keys_stk(vec![typs], None), typs, exps, None);
+                xa_mod_prescan_mod_exptyps(tail(forms), xa_avl_put(mname, exptyps, acc))
+            } else {
+                xa_mod_prescan_mod_exptyps(tail(forms), acc)
+            }
+        } else {
+            xa_mod_prescan_mod_exptyps(tail(forms), acc)
+        }
+    }
+}
+
+/// Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints.
+pub fn xa_mod_scan_imp_opts(opts: Val, hasas: Val, hasonly: Val, onlyset: Val) -> Val {
+    if pairp(opts).is_none() {
+        vec![hasas, hasonly, onlyset]
+    } else {
+        let kw = head(opts);
+        if (!symbolp(kw)) {
+            vec![true, None, None]
+        } else {
+            let ks = string_downcase(kw.to_string());
+            if (ks == ":as") {
+                if pairp(tail(opts)) {
+                    xa_mod_scan_imp_opts(tail(tail(opts)), true, hasonly, onlyset)
+                } else {
+                    vec![true, None, None]
+                }
+            } else if (ks == ":only") {
+                if (pairp(tail(opts)) && al_truthy(xa_proper_list_p(nth(1, opts)))) {
+                    xa_mod_scan_imp_opts(tail(tail(opts)), hasas, true, xa_mod_prescan_exp_syms(nth(1, opts), onlyset))
+                } else {
+                    vec![true, None, None]
+                }
+            } else {
+                vec![true, None, None]
+            }
+        }
+    }
+}
+
+/// Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`.
+pub fn xa_mod_put_imp_tdecls(ks: Val, typmap: Val, hasonly: Val, onlyset: Val, stbl: Val) -> Val {
+    if ks.is_none() {
+        stbl
+    } else {
+        let k = head(ks);
+        if (al_truthy(hasonly) && (xa_sb_has_p(k, onlyset)).is_none()) {
+            xa_mod_put_imp_tdecls(tail(ks), typmap, hasonly, onlyset, stbl)
+        } else {
+            let ar = tail(xa_avl_get(k, typmap));
+            xa_mod_put_imp_tdecls(tail(ks), typmap, hasonly, onlyset, xa_avl_put(concat("__typ_decl:", k), vec![true, ar, None], stbl))
+        }
+    }
+}
+
+/// Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope.
+pub fn xa_mod_scan_imp_decls(impform: Val, mod_exptyps: Val, decls: Val) -> Val {
+    if (al_truthy(xa_proper_list_p(impform)) && pairp(tail(impform)) && symbolp(nth(1, impform))) {
+        let tname = string_downcase((nth(1, impform)).to_string());
+        let mhit = xa_avl_get(tname, mod_exptyps);
+        if mhit.is_none() {
+            decls
+        } else {
+            let opts = xa_mod_scan_imp_opts(tail(tail(impform)), None, None, None);
+            let hasas = nth(0, opts);
+            let hasonly = nth(1, opts);
+            let onlyset = nth(2, opts);
+            let exptyps = tail(mhit);
+            if al_truthy(hasas) {
+                decls
+            } else {
+                xa_mod_put_imp_tdecls(xa_avl_keys_stk(vec![exptyps], None), exptyps, hasonly, onlyset, decls)
+            }
+        }
+    } else {
+        decls
+    }
+}
+
 /// Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
 /// nested modules.
-pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: Val, adtset: Val) -> Val {
+pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: Val, adtset: Val, field_decls: Val, mod_exptyps: Val) -> Val {
     if body.is_none() {
         vec![reverse(exps), defmap, typmap, adtset]
     } else {
@@ -9654,11 +9859,13 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
             let hn = string_downcase(head(f).to_string());
             if (hn == "module") {
                 panic!("{}", "Module error: nested modules are not allowed");
+            } else if (hn == "import") {
+                xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, xa_mod_scan_imp_decls(f, mod_exptyps, field_decls), mod_exptyps)
             } else if (hn == "export") {
                 if xa_proper_list_p(f).is_none() {
                     panic!("{}", concat("Module error: invalid export form in module ", mname));
                 } else {
-                    xa_mod_scan_body(tail(body), mname, xa_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset)
+                    xa_mod_scan_body(tail(body), mname, xa_mod_add_exports_loop(tail(f), mname, exps), defmap, typmap, adtset, field_decls, mod_exptyps)
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let hdr = nth(1, f);
@@ -9670,10 +9877,10 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                 } else {
                     xa_mod_check_no_slash_sym(hdr, concat(hn, " in module ", mname))
                 };
-                xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, true, defmap), typmap, adtset)
+                xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, true, defmap), typmap, adtset, field_decls, mod_exptyps)
             } else if (hn == "defmacro") {
                 let nm = xa_mod_check_no_slash_sym(nth(1, f), concat(hn, " in module ", mname));
-                xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, true, defmap), typmap, adtset)
+                xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(nm, true, defmap), typmap, adtset, field_decls, mod_exptyps)
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 if pairp(tail(f)).is_none() {
                     panic!("{}", concat("Module error: invalid struct in module ", mname));
@@ -9688,7 +9895,7 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                     let _bchk = xa_mod_chk_type_name(sname, mname);
                     let mp = xa_split_mod_prefix(sname);
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
-                    let stbl = xa_mod_put_tdecls(xa_avl_keys_stk(vec![typmap], None), typmap, None);
+                    let stbl = xa_mod_put_tdecls(xa_avl_keys_stk(vec![typmap], None), typmap, field_decls);
                     let fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
                     let d0 = xa_avl_put(
                         sname,
@@ -9696,7 +9903,7 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                         xa_avl_put(concat("make-", sname), true, xa_avl_put(concat(sname, "-p"), true, defmap))
                     );
                     let d1 = xa_mod_add_struct_defs(sname, fields, d0);
-                    xa_mod_scan_body(tail(body), mname, exps, d1, xa_avl_put(sname, nth(1, hinfo), typmap), adtset)
+                    xa_mod_scan_body(tail(body), mname, exps, d1, xa_avl_put(sname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
                 }
             } else if (hn == "data") {
                 if pairp(tail(f)).is_none() {
@@ -9712,7 +9919,7 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                     let _bchk = xa_mod_chk_type_name(tname, mname);
                     let d0 = xa_avl_put(tname, true, xa_avl_put(concat(tname, "-p"), true, defmap));
                     let res = xa_mod_add_data_vars(tname, tail(tail(f)), d0, adtset, mname);
-                    xa_mod_scan_body(tail(body), mname, exps, head(res), xa_avl_put(tname, nth(1, hinfo), typmap), tail(res))
+                    xa_mod_scan_body(tail(body), mname, exps, head(res), xa_avl_put(tname, nth(1, hinfo), typmap), tail(res), field_decls, mod_exptyps)
                 }
             } else if (hn == "type") {
                 if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
@@ -9726,13 +9933,13 @@ pub fn xa_mod_scan_body(body: Val, mname: Val, exps: Val, defmap: Val, typmap: V
                         true
                     };
                     let _bchk = xa_mod_chk_type_name(tname, mname);
-                    xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, true, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset)
+                    xa_mod_scan_body(tail(body), mname, exps, xa_avl_put(tname, true, defmap), xa_avl_put(tname, nth(1, hinfo), typmap), adtset, field_decls, mod_exptyps)
                 }
             } else {
-                xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset)
+                xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
             }
         } else {
-            xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset)
+            xa_mod_scan_body(tail(body), mname, exps, defmap, typmap, adtset, field_decls, mod_exptyps)
         }
     }
 }
@@ -9770,7 +9977,7 @@ pub fn xa_mod_macro_names(body: Val, acc: Val) -> Val {
 }
 
 /// Pass 1 of module expansion: registers all module interfaces (exports/defs/types/ADTs/macros) and top-level symbols.
-pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val, topadt: Val) -> Val {
+pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val, topadt: Val, global_decls: Val, mod_exptyps: Val) -> Val {
     if forms.is_none() {
         vec![modmap, topdefs, toptypes, topadt]
     } else {
@@ -9788,14 +9995,14 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                         panic!("{}", concat("Module error: duplicate module ", mname));
                     } else {
                         let pretyps = xa_mod_prescan_types(tail(tail(f)), None);
-                        let sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None);
+                        let sc = xa_mod_scan_body(tail(tail(f)), mname, None, None, pretyps, None, global_decls, mod_exptyps);
                         let exps = nth(0, sc);
                         let defmap = nth(1, sc);
                         let typmap = nth(2, sc);
                         let adtset = nth(3, sc);
                         let expmap = xa_mod_verify_exports(exps, defmap, mname, None);
                         let mrec = vec![expmap, defmap, typmap, adtset, xa_mod_macro_names(tail(tail(f)), None)];
-                        xa_mod_collect_loop(tail(forms), xa_avl_put(mname, mrec, modmap), topdefs, toptypes, topadt)
+                        xa_mod_collect_loop(tail(forms), xa_avl_put(mname, mrec, modmap), topdefs, toptypes, topadt, global_decls, mod_exptyps)
                     }
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
@@ -9808,10 +10015,10 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                 } else {
                     xa_mod_check_no_slash_sym(hdr, hn)
                 };
-                xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, true, topdefs), toptypes, topadt)
+                xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, true, topdefs), toptypes, topadt, global_decls, mod_exptyps)
             } else if (hn == "defmacro") {
                 let nm = xa_mod_check_no_slash_sym(nth(1, f), hn);
-                xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, true, topdefs), toptypes, topadt)
+                xa_mod_collect_loop(tail(forms), modmap, xa_avl_put(nm, true, topdefs), toptypes, topadt, global_decls, mod_exptyps)
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sname = nth(0, hinfo);
@@ -9820,7 +10027,7 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                 } else {
                     true
                 };
-                xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(sname, nth(1, hinfo), toptypes), topadt)
+                xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(sname, nth(1, hinfo), toptypes), topadt, global_decls, mod_exptyps)
             } else if (hn == "data") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tname = nth(0, hinfo);
@@ -9830,7 +10037,7 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                     true
                 };
                 let res = xa_mod_add_data_vars(tname, tail(tail(f)), topdefs, topadt, "");
-                xa_mod_collect_loop(tail(forms), modmap, head(res), xa_avl_put(tname, nth(1, hinfo), toptypes), tail(res))
+                xa_mod_collect_loop(tail(forms), modmap, head(res), xa_avl_put(tname, nth(1, hinfo), toptypes), tail(res), global_decls, mod_exptyps)
             } else if (hn == "type") {
                 if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
                     panic!("{}", "Type error: expected (type Name Target)");
@@ -9842,13 +10049,13 @@ pub fn xa_mod_collect_loop(forms: Val, modmap: Val, topdefs: Val, toptypes: Val,
                     } else {
                         true
                     };
-                    xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(tname, nth(1, hinfo), toptypes), topadt)
+                    xa_mod_collect_loop(tail(forms), modmap, topdefs, xa_avl_put(tname, nth(1, hinfo), toptypes), topadt, global_decls, mod_exptyps)
                 }
             } else {
-                xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+                xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps)
             }
         } else {
-            xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt)
+            xa_mod_collect_loop(tail(forms), modmap, topdefs, toptypes, topadt, global_decls, mod_exptyps)
         }
     }
 }
@@ -9907,24 +10114,24 @@ pub fn xa_mod_parse_imp_opts(opts: Val, tname: Val, expmap: Val, alias: Val, onl
     }
 }
 
-/// Binds unqualified imported names, rejecting conflicts with module-local definitions, top-level definitions (the
-/// import would otherwise silently replace every reference to the user's own definition), imported macros, or
+/// Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
+/// isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
 /// other imports.
-pub fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Val, unqual: Val, macset: Val) -> Val {
+pub fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Val, unqual: Val, macset: Val, partial: Val) -> Val {
     if keys.is_none() {
         unqual
     } else {
         let k = head(keys);
-        if ((!curmod.is_none()) && (!(xa_sb_has_p(k, localdefs)).is_none())) {
+        if (partial.is_none() && (!curmod.is_none()) && (!(xa_sb_has_p(k, localdefs)).is_none())) {
             panic!("{}", concat("Module error: ambiguous import of ", concat(k, concat(" conflicts with local definition in ", curmod))));
         } else {
-            let _mclash = (if ((!curmod.is_none()) || (xa_sb_has_p(k, localdefs)).is_none()) { true } else { (if (!(xa_sb_has_p(k, macset)).is_none()) { panic!("{}", concat("Module error: local definition of ", concat(k, concat(" conflicts with imported macro ", concat(tname, concat("/", k)))))) } else { panic!("{}", concat("Module error: top-level definition of ", concat(k, concat(" conflicts with imported ", concat(tname, concat("/", k)))))) }) });
+            let _mclash = (if ((!partial.is_none()) || (!curmod.is_none()) || (xa_sb_has_p(k, localdefs)).is_none()) { true } else { (if (!(xa_sb_has_p(k, macset)).is_none()) { panic!("{}", concat("Module error: local definition of ", concat(k, concat(" conflicts with imported macro ", concat(tname, concat("/", k)))))) } else { panic!("{}", concat("Module error: top-level definition of ", concat(k, concat(" conflicts with imported ", concat(tname, concat("/", k)))))) }) });
             let prev = xa_avl_get(k, unqual);
             let nq = concat(tname, concat("/", k));
             if ((!prev.is_none()) && (!(tail(tail(prev)) == nq))) {
                 panic!("{}", concat("Module error: ambiguous unqualified import of ", concat(k, concat(" from ", concat(head(tail(prev)), concat(" and ", tname))))));
             } else {
-                xa_mod_bind_unqual_keys(tail(keys), tname, curmod, localdefs, xa_avl_put(k, cons(tname, nq), unqual), macset)
+                xa_mod_bind_unqual_keys(tail(keys), tname, curmod, localdefs, xa_avl_put(k, cons(tname, nq), unqual), macset, partial)
             }
         }
     }
@@ -9932,7 +10139,7 @@ pub fn xa_mod_bind_unqual_keys(keys: Val, tname: Val, curmod: Val, localdefs: Va
 
 /// Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
 /// alias/unqualified maps.
-pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: Val, aliases: Val, modmap: Val) -> Val {
+pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: Val, aliases: Val, modmap: Val, partial: Val) -> Val {
     if (xa_proper_list_p(impform).is_none() ||
         pairp(tail(impform)).is_none() ||
         (symbolp(nth(1, impform))).is_none()) {
@@ -9964,7 +10171,7 @@ pub fn xa_mod_process_import(impform: Val, curmod: Val, localdefs: Val, unqual: 
                     let naliases = xa_avl_put(apfx, vec![tname, qallowed, expmap], aliases);
                     if alias.is_none() {
                         let keys = xa_avl_keys_stk(vec![allowed], None);
-                        let nunqual = xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, nth(4, mrec));
+                        let nunqual = xa_mod_bind_unqual_keys(keys, tname, curmod, localdefs, unqual, nth(4, mrec), partial);
                         cons(nunqual, naliases)
                     } else {
                         cons(unqual, naliases)
@@ -12457,13 +12664,13 @@ pub fn xa_mod_rw_defmacro_form(f: Val, env: Val) -> Val {
 
 /// Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
 /// copies, and qualifies forms.
-pub fn xa_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
+pub fn xa_mod_rw_top_list(global_decls: Val, partial: Val, forms: Val, env: Val, stk: Val, acc: Val) -> Val {
     if forms.is_none() {
         if stk.is_none() {
             reverse(acc)
         } else {
             let top = head(stk);
-            xa_mod_rw_top_list(tail(top), head(top), tail(stk), acc)
+            xa_mod_rw_top_list(global_decls, partial, tail(top), head(top), tail(stk), acc)
         }
     } else {
         let f = head(forms);
@@ -12487,9 +12694,9 @@ pub fn xa_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     head(mfl),
                     (if head(mfl).is_none() { None } else { xa_mfl_copyset(tail(tail(f)), head(mfl), None) })
                 ];
-                xa_mod_rw_top_list(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
+                xa_mod_rw_top_list(global_decls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc)
             } else if (hn == "import") {
-                let res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env));
+                let res = xa_mod_process_import(f, curmod, nth(1, env), nth(4, env), nth(5, env), nth(6, env), partial);
                 let nenv = vec![
                     curmod,
                     nth(1, env),
@@ -12503,37 +12710,37 @@ pub fn xa_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     nth(9, env),
                     nth(10, env)
                 ];
-                xa_mod_rw_top_list(tail(forms), nenv, stk, acc)
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), nenv, stk, acc)
             } else if (hn == "export") {
                 if curmod.is_none() {
-                    xa_mod_rw_top_list(tail(forms), env, stk, cons(f, acc))
+                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(f, acc))
                 } else {
-                    xa_mod_rw_top_list(tail(forms), env, stk, acc)
+                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, acc)
                 }
             } else if ((hn == "def") || (hn == "def-") || (hn == "defun") || (hn == "defun-local")) {
                 let cp = xa_mod_rw_def_copy(f, env);
-                xa_mod_rw_top_list(tail(forms), env, stk, if cp.is_none() {
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, if cp.is_none() {
                     cons(xa_mod_rw_def_form(f, env), acc)
                 } else {
                     cons(cp, cons(xa_mod_rw_def_form(f, env), acc))
                 })
             } else if (hn == "defmacro") {
-                xa_mod_rw_top_list(tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(xa_mod_rw_defmacro_form(f, env), acc))
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                 let alltypmap = xa_mod_all_types_env(env);
-                let alltyps = xa_mod_put_tdecls(xa_avl_keys_stk(vec![alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, None));
+                let alltyps = xa_mod_put_tdecls(xa_avl_keys_stk(vec![alltypmap], None), alltypmap, xa_avl_put("__all_tparams", tpset, global_decls));
                 let fields = xa_mac_struct_fields_in_with(f, alltyps, tpset);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                 let nfs = xa_mod_rw_struct_fields(fields, tpset, env, None);
-                xa_mod_rw_top_list(tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc))
             } else if (hn == "data") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
                 let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                 let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                 let nvs = xa_mod_rw_data_vars(tail(tail(f)), curmod, tpset, env, None);
-                xa_mod_rw_top_list(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc))
             } else if (hn == "type") {
                 if (xa_proper_list_p(f).is_none() || (!(xa_list_len(f) == 3))) {
                     panic!("{}", "Type error: expected (type Name Target)");
@@ -12542,17 +12749,17 @@ pub fn xa_mod_rw_top_list(forms: Val, env: Val, stk: Val, acc: Val) -> Val {
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
                     let nhdr = xa_mod_rw_top_hdr(nth(1, f), curmod);
                     let ntgt = xa_mod_rw_type(nth(2, f), tpset, env);
-                    xa_mod_rw_top_list(tail(forms), env, stk, cons(vec![sym("type"), nhdr, ntgt], acc))
+                    xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(vec![sym("type"), nhdr, ntgt], acc))
                 }
             } else {
                 let nf = xa_mod_rw_expr(f, None, env);
                 let outf = (if curmod.is_none() { nf } else { vec![sym("__xa_mod_top"), curmod, nf] });
-                xa_mod_rw_top_list(tail(forms), env, stk, cons(outf, acc))
+                xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
             }
         } else {
             let nf = xa_mod_rw_expr(f, None, env);
             let outf = (if curmod.is_none() { nf } else { vec![sym("__xa_mod_top"), curmod, nf] });
-            xa_mod_rw_top_list(tail(forms), env, stk, cons(outf, acc))
+            xa_mod_rw_top_list(global_decls, partial, tail(forms), env, stk, cons(outf, acc))
         }
     }
 }
@@ -12670,7 +12877,7 @@ pub fn xa_mod_put_exp_keys(tname: Val, gkeys: Val, acc: Val) -> Val {
 
 /// Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
 /// to block forged `/` defs.
-pub fn xa_mod_build_authcounts(forms: Val, acc: Val) -> Val {
+pub fn xa_mod_build_authcounts(stbl: Val, forms: Val, acc: Val) -> Val {
     if forms.is_none() {
         acc
     } else {
@@ -12681,30 +12888,30 @@ pub fn xa_mod_build_authcounts(forms: Val, acc: Val) -> Val {
                 (!(xa_def_hdr_name(nth(1, f))).is_none())) {
                 let low = string_downcase((xa_def_hdr_name(nth(1, f))).to_string());
                 if (string_find(low, "/", 0) >= 0) {
-                    xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(concat("fn:", low), acc))
+                    xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(concat("fn:", low), acc))
                 } else {
-                    xa_mod_build_authcounts(tail(forms), acc)
+                    xa_mod_build_authcounts(stbl, tail(forms), acc)
                 }
             } else if ((hn == "defmacro") && symbolp(nth(1, f))) {
                 let low = string_downcase((nth(1, f)).to_string());
                 if (string_find(low, "/", 0) >= 0) {
-                    xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(concat("mac:", low), acc))
+                    xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(concat("mac:", low), acc))
                 } else {
-                    xa_mod_build_authcounts(tail(forms), acc)
+                    xa_mod_build_authcounts(stbl, tail(forms), acc)
                 }
             } else if ((hn == "struct") || (hn == "defstruct")) {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Struct error");
                 let sname = nth(0, hinfo);
                 if (string_find(sname, "/", 0) >= 0) {
                     let tpset = xa_str_list_to_avl(nth(2, hinfo), None);
-                    let fields = xa_mac_struct_fields_in_with(f, None, tpset);
+                    let fields = xa_mac_struct_fields_in_with(f, stbl, tpset);
                     let gkeys = xa_mod_struct_gen_keys(sname, fields);
                     let __th_1 = acc;
                     let __th_2 = xa_mod_ac_inc(concat("typ:", sname), __th_1);
                     let __th_3 = xa_mod_put_exp_keys(sname, gkeys, __th_2);
-                    xa_mod_build_authcounts(tail(forms), __th_3)
+                    xa_mod_build_authcounts(stbl, tail(forms), __th_3)
                 } else {
-                    xa_mod_build_authcounts(tail(forms), acc)
+                    xa_mod_build_authcounts(stbl, tail(forms), acc)
                 }
             } else if (hn == "data") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Data error");
@@ -12714,23 +12921,23 @@ pub fn xa_mod_build_authcounts(forms: Val, acc: Val) -> Val {
                     let __th_1 = acc;
                     let __th_2 = xa_mod_ac_inc(concat("typ:", tname), __th_1);
                     let __th_3 = xa_mod_put_exp_keys(tname, gkeys, __th_2);
-                    xa_mod_build_authcounts(tail(forms), __th_3)
+                    xa_mod_build_authcounts(stbl, tail(forms), __th_3)
                 } else {
-                    xa_mod_build_authcounts(tail(forms), acc)
+                    xa_mod_build_authcounts(stbl, tail(forms), acc)
                 }
             } else if (hn == "type") {
                 let hinfo = xa_parse_type_hdr(nth(1, f), "Type error");
                 let tname = nth(0, hinfo);
                 if (string_find(tname, "/", 0) >= 0) {
-                    xa_mod_build_authcounts(tail(forms), xa_mod_ac_inc(concat("typ:", tname), acc))
+                    xa_mod_build_authcounts(stbl, tail(forms), xa_mod_ac_inc(concat("typ:", tname), acc))
                 } else {
-                    xa_mod_build_authcounts(tail(forms), acc)
+                    xa_mod_build_authcounts(stbl, tail(forms), acc)
                 }
             } else {
-                xa_mod_build_authcounts(tail(forms), acc)
+                xa_mod_build_authcounts(stbl, tail(forms), acc)
             }
         } else {
-            xa_mod_build_authcounts(tail(forms), acc)
+            xa_mod_build_authcounts(stbl, tail(forms), acc)
         }
     }
 }
@@ -12863,22 +13070,59 @@ pub fn xa_mod_top_decl_defs(forms: Val, modmap: Val, stbl: Val, defs: Val) -> Va
     }
 }
 
-/// Main module-system expander: collects interfaces, qualifies module/import forms, and prepends `__xa_mod_priv_meta`.
-pub fn xa_expand_modules(forms: Val) -> Val {
-    let col = xa_mod_collect_loop(forms, None, None, None, None);
+/// Collects XIF type names for field parsing without treating them as local module members.
+pub fn xa_mod_ifm_types(ifm: Val, acc: Val) -> Val {
+    if ifm.is_none() {
+        acc
+    } else {
+        let m = head(ifm);
+        let hn = head(m);
+        let nm = string_downcase(nth(1, m));
+        let arity = (if (hn == sym("__xa_type_meta")) { nth(2, m) } else { (if (pairp(tail(tail(tail(tail(m))))) && numberp(nth(4, m))) { nth(4, m) } else { 0 }) });
+        xa_mod_ifm_types(tail(ifm), xa_avl_put(nm, arity, acc))
+    }
+}
+
+/// Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag.
+pub fn xa_expand_modules_if_opt(forms: Val, ifm: Val, partial: Val) -> Val {
+    xa_expand_modules_with_types_opt(forms, xa_mod_ifm_types(ifm, None), partial)
+}
+
+/// Module-system expander with optional sibling type metadata for XAO builds.
+pub fn xa_expand_modules_if(forms: Val, ifm: Val) -> Val {
+    xa_expand_modules_if_opt(forms, ifm, None)
+}
+
+/// Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+/// collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+pub fn xa_expand_modules_with_types_opt(forms: Val, outer_types: Val, partial: Val) -> Val {
+    let global_types = xa_mod_prescan_types(forms, outer_types);
+    let global_decls = xa_mod_put_tdecls(xa_avl_keys_stk(vec![global_types], None), global_types, None);
+    let mod_exptyps = xa_mod_prescan_mod_exptyps(forms, None);
+    let col = xa_mod_collect_loop(forms, None, None, None, None, global_decls, mod_exptyps);
     let modmap = nth(0, col);
     let toptypes = nth(2, col);
     let topadt = nth(3, col);
-    let topdefs = xa_mod_top_decl_defs(forms, modmap, xa_mod_put_tdecls(xa_avl_keys_stk(vec![toptypes], None), toptypes, None), nth(1, col));
+    let topdefs = xa_mod_top_decl_defs(forms, modmap, global_decls, nth(1, col));
     let env0 = vec![None, topdefs, toptypes, topadt, None, None, modmap];
-    let rws = xa_mod_rw_top_list(forms, env0, None, None);
+    let rws = xa_mod_rw_top_list(global_decls, partial, forms, env0, None, None);
     if modmap.is_none() {
         rws
     } else {
         let privmap = xa_mod_build_privmap_loop(xa_avl_keys_stk(vec![modmap], None), modmap, None);
-        let authcounts = xa_mod_build_authcounts(rws, None);
+        let authcounts = xa_mod_build_authcounts(global_decls, rws, None);
         cons(vec![sym("__xa_mod_priv_meta"), privmap, authcounts], rws)
     }
+}
+
+/// Flatten modules with the outer type namespace available for field syntax, not member qualification.
+pub fn xa_expand_modules_with_types(forms: Val, outer_types: Val) -> Val {
+    xa_expand_modules_with_types_opt(forms, outer_types, None)
+}
+
+/// Standalone module expansion has no sibling XIF metadata.
+pub fn xa_expand_modules(forms: Val) -> Val {
+    xa_expand_modules_if(forms, None)
 }
 
 /// Pushes parameter refinement predicates onto a worklist for nested-module or privacy validation.
@@ -14573,6 +14817,61 @@ pub fn xa_prep_std_forms(expanded: Val) -> Val {
     cons(vec![sym("__xa_std_begin")], xa_append_fast(std0, vec![vec![sym("__xa_std_end")]]))
 }
 
+/// Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`?
+pub fn xa_prep_has_xa_def_p(forms: Val) -> Val {
+    if forms.is_none() {
+        None
+    } else {
+        let f0 = head(forms);
+        let f = if (pairp(f0) && (head(f0) == sym("__xa_mod_top")) && pairp(tail(tail(f0)))) {
+            nth(2, f0)
+        } else {
+            f0
+        };
+        let nm = if (pairp(f) &&
+                symbolp(head(f)) &&
+                pairp(tail(f)) &&
+                al_truthy(xa_prep_def_head_p(string_downcase(head(f).to_string())))) {
+            xa_def_hdr_name(nth(1, f))
+        } else {
+            None
+        };
+        let ns = (if nm.is_none() { "" } else { string_downcase(nm.to_string()) });
+        if ((ns.len() >= 3) &&
+            ((&ns[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "xa-")) {
+            true
+        } else {
+            xa_prep_has_xa_def_p(tail(forms))
+        }
+    }
+}
+
+/// Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
+/// `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+pub fn xa_prep_check_reserved_std(expanded: Val) -> Val {
+    if xa_prep_has_xa_def_p(expanded).is_none() {
+        expanded
+    } else {
+        let defs = xa_prep_user_std_defs(expanded, None);
+        let std = xa_std_embedded_forms();
+        if defs.is_none() {
+            let pdef = xa_prep_first_private_def(expanded, xa_prep_std_private_names(std, None));
+            if pdef.is_none() {
+                expanded
+            } else {
+                panic!("{}", concat("Reserved internal name: ", concat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+            }
+        } else {
+            let miss = xa_prep_std_missing(std, defs);
+            if miss.is_none() {
+                expanded
+            } else {
+                panic!("{}", concat("Reserved internal name: ", concat(xa_prep_first_std_def(expanded), concat(" (xa-std-* names belong to the embedded stdlib; a program may only define them when it defines the complete stdlib, missing ", concat(miss, ")")))));
+            }
+        }
+    }
+}
+
 /// Prepends the embedded stdlib to expanded user forms (rejecting user redefinitions of its private helpers), or
 /// validates a complete self-hosted stdlib when user defines `xa-std-*`.
 pub fn xa_prep_embed_std(expanded: Val) -> Val {
@@ -15423,7 +15722,7 @@ pub fn xa_prep_forms_opts(forms0: Val, embed: Val, allow_stash: Val) -> Val {
     if al_truthy(embed) {
         xa_prep_embed_std(expanded)
     } else {
-        expanded
+        xa_prep_check_reserved_std(expanded)
     }
 }
 
@@ -15846,7 +16145,7 @@ pub fn xa_scan_pre_metas(forms: Val, mod_: Val) -> Val {
 pub fn xa_scan_top_loop_if(forms: Val, mod_: Val, ifm: Val) -> Val {
     let _pchk = xa_check_pure_syntax(forms);
     let _nchk = xa_mod_chk_nested_modimp(forms);
-    let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules(forms) } else { forms });
+    let mforms = (if al_truthy(xa_mod_has_forms_p(forms)) { xa_expand_modules_if(forms, ifm) } else { forms });
     let xforms = xa_expand_macros_seeded(mforms, ifm);
     xa_scan_top_raw(xforms, xa_scan_pre_metas(xforms, mod_))
 }

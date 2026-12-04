@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 448 fns, 0 structs | 175 effectful]
+// [Alien pure view (go) | 450 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 package alien
 
@@ -1501,7 +1501,7 @@ func xacPrintHelp() int64 {
 	print("  --target <x86-64-linux|aarch64-linux>")
 	print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
 	print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
-	print("  --out-s <path>            Keep GAS .s assembly at <path> (with --backend gas)")
+	print("  --out-s <path>            Keep GAS .s assembly (requires --backend gas on x86-64 without XAO caching)")
 	print("  --check-contracts         Enable runtime requires/ensures contract checks")
 	print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
 	print("                            (preserves runtime type/memory safety guards and capability checks)")
@@ -5049,24 +5049,12 @@ func xacManifestOutputAliasLoop(text string, pos int64, output string, outSt any
 	}
 }
 
-// Return the effective --out-s path only when GAS assembly will actually be written there.
-func xacGasAssemblyDestination(opts XacOpts) any {
-	return alAnd(
-		alEqual(alGet(opts, "backend"), "gas"),
-		func() any {
-			return alAnd(
-				(alGet(opts, "xao-cache") == nil),
-				func() any {
-					return alAnd(
-						(!(alTruthy(alGet(opts, "auto-xao")) && alTruthy(alGet(opts, "file")))),
-						func() any {
-							return alGet(opts, "out-s")
-						},
-					)
-				},
-			)
-		},
-	)
+// Check whether compilation can emit GAS assembly rather than selecting XAO or AArch64.
+func xacGasOutputP(opts XacOpts) bool {
+	return (alEqual(alGet(opts, "backend"), "gas") &&
+		(!alTruthy(xacA64TargetP(opts))) &&
+		(alGet(opts, "xao-cache") == nil) &&
+		(alGet(opts, "auto-xao") == nil))
 }
 
 // Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
@@ -5290,7 +5278,7 @@ func xacDoCompile(opts XacOpts, selfDir string, t0 int64) int64 {
 					(compiler(xacResolveCompiler(opts, selfDir)))(),
 					func() any {
 						binary := alGet(opts, "bin")
-						assembly := xacGasAssemblyDestination(opts)
+						assembly := alGet(opts, "out-s")
 						if (alTruthy(xacBuildOutputAliasP(opts, binary, compiler)) ||
 							alTruthy(xacBuildOutputAliasP(opts, assembly, compiler))) {
 							return xacErrOpts(opts, "compile", "output aliases a compiler input", 1, t0)
@@ -7016,7 +7004,7 @@ func xacResolveEntryDeps(opts XacOpts, entryPath string) XacTagged[any] {
 							(mods(xacResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir)))(),
 							func() any {
 								if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), mods)) ||
-									alTruthy(xacModuleOutputAliasP(xacGasAssemblyDestination(opts), mods)) ||
+									alTruthy(xacModuleOutputAliasP(alGet(opts, "out-s"), mods)) ||
 									(alTruthy(alGet(opts, "expand-macros")) &&
 										alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), mods)))) {
 									return alCons(alSym("err"), "output aliases an imported source")
@@ -9888,24 +9876,113 @@ func xacFmtConflictErr(opts XacOpts) any {
 	}
 }
 
-// Check whether another CLI mode or input follows --assemble so assembly can chain into it.
+// Check for tool modes that bypass AOT compilation, even if a source input is present.
+func xacNonCompileModeP(opts XacOpts) bool {
+	return alOr(
+		alGet(opts, "reader-self-test"),
+		func() any {
+			return alOr(
+				alGet(opts, "verify"),
+				func() any {
+					return alOr(
+						alGet(opts, "verify-native"),
+						func() any {
+							return alOr(
+								alGet(opts, "compile-daemon"),
+								func() any {
+									return alOr(
+										alGet(opts, "daemon-start"),
+										func() any {
+											return alOr(
+												alGet(opts, "daemon-stop"),
+												func() any {
+													return alOr(
+														alGet(opts, "daemon-status"),
+														func() any {
+															return alOr(
+																alGet(opts, "eval-fast"),
+																func() any {
+																	return alOr(
+																		alGet(opts, "setup-git-diff"),
+																		func() any {
+																			return alOr(
+																				alGet(opts, "jit-aln"),
+																				func() any {
+																					return alOr(
+																						alGet(opts, "lean"),
+																						func() any {
+																							return alOr(
+																								alGet(opts, "expand-macros"),
+																								func() any {
+																									return alOr(
+																										alGet(opts, "emit-air"),
+																										func() any {
+																											return alOr(
+																												alGet(opts, "emit-air-l"),
+																												func() any {
+																													return alOr(alGet(opts, "render"), func() any { return alGet(opts, "fmt") })
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Check whether assembly can chain into another mode or an AOT compile.
 func xacHasActionAfterAssemble(opts XacOpts) bool {
-	return ((!(alGet(opts, "compile-daemon") == nil)) ||
-		(!(alGet(opts, "daemon-start") == nil)) ||
-		(!(alGet(opts, "daemon-stop") == nil)) ||
-		(!(alGet(opts, "daemon-status") == nil)) ||
-		(!(alGet(opts, "eval-fast") == nil)) ||
-		(!(alGet(opts, "verify") == nil)) ||
-		(!(alGet(opts, "verify-native") == nil)) ||
-		(!(alGet(opts, "setup-git-diff") == nil)) ||
-		(!(alGet(opts, "jit-aln") == nil)) ||
-		(!(alGet(opts, "lean") == nil)) ||
-		(!(alGet(opts, "render") == nil)) ||
-		(!(alGet(opts, "expand-macros") == nil)) ||
-		(!(alGet(opts, "emit-air") == nil)) ||
-		(!(alGet(opts, "emit-air-l") == nil)) ||
-		(!(alGet(opts, "file") == nil)) ||
-		(!(alGet(opts, "manifest") == nil)))
+	return alOr(
+		xacNonCompileModeP(opts),
+		func() any {
+			return alOr(alGet(opts, "file"), func() any { return alGet(opts, "manifest") })
+		},
+	)
+}
+
+// Reject incompatible sources and assembly output before dispatch, stream reads, or other side effects.
+func xacSourceOutputConflictErr(opts XacOpts) any {
+	fileP := alGet(opts, "file")
+	manP := alGet(opts, "manifest")
+	outS := alGet(opts, "out-s")
+	autoXao := alGet(opts, "auto-xao")
+	if (alTruthy(fileP) && alTruthy(manP)) {
+		return "--file and --aln-manifest are mutually exclusive"
+	} else if (alTruthy(alGet(opts, "jit-aln")) && (alTruthy(fileP) || alTruthy(manP))) {
+		return "--jit-aln is mutually exclusive with --file and --aln-manifest"
+	} else if (alTruthy(autoXao) && alTruthy(manP)) {
+		return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)"
+	} else if (alTruthy(autoXao) && alTruthy(outS)) {
+		return "--auto-xao cannot be combined with --out-s"
+	} else if (alTruthy(outS) &&
+		(alTruthy(xacNonCompileModeP(opts)) ||
+			(!(alTruthy(fileP) || alTruthy(manP))) ||
+			(!alTruthy(xacGasOutputP(opts))))) {
+		return "--out-s requires --backend gas on x86-64 without XAO caching (AOT compile only)"
+	} else {
+		return nil
+	}
 }
 
 // Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
@@ -10405,9 +10482,12 @@ func xaCliMain() int64 {
 			e(func() any { if alTruthy(xacListContainsP(args, "--json")) { return xacEmitJsonErr("cli", e, 1, t0) }; return xacErr(e) }()),
 			(opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(alGet(opts0, "args")))),
 			func() any {
+				sourceOutputErr := xacSourceOutputConflictErr(opts0)
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
 						return nil
+					} else if alTruthy(sourceOutputErr) {
+						return alCons("cli", sourceOutputErr)
 					} else if (alTruthy(alGet(opts0, "native")) &&
 						(alGet(opts0, "verify") == nil) &&
 						(alGet(opts0, "verify-native") == nil)) {

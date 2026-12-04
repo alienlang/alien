@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 182 fns, 0 structs | 81 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 81 effectful]
 // effects: sys-exec=34, io=6
 package alien
 
@@ -259,6 +259,11 @@ type XarTagResult = struct{ Head AlSym; Tail any }
 // Tagged tuple vector returned by compilation or self-test helpers.
 type XarVecRes = []any
 
+// Build an internal shell command without inherited Bash options.
+func xarShellArgv(args XarStrList) XarStrList {
+	return append([]any{"env", "-u", "SHELLOPTS", "-u", "BASHOPTS", "/bin/sh", "-c"}, args)
+}
+
 // Write non-empty raw bytes to stdout verbatim via write-stdout without adding a trailing newline.
 // !caps: (!io !try)
 func xarWriteStdout(s string) any {
@@ -281,20 +286,10 @@ func xarPrintErrRaw(s string, n int64) any {
 		return printErr(alSub(s, 0, alWrap((n - 1))))
 	} else {
 		catBin := func() any { if alTruthy(xarExecutableP("/usr/bin/cat")) { return "/usr/bin/cat" }; return "/bin/cat" }()
+		cmd := xarShellArgv([]any{alCat("exec ", catBin, " >&2")})
 		sp := xaTry(
 			func() any {
-				return procSpawn(
-					[]any{
-						"/usr/bin/env",
-						"-u",
-						"SHELLOPTS",
-						"-u",
-						"BASHOPTS",
-						"/bin/sh",
-						"-c",
-						alCat("exec ", catBin, " >&2"),
-					},
-				)
+				return procSpawn(cmd)
 			},
 		)
 		if (!(alEq(alAt(sp, 0), alSym("ok")))) {
@@ -759,7 +754,7 @@ func xarGetenv(procEnv any, name any) any {
 		}
 	} else {
 		shCmd := "case \"$1\" in ''|[!A-Za-z_]*|*[!A-Za-z0-9_]*) exit 2;; esac; eval \"if [ \\\"\\${$1+x}\\\" = x ]; then printf '%s' \\\"\\$$1\\\"; exit 0; else exit 1; fi\""
-		ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", name}, "")
+		ex := sysExec(xarShellArgv([]any{shCmd, "_", name}), "")
 		if (nth(0, ex) == 0) {
 			return nth(1, ex)
 		} else {
@@ -1236,7 +1231,7 @@ func xarExecutableP(path string) bool {
 // Verify via shell test -x that the current user actually has execute permission on path.
 // !caps: !exec
 func xarExecOkSlowP(path string) bool {
-	return (nth(0, sysExec([]any{"/bin/sh", "-c", "[ -x \"$1\" ]", "_", path}, "")) == 0)
+	return (nth(0, sysExec(xarShellArgv([]any{"[ -x \"$1\" ]", "_", path}), "")) == 0)
 }
 
 // Check that path is an executable regular file, avoiding a fork when all exec bits (0111) are set on an exec-capable mount.
@@ -1675,13 +1670,13 @@ func xarResolveLibDir(explicit any, repoRoot any) XarResult {
 // !caps: !exec
 func xarMktempDir(pfx string) XarResult {
 	ex := sysExec(
-		[]any{
-			"/bin/sh",
-			"-c",
-			"PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-			"_",
-			pfx,
-		},
+		xarShellArgv(
+			[]any{
+				"PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${TMPDIR:-/tmp}/${1}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+				"_",
+				pfx,
+			},
+		),
 		"",
 	)
 	rc := nth(0, ex)
@@ -1697,14 +1692,14 @@ func xarMktempDir(pfx string) XarResult {
 // !caps: !exec
 func xarMktempDirIn(parent string, pfx string) XarResult {
 	ex := sysExec(
-		[]any{
-			"/bin/sh",
-			"-c",
-			"PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
-			"_",
-			parent,
-			pfx,
-		},
+		xarShellArgv(
+			[]any{
+				"PATH=/usr/bin:/bin; d=$(mktemp -d -- \"${1}/${2}.XXXXXX\") && chmod 00700 -- \"$d\" && printf '%s' \"$d\"",
+				"_",
+				parent,
+				pfx,
+			},
+		),
 		"",
 	)
 	rc := nth(0, ex)
@@ -2474,7 +2469,7 @@ func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRe
 // !caps: !exec
 func xarEnsureCacheDirSlow(dir string) XarResult {
 	shCmd := alCat("PATH=/usr/bin:/bin; d=\"$1\"; ", "chk_pfx() { ", "p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 2; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do ", "seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then printf '%s' \"$cur\"; return 2; fi; ", "done; return 0; }; ", "chk_pfx \"$d\" || exit 2; ", "if [ -L \"$d\" ]; then printf '%s' \"$d\"; exit 2; fi; ", "need_purge=0; me=$(id -u) || exit 1; ", "if [ -e \"$d\" ]; then ", "[ -d \"$d\" ] || exit 3; ", "ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; ", "[ \"$ow\" = \"$me\" ] || exit 4; ", "if [ \"$(stat -c '%a' -- \"$d\" 2>/dev/null)\" != \"700\" ]; then need_purge=1; fi; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "else ", "(umask 077 && mkdir -p -- \"$d\") 2>/dev/null || exit 6; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "chmod 00700 -- \"$d\" 2>/dev/null || exit 5; ", "need_purge=1; ", "fi; ", "chk_pfx \"$d\" || exit 2; ", "[ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 2; ", "[ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 5; ", "sent=\"$d/.alien-run-v2-owner\"; ", "if [ ! -f \"$sent\" ] || [ -L \"$sent\" ] || [ \"$(stat -c '%u:%a:%h' -- \"$sent\" 2>/dev/null)\" != \"$me:600:1\" ]; then need_purge=1; fi; ", "if [ \"$need_purge\" = 1 ]; then ", "for f in \"$d\"/script-* \"$d\"/.hint-*; do ", "[ -e \"$f\" ] || [ -L \"$f\" ] || continue; ", "if [ -L \"$f\" ] || [ \"$(stat -c '%u:%h' -- \"$f\" 2>/dev/null)\" != \"$me:1\" ]; then rm -f -- \"$f\" 2>/dev/null || true; fi; ", "done; ", "tmp_s=$(mktemp -- \"$d/.tmp.owner.XXXXXX\" 2>/dev/null) || exit 5; ", "chmod 00600 -- \"$tmp_s\" 2>/dev/null && printf '%s\\n' \"$me\" > \"$tmp_s\" && mv -f -- \"$tmp_s\" \"$sent\" 2>/dev/null || { rm -f -- \"$tmp_s\" 2>/dev/null; exit 5; }; ", "fi; ", "readlink -f -- \"$d\"")
-	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", dir}, "")
+	ex := sysExec(xarShellArgv([]any{shCmd, "_", dir}), "")
 	rc := nth(0, ex)
 	out := xarStripOneNl(nth(1, ex))
 	if ((rc == 0) && alTruthy(xarAbsPathP(out))) {
@@ -2561,11 +2556,7 @@ func xarDefaultTmpCache(procEnv any, procSt XarVecRes) XarResult {
 		return alCons(true, alCat(td, "/alien-script-cache-", alVecGetOr(procSt, 1, "")))
 	} else {
 		ex := sysExec(
-			[]any{
-				"/bin/sh",
-				"-c",
-				"PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\"",
-			},
+			xarShellArgv([]any{"PATH=/usr/bin:/bin; printf '%s/alien-script-cache-%s' \"${TMPDIR:-/tmp}\" \"$(id -u)\""}),
 			"",
 		)
 		out := nth(1, ex)
@@ -2612,7 +2603,7 @@ func xarResolveCacheDir(explicit any, repoRoot any, procEnv any, procSt XarVecRe
 // !caps: !exec
 func xarCacheCheckOwnersSlow(cacheDir string, entry string, sidecar string) bool {
 	shCmd := alCat("PATH=/usr/bin:/bin; me=$(id -u) || exit 1; ", "[ -d \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u:%a' -- \"$1\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; ", "[ -f \"$2\" ] && [ ! -L \"$2\" ] && [ -x \"$2\" ] && [ \"$(stat -c '%u:%h' -- \"$2\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; ", "[ -f \"$3\" ] && [ ! -L \"$3\" ] && [ \"$(stat -c '%u:%h' -- \"$3\" 2>/dev/null)\" = \"$me:1\" ] || exit 1; exit 0")
-	ex := sysExec([]any{"/bin/sh", "-c", shCmd, "_", cacheDir, entry, sidecar}, "")
+	ex := sysExec(xarShellArgv([]any{shCmd, "_", cacheDir, entry, sidecar}), "")
 	return (nth(0, ex) == 0)
 }
 
@@ -2707,7 +2698,8 @@ func xarBuildAlienCmd(cli string, compiler string, libDir any, opts XarOpts, scr
 // !caps: !exec
 func xarCompileToBin(cli string, compiler string, libDir any, opts XarOpts, scriptPath string, outBin string) XarVecRes {
 	cmd := xarBuildAlienCmd(cli, compiler, libDir, opts, scriptPath, outBin)
-	ex := sysExec(cmd, "")
+	argv := xarShellArgv(append([]any{"exec \"$@\"", "_"}, cmd))
+	ex := sysExec(argv, "")
 	rc := nth(0, ex)
 	out := nth(1, ex)
 	err := nth(2, ex)
@@ -2862,39 +2854,15 @@ func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, 
 	)
 }
 
-// Build argv for executing a compiled script binary, injecting ALIEN_SCRIPT_PATH via env or explicitly unsetting stale values when realpath fails.
+// Resolve the source label and launch the compiled script without interpreting its path or modifying its options.
 // !caps: (!fs-ro !try)
 func xarBuildExecArgv(binPath string, scriptPath string, scriptArgs XarStrList) XarStrList {
 	absScript := xarRealpath(scriptPath)
 	haveScript := ((!(absScript == nil)) && (!alTruthy(xarHasBadCtrlP(absScript))))
-	envBin := func() any {
-		if alTruthy(xarRegularFileP("/usr/bin/env")) {
-			return "/usr/bin/env"
-		} else if alTruthy(xarRegularFileP("/bin/env")) {
-			return "/bin/env"
-		} else {
-			return nil
-		}
-	}()
-	hasEq := xarStrContainsP(binPath, "=")
-	if (alTruthy(haveScript) && (!(envBin == nil))) {
-		envAssign := alCat("ALIEN_SCRIPT_PATH=", absScript)
-		if alTruthy(hasEq) {
-			return alCons(envBin, alCons("--", alCons(envAssign, alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs))))))))
-		} else {
-			return alCons(envBin, alCons("--", alCons(envAssign, alCons(binPath, scriptArgs))))
-		}
-	} else if alTruthy(haveScript) {
-		return alCons("/bin/sh", alCons("-c", alCons("ALIEN_SCRIPT_PATH=\"$1\"; export ALIEN_SCRIPT_PATH; shift; exec -- \"$@\"", alCons("_", alCons(absScript, alCons(binPath, scriptArgs))))))
-	} else if (!(envBin == nil)) {
-		if alTruthy(hasEq) {
-			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", alCons("/bin/sh", alCons("-c", alCons("exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs)))))))))
-		} else {
-			return alCons(envBin, alCons("-u", alCons("ALIEN_SCRIPT_PATH", alCons("--", alCons(binPath, scriptArgs)))))
-		}
-	} else {
-		return alCons("/bin/sh", alCons("-c", alCons("unset ALIEN_SCRIPT_PATH; exec -- \"$@\"", alCons("_", alCons(binPath, scriptArgs)))))
-	}
+	cmd := alCons(func() any { if alTruthy(xarAbsPathP(binPath)) { return binPath }; return alCat("./", binPath) }(), scriptArgs)
+	execCmd := func() any { if alTruthy(xarStrContainsP(binPath, "=")) { return append([]any{"/usr/bin/nice", "-n", "0", "--"}, cmd) }; return cmd }()
+	envOpts := func() any { if alTruthy(haveScript) { return []any{"env", "--", alCat("ALIEN_SCRIPT_PATH=", absScript)} }; return []any{"env", "-u", "ALIEN_SCRIPT_PATH", "--"} }()
+	return append(envOpts, execCmd)
 }
 
 // Execute a compiled script binary with verbatim forwarded arguments and ALIEN_SCRIPT_PATH, relaying stdout/stderr and exit code.

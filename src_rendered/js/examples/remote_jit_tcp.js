@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 13 fns, 1 structs | 7 effectful]
+// [Alien pure view (js) | 15 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -226,10 +226,11 @@ function srvLoop() {
   }
 }
 
-/** Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop. */
-/** @param {Port} port @caps (!actors !net !jit !try) */
-function runServer(port) {
+/** Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop. */
+/** @param {Port} port @param {string} ready @caps (!actors !net !jit !try !fs) */
+function runServer(port, ready) {
   nodeListen(1n, port);
+  writeFile(ready, "ready");
   return srvLoop();
 }
 
@@ -276,16 +277,38 @@ function runClient(srvPort, cliPort) {
   return ans;
 }
 
-/** Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple. */
-/** @param {Pid} parent @param {string} comp @param {string} srvLp @param {Port} port @caps (!actors !exec) */
-function spawnSrv(parent, comp, srvLp, port) {
+/** Launches the separate JIT server process and reports its exit tuple to the parent. */
+/** @param {Pid} parent @param {string} comp @param {string} srvLp @param {Port} port @param {string} ready @caps (!actors !exec) */
+function spawnSrv(parent, comp, srvLp, port, ready) {
   return send(
     parent,
-    sysExec(
-      [comp, "--jit-aln", srvLp, "--call", "run-server", "--args", ("(" + String(port) + ")")],
-      ""
-    )
+    sysExec([comp, "--jit-aln", srvLp, "--call", "run-server", "--args", formatSexp([port, ready])], "")
   );
+}
+
+/** Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout. */
+// local
+/** @param {string} ready @param {bigint} deadline @caps (!actors !io !fs-ro !try) */
+function waitSrvReady(ready, deadline) {
+  if ((!(sysLstat(ready) === null))) {
+    return true;
+  } else if ((sysTimeNs() >= deadline)) {
+    throw new Error("remote JIT server did not become ready within 10 seconds");
+  } else {
+    const __xar_msg = recvTimeout(20n); // recv-match
+    if (__xar_msg === null) {
+      return waitSrvReady(ready, deadline);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && true && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const rc = head(__xar_m);
+        const _out = head(tail(__xar_m));
+        const err = head(tail(tail(__xar_m)));
+        throw new Error(("remote JIT server exited before readiness (" + String(rc) + "): " + err));
+      }
+      return null;
+    }
+  }
 }
 
 /** Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output. */
@@ -329,18 +352,16 @@ function randomPort() {
   }
 }
 
-/** Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir. */
-/** @param {string} compilerBin @caps (!actors !net !fs !exec) */
-function demo(compilerBin) {
-  const p1 = randomPort();
-  const p2 = parsePortPair(p1, randomPort());
-  const td = mkPrivDir();
+/** Runs the client only after the staged server has bound the listener. */
+// local
+/** @param {string} compilerBin @param {string} td @param {Port} p1 @param {Port} p2 @caps (!actors !io !net !fs !exec !try) */
+function runDemo(compilerBin, td, p1, p2) {
   const srvLp = (td + "/srv.aln");
+  const ready = (td + "/ready");
   const _w = writeFile(srvLp, readFile("examples/remote_jit_tcp.aln"));
   const _l = nodeListen(2n, p2);
-  const me = self();
-  const _bg = spawn(spawnSrv, [me, compilerBin, srvLp, p1]);
-  const _wait = recvTimeout(400n);
+  const _bg = spawn(spawnSrv, [self(), compilerBin, srvLp, p1, ready]);
+  const _wait = waitSrvReady(ready, (sysTimeNs() + 10000000000n));
   const res = runClient(p1, p2);
   const _srvDone = (() => {
     const __xar_msg = recvTimeout(2000n); // recv-match
@@ -357,7 +378,25 @@ function demo(compilerBin) {
       return null;
     }
   })();
-  const _rm = sysExec(["/bin/rm", "-rf", "--", td], "");
   return res;
+}
+
+/** Orchestrates the two-process demo and removes its private staging directory on success or error. */
+/** @param {string} compilerBin @caps (!actors !io !net !fs !exec !try) */
+function demo(compilerBin) {
+  const p1 = randomPort();
+  const p2 = parsePortPair(p1, randomPort());
+  const td = mkPrivDir();
+  const res = xaTry(
+    (() => {
+      return runDemo(compilerBin, td, p1, p2);
+    })
+  );
+  const _rm = sysExec(["/bin/rm", "-rf", "--", td], "");
+  if (al_eq(al_at(res, 0n), sym("ok"))) {
+    return al_at(res, 1n);
+  } else {
+    throw new Error(al_at(res, 1n));
+  }
 }
 

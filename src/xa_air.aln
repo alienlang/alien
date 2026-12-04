@@ -1077,10 +1077,12 @@
          ((and (equal hd "f") (equal n 2))
           (xa-air-parse-operand-f (nth 1 form)))
          ((and (equal hd "sym") (equal n 2))
-          (let ((s (xa-air-ident-str (nth 1 form))))
-            (if (null s)
-              (xa-air-err "air-parse: invalid (sym ...) operand")
-              (xa-air-ok (list 'imm-sym s)))))
+          ;; Unlike identifiers, literal symbols may have an empty name (`||`).
+          (let ((v (nth 1 form)))
+            (cond
+              ((symbolp v) (xa-air-ok (list 'imm-sym (symbol-to-string v))))
+              ((stringp v) (xa-air-ok (list 'imm-sym (string-downcase v))))
+              (t (xa-air-err "air-parse: invalid (sym ...) operand")))))
          ((and (equal hd "str") (equal n 2) (stringp (nth 1 form)))
           (xa-air-ok (list 'imm-str (nth 1 form))))
          ((and (equal hd "data") (equal n 2))
@@ -1307,11 +1309,12 @@
      (if (fx> (len a0) 0) (xa-air-ok (list 'imm-sym a0)) (xa-air-err "air-parse: empty string arg")))
     (t (xa-air-parse-operand a0))))
 
-;; Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
+;; Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
 (def xa-air-guard-kind-p (k)
   (and (stringp k)
     (not (equal k "t"))
     (or (equal k "fix")
+      (equal k "nil")
       (equal k "number")
       (equal k "list")
       (not (null (xa-air-kind-info k))))))

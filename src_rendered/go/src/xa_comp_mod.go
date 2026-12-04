@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 930 fns, 0 structs | 137 effectful]
+// [Alien pure view (go) | 937 fns, 0 structs | 140 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=8
 package alien
 
@@ -6698,17 +6698,15 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 // Compile one x86-64 incremental module with externs and cross-module interface items into either `XAO1` text or `XAO7` binary.
 // !caps: (!jit !io !try)
 func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
-	mforms := xaExpandProgram(forms0)
-	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
+	ifm := xaXifPickItemMetas(ifitems, nil)
+	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	mod0a := xaCmodNew()
 	mod0b := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
+	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -6749,18 +6747,41 @@ func xaCompileXaoCoreFmt(forms0 any, objid any, extalist any, forcehooks any, if
 	}
 }
 
-// XAO user units link against the separate stdlib unit (object id `std_`, exempt), so `xa-prep-embed-std`'s reservation
-// never sees them: reject a unit definition of a private embedded-stdlib helper (`xa-pvec-*`, including the library
-// twins `xa-pvec-len` / `xa-pvec-ref` / `xa-pvec-ok-p`). `xa-std-*` stays definable: the XAO compiler build links its own.
+// Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
+func xaXaoStdConflict(std any, defs any) any {
+	if (std == nil) {
+		return nil
+	} else {
+		f := alHead(std)
+		if (pairp(f) && pairp(alTail(f)) && symbolp(nth(1, f))) {
+			nm := stringDowncase(alStr(nth(1, f)))
+			if (alTruthy(xaPrepStdNameP(nm)) && alTruthy(xaSbHasP(nm, defs))) {
+				return nm
+			} else {
+				return xaXaoStdConflict(alTail(std), defs)
+			}
+		} else {
+			return xaXaoStdConflict(alTail(std), defs)
+		}
+	}
+}
+
+// Reject private embedded helpers in user units (after struct/data expansion). A unit that carries the complete
+// self-hosted stdlib may supply its xa-std-* names; other compiler modules can still use unrelated xa-std-* names.
 func xaXaoChkReservedDefs(forms any) any {
 	if (xaXaoHasXaDefP(forms) == nil) {
 		return true
 	} else {
-		pdef := xaPrepFirstPrivateDef(forms, xaPrepStdPrivateNames(xaStdEmbeddedForms(), nil))
-		if (pdef == nil) {
-			return true
+		defs := xaPrepUserStdDefs(forms, nil)
+		std := xaStdEmbeddedForms()
+		pdef := xaPrepFirstPrivateDef(forms, xaPrepStdPrivateNames(std, nil))
+		conflict := func() any { if (defs == nil) { return nil }; return xaXaoStdConflict(std, defs) }()
+		if alTruthy(pdef) {
+			panic(alCat("Reserved internal name: ", pdef))
+		} else if (alTruthy(conflict) && alTruthy(xaPrepStdMissing(std, defs))) {
+			panic(alCat("Reserved internal name: ", conflict))
 		} else {
-			panic(alCat("Reserved internal name: ", alCat(pdef, " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")))
+			return true
 		}
 	}
 }
@@ -7155,17 +7176,15 @@ func xaXaoOptHooksA64(localSet any, force any) any {
 // Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // !caps: (!jit !io !try)
 func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
-	mforms := xaExpandProgram(forms0)
-	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
+	ifm := xaXifPickItemMetas(ifitems, nil)
+	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
 	noTc := xaCliNoTypecheckP()
 	mod0a := xaCmodNew()
 	mod0b := func() any { if alTruthy(noTc) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithNoTc(nil, true)}) }; return mod0a }()
 	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
+	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -7567,15 +7586,13 @@ func xaAirXaoX64CompilePar(funcs any, modData any, fnLblMap any, dataMap any, cm
 // x86-64 codegen for the portable runtime) into `XAO1` text or `XAO7` binary, with externs and interface items.
 // !caps: (!jit !io !try)
 func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks any, ifitems any, xao7P any) any {
-	mforms := xaExpandProgram(forms0)
-	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(mforms) }()
+	ifm := xaXifPickItemMetas(ifitems, nil)
+	mforms := xaExpandProgramIf(forms0, ifm)
 	_pchk := xaCheckPureSyntax(mforms)
 	mod0a := xaCmodNew()
 	mod0 := xaCmodUpd(mod0a, _objpfx, objid)
 	mod0e := xaXaoSeedExterns(extalist, mod0)
-	ifm := xaXifPickItemMetas(ifitems, nil)
-	mod0m := xaXifPreMarkGen(ifitems, ifm, xaScanPreMetas(ifm, mod0e))
-	mod1a := xaXifApplySigsWith(ifitems, xaTaOwnMetas(mforms, ifm), xaScanTopLoopIf(mforms, mod0m, ifm))
+	mod1a := xaXifScanUnit(mforms, objid, ifitems, ifm, mod0e)
 	mod1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) == nil)) { return mod1a }; return xaXaoSeedExterns([]any{alCons("xa-std-proper-list-p", 1)}, mod1a) }()
 	mod1u := xaCheckUniqueMod(xaCheckFnCapsMod(mod1, nil))
 	mod1s0 := xaShakeMod(mod1u, nil)
@@ -8077,7 +8094,7 @@ func xaXifStripDef(f any) any {
 // Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 func xaXaoIface(forms0 any) any {
-	return xaXaoIfaceCore(forms0, nil)
+	return xaXaoIfaceCore(forms0, nil, true)
 }
 
 // Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
@@ -8087,19 +8104,19 @@ func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(items)
-	return xaXaoIfaceCore(forms0, xaXifPickItemMetas(items, nil))
+	return xaXaoIfaceCore(forms0, xaXifPickItemMetas(items, nil), nil)
 }
 
 // Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
 // !caps: !jit
-func xaXaoIfaceCore(forms0 any, ifm any) any {
+func xaXaoIfaceCore(forms0 any, ifm any, partial any) any {
 	hasMac := xaUmacHasDefmacroP(forms0)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0) }()
 	mforms0 := func() any {
 		if alTruthy(hasMac) {
-			return xaExpandProgram(forms0)
+			return xaExpandProgramIf(forms0, ifm)
 		} else if alTruthy(hasMod) {
-			return xaExpandModules(xaXifStripForms(forms0, nil))
+			return xaExpandModulesIfOpt(xaXifStripForms(forms0, nil), ifm, partial)
 		} else {
 			return forms0
 		}
@@ -8109,18 +8126,10 @@ func xaXaoIfaceCore(forms0 any, ifm any) any {
 	tmetas := alTail(tares)
 	sd0 := xaXifPick(mforms, []any{"struct", "defstruct", "data"}, nil)
 	sd := func() any { if alTruthy(hasMac) { return sd0 }; return xaNormVecLits(sd0) }()
-	seed := func() any { if (ifm == nil) { return nil }; return xaMacSeedMetas(ifm, nil, nil) }()
-	stbl := func() any {
-		if (ifm == nil) {
-			return xaMacCollectStructs(sd, nil)
-		} else {
-			ah := xaAvlGet("__all_tparams", seed)
-			return xaMacCollectBodies(
-				sd,
-				xaMacCollectHdrs(sd, seed, func() any { if (ah == nil) { return nil }; return alTail(ah) }()),
-			)
-		}
-	}()
+	init := func() any { if alTruthy(partial) { return xaAvlPut("__xif_partial_fields", true, nil) }; return nil }()
+	seed := xaMacSeedMetas(ifm, init, nil)
+	alltp := alTail(xaAvlGet("__all_tparams", seed))
+	stbl := xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp))
 	exp := xaMacExpandTopLoop(sd, stbl, alCons(1, nil), nil)
 	sdmetas := xaXifPick(exp, []any{"__xa_struct_meta", "__xa_data_meta"}, nil)
 	metas := xaAppendFast(tmetas, sdmetas)
@@ -8128,6 +8137,7 @@ func xaXaoIfaceCore(forms0 any, ifm any) any {
 	tt := xaCmodTyptbl(mod1)
 	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
 	gdefs := xaXifPick(exp, []any{"defun"}, nil)
+	_rsv := xaXaoChkReservedDefs(xaAppendFast(mforms, gdefs))
 	udefs := xaXifPick(mforms, []any{"def", "defun"}, nil)
 	r1 := xaXifSigLines(gdefs, stypes, true, nil, nil)
 	r2 := xaXifSigLines(udefs, stypes, nil, alTail(r1), alHead(r1))
@@ -8465,10 +8475,21 @@ func xaXifApplySigs(items any, mod any) any {
 	return xaXifApplySigsLoop(items, xaXifPickItemMetas(items, nil), mod)
 }
 
-// Apply sibling `xif-sig` items after the unit's own forms were scanned (so its own struct/data types are known),
-// expanding stub types with the sibling metas plus the unit's own `__xa_type_meta` aliases `own`.
-func xaXifApplySigsWith(items any, own any, mod any) any {
-	return xaXifApplySigsLoop(items, xaAppendFast(xaXifPickItemMetas(items, nil), own), mod)
+// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
+// expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+func xaXifScanUnit(forms any, objid any, items any, ifm any, mod any) any {
+	_pchk := xaCheckPureSyntax(forms)
+	_nchk := xaModChkNestedModimp(forms)
+	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModulesIf(forms, ifm) }; return forms }()
+	xforms := xaExpandMacrosSeeded(mforms, ifm)
+	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(xforms) }()
+	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
+	__th_1 := mod
+	__th_2 := xaScanPreMetas(ifm, __th_1)
+	__th_3 := xaXifPreMarkGen(items, aliasMetas, __th_2)
+	__th_4 := xaScanPreMetas(xforms, __th_3)
+	__th_5 := xaScanTopRaw(xforms, __th_4)
+	return xaXifApplySigsLoop(items, aliasMetas, __th_5)
 }
 
 // Check whether an ASCII byte is horizontal whitespace (space, tab, or CR) for manifest parsing.
@@ -9892,7 +9913,8 @@ func xaUmacReservedP(hn any) any {
 		alEqual(hn, "->>") ||
 		((alLen(hn) >= 5) && alEqual(alSub(hn, 0, 5), "__xa_")) ||
 		((alLen(hn) >= 6) && alEqual(alSub(hn, 0, 6), "__xam_")) ||
-		((alLen(hn) >= 7) && alEqual(alSub(hn, 0, 7), "xa-std-")))
+		((alLen(hn) >= 7) && alEqual(alSub(hn, 0, 7), "xa-std-")) ||
+		((alLen(hn) >= 8) && alEqual(alSub(hn, 0, 8), "xa-pvec-")))
 }
 
 // Parse and validate a `defmacro` parameter list (fixed params plus optional dotted or `&rest` tail), rejecting duplicates/reserved names.
@@ -11318,13 +11340,13 @@ func xaUmacChkNoXamDefs(forms any) any {
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules,
 // check fn/macro clashes), optionally allowing host stash ops in trusted evaluator builds.
-func xaUmacPrepOpts(forms0 any, allowStash any) any {
+func xaUmacPrepOpts(forms0 any, allowStash any, ifm any) any {
 	forms := xaNormVecLits(forms0)
 	_chk := xaCheckNoInternalSymsOnlyOpts(forms, allowStash)
 	_chkx := xaUmacChkNoXamDefs(forms)
 	_nchk := xaModChkNestedModimp(forms)
 	hasm := xaModHasFormsP(forms)
-	mforms := func() any { if alTruthy(hasm) { return xaExpandModules(forms) }; return forms }()
+	mforms := func() any { if alTruthy(hasm) { return xaExpandModulesIf(forms, ifm) }; return forms }()
 	_pchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(mforms) }; return nil }()
 	_clash := xaUmacChkFnMacroClash(mforms, xaUmacTopMacroNames(mforms, nil))
 	startId := (xaUmacMaxMgLoop([]any{mforms}, 0) + 1)
@@ -11333,7 +11355,7 @@ func xaUmacPrepOpts(forms0 any, allowStash any) any {
 
 // Pre-validate user forms before macro expansion (normalize vec lits, check reserved symbols, expand modules, check fn/macro clashes).
 func xaUmacPrep(forms0 any) any {
-	return xaUmacPrepOpts(forms0, nil)
+	return xaUmacPrepOpts(forms0, nil, nil)
 }
 
 // Collect all top-level `defmacro` names into an AVL set for function/macro name-clash checking.
@@ -11796,12 +11818,12 @@ func xaMhStrip(forms any) any {
 // Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune
 // dead private helpers (optionally allowing host stash ops in trusted evaluator builds).
 // !caps: !jit
-func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any) any {
+func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any, ifm any) any {
 	if (xaUmacHasDefmacroP(forms0) == nil) {
 		_chkx := xaUmacChkNoXamDefs(forms0)
 		return alCons(true, forms0)
 	} else {
-		pr := xaUmacPrepOpts(forms0, allowStash)
+		pr := xaUmacPrepOpts(forms0, allowStash, ifm)
 		hasm := nth(0, pr)
 		mforms := nth(1, pr)
 		startId := nth(2, pr)
@@ -11822,7 +11844,7 @@ func xaExpandUserMacrosSafeOpts(forms0 any, allowStash any) any {
 // Expand all user `defmacro` definitions safely in `--caps none` sandboxes, enforce module privacy, and prune dead private helpers.
 // !caps: !jit
 func xaExpandUserMacrosSafe(forms0 any) any {
-	return xaExpandUserMacrosSafeOpts(forms0, nil)
+	return xaExpandUserMacrosSafeOpts(forms0, nil, nil)
 }
 
 // Daemon-safe (`xa-try`) entrypoint expanding user macros and returning `(t . forms)` or `(nil . err-msg)`.
@@ -11885,11 +11907,17 @@ func xaExpandUserMacrosTry(forms0 any) any {
 // Top-level user macro expander raising a compile error on expansion failure (optionally allowing host stash ops).
 // !caps: !jit
 func xaExpandUserMacrosOpts(forms0 any, allowStash any) any {
+	return xaExpandUserMacrosIf(forms0, allowStash, nil)
+}
+
+// Expand user macros after recognizing field type names supplied by sibling XIF metadata.
+// !caps: !jit
+func xaExpandUserMacrosIf(forms0 any, allowStash any, ifm any) any {
 	if (xaUmacHasDefmacroP(forms0) == nil) {
 		_chkx := xaUmacChkNoXamDefs(forms0)
 		return forms0
 	} else {
-		r := xaExpandUserMacrosSafeOpts(forms0, allowStash)
+		r := xaExpandUserMacrosSafeOpts(forms0, allowStash, ifm)
 		if alTruthy(alHead(r)) {
 			return alTail(r)
 		} else {
@@ -11907,8 +11935,14 @@ func xaExpandUserMacros(forms0 any) any {
 // Unified program frontend expansion: runs user macro expansion if `defmacro` is present, else normalizes vec literals and expands modules.
 // !caps: !jit
 func xaExpandProgram(forms0 any) any {
+	return xaExpandProgramIf(forms0, nil)
+}
+
+// Shares the frontend with standalone builds while keeping XIF type names visible during module flattening.
+// !caps: !jit
+func xaExpandProgramIf(forms0 any, ifm any) any {
 	if alTruthy(xaUmacHasDefmacroP(forms0)) {
-		return xaExpandUserMacros(forms0)
+		return xaExpandUserMacrosIf(forms0, nil, ifm)
 	} else {
 		forms := xaNormVecLits(forms0)
 		_chk := xaCheckNoInternalOps(forms)
@@ -11916,7 +11950,7 @@ func xaExpandProgram(forms0 any) any {
 		_nchk := xaModChkNestedModimp(forms)
 		hasm := xaModHasFormsP(forms)
 		if alTruthy(hasm) {
-			return xaModEnforcePrivs(xaExpandModules(forms))
+			return xaModEnforcePrivs(xaExpandModulesIf(forms, ifm))
 		} else {
 			return forms
 		}
@@ -12901,9 +12935,18 @@ func xaXaoCollectUnitMacs(forms any, uid any, modExps any, rmap any, mset any, m
 	}
 }
 
+// Collect global type headers before the macro pass flattens any unit's modules.
+func xaXaoPrescanTypes(units any, acc any) any {
+	if (units == nil) {
+		return acc
+	} else {
+		return xaXaoPrescanTypes(alTail(units), xaModPrescanTypes(alHead(units), acc))
+	}
+}
+
 // Pass 1 of XAO macro-prelude extraction: normalize, expand modules and private macros, and collect per-unit/public mangling maps.
 // !caps: !jit
-func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any) any {
+func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any, outerTypes any) any {
 	if (units == nil) {
 		return alCons(pubRmap, reverse(uinfoAcc))
 	} else {
@@ -12913,7 +12956,7 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any) any {
 		_chk3 := xaUmacChkNoXamPreOnly(u0)
 		hasm := xaModHasFormsP(u0)
 		modExps := func() any { if alTruthy(hasm) { return xaXaoUnitModExports(u0, nil) }; return nil }()
-		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModules(u0)) }; return u0 }()
+		um0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(xaExpandModulesWithTypes(u0, outerTypes)) }; return u0 }()
 		um := func() any { if alTruthy(hasm) { return xaXaoExpandPrivModMacs(um0, modExps) }; return um0 }()
 		privRmap := xaXaoCollectPrivRmap(um, uid, nil)
 		pubRmap1 := xaXaoCollectPubRmap(um, uid, pubRmap)
@@ -12922,6 +12965,7 @@ func xaXaoPass1Units(units any, uid any, pubRmap any, uinfoAcc any) any {
 			(uid + 1),
 			pubRmap1,
 			alCons([]any{uid, modExps, um, privRmap}, uinfoAcc),
+			outerTypes,
 		)
 	}
 }
@@ -13495,10 +13539,35 @@ func xaXaoCollectPubAliases(helpers any, pubRaw any, seen any, acc any) any {
 	}
 }
 
-// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+// Encode the outer namespace as plain reader data: module flattening needs names/arities, not an AVL object.
+func xaXaoPreTypeEntries(keys any, types any, acc any) any {
+	if (keys == nil) {
+		return reverse(acc)
+	} else {
+		key := alHead(keys)
+		return xaXaoPreTypeEntries(alTail(keys), types, alCons([]any{key, alTail(xaAvlGet(key, types))}, acc))
+	}
+}
+
+// Include the header lookup in the prelude so its consumer uses the same struct field syntax as prelude extraction.
 // !caps: !jit
 func xaXaoMacroPrelude(units any) any {
-	p1 := xaXaoPass1Units(units, 0, nil, nil)
+	outerTypes := xaXaoPrescanTypes(units, nil)
+	items := xaXaoMacroPreludeWithTypes(units, outerTypes)
+	if (alTruthy(items) && alTruthy(outerTypes)) {
+		return alCons([]any{
+			alSym("xao-pre-types"),
+			xaXaoPreTypeEntries(xaAvlKeysStk([]any{outerTypes}, nil), outerTypes, nil),
+		}, items)
+	} else {
+		return items
+	}
+}
+
+// Build the shared cross-unit macro prelude (`xao-pre-item`/`xao-pre-alias` records) for incremental multi-file XAO builds.
+// !caps: !jit
+func xaXaoMacroPreludeWithTypes(units any, outerTypes any) any {
+	p1 := xaXaoPass1Units(units, 0, nil, nil, outerTypes)
 	pubRmap := alHead(p1)
 	uinfos := alTail(p1)
 	p2 := xaXaoPass2Units(uinfos, pubRmap, nil, nil, nil, nil, alCons(nil, nil), nil)
@@ -13726,19 +13795,54 @@ func xaXaoExtractOtherPrelude(pitems any, uidStr any, ufnNames any, acc any) any
 	}
 }
 
+// Decode only well-formed (name arity) headers before the macro pass uses them for field disambiguation.
+func xaXaoReadPreTypes(entries any, acc any) any {
+	if (entries == nil) {
+		return acc
+	} else if (!pairp(entries)) {
+		panic("Malformed XAO macro prelude type headers")
+	} else {
+		e := alHead(entries)
+		if (pairp(e) &&
+			stringp(alHead(e)) &&
+			pairp(alTail(e)) &&
+			(alTail(alTail(e)) == nil) &&
+			numberp(nth(1, e)) &&
+			alTruthy(xaFixnumFits(nth(1, e))) &&
+			(nth(1, e) >= 0)) {
+			return xaXaoReadPreTypes(alTail(entries), xaAvlPut(stringDowncase(alHead(e)), nth(1, e), acc))
+		} else {
+			panic("Malformed XAO macro prelude type header")
+		}
+	}
+}
+
 // Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude and prune dead helpers.
 // !caps: !jit
 func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 	uforms := xaNormVecLits(unitForms)
-	pitems := xaNormVecLits(preludeItems)
+	prelude := xaNormVecLits(preludeItems)
 	_chk1 := xaCheckNoInternalSymsOnly(uforms)
-	_chk2 := xaCheckNoInternalSymsOnly(pitems)
+	_chk2 := xaCheckNoInternalSymsOnly(prelude)
+	hasTypes := (pairp(prelude) &&
+		pairp(alHead(prelude)) &&
+		alEqual(alHead(alHead(prelude)), alSym("xao-pre-types")))
+	_thdr := func() any {
+		if (alTruthy(hasTypes) &&
+			(!(pairp(alTail(alHead(prelude))) && (alTail(alTail(alHead(prelude))) == nil)))) {
+			panic("Malformed XAO macro prelude type headers")
+		} else {
+			return true
+		}
+	}()
+	outerTypes := func() any { if alTruthy(hasTypes) { return xaXaoReadPreTypes(nth(1, alHead(prelude)), nil) }; return nil }()
+	pitems := func() any { if alTruthy(hasTypes) { return alTail(prelude) }; return prelude }()
 	_chk3 := xaUmacChkNoXamPreOnly(uforms)
 	_chk3b := xaUmacChkNoXamDefs(uforms)
 	_chk3p := xaUmacChkNoXamIn(pitems, true)
 	_nchk := xaModChkNestedModimp(uforms)
 	hasm := xaModHasFormsP(uforms)
-	umforms := func() any { if alTruthy(hasm) { return xaExpandModules(uforms) }; return uforms }()
+	umforms := func() any { if alTruthy(hasm) { return xaExpandModulesWithTypes(uforms, outerTypes) }; return uforms }()
 	umchk := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(umforms) }; return umforms }()
 	ufnNames := xaXaoUnitFnNames(umchk, nil)
 	otherP := xaXaoExtractOtherPrelude(pitems, unitIdxStr, ufnNames, nil)
@@ -13749,11 +13853,9 @@ func xaXaoExpandUnit(unitForms any, preludeItems any, unitIdxStr any) any {
 		(xaUmacMentionsAny(uforms, pmset) == nil)) {
 		return uforms
 	} else {
-		umforms_2 := func() any { if alTruthy(hasm) { return xaExpandModules(uforms) }; return uforms }()
-		_pchk0 := func() any { if alTruthy(hasm) { return xaModEnforcePrivs(umforms_2) }; return nil }()
-		_clash0 := xaUmacChkFnMacroClash(umforms_2, xaUmacTopMacroNames(umforms_2, nil))
-		startId := (xaUmacMaxMgLoop([]any{otherP, umforms_2}, 0) + 1)
-		combined := xaAppendFast(otherP, alCons([]any{alSym("__xa_xao_unit_sep__")}, umforms_2))
+		_clash0 := xaUmacChkFnMacroClash(umforms, xaUmacTopMacroNames(umforms, nil))
+		startId := (xaUmacMaxMgLoop([]any{otherP, umforms}, 0) + 1)
+		combined := xaAppendFast(otherP, alCons([]any{alSym("__xa_xao_unit_sep__")}, umforms))
 		res := xaUmacRunPassH(combined, startId, 0, true, nil, xaUmacTotalFuel())
 		if (alHead(res) == nil) {
 			panic(alCat("Macro expansion error: ", alTail(res)))
@@ -18662,6 +18764,9 @@ func xaAirM4bTrampParSbIr(acc any) any {
 		movMr(5, -48, 0),
 		jmp(".Lm4b_jit_mkvec"),
 		label("rt_sb_catch"),
+		movRm(3, 5, -16),
+		movRm(14, 5, -24),
+		movRm(15, 5, -32),
 		movMr(5, -40, 0),
 		movRm(0, 5, -80),
 		cmpRi(0, 2),

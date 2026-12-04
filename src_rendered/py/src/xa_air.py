@@ -1576,11 +1576,13 @@ def xa_air_parse_simple_operand(form):
         elif (al_equal(hd, "f") and al_equal(n, 2)):
             return xa_air_parse_operand_f(nth(1, form))
         elif (al_equal(hd, "sym") and al_equal(n, 2)):
-            s = xa_air_ident_str(nth(1, form))
-            if (s is None):
-                return xa_air_err("air-parse: invalid (sym ...) operand")
+            v = nth(1, form)
+            if symbolp(v):
+                return xa_air_ok([sym("imm-sym"), symbol_to_string(v)])
+            elif stringp(v):
+                return xa_air_ok([sym("imm-sym"), string_downcase(v)])
             else:
-                return xa_air_ok([sym("imm-sym"), s])
+                return xa_air_err("air-parse: invalid (sym ...) operand")
         elif (al_equal(hd, "str") and al_equal(n, 2) and stringp(nth(1, form))):
             return xa_air_ok([sym("imm-str"), nth(1, form)])
         elif (al_equal(hd, "data") and al_equal(n, 2)):
@@ -1898,7 +1900,7 @@ def xa_air_parse_sym_arg0(a0):
     else:
         return xa_air_parse_operand(a0)
 
-# Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
+# Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
 def xa_air_guard_kind_p(k):
     return (
         stringp(k) and
@@ -1906,7 +1908,10 @@ def xa_air_guard_kind_p(k):
             al_bool((not al_equal(k, "t"))) and
             (
                 al_equal(k, "fix") or
-                (al_equal(k, "number") or (al_equal(k, "list") or al_bool((not (xa_air_kind_info(k) is None)))))
+                (
+                    al_equal(k, "nil") or
+                    (al_equal(k, "number") or (al_equal(k, "list") or al_bool((not (xa_air_kind_info(k) is None)))))
+                )
             )
         )
     )

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 448 fns, 0 structs | 175 effectful]
+# [Alien pure view (python) | 450 fns, 0 structs | 175 effectful]
 # effects: sys-exec=62, io=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1174,7 +1174,7 @@ def xac_print_help() -> int:
     print("  --target <x86-64-linux|aarch64-linux>")
     print("                            Target OS/arch (default: x86-64-linux; aarch64-linux routes via AIR AArch64)")
     print("  --bin, --out-elf <path>   Output ELF64 path (default: temp file cleaned up after run)")
-    print("  --out-s <path>            Keep GAS .s assembly at <path> (with --backend gas)")
+    print("  --out-s <path>            Keep GAS .s assembly (requires --backend gas on x86-64 without XAO caching)")
     print("  --check-contracts         Enable runtime requires/ensures contract checks")
     print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration")
     print("                            (preserves runtime type/memory safety guards and capability checks)")
@@ -4329,20 +4329,14 @@ def xac_manifest_output_alias_loop(text: str, pos: int, output: str, out_st: Any
         else:
             return xac_manifest_output_alias_loop(text, al_wrap((end + 1)), output, out_st, man_dir)
 
-# Return the effective --out-s path only when GAS assembly will actually be written there.
-def xac_gas_assembly_destination(opts: XacOpts) -> Any:
+# Check whether compilation can emit GAS assembly rather than selecting XAO or AArch64.
+def xac_gas_output_p(opts: XacOpts) -> bool:
     return (
+        al_equal(opts.get("backend"), "gas") and
         (
-            (
-                opts.get("out-s")
-                if (not (al_truthy(opts.get("auto-xao")) and al_truthy(opts.get("file"))))
-                else None
-            )
-            if (opts.get("xao-cache") is None)
-            else None
+            al_bool((not al_truthy(xac_a64_target_p(opts)))) and
+            (al_bool((opts.get("xao-cache") is None)) and al_bool((opts.get("auto-xao") is None)))
         )
-        if al_equal(opts.get("backend"), "gas")
-        else None
     )
 
 # Check whether a proposed build output aliases the compiler binary, source file, manifest, or any manifest member.
@@ -4520,7 +4514,7 @@ def xac_do_compile(opts: XacOpts, self_dir: str, t0: int) -> int:
                     lambda binary, assembly:
                         (xac_err_opts(opts, "compile", "output aliases a compiler input", 1, t0) if (al_truthy(xac_build_output_alias_p(opts, binary, compiler)) or
                             al_truthy(xac_build_output_alias_p(opts, assembly, compiler))) else (xac_err_opts(opts, "compile", "GAS assembly and ELF output paths alias", 1, t0) if al_truthy(xac_same_output_path_p(binary, assembly)) else (xac_do_compile_file(opts, file_p, compiler, self_dir, t0) if al_truthy(file_p) else xac_do_compile_with(opts, compiler, self_dir, t0))))
-                )(opts.get("bin"), xac_gas_assembly_destination(opts)))
+                )(opts.get("bin"), opts.get("out-s")))
 
 # The limits are spliced unquoted into the daemon request: digits only, positive, no bignums.
 def xac_eval_limit_ok_p(s: Any) -> bool:
@@ -5955,7 +5949,7 @@ def xac_resolve_entry_deps(opts: XacOpts, entry_path: str) -> XacTagged[Any]:
                                                                 xac_let_ok_with(e(cons(sym("err"), e)), (mods(xac_resolve_dfs_loop(init_st, {}, None, {}, 0, None, entry_dir, lib_dir)))(), (
                                                                     cons(sym("err"), "output aliases an imported source")
                                                                     if (al_truthy(xac_module_output_alias_p(opts.get("bin"), mods)) or
-                                                                        al_truthy(xac_module_output_alias_p(xac_gas_assembly_destination(opts), mods)) or
+                                                                        al_truthy(xac_module_output_alias_p(opts.get("out-s"), mods)) or
                                                                         (al_truthy(opts.get("expand-macros")) and
                                                                             al_truthy(xac_module_output_alias_p(opts.get("lean-out"), mods))))
                                                                     else cons(sym("mods"), append(mods, [cons(entry_path, src)]))
@@ -8308,38 +8302,35 @@ def xac_fmt_conflict_err(opts: XacOpts) -> Any:
         else:
             return ("--fmt cannot be combined with " + xac_flag_for_key(opts, badk))
 
-# Check whether another CLI mode or input follows --assemble so assembly can chain into it.
-def xac_has_action_after_assemble(opts: XacOpts) -> bool:
-    return (
-        al_bool((not (opts.get("compile-daemon") is None))) or
-        (
-            al_bool((not (opts.get("daemon-start") is None))) or
-            (
-                al_bool((not (opts.get("daemon-stop") is None))) or
-                (
-                    al_bool((not (opts.get("daemon-status") is None))) or
-                    (
-                        al_bool((not (opts.get("eval-fast") is None))) or
-                        (
-                            al_bool((not (opts.get("verify") is None))) or
-                            (
-                                al_bool((not (opts.get("verify-native") is None))) or
-                                (
-                                    al_bool((not (opts.get("setup-git-diff") is None))) or
-                                    (
-                                        al_bool((not (opts.get("jit-aln") is None))) or
-                                        (
-                                            al_bool((not (opts.get("lean") is None))) or
-                                            (
-                                                al_bool((not (opts.get("render") is None))) or
-                                                (
-                                                    al_bool((not (opts.get("expand-macros") is None))) or
-                                                    (
-                                                        al_bool((not (opts.get("emit-air") is None))) or
-                                                        (
-                                                            al_bool((not (opts.get("emit-air-l") is None))) or
-                                                            (al_bool((not (opts.get("file") is None))) or al_bool((not (opts.get("manifest") is None))))
-                                                        )
+# Check for tool modes that bypass AOT compilation, even if a source input is present.
+def xac_non_compile_mode_p(opts: XacOpts) -> bool:
+    return al_or(
+        opts.get("reader-self-test"),
+        lambda: al_or(
+            opts.get("verify"),
+            lambda: al_or(
+                opts.get("verify-native"),
+                lambda: al_or(
+                    opts.get("compile-daemon"),
+                    lambda: al_or(
+                        opts.get("daemon-start"),
+                        lambda: al_or(
+                            opts.get("daemon-stop"),
+                            lambda: al_or(
+                                opts.get("daemon-status"),
+                                lambda: al_or(
+                                    opts.get("eval-fast"),
+                                    lambda: al_or(
+                                        opts.get("setup-git-diff"),
+                                        lambda: al_or(
+                                            opts.get("jit-aln"),
+                                            lambda: al_or(
+                                                opts.get("lean"),
+                                                lambda: al_or(
+                                                    opts.get("expand-macros"),
+                                                    lambda: al_or(
+                                                        opts.get("emit-air"),
+                                                        lambda: al_or(opts.get("emit-air-l"), lambda: al_or(opts.get("render"), lambda: opts.get("fmt")))
                                                     )
                                                 )
                                             )
@@ -8353,6 +8344,35 @@ def xac_has_action_after_assemble(opts: XacOpts) -> bool:
             )
         )
     )
+
+# Check whether assembly can chain into another mode or an AOT compile.
+def xac_has_action_after_assemble(opts: XacOpts) -> bool:
+    return al_or(
+        xac_non_compile_mode_p(opts),
+        lambda: al_or(opts.get("file"), lambda: opts.get("manifest"))
+    )
+
+# Reject incompatible sources and assembly output before dispatch, stream reads, or other side effects.
+def xac_source_output_conflict_err(opts: XacOpts) -> Any:
+    file_p = opts.get("file")
+    man_p = opts.get("manifest")
+    out_s = opts.get("out-s")
+    auto_xao = opts.get("auto-xao")
+    if (al_truthy(file_p) and al_truthy(man_p)):
+        return "--file and --aln-manifest are mutually exclusive"
+    elif (al_truthy(opts.get("jit-aln")) and (al_truthy(file_p) or al_truthy(man_p))):
+        return "--jit-aln is mutually exclusive with --file and --aln-manifest"
+    elif (al_truthy(auto_xao) and al_truthy(man_p)):
+        return "--auto-xao cannot be combined with --aln-manifest (use --file <path>)"
+    elif (al_truthy(auto_xao) and al_truthy(out_s)):
+        return "--auto-xao cannot be combined with --out-s"
+    elif (al_truthy(out_s) and
+        (al_truthy(xac_non_compile_mode_p(opts)) or
+            (not (al_truthy(file_p) or al_truthy(man_p))) or
+            (not al_truthy(xac_gas_output_p(opts))))):
+        return "--out-s requires --backend gas on x86-64 without XAO caching (AOT compile only)"
+    else:
+        return None
 
 # Top-level mode dispatcher handling --help, --verify-native, optional chained --assemble, and build/tool modes.
 # !caps: (!io !fs !net !exec !try)
@@ -8807,44 +8827,47 @@ def xa_cli_main() -> int:
                 else xac_err(e)
             )
         ), (opts0(xac_parse_args_loop(args, xac_default_opts())))(_args(xac_validate_args(opts0.get("args")))), (
-            lambda pre_err:
+            lambda source_output_err:
                 (
-                    xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
-                    if (not (pre_err is None))
-                    else (
-                        lambda mres:
+                    lambda pre_err:
+                        (
+                            xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
+                            if (not (pre_err is None))
+                            else (
+                                lambda mres:
+                                    (
+                                        (
+                                            lambda rc:
+                                                (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
+                                        )(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0))
+                                        if (head(mres) is None)
+                                        else (
+                                            lambda rc:
+                                                (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
+                                        )(xac_dispatch(head(tail(mres)), self_dir, t0))
+                                    )
+                            )(xac_mat_keys((
+                                    ["file-arg", "aln-file-arg", "jit-aln"]
+                                    if al_truthy(opts0.get("fmt-in-place"))
+                                    else ["file", "file-arg", "aln-file-arg", "jit-aln"]
+                                ), opts0, None))
+                        )
+                )((None if al_truthy(opts0.get("help")) else (cons("cli", source_output_err) if al_truthy(source_output_err) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
+                        (opts0.get("verify") is None) and
+                        (opts0.get("verify-native") is None)) else ((
+                        lambda ce:
+                            (None if (ce is None) else cons("verify-native", ce))
+                    )(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or
+                        (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_acr_conflict_err(opts0) if (not (xac_acr_conflict_err(opts0) is None)) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
+                        lambda ce:
+                            (None if (ce is None) else cons("expand-macros", ce))
+                    )(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((
+                        lambda ce:
                             (
-                                (
-                                    lambda rc:
-                                        (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
-                                )(xac_err_opts(opts0, "cli", head(tail(mres)), 1, t0))
-                                if (head(mres) is None)
-                                else (
-                                    lambda rc:
-                                        (xac_rm_temp_dir(tail(tail(mres))), rc)[-1]
-                                )(xac_dispatch(head(tail(mres)), self_dir, t0))
+                                None
+                                if (ce is None)
+                                else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
                             )
-                    )(xac_mat_keys((
-                            ["file-arg", "aln-file-arg", "jit-aln"]
-                            if al_truthy(opts0.get("fmt-in-place"))
-                            else ["file", "file-arg", "aln-file-arg", "jit-aln"]
-                        ), opts0, None))
-                )
-        )((None if al_truthy(opts0.get("help")) else (cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") if (al_truthy(opts0.get("native")) and
-                (opts0.get("verify") is None) and
-                (opts0.get("verify-native") is None)) else ((
-                lambda ce:
-                    (None if (ce is None) else cons("verify-native", ce))
-            )(xac_verify_native_conflict_err(opts0)) if (al_truthy(opts0.get("verify-native")) or
-                (al_truthy(opts0.get("verify")) and al_truthy(opts0.get("native")))) else (xac_acr_conflict_err(opts0) if (not (xac_acr_conflict_err(opts0) is None)) else (xac_no_typecheck_conflict_err(opts0) if (not (xac_no_typecheck_conflict_err(opts0) is None)) else (cons("cli", xac_fmt_only_opt_err(opts0)) if (not (xac_fmt_only_opt_err(opts0) is None)) else ((lambda ce: (None if (ce is None) else cons("fmt", ce)))(xac_fmt_conflict_err(opts0)) if al_truthy(opts0.get("fmt")) else ((
-                lambda ce:
-                    (None if (ce is None) else cons("expand-macros", ce))
-            )(xac_expand_macros_conflict_err(opts0)) if al_truthy(opts0.get("expand-macros")) else ((
-                lambda ce:
-                    (
-                        None
-                        if (ce is None)
-                        else cons(("emit-air-l" if al_truthy(opts0.get("emit-air-l")) else "emit-air"), ce)
-                    )
-            )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None)))))))))))
+                    )(xac_emit_air_conflict_err(opts0)) if (al_truthy(opts0.get("emit-air")) or al_truthy(opts0.get("emit-air-l"))) else None)))))))))))
+        )(xac_source_output_conflict_err(opts0)))
 

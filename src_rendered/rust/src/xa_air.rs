@@ -1729,11 +1729,13 @@ pub fn xa_air_parse_simple_operand(form: Val) -> Val {
         } else if ((hd == "f") && (n == 2)) {
             xa_air_parse_operand_f(nth(1, form))
         } else if ((hd == "sym") && (n == 2)) {
-            let s = xa_air_ident_str(nth(1, form));
-            if s.is_none() {
-                xa_air_err("air-parse: invalid (sym ...) operand")
+            let v = nth(1, form);
+            if symbolp(v) {
+                xa_air_ok(vec![sym("imm-sym"), symbol_to_string(v)])
+            } else if stringp(v) {
+                xa_air_ok(vec![sym("imm-sym"), string_downcase(v)])
             } else {
-                xa_air_ok(vec![sym("imm-sym"), s])
+                xa_air_err("air-parse: invalid (sym ...) operand")
             }
         } else if ((hd == "str") && (n == 2) && stringp(nth(1, form))) {
             xa_air_ok(vec![sym("imm-str"), nth(1, form)])
@@ -2086,13 +2088,16 @@ pub fn xa_air_parse_sym_arg0(a0: Val) -> Val {
     }
 }
 
-/// Checks whether a string is a valid runtime guard kind (any header kind plus fix, number, or list).
+/// Checks whether a string is a valid runtime guard kind (header kinds plus fix, nil, number, and list).
 pub fn xa_air_guard_kind_p(k: Val) -> Val {
     (
         stringp(k) &&
         (
             (!(k == "t")) &&
-            ((k == "fix") || ((k == "number") || ((k == "list") || (!xa_air_kind_info(k).is_none()))))
+            (
+                (k == "fix") ||
+                ((k == "nil") || ((k == "number") || ((k == "list") || (!xa_air_kind_info(k).is_none()))))
+            )
         )
     )
 }

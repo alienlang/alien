@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 742 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 743 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12512,6 +12512,20 @@ func xaAirLCwPushScopedRev(rpairs any, ks any, lastP any) any {
 	}
 }
 
+// Prepend frames for reversed `or` operands, projecting each non-final result to slot 0 as lowering does.
+func xaAirLCwPushOrRev(rargs any, env any, ks any, lastP any) any {
+	if (rargs == nil) {
+		return ks
+	} else {
+		return xaAirLCwPushOrRev(
+			alTail(rargs),
+			env,
+			alCons([]any{alSym("ev"), alHead(rargs), env}, func() any { if alTruthy(lastP) { return ks }; return alCons([]any{alSym("one")}, ks) }()),
+			nil,
+		)
+	}
+}
+
 // True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
 func xaAirLCwCondHasDef(cls any, env any, fnSigs any) any {
 	if (cls == nil) {
@@ -12561,7 +12575,7 @@ func xaAirLCwPushCondRev(rcls any, env any, ctx any, ks any) any {
 					} else if alTruthy(dflt) {
 						return xaAirLCwPushSeq(body, env, ks)
 					} else if (body == nil) {
-						return alCons([]any{alSym("ev"), tst, env}, ks)
+						return alCons([]any{alSym("ev"), tst, env}, alCons([]any{alSym("one")}, ks))
 					} else {
 						return alCons([]any{alSym("ev"), tst, env}, alCons([]any{alSym("pop")}, xaAirLCwPushSeq(body, alHead(xaAirLCwRefine(tst, env, ctx)), ks)))
 					}
@@ -12910,7 +12924,11 @@ func xaAirLCwEvList(e any, env any, ks any, vs any, ctx any) any {
 			if (args == nil) {
 				return xaAirLCwRun(ks, alCons("nil", vs), ctx)
 			} else {
-				return xaAirLCwRun(xaAirLCwPushArgs(args, env, alCons([]any{alSym("join"), argc}, ks)), vs, ctx)
+				return xaAirLCwRun(
+					xaAirLCwPushOrRev(reverse(args), env, alCons([]any{alSym("join"), argc}, ks), true),
+					vs,
+					ctx,
+				)
 			}
 		} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
 			if ((argc < 2) || (!alTruthy(xaAirProperListP(alHead(args))))) {
@@ -13033,6 +13051,8 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 			return xaAirLCwRun(rem, alTail(vs), ctx)
 		} else if alEq(tag, alSym("push")) {
 			return xaAirLCwRun(rem, alCons(nth(1, fr), vs), ctx)
+		} else if alEq(tag, alSym("one")) {
+			return xaAirLCwRun(rem, alCons(xaAirLCwK1(alHead(vs)), alTail(vs)), ctx)
 		} else if alEq(tag, alSym("popn")) {
 			return xaAirLCwRun(rem, alCons(nth(2, fr), xaAirLCwDrop(vs, nth(1, fr))), ctx)
 		} else if alEq(tag, alSym("join")) {

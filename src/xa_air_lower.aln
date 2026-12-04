@@ -7364,6 +7364,14 @@
         (cons (list 'ev (car (car rpairs)) (cdr (car rpairs))) (cons (list 'pop) ks)))
       nil)))
 
+;; Prepend frames for reversed `or` operands, projecting each non-final result to slot 0 as lowering does.
+(def xa-air-l-cw-push-or-rev (rargs env ks last-p)
+  (if (null rargs)
+    ks
+    (xa-air-l-cw-push-or-rev (cdr rargs) env
+      (cons (list 'ev (car rargs) env) (if last-p ks (cons (list 'one) ks)))
+      nil)))
+
 ;; True when some `cond` clause always matches (an unshadowed `t`/`else`/`otherwise` test, or a literal test with a body).
 (def xa-air-l-cw-cond-has-def (cls env fn-sigs)
   (cond
@@ -7392,7 +7400,7 @@
             (cond
               ((and dflt (null body)) (cons (list 'push "symbol") ks))
               (dflt (xa-air-l-cw-push-seq body env ks))
-              ((null body) (cons (list 'ev tst env) ks))
+              ((null body) (cons (list 'ev tst env) (cons (list 'one) ks)))
               (t (cons (list 'ev tst env)
                    (cons (list 'pop) (xa-air-l-cw-push-seq body (car (xa-air-l-cw-refine tst env ctx)) ks)))))))))))
 
@@ -7586,7 +7594,7 @@
         ((equal hn "or")
          (if (null args)
            (xa-air-l-cw-run ks (cons "nil" vs) ctx)
-           (xa-air-l-cw-run (xa-air-l-cw-push-args args env (cons (list 'join argc) ks)) vs ctx)))
+           (xa-air-l-cw-run (xa-air-l-cw-push-or-rev (reverse args) env (cons (list 'join argc) ks) t) vs ctx)))
         ((or (equal hn "mv-let") (equal hn "bind"))
          (if (or (fx< argc 2) (not (xa-air-proper-list-p (car args))))
            (xa-air-l-cw-run ks (cons 'none vs) ctx)
@@ -7642,6 +7650,7 @@
         ((eq tag 'ev) (xa-air-l-cw-ev (nth 1 fr) (nth 2 fr) rem vs ctx))
         ((eq tag 'pop) (xa-air-l-cw-run rem (cdr vs) ctx))
         ((eq tag 'push) (xa-air-l-cw-run rem (cons (nth 1 fr) vs) ctx))
+        ((eq tag 'one) (xa-air-l-cw-run rem (cons (xa-air-l-cw-k1 (car vs)) (cdr vs)) ctx))
         ((eq tag 'popn) (xa-air-l-cw-run rem (cons (nth 2 fr) (xa-air-l-cw-drop vs (nth 1 fr))) ctx))
         ((eq tag 'join)
          (let ((pr (xa-air-l-cw-pop-join vs (nth 1 fr) 'bot)))

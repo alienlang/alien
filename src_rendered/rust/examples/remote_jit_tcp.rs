@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 13 fns, 1 structs | 7 effectful]
+// [Alien pure view (rust) | 15 fns, 1 structs | 9 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -177,10 +177,11 @@ pub fn srv_loop() -> Val {
     }
 }
 
-/// Starts authenticated TCP node 1 on port and enters the sandboxed remote-JIT server loop.
-// !caps: (!actors !net !jit !try)
-pub fn run_server(port: Port) -> Val {
+/// Starts the authenticated server, then publishes readiness before entering the sandboxed JIT loop.
+// !caps: (!actors !net !jit !try !fs)
+pub fn run_server(port: Port, ready: String) -> Val {
     node_listen(1, port);
+    write_file(ready, "ready");
     srv_loop()
 }
 
@@ -227,24 +228,44 @@ pub fn run_client(srv_port: Port, cli_port: Port) -> Vec<Val> {
     ans
 }
 
-/// Background actor that launches the separate JIT server process via sys-exec and reports its exit tuple.
+/// Launches the separate JIT server process and reports its exit tuple to the parent.
 // !caps: (!actors !exec)
-pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: Port) -> Val {
+pub fn spawn_srv(parent: Pid, comp: String, srv_lp: String, port: Port, ready: String) -> Val {
     send(
         parent,
         sys_exec(
-            vec![
-                comp,
-                "--jit-aln",
-                srv_lp,
-                "--call",
-                "run-server",
-                "--args",
-                concat("(", port.to_string(), ")")
-            ],
+            vec![comp, "--jit-aln", srv_lp, "--call", "run-server", "--args", format_sexp(vec![port, ready])],
             ""
         )
     )
+}
+
+/// Waits for the server's readiness marker, or reports early server exit or a bounded startup timeout.
+// local
+// !caps: (!actors !io !fs-ro !try)
+fn wait_srv_ready(ready: String, deadline: i64) -> Val {
+    if (!sys_lstat(ready).is_none()) {
+        true
+    } else if (sys_time_ns() >= deadline) {
+        panic!("{}", "remote JIT server did not become ready within 10 seconds");
+    } else {
+        let __xar_msg = recv_timeout(20); // recv-match
+        match __xar_msg {
+            None => {
+                wait_srv_ready(ready, deadline)
+            }
+            Some(__xar_m) => {
+                if (is_pair(__xar_m) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                    let rc = head(__xar_m);
+                    let _out = head(tail(__xar_m));
+                    let err = head(tail(tail(__xar_m)));
+                    panic!("{}", concat("remote JIT server exited before readiness (", rc.to_string(), "): ", err));
+                } else {
+                    None
+                }
+            }
+        }
+    }
 }
 
 /// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
@@ -288,18 +309,16 @@ fn random_port() -> Port {
     }
 }
 
-/// Orchestrates the 2-process remote JIT demo on random loopback ports and cleans up the private temp dir.
-// !caps: (!actors !net !fs !exec)
-pub fn demo(compiler_bin: String) -> Val {
-    let p1 = random_port();
-    let p2 = parse_port_pair(p1, random_port());
-    let td = mk_priv_dir();
+/// Runs the client only after the staged server has bound the listener.
+// local
+// !caps: (!actors !io !net !fs !exec !try)
+fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Val {
     let srv_lp = concat(td, "/srv.aln");
+    let ready = concat(td, "/ready");
     let _w = write_file(srv_lp, read_file("examples/remote_jit_tcp.aln"));
     let _l = node_listen(2, p2);
-    let me = self_();
-    let _bg = spawn(spawn_srv, vec![me, compiler_bin, srv_lp, p1]);
-    let _wait = recv_timeout(400);
+    let _bg = spawn(spawn_srv, vec![self_(), compiler_bin, srv_lp, p1, ready]);
+    let _wait = wait_srv_ready(ready, (sys_time_ns() + 10000000000));
     let res = run_client(p1, p2);
     let _srv_done = {
         let __xar_msg = recv_timeout(2000); // recv-match
@@ -319,7 +338,25 @@ pub fn demo(compiler_bin: String) -> Val {
             }
         }
     };
-    let _rm = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
     res
+}
+
+/// Orchestrates the two-process demo and removes its private staging directory on success or error.
+// !caps: (!actors !io !net !fs !exec !try)
+pub fn demo(compiler_bin: String) -> Val {
+    let p1 = random_port();
+    let p2 = parse_port_pair(p1, random_port());
+    let td = mk_priv_dir();
+    let res = xa_try(
+        (|| {
+            run_demo(compiler_bin, td, p1, p2)
+        })
+    );
+    let _rm = sys_exec(vec!["/bin/rm", "-rf", "--", td], "");
+    if al_eq(al_at(res, 0), sym("ok")) {
+        al_at(res, 1)
+    } else {
+        panic!("{}", al_at(res, 1));
+    }
 }
 

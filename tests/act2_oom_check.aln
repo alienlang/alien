@@ -29,9 +29,10 @@
 (def oom-source ()
   (cat
     "(def mk ((i i64) (n i64) (acc list)) (if (>= i n) acc (mk (+ i 1) n (cons i acc))))\n"
-    "(def hog ((p pid) (n i64)) !actors (len (mk 0 n nil)))\n"
+    "(def hog ((n i64)) !actors (recv) (len (mk 0 n nil)))\n"
     "(def main ((n i64)) (!actors !io)\n"
-    "  (let* ((b (spawn hog (list (self) n))) (_m (monitor b)) (r (recv-timeout 60000))) (list r (len (mk 0 1000 nil)))))\n"))
+    "  (let* ((b (spawn hog (list n))) (_m (monitor b)) (_s (send b 'start)) (r (recv-timeout 10000)))\n"
+    "    (list r (len (mk 0 1000 nil)))))\n"))
 
 ;; Check whether combined output matches the expected single-line survival tuple ((ok down #<pid:... error) 1000).
 (def oom-output-ok-p (out)
@@ -54,19 +55,22 @@
           (print-err (cat "FAIL: compile failed (" backend "): " (at cres 2)))
           1)
         (let* ((run-args (list bin-path "--call" "main" "--args" "(60000000)"))
+               ;; Force a real heap allocation failure before the collector reaches the costly large-heap retry range.
+               ;; QEMU's -R bounds the guest address space rather than the emulator's own virtual memory.
                (rres (if (equal backend "aarch64")
-                       (sh/exec-cmd (cons qemu (cons "-R" (cons "1073741824" run-args))) "")
-                       (sh/exec-ulimit-v 1200000 run-args "")))
+                       (sh/exec-cmd (cons qemu (cons "-R" (cons "201326592" run-args))) "")
+                       (sh/exec-ulimit-v 200000 run-args "")))
                (out (s/rstrip-nl (cat (at rres 1) (at rres 2))))
                (_p (if (fx> (len out) 0)
                      (print-first-lines (s/split-lines out) 3)
                      (print ""))))
-          (if (oom-output-ok-p out)
+          (if (and (fx= (at rres 0) 0) (oom-output-ok-p out))
             (progn
               (print (cat "act2_oom_check (" backend "): PASS"))
               0)
             (progn
-              (print (cat "FAIL: expected the monitor to get (down pid error) and the process to survive (" backend ")"))
+              (print (cat "FAIL: expected the monitor to get (down pid error) and the process to survive ("
+                          backend ", exit " (str (at rres 0)) ")"))
               1)))))))
 
 ;; Entry point parsing CLI flags and environment overrides before running the actor OOM survival check.

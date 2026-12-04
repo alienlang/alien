@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1870 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 1888 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2131,10 +2131,15 @@ function xaIsTypeExprP(expr) {
   return xaIsTypeExprLoop([cons(expr, null)], null, null, null, null, true);
 }
 
-/** Explicit-stack validator enforcing generic arities, `!T` bases, and `struct` specifiers before type normalization. */
+/** Validates a type expression, leaving a field provisional only in isolated XIF discovery. */
 function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
+  return xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, (al_bool((isstypes === null)) && al_bool((!(xaAvlGet("__xif_partial_fields", stbl) === null)))), null);
+}
+
+/** Explicit-stack validation; returns nil if a Phase-1 field refers to any unresolved external type argument. */
+function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial, pending) {
   if ((stk === null)) {
-    return true;
+    return al_bool((pending === null));
   } else {
     const expr = head(head(stk));
     const intarg = tail(head(stk));
@@ -2143,13 +2148,13 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
       if (al_truthy(intarg)) {
         throw new Error(("Type error: invalid type argument " + String(expr)));
       } else {
-        return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       }
     } else if (stringp(expr)) {
       if (al_truthy(intarg)) {
         throw new Error(("Type error: invalid type argument " + expr));
       } else {
-        return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       }
     } else if (symbolp(expr)) {
       const s = stringDowncase(String(expr));
@@ -2158,7 +2163,7 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
           throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
         } else {
           const _ub = xaTypeUniqueBase(s);
-          return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if (al_truthy(xaBuiltinTypeNameP(s))) {
         if ((al_truthy(intarg) &&
@@ -2173,19 +2178,23 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
             al_equal(s, "_")))) {
           throw new Error(("Type error: invalid type argument " + s));
         } else {
-          return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
         (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
-        return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+        return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
         if (((!(td === null)) && (nth(1n, td) > 0n))) {
           throw new Error(("Type error: Type " + (s + (" expects " + (String(nth(1n, td)) + ((al_equal(nth(1n, td), 1n) ? " type argument" : " type arguments") + ", got 0"))))));
         } else if (((td === null) && al_truthy(intarg))) {
-          throw new Error(("Type error: unknown type argument " + s));
+          if (al_truthy(partial)) {
+            return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, true);
+          } else {
+            throw new Error(("Type error: unknown type argument " + s));
+          }
         } else {
-          return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       }
     } else if ((pairp(expr) && al_truthy(xaProperListP(expr)) && symbolp(head(expr)))) {
@@ -2198,45 +2207,45 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
           throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
         } else {
           const _ub = xaTypeUniqueBase(expr);
-          return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if (((!(td === null)) && (nth(1n, td) > 0n))) {
         const want = nth(1n, td);
         if ((!(al_equal(want, got)))) {
           throw new Error(("Type error: Type " + (hs + (" expects " + (String(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + String(got)))))));
         } else {
-          return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if (al_truthy(xaBuiltinTypeCtorP(hs))) {
         if (al_equal(hs, "struct")) {
           if (((!(al_equal(got, 1n))) || (symbolp(head(args)) === null))) {
             throw new Error("Type error: invalid struct type specifier");
           } else {
-            return xaNormTypeValidateLoop(rem, stbl, isstypes, tpset, allow_alltp);
+            return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if ((al_equal(hs, "vec") || al_equal(hs, "list") || al_equal(hs, "pvec"))) {
           if ((!(al_equal(got, 1n)))) {
             throw new Error(("Type error: Type " + (hs + (" expects 1 type argument, got " + String(got)))));
           } else {
-            return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if ((al_equal(hs, "map") || al_equal(hs, "pair"))) {
           if ((!(al_equal(got, 2n)))) {
             throw new Error(("Type error: Type " + (hs + (" expects 2 type arguments, got " + String(got)))));
           } else {
-            return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if (al_equal(hs, "values")) {
           if ((got < 1n)) {
             throw new Error("Type error: Type values expects at least 1 type argument, got 0");
           } else {
-            return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+            return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else if (al_equal(hs, "fn")) {
           if (((!(al_equal(got, 2n))) || (xaProperListP(head(args)) === null))) {
             throw new Error("Type error: invalid fn type specifier");
           } else {
-            return xaNormTypeValidateLoop(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), true), rem)), stbl, isstypes, tpset, allow_alltp);
+            return xaNormTypeValidateCore(xaPushTargsTag(reverse(head(args)), true, cons(cons(nth(1n, args), true), rem)), stbl, isstypes, tpset, allow_alltp, partial, pending);
           }
         } else {
           throw new Error(("Type error: invalid type expression " + String(expr)));
@@ -2244,6 +2253,8 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
       } else if ((td === null)) {
         if (al_truthy(xaBuiltinTypeNameP(hs))) {
           throw new Error(("Type error: Type " + (hs + (" expects 0 type arguments, got " + String(got)))));
+        } else if (al_truthy(partial)) {
+          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, true);
         } else {
           throw new Error(("Type error: unknown parameterized type " + hs));
         }
@@ -2252,7 +2263,7 @@ function xaNormTypeValidateLoop(stk, stbl, isstypes, tpset, allow_alltp) {
         if ((!(al_equal(want, got)))) {
           throw new Error(("Type error: Type " + (hs + (" expects " + (String(want) + ((al_equal(want, 1n) ? " type argument, got " : " type arguments, got ") + String(got)))))));
         } else {
-          return xaNormTypeValidateLoop(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp);
+          return xaNormTypeValidateCore(xaPushTargsTag(reverse(args), true, rem), stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       }
     } else {
@@ -2269,12 +2280,12 @@ function xaNormTypeValIn(typ, stbl, isstypes, tpset, allow_alltp) {
 
 /** Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars. */
 function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
-  const _v = (
-    (!(stbl === null))
-      ? xaNormTypeValidateLoop([cons(typ, null)], stbl, isstypes, tpset, allow_alltp)
-      : true
+  const resolved = (
+    (stbl === null)
+      ? true
+      : xaNormTypeValidateLoop([cons(typ, null)], stbl, isstypes, tpset, allow_alltp)
   );
-  if ((typ === null)) {
+  if (((resolved === null) || (typ === null))) {
     return 0n;
   } else if ((al_equal(typ, 0n) || al_equal(typ, 1n))) {
     return typ;
@@ -8674,12 +8685,15 @@ function xaCheckNoInternalSymsOnly(forms) {
   return xaCheckNoInternalSymsOnlyOpts(forms, null);
 }
 
-/** Recognizes reserved `xa-std-*` stdlib and `__xa_*` internal names that sandboxed code may not redefine. */
+/** Recognizes reserved `xa-std-*`, `xa-pvec-*`, and `__xa_*` internal names that sandboxed code may not redefine. */
 function xaSbStdOrIntNameP(s) {
   const low = stringDowncase(s);
   return (
     (al_bool((al_len(low) >= 7n)) && al_equal(al_sub(low, 0n, 7n), "xa-std-")) ||
-    (al_bool((al_len(low) >= 5n)) && al_equal(al_sub(low, 0n, 5n), "__xa_"))
+    (
+      (al_bool((al_len(low) >= 8n)) && al_equal(al_sub(low, 0n, 8n), "xa-pvec-")) ||
+      (al_bool((al_len(low) >= 5n)) && al_equal(al_sub(low, 0n, 5n), "__xa_"))
+    )
   );
 }
 
@@ -9794,11 +9808,202 @@ function xaModChkTypeName(tname, mname) {
   }
 }
 
+/** Counts elements of a type-parameter list when every element is a symbol, returning -1 otherwise. */
+function xaModSymListLen(xs, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else if ((pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null)) && (!(al_eq(head(xs), true))))) {
+    return xaModSymListLen(tail(xs), (acc + 1n));
+  } else {
+    return -1n;
+  }
+}
+
+/** Non-throwing parser for a type header (`Name` or `(Name T ...)`) returning `(name . arity)` or nil. */
+function xaModTryTypeHdr(hdr) {
+  if ((symbolp(hdr) && (!(hdr === null)) && (!(al_eq(hdr, true))))) {
+    return cons(stringDowncase(String(hdr)), 0n);
+  } else if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)) && (!(al_eq(head(hdr), true))))) {
+    const n = xaModSymListLen(tail(hdr), 0n);
+    if ((n >= 0n)) {
+      return cons(stringDowncase(String(head(hdr))), n);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Non-throwing prescan of declared struct/data/type arities in a module body for cross-module import hints. */
+function xaModPrescanTypesSafe(body, acc) {
+  if ((body === null)) {
+    return acc;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
+      const hn = stringDowncase(String(head(f)));
+      if ((al_equal(hn, "struct") ||
+        al_equal(hn, "defstruct") ||
+        al_equal(hn, "data") ||
+        al_equal(hn, "type"))) {
+        const hi = xaModTryTypeHdr(nth(1n, f));
+        if ((hi === null)) {
+          return xaModPrescanTypesSafe(tail(body), acc);
+        } else {
+          return xaModPrescanTypesSafe(tail(body), xaAvlPut(head(hi), tail(hi), acc));
+        }
+      } else {
+        return xaModPrescanTypesSafe(tail(body), acc);
+      }
+    } else {
+      return xaModPrescanTypesSafe(tail(body), acc);
+    }
+  }
+}
+
+/** Collects raw exported symbol names from one `(export ...)` clause without throwing on malformed items. */
+function xaModPrescanExpSyms(syms, acc) {
+  if ((syms === null)) {
+    return acc;
+  } else if ((pairp(syms) && symbolp(head(syms)))) {
+    return xaModPrescanExpSyms(tail(syms), xaAvlPut(stringDowncase(String(head(syms))), true, acc));
+  } else if (pairp(syms)) {
+    return xaModPrescanExpSyms(tail(syms), acc);
+  } else {
+    return acc;
+  }
+}
+
+/** Walks a module body collecting all declared export names into an AVL set. */
+function xaModPrescanModExports(body, acc) {
+  if ((body === null)) {
+    return acc;
+  } else {
+    const f = head(body);
+    if ((pairp(f) && symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "export"))) {
+      return xaModPrescanModExports(tail(body), xaModPrescanExpSyms(tail(f), acc));
+    } else {
+      return xaModPrescanModExports(tail(body), acc);
+    }
+  }
+}
+
+/** Restricts a module's prescanned type arity map to the type names listed in its `(export ...)` clauses. */
+function xaModFilterExpTypes(ks, typmap, expset, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    if ((!(xaSbHasP(k, expset) === null))) {
+      return xaModFilterExpTypes(tail(ks), typmap, expset, xaAvlPut(k, tail(xaAvlGet(k, typmap)), acc));
+    } else {
+      return xaModFilterExpTypes(tail(ks), typmap, expset, acc);
+    }
+  }
+}
+
+/** Pre-indexes every module's exported type names/arities so sibling `(import ...)` forms disambiguate 1-field structs. */
+function xaModPrescanModExptyps(forms, acc) {
+  if ((forms === null)) {
+    return acc;
+  } else {
+    const f = head(forms);
+    if ((pairp(f) &&
+      symbolp(head(f)) &&
+      al_equal(stringDowncase(String(head(f))), "module") &&
+      pairp(tail(f)) &&
+      symbolp(nth(1n, f)) &&
+      al_truthy(xaProperListP(f)))) {
+      const mname = stringDowncase(String(nth(1n, f)));
+      if ((al_truthy(xaModValidNameP(mname)) && (xaAvlGet(mname, acc) === null))) {
+        const body = tail(tail(f));
+        const typs = xaModPrescanTypesSafe(body, null);
+        const exps = xaModPrescanModExports(body, null);
+        const exptyps = xaModFilterExpTypes(xaAvlKeysStk([typs], null), typs, exps, null);
+        return xaModPrescanModExptyps(tail(forms), xaAvlPut(mname, exptyps, acc));
+      } else {
+        return xaModPrescanModExptyps(tail(forms), acc);
+      }
+    } else {
+      return xaModPrescanModExptyps(tail(forms), acc);
+    }
+  }
+}
+
+/** Non-throwing option scan for `(import mod ...)` returning `(has-as has-only onlyset)` for field-type hints. */
+function xaModScanImpOpts(opts, hasas, hasonly, onlyset) {
+  if ((pairp(opts) === null)) {
+    return [hasas, hasonly, onlyset];
+  } else {
+    const kw = head(opts);
+    if ((!symbolp(kw))) {
+      return [true, null, null];
+    } else {
+      const ks = stringDowncase(String(kw));
+      if (al_equal(ks, ":as")) {
+        if (pairp(tail(opts))) {
+          return xaModScanImpOpts(tail(tail(opts)), true, hasonly, onlyset);
+        } else {
+          return [true, null, null];
+        }
+      } else if (al_equal(ks, ":only")) {
+        if ((pairp(tail(opts)) && al_truthy(xaProperListP(nth(1n, opts))))) {
+          return xaModScanImpOpts(tail(tail(opts)), hasas, true, xaModPrescanExpSyms(nth(1n, opts), onlyset));
+        } else {
+          return [true, null, null];
+        }
+      } else {
+        return [true, null, null];
+      }
+    }
+  }
+}
+
+/** Copies exported type declarations from an unqualified imported module (optionally filtered by `:only`) into `stbl`. */
+function xaModPutImpTdecls(ks, typmap, hasonly, onlyset, stbl) {
+  if ((ks === null)) {
+    return stbl;
+  } else {
+    const k = head(ks);
+    if ((al_truthy(hasonly) && (xaSbHasP(k, onlyset) === null))) {
+      return xaModPutImpTdecls(tail(ks), typmap, hasonly, onlyset, stbl);
+    } else {
+      const ar = tail(xaAvlGet(k, typmap));
+      return xaModPutImpTdecls(tail(ks), typmap, hasonly, onlyset, xaAvlPut(("__typ_decl:" + k), [true, ar, null], stbl));
+    }
+  }
+}
+
+/** Updates a module body's field-type declaration table when an unqualified `(import mod ...)` brings types in scope. */
+function xaModScanImpDecls(impform, modExptyps, decls) {
+  if ((al_truthy(xaProperListP(impform)) && pairp(tail(impform)) && symbolp(nth(1n, impform)))) {
+    const tname = stringDowncase(String(nth(1n, impform)));
+    const mhit = xaAvlGet(tname, modExptyps);
+    if ((mhit === null)) {
+      return decls;
+    } else {
+      const opts = xaModScanImpOpts(tail(tail(impform)), null, null, null);
+      const hasas = nth(0n, opts);
+      const hasonly = nth(1n, opts);
+      const onlyset = nth(2n, opts);
+      const exptyps = tail(mhit);
+      if (al_truthy(hasas)) {
+        return decls;
+      } else {
+        return xaModPutImpTdecls(xaAvlKeysStk([exptyps], null), exptyps, hasonly, onlyset, decls);
+      }
+    }
+  } else {
+    return decls;
+  }
+}
+
 /**
  * Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
  * nested modules.
  */
-function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
+function xaModScanBody(body, mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps) {
   if ((body === null)) {
     return [reverse(exps), defmap, typmap, adtset];
   } else {
@@ -9807,11 +10012,13 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
       const hn = stringDowncase(String(head(f)));
       if (al_equal(hn, "module")) {
         throw new Error("Module error: nested modules are not allowed");
+      } else if (al_equal(hn, "import")) {
+        return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset, xaModScanImpDecls(f, modExptyps, fieldDecls), modExptyps);
       } else if (al_equal(hn, "export")) {
         if ((xaProperListP(f) === null)) {
           throw new Error(("Module error: invalid export form in module " + mname));
         } else {
-          return xaModScanBody(tail(body), mname, xaModAddExportsLoop(tail(f), mname, exps), defmap, typmap, adtset);
+          return xaModScanBody(tail(body), mname, xaModAddExportsLoop(tail(f), mname, exps), defmap, typmap, adtset, fieldDecls, modExptyps);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
@@ -9826,10 +10033,10 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
             })()
             : xaModCheckNoSlashSym(hdr, (hn + " in module " + mname))
         );
-        return xaModScanBody(tail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset);
+        return xaModScanBody(tail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset, fieldDecls, modExptyps);
       } else if (al_equal(hn, "defmacro")) {
         const nm = xaModCheckNoSlashSym(nth(1n, f), (hn + " in module " + mname));
-        return xaModScanBody(tail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset);
+        return xaModScanBody(tail(body), mname, exps, xaAvlPut(nm, true, defmap), typmap, adtset, fieldDecls, modExptyps);
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         if ((pairp(tail(f)) === null)) {
           throw new Error(("Module error: invalid struct in module " + mname));
@@ -9844,11 +10051,11 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const _bchk = xaModChkTypeName(sname, mname);
           const mp = xaSplitModPrefix(sname);
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
-          const stbl = xaModPutTdecls(xaAvlKeysStk([typmap], null), typmap, null);
+          const stbl = xaModPutTdecls(xaAvlKeysStk([typmap], null), typmap, fieldDecls);
           const fields = xaMacStructFieldsInWith(f, stbl, tpset);
           const d0 = xaAvlPut(sname, true, xaAvlPut(("make-" + sname), true, xaAvlPut((sname + "-p"), true, defmap)));
           const d1 = xaModAddStructDefs(sname, fields, d0);
-          return xaModScanBody(tail(body), mname, exps, d1, xaAvlPut(sname, nth(1n, hinfo), typmap), adtset);
+          return xaModScanBody(tail(body), mname, exps, d1, xaAvlPut(sname, nth(1n, hinfo), typmap), adtset, fieldDecls, modExptyps);
         }
       } else if (al_equal(hn, "data")) {
         if ((pairp(tail(f)) === null)) {
@@ -9864,7 +10071,7 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
           const _bchk = xaModChkTypeName(tname, mname);
           const d0 = xaAvlPut(tname, true, xaAvlPut((tname + "-p"), true, defmap));
           const res = xaModAddDataVars(tname, tail(tail(f)), d0, adtset, mname);
-          return xaModScanBody(tail(body), mname, exps, head(res), xaAvlPut(tname, nth(1n, hinfo), typmap), tail(res));
+          return xaModScanBody(tail(body), mname, exps, head(res), xaAvlPut(tname, nth(1n, hinfo), typmap), tail(res), fieldDecls, modExptyps);
         }
       } else if (al_equal(hn, "type")) {
         if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
@@ -9878,13 +10085,13 @@ function xaModScanBody(body, mname, exps, defmap, typmap, adtset) {
               : true
           );
           const _bchk = xaModChkTypeName(tname, mname);
-          return xaModScanBody(tail(body), mname, exps, xaAvlPut(tname, true, defmap), xaAvlPut(tname, nth(1n, hinfo), typmap), adtset);
+          return xaModScanBody(tail(body), mname, exps, xaAvlPut(tname, true, defmap), xaAvlPut(tname, nth(1n, hinfo), typmap), adtset, fieldDecls, modExptyps);
         }
       } else {
-        return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset);
+        return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps);
       }
     } else {
-      return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset);
+      return xaModScanBody(tail(body), mname, exps, defmap, typmap, adtset, fieldDecls, modExptyps);
     }
   }
 }
@@ -9922,7 +10129,7 @@ function xaModMacroNames(body, acc) {
 }
 
 /** Pass 1 of module expansion: registers all module interfaces (exports/defs/types/ADTs/macros) and top-level symbols. */
-function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
+function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt, globalDecls, modExptyps) {
   if ((forms === null)) {
     return [modmap, topdefs, toptypes, topadt];
   } else {
@@ -9940,14 +10147,14 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
             throw new Error(("Module error: duplicate module " + mname));
           } else {
             const pretyps = xaModPrescanTypes(tail(tail(f)), null);
-            const sc = xaModScanBody(tail(tail(f)), mname, null, null, pretyps, null);
+            const sc = xaModScanBody(tail(tail(f)), mname, null, null, pretyps, null, globalDecls, modExptyps);
             const exps = nth(0n, sc);
             const defmap = nth(1n, sc);
             const typmap = nth(2n, sc);
             const adtset = nth(3n, sc);
             const expmap = xaModVerifyExports(exps, defmap, mname, null);
             const mrec = [expmap, defmap, typmap, adtset, xaModMacroNames(tail(tail(f)), null)];
-            return xaModCollectLoop(tail(forms), xaAvlPut(mname, mrec, modmap), topdefs, toptypes, topadt);
+            return xaModCollectLoop(tail(forms), xaAvlPut(mname, mrec, modmap), topdefs, toptypes, topadt, globalDecls, modExptyps);
           }
         }
       } else if ((al_equal(hn, "def") ||
@@ -9963,10 +10170,10 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
             })()
             : xaModCheckNoSlashSym(hdr, hn)
         );
-        return xaModCollectLoop(tail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt);
+        return xaModCollectLoop(tail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt, globalDecls, modExptyps);
       } else if (al_equal(hn, "defmacro")) {
         const nm = xaModCheckNoSlashSym(nth(1n, f), hn);
-        return xaModCollectLoop(tail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt);
+        return xaModCollectLoop(tail(forms), modmap, xaAvlPut(nm, true, topdefs), toptypes, topadt, globalDecls, modExptyps);
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
         const sname = nth(0n, hinfo);
@@ -9975,7 +10182,7 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
             ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + sname)); })()
             : true
         );
-        return xaModCollectLoop(tail(forms), modmap, topdefs, xaAvlPut(sname, nth(1n, hinfo), toptypes), topadt);
+        return xaModCollectLoop(tail(forms), modmap, topdefs, xaAvlPut(sname, nth(1n, hinfo), toptypes), topadt, globalDecls, modExptyps);
       } else if (al_equal(hn, "data")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
         const tname = nth(0n, hinfo);
@@ -9985,7 +10192,7 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
             : true
         );
         const res = xaModAddDataVars(tname, tail(tail(f)), topdefs, topadt, "");
-        return xaModCollectLoop(tail(forms), modmap, head(res), xaAvlPut(tname, nth(1n, hinfo), toptypes), tail(res));
+        return xaModCollectLoop(tail(forms), modmap, head(res), xaAvlPut(tname, nth(1n, hinfo), toptypes), tail(res), globalDecls, modExptyps);
       } else if (al_equal(hn, "type")) {
         if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
           throw new Error("Type error: expected (type Name Target)");
@@ -9997,13 +10204,13 @@ function xaModCollectLoop(forms, modmap, topdefs, toptypes, topadt) {
               ? (() => { throw new Error(("Module error: identifier cannot contain '/': " + tname)); })()
               : true
           );
-          return xaModCollectLoop(tail(forms), modmap, topdefs, xaAvlPut(tname, nth(1n, hinfo), toptypes), topadt);
+          return xaModCollectLoop(tail(forms), modmap, topdefs, xaAvlPut(tname, nth(1n, hinfo), toptypes), topadt, globalDecls, modExptyps);
         }
       } else {
-        return xaModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+        return xaModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt, globalDecls, modExptyps);
       }
     } else {
-      return xaModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt);
+      return xaModCollectLoop(tail(forms), modmap, topdefs, toptypes, topadt, globalDecls, modExptyps);
     }
   }
 }
@@ -10063,25 +10270,25 @@ function xaModParseImpOpts(opts, tname, expmap, alias, onlyset, hasonly) {
 }
 
 /**
- * Binds unqualified imported names, rejecting conflicts with module-local definitions, top-level definitions (the
- * import would otherwise silently replace every reference to the user's own definition), imported macros, or
+ * Binds unqualified imported names, rejecting conflicts with module-local or top-level definitions (deferred in
+ * isolated Phase-1 XIF discovery where an unknown sibling type may still be provisional), imported macros, or
  * other imports.
  */
-function xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, macset) {
+function xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, macset, partial) {
   if ((keys === null)) {
     return unqual;
   } else {
     const k = head(keys);
-    if (((!(curmod === null)) && (!(xaSbHasP(k, localdefs) === null)))) {
+    if (((partial === null) && (!(curmod === null)) && (!(xaSbHasP(k, localdefs) === null)))) {
       throw new Error(("Module error: ambiguous import of " + (k + (" conflicts with local definition in " + curmod))));
     } else {
-      const _mclash = (((!(curmod === null)) || (xaSbHasP(k, localdefs) === null)) ? true : ((!(xaSbHasP(k, macset) === null)) ? (() => { throw new Error(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k)))))); })() : (() => { throw new Error(("Module error: top-level definition of " + (k + (" conflicts with imported " + (tname + ("/" + k)))))); })()));
+      const _mclash = (((!(partial === null)) || (!(curmod === null)) || (xaSbHasP(k, localdefs) === null)) ? true : ((!(xaSbHasP(k, macset) === null)) ? (() => { throw new Error(("Module error: local definition of " + (k + (" conflicts with imported macro " + (tname + ("/" + k)))))); })() : (() => { throw new Error(("Module error: top-level definition of " + (k + (" conflicts with imported " + (tname + ("/" + k)))))); })()));
       const prev = xaAvlGet(k, unqual);
       const nq = (tname + ("/" + k));
       if (((!(prev === null)) && (!(al_equal(tail(tail(prev)), nq))))) {
         throw new Error(("Module error: ambiguous unqualified import of " + (k + (" from " + (head(tail(prev)) + (" and " + tname))))));
       } else {
-        return xaModBindUnqualKeys(tail(keys), tname, curmod, localdefs, xaAvlPut(k, cons(tname, nq), unqual), macset);
+        return xaModBindUnqualKeys(tail(keys), tname, curmod, localdefs, xaAvlPut(k, cons(tname, nq), unqual), macset, partial);
       }
     }
   }
@@ -10091,7 +10298,7 @@ function xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, macset) {
  * Processes one `(import mod [:as alias] [:only ...])` form, validating module existence and updating
  * alias/unqualified maps.
  */
-function xaModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap) {
+function xaModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap, partial) {
   if (((xaProperListP(impform) === null) ||
     (pairp(tail(impform)) === null) ||
     (symbolp(nth(1n, impform)) === null))) {
@@ -10123,7 +10330,7 @@ function xaModProcessImport(impform, curmod, localdefs, unqual, aliases, modmap)
           const naliases = xaAvlPut(apfx, [tname, qallowed, expmap], aliases);
           if ((alias === null)) {
             const keys = xaAvlKeysStk([allowed], null);
-            const nunqual = xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, nth(4n, mrec));
+            const nunqual = xaModBindUnqualKeys(keys, tname, curmod, localdefs, unqual, nth(4n, mrec), partial);
             return cons(nunqual, naliases);
           } else {
             return cons(unqual, naliases);
@@ -12674,13 +12881,13 @@ function xaModRwDefmacroForm(f, env) {
  * Explicit-stack Pass 2 of module expansion: flattens `module` bodies, processes `import`s, emits helper
  * copies, and qualifies forms.
  */
-function xaModRwTopList(forms, env, stk, acc) {
+function xaModRwTopList(globalDecls, partial, forms, env, stk, acc) {
   if ((forms === null)) {
     if ((stk === null)) {
       return reverse(acc);
     } else {
       const top = head(stk);
-      return xaModRwTopList(tail(top), head(top), tail(stk), acc);
+      return xaModRwTopList(globalDecls, partial, tail(top), head(top), tail(stk), acc);
     }
   } else {
     const f = head(forms);
@@ -12704,9 +12911,9 @@ function xaModRwTopList(forms, env, stk, acc) {
           head(mfl),
           ((head(mfl) === null) ? null : xaMflCopyset(tail(tail(f)), head(mfl), null))
         ];
-        return xaModRwTopList(tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
+        return xaModRwTopList(globalDecls, partial, tail(tail(f)), menv, cons(cons(env, tail(forms)), stk), acc);
       } else if (al_equal(hn, "import")) {
-        const res = xaModProcessImport(f, curmod, nth(1n, env), nth(4n, env), nth(5n, env), nth(6n, env));
+        const res = xaModProcessImport(f, curmod, nth(1n, env), nth(4n, env), nth(5n, env), nth(6n, env), partial);
         const nenv = [
           curmod,
           nth(1n, env),
@@ -12720,40 +12927,40 @@ function xaModRwTopList(forms, env, stk, acc) {
           nth(9n, env),
           nth(10n, env)
         ];
-        return xaModRwTopList(tail(forms), nenv, stk, acc);
+        return xaModRwTopList(globalDecls, partial, tail(forms), nenv, stk, acc);
       } else if (al_equal(hn, "export")) {
         if ((curmod === null)) {
-          return xaModRwTopList(tail(forms), env, stk, cons(f, acc));
+          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(f, acc));
         } else {
-          return xaModRwTopList(tail(forms), env, stk, acc);
+          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, acc);
         }
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
         al_equal(hn, "defun-local"))) {
         const cp = xaModRwDefCopy(f, env);
-        return xaModRwTopList(tail(forms), env, stk, (
+        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, (
           (cp === null)
             ? cons(xaModRwDefForm(f, env), acc)
             : cons(cp, cons(xaModRwDefForm(f, env), acc))
         ));
       } else if (al_equal(hn, "defmacro")) {
-        return xaModRwTopList(tail(forms), env, stk, cons(xaModRwDefmacroForm(f, env), acc));
+        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(xaModRwDefmacroForm(f, env), acc));
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
         const alltypmap = xaModAllTypesEnv(env);
-        const alltyps = xaModPutTdecls(xaAvlKeysStk([alltypmap], null), alltypmap, xaAvlPut("__all_tparams", tpset, null));
+        const alltyps = xaModPutTdecls(xaAvlKeysStk([alltypmap], null), alltypmap, xaAvlPut("__all_tparams", tpset, globalDecls));
         const fields = xaMacStructFieldsInWith(f, alltyps, tpset);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
         const nfs = xaModRwStructFields(fields, tpset, env, null);
-        return xaModRwTopList(tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
+        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(cons(head(f), cons(nhdr, nfs)), acc));
       } else if (al_equal(hn, "data")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
         const tpset = xaStrListToAvl(nth(2n, hinfo), null);
         const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
         const nvs = xaModRwDataVars(tail(tail(f)), curmod, tpset, env, null);
-        return xaModRwTopList(tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
+        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(cons(sym("data"), cons(nhdr, nvs)), acc));
       } else if (al_equal(hn, "type")) {
         if (((xaProperListP(f) === null) || (!(al_equal(xaListLen(f), 3n))))) {
           throw new Error("Type error: expected (type Name Target)");
@@ -12762,17 +12969,17 @@ function xaModRwTopList(forms, env, stk, acc) {
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
           const nhdr = xaModRwTopHdr(nth(1n, f), curmod);
           const ntgt = xaModRwType(nth(2n, f), tpset, env);
-          return xaModRwTopList(tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc));
+          return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons([sym("type"), nhdr, ntgt], acc));
         }
       } else {
         const nf = xaModRwExpr(f, null, env);
         const outf = ((curmod === null) ? nf : [sym("__xa_mod_top"), curmod, nf]);
-        return xaModRwTopList(tail(forms), env, stk, cons(outf, acc));
+        return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
       }
     } else {
       const nf = xaModRwExpr(f, null, env);
       const outf = ((curmod === null) ? nf : [sym("__xa_mod_top"), curmod, nf]);
-      return xaModRwTopList(tail(forms), env, stk, cons(outf, acc));
+      return xaModRwTopList(globalDecls, partial, tail(forms), env, stk, cons(outf, acc));
     }
   }
 }
@@ -12887,7 +13094,7 @@ function xaModPutExpKeys(tname, gkeys, acc) {
  * Tallies every legitimate module-qualified function, macro, struct, and ADT emitted by `xa-expand-modules`
  * to block forged `/` defs.
  */
-function xaModBuildAuthcounts(forms, acc) {
+function xaModBuildAuthcounts(stbl, forms, acc) {
   if ((forms === null)) {
     return acc;
   } else {
@@ -12901,30 +13108,30 @@ function xaModBuildAuthcounts(forms, acc) {
         (!(xaDefHdrName(nth(1n, f)) === null)))) {
         const low = stringDowncase(String(xaDefHdrName(nth(1n, f))));
         if ((stringFind(low, "/", 0n) >= 0n)) {
-          return xaModBuildAuthcounts(tail(forms), xaModAcInc(("fn:" + low), acc));
+          return xaModBuildAuthcounts(stbl, tail(forms), xaModAcInc(("fn:" + low), acc));
         } else {
-          return xaModBuildAuthcounts(tail(forms), acc);
+          return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else if ((al_equal(hn, "defmacro") && symbolp(nth(1n, f)))) {
         const low = stringDowncase(String(nth(1n, f)));
         if ((stringFind(low, "/", 0n) >= 0n)) {
-          return xaModBuildAuthcounts(tail(forms), xaModAcInc(("mac:" + low), acc));
+          return xaModBuildAuthcounts(stbl, tail(forms), xaModAcInc(("mac:" + low), acc));
         } else {
-          return xaModBuildAuthcounts(tail(forms), acc);
+          return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Struct error");
         const sname = nth(0n, hinfo);
         if ((stringFind(sname, "/", 0n) >= 0n)) {
           const tpset = xaStrListToAvl(nth(2n, hinfo), null);
-          const fields = xaMacStructFieldsInWith(f, null, tpset);
+          const fields = xaMacStructFieldsInWith(f, stbl, tpset);
           const gkeys = xaModStructGenKeys(sname, fields);
           const __th_1 = acc;
           const __th_2 = xaModAcInc(("typ:" + sname), __th_1);
           const __th_3 = xaModPutExpKeys(sname, gkeys, __th_2);
-          return xaModBuildAuthcounts(tail(forms), __th_3);
+          return xaModBuildAuthcounts(stbl, tail(forms), __th_3);
         } else {
-          return xaModBuildAuthcounts(tail(forms), acc);
+          return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else if (al_equal(hn, "data")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Data error");
@@ -12934,23 +13141,23 @@ function xaModBuildAuthcounts(forms, acc) {
           const __th_1 = acc;
           const __th_2 = xaModAcInc(("typ:" + tname), __th_1);
           const __th_3 = xaModPutExpKeys(tname, gkeys, __th_2);
-          return xaModBuildAuthcounts(tail(forms), __th_3);
+          return xaModBuildAuthcounts(stbl, tail(forms), __th_3);
         } else {
-          return xaModBuildAuthcounts(tail(forms), acc);
+          return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else if (al_equal(hn, "type")) {
         const hinfo = xaParseTypeHdr(nth(1n, f), "Type error");
         const tname = nth(0n, hinfo);
         if ((stringFind(tname, "/", 0n) >= 0n)) {
-          return xaModBuildAuthcounts(tail(forms), xaModAcInc(("typ:" + tname), acc));
+          return xaModBuildAuthcounts(stbl, tail(forms), xaModAcInc(("typ:" + tname), acc));
         } else {
-          return xaModBuildAuthcounts(tail(forms), acc);
+          return xaModBuildAuthcounts(stbl, tail(forms), acc);
         }
       } else {
-        return xaModBuildAuthcounts(tail(forms), acc);
+        return xaModBuildAuthcounts(stbl, tail(forms), acc);
       }
     } else {
-      return xaModBuildAuthcounts(tail(forms), acc);
+      return xaModBuildAuthcounts(stbl, tail(forms), acc);
     }
   }
 }
@@ -13079,22 +13286,61 @@ function xaModTopDeclDefs(forms, modmap, stbl, defs) {
   }
 }
 
-/** Main module-system expander: collects interfaces, qualifies module/import forms, and prepends `__xa_mod_priv_meta`. */
-function xaExpandModules(forms) {
-  const col = xaModCollectLoop(forms, null, null, null, null);
+/** Collects XIF type names for field parsing without treating them as local module members. */
+function xaModIfmTypes(ifm, acc) {
+  if ((ifm === null)) {
+    return acc;
+  } else {
+    const m = head(ifm);
+    const hn = head(m);
+    const nm = stringDowncase(nth(1n, m));
+    const arity = (al_equal(hn, sym("__xa_type_meta")) ? nth(2n, m) : ((pairp(tail(tail(tail(tail(m))))) && numberp(nth(4n, m))) ? nth(4n, m) : 0n));
+    return xaModIfmTypes(tail(ifm), xaAvlPut(nm, arity, acc));
+  }
+}
+
+/** Module-system expander with optional sibling type metadata and Phase-1 XIF partial-discovery flag. */
+function xaExpandModulesIfOpt(forms, ifm, partial) {
+  return xaExpandModulesWithTypesOpt(forms, xaModIfmTypes(ifm, null), partial);
+}
+
+/** Module-system expander with optional sibling type metadata for XAO builds. */
+function xaExpandModulesIf(forms, ifm) {
+  return xaExpandModulesIfOpt(forms, ifm, null);
+}
+
+/**
+ * Flatten modules with outer and imported types available for field syntax; `partial` defers local/import
+ * collisions only during isolated Phase-1 XIF discovery before sibling types arrive.
+ */
+function xaExpandModulesWithTypesOpt(forms, outerTypes, partial) {
+  const globalTypes = xaModPrescanTypes(forms, outerTypes);
+  const globalDecls = xaModPutTdecls(xaAvlKeysStk([globalTypes], null), globalTypes, null);
+  const modExptyps = xaModPrescanModExptyps(forms, null);
+  const col = xaModCollectLoop(forms, null, null, null, null, globalDecls, modExptyps);
   const modmap = nth(0n, col);
   const toptypes = nth(2n, col);
   const topadt = nth(3n, col);
-  const topdefs = xaModTopDeclDefs(forms, modmap, xaModPutTdecls(xaAvlKeysStk([toptypes], null), toptypes, null), nth(1n, col));
+  const topdefs = xaModTopDeclDefs(forms, modmap, globalDecls, nth(1n, col));
   const env0 = [null, topdefs, toptypes, topadt, null, null, modmap];
-  const rws = xaModRwTopList(forms, env0, null, null);
+  const rws = xaModRwTopList(globalDecls, partial, forms, env0, null, null);
   if ((modmap === null)) {
     return rws;
   } else {
     const privmap = xaModBuildPrivmapLoop(xaAvlKeysStk([modmap], null), modmap, null);
-    const authcounts = xaModBuildAuthcounts(rws, null);
+    const authcounts = xaModBuildAuthcounts(globalDecls, rws, null);
     return cons([sym("__xa_mod_priv_meta"), privmap, authcounts], rws);
   }
+}
+
+/** Flatten modules with the outer type namespace available for field syntax, not member qualification. */
+function xaExpandModulesWithTypes(forms, outerTypes) {
+  return xaExpandModulesWithTypesOpt(forms, outerTypes, null);
+}
+
+/** Standalone module expansion has no sibling XIF metadata. */
+function xaExpandModules(forms) {
+  return xaExpandModulesIf(forms, null);
 }
 
 /** Pushes parameter refinement predicates onto a worklist for nested-module or privacy validation. */
@@ -14808,6 +15054,62 @@ function xaPrepStdForms(expanded) {
   return cons([sym("__xa_std_begin")], xaAppendFast(std0, [[sym("__xa_std_end")]]));
 }
 
+/** Cheap pre-filter for `xa-prep-check-reserved-std`: does any expanded top-level def name start with `xa-`? */
+function xaPrepHasXaDefP(forms) {
+  if ((forms === null)) {
+    return null;
+  } else {
+    const f0 = head(forms);
+    const f = (
+      (pairp(f0) && al_equal(head(f0), sym("__xa_mod_top")) && pairp(tail(tail(f0))))
+        ? nth(2n, f0)
+        : f0
+    );
+    const nm = (
+      (pairp(f) &&
+        symbolp(head(f)) &&
+        pairp(tail(f)) &&
+        al_truthy(xaPrepDefHeadP(stringDowncase(String(head(f))))))
+        ? xaDefHdrName(nth(1n, f))
+        : null
+    );
+    const ns = ((nm === null) ? "" : stringDowncase(String(nm)));
+    if (((al_len(ns) >= 3n) && al_equal(al_sub(ns, 0n, 3n), "xa-"))) {
+      return true;
+    } else {
+      return xaPrepHasXaDefP(tail(forms));
+    }
+  }
+}
+
+/**
+ * Enforces the same private-stdlib and partial-`xa-std-*` reservation as `xa-prep-embed-std` even when
+ * `embed` is nil (e.g. `air-m4b` / JIT fast paths that skip stdlib prepending).
+ */
+function xaPrepCheckReservedStd(expanded) {
+  if ((xaPrepHasXaDefP(expanded) === null)) {
+    return expanded;
+  } else {
+    const defs = xaPrepUserStdDefs(expanded, null);
+    const std = xaStdEmbeddedForms();
+    if ((defs === null)) {
+      const pdef = xaPrepFirstPrivateDef(expanded, xaPrepStdPrivateNames(std, null));
+      if ((pdef === null)) {
+        return expanded;
+      } else {
+        throw new Error(("Reserved internal name: " + (pdef + " (private embedded stdlib helpers such as xa-pvec-* cannot be redefined)")));
+      }
+    } else {
+      const miss = xaPrepStdMissing(std, defs);
+      if ((miss === null)) {
+        return expanded;
+      } else {
+        throw new Error(("Reserved internal name: " + (xaPrepFirstStdDef(expanded) + (" (xa-std-* names belong to the embedded stdlib; a program may only define them when it defines the complete stdlib, missing " + (miss + ")")))));
+      }
+    }
+  }
+}
+
 /**
  * Prepends the embedded stdlib to expanded user forms (rejecting user redefinitions of its private helpers), or
  * validates a complete self-hosted stdlib when user defines `xa-std-*`.
@@ -15814,7 +16116,7 @@ function xaPrepFormsOpts(forms0, embed, allowStash) {
   if (al_truthy(embed)) {
     return xaPrepEmbedStd(expanded);
   } else {
-    return expanded;
+    return xaPrepCheckReservedStd(expanded);
   }
 }
 
@@ -16254,7 +16556,7 @@ function xaScanPreMetas(forms, mod) {
 function xaScanTopLoopIf(forms, mod, ifm) {
   const _pchk = xaCheckPureSyntax(forms);
   const _nchk = xaModChkNestedModimp(forms);
-  const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModules(forms) : forms);
+  const mforms = (al_truthy(xaModHasFormsP(forms)) ? xaExpandModulesIf(forms, ifm) : forms);
   const xforms = xaExpandMacrosSeeded(mforms, ifm);
   return xaScanTopRaw(xforms, xaScanPreMetas(xforms, mod));
 }
