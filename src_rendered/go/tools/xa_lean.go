@@ -6881,11 +6881,9 @@ func xalAvalPatConds(pat any, sv any, vmap any, smap any, acc any) any {
 			if (!(xalProperListLen(args) == k)) {
 				return alCons("false", acc)
 			} else {
-				tag := alCat("__struct_", alStr(hd))
-				c0 := alCat("aTruth (aVecP ", sv, ")")
-				c1 := alCat("decide (aVecLen ", sv, " = AVal.int ", alStr(alWrap((k + 1))), ")")
-				c2 := alCat("decide (aVecRef ", sv, " (AVal.int 0) = AVal.sym ", xalLeanStr(tag), ")")
-				return xalAvalPatVecConds(args, sv, 1, vmap, smap, alCons(c2, alCons(c1, alCons(c0, acc))))
+				gpred := xalStructGuardPred(hd, sr)
+				c0 := alCat("(", gpred, " ", sv, ")")
+				return xalAvalPatVecConds(args, sv, 1, vmap, smap, alCons(c0, acc))
 			}
 		} else {
 			return alCons("false", acc)
@@ -9075,7 +9073,15 @@ func xalEmitStruct(srec any, smap any, dmap any) any {
 	mkDef := func() any { if (alLen(mkPstr) == 0) { return alCat("@[simp] def ", mkLname, " : AVal := ", mkBody, "\n") }; return alCat("@[simp] def ", mkLname, " ", mkPstr, " : AVal := ", mkBody, "\n") }()
 	wilds := xalStructWilds(nf, nil)
 	patElems := alCons(alCat("AVal.sym ", xalLeanStr(tag)), wilds)
-	pDef := alCat("@[simp] def ", pLname, " : AVal -> AVal\n", "  | AVal.vec [", xalJoin(patElems, ", "), "] => aTrue\n", "  | AVal.rawStruct _ ", xalLeanStr(tag), " [", xalJoin(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n")
+	pDef := func() any {
+		if alTruthy(isRawI64) {
+			return alCat("@[simp] def ", pLname, " : AVal -> AVal\n", "  | AVal.rawStruct 0 ", xalLeanStr(tag), " [", xalJoin(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n")
+		} else if alTruthy(isRawF64) {
+			return alCat("@[simp] def ", pLname, " : AVal -> AVal\n", "  | AVal.rawStruct 1 ", xalLeanStr(tag), " [", xalJoin(wilds, ", "), "] => aTrue\n", "  | _ => AVal.nil\n")
+		} else {
+			return alCat("@[simp] def ", pLname, " : AVal -> AVal\n", "  | AVal.vec [", xalJoin(patElems, ", "), "] => aTrue\n", "  | _ => AVal.nil\n")
+		}
+	}()
 	gpred := xalStructGuardPred(sn, srec)
 	fdefs := xalStructAccFns(sn, gpred, fields, ftypes, allowBig, tenvS, 1, nil)
 	return alCat(sdef, mkDef, pDef, fdefs, "\n")
@@ -23533,6 +23539,8 @@ func xalStT7KernelNegs() any {
 		"(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-ret-raw-tup () (equal ((lambda (x) -> (tuple sym i64 i64) x) (make-rpt 1 2)) (make-rpt 1 2)) t)",
 		"(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-raw-param () (equal ((lambda ((p RPt)) 0) (vec '__struct_rpt 1 2)) 0) t)",
 		"(struct RPt (x i64) (y i64)) (law bogus-fm2-lam-raw-ret () (equal ((lambda (x) -> RPt x) (vec '__struct_rpt 1 2)) (vec '__struct_rpt 1 2)) t)",
+		"(struct RPt (x i64) (y i64)) (law bogus-r12-raw-pred () (rpt-p (vec '__struct_rpt 1 2)) t)",
+		"(struct RPt (x i64) (y i64)) (law bogus-r12-raw-match () (equal (match (vec '__struct_rpt 1 2) ((RPt x y) (+ x y)) (_ -1)) 3) t)",
 	}
 }
 
@@ -23585,7 +23593,7 @@ func xalStPrepT7Types(leanBin any, tmpDir any, usePre any) any {
 			return []any{alSym("done"), nil, alCat("T7 positive suite failed to extract: ", leanCode)}
 		} else {
 			p := alCat(tmpDir, "/t7_parity.lean")
-			full := alCat(leanCode, "\ntheorem st_t7_eval :\n", "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n", "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n", "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n", "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n", "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n", "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n", "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n", "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n", "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n", "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n", "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n", "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n", "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n", "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n", "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n", "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n", "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n", "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n", "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n", "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n", "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n", "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n", "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by decide\n", "theorem st_t7_raw_eq :\n", "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> decide +kernel\n", "#print axioms st_t7_eval\n", "#print axioms st_t7_raw_eq\n")
+			full := alCat(leanCode, "\ntheorem st_t7_eval :\n", "    T7ParityTest.opt_or .nil (.int 9) = .int 9 ∧\n", "    T7ParityTest.opt_or (.int 5) (.int 9) = .int 5 ∧\n", "    T7ParityTest.opt_collapse (.int 3) .nil = .pair (.int 3) .nil ∧\n", "    T7ParityTest.opt_collapse .nil (.int 4) = .pair (.int 4) .nil ∧\n", "    T7ParityTest.tup_first (T7ParityTest.mk_tup (.int 7) (.str \"hi\")) = .int 7 ∧\n", "    T7ParityTest.tup_singleton (.int 11) = .vec [.int 11] ∧\n", "    T7ParityTest.bump_e (.int 41) = .int 42 ∧\n", "    T7ParityTest.lam_apply (.int 3) (.int 4) = .int 7 ∧\n", "    T7ParityTest.lam_untyped_ret (.int 5) (.int 6) = .int 11 ∧\n", "    T7ParityTest.use_bind (.int 10) (.int 20) = .int 30 ∧\n", "    T7ParityTest.use_mvlet_mixed (.int 12) (.int 30) = .int 42 ∧\n", "    T7ParityTest.use_mod_call (.int 8) = .vec [.int 8, .str \"ok\"] ∧\n", "    T7ParityTest.c2_tup_len (.vec [.str \"not-an-int\", .int 99]) = .int 0 ∧\n", "    T7ParityTest.c3_bind_noguard (.str \"bad\") = .int 42 ∧\n", "    T7ParityTest.c4_opt_ret .nil = .nil ∧\n", "    T7ParityTest.c4_opt_ret (.int 7) = .int 7 ∧\n", "    T7ParityTest.make_rawpt (.int 1) (.int 2) = .rawStruct 0 \"__struct_rawpt\" [.int 1, .int 2] ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 1 ∧\n", "    T7ParityTest.raw_pt_get (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.int 9)) = .int 9 ∧\n", "    T7ParityTest.raw_pt_vec (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.raw_tup3 (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .int 0 ∧\n", "    T7ParityTest.raw_tup3 (T7ParityTest.aVecSet (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) (.str \"bad\")) = .int 0 ∧\n", "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.rawpt_p (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.rawpt_p (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = .nil ∧\n", "    T7ParityTest.aVecLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLen (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aLength (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .int 3 ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 0) = .sym \"__struct_rawpt\" ∧\n", "    T7ParityTest.aVecRef (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int (-1)) = .int 2 ∧\n", "    T7ParityTest.aAt (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 1) = .int 1 ∧\n", "    T7ParityTest.aVecGetOr (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.int 5) (.int 99) = .int 99 ∧\n", "    T7ParityTest.make_optwrap .nil (.vec [.int 1, .str \"a\"]) = .vec [.sym \"__struct_optwrap\", .nil, .vec [.int 1, .str \"a\"]] := by decide\n", "theorem st_t7_raw_eq :\n", "    T7ParityTest.aEqual (T7ParityTest.make_rawpt (.int 1) (.int 2)) (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aEqual (.vec [.sym \"__struct_rawpt\", .int 1, .int 2]) (T7ParityTest.make_rawpt (.int 1) (.int 2)) = T7ParityTest.aTrue ∧\n", "    T7ParityTest.aStr (T7ParityTest.make_rawpt (.int 1) (.int 2)) = .str \"#(__struct_rawpt 1 2)\" := by simp <;> decide +kernel\n", "#print axioms st_t7_eval\n", "#print axioms st_t7_raw_eq\n")
 			noSorrySrc := (!(alTruthy(xalStrContainsP(full, "sorry"))))
 			noEffIo := (!(alTruthy(xalStrContainsP(leanCode, "def eff_io_e"))))
 			noSpawn := (!(alTruthy(xalStrContainsP(leanCode, "def spawn_job"))))

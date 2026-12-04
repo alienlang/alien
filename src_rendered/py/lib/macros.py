@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -342,7 +342,12 @@ def macros__expand_let_result(bnds, body, rgs, idx, ok_ctor, err_ctor):
         return [
             sym("let"),
             [[rsym, expr]],
-            [sym("match"), rsym, [[err_ctor, sym("_")], rsym], [[ok_ctor, var], rest]]
+            [
+                sym("match"),
+                rsym,
+                [[err_ctor, sym("_")], rsym],
+                macros__adt_let_success_arm(ok_ctor, var, rsym, rest)
+            ]
         ]
 
 # Expands let-some into nested hygienic match forms that short-circuit None values without re-invoking none-ctor.
@@ -356,7 +361,11 @@ def macros__expand_let_some(bnds, body, ogs, idx, some_ctor, none_ctor):
         expr = nth(1, b)
         osym = string_to_symbol((str(ogs) + ("_" + str(idx))))
         rest = macros__expand_let_some(tail(bnds), body, ogs, (idx + 1), some_ctor, none_ctor)
-        return [sym("let"), [[osym, expr]], [sym("match"), osym, [[none_ctor], osym], [[some_ctor, var], rest]]]
+        return [
+            sym("let"),
+            [[osym, expr]],
+            [sym("match"), osym, [[none_ctor], osym], macros__adt_let_success_arm(some_ctor, var, osym, rest)]
+        ]
 
 # Expands only the required short-circuit checks. A user binding can be the test itself because nil is
 # returned unconditionally on failure. A final body-less initializer is already the result.
@@ -685,4 +694,13 @@ def macros__do_with(bind_fn, bindings, *body):
         else:
             bfsym = sym("bf#")
             return [sym("let"), [[bfsym, bind_fn]], macros__expand_do_with(bfsym, bindings, body, sym("d#"), 0)]
+
+# Emits the success arm, binding '_' lexically instead of treating it as a match wildcard.
+# local
+def macros__adt_let_success_arm(ctor, var, scrutinee, rest):
+    if al_eq(var, sym("_")):
+        payload = string_to_symbol((str(scrutinee) + "_value"))
+        return [[ctor, payload], [sym("let"), [[var, payload]], rest]]
+    else:
+        return [[ctor, var], rest]
 

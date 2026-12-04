@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Without a typed scrutinee the nested Opt field is an open domain, so the match needs a wildcard arm.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def f (o) (match o ((Some (Red)) 1) ((Some (Green)) 2) ((Some (Blue)) 3) (Non 4)))
+(def main () (f (Some (Red))))

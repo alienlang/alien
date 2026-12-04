@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A nil pattern in a data match is rejected statically, as in every compiled mode.
+(data Color (Red) (Green) (Blue))
+(data (Opt q) (Some (v q)) (Non))
+(def f (c) (match c (Red 1) (nil 2) (_ 3)))
+(def main () (f (Red)))

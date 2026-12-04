@@ -1472,9 +1472,10 @@
                       (xa-air-ok (list fname params retcnt (cdr cr) body nil pguards rguards has-ret raw-pnames))))))))))))))
 
 ;; Run the multi-value prefilter and fixpoint return-arity inference across all module definitions, then find the
-;; exact multi-value functions.
+;; exact multi-value functions. Imported signatures (`sigs0` entries no local def overrides, e.g. XAO externs whose
+;; dynamic -1 count is unknown) seed the map so a local tail call to them widens the caller exactly as a funcall does.
 (def xa-air-l-resolve-retcnts (defs0 sigs0)
-  (let* ((rm0 (xa-air-l-fnsigs-to-retmap-defs defs0 (map)))
+  (let* ((rm0 (xa-air-l-fnsigs-to-retmap-defs defs0 (xa-air-l-fnsigs-to-retmap sigs0)))
          (mv-set (xa-air-l-build-mv-cand-set defs0 (map)))
          (mv-defs (xa-air-l-filter-mv-defs defs0 mv-set rm0 nil))
          (rm1 (if (null mv-defs)

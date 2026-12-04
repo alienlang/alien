@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 704 fns, 0 structs | 94 effectful]
+// [Alien pure view (go) | 722 fns, 0 structs | 94 effectful]
 // effects: sys-exec=2, xa-jit-call=2, io=5
 package alien
 
@@ -3513,6 +3513,525 @@ func xaXao7Format(objid any, initsym any, isRt any, tres any, gres any, mres any
 	)
 }
 
+// Extracts variable symbols from a `mv-let`/`bind` binder list (supporting bare `x` and typed `(x T)` binders).
+func xaXaoMvBndNames(bnds any, acc any) any {
+	if (bnds == nil) {
+		return reverse(acc)
+	} else {
+		b := alHead(bnds)
+		if (symbolp(b) && (!(b == nil))) {
+			return xaXaoMvBndNames(alTail(bnds), alCons(b, acc))
+		} else if (pairp(b) && symbolp(alHead(b)) && (!(alHead(b) == nil))) {
+			return xaXaoMvBndNames(alTail(bnds), alCons(alHead(b), acc))
+		} else {
+			return xaXaoMvBndNames(alTail(bnds), acc)
+		}
+	}
+}
+
+// Builds `(list __xa_ep0 ... __xa_ep{n-1})` parameter symbols for XAO effect-poly eta-wrapping.
+func xaXaoMkEtaParams(idx any, n any, acc any) any {
+	if (idx >= n) {
+		return reverse(acc)
+	} else {
+		return xaXaoMkEtaParams((idx + 1), n, alCons(alSym(alCat("__xa_ep", alStr(idx))), acc))
+	}
+}
+
+// Returns a parallel boolean mask marking parameter slots typed as effect-polymorphic `(fn ... !e)`, or `nil` if none.
+func xaXaoEffpolyParamMask(rawps any, anyp any, acc any) any {
+	if (rawps == nil) {
+		if alTruthy(anyp) {
+			return reverse(acc)
+		} else {
+			return nil
+		}
+	} else {
+		ef := xaFncapRawtFnEff(alHead(rawps))
+		isep := ((!(ef == nil)) && (!(alTail(ef) == nil)))
+		return xaXaoEffpolyParamMask(alTail(rawps), alOr(anyp, func() any { return isep }), alCons(isep, acc))
+	}
+}
+
+// Looks up a function's capability mask from XAO module `globs` (` ?xf ` local or ` ?xc ` extern).
+func xaXaoFnCapMask(nm any, globs any) any {
+	low := stringDowncase(nm)
+	lh := xaSbGet(alCat(" ?xf ", low), globs)
+	if (!(lh == nil)) {
+		return alTail(lh)
+	} else {
+		xh := xaFncapExtLookup(nm, globs)
+		if (xh == nil) {
+			return 0
+		} else {
+			return alTail(xh)
+		}
+	}
+}
+
+// Returns the arity (`>= 0`) of an unshadowed effectful user/external function symbol, or `-1` if not eligible.
+func xaXaoEffFnArity(arg any, shad any, funs any, globs any) any {
+	if ((symbolp(arg) == nil) || (arg == nil) || alEq(arg, true)) {
+		return -1
+	} else {
+		nm := alStr(arg)
+		if alTruthy(xaSbHasP(nm, shad)) {
+			return -1
+		} else {
+			frec := xaSbGetVal(nm, funs)
+			if ((frec == nil) || (numberp(nth(1, frec)) == nil) || (nth(1, frec) < 0)) {
+				return -1
+			} else if (xaXaoFnCapMask(nm, globs) > 0) {
+				return nth(1, frec)
+			} else {
+				return -1
+			}
+		}
+	}
+}
+
+// Wraps any direct effectful function symbol in an effect-polymorphic argument slot with a local eta-lambda so XAO emits `xfn:` instead of `xclo:`.
+func xaXaoEtaWrapCallArgs(args any, epmask any, shad any, funs any, globs any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := alHead(args)
+		isep := alAnd(pairp(epmask), func() any { return alHead(epmask) })
+		ar := func() any { if alTruthy(isep) { return xaXaoEffFnArity(a, shad, funs, globs) }; return -1 }()
+		na := func() any {
+			if (ar >= 0) {
+				ps := xaXaoMkEtaParams(0, ar, nil)
+				return []any{alSym("lambda"), ps, alCons(a, ps)}
+			} else {
+				return a
+			}
+		}()
+		return xaXaoEtaWrapCallArgs(
+			alTail(args),
+			func() any { if pairp(epmask) { return alTail(epmask) }; return nil }(),
+			shad,
+			funs,
+			globs,
+			alCons(na, acc),
+		)
+	}
+}
+
+// Explicit-stack AST rewriter eta-wrapping direct effectful function args passed to effect-polymorphic callees in XAO units.
+func xaXaoEtaEval(expr any, shad any, funs any, globs any, stypes any, kstk any) any {
+	if (pairp(expr) == nil) {
+		return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+	} else {
+		hd := alHead(expr)
+		args := alTail(expr)
+		if (symbolp(hd) == nil) {
+			return xaXaoEtaEval(hd, shad, funs, globs, stypes, alCons([]any{0, shad, nil, args, nil}, kstk))
+		} else {
+			hn := alStr(hd)
+			if (alEqual(hn, "quote") || alEqual(hn, "__xa_vec_lit")) {
+				return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+			} else if (alEqual(hn, "let") || alEqual(hn, "par-let")) {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (xaProperListP(alHead(args)) == nil)) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					bnds := alHead(args)
+					bnames := xaO2LetBndNames(bnds, nil)
+					nshad := xaSymSetAddList(bnames, shad)
+					if (bnds == nil) {
+						return xaXaoEtaEval(
+							alHead(alTail(args)),
+							nshad,
+							funs,
+							globs,
+							stypes,
+							alCons([]any{2, hd, nil, nshad, nil, alTail(alTail(args))}, kstk),
+						)
+					} else {
+						b0 := alHead(bnds)
+						if (pairp(b0) && pairp(alTail(b0))) {
+							return xaXaoEtaEval(
+								nth(1, b0),
+								shad,
+								funs,
+								globs,
+								stypes,
+								alCons([]any{1, hd, nil, alHead(b0), alTail(bnds), shad, nshad, alTail(args), nil}, kstk),
+							)
+						} else {
+							return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+						}
+					}
+				}
+			} else if alEqual(hn, "let*") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (xaProperListP(alHead(args)) == nil)) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					bnds := alHead(args)
+					if (bnds == nil) {
+						return xaXaoEtaEval(
+							alHead(alTail(args)),
+							shad,
+							funs,
+							globs,
+							stypes,
+							alCons([]any{2, hd, nil, shad, nil, alTail(alTail(args))}, kstk),
+						)
+					} else {
+						b0 := alHead(bnds)
+						if (pairp(b0) && pairp(alTail(b0))) {
+							return xaXaoEtaEval(
+								nth(1, b0),
+								shad,
+								funs,
+								globs,
+								stypes,
+								alCons([]any{1, hd, nil, alHead(b0), alTail(bnds), shad, shad, alTail(args), true}, kstk),
+							)
+						} else {
+							return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+						}
+					}
+				}
+			} else if (alEqual(hn, "mv-let") || alEqual(hn, "bind")) {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil) || (pairp(alTail(alTail(args))) == nil)) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					bvars := alHead(args)
+					bnames := func() any { if alTruthy(xaProperListP(bvars)) { return xaXaoMvBndNames(bvars, nil) }; return nil }()
+					nshad := xaSymSetAddList(bnames, shad)
+					return xaXaoEtaEval(
+						nth(1, args),
+						shad,
+						funs,
+						globs,
+						stypes,
+						alCons([]any{3, hd, bvars, nshad, alTail(alTail(args))}, kstk),
+					)
+				}
+			} else if alEqual(hn, "lambda") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					lh := xaParseLambdaHdr(args)
+					nshad := xaSymSetAddList(nth(1, lh), shad)
+					body := nth(4, lh)
+					pfx := func() any { if alTruthy(nth(2, lh)) { return []any{hd, alHead(args), alSym("->"), nth(3, lh)} }; return []any{hd, alHead(args)} }()
+					if (body == nil) {
+						return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+					} else {
+						return xaXaoEtaEval(
+							alHead(body),
+							nshad,
+							funs,
+							globs,
+							stypes,
+							alCons([]any{4, pfx, nshad, nil, alTail(body)}, kstk),
+						)
+					}
+				}
+			} else if alEqual(hn, "cond") {
+				if (args == nil) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					return xaXaoEtaCondStart(args, shad, nil, funs, globs, stypes, kstk)
+				}
+			} else if alEqual(hn, "case") {
+				if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					return xaXaoEtaEval(
+						alHead(args),
+						shad,
+						funs,
+						globs,
+						stypes,
+						alCons([]any{6, hd, shad, alTail(args)}, kstk),
+					)
+				}
+			} else {
+				epmask := func() any {
+					if (alTruthy(xaSbHasP(hn, shad)) ||
+						(stypes == nil) ||
+						(xaSbGetVal(alCat(" ?fneffdecl:", hn), stypes) == nil)) {
+						return nil
+					} else {
+						gh := xaSbGetVal(alCat(" ?gfn:", hn), stypes)
+						if ((!(gh == nil)) && alEqual(xaListLen(args), xaListLen(alHead(gh)))) {
+							return xaXaoEffpolyParamMask(alHead(gh), nil, nil)
+						} else {
+							return nil
+						}
+					}
+				}()
+				args1 := func() any { if (epmask == nil) { return args }; return xaXaoEtaWrapCallArgs(args, epmask, shad, funs, globs, nil) }()
+				if (args1 == nil) {
+					return xaXaoEtaCont(expr, funs, globs, stypes, kstk)
+				} else {
+					return xaXaoEtaEval(
+						alHead(args1),
+						shad,
+						funs,
+						globs,
+						stypes,
+						alCons([]any{0, shad, []any{hd}, alTail(args1), true}, kstk),
+					)
+				}
+			}
+		}
+	}
+}
+
+// Starts rewriting the next `cond` clause in `xa-xao-eta-eval`.
+func xaXaoEtaCondStart(cls any, shad any, done any, funs any, globs any, stypes any, kstk any) any {
+	if (cls == nil) {
+		return xaXaoEtaCont(alCons(alSym("cond"), reverse(done)), funs, globs, stypes, kstk)
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && alTruthy(xaProperListP(cl))) {
+			return xaXaoEtaEval(
+				alHead(cl),
+				shad,
+				funs,
+				globs,
+				stypes,
+				alCons([]any{5, shad, done, alTail(cls), nil, alTail(cl)}, kstk),
+			)
+		} else {
+			return xaXaoEtaCondStart(alTail(cls), shad, alCons(cl, done), funs, globs, stypes, kstk)
+		}
+	}
+}
+
+// Starts rewriting the next `case` clause body while leaving its datum keys untouched.
+func xaXaoEtaCaseStart(hd any, scrut any, cls any, shad any, done any, funs any, globs any, stypes any, kstk any) any {
+	if (cls == nil) {
+		return xaXaoEtaCont(alCons(hd, alCons(scrut, reverse(done))), funs, globs, stypes, kstk)
+	} else {
+		cl := alHead(cls)
+		if (pairp(cl) && pairp(alTail(cl))) {
+			return xaXaoEtaEval(
+				nth(1, cl),
+				shad,
+				funs,
+				globs,
+				stypes,
+				alCons([]any{7, hd, scrut, shad, done, alTail(cls), alHead(cl), nil, alTail(alTail(cl))}, kstk),
+			)
+		} else {
+			return xaXaoEtaCaseStart(hd, scrut, alTail(cls), shad, alCons(cl, done), funs, globs, stypes, kstk)
+		}
+	}
+}
+
+// Continuation step for `xa-xao-eta-eval` rebuilding transformed expressions bottom-up.
+func xaXaoEtaCont(val any, funs any, globs any, stypes any, kstk any) any {
+	if (kstk == nil) {
+		return val
+	} else {
+		fr := alHead(kstk)
+		rem := alTail(kstk)
+		k := alHead(fr)
+		if alEqual(k, 0) {
+			shad := nth(1, fr)
+			ndone := alCons(val, nth(2, fr))
+			todo := nth(3, fr)
+			if (todo == nil) {
+				return xaXaoEtaCont(reverse(ndone), funs, globs, stypes, rem)
+			} else {
+				return xaXaoEtaEval(
+					alHead(todo),
+					shad,
+					funs,
+					globs,
+					stypes,
+					alCons([]any{0, shad, ndone, alTail(todo), nth(4, fr)}, rem),
+				)
+			}
+		} else if alEqual(k, 1) {
+			hd := nth(1, fr)
+			bdone := alCons([]any{nth(3, fr), val}, nth(2, fr))
+			btodo := nth(4, fr)
+			isstar := nth(8, fr)
+			evalshad := func() any { if alTruthy(isstar) { return xaSymSetAddList(xaO2LetBndNames([]any{[]any{nth(3, fr), nil}}, nil), nth(5, fr)) }; return nth(5, fr) }()
+			nshad := func() any { if alTruthy(isstar) { return evalshad }; return nth(6, fr) }()
+			body := nth(7, fr)
+			if (btodo == nil) {
+				return xaXaoEtaEval(
+					alHead(body),
+					nshad,
+					funs,
+					globs,
+					stypes,
+					alCons([]any{2, hd, reverse(bdone), nshad, nil, alTail(body)}, rem),
+				)
+			} else {
+				b0 := alHead(btodo)
+				if (pairp(b0) && pairp(alTail(b0))) {
+					return xaXaoEtaEval(
+						nth(1, b0),
+						evalshad,
+						funs,
+						globs,
+						stypes,
+						alCons([]any{1, hd, bdone, alHead(b0), alTail(btodo), evalshad, nshad, body, isstar}, rem),
+					)
+				} else {
+					return xaXaoEtaCont(alCons(hd, alCons(reverse(bdone), body)), funs, globs, stypes, rem)
+				}
+			}
+		} else if alEqual(k, 2) {
+			ndone := alCons(val, nth(4, fr))
+			todo := nth(5, fr)
+			if (todo == nil) {
+				return xaXaoEtaCont(alCons(nth(1, fr), alCons(nth(2, fr), reverse(ndone))), funs, globs, stypes, rem)
+			} else {
+				return xaXaoEtaEval(
+					alHead(todo),
+					nth(3, fr),
+					funs,
+					globs,
+					stypes,
+					alCons([]any{2, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(todo)}, rem),
+				)
+			}
+		} else if alEqual(k, 3) {
+			body := nth(4, fr)
+			return xaXaoEtaEval(
+				alHead(body),
+				nth(3, fr),
+				funs,
+				globs,
+				stypes,
+				alCons([]any{4, []any{nth(1, fr), nth(2, fr), val}, nth(3, fr), nil, alTail(body)}, rem),
+			)
+		} else if alEqual(k, 4) {
+			ndone := alCons(val, nth(3, fr))
+			todo := nth(4, fr)
+			if (todo == nil) {
+				return xaXaoEtaCont(xaAppendFast(nth(1, fr), reverse(ndone)), funs, globs, stypes, rem)
+			} else {
+				return xaXaoEtaEval(
+					alHead(todo),
+					nth(2, fr),
+					funs,
+					globs,
+					stypes,
+					alCons([]any{4, nth(1, fr), nth(2, fr), ndone, alTail(todo)}, rem),
+				)
+			}
+		} else if alEqual(k, 5) {
+			ndone := alCons(val, nth(4, fr))
+			todo := nth(5, fr)
+			if (todo == nil) {
+				return xaXaoEtaCondStart(
+					nth(3, fr),
+					nth(1, fr),
+					alCons(reverse(ndone), nth(2, fr)),
+					funs,
+					globs,
+					stypes,
+					rem,
+				)
+			} else {
+				return xaXaoEtaEval(
+					alHead(todo),
+					nth(1, fr),
+					funs,
+					globs,
+					stypes,
+					alCons([]any{5, nth(1, fr), nth(2, fr), nth(3, fr), ndone, alTail(todo)}, rem),
+				)
+			}
+		} else if alEqual(k, 6) {
+			return xaXaoEtaCaseStart(nth(1, fr), val, nth(3, fr), nth(2, fr), nil, funs, globs, stypes, rem)
+		} else {
+			ndone := alCons(val, nth(7, fr))
+			todo := nth(8, fr)
+			if (todo == nil) {
+				return xaXaoEtaCaseStart(
+					nth(1, fr),
+					nth(2, fr),
+					nth(5, fr),
+					nth(3, fr),
+					alCons(alCons(nth(6, fr), reverse(ndone)), nth(4, fr)),
+					funs,
+					globs,
+					stypes,
+					rem,
+				)
+			} else {
+				return xaXaoEtaEval(
+					alHead(todo),
+					nth(3, fr),
+					funs,
+					globs,
+					stypes,
+					alCons([]any{
+						7,
+						nth(1, fr),
+						nth(2, fr),
+						nth(3, fr),
+						nth(4, fr),
+						nth(5, fr),
+						nth(6, fr),
+						ndone,
+						alTail(todo),
+					}, rem),
+				)
+			}
+		}
+	}
+}
+
+// Rewrites a list of expressions under lexical shadow set `shad` via `xa-xao-eta-eval`.
+func xaXaoEtaExprList(exprs any, shad any, funs any, globs any, stypes any, acc any) any {
+	if (exprs == nil) {
+		return reverse(acc)
+	} else {
+		return xaXaoEtaExprList(
+			alTail(exprs),
+			shad,
+			funs,
+			globs,
+			stypes,
+			alCons(xaXaoEtaEval(alHead(exprs), shad, funs, globs, stypes, nil), acc),
+		)
+	}
+}
+
+// Applies `xa-xao-eta-expr-list` across every local function body in `names`.
+func xaXaoEtaFunsLoop(names any, funs any, globs any, stypes any, nfuns any) any {
+	if (names == nil) {
+		return nfuns
+	} else {
+		fn := alHead(names)
+		frec := xaSbGetVal(fn, funs)
+		if ((frec == nil) || (nth(3, frec) == nil)) {
+			return xaXaoEtaFunsLoop(alTail(names), funs, globs, stypes, nfuns)
+		} else {
+			shad := xaSymSetAddList(nth(2, frec), nil)
+			nbody := xaXaoEtaExprList(nth(3, frec), shad, funs, globs, stypes, nil)
+			nrec := []any{nth(0, frec), nth(1, frec), nth(2, frec), nbody}
+			return xaXaoEtaFunsLoop(alTail(names), funs, globs, stypes, xaSbPut(fn, nrec, nfuns))
+		}
+	}
+}
+
+// Eta-wraps direct effectful function arguments passed to effect-polymorphic callees in an XAO module so cross-unit linking emits `xfn:` instead of `xclo:`.
+func xaXaoEtaWrapEffpolyMod(mod any) any {
+	tt := xaCmodTyptbl(mod)
+	stypes := func() any { if (tt == nil) { return nil }; return alHead(alTail(tt)) }()
+	if (stypes == nil) {
+		return mod
+	} else {
+		funs := xaCmodXcmfuns(mod)
+		globs := xaCmodXcmglobs(mod)
+		nfuns := xaXaoEtaFunsLoop(xaCmodXcmfunord(mod), funs, globs, stypes, funs)
+		ntops := xaXaoEtaExprList(xaCmodXcmtops(mod), nil, funs, globs, stypes, nil)
+		return xaCmodUpd(mod, _funs, nfuns, _tops, ntops)
+	}
+}
+
 // Find a user definition owned by the embedded parser/stdlib, not merely a name sharing its prefix.
 func xaXaoStdConflict(std any, defs any) any {
 	if (std == nil) {
@@ -3610,6 +4129,47 @@ func xaXaoChkExtalist(xs any) any {
 	}
 }
 
+// Validate a linker `(__xa_data_base "name" base)` pin: a nonempty type name and a fixnum base on the ADT tag grid
+// (1000 + 64 * h, 0 <= h < 100000) that `xa-data-alloc-base-loop` could have produced.
+func xaXaoDbasePinOkP(m any) any {
+	return alAnd(
+		pairp(alTail(m)),
+		func() any {
+			return alAnd(
+				pairp(alTail(alTail(m))),
+				func() any {
+					return alAnd(
+						(alTail(alTail(alTail(m))) == nil),
+						func() any {
+							return alAnd(
+								stringp(nth(1, m)),
+								func() any {
+									return alAnd(
+										(alLen(nth(1, m)) > 0),
+										func() any {
+											return alAnd(
+												numberp(nth(2, m)),
+												func() any {
+													return alAnd(
+														xaFixnumFits(nth(2, m)),
+														func() any {
+															return ((nth(2, m) >= 1000) && (nth(2, m) < 6401000) && alEqual(alMod((nth(2, m) - 1000), 64), 0))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
 // Validate that every XAO interface item is a well-formed `(xif-meta ...)`, `(xif-sig ...)`, or `(xif-ustd "name")` tuple.
 func xaXaoChkIfitems(xs any) any {
 	if (xs == nil) {
@@ -3637,7 +4197,12 @@ func xaXaoChkIfitems(xs any) any {
 												return alOr(
 													alEqual(mh, "__xa_data_meta"),
 													func() any {
-														return alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) })
+														return alOr(
+															alAnd(alEqual(mh, "__xa_data_base"), func() any { return xaXaoDbasePinOkP(m) }),
+															func() any {
+																return alAnd(alEqual(mh, "__xa_type_meta"), func() any { return xaTaValidMetaP(m) })
+															},
+														)
 													},
 												)
 											},
@@ -3777,7 +4342,8 @@ func xaXaoFormatA64(objid any, initsym any, tres any, gres any, mres any, cres a
 	return xaJoinRev(__th_8)
 }
 
-// Extract non-scalar return counts from sibling `xif-sig` interface stubs so AArch64 AIR lowering knows extern MV arities.
+// Extract the declared return counts (including single-value `-> T`) from sibling `xif-sig` interface stubs so AIR
+// lowering knows extern arities; a stub without `->` records nothing (its count stays unknown).
 func xaXaoA64MvRetMap(items any, acc any) any {
 	if (items == nil) {
 		return acc
@@ -3790,8 +4356,8 @@ func xaXaoA64MvRetMap(items any, acc any) any {
 			rawret := func() any { if alTruthy(alHead(sig)) { return nth(1, sig) }; return nil }()
 			rc := func() any { if alTruthy(alHead(sig)) { return xaAirLRetCountFromType(rawret) }; return 1 }()
 			sname := func() any { if (pairp(alTail(stub)) && symbolp(nth(1, stub))) { return stringDowncase(alStr(nth(1, stub))) }; return nm }()
-			acc1 := func() any { if (!(alEqual(rc, 1))) { return xaSbPut(nm, rc, acc) }; return acc }()
-			acc2 := func() any { if ((!(alEqual(rc, 1))) && (!(alEqual(sname, nm)))) { return xaSbPut(sname, rc, acc1) }; return acc1 }()
+			acc1 := func() any { if alTruthy(alHead(sig)) { return xaSbPut(nm, rc, acc) }; return acc }()
+			acc2 := func() any { if (alTruthy(alHead(sig)) && (!(alEqual(sname, nm)))) { return xaSbPut(sname, rc, acc1) }; return acc1 }()
 			return xaXaoA64MvRetMap(alTail(items), acc2)
 		} else {
 			return xaXaoA64MvRetMap(alTail(items), acc)
@@ -3799,7 +4365,9 @@ func xaXaoA64MvRetMap(items any, acc any) any {
 	}
 }
 
-// Build the extern `(arity retcnt capmask)` signature table consumed by AArch64 AIR lowering.
+// Build the extern `(arity retcnt capmask)` signature table consumed by AIR lowering. An extern without a declared
+// return count (an untyped sibling whose inferred `values` arity is not exported) is dynamic (-1): its callers receive
+// through the MV marker exactly as for `funcall`, so a cross-unit `bind` sees every value a whole-program build does.
 func xaXaoA64ExtSigsLoop(extlist any, localSet any, mvRetMap any, acc any) any {
 	if (extlist == nil) {
 		return acc
@@ -3816,7 +4384,7 @@ func xaXaoA64ExtSigsLoop(extlist any, localSet any, mvRetMap any, acc any) any {
 			return xaXaoA64ExtSigsLoop(alTail(extlist), localSet, mvRetMap, acc)
 		} else {
 			mvh := xaSbGet(nm, mvRetMap)
-			rc := func() any { if (mvh == nil) { return 1 }; return alTail(mvh) }()
+			rc := func() any { if (mvh == nil) { return -1 }; return alTail(mvh) }()
 			return xaXaoA64ExtSigsLoop(alTail(extlist), localSet, mvRetMap, xaSbPut(nm, []any{ar, rc, cmask}, acc))
 		}
 	}
@@ -3897,7 +4465,7 @@ func xaCompileXaoA64CoreFmt(forms0 any, objid any, extalist any, forcehooks any,
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
 	mod1f := xaInferFixparams(mod1s)
-	mod1ty := xaInferTypesMod(mod1f)
+	mod1ty := xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f))
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
 	extalist1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", localSet) == nil)) { return extalist }; return alCons(alCons("xa-std-proper-list-p", 1), extalist) }()
 	mvRetMap := xaXaoA64MvRetMap(ifitems, map[any]any{})
@@ -4308,7 +4876,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	mod1s0 := xaShakeMod(mod1u, nil)
 	mod1s := func() any { if alEq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u)) { return mod1s0 }; return xaCheckFnCapsMod(mod1s0, nil) }()
 	mod1f := xaInferFixparams(mod1s)
-	mod1ty := xaInferTypesMod(mod1f)
+	mod1ty := xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f))
 	localSet := xaBuildNameSet(xaCmodXcmfunord(mod1ty), nil)
 	extalist1 := func() any { if (!(xaSbGet("xa-std-proper-list-p", localSet) == nil)) { return extalist }; return alCons(alCons("xa-std-proper-list-p", 1), extalist) }()
 	mvRetMap := xaXaoA64MvRetMap(ifitems, map[any]any{})
@@ -4733,10 +5301,13 @@ func xaXifSigLine(f any, stypes any, isgen any) any {
 	}
 }
 
-// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator.
+// Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator; a malformed
+// (dotted or too-short) definition is skipped here so the unit's own compile reports it with the frontend diagnostic.
 func xaXifSigLines(defs any, stypes any, isgen any, seen any, acc any) any {
 	if (defs == nil) {
 		return alCons(acc, seen)
+	} else if (xaXifDefShapeOkP(alHead(defs)) == nil) {
+		return xaXifSigLines(alTail(defs), stypes, isgen, seen, acc)
 	} else {
 		f := alHead(defs)
 		nm := stringDowncase(alStr(xaDefHdrName(nth(1, f))))
@@ -4751,6 +5322,22 @@ func xaXifSigLines(defs any, stypes any, isgen any, seen any, acc any) any {
 			}
 		}
 	}
+}
+
+// Tests that a `def`/`defun` form is a proper list with a header, a proper parameter list (`()` included), and a body
+// tail, the only shape `xa-xif-sig-line` can stub without walking a dotted list or a bare-symbol parameter list.
+func xaXifDefShapeOkP(f any) any {
+	return alAnd(
+		xaProperListP(f),
+		func() any {
+			return alAnd(
+				pairp(alTail(f)),
+				func() any {
+					return alAnd(pairp(alTail(alTail(f))), func() any { return xaProperListP(nth(2, f)) })
+				},
+			)
+		},
+	)
 }
 
 // Collect all lowercase constructor names from an expanded `__xa_data_meta` variant descriptor list.
@@ -4850,10 +5437,13 @@ func xaXifJoinNames(ns XaCompStrList, acc XaCompStrList) XaCompStrList {
 	}
 }
 
-// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction.
+// Strip function bodies across top-level forms and nested `module` blocks to accelerate module expansion during XIF extraction;
+// a dotted form list keeps its tail so the module expander reports the malformed `module` form itself.
 func xaXifStripForms(forms any, acc any) any {
 	if (forms == nil) {
 		return reverse(acc)
+	} else if (pairp(forms) == nil) {
+		return xaRevPrepend(acc, forms)
 	} else {
 		return xaXifStripForms(alTail(forms), alCons(xaXifStripDef(alHead(forms)), acc))
 	}
@@ -4892,29 +5482,40 @@ func xaXifStripDef(f any) any {
 // Derive a module's `XIF1` cross-module interface (triggers, struct/data/type metas, and typed/unique signature stubs) for incremental XAO linking.
 // !caps: !jit
 func xaXaoIface(forms0 any) any {
-	return xaXaoIfaceCore(forms0, nil, true)
+	return xaXaoIfaceCore(forms0, nil, nil, true)
 }
 
 // Interface phase 2: re-derive the interface with the sibling `(xif-meta ...)` items (`extforms` = `(items)`) the
-// unit's own compile will see, so its struct/data metas use cross-unit aliases and type names exactly as compiled.
+// unit's own compile will see, so its struct/data metas use cross-unit aliases, type names and the linker's ADT
+// tag-base pins exactly as compiled. Pins alone (no sibling metas) repeat the isolated, provisional derivation.
 // !caps: !jit
 func xaXaoIfaceWith(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(items)
-	return xaXaoIfaceCore(forms0, xaXifPickItemMetas(items, nil), nil)
+	ifm := xaXifPickItemMetas(items, nil)
+	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil))
 }
 
-// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table.
+// Module-expands a module-using unit's body-stripped forms for its interface, after the whole-program frontend scan
+// (`xa-fe-scan-forms-opts`) so a malformed form such as `(def f x -> i64 1)` inside a module gets the whole-program
+// diagnostic instead of reaching (and crashing) the module rewriter, which trusts the shapes that scan enforces.
+func xaXifExpandModForms(forms0 any, ifm any, partial any) any {
+	_fe := xaFeScanFormsOpts(forms0, nil)
+	return xaExpandModulesIfOpt(xaXifStripForms(forms0, nil), ifm, partial)
+}
+
+// Shared interface derivation; `ifm` (sibling metas, or nil in isolation) seeds alias expansion and the struct table,
+// and `pins` (linker `__xa_data_base` forms) fix the tag bases of the unit's own `data` declarations.
 // !caps: !jit
-func xaXaoIfaceCore(forms0 any, ifm any, partial any) any {
+func xaXaoIfaceCore(forms0 any, ifm any, pins any, partial any) any {
 	hasMac := xaUmacHasDefmacroP(forms0)
 	hasMod := func() any { if alTruthy(hasMac) { return nil }; return xaModHasFormsP(forms0) }()
 	mforms0 := func() any {
 		if alTruthy(hasMac) {
 			return xaExpandProgramIf(forms0, ifm)
 		} else if alTruthy(hasMod) {
-			return xaExpandModulesIfOpt(xaXifStripForms(forms0, nil), ifm, partial)
+			return xaXifExpandModForms(forms0, ifm, partial)
 		} else {
 			return forms0
 		}
@@ -4925,7 +5526,7 @@ func xaXaoIfaceCore(forms0 any, ifm any, partial any) any {
 	sd0 := xaXifPick(mforms, []any{"struct", "defstruct", "data"}, nil)
 	sd := func() any { if alTruthy(hasMac) { return sd0 }; return xaNormVecLits(sd0) }()
 	init := func() any { if alTruthy(partial) { return xaAvlPut("__xif_partial_fields", true, nil) }; return nil }()
-	seed := xaMacSeedMetas(ifm, init, nil)
+	seed := xaMacSeedMetas(xaAppendFast(ifm, pins), init, nil)
 	alltp := alTail(xaAvlGet("__all_tparams", seed))
 	stbl := xaMacCollectBodies(sd, xaMacCollectHdrs(sd, seed, alltp))
 	exp := xaMacExpandTopLoop(sd, stbl, alCons(1, nil), nil)
@@ -4953,7 +5554,8 @@ func xaXifItemKindP(it any, kind any) any {
 	return (pairp(it) && symbolp(alHead(it)) && alEqual(stringDowncase(alStr(alHead(it))), kind))
 }
 
-// Extract the list of raw `__xa_struct_meta`/`__xa_data_meta` forms from XIF interface items.
+// Extract the list of raw `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` forms from XIF interface items (the
+// linker's `__xa_data_base` tag pins are left to `xa-xif-pick-dbase-pins`).
 func xaXifPickItemMetas(items any, acc any) any {
 	if (items == nil) {
 		return reverse(acc)
@@ -4961,7 +5563,27 @@ func xaXifPickItemMetas(items any, acc any) any {
 		it := alHead(items)
 		return xaXifPickItemMetas(
 			alTail(items),
-			func() any { if alTruthy(xaXifItemKindP(it, "xif-meta")) { return alCons(nth(1, it), acc) }; return acc }(),
+			func() any { if (alTruthy(xaXifItemKindP(it, "xif-meta")) && (!alTruthy(xaXifDbasePinItemP(it)))) { return alCons(nth(1, it), acc) }; return acc }(),
+		)
+	}
+}
+
+// Check whether an interface item is a linker `(xif-meta (__xa_data_base ...))` ADT tag-base pin.
+func xaXifDbasePinItemP(it any) any {
+	m := nth(1, it)
+	return (pairp(m) && symbolp(alHead(m)) && alEqual(stringDowncase(alStr(alHead(m))), "__xa_data_base"))
+}
+
+// Extract the `(__xa_data_base "name" base)` pins the linker computed so this unit's own `data` declarations take the
+// same tag bases as in a whole-program build of the manifest.
+func xaXifPickDbasePins(items any, acc any) any {
+	if (items == nil) {
+		return reverse(acc)
+	} else {
+		it := alHead(items)
+		return xaXifPickDbasePins(
+			alTail(items),
+			func() any { if (alTruthy(xaXifItemKindP(it, "xif-meta")) && alTruthy(xaXifDbasePinItemP(it))) { return alCons(nth(1, it), acc) }; return acc }(),
 		)
 	}
 }
@@ -5285,13 +5907,14 @@ func xaXifPreMarkGen(items any, ifm any, mod any) any {
 	}
 }
 
-// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas, enforce reserved stdlib names on
-// expanded defs (unless compiling `std_`), resolve caller and sibling aliases for Wave-2 pre-marking, and scan.
+// Expand built-in macros (`struct`/`data`/type aliases) against sibling metas and the linker's ADT tag-base pins,
+// enforce reserved stdlib names on expanded defs (unless compiling `std_`), resolve caller and sibling aliases for
+// Wave-2 pre-marking, and scan.
 func xaXifScanUnit(forms any, objid any, items any, ifm any, mod any) any {
 	_pchk := xaCheckPureSyntax(forms)
 	_nchk := xaModChkNestedModimp(forms)
 	mforms := func() any { if alTruthy(xaModHasFormsP(forms)) { return xaExpandModulesIf(forms, ifm) }; return forms }()
-	xforms := xaExpandMacrosSeeded(mforms, ifm)
+	xforms := xaExpandMacrosSeeded(mforms, xaAppendFast(ifm, xaXifPickDbasePins(items, nil)))
 	_rsv := func() any { if alEqual(objid, "std_") { return true }; return xaXaoChkReservedDefs(xforms) }()
 	aliasMetas := xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm))
 	__th_1 := mod
@@ -6728,9 +7351,10 @@ func xaUmacMgIdsLoop(stk any, acc any) any {
 	}
 }
 
-// Index generated `<struct>-<field>` and `<struct>-with-<field>` helper names back to their defining `struct` form.
+// Index generated `<struct>-<field>` and `<struct>-with-<field>` helper names back to their defining `struct` form (a
+// dotted field list stops the walk; `xa-mac-validate-fields` reports it after expansion).
 func xaUmacAddStructOps(sname any, fields any, f any, hmap any) any {
-	if (fields == nil) {
+	if (!pairp(fields)) {
 		return hmap
 	} else {
 		fl := alHead(fields)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 28 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -354,7 +354,12 @@ pub mod macros {
             vec![
                 sym("let"),
                 vec![vec![rsym, expr]],
-                vec![sym("match"), rsym, vec![vec![err_ctor, sym("_")], rsym], vec![vec![ok_ctor, var], rest]]
+                vec![
+                    sym("match"),
+                    rsym,
+                    vec![vec![err_ctor, sym("_")], rsym],
+                    adt_let_success_arm(ok_ctor, var, rsym, rest)
+                ]
             ]
         }
     }
@@ -373,7 +378,12 @@ pub mod macros {
             vec![
                 sym("let"),
                 vec![vec![osym, expr]],
-                vec![sym("match"), osym, vec![vec![none_ctor], osym], vec![vec![some_ctor, var], rest]]
+                vec![
+                    sym("match"),
+                    osym,
+                    vec![vec![none_ctor], osym],
+                    adt_let_success_arm(some_ctor, var, osym, rest)
+                ]
             ]
         }
     }
@@ -746,6 +756,17 @@ pub mod macros {
                 let bfsym = sym("bf#");
                 vec![sym("let"), vec![vec![bfsym, bind_fn]], expand_do_with(bfsym, bindings, body, sym("d#"), 0)]
             }
+        }
+    }
+
+    /// Emits the success arm, binding '_' lexically instead of treating it as a match wildcard.
+    // local
+    fn adt_let_success_arm(ctor: Val, var: Val, scrutinee: Val, rest: Val) -> Val {
+        if al_eq(var, sym("_")) {
+            let payload = string_to_symbol(concat(scrutinee.to_string(), "_value"));
+            vec![vec![ctor, payload], vec![sym("let"), vec![vec![var, payload]], rest]]
+        } else {
+            vec![vec![ctor, var], rest]
         }
     }
 
