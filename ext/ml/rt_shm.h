@@ -1,0 +1,451 @@
+#ifndef ALIEN_ML_RT_SHM_H
+#define ALIEN_ML_RT_SHM_H
+
+#include <stddef.h>
+
+#define RT_SHM_MAGIC UINT64_C(0x314D48534E4C4158) /* "XALNSHM1" little-endian */
+#define RT_SHM_VERSION 1u
+#define RT_SHM_FLAG_CLOSED 1u
+#define RT_SHM_MIN_CAP (64u * 1024u)
+#define RT_SHM_MAX_CAP (32u * 1024u * 1024u)
+#define RT_SHM_DEFAULT_CAP (4u * 1024u * 1024u)
+#define RT_SHM_SPIN_ITERS 8000
+
+#define RT_SHM_BIN_UPLOAD 0x01u
+#define RT_SHM_BIN_DOWNLOAD 0x02u
+#define RT_SHM_BIN_OK 0x00u
+#define RT_SHM_BIN_ERR 0xFFu
+
+typedef struct {
+    uint64_t magic;
+    uint32_t version;
+    _Atomic uint32_t flags;
+    uint32_t req_off;
+    uint32_t req_cap;
+    uint32_t resp_off;
+    uint32_t resp_cap;
+    _Atomic uint32_t req_seq;
+    uint32_t req_len;
+    _Atomic uint32_t daemon_sleeping;
+    _Atomic uint32_t resp_seq;
+    _Atomic uint32_t resp_len;
+    _Atomic uint32_t client_sleeping;
+    uint64_t reserved;
+} RtShmHeader;
+
+_Static_assert(sizeof(RtShmHeader) == 64, "RtShmHeader must be 64 bytes");
+_Static_assert(offsetof(RtShmHeader, magic) == 0, "magic offset");
+_Static_assert(offsetof(RtShmHeader, version) == 8, "version offset");
+_Static_assert(offsetof(RtShmHeader, flags) == 12, "flags offset");
+_Static_assert(offsetof(RtShmHeader, req_off) == 16, "req_off offset");
+_Static_assert(offsetof(RtShmHeader, req_cap) == 20, "req_cap offset");
+_Static_assert(offsetof(RtShmHeader, resp_off) == 24, "resp_off offset");
+_Static_assert(offsetof(RtShmHeader, resp_cap) == 28, "resp_cap offset");
+_Static_assert(offsetof(RtShmHeader, req_seq) == 32, "req_seq offset");
+_Static_assert(offsetof(RtShmHeader, req_len) == 36, "req_len offset");
+_Static_assert(offsetof(RtShmHeader, daemon_sleeping) == 40, "daemon_sleeping offset");
+_Static_assert(offsetof(RtShmHeader, resp_seq) == 44, "resp_seq offset");
+_Static_assert(offsetof(RtShmHeader, resp_len) == 48, "resp_len offset");
+_Static_assert(offsetof(RtShmHeader, client_sleeping) == 52, "client_sleeping offset");
+
+/* Cross-process futex wait (FUTEX_WAIT = 0, NEVER FUTEX_WAIT_PRIVATE). */
+static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
+                                     const struct timespec *timeout) {
+    return syscall(SYS_futex, (uint32_t *)uaddr, FUTEX_WAIT, expected, timeout, NULL, 0);
+}
+
+/* Cross-process futex wake (FUTEX_WAKE = 1, NEVER FUTEX_WAKE_PRIVATE). */
+static inline long rt_shm_futex_wake(_Atomic uint32_t *uaddr, int count) {
+    return syscall(SYS_futex, (uint32_t *)uaddr, FUTEX_WAKE, count, NULL, NULL, 0);
+}
+
+static inline uint64_t rt_shm_read_u64_le(const uint8_t *p) {
+    uint64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void rt_shm_write_u64_le(uint8_t *p, uint64_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline uint32_t rt_shm_write_text(uint8_t *resp, uint32_t resp_cap, const char *msg) {
+    size_t n = strlen(msg);
+    if (n > (size_t)resp_cap) n = (size_t)resp_cap;
+    if (n > 0) memcpy(resp, msg, n);
+    return (uint32_t)n;
+}
+
+/* Creates <session_dir>/rpc.shm and initializes the 64-byte SPSC ring header. */
+static bool rt_shm_init(RtState *st, uint64_t cap_req, char *errbuf, size_t errsz) {
+    if (st->shm_base != NULL) {
+        snprintf(errbuf, errsz, "SHM ring already initialized");
+        return false;
+    }
+    if (st->dir_fd < 0 || st->session_dir[0] == '\0') {
+        snprintf(errbuf, errsz, "session directory not initialized");
+        return false;
+    }
+    uint64_t cap = cap_req == 0 ? (uint64_t)RT_SHM_DEFAULT_CAP : cap_req;
+    if (cap < RT_SHM_MIN_CAP) cap = RT_SHM_MIN_CAP;
+    if (cap > RT_SHM_MAX_CAP) cap = RT_SHM_MAX_CAP;
+    cap = (cap + 63u) & ~UINT64_C(63);
+    if (cap > RT_SHM_MAX_CAP) cap = RT_SHM_MAX_CAP;
+
+    size_t total_size = (size_t)(64u + 2u * cap);
+    int fd = openat(st->dir_fd, "rpc.shm", O_CREAT | O_RDWR | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        snprintf(errbuf, errsz, "openat rpc.shm failed: %s", strerror(errno));
+        return false;
+    }
+    if (ftruncate(fd, (off_t)total_size) != 0) {
+        snprintf(errbuf, errsz, "ftruncate rpc.shm failed: %s", strerror(errno));
+        close(fd);
+        unlinkat(st->dir_fd, "rpc.shm", 0);
+        return false;
+    }
+    void *base = mmap(NULL, total_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) {
+        snprintf(errbuf, errsz, "mmap rpc.shm failed: %s", strerror(errno));
+        unlinkat(st->dir_fd, "rpc.shm", 0);
+        return false;
+    }
+
+    int pn = snprintf(st->shm_path, sizeof(st->shm_path), "%s/rpc.shm", st->session_dir);
+    if (pn <= 0 || (size_t)pn >= sizeof(st->shm_path)) {
+        munmap(base, total_size);
+        unlinkat(st->dir_fd, "rpc.shm", 0);
+        st->shm_path[0] = '\0';
+        snprintf(errbuf, errsz, "rpc.shm path exceeds PATH_MAX");
+        return false;
+    }
+
+    RtShmHeader *hdr = (RtShmHeader *)base;
+    memset(hdr, 0, sizeof(*hdr));
+    hdr->magic = RT_SHM_MAGIC;
+    hdr->version = RT_SHM_VERSION;
+    atomic_store_explicit(&hdr->flags, 0u, memory_order_relaxed);
+    hdr->req_off = 64u;
+    hdr->req_cap = (uint32_t)cap;
+    hdr->resp_off = (uint32_t)(64u + cap);
+    hdr->resp_cap = (uint32_t)cap;
+    atomic_store_explicit(&hdr->req_seq, 0u, memory_order_relaxed);
+    hdr->req_len = 0u;
+    atomic_store_explicit(&hdr->daemon_sleeping, 0u, memory_order_relaxed);
+    atomic_store_explicit(&hdr->resp_seq, 0u, memory_order_relaxed);
+    atomic_store_explicit(&hdr->resp_len, 0u, memory_order_relaxed);
+    atomic_store_explicit(&hdr->client_sleeping, 0u, memory_order_relaxed);
+    hdr->reserved = 0u;
+    atomic_thread_fence(memory_order_release);
+
+    st->shm_base = base;
+    st->shm_size = total_size;
+    st->shm_req_off = 64u;
+    st->shm_req_cap = (uint32_t)cap;
+    st->shm_resp_off = (uint32_t)(64u + cap);
+    st->shm_resp_cap = (uint32_t)cap;
+    st->shm_last_req_seq = 0u;
+    st->shm_active = false;
+    st->shm_detach_requested = false;
+    st->shm_resp_capture = false;
+    st->shm_resp_overflow = false;
+    st->shm_resp_pos = 0;
+    return true;
+}
+
+/* Signals closed flag, wakes any waiting client, unmaps, and unlinks rpc.shm. */
+static void rt_shm_cleanup(RtState *st) {
+    if (st->shm_base != NULL) {
+        RtShmHeader *hdr = (RtShmHeader *)st->shm_base;
+        atomic_fetch_or_explicit(&hdr->flags, RT_SHM_FLAG_CLOSED, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+        rt_shm_futex_wake(&hdr->resp_seq, INT_MAX);
+        munmap(st->shm_base, st->shm_size);
+        st->shm_base = NULL;
+        st->shm_size = 0;
+        st->shm_active = false;
+        st->shm_resp_capture = false;
+    }
+    if (st->dir_fd >= 0) {
+        unlinkat(st->dir_fd, "rpc.shm", 0);
+    }
+    st->shm_path[0] = '\0';
+}
+
+/* Handles binary zero-copy tensor upload directly from SHM req_buf:
+ *   [0]=0x01, [1]=dtype_code, [2..4)=0, [4..12)=numel_u64, [12..]=raw_bytes.
+ * Writes "OK <handle>\n" or "ERR 0 0 <code> <msg>\n" into resp_buf. */
+static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *req, uint32_t req_len,
+                                         uint8_t *resp, uint32_t resp_cap) {
+    if (st->poisoned) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n");
+    }
+    if (req_len < 12u) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_PARSE binary upload header truncated\n");
+    }
+    uint8_t dt_code = req[1];
+    if (dt_code > (uint8_t)DT_U8) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG unknown dtype code\n");
+    }
+    RtDtype dt = (RtDtype)dt_code;
+    size_t dt_sz = rt_dtype_size(dt);
+    uint64_t numel_u64 = rt_shm_read_u64_le(req + 4);
+    if (dt_sz == 0 || numel_u64 > (uint64_t)INT64_MAX || numel_u64 > SIZE_MAX / dt_sz) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload numel overflow\n");
+    }
+    size_t expected = (size_t)numel_u64 * dt_sz;
+    if ((size_t)(req_len - 12u) != expected) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n");
+    }
+    uint64_t h = 0;
+    char errbuf[256] = {0};
+    int slot = rt_alloc_slot_ex(st, dt, (int64_t)numel_u64, false, &h, errbuf, sizeof(errbuf));
+    if (slot < 0) {
+        char out[384];
+        snprintf(out, sizeof(out), "ERR 0 0 %s %s\n",
+                 st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM",
+                 errbuf[0] ? errbuf : "allocation failed");
+        return rt_shm_write_text(resp, resp_cap, out);
+    }
+    RtSlot *s = &st->slots[slot];
+    if (expected > 0) {
+        if (s->is_cuda) {
+            CUresult r = rt_cuda_upload_bytes_cap_safe(st, s->dev_ptr, req + 12, expected);
+            if (r != CUDA_SUCCESS) {
+                rt_free_slot_idx(st, slot);
+                return rt_shm_write_text(resp, resp_cap,
+                                         st->poisoned
+                                             ? "ERR 0 0 ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed\n"
+                                             : "ERR 0 0 ERR_CUDA cuMemcpyHtoD_v2 failed\n");
+            }
+        } else {
+            memcpy(s->host_ptr, req + 12, expected);
+        }
+    }
+    char out[64];
+    snprintf(out, sizeof(out), "OK %" PRIu64 "\n", h);
+    return rt_shm_write_text(resp, resp_cap, out);
+}
+
+/* Handles binary zero-copy tensor download directly into SHM resp_buf:
+ *   Req:  [0]=0x02, [1..4)=0, [4..12)=handle_u64.
+ *   Resp: [0]=0x00, [1..4)=0, [4..12)=nbytes_u64, [12..]=raw_bytes (or [0]=0xFF + ASCII err). */
+static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *req, uint32_t req_len,
+                                           uint8_t *resp, uint32_t resp_cap) {
+    const char *err_msg = NULL;
+    if (st->poisoned) {
+        err_msg = "ERR_SESSION_POISONED session is poisoned";
+    } else if (req_len != 12u) {
+        err_msg = "ERR_PARSE binary download expects 12-byte request";
+    } else {
+        uint64_t h = rt_shm_read_u64_le(req + 4);
+        RtSlot *s = rt_lookup_handle(st, h);
+        if (!s) {
+            err_msg = "ERR_STALE_HANDLE stale handle";
+        } else if (s->is_cuda && rt_cuda_sync(st) != CUDA_SUCCESS) {
+            err_msg = "ERR_SESSION_POISONED cuStreamSynchronize before download failed";
+        } else if (s->nbytes > (size_t)resp_cap - 12u) {
+            err_msg = "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity";
+        } else {
+            resp[0] = RT_SHM_BIN_OK;
+            resp[1] = 0;
+            resp[2] = 0;
+            resp[3] = 0;
+            rt_shm_write_u64_le(resp + 4, (uint64_t)s->nbytes);
+            if (s->nbytes > 0) {
+                if (s->is_cuda) {
+                    if (st->cu.cuMemcpyDtoH_v2(resp + 12, s->dev_ptr, s->nbytes) != CUDA_SUCCESS) {
+                        err_msg = "ERR_CUDA cuMemcpyDtoH_v2 failed";
+                    }
+                } else {
+                    memcpy(resp + 12, s->host_ptr, s->nbytes);
+                }
+            }
+            if (!err_msg) {
+                return (uint32_t)(12u + s->nbytes);
+            }
+        }
+    }
+    if (resp_cap == 0) return 0;
+    resp[0] = RT_SHM_BIN_ERR;
+    size_t elen = strlen(err_msg);
+    if (elen > (size_t)resp_cap - 1u) elen = (size_t)resp_cap - 1u;
+    if (elen > 0) memcpy(resp + 1, err_msg, elen);
+    return (uint32_t)(1u + elen);
+}
+
+/* Checks whether the paired AF_UNIX client socket has closed or errored. */
+static bool rt_shm_client_disconnected(int cli_fd) {
+    if (cli_fd < 0) return true;
+    struct pollfd pfd;
+    pfd.fd = cli_fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    pfd.revents = 0;
+    int pr = poll(&pfd, 1, 0);
+    if (pr <= 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char peek_b = 0;
+        ssize_t n = recv(cli_fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+    }
+    return false;
+}
+
+/* Publishes a completed response in SHM and wakes the client if it is parked in futex. */
+static inline void rt_shm_publish_resp(RtShmHeader *hdr, uint32_t resp_len) {
+    atomic_store_explicit(&hdr->resp_len, resp_len, memory_order_release);
+    uint32_t cur_resp = atomic_load_explicit(&hdr->resp_seq, memory_order_relaxed);
+    atomic_store_explicit(&hdr->resp_seq, cur_resp + 1u, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    if (atomic_load_explicit(&hdr->client_sleeping, memory_order_acquire) != 0u) {
+        rt_shm_futex_wake(&hdr->resp_seq, 1);
+    }
+}
+
+/* Main SHM SPSC ring service loop. Returns true if detached back to AF_UNIX, false to stop. */
+static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *stop_flag,
+                              bool (*line_fn)(RtState *, int, char *)) {
+    RtShmHeader *hdr = (RtShmHeader *)st->shm_base;
+    uint8_t *req_buf = (uint8_t *)st->shm_base + st->shm_req_off;
+    uint8_t *resp_buf = (uint8_t *)st->shm_base + st->shm_resp_off;
+    char stack_line[4096];
+    char *heap_line = NULL;
+    size_t heap_cap = 0;
+    bool keep_running = true;
+
+    st->shm_active = true;
+    st->shm_detach_requested = false;
+
+    while (!(*stop_flag)) {
+        uint32_t last_seq = st->shm_last_req_seq;
+        uint32_t cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
+
+        /* Phase 1: adaptive spin (~8000 iterations) before parking in cross-process futex. */
+        if (cur_seq == last_seq) {
+            for (int i = 0; i < RT_SHM_SPIN_ITERS; ++i) {
+                rt_cpu_relax();
+                cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
+                if (cur_seq != last_seq) break;
+            }
+        }
+
+        /* Phase 2: futex sleep in 50 ms increments so client death or SIGTERM exits cleanly. */
+        while (cur_seq == last_seq && !(*stop_flag)) {
+            atomic_store_explicit(&hdr->daemon_sleeping, 1u, memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
+            if (cur_seq != last_seq) {
+                atomic_store_explicit(&hdr->daemon_sleeping, 0u, memory_order_release);
+                break;
+            }
+            struct timespec ts;
+            ts.tv_sec = 0;
+            ts.tv_nsec = 50L * 1000L * 1000L; /* 50 ms */
+            (void)rt_shm_futex_wait(&hdr->req_seq, last_seq, &ts);
+            atomic_store_explicit(&hdr->daemon_sleeping, 0u, memory_order_release);
+            cur_seq = atomic_load_explicit(&hdr->req_seq, memory_order_acquire);
+            if (cur_seq != last_seq) break;
+            if (rt_shm_client_disconnected(cli_fd)) {
+                keep_running = false;
+                goto done;
+            }
+        }
+        if (*stop_flag) {
+            keep_running = false;
+            break;
+        }
+
+        st->shm_last_req_seq = cur_seq;
+        uint32_t rlen = hdr->req_len;
+        if (rlen > st->shm_req_cap) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                           "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n");
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+
+        if (rlen > 0 && req_buf[0] == RT_SHM_BIN_UPLOAD) {
+            uint32_t n = rt_shm_handle_bin_upload(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+        if (rlen > 0 && req_buf[0] == RT_SHM_BIN_DOWNLOAD) {
+            uint32_t n = rt_shm_handle_bin_download(st, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+
+        /* Standard text RPC: strip optional trailing LF, validate no NUL/CR, dispatch handle_line. */
+        uint32_t tlen = rlen;
+        if (tlen > 0 && req_buf[tlen - 1] == '\n') tlen--;
+        if (memchr(req_buf, '\0', tlen) != NULL) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                           "ERR 0 0 ERR_PARSE NUL byte not allowed\n");
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+        if (memchr(req_buf, '\r', tlen) != NULL) {
+            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                           "ERR 0 0 ERR_PARSE CR not allowed\n");
+            rt_shm_publish_resp(hdr, n);
+            continue;
+        }
+
+        char *line = stack_line;
+        if (tlen + 1u > sizeof(stack_line)) {
+            if (tlen + 1u > heap_cap) {
+                char *nb = (char *)realloc(heap_line, tlen + 1u);
+                if (!nb) {
+                    uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                                   "ERR 0 0 ERR_OOM failed to allocate line buffer\n");
+                    rt_shm_publish_resp(hdr, n);
+                    continue;
+                }
+                heap_line = nb;
+                heap_cap = tlen + 1u;
+            }
+            line = heap_line;
+        }
+        if (tlen > 0) memcpy(line, req_buf, tlen);
+        line[tlen] = '\0';
+
+        st->shm_resp_capture = true;
+        st->shm_resp_overflow = false;
+        st->shm_resp_pos = 0;
+        bool cont = line_fn(st, cli_fd, line);
+        st->shm_resp_capture = false;
+
+        uint32_t out_len = 0;
+        if (st->shm_resp_overflow) {
+            out_len = rt_shm_write_text(resp_buf, st->shm_resp_cap,
+                                        "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n");
+        } else {
+            out_len = (uint32_t)st->shm_resp_pos;
+        }
+        rt_shm_publish_resp(hdr, out_len);
+
+        if (!cont) {
+            keep_running = false;
+            atomic_fetch_or_explicit(&hdr->flags, RT_SHM_FLAG_CLOSED, memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
+            if (atomic_load_explicit(&hdr->client_sleeping, memory_order_acquire) != 0u) {
+                rt_shm_futex_wake(&hdr->resp_seq, 1);
+            }
+            break;
+        }
+        if (st->shm_detach_requested) {
+            keep_running = true;
+            break;
+        }
+    }
+
+done:
+    free(heap_line);
+    st->shm_active = false;
+    st->shm_resp_capture = false;
+    return keep_running;
+}
+
+#endif /* ALIEN_ML_RT_SHM_H */
