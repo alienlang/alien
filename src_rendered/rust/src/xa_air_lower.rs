@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 825 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 827 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -456,34 +456,7 @@ pub fn xa_air_l_st_push_inst(st: Val, ins: Val) -> Val {
 /// Update the next basic-block ID counter in the cold lowering state.
 pub fn xa_air_l_st_set_bid(st: Val, bid: Val) -> Val {
     let c = st[4];
-    xa_air_l_st_with_cold(st, vec![
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        bid,
-        c[8],
-        c[9],
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    xa_air_l_st_with_cold(st, vec_set(c, 7, bid))
 }
 
 /// Update the module interned-data lookup table, reversed entry list, and next data ID counter.
@@ -522,100 +495,19 @@ pub fn xa_air_l_st_set_data(st: Val, data_tbl: Val, data_rev: Val, data_id: Val)
 /// Mark the current function as having a self-tail-call back-edge so its target block gets `loop-header`.
 pub fn xa_air_l_st_set_loophdr(st: Val) -> Val {
     let c = st[4];
-    xa_air_l_st_with_cold(st, vec![
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        true,
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    xa_air_l_st_with_cold(st, vec_set(c, 9, true))
 }
 
 /// Update the active `with-arena` nesting depth in the lowering state.
 pub fn xa_air_l_st_set_adepth(st: Val, ad: Val) -> Val {
     let c = st[4];
-    xa_air_l_st_with_cold(st, vec![
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        ad,
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    xa_air_l_st_with_cold(st, vec_set(c, 10, ad))
 }
 
 /// Replace the active lexical `catch-return` handler stack in the lowering state.
 pub fn xa_air_l_st_set_cstack(st: Val, cs: Val) -> Val {
     let c = st[4];
-    xa_air_l_st_with_cold(st, vec![
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        c[10],
-        cs,
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        c[25]
-    ])
+    xa_air_l_st_with_cold(st, vec_set(c, 11, cs))
 }
 
 /// Bitwise-OR a required capability bitmask into the current function's observed capability set.
@@ -624,34 +516,7 @@ pub fn xa_air_l_st_add_cap(st: Val, cap_bit: Val) -> Val {
     if ((c[12] & cap_bit) == cap_bit) {
         st
     } else {
-        xa_air_l_st_with_cold(st, vec![
-            c[0],
-            c[1],
-            c[2],
-            c[3],
-            c[4],
-            c[5],
-            c[6],
-            c[7],
-            c[8],
-            c[9],
-            c[10],
-            c[11],
-            (c[12] | cap_bit),
-            c[13],
-            c[14],
-            c[15],
-            c[16],
-            c[17],
-            c[18],
-            c[19],
-            c[20],
-            c[21],
-            c[22],
-            c[23],
-            c[24],
-            c[25]
-        ])
+        xa_air_l_st_with_cold(st, vec_set(c, 12, (c[12] | cap_bit)))
     }
 }
 
@@ -692,34 +557,7 @@ pub fn xa_air_l_st_set_opts(st: Val, pure_clo_p: Val, is_main_p: Val, setq_names
 /// Set the current function's FBIP linear-ownership SSA variable maps `(rlin mlin vlin)`.
 pub fn xa_air_l_st_set_fbip(st: Val, fbip_vars: Val) -> Val {
     let c = st[4];
-    xa_air_l_st_with_cold(st, vec![
-        c[0],
-        c[1],
-        c[2],
-        c[3],
-        c[4],
-        c[5],
-        c[6],
-        c[7],
-        c[8],
-        c[9],
-        c[10],
-        c[11],
-        c[12],
-        c[13],
-        c[14],
-        c[15],
-        c[16],
-        c[17],
-        c[18],
-        c[19],
-        c[20],
-        c[21],
-        c[22],
-        c[23],
-        c[24],
-        fbip_vars
-    ])
+    xa_air_l_st_with_cold(st, vec_set(c, 25, fbip_vars))
 }
 
 /// Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter).
@@ -1809,6 +1647,23 @@ pub fn xa_air_l_retcnt_capacity(rc: Val) -> Val {
     }
 }
 
+/// Query either the scalar arities used during the module fixpoint or a read-only signature table view.
+/// The latter avoids projecting the whole module before inferring each lambda or return-val expression.
+// local
+fn xa_air_l_retcnt_get(name: Val, arities: Val) -> Val {
+    if pairp(arities) {
+        nth(1, xa_sb_get_val(name, head(arities)))
+    } else {
+        xa_sb_get_val(name, arities)
+    }
+}
+
+/// Test membership independently of the result count, preserving catch-return's unknown-callee rules.
+// local
+fn xa_air_l_retcnt_has_p(name: Val, arities: Val) -> Val {
+    xa_sb_has_p(name, (if pairp(arities) { head(arities) } else { arities }))
+}
+
 /// Look up the inferred return-value count of a call target, returning -1 for dynamic/higher-order callees.
 pub fn xa_air_l_infer_call_retcnt(hn: Val, env: Val, fn_ret_map: Val) -> Val {
     let alias_p = (if (!hn.is_none()) { xa_bi_alias_p(hn) } else { None });
@@ -1821,7 +1676,7 @@ pub fn xa_air_l_infer_call_retcnt(hn: Val, env: Val, fn_ret_map: Val) -> Val {
     let rc = if (al_truthy(alias_p) || al_truthy(lexical_p) || name.is_none()) {
         None
     } else {
-        xa_sb_get_val(name, fn_ret_map)
+        xa_air_l_retcnt_get(name, fn_ret_map)
     };
     if (!rc.is_none()) {
         rc
@@ -1844,7 +1699,7 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
     let rc = if (al_truthy(alias_p) || al_truthy(lexical_p) || name.is_none()) {
         None
     } else {
-        xa_sb_get_val(name, fn_ret_map)
+        xa_air_l_retcnt_get(name, fn_ret_map)
     };
     if (!rc.is_none()) {
         rc
@@ -1857,8 +1712,8 @@ pub fn xa_air_l_infer_call_retcnt_args(hn: Val, args: Val, env: Val, fn_ret_map:
                 -1
             } else if ((!al_truthy(t_alias)) && al_truthy(xa_sb_has_p(t_base, env))) {
                 -1
-            } else if ((!al_truthy(t_alias)) && al_truthy(xa_sb_has_p(t_base, fn_ret_map))) {
-                xa_sb_get_val(t_base, fn_ret_map)
+            } else if ((!al_truthy(t_alias)) && al_truthy(xa_air_l_retcnt_has_p(t_base, fn_ret_map))) {
+                xa_air_l_retcnt_get(t_base, fn_ret_map)
             } else if al_truthy(xa_air_l_builtin_sym_p(t_base)) {
                 1
             } else {
@@ -2095,7 +1950,10 @@ pub fn xa_air_l_infer_retcnt_loop(stk: Val, fn_ret_map: Val, has_mv: Val, max_cn
                 let rc = xa_air_l_infer_call_retcnt_args(hn, args, env, fn_ret_map);
                 let bn = (if al_truthy(xa_bi_alias_p(hn)) { xa_bi_name(hn) } else { hn });
                 if (al_truthy(in_catch) &&
-                    ((rc < 0) || al_truthy(xa_sb_has_p(hn, fn_ret_map)) || (bn == "funcall") || (bn == "apply"))) {
+                    ((rc < 0) ||
+                        al_truthy(xa_air_l_retcnt_has_p(hn, fn_ret_map)) ||
+                        (bn == "funcall") ||
+                        (bn == "apply"))) {
                     -1
                 } else if (!(al_eq(mode, sym("tail")))) {
                     xa_air_l_infer_retcnt_loop(s1, fn_ret_map, has_mv, max_cnt)
@@ -5312,7 +5170,7 @@ pub fn xa_air_l_lower_lambda(pforms: Val, body0: Val, env: Val, st: Val) -> Val 
                 let retcnt = if (!lam_ret_gk.is_none()) {
                     1
                 } else {
-                    xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), xa_air_l_fnsigs_to_retmap(fn_sigs0))
+                    xa_air_l_infer_fn_retcnt(body, xa_append_fast(raw_pnames, caps), cons(fn_sigs0, true))
                 };
                 let rguards = if (lam_ret_gk.is_none() || (lam_ret_gk == "any")) {
                     None
@@ -7188,8 +7046,7 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
                     let cmv = nth(2, head(cs));
                     xa_air_l_eval(head(args), env, None, cmv, cons(vec![sym("ret-val-done")], kstk), st)
                 } else {
-                    let retm = xa_air_l_fnsigs_to_retmap(fn_sigs);
-                    let rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, retm));
+                    let rmv = xa_air_l_retcnt_capacity(xa_air_l_infer_expr_retcnt(head(args), env, cons(fn_sigs, true)));
                     if (rmv > 8) {
                         xa_air_l_cont(vec![sym("err"), "air-lower: return-val exceeds max 8 return values"], kstk, st)
                     } else {
@@ -13206,7 +13063,7 @@ pub fn xa_air_h2l_st_set_src(st: Val, src: Val) -> Val {
     if al_eq(c[3], src) {
         st
     } else {
-        xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], src, c[4], c[5], c[6], c[7], c[8], c[9], c[10]])
+        xa_air_h2l_st_with_cold(st, vec_set(c, 3, src))
     }
 }
 
@@ -13222,20 +13079,20 @@ pub fn xa_air_h2l_st_set_f64map(st: Val, f64map: Val) -> Val {
     if al_eq(c[6], f64map) {
         st
     } else {
-        xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], f64map, c[7], c[8], c[9], c[10]])
+        xa_air_h2l_st_with_cold(st, vec_set(c, 6, f64map))
     }
 }
 
 /// Install the precomputed set of f64 destinations whose heap boxing can be elided.
 pub fn xa_air_h2l_st_set_elidebox(st: Val, elidebox: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], elidebox, c[8], c[9], c[10]])
+    xa_air_h2l_st_with_cold(st, vec_set(c, 7, elidebox))
 }
 
 /// Update the shared trap-block registry (or set `'no-share` for functions containing regions).
 pub fn xa_air_h2l_st_set_traptype(st: Val, tt: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], tt, c[9], c[10]])
+    xa_air_h2l_st_with_cold(st, vec_set(c, 8, tt))
 }
 
 /// Read the set of block-local `h.f64.unbox` results.
@@ -13246,7 +13103,7 @@ pub fn xa_air_h2l_st_localf(st: Val) -> Val {
 /// Install the set of block-local `h.f64.unbox` results.
 pub fn xa_air_h2l_st_set_localf(st: Val, m: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], m])
+    xa_air_h2l_st_with_cold(st, vec_set(c, 10, m))
 }
 
 /// Replace the substitution map (block-local renames are added and dropped around one block).
@@ -13255,7 +13112,7 @@ pub fn xa_air_h2l_st_set_subst(st: Val, subst: Val) -> Val {
     if al_eq(c[2], subst) {
         st
     } else {
-        xa_air_h2l_st_with_cold(st, vec![c[0], c[1], subst, c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]])
+        xa_air_h2l_st_with_cold(st, vec_set(c, 2, subst))
     }
 }
 
@@ -13267,7 +13124,7 @@ pub fn xa_air_h2l_st_vs(st: Val) -> Val {
 /// Replace the vector shape facts.
 pub fn xa_air_h2l_st_set_vs(st: Val, vs: Val) -> Val {
     let c = st[5];
-    xa_air_h2l_st_with_cold(st, vec![c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], vs, c[10]])
+    xa_air_h2l_st_with_cold(st, vec_set(c, 9, vs))
 }
 
 /// Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.

@@ -224,12 +224,7 @@
 (def xa-air-l-st-set-bid (st bid)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) bid
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
+      (vec-set c 7 bid))))
 
 ;; Update the module interned-data lookup table, reversed entry list, and next data ID counter.
 (def xa-air-l-st-set-data (st data-tbl data-rev data-id)
@@ -246,34 +241,19 @@
 (def xa-air-l-st-set-loophdr (st)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-        (vec-ref c 8) t (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
+      (vec-set c 9 t))))
 
 ;; Update the active `with-arena` nesting depth in the lowering state.
 (def xa-air-l-st-set-adepth (st ad)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) ad (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
+      (vec-set c 10 ad))))
 
 ;; Replace the active lexical `catch-return` handler stack in the lowering state.
 (def xa-air-l-st-set-cstack (st cs)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) cs
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25)))))
+      (vec-set c 11 cs))))
 
 ;; Bitwise-OR a required capability bitmask into the current function's observed capability set.
 (def xa-air-l-st-add-cap (st cap-bit)
@@ -281,12 +261,7 @@
     (if (fx= (fxand (vec-ref c 12) cap-bit) cap-bit)
       st
       (xa-air-l-st-with-cold st
-        (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-          (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-          (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-          (fxor (vec-ref c 12) cap-bit) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-          (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-          (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) (vec-ref c 25))))))
+        (vec-set c 12 (fxor (vec-ref c 12) cap-bit))))))
 
 ;; Configure per-function lowering options: immutable module-wide pure-closure mode, entry-function flag, `setq` set,
 ;; and root function name.
@@ -304,12 +279,7 @@
 (def xa-air-l-st-set-fbip (st fbip-vars)
   (let ((c (vec-ref st 4)))
     (xa-air-l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3)
-        (vec-ref c 4) (vec-ref c 5) (vec-ref c 6) (vec-ref c 7)
-        (vec-ref c 8) (vec-ref c 9) (vec-ref c 10) (vec-ref c 11)
-        (vec-ref c 12) (vec-ref c 13) (vec-ref c 14) (vec-ref c 15)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) (vec-ref c 21) (vec-ref c 22) (vec-ref c 23) (vec-ref c 24) fbip-vars))))
+      (vec-set c 25 fbip-vars))))
 
 ;; Update the SSA mutable-variable threading state (key order, key-to-SSA map, and key counter).
 (def xa-air-l-st-set-mut (st mut-keys mut-vals mut-id)
@@ -992,12 +962,23 @@
 (def xa-air-l-retcnt-capacity (rc)
   (if (fx< rc 0) 8 rc))
 
+;; Query either the scalar arities used during the module fixpoint or a read-only signature table view.
+;; The latter avoids projecting the whole module before inferring each lambda or return-val expression.
+(def- xa-air-l-retcnt-get (name arities)
+  (if (pairp arities)
+    (nth 1 (xa-sb-get-val name (car arities)))
+    (xa-sb-get-val name arities)))
+
+;; Test membership independently of the result count, preserving catch-return's unknown-callee rules.
+(def- xa-air-l-retcnt-has-p (name arities)
+  (xa-sb-has-p name (if (pairp arities) (car arities) arities)))
+
 ;; Look up the inferred return-value count of a call target, returning -1 for dynamic/higher-order callees.
 (def xa-air-l-infer-call-retcnt (hn env fn-ret-map)
   (let* ((alias-p (and (not (null hn)) (xa-bi-alias-p hn)))
          (name (if alias-p (xa-bi-name hn) hn))
          (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
-         (rc (if (or alias-p lexical-p (null name)) nil (xa-sb-get-val name fn-ret-map))))
+         (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
       ((not (null rc)) rc)
       ((or (null name) lexical-p (equal name "funcall") (equal name "apply")) -1)
@@ -1008,7 +989,7 @@
   (let* ((alias-p (and (not (null hn)) (xa-bi-alias-p hn)))
          (name (if alias-p (xa-bi-name hn) hn))
          (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
-         (rc (if (or alias-p lexical-p (null name)) nil (xa-sb-get-val name fn-ret-map))))
+         (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
       ((not (null rc)) rc)
       ((and (not lexical-p) (or (equal name "funcall") (equal name "apply")))
@@ -1019,8 +1000,8 @@
            (cond
              ((or (equal t-base "funcall") (equal t-base "apply")) -1)
              ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
-             ((and (not t-alias) (xa-sb-has-p t-base fn-ret-map))
-              (xa-sb-get-val t-base fn-ret-map))
+             ((and (not t-alias) (xa-air-l-retcnt-has-p t-base fn-ret-map))
+              (xa-air-l-retcnt-get t-base fn-ret-map))
              ((xa-air-l-builtin-sym-p t-base) 1)
              (t -1)))
          -1))
@@ -1193,7 +1174,7 @@
                 (cond
                   ;; A call below catch-return can hit its handler even when
                   ;; the call occurs before the catch body's final expression.
-                  ((and in-catch (or (fx< rc 0) (xa-sb-has-p hn fn-ret-map)
+                  ((and in-catch (or (fx< rc 0) (xa-air-l-retcnt-has-p hn fn-ret-map)
                                      (equal bn "funcall") (equal bn "apply"))) -1)
                   ((not (eq mode 'tail))
                    (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt))
@@ -3612,7 +3593,7 @@
                     (retcnt (if (not (null lam-ret-gk))
                               1
                               (xa-air-l-infer-fn-retcnt body (xa-append-fast raw-pnames caps)
-                                (xa-air-l-fnsigs-to-retmap fn-sigs0))))
+                                (cons fn-sigs0 t))))
                     (rguards (if (or (null lam-ret-gk) (equal lam-ret-gk "any"))
                                nil
                                (let ((gk (xa-air-l-guard-kind-sym lam-ret-gk)))
@@ -5006,8 +4987,7 @@
                   (let ((cmv (nth 2 (car cs))))
                     (xa-air-l-eval (car args) env nil cmv (cons (list 'ret-val-done) kstk) st)))
                  (t
-                  (let* ((retm (xa-air-l-fnsigs-to-retmap fn-sigs))
-                         (rmv (xa-air-l-retcnt-capacity (xa-air-l-infer-expr-retcnt (car args) env retm))))
+                  (let ((rmv (xa-air-l-retcnt-capacity (xa-air-l-infer-expr-retcnt (car args) env (cons fn-sigs t)))))
                     (if (fx> rmv 8)
                       (xa-air-l-cont (list 'err "air-lower: return-val exceeds max 8 return values") kstk st)
                       (xa-air-l-eval (car args) env nil rmv (cons (list 'ret-val-done) kstk) st)))))))
@@ -9347,8 +9327,7 @@
     (if (eq (vec-ref c 3) src)
       st
       (xa-air-h2l-st-with-cold st
-        (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) src (vec-ref c 4)
-          (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10))))))
+        (vec-set c 3 src)))))
 
 ;; Install the precomputed SSA `kind-map` and module `data-kind-map` into the H->L state.
 (def xa-air-h2l-st-set-kinds (st kind-map data-map)
@@ -9363,22 +9342,19 @@
     (if (eq (vec-ref c 6) f64map)
       st
       (xa-air-h2l-st-with-cold st
-        (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4)
-          (vec-ref c 5) f64map (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10))))))
+        (vec-set c 6 f64map)))))
 
 ;; Install the precomputed set of f64 destinations whose heap boxing can be elided.
 (def xa-air-h2l-st-set-elidebox (st elidebox)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4)
-        (vec-ref c 5) (vec-ref c 6) elidebox (vec-ref c 8) (vec-ref c 9) (vec-ref c 10)))))
+      (vec-set c 7 elidebox))))
 
 ;; Update the shared trap-block registry (or set `'no-share` for functions containing regions).
 (def xa-air-h2l-st-set-traptype (st tt)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4)
-        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) tt (vec-ref c 9) (vec-ref c 10)))))
+      (vec-set c 8 tt))))
 
 ;; Read the set of block-local `h.f64.unbox` results.
 (def xa-air-h2l-st-localf (st) (vec-ref (vec-ref st 5) 10))
@@ -9387,8 +9363,7 @@
 (def xa-air-h2l-st-set-localf (st m)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4)
-        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) m))))
+      (vec-set c 10 m))))
 
 ;; Replace the substitution map (block-local renames are added and dropped around one block).
 (def xa-air-h2l-st-set-subst (st subst)
@@ -9396,8 +9371,7 @@
     (if (eq (vec-ref c 2) subst)
       st
       (xa-air-h2l-st-with-cold st
-        (vec (vec-ref c 0) (vec-ref c 1) subst (vec-ref c 3) (vec-ref c 4)
-          (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) (vec-ref c 9) (vec-ref c 10))))))
+        (vec-set c 2 subst)))))
 
 ;; Read the per-function vector shape facts (`xa-air-h2l-vs-analyze`), or nil when disabled.
 (def xa-air-h2l-st-vs (st) (vec-ref (vec-ref st 5) 9))
@@ -9406,8 +9380,7 @@
 (def xa-air-h2l-st-set-vs (st vs)
   (let ((c (vec-ref st 5)))
     (xa-air-h2l-st-with-cold st
-      (vec (vec-ref c 0) (vec-ref c 1) (vec-ref c 2) (vec-ref c 3) (vec-ref c 4)
-        (vec-ref c 5) (vec-ref c 6) (vec-ref c 7) (vec-ref c 8) vs (vec-ref c 10)))))
+      (vec-set c 9 vs))))
 
 ;; Allocate a fresh `l_*` SSA variable name avoiding all pre-existing value names in the function.
 (def xa-air-h2l-fresh-val (st)
