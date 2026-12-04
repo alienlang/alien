@@ -915,12 +915,20 @@ pub mod acr_ws {
         ((op == 0) || ((op == 1) || ((op == 2) || ((op == 8) || ((op == 9) || (op == 10))))))
     }
 
-    /// Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code.
+    /// Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
+    /// Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
+    /// Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
     // local
     fn ws_valid_close_code_p(code: i64) -> bool {
         (
             ((code >= 1000) && (code <= 1003)) ||
-            (((code >= 1007) && (code <= 1011)) || ((code >= 3000) && (code <= 4999)))
+            (
+                ((code >= 1007) && (code <= 1011)) ||
+                (
+                    ((code >= 1012) && ((code <= 2999) && (!(code == 1015)))) ||
+                    ((code >= 3000) && (code <= 4999))
+                )
+            )
         )
     }
 

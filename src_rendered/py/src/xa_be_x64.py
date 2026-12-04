@@ -10343,6 +10343,10 @@ def xa_be_x64_sys_num(sname):
         return 107
     elif al_equal(sname, "getegid"):
         return 108
+    elif al_equal(sname, "setpgid"):
+        return 109
+    elif al_equal(sname, "waitid"):
+        return 247
     elif al_equal(sname, "getppid"):
         return 110
     elif al_equal(sname, "prctl"):

@@ -991,12 +991,15 @@ ws_valid_opcode_p(Op) ->
         (Op =:= 9) orelse
         (Op =:= 10)).
 
-%% Return t iff code is a legal RFC 6455 Section 7.4.1 on-the-wire close status code.
+%% Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
+%% Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
+%% Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
 % local
 % -spec ws_valid_close_code_p(integer()) -> boolean().
 ws_valid_close_code_p(Code) ->
     (((Code >= 1000) andalso (Code =< 1003)) orelse
         ((Code >= 1007) andalso (Code =< 1011)) orelse
+        ((Code >= 1012) andalso (Code =< 2999) andalso (not (Code =:= 1015))) orelse
         ((Code >= 3000) andalso (Code =< 4999))).
 
 %% Read the payload (and optional 4-byte mask) of a validated frame header, returning WsFrameRes.

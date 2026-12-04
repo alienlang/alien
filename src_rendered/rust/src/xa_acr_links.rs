@@ -126,6 +126,43 @@ pub fn xa_acr_links_routines() -> Val {
                             vec![
                                 sym("progn"),
                                 vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 192, 2],
+                                vec![
+                                    sym("let"),
+                                    vec![vec![sym("tc"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 32]]],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), sym("tc"), 0],
+                                        vec![
+                                            sym("let"),
+                                            vec![
+                                                vec![
+                                                    sym("job"),
+                                                    sym("i64"),
+                                                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), vec![sym("+"), sym("tc"), 122984]], 0]
+                                                ]
+                                            ],
+                                            vec![
+                                                sym("if"),
+                                                vec![sym("!="), sym("job"), 0],
+                                                vec![
+                                                    sym("let"),
+                                                    vec![
+                                                        vec![
+                                                            sym("child_pid"),
+                                                            sym("i64"),
+                                                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 120]
+                                                        ]
+                                                    ],
+                                                    vec![
+                                                        sym("if"),
+                                                        vec![sym(">"), sym("child_pid"), 1],
+                                                        vec![sym("sys-void"), sym("kill"), vec![sym("-"), 0, sym("child_pid")], 9]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
                                 vec![sym("set!"), sym("marked"), 1],
                                 vec![
                                     sym("set!"),

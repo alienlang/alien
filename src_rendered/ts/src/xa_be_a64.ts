@@ -18303,6 +18303,10 @@ export function xaBeA64SysNum(sname: unknown): unknown {
     return 129n;
   } else if (al_equal(sname, "rt_sigaction")) {
     return 134n;
+  } else if (al_equal(sname, "setpgid")) {
+    return 154n;
+  } else if (al_equal(sname, "waitid")) {
+    return 95n;
   } else if (al_equal(sname, "getrlimit")) {
     return 163n;
   } else if (al_equal(sname, "umask")) {
