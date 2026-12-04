@@ -1,3 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
 ;; Regression test for AArch64 Round-12 non-faulting diamond-to-`csel` folding (boolean `t`/`nil`, constants,
 ;; registers, RAW-hazard ALU, `cbz`/`cbnz`/`tbz`/`tbnz`, non-hoisted heap loads) and known-condition jump threading.
 

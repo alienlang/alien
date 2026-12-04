@@ -1,3 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
 ;; Regression test for AArch64 Round-12 entry loop-header shrink-wrapping (`nfr == 0` with large prologue),
 ;; dead caller-saved rename-restore pruning, self-TCO back-edge re-entry, and GC64K live-root preservation.
 

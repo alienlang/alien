@@ -1,3 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
 ;; Regression test for AArch64 Round-12 branchless `ldp`+`ccmp-i`+`csel` MV receive across 1..10 lanes,
 ;; sparse live secondary lanes, single-value vs dynamic multi-value callees, catch-handler MV receive, and GC stress.
 
@@ -37,7 +38,7 @@
          (r-err (xa-try (lambda ()
                           (bind (a b c) (dyn-mv 2 base)
                             (if flag (list a b c) (error "boom")))))))
-    (list (car r-ok) (cdr r-ok) (car r-err))))
+    (list (at r-ok 0) (at r-ok 1) (at r-err 0) (if (eq (at r-err 0) 'ok) (at r-err 1) 'caught))))
 
 ;; Run repeated allocations to verify GC64K safety across branchless MV receives.
 (def loop-gc (i acc)

@@ -4757,7 +4757,10 @@
                 (d (fxshr ud 29))
                 (buse1 (fxor buse (fxand u (fxxor 536870911 bdef))))
                 (bdef1 (fxor bdef d))
-                (ladr1 (or has-ladr (and (eq op 'adr-lbl) (xa-be-a64-peep-local-lbl-p (nth 2 ins)))))
+                (ladr1 (or has-ladr
+                           (and (eq op 'adr-lbl) (xa-be-a64-peep-local-lbl-p (nth 2 ins)))
+                           (and (or (eq op 'bl) (eq op 'u64-lbl) (eq op 'addr))
+                                (xa-be-a64-peep-local-lbl-p (cadr ins)))))
                 (sc1 (cond
                        ((and (eq op 'str-x) (equal (nth 2 ins) 28) (equal (nth 3 ins) 224))
                         (equal (nth 1 ins) 31))
@@ -5674,21 +5677,34 @@
            (bout (xa-be-a64-peep-bwd-blk rins lout nil nil bl-use trap-live call-use-m flag-m ft-fdead)))
       (xa-be-a64-peep-bwd-all (cdr rev-blks) lbl-m lin-m bl-use trap-live call-use-m flag-m (xa-append-fast bout acc)))))
 
-;; Count local branch references and mark fallthrough target block ids across `rev-blks` for `sink-movz`.
-(def xa-be-a64-peep-sink-scan (rev-blks ref-cnt fall-m)
+;; Mark entry block 0 plus any block with multiple leading labels or a non-local label as forbidden `sink-movz` targets.
+(def- xa-be-a64-peep-sink-bad-lbls (ks lbl-m seen bad)
+  (if (null ks)
+    bad
+    (let* ((l (car ks))
+           (b (get lbl-m l))
+           (bad1 (if (or (has seen b) (not (xa-be-a64-peep-local-lbl-p l)))
+                   (put bad b t)
+                   bad)))
+      (xa-be-a64-peep-sink-bad-lbls (cdr ks) lbl-m (put seen b t) bad1))))
+
+;; Count local branch references, mark fallthrough targets, and detect indirect `br` across `rev-blks` for `sink-movz`.
+(def xa-be-a64-peep-sink-scan (rev-blks ref-cnt fall-m has-br)
   (if (null rev-blks)
-    (cons ref-cnt fall-m)
+    (list ref-cnt fall-m has-br)
     (let* ((blk (car rev-blks))
            (bid (nth 0 blk))
+           (rins (nth 1 blk))
            (succs (nth 4 blk))
            (ft-p (nth 6 blk))
+           (br-p (or has-br (and (pairp rins) (eq (car (car rins)) 'br))))
            (fm1 (if ft-p (put fall-m (fx+ bid 1) t) fall-m))
            (rc1 (if (pairp succs)
                   (let* ((l (car succs))
                          (c (get ref-cnt l)))
                     (put ref-cnt l (if (null c) 1 (fx+ c 1))))
                   ref-cnt)))
-      (xa-be-a64-peep-sink-scan (cdr rev-blks) rc1 fm1))))
+      (xa-be-a64-peep-sink-scan (cdr rev-blks) rc1 fm1 br-p))))
 
 ;; Search up to `fuel` instructions before a conditional branch in reversed block `rem` for a dead-on-fallthrough
 ;; `(movz/movn d imm hw)` (`0 <= d <= 25`) safe to sink into unique target `tbid`; returns `(cons mov-ins new-rem)` or nil.
@@ -5715,14 +5731,15 @@
              (fx- fuel 1) mt (cons ins skipped-rev))))
         (t nil)))))
 
-;; Splice `mov-ins` right after leading `(lbl ...)` instructions of forward list `fwd`, returning reversed block instructions.
+;; Splice `mov-ins` right after the single leading `(lbl ...)` of forward list `fwd`, returning reversed block instructions.
 (def xa-be-a64-peep-splice-fwd (fwd mov-ins acc)
   (if (and (pairp fwd) (eq (car (car fwd)) 'lbl))
-    (xa-be-a64-peep-splice-fwd (cdr fwd) mov-ins (cons (car fwd) acc))
+    (xa-rev-prepend (cdr fwd) (cons mov-ins (cons (car fwd) acc)))
     (xa-rev-prepend fwd (cons mov-ins acc))))
 
 ;; First pass of `sink-movz`: strip sinkable `movz`/`movn` from source blocks and collect `tbid -> mov-ins` in `splice-m`.
-(def xa-be-a64-peep-sink-collect (rev-blks lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m acc)
+;; Refuses entry block 0, fallthrough targets, multi-label/non-local blocks (`fall-m`), and blocks with no fallthrough successor.
+(def xa-be-a64-peep-sink-collect (rev-blks max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m acc)
   (if (null rev-blks)
     (cons (reverse acc) splice-m)
     (let* ((blk (car rev-blks))
@@ -5730,7 +5747,7 @@
            (rins (nth 1 blk))
            (succs (nth 4 blk))
            (ft-p (nth 6 blk))
-           (tgt (if (and ft-p (pairp succs) (null (cdr succs))) (car succs) nil))
+           (tgt (if (and ft-p (fx< bid max-bid) (pairp succs) (null (cdr succs))) (car succs) nil))
            (tbid (if (and (xa-be-a64-peep-local-lbl-p tgt) (equal (get ref-cnt tgt) 1)) (get lbl-m tgt) nil)))
       (if (and (not (null tbid)) (not (fx= tbid bid))
                (not (has fall-m tbid)) (not (has splice-m tbid))
@@ -5742,11 +5759,11 @@
                (hit (xa-be-a64-peep-sink-find (cdr rins) br-read fl0 tl0
                       bl-use trap-live call-use-m 3 0 nil)))
           (if (null hit)
-            (xa-be-a64-peep-sink-collect (cdr rev-blks) lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m (cons blk acc))
+            (xa-be-a64-peep-sink-collect (cdr rev-blks) max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m (cons blk acc))
             (let ((nblk (list bid (cons br (cdr hit)) (nth 2 blk) (nth 3 blk) succs (nth 5 blk) ft-p)))
-              (xa-be-a64-peep-sink-collect (cdr rev-blks) lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m
+              (xa-be-a64-peep-sink-collect (cdr rev-blks) max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m
                 (put splice-m tbid (car hit)) (cons nblk acc)))))
-        (xa-be-a64-peep-sink-collect (cdr rev-blks) lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m (cons blk acc))))))
+        (xa-be-a64-peep-sink-collect (cdr rev-blks) max-bid lbl-m lin-m ref-cnt fall-m bl-use trap-live call-use-m splice-m (cons blk acc))))))
 
 ;; Second pass of `sink-movz`: insert each sunk `movz`/`movn` at the entry of its unique target block.
 (def xa-be-a64-peep-sink-apply (rev-blks splice-m acc)
@@ -5760,13 +5777,20 @@
           (xa-be-a64-peep-sink-apply (cdr rev-blks) splice-m (cons nblk acc)))
         (xa-be-a64-peep-sink-apply (cdr rev-blks) splice-m (cons blk acc))))))
 
-;; Sink dead-on-fallthrough `movz`/`movn` across `0..2` pure ops + conditional branch into unique-predecessor targets.
+;; Sink dead-on-fallthrough `movz`/`movn` across `0..2` pure ops + conditional branch into single-label unique-pred targets.
 (def xa-be-a64-peep-sink-movz (rev-blks lbl-m lin-m bl-use trap-live call-use-m)
-  (let* ((sc (xa-be-a64-peep-sink-scan rev-blks (map) (map)))
-         (col (xa-be-a64-peep-sink-collect rev-blks lbl-m lin-m (car sc) (cdr sc) bl-use trap-live call-use-m (map) nil)))
-    (if (fx= (map-len (cdr col)) 0)
-      rev-blks
-      (xa-be-a64-peep-sink-apply (car col) (cdr col) nil))))
+  (if (null rev-blks)
+    rev-blks
+    (let* ((max-bid (nth 0 (car rev-blks)))
+           (bad0 (xa-be-a64-peep-sink-bad-lbls (map-keys lbl-m) lbl-m (map) (put (map) 0 t)))
+           (sc (xa-be-a64-peep-sink-scan rev-blks (map) bad0 nil)))
+      (if (nth 2 sc)
+        rev-blks
+        (let ((col (xa-be-a64-peep-sink-collect rev-blks max-bid lbl-m lin-m (nth 0 sc) (nth 1 sc)
+                     bl-use trap-live call-use-m (map) nil)))
+          (if (fx= (map-len (cdr col)) 0)
+            rev-blks
+            (xa-be-a64-peep-sink-apply (car col) (cdr col) nil)))))))
 
 ;; Global 29-bit fixnum liveness + backward DCE + cross-insn retargeting + dead-temp fusion + movz sinking pass.
 ;; Non-catch `bl`/`blr`/traps keep GC roots `x19..x22` and `x26..x28` live (`477630463`/`477626369`; `rt_gc_entry` scans them); catch adds `x23..x25`.
@@ -7706,11 +7730,11 @@
 
 ;; Check whether a block contains any `call.ext.raw` instruction.
 (def xa-be-a64-blk-has-raw-ext-p (insts i n)
-  (if (fx>= i n)
-    nil
-    (if (equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "call.ext.raw")
-      t
-      (xa-be-a64-blk-has-raw-ext-p insts (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) nil)
+    ((equal (str (xa-air-inst-op (xa-air-v-inst-at insts i))) "call.ext.raw")
+     t)
+    (t (xa-be-a64-blk-has-raw-ext-p insts (fx+ i 1) n))))
 
 ;; Check whether any block in `blks` contains `call.ext.raw`.
 (def xa-be-a64-blks-have-raw-ext-p (blks i n)
@@ -23329,10 +23353,11 @@
     acc
     (let* ((sp (car specs))
            (tc-off (nth 0 sp))
-           (st-off (fx+ base (nth 1 sp)))
-           (a1 (xa-be-a64-emit-load-off-onto 'x 16 31 st-off 17 acc))
-           (a2 (xa-be-a64-emit-store-off-onto 'x 16 28 tc-off 17 a1)))
-      (xa-be-a64-tramp-restore-tc-loop (cdr specs) base a2))))
+           (st-off (fx+ base (nth 1 sp))))
+      (->> acc
+        (xa-be-a64-emit-load-off-onto 'x 16 31 st-off 17)
+        (xa-be-a64-emit-store-off-onto 'x 16 28 tc-off 17)
+        (xa-be-a64-tramp-restore-tc-loop (cdr specs) base)))))
 
 ;; Return the canonical 15-entry reentrant TC save/restore specification (tc-off frame-rel-off reset-or-nil).
 (def xa-be-a64-tramp-tc-specs ()
@@ -23371,49 +23396,89 @@
            (fpr-off (fx+ base (fx+ 224 (fx* fidx 8)))))
       (cond
         ((equal fty "i64")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'bl "rt_ffi_i64_to_val") a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (cons (list 'bl "rt_ffi_i64_to_val"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         ((or (equal fty "u64") (equal fty "c-ptr"))
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'bl "rt_ffi_u64_to_val") a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (cons (list 'bl "rt_ffi_u64_to_val"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         ((equal fty "i32")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'sw 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'ubfm 0 0 61 60) a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'sw 0 31 gpr-off 17)
+           (cons (list 'ubfm 0 0 61 60))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         ((equal fty "u32")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'w 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'ubfm 0 0 61 60) a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'w 0 31 gpr-off 17)
+           (cons (list 'ubfm 0 0 61 60))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         ((equal fty "bool")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'b 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'adr-ldr-x 16 "rt_val_t") a1))
-                (a3 (cons (list 'movz 17 7 0) a2))
-                (a4 (cons (list 'cmp-i 0 0) a3))
-                (a5 (cons (list 'csel 0 16 17 "ne") a4))
-                (a6 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a5)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a6)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'b 0 31 gpr-off 17)
+           (cons (list 'adr-ldr-x 16 "rt_val_t"))
+           (cons (list 'movz 17 7 0))
+           (cons (list 'cmp-i 0 0))
+           (cons (list 'csel 0 16 17 "ne"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         ((equal fty "f64")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'd 0 31 fpr-off 17 acc))
-                (a2 (cons (list 'bl "rt_ffi_box_f64") a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) gidx (fx+ fidx 1) base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'd 0 31 fpr-off 17)
+           (cons (list 'bl "rt_ffi_box_f64"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             gidx
+             (fx+ fidx 1)
+             base)))
         ((equal fty "f32")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 's 0 31 fpr-off 17 acc))
-                (a2 (cons (list 'fcvt-ds 0 0) a1))
-                (a3 (cons (list 'bl "rt_ffi_box_f64") a2))
-                (a4 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a3)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) gidx (fx+ fidx 1) base a4)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 's 0 31 fpr-off 17)
+           (cons (list 'fcvt-ds 0 0))
+           (cons (list 'bl "rt_ffi_box_f64"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             gidx
+             (fx+ fidx 1)
+             base)))
         ((equal fty "c-str")
-         (let* ((a1 (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17 acc))
-                (a2 (cons (list 'bl "rt_ffi_cstr_to_val") a1))
-                (a3 (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17 a2)))
-           (xa-be-a64-tramp-marshal-args (cdr params) (fx+ idx 1) (fx+ gidx 1) fidx base a3)))
+         (->> acc
+           (xa-be-a64-emit-load-off-onto 'x 0 31 gpr-off 17)
+           (cons (list 'bl "rt_ffi_cstr_to_val"))
+           (xa-be-a64-emit-store-off-onto 'x 0 29 slot-off 17)
+           (xa-be-a64-tramp-marshal-args (cdr params)
+             (fx+ idx 1)
+             (fx+ gidx 1)
+             fidx
+             base)))
         (t (error (cat "xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " (str fty))))))))
 
 ;; Reload marshaled Alien `val`s from counted GC slots into `x0..x7` (and `[x28 + 512..]` if >8 args).
@@ -23427,10 +23492,11 @@
       (if (fx< i 8)
         (xa-be-a64-tramp-load-alien-args (fx+ i 1) m
           (xa-be-a64-emit-load-off-onto 'x i 29 slot-off 17 acc))
-        (let* ((ex-off (fx+ 512 (fx* (fx- i 8) 8)))
-               (a1 (xa-be-a64-emit-load-off-onto 'x 16 29 slot-off 17 acc))
-               (a2 (xa-be-a64-emit-store-off-onto 'x 16 28 ex-off 17 a1)))
-          (xa-be-a64-tramp-load-alien-args (fx+ i 1) m a2))))))
+        (let ((ex-off (fx+ 512 (fx* (fx- i 8) 8))))
+          (->> acc
+            (xa-be-a64-emit-load-off-onto 'x 16 29 slot-off 17)
+            (xa-be-a64-emit-store-off-onto 'x 16 28 ex-off 17)
+            (xa-be-a64-tramp-load-alien-args (fx+ i 1) m)))))))
 
 ;; Marshal an Alien return `val` in `x0` to C ABI (`x0`, `d0`, `s0`, or void) and save across cleanup.
 (def xa-be-a64-tramp-marshal-ret (ret-ty ret-off acc)
@@ -23445,15 +23511,17 @@
     ((equal ret-ty "u32")
      (xa-be-a64-emit-store-off-onto 'x 0 31 ret-off 17 (cons (list 'bl "rt_ffi_val_to_u32") acc)))
     ((equal ret-ty "bool")
-     (let* ((a1 (cons (list 'cmp-i 0 7) acc))
-            (a2 (cons (list 'cset 0 "ne") a1)))
-       (xa-be-a64-emit-store-off-onto 'x 0 31 ret-off 17 a2)))
+     (->> acc
+       (cons (list 'cmp-i 0 7))
+       (cons (list 'cset 0 "ne"))
+       (xa-be-a64-emit-store-off-onto 'x 0 31 ret-off 17)))
     ((equal ret-ty "f64")
      (xa-be-a64-emit-store-off-onto 'd 0 31 ret-off 17 (cons (list 'bl "rt_ffi_val_to_f64") acc)))
     ((equal ret-ty "f32")
-     (let* ((a1 (cons (list 'bl "rt_ffi_val_to_f64") acc))
-            (a2 (cons (list 'fcvt-sd 0 0) a1)))
-       (xa-be-a64-emit-store-off-onto 's 0 31 ret-off 17 a2)))
+     (->> acc
+       (cons (list 'bl "rt_ffi_val_to_f64"))
+       (cons (list 'fcvt-sd 0 0))
+       (xa-be-a64-emit-store-off-onto 's 0 31 ret-off 17)))
     (t (error (cat "xa-be-a64-emit-export-c-tramp: unsupported FFI return type: " (str ret-ty))))))
 
 ;; Emit zero/0.0 error sentinel in C ABI return register (`x0` or `d0`).
@@ -25836,16 +25904,33 @@
                          (list 'lbl 10) (list 'cbz 0 20) (list 'lbl 11) (list 'movz 0 1 0) (list 'ret)
                          (list 'lbl 20) (list 'movz 0 2 0) (list 'ret))))
          (thr-ok (and (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbnz 0 11))
-                      (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbz 0 20)))))
+                      (xa-be-a64-ir-has-exact-op-p thr-ir (list 'cbz 0 20))))
+         ;; 4) Soundness regression (`sink-movz` multi-label & entry-block guards):
+         ;; must NOT sink `(movz 5 7 0)` past `(lbl 12)` or into block 0.
+         (sm-out (xa-be-a64-peephole
+                   '((movz 5 7 0) (cbnz 9 11) (and-r 5 8 19) (b 12) (lbl 13) (sub-i 5 0 1) (lbl 11) (lbl 12) (ret))))
+         (sm-rev (xa-be-a64-peephole
+                   '((movz 5 7 0) (cbnz 9 11) (and-r 5 8 19) (b 12) (lbl 13) (sub-i 5 0 1) (lbl 12) (lbl 11) (ret))))
+         (sm-ent (xa-be-a64-peephole
+                   '((lbl 11) (add-r 0 0 5) (cbz 0 12) (movz 5 7 0) (cbnz 9 11) (movz 5 9 0) (lbl 12) (ret))))
+         (sm-ok (and (fx>= (xa-be-a64-ir-index-exact sm-out (list 'movz 5 7 0) 0) 0)
+                     (fx< (xa-be-a64-ir-index-exact sm-out (list 'movz 5 7 0) 0)
+                          (xa-be-a64-ir-index-exact sm-out (list 'cbnz 9 11) 0))
+                     (fx>= (xa-be-a64-ir-index-exact sm-rev (list 'movz 5 7 0) 0) 0)
+                     (fx< (xa-be-a64-ir-index-exact sm-rev (list 'movz 5 7 0) 0)
+                          (xa-be-a64-ir-index-exact sm-rev (list 'cbnz 9 11) 0))
+                     (fx> (xa-be-a64-ir-index-exact sm-ent (list 'movz 5 7 0) 0)
+                          (xa-be-a64-ir-index-exact sm-ent (list 'add-r 0 0 5) 0)))))
     (if (and (equal w-ccmp-eq 4198566436)
              (equal w-ccmp-gt 4198681124)
              chk-ok chk-bad-imm chk-bad-nzcv
-             mv3-ok dia-ok thr-ok)
+             mv3-ok dia-ok thr-ok sm-ok)
       t
       (error (cat "a64 r12 selftest failed: "
                (format-sexp (list 'weq w-ccmp-eq 'wgt w-ccmp-gt 'chk chk-ok 'bimm chk-bad-imm
-                                  'bnzcv chk-bad-nzcv 'mv3 mv3-ok 'dia dia-ok 'thr thr-ok
-                                  'dbool dia-bool 'dalu dia-alu 'dcbz dia-cbz 'dheap dia-heap-no 'dnzcv dia-nzcv-no)))))))
+                                  'bnzcv chk-bad-nzcv 'mv3 mv3-ok 'dia dia-ok 'thr thr-ok 'sm sm-ok
+                                  'dbool dia-bool 'dalu dia-alu 'dcbz dia-cbz 'dheap dia-heap-no 'dnzcv dia-nzcv-no
+                                  'smout sm-out 'smrev sm-rev 'sment sm-ent)))))))
 
 ;; Comprehensive AArch64 backend self-test covering ARMv8 word encodings, 2-segment & packed ELF64,
 ;; full/fast RA, peephole, bitmask N=0, branch widening/fusion, atomics, trampolines, and runtime shaker.
