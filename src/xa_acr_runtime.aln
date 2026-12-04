@@ -56,6 +56,12 @@
         (quad-data 2000)
         (label "acr_stack_bytes")
         (quad-data 262144)
+        ;; Largest stack claim of any compiled user function (patched per program by acr-compile) and the resulting
+        ;; green-stack guard margin (computed by rt_acr_ensure_sched).
+        (label "acr_max_frame")
+        (quad-data 0)
+        (label "acr_guard_bytes")
+        (quad-data 36864)
         (label "acr_max_live")
         (quad-data 100000)
         (label "acr_max_mbox")
@@ -100,7 +106,8 @@
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
   (list "acr_inited" "acr_sched_lock" "acr_nworkers" "acr_slice_budget"
-    "acr_stack_bytes" "acr_max_live" "acr_max_mbox" "acr_workers_ptr" "acr_tbl_lock"
+    "acr_stack_bytes" "acr_max_frame" "acr_guard_bytes" "acr_max_live" "acr_max_mbox"
+    "acr_workers_ptr" "acr_tbl_lock"
     "acr_tbl_ptr" "acr_desc_lock" "acr_desc_ptr" "acr_desc_end" "acr_desc_free"
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_use_fsgsbase" "acr_pool_cap" "acr_steal_enabled" "acr_apply_list_clo"
@@ -1036,7 +1043,13 @@
                (nw i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 64))
                (budget i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_budget")) 17 2000 1 100000000))
                (stk_kb i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_stack_kb")) 19 256 64 2048))
-               (stk_bytes i64 (and (+ (* stk_kb 1024) 4095) -4096))
+               ;; Guard margin below the TC+504 stack limit: the 4 KiB PROT_NONE page, 256 KiB headroom for the stock
+               ;; runtime's noguard routines (a 512-deep structural equal alone needs ~148 KiB), and the largest frame any
+               ;; user function claims (acr_max_frame), so no guarded entry can step over the guard page. The usable
+               ;; stack above the limit stays ALIEN_ACR_STACK_KB; the mapping grows by the margin (demand-paged).
+               (mframe i64 (load-acq i64 (i64->ptr (sym-addr "acr_max_frame")) 0))
+               (guard_bytes i64 (+ 266240 (and (+ mframe 4095) -4096)))
+               (stk_bytes i64 (+ (and (+ (* stk_kb 1024) 4095) -4096) guard_bytes))
                (max_live i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_live")) 19 100000 1 1000000))
                (max_mbox i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_max_mbox")) 19 1000000 1 100000000))
                (pool_cap i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_pool_cap")) 19 32 0 256))
@@ -1049,6 +1062,7 @@
           (store-rel i64 (i64->ptr (sym-addr "acr_nworkers")) 0 nw)
           (store-rel i64 (i64->ptr (sym-addr "acr_slice_budget")) 0 budget)
           (store-rel i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0 stk_bytes)
+          (store-rel i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0 guard_bytes)
           (store-rel i64 (i64->ptr (sym-addr "acr_max_live")) 0 max_live)
           (store-rel i64 (i64->ptr (sym-addr "acr_max_mbox")) 0 max_mbox)
           (let* ((wbytes i64 (and (+ (* nw 192) 4095) -4096))
@@ -1471,7 +1485,7 @@
                 (set! widx (if (<= l1 l2) i1 i2))))
             (let* ((w i64 (+ warr (* widx 192)))
                    (stk_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
-                   (guard_off i64 (if (>= stk_bytes 131072) 32768 12288))
+                   (guard_off i64 (load-acq i64 (i64->ptr (sym-addr "acr_guard_bytes")) 0))
                    (stk i64 0)
                    (tc i64 0)
                    (ns0 i64 0)

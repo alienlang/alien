@@ -84,6 +84,10 @@ def xa_acr_rt_data_ir():
                 quad_data(2000),
                 label("acr_stack_bytes"),
                 quad_data(262144),
+                label("acr_max_frame"),
+                quad_data(0),
+                label("acr_guard_bytes"),
+                quad_data(36864),
                 label("acr_max_live"),
                 quad_data(100000),
                 label("acr_max_mbox"),
@@ -127,6 +131,8 @@ def xa_acr_rt_data_labels():
         "acr_nworkers",
         "acr_slice_budget",
         "acr_stack_bytes",
+        "acr_max_frame",
+        "acr_guard_bytes",
         "acr_max_live",
         "acr_max_mbox",
         "acr_workers_ptr",
@@ -2423,9 +2429,23 @@ def xa_acr_rt_sched_routines():
                             ]
                         ],
                         [
+                            sym("mframe"),
+                            sym("i64"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_max_frame"]], 0]
+                        ],
+                        [
+                            sym("guard_bytes"),
+                            sym("i64"),
+                            [sym("+"), 266240, [sym("and"), [sym("+"), sym("mframe"), 4095], -4096]]
+                        ],
+                        [
                             sym("stk_bytes"),
                             sym("i64"),
-                            [sym("and"), [sym("+"), [sym("*"), sym("stk_kb"), 1024], 4095], -4096]
+                            [
+                                sym("+"),
+                                [sym("and"), [sym("+"), [sym("*"), sym("stk_kb"), 1024], 4095], -4096],
+                                sym("guard_bytes")
+                            ]
                         ],
                         [
                             sym("max_live"),
@@ -2533,6 +2553,13 @@ def xa_acr_rt_sched_routines():
                         [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]],
                         0,
                         sym("stk_bytes")
+                    ],
+                    [
+                        sym("store-rel"),
+                        sym("i64"),
+                        [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]],
+                        0,
+                        sym("guard_bytes")
                     ],
                     [
                         sym("store-rel"),
@@ -3742,7 +3769,11 @@ def xa_acr_rt_abi_routines():
                                         sym("i64"),
                                         [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_stack_bytes"]], 0]
                                     ],
-                                    [sym("guard_off"), sym("i64"), [sym("if"), [sym(">="), sym("stk_bytes"), 131072], 32768, 12288]],
+                                    [
+                                        sym("guard_off"),
+                                        sym("i64"),
+                                        [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_guard_bytes"]], 0]
+                                    ],
                                     [sym("stk"), sym("i64"), 0],
                                     [sym("tc"), sym("i64"), 0],
                                     [sym("ns0"), sym("i64"), 0],

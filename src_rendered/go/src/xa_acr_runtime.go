@@ -102,6 +102,10 @@ func xaAcrRtDataIr() any {
 				quadData(2000),
 				label("acr_stack_bytes"),
 				quadData(262144),
+				label("acr_max_frame"),
+				quadData(0),
+				label("acr_guard_bytes"),
+				quadData(36864),
 				label("acr_max_live"),
 				quadData(100000),
 				label("acr_max_mbox"),
@@ -155,6 +159,8 @@ func xaAcrRtDataLabels() any {
 		"acr_nworkers",
 		"acr_slice_budget",
 		"acr_stack_bytes",
+		"acr_max_frame",
+		"acr_guard_bytes",
 		"acr_max_live",
 		"acr_max_mbox",
 		"acr_workers_ptr",
@@ -3320,9 +3326,28 @@ func xaAcrRtSchedRoutines() any {
 							},
 						},
 						[]any{
+							alSym("mframe"),
+							alSym("i64"),
+							[]any{
+								alSym("load-acq"),
+								alSym("i64"),
+								[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_max_frame"}},
+								0,
+							},
+						},
+						[]any{
+							alSym("guard_bytes"),
+							alSym("i64"),
+							[]any{alSym("+"), 266240, []any{alSym("and"), []any{alSym("+"), alSym("mframe"), 4095}, -4096}},
+						},
+						[]any{
 							alSym("stk_bytes"),
 							alSym("i64"),
-							[]any{alSym("and"), []any{alSym("+"), []any{alSym("*"), alSym("stk_kb"), 1024}, 4095}, -4096},
+							[]any{
+								alSym("+"),
+								[]any{alSym("and"), []any{alSym("+"), []any{alSym("*"), alSym("stk_kb"), 1024}, 4095}, -4096},
+								alSym("guard_bytes"),
+							},
 						},
 						[]any{
 							alSym("max_live"),
@@ -3441,6 +3466,13 @@ func xaAcrRtSchedRoutines() any {
 						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_stack_bytes"}},
 						0,
 						alSym("stk_bytes"),
+					},
+					[]any{
+						alSym("store-rel"),
+						alSym("i64"),
+						[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_guard_bytes"}},
+						0,
+						alSym("guard_bytes"),
 					},
 					[]any{
 						alSym("store-rel"),
@@ -5299,7 +5331,12 @@ func xaAcrRtAbiRoutines() any {
 									[]any{
 										alSym("guard_off"),
 										alSym("i64"),
-										[]any{alSym("if"), []any{alSym(">="), alSym("stk_bytes"), 131072}, 32768, 12288},
+										[]any{
+											alSym("load-acq"),
+											alSym("i64"),
+											[]any{alSym("i64->ptr"), []any{alSym("sym-addr"), "acr_guard_bytes"}},
+											0,
+										},
 									},
 									[]any{alSym("stk"), alSym("i64"), 0},
 									[]any{alSym("tc"), alSym("i64"), 0},

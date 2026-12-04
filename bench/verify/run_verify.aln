@@ -250,6 +250,10 @@
           ((> nc 12) 12)
           (t nc))))))
 
+;; Lean worker-thread stack flag for the live IR encoding proofs: `decide` over the multi-thousand-entry -O2
+;; liveIRChecks list overflows Lean's default 8 MB thread stack ("Stack overflow detected"), so allow 256 MB.
+(def rv-live-ir-tstack-flag () "--tstack=262144")
+
 ;; Choose per-process Lean -j thread counts #(heavy med small) scaled to host nproc and verify-jobs to avoid thread oversubscription.
 (def rv-lean-threads (nc verify-jobs)
   (cond
@@ -2266,10 +2270,9 @@
                                                      (init-specs (append w1-cfg mac-specs))
                                                      (wait-entries (list
                                                                      (vec (list "suite:compiler_proofs" "ir_o1_prep")
-                                                                          (vec "live_ir_o1" (list lean-bin "--tstack=65536" "-j" mj ir-o1-lean) lp-ir nil step-timeout))
-                                                                     ;; O2's generated encoding proof exceeds Lean's default worker stack.
+                                                                          (vec "live_ir_o1" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o1-lean) lp-ir nil step-timeout))
                                                                      (vec (list "suite:compiler_proofs" "ir_o2_prep")
-                                                                          (vec "live_ir_o2" (list lean-bin "--tstack=65536" "-j" mj ir-o2-lean) lp-ir nil step-timeout))
+                                                                          (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout))
                                                                      (vec (list "extracted")
                                                                           (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap verify-dir step-timeout))
                                                                      (vec (list "suite:opt_rules" "oc_prep")

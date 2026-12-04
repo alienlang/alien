@@ -295,20 +295,27 @@
   ;; Reductions
   ;; ---------------------------------------------------------------------------
 
-  ;; Builds a sum or reduce-max reduction Tensor along axis (or full when axis is nil).
+  ;; Makes a singleton dimension for each axis retained by a full reduction.
+  (def- singleton-shape ((shape (list i64)) (acc (list i64))) -> (list i64)
+    (if (null shape) acc (singleton-shape (cdr shape) (cons 1 acc))))
+
+  ;; Builds a sum or reduce-max reduction Tensor along axis (or all axes when axis is nil).
   (def- make-reduce ((fn-name str) (op sym) (x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (if (null axis)
-      (ten/make-op-tensor op (ten/tensor-dtype x) '() (list x) (list nil nil))
+      (let ((shape (if keepdim (singleton-shape (ten/tensor-shape x) nil) nil)))
+        (ten/make-op-tensor op (ten/tensor-dtype x) shape (list x) (list nil keepdim)))
       (let* ((info (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis keepdim)))
              (out-shape (car info))
              (norm-axis (car (cdr info))))
         (ten/make-op-tensor op (ten/tensor-dtype x) out-shape (list x) (list norm-axis keepdim)))))
 
-  ;; Sum reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  ;; Sums along one axis, or all axes when axis is nil.
+  ;; keepdim retains each reduced axis at size 1; without it a full reduction is rank 0.
   (def t-sum ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (make-reduce "t-sum" 'sum x axis keepdim))
 
-  ;; Mean reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  ;; Averages along one axis, or all axes when axis is nil.
+  ;; keepdim retains each reduced axis at size 1; without it a full reduction is rank 0.
   (def t-mean ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x)))
       (if (not (float-dtype-p dt))
@@ -322,7 +329,8 @@
                (denom (ten/tensor-full '() dt (f64 count))))
           (t-div s denom)))))
 
-  ;; Maximum reduction along axis (or full reduction to rank-0 scalar when axis is nil).
+  ;; Finds the maximum along one axis, or all axes when axis is nil.
+  ;; keepdim retains each reduced axis at size 1; without it a full reduction is rank 0.
   (def t-reduce-max ((x ten/Tensor) (axis any) (keepdim bool)) -> ten/Tensor
     (make-reduce "t-reduce-max" 'reduce-max x axis keepdim))
 
@@ -416,38 +424,65 @@
   ;; Composed ML building blocks
   ;; ---------------------------------------------------------------------------
 
-  ;; Numerically stable softmax along axis.
+  ;; Validates the softmax axis and dtype even if there are no elements to normalize.
+  (def- check-softmax ((fn-name str) (x ten/Tensor) (axis i64)) -> any
+    (if (not (float-dtype-p (ten/tensor-dtype x)))
+      (error (cat fn-name ": requires floating-point tensor"))
+      (unwrap-shape fn-name (sh/shape-reduce (ten/tensor-shape x) axis t))))
+
+  ;; Numerically stable softmax along axis, preserving an empty input's shape.
   (def t-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
-    (let* ((m (t-reduce-max x axis t))
-           (e (t-exp (t-sub x m))))
-      (t-div e (t-sum e axis t))))
+    (progn
+      (check-softmax "t-softmax" x axis)
+      (if (fx= (ten/tensor-numel x) 0)
+        x
+        (let* ((m (t-reduce-max x axis t))
+               (e (t-exp (t-sub x m))))
+          (t-div e (t-sum e axis t))))))
 
-  ;; Numerically stable log-softmax along axis.
+  ;; Numerically stable log-softmax along axis, preserving an empty input's shape.
   (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
-    (let* ((m (t-reduce-max x axis t))
-           (xm (t-sub x m)))
-      (t-sub xm (t-log (t-sum (t-exp xm) axis t)))))
+    (progn
+      (check-softmax "t-log-softmax" x axis)
+      (if (fx= (ten/tensor-numel x) 0)
+        x
+        (let* ((m (t-reduce-max x axis t))
+               (xm (t-sub x m)))
+          (t-sub xm (t-log (t-sum (t-exp xm) axis t)))))))
 
-  ;; Root Mean Square Layer Normalization over the last dimension.
+  ;; Computes half-precision normalization statistics in f64 to retain epsilon and avoid squaring overflow.
+  (def- norm-accum-dtype ((dt sym)) -> sym
+    (if (or (eq dt 'f16) (eq dt 'bf16)) 'f64 dt))
+
+  ;; Widens a matching affine parameter without silently accepting mismatched tensor dtypes.
+  (def- norm-param ((p ten/Tensor) (dt sym) (acc-dt sym)) -> ten/Tensor
+    (if (eq (ten/tensor-dtype p) dt)
+      (t-cast p acc-dt)
+      (error "normalization: affine parameter dtype must match input dtype")))
+
+  ;; Root Mean Square Layer Normalization over the last dimension, preserving the input dtype.
   (def t-rmsnorm ((x ten/Tensor) (w ten/Tensor) (eps f64)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
-           (ms (t-mean (t-mul x x) -1 t))
-           (eps-t (ten/tensor-full '() dt eps)))
-      (t-mul (t-mul x (t-rsqrt (t-add ms eps-t))) w)))
+           (acc-dt (norm-accum-dtype dt))
+           (a (t-cast x acc-dt))
+           (ms (t-mean (t-mul a a) -1 t))
+           (eps-t (ten/tensor-full '() acc-dt eps))
+           (normed (t-mul (t-mul a (t-rsqrt (t-add ms eps-t))) (norm-param w dt acc-dt))))
+      (t-cast normed dt)))
 
-  ;; Layer Normalization over the last dimension with weight w and optional bias b.
+  ;; Layer Normalization over the last dimension with optional bias and widened statistics.
   (def t-layernorm ((x ten/Tensor) (w ten/Tensor) (b any) (eps f64)) -> ten/Tensor
     (let* ((dt (ten/tensor-dtype x))
-           (mu (t-mean x -1 t))
-           (xc (t-sub x mu))
+           (acc-dt (norm-accum-dtype dt))
+           (a (t-cast x acc-dt))
+           (mu (t-mean a -1 t))
+           (xc (t-sub a mu))
            (var (t-mean (t-mul xc xc) -1 t))
-           (eps-t (ten/tensor-full '() dt eps))
-           (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) w)))
-      (if (null b)
-        normed
-        (t-add normed b))))
+           (eps-t (ten/tensor-full '() acc-dt eps))
+           (normed (t-mul (t-mul xc (t-rsqrt (t-add var eps-t))) (norm-param w dt acc-dt))))
+      (t-cast (if (null b) normed (t-add normed (norm-param b dt acc-dt))) dt)))
 
-  ;; Mean cross-entropy loss over valid targets for logits (N, C) and targets (N,).
+  ;; Averages only valid targets, masking ignored logits before log-softmax and widening half logits.
   (def t-cross-entropy ((logits ten/Tensor) (targets ten/Tensor) (ignore-index i64)) -> ten/Tensor
     (let* ((lsh (ten/tensor-shape logits))
            (tsh (ten/tensor-shape targets))
@@ -462,29 +497,36 @@
          (error "t-cross-entropy: batch size mismatch between logits and targets"))
         ((not (int-index-dtype-p tdt))
          (error "t-cross-entropy: targets must have integer dtype ('i32 or 'i64)"))
+        ((not (float-dtype-p dt))
+         (error "t-cross-entropy: logits must have floating-point dtype"))
+        ((fx= (nth-i64 lsh 1) 0)
+         (error "t-cross-entropy: class dimension must be positive"))
         (t
          (let* ((n (car lsh))
                 (c (nth-i64 lsh 1))
-                (log-probs (t-log-softmax logits -1))
-                (ign (ten/tensor-full '() tdt ignore-index))
-                (valid (t-ne targets ign))
-                (zero-idx (ten/tensor-full '() tdt 0))
-                (safe-targets (t-where valid targets zero-idx))
+                (acc-dt (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
+                (class-count (ten/tensor-full '() 'i64 c))
+                (wide-targets (t-cast targets 'i64))
+                (ign (ten/tensor-full '() 'i64 ignore-index))
+                (valid (t-ne wide-targets ign))
+                (zero (ten/tensor-full '() acc-dt 0.0))
+                (safe-logits (t-where (ten/t-unsqueeze valid -1) (t-cast logits acc-dt) zero))
+                (log-probs (t-log-softmax safe-logits -1))
+                (zero-idx (ten/tensor-full '() 'i64 0))
+                (safe-targets (t-where valid wide-targets zero-idx))
                 (lt-zero (t-lt safe-targets zero-idx))
-                (ge-c (t-ge safe-targets (ten/tensor-full '() tdt c)))
-                (neg-one (ten/tensor-full '() tdt -1))
-                (row-offsets (t-mul (ten/tensor-arange n tdt) (ten/tensor-full '() tdt c)))
+                (ge-c (t-ge safe-targets class-count))
+                (neg-one (ten/tensor-full '() 'i64 -1))
+                (row-offsets (t-mul (ten/tensor-arange n 'i64) class-count))
                 (raw-flat-idx (t-add row-offsets safe-targets))
                 (flat-idx (t-where ge-c neg-one (t-where lt-zero neg-one raw-flat-idx)))
                 (flat-lp (ten/t-reshape log-probs (list (fx* n c) 1)))
                 (gathered (ten/t-squeeze (t-embedding flat-lp flat-idx) -1))
-                (nll (t-neg gathered))
-                (valid-f (t-cast valid dt))
-                (masked-nll (t-mul nll valid-f))
+                (masked-nll (t-where valid (t-neg gathered) zero))
                 (total-loss (t-sum masked-nll nil nil))
-                (valid-count (t-sum valid-f nil nil))
-                (denom (t-max valid-count (ten/tensor-full '() dt 1.0))))
-           (t-div total-loss denom))))))
+                (valid-count (t-sum (t-cast valid acc-dt) nil nil))
+                (denom (t-max valid-count (ten/tensor-full '() acc-dt 1.0))))
+           (t-cast (t-div total-loss denom) dt))))))
 
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
   (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor

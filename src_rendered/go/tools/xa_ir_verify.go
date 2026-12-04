@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 325 fns, 0 structs | 45 effectful]
+// [Alien pure view (go) | 353 fns, 0 structs | 49 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -192,6 +192,10 @@ type XaiBlkMetaMap = map[string]struct{ Head bool; Tail bool }
 type XaiIntIntMap = map[int64]int64
 
 type XaiIntListMap = map[int64]XaiIntList
+
+type XaiJtblMap = map[string]XaiIntList
+
+type XaiFpMap = map[int64]any
 
 type XaiDomMap = map[int64]XaiIntSet
 
@@ -1380,16 +1384,23 @@ func xavNormCalleeFn(lbl any) any {
 	}
 }
 
+// True for an indirect call, a direct user-function call, or a closure dispatcher that runs the callee and
+// forwards its multi-value return registers (rt_b_funcall tail-jumps into rt_call_clo; rt_b_apply into its apply loop).
+func xavMvUserCallP(lbl any) bool {
+	return ((lbl == nil) ||
+		alEqual(lbl, "rt_call_clo") ||
+		alEqual(lbl, "rt_b_apply") ||
+		alEqual(lbl, "rt_b_funcall") ||
+		(!(alTruthy(xavStrStartsWithP(lbl, "rt_")))))
+}
+
 // Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
 func xavCallClobberMasks(lbl any, rtTbls []any, fnMvMin XaiStrIntMap) (int64, int64, int64, int64) {
 	raxOnly := nth(1, rtTbls)
 	ccaSet := nth(2, rtTbls)
 	xmmPres := nth(3, rtTbls)
 	xmmPart := nth(4, rtTbls)
-	if ((lbl == nil) ||
-		alEqual(lbl, "rt_call_clo") ||
-		alEqual(lbl, "rt_b_apply") ||
-		(!(alTruthy(xavStrStartsWithP(lbl, "rt_"))))) {
+	if alTruthy(xavMvUserCallP(lbl)) {
 		isF64abi := alAnd(stringp(lbl), func() any { return xavStrEndsWithP(lbl, "$f64") })
 		mvn := func() any { if ((!(lbl == nil)) && (!(alTruthy(xavStrStartsWithP(lbl, "rt_"))))) { return alMapGetOr(fnMvMin, xavNormCalleeFn(lbl), 1) }; return 1 }()
 		gclr := func() any {
@@ -1930,6 +1941,198 @@ func xavBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist
 	}
 }
 
+// Resolve a memory-access base register to its entry_rsp-relative offset (`i64`), `'raw` (unframed rbp or
+// unknown stack offset), or `nil` when the register is not known to be rbp/rsp-derived (R2-03).
+func xavFpBaseEa(base int64, rsp int64, framed bool, fpm XaiFpMap) any {
+	if (base == 4) {
+		return rsp
+	} else if (base == 5) {
+		if alTruthy(framed) {
+			return -8
+		} else {
+			return alSym("raw")
+		}
+	} else if alHas(fpm, base) {
+		return alGet(fpm, base)
+	} else {
+		return nil
+	}
+}
+
+// Delete every register whose bit is set in `mask` from `fpm` (skipping the scan when `fpm` is empty).
+func xavFpmDelMaskLoop(fpm XaiFpMap, mask int64, r int64) XaiFpMap {
+	if ((r >= 16) || (alLen(fpm) == 0)) {
+		return fpm
+	} else if ((!((mask & xavBit(r)) == 0)) && alHas(fpm, r)) {
+		return xavFpmDelMaskLoop(alDel(fpm, r), mask, alWrap((r + 1)))
+	} else {
+		return xavFpmDelMaskLoop(fpm, mask, alWrap((r + 1)))
+	}
+}
+
+// Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+func xavFpmDelMask(fpm XaiFpMap, mask int64) XaiFpMap {
+	if ((mask == 0) || (alLen(fpm) == 0)) {
+		return fpm
+	} else {
+		return xavFpmDelMaskLoop(fpm, mask, 0)
+	}
+}
+
+// Add a bounded integer displacement `imm` to a tracked stack-pointer offset `base-ea`, yielding `'raw` on overflow or unknown base.
+func xavFpmAddOff(baseEa any, imm any) any {
+	if (numberp(baseEa) &&
+		numberp(imm) &&
+		(baseEa >= -1000000000) &&
+		(baseEa <= 1000000000) &&
+		(imm >= -1000000000) &&
+		(imm <= 1000000000)) {
+		return alWrap((baseEa + imm))
+	} else {
+		return alSym("raw")
+	}
+}
+
+// Advance the rbp/rsp-derived pointer-copy map across one non-call instruction: tracks `mov`, `lea`, `add`/`sub`,
+// bitwise ops on stack copies, `cmovcc`, and `lea-sib`, clearing any other written register from `fpm`.
+func xavStepFpm(ins []any, rsp int64, framed bool, fpm XaiFpMap, wmask int64) XaiFpMap {
+	op := alHead(ins)
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 1:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else {
+			src := xavFpBaseEa(s, rsp, framed, fpm)
+			if (!(src == nil)) {
+				return alPut(fpm, d, src)
+			} else if alHas(fpm, d) {
+				return alDel(fpm, d)
+			} else {
+				return fpm
+			}
+		}
+	case 14:
+		d := nth(1, ins)
+		base := nth(2, ins)
+		disp := nth(3, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else {
+			be := xavFpBaseEa(base, rsp, framed, fpm)
+			if (!(be == nil)) {
+				return alPut(fpm, d, xavFpmAddOff(be, disp))
+			} else if alHas(fpm, d) {
+				return alDel(fpm, d)
+			} else {
+				return fpm
+			}
+		}
+	case 11:
+		d := nth(1, ins)
+		imm := nth(2, ins)
+		if ((!(d == 4)) && (!(d == 5)) && alHas(fpm, d)) {
+			return alPut(fpm, d, xavFpmAddOff(alGet(fpm, d), imm))
+		} else {
+			return xavFpmDelMask(fpm, wmask)
+		}
+	case 12:
+		d := nth(1, ins)
+		imm := nth(2, ins)
+		if ((!(d == 4)) && (!(d == 5)) && alHas(fpm, d)) {
+			neg := func() any { if (numberp(imm) && (imm >= -1000000000) && (imm <= 1000000000)) { return alWrap((0 - imm)) }; return alSym("raw") }()
+			return alPut(fpm, d, xavFpmAddOff(alGet(fpm, d), neg))
+		} else {
+			return xavFpmDelMask(fpm, wmask)
+		}
+	case 23:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else if (alHas(fpm, d) || (!(xavFpBaseEa(s, rsp, framed, fpm) == nil))) {
+			return alPut(fpm, d, alSym("raw"))
+		} else {
+			return fpm
+		}
+	case 24, 27:
+		d := nth(1, ins)
+		s := nth(2, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else if (d == s) {
+			if alHas(fpm, d) {
+				return alDel(fpm, d)
+			} else {
+				return fpm
+			}
+		} else if alHas(fpm, d) {
+			return alPut(fpm, d, alSym("raw"))
+		} else {
+			return fpm
+		}
+	case 25, 26, 31, 32, 33:
+		d := nth(1, ins)
+		if ((!(d == 4)) && (!(d == 5)) && alHas(fpm, d)) {
+			return alPut(fpm, d, alSym("raw"))
+		} else {
+			return xavFpmDelMask(fpm, wmask)
+		}
+	case 76:
+		d := nth(2, ins)
+		s := nth(3, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else {
+			da := func() any { if alHas(fpm, d) { return alGet(fpm, d) }; return nil }()
+			sa := xavFpBaseEa(s, rsp, framed, fpm)
+			if ((da == nil) && (sa == nil)) {
+				return fpm
+			} else if alEqual(da, sa) {
+				return alPut(fpm, d, da)
+			} else {
+				return alPut(fpm, d, alSym("raw"))
+			}
+		}
+	case 148:
+		d := nth(1, ins)
+		if ((d == 4) || (d == 5)) {
+			return xavFpmDelMask(fpm, wmask)
+		} else if ((!(xavFpBaseEa(nth(2, ins), rsp, framed, fpm) == nil)) ||
+			(!(xavFpBaseEa(nth(3, ins), rsp, framed, fpm) == nil))) {
+			return alPut(fpm, d, alSym("raw"))
+		} else {
+			return xavFpmDelMask(fpm, wmask)
+		}
+	default:
+		return xavFpmDelMask(fpm, wmask)
+	}
+}
+
+// Join two rbp/rsp-derived pointer maps at a CFG merge: identical offsets survive, any disagreement widens to `'raw`.
+func xavFpmMergeKeys(ks XaiIntList, a XaiFpMap, b XaiFpMap, acc XaiFpMap) XaiFpMap {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		inA := alHas(a, k)
+		inB := alHas(b, k)
+		v := func() any { if (alTruthy(inA) && alTruthy(inB) && alEqual(alGet(a, k), alGet(b, k))) { return alGet(a, k) }; return alSym("raw") }()
+		return xavFpmMergeKeys(alTail(ks), a, b, alPut(acc, k, v))
+	}
+}
+
+// Merge two `fp-map` instances monotonically across a CFG join (lattice height 2 per register: absent < offset < `'raw`).
+func xavFpmMerge(a XaiFpMap, b XaiFpMap) XaiFpMap {
+	if ((alLen(a) == 0) && (alLen(b) == 0)) {
+		return a
+	} else {
+		return xavFpmMergeKeys(mapKeys(b), a, b, xavFpmMergeKeys(mapKeys(a), a, b, map[any]any{}))
+	}
+}
+
 // Test whether a bit is set in the abstract state's frame/provenance flags word.
 func xavFlagP(flags int64, bit int64) bool {
 	return (!((flags & bit) == 0))
@@ -2459,7 +2662,7 @@ func xavRtNonfxRetP(tgt any) any {
 // Update reg-vkind, raw-slots, and non-fixnum mask (nfx) for a non-call instruction.
 // raw (2) is STICKY through arithmetic/bitwise/shift/lea/mul ops so raw cannot be laundered to any (3)!
 // Non-fixnum tagged values (nil=7, heap/static pointers) are tracked in nfx so tag-forging ALU ops yield raw (2)!
-func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int64, framed bool, nslots int64, vk int64, rslots XaiRslotsMap, r10Alloc bool, nfx int64, codeLbls XaiStrSet) any {
+func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int64, framed bool, nslots int64, vk int64, rslots XaiRslotsMap, r10Alloc bool, nfx int64, codeLbls XaiStrSet, fpm XaiFpMap) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
@@ -2607,9 +2810,15 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		dst := nth(1, ins)
 		base := nth(2, ins)
 		off := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if alEq(be, alSym("raw")) {
+			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
+		} else if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(xavVkSet(vk, dst, xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx")))))
+		} else if numberp(be) {
+			ea := alWrap((be + off))
+			return alValues(xavVkSet(vk, dst, func() any { if ((!((ea & 7) == 0)) || (ea > -8)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, dst))
 		} else {
 			return alValues(xavVkSet(vk, dst, 3), rslots, xavNfxClr(nfx, dst))
 		}
@@ -2617,8 +2826,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		base := nth(1, ins)
 		off := nth(2, ins)
 		src := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			if (((roff & 7) == 0) && (roff <= -40)) {
 				sk := xavVkGet(vk, src)
 				if ((sk == 2) || (sk == 0)) {
@@ -2638,8 +2848,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		base := nth(1, ins)
 		off := nth(2, ins)
 		imm := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			if (((roff & 7) == 0) && (roff <= -40)) {
 				return alValues(vk, func() any {
 					if alEqual(imm, 7) {
@@ -2664,8 +2875,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		base := nth(1, ins)
 		off := nth(2, ins)
 		width := func() any { if (op == 136) { return 4 }; return 1 }()
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(vk, xavTaintStoreRange(roff, alWrap((roff + width)), rslots), nfx)
 		} else {
 			return alValues(vk, rslots, nfx)
@@ -2674,9 +2886,20 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		base := nth(1, ins)
 		off := nth(2, ins)
 		d := func() any { if (op == 74) { return 0 }; return nth(3, ins) }()
-		fp := alAnd(framed, func() any { return ((base == 5) || (base == 4)) })
-		roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
-		dk := func() any { if alTruthy(fp) { return xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff)) }; return 3 }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		fp := alAnd(framed, func() any { return numberp(be) })
+		roff := func() any { if alTruthy(fp) { return alWrap((alWrap((be + off)) + 8)) }; return 0 }()
+		dk := func() any {
+			if alEq(be, alSym("raw")) {
+				return 2
+			} else if alTruthy(fp) {
+				return xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff))
+			} else if numberp(be) {
+				return 2
+			} else {
+				return 3
+			}
+		}()
 		dnfx := alAnd(fp, func() any { return (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx"))) })
 		nrslots := func() any { if alTruthy(fp) { return xavTaintStoreRange(roff, alWrap((roff + 8)), rslots) }; return rslots }()
 		return alValues(xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx))
@@ -2696,8 +2919,9 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 				return 32
 			}
 		}()
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(vk, xavTaintStoreRange(roff, alWrap((roff + width)), rslots), nfx)
 		} else {
 			return alValues(vk, rslots, nfx)
@@ -2867,6 +3091,10 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 			func() any {
 				if alTruthy(isFxMul) {
 					return 1
+				} else if alTruthy(xavImmMovP(prevIns, s, d)) {
+					return xavImulImmKind(nth(2, prevIns))
+				} else if alTruthy(xavImmMovP(prevIns, d, s)) {
+					return xavImulImmKind(nth(2, prevIns))
 				} else if ((dk == 2) || (sk == 2) || alTruthy(xavNfxP(nfx, d)) || alTruthy(xavNfxP(nfx, s))) {
 					return 2
 				} else if ((dk == 1) && (sk == 1)) {
@@ -2894,7 +3122,8 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 44:
 		d := nth(1, ins)
-		return alValues(xavVkSet(vk, d, 3), rslots, xavNfxClr(nfx, d))
+		be := xavFpBaseEa(nth(2, ins), rsp, framed, fpm)
+		return alValues(xavVkSet(vk, d, func() any { if (!(be == nil)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, d))
 	case 19:
 		d := nth(1, ins)
 		return alValues(xavVkSet(vk, d, 3), rslots, xavNfxClr(nfx, d))
@@ -2925,6 +3154,28 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 		return alValues(xavVkSet(xavVkSet(xavVkSet(xavVkSet(vk, 0, 3), 1, 3), 2, 3), 3, 3), rslots, (nfx & 65520))
 	default:
 		return alValues(vk, rslots, nfx)
+	}
+}
+
+// True when the previous instruction loaded the integer constant multiplier into register r (`mov r, imm`) and the
+// other imul operand is a different register, so `imul` multiplies by a known immediate like imul-rri (77).
+func xavImmMovP(prevIns any, r int64, other int64) bool {
+	return ((!(prevIns == nil)) &&
+		(alHead(prevIns) == 4) &&
+		(nth(1, prevIns) == r) &&
+		(!(r == other)) &&
+		numberp(nth(2, prevIns)))
+}
+
+// Value kind of an integer-constant product (`mov r, imm; imul`): imm % 8 == 0 always produces low 3 bits == 0
+// (valid tagged fixnum; `mod` handles 64-bit BigInts without crashing). An odd immediate can forge tags on any
+// non-fixnum operand (including tagged heap pointers and 'any' values), so it stays raw (2) unless AIR MIR's
+// `aux.fx` already proved the other operand is a fixnum.
+func xavImulImmKind(imm any) int64 {
+	if alEqual(alMod(imm, 8), 0) {
+		return 1
+	} else {
+		return 2
 	}
 }
 
@@ -4165,6 +4416,34 @@ func xavWriteN22Reg(td string) string {
 	_w := writeFile(
 		lp,
 		alCat("(def throw2 () (return-val (values 10 20)))\n", "(def throw3 () (return-val (values 10 20 30)))\n", "(def throw8 () (return-val (values 1 2 3 4 5 6 7 8)))\n", "(def throw-loop ((i i64) (n i64))\n", "  (if (>= i n)\n", "    (return-val (values i (+ i 1) (+ i 2)))\n", "    (if (= i 3)\n", "      (return-val (values 100 200))\n", "      (throw-loop (+ i 1) n))))\n", "(def throw-arena ((x i64))\n", "  (with-arena\n", "    (let ((xs (list x (+ x 1))))\n", "      (return-val (values (car xs) (car (cdr xs)))))))\n", "(def main ()\n", "  (list\n", "    (mv-let (a b) (catch-return (throw2)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw3)) (list a b c))\n", "    (mv-let (a b c d e f g h) (catch-return (throw8)) (list a b c d e f g h))\n", "    (mv-let (a b) (catch-return (throw-loop 0 5)) (list a b))\n", "    (mv-let (a b c) (catch-return (throw-loop 4 6)) (list a b c))\n", "    (mv-let (a b) (catch-return (throw-arena 41)) (list a b))))\n"),
+	)
+	return lp
+}
+
+// Write the Opus-3 R3 AIR MIR false-positive regression source into `td` and return its path: two case jump tables in
+// one loop whose edge-copy trampolines see different register state (one table also has an `xjtd_` default and the
+// outer join has no direct arm), and fixnum lengths scaled by non-multiple-of-8 immediates live across allocations.
+// Each was reported as an R1 violation before per-table .data jump-table targets, referenced-only `xjta_b_` aliases,
+// and immediate-multiplier imul kinds.
+// !caps: !fs
+func xavWriteR3Reg(td string) string {
+	lp := alCat(td, "/reg_r3.aln")
+	_w := writeFile(
+		lp,
+		alCat("(def lp0 (i acc a b)\n", "  (if (<= i 0) acc\n", "    (lp0 (- i 1) (case acc ((2 7) i) (1 (len (list 0 (case b (2 b) (10 a) (5 a) (11 b) (8 a) (6 a) (else b)))))\n", "                   (10 i) (else 0)) a b)))\n", "(def g (y) (cons y y))\n", "(def scaled (x y) (let ((n (* (len x) 3))) (list n (g y))))\n", "(def scaled-neg (x y) (let ((n (* (len x) -7))) (vec n (g y) (g n))))\n", "(def main () (list (lp0 5 1 2 3) (lp0 7 1 6 8) (scaled \"abc\" 2) (scaled-neg (list 1 2) 3)))\n"),
+	)
+	return lp
+}
+
+// Write the tail-call regression source into `td` and return its path: adjacent mutually recursive typed functions,
+// an AIR tail call that the x64 backend folds into a conditional tail jcc to another function's entry, and MV values
+// returned through rt_b_funcall inside with-arena (re-tagged only by the gs:[224]/gs:[216] cmovle clamp).
+// !caps: !fs
+func xavWriteTailfallReg(td string) string {
+	lp := alCat(td, "/reg_tailfall.aln")
+	_w := writeFile(
+		lp,
+		alCat("(def tf-even ((n i64)) -> i64 (if (fx= n 0) 1 (tf-odd (fx- n 1))))\n", "(def tf-odd ((n i64)) -> i64 (if (fx= n 0) 0 (tf-even (fx- n 1))))\n", "(def tf-ping ((n i64)) -> i64 (if (= n 0) 0 (tf-pong (- n 1))))\n", "(def tf-pong ((n i64)) -> i64 (tf-ping n))\n", "(def tf-arena (x) (with-arena (funcall (lambda (y) (values (list y) (list y y))) x)))\n", "(def main () (list (tf-even 10) (tf-odd 7) (tf-ping 5) (mv-let (a b) (tf-arena 3) (list a b))))\n"),
 	)
 	return lp
 }
@@ -5931,13 +6210,14 @@ func xavAmirMemInfo(ins any) any {
 //   7: saved-offs    (HAMT map of reg-id -> rbp-off where callee-saved reg was saved)
 //   8: aux           (48-bit packed provenance masks: bits 0..15 = hdr-mask, bits 16..31 = fx-mask, bits 32..47 = untag-mask)
 //   9: nfx           (16-bit mask of GPRs holding known non-fixnum tagged values: nil=7, pointers, symbols)
-func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, vk int64, rslots XaiRslotsMap, soffs XaiIntIntMap, aux int64, nfx int64) []any {
-	return []any{rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx}
+//  10: fp-map        (HAMT map of GPR -> entry_rsp-relative i64 offset or 'raw for rbp/rsp-derived pointer copies)
+func xavAmirMkSt(rsp int64, nslots int64, flags int64, amask int64, r12b int64, vk int64, rslots XaiRslotsMap, soffs XaiIntIntMap, aux int64, nfx int64, fpm XaiFpMap) []any {
+	return []any{rsp, nslots, flags, amask, r12b, vk, rslots, soffs, aux, nfx, fpm}
 }
 
-// Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved slot maps.
+// Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp maps.
 func xavAmirEntrySt() []any {
-	return xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, map[any]any{}, map[any]any{}, 0, 0)
+	return xavAmirMkSt(0, 0, 0, 4096, 0, 1515543125, map[any]any{}, map[any]any{}, 0, 0, map[any]any{})
 }
 
 // Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
@@ -5960,7 +6240,9 @@ func xavAmirPackAux(hdr int64, fx_2 int64, untag int64) int64 {
 	return ((hdr & 65535) | (alWrap(alShl((fx_2 & 65535), 16)) | alWrap(alShl((untag & 65535), 32))))
 }
 
-// Check whether register `r` is a valid tagged heap-object pointer base for header untagging (excluding stack, nursery, raw, uninit, and proven-fixnum regs).
+// Check whether register `r` is a valid tagged heap-object pointer base for header untagging: tagged (1) or any (3)
+// kind (raw-classified non-heap words, see xav-amir-raw-load-p, never qualify) and not a stack, nursery or limit
+// register, a fresh allocation, a proven fixnum, a loaded header word or an already-untagged header pointer (R2-03).
 func xavAmirTagPtrBaseP(r int64, vk int64, amask int64, aux int64) bool {
 	k := xavVkGet(vk, r)
 	return ((!(r == 4)) &&
@@ -5969,6 +6251,8 @@ func xavAmirTagPtrBaseP(r int64, vk int64, amask int64, aux int64) bool {
 		(!(r == 13)) &&
 		((amask & xavBit(r)) == 0) &&
 		((k == 1) || (k == 3)) &&
+		(!(alTruthy(xavAmirHdrHasP(aux, r)))) &&
+		(!(alTruthy(xavAmirUntagHasP(aux, r)))) &&
 		(!(alTruthy(xavAmirFxHasP(aux, r)))))
 }
 
@@ -6174,7 +6458,7 @@ func xavAmirSoffsEqP(a XaiIntIntMap, b XaiIntIntMap) bool {
 	return alAnd((alLen(a) == alLen(b)), func() any { return xavAmirSoffsEqLoop(mapKeys(a), a, b) })
 }
 
-// Check structural equality of two 9-field AIR MIR abstract states to detect worklist fixed-point convergence.
+// Check structural equality of two 11-field AIR MIR abstract states to detect worklist fixed-point convergence.
 func xavAmirStEqP(s1 []any, s2 []any) bool {
 	return alAnd(
 		(nth(0, s1) == nth(0, s2)),
@@ -6203,7 +6487,12 @@ func xavAmirStEqP(s1 []any, s2 []any) bool {
 																	return alAnd(
 																		alEqual(nth(6, s1), nth(6, s2)),
 																		func() any {
-																			return xavAmirSoffsEqP(nth(7, s1), nth(7, s2))
+																			return alAnd(
+																				xavAmirSoffsEqP(nth(7, s1), nth(7, s2)),
+																				func() any {
+																					return alEqual(nth(10, s1), nth(10, s2))
+																				},
+																			)
 																		},
 																	)
 																},
@@ -6256,6 +6545,7 @@ func xavAmirStMerge(old []any, new_2 []any, fnName string, blk int64) (bool, any
 			nth(7, old),
 			(nth(8, old) & nth(8, new_2)),
 			(nth(9, old) | nth(9, new_2)),
+			xavFpmMerge(nth(10, old), nth(10, new_2)),
 		)
 	}
 }
@@ -6353,12 +6643,110 @@ func xavAmirCountStore(ins any, st any, fnName any, idx any) any {
 			soffs,
 			nth(8, st),
 			nth(9, st),
+			nth(10, st),
 		), nil)
 	}
 }
 
+// Thread-context words that hold Alien values: aligned 8-byte slots in the GC-scanned mv-roots (232..263), root-stash
+// (65480) and JEV/parse cache (69744..69799) regions plus the extra-args buffer (512..8703). Every unaligned offset
+// and every other gs: word (TC base, nursery/old-space bounds, stack limit, catch chain, MV count/marker, JIT root
+// table pointers, sandbox state, counters) is a raw machine word (R2-03).
+func xavTcValueOffP(off int64) bool {
+	return (((off & 7) == 0) &&
+		(((off >= 232) && (off < 264)) ||
+			((off >= 512) && (off < 8704)) ||
+			((off >= 65480) && (off < 65488)) ||
+			((off >= 69744) && (off < 69800))))
+}
+
+// True when an AIR MIR load leaves a word that is never an Alien value in its destination, which must then be raw (2)
+// rather than "any" (3), so it can neither enter a GC root nor serve as a header-untag base (R2-03): a frame header or
+// caller-frame word (the [rbp-8] slot count, saved rbp, return address, anything above, an unaligned frame word, an
+// rbp-relative load outside a frame or an rsp-relative one unaligned or overlapping [entry_rsp+0]), a frame slot still
+// marked 'uninit since `sub rsp` reserved it (`rc-frame` nil: outside running-count frames, where 'uninit only ever
+// means never written; a running-count frame also marks slots left unscanned across a GC call 'uninit, and the
+// compiler legitimately keeps fixnums there), a loaded heap-object header word (`aux1`: provenance after the load), or
+// a thread-context word outside xav-tc-value-off-p, the TC base gs:[0] and unaligned offsets included. Covers mov-rm
+// (2), mov-rgs (70), SIB loads (44) and lock xadd / xchg / cmpxchg (72..74) on the frame. A load through any other raw
+// base stays "any": the backend addresses heap fields through raw `lea r, [obj + off - tag]` pointers.
+func xavAmirRawLoadP(ins []any, rsp int64, framed bool, rcFrame bool, rslots XaiRslotsMap, aux1 int64, fpm XaiFpMap) bool {
+	op := alHead(ins)
+	if (op == 70) {
+		return (!(alTruthy(xavTcValueOffP(nth(2, ins)))))
+	} else if (op == 2) {
+		base := nth(2, ins)
+		off := nth(3, ins)
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if alEq(be, alSym("raw")) {
+			return true
+		} else if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
+			return ((!((roff & 7) == 0)) ||
+				(roff > -16) ||
+				((!alTruthy(rcFrame)) && alEq(alGet(rslots, roff), alSym("uninit"))))
+		} else if numberp(be) {
+			ea := alWrap((be + off))
+			return ((!((ea & 7) == 0)) || (ea > -8))
+		} else {
+			return xavAmirHdrHasP(aux1, nth(1, ins))
+		}
+	} else if (op == 44) {
+		return (!(xavFpBaseEa(nth(2, ins), rsp, framed, fpm) == nil))
+	} else if ((op == 72) || (op == 73) || (op == 74)) {
+		return (!(xavFpBaseEa(nth(1, ins), rsp, framed, fpm) == nil))
+	} else {
+		return nil
+	}
+}
+
+// Runtime helpers proven to always return a tagged 61-bit fixnum (low 3 bits == 0, never nil, pointer, or BigInt),
+// so AIR MIR sets `aux.fx` on `rax` after calling them (allowing `imul` by an odd immediate to stay tagged).
+func xavRtFxRetP(tgt any) bool {
+	return (stringp(tgt) &&
+		(alEqual(tgt, "rt_b_len") ||
+			alEqual(tgt, "rt_b_length") ||
+			alEqual(tgt, "rt_b_string_length") ||
+			alEqual(tgt, "rt_b_vec_len") ||
+			alEqual(tgt, "rt_b_map_len") ||
+			alEqual(tgt, "rt_b_pvec_len") ||
+			alEqual(tgt, "rt_b_slice_len") ||
+			alEqual(tgt, "rt_b_f64_vec_len") ||
+			alEqual(tgt, "rt_b_i64_vec_len") ||
+			alEqual(tgt, "rt_b_f32_vec_len") ||
+			alEqual(tgt, "rt_b_i32_vec_len") ||
+			alEqual(tgt, "rt_b_u8_vec_len") ||
+			alEqual(tgt, "rt_b_char_code_at") ||
+			alEqual(tgt, "rt_b_slice_ref") ||
+			alEqual(tgt, "rt_b_u8_vec_ref") ||
+			alEqual(tgt, "rt_b_i32_vec_ref") ||
+			alEqual(tgt, "rt_b_fx_add") ||
+			alEqual(tgt, "rt_b_fx_sub") ||
+			alEqual(tgt, "rt_b_fx_mul") ||
+			alEqual(tgt, "rt_b_fx_div") ||
+			alEqual(tgt, "rt_b_fx_mod") ||
+			alEqual(tgt, "rt_b_fxand") ||
+			alEqual(tgt, "rt_b_fxor") ||
+			alEqual(tgt, "rt_b_fxxor") ||
+			alEqual(tgt, "rt_b_fxshl") ||
+			alEqual(tgt, "rt_b_fxshr")))
+}
+
+// Destination register of an xav-amir-raw-load-p load: cmpxchg (74) leaves the old value in rax.
+func xavAmirLoadDst(ins []any) int64 {
+	__xar_case_k := alHead(ins)
+	switch __xar_case_k {
+	case 74:
+		return 0
+	case 72, 73:
+		return nth(3, ins)
+	default:
+		return nth(1, ins)
+	}
+}
+
 // Update value-kind, raw-slots & nfx for AIR MIR non-call instructions (handles R5 140..150 & l.tag add-ri on alloc-ptr!)
-func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx int64, rsp int64, framed bool, hasPushi bool, nslots int64, amask int64, aux int64, vk int64, rslots XaiRslotsMap, nfx int64, codeLbls XaiStrSet) any {
+func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx int64, rsp int64, framed bool, hasPushi bool, nslots int64, amask int64, aux int64, vk int64, rslots XaiRslotsMap, nfx int64, codeLbls XaiStrSet, fpm XaiFpMap) any {
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
@@ -6375,8 +6763,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		base := nth(1, ins)
 		off := nth(2, ins)
 		imm := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			if (((roff & 7) == 0) && (roff <= -16)) {
 				if alEqual(imm, 7) {
 					return alValues(vk, alPut(rslots, roff, alSym("nfx")), nfx)
@@ -6394,8 +6783,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 	case 144:
 		base := nth(1, ins)
 		off := nth(2, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(vk, xavAmirTaintStoreRange(roff, alWrap((roff + 2)), rslots), nfx)
 		} else {
 			return alValues(vk, rslots, nfx)
@@ -6447,6 +6837,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				nil,
 				nfx,
 				codeLbls,
+				fpm,
 			)
 		}
 	case 37:
@@ -6469,6 +6860,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				nil,
 				nfx,
 				codeLbls,
+				fpm,
 			)
 		}
 	case 11:
@@ -6490,6 +6882,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				nil,
 				nfx,
 				codeLbls,
+				fpm,
 			)
 		}
 	case 14:
@@ -6519,19 +6912,26 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				nil,
 				nfx,
 				codeLbls,
+				fpm,
 			)
 		}
 	case 2:
 		dst := nth(1, ins)
 		base := nth(2, ins)
 		off := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if alEq(be, alSym("raw")) {
+			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
+		} else if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(xavVkSet(
 				vk,
 				dst,
 				xavFrameLoadKind(roff, -16, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff)),
 			), rslots, xavNfxPut(nfx, dst, (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx")))))
+		} else if numberp(be) {
+			ea := alWrap((be + off))
+			return alValues(xavVkSet(vk, dst, func() any { if ((!((ea & 7) == 0)) || (ea > -8)) { return 2 }; return 3 }()), rslots, xavNfxClr(nfx, dst))
 		} else {
 			return alValues(xavVkSet(vk, dst, 3), rslots, xavNfxClr(nfx, dst))
 		}
@@ -6539,8 +6939,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		base := nth(1, ins)
 		off := nth(2, ins)
 		src := nth(3, ins)
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			if (((roff & 7) == 0) && (roff <= -16)) {
 				sk := xavVkGet(vk, src)
 				if ((sk == 2) || (sk == 0)) {
@@ -6560,8 +6961,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		base := nth(1, ins)
 		off := nth(2, ins)
 		width := func() any { if (op == 136) { return 4 }; return 1 }()
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(vk, xavAmirTaintStoreRange(roff, alWrap((roff + width)), rslots), nfx)
 		} else {
 			return alValues(vk, rslots, nfx)
@@ -6570,9 +6972,20 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		base := nth(1, ins)
 		off := nth(2, ins)
 		d := func() any { if (op == 74) { return 0 }; return nth(3, ins) }()
-		fp := alAnd(framed, func() any { return ((base == 5) || (base == 4)) })
-		roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
-		dk := func() any { if alTruthy(fp) { return xavFrameLoadKind(roff, -16, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff)) }; return 3 }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		fp := alAnd(framed, func() any { return numberp(be) })
+		roff := func() any { if alTruthy(fp) { return alWrap((alWrap((be + off)) + 8)) }; return 0 }()
+		dk := func() any {
+			if alEq(be, alSym("raw")) {
+				return 2
+			} else if alTruthy(fp) {
+				return xavFrameLoadKind(roff, -16, rslots, xavAmirIsGcSlotP(framed, hasPushi, nslots, roff))
+			} else if numberp(be) {
+				return 2
+			} else {
+				return 3
+			}
+		}()
 		dnfx := alAnd(fp, func() any { return (((roff & 7) == 0) && alEq(alGet(rslots, roff), alSym("nfx"))) })
 		nrslots := func() any { if alTruthy(fp) { return xavAmirTaintStoreRange(roff, alWrap((roff + 8)), rslots) }; return rslots }()
 		return alValues(xavVkSet(vk, d, dk), nrslots, xavNfxPut(nfx, d, dnfx))
@@ -6592,8 +7005,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 				return 32
 			}
 		}()
-		if (alTruthy(framed) && ((base == 5) || (base == 4))) {
-			roff := func() any { if (base == 5) { return off }; return alWrap((alWrap((rsp + 8)) + off)) }()
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (alTruthy(framed) && numberp(be)) {
+			roff := alWrap((alWrap((be + off)) + 8))
 			return alValues(vk, xavAmirTaintStoreRange(roff, alWrap((roff + width)), rslots), nfx)
 		} else {
 			return alValues(vk, rslots, nfx)
@@ -6612,6 +7026,7 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 			nil,
 			nfx,
 			codeLbls,
+			fpm,
 		)
 	}
 }
@@ -6629,6 +7044,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	soffs := nth(7, st)
 	aux := nth(8, st)
 	nfx := nth(9, st)
+	fpm := nth(10, st)
 	framed := xavFlagP(flags, 1)
 	hasPushi := xavFlagP(flags, 2)
 	rbpSaved := xavFlagP(flags, 4)
@@ -6855,6 +7271,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				}
 			}()
 			aux1 := xavAmirStepAux(ins, prevIns, prevAux, aux, vk, amask, wmask)
+			fpm1 := xavStepFpm(ins, rsp, framed, fpm, wmask)
 			if (op == 18) {
 				r := nth(1, ins)
 				nrsp := alWrap((rsp - 8))
@@ -6927,7 +7344,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 							return rslots
 						}
 					}()
-					return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs2, aux1, nfx, fpm1), nil)
 				}
 			} else if (op == 20) {
 				imm := nth(1, ins)
@@ -6949,6 +7366,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 							soffs1,
 							aux1,
 							nfx,
+							fpm1,
 						), nil)
 					}
 				} else if (alTruthy(framed) &&
@@ -6975,7 +7393,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 							return rslots
 						}
 					}()
-					return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, vk, nrslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else if (op == 19) {
 				r := nth(1, ins)
@@ -7020,10 +7438,26 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 						}
 					}()
 					nnfx := xavNfxPut(nfx, r, alEq(rtag, alSym("nfx")))
-					return alValues(true, xavAmirMkSt(nrsp, nslots, nfl, am1, b1, xavVkSet(vk, r, popVk), nrslots, nsoffs, aux1, nnfx), nil)
+					return alValues(true, xavAmirMkSt(
+						nrsp,
+						nslots,
+						nfl,
+						am1,
+						b1,
+						xavVkSet(
+							vk,
+							r,
+							func() any { if (alEq(rtag, alSym("uninit")) && (!(alTruthy(xavFlagP(f4, 1024))))) { return 2 }; return popVk }(),
+						),
+						nrslots,
+						nsoffs,
+						aux1,
+						nnfx,
+						fpm1,
+					), nil)
 				}
 			} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
-				return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagSet(f4, 1), am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+				return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagSet(f4, 1), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 			} else if ((op == 1) && (nth(1, ins) == 4) && (nth(2, ins) == 5)) {
 				if (!(alTruthy(framed) && alTruthy(rbpSaved))) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": illegal mov rsp, rbp"))
@@ -7039,6 +7473,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 						map[any]any{},
 						aux1,
 						nfx,
+						fpm1,
 					), nil)
 				}
 			} else if ((op == 12) && (nth(1, ins) == 4)) {
@@ -7050,8 +7485,8 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				} else {
 					nrsp := alWrap((rsp - k))
 					nrslots0 := func() any { if (alTruthy(framed) && alTruthy(hasPushi) && (nslots > 0)) { return xavAmirTaintGcRange(alWrap((nrsp + 8)), alWrap((rsp + 8)), gcLo, rslots) }; return rslots }()
-					nrslots := func() any { if (alTruthy(framed) && alTruthy(xavFlagP(f4, 1024))) { return xavAmirUninitBelowWindow(alWrap((nrsp + 8)), alWrap((rsp + 8)), nslots, nrslots0, nil) }; return nrslots0 }()
-					return alValues(true, xavAmirMkSt(nrsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, nrslots, soffs1, aux1, nfx), nil)
+					nrslots := func() any { if alTruthy(framed) { return xavAmirUninitBelowWindow(alWrap((nrsp + 8)), alWrap((rsp + 8)), nslots, nrslots0, nil) }; return nrslots0 }()
+					return alValues(true, xavAmirMkSt(nrsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, nrslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else if ((op == 11) && (nth(1, ins) == 4)) {
 				k := nth(2, ins)
@@ -7075,7 +7510,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 						}()))) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": invalid add rsp, ", alStr(k)))
 				} else {
-					return alValues(true, xavAmirMkSt(nrsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(nrsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else if ((op == 9) || (op == 59)) {
 				tgt := func() any { if (op == 9) { return nth(1, ins) }; return nil }()
@@ -7105,24 +7540,28 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					gset, _gclr, _xset, _xclr := xavCallClobberMasks(tgt, rtTbls, map[any]any{})
 					isAllocCall := (alEqual(tgt, "rt_alloc") || alEqual(tgt, "rt_alloc_slow"))
 					isF64abiTgt := alAnd(stringp(tgt), func() any { return xavStrEndsWithP(tgt, "$f64") })
-					isUserCall := ((!alTruthy(isF64abiTgt)) &&
-						((tgt == nil) ||
-							alEqual(tgt, "rt_call_clo") ||
-							alEqual(tgt, "rt_b_apply") ||
-							(!(alTruthy(xavStrStartsWithP(tgt, "rt_"))))))
-					mvCall := alOr(isUserCall, func() any { return alEqual(tgt, "rt_b_funcall") })
+					isUserCall := alAnd((!alTruthy(isF64abiTgt)), func() any { return xavMvUserCallP(tgt) })
 					retVk := func() any { if (alTruthy(isF64abiTgt) || alTruthy(isAllocCall) || alTruthy(xavRtI64UnboxP(tgt))) { return 2 }; return 1 }()
 					vk0 := xavVkClobberMaskLoop(vk, gset, 0)
 					vk1a := xavVkSet(vk0, 0, retVk)
-					vk1 := func() any { if alTruthy(isUserCall) { return xavVkSet(xavVkSet(xavVkSet(vk1a, 2, 1), 1, 1), 8, 1) }; return vk1a }()
+					vk1 := func() any { if (alTruthy(isUserCall) && (!(alEqual(tgt, "rt_b_funcall")))) { return xavVkSet(xavVkSet(xavVkSet(vk1a, 2, 1), 1, 1), 8, 1) }; return vk1a }()
 					nam := func() any { if alTruthy(isGcCall) { return func() any { if alTruthy(isAllocCall) { return 4097 }; return 4096 }() }; return ((am1 & 53256) | 4096) }()
 					nb1 := func() any { if alTruthy(isGcCall) { return 0 }; return (b1 & 53256) }()
-					naux := xavAmirPackAux(0, (alShr(aux1, 16) & 49160), 0)
+					nauxFx := func() any {
+						csFx := (alShr(aux1, 16) & 49160)
+						if alTruthy(xavRtFxRetP(tgt)) {
+							return (csFx | 1)
+						} else {
+							return csFx
+						}
+					}()
+					naux := xavAmirPackAux(0, nauxFx, 0)
 					nnfx0 := (nfx & ((gset ^ 65535) & 65535))
 					nnfx := xavNfxPut(nnfx0, 0, xavRtNonfxRetP(tgt))
+					nfpm := xavFpmDelMask(fpm, (gset | 1))
 					nflCall := func() any {
 						fc := xavFlagClr(f4, 31232)
-						if alTruthy(mvCall) {
+						if alTruthy(isUserCall) {
 							return xavFlagSet(fc, 16384)
 						} else {
 							return fc
@@ -7139,8 +7578,22 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 						soffs1,
 						naux,
 						nnfx,
+						nfpm,
 					), nil)
 				}
+			} else if (((op == 5) || (op == 6)) &&
+				(!(alHas(l2b, xavLblKey(nth(2, ins))))) &&
+				(!(alTruthy(xavTrapLabelP(nth(2, ins))))) &&
+				((!(rsp == 0)) || alTruthy(framed) || alTruthy(rbpSaved) || (!((f4 & 448) == 0)))) {
+				return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: conditional tail jcc to ", alStr(nth(2, ins)), func() any {
+					if (!(rsp == 0)) {
+						return alCat(" with rsp=", alStr(rsp))
+					} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
+						return " with unpopped frame"
+					} else {
+						return " with dirty callee-saved reg"
+					}
+				}()))
 			} else if (op == 21) {
 				if (!(rsp == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: ret with non-zero rsp=", alStr(rsp)))
@@ -7149,25 +7602,12 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				} else if (!((f4 & 448) == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: ret with unrestored callee-saved reg"))
 				} else {
-					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
-				}
-			} else if (((op == 5) || (op == 6)) &&
-				(!(alHas(l2b, xavLblKey(nth(2, ins))))) &&
-				(!(alTruthy(xavTrapLabelP(nth(2, ins)))))) {
-				tgt := nth(2, ins)
-				if (!(rsp == 0)) {
-					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: conditional tail jmp to ", alStr(tgt), " with rsp=", alStr(rsp)))
-				} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
-					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: conditional tail jmp to ", alStr(tgt), " with unpopped frame"))
-				} else if (!((f4 & 448) == 0)) {
-					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: conditional tail jmp to ", alStr(tgt), " with dirty callee-saved reg"))
-				} else {
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else if ((op == 7) || (op == 8)) {
 				tgt := nth(1, ins)
 				if (alHas(l2b, xavLblKey(tgt)) || alTruthy(xavTrapLabelP(tgt))) {
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				} else if (!(rsp == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: tail jmp to ", alStr(tgt), " with rsp=", alStr(rsp)))
 				} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
@@ -7175,11 +7615,11 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				} else if (!((f4 & 448) == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: tail jmp to ", alStr(tgt), " with dirty callee-saved reg"))
 				} else {
-					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else if (op == 60) {
 				if alTruthy(isJtblLast) {
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				} else if (!(rsp == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: indirect tail jmp-r with rsp=", alStr(rsp)))
 				} else if (alTruthy(framed) || alTruthy(rbpSaved)) {
@@ -7187,7 +7627,7 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 				} else if (!((f4 & 448) == 0)) {
 					return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R3 violation: indirect tail jmp-r with dirty callee-saved reg"))
 				} else {
-					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, f4, am1, b1, vk, rslots, soffs1, aux1, nfx, fpm1), nil)
 				}
 			} else {
 				if (!((wmask & 16) == 0)) {
@@ -7197,9 +7637,9 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 					s := nth(3, ins)
 					nvk := xavVkSet(vk, d, 1)
 					nnfx := xavNfxPut(nfx, d, alOr(xavNfxP(nfx, d), func() any { return xavNfxP(nfx, s) }))
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, rslots, soffs1, aux1, nnfx), nil)
+					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, rslots, soffs1, aux1, nnfx, fpm1), nil)
 				} else {
-					nvk, nrslots, nnfx := xavAmirUpdateVkind(
+					nvk0, nrslots, nnfx0 := xavAmirUpdateVkind(
 	ins,
 	prevIns,
 	prevVk,
@@ -7215,8 +7655,12 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 	rslots,
 	nfx,
 	codeLbls,
+	fpm,
 )
-					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1, nnfx), nil)
+					rawLd := xavAmirRawLoadP(ins, rsp, framed, xavFlagP(f4, 1024), rslots, aux1, fpm)
+					nvk := func() any { if alTruthy(rawLd) { return xavVkSet(nvk0, xavAmirLoadDst(ins), 2) }; return nvk0 }()
+					nnfx := func() any { if alTruthy(rawLd) { return xavNfxClr(nnfx0, xavAmirLoadDst(ins)) }; return nnfx0 }()
+					return alValues(true, xavAmirMkSt(rsp, nslots, xavFlagClr(f4, 512), am1, b1, nvk, nrslots, soffs1, aux1, nnfx, fpm1), nil)
 				}
 			}
 		}
@@ -7449,6 +7893,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 			nth(7, st),
 			xavAmirPackAux(0, (alShr(nth(8, st), 16) & 49160), 0),
 			(nth(9, st) & 62398),
+			xavFpmDelMask(nth(10, st), 3137),
 		)
 		return alValues(true, nst, catchEdges, nil)
 	} else if (alTruthy(xavAmirCatchRetTailP(imap, idx, end)) &&
@@ -7512,6 +7957,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st []any, fnName stri
 						nth(7, nst),
 						xavAmirPackAux(0, (alShr(nth(8, nst), 16) & 49160), 0),
 						(nth(9, nst) & 53256),
+						xavFpmDelMask(nth(10, nst), 4039),
 					)
 					return alCons(alCons(hblk, hst), catchEdges)
 				} else {
@@ -7610,8 +8056,88 @@ func xavAmirCollectXjtaLoop(llist []any, l2b XaiStrIntMap, acc XaiIntList) XaiIn
 	}
 }
 
-// Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) to all `xjta_*`/`xjtd_*` arms.
-func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string) (any, any, any) {
+// Resolve one jump table's emitted .data target label strings into deduplicated local block IDs, failing closed
+// if any target is not a defined local label in `l2b`, and recording all claimed target label keys.
+func xavAmirResolveJtblTgts(tgts any, tlbl string, l2b XaiStrIntMap, fnName string, bseen XaiIntSet, bids XaiIntList, claimed XaiStrSet) (any, any, any, any) {
+	if (tgts == nil) {
+		return true, nil, reverse(bids), claimed
+	} else {
+		tgt := alHead(tgts)
+		k := xavLblKey(tgt)
+		if (!(alHas(l2b, k))) {
+			return nil, alCat(fnName, ": jump table ", tlbl, " references unknown local label ", tgt), nil, claimed
+		} else {
+			bid := alGet(l2b, k)
+			claimed1 := alPut(claimed, k, true)
+			if alHas(bseen, bid) {
+				return xavAmirResolveJtblTgts(alTail(tgts), tlbl, l2b, fnName, bseen, bids, claimed1)
+			} else {
+				return xavAmirResolveJtblTgts(
+					alTail(tgts),
+					tlbl,
+					l2b,
+					fnName,
+					alPut(bseen, bid, true),
+					alCons(bid, bids),
+					claimed1,
+				)
+			}
+		}
+	}
+}
+
+// Build the verified `xjtbl_* -> target-block-ids` map and the set of all claimed target labels from a function's
+// 6th-element jump-table metadata, rejecting duplicate table entries or unknown targets.
+func xavAmirBuildJtblMap(jtbls any, l2b XaiStrIntMap, fnName string, jmap XaiJtblMap, claimed XaiStrSet) (any, any, any, any) {
+	if (jtbls == nil) {
+		return true, nil, jmap, claimed
+	} else {
+		jt := alHead(jtbls)
+		tlbl := alHead(jt)
+		if alHas(jmap, tlbl) {
+			return nil, alCat(fnName, ": duplicate jump-table metadata for ", tlbl), jmap, claimed
+		} else {
+			ok, err, bids, claimed1 := xavAmirResolveJtblTgts(alTail(jt), tlbl, l2b, fnName, map[any]any{}, nil, claimed)
+			if (ok == nil) {
+				return nil, err, jmap, claimed1
+			} else {
+				return xavAmirBuildJtblMap(alTail(jtbls), l2b, fnName, alPut(jmap, tlbl, bids), claimed1)
+			}
+		}
+	}
+}
+
+// Fail closed if any `xjta_*` or `xjtd_*` label defined in the function is omitted from jump-table metadata.
+func xavAmirCheckUnclaimedJtblLbls(llist []any, claimed XaiStrSet, fnName string) any {
+	if (llist == nil) {
+		return nil
+	} else {
+		lbl := alHead(llist)
+		if (stringp(lbl) &&
+			(alTruthy(xavStrStartsWithP(lbl, "xjta_")) || alTruthy(xavStrStartsWithP(lbl, "xjtd_"))) &&
+			(!(alHas(claimed, xavLblKey(lbl))))) {
+			return alCat(fnName, ": jump-table target label ", lbl, " is unaccounted for in jump-table metadata")
+		} else {
+			return xavAmirCheckUnclaimedJtblLbls(alTail(llist), claimed, fnName)
+		}
+	}
+}
+
+// Fail closed if any table in jump-table metadata was never reached by a verified `op 60` dispatch in the CFG.
+func xavAmirCheckUnreachedJtbls(keys XaiStrList, seenJtbls XaiStrSet, fnName string) any {
+	if (keys == nil) {
+		return nil
+	} else if (!(alHas(seenJtbls, alHead(keys)))) {
+		return alCat(fnName, ": jump table ", alHead(keys), " in metadata is never reached by any verified dispatch")
+	} else {
+		return xavAmirCheckUnreachedJtbls(alTail(keys), seenJtbls, fnName)
+	}
+}
+
+// Compute CFG successors for a MIR basic block, resolving validated `xjtbl_*` jump-table indirect jumps (`op 60`) from
+// verified per-table `.data` metadata when present (failing closed on missing tables) or conservatively to all
+// `xjta_*`/`xjtd_*` arms when metadata is absent (5-element dumps). Returns (values succs is-jtbl err disp-tlbl).
+func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, fnName string, hasJtblMeta bool, jtblMap XaiJtblMap) (any, any, any, any) {
 	br := alGet(bmap, b)
 	s := nth(0, br)
 	e := nth(1, br)
@@ -7621,17 +8147,32 @@ func xavAmirBlockSuccs(b int64, nb int64, bmap XaiIntListMap, imap XaiInstVec, l
 	if (op == 60) {
 		tlbl := xavAmirJtblFindMov(imap, s, alWrap((lastIdx - 1)), nth(1, ins), 3)
 		if (!(tlbl == nil)) {
-			js := xavAmirCollectXjtaLoop(llist, l2b, nil)
-			if (js == nil) {
-				return nil, nil, nil
+			if alTruthy(hasJtblMeta) {
+				if (!(alHas(jtblMap, tlbl))) {
+					return nil, nil, alCat(fnName, "@", alStr(lastIdx), ": jump-table dispatch ", tlbl, " missing from jump-table metadata"), nil
+				} else {
+					js := alGet(jtblMap, tlbl)
+					if (js == nil) {
+						return nil, nil, alCat(fnName, "@", alStr(lastIdx), ": empty jump-table target list for ", tlbl), nil
+					} else {
+						return js, true, nil, tlbl
+					}
+				}
 			} else {
-				return js, true, nil
+				js := xavAmirCollectXjtaLoop(llist, l2b, nil)
+				if (js == nil) {
+					return nil, nil, nil, nil
+				} else {
+					return js, true, nil, nil
+				}
 			}
 		} else {
-			return xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
+			succs, isJtbl, fallErr := xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
+			return succs, isJtbl, fallErr, nil
 		}
 	} else {
-		return xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
+		succs, isJtbl, fallErr := xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
+		return succs, isJtbl, fallErr, nil
 	}
 }
 
@@ -7675,6 +8216,7 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 					nth(7, st),
 					naux,
 					nnfx,
+					nth(10, st),
 				)
 			} else {
 				return st
@@ -7694,9 +8236,18 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st []any, fallBlk int64, fxBlk int64, 
 }
 
 // Worklist fixed-point verifier for one lowered x86-64 AIR MIR function, checking CFG safety, R1-R4 GC/ABI invariants, fixnum edges, catch-ret unwinds, and catch edges.
-func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, steps int64) any {
+func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec, llist []any, l2b XaiStrIntMap, inStates XaiStateMap, fnName string, metaNgc any, rtTbls []any, codeLbls XaiStrSet, hasJtblMeta bool, jtblMap XaiJtblMap, seenJtbls XaiStrSet, steps int64) any {
 	if (wl == nil) {
-		return alValues(true, "OK")
+		if alTruthy(hasJtblMeta) {
+			uerr := xavAmirCheckUnreachedJtbls(mapKeys(jtblMap), seenJtbls, fnName)
+			if (uerr == nil) {
+				return alValues(true, "OK")
+			} else {
+				return alValues(nil, uerr)
+			}
+		} else {
+			return alValues(true, "OK")
+		}
 	} else if (steps <= 0) {
 		return alValues(nil, alCat(fnName, ": AIR MIR CFG verifier exceeded iteration bound"))
 	} else {
@@ -7705,10 +8256,11 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 		br := alGet(bmap, b)
 		s := nth(0, br)
 		e := nth(1, br)
-		succs, isJtbl, fallErr := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName)
+		succs, isJtbl, fallErr, dispTlbl := xavAmirBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName, hasJtblMeta, jtblMap)
 		if (!(fallErr == nil)) {
 			return alValues(nil, fallErr)
 		} else {
+			seen2 := func() any { if (dispTlbl == nil) { return seenJtbls }; return alPut(seenJtbls, dispTlbl, true) }()
 			okB, outSt, cedges, errB := xavAmirExecBlk(
 	s,
 	e,
@@ -7752,6 +8304,9 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiIntListMap, imap XaiInstVec,
 						metaNgc,
 						rtTbls,
 						codeLbls,
+						hasJtblMeta,
+						jtblMap,
+						seen2,
 						alWrap((steps - 1)),
 					)
 				}
@@ -7775,15 +8330,17 @@ func xavAmirHasGuardP(insts []any) bool {
 	}
 }
 
-// Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts)
+// Verify one AIR-lowered x86-64 MIR function entry: (fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])
 func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiStrSet) (any, any, any) {
-	if (!(pairp(fent) && (xavListLen(fent) == 5))) {
+	flen := func() any { if pairp(fent) { return xavListLen(fent) }; return -1 }()
+	if (!((flen == 5) || (flen == 6))) {
 		return nil, "malformed AIR MIR function entry", 0
 	} else {
 		fnName := alStr(nth(0, fent))
 		metaNgc := nth(1, fent)
 		noguardP := nth(3, fent)
 		insts := nth(4, fent)
+		hasJtblMeta := (flen == 6)
 		if ((insts == nil) ||
 			(xavListLen(insts) < 1) ||
 			(!pairp(alHead(insts))) ||
@@ -7809,7 +8366,16 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 				i2b := nth(2, blkRes)
 				l2b := xavMapLblsToBlks(mapKeys(l2i), l2i, i2b, map[any]any{})
 				in0 := alPut(map[any]any{}, 0, xavAmirEntrySt())
-				ok, msg := xavAmirWlLoop(
+				if alTruthy(hasJtblMeta) {
+					jok, jerr, jtblMap, claimed := xavAmirBuildJtblMap(nth(5, fent), l2b, fnName, map[any]any{}, map[any]any{})
+					if (jok == nil) {
+						return nil, jerr, n
+					} else {
+						cerr := xavAmirCheckUnclaimedJtblLbls(llist, claimed, fnName)
+						if (!(cerr == nil)) {
+							return nil, cerr, n
+						} else {
+							ok, msg := xavAmirWlLoop(
 	[]any{0},
 	nb,
 	bmap,
@@ -7821,12 +8387,41 @@ func xavAmirVerifyFn(fent any, fnEntries XaiStrSet, rtTbls []any, codeLbls XaiSt
 	metaNgc,
 	rtTbls,
 	codeLbls,
+	true,
+	jtblMap,
+	map[any]any{},
 	40000,
 )
-				if alTruthy(ok) {
-					return true, "OK", n
+							if alTruthy(ok) {
+								return true, "OK", n
+							} else {
+								return nil, msg, n
+							}
+						}
+					}
 				} else {
-					return nil, msg, n
+					ok, msg := xavAmirWlLoop(
+	[]any{0},
+	nb,
+	bmap,
+	imap,
+	llist,
+	l2b,
+	in0,
+	fnName,
+	metaNgc,
+	rtTbls,
+	codeLbls,
+	nil,
+	map[any]any{},
+	map[any]any{},
+	40000,
+)
+					if alTruthy(ok) {
+						return true, "OK", n
+					} else {
+						return nil, msg, n
+					}
 				}
 			}
 		}
@@ -7868,6 +8463,112 @@ func xavAmirVerifyFnsLoop(fents []any, fnEntries XaiStrSet, rtTbls []any, codeLb
 	}
 }
 
+// Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+// AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
+// non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
+func xavIrShapeErr(insts any, idx int64, what string, maxOp int64) any {
+	if (insts == nil) {
+		return nil
+	} else if (!pairp(insts)) {
+		return alCat(what, ": instruction stream is not a proper list")
+	} else if alTruthy(func() any {
+		ins := alHead(insts)
+		return (!(pairp(ins) &&
+			(xavListLen(ins) > 0) &&
+			numberp(alHead(ins)) &&
+			(alHead(ins) >= 0) &&
+			(alHead(ins) <= maxOp)))
+	}()) {
+		return alCat(what, "@", alStr(idx), ": malformed IR instruction (expected a proper list headed by an opcode 0..", alStr(maxOp), "): ", alStr(alHead(insts)))
+	} else {
+		return xavIrShapeErr(alTail(insts), alWrap((idx + 1)), what, maxOp)
+	}
+}
+
+// True when `xs` is a proper list of label strings.
+func xavAmirJtblStrsOkP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if (!stringp(alHead(xs))) {
+		return nil
+	} else {
+		return xavAmirJtblStrsOkP(alTail(xs))
+	}
+}
+
+// Structural check of the optional 6th element `(jtbls)` on an AIR MIR function entry: nil or a proper list of
+// `(jtbl-lbl tgt1 ...)` entries where `jtbl-lbl` starts with `xjtbl_` and every target is a string.
+func xavAmirJtblsShapeErr(jtbls any, fnName string) any {
+	if (jtbls == nil) {
+		return nil
+	} else if (!pairp(jtbls)) {
+		return alCat(fnName, ": malformed AIR MIR jump-table metadata (expected proper list)")
+	} else {
+		jt := alHead(jtbls)
+		if (pairp(jt) &&
+			(xavListLen(jt) >= 2) &&
+			stringp(alHead(jt)) &&
+			alTruthy(xavStrStartsWithP(alHead(jt), "xjtbl_")) &&
+			alTruthy(xavAmirJtblStrsOkP(alTail(jt)))) {
+			return xavAmirJtblsShapeErr(alTail(jtbls), fnName)
+		} else {
+			return alCat(fnName, ": malformed AIR MIR jump-table entry: ", alStr(jt))
+		}
+	}
+}
+
+// AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
+// nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
+// instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+func xavAmirShapeErr(fents any) any {
+	if (!pairp(fents)) {
+		return nil
+	} else {
+		fe := alHead(fents)
+		flen := func() any { if pairp(fe) { return xavListLen(fe) }; return -1 }()
+		okEnt := ((flen == 5) || (flen == 6))
+		ngc := func() any { if alTruthy(okEnt) { return nth(1, fe) }; return 0 }()
+		e := func() any {
+			if (!alTruthy(okEnt)) {
+				return nil
+			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
+				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
+			} else {
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 176)
+				if (!(ie == nil)) {
+					return ie
+				} else if (flen == 6) {
+					return xavAmirJtblsShapeErr(nth(5, fe), alStr(nth(0, fe)))
+				} else {
+					return nil
+				}
+			}
+		}()
+		if (e == nil) {
+			return xavAmirShapeErr(alTail(fents))
+		} else {
+			return e
+		}
+	}
+}
+
+// Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it: nil, or the
+// diagnostic for a wrong element count or a malformed MIR function entry / instruction stream (xav-amir-shape-err).
+func xavAmirDumpShapeErr(form any) any {
+	if (!(xavListLen(form) == 5)) {
+		return "malformed xa-air-mir-dump (expected 5 elements)"
+	} else {
+		e := xavAmirShapeErr(nth(4, form))
+		if (e == nil) {
+			return nil
+		} else {
+			return alCat("[", alStr(nth(1, form)), " MIR] ", e)
+		}
+	}
+}
+
 // Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
 func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	if (!pairp(form)) {
@@ -7876,8 +8577,9 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 		ok, msg, nf := xavAirVerifyMod(form)
 		return alValues(ok, msg, nf, 0, 0)
 	} else if alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") {
-		if (!(xavListLen(form) == 5)) {
-			return alValues(nil, "malformed xa-air-mir-dump (expected 5 elements)", 0, 0, 0)
+		serr := xavAmirDumpShapeErr(form)
+		if (!(serr == nil)) {
+			return alValues(nil, serr, 0, 0, 0)
 		} else {
 			mode := nth(1, form)
 			hmod := nth(2, form)
@@ -7909,8 +8611,8 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	}
 }
 
-// Read, parse (builtin native reader under xa-try: same forms and error text as the much slower pure try-parse-lisp on
-// multi-megabyte dumps), and verify an `.airdump` S-expression file using pre-built runtime tables.
+// Read, parse (builtin native reader under xa-try), and verify an `.airdump` S-expression file using pre-built
+// runtime tables (trailing forms are rejected rather than silently left unverified).
 // !caps: (!fs-ro !try)
 func xavVerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, int64, int64) {
 	if (!alTruthy(xavFileExistsP(airPath))) {
@@ -7935,6 +8637,8 @@ func xavVerifyAirFileRt(airPath string, rtTbls []any) (bool, string, int64, int6
 				forms := alAt(pr, 1)
 				if (forms == nil) {
 					return nil, alCat("empty AIR file: ", airPath), 0, 0, 0
+				} else if (!(alTail(forms) == nil)) {
+					return nil, alCat("unexpected top-level forms after the AIR dump in ", airPath), 0, 0, 0
 				} else {
 					return xavVerifyAirFormRt(alHead(forms), rtTbls)
 				}
@@ -7985,6 +8689,12 @@ func xavVerifyLispAirRt(comp string, lispPath string, td string, tag string, m4b
 // macro
 func xavAmirNeg(name any, fnLbl any, metaNgc any, noguard any, insts ...any) any {
 	return alQuasiquote(alList(alSym("cons"), alUnquote(name), alList(alSym("list"), alList(alSym("quote"), alSym("xa-air-mir-dump")), "neg", nil, nil, alList(alSym("list"), alList(alSym("list"), alUnquote(fnLbl), alUnquote(metaNgc), 80, alUnquote(noguard), alList(alSym("list"), alUnquoteSplice(insts)))))))
+}
+
+// Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
+// macro
+func xavAmirNegJtbl(name any, fnLbl any, metaNgc any, noguard any, jtbls any, insts ...any) any {
+	return alQuasiquote(alList(alSym("cons"), alUnquote(name), alList(alSym("list"), alList(alSym("quote"), alSym("xa-air-mir-dump")), "neg", nil, nil, alList(alSym("list"), alList(alSym("list"), alUnquote(fnLbl), alUnquote(metaNgc), 80, alUnquote(noguard), alList(alSym("list"), alUnquoteSplice(insts)), alUnquote(jtbls))))))
 }
 
 // Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
@@ -9624,12 +10334,1023 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
-		xavAmirNeg(
-			"air-mir-neg-deep-movsd-reload",
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-own-arm-raw",
 			"xfn_aneg69",
 			2,
 			true,
+			[]any{[]any{"xjtbl_3", "xjtd_1", "xjta_2"}, []any{"xjtbl_6", "xjtd_4", "xjta_5"}},
 			[]any{0, "xfn_aneg69"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 0},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjtd_1"},
+			[]any{7, ".Lj69"},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Lj69"},
+			[]any{0, ".Lj69"},
+			[]any{4, 0, 13},
+			[]any{15, 11, "xjtbl_6"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjtd_4"},
+			[]any{7, ".Le69"},
+			[]any{0, "xjta_5"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le69"},
+			[]any{0, ".Le69"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-alias-raw",
+			"xfn_aneg70",
+			2,
+			true,
+			[]any{[]any{"xjtbl_4", "xjtd_2", "xjta_3", "xjta_b_1"}},
+			[]any{0, "xfn_aneg70"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 0},
+			[]any{15, 11, "xjtbl_4"},
+			[]any{44, 11, 11, 0},
+			[]any{4, 0, 13},
+			[]any{60, 11},
+			[]any{0, "xjtd_2"},
+			[]any{7, ".Le70"},
+			[]any{0, "xjta_3"},
+			[]any{7, ".Le70"},
+			[]any{0, "xjta_b_1"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le70"},
+			[]any{0, ".Le70"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		alCons("air-mir-neg-cond-tail-framed", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{"xfn_actgt71", 0, 80, true, []any{[]any{0, "xfn_actgt71"}, []any{4, 0, 8}, []any{21}}},
+				[]any{
+					"xfn_aneg71",
+					3,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_aneg71"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 3},
+						[]any{18, 3},
+						[]any{18, 14},
+						[]any{18, 15},
+						[]any{13, 7, 7},
+						[]any{5, "e", "xfn_actgt71"},
+						[]any{2, 15, 5, -32},
+						[]any{2, 14, 5, -24},
+						[]any{2, 3, 5, -16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		alCons("air-mir-neg-cond-tail-rbp-saved", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{"xfn_actgt72", 0, 80, true, []any{[]any{0, "xfn_actgt72"}, []any{4, 0, 8}, []any{21}}},
+				[]any{
+					"xfn_aneg72",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_aneg72"},
+						[]any{18, 5},
+						[]any{13, 7, 7},
+						[]any{5, "e", "xfn_actgt72"},
+						[]any{19, 5},
+						[]any{4, 0, 8},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		alCons("air-mir-neg-cond-tail-dirty-rbx", []any{
+			alSym("xa-air-mir-dump"),
+			"neg",
+			nil,
+			nil,
+			[]any{
+				[]any{"xfn_actgt73", 0, 80, true, []any{[]any{0, "xfn_actgt73"}, []any{4, 0, 8}, []any{21}}},
+				[]any{
+					"xfn_aneg73",
+					1,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_aneg73"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 1},
+						[]any{18, 3},
+						[]any{12, 4, 64},
+						[]any{4, 3, 16},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{13, 7, 7},
+						[]any{5, "e", "xfn_actgt73"},
+						[]any{4, 0, 8},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		xavAmirNeg(
+			"air-mir-neg-cond-tail-not-entry",
+			"xfn_aneg74",
+			0,
+			true,
+			[]any{0, "xfn_aneg74"},
+			[]any{13, 7, 7},
+			[]any{5, "e", "xfn_nowhere74"},
+			[]any{4, 0, 8},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-funcall-mv-unclamped-rdx",
+			"xfn_aneg75",
+			4,
+			true,
+			[]any{0, "xfn_aneg75"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 4},
+			[]any{18, 3},
+			[]any{18, 14},
+			[]any{18, 15},
+			[]any{20, 7},
+			[]any{4, 7, 8},
+			[]any{14, 6, 5, -40},
+			[]any{9, "rt_b_funcall"},
+			[]any{3, 5, -40, 2},
+			[]any{4, 7, 8},
+			[]any{4, 6, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 15, 5, -32},
+			[]any{2, 14, 5, -24},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp0-launder",
+			"xfn_aneg76",
+			2,
+			true,
+			[]any{0, "xfn_aneg76"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 11, 5, 0},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-tls16-launder",
+			"xfn_aneg77",
+			2,
+			true,
+			[]any{0, "xfn_aneg77"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{70, 11, 16},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-uninit-launder",
+			"xfn_aneg78",
+			2,
+			true,
+			[]any{0, "xfn_aneg78"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 11, 5, -40},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-hdr-word-launder",
+			"xfn_aneg79",
+			2,
+			true,
+			[]any{0, "xfn_aneg79"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 7, -5},
+			[]any{14, 11, 0, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-retaddr-gc-slot",
+			"xfn_aneg80",
+			2,
+			true,
+			[]any{0, "xfn_aneg80"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 5, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-sib-frame-retaddr",
+			"xfn_aneg81",
+			2,
+			true,
+			[]any{0, "xfn_aneg81"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 1},
+			[]any{44, 0, 5, 1},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-hdr-gc-slot",
+			"xfn_aneg82",
+			2,
+			true,
+			[]any{0, "xfn_aneg82"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 7, -5},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-pop-uninit",
+			"xfn_aneg83",
+			2,
+			true,
+			[]any{0, "xfn_aneg83"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{19, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-shape-bigint-opcode",
+			"xfn_aneg84",
+			0,
+			true,
+			[]any{0, "xfn_aneg84"},
+			[]any{alBigInt("99999999999999999999999999999999"), 1},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-shape-bigint-meta-ngc",
+			"xfn_aneg85",
+			alBigInt("99999999999999999999999999999999"),
+			true,
+			[]any{0, "xfn_aneg85"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 7, 8},
+			[]any{4, 6, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-jtbl-nometa-unnumbered-arm",
+			"xfn_aneg86",
+			2,
+			true,
+			[]any{0, "xfn_aneg86"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 13},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Le86"},
+			[]any{0, "xjta_5"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le86"},
+			[]any{0, ".Le86"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-jtbl-nometa-cross-table",
+			"xfn_aneg87",
+			2,
+			true,
+			[]any{0, "xfn_aneg87"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 13},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Lj87"},
+			[]any{0, ".Lj87"},
+			[]any{4, 0, 8},
+			[]any{15, 11, "xjtbl_6"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_5"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le87"},
+			[]any{0, ".Le87"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-meta-unaccounted-arm",
+			"xfn_aneg88",
+			2,
+			true,
+			[]any{[]any{"xjtbl_3", "xjta_2"}},
+			[]any{0, "xfn_aneg88"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 13},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Le88"},
+			[]any{0, "xjta_5"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le88"},
+			[]any{0, ".Le88"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-meta-missing-table",
+			"xfn_aneg89",
+			2,
+			true,
+			nil,
+			[]any{0, "xfn_aneg89"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 8},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Le89"},
+			[]any{0, ".Le89"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-meta-unreached-table",
+			"xfn_aneg90",
+			2,
+			true,
+			[]any{[]any{"xjtbl_3", "xjta_2"}, []any{"xjtbl_99", "xjta_5"}},
+			[]any{0, "xfn_aneg90"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 13},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Le90"},
+			[]any{0, "xjta_5"},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{7, ".Le90"},
+			[]any{0, ".Le90"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNegJtbl(
+			"air-mir-neg-jtbl-meta-unknown-target",
+			"xfn_aneg91",
+			2,
+			true,
+			[]any{[]any{"xjtbl_3", "xjta_2", "xjta_999"}},
+			[]any{0, "xfn_aneg91"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 8},
+			[]any{15, 11, "xjtbl_3"},
+			[]any{44, 11, 11, 0},
+			[]any{60, 11},
+			[]any{0, "xjta_2"},
+			[]any{7, ".Le91"},
+			[]any{0, ".Le91"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-imul-mov-imm-param",
+			"xfn_aneg92",
+			2,
+			true,
+			[]any{0, "xfn_aneg92"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 3},
+			[]any{37, 7, 1},
+			[]any{3, 5, -24, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-imul-mov-imm-any",
+			"xfn_aneg93b",
+			2,
+			true,
+			[]any{0, "xfn_aneg93b"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 7, 6, 0},
+			[]any{4, 1, 3},
+			[]any{37, 7, 1},
+			[]any{3, 5, -24, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-imul-mov-imm-bigint-odd",
+			"xfn_aneg93",
+			2,
+			true,
+			[]any{0, "xfn_aneg93"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 1, 4611686018427387905},
+			[]any{37, 7, 1},
+			[]any{3, 5, -24, 7},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-tc-unaligned-233",
+			"xfn_aneg94",
+			2,
+			true,
+			[]any{0, "xfn_aneg94"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{70, 0, 233},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-tc-unaligned-260-launder",
+			"xfn_aneg95",
+			2,
+			true,
+			[]any{0, "xfn_aneg95"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{70, 11, 260},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-unframed-rsp-overlap-launder",
+			"xfn_aneg96",
+			2,
+			true,
+			[]any{0, "xfn_aneg96"},
+			[]any{18, 0},
+			[]any{2, 11, 4, 1},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{19, 1},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-unframed-rsp-overlap-direct",
+			"xfn_aneg97",
+			2,
+			true,
+			[]any{0, "xfn_aneg97"},
+			[]any{18, 0},
+			[]any{2, 0, 4, 1},
+			[]any{19, 1},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-copy-retaddr",
+			"xfn_aneg98",
+			2,
+			true,
+			[]any{0, "xfn_aneg98"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{2, 0, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-lea-retaddr",
+			"xfn_aneg99",
+			2,
+			true,
+			[]any{0, "xfn_aneg99"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{14, 0, 5, 8},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-add-retaddr",
+			"xfn_aneg100",
+			2,
+			true,
+			[]any{0, "xfn_aneg100"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{11, 0, 8},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-sub-retaddr",
+			"xfn_aneg101",
+			2,
+			true,
+			[]any{0, "xfn_aneg101"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{12, 0, -8},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-unframed-rsp-copy",
+			"xfn_aneg102",
+			2,
+			true,
+			[]any{0, "xfn_aneg102"},
+			[]any{1, 0, 4},
+			[]any{2, 0, 0, 0},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-copy-launder",
+			"xfn_aneg103",
+			2,
+			true,
+			[]any{0, "xfn_aneg103"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 11, 5},
+			[]any{2, 11, 11, 8},
+			[]any{14, 11, 11, -1},
+			[]any{2, 0, 11, 0},
+			[]any{35, 0, 8},
+			[]any{12, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rsp-copy-across-frame",
+			"xfn_aneg104",
+			2,
+			true,
+			[]any{0, "xfn_aneg104"},
+			[]any{1, 0, 4},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-chain-saved-rbp",
+			"xfn_aneg105",
+			2,
+			true,
+			[]any{0, "xfn_aneg105"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{1, 1, 0},
+			[]any{2, 0, 1, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-cmov-copy",
+			"xfn_aneg106",
+			2,
+			true,
+			[]any{0, "xfn_aneg106"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{13, 7, 7},
+			[]any{76, "e", 0, 5},
+			[]any{2, 0, 0, 8},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-add-rr",
+			"xfn_aneg107",
+			2,
+			true,
+			[]any{0, "xfn_aneg107"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{23, 0, 7},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-and-raw",
+			"xfn_aneg108",
+			2,
+			true,
+			[]any{0, "xfn_aneg108"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{1, 0, 5},
+			[]any{31, 0, -8},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-rbp-lea-sib",
+			"xfn_aneg109",
+			2,
+			true,
+			[]any{0, "xfn_aneg109"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{148, 0, 5, 7, 3, 0},
+			[]any{2, 0, 0, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-r203-unframed-rsp-unaligned",
+			"xfn_aneg110",
+			2,
+			true,
+			[]any{0, "xfn_aneg110"},
+			[]any{18, 0},
+			[]any{18, 0},
+			[]any{2, 0, 4, 1},
+			[]any{19, 1},
+			[]any{19, 1},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-deep-movsd-reload",
+			"xfn_aneg112",
+			2,
+			true,
+			[]any{0, "xfn_aneg112"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9650,10 +11371,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-deep-partial-reload",
-			"xfn_aneg70",
+			"xfn_aneg113",
 			2,
 			true,
-			[]any{0, "xfn_aneg70"},
+			[]any{0, "xfn_aneg113"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9674,10 +11395,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-misaligned-load-launder",
-			"xfn_aneg71",
+			"xfn_aneg114",
 			2,
 			true,
-			[]any{0, "xfn_aneg71"},
+			[]any{0, "xfn_aneg114"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9697,10 +11418,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-xchg-dest-launder",
-			"xfn_aneg72",
+			"xfn_aneg115",
 			2,
 			true,
-			[]any{0, "xfn_aneg72"},
+			[]any{0, "xfn_aneg115"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9720,10 +11441,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-xadd-dest-launder",
-			"xfn_aneg73",
+			"xfn_aneg116",
 			2,
 			true,
-			[]any{0, "xfn_aneg73"},
+			[]any{0, "xfn_aneg116"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9743,10 +11464,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-cmpxchg-dest-launder",
-			"xfn_aneg74",
+			"xfn_aneg117",
 			2,
 			true,
-			[]any{0, "xfn_aneg74"},
+			[]any{0, "xfn_aneg117"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9765,70 +11486,12 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
-		alCons("air-mir-neg-cond-tail-jmp-framed", []any{
-			alSym("xa-air-mir-dump"),
-			"neg",
-			nil,
-			nil,
-			[]any{
-				[]any{
-					"xfn_aneg75",
-					1,
-					80,
-					true,
-					[]any{
-						[]any{0, "xfn_aneg75"},
-						[]any{18, 5},
-						[]any{1, 5, 4},
-						[]any{20, 1},
-						[]any{18, 3},
-						[]any{12, 4, 64},
-						[]any{10, 7, 0},
-						[]any{5, "e", "xfn_aneg75b"},
-						[]any{2, 3, 5, -16},
-						[]any{1, 4, 5},
-						[]any{19, 5},
-						[]any{21},
-					},
-				},
-				[]any{"xfn_aneg75b", 0, 80, true, []any{[]any{0, "xfn_aneg75b"}, []any{21}}},
-			},
-		}),
-		alCons("air-mir-neg-cond-tail-jmp-dirty-rbx", []any{
-			alSym("xa-air-mir-dump"),
-			"neg",
-			nil,
-			nil,
-			[]any{
-				[]any{
-					"xfn_aneg76",
-					1,
-					80,
-					true,
-					[]any{
-						[]any{0, "xfn_aneg76"},
-						[]any{18, 5},
-						[]any{1, 5, 4},
-						[]any{20, 1},
-						[]any{18, 3},
-						[]any{12, 4, 64},
-						[]any{4, 3, 16},
-						[]any{1, 4, 5},
-						[]any{19, 5},
-						[]any{10, 7, 0},
-						[]any{5, "e", "xfn_aneg76b"},
-						[]any{21},
-					},
-				},
-				[]any{"xfn_aneg76b", 0, 80, true, []any{[]any{0, "xfn_aneg76b"}, []any{21}}},
-			},
-		}),
 		xavAmirNeg(
 			"air-mir-neg-gcd-xchg-read-never-written",
-			"xfn_aneg77",
+			"xfn_aneg118",
 			4,
 			true,
-			[]any{0, "xfn_aneg77"},
+			[]any{0, "xfn_aneg118"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 3},
@@ -9847,10 +11510,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-gcd-xchg-read-partial-uninit",
-			"xfn_aneg78",
+			"xfn_aneg119",
 			4,
 			true,
-			[]any{0, "xfn_aneg78"},
+			[]any{0, "xfn_aneg119"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 3},
@@ -9870,51 +11533,11 @@ func xavAirNegativeTests() any {
 			[]any{21},
 		),
 		xavAmirNeg(
-			"air-mir-neg-saved-rbp-launder",
-			"xfn_aneg79",
-			2,
-			true,
-			[]any{0, "xfn_aneg79"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 2},
-			[]any{18, 3},
-			[]any{20, 7},
-			[]any{12, 4, 64},
-			[]any{2, 2, 5, 0},
-			[]any{3, 5, -24, 2},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavAmirNeg(
-			"air-mir-neg-retaddr-launder",
-			"xfn_aneg80",
-			2,
-			true,
-			[]any{0, "xfn_aneg80"},
-			[]any{18, 5},
-			[]any{1, 5, 4},
-			[]any{20, 2},
-			[]any{18, 3},
-			[]any{20, 7},
-			[]any{12, 4, 64},
-			[]any{2, 2, 5, 8},
-			[]any{3, 5, -24, 2},
-			[]any{9, "rt_b_cons"},
-			[]any{2, 3, 5, -16},
-			[]any{1, 4, 5},
-			[]any{19, 5},
-			[]any{21},
-		),
-		xavAmirNeg(
 			"air-mir-neg-count-word-launder",
-			"xfn_aneg81",
+			"xfn_aneg120",
 			2,
 			true,
-			[]any{0, "xfn_aneg81"},
+			[]any{0, "xfn_aneg120"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 2},
@@ -9931,10 +11554,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-uninit-gc-load-launder",
-			"xfn_aneg82",
+			"xfn_aneg121",
 			3,
 			true,
-			[]any{0, "xfn_aneg82"},
+			[]any{0, "xfn_aneg121"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 3},
@@ -9953,10 +11576,10 @@ func xavAirNegativeTests() any {
 		),
 		xavAmirNeg(
 			"air-mir-neg-uninit-gc-xchg-launder",
-			"xfn_aneg83",
+			"xfn_aneg122",
 			3,
 			true,
-			[]any{0, "xfn_aneg83"},
+			[]any{0, "xfn_aneg122"},
 			[]any{18, 5},
 			[]any{1, 5, 4},
 			[]any{20, 3},
@@ -10052,21 +11675,60 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-n22-arena-wrong-callee", "xfn_aneg66@16: unauthorized write to rsp"),
 		alCons("air-mir-neg-n22-mv-recv-unguarded-rdx", "xfn_aneg67@13: R1 violation: raw unboxed value in callee-saved GC root reg"),
 		alCons("air-mir-neg-n22-mv-cmov-raw-launder", "xfn_aneg68@21: R1 violation: raw unboxed value in callee-saved GC root reg"),
-		alCons("air-mir-neg-deep-movsd-reload", "xfn_aneg69@13: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-deep-partial-reload", "xfn_aneg70@13: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-misaligned-load-launder", "xfn_aneg71@12: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-xchg-dest-launder", "xfn_aneg72@12: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-xadd-dest-launder", "xfn_aneg73@12: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-cmpxchg-dest-launder", "xfn_aneg74@13: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-cond-tail-jmp-framed", "xfn_aneg75@7: R3 violation: conditional tail jmp to xfn_aneg75b with rsp=-88"),
-		alCons("air-mir-neg-cond-tail-jmp-dirty-rbx", "xfn_aneg76@10: R3 violation: conditional tail jmp to xfn_aneg76b with dirty callee-saved reg"),
-		alCons("air-mir-neg-gcd-xchg-read-never-written", "xfn_aneg77@9: read of a GC slot never written or left unscanned"),
-		alCons("air-mir-neg-gcd-xchg-read-partial-uninit", "xfn_aneg78@11: read of a GC slot never written or left unscanned"),
-		alCons("air-mir-neg-saved-rbp-launder", "xfn_aneg79@9: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-retaddr-launder", "xfn_aneg80@9: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-count-word-launder", "xfn_aneg81@9: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-uninit-gc-load-launder", "xfn_aneg82@11: R1 violation: raw/uninit value live in GC-root slot"),
-		alCons("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg83@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-jtbl-own-arm-raw", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-jtbl-alias-raw", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-cond-tail-framed", "R3 violation: conditional tail jcc to xfn_actgt71"),
+		alCons("air-mir-neg-cond-tail-rbp-saved", "R3 violation: conditional tail jcc to xfn_actgt72"),
+		alCons("air-mir-neg-cond-tail-dirty-rbx", "R3 violation: conditional tail jcc to xfn_actgt73"),
+		alCons("air-mir-neg-cond-tail-not-entry", "xfn_aneg74@2: jcc target"),
+		alCons("air-mir-neg-funcall-mv-unclamped-rdx", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp0-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-tls16-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-uninit-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-hdr-word-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-retaddr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-sib-frame-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-hdr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-pop-uninit", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-shape-bigint-opcode", "xfn_aneg84"),
+		alCons("air-mir-neg-shape-bigint-meta-ngc", "xfn_aneg85"),
+		alCons("air-mir-neg-jtbl-nometa-unnumbered-arm", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-jtbl-nometa-cross-table", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-jtbl-meta-unaccounted-arm", "xfn_aneg88"),
+		alCons("air-mir-neg-jtbl-meta-missing-table", "xfn_aneg89"),
+		alCons("air-mir-neg-jtbl-meta-unreached-table", "xfn_aneg90"),
+		alCons("air-mir-neg-jtbl-meta-unknown-target", "xfn_aneg91"),
+		alCons("air-mir-neg-imul-mov-imm-param", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-imul-mov-imm-any", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-imul-mov-imm-bigint-odd", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-tc-unaligned-233", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-tc-unaligned-260-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-unframed-rsp-overlap-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-unframed-rsp-overlap-direct", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-copy-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-lea-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-add-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-sub-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-unframed-rsp-copy", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-copy-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rsp-copy-across-frame", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-chain-saved-rbp", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-cmov-copy", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-add-rr", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-and-raw", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-rbp-lea-sib", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-r203-unframed-rsp-unaligned", "R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-deep-movsd-reload", "xfn_aneg112@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-deep-partial-reload", "xfn_aneg113@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-misaligned-load-launder", "xfn_aneg114@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-xchg-dest-launder", "xfn_aneg115@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-xadd-dest-launder", "xfn_aneg116@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-cmpxchg-dest-launder", "xfn_aneg117@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-gcd-xchg-read-never-written", "xfn_aneg118@9: read of a GC slot never written or left unscanned"),
+		alCons("air-mir-neg-gcd-xchg-read-partial-uninit", "xfn_aneg119@11: read of a GC slot never written or left unscanned"),
+		alCons("air-mir-neg-count-word-launder", "xfn_aneg120@9: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-uninit-gc-load-launder", "xfn_aneg121@11: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-uninit-gc-xchg-launder", "xfn_aneg122@12: R1 violation: raw/uninit value live in GC-root slot"),
 	}
 }
 
@@ -10443,25 +12105,60 @@ func xavStGcdSummary(rg any, head string, rest string) any {
 	}
 }
 
-// Collect the positive N-22 multi-value `return-val` AIR/M4b/AIR-O2 results from `rmap` and add to running totals.
+// Collect one positive AIR regression source's (`tag`: reg_n22, reg_r3) AIR/M4b/AIR-O2 results from `rmap` and add
+// them to the running totals.
 // !caps: !io
-func xavCollectAirRegN22(rmap any, af int64, mf int64, mi int64, verbose any) any {
-	r1 := alGet(rmap, "air:reg_n22:air")
-	r2 := alGet(rmap, "air:reg_n22:m4b")
-	r3 := alGet(rmap, "air:reg_n22:o2")
+func xavCollectAirReg(rmap any, tag string, af int64, mf int64, mi int64, verbose any) any {
+	r1 := alGet(rmap, alCat("air:", tag, ":air"))
+	r2 := alGet(rmap, alCat("air:", tag, ":m4b"))
+	r3 := alGet(rmap, alCat("air:", tag, ":o2"))
 	if ((r1 == nil) || (alAt(r1, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
+		return alValues(nil, af, mf, mi, alCat(tag, " (AIR): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
 	} else if ((r2 == nil) || (alAt(r2, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
+		return alValues(nil, af, mf, mi, alCat(tag, " (AIR m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
 	} else if ((r3 == nil) || (alAt(r3, 0) == nil)) {
-		return alValues(nil, af, mf, mi, alCat("reg_n22 (AIR -O2): ", func() any { if (r3 == nil) { return "missing worker result" }; return alAt(r3, 1) }()))
+		return alValues(nil, af, mf, mi, alCat(tag, " (AIR -O2): ", func() any { if (r3 == nil) { return "missing worker result" }; return alAt(r3, 1) }()))
 	} else {
 		if alTruthy(verbose) {
-			print(alCat("  [OK] reg_n22 AIR: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
-			print(alCat("  [OK] reg_n22 AIR m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
-			print(alCat("  [OK] reg_n22 AIR -O2: air_fns=", alStr(alAt(r3, 2)), " mir_fns=", alStr(alAt(r3, 3)), " mir_insts=", alStr(alAt(r3, 4))))
+			print(alCat("  [OK] ", tag, " AIR: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+			print(alCat("  [OK] ", tag, " AIR m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
+			print(alCat("  [OK] ", tag, " AIR -O2: air_fns=", alStr(alAt(r3, 2)), " mir_fns=", alStr(alAt(r3, 3)), " mir_insts=", alStr(alAt(r3, 4))))
 		}
 		return alValues(true, alWrap((af + alWrap((alAt(r1, 2) + alWrap((alAt(r2, 2) + alAt(r3, 2))))))), alWrap((mf + alWrap((alAt(r1, 3) + alWrap((alAt(r2, 3) + alAt(r3, 3))))))), alWrap((mi + alWrap((alAt(r1, 4) + alWrap((alAt(r2, 4) + alAt(r3, 4))))))), nil)
+	}
+}
+
+// Collect the reg_tailfall AIR / AIR-M4b results (conditional tail jcc to another function's entry) into the totals.
+// !caps: !io
+func xavCollectAirRegTailfall(rmap any, af int64, mf int64, mi int64, verbose any) any {
+	r1 := alGet(rmap, "air:reg_tailfall:air")
+	r2 := alGet(rmap, "air:reg_tailfall:m4b")
+	if ((r1 == nil) || (alAt(r1, 0) == nil)) {
+		return alValues(nil, af, mf, mi, alCat("reg_tailfall (AIR): ", func() any { if (r1 == nil) { return "missing worker result" }; return alAt(r1, 1) }()))
+	} else if ((r2 == nil) || (alAt(r2, 0) == nil)) {
+		return alValues(nil, af, mf, mi, alCat("reg_tailfall (AIR m4b): ", func() any { if (r2 == nil) { return "missing worker result" }; return alAt(r2, 1) }()))
+	} else {
+		if alTruthy(verbose) {
+			print(alCat("  [OK] reg_tailfall AIR: air_fns=", alStr(alAt(r1, 2)), " mir_fns=", alStr(alAt(r1, 3)), " mir_insts=", alStr(alAt(r1, 4))))
+			print(alCat("  [OK] reg_tailfall AIR m4b: air_fns=", alStr(alAt(r2, 2)), " mir_fns=", alStr(alAt(r2, 3)), " mir_insts=", alStr(alAt(r2, 4))))
+		}
+		return alValues(true, alWrap((af + alWrap((alAt(r1, 2) + alAt(r2, 2))))), alWrap((mf + alWrap((alAt(r1, 3) + alAt(r2, 3))))), alWrap((mi + alWrap((alAt(r1, 4) + alAt(r2, 4))))), nil)
+	}
+}
+
+// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+// !caps: !io
+func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any, any, any, any, any) {
+	ok1, af1, mf1, mi1, err1 := xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose)
+	if (ok1 == nil) {
+		return nil, af1, mf1, mi1, err1
+	} else {
+		ok2, af2, mf2, mi2, err2 := xavCollectAirReg(rmap, "reg_r3", af1, mf1, mi1, verbose)
+		if (ok2 == nil) {
+			return nil, af2, mf2, mi2, err2
+		} else {
+			return xavCollectAirRegTailfall(rmap, af2, mf2, mi2, verbose)
+		}
 	}
 }
 
@@ -10543,12 +12240,14 @@ func xavRunGcdUnitsRtLoop(cases any, comp string, cnt int64, verbose any, logsRe
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22 regression), the AIR fault-injection
-// negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
+// fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
 	n22Lp := xavWriteN22Reg(td)
+	r3Lp := xavWriteR3Reg(td)
+	tfLp := xavWriteTailfallReg(td)
 	allJobs := []any{
 		[]any{alSym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", nil},
 		[]any{alSym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", true},
@@ -10599,6 +12298,11 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air"), "air:reg_n22:air", n22Lp, "reg_n22_air", nil},
 		[]any{alSym("air"), "air:reg_n22:m4b", n22Lp, "reg_n22_m4b", true},
 		[]any{alSym("air-o2"), "air:reg_n22:o2", n22Lp, "reg_n22_air_o2"},
+		[]any{alSym("air"), "air:reg_r3:air", r3Lp, "reg_r3_air", nil},
+		[]any{alSym("air"), "air:reg_r3:m4b", r3Lp, "reg_r3_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_r3:o2", r3Lp, "reg_r3_air_o2"},
+		[]any{alSym("air"), "air:reg_tailfall:air", tfLp, "reg_tailfall_air", nil},
+		[]any{alSym("air"), "air:reg_tailfall:m4b", tfLp, "reg_tailfall_m4b", true},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
@@ -10610,7 +12314,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	if (okAp0 == nil) {
 		return nil, alCat("AIR verification failed: ", errAp0)
 	} else {
-		okAp, af, mf, mi, errAp := xavCollectAirRegN22(rmap, af0, mf0, mi0, verbose)
+		okAp, af, mf, mi, errAp := xavCollectAirRegs(rmap, af0, mf0, mi0, verbose)
 		if (okAp == nil) {
 			return nil, alCat("AIR verification failed: ", errAp)
 		} else {
@@ -10647,16 +12351,22 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 	}
 }
 
+// The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
+// the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+func xavSelfTestUsage() string {
+	return alCat("  --self-test         Run AIR/MIR (", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 + 8 regress + ", alStr(xavListLen(xavAirNegativeTests())), " neg), ", alStr(xavListLen(xavGcdUnitCases())), " gcd units & encoder cross-check")
+}
+
 // Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 func xavPrintHelp() any {
 	print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
 	print("")
 	print("Usage: alien-ir-verify [options]")
-	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 + x86-64 MIR CFG/R1-R4 (AIR, AIR m4b, AIR -O2)")
+	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")
 	print("  --air-file <dump>   Directly verify a dumped AIR module or xa-air-mir-dump S-expression file")
 	print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check")
-	print("  --self-test         Run AIR/MIR (5x2+4xO2 + negative faults), xa-gcd-run units & encoder cross-check")
+	print(xavSelfTestUsage())
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --verbose, -v       Print per-target verification details")

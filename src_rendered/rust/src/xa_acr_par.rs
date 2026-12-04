@@ -255,7 +255,12 @@ fn xa_acr_par_helper_routines() -> Val {
                                     vec![
                                         sym("guard_off"),
                                         sym("i64"),
-                                        vec![sym("if"), vec![sym(">="), sym("stk_bytes"), 131072], 32768, 12288]
+                                        vec![
+                                            sym("load-acq"),
+                                            sym("i64"),
+                                            vec![sym("i64->ptr"), vec![sym("sym-addr"), "acr_guard_bytes"]],
+                                            0
+                                        ]
                                     ],
                                     vec![sym("stk"), sym("i64"), 0],
                                     vec![sym("tc"), sym("i64"), 0],
