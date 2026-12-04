@@ -981,9 +981,12 @@
             (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot_idx 3))) 0 -1)
             (store i64 (i64->ptr job) 56 handle_i)
             (store i64 (i64->ptr job) 88 0)
-            ;; A force-exited spawner gets the already retired handle, never the reaped child's exit code.
+            ;; A force-exited spawner gets err=6 (cancelled) after reaping, never a retired handle or exit code.
             (if (!= (call "rt_acr_dio_cancelled" job) 0)
-              (call-void "rt_acr_dio_cancel_proc" job handle_i))))))
+              (progn
+                (call-void "rt_acr_dio_cancel_proc" job handle_i)
+                (store i64 (i64->ptr job) 56 0)
+                (store i64 (i64->ptr job) 88 6)))))))
 
     ;; Execute OP 17 (proc-write) on a dirty worker: close stdin when arg2 < 0, else write detached bytes.
     (routine "rt_acr_dio_exec_proc_write" ((job i64)) -> ()
@@ -1035,7 +1038,10 @@
               (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
               (store i64 (i64->ptr job) 88 (if (< rc 0) 1 0))
               (if (!= (call "rt_acr_dio_cancelled" job) 0)
-                (call-void "rt_acr_dio_cancel_proc" job hi)))))))
+                (progn
+                  (call-void "rt_acr_dio_cancel_proc" job hi)
+                  (store i64 (i64->ptr job) 56 0)
+                  (store i64 (i64->ptr job) 88 6))))))))
 
     ;; Execute OP 18 (proc-read-line) on a dirty worker: dup child stdout and read one line.
     (routine "rt_acr_dio_exec_proc_read_line" ((job i64)) -> ()
@@ -1076,7 +1082,20 @@
             (call-void "rt_acr_dio_unpublish_child" job)
             (xadd i64 (i64->ptr (+ (sym-addr "acr_dio_proc_refs") (shl slot 3))) 0 -1)
             (if (!= (call "rt_acr_dio_cancelled" job) 0)
-              (call-void "rt_acr_dio_cancel_proc" job hi))))))
+              (progn
+                ;; Release any partial-line mmap buffer and mark the job cancelled (err=6)
+                ;; so a killed actor never returns truncated bytes or frees an exit code.
+                (if (== (load i64 (i64->ptr job) 88) 0)
+                  (let ((rbuf i64 (load i64 (i64->ptr job) 56))
+                        (rcap i64 (load i64 (i64->ptr job) 72)))
+                    (if (and (!= rbuf 0) (> rcap 0))
+                      (sys-void munmap rbuf rcap))))
+                (store i64 (i64->ptr job) 56 0)
+                (store i64 (i64->ptr job) 64 0)
+                (store i64 (i64->ptr job) 72 0)
+                (store i64 (i64->ptr job) 80 0)
+                (call-void "rt_acr_dio_cancel_proc" job hi)
+                (store i64 (i64->ptr job) 88 6)))))))
 
     ;; Write all n bytes to a nonblocking subprocess pipe, waiting while it is full.
     ;; Returns 0 on success, -1 on a write error (EPIPE included) or once the job's actor is force-exited.

@@ -7020,7 +7020,7 @@ def xao_match_active_drs(drs, empty_env, eg, shadow, t1, t2, t3):
         if ((t1 is None) and (t2 is None) and (t3 is None)):
             return None
         else:
-            return xao_append_fast(reverse(t1), xao_append_fast(reverse(t2), reverse(t3)))
+            return xao_rev_append(t1, xao_rev_append(t2, reverse(t3)))
     else:
         dr = head(drs)
         tier = al_at(dr, 1)
@@ -7983,7 +7983,9 @@ def xao_egraph_optimize_single(expr, laws, max_iters, node_cap, impure_fns, shad
 
 # E-graph optimization under root class `k` and effect/alias context `tctx`.
 def xao_egraph_optimize_single_k_ctx(expr, laws, max_iters, node_cap, impure_fns, shadow, int_vars, k, tctx):
-    if ((not pairp(expr)) or
+    if ((max_iters <= 0) or
+        (node_cap <= 0) or
+        (not pairp(expr)) or
         (not symbolp(head(expr))) or
         (not al_truthy(xao_proper_list_p(expr))) or
         al_truthy(xao_special_opaque_head_p(head(expr))) or
@@ -14969,7 +14971,7 @@ def xao_st_test_r2_fixes(laws, tmp_dir):
 # Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 # without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
 # !caps: (!io !fs !exec !try)
-def xao_st_test_r3_root(laws, tmp_dir):
+def xao_st_test_r3_root(laws, tmp_dir, rules_result):
     cd_src = "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))"
     cd_exp = [
         [
@@ -15083,7 +15085,7 @@ def xao_st_test_r3_root(laws, tmp_dir):
     ], 5, tmp_dir, laws), xao_st_check_text("r3-root-float", "(def d () -> float (or nil 1.5)) (def k () -> f64 (+ 1.5 0))", "(def d nil -> float 1.5)\n\n(def k nil -> f64 (+ 1.5 0))\n", laws), xao_st_kept_guarded("r3-root-kept-cases", ("(def a () (+ 1 2)) (def b () -> str (+ 1 2)) (def c ((x i64) (y i64)) -> i64 (car (cons x (fx+ y 1))))" + " (def d ((x i64)) -> i64 (if t x \"s\")) (def e ((x i64) (c bool)) -> i64 (if c (+ x 0) x))" + " (def f ((x i64)) -> i64 (list (+ x 0))) (def g () -> i64 (car (cons 1 undefined-var)))"), tmp_dir, laws), xao_st_report("r3-root-verifier", vk_ok, "root narrowing and generic folds verify only on the whole expression with the declared class; nested narrowing never"), xao_st_kept_guarded("r3-if-drop-trivial", "(def f () (if t 1 (fx+ undefined 1))) (def g ((x i64)) (if nil (fx+ x 1) 5))", tmp_dir, laws), xao_st_report("r3-live-module-8-theorems", oc_thm_ok, "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard"), (
         xao_st_report("r3-live-module-lean-kernel", None, "no certificate emitted")
         if al_num_eq(al_len(oc_lean), 0)
-        else xao_st_lean_kernel_check_named("r3-live-module-lean-kernel", oc_lean, tmp_dir)
+        else xao_st_lean_kernel_check_named("r3-live-module-lean-kernel", oc_lean, tmp_dir, rules_result)
     ))
 
 # Locate a trusted Lean 4 executable like alien-verify does (PATH hit, else an owner-verified ~/.local or ~/.elan
@@ -15113,51 +15115,53 @@ def xao_st_rules_file():
     else:
         return None
 
-# Kernel-check an emitted certificate with lean against the checkout's alien_opt_rules.lean ([SKIP] without lean or
-# the rules file): build the rules olean in tmp-dir, then require exit 0 and no sorry.
-# !caps: (!io !fs !exec !try)
-def xao_st_lean_kernel_check(lean_txt, tmp_dir):
-    return xao_st_lean_kernel_check_named("opt-e2e-lean-kernel", lean_txt, tmp_dir)
-
-# xao-st-lean-kernel-check reporting under a given test name (each call uses its own scratch subdirectory).
-# !caps: (!io !fs !exec !try)
-def xao_st_lean_kernel_check_named(name, lean_txt, tmp_dir):
+# Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+# local
+# !caps: (!fs !exec)
+def xao_st_prepare_lean(tmp_dir: str) -> list[Any]:
     lean = xao_st_probe_lean()
     rules = xao_st_rules_file()
     if (lean is None):
-        print(("[SKIP] " + name + ": lean not found"))
-        return True
+        return [sym("skip"), "lean not found"]
     elif (rules is None):
-        print(("[SKIP] " + name + ": bench/verify/alien_opt_rules.lean not found"))
-        return True
+        return [sym("skip"), "bench/verify/alien_opt_rules.lean not found"]
     else:
-        ldir = xao_path_join(tmp_dir, ("leanchk-" + name))
-        _m = sys_mkdir(ldir)
-        rl = xao_path_join(ldir, "alien_opt_rules.lean")
-        _w1 = write_file(rl, read_file(rules))
-        c1 = sys_exec([lean, "-R", ldir, "-o", xao_path_join(ldir, "alien_opt_rules.olean"), rl], "")
-        cp = xao_path_join(ldir, "cert.lean")
-        _w2 = write_file(cp, lean_txt)
-        c2 = (
-            sys_exec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", ldir, lean, cp], "")
-            if al_num_eq(head(c1), 0)
-            else c1
-        )
-        out = nth(1, c2)
-        ok = (
-            al_bool(al_num_eq(head(c1), 0)) and
-            (al_bool(al_num_eq(head(c2), 0)) and al_bool((not al_truthy(xao_str_contains_p(out, "sorry")))))
-        )
+        rl = xao_path_join(tmp_dir, "alien_opt_rules.lean")
+        _w = write_file(rl, read_file(rules))
+        r = sys_exec([lean, "-R", tmp_dir, "-o", xao_path_join(tmp_dir, "alien_opt_rules.olean"), rl], "")
+        diag = (nth(1, r) + nth(2, r))
+        if (al_num_eq(head(r), 0) and (not al_truthy(xao_str_contains_p(diag, "sorry")))):
+            return [sym("ok"), lean]
+        else:
+            return [sym("fail"), ("Lean rule module: " + str(head(r)) + " " + diag)]
+
+# Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
+# local
+# !caps: (!io !fs !exec)
+def xao_st_lean_kernel_check_named(name: str, lean_txt: str, tmp_dir: str, rules_result: list[Any]) -> bool:
+    status = al_at(rules_result, 0)
+    detail = al_at(rules_result, 1)
+    if al_eq(status, sym("skip")):
+        print(("[SKIP] " + name + ": " + detail))
+        return True
+    elif (not al_eq(status, sym("ok"))):
+        return xao_st_report(name, None, detail)
+    else:
+        cp = xao_path_join(tmp_dir, (name + ".lean"))
+        _w = write_file(cp, lean_txt)
+        r = sys_exec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", tmp_dir, detail, cp], "")
+        diag = (nth(1, r) + nth(2, r))
+        ok = (al_bool(al_num_eq(head(r), 0)) and al_bool((not al_truthy(xao_str_contains_p(diag, "sorry")))))
         return xao_st_report(name, ok, (
             "Lean-mode certificate kernel-checked (exit 0, no sorry)"
             if al_truthy(ok)
-            else ("lean exit " + str(head(c1)) + "/" + str(head(c2)) + " " + (out if (al_len(out) < 300) else al_sub(out, 0, 300)))
+            else ("lean exit " + str(head(r)) + " " + (diag if (al_len(diag) < 300) else al_sub(diag, 0, 300)))
         ))
 
 # E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
 # cases get no theorem, and the certificate kernel-checks with lean when it is installed.
 # !caps: (!io !fs !exec !try)
-def xao_st_test_opt_e2e_lean(laws, tmp_dir):
+def xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result):
     comp = xao_resolve_compiler()
     if (comp is None):
         return xao_st_report("opt-e2e-lean-parity", None, "alien-compiler binary not found")
@@ -15228,7 +15232,7 @@ def xao_st_test_opt_e2e_lean(laws, tmp_dir):
                 else None
             )
             return (
-                xao_st_lean_kernel_check(lean_txt, tmp_dir)
+                xao_st_lean_kernel_check_named("opt-e2e-lean-kernel", lean_txt, tmp_dir, rules_result)
                 if al_truthy(xao_st_report("opt-e2e-lean-parity", ok, ("cert-mode rewritten=" + str(al_at(sv, 1)) + " verified=" + str(al_at(sv, 2)) + (" parity=EXACT" if al_truthy(par) else " parity=MISMATCH") + ("" if al_truthy(thm) else " theorems=WRONG"))))
                 else None
             )
@@ -16647,6 +16651,7 @@ def xao_st_test_t9a(laws, tmp_dir):
 def xao_run_self_test_in(tmp_dir):
     t0 = sys_time_ns()
     laws = xao_builtin_laws()
+    rules_result = xao_st_prepare_lean(tmp_dir)
     all_ok = xao_all_pass(xao_st_check_prog("greedy-trap-factor", "(def f ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))", [
         [
             sym("def"),
@@ -16773,7 +16778,7 @@ def xao_run_self_test_in(tmp_dir):
             [[sym("x"), sym("i64")], [sym("k"), sym("symbol")]],
             [sym("match"), sym("k"), [sym("quote"), [sym("setq"), sym("x"), "boom"], [sym("+"), sym("x"), 0]]]
         ]
-    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), (
+    ], laws), xao_st_test_macro_guard_and_laws(laws), xao_st_test_r5_r4_soundness(laws, tmp_dir), xao_st_test_w2c(laws, tmp_dir), xao_st_test_n07_import_soundness(laws, tmp_dir), xao_st_test_t7(laws, tmp_dir), xao_st_test_syntax_slots(laws, tmp_dir), xao_st_test_macro_guard_2(laws, tmp_dir), xao_st_test_redteam_fixes(laws, tmp_dir), xao_st_test_r2_fixes(laws, tmp_dir), xao_st_test_r3_root(laws, tmp_dir, rules_result), xao_st_test_opt_e2e(laws, tmp_dir), xao_st_test_opt_e2e_lean(laws, tmp_dir, rules_result), xao_st_test_w8_fixes(laws, tmp_dir), xao_st_test_t9a(laws, tmp_dir), (
         lambda bad_ver:
             (print(("  [" + ("PASS" if (bad_ver is None) else "FAIL") + "] thread-last-verify-reject")), al_bool((bad_ver is None)))[-1]
     )(xao_verify_one_step_ctx([sym("->>"), 5, [sym("-"), sym("x"), 0]], [sym("->>"), 5, sym("x")], "sub_zero_r", 0, xao_build_law_map(laws), {}, {}, map_put({}, sym("x"), True))))

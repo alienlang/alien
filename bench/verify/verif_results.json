@@ -11,7 +11,7 @@
           "propext"
         ],
         "file": "alien_actor_sandbox_proofs.lean",
-        "lean_check_ms": 22058,
+        "lean_check_ms": 8364,
         "loc": 2425,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -24,7 +24,7 @@
           "propext"
         ],
         "file": "alien_compiler_proofs.lean",
-        "lean_check_ms": 9152,
+        "lean_check_ms": 3041,
         "loc": 2111,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -37,7 +37,7 @@
           "propext"
         ],
         "file": "alien_gc_hamt_proofs.lean",
-        "lean_check_ms": 15976,
+        "lean_check_ms": 6538,
         "loc": 3925,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -50,7 +50,7 @@
           "propext"
         ],
         "file": "alien_macro_proofs.lean",
-        "lean_check_ms": 46441,
+        "lean_check_ms": 19454,
         "loc": 8237,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -63,7 +63,7 @@
           "propext"
         ],
         "file": "alien_opt_rules.lean",
-        "lean_check_ms": 8049,
+        "lean_check_ms": 2757,
         "loc": 2452,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -76,7 +76,7 @@
           "propext"
         ],
         "file": "alien_security_invariants.lean",
-        "lean_check_ms": 36327,
+        "lean_check_ms": 13957,
         "loc": 5303,
         "sorry_axiom_count": 0,
         "sorry_count": 0,
@@ -95,12 +95,12 @@
       "bonus_corollaries_proved": 1,
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "extracted_lean_code_loc": 1132,
-      "extracted_lean_loc": 1185,
-      "extraction_ms": 12.18,
-      "lean_extract_check_ms": 20075,
-      "lean_proofs_check_ms": 2925,
-      "lean_total_check_ms": 23000,
+      "extracted_lean_code_loc": 1144,
+      "extracted_lean_loc": 1199,
+      "extraction_ms": 2.96,
+      "lean_extract_check_ms": 7914,
+      "lean_proofs_check_ms": 1125,
+      "lean_total_check_ms": 9039,
       "mechanical_extraction": true,
       "proofs_lean_code_loc": 76,
       "proofs_lean_loc": 101,
@@ -116,8 +116,8 @@
         "pure_audit_rejects_setq": 0
       },
       "total_hypotheses_7_theorems": 1,
-      "total_lean_code_loc": 1208,
-      "total_lean_loc": 1286
+      "total_lean_code_loc": 1220,
+      "total_lean_loc": 1300
     },
     "c11_model": {
       "axioms_observed": [
@@ -126,7 +126,7 @@
       ],
       "core_theorems_proved": 7,
       "core_theorems_total": 7,
-      "lean_total_check_ms": 2740,
+      "lean_total_check_ms": 1090,
       "mechanical_extraction": false,
       "model_and_proofs_code_loc": 423,
       "model_and_proofs_lean_loc": 514,
@@ -155,7 +155,7 @@
   "self_test": {
     "passed": true,
     "summary": [
-      "[PASS] purity-refuses-defvar-setq -- rejected 77 impure or unmodeled cases + float literals (fail closed); accepted quoted symbols",
+      "[PASS] purity-refuses-defvar-setq -- rejected 78 impure or unmodeled cases + float literals (fail closed); accepted quoted symbols",
       "[PASS] live-lean4-kernel -- exit=0 sorry=0 defuns=8 lean_lines=92 bin=/home/yariv/.local/bin/lean",
       "[PASS] typed-lean4-kernel -- exit=0 sorry=0 typed_defuns=13 lean_lines=172",
       "[PASS] contracts-lean4-auto-proof -- exit=0 sorry=0 theorems=11 defuns=13 lean_lines=193",
@@ -174,8 +174,9 @@
       "[PASS] t7-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=27 rejected=87 kernel_refuted=40",
       "[PASS] r6-soundness-and-regressions-lean4 -- exit=0 sorry=0 defuns=6 extract_rejected=5",
       "[PASS] w8-soundness-and-codegen-lean4 -- exit=0 sorry=0 warnings=0 defuns=13 extract_rejected=14 kernel_refuted=27",
-      "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders",
-      "SELF-TEST ALL PASSED in 48339.7 ms"
+      "[PASS] t9a-types-parity-lean4 -- exit=0 sorry=0 warnings=0 defuns=34 rejected=99 kernel_refuted=34",
+      "[PASS] callgraph-cycles -- diamond, mutual and self recursion in both declaration orders; fuel closure stays in its partition",
+      "SELF-TEST ALL PASSED in 17219.3 ms"
     ]
   },
   "static_verification_surface": {
