@@ -98,6 +98,27 @@ xa_acr_links_routines() ->
                             [
                                 progn,
                                 ['store-rel', i64, ['i64->ptr', target], 192, 2],
+                                [
+                                    'let',
+                                    [[tc, i64, [load, i64, ['i64->ptr', target], 32]]],
+                                    [
+                                        'if',
+                                        ['!=', tc, 0],
+                                        [
+                                            'let',
+                                            [[job, i64, ['load-acq', i64, ['i64->ptr', ['+', tc, 122984]], 0]]],
+                                            [
+                                                'if',
+                                                ['!=', job, 0],
+                                                [
+                                                    'let',
+                                                    [[child_pid, i64, ['load-acq', i64, ['i64->ptr', job], 120]]],
+                                                    ['if', ['>', child_pid, 1], ['sys-void', kill, ['-', 0, child_pid], 9]]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ],
                                 ['set!', marked, 1],
                                 ['set!', widx, ['load-acq', i64, ['i64->ptr', target], 8]],
                                 [

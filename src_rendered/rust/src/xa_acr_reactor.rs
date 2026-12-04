@@ -3371,7 +3371,7 @@ fn xa_acr_reactor_tcp_routines() -> Val {
                                     sym("or"),
                                     vec![sym("=="), vec![sym("and"), sym("st"), 131071], 0],
                                     vec![sym("!="), vec![sym("and"), sym("st"), 131072], 0],
-                                    vec![sym("=="), vec![sym("and"), vec![sym("shr"), sym("st"), 20], 4294967295], 4294967295]
+                                    vec![sym(">="), vec![sym("and"), vec![sym("shr"), sym("st"), 20], 4294967295], 4294967294]
                                 ],
                                 vec![sym("ret"), -1]
                             ],

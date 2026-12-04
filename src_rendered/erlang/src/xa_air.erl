@@ -6818,7 +6818,9 @@ xa_air_v_known_sys_p(Sname) ->
         (Sname =:= "execve") orelse
         (Sname =:= "exit") orelse
         (Sname =:= "wait4") orelse
+        (Sname =:= "waitid") orelse
         (Sname =:= "kill") orelse
+        (Sname =:= "setpgid") orelse
         (Sname =:= "fcntl") orelse
         (Sname =:= "flock") orelse
         (Sname =:= "fsync") orelse

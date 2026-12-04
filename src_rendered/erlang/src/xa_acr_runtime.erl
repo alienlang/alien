@@ -1058,12 +1058,12 @@ xa_acr_rt_sched_routines() ->
                                                         ['store-rel', i64, ['i64->ptr', act], 8, [load, i64, ['i64->ptr', cur_w], 72]],
                                                         [store, i64, ['i64->ptr', ['+', [load, i64, ['i64->ptr', act], 32], 122896]], 0, cur_w],
                                                         [xadd, i64, ['i64->ptr', w], 56, -1],
-                                                        [xadd, i64, ['i64->ptr', cur_w], 56, 1]
+                                                        [xadd, i64, ['i64->ptr', cur_w], 56, 1],
+                                                        ['call-void', "rt_spin_unlock", w],
+                                                        ['set!', w, cur_w],
+                                                        ['call-void', "rt_spin_lock", w]
                                                     ]
                                                 ],
-                                                ['call-void', "rt_spin_unlock", w],
-                                                ['set!', w, cur_w],
-                                                ['call-void', "rt_spin_lock", w],
                                                 [
                                                     'let',
                                                     [[old_next, i64, [load, i64, ['i64->ptr', w], 80]]],
@@ -1100,6 +1100,90 @@ xa_acr_rt_sched_routines() ->
                     ['if', ['!=', need_wake, 0], ['sys-void', futex, ['+', w, 32], 129, 1, 0, 0, 0]],
                     ['if', ['!=', wake_peer, 0], ['call-void', "rt_acr_wake_sleeping_peer", w]],
                     [ret, 1]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_finish_handoff",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[w, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]]],
+                [
+                    'if',
+                    ['!=', w, 0],
+                    [
+                        'let',
+                        [[prev, i64, [load, i64, ['i64->ptr', w], 96]]],
+                        [
+                            'if',
+                            ['!=', prev, 0],
+                            [progn, [store, i64, ['i64->ptr', w], 96, 0], ['call-void', "rt_spin_unlock", ['+', prev, 64]]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_try_recv_handoff",
+            [[act, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let*',
+                [[tc, i64, ['tc-load', base]], [w, i64, [load, i64, ['i64->ptr', ['+', tc, 122896]], 0]]],
+                ['if', ['==', w, 0], [ret, 0]],
+                [
+                    'let',
+                    [[mlk, i64, ['+', act, 64]]],
+                    ['call-void', "rt_spin_lock", mlk],
+                    [
+                        'if',
+                        [
+                            'or',
+                            ['!=', [load, i64, ['i64->ptr', act], 168], 0],
+                            ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2]
+                        ],
+                        [progn, ['call-void', "rt_spin_unlock", mlk], [ret, 0]]
+                    ],
+                    ['call-void', "rt_spin_lock", w],
+                    [
+                        'let',
+                        [[next, i64, [load, i64, ['i64->ptr', w], 80]]],
+                        [
+                            'if',
+                            ['==', next, 0],
+                            [progn, ['call-void', "rt_spin_unlock", w], ['call-void', "rt_spin_unlock", mlk], [ret, 0]]
+                        ],
+                        [
+                            'let',
+                            [[ntc, i64, [load, i64, ['i64->ptr', next], 32]]],
+                            [store, i64, ['i64->ptr', w], 80, 0],
+                            ['store-rel', i64, ['i64->ptr', act], 16, 4],
+                            [store, i64, ['i64->ptr', act], 120, ['+', [load, i64, ['i64->ptr', act], 120], 1]],
+                            [store, i64, ['i64->ptr', act], 128, 0],
+                            [store, i64, ['i64->ptr', next], 16, 1],
+                            [store, i64, ['i64->ptr', ['+', ntc, 122912]], 0, 0],
+                            [store, i64, ['i64->ptr', ['+', ntc, 122928]], 0, 0],
+                            [
+                                'if',
+                                ['==', ['load-acq', i64, ['i64->ptr', next], 192], 2],
+                                [store, i64, ['i64->ptr', ['+', ntc, 122880]], 0, 0]
+                            ],
+                            [store, i64, ['i64->ptr', w], 88, next],
+                            [store, i64, ['i64->ptr', w], 96, act],
+                            ['call-void', "rt_spin_unlock", w],
+                            ['call-void', "rt_acr_ctx_switch", ['+', act, 24], [load, i64, ['i64->ptr', next], 24], ntc],
+                            ['call-void', "rt_acr_finish_handoff"],
+                            [ret, 1]
+                        ]
+                    ]
                 ]
             ]
         ],
@@ -1259,8 +1343,21 @@ xa_acr_rt_sched_routines() ->
                                     [[wid, i64, [load, i64, ['i64->ptr', mc], 0]], [nxt, i64, [load, i64, ['i64->ptr', mc], 8]]],
                                     ['call-void', "rt_w2p_mon_free", mc],
                                     [
-                                        'let',
-                                        [[wact, i64, [call, "rt_acr_tbl_lookup", wid]]],
+                                        'let*',
+                                        [
+                                            [cached, i64, [load, i64, ['i64->ptr', w], 104]],
+                                            [
+                                                borrowed,
+                                                b1,
+                                                [
+                                                    'and',
+                                                    ['!=', cached, 0],
+                                                    ['==', [load, i64, ['i64->ptr', w], 112], wid],
+                                                    ['!=', ['load-acq', i64, ['i64->ptr', cached], 88], 0]
+                                                ]
+                                            ],
+                                            [wact, i64, ['if', borrowed, cached, [call, "rt_acr_tbl_lookup", wid]]]
+                                        ],
                                         [
                                             'if',
                                             ['!=', wact, 0],
@@ -1293,7 +1390,7 @@ xa_acr_rt_sched_routines() ->
                                                         ['if', ['<=', [call, "rt_acr_deliver_msg", wact, enc, 0], 0], ['call-void', "rt_w2p_msg_free", enc]]
                                                     ]
                                                 ],
-                                                ['call-void', "rt_acr_desc_release", wact]
+                                                ['if', ['not', borrowed], ['call-void', "rt_acr_desc_release", wact]]
                                             ]
                                         ]
                                     ],
@@ -1521,7 +1618,19 @@ xa_acr_rt_sched_routines() ->
                             [store, i64, ['i64->ptr', ['+', atc, 122880]], 0, budget],
                             [store, i64, ['i64->ptr', ['+', atc, 122912]], 0, 0],
                             [store, i64, ['i64->ptr', ['+', atc, 122928]], 0, 0],
+                            [store, i64, ['i64->ptr', w], 88, act],
                             ['call-void', "rt_acr_ctx_switch", ['+', w, 40], [load, i64, ['i64->ptr', act], 24], atc],
+                            [
+                                'let',
+                                [[hprev, i64, [load, i64, ['i64->ptr', w], 96]]],
+                                [
+                                    'if',
+                                    ['!=', hprev, 0],
+                                    [progn, [store, i64, ['i64->ptr', w], 96, 0], ['call-void', "rt_spin_unlock", ['+', hprev, 64]]]
+                                ]
+                            ],
+                            ['set!', act, [load, i64, ['i64->ptr', w], 88]],
+                            ['set!', atc, [load, i64, ['i64->ptr', act], 32]],
                             [
                                 'let',
                                 [[yk, i64, [load, i64, ['i64->ptr', ['+', atc, 122928]], 0]]],
@@ -1700,7 +1809,8 @@ xa_acr_rt_sched_routines() ->
                             [sched_tc, i64, [load, i64, ['i64->ptr', w], 48]]
                         ],
                         [store, i64, ['i64->ptr', ['+', tc, 122928]], 0, 5],
-                        ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc]
+                        ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc],
+                        ['call-void', "rt_acr_finish_handoff"]
                     ]
                 ]
             ],
@@ -1934,7 +2044,7 @@ xa_acr_rt_sched_routines() ->
                         [
                             pool_cap,
                             i64,
-                            [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_pool_cap"]], 19, 64, 0, 256]
+                            [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_pool_cap"]], 19, 256, 0, 256]
                         ],
                         [
                             steal_en,
@@ -2287,6 +2397,7 @@ xa_acr_rt_sched_routines() ->
             '->',
             nil,
             [attrs, noguard, noreturn],
+            ['call-void', "rt_acr_finish_handoff"],
             [
                 'let*',
                 [
@@ -2449,6 +2560,7 @@ xa_acr_rt_sched_routines() ->
                     [store, i64, ['i64->ptr', ['+', tc, 122912]], 0, 0],
                     [store, i64, ['i64->ptr', ['+', tc, 122928]], 0, 1],
                     ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc],
+                    ['call-void', "rt_acr_finish_handoff"],
                     [ret]
                 ]
             ]
@@ -2565,6 +2677,11 @@ xa_acr_rt_abi_routines() ->
                                     progn,
                                     ['if', ['==', dl_ns, 0], [ret, [nil], 0]],
                                     [
+                                        'if',
+                                        ['and', ['!=', is_green, 0], ['<', dl_ns, 0], ['!=', [call, "rt_acr_try_recv_handoff", act], 0]],
+                                        [continue]
+                                    ],
+                                    [
                                         'let',
                                         [[now, i64, 0]],
                                         [
@@ -2589,7 +2706,8 @@ xa_acr_rt_abi_routines() ->
                                                 ],
                                                 [store, i64, ['i64->ptr', ['+', tc, 122928]], 0, 2],
                                                 [store, i64, ['i64->ptr', ['+', tc, 122936]], 0, dl_ns],
-                                                ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc]
+                                                ['call-void', "rt_acr_ctx_switch", ['+', act, 24], sched_rsp, sched_tc],
+                                                ['call-void', "rt_acr_finish_handoff"]
                                             ],
                                             [
                                                 'let',
@@ -3160,6 +3278,18 @@ xa_acr_rt_abi_routines() ->
                                         [call, "rt_wire_encode", msg, 256]
                                     ]
                                 ],
+                                [cur_w, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122896]], 0]],
+                                [cached, i64, ['if', ['!=', cur_w, 0], [load, i64, ['i64->ptr', cur_w], 104], 0]],
+                                [
+                                    cache_hit,
+                                    b1,
+                                    [
+                                        'and',
+                                        ['!=', cached, 0],
+                                        ['==', [load, i64, ['i64->ptr', cur_w], 112], dst_local],
+                                        ['!=', ['load-acq', i64, ['i64->ptr', cached], 88], 0]
+                                    ]
+                                ],
                                 [is_main, b1, ['==', dst_local, 1]],
                                 [
                                     act,
@@ -3168,7 +3298,7 @@ xa_acr_rt_abi_routines() ->
                                         'if',
                                         is_main,
                                         ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_main_act"]], 0],
-                                        [call, "rt_acr_tbl_lookup", dst_local]
+                                        ['if', cache_hit, cached, [call, "rt_acr_tbl_lookup", dst_local]]
                                     ]
                                 ],
                                 [dres, i64, 0]
@@ -3179,7 +3309,22 @@ xa_acr_rt_abi_routines() ->
                                 [
                                     progn,
                                     ['set!', dres, [call, "rt_acr_deliver_msg", act, enc, imm]],
-                                    ['if', ['not', is_main], ['call-void', "rt_acr_desc_release", act]]
+                                    [
+                                        'if',
+                                        ['and', ['not', is_main], ['not', cache_hit]],
+                                        [
+                                            'if',
+                                            ['!=', cur_w, 0],
+                                            [
+                                                'let',
+                                                [[old_cached, i64, [load, i64, ['i64->ptr', cur_w], 104]]],
+                                                [store, i64, ['i64->ptr', cur_w], 104, act],
+                                                [store, i64, ['i64->ptr', cur_w], 112, dst_local],
+                                                ['if', ['!=', old_cached, 0], ['call-void', "rt_acr_desc_release", old_cached]]
+                                            ],
+                                            ['call-void', "rt_acr_desc_release", act]
+                                        ]
+                                    ]
                                 ]
                             ],
                             ['if', ['and', ['<=', dres, 0], ['==', imm, 0]], ['call-void', "rt_w2p_msg_free", enc]],
@@ -3474,6 +3619,8 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_current_actor", nil, ["i64"]],
             ["rt_acr_claim_worker_wake", ["i64"], ["i64"]],
             ["rt_acr_deliver_msg", ["i64", "i64", "i64"], ["i64"]],
+            ["rt_acr_finish_handoff", nil, nil],
+            ["rt_acr_try_recv_handoff", ["i64"], ["i64"]],
             ["rt_acr_reap_actor", ["i64", "i64", "i64"], nil],
             ["rt_acr_worker_entry", ["i64"], nil],
             ["rt_acr_park_wait_io", ["i64"], nil],

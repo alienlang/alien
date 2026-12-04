@@ -42,6 +42,71 @@ xa_acr_dio_data_ir() ->
         label("acr_dio_q_tail"),
         quad_data(0),
         label("acr_dio_q_futex"),
+        quad_data(0),
+        label("acr_dio_proc_refs"),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
+        quad_data(0),
         quad_data(0)
     ),
     _Th2 = xa_rt_data_bclo("rt_acr_clo_io_read_file", "rt_acr_io_read_file", 1, _Th1),
@@ -74,6 +139,7 @@ xa_acr_dio_data_labels() ->
         "acr_dio_q_head",
         "acr_dio_q_tail",
         "acr_dio_q_futex",
+        "acr_dio_proc_refs",
         "rt_acr_clo_io_read_file",
         "rt_acr_clo_io_write_file",
         "rt_acr_clo_io_append_file",
@@ -952,6 +1018,7 @@ xa_acr_dio_pool_routines() ->
                                 [pbuf, i64, ['ptr->i64', [alloca, 512]]]
                             ],
                             ['call-void', "rt_w1s_sig_dfl_child"],
+                            ['sys-void', setpgid, 0, 0],
                             ['if', ['!=', in_rd, 0], ['sys-void', dup3, in_rd, 0, 0], ['sys-void', fcntl, 0, 2, 0]],
                             ['if', ['!=', out_wr, 1], ['sys-void', dup3, out_wr, 1, 0], ['sys-void', fcntl, 1, 2, 0]],
                             ['if', ['!=', err_wr, 2], ['sys-void', dup3, err_wr, 2, 0], ['sys-void', fcntl, 2, 2, 0]],
@@ -998,6 +1065,8 @@ xa_acr_dio_pool_routines() ->
                             ]
                         ]
                     ],
+                    ['sys-void', setpgid, pid, pid],
+                    [call, "rt_acr_dio_publish_child", job, pid],
                     ['sys-void', close, in_rd],
                     ['sys-void', close, out_wr],
                     ['sys-void', close, err_wr],
@@ -1163,8 +1232,8 @@ xa_acr_dio_pool_routines() ->
                             ['<', grow_rc, 0],
                             [
                                 progn,
-                                ['sys-void', kill, pid, 9],
-                                [while, ['==', [sys, wait4, pid, wst, 0, 0], -4], ['set!', grow_rc, grow_rc]],
+                                ['sys-void', kill, ['-', 0, pid], 9],
+                                [call, "rt_acr_dio_reap_child", job, pid, wst, -1],
                                 ['if', ['>', out_buf, 0], ['sys-void', munmap, out_buf, out_cap]],
                                 ['if', ['>', err_buf, 0], ['sys-void', munmap, err_buf, err_cap]],
                                 [store, i64, ['i64->ptr', job], 88, ['if', ['==', grow_rc, -2], 2, 1]],
@@ -1172,7 +1241,7 @@ xa_acr_dio_pool_routines() ->
                             ]
                         ],
                         [store, i64, ['i64->ptr', wst], 0, 0],
-                        [while, ['==', [sys, wait4, pid, wst, 0, 0], -4], ['set!', pid, pid]],
+                        [call, "rt_acr_dio_reap_child", job, pid, wst, -1],
                         [
                             'let*',
                             [
@@ -1191,6 +1260,91 @@ xa_acr_dio_pool_routines() ->
                         ]
                     ]
                 ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_dio_publish_child",
+            [[job, i64], [pid, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            ['store-rel', i64, ['i64->ptr', job], 120, pid],
+            [
+                'let',
+                [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
+                [
+                    'if',
+                    ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2],
+                    [progn, ['sys-void', kill, ['-', 0, pid], 9], [ret, 1]]
+                ]
+            ],
+            [ret, 0]
+        ],
+        [
+            routine,
+            "rt_acr_dio_cancelled",
+            [[job, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
+                [ret, ['if', ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2], 1, 0]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_dio_unpublish_child",
+            [[job, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['store-rel', i64, ['i64->ptr', job], 120, -1],
+            [
+                'let',
+                [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
+                [
+                    'if',
+                    ['!=', act, 0],
+                    [
+                        'let',
+                        [[mlk, i64, ['+', act, 64]]],
+                        ['call-void', "rt_spin_lock", mlk],
+                        ['call-void', "rt_spin_unlock", mlk]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_dio_reap_child",
+            [[job, i64], [pid, i64], [wst, i64], [slot, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                'let',
+                [[si, i64, ['ptr->i64', [alloca, 128]]], [wrc, i64, 0]],
+                [while, ['==', [sys, waitid, 1, pid, si, 16777220, 0], -4], ['set!', pid, pid]],
+                ['call-void', "rt_acr_dio_unpublish_child", job],
+                [
+                    'if',
+                    ['>=', slot, 0],
+                    [
+                        'let',
+                        [
+                            [ref_addr, i64, ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot, 3]]],
+                            [ts, i64, ['ptr->i64', [alloca, 16]]]
+                        ],
+                        [store, i64, ['i64->ptr', ts], 0, 0],
+                        [store, i64, ['i64->ptr', ts], 8, 1000000],
+                        [while, ['>', ['load-acq', i64, ['i64->ptr', ref_addr], 0], 0], ['sys-void', nanosleep, ts, 0]]
+                    ]
+                ],
+                [while, ['==', 1, 1], ['set!', wrc, [sys, wait4, pid, wst, 0, 0]], ['if', ['!=', wrc, -4], [break]]],
+                [ret, wrc]
             ]
         ],
         [
@@ -1322,6 +1476,7 @@ xa_acr_dio_pool_routines() ->
                                     [pbuf, i64, ['ptr->i64', [alloca, 512]]]
                                 ],
                                 ['call-void', "rt_w1s_sig_dfl_child"],
+                                ['sys-void', setpgid, 0, 0],
                                 ['if', ['==', in_rd, 0], ['sys-void', fcntl, 0, 2, 0], ['sys-void', dup3, in_rd, 0, 0]],
                                 ['if', ['==', out_wr, 1], ['sys-void', fcntl, 1, 2, 0], ['sys-void', dup3, out_wr, 1, 0]],
                                 ['call-void', "rt_w1s_close_gt2", in_rd],
@@ -1365,6 +1520,7 @@ xa_acr_dio_pool_routines() ->
                                 ]
                             ]
                         ],
+                        ['sys-void', setpgid, pid, pid],
                         ['sys-void', close, in_rd],
                         ['sys-void', close, out_wr],
                         ['call-void', "rt_w1s_proc_lock"],
@@ -1374,9 +1530,23 @@ xa_acr_dio_pool_routines() ->
                             [store, i64, sp, 8, pid],
                             [store, i64, sp, 16, in_wr],
                             [store, i64, sp, 24, out_rd],
-                            [store, i64, sp, 0, handle_i]
+                            [store, i64, sp, 0, handle_i],
+                            [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot_idx, 3]]], 0, 1]
                         ],
                         ['call-void', "rt_w1s_proc_unlock"],
+                        [call, "rt_acr_dio_publish_child", job, pid],
+                        ['call-void', "rt_acr_dio_unpublish_child", job],
+                        [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot_idx, 3]]], 0, -1],
+                        [
+                            'if',
+                            ['!=', [call, "rt_acr_dio_cancelled", job], 0],
+                            [
+                                progn,
+                                [store, i64, ['i64->ptr', job], 24, handle_i],
+                                ['call-void', "rt_acr_dio_exec_proc_wait", job],
+                                [ret]
+                            ]
+                        ],
                         [store, i64, ['i64->ptr', job], 56, handle_i],
                         [store, i64, ['i64->ptr', job], 88, 0]
                     ]
@@ -1396,7 +1566,8 @@ xa_acr_dio_pool_routines() ->
                     [hi, i64, [load, i64, ['i64->ptr', job], 24]],
                     [dbuf, i64, [load, i64, ['i64->ptr', job], 32]],
                     [dlen, i64, [load, i64, ['i64->ptr', job], 40]],
-                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, ['and', hi, 63], 5]]]
+                    [slot, i64, ['and', hi, 63]],
+                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, slot, 5]]]
                 ],
                 [
                     'if',
@@ -1428,7 +1599,7 @@ xa_acr_dio_pool_routines() ->
                 ],
                 [
                     'let',
-                    [[fd, i64, [load, i64, ['i64->ptr', sp_i], 16]]],
+                    [[fd, i64, [load, i64, ['i64->ptr', sp_i], 16]], [pid, i64, [load, i64, ['i64->ptr', sp_i], 8]]],
                     [
                         'if',
                         ['<', fd, 0],
@@ -1437,12 +1608,25 @@ xa_acr_dio_pool_routines() ->
                     [
                         'let',
                         [[dupfd, i64, [sys, fcntl, fd, 1030, 0]]],
+                        [
+                            'if',
+                            ['<', dupfd, 0],
+                            [progn, ['call-void', "rt_w1s_proc_unlock"], [store, i64, ['i64->ptr', job], 88, 1], [ret]]
+                        ],
+                        [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot, 3]]], 0, 1],
                         ['call-void', "rt_w1s_proc_unlock"],
-                        ['if', ['<', dupfd, 0], [progn, [store, i64, ['i64->ptr', job], 88, 1], [ret]]],
+                        [call, "rt_acr_dio_publish_child", job, pid],
                         [
                             'let',
                             [[rc, i64, [call, "rt_w1s_write_all_chk", dupfd, dbuf, dlen]]],
                             ['sys-void', close, dupfd],
+                            ['call-void', "rt_acr_dio_unpublish_child", job],
+                            [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot, 3]]], 0, -1],
+                            [
+                                'if',
+                                ['!=', [call, "rt_acr_dio_cancelled", job], 0],
+                                [progn, ['call-void', "rt_acr_dio_exec_proc_wait", job], [ret]]
+                            ],
                             [store, i64, ['i64->ptr', job], 88, ['if', ['<', rc, 0], 1, 0]]
                         ]
                     ]
@@ -1461,7 +1645,8 @@ xa_acr_dio_pool_routines() ->
                 [
                     [hi, i64, [load, i64, ['i64->ptr', job], 24]],
                     [sb_rem, i64, [load, i64, ['i64->ptr', job], 32]],
-                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, ['and', hi, 63], 5]]]
+                    [slot, i64, ['and', hi, 63]],
+                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, slot, 5]]]
                 ],
                 ['call-void', "rt_w1s_proc_lock"],
                 [
@@ -1471,7 +1656,7 @@ xa_acr_dio_pool_routines() ->
                 ],
                 [
                     'let',
-                    [[fd, i64, [load, i64, ['i64->ptr', sp_i], 24]]],
+                    [[fd, i64, [load, i64, ['i64->ptr', sp_i], 24]], [pid, i64, [load, i64, ['i64->ptr', sp_i], 8]]],
                     [
                         'if',
                         ['<', fd, 0],
@@ -1485,10 +1670,23 @@ xa_acr_dio_pool_routines() ->
                     [
                         'let',
                         [[dupfd, i64, [sys, fcntl, fd, 1030, 0]]],
+                        [
+                            'if',
+                            ['<', dupfd, 0],
+                            [progn, ['call-void', "rt_w1s_proc_unlock"], [store, i64, ['i64->ptr', job], 88, 1], [ret]]
+                        ],
+                        [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot, 3]]], 0, 1],
                         ['call-void', "rt_w1s_proc_unlock"],
-                        ['if', ['<', dupfd, 0], [progn, [store, i64, ['i64->ptr', job], 88, 1], [ret]]],
+                        [call, "rt_acr_dio_publish_child", job, pid],
                         ['call-void', "rt_acr_dio_fd_read_line", dupfd, hi, sb_rem, job],
-                        ['sys-void', close, dupfd]
+                        ['sys-void', close, dupfd],
+                        ['call-void', "rt_acr_dio_unpublish_child", job],
+                        [xadd, i64, ['i64->ptr', ['+', ['sym-addr', "acr_dio_proc_refs"], [shl, slot, 3]]], 0, -1],
+                        [
+                            'if',
+                            ['!=', [call, "rt_acr_dio_cancelled", job], 0],
+                            [progn, ['call-void', "rt_acr_dio_exec_proc_wait", job], [ret]]
+                        ]
                     ]
                 ]
             ]
@@ -1504,7 +1702,8 @@ xa_acr_dio_pool_routines() ->
                 'let*',
                 [
                     [hi, i64, [load, i64, ['i64->ptr', job], 24]],
-                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, ['and', hi, 63], 5]]]
+                    [slot, i64, ['and', hi, 63]],
+                    [sp_i, i64, ['+', ['sym-addr', "rt_proc_tab"], [shl, slot, 5]]]
                 ],
                 ['call-void', "rt_w1s_proc_lock"],
                 [
@@ -1525,6 +1724,7 @@ xa_acr_dio_pool_routines() ->
                     [store, i64, ['i64->ptr', sp_i], 16, -1],
                     [store, i64, ['i64->ptr', sp_i], 24, -1],
                     ['call-void', "rt_w1s_proc_unlock"],
+                    [call, "rt_acr_dio_publish_child", job, pid],
                     ['if', ['>=', in_w, 0], ['sys-void', close, in_w]],
                     [
                         'if',
@@ -1548,7 +1748,7 @@ xa_acr_dio_pool_routines() ->
                         'let',
                         [[wst, i64, ['ptr->i64', [alloca, 8]]], [wrc, i64, 0]],
                         [store, i64, ['i64->ptr', wst], 0, 0],
-                        [while, ['==', 1, 1], ['set!', wrc, [sys, wait4, pid, wst, 0, 0]], ['if', ['!=', wrc, -4], [break]]],
+                        ['set!', wrc, [call, "rt_acr_dio_reap_child", job, pid, wst, slot]],
                         ['if', ['>=', out_r, 0], ['sys-void', close, out_r]],
                         ['call-void', "rt_w1s_proc_lock"],
                         [store, i64, ['i64->ptr', sp_i], 0, 0],
@@ -2029,6 +2229,7 @@ xa_acr_dio_pool_routines() ->
                         [
                             'let',
                             [[act, i64, [load, i64, ['i64->ptr', job], 8]]],
+                            ['store-rel', i64, ['i64->ptr', job], 120, -1],
                             ['call-void', "rt_acr_dio_exec_job", job],
                             [xadd, i64, ['i64->ptr', act], 208, 1],
                             ['store-rel', i64, ['i64->ptr', job], 120, 1],
@@ -2154,6 +2355,14 @@ xa_acr_dio_pool_routines() ->
             ['store-rel', i64, ['i64->ptr', act], 216, 0],
             [
                 'let',
+                [[mlk, i64, ['+', act, 64]], [tc, i64, 0]],
+                ['call-void', "rt_spin_lock", mlk],
+                ['set!', tc, [load, i64, ['i64->ptr', act], 32]],
+                ['if', ['!=', tc, 0], ['store-rel', i64, ['i64->ptr', ['+', tc, 122984]], 0, job]],
+                ['call-void', "rt_spin_unlock", mlk]
+            ],
+            [
+                'let',
                 [
                     [qlk, i64, ['sym-addr', "acr_dio_q_lock"]],
                     [qhd, i64, ['sym-addr', "acr_dio_q_head"]],
@@ -2177,8 +2386,24 @@ xa_acr_dio_pool_routines() ->
             ],
             [
                 while,
-                ['==', ['load-acq', i64, ['i64->ptr', job], 120], 0],
+                ['!=', ['load-acq', i64, ['i64->ptr', job], 120], 1],
                 ['call-void', "rt_acr_park_wait_io", act]
+            ],
+            [
+                'let',
+                [[mlk, i64, ['+', act, 64]], [tc, i64, 0]],
+                ['call-void', "rt_spin_lock", mlk],
+                ['set!', tc, [load, i64, ['i64->ptr', act], 32]],
+                [
+                    'if',
+                    ['!=', tc, 0],
+                    [
+                        'if',
+                        ['==', ['load-acq', i64, ['i64->ptr', ['+', tc, 122984]], 0], job],
+                        ['store-rel', i64, ['i64->ptr', ['+', tc, 122984]], 0, 0]
+                    ]
+                ],
+                ['call-void', "rt_spin_unlock", mlk]
             ]
         ]
     ].
@@ -3360,6 +3585,10 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_dio_fd_read_line", ["i64", "i64", "i64", "i64"], nil],
         ["rt_acr_dio_exec_readdir", ["i64", "i64"], nil],
         ["rt_acr_dio_exec_sys_exec", ["i64"], nil],
+        ["rt_acr_dio_publish_child", ["i64", "i64"], ["i64"]],
+        ["rt_acr_dio_cancelled", ["i64"], ["i64"]],
+        ["rt_acr_dio_unpublish_child", ["i64"], nil],
+        ["rt_acr_dio_reap_child", ["i64", "i64", "i64", "i64"], ["i64"]],
         ["rt_acr_dio_exec_proc_spawn", ["i64"], nil],
         ["rt_acr_dio_exec_proc_write", ["i64"], nil],
         ["rt_acr_dio_exec_proc_read_line", ["i64"], nil],

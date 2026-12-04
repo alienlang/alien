@@ -1283,6 +1283,7 @@
     ;; Borrow live handle h's OS fd for one operation. A CAS reference increment on +8 keeps the slot
     ;; and fd stable without taking a contended lock; post-CAS +0 re-check eliminates any 48-bit ABA window.
     ;; The caller MUST drop the reference with rt_acr_tcp_fd_put. Returns -1 for invalid/stale handles.
+    ;; Cap at 4294967294 (not 4294967295) so one ref is always reserved for the closer's rt_acr_tcp_fd_take.
     (routine "rt_acr_tcp_fd_get" ((h i64)) -> (i64)
       (attrs noguard)
       (if (or (< h 4096) (u>= h 1152921504606846976)) (ret -1))
@@ -1296,7 +1297,7 @@
             (let ((st i64 (load-acq i64 (i64->ptr ep) 8)))
               (if (or (== (and st 131071) 0)
                       (!= (and st 131072) 0)
-                      (== (and (shr st 20) 4294967295) 4294967295))
+                      (>= (and (shr st 20) 4294967295) 4294967294))
                 (ret -1))
               (if (!= (load-acq i64 (i64->ptr ep) 0) want_gen)
                 (ret -1))

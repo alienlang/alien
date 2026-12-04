@@ -9961,6 +9961,8 @@
     ((equal sname "sched_yield") 124)
     ((equal sname "kill") 129)
     ((equal sname "rt_sigaction") 134)
+    ((equal sname "setpgid") 154)
+    ((equal sname "waitid") 95)
     ((equal sname "getrlimit") 163)
     ((equal sname "umask") 166)
     ((equal sname "prctl") 167)

@@ -4196,9 +4196,9 @@ func xaAcrReactorTcpRoutines() any {
 									[]any{alSym("=="), []any{alSym("and"), alSym("st"), 131071}, 0},
 									[]any{alSym("!="), []any{alSym("and"), alSym("st"), 131072}, 0},
 									[]any{
-										alSym("=="),
+										alSym(">="),
 										[]any{alSym("and"), []any{alSym("shr"), alSym("st"), 20}, 4294967295},
-										4294967295,
+										4294967294,
 									},
 								},
 								[]any{alSym("ret"), -1},

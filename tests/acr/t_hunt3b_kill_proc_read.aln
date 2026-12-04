@@ -1,0 +1,74 @@
+;;; tests/acr/t_hunt3b_kill_proc_read.aln -- Forced exit cancels dirty subprocess waits
+;;; A killed actor blocked in proc-read-line must not wait for the child, leak pipe fds, or leave a zombie/handle.
+
+(import acr_supervisor :as sup)
+
+;; Spawn a delayed producer, expose its handle, then park in a dirty proc-read-line call.
+(def- victim ((parent pid)) (!exec !actors)
+  (let ((h (proc-spawn (list "/bin/sh" "-c" "sleep 3; printf 'late\\n'"))))
+    (send parent (list 'ready (self) h))
+    (proc-read-line h)
+    (proc-wait h)))
+
+;; Block in a process tree owned entirely by sys-exec after notifying the parent.
+(def- exec-victim ((parent pid)) (!exec !actors)
+  (send parent (list 'exec-ready (self)))
+  (sys-exec (list "/bin/sh" "-c" "sleep 3; printf unreachable") ""))
+
+;; Attempt proc-wait behind xa-try so cleanup of the killed actor's handle is observable.
+(def- try-wait ((h i64)) (!exec !try)
+  (xa-try (lambda () (proc-wait h))))
+
+;; Kill an actor parked in sys-exec and report whether it exits abnormally without waiting for the process tree.
+(def- check-sys-exec-kill ((me pid)) -> bool (!exec !actors)
+  (let* ((p (spawn exec-victim (list me)))
+         (ready (recv-match
+                  ((list 'exec-ready who) :when (equal who p) t)
+                  ((:after 2000) nil))))
+    (if (null ready)
+      nil
+      (progn
+        (monitor p)
+        (recv-timeout 50)
+        (sup/exit-actor p 'kill)
+        (eq (recv-match
+              ((list 'down who why) :when (equal who p) why)
+              ((:after 500) 'timeout))
+          'error)))))
+
+;; Kill both dirty subprocess forms and require prompt abnormal exit plus cleanup of the proc handle.
+(def xa-cli-main () -> i64 (!io !exec !actors !try)
+  (let* ((me (self))
+         (p (spawn victim (list me)))
+         (r (recv-match
+              ((list 'ready who h) :when (equal who p) (vec who h))
+              ((:after 2000) nil))))
+    (if (null r)
+      (progn
+        (print-err "FAIL t_hunt3b_kill_proc_read: victim did not start")
+        1)
+      (let ((h (at r 1)))
+        (monitor p)
+        (recv-timeout 50)
+        (sup/exit-actor p 'kill)
+        (let ((d (recv-match
+                   ((list 'down who why) :when (equal who p) why)
+                   ((:after 500) 'timeout))))
+          (if (not (eq d 'error))
+            (progn
+              (print-err (cat "FAIL t_hunt3b_kill_proc_read: kill blocked behind dirty I/O: " (str d)))
+              1)
+            (let ((stale (try-wait h)))
+              (cond
+                ((eq (at stale 0) 'ok)
+                 (progn
+                   (print-err "FAIL t_hunt3b_kill_proc_read: killed actor leaked process handle")
+                   1))
+                ((check-sys-exec-kill me)
+                 (progn
+                   (print "PASS t_hunt3b_kill_proc_read: proc_read_kill=ok sys_exec_kill=ok child_reaped=ok stale_handle=ok")
+                   0))
+                (t
+                 (progn
+                   (print-err "FAIL t_hunt3b_kill_proc_read: kill blocked behind dirty sys-exec")
+                   1))))))))))

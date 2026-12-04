@@ -11148,6 +11148,10 @@ func xaBeX64SysNum(sname any) any {
 		return 107
 	} else if alEqual(sname, "getegid") {
 		return 108
+	} else if alEqual(sname, "setpgid") {
+		return 109
+	} else if alEqual(sname, "waitid") {
+		return 247
 	} else if alEqual(sname, "getppid") {
 		return 110
 	} else if alEqual(sname, "prctl") {

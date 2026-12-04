@@ -121,6 +121,37 @@ function xaAcrLinksRoutines() {
               [
                 sym("progn"),
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192n, 2n],
+                [
+                  sym("let"),
+                  [[sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 32n]]],
+                  [
+                    sym("if"),
+                    [sym("!="), sym("tc"), 0n],
+                    [
+                      sym("let"),
+                      [
+                        [
+                          sym("job"),
+                          sym("i64"),
+                          [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122984n]], 0n]
+                        ]
+                      ],
+                      [
+                        sym("if"),
+                        [sym("!="), sym("job"), 0n],
+                        [
+                          sym("let"),
+                          [[sym("child_pid"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("job")], 120n]]],
+                          [
+                            sym("if"),
+                            [sym(">"), sym("child_pid"), 1n],
+                            [sym("sys-void"), sym("kill"), [sym("-"), 0n, sym("child_pid")], 9n]
+                          ]
+                        ]
+                      ]
+                    ]
+                  ]
+                ],
                 [sym("set!"), sym("marked"), 1n],
                 [sym("set!"), sym("widx"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 8n]],
                 [
