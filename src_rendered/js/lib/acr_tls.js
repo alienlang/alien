@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 327 fns, 7 structs | 54 effectful]
+// [Alien pure view (js) | 327 fns, 8 structs | 54 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5590,12 +5590,23 @@ function acr_tls__httpsMaxHeader() {
   return 65536n;
 }
 
+/** Empty mailbox marker for an HTTPS worker actor monitored by https-reaper. */
+/** @typedef {{ tag: "AcrTls__HttpsWorkerUnused" }} AcrTls__HttpsWorkerMsg */
+/** @returns {AcrTls__HttpsWorkerMsg} */
+function AcrTls__HttpsWorkerUnused() { return { tag: "AcrTls__HttpsWorkerUnused" }; }
+
+/** Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid). */
+/** @typedef {(string | readonly (string | bigint | Pid<AcrTls__HttpsWorkerMsg>)[])} AcrTls__TlsHttpsReaperMsg */
+
 /** Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper. */
 // local
-/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid} reaper @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {bigint} fd @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {Pid<AcrTls__TlsHttpsReaperMsg>} reaper @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
   acr_tls__acrHttpsHandleConn(fd, certDer, privSeed, handler);
-  send(reaper, [sym("closed"), self()]);
+  {
+    const me = self();
+    send(reaper, cons(sym("closed"), cons(me, null)));
+  }
   return true;
 }
 
@@ -5605,7 +5616,7 @@ function acr_tls__httpsConnActor(fd, certDer, privSeed, handler, reaper) {
  * After 'stop it exits once every worker has finished.
  */
 // local
-/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
+/** @template R @param {string} certDer @param {string} privSeed @param {((a0: ReadonlyMap<string, string>) => ReadonlyMap<string, R>)} handler @param {ReadonlyMap<Pid<AcrTls__HttpsWorkerMsg>, bigint>} active @param {boolean} stopping @caps (!io !fs-ro !actors !dyn) @returns {boolean} */
 function acr_tls__httpsReaper(certDer, privSeed, handler, active, stopping) {
   if ((al_truthy(stopping) && (al_len(active) === 0n))) {
     return true;
@@ -5643,11 +5654,11 @@ function acr_tls__httpsReaper(certDer, privSeed, handler, active, stopping) {
  * silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
  */
 // local
-/** @param {bigint} lfd @param {Pid} reaper @caps (!io !actors) @returns {boolean} */
+/** @param {bigint} lfd @param {Pid<AcrTls__TlsHttpsReaperMsg>} reaper @caps (!io !actors) @returns {boolean} */
 function acr_tls__acrHttpsAcceptLoop(lfd, reaper) {
   const fd = acrTcpAccept(lfd, -1n);
   if ((!(fd === null))) {
-    send(reaper, [sym("accept"), fd]);
+    send(reaper, cons(sym("accept"), cons(fd, null)));
     return acr_tls__acrHttpsAcceptLoop(lfd, reaper);
   } else if ((acrTcpRead(lfd, 0n, 0n) === null)) {
     send(reaper, sym("stop"));

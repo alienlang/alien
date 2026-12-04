@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 327 fns, 7 structs | 54 effectful]
+# [Alien pure view (python) | 327 fns, 8 structs | 54 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -4738,12 +4738,23 @@ def acr_tls__acr_tls_close(conn: AcrTls__TLSConnection) -> bool:
 def acr_tls__https_max_header() -> int:
     return 65536
 
+# Empty mailbox marker for an HTTPS worker actor monitored by https-reaper.
+@dataclass(frozen=True)
+class AcrTls__HttpsWorkerUnused:
+    pass
+
+AcrTls__HttpsWorkerMsg = AcrTls__HttpsWorkerUnused
+
+# Reaper commands for the legacy HTTPS accept loop: 'stop, (list 'accept fd), or (list 'closed worker-pid).
+type AcrTls__TlsHttpsReaperMsg = str | list[str | int | Pid[AcrTls__HttpsWorkerMsg]]
+
 # Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 # local
 # !caps: (!io !fs-ro !actors !dyn)
-def acr_tls__https_conn_actor[R](fd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], reaper: Pid) -> bool:
+def acr_tls__https_conn_actor[R](fd: int, cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], reaper: Pid[AcrTls__TlsHttpsReaperMsg]) -> bool:
     acr_tls__acr_https_handle_conn(fd, cert_der, priv_seed, handler)
-    send(reaper, [sym("closed"), self()])
+    me: Pid[AcrTls__HttpsWorkerMsg] = self()
+    send(reaper, cons(sym("closed"), cons(me, None)))
     return True
 
 # Spawn and monitor one worker per accepted socket, closing the socket of any worker that crashes or is
@@ -4751,15 +4762,15 @@ def acr_tls__https_conn_actor[R](fd: int, cert_der: str, priv_seed: str, handler
 # After 'stop it exits once every worker has finished.
 # local
 # !caps: (!io !fs-ro !actors !dyn)
-def acr_tls__https_reaper[R](cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], active: dict[Pid, int], stopping: bool) -> bool:
+def acr_tls__https_reaper[R](cert_der: str, priv_seed: str, handler: Callable[[dict[str, str]], dict[str, R]], active: dict[Pid[AcrTls__HttpsWorkerMsg], int], stopping: bool) -> bool:
     if (al_truthy(stopping) and al_num_eq(al_len(active), 0)):
         return True
     else:
         msg = recv()
         if (pairp(msg) and al_eq(head(msg), sym("accept"))):
             fd = nth(1, msg)
-            me = self()
-            w = spawn((lambda : acr_tls__https_conn_actor(fd, cert_der, priv_seed, handler, me)), None)
+            me: Pid[AcrTls__TlsHttpsReaperMsg] = self()
+            w: Pid[AcrTls__HttpsWorkerMsg] = spawn((lambda : acr_tls__https_conn_actor(fd, cert_der, priv_seed, handler, me)), None)
             monitor(w)
             return acr_tls__https_reaper(cert_der, priv_seed, handler, map_put(active, w, fd), stopping)
         elif (pairp(msg) and
@@ -4778,10 +4789,10 @@ def acr_tls__https_reaper[R](cert_der: str, priv_seed: str, handler: Callable[[d
 # silently ending the server; accept itself waits indefinitely, so idle periods are harmless.
 # local
 # !caps: (!io !actors)
-def acr_tls__acr_https_accept_loop(lfd: int, reaper: Pid) -> bool:
+def acr_tls__acr_https_accept_loop(lfd: int, reaper: Pid[AcrTls__TlsHttpsReaperMsg]) -> bool:
     fd = acr_tcp_accept(lfd, -1)
     if (not (fd is None)):
-        send(reaper, [sym("accept"), fd])
+        send(reaper, cons(sym("accept"), cons(fd, None)))
         return acr_tls__acr_https_accept_loop(lfd, reaper)
     elif (acr_tcp_read(lfd, 0, 0) is None):
         send(reaper, sym("stop"))
