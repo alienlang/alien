@@ -217,10 +217,13 @@
                      t20))
               (t22 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t21 acr-comp alien-cli "t19_acr_bugs_regress" "2" 90 verbose)
-                     t21)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t22 0))
-                     " FAIL=" (str (at t22 1)) " ==="))
-         (if (fx= (at t22 1) 0) 0 1))))))
+                     t21))
+              (t23 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t22 acr-comp alien-cli "t_bug_m4_acr_concurrency" "4" 90 verbose)
+                     t22)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t23 0))
+                     " FAIL=" (str (at t23 1)) " ==="))
+         (if (fx= (at t23 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
