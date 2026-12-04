@@ -1,0 +1,47 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;;; Covers decorated compound ranks, four string lanes, and pvec lookups across the tail boundary.
+
+;; Retrieves ordinal values in the map's canonical key order.
+(def- (key-order k) ((m (map k i64)) (keys (list k)) (out (list i64))) -> (list i64)
+  (if (null keys)
+    (reverse out)
+    (key-order m (cdr keys) (cons (get m (car keys)) out))))
+
+;; Builds mixed keys in scrambled order; the values make reordered keys observable.
+(def- mixed-order () -> (list i64)
+  (let ((m (map (u8-vec-make 1 1) 17 (vec 'a 2) 10 (i64-vec-make 2 0) 14
+                "qpref" 6 (cons 'a 2) 8 (map "role" "beta") 12 (f64-vec-from-list '(1.0)) 15
+                3 1 (slice "xyz" 0 2) 13 (f32-vec-make 1 1.0) 16 (i32-vec-make 1 -1) 18
+                "qpr" 4 (map "role" "alpha") 11 (cons 'a 1) 7 2.5 2 "qpreg" 5
+                (vec 'a 1) 9 (bytes-byte 255) 19 "" 3
+                (vec (cons 'a 0) 2 'c 'd) 21 (vec (cons 'a 0) 1 'c 'd) 20)))
+    (key-order m (map-keys m) nil)))
+
+;; Forces the string-only merge path with equal prefixes and a mismatch in every word lane.
+(def- string-order () -> (list str)
+  (map-keys (map "kabzcdefgh" 0 "kacbcdefgh" 0 "kabcd" 0 "kbbbcdefgh" 0 "kabcde" 0
+                 "kabczzefgh" 0 "kabcdefghi" 0 "kabcdefgh" 0 "kabcdefgé" 0 "kabcdef" 0)))
+
+;; Grows a vector beyond one trie node to exercise both tail and trie access.
+(def- grow ((p (pvec i64)) (i i64)) -> (pvec i64)
+  (if (fx= i 70) p (grow (pvec-push p i) (fx+ i 1))))
+
+;; Checks list/vec/map fallbacks and preserves stored nil values rather than returning the default.
+(def main () -> bool
+  (let ((p (grow (pvec-empty) 0)))
+    (and (equal (mixed-order) '(1 2 3 4 6 5 19 7 8 9 10 20 21 11 12 13 14 15 16 18 17))
+         (equal (string-order) '("kabcd" "kabcde" "kabcdef" "kabcdefgh" "kabcdefghi"
+                                  "kabcdefgé" "kabczzefgh" "kabzcdefgh" "kacbcdefgh" "kbbbcdefgh"))
+         (fx= (pvec-len p) 70)
+         (fx= (pvec-ref p -70) 0)
+         (fx= (pvec-get-or p -1 -9) 69)
+         (fx= (pvec-get-or p 32 -9) 32)
+         (fx= (pvec-get-or p 64 -9) 64)
+         (fx= (pvec-get-or p -1152921504606846977 -9) -9)
+         (fx= (pvec-get-or p 1152921504606846976 -9) -9)
+         (equal (list-head-or (cons 42 'tail) 0) 42)
+         (equal (vec-get-or (vec 8 9) -1 0) 9)
+         (null (get-or (map "stored" nil "other" 42) "stored" 42))
+         (equal (get-or (map "stored" nil "other" 42) "missing" 42) 42)
+         (equal (string-join (list "a" (bytes-byte 0) "" "é") ":")
+                (cat "a:" (bytes-byte 0) "::é")))))

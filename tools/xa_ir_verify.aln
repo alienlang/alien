@@ -5000,7 +5000,7 @@
        (let ((i0 (at imap idx)))
          (and (pairp i0) (fx= (xav-list-len i0) 3)
               (fx= (car i0) 4) (fx= (nth 1 i0) 11)
-              (numberp (nth 2 i0)) (fx>= (nth 2 i0) 2) (fx<= (nth 2 i0) 8)))
+              (numberp (nth 2 i0)) (>= (nth 2 i0) 2) (<= (nth 2 i0) 8)))
        (equal (at imap (fx+ idx 1)) (list 71 216 11))
        (equal (at imap (fx+ idx 2)) (list 2 10 9 16))
        (equal (at imap (fx+ idx 3)) (list 71 224 10))

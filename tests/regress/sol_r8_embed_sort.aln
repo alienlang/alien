@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,a64
+;;; Calls the embedded sorter explicitly; map-keys itself uses the AIR comparator on these targets.
+
+;; Compares keys with nonidentical but equal pair heads, then resumes at a later vector element.
+(def main () -> bool
+  (let* ((v0 (vec (cons 'a 0) 2 'c 'd))
+         (v1 (vec (cons 'a 0) 1 'c 'd))
+         (v2 (vec 'a 2))
+         (v3 (vec 'a 1))
+         (p0 (cons 'b (vec 'x)))
+         (p1 (cons 'a (vec 'y)))
+         (iv (i32-vec-make 2 5))
+         (fv (f64-vec-from-list '(2.0)))
+         (s (slice "ab" 0 1))
+         (ks (list v0 v2 p0 p1 iv "same-prefix-yy" fv s "same-prefix-xy" v1 v3 1 0.5))
+         (m (map v0 t v2 t p0 t p1 t iv t "same-prefix-yy" t fv t s t "same-prefix-xy" t v1 t v3 t 1 t 0.5 t)))
+    (equal (xa-std-sort-keys ks) (map-keys m))))
