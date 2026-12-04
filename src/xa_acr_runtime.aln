@@ -101,7 +101,8 @@
       (xa-rt-data-bclo "rt_acr_clo_recv" "rt_acr_recv" 0)
       (xa-rt-data-bclo "rt_acr_clo_recv_timeout" "rt_acr_recv_timeout" 1)
       (xa-rt-data-bclo "rt_acr_clo_recv_mbox_raw" "rt_acr_recv_mbox_raw" 1)
-      (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1))))
+      (xa-rt-data-bclo "rt_acr_clo_monitor" "rt_acr_monitor" 1)
+      (xa-rt-data-bclo "rt_acr_clo_xa_try" "rt_acr_xa_try" 1))))
 
 ;; Return the exact list of static .data labels defined by xa-acr-rt-data-ir.
 (def xa-acr-rt-data-labels ()
@@ -112,12 +113,12 @@
     "acr_live_actors" "acr_rr_seed" "acr_main_lock" "acr_main_act"
     "acr_use_fsgsbase" "acr_pool_cap" "acr_steal_enabled" "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
-    "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
+    "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor" "rt_acr_clo_xa_try"))
 
 ;; Return the exact quad-label relocation targets referenced by xa-acr-rt-data-ir.
 (def xa-acr-rt-reloc-targets ()
   (list "rt_acr_self" "rt_acr_spawn" "rt_acr_send" "rt_acr_recv"
-    "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor" "rt_acr_apply_list_entry"))
+    "rt_acr_recv_timeout" "rt_acr_recv_mbox_raw" "rt_acr_monitor" "rt_acr_apply_list_entry" "rt_acr_xa_try"))
 
 ;;; ============================================================================
 ;;; 3. Handwritten x86-64 IR: rt_acr_poll Fast Path + Context Switch Stubs
@@ -1819,6 +1820,20 @@
             (if (<= (call "rt_acr_deliver_msg" self_act enc 0) 0)
               (call-void "rt_w2p_msg_free" enc))
             (ret (true))))))
+
+    ;; (xa-try thunk) for user code under ACR: rt_b_xa_try, except that once the calling green actor was
+    ;; force-exited (act+192 == 2: an untrappable 'kill, or an abnormal exit signal it does not trap) the catch
+    ;; never hands control back to user code. Whatever the thunk returned or raised (the kill itself, or an
+    ;; error a parked operation raised after it), it re-raises the kill so the unwind reaches the actor entry.
+    (routine "rt_acr_xa_try" ((thunk val)) -> (val)
+      (let ((res val (call-rt "rt_b_xa_try" thunk)))
+        (let* ((tc i64 (tc-load base))
+               (act i64 (load i64 (i64->ptr (+ tc 122888)) 0)))
+          (if (and (!= act 0) (== (load-acq i64 (i64->ptr act) 192) 2))
+            (progn
+              (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
+              (ret (nil))))
+          (ret res))))
    ))
 
 ;; Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime.
@@ -1867,7 +1882,8 @@
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
-      (list "rt_acr_monitor" (list "val") (list "val")))
+      (list "rt_acr_monitor" (list "val") (list "val"))
+      (list "rt_acr_xa_try" (list "val") (list "val")))
     (xa-acr-links-expected-sigs)))
 
 ;;; ============================================================================
@@ -1896,7 +1912,8 @@
     (xa-sb-put "__acr_b_recv" (list "rt_acr_recv" "rt_acr_clo_recv" 0))
     (xa-sb-put "__acr_b_recv_timeout" (list "rt_acr_recv_timeout" "rt_acr_clo_recv_timeout" 1))
     (xa-sb-put "__acr_b_recv_mbox_raw" (list "rt_acr_recv_mbox_raw" "rt_acr_clo_recv_mbox_raw" 1))
-    (xa-sb-put "__acr_b_monitor" (list "rt_acr_monitor" "rt_acr_clo_monitor" 1))))
+    (xa-sb-put "__acr_b_monitor" (list "rt_acr_monitor" "rt_acr_clo_monitor" 1))
+    (xa-sb-put "__acr_b_xa_try" (list "rt_acr_xa_try" "rt_acr_clo_xa_try" 1))))
 
 ;; Verify ACR runtime manifest validation, bclo map entries, live Alien-S v2 lowering,
 ;; handwritten ASM root signature checking, and stock privileged AIR verification.

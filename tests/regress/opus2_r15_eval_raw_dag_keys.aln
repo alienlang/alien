@@ -1,0 +1,36 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R15: with a raw struct registered, alien-eval's raw-struct key scans, map-keys unwrapping memo, and NaN
+;; key/value walks must stay DAG-safe on depth-200 shape-identical DAGs, whose levels all share one eq-table bucket
+;; (b7397a0's 64-entry bucket cap re-expanded every level past the 64th: >20 s at depth 90, a hang at 200).
+(struct Pt (x i64) (y i64))
+
+;; Builds a shared binary cons DAG of depth n whose 2^n tree expansion exposes any re-expanded shared node.
+(def- mk-dag ((n i64) leaf)
+  (if (fx= n 0)
+    leaf
+    (let ((s (mk-dag (fx- n 1) leaf)))
+      (cons s s))))
+
+;; Walks n car links down a shared cons DAG to recover its leaf.
+(def- walk-dag ((n i64) x)
+  (if (fx= n 0) x (walk-dag (fx- n 1) (car x))))
+
+;; Checks raw-leaf and plain DAG keys through put, get, map-keys sorting, and a raw-struct map-key round trip.
+(def- check-keys ()
+  (let* ((rd (mk-dag 200 (make-Pt 1 2)))
+         (pd (mk-dag 200 7))
+         (m1 (map-put (map-put (make-map) (list rd) 'raw-dag) (list pd) 'plain-dag))
+         (m2 (map-put m1 (make-Pt 5 6) 'pt)))
+    (list (len m1) (map-get m1 (list rd)) (map-get m1 (list pd)) (len (map-keys m1))
+          (map-get m2 (make-Pt 5 6)) (len (map-keys m2)) (map-has m2 (list pd)))))
+
+;; Checks a raw-leaf DAG value plus absent compound probes against a map holding it.
+(def- check-values ()
+  (let* ((rd (mk-dag 200 (make-Pt 3 4)))
+         (m (map-put (make-map) 'v rd)))
+    (list (Pt-x (walk-dag 200 (map-get m 'v))) (map-has m (vec 1 2)) (len (map-del m (list 1)))
+          (map-get m (list rd)))))
+
+;; Entry point exercising the raw-struct-enabled evaluator map paths on deep shared DAGs.
+(def main ()
+  (list (check-keys) (check-values)))

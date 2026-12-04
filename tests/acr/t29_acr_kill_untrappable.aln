@@ -1,0 +1,200 @@
+;;; tests/acr/t29_acr_kill_untrappable.aln -- Regression test: (exit-actor pid 'kill) is untrappable under ACR
+;;; A force-exited green actor must die even when its code catches errors with xa-try: direct, first-class and
+;;; nested xa-try never hand control back to user code after the kill, a self-kill or a self abnormal exit inside
+;;; xa-try runs no later code, and a remote sender killed while parked on EPOLLOUT holding a peer write lock (in an
+;;; xa-try retry loop) dies at once, releasing the lock so node-connect and later sends to that peer still work.
+
+(import acr_supervisor :as sup)
+
+;; Parse a non-negative decimal integer string into an i64.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        acc))))
+
+;; Parse decimal string s into i64.
+(def- parse-dec ((s str)) -> i64
+  (parse-dec-loop s 0 (len s) 0))
+
+;; Return t if needle occurs in haystack.
+(def- has-sub ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Fail with a labeled message unless ok.
+(def- check ((label str) ok)
+  (if ok t (error (cat "t29 FAIL " label))))
+
+;; Build argv prefix to re-exec this binary (wrapping with qemu-aarch64 when running an AArch64 ELF on x86-64).
+(def- self-exec-prefix ((exe str)) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () (read-file exe))))
+         (is-a64 (and (vecp r) (eq (at r 0) 'ok) (stringp (at r 1))
+                      (fx>= (len (at r 1)) 20) (fx= (byte (at r 1) 18) 183))))
+    (if is-a64
+      (list "/usr/local/bin/qemu-aarch64" exe)
+      (list exe))))
+
+;; Listen as node nid on a pseudo-random port in [base, base + 2048), retrying on a fresh port when bind fails.
+(def- listen-any-port ((nid i64) (base i64) (tries i64)) -> i64 (!io !net !try)
+  (let* ((p (fx+ base (fxand (fx+ (fxshr (sys-time-ns) 8) (fx* tries 977)) 2047)))
+         (r (xa-try (lambda () (node-listen nid p)))))
+    (cond
+      ((and (vecp r) (eq (at r 0) 'ok)) p)
+      ((fx<= tries 1) (error (cat "t29 FAIL node-listen " (str nid) ": " (str r))))
+      (t (listen-any-port nid base (fx- tries 1))))))
+
+;; Count down without allocating so preemption polls (where a pending kill is raised) run inside the loop.
+(def- spin ((i i64)) -> i64
+  (if (fx> i 0) (spin (fx- i 1)) 0))
+
+;; Victim catching every error of a short recv with a direct xa-try, reporting each catch to the parent.
+(def- direct-victim ((parent pid) (n i64)) (!io !actors !try)
+  (let ((r (xa-try (lambda () (recv-timeout 20)))))
+    (if (and (vecp r) (eq (at r 0) 'err)) (send parent (list 'caught 'direct n)) nil)
+    (if (fx< n 400) (direct-victim parent (fx+ n 1)) 'done)))
+
+;; Victim catching every error through a first-class xa-try value.
+(def- fc-victim ((parent pid) (n i64)) (!io !actors !try !dyn)
+  (let* ((tryf xa-try)
+         (r (funcall tryf (lambda () (recv-timeout 20)))))
+    (if (and (vecp r) (eq (at r 0) 'err)) (send parent (list 'caught 'first-class n)) nil)
+    (if (fx< n 400) (fc-victim parent (fx+ n 1)) 'done)))
+
+;; Victim spinning inside two nested xa-try frames, reporting from both handlers.
+(def- nested-victim ((parent pid) (n i64)) (!io !actors !try)
+  (let ((outer (xa-try (lambda ()
+                         (let ((inner (xa-try (lambda () (spin 20000000)))))
+                           (if (and (vecp inner) (eq (at inner 0) 'err)) (send parent (list 'caught 'inner n)) nil)
+                           inner)))))
+    (if (and (vecp outer) (eq (at outer 0) 'err)) (send parent (list 'caught 'outer n)) nil)
+    (if (fx< n 400) (nested-victim parent (fx+ n 1)) 'done)))
+
+;; Victim that kills itself (or exits abnormally) inside xa-try, then tries to report.
+(def- self-victim ((parent pid) reason) (!io !actors !try)
+  (let ((r (xa-try (lambda () (sup/exit-actor (self) reason)))))
+    (send parent (list 'caught 'self reason (str r)))
+    (recv-timeout 2000)
+    (send parent (list 'caught 'self-late reason))))
+
+;; Await (down pid error) for victim within tmo ms, failing on a (caught ...) report or any other outcome.
+(def- await-down-error ((label str) victim (tmo i64)) (!io !actors)
+  (recv-match
+    ((list 'caught tag n) (error (cat "t29 FAIL " label ": killed actor kept running (" (str tag) " " (str n) ")")))
+    ((list 'caught tag r m) (error (cat "t29 FAIL " label ": killed actor kept running (" (str tag) " " m ")")))
+    ((list 'down p reason)
+     (if (equal p victim)
+       (if (eq reason 'error) 'ok (error (cat "t29 FAIL " label ": exit reason " (str reason))))
+       (await-down-error label victim tmo)))
+    ((:after tmo) (error (cat "t29 FAIL " label ": killed actor never exited")))))
+
+;; Spawn victim fn, give it time to start, kill it, and require an abnormal exit with no later catch reports.
+(def- check-kill ((label str) fn (delay i64)) (!io !actors !try !dyn)
+  (let* ((me (self))
+         (v (spawn fn (list me 0)))
+         (_m (monitor v))
+         (_d (recv-match ((:after delay) nil)))
+         (_k (sup/exit-actor v 'kill))
+         (res (await-down-error label v 3000))
+         (late (recv-match ((list 'caught a b) (list a b)) ((list 'caught a b c) (list a b)) ((:after 200) nil))))
+    (check (cat label ": late catch report " (str late)) (null late))
+    res))
+
+;; Spawn a self-terminating victim and require an abnormal exit with no report from code after the signal.
+(def- check-self ((label str) reason) (!io !actors !try)
+  (let* ((me (self))
+         (v (spawn self-victim (list me reason)))
+         (_m (monitor v)))
+    (await-down-error label v 3000)))
+
+;; Stalled child mode: listens as node 4, reports its pid and port to node 1, then never reads its mailbox.
+(def- run-stall ((p1 i64)) (!io !net !actors !try)
+  (let ((p4 (listen-any-port 4 25800 32)))
+    (node-connect 1 "127.0.0.1" p1)
+    (send (make-pid 1 1) (list 'stall-ready (self) p4))
+    (read-line)
+    (print "STALL_DONE")
+    0))
+
+;; Return s doubled k times (2^k copies).
+(def- dbl ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (dbl (cat s s) (fx- k 1))))
+
+;; Retry loop sending payload to dst forever, each send under its own xa-try.
+(def- retry-sends (dst (payload str) (n i64)) -> i64 (!actors !try)
+  (let ((r (xa-try (lambda () (send dst payload)))))
+    (retry-sends dst payload (fx+ n 1))))
+
+;; Remote sender: the whole retry loop runs under an outer xa-try too, so every poll after the kill (where a
+;; trappable kill would be caught) sits inside a catch frame; the outer handler must never report.
+(def- retry-flood ((parent pid) dst (payload str)) (!io !actors !try)
+  (send parent (list 'flooding (self)))
+  (let ((r (xa-try (lambda () (retry-sends dst payload 0)))))
+    (send parent (list 'caught 'remote-outer (str r)))))
+
+;; Read remaining stdout lines from a child process handle until EOF.
+(def- drain-proc-loop (h acc) (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln)
+      acc
+      (drain-proc-loop h (cat acc ln "\n")))))
+
+;; Kill a remote sender parked on EPOLLOUT (socket full, peer write lock held) inside an xa-try retry loop: it must
+;; exit at once, and node 4 must still accept a fresh node-connect and a small send afterwards.
+(def- check-remote-kill ((exe str)) (!io !fs-ro !net !exec !actors !try)
+  (let* ((p1 (listen-any-port 1 28400 32))
+         (pfx (self-exec-prefix exe))
+         (h (proc-spawn (append (list "/usr/bin/env" "ALIEN_ACR_WORKERS=1") (append pfx (list "--stall" (str p1))))))
+         (ready (recv-match ((list 'stall-ready cpid cp) (cons cpid cp)) ((:after 20000) nil))))
+    (check "stalled peer never reported ready" (not (null ready)))
+    (node-connect 4 "127.0.0.1" (cdr ready))
+    (let* ((me (self))
+           (cpid (car ready))
+           (payload (sub (dbl "x" 16) 0 65466))
+           (f (spawn retry-flood (list me cpid payload)))
+           (_m (monitor f))
+           (started (recv-match ((list 'flooding p) t) ((:after 10000) nil))))
+      (check "remote flooder never started" started)
+      ;; Let the socket buffers fill so the flooder parks on EPOLLOUT holding node 4's write lock.
+      (recv-match ((:after 300) nil))
+      (sup/exit-actor f 'kill)
+      (await-down-error "remote sender kill" f 5000)
+      (let* ((rc1 (xa-try (lambda () (node-connect 4 "127.0.0.1" (cdr ready)))))
+             (rs (xa-try (lambda () (send cpid 'after-kill)))))
+        (check (cat "node-connect after the kill: " (str rc1)) (and (vecp rc1) (eq (at rc1 0) 'ok)))
+        (check (cat "send after the kill: " (str rs)) (and (vecp rs) (eq (at rs 0) 'ok)))
+        (proc-write h nil)
+        (let* ((out (drain-proc-loop h ""))
+               (rc (proc-wait h)))
+          (check (cat "stalled child: rc=" (str rc) " out=" out) (and (fx= rc 0) (has-sub out "STALL_DONE")))
+          'ok)))))
+
+;; Parent: local kill checks, then the remote write-lock kill check.
+(def- run-parent ((exe str)) (!io !fs-ro !net !exec !actors !try !dyn)
+  (check-kill "direct xa-try" direct-victim 60)
+  (check-kill "first-class xa-try" fc-victim 60)
+  (check-kill "nested xa-try" nested-victim 60)
+  (check-self "self kill" 'kill)
+  (check-self "self abnormal exit" 'boom)
+  (check-remote-kill exe)
+  (print "PASS t29_acr_kill_untrappable: direct=ok first_class=ok nested=ok self_kill=ok self_exit=ok remote_lock=ok")
+  0)
+
+;; Entry point dispatching parent vs stalled-child roles; without flags it bootstraps --parent under a cookie.
+(def xa-cli-main () (!io !fs-ro !net !exec !actors !try !dyn)
+  (let* ((argv (sys-argv))
+         (exe (nth 0 argv))
+         (mode (if (fx> (len argv) 1) (nth 1 argv) "")))
+    (cond
+      ((equal mode "--stall") (run-stall (parse-dec (nth 2 argv))))
+      ((equal mode "--parent") (run-parent exe))
+      (t
+       (let* ((pfx (self-exec-prefix exe))
+              (cmd (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_t29_kill_cookie_0123456789abcdef")
+                     (append pfx (list "--parent"))))
+              (h (proc-spawn cmd))
+              (out (drain-proc-loop h ""))
+              (rc (proc-wait h)))
+         (if (fx> (len out) 0) (print out))
+         rc)))))

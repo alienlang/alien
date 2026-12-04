@@ -51,7 +51,7 @@ Stock Alien maps a 131,072-byte (128 KiB) Thread Context (TC) and uses offsets u
 - **Zero-syscall actor resource pooling**: A bounded per-worker freelist (`ALIEN_ACR_POOL_CAP`, default 16) recycles the stack, TC, 64 KiB nursery, and 4 KiB remembered set. The worker clears the entire TC off-stack before reusing it.
 - **Actor descriptors & bounds**: ACR reuses 224-byte descriptors only after their last scheduler, lookup, or link reference drops. Local PIDs are never reused. `ALIEN_ACR_MAX_LIVE` and `ALIEN_ACR_MAX_MBOX` bound live actors and mailbox depth.
 - **Distinct `ST_WAITING_IO` (state 5)**: Separates in-flight I/O parks from mailbox/exit wakes so incoming messages or exit signals cannot prematurely wake an actor while the dirty I/O pool or `epoll` reactor owns its request. Every I/O wait (reactor waiter `+56`, dirty job `+120`, future waiter node `+16`) loops on its own completion word, which the completer publishes with release only after it has stopped touching the waiter's stack memory (pinning the actor descriptor across the wake), and `rt_acr_park_wait_io` consumes `act.io_done` (`+216`) as a one-shot wake token, so a late wake from an earlier wait costs the next wait one spurious iteration instead of completing it.
-- **Crash isolation, links, and supervisors**: Uncaught errors, division by zero, OOM, and stack overflow unwind through `rt_acr_actor_catch`, reclaim heap memory, switch off-stack to the scheduler worker, unlink the actor, propagate links (`src/xa_acr_links.aln`), and deliver zero-GC `(down pid normal|error)` monitor notices. `lib/acr_supervisor.aln` exposes `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, and `start-supervisor-opts` supporting `one-for-one`, `one-for-all`, and `rest-for-one` restart strategies with monotonic sliding restart-intensity windows (`max-restarts` within `max-seconds`).
+- **Crash isolation, links, and supervisors**: Uncaught errors, division by zero, OOM, and stack overflow unwind through `rt_acr_actor_catch`, reclaim heap memory, switch off-stack to the scheduler worker, unlink the actor, propagate links (`src/xa_acr_links.aln`), and deliver zero-GC `(down pid normal|error)` monitor notices. A forced exit (an untrappable `'kill`, or an abnormal signal to an actor that does not trap exits, including one it sends itself) cannot be caught: user `xa-try`, direct or first-class, re-raises once its actor was force-exited, so the unwind always reaches `rt_acr_actor_catch`. `lib/acr_supervisor.aln` exposes `link`, `unlink`, `trap-exit`, `exit-actor`, `start-supervisor`, and `start-supervisor-opts` supporting `one-for-one`, `one-for-all`, and `rest-for-one` restart strategies with monotonic sliding restart-intensity windows (`max-restarts` within `max-seconds`).
 
 ### Bounded dirty I/O pool & dedicated `epoll` reactor
 
@@ -95,7 +95,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1024). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1025). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|

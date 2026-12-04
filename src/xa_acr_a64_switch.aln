@@ -42,8 +42,9 @@
 ;;;   [saved_sp + 152]  d15 (callee-saved FP)
 ;;; ============================================================================
 
-;; Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes).
-(def xa-acr-a64-frame-bytes () 160)
+;; Return the byte size of the 16-byte-aligned AArch64 saved context frame (160 bytes). Named apart from
+;; xa_acr_compile_a64's private per-function frame-claim helper so the assembled compiler has no sibling collision.
+(def xa-acr-a64-ctx-frame-bytes () 160)
 
 ;; Return the byte size reserved below 16-byte-aligned stack_top for a fresh synthesized frame (160 bytes).
 (def xa-acr-a64-init-frame-bytes () 160)

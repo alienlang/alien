@@ -467,6 +467,7 @@
                                  "t21_acr_tls_https"
                                  "t21_tc_lifetime_stress"
                                  "t25_reactor_dio_handoff"
+                                 "t29_acr_kill_untrappable"
                                  "t_huntlib_http"
                                  "t_hunta64_guard_frame"))
              ;; Built with --strict-types: Wave-T7 interop, recv-match TCO, CA/P256/RSA TLS, and ACR lib regressions.

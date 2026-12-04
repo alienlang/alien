@@ -96,7 +96,7 @@ PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|exam
 
 ### Regression Corpus & `alien-test`
 
-Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`, `o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`), and `a64` (`--target aarch64-linux`); a case that names an x86-64 compiled mode also runs `a64` unless it adds `noa64`.
+Regression cases live in [`tests/regress/`](../tests/regress/README) (`NAME.aln` + `NAME.expected`) and run inside `build/alien-test`. A first-line header `;; regress: modes=...` picks a subset of the modes `o1`, `o2`, `gc64k` (the `-O1` binary on a 64 KiB heap), `eval` (`alien-eval`, each run bounded at 60 s so an evaluator hang fails as a timeout), and `a64` (`--target aarch64-linux`); a case that names an x86-64 compiled mode also runs `a64` unless it adds `noa64`.
 
 ```bash
 # Run the full 24-phase test suite (phase 6 requires ALIEN_NODE_COOKIE)

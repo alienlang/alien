@@ -268,8 +268,11 @@
               (if (== target 0) (ret (true)))
               (if (!= is_kill 0)
                 (progn
+                  ;; A green actor killing itself is force-exited as well (act+192 = 2), so rt_acr_xa_try
+                  ;; cannot trap the raise below and the actor reports an abnormal exit.
                   (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                     (progn
+                      (store-rel i64 (i64->ptr target) 192 2)
                       (call-void "rt_acr_desc_release" target)
                       (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
                       (ret (true))))
@@ -283,6 +286,7 @@
                       (progn
                         (if (and (== target self_act) (>= (load-acq i64 (i64->ptr target) 8) 0))
                           (progn
+                            (store-rel i64 (i64->ptr target) 192 2)
                             (call-void "rt_acr_desc_release" target)
                             (call-void "rt_fatal_str" (data "acr_d_msg_killed"))
                             (ret (true))))

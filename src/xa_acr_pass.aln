@@ -121,6 +121,7 @@
     ((equal nm "rt_b_par_run") "rt_acr_par_run")
     ((equal nm "rt_b_node_listen") "rt_acr_node_listen")
     ((equal nm "rt_b_node_connect") "rt_acr_node_connect")
+    ((equal nm "rt_b_xa_try") "rt_acr_xa_try")
     (t nil)))
 
 ;; Map a stock actor or dirty-I/O h.clo.new target (bare, __xa_b_*, rt_b_*, or rt_clo_*) to __acr_b_*, or nil.
@@ -245,6 +246,8 @@
       ((or (equal s "node-connect") (equal s "node_connect")
            (equal s "rt_b_node_connect") (equal s "rt_clo_node_connect"))
        "__acr_b_node_connect")
+      ((or (equal s "xa-try") (equal s "xa_try") (equal s "rt_b_xa_try") (equal s "rt_clo_xa_try"))
+       "__acr_b_xa_try")
       (t nil))))
 
 ;; Return t iff lbl is a stock actor or dirty-I/O rt_clo_* label replaced by rt_acr_clo_*.
@@ -289,7 +292,8 @@
       (equal lbl "rt_clo_pfold")
       (equal lbl "rt_clo_par_run")
       (equal lbl "rt_clo_node_listen")
-      (equal lbl "rt_clo_node_connect")))
+      (equal lbl "rt_clo_node_connect")
+      (equal lbl "rt_clo_xa_try")))
 
 ;; Test whether an h.clo.new target name resolves to a forbidden builtin (respecting user shadowing).
 (def- xa-acr-p-forbidden-hclo-p (nm user-fns)
@@ -1034,7 +1038,8 @@
     (xa-sb-put "__acr_b_pfold" (list "rt_acr_pfold" "rt_acr_clo_pfold" 4))
     (xa-sb-put "__acr_b_par_run" (list "rt_acr_par_run" "rt_acr_clo_par_run" 1))
     (xa-sb-put "__acr_b_node_listen" (list "rt_acr_node_listen" "rt_acr_clo_node_listen" 2))
-    (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))))
+    (xa-sb-put "__acr_b_node_connect" (list "rt_acr_node_connect" "rt_acr_clo_node_connect" 3))
+    (xa-sb-put "__acr_b_xa_try" (list "rt_acr_xa_try" "rt_acr_clo_xa_try" 1))))
 
 ;; Run Stage 1 + xa-acr-audit-and-rewrite-mod on forms and assert that acr-pass fails closed.
 (def- xa-acr-st-expect-audit-err (label forms) (!jit !io !try)

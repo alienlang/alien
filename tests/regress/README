@@ -25,7 +25,9 @@ Modes:
          `qemu-aarch64 bin --call main`. Without qemu-aarch64 the mode prints
          `[SKIP] regress a64: qemu-aarch64 not found` once and is never counted as run.
   The o1/o2 modes compile through a warm compile daemon (falling back to a cold compile);
-  each a64 compile/run is wrapped in timeout(1) (300 s / 120 s).
+  each a64 compile/run is wrapped in timeout(1) (300 s / 120 s), and each eval run in
+  `timeout -k 5 60` when /usr/bin/timeout exists, so an evaluator hang fails the case as a
+  timeout instead of stalling the phase.
 
 The first line of stdout is compared; if stdout is empty the first line of
 stderr is used (so runtime errors such as "LispError: ..." can be expected).
