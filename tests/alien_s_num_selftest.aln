@@ -142,7 +142,7 @@
 (def xa-num-t-cstr-native (target raw want out) !fs-rw
   (let* ((full-m (xa-air-rt-full-mod target))
          (picked (xa-num-t-pick-fns (xa-air-mod-funcs full-m)
-                   '("rt_w1n_parse_fixnum_fast" "rt_cstr_to_num" "rt_b_string_to_number") nil))
+                   '("rt_w1n_ws_prefix" "rt_w1n_s2n_ws_fuel" "rt_w1n_parse_fixnum_fast" "rt_cstr_to_num" "rt_b_string_to_number") nil))
          (stubs-mod (xa-air-rt-lower-mod "cstr_stubs"
                       '((routine "rt_str_alloc" ((n i64)) -> (val)
                           (attrs noguard)

@@ -11679,8 +11679,32 @@ func xaAirRtW2pClsBinds(fold any, strSafe any, k any) any {
 
 // Alien-S statements probing the symbol table with hash h bound by the enclosing let*: load the bucket head (plain
 // indexed load on x86-64, whose loads already have acquire order; load-acq elsewhere), walk the chain checking the
-// exact name predicate `match` directly (no redundant [cur+16]==h compare for <=16B classes), else run `miss`.
+// exact name predicate `match` directly (no redundant [cur+16]==h compare for <=16B classes). Probe the head
+// before entering the chain loop, so a first-hit lookup falls through instead of jumping into a loop header.
 func xaAirRtW2pSymProbe(match any, miss any) any {
+	probe := []any{
+		alSym("let"),
+		[]any{
+			[]any{
+				alSym("nvp"),
+				alSym("ptr"),
+				[]any{
+					alSym("i64->ptr"),
+					[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8},
+				},
+			},
+		},
+		[]any{
+			alSym("if"),
+			match,
+			[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("+"), alSym("cur"), 3}}},
+		},
+	}
+	next := []any{
+		alSym("set!"),
+		alSym("cur"),
+		[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 24},
+	}
 	return []any{
 		[]any{
 			alSym("impl"),
@@ -11734,30 +11758,13 @@ func xaAirRtW2pSymProbe(match any, miss any) any {
 			},
 		},
 		[]any{
-			alSym("while"),
+			alSym("if"),
 			[]any{alSym("!="), alSym("cur"), 0},
 			[]any{
-				alSym("let"),
-				[]any{
-					[]any{
-						alSym("nvp"),
-						alSym("ptr"),
-						[]any{
-							alSym("i64->ptr"),
-							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 8},
-						},
-					},
-				},
-				[]any{
-					alSym("if"),
-					match,
-					[]any{alSym("ret"), []any{alSym("i64->val"), []any{alSym("+"), alSym("cur"), 3}}},
-				},
-			},
-			[]any{
-				alSym("set!"),
-				alSym("cur"),
-				[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cur")}, 24},
+				alSym("progn"),
+				probe,
+				next,
+				[]any{alSym("while"), []any{alSym("!="), alSym("cur"), 0}, probe, next},
 			},
 		},
 		miss,
@@ -15026,99 +15033,40 @@ func xaAirRtW2pPoolRoutines() any {
 			nil,
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
-				alSym("let"),
-				[]any{[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}}},
+				alSym("let*"),
 				[]any{
-					alSym("if"),
+					[]any{alSym("tc"), alSym("i64"), []any{alSym("tc-load"), alSym("base")}},
 					[]any{
-						alSym("!="),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69648}},
-							0,
-						},
-						0,
-					},
-					[]any{alSym("call-void"), "rt_w2p_sbin_release_all", 0},
-					[]any{
-						alSym("progn"),
-						[]any{
-							alSym("store"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69704}},
-							0,
-							0,
-						},
-						[]any{
-							alSym("store"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69712}},
-							0,
-							0,
-						},
+						alSym("sc"),
+						alSym("ptr"),
+						[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69648}},
 					},
 				},
 				[]any{
 					alSym("if"),
+					[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("sc"), 0}, 0},
+					[]any{alSym("call-void"), "rt_w2p_sbin_release_all", 0},
 					[]any{
-						alSym("!="),
-						[]any{
-							alSym("load"),
-							alSym("i64"),
-							[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69720}},
-							0,
-						},
-						0,
+						alSym("progn"),
+						[]any{alSym("store"), alSym("i64"), alSym("sc"), 56, 0},
+						[]any{alSym("store"), alSym("i64"), alSym("sc"), 64, 0},
 					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), []any{alSym("load"), alSym("i64"), alSym("sc"), 72}, 0},
 					[]any{
 						alSym("progn"),
 						[]any{alSym("call-void"), "rt_w1s_fut_weak_release_all", alSym("tc"), 0},
 						[]any{alSym("call-void"), "rt_w2p_fut_drain_dead", alSym("tc")},
 					},
 				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69752}},
-					0,
-					0,
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69760}},
-					0,
-					0,
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69768}},
-					0,
-					0,
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69776}},
-					0,
-					0,
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69784}},
-					0,
-					0,
-				},
-				[]any{
-					alSym("store"),
-					alSym("i64"),
-					[]any{alSym("i64->ptr"), []any{alSym("+"), alSym("tc"), 69792}},
-					0,
-					0,
-				},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 104, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 112, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 120, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 128, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 136, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("sc"), 144, 0},
 			},
 			[]any{
 				alSym("let"),
@@ -16601,22 +16549,17 @@ func xaAirRtW2pPoolRoutines() any {
 							[]any{alSym("ret"), 0},
 						},
 						[]any{
-							alSym("if"),
+							alSym("ret"),
 							[]any{
-								alSym("and"),
+								alSym("select"),
 								[]any{
 									alSym("=="),
-									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), 16}},
-									111,
+									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i16"), alSym("sp"), 16}},
+									27503,
 								},
-								[]any{
-									alSym("=="),
-									[]any{alSym("zext"), alSym("i64"), []any{alSym("load"), alSym("i8"), alSym("sp"), 17}},
-									107,
-								},
+								1,
+								0,
 							},
-							[]any{alSym("ret"), 1},
-							[]any{alSym("ret"), 0},
 						},
 					},
 				},
