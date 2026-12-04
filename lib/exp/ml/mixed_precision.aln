@@ -287,7 +287,8 @@
                (s-t (ten/tensor-full '() dt sc)))
           (ops/t-mul loss-fp s-t)))))
 
-  ;; Unscales every leaf Tensor in gradient PyTree grads by 1 / scale.
+  ;; Unscales every leaf Tensor in gradient PyTree grads by 1 / scale, widening f16/bf16 to f32 first
+  ;; so small 1 / scale factors do not suffer subnormal rounding or underflow.
   (def grad-scaler-unscale-grads ((scaler GradScaler) (grads any)) -> any
     (let ((sc (gradscaler-scale scaler)))
       (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
@@ -296,7 +297,9 @@
           (ag/tree-map
             (lambda (g)
               (let ((dt (ten/tensor-dtype g)))
-                (ops/t-mul g (ten/tensor-full '() dt inv-s))))
+                (if (or (eq dt 'f16) (eq dt 'bf16))
+                  (ops/t-cast (ops/t-mul (ops/t-cast g 'f32) (ten/tensor-full '() 'f32 inv-s)) dt)
+                  (ops/t-mul g (ten/tensor-full '() dt inv-s)))))
             grads)))))
 
   ;; Checks whether any value in map m across keys ks contains a non-finite float.

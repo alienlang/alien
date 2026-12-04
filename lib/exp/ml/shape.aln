@@ -346,7 +346,16 @@
            (if (>= neg-count 1)
              (cons 'err "reshape: at most one -1 dimension allowed")
              (reshape-scan (cdr dims) (+ neg-count 1) prod)))
-          (t (reshape-scan (cdr dims) neg-count (* prod d)))))))
+          ((= d 0) (reshape-scan (cdr dims) neg-count 0))
+          ((= prod 0)
+           (if (> d 1125899906842623)
+             (cons 'err "reshape: target shape overflow")
+             (reshape-scan (cdr dims) neg-count 0)))
+          (t
+           (let ((next (checked-dim-prod prod d)))
+             (if (= next 0)
+               (cons 'err "reshape: target shape overflow")
+               (reshape-scan (cdr dims) neg-count next))))))))
 
   ;; Replace -1 in a reshape target list with the inferred dimension.
   (def- reshape-fill-inferred ((dims (list i64)) (inferred i64)) -> (list i64)

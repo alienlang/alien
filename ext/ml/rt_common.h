@@ -600,6 +600,7 @@ static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *ar
     memset(&arg->val, 0, sizeof(arg->val));
     arg->kind = 0;
     arg->dtype = (int32_t)dt;
+    if (!tok || tok[0] == '\0' || isspace((unsigned char)tok[0])) return false;
     if (dt == DT_F32) {
         uint64_t bits = 0;
         if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') &&
