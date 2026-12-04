@@ -14747,6 +14747,14 @@ xat_p15b_src() ->
             "    (if (< (let ((b w)) b) y) (f64+ w (f64 1)) (f64+ w (f64 2)))))",
             "(def p15b-f64-only ()",
             "  (f64->int (p15-f64-loop 0 3000 (f64 0))))",
+            "(def p15-g64-k (x y z n)",
+            "  (if (fx<= n 0) (f64+ x (f64* y z))",
+            "    (p15-g64-k (f64+ x (f64/ (f64 1) (f64 8))) (f64+ y (f64/ (f64 1) (f64 4))) z (fx- n 1))))",
+            "(def p15-g64-loop (i n acc)",
+            "  (if (fx>= i n) acc",
+            "    (p15-g64-loop (fx+ i 1) n (p15-g64-k acc (f64/ (f64 1) (f64 2)) (f64/ (f64 1) (f64 2)) 3))))",
+            "(def p15b-f64-boxed ()",
+            "  (f64->int (p15-g64-loop 0 3000 (f64 0))))",
             "(def p15b-run () (!actors !try)",
             "  (let ((tle (xa-try (lambda () (p15-f64-le-trap (f64 -3) (vec 1 2 3))))))",
             "    (list (f64->int (p15-f64-loop 0 3000 (f64 0)))",
@@ -15000,8 +15008,8 @@ xat_check_p15a(Comp, Td) ->
             end
     end.
 
-%% Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
-%% boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+%% Phase 16B: verify `$f64` ABI + SRA parity and assert the typed `p15b-f64-only` loop allocates >10x less than its
+%% untyped boxed twin `p15b-f64-boxed` at both -O1 and -O2 (AIR applies the unboxed `f64` internal ABI at -O1 too).
 % !caps: (!io !fs !exec)
 xat_check_p15b(Comp, Td) ->
     Exp = "(3000 2050 (12 30 123 600 12 15 12 20 t) 32400 (t -2 4 4 9 4 9))",
@@ -15012,20 +15020,25 @@ xat_check_p15b(Comp, Td) ->
             true -> {values, ("Phase15B GC64K expected >0 minor GCs for p15rf churn, got " ++ al_str(Gc)), 0};
             false -> Bp1 = xat_path_join(Td, "p15b_f64_sra_o1_elf"),
             Bp2 = xat_path_join(Td, "p15b_f64_sra_o2_elf"),
-            {values, E1, _G1, Ab1, _O1, _Er1} = xat_run_env_stats(Bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc"),
+            {values, E1, _G1, Ab1, O1, _Er1} = xat_run_env_stats(Bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc"),
             case (not (E1 =:= nil orelse E1 =:= [])) of
                 true -> {values, E1, 0};
                 false ->
-                    {values, E2, _G2, Ab2, _O2, _Er2} = xat_run_env_stats(Bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc"),
+                    {values, E2, _G2, Ab2, O2, _Er2} = xat_run_env_stats(Bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc"),
                     case (not (E2 =:= nil orelse E2 =:= [])) of
                         true -> {values, E2, 0};
-                        false -> case (al_wrap((Ab2 * 10)) >= case (Ab1 > 50000) of
-                            true -> Ab1;
-                            false -> 50000
-                        end) of
-                            true -> {values, ("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" ++ al_str(Ab1) ++ " vs O2 ALLOC_BYTES=" ++ al_str(Ab2)), 0};
-                            false -> {values, nil, Gc}
-                        end
+                        false ->
+                            {values, E3, _G3, Abb, Ob, _Er3} = xat_run_env_stats(Bp2, ["--call", "p15b-f64-boxed"], "Phase15B -O2 boxed f64 alloc"),
+                            case (not (E3 =:= nil orelse E3 =:= [])) of
+                                true -> {values, E3, 0};
+                                false -> case (not ((xat_trim(O1) =:= "3000") andalso (xat_trim(O2) =:= "3000") andalso (xat_trim(Ob) =:= "3000"))) of
+                                    true -> {values, ("Phase15B $f64 ABI result mismatch: O1=" ++ xat_trim(O1) ++ " O2=" ++ xat_trim(O2) ++ " boxed=" ++ xat_trim(Ob) ++ " (expected 3000)"), 0};
+                                    false -> case ((Abb < 50000) orelse (al_wrap((Ab1 * 10)) >= Abb) orelse (al_wrap((Ab2 * 10)) >= Abb)) of
+                                        true -> {values, ("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" ++ al_str(Ab1) ++ " O2 ALLOC_BYTES=" ++ al_str(Ab2) ++ " vs boxed ALLOC_BYTES=" ++ al_str(Abb)), 0};
+                                        false -> {values, nil, Gc}
+                                    end
+                                end
+                            end
                     end
             end
         end

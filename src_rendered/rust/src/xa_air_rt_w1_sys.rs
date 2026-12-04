@@ -1853,40 +1853,69 @@ pub fn xa_air_rt_w1s_gc_arena_routines() -> Val {
                 sym("let"),
                 vec![vec![sym("depth"), sym("i64"), vec![sym("tc-load"), sym("arena-depth")]]],
                 vec![sym("if"), vec![sym("u<="), sym("depth"), sym("target_depth")], vec![sym("ret")]],
-                vec![sym("tc-store"), sym("arena-depth"), sym("target_depth")],
-                vec![
-                    sym("if"),
-                    vec![sym("=="), sym("target_depth"), 0],
-                    vec![sym("progn"), vec![sym("tc-store"), sym("arena-base"), 0], vec![sym("ret")]]
-                ],
                 vec![
                     sym("let*"),
                     vec![
                         vec![sym("tc"), sym("i64"), vec![sym("tc-load"), sym("base")]],
-                        vec![
-                            sym("ent"),
-                            sym("i64"),
-                            vec![
-                                sym("+"),
-                                vec![sym("+"), sym("tc"), 63424],
-                                vec![sym("shl"), vec![sym("-"), sym("target_depth"), 1], 5]
-                            ]
-                        ]
+                        vec![sym("arr"), sym("i64"), vec![sym("+"), sym("tc"), 63424]],
+                        vec![sym("dirty"), sym("i64"), sym("mark_dirty")],
+                        vec![sym("k"), sym("i64"), sym("target_depth")]
                     ],
                     vec![
-                        sym("tc-store"),
-                        sym("arena-base"),
-                        vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ent")], 0]
+                        sym("while"),
+                        vec![sym("<"), sym("k"), sym("depth")],
+                        vec![
+                            sym("let"),
+                            vec![
+                                vec![
+                                    sym("fl"),
+                                    sym("i64"),
+                                    vec![
+                                        sym("load"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), vec![sym("+"), sym("arr"), vec![sym("shl"), sym("k"), 5]]],
+                                        16
+                                    ]
+                                ]
+                            ],
+                            vec![
+                                sym("if"),
+                                vec![sym("!="), vec![sym("and"), sym("fl"), 3], 0],
+                                vec![sym("set!"), sym("dirty"), 1]
+                            ]
+                        ],
+                        vec![sym("set!"), sym("k"), vec![sym("+"), sym("k"), 1]]
                     ],
+                    vec![sym("tc-store"), sym("arena-depth"), sym("target_depth")],
                     vec![
                         sym("if"),
-                        vec![sym("!="), sym("mark_dirty"), 0],
+                        vec![sym("=="), sym("target_depth"), 0],
+                        vec![sym("progn"), vec![sym("tc-store"), sym("arena-base"), 0], vec![sym("ret")]]
+                    ],
+                    vec![
+                        sym("let"),
                         vec![
-                            sym("store"),
-                            sym("i64"),
-                            vec![sym("i64->ptr"), sym("ent")],
-                            16,
-                            vec![sym("or"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ent")], 16], 1]
+                            vec![
+                                sym("ent"),
+                                sym("i64"),
+                                vec![sym("+"), sym("arr"), vec![sym("shl"), vec![sym("-"), sym("target_depth"), 1], 5]]
+                            ]
+                        ],
+                        vec![
+                            sym("tc-store"),
+                            sym("arena-base"),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ent")], 0]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), sym("dirty"), 0],
+                            vec![
+                                sym("store"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), sym("ent")],
+                                16,
+                                vec![sym("or"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ent")], 16], 1]
+                            ]
                         ]
                     ]
                 ]

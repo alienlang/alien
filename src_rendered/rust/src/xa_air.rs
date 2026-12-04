@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 510 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 511 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -8629,6 +8629,17 @@ pub fn xa_air_v_stack_catch_frame(rstk: Val) -> Val {
     }
 }
 
+/// Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
+pub fn xa_air_v_stack_catch_arena_depth(rstk: Val) -> Val {
+    if rstk.is_none() {
+        0
+    } else if (pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch"))) {
+        xa_air_v_stack_arena_depth(tail(rstk), 0)
+    } else {
+        xa_air_v_stack_catch_arena_depth(tail(rstk))
+    }
+}
+
 /// Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 pub fn xa_air_v_check_late_catch_vars(vars: Val, ce_blk: Val, ce_idx: Val, valtbl: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
     if vars.is_none() {
@@ -8897,7 +8908,7 @@ pub fn xa_air_v_step_arena_insts(insts: Val, i: Val, n: Val, rstk: Val, avals: V
         let nh1 = if ((!cf.is_none()) && (!(nth(1, cf)).is_none()) && al_truthy(xa_air_v_any_call_op_p(opstr))) {
             {
                 let hid = nth(1, cf);
-                let h_ad = xa_air_v_stack_arena_depth(rstk, 0);
+                let h_ad = xa_air_v_stack_catch_arena_depth(rstk);
                 let akeys = (if (avals.is_none() || (avals.len() == 0)) { None } else { map_keys(avals) });
                 let kres = xa_air_v_kill_arena_above(akeys, avals, killed, h_ad);
                 cons(vec![vec![vec![hid, None, true]], head(kres), tail(kres)], handler_outs)
@@ -9110,7 +9121,7 @@ pub fn xa_air_v_arena_df_loop(wl: Val, in_wl: Val, blocks: Val, blkidx: Val, rst
                     (xa_air_term_op(term).to_string() == "h.catch-ret")) {
                 {
                     let hid = nth(1, cf);
-                    let h_ad = xa_air_v_stack_arena_depth(orstk, 0);
+                    let h_ad = xa_air_v_stack_catch_arena_depth(orstk);
                     let akeys = (if (aout.is_none() || (aout.len() == 0)) { None } else { map_keys(aout) });
                     let kres = xa_air_v_kill_arena_above(akeys, aout, kout, h_ad);
                     cons(vec![vec![vec![hid, None, true]], head(kres), tail(kres)], houts0)

@@ -5507,6 +5507,14 @@
     ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (car rstk))
     (t (xa-air-v-stack-catch-frame (cdr rstk)))))
 
+;; Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
+(def xa-air-v-stack-catch-arena-depth (rstk)
+  (cond
+    ((null rstk) 0)
+    ((and (pairp (car rstk)) (eq (car (car rstk)) 'catch))
+     (xa-air-v-stack-arena-depth (cdr rstk) 0))
+    (t (xa-air-v-stack-catch-arena-depth (cdr rstk)))))
+
 ;; Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 (def xa-air-v-check-late-catch-vars (vars ce-blk ce-idx valtbl fn-name blk-name src errs)
   (if (null vars)
@@ -5726,7 +5734,7 @@
            (cf (xa-air-v-stack-catch-frame rstk))
            (nh1 (if (and (not (null cf)) (not (null (nth 1 cf))) (xa-air-v-any-call-op-p opstr))
                   (let* ((hid (nth 1 cf))
-                         (h-ad (xa-air-v-stack-arena-depth rstk 0))
+                         (h-ad (xa-air-v-stack-catch-arena-depth rstk))
                          (akeys (if (or (null avals) (fx= (map-len avals) 0)) nil (map-keys avals)))
                          (kres (xa-air-v-kill-arena-above akeys avals killed h-ad)))
                     (cons (list (list (list hid nil t)) (car kres) (cdr kres)) handler-outs))
@@ -5888,7 +5896,7 @@
                (cf (xa-air-v-stack-catch-frame orstk))
                (houts (if (and (not (null term)) (not (null cf)) (not (null (nth 1 cf))) (equal (str (xa-air-term-op term)) "h.catch-ret"))
                         (let* ((hid (nth 1 cf))
-                               (h-ad (xa-air-v-stack-arena-depth orstk 0))
+                               (h-ad (xa-air-v-stack-catch-arena-depth orstk))
                                (akeys (if (or (null aout) (fx= (map-len aout) 0)) nil (map-keys aout)))
                                (kres (xa-air-v-kill-arena-above akeys aout kout h-ad)))
                           (cons (list (list (list hid nil t)) (car kres) (cdr kres)) houts0))

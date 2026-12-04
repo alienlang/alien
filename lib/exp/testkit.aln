@@ -391,20 +391,30 @@
     (or (not (null (member (cat "[SKIP] encoder ELF64-vs-GAS cross-check: " reason) explicit)))
         (not (null (member (cat "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: " reason) explicit)))))
 
-  ;; Synthesizes missing GAS skip lines from legacy summaries; detailed encoder messages take precedence.
+  ;; Finds the closing parenthesis or the end of the physical log line, whichever comes first.
+  (def- legacy-gas-reason-end ((text str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte text i)))
+        (if (or (fx= b 41) (fx= b 10) (fx= b 13)) i (legacy-gas-reason-end text (fx+ i 1) n)))))
+
+  ;; Synthesizes missing GAS skip lines from legacy summaries; detailed messages win and partial lines are ignored.
   (def- collect-gas-skips-loop ((text str) (pos i64) (explicit StrList) (acc StrList)) -> StrList
     (let ((hit (string-find text "elf_vs_gas=SKIPPED(" pos)))
       (if (fx< hit 0)
         acc
         (let* ((inner-start (fx+ hit 19))
-               (close (bytes-find-byte text inner-start 41)))
-          (if (fx< close 0)
-            acc
-            (let* ((reason (sub text inner-start close))
-                   (next (if (detailed-gas-skip-p reason explicit)
-                           acc
-                           (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
-              (collect-gas-skips-loop text (fx+ close 1) explicit next)))))))
+               (n (len text))
+               (end (legacy-gas-reason-end text inner-start n)))
+          (cond
+            ((fx>= end n) acc)
+            ((not (fx= (byte text end) 41)) (collect-gas-skips-loop text (fx+ end 1) explicit acc))
+            (t
+             (let* ((reason (sub text inner-start end))
+                    (next (if (detailed-gas-skip-p reason explicit)
+                            acc
+                            (cons (cat "[SKIP] elf_vs_gas cross-check: " reason) acc))))
+               (collect-gas-skips-loop text (fx+ end 1) explicit next))))))))
 
   ;; Extracts sorted, unique skips, combining explicit lines and legacy GAS summaries without double counting.
   ;; Raises on a non-string (e.g. a whole exec result vector) instead of silently reporting "no skips".

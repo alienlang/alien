@@ -46,6 +46,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
+- Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
 ### Preemptive Reduction Scheduling vs. Cooperative Starvation
 

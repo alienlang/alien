@@ -466,6 +466,27 @@
                      xs 0 n eps nil)))
     (check-both! sess label actual expected 1e-6)))
 
+;; Scores one class so a rounded-away log normalizer is visible in the loss.
+(def- first-log-prob ((x ten/Tensor)) -> ten/Tensor
+  (ops/t-sum (ops/t-cast (ten/t-slice (ops/t-log-softmax x -1) -1 0 1) 'f64) nil nil))
+
+;; Checks a large shared shift, tied maxima, a singleton, and small half-precision log probabilities.
+(def- test-log-softmax-edges! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((values '(1000.0 992.0))
+         (x (ten/tensor-from-f64-list '(2) values))
+         (f16 (ops/t-cast x 'f16))
+         (b (ops/t-cast (ten/tensor-from-f64-list '(2) '(8.0 0.0)) 'bf16))
+         (expected -0.00033540637289577))
+    (check-fd! sess "fd shifted log-softmax" first-log-prob values 1e-4)
+    (check-fd! sess "fd tied log-softmax" first-log-prob '(1000.0 1000.0 992.0) 1e-4)
+    (check-fd! sess "fd singleton log-softmax" first-log-prob '(1000.0) 1e-4)
+    (assert-eq "log-softmax preserves f16" 'f16 (ten/tensor-dtype (ops/t-log-softmax f16 -1)))
+    (assert-eq "log-softmax preserves bf16" 'bf16 (ten/tensor-dtype (ops/t-log-softmax b -1)))
+    (check-both-scalar! sess "f16 log-softmax winner" (first-log-prob f16) expected 1e-6)
+    (check-both-scalar! sess "bf16 log-softmax winner" (first-log-prob b) expected 1e-6)
+    (check-both! sess "f16 log-softmax gradient" (ag/grad first-log-prob f16) '(0.00033535013 -0.00033535013) 1e-6)
+    (check-both! sess "bf16 log-softmax gradient" (ag/grad first-log-prob b) '(0.00033535013 -0.00033535013) 1e-6)))
+
 ;; Extracts a differentiable parameter from a joint perturbation buffer.
 (def- fd-param ((p ten/Tensor) (start i64) (end i64) (shape (list i64))) -> ten/Tensor
   (ten/t-reshape (ten/t-slice p -1 start end) shape))
@@ -952,6 +973,7 @@
     (test-golden-mlp-ce! sess g)
     (test-golden-rope-sdpa! sess g)
     (test-fd-gradcheck! sess)
+    (test-log-softmax-edges! sess)
     (test-model-fd! sess)
     (test-pointwise-fd! sess)
     (test-layout-fd! sess)

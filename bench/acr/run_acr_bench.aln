@@ -2,7 +2,7 @@
 ;;; bench/acr/run_acr_bench.aln -- End-to-end stock air-m4b vs ACR benchmark harness
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib bench/acr/run_acr_bench.aln \
-;;;     [--stock-compiler <path>] [--out-json <path>] [--out-md <path>]
+;;;     [--stock-compiler <path>] [--acr-compiler <path>] [--out-json <path>] [--out-md <path>]
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -281,7 +281,7 @@
     (list "out-md" 'str nil "" "Optional output path for Markdown benchmark report")))
 
 ;; Entry point parsing CLI flags, running all stock vs ACR benchmarks, and emitting Markdown/JSON.
-(def xa-cli-main () (!io !fs !exec)
+(def xa-cli-main () (!io !fs !fs-ro !exec !try)
   (let* ((specs (bench-cli-specs))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
@@ -299,17 +299,13 @@
             0)
           (let* ((stock-comp (resolve-stock-compiler (get opts "stock-compiler")))
                  (out-json (get opts "out-json"))
-                 (out-md (get opts "out-md"))
-                 (work-dir (sh/mktemp-dir "alien-acr-bench")))
+                 (out-md (get opts "out-md")))
             (if (null stock-comp)
               (error "alien-compiler not found; pass --stock-compiler <path>"))
-            (if (null work-dir)
-              (error "failed to create temp work directory"))
             (let* ((acr-arg (get opts "acr-compiler"))
-                   (acr-comp (if (and (stringp acr-arg) (fx> (len acr-arg) 0))
-                                acr-arg
-                                stock-comp))
-                   (rows (run-all-benchmarks stock-comp acr-comp work-dir))
+                   (acr-comp (if (and (stringp acr-arg) (fx> (len acr-arg) 0)) acr-arg stock-comp))
+                   (rows (sh/with-temp-dir "alien-acr-bench"
+                           (lambda ((work-dir str)) (run-all-benchmarks stock-comp acr-comp work-dir))))
                    (md (render-md t rows))
                    (js (render-json stock-comp acr-comp t rows)))
               (print md)
@@ -319,5 +315,4 @@
               (if (and (stringp out-json) (fx> (len out-json) 0))
                 (write-file out-json js)
                 nil)
-              (sh/exec-cmd (list "/bin/rm" "-rf" work-dir) "")
               0)))))))

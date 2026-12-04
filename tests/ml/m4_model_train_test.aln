@@ -498,6 +498,28 @@
     (assert-true "round-trip infinity" (num/f64-inf-p (at vals 2)))
     (assert-true "round-trip NaN" (num/f64-nan-p (at vals 3)))))
 
+;; Checks scalar/empty descriptors, header order independence, and exact diagnostics for invalid layouts.
+(def- test-safetensors-layout () -> any
+  (let* ((payload (bytes-u32 1065353216))
+         (scalar (ten/tensor-scalar-f32 1.0))
+         (enc (assert-ok "encode scalar" (ckpt/safetensors-encode (map "scalar" scalar) nil)))
+         (roundtrip (get (car (assert-ok "decode scalar" (ckpt/safetensors-decode enc))) "scalar"))
+         (reordered (make-raw-st
+                      "{\"empty\":{\"dtype\":\"F32\",\"shape\":[0,2],\"data_offsets\":[4,4]},\"scalar\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]}}"
+                      payload))
+         (decoded (car (assert-ok "accept out-of-order descriptors" (ckpt/safetensors-decode reordered))))
+         (gap (make-raw-st "{\"scalar\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[4,8]}}" (cat payload payload)))
+         (duplicate (make-raw-st "{\"x\":{},\"x\":{}}" ""))
+         (unsupported (make-raw-st "{\"indices\":{\"dtype\":\"U16\",\"shape\":[],\"data_offsets\":[0,2]}}" (sub payload 0 2))))
+    (assert-eq "rank-zero tensor shape roundtrips" nil (ten/tensor-shape roundtrip))
+    (assert-eq "rank-zero tensor value roundtrips" '(1.0) (ten/tensor-to-list roundtrip))
+    (assert-eq "empty tensor offsets at end of payload" '(0 2) (ten/tensor-shape (get decoded "empty")))
+    (assert-eq "scalar data located by offset rather than header order" '(1.0) (ten/tensor-to-list (get decoded "scalar")))
+    (assert-eq "reject gap" '(err . "safetensors: gap in data_offsets") (ckpt/safetensors-decode gap))
+    (assert-eq "reject duplicate key" '(err . "json: duplicate object key: x") (ckpt/safetensors-decode duplicate))
+    (assert-eq "unsupported dtype identifies dtype and tensor" '(err . "safetensors: unsupported dtype U16 for tensor indices")
+      (ckpt/safetensors-decode unsupported))))
+
 ;; Constructs a large JSON object of distinct zero-size weights without recursive string copying.
 (def- empty-tensor-header ((left i64) (acc (list str))) -> str
   (if (fx= left 0)
@@ -748,6 +770,7 @@
     (print (cat "  [OK] 50-step convergence: loss_1=" (str loss1) " -> loss_50=" (str loss50)))
     (print "  [OK] .safetensors + Python3 + resumable checkpoint + step-51 resume parity bit-exact")
     (test-safetensors-security!)
+    (test-safetensors-layout)
     (test-audit-regressions! sess tmpdir)
     (print "  [OK] Gate 2 passed")))
 

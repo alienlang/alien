@@ -1109,19 +1109,35 @@ xa_air_rt_w1s_gc_arena_routines() ->
                 'let',
                 [[depth, i64, ['tc-load', 'arena-depth']]],
                 ['if', ['u<=', depth, target_depth], [ret]],
-                ['tc-store', 'arena-depth', target_depth],
-                ['if', ['==', target_depth, 0], [progn, ['tc-store', 'arena-base', 0], [ret]]],
                 [
                     'let*',
                     [
                         [tc, i64, ['tc-load', base]],
-                        [ent, i64, ['+', ['+', tc, 63424], [shl, ['-', target_depth, 1], 5]]]
+                        [arr, i64, ['+', tc, 63424]],
+                        [dirty, i64, mark_dirty],
+                        [k, i64, target_depth]
                     ],
-                    ['tc-store', 'arena-base', [load, i64, ['i64->ptr', ent], 0]],
                     [
-                        'if',
-                        ['!=', mark_dirty, 0],
-                        [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                        while,
+                        ['<', k, depth],
+                        [
+                            'let',
+                            [[fl, i64, [load, i64, ['i64->ptr', ['+', arr, [shl, k, 5]]], 16]]],
+                            ['if', ['!=', ['and', fl, 3], 0], ['set!', dirty, 1]]
+                        ],
+                        ['set!', k, ['+', k, 1]]
+                    ],
+                    ['tc-store', 'arena-depth', target_depth],
+                    ['if', ['==', target_depth, 0], [progn, ['tc-store', 'arena-base', 0], [ret]]],
+                    [
+                        'let',
+                        [[ent, i64, ['+', arr, [shl, ['-', target_depth, 1], 5]]]],
+                        ['tc-store', 'arena-base', [load, i64, ['i64->ptr', ent], 0]],
+                        [
+                            'if',
+                            ['!=', dirty, 0],
+                            [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                        ]
                     ]
                 ]
             ]

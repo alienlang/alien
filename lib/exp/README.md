@@ -23,6 +23,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
   - Rejects invalid UTF-8 in string literals (overlong forms, CESU-8-encoded surrogates, code points above U+10FFFF).
   - Accepts at most 128 nested arrays/objects (empty or not); 129 levels are rejected.
   - Rejects integer literals longer than 4300 digits (BigInt conversion is quadratic; the cap keeps parsing linear).
+- **Key policy**: For repeated decoded object keys, the last value wins. Use `exp.sjson/decode` if duplicate keys must be rejected.
 - **Safe Field Accessors** (accept any parsed value: a document that is not an object returns `fallback` instead of raising; `json-*` aliases are also exported for every parser/serializer/accessor):
   - `parse` / `json-parse`: `(parse s) -> (cons t value) | (cons nil err-msg)`
   - `quote-str` / `json-quote-str`: `(quote-str s) -> str`
@@ -72,7 +73,7 @@ Syscall-backed confinement and traversal companion:
 Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator:
 - **Capabilities**: Pure, `--caps none` compatible (depends on `exp.json`).
 - **WHATWG SSE Helpers**:
-  - `parse-chunk-line`: `(parse-chunk-line line) -> (cons kind val)`, incremental single-line classifier (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'other`) stripping trailing `\r`/`\n` and one optional leading space after `:`.
+  - `parse-chunk-line`: `(parse-chunk-line line) -> (cons kind val)`, incremental single-line classifier (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'retry`, `'other`) that decodes UTF-8 with replacement, strips a trailing line ending and drops one optional space after `:`. For `'other`, `val` is `(cons field field-value)`.
   - `sse-state-init`, `sse-state-retry`, `sse-feed-line`, `sse-feed-lf-line`, `sse-flush`: pure incremental SSE line-by-line state machine.
   - `sse-chunk-state-init`, `sse-feed-chunk`, `sse-chunk-events`: incremental arbitrary-chunk streaming SSE state machine.
   - `parse-events`: `(parse-events raw-text) -> list`, splits on `\r\n`, `\n`, or `\r`, strips optional UTF-8 BOM, ignores `: comment` lines and NUL `id:` values, joins multi-line `data:` with `\n`, persists `id:`, and dispatches on blank lines (incomplete events are discarded at EOF).
@@ -87,8 +88,8 @@ Pure, strict JSON-RPC 2.0 message parser, validator, and single-line encoder. Tr
 - **Standard Error Codes**:
   - `err-parse` (`-32700`), `err-invalid-request` (`-32600`), `err-method-not-found` (`-32601`), `err-invalid-params` (`-32602`), `err-internal` (`-32603`).
 - **Validation, Parsing & Dispatch**:
-  - `valid-id-p`: `(valid-id-p v) -> bool`, accepts only fixnum integers, strings, `nil`, or `'json-null` (rejects floats, booleans, lists, arrays, maps, and out-of-range BigInts). Also exports `valid-error-code-p` and `valid-params-p`.
-  - `parse-frame` / `parse-single-frame`: `(parse-frame line) -> (cons t frame-map) | (cons nil err-map)`, validates `"jsonrpc": "2.0"` envelope (including batch frames in `parse-frame`), classifies `'request`, `'notification`, or `'response` (result/error), or returns structured protocol error (`-32700` / `-32600`) with extracted safe `id` (or `'json-null`).
+  - `valid-id-p`: `(valid-id-p v) -> bool`, accepts `nil`, `'json-null`, strings, exact integers of at most 4300 decimal digits (excluding the sign), and finite `f64` values. It rejects booleans, other symbols, containers, non-finite floats and larger integers. Also exports `valid-error-code-p` and `valid-params-p`.
+  - `parse-frame` / `parse-single-frame`: `(parse-frame line) -> (cons t frame-map) | (cons nil err-map)`, validates the `"jsonrpc": "2.0"` envelope and classifies `'request`, `'notification`, or `'response`. `parse-frame` also accepts non-empty arrays as `'batch` and validates each item independently. Errors carry `-32700` or `-32600` and a safe `id` (or `'json-null`).
   - `dispatch-frame`: `(dispatch-frame line handler)` parses and dispatches JSON-RPC frames to a handler callback.
 - **Single-Line Encoders**:
   - `encode-request`, `encode-notification`, `encode-result`, `encode-error`, `encode-error-data`, `encode-batch` (plus non-raising `try-encode-*` counterparts): emit clean single-line JSON-RPC 2.0 frames with zero unescaped newlines.
@@ -100,10 +101,10 @@ Six additional opt-in modules support executable Alien scripts (`#!/usr/bin/env 
 | Module | File | Capabilities (max) | Role |
 |---|---|---|---|
 | `exp.str` | [`str.aln`](str.aln) | `pure` (`--caps none`) | String predicates, search, trimming, splitting, formatting, strict int parsing, sorting/stats, and hex encoding/decoding |
-| `exp.sjson` | [`sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON with unforgeable reserved-symbol sentinels for `null`/`true`/`false`, `encode`/`encode-pretty`/`decode`, and typed `jget-*` accessors |
+| `exp.sjson` | [`sjson.aln`](sjson.aln) | `pure` (`--caps none`) | Strict RFC 8259 JSON with reserved-symbol sentinels for `null`/`true`/`false`, separate from decoded strings and containers, plus `encode`/`encode-pretty`/`decode` and typed `jget-*` accessors |
 | `exp.cli` | [`cli.aln`](cli.aln) | `pure` (`--caps none`) | Result helpers (`ok`/`err`/`ok-p`/`unwrap-or`), declarative typed `parse-args`, and `format-usage` |
 | `exp.sh` | [`sh.aln`](sh.aln) | `pure` + `!io !fs-ro !fs !exec !actors !try` | Pure path helpers, zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), canonicalization with `realpath` (allows a missing final component) or `realpath-existing` (requires the full path to exist), `!fs !try` `write-atomic`, env/temp/tool discovery, and subprocess / parallel actor execution (`exec-*`, `run-parallel`) |
-| `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, Ryu-backed formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
+| `exp.bench` | [`bench.aln`](bench.aln) | `pure` + `!io !fs !exec` | Pure i64/f64 statistics, exact fixed-decimal formatting & ratio gates, `time-cmd-reps`, and interleaved A/B `run-ab-bench` |
 | `exp.testkit` | [`testkit.aln`](testkit.aln) | `pure` + `!fs-ro !exec !try` | Zero-fork `check-assembled`, `backend-entry`/`compile-aln`, `[SKIP]` log scanning (`skip-scan`/`skip-tools`), and `expect-*` assertions |
 
 ## Experimental ML Extension (`exp.ml.*`, [`docs/ML-GUIDE.md`](../../docs/ML-GUIDE.md), [`docs/EXP-ML.md`](../../docs/EXP-ML.md))

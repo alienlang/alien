@@ -402,7 +402,6 @@
               try1
               (match-rmsnorm-core-ordered nmap idx b-idx a-idx counts out-set claimed)))))))
 
-  ;; Ordered helper for match-rmsnorm-core where x-idx is the input and inv-maybe-exp is the rsqrt branch.
   ;; Filters auxiliary node idxs to those that are exclusively consumed and not graph outputs.
   (def- filter-claimable-aux ((idxs (list i64))
                                (counts any)
@@ -419,6 +418,7 @@
         (filter-claimable-aux (cdr idxs) counts out-set claimed
                               (if ok-p (cons k acc) acc)))))
 
+  ;; Ordered helper for match-rmsnorm-core where x-idx is the input and inv-maybe-exp is the rsqrt branch.
   (def- match-rmsnorm-core-ordered ((nmap any)
                                     (mul-idx i64)
                                     (x-idx i64)

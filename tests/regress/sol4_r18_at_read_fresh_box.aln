@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Each element read of a packed float vector boxes a fresh f64, so H->L read CSE must not merge two such reads (eq stays
+;; nil, as in alien-eval), while repeated element reads of a plain vector still share the stored element.
+
+;; Compares two constant-index `at` reads of v by identity.
+(def at2 (v) (let ((a (at v 0))) (eq a (at v 0))))
+
+;; Compares two constant-index `vec-ref` reads of v by identity.
+(def vref2 ((v vec)) (let ((a (vec-ref v 1))) (eq a (vec-ref v 1))))
+
+;; Prints identity and value equality of repeated reads on f64-vec, f32-vec and plain vectors.
+(def main ()
+  (let ((f6 (f64-vec-from-list (list (f64/ (f64 3) (f64 2)))))
+        (f3 (f32-vec-from-list (list (f64/ (f64 3) (f64 2)))))
+        (pv (vec (list 1) (list 2))))
+    (list (at2 f6) (at2 f3) (at2 pv) (vref2 pv) (= (at f6 0) (at f6 0)) (= (at f3 0) (at f3 0)))))

@@ -62,8 +62,9 @@
                                      (put inv new-id merged-bytes)
                                      (put merges-map p rank))))))))
 
-  ;; Registers special token strings starting at next-id and returns updated maps and EOS ID.
+  ;; Reserves special IDs without discarding any learned byte-merge IDs with the same spelling.
   (def- add-specials-loop ((specials (list str))
+                           (first-special-id i64)
                            (next-id i64)
                            (vocab (map str i64))
                            (inv (map i64 str))
@@ -71,17 +72,13 @@
     -> (list any)
     (if (null specials)
       (list vocab inv eos-id)
-      (let ((sp (car specials)))
-        (if (has vocab sp)
+      (let* ((sp (car specials))
+             (existing (map-get-or vocab sp -1)))
+        (if (or (and (fx>= existing 0) (fx< existing 256)) (fx>= existing first-special-id))
           (error (cat "bpe: duplicate or already-existing special token: " sp))
-          (let ((next-eos (if (or (equal sp "<|endoftext|>") (fx< eos-id 0))
-                            next-id
-                            eos-id)))
-            (add-specials-loop (cdr specials)
-                               (fx+ next-id 1)
-                               (put vocab sp next-id)
-                               (put inv next-id sp)
-                               next-eos))))))
+          (let ((next-eos (if (or (equal sp "<|endoftext|>") (fx< eos-id 0)) next-id eos-id)))
+            (add-specials-loop (cdr specials) first-special-id (fx+ next-id 1)
+                               (put vocab sp next-id) (put inv next-id sp) next-eos))))))
 
   ;; Converts string s into a list of raw byte token IDs in 0..255.
   (def- str-to-bytes-loop ((s str) (i i64) (acc (list i64))) -> (list i64)
@@ -266,7 +263,7 @@
            (inv1 (car (cdr after-merges)))
            (mmap (car (cdr (cdr after-merges))))
            (next-id (car (cdr (cdr (cdr after-merges)))))
-           (after-sp (add-specials-loop specials next-id v1 inv1 -1))
+           (after-sp (add-specials-loop specials next-id next-id v1 inv1 -1))
            (v2 (car after-sp))
            (inv2 (car (cdr after-sp)))
            (eos-id (car (cdr (cdr after-sp)))))
@@ -334,7 +331,7 @@
                                           0 num-merges nil))))
         (bpe-make-byte-tokenizer learned-merges))))
 
-  ;; Encodes text into a list of BPE token IDs by iteratively applying lowest-rank merges.
+  ;; Encodes raw text by merge rank; reserved IDs must be inserted explicitly by the caller.
   (def bpe-encode ((tok BpeTokenizer) (text str)) -> (list i64)
     (let ((ids (str-to-byte-ids text))
           (merges (bpetokenizer-merges tok)))

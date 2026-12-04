@@ -11982,6 +11982,14 @@ def xat_p15b_src():
             "    (if (< (let ((b w)) b) y) (f64+ w (f64 1)) (f64+ w (f64 2)))))",
             "(def p15b-f64-only ()",
             "  (f64->int (p15-f64-loop 0 3000 (f64 0))))",
+            "(def p15-g64-k (x y z n)",
+            "  (if (fx<= n 0) (f64+ x (f64* y z))",
+            "    (p15-g64-k (f64+ x (f64/ (f64 1) (f64 8))) (f64+ y (f64/ (f64 1) (f64 4))) z (fx- n 1))))",
+            "(def p15-g64-loop (i n acc)",
+            "  (if (fx>= i n) acc",
+            "    (p15-g64-loop (fx+ i 1) n (p15-g64-k acc (f64/ (f64 1) (f64 2)) (f64/ (f64 1) (f64 2)) 3))))",
+            "(def p15b-f64-boxed ()",
+            "  (f64->int (p15-g64-loop 0 3000 (f64 0))))",
             "(def p15b-run () (!actors !try)",
             "  (let ((tle (xa-try (lambda () (p15-f64-le-trap (f64 -3) (vec 1 2 3))))))",
             "    (list (f64->int (p15-f64-loop 0 3000 (f64 0)))",
@@ -12220,8 +12228,8 @@ def xat_check_p15a(comp, td):
                 else:
                     return xat_p14_check_parity(comp, td, "p15a_opts", xat_p15a_src(), "p15a-run", xat_p15a_exp(), True, "Phase15A")
 
-# Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
-# boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+# Phase 16B: verify `$f64` ABI + SRA parity and assert the typed `p15b-f64-only` loop allocates >10x less than its
+# untyped boxed twin `p15b-f64-boxed` at both -O1 and -O2 (AIR applies the unboxed `f64` internal ABI at -O1 too).
 # !caps: (!io !fs !exec)
 def xat_check_p15b(comp, td):
     exp = "(3000 2050 (12 30 123 600 12 15 12 20 t) 32400 (t -2 4 4 9 4 9))"
@@ -12233,17 +12241,25 @@ def xat_check_p15b(comp, td):
     else:
         bp1 = xat_path_join(td, "p15b_f64_sra_o1_elf")
         bp2 = xat_path_join(td, "p15b_f64_sra_o2_elf")
-        e1, _g1, ab1, _o1, _er1 = xat_run_env_stats(bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc")
+        e1, _g1, ab1, o1, _er1 = xat_run_env_stats(bp1, ["--call", "p15b-f64-only"], "Phase15B -O1 f64abi alloc")
         if (not (e1 is None)):
             return (e1, 0)
         else:
-            e2, _g2, ab2, _o2, _er2 = xat_run_env_stats(bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc")
+            e2, _g2, ab2, o2, _er2 = xat_run_env_stats(bp2, ["--call", "p15b-f64-only"], "Phase15B -O2 f64abi alloc")
             if (not (e2 is None)):
                 return (e2, 0)
-            elif (al_wrap((ab2 * 10)) >= (ab1 if (ab1 > 50000) else 50000)):
-                return (("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + str(ab1) + " vs O2 ALLOC_BYTES=" + str(ab2)), 0)
             else:
-                return (None, gc)
+                e3, _g3, abb, ob, _er3 = xat_run_env_stats(bp2, ["--call", "p15b-f64-boxed"], "Phase15B -O2 boxed f64 alloc")
+                if (not (e3 is None)):
+                    return (e3, 0)
+                elif (not (al_equal(xat_trim(o1), "3000") and
+                    al_equal(xat_trim(o2), "3000") and
+                    al_equal(xat_trim(ob), "3000"))):
+                    return (("Phase15B $f64 ABI result mismatch: O1=" + xat_trim(o1) + " O2=" + xat_trim(o2) + " boxed=" + xat_trim(ob) + " (expected 3000)"), 0)
+                elif ((abb < 50000) or (al_wrap((ab1 * 10)) >= abb) or (al_wrap((ab2 * 10)) >= abb)):
+                    return (("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=" + str(ab1) + " O2 ALLOC_BYTES=" + str(ab2) + " vs boxed ALLOC_BYTES=" + str(abb)), 0)
+                else:
+                    return (None, gc)
 
 # Phase 16D TCP check: verify `f32-vec`, `i32-vec`, and `u8-vec` values survive 2-process TCP actor serialization round-trips.
 # !caps: (!io !fs !exec !actors)

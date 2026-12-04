@@ -15626,6 +15626,14 @@ func xatP15bSrc() any {
 			"    (if (< (let ((b w)) b) y) (f64+ w (f64 1)) (f64+ w (f64 2)))))",
 			"(def p15b-f64-only ()",
 			"  (f64->int (p15-f64-loop 0 3000 (f64 0))))",
+			"(def p15-g64-k (x y z n)",
+			"  (if (fx<= n 0) (f64+ x (f64* y z))",
+			"    (p15-g64-k (f64+ x (f64/ (f64 1) (f64 8))) (f64+ y (f64/ (f64 1) (f64 4))) z (fx- n 1))))",
+			"(def p15-g64-loop (i n acc)",
+			"  (if (fx>= i n) acc",
+			"    (p15-g64-loop (fx+ i 1) n (p15-g64-k acc (f64/ (f64 1) (f64 2)) (f64/ (f64 1) (f64 2)) 3))))",
+			"(def p15b-f64-boxed ()",
+			"  (f64->int (p15-g64-loop 0 3000 (f64 0))))",
 			"(def p15b-run () (!actors !try)",
 			"  (let ((tle (xa-try (lambda () (p15-f64-le-trap (f64 -3) (vec 1 2 3))))))",
 			"    (list (f64->int (p15-f64-loop 0 3000 (f64 0)))",
@@ -15883,8 +15891,8 @@ func xatCheckP15a(comp any, td any) (any, any) {
 	}
 }
 
-// Phase 16B: verify `$f64` ABI + SRA parity and assert -O2 keeps `p15b-f64-only` `ALLOC_BYTES` under a tenth of the
-// boxed baseline (the larger of -O1 and 50000 B, ~16 B per boxed f64 over 3000 iterations; AIR -O1 may already unbox).
+// Phase 16B: verify `$f64` ABI + SRA parity and assert the typed `p15b-f64-only` loop allocates >10x less than its
+// untyped boxed twin `p15b-f64-boxed` at both -O1 and -O2 (AIR applies the unboxed `f64` internal ABI at -O1 too).
 // !caps: (!io !fs !exec)
 func xatCheckP15b(comp any, td any) any {
 	exp := "(3000 2050 (12 30 123 600 12 15 12 20 t) 32400 (t -2 4 4 9 4 9))"
@@ -15896,17 +15904,24 @@ func xatCheckP15b(comp any, td any) any {
 	} else {
 		bp1 := xatPathJoin(td, "p15b_f64_sra_o1_elf")
 		bp2 := xatPathJoin(td, "p15b_f64_sra_o2_elf")
-		e1, _g1, ab1, _o1, _er1 := xatRunEnvStats(bp1, []any{"--call", "p15b-f64-only"}, "Phase15B -O1 f64abi alloc")
+		e1, _g1, ab1, o1, _er1 := xatRunEnvStats(bp1, []any{"--call", "p15b-f64-only"}, "Phase15B -O1 f64abi alloc")
 		if (!(e1 == nil)) {
 			return alValues(e1, 0)
 		} else {
-			e2, _g2, ab2, _o2, _er2 := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-only"}, "Phase15B -O2 f64abi alloc")
+			e2, _g2, ab2, o2, _er2 := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-only"}, "Phase15B -O2 f64abi alloc")
 			if (!(e2 == nil)) {
 				return alValues(e2, 0)
-			} else if (alWrap((ab2 * 10)) >= func() any { if (ab1 > 50000) { return ab1 }; return 50000 }()) {
-				return alValues(alCat("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=", alStr(ab1), " vs O2 ALLOC_BYTES=", alStr(ab2)), 0)
 			} else {
-				return alValues(nil, gc)
+				e3, _g3, abb, ob, _er3 := xatRunEnvStats(bp2, []any{"--call", "p15b-f64-boxed"}, "Phase15B -O2 boxed f64 alloc")
+				if (!(e3 == nil)) {
+					return alValues(e3, 0)
+				} else if (!(alEqual(xatTrim(o1), "3000") && alEqual(xatTrim(o2), "3000") && alEqual(xatTrim(ob), "3000"))) {
+					return alValues(alCat("Phase15B $f64 ABI result mismatch: O1=", xatTrim(o1), " O2=", xatTrim(o2), " boxed=", xatTrim(ob), " (expected 3000)"), 0)
+				} else if ((abb < 50000) || (alWrap((ab1 * 10)) >= abb) || (alWrap((ab2 * 10)) >= abb)) {
+					return alValues(alCat("Phase15B $f64 ABI alloc check failed: O1 ALLOC_BYTES=", alStr(ab1), " O2 ALLOC_BYTES=", alStr(ab2), " vs boxed ALLOC_BYTES=", alStr(abb)), 0)
+				} else {
+					return alValues(nil, gc)
+				}
 			}
 		}
 	}

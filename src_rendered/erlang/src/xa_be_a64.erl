@@ -12342,6 +12342,10 @@ end),
             AbnSuccs = maps:get(I, AbnEdgesM, nil),
             Succs = xa_air_ra_iset_from_list(xa_append_fast(AbnSuccs, xa_append_fast(al_car(HcaseRefs), al_car(Trefs)))),
             Ecs = xa_append_fast(al_cdr(HcaseRefs), al_cdr(Trefs)),
+            CeTargets = case (not ((BodyFmask band 64) =:= 0)) of
+                true -> xa_air_ra_bridge_catch_enters_insts(Insts, 0, Ni, Bmap, nil);
+                false -> nil
+            end,
             BlkCatch = case HandlerP of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -12356,7 +12360,7 @@ end),
                 _ ->
                     (not ((AllFmask band 1) =:= 0))
             end,
-            Mblk = xa_air_ra_mk_mblk_h(I, Bname, ColdP, HandlerP, Params, Minsts, Succs, Ecs),
+            Mblk = xa_air_ra_mk_mblk_hc(I, Bname, ColdP, HandlerP, Params, Minsts, Succs, Ecs, CeTargets),
             xa_be_a64_mir_blocks_loop(
                 Blocks,
                 al_wrap((I + 1)),

@@ -517,12 +517,13 @@
                (err (cat (str op) " operand type mismatch: " (str at) " vs " (str bt))))
               (t (ok (list pre (ir/e-binop 'bool op ae be) nid1)))))))))
 
-  ;; Lowers a unary operation with kind 'num, 'signed-or-float, 'int, 'float, or 'bool.
+  ;; Lowers a unary operation with kind 'num, 'signed-or-float, 'int, 'float, 'f32, or 'bool.
   (def- lower-unop ((ctx any) (env any) (nid i64) (op sym) (kind sym) (args any) (exp-ty any)) -> (pair sym any)
     (if (not (fx= (length args) 1))
       (err (cat (str op) " requires 1 argument"))
       (let* ((arg-exp (cond
                         ((eq kind 'bool) 'bool)
+                        ((eq kind 'f32) 'f32)
                         ((and (eq kind 'float) (symbolp exp-ty) (ir/float-ty-p exp-ty)) exp-ty)
                         ((and (eq kind 'int) (symbolp exp-ty) (ir/int-ty-p exp-ty)) exp-ty)
                         ((and (eq kind 'num) (symbolp exp-ty) (numeric-ty-p exp-ty)) exp-ty)
@@ -540,6 +541,7 @@
                  (at (ir/expr-ty ae))
                  (valid (cond
                           ((eq kind 'bool) (eq at 'bool))
+                          ((eq kind 'f32) (eq at 'f32))
                           ((eq kind 'float) (ir/float-ty-p at))
                           ((eq kind 'int) (ir/int-ty-p at))
                           ((eq kind 'num) (numeric-ty-p at))
@@ -977,9 +979,9 @@
             ((eq hd 'bit-not) (lower-unop ctx env nid 'bit-not 'int args exp-ty))
             ((eq hd 'not) (lower-unop ctx env nid 'not 'bool args exp-ty))
             ((eq hd 'sqrt) (lower-unop ctx env nid 'sqrt 'float args exp-ty))
-            ((eq hd 'rsqrt-approx) (lower-unop ctx env nid 'rsqrt-approx 'float args exp-ty))
-            ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'float args exp-ty))
-            ((eq hd 'log2-approx) (lower-unop ctx env nid 'log2-approx 'float args exp-ty))
+            ((eq hd 'rsqrt-approx) (lower-unop ctx env nid 'rsqrt-approx 'f32 args exp-ty))
+            ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'f32 args exp-ty))
+            ((eq hd 'log2-approx) (lower-unop ctx env nid 'log2-approx 'f32 args exp-ty))
             ((eq hd 'f32-to-bf16-u32) (lower-cvt-unop ctx env nid 'f32-to-bf16-u32 'f32 'u32 args))
             ((eq hd 'bf16-u32-to-f32) (lower-cvt-unop ctx env nid 'bf16-u32-to-f32 'u32 'f32 args))
             ((eq hd 'f32-to-f16-u32) (lower-cvt-unop ctx env nid 'f32-to-f16-u32 'f32 'u32 args))

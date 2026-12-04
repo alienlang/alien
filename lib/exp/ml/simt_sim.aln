@@ -15,6 +15,7 @@
           buf-i32-make buf-i32-to-list buf-i32-ref
           buf-i64-make buf-i64-to-list buf-i64-ref
           sim-arg-scalar sim-arg-slice
+          sim-f64-fma
           sim-launch)
 
   ;; ---------------------------------------------------------------------------
@@ -800,7 +801,7 @@
                              (vc (car (cdr rc)))
                              (v (if (eq ty 'f32)
                                   (bc/f32-fma va vb vc)
-                                  (f64+ (f64* va vb) vc))))
+                                  (sim-f64-fma va vb vc))))
                         (cons 'ok (cons v (cdr (cdr rc))))))))))))
         ((eq tag 'e-cast)
           (let ((ra (eval-expr-lane ctx st tid (nth 3 e))))
@@ -890,6 +891,100 @@
          (map-cast-lanes dst-ty src-ty mask va (fx+ tid 1) bdim
                          (pvec-push acc (car r)) (or fault (cdr r)))))))
 
+  ;; ---------------------------------------------------------------------------
+  ;; Exact single-rounded binary64 fused multiply-add (PTX fma.rn.f64 / C fma)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns 2^k (k >= 0) as an exact integer by binary exponentiation.
+  (def- big-pow2-loop ((k i64) (base any) (acc any)) -> any
+    (cond
+      ((fx= k 0) acc)
+      ((fx= (fxand k 1) 1) (big-pow2-loop (fxshr k 1) (* base base) (* acc base)))
+      (t (big-pow2-loop (fxshr k 1) (* base base) acc))))
+
+  ;; Returns 2^k (k >= 0) as an exact integer.
+  (def- big-pow2 ((k i64)) -> any
+    (big-pow2-loop k 2 1))
+
+  ;; Returns the bit length of a non-negative exact integer n plus acc (0 for n = 0).
+  (def- big-bitlen ((n any) (acc i64)) -> i64
+    (cond
+      ((>= n 4294967296) (big-bitlen (/ n 4294967296) (fx+ acc 32)))
+      ((> n 0) (big-bitlen (/ n 2) (fx+ acc 1)))
+      (t acc)))
+
+  ;; Splits finite non-zero f64 x into (list sign mant exp) with |x| = mant * 2^exp exactly.
+  (def- f64-split ((x f64)) -> (list any)
+    (let* ((bits (bc/f64-to-bits x))
+           (lo (car bits))
+           (hi (cdr bits))
+           (ef (fxand (fxshr hi 20) 2047))
+           (m52 (fx+ (fx* (fxand hi 1048575) 4294967296) lo)))
+      (if (fx= ef 0)
+        (list (fxshr hi 31) m52 -1074)
+        (list (fxshr hi 31) (fx+ m52 4503599627370496) (fx- ef 1075)))))
+
+  ;; Encodes sign and an RNE-rounded significand q (<= 2^53) at unbiased exponent ex as f64 bits;
+  ;; ex below -1022 means q is already the subnormal significand (scaled by 2^-1074).
+  (def- f64-encode ((sign i64) (q any) (ex i64)) -> f64
+    (cond
+      ((and (fx>= ex -1022) (= q 9007199254740992)) (f64-encode sign 4503599627370496 (fx+ ex 1)))
+      ((fx> ex 1023) (if (fx= sign 1) (num/f64-ninf) (num/f64-inf)))
+      ((fx>= ex -1022)
+       (let ((m (- q 4503599627370496)))
+         (bc/bits-to-f64 (cons (mod m 4294967296)
+                               (fxor (fxshl sign 31) (fxor (fxshl (fx+ ex 1023) 20) (/ m 4294967296)))))))
+      (t (bc/bits-to-f64 (cons (mod q 4294967296) (fxor (fxshl sign 31) (/ q 4294967296)))))))
+
+  ;; Rounds the exact non-zero value (-1)^sign * n * 2^e (n > 0) to the nearest f64, ties to even.
+  (def- f64-round-exact ((sign i64) (n any) (e i64)) -> f64
+    (let* ((nb (big-bitlen n 0))
+           (ex (fx+ (fx- nb 1) e))
+           (keep (if (fx>= ex -1022) 53 (fx+ ex 1075)))
+           (shift (fx- nb keep)))
+      (cond
+        ((fx> ex 1023) (if (fx= sign 1) (num/f64-ninf) (num/f64-inf)))
+        ((fx<= shift 0) (f64-encode sign (* n (big-pow2 (fx- 0 shift))) ex))
+        (t
+         (let* ((p2 (big-pow2 shift))
+                (q0 (/ n p2))
+                (rem (- n (* q0 p2)))
+                (half (/ p2 2))
+                (q (if (or (> rem half) (and (= rem half) (= (mod q0 2) 1))) (+ q0 1) q0)))
+           (f64-encode sign q ex))))))
+
+  ;; Computes the single-rounded IEEE-754 binary64 fma(a, b, c), matching PTX fma.rn.f64 and C fma:
+  ;; exact BigInt product-sum with one ties-to-even rounding, IEEE NaN/Inf and signed-zero rules.
+  (def sim-f64-fma ((a f64) (b f64) (c f64)) -> f64
+    (cond
+      ((or (num/f64-nan-p a) (num/f64-nan-p b) (num/f64-nan-p c)) (num/f64-nan))
+      ((or (num/f64-inf-p a) (num/f64-inf-p b))
+       (let ((p (f64* a b)))
+         (cond
+           ((num/f64-nan-p p) (num/f64-nan))
+           ((and (num/f64-inf-p c) (not (f64= p c))) (num/f64-nan))
+           (t p))))
+      ((num/f64-inf-p c) c)
+      ((or (f64= a 0.0) (f64= b 0.0)) (f64+ (f64* a b) c))
+      (t
+       (let* ((sa (f64-split a))
+              (sb (f64-split b))
+              (sp (fxxor (car sa) (car sb)))
+              (mp (* (cadr sa) (cadr sb)))
+              (ep (fx+ (nth 2 sa) (nth 2 sb))))
+         (if (f64= c 0.0)
+           (f64-round-exact sp mp ep)
+           (let* ((sc (f64-split c))
+                  (ec (nth 2 sc))
+                  (e (if (fx< ep ec) ep ec))
+                  (tp (* mp (big-pow2 (fx- ep e))))
+                  (tc (* (cadr sc) (big-pow2 (fx- ec e))))
+                  (tot (+ (if (fx= sp 1) (- 0 tp) tp) (if (fx= (car sc) 1) (- 0 tc) tc))))
+             (cond
+               ((= tot 0) 0.0)
+               ((< tot 0) (f64-round-exact 1 (- 0 tot) e))
+               (t (f64-round-exact 0 tot e)))))))))
+
   ;; Applies FMA across three pvecs of lane values.
   (def- map-fma-lanes ((ty sym) (mask any) (va any) (vb any) (vc any) (tid i64) (bdim i64) (acc any)) -> any
     (cond
@@ -900,7 +995,7 @@
        (let* ((a (pvec-ref va tid))
               (b (pvec-ref vb tid))
               (c (pvec-ref vc tid))
-              (v (if (eq ty 'f32) (bc/f32-fma a b c) (f64+ (f64* a b) c))))
+              (v (if (eq ty 'f32) (bc/f32-fma a b c) (sim-f64-fma a b c))))
          (map-fma-lanes ty mask va vb vc (fx+ tid 1) bdim (pvec-push acc v))))))
 
   ;; Applies select across three pvecs of lane values.
@@ -1615,6 +1710,45 @@
                                                 (put oids pname oid)
                                                 seen2 nid2))))))))))))))))
 
+  ;; Returns t iff (ro . mut) is explicitly declared in the kernel's :alias list.
+  (def- alias-pair-declared-p ((aliases (list (pair str str))) (ro str) (mut str)) -> bool
+    (cond
+      ((null aliases) nil)
+      ((and (equal (car (car aliases)) ro) (equal (cdr (car aliases)) mut)) t)
+      (t (alias-pair-declared-p (cdr aliases) ro mut))))
+
+  ;; Verifies slice parameter p1 shares a buffer with no later slice parameter in rest unless both are
+  ;; read-only or the (ro . mut) pair is :alias-declared; the verifier assumes undeclared slices are disjoint.
+  (def- check-alias-against ((p1 ir/GirParam) (rest (list ir/GirParam)) (pbid any) (aliases (list (pair str str)))) -> (pair sym any)
+    (if (null rest)
+      (cons 'ok nil)
+      (let* ((p2 (car rest))
+             (k1 (ir/girparam-kind p1))
+             (k2 (ir/girparam-kind p2)))
+        (if (or (eq k1 'scalar) (eq k2 'scalar))
+          (check-alias-against p1 (cdr rest) pbid aliases)
+          (let* ((n1 (ir/girparam-name p1))
+                 (n2 (ir/girparam-name p2)))
+            (cond
+              ((or (not (fx= (get pbid n1) (get pbid n2)))
+                   (and (not (eq k1 'slice-mut)) (not (eq k2 'slice-mut))))
+               (check-alias-against p1 (cdr rest) pbid aliases))
+              ((or (and (eq k1 'slice-ro) (eq k2 'slice-mut) (alias-pair-declared-p aliases n1 n2))
+                   (and (eq k2 'slice-ro) (eq k1 'slice-mut) (alias-pair-declared-p aliases n2 n1)))
+               (check-alias-against p1 (cdr rest) pbid aliases))
+              (t
+               (cons 'err (cat "sim-launch: aliasing violation between " n1 " and " n2
+                               " (declare (ro mut) in :alias or pass disjoint buffers)")))))))))
+
+  ;; Enforces non-overlap of slice arguments unless declared in :alias.
+  (def- check-sim-aliases ((ps (list ir/GirParam)) (pbid any) (aliases (list (pair str str)))) -> (pair sym any)
+    (if (null ps)
+      (cons 'ok nil)
+      (let ((r (check-alias-against (car ps) (cdr ps) pbid aliases)))
+        (if (eq (car r) 'err)
+          r
+          (check-sim-aliases (cdr ps) pbid aliases)))))
+
   ;; Builds the output (map str SimBuf) for all slice parameters of kernel k.
   (def- build-out-bufs ((ps (list ir/GirParam)) (pbid any) (oids any) (gbufs any) (acc any)) -> any
     (if (null ps)
@@ -1690,12 +1824,15 @@
                          (bty (nth 2 (cdr rb)))
                          (gbufs (nth 3 (cdr rb)))
                          (oids (nth 4 (cdr rb)))
-                         (ctx (make-simctx bx by bz bdim gx gy gz step-budget pbid bty))
-                         (rg (run-grid-loop ctx k senv gbufs (map) 0 0 0 0 0)))
-                    (if (eq (car rg) 'err)
-                      rg
-                      (let* ((eflag (nth 0 (cdr rg)))
-                             (gbufs-end (nth 1 (cdr rg)))
-                             (out-map (build-out-bufs (ir/girkernel-params k)
-                                                      pbid oids gbufs-end (map))))
-                        (cons 'ok (list eflag out-map))))))))))))))
+                         (ral (check-sim-aliases (ir/girkernel-params k) pbid (ir/girkernel-aliases k))))
+                    (if (eq (car ral) 'err)
+                      ral
+                      (let* ((ctx (make-simctx bx by bz bdim gx gy gz step-budget pbid bty))
+                             (rg (run-grid-loop ctx k senv gbufs (map) 0 0 0 0 0)))
+                        (if (eq (car rg) 'err)
+                          rg
+                          (let* ((eflag (nth 0 (cdr rg)))
+                                 (gbufs-end (nth 1 (cdr rg)))
+                                 (out-map (build-out-bufs (ir/girkernel-params k)
+                                                          pbid oids gbufs-end (map))))
+                            (cons 'ok (list eflag out-map))))))))))))))))

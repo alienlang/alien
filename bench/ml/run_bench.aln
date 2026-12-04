@@ -39,13 +39,13 @@
 ;; Locates the repository root containing bench/ml/bench_ml.aln.
 (def- resolve-repo-dir ((argv0 str)) -> (? str) (!io !fs-ro !exec)
   (let* ((marker "bench/ml/bench_ml.aln")
-         (wd (sh/cwd))
-         (r1 (if (null wd) nil (find-repo-up wd marker))))
-    (if (not (null r1))
-      r1
-      (let ((r2 (find-repo-from-file (env-nonempty-nil "ALIEN_SCRIPT_PATH") marker)))
-        (if (not (null r2))
-          r2
+         (source-root (find-repo-from-file (env-nonempty-nil "ALIEN_SCRIPT_PATH") marker)))
+    (if (not (null source-root))
+      source-root
+      (let* ((wd (sh/cwd))
+             (cwd-root (if (null wd) nil (find-repo-up wd marker))))
+        (if (not (null cwd-root))
+          cwd-root
           (let ((r3 (find-repo-from-file argv0 marker)))
             (if (not (null r3))
               r3
@@ -145,17 +145,27 @@
     "N/A"
     (cat (fmt-f64-2 (f64/ b 1048576.0)) " MB")))
 
-;; Reads a JSON file from path and decodes it via exp.sjson, returning (ok . map) or (err . msg).
-(def- read-json-map ((path str)) -> (pair sym any) (!fs-ro !try)
+;; Reads a fresh child report, refusing incomplete summaries instead of fabricating zero measurements.
+(def- read-json-map ((path str) (iters i64) (warmup i64)) -> (pair sym any) (!fs-ro !try)
   (let ((raw (sh/read-file-or path nil)))
     (if (null raw)
-      (cons 'err (cat "failed to read JSON file: " path))
-      (let ((dec (j/decode raw)))
+      (cons 'err (cat "benchmark did not write JSON: " path))
+      (let* ((dec (j/decode raw))
+             (data (cdr dec))
+             (backend (j/jget-str data "backend" "")))
         (cond
           ((not (eq (car dec) 'ok)) dec)
-          ((not (mapp (cdr dec)))
-           (cons 'err (cat "expected JSON object in " path)))
+          ((not (and (or (equal backend "cpu") (equal backend "cuda"))
+                     (equal (j/jget-int data "iters" nil) iters)
+                     (equal (j/jget-int data "warmup" nil) warmup)
+                     (j/jget-map data "workloads" nil)))
+           (cons 'err (cat "invalid benchmark report: " path)))
           (t dec))))))
+
+;; Publishes validated fresh JSON without changing an existing result when the child fails.
+(def- publish-report ((staged str) (destination str)) -> bool (!fs !fs-ro !try)
+  (let ((raw (sh/read-file-or staged nil)))
+    (and (not (null raw)) (sh/write-atomic destination raw 420))))
 
 ;; Prints a child process's non-empty stdout and stderr without duplicating trailing newlines.
 (def- print-child-output ((out str) (err-out str)) -> bool !io
@@ -335,11 +345,11 @@
 (def- bench-cli-specs () -> (list any)
   (list
     (list "backend" 'str nil "cpu" "Execution backend: cpu|cuda|auto")
-    (list "device" 'int nil 0 "CUDA device ordinal (>= 0)")
+    (list "device" 'int nil nil "Optional CUDA ordinal (setting one requires CUDA with --backend auto)")
     (list "iters" 'pos-int nil 5 "Timed iterations per workload")
     (list "warmup" 'int nil 2 "Warmup iterations per workload (>= 0)")
     (list "threads" 'pos-int nil nil "Optional CPU thread count (sets ALIEN_ML_THREADS and OMP/MKL_NUM_THREADS)")
-    (list "out-dir" 'str nil "/tmp/alien_ml_bench" "Directory for compiled binary and JSON artifacts")
+    (list "out-dir" 'str nil nil "Artifact directory (default: a fresh directory under TMPDIR)")
     (list "skip-pytorch" 'flag nil nil "Run Alien-ML benchmark only and skip PyTorch comparison")
     (list "bin" 'str nil "" "Optional explicit output path for compiled bench_ml binary")
     (list "alien-json" 'str nil "" "Optional explicit output path for Alien-ML JSON results")
@@ -350,130 +360,196 @@
 (def- valid-backend-p ((b str)) -> bool
   (or (equal b "cpu") (equal b "cuda") (equal b "auto")))
 
-;; Runs Steps 1..4 of the Alien-ML vs PyTorch benchmark suite and returns process exit status.
-(def- run-bench-pipeline ((repo-dir str) (alien-bin str)
-                          (backend str) (device i64) (iters i64) (warmup i64)
+;; Runs the optional PyTorch baseline on the same resolved backend as Alien-ML.
+(def- run-pytorch ((repo-dir str) (backend str) (device i64) (iters i64) (warmup i64)
+                   (threads (? i64)) (json-path str) (skip-pytorch bool)) -> (pair sym i64) (!io !fs-ro !exec)
+  (print "")
+  (print (cat "==> Step 3: Run PyTorch benchmark (backend=" backend ", device=" (str device)
+              ", iters=" (str iters) ", warmup=" (str warmup)
+              (if (null threads) "" (cat ", threads=" (str threads))) ")"))
+  (if skip-pytorch
+    (progn
+      (print "[SKIP] bench_pytorch.py: skipped via --skip-pytorch")
+      (cons 'skip 0))
+    (let ((py (resolve-python3)))
+      (if (null py)
+        (progn
+          (print "[SKIP] bench_pytorch.py: python3 not found")
+          (cons 'skip 0))
+        (let* ((py-bin (sh/abs-path py))
+               (probe (sh/exec-cmd (list py-bin "-c" "import torch") "")))
+          (if (not (fx= (at probe 0) 0))
+            (progn
+              (print "[SKIP] bench_pytorch.py: python3 torch package not found")
+              (cons 'skip 0))
+            (let* ((pt-env (if (null threads) nil
+                             (list (cons "OMP_NUM_THREADS" (str threads))
+                                   (cons "MKL_NUM_THREADS" (str threads)))))
+                   (res (sh/exec-in-dir repo-dir pt-env
+                          (list py-bin "bench/ml/bench_pytorch.py" "--backend" backend
+                                "--device" (str device) "--iters" (str iters)
+                                "--warmup" (str warmup) "--json" json-path) ""))
+                   (rc (at res 0)))
+              (print-child-output (at res 1) (at res 2))
+              (if (fx= rc 0) (cons 'ok 0) (cons 'err rc)))))))))
+
+;; Returns true only when every requested benchmark measurement is present and numeric.
+(def- has-metrics ((m any) (keys (list str))) -> bool
+  (or (null keys)
+      (and (not (null (j/jget-f64 m (car keys) nil))) (has-metrics m (cdr keys)))))
+
+;; Prevents missing Alien measurements from being printed as fabricated zeroes.
+(def- alien-report-complete-p ((data (map str any))) -> bool
+  (let ((w (j/jget-map data "workloads" nil)))
+    (and (has-metrics (j/jget-map w "gemm_f32_256" nil)
+                      '("median_ms" "gflops" "batch_median_ms" "batch_gflops"))
+         (has-metrics (j/jget-map w "minigpt_step_small" nil) '("median_ms" "tok_per_sec"))
+         (has-metrics (j/jget-map w "fused_rmsnorm_gelu_block" nil)
+                      '("eager_median_ms" "fused_median_ms" "speedup" "unfused_ops" "fused_launches" "compile_ms"))
+         (has-metrics (j/jget-map w "gpt2_kv_decode" nil)
+                      '("kv_ms_per_tok" "kv_tok_per_sec" "recompute_ms_per_tok" "recompute_tok_per_sec"))
+         (has-metrics (j/jget-map w "cold_compile_plan" nil)
+                      '("first_cold_ms" "median_ms" "unfused_ops" "fused_launches")))))
+
+;; Validates both child reports before publishing files or printing measured comparisons.
+(def- finish-bench ((repo-dir str) (backend str) (device i64) (iters i64) (warmup i64)
+                    (threads (? i64)) (skip-pytorch bool) (staged-alien str) (staged-pt str)
+                    (alien-json str) (pytorch-json str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((al (read-json-map staged-alien iters warmup))
+         (actual-backend (j/jget-str (cdr al) "backend" "")))
+    (cond
+      ((not (eq (car al) 'ok))
+       (print-err (cat "Error: Alien-ML: " (str (cdr al))))
+       1)
+      ((not (alien-report-complete-p (cdr al)))
+       (print-err "Error: incomplete Alien-ML workload measurements")
+       1)
+      ((not (or (equal backend "auto") (equal backend actual-backend)))
+       (print-err "Error: Alien-ML backend does not match the requested backend")
+       1)
+      (t
+       (let* ((status (run-pytorch repo-dir actual-backend device iters warmup threads staged-pt skip-pytorch))
+              (pt (if (eq (car status) 'ok) (read-json-map staged-pt iters warmup) (cons 'ok nil))))
+         (cond
+           ((eq (car status) 'err)
+            (print-err (cat "Error: PyTorch benchmark failed (rc=" (str (cdr status)) ")"))
+            (cdr status))
+           ((not (eq (car pt) 'ok))
+            (print-err (cat "Error: PyTorch: " (str (cdr pt))))
+            1)
+           ((and (cdr pt) (not (equal actual-backend (j/jget-str (cdr pt) "backend" ""))))
+            (print-err "Error: Alien-ML and PyTorch ran on different backends")
+            1)
+           ((not (publish-report staged-alien alien-json))
+            (print-err (cat "Error: could not publish benchmark report: " alien-json))
+            1)
+           ((and (cdr pt) (not (publish-report staged-pt pytorch-json)))
+            (print-err (cat "Error: could not publish benchmark report: " pytorch-json))
+            1)
+           (t
+            (print "")
+            (print "==> Step 4: Side-by-Side Markdown Comparison")
+            (print "")
+            (print-comparison-markdown (cdr al) (cdr pt) alien-json pytorch-json threads)
+            0)))))))
+
+;; Builds or reuses the benchmark, then stages child output in per-invocation scratch.
+(def- run-bench-pipeline ((repo-dir str) (alien-bin (? str))
+                          (backend str) (device (? i64)) (iters i64) (warmup i64)
                           (threads (? i64)) (out-dir str) (skip-pytorch bool)
                           (skip-build bool) (bench-bin str)
                           (alien-json str) (pytorch-json str)) -> i64 (!io !fs !fs-ro !exec !try)
-  (if (not (sh/mkdir-p out-dir))
-    (progn
-      (print-err (cat "Error: failed to create output directory: " out-dir))
-      1)
-    (let* ((_s1 (print "==> Step 1: Build bench/ml/bench_ml.aln (-O2)"))
-           (build-rc
-             (if skip-build
-               (if (and (sh/file-p bench-bin) (sh/exec-p bench-bin))
-                 (progn
-                   (print (cat "    Reusing existing binary: " bench-bin))
-                   0)
-                 (progn
-                   (print-err (cat "Error: --skip-build specified, but binary not found or not executable: " bench-bin))
-                   1))
-               (let ((res (sh/exec-in-dir repo-dir nil
-                            (list alien-bin "--file" "bench/ml/bench_ml.aln"
-                                  "-O2" "--lib-dir" "lib" "--bin" bench-bin)
-                            "")))
+  (cond
+    ((or (equal bench-bin alien-json)
+         (and (not skip-pytorch) (or (equal bench-bin pytorch-json) (equal alien-json pytorch-json))))
+     (print-err "Error: benchmark binary and JSON paths must be distinct")
+     2)
+    ((and skip-build (not (and (sh/file-p bench-bin) (sh/exec-p bench-bin))))
+     (print-err (cat "Error: --skip-build requires an existing executable: " bench-bin))
+     1)
+    ((and (not skip-build) (null alien-bin))
+     (print-err "Error: ./build/alien not found or not executable. Build the compiler first.")
+     1)
+    ((not (sh/mkdir-p out-dir))
+     (print-err (cat "Error: failed to create output directory: " out-dir))
+     1)
+    (t
+     (print "==> Step 1: Build bench/ml/bench_ml.aln (-O2)")
+     (let ((build-rc (if skip-build
+                       (progn (print (cat "    Reusing existing binary: " bench-bin)) 0)
+                       (let ((res (sh/exec-in-dir repo-dir nil
+                                    (list alien-bin "--file" "bench/ml/bench_ml.aln"
+                                          "-O2" "--lib-dir" "lib" "--bin" bench-bin) "")))
+                         (print-child-output (at res 1) (at res 2))
+                         (at res 0)))))
+       (if (not (fx= build-rc 0))
+         (progn
+           (print-err (cat "Error: failed to build bench/ml/bench_ml.aln (rc=" (str build-rc) ")"))
+           build-rc)
+         (sh/with-temp-dir "alien-ml-bench-json"
+           (lambda ((dir str)) -> i64
+             (let* ((scratch (sh/abs-path dir))
+                    (staged-alien (sh/path-join scratch "alien.json"))
+                    (staged-pt (sh/path-join scratch "pytorch.json"))
+                    ;; An explicit ordinal forces CUDA in the runtime, even with backend=auto.
+                    (device-args (if (null device) nil (list "--device" (str device))))
+                    (alien-env (append (if (null device) (list (cons "ALIEN_ML_DEVICE_ID" nil)) nil)
+                                       (if (null threads) nil (list (cons "ALIEN_ML_THREADS" (str threads)))))))
+               (print "")
+               (print (cat "==> Step 2: Run Alien-ML benchmark (backend=" backend
+                           (if (null device) "" (cat ", device=" (str device)))
+                           ", iters=" (str iters) ", warmup=" (str warmup)
+                           (if (null threads) "" (cat ", threads=" (str threads))) ")"))
+               (let* ((args (append (list bench-bin "--call" "main" "--" "--backend" backend)
+                                    (append device-args (list "--iters" (str iters) "--warmup" (str warmup)
+                                                              "--json" staged-alien))))
+                      (res (sh/exec-in-dir repo-dir alien-env args ""))
+                      (rc (at res 0)))
                  (print-child-output (at res 1) (at res 2))
-                 (at res 0)))))
-      (if (not (fx= build-rc 0))
-        (progn
-          (print-err (cat "Error: failed to build bench/ml/bench_ml.aln (rc=" (str build-rc) ")"))
-          build-rc)
-        (let* ((thread-note (if (null threads) "" (cat ", threads=" (str threads))))
-               (_s2 (progn
-                      (print "")
-                      (print (cat "==> Step 2: Run Alien-ML benchmark (backend=" backend
-                                  ", device=" (str device)
-                                  ", iters=" (str iters)
-                                  ", warmup=" (str warmup)
-                                  thread-note ")"))))
-               (alien-env (if (null threads)
-                            nil
-                            (list (cons "ALIEN_ML_THREADS" (str threads)))))
-               (al-res (sh/exec-in-dir repo-dir alien-env
-                         (list bench-bin "--call" "main" "--"
-                               "--backend" backend
-                               "--device" (str device)
-                               "--iters" (str iters)
-                               "--warmup" (str warmup)
-                               "--json" alien-json)
-                         ""))
-               (_p2 (print-child-output (at al-res 1) (at al-res 2)))
-               (al-rc (at al-res 0)))
-          (if (not (fx= al-rc 0))
-            (progn
-              (print-err (cat "Error: Alien-ML benchmark failed (rc=" (str al-rc) ")"))
-              al-rc)
-            (let* ((_s3 (progn
-                          (print "")
-                          (print (cat "==> Step 3: Run PyTorch benchmark (backend=" backend
-                                      ", device=" (str device)
-                                      ", iters=" (str iters)
-                                      ", warmup=" (str warmup)
-                                      thread-note ")"))))
-                   (pt-status
-                     (cond
-                       (skip-pytorch
-                        (progn
-                          (print "[SKIP] bench_pytorch.py: skipped via --skip-pytorch")
-                          (cons 'skip 0)))
-                       (t
-                        (let ((py-bin (resolve-python3)))
-                          (if (null py-bin)
-                            (progn
-                              (print "[SKIP] bench_pytorch.py: python3 not found")
-                              (cons 'skip 0))
-                            (let ((probe (sh/exec-cmd (list py-bin "-c" "import torch") "")))
-                              (if (not (fx= (at probe 0) 0))
-                                (progn
-                                  (print "[SKIP] bench_pytorch.py: python3 torch package not found")
-                                  (cons 'skip 0))
-                                (let* ((pt-env (if (null threads)
-                                                 nil
-                                                 (list (cons "OMP_NUM_THREADS" (str threads))
-                                                       (cons "MKL_NUM_THREADS" (str threads)))))
-                                       (pt-res (sh/exec-in-dir repo-dir pt-env
-                                                 (list py-bin "bench/ml/bench_pytorch.py"
-                                                       "--backend" backend
-                                                       "--device" (str device)
-                                                       "--iters" (str iters)
-                                                       "--warmup" (str warmup)
-                                                       "--json" pytorch-json)
-                                                 "")))
-                                  (print-child-output (at pt-res 1) (at pt-res 2))
-                                  (if (fx= (at pt-res 0) 0)
-                                    (cons 'ok 0)
-                                    (cons 'err (at pt-res 0))))))))))))
-              (if (eq (car pt-status) 'err)
-                (progn
-                  (print-err (cat "Error: PyTorch benchmark failed (rc=" (str (cdr pt-status)) ")"))
-                  (cdr pt-status))
-                (let* ((_s4 (progn
-                              (print "")
-                              (print "==> Step 4: Side-by-Side Markdown Comparison")
-                              (print "")))
-                       (al-json-res (read-json-map alien-json)))
-                  (if (not (eq (car al-json-res) 'ok))
-                    (progn
-                      (print-err (cat "Error: " (str (cdr al-json-res))))
-                      1)
-                    (let ((pt-json-res (if (eq (car pt-status) 'ok)
-                                         (read-json-map pytorch-json)
-                                         (cons 'ok nil))))
-                      (if (not (eq (car pt-json-res) 'ok))
-                        (progn
-                          (print-err (cat "Error: " (str (cdr pt-json-res))))
-                          1)
-                        (progn
-                          (print-comparison-markdown (cdr al-json-res) (cdr pt-json-res)
-                                                     alien-json pytorch-json threads)
-                          0)))))))))))))
+                 (if (not (fx= rc 0))
+                   (progn
+                     (print-err (cat "Error: Alien-ML benchmark failed (rc=" (str rc) ")"))
+                     rc)
+                   (finish-bench repo-dir backend (if (null device) 0 device) iters warmup threads skip-pytorch
+                                 staged-alien staged-pt alien-json pytorch-json)))))))))))
 
 ;; Resolve a CLI path relative to the caller's working directory to an absolute path.
 (def- normalize-cli-path ((p str)) -> str !fs-ro
   (let ((ap (sh/abs-path p)))
     (if (null ap) p ap)))
+
+;; Runs the CLI request, keeping successful artifacts but cleaning any failed implicit output directory.
+(def- run-with-output-paths ((repo-dir str) (opts (map str any))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((backend (get opts "backend"))
+         (requested-dir (get opts "out-dir"))
+         (implicit-dir (null requested-dir))
+         (out-dir (if implicit-dir (sh/mktemp-dir "alien-ml-bench") requested-dir)))
+    (if (null out-dir)
+      (progn (print-err "Error: could not create a temporary benchmark directory") 1)
+      (let* ((out-dir-abs (normalize-cli-path out-dir))
+             (bin-opt (get opts "bin"))
+             (al-json-opt (get opts "alien-json"))
+             (pt-json-opt (get opts "pytorch-json"))
+             (bench-bin (normalize-cli-path (if (fx> (len bin-opt) 0) bin-opt
+                                              (sh/path-join out-dir-abs "bench_ml_bin"))))
+             (alien-json (normalize-cli-path (if (fx> (len al-json-opt) 0) al-json-opt
+                                               (sh/path-join out-dir-abs (cat "alien_ml_" backend ".json")))))
+             (pytorch-json (normalize-cli-path (if (fx> (len pt-json-opt) 0) pt-json-opt
+                                                 (sh/path-join out-dir-abs (cat "pytorch_ml_" backend ".json")))))
+             (skip-build (not (null (get opts "skip-build"))))
+             (res (xa-try
+                    (lambda ()
+                      (run-bench-pipeline repo-dir (if skip-build nil (resolve-alien-bin repo-dir))
+                                          backend (get opts "device") (get opts "iters") (get opts "warmup")
+                                          (get opts "threads") out-dir-abs (not (null (get opts "skip-pytorch")))
+                                          skip-build bench-bin alien-json pytorch-json))))
+             (rc (if (eq (at res 0) 'ok)
+                   (at res 1)
+                   (progn (print-err (cat "Error: " (str (at res 1)))) 1))))
+        (if (and implicit-dir (not (fx= rc 0)) (not (sh/rm-rf out-dir-abs)))
+          (print-err (cat "Error: failed to remove temporary benchmark directory: " out-dir-abs))
+          nil)
+        rc))))
 
 ;; CLI entry point for the pure Alien ML benchmark runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -504,58 +580,28 @@
        (let* ((opts (cdr pr))
               (backend (get opts "backend"))
               (device (get opts "device"))
-              (iters (get opts "iters"))
               (warmup (get opts "warmup"))
-              (threads (get opts "threads"))
-              (out-dir (get opts "out-dir"))
-              (skip-pytorch (not (null (get opts "skip-pytorch"))))
-              (skip-build (not (null (get opts "skip-build"))))
-              (bin-opt (get opts "bin"))
-              (al-json-opt (get opts "alien-json"))
-              (pt-json-opt (get opts "pytorch-json")))
+              (out-dir (get opts "out-dir")))
          (cond
            ((not (valid-backend-p backend))
-            (progn
-              (print-err (cat "Error: --backend must be one of cpu, cuda, auto (got: " backend ")"))
-              2))
-           ((fx< device 0)
-            (progn
-              (print-err (cat "Error: --device must be >= 0 (got: " (str device) ")"))
-              2))
+            (print-err (cat "Error: --backend must be one of cpu, cuda, auto (got: " backend ")"))
+            2)
+           ((and (not (null device)) (fx< device 0))
+            (print-err (cat "Error: --device must be >= 0 (got: " (str device) ")"))
+            2)
+           ((and (not (null device)) (fx> device 2147483647))
+            (print-err "Error: --device must be <= 2147483647")
+            2)
            ((fx< warmup 0)
-            (progn
-              (print-err (cat "Error: --warmup must be >= 0 (got: " (str warmup) ")"))
-              2))
-           ((fx= (len out-dir) 0)
-            (progn
-              (print-err "Error: --out-dir must be non-empty")
-              2))
+            (print-err (cat "Error: --warmup must be >= 0 (got: " (str warmup) ")"))
+            2)
+           ((and (not (null out-dir)) (fx= (len out-dir) 0))
+            (print-err "Error: --out-dir must be non-empty")
+            2)
            (t
             (let ((repo-dir (resolve-repo-dir argv0)))
               (if (null repo-dir)
                 (progn
                   (print-err "Error: could not locate repository root (missing bench/ml/bench_ml.aln)")
                   1)
-                (let ((alien-bin (resolve-alien-bin repo-dir)))
-                  (if (and (not skip-build)
-                           (or (null alien-bin) (not (and (sh/file-p alien-bin) (sh/exec-p alien-bin)))))
-                    (progn
-                      (print-err "Error: ./build/alien not found or not executable. Build the compiler first.")
-                      1)
-                    (let* ((alien-bin-str (if (null alien-bin) "" alien-bin))
-                           (out-dir-abs (normalize-cli-path out-dir))
-                           (bench-bin (normalize-cli-path
-                                        (if (fx> (len bin-opt) 0)
-                                          bin-opt
-                                          (sh/path-join out-dir-abs "bench_ml_bin"))))
-                           (alien-json (normalize-cli-path
-                                         (if (fx> (len al-json-opt) 0)
-                                           al-json-opt
-                                           (sh/path-join out-dir-abs (cat "alien_ml_" backend ".json")))))
-                           (pytorch-json (normalize-cli-path
-                                           (if (fx> (len pt-json-opt) 0)
-                                             pt-json-opt
-                                             (sh/path-join out-dir-abs (cat "pytorch_ml_" backend ".json"))))))
-                      (run-bench-pipeline repo-dir alien-bin-str backend device iters warmup threads
-                                          out-dir-abs skip-pytorch skip-build bench-bin
-                                          alien-json pytorch-json)))))))))))))
+                (run-with-output-paths repo-dir opts))))))))))

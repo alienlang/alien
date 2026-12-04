@@ -444,15 +444,17 @@
                (e (t-exp (t-sub x m))))
           (t-div e (t-sum e axis t))))))
 
-  ;; Numerically stable log-softmax along axis, preserving an empty input's shape.
+  ;; Widens half-precision normalization and casts back once, preserving an empty input's shape.
   (def t-log-softmax ((x ten/Tensor) (axis i64)) -> ten/Tensor
     (progn
       (check-softmax "t-log-softmax" x axis)
       (if (fx= (ten/tensor-numel x) 0)
         x
-        (let* ((m (t-reduce-max x axis t))
-               (xm (t-sub x m)))
-          (t-sub xm (t-log (t-sum (t-exp xm) axis t)))))))
+        (let* ((dt (ten/tensor-dtype x))
+               (a (if (or (eq dt 'f16) (eq dt 'bf16)) (t-cast x 'f32) x))
+               (m (t-reduce-max a axis t))
+               (xm (t-sub a m)))
+          (t-cast (t-sub xm (t-log (t-sum (t-exp xm) axis t))) dt)))))
 
   ;; Computes half-precision normalization statistics in f64 to retain epsilon and avoid squaring overflow.
   (def- norm-accum-dtype ((dt sym)) -> sym
@@ -541,6 +543,8 @@
          (error "t-rope: input must have rank 4 (B, H, S, D)"))
         ((not (float-dtype-p dt))
          (error "t-rope: requires floating-point tensor"))
+        ((or (not (num/f64-finite-p base)) (not (f64> base 0.0)))
+         (error "t-rope: base must be finite and positive"))
         ((fx< pos-offset 0)
          (error "t-rope-offset: pos-offset must be non-negative"))
         (t
@@ -549,23 +553,28 @@
            (if (or (fx<= d 0) (not (fx= (fxmod d 2) 0)))
              (error "t-rope: head dimension D must be positive and even")
              (let* ((half (fx/ d 2))
-                    (x1 (ten/t-slice x -1 0 half))
-                    (x2 (ten/t-slice x -1 half d))
-                    (idx (ten/tensor-arange half dt))
-                    (exp-arg (t-div (t-mul idx (ten/tensor-full '() dt -2.0))
-                                    (ten/tensor-full '() dt (f64 d))))
-                    (inv-freq (t-pow (ten/tensor-full '() dt base) exp-arg))
-                    (raw-pos (ten/tensor-arange s dt))
+                    ;; Half storage loses adjacent positions and can turn Llama's base into infinity.
+                    ;; Use f64 only when f32 cannot represent positions or the base reliably.
+                    (work (if (or (eq dt 'f64) (fx> pos-offset (fx- 16777217 s))
+                                  (f64< base 1.17549435e-38) (f64> base 3.40282346e38))
+                            'f64 'f32))
+                    (x1 (t-cast (ten/t-slice x -1 0 half) work))
+                    (x2 (t-cast (ten/t-slice x -1 half d) work))
+                    (idx (ten/tensor-arange half work))
+                    (exp-arg (t-div (t-mul idx (ten/tensor-full '() work -2.0))
+                                    (ten/tensor-full '() work (f64 d))))
+                    (inv-freq (t-pow (ten/tensor-full '() work base) exp-arg))
+                    (raw-pos (ten/tensor-arange s work))
                     (pos-1d (if (fx= pos-offset 0)
                               raw-pos
-                              (t-add raw-pos (ten/tensor-full '() dt (f64 pos-offset)))))
+                              (t-add raw-pos (ten/tensor-full '() work (f64 pos-offset)))))
                     (pos (ten/t-unsqueeze pos-1d -1))
                     (angles (t-mul pos (ten/t-unsqueeze inv-freq 0)))
                     (cos-t (t-cos angles))
                     (sin-t (t-sin angles))
                     (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
                     (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
-               (t-concat (list out1 out2) -1))))))))
+               (t-cast (t-concat (list out1 out2) -1) dt))))))))
 
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
   (def t-rope ((x ten/Tensor) (base f64)) -> ten/Tensor

@@ -3366,13 +3366,18 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         abn_succs = abn_edges_m.get(i)
         succs = xa_air_ra_iset_from_list(xa_append_fast(abn_succs, xa_append_fast(head(hcase_refs), head(trefs))))
         ecs = xa_append_fast(tail(hcase_refs), tail(trefs))
+        ce_targets = (
+            xa_air_ra_bridge_catch_enters_insts(insts, 0, ni, bmap, None)
+            if (not al_num_eq((body_fmask & 64), 0))
+            else None
+        )
         blk_catch = (
             handler_p
             if al_truthy(handler_p)
             else (True if (not al_num_eq((all_fmask & 192), 0)) else cret_p)
         )
         blk_sp = (blk_catch if al_truthy(blk_catch) else al_bool((not al_num_eq((all_fmask & 1), 0))))
-        mblk = xa_air_ra_mk_mblk_h(i, bname, cold_p, handler_p, params, minsts, succs, ecs)
+        mblk = xa_air_ra_mk_mblk_hc(i, bname, cold_p, handler_p, params, minsts, succs, ecs, ce_targets)
         return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, clo_self_vids, cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch))
 
 # Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
@@ -3658,14 +3663,14 @@ def xa_be_x64_extra_arg_slot_ok_p(eidx, rk):
     nq = (2 if al_eq(rk, sym("simd")) else 1)
     return al_bool((al_wrap((eidx + nq)) <= 1024))
 
-# Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM) and gs:[512..]
-# overflow loads, skipping dead parameters.
+# Split incoming parameters into SysV register parcopy pairs (6 GPR, 8 XMM), gs:[512..]
+# overflow loads (skipping dead parameters), and `has-extra-p` so stale gs:[200] is always cleared.
 def xa_be_x64_entry_param_split(params, gidx, fidx, eidx, loc_map, vmap, live_m, target, reg_pairs, extras):
     if (params is None):
         if (eidx > 1024):
             raise RuntimeError(("x64 entry extra-args overflow: max 1024 qwords, got " + str(eidx)))
         else:
-            return [reverse(reg_pairs), reverse(extras)]
+            return [reverse(reg_pairs), reverse(extras), al_bool((eidx > 0))]
     else:
         p = head(params)
         pname = xa_air_v_param_name(p)
@@ -3701,9 +3706,10 @@ def xa_be_x64_entry_param_split(params, gidx, fidx, eidx, loc_map, vmap, live_m,
             else:
                 return xa_be_x64_entry_param_split(tail(params), al_wrap((gidx + 1)), fidx, al_wrap((eidx + 1)), loc_map, vmap, live_m, target, reg_pairs, (extras if (loc is None) else cons([eidx, rk, loc], extras)))
 
-# Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc.
-def xa_be_x64_load_extra_params(extras, fr, st):
-    if (extras is None):
+# Load overflow parameters (>6 GPR / >8 XMM) from gs:[512..] and clear gs:[200] extra-argc whenever
+# any overflow slot exists, even if all overflow parameters are dead.
+def xa_be_x64_load_extra_params(has_extra_p, extras, fr, st):
+    if (not al_truthy(has_extra_p)):
         return st
     else:
         __th_1 = st
@@ -3790,12 +3796,13 @@ def xa_be_x64_emit_entry_params(air_fn, ra_res, loc_map, vmap, fr, target, clo_s
     clo_pairs = xa_be_x64_clo_self_pairs(clo_self_vids, loc_map, live_m, None)
     reg_pairs = xa_append_fast(nth(0, sp), clo_pairs)
     extras = nth(1, sp)
+    has_extra_p = nth(2, sp)
     movs = (None if (reg_pairs is None) else xa_air_ra_resolve_parcopy(reg_pairs, "r11"))
     if (pairp(movs) and al_eq(head(movs), sym("err"))):
         raise RuntimeError(("Entry parcopy error: " + nth(1, movs)))
     else:
         st1 = xa_be_x64_emit_parcopy_movs(movs, fr, st)
-        return xa_be_x64_load_extra_params(extras, fr, st1)
+        return xa_be_x64_load_extra_params(has_extra_p, extras, fr, st1)
 
 # Map immediate multipliers 3, 5, and 9 to LEA SIB scale shifts (1, 2, 3) for single-cycle multiply.
 def xa_be_x64_mul_lea_sc(imm):
@@ -22090,7 +22097,13 @@ def xa_be_x64_selftest():
     r2_ok = al_eq(r2_st, True)
     cg3_st = xa_be_x64_cg3_selftest()
     cg3_ok = al_eq(cg3_st, True)
-    raw_ok = (xa_be_x64_bclo_align_ok_p() if al_truthy(xa_be_x64_raw_str_align_ok_p(24)) else None)
+    lep_st = xa_be_x64_load_extra_params(True, None, sx_sp_fr, [None, None, cmod0])
+    lep_ok = xa_be_x64_ir_has_exact_op_p(nth(0, lep_st), [150, 200, 0])
+    raw_ok = (
+        (xa_be_x64_bclo_align_ok_p() if al_truthy(xa_be_x64_raw_str_align_ok_p(24)) else None)
+        if al_truthy(lep_ok)
+        else None
+    )
     jit_res = xa_be_x64_jit_selftest(cmod0)
     jit_ok = al_eq(jit_res, True)
     simd_st = xa_be_x64_simd_selftest()

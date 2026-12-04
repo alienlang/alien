@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 510 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 511 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7735,6 +7735,15 @@ def xa_air_v_stack_catch_frame(rstk):
     else:
         return xa_air_v_stack_catch_frame(tail(rstk))
 
+# Returns the arena nesting depth strictly below the innermost active catch frame on `rstk`.
+def xa_air_v_stack_catch_arena_depth(rstk):
+    if (rstk is None):
+        return 0
+    elif (pairp(head(rstk)) and al_eq(head(head(rstk)), sym("catch"))):
+        return xa_air_v_stack_arena_depth(tail(rstk), 0)
+    else:
+        return xa_air_v_stack_catch_arena_depth(tail(rstk))
+
 # Rejects handler uses of SSA values defined in the same block at or after the h.catch.enter site.
 def xa_air_v_check_late_catch_vars(vars, ce_blk, ce_idx, valtbl, fn_name, blk_name, src, errs):
     if (vars is None):
@@ -7962,7 +7971,7 @@ def xa_air_v_step_arena_insts(insts, i, n, rstk, avals, killed, ordered_vars, bl
                                             cons([[[hid, None, True]], head(kres), tail(kres)], handler_outs)
                                     )(xa_air_v_kill_arena_above(akeys, avals, killed, h_ad))
                             )((None if ((avals is None) or al_num_eq(al_len(avals), 0)) else map_keys(avals)))
-                    )(xa_air_v_stack_arena_depth(rstk, 0))
+                    )(xa_air_v_stack_catch_arena_depth(rstk))
             )(nth(1, cf))
             if ((not (cf is None)) and (not (nth(1, cf) is None)) and al_truthy(xa_air_v_any_call_op_p(opstr)))
             else handler_outs
@@ -8146,7 +8155,7 @@ def xa_air_v_arena_df_loop(wl, in_wl, blocks, blkidx, rstack_m, ain_m, kin_m, or
                                                 cons([[[hid, None, True]], head(kres), tail(kres)], houts0)
                                         )(xa_air_v_kill_arena_above(akeys, aout, kout, h_ad))
                                 )((None if ((aout is None) or al_num_eq(al_len(aout), 0)) else map_keys(aout)))
-                        )(xa_air_v_stack_arena_depth(orstk, 0))
+                        )(xa_air_v_stack_catch_arena_depth(orstk))
                 )(nth(1, cf))
                 if ((not (term is None)) and
                     (not (cf is None)) and
