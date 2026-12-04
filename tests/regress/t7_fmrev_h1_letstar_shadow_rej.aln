@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; HIGH-1: let* shadowing a pure outer fn param with an !io lambda must not inherit outer pure effect in later bindings.
+(def bad ((f (fn () i64 ()))) -> (fn () i64 ()) (!io !dyn)
+  (lambda ()
+    (let* ((f (lambda () (print "BOOM") 1))
+           (r (f)))
+      r)))
+
+(def main () -> i64 (!io !dyn)
+  ((bad (lambda () 0))))

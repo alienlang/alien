@@ -1,3 +1,3 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; typed bind in dead cond arm
+;; regress: modes=o1,o2,gc64k,air,air-o2,m4b,a64
+;; typed bind in dead cond arm is accepted and stripped cleanly
 (def main () (cond (nil (bind ((x i64)) 1 x)) (t 2)))
