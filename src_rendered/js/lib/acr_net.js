@@ -852,7 +852,8 @@ function acr_net__dnsEncodeLabels(s, pos, n, acc) {
   if ((pos >= n)) {
     return bytesConcat(reverse(cons(bytesByte(0n), acc)));
   } else {
-    const dot = bytesFindByte(s, pos, 46n);
+    const dot0 = bytesFindByte(s, pos, 46n);
+    const dot = (((dot0 >= 0n) && (dot0 < n)) ? dot0 : -1n);
     const end = ((dot < 0n) ? n : dot);
     const llen = al_wrap((end - pos));
     if (((llen <= 0n) || (llen > 63n))) {
@@ -868,13 +869,13 @@ function acr_net__dnsEncodeLabels(s, pos, n, acc) {
   }
 }
 
-/** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname. */
+/** Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels. */
 // local
 /** @param {string} host @returns {(string | null)} */
 function acr_net__dnsEncodeQname(host) {
   const n0 = al_len(host);
   const n = (((n0 > 0n) && (al_at(host, al_wrap((n0 - 1n))) === 46n)) ? al_wrap((n0 - 1n)) : n0);
-  if (((n <= 0n) || (n > 253n))) {
+  if (((n <= 0n) || (n > 253n) || (al_at(host, al_wrap((n - 1n))) === 46n))) {
     return null;
   } else {
     return acr_net__dnsEncodeLabels(host, 0n, n, null);
@@ -905,11 +906,11 @@ function acr_net__dnsBuildQuery(txid, host, qtype) {
   }
 }
 
-/** Validate a DNS name chain at off with bounded compression pointer jumps (max 16) to prevent loops. */
+/** Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16). */
 // local
 /** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} jumps @returns {boolean} */
 function acr_net__dnsValidateName(pkt, off, plen, jumps) {
-  if (((off < 0n) || (off >= plen) || (jumps > 16n))) {
+  if (((off < 12n) || (off >= plen) || (jumps > 16n))) {
     return null;
   } else {
     const b = al_at(pkt, off);
@@ -939,7 +940,7 @@ function acr_net__dnsValidateName(pkt, off, plen, jumps) {
 // local
 /** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} jumps @returns {bigint} */
 function acr_net__dnsSkipName(pkt, off, plen, jumps) {
-  if (((off < 0n) || (off >= plen) || (jumps > 16n))) {
+  if (((off < 12n) || (off >= plen) || (jumps > 16n))) {
     return -1n;
   } else {
     const b = al_at(pkt, off);
@@ -1061,7 +1062,10 @@ function acr_net__dnsFmtIpv6Rdata(pkt, off) {
   return acr_net__dnsFmtIpv6Loop(ws, 0n, head(br), tail(br), null);
 }
 
-/** Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings. */
+/**
+ * Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
+ * Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
+ */
 // local
 /** @param {string} pkt @param {bigint} off @param {bigint} plen @param {bigint} rem @param {bigint} wantQtype @param {readonly string[]} acc @returns {readonly string[]} */
 function acr_net__dnsParseAnswers(pkt, off, plen, rem, wantQtype, acc) {
@@ -1070,7 +1074,7 @@ function acr_net__dnsParseAnswers(pkt, off, plen, rem, wantQtype, acc) {
   } else {
     const off1 = acr_net__dnsSkipName(pkt, off, plen, 0n);
     if (((off1 < 0n) || (al_wrap((off1 + 10n)) > plen))) {
-      return reverse(acc);
+      return null;
     } else {
       const rtype = acr_net__dnsReadU16(pkt, off1);
       const rclass = acr_net__dnsReadU16(pkt, al_wrap((off1 + 2n)));
@@ -1078,7 +1082,7 @@ function acr_net__dnsParseAnswers(pkt, off, plen, rem, wantQtype, acc) {
       const rdata = al_wrap((off1 + 10n));
       const next = al_wrap((rdata + rdlen));
       if ((next > plen)) {
-        return reverse(acc);
+        return null;
       } else {
         const acc1 = (((rclass === 1n) &&
           (rtype === 1n) &&
@@ -1107,7 +1111,10 @@ function acr_net__dnsParseAnswers(pkt, off, plen, rem, wantQtype, acc) {
   }
 }
 
-/** Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch. */
+/**
+ * Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
+ * Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
+ */
 // local
 /** @param {string} pkt @param {bigint} expectedTxid @param {bigint} wantQtype @returns {(AcrNet__DnsParsedResp | null)} */
 function acr_net__dnsParseResponse(pkt, expectedTxid, wantQtype) {
@@ -1119,7 +1126,7 @@ function acr_net__dnsParseResponse(pkt, expectedTxid, wantQtype) {
     const flags = acr_net__dnsReadU16(pkt, 2n);
     if (((!(txid === expectedTxid)) || ((flags & 32768n) === 0n))) {
       return null;
-    } else if ((!((flags & 15n) === 0n))) {
+    } else if (((!((flags & 15n) === 0n)) || (!((flags & 512n) === 0n)))) {
       return cons(sym("ok"), null);
     } else {
       const qdcount = acr_net__dnsReadU16(pkt, 4n);
@@ -1335,7 +1342,10 @@ function acr_net__dnsMergeIps(xs, ys) {
   }
 }
 
-/** Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds. */
+/**
+ * Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
+ * splitting the remaining timeout budget across all remaining servers so failover can proceed.
+ */
 // local
 /** @param {string} host @param {readonly string[]} servers @param {bigint} deadlineNs @caps !io @returns {readonly string[]} */
 function acr_net__dnsTryServers(host, servers, deadlineNs) {
@@ -1346,15 +1356,18 @@ function acr_net__dnsTryServers(host, servers, deadlineNs) {
     if ((remNs <= 0n)) {
       return null;
     } else {
-      const perMs0 = al_wrap(al_div(al_wrap((remNs + 1999999n)), 2000000n));
+      const nsrv = al_len(servers);
+      const slots4 = al_wrap((nsrv * 2n));
+      const perMs0 = al_wrap(al_div(al_wrap((remNs + al_wrap((al_wrap((slots4 * 1000000n)) - 1n)))), al_wrap((slots4 * 1000000n))));
       const perMs = ((perMs0 < 1n) ? 1n : perMs0);
       const srv = head(servers);
       const ips4 = acr_net__acrDnsQueryServer(host, srv, 53n, 1n, perMs);
       const rem2Ns = al_wrap((deadlineNs - sysTimeNs()));
+      const slots6 = al_wrap((slots4 - 1n));
       const ips6 = (
         (rem2Ns > 0n)
           ? (() => {
-            const m2 = al_wrap(al_div(al_wrap((rem2Ns + 999999n)), 1000000n));
+            const m2 = al_wrap(al_div(al_wrap((rem2Ns + al_wrap((al_wrap((slots6 * 1000000n)) - 1n)))), al_wrap((slots6 * 1000000n))));
             const t2 = ((m2 < 1n) ? 1n : m2);
             return acr_net__acrDnsQueryServer(host, srv, 53n, 28n, t2);
           })()

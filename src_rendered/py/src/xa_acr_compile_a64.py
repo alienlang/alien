@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 40 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 44 fns, 0 structs | 6 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -582,6 +582,81 @@ def xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, jtbl_map):
 def xa_acr_verify_post_ra_cfg_a64(fn_name, ir_list):
     return xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir_list, None)
 
+# Returns t when v is an exact integer (not an f64 float, NaN, or non-number).
+# local
+def xa_acr_a64_int_p(v):
+    return (numberp(v) and al_bool((not f64p(v))))
+
+# Conservative upper bound on the stack bytes one compiled AArch64 function claims below its entry sp:
+# stp-pre to sp, sub-i/sub-i12 from sp. Fails closed on unresolvable SP decrements (sub-ext/sub-r/subs-*)
+# or malformed/non-integer/out-of-range immediates or >1 GiB frame accumulation so no entry can bypass the guard page.
+# local
+def xa_acr_a64_frame_bytes(ir_list, acc):
+    if (ir_list is None):
+        return acc
+    else:
+        ins = head(ir_list)
+        op = (head(ins) if pairp(ins) else None)
+        add = ((
+            lambda imm:
+                (raise_err("acr-compile-a64: malformed stp-pre sp immediate") if ((not al_truthy(xa_acr_a64_int_p(imm))) or (imm < -64) or (imm > 63)) else (((0 - imm) * 8) if (imm < 0) else 0))
+        )(nth(4, ins)) if (al_eq(op, sym("stp-pre")) and al_equal(nth(3, ins), 31)) else ((
+            lambda imm:
+                (
+                    raise_err("acr-compile-a64: malformed sub-i sp immediate")
+                    if ((not al_equal(nth(2, ins), 31)) or
+                        (not al_truthy(xa_acr_a64_int_p(imm))) or
+                        (imm < 0) or
+                        (imm > 4095))
+                    else imm
+                )
+        )(nth(3, ins)) if (al_eq(op, sym("sub-i")) and al_equal(nth(1, ins), 31)) else ((
+            lambda pg:
+                (
+                    raise_err("acr-compile-a64: malformed sub-i12 sp immediate")
+                    if ((not al_equal(nth(2, ins), 31)) or
+                        (not al_truthy(xa_acr_a64_int_p(pg))) or
+                        (pg < 0) or
+                        (pg > 4095))
+                    else (pg * 4096)
+                )
+        )(nth(3, ins)) if (al_eq(op, sym("sub-i12")) and al_equal(nth(1, ins), 31)) else (raise_err(("acr-compile-a64: unresolvable dynamic sp update: " + str(op))) if ((al_eq(op, sym("sub-ext")) or
+                al_eq(op, sym("add-ext")) or
+                al_eq(op, sym("sub-r")) or
+                al_eq(op, sym("subs-i")) or
+                al_eq(op, sym("subs-i12"))) and
+            al_equal(nth(1, ins), 31)) else 0))))
+        next = (acc + add)
+        if (next > 1073741824):
+            raise RuntimeError("acr-compile-a64: frame stack claim exceeds 1 GiB limit")
+        else:
+            return xa_acr_a64_frame_bytes(tail(ir_list), next)
+
+# Larger of the running maximum frame claim mf and the claim of one compiled AArch64 function IR.
+# local
+def xa_acr_a64_max_frame(mf, ir_list):
+    fb = xa_acr_a64_frame_bytes(ir_list, 16)
+    if (fb > mf):
+        return fb
+    else:
+        return mf
+
+# Rewrite normalized ACR .data so the quad after (label "acr_max_frame") holds mf; fails closed
+# when the label or its quad is missing (the runtime would otherwise size the guard for a 0 frame).
+# local
+def xa_acr_a64_patch_max_frame(xs, mf, acc):
+    if (xs is None):
+        raise RuntimeError("acr-compile-a64: acr_max_frame missing from the ACR runtime .data")
+    elif (pairp(head(xs)) and
+        al_equal(head(head(xs)), 0) and
+        al_equal(nth(1, head(xs)), "acr_max_frame")):
+        if (pairp(tail(xs)) and pairp(head(tail(xs))) and al_equal(head(head(tail(xs))), 46)):
+            return xa_append_fast(reverse(acc), cons(head(xs), cons([46, mf], tail(tail(xs)))))
+        else:
+            raise RuntimeError("acr-compile-a64: acr_max_frame is not followed by a quad")
+    else:
+        return xa_acr_a64_patch_max_frame(tail(xs), mf, cons(head(xs), acc))
+
 # Walk newly prepended cmod data entries (from cur down to stop-tail) and map each xjtbl_* label
 # to its list of target label strings for exact post-RA AArch64 jump-table CFG verification.
 # local
@@ -613,11 +688,11 @@ def xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p):
             raise RuntimeError(("acr-compile-a64: post-RA AArch64 CFG verification failed in " + fname))
 
 # Compile a list of user AIR-L functions to AArch64 IR via stock xa-be-a64-compile-fn-with-tgt,
-# verify post-RA CFG when preempt-p is truthy, and stream directly into one packed AArch64 chunk.
+# verify post-RA CFG when preempt-p is truthy, track the max frame size, and stream into one chunk.
 # local
-def xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, sst):
+def xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, sst, mf):
     if (funcs is None):
-        return cons(xa_be_a64_stream_finish_chunk(sst), cmod)
+        return [xa_be_a64_stream_finish_chunk(sst), cmod, mf]
     else:
         afn = head(funcs)
         fname = xa_air_fn_name(afn)
@@ -635,16 +710,16 @@ def xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, t
                 else None
             )
             xa_acr_a64_verify_user_ir(fname, ir_list, jtbl_map, preempt_p)
-            return xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst))
+            return xa_acr_a64_compile_user_loop(tail(funcs), fn_lbl_map, data_map, xa_be_a64_cmod_reset_code(new_cmod), preempt_p, target, xa_be_a64_stream_add_fn_ir(ir_list, 0, sst), xa_acr_a64_max_frame(mf, ir_list))
 
-# Compile a possibly empty list of user AIR-L functions into a list of 0 or 1 packed AArch64 chunks.
+# Compile a possibly empty list of user AIR-L functions into (list chunks cmod max-frame-bytes).
 # local
-def xa_acr_a64_compile_user_chunks(funcs, fn_lbl_map, data_map, cmod, preempt_p, target):
+def xa_acr_a64_compile_user_chunks(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, mf):
     if (funcs is None):
-        return cons(None, cmod)
+        return [None, cmod, mf]
     else:
-        r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None))
-        return cons([head(r)], tail(r))
+        r = xa_acr_a64_compile_user_loop(funcs, fn_lbl_map, data_map, cmod, preempt_p, target, xa_be_a64_stream_new(0, None), mf)
+        return [[nth(0, r)], nth(1, r), nth(2, r)]
 
 # Compile user Alien forms with the bundled ACR green-actor runtime into a packed Linux AArch64
 # static ELF64 binary. Runs Stage 1 + ACR audit/rewrite/preempt pass, validates the AArch64 ACR
@@ -696,12 +771,13 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
                 cmod0p = xa_air_preintern_data_loop(xa_air_mod_data(lmod1), cmod0b)
                 f_sp = xa_air_split_top_fn(user_lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
                 ra_tgt = xa_air_ra_target_a64()
-                u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt)
-                u_chunks = head(u_pr)
-                cmod0c1 = tail(u_pr)
-                t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt)
-                top_chunks = head(t_pr)
-                cmod0c = tail(t_pr)
+                u_pr = xa_acr_a64_compile_user_chunks(head(f_sp), fn_lbl_map, data_map, cmod0p, preempt_p, ra_tgt, 0)
+                u_chunks = nth(0, u_pr)
+                cmod0c1 = nth(1, u_pr)
+                t_pr = xa_acr_a64_compile_user_chunks(tail(f_sp), fn_lbl_map, data_map, cmod0c1, preempt_p, ra_tgt, nth(2, u_pr))
+                top_chunks = nth(0, t_pr)
+                cmod0c = nth(1, t_pr)
+                mf = nth(2, t_pr)
                 bclo_tbl = xa_air_rt_bclo_table()
                 bclo_refs2 = xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(opt_lmod, cmod0c))
                 bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs2, bclo_tbl, None)
@@ -744,10 +820,9 @@ def xa_acr_compile_user_forms_a64(forms, o2_p, preempt_p):
                     )
                 )
                 rt_data = xa_be_a64_rt_data_for_opts(bclo_refs_f, None)
-                acr_data = (
-                    None
-                    if (data_norm is None)
-                    else cons([sym("align8")], xa_be_a64_x86data_to_a64_loop(data_norm, None))
+                acr_data = cons(
+                    [sym("align8")],
+                    xa_be_a64_x86data_to_a64_loop(xa_acr_a64_patch_max_frame(data_norm, mf, None), None)
                 )
                 udata = xa_be_a64_x86data_to_a64_loop(xa_build_user_data(modf), None)
                 data_forms = xa_append_fast(rt_data, xa_append_fast(acr_data, udata))
@@ -824,5 +899,62 @@ def xa_acr_selftest_a64():
             if (not (pairp(p_ok) and al_truthy(head(p_ok)))):
                 raise RuntimeError("acr-a64-selftest: positive CFG check failed")
             else:
-                return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG verified)")
+                fg_ir = [
+                    [sym("lbl"), "xfn_fg"],
+                    [sym("ldr-x"), 16, 28, 504],
+                    [sym("cmp-sp"), 31, 16],
+                    [sym("bcond"), "ls", "rt_sb_stack_err"],
+                    [sym("stp-pre"), 29, 30, 31, -2],
+                    [sym("mov-rr"), 29, 31],
+                    [sym("sub-i"), 31, 31, 4095],
+                    [sym("sub-i12"), 31, 31, 2],
+                    [sym("bl"), "rt_acr_poll"],
+                    [sym("ret")]
+                ]
+                fb = xa_acr_a64_frame_bytes(fg_ir, 16)
+                expected_fb = (16 + (16 + (4095 + 8192)))
+                mf = xa_acr_a64_max_frame(xa_acr_a64_max_frame(0, fg_ir), [[sym("ret")]])
+                dn = xa_norm_insts(xa_acr_rt_data_ir())
+                pd = xa_acr_a64_patch_max_frame(dn, 54321, None)
+                miss = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_other"], [46, 0]], 1, None)))
+                miss_nil = xa_try((lambda : xa_acr_a64_patch_max_frame(None, 1, None)))
+                bad_q = xa_try((lambda : xa_acr_a64_patch_max_frame([[0, "acr_max_frame"], [0, "other"]], 1, None)))
+                bad_ext = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-ext"), 31, 31, 16]], 16)))
+                bad_aext = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("add-ext"), 31, 31, 16]], 16)))
+                bad_subr = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-r"), 31, 31, 16]], 16)))
+                bad_subsi = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("subs-i"), 31, 31, 16]], 16)))
+                bad_subsi12 = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("subs-i12"), 31, 31, 1]], 16)))
+                bad_flt = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i"), 31, 31, 0.5]], 16)))
+                bad_neg = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i"), 31, 31, -16]], 16)))
+                bad_ovf = xa_try((lambda : xa_acr_a64_frame_bytes([[sym("sub-i12"), 31, 31, 1]], 1073741824)))
+                if (not al_equal(fb, expected_fb)):
+                    raise RuntimeError(("acr-a64-selftest: frame bytes " + (str(fb) + (" != " + str(expected_fb)))))
+                elif (not al_equal(mf, expected_fb)):
+                    raise RuntimeError(("acr-a64-selftest: max frame " + (str(mf) + (" != " + str(expected_fb)))))
+                elif (not al_truthy(xa_acr_c_quad_after_p(pd, "acr_max_frame", 54321))):
+                    raise RuntimeError("acr-a64-selftest: acr_max_frame was not patched")
+                elif (vecp(miss) and al_eq(al_at(miss, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: missing acr_max_frame label accepted")
+                elif (vecp(miss_nil) and al_eq(al_at(miss_nil, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: nil .data accepted")
+                elif (vecp(bad_q) and al_eq(al_at(bad_q, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: non-quad successor accepted")
+                elif (vecp(bad_ext) and al_eq(al_at(bad_ext, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: dynamic sub-ext sp update accepted")
+                elif (vecp(bad_aext) and al_eq(al_at(bad_aext, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: dynamic add-ext sp update accepted")
+                elif (vecp(bad_subr) and al_eq(al_at(bad_subr, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: dynamic sub-r sp update accepted")
+                elif (vecp(bad_subsi) and al_eq(al_at(bad_subsi, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: dynamic subs-i sp update accepted")
+                elif (vecp(bad_subsi12) and al_eq(al_at(bad_subsi12, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: dynamic subs-i12 sp update accepted")
+                elif (vecp(bad_flt) and al_eq(al_at(bad_flt, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: fractional f64 immediate accepted")
+                elif (vecp(bad_neg) and al_eq(al_at(bad_neg, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: negative sub-i immediate accepted")
+                elif (vecp(bad_ovf) and al_eq(al_at(bad_ovf, 0), sym("ok"))):
+                    raise RuntimeError("acr-a64-selftest: >1GiB frame overflow accepted")
+                else:
+                    return ("acr-a64-selftest ok (" + str(xa_list_len(opt_fns)) + " aarch64 routines, " + str(xa_list_len(xa_acr_man_asm_roots(man))) + " asm roots, CFG + frame-guard verified)")
 

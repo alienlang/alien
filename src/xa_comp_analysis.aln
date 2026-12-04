@@ -4966,14 +4966,79 @@
     ((nth 1 (car (car pcls))) t)
     (t (xa-mac-recv-has-guard-p (cdr pcls)))))
 
-;; Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
-;; incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
-(def xa-mac-recv-clauses-loop (rcls rsyms any-g allow-adt stbl gid acc)
+;; Returns list of pattern variable symbols for a `recv-match` pattern.
+(def xa-mac-recv-pvars (pat allow-adt stbl)
+  (xa-mac-strs-to-syms
+    (reverse (xa-mac-avl-vals-stk
+      (list (xa-mac-pat-flat-vars-loop (list pat) allow-adt stbl nil)) nil))
+    nil))
+
+;; Generates gensym capture temporaries for each pattern variable.
+(def xa-mac-recv-gen-caps (pvars gid acc)
+  (if (null pvars)
+    (cons (reverse acc) gid)
+    (let* ((g (xa-mac-gensym gid)))
+      (xa-mac-recv-gen-caps (cdr pvars) (cdr g) (cons (car g) acc)))))
+
+;; Builds `__xa_setq` capture chain copying pattern variables into their capture temps.
+(def xa-mac-recv-cap-setqs (pvars caps acc)
+  (if (null pvars)
+    (reverse acc)
+    (xa-mac-recv-cap-setqs (cdr pvars) (cdr caps)
+      (cons (list '__xa_setq (car caps) (car pvars)) acc))))
+
+;; Accumulates `(cap nil)` let-bindings for capture temporaries.
+(def xa-mac-recv-acc-capbnds (caps acc)
+  (if (null caps)
+    acc
+    (xa-mac-recv-acc-capbnds (cdr caps) (cons (list (car caps) nil) acc))))
+
+;; Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings.
+(def xa-mac-recv-zip-bnds (pvars caps acc)
+  (if (null pvars)
+    (reverse acc)
+    (xa-mac-recv-zip-bnds (cdr pvars) (cdr caps)
+      (cons (list (car pvars) (car caps)) acc))))
+
+;; Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries.
+(def xa-mac-recv-rebind-body (pvars caps bexpr)
+  (if (null pvars) bexpr
+    (list 'let (xa-mac-recv-zip-bnds pvars caps nil) bexpr)))
+
+;; Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`.
+(def xa-mac-recv-build-dispatch-loop (rdinfo armsym acc)
+  (if (null rdinfo)
+    acc
+    (let* ((entry (car rdinfo))
+           (aidx (car entry))
+           (pvars (nth 1 entry))
+           (caps (nth 2 entry))
+           (bexpr (nth 3 entry))
+           (rbody (xa-mac-recv-rebind-body pvars caps bexpr)))
+      (xa-mac-recv-build-dispatch-loop (cdr rdinfo) armsym
+        (list 'if (list '__xa_b_eq armsym aidx) rbody acc)))))
+
+;; Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+;; When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
+(def xa-mac-recv-build-dispatch (dinfo armsym has-fb fallback)
+  (if (null dinfo)
+    fallback
+    (let ((rd (reverse dinfo)))
+      (if has-fb
+        (xa-mac-recv-build-dispatch-loop rd armsym fallback)
+        (let* ((last-e (car rd))
+               (last-body (xa-mac-recv-rebind-body (nth 1 last-e) (nth 2 last-e) (nth 3 last-e))))
+          (xa-mac-recv-build-dispatch-loop (cdr rd) armsym last-body))))))
+
+;; Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+;; then clause bodies execute in tail position after the loop via dispatch on the arm index.
+(def xa-mac-recv-clauses-loop (rcls rsyms any-g allow-adt stbl gid acc aidx dacc capbnds)
   (if (null rcls)
-    (cond
-      ((null acc) (cons nil gid))
-      ((null (cdr acc)) (cons (car acc) gid))
-      (t (cons (cons 'or acc) gid)))
+    (let ((mexpr (cond
+                   ((null acc) nil)
+                   ((null (cdr acc)) (car acc))
+                   (t (cons 'or acc)))))
+      (list mexpr gid (reverse dacc) (reverse capbnds)))
     (let* ((mgsym (nth 0 rsyms))
            (qsym (nth 1 rsyms))
            (sksym (nth 2 rsyms))
@@ -4992,20 +5057,28 @@
            (_dup (xa-mac-pat-dup-loop (list pat) nil nil allow-adt stbl 1 0 0))
            (_orok (xa-mac-check-or-vars-pat pat allow-adt stbl))
            (bexpr0 (xa-mac-mk-progn rbody))
-           (act (list 'progn
-                  (list 'if (list 'and (list '__xa_b_not fromqsym) q0oksym)
-                    (list '__xa_recv_stash_put q0sym)
-                    (xa-mac-recv-stash-expr qsym sksym))
-                  (list '__xa_setq rssym bexpr0)
-                  (list '__xa_setq dnsym t)
-                  t))
-           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 rsyms gid) (cons rguard0 gid)))
+           (pvars (xa-mac-recv-pvars pat allow-adt stbl))
+           (gc (xa-mac-recv-gen-caps pvars gid nil))
+           (caps (car gc))
+           (gid1 (cdr gc))
+           (cap-setqs (xa-mac-recv-cap-setqs pvars caps nil))
+           (act (cons 'progn
+                  (cons (list 'if (list 'and (list '__xa_b_not fromqsym) q0oksym)
+                          (list '__xa_recv_stash_put q0sym)
+                          (xa-mac-recv-stash-expr qsym sksym))
+                    (xa-append-fast cap-setqs
+                      (list (list '__xa_setq rssym aidx)
+                            (list '__xa_setq dnsym t)
+                            t)))))
+           (gw (if hasg (xa-mac-recv-guard-wrap rguard0 rsyms gid1) (cons rguard0 gid1)))
            (mr (xa-mac-match-clause-one pat hasg (car gw) act mgsym allow-adt stbl (cdr gw) nil))
-           (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr))))
-      (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc)))))
+           (cl-expr (if any-g (list 'if stlsym nil (car mr)) (car mr)))
+           (dentry (list aidx pvars caps bexpr0))
+           (new-capbnds (xa-mac-recv-acc-capbnds caps capbnds)))
+      (xa-mac-recv-clauses-loop (cdr rcls) rsyms any-g allow-adt stbl (cdr mr) (cons cl-expr acc) (+ aidx 1) (cons dentry dacc) new-capbnds))))
 
-;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
-;; envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+;; Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+;; position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 (def xa-mac-expand-recv-match (rws stbl gid)
   (let* ((sp (xa-mac-recv-split-after rws nil))
          (pcls (car sp))
@@ -5040,16 +5113,20 @@
          (g12 (xa-mac-gensym (cdr g11)))
          (mesym (car g12))
          (rsyms (list mgsym qsym sksym rssym dnsym stlsym q0sym q0oksym fromqsym mesym))
-         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil))
+         (cr (xa-mac-recv-clauses-loop (reverse pcls) rsyms any-g allow-adt stbl (cdr g12) nil 1 nil nil))
          (match-expr (car cr))
-         (gid-f (cdr cr))
+         (gid-f (nth 1 cr))
+         (dispatch-info (nth 2 cr))
+         (capture-bnds (nth 3 cr))
          (ams (if hasafter (car aspec) nil))
          (abody (if hasafter (xa-mac-mk-progn (cdr aspec)) nil))
+         (after-fallback (if hasafter abody nil))
+         (dispatch (xa-mac-recv-build-dispatch dispatch-info rssym hasafter after-fallback))
          (to-act (list 'progn
                    (list '__xa_recv_stash_put
                      (list 'if q0oksym q0sym
                        (list 'if (list '__xa_b_null sksym) nil (list '__xa_b_reverse sksym))))
-                   (list '__xa_setq rssym abody)
+                   (list '__xa_setq rssym 0)
                    (list '__xa_setq hvsym nil)
                    (list '__xa_setq dnsym t)))
          (pop-or-wait
@@ -5089,19 +5166,21 @@
                    (list dlsym (list '__xa_recv_deadline ams))
                    (list q0sym (list '__xa_recv_stash_take)))
                  (list 'let
-                   (list
-                     (list qsym q0sym)
-                     (list q0oksym t)
-                     (list fromqsym nil)
-                     (list sksym nil)
-                     (list dnsym nil)
-                     (list rssym nil)
-                     (list hvsym nil)
-                     (list mgsym nil)
-                     (list mesym nil)
-                     (list stlsym nil))
+                   (xa-append-fast
+                     (list
+                       (list qsym q0sym)
+                       (list q0oksym t)
+                       (list fromqsym nil)
+                       (list sksym nil)
+                       (list dnsym nil)
+                       (list rssym nil)
+                       (list hvsym nil)
+                       (list mgsym nil)
+                       (list mesym nil)
+                       (list stlsym nil))
+                     capture-bnds)
                    wloop
-                   rssym)))
+                   dispatch)))
          (_chk (xa-mac-sbx-chk form stbl)))
     (cons form gid-f)))
 

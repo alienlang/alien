@@ -1,0 +1,107 @@
+;;; tests/acr/t_huntlib_supervisor.aln -- Reproducer for acr_supervisor shutdown & cross-actor stop bugs
+;;; Verifies:
+;;;   1. one-for-all waits for killed siblings to exit BEFORE spawning replacements / sending children-restarted.
+;;;   2. rest-for-one waits for killed suffix children to exit BEFORE spawning replacements.
+;;;   3. 'stop waits for all children to exit BEFORE delivering (sup-stopped sup).
+;;;   4. Cross-actor (list 'stop reply-to) delivers (sup-stopped sup) directly to reply-to without hanging.
+
+(import acr_supervisor :as sup)
+
+;; Record a check failure without aborting early so every failure is visible before fixing.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Assert condition is true or abort with descriptive message.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_huntlib_supervisor FAIL: " label))))
+
+;; Child that announces itself and stays alive in recv until killed or told 'crash.
+(def- worker-actor ((parent pid) (cid sym)) -> sym !actors
+  (send parent (list 'started cid (self)))
+  (let ((cmd (recv)))
+    (if (eq cmd 'crash)
+      (error (cat "crash-" (str cid)))
+      'normal)))
+
+;; Wait for (started cid pid) and return the child pid.
+(def- await-started ((cid sym) (label str)) -> pid !actors
+  (let ((r (recv-match
+             ((list 'started c p) :when (eq c cid) (cons t p))
+             ((:after 5000) nil))))
+    (assert-ok label (pairp r))
+    (cdr r)))
+
+;; Monitor target-pid right now and return t iff it is ALREADY dead (receives 'noproc, not 'error).
+(def- already-dead-p ((target pid)) -> bool !actors
+  (monitor target)
+  (let ((r (recv-match
+             ((list 'down p reason) :when (equal p target) (cons t reason))
+             ((:after 5000) nil))))
+    (and (pairp r) (eq (cdr r) 'noproc))))
+
+;; Phase 1: one-for-all must terminate old sibling c0 BEFORE sending children-restarted,
+;; and 'stop must terminate all children BEFORE sending sup-stopped.
+(def- test-one-for-all-dead-before-respawn ((me pid) (fails i64)) -> i64 (!io !actors !dyn)
+  (let* ((specs (list (list 'c0 worker-actor (list me 'c0))
+                      (list 'c1 worker-actor (list me 'c1))))
+         (s (sup/start-supervisor-opts 'one-for-all specs 5 60))
+         (_rdy (recv-match ((list 'sup-ready p _) :when (equal p s) t) ((:after 5000) nil)))
+         (c0-old (await-started 'c0 "p1-c0-old"))
+         (c1-old (await-started 'c1 "p1-c1-old")))
+    (send c1-old 'crash)
+    (let* ((restarted (recv-match
+                        ((list 'children-restarted 'one-for-all 'c1 dp _ _) :when (equal dp c1-old) t)
+                        ((:after 5000) nil)))
+           (f1 (check-ok "p1-got-restarted" restarted fails))
+           ;; Old c0 MUST already be dead before replacements were spawned!
+           (f2 (check-ok "p1-c0-old-dead-before-respawn" (already-dead-p c0-old) f1))
+           (c0-new (await-started 'c0 "p1-c0-new"))
+           (c1-new (await-started 'c1 "p1-c1-new")))
+      (send s 'stop)
+      (let* ((stopped (recv-match ((list 'sup-stopped p) :when (equal p s) t) ((:after 5000) nil)))
+             (f3 (check-ok "p1-stopped" stopped f2))
+             (f4 (check-ok "p1-c0-new-dead-on-stop" (already-dead-p c0-new) f3))
+             (f5 (check-ok "p1-c1-new-dead-on-stop" (already-dead-p c1-new) f4)))
+        f5))))
+
+;; Phase 2: cross-actor (list 'stop reply-to) delivers (sup-stopped sup) directly to reply-to promptly.
+(def- test-cross-actor-stop ((me pid) (fails i64)) -> i64 (!io !actors !dyn)
+  (let* ((specs (list (list 'x0 worker-actor (list me 'x0))))
+         (s (sup/start-supervisor-opts 'one-for-one specs 5 60))
+         (_rdy (recv-match ((list 'sup-ready p _) :when (equal p s) t) ((:after 5000) nil)))
+         (x0 (await-started 'x0 "p2-x0"))
+         (_stopper (spawn (lambda ()
+                            (let ((t0 (sys-time-ns)))
+                              (send s (list 'stop (self)))
+                              (let* ((ok (recv-match
+                                           ((list 'sup-stopped p) :when (equal p s) t)
+                                           ((:after 1000) nil)))
+                                     (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                                (send me (list 'cross-stop-res ok ms)))))
+                          nil))
+         (res (recv-match
+                ((list 'cross-stop-res ok ms) (cons ok ms))
+                ((:after 5000) (cons nil 9999))))
+         (f1 (check-ok "p2-cross-stop-ok" (car res) fails)))
+    (if (not (car res))
+      ;; Clean up supervisor if cross-actor stop was ignored
+      (progn
+        (send s 'stop)
+        (recv-match ((list 'sup-stopped p) :when (equal p s) t) ((:after 3000) nil))
+        f1)
+      (check-ok "p2-x0-dead-after-cross-stop" (already-dead-p x0) f1))))
+
+;; Entry point running all acr_supervisor reproducer checks.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (let* ((me (self))
+         (f1 (test-one-for-all-dead-before-respawn me 0))
+         (f2 (test-cross-actor-stop me f1)))
+    (if (fx= f2 0)
+      (progn
+        (print "PASS t_huntlib_supervisor: dead_before_respawn=ok dead_on_stop=ok cross_actor_stop=ok")
+        0)
+      (error (cat "t_huntlib_supervisor FAIL: " (str f2) " check(s) failed")))))

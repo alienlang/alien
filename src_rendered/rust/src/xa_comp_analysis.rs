@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1902 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 1910 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7306,17 +7306,95 @@ pub fn xa_mac_recv_has_guard_p(pcls: Val) -> Val {
     }
 }
 
-/// Compiles `recv-match` arms into pattern tests that restore skipped message envelopes (reusing the untouched
-/// incoming stash list when matching from the MPSC queue), store the result, and stop the loop.
-pub fn xa_mac_recv_clauses_loop(rcls: Val, rsyms: Val, any_g: Val, allow_adt: Val, stbl: Val, gid: Val, acc: Val) -> Val {
-    if rcls.is_none() {
-        if acc.is_none() {
-            cons(None, gid)
-        } else if tail(acc).is_none() {
-            cons(head(acc), gid)
+/// Returns list of pattern variable symbols for a `recv-match` pattern.
+pub fn xa_mac_recv_pvars(pat: Val, allow_adt: Val, stbl: Val) -> Val {
+    xa_mac_strs_to_syms(reverse(xa_mac_avl_vals_stk(vec![xa_mac_pat_flat_vars_loop(vec![pat], allow_adt, stbl, None)], None)), None)
+}
+
+/// Generates gensym capture temporaries for each pattern variable.
+pub fn xa_mac_recv_gen_caps(pvars: Val, gid: Val, acc: Val) -> Val {
+    if pvars.is_none() {
+        cons(reverse(acc), gid)
+    } else {
+        let g = xa_mac_gensym(gid);
+        xa_mac_recv_gen_caps(tail(pvars), tail(g), cons(head(g), acc))
+    }
+}
+
+/// Builds `__xa_setq` capture chain copying pattern variables into their capture temps.
+pub fn xa_mac_recv_cap_setqs(pvars: Val, caps: Val, acc: Val) -> Val {
+    if pvars.is_none() {
+        reverse(acc)
+    } else {
+        xa_mac_recv_cap_setqs(tail(pvars), tail(caps), cons(vec![sym("__xa_setq"), head(caps), head(pvars)], acc))
+    }
+}
+
+/// Accumulates `(cap nil)` let-bindings for capture temporaries.
+pub fn xa_mac_recv_acc_capbnds(caps: Val, acc: Val) -> Val {
+    if caps.is_none() {
+        acc
+    } else {
+        xa_mac_recv_acc_capbnds(tail(caps), cons(vec![head(caps), None], acc))
+    }
+}
+
+/// Zips pattern variable symbols and capture temps into `((v1 cap1) ...)` let-bindings.
+pub fn xa_mac_recv_zip_bnds(pvars: Val, caps: Val, acc: Val) -> Val {
+    if pvars.is_none() {
+        reverse(acc)
+    } else {
+        xa_mac_recv_zip_bnds(tail(pvars), tail(caps), cons(vec![head(pvars), head(caps)], acc))
+    }
+}
+
+/// Wraps a clause body in a `let` rebinding pattern variables from their capture temporaries.
+pub fn xa_mac_recv_rebind_body(pvars: Val, caps: Val, bexpr: Val) -> Val {
+    if pvars.is_none() {
+        bexpr
+    } else {
+        vec![sym("let"), xa_mac_recv_zip_bnds(pvars, caps, None), bexpr]
+    }
+}
+
+/// Tail-recursively folds reversed dispatch entries into an `if`-chain dispatching on `armsym`.
+pub fn xa_mac_recv_build_dispatch_loop(rdinfo: Val, armsym: Val, acc: Val) -> Val {
+    if rdinfo.is_none() {
+        acc
+    } else {
+        let entry = head(rdinfo);
+        let aidx = head(entry);
+        let pvars = nth(1, entry);
+        let caps = nth(2, entry);
+        let bexpr = nth(3, entry);
+        let rbody = xa_mac_recv_rebind_body(pvars, caps, bexpr);
+        xa_mac_recv_build_dispatch_loop(tail(rdinfo), armsym, vec![sym("if"), vec![sym("__xa_b_eq"), armsym, aidx], rbody, acc])
+    }
+}
+
+/// Builds an `if`-chain dispatching on `armsym` to evaluate each clause body in tail position.
+/// When `has-fb` is nil, the last arm becomes the unconditional else branch (no dead-nil residual).
+pub fn xa_mac_recv_build_dispatch(dinfo: Val, armsym: Val, has_fb: Val, fallback: Val) -> Val {
+    if dinfo.is_none() {
+        fallback
+    } else {
+        let rd = reverse(dinfo);
+        if al_truthy(has_fb) {
+            xa_mac_recv_build_dispatch_loop(rd, armsym, fallback)
         } else {
-            cons(cons(sym("or"), acc), gid)
+            let last_e = head(rd);
+            let last_body = xa_mac_recv_rebind_body(nth(1, last_e), nth(2, last_e), nth(3, last_e));
+            xa_mac_recv_build_dispatch_loop(tail(rd), armsym, last_body)
         }
+    }
+}
+
+/// Compiles `recv-match` arms with TCO: pattern tests capture variables and set an arm index inside the loop,
+/// then clause bodies execute in tail position after the loop via dispatch on the arm index.
+pub fn xa_mac_recv_clauses_loop(rcls: Val, rsyms: Val, any_g: Val, allow_adt: Val, stbl: Val, gid: Val, acc: Val, aidx: Val, dacc: Val, capbnds: Val) -> Val {
+    if rcls.is_none() {
+        let mexpr = (if acc.is_none() { None } else { (if tail(acc).is_none() { head(acc) } else { cons(sym("or"), acc) }) });
+        vec![mexpr, gid, reverse(dacc), reverse(capbnds)]
     } else {
         let mgsym = nth(0, rsyms);
         let qsym = nth(1, rsyms);
@@ -7336,27 +7414,41 @@ pub fn xa_mac_recv_clauses_loop(rcls: Val, rsyms: Val, any_g: Val, allow_adt: Va
         let _dup = xa_mac_pat_dup_loop(vec![pat], None, None, allow_adt, stbl, 1, 0, 0);
         let _orok = xa_mac_check_or_vars_pat(pat, allow_adt, stbl);
         let bexpr0 = xa_mac_mk_progn(rbody);
-        let act = vec![
+        let pvars = xa_mac_recv_pvars(pat, allow_adt, stbl);
+        let gc = xa_mac_recv_gen_caps(pvars, gid, None);
+        let caps = head(gc);
+        let gid1 = tail(gc);
+        let cap_setqs = xa_mac_recv_cap_setqs(pvars, caps, None);
+        let act = cons(
             sym("progn"),
-            vec![
-                sym("if"),
-                vec![sym("and"), vec![sym("__xa_b_not"), fromqsym], q0oksym],
-                vec![sym("__xa_recv_stash_put"), q0sym],
-                xa_mac_recv_stash_expr(qsym, sksym)
-            ],
-            vec![sym("__xa_setq"), rssym, bexpr0],
-            vec![sym("__xa_setq"), dnsym, true],
-            true
-        ];
-        let gw = (if al_truthy(hasg) { xa_mac_recv_guard_wrap(rguard0, rsyms, gid) } else { cons(rguard0, gid) });
+            cons(
+                vec![
+                    sym("if"),
+                    vec![sym("and"), vec![sym("__xa_b_not"), fromqsym], q0oksym],
+                    vec![sym("__xa_recv_stash_put"), q0sym],
+                    xa_mac_recv_stash_expr(qsym, sksym)
+                ],
+                xa_append_fast(
+                    cap_setqs,
+                    vec![vec![sym("__xa_setq"), rssym, aidx], vec![sym("__xa_setq"), dnsym, true], true]
+                )
+            )
+        );
+        let gw = if al_truthy(hasg) {
+            xa_mac_recv_guard_wrap(rguard0, rsyms, gid1)
+        } else {
+            cons(rguard0, gid1)
+        };
         let mr = xa_mac_match_clause_one(pat, hasg, head(gw), act, mgsym, allow_adt, stbl, tail(gw), None);
         let cl_expr = (if al_truthy(any_g) { vec![sym("if"), stlsym, None, head(mr)] } else { head(mr) });
-        xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc))
+        let dentry = vec![aidx, pvars, caps, bexpr0];
+        let new_capbnds = xa_mac_recv_acc_capbnds(caps, capbnds);
+        xa_mac_recv_clauses_loop(tail(rcls), rsyms, any_g, allow_adt, stbl, tail(mr), cons(cl_expr, acc), (aidx + 1), cons(dentry, dacc), new_capbnds)
     }
 }
 
-/// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop over a `TLS[65480]` stash of per-message
-/// envelopes `(msg . nil)` (identity tokens that plain `recv` unwraps), with FIFO preservation and optional deadline.
+/// Lowers `recv-match` into an actor mailbox-scanning `__xa_while` loop with TCO: clause bodies execute in tail
+/// position after the loop via arm-index dispatch, enabling self-recursive actor loops without stack overflow.
 pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
     let sp = xa_mac_recv_split_after(rws, None);
     let pcls = head(sp);
@@ -7395,11 +7487,15 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
     let g12 = xa_mac_gensym(tail(g11));
     let mesym = head(g12);
     let rsyms = vec![mgsym, qsym, sksym, rssym, dnsym, stlsym, q0sym, q0oksym, fromqsym, mesym];
-    let cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None);
+    let cr = xa_mac_recv_clauses_loop(reverse(pcls), rsyms, any_g, allow_adt, stbl, tail(g12), None, 1, None, None);
     let match_expr = head(cr);
-    let gid_f = tail(cr);
+    let gid_f = nth(1, cr);
+    let dispatch_info = nth(2, cr);
+    let capture_bnds = nth(3, cr);
     let ams = (if al_truthy(hasafter) { head(aspec) } else { None });
     let abody = (if al_truthy(hasafter) { xa_mac_mk_progn(tail(aspec)) } else { None });
+    let after_fallback = (if al_truthy(hasafter) { abody } else { None });
+    let dispatch = xa_mac_recv_build_dispatch(dispatch_info, rssym, hasafter, after_fallback);
     let to_act = vec![
         sym("progn"),
         vec![
@@ -7411,7 +7507,7 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
                 vec![sym("if"), vec![sym("__xa_b_null"), sksym], None, vec![sym("__xa_b_reverse"), sksym]]
             ]
         ],
-        vec![sym("__xa_setq"), rssym, abody],
+        vec![sym("__xa_setq"), rssym, 0],
         vec![sym("__xa_setq"), hvsym, None],
         vec![sym("__xa_setq"), dnsym, true]
     ];
@@ -7481,20 +7577,23 @@ pub fn xa_mac_expand_recv_match(rws: Val, stbl: Val, gid: Val) -> Val {
         ],
         vec![
             sym("let"),
-            vec![
-                vec![qsym, q0sym],
-                vec![q0oksym, true],
-                vec![fromqsym, None],
-                vec![sksym, None],
-                vec![dnsym, None],
-                vec![rssym, None],
-                vec![hvsym, None],
-                vec![mgsym, None],
-                vec![mesym, None],
-                vec![stlsym, None]
-            ],
+            xa_append_fast(
+                vec![
+                    vec![qsym, q0sym],
+                    vec![q0oksym, true],
+                    vec![fromqsym, None],
+                    vec![sksym, None],
+                    vec![dnsym, None],
+                    vec![rssym, None],
+                    vec![hvsym, None],
+                    vec![mgsym, None],
+                    vec![mesym, None],
+                    vec![stlsym, None]
+                ],
+                capture_bnds
+            ),
             wloop,
-            rssym
+            dispatch
         ]
     ];
     let _chk = xa_mac_sbx_chk(form, stbl);
