@@ -167,6 +167,8 @@ typedef struct {
     int epoch_depth;
     int active_handles;
     int active_blobs;
+    size_t active_bytes;
+    size_t peak_bytes;
     uint64_t next_blob_id;
     int next_kernel_id;
     char session_dir[PATH_MAX];
@@ -280,7 +282,7 @@ static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *ar
         char *end = NULL;
         errno = 0;
         float fv = strtof(tok, &end);
-        if (errno != 0 || !end || *end != '\0') return false;
+        if (!end || *end != '\0' || (errno == ERANGE && (fv == 0.0f || isinf(fv))) || (errno != 0 && errno != ERANGE)) return false;
         arg->val.f32 = fv;
         return true;
     } else if (dt == DT_F64) {
@@ -293,17 +295,17 @@ static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *ar
         char *end = NULL;
         errno = 0;
         double dv = strtod(tok, &end);
-        if (errno != 0 || !end || *end != '\0') return false;
+        if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
         arg->val.f64 = dv;
         return true;
     } else if (dt == DT_I32) {
         int64_t iv = 0;
-        if (!rt_parse_i64(tok, &iv)) return false;
+        if (!rt_parse_i64(tok, &iv) || iv < INT32_MIN || iv > INT32_MAX) return false;
         arg->val.i32 = (int32_t)iv;
         return true;
     } else if (dt == DT_U32) {
         uint64_t uv = 0;
-        if (!rt_parse_u64(tok, &uv)) return false;
+        if (!rt_parse_u64(tok, &uv) || uv > UINT32_MAX) return false;
         arg->val.u32 = (uint32_t)uv;
         return true;
     } else if (dt == DT_I64) {
@@ -316,10 +318,15 @@ static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *ar
         if (!rt_parse_u64(tok, &uv)) return false;
         arg->val.u64 = uv;
         return true;
-    } else if (dt == DT_BOOL || dt == DT_U8) {
+    } else if (dt == DT_BOOL) {
         int64_t iv = 0;
         if (!rt_parse_i64(tok, &iv)) return false;
-        arg->val.b = (dt == DT_BOOL) ? (uint8_t)(iv != 0 ? 1 : 0) : (uint8_t)(iv & 0xFF);
+        arg->val.b = (uint8_t)(iv != 0 ? 1 : 0);
+        return true;
+    } else if (dt == DT_U8) {
+        int64_t iv = 0;
+        if (!rt_parse_i64(tok, &iv) || iv < 0 || iv > 255) return false;
+        arg->val.b = (uint8_t)iv;
         return true;
     }
     return false;

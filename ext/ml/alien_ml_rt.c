@@ -1,6 +1,7 @@
 #include "rt_common.h"
 #include "rt_cuda_kernels.h"
 #include "rt_ops.h"
+#include "rt_dist.h"
 
 static volatile sig_atomic_t g_stop = 0;
 
@@ -120,6 +121,8 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
     s->host_ptr = host_ptr;
     s->dev_ptr = dev_ptr;
     st->active_handles++;
+    st->active_bytes += nbytes;
+    if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
     if (out_h) *out_h = rt_make_handle(slot, s->gen);
     return slot;
 }
@@ -128,6 +131,8 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (slot <= 0 || slot >= RT_MAX_SLOTS) return;
     RtSlot *s = &st->slots[slot];
     if (!s->in_use) return;
+    if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
+    else st->active_bytes = 0;
     if (s->host_ptr) {
         free(s->host_ptr);
         s->host_ptr = NULL;
@@ -342,6 +347,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     for (int i = 0; i < RT_MAX_BLOBS; ++i) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
+    rt_dist_cleanup_all(st);
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
     if (st->dir_fd >= 0) {
@@ -1056,13 +1062,20 @@ static bool handle_line(RtState *st, int fd, char *line) {
         char payload[PATH_MAX * 2 + 512];
         snprintf(payload, sizeof(payload),
                  "backend=%s active_handles=%d active_blobs=%d epoch_depth=%d "
+                 "active_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64
                  " session_dir=%s cache_dir=%s",
                  st->is_cuda ? "cuda" : "cpu",
                  st->active_handles, st->active_blobs, st->epoch_depth,
+                 st->active_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,
                  st->session_dir, st->cache_dir);
         send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "RESET_PEAK") == 0) {
+        st->peak_bytes = st->active_bytes;
+        send_ok(fd, req_id, NULL);
         return true;
     }
     if (strcmp(verb, "EPOCH_PUSH") == 0) {
@@ -1394,6 +1407,158 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         handle_batch_run(st, fd, req_id, blob_id);
+        return true;
+    }
+    if (strcmp(verb, "DIST_INIT") == 0) {
+        if (ntoks != 11) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_INIT expects 8 args");
+            return true;
+        }
+        int64_t pg_id = 0, rank = 0, world_size = 0, master_port = 0, timeout_ms = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &rank) ||
+            !rt_parse_i64(toks[5], &world_size) || !rt_parse_i64(toks[8], &master_port) ||
+            !rt_parse_i64(toks[10], &timeout_ms)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_INIT integer args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_init(st, (int)pg_id, (int)rank, (int)world_size, toks[6], toks[7],
+                          (int)master_port, toks[9], (int)timeout_ms,
+                          errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[32];
+        snprintf(payload, sizeof(payload), "%" PRId64, pg_id);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_ALLREDUCE") == 0) {
+        if (ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLREDUCE expects 4 args");
+            return true;
+        }
+        int64_t pg_id = 0, seq_num = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_u64(toks[6], &in_h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLREDUCE args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_allreduce(st, (int)pg_id, seq_num, toks[5], in_h, &out_h,
+                               errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_ALLGATHER") == 0) {
+        if (ntoks != 6) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_ALLGATHER expects 3 args");
+            return true;
+        }
+        int64_t pg_id = 0, seq_num = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_u64(toks[5], &in_h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_ALLGATHER args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_allgather(st, (int)pg_id, seq_num, in_h, &out_h,
+                               errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_REDUCESCATTER") == 0) {
+        if (ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_REDUCESCATTER expects 4 args");
+            return true;
+        }
+        int64_t pg_id = 0, seq_num = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_u64(toks[6], &in_h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_REDUCESCATTER args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_reducescatter(st, (int)pg_id, seq_num, toks[5], in_h, &out_h,
+                                   errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_BROADCAST") == 0) {
+        if (ntoks != 7) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_BROADCAST expects 4 args");
+            return true;
+        }
+        int64_t pg_id = 0, seq_num = 0, src_rank = 0;
+        uint64_t in_h = 0, out_h = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num) ||
+            !rt_parse_i64(toks[5], &src_rank) || !rt_parse_u64(toks[6], &in_h)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_BROADCAST args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_broadcast(st, (int)pg_id, seq_num, (int)src_rank, in_h, &out_h,
+                               errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        char payload[64];
+        snprintf(payload, sizeof(payload), "%" PRIu64, out_h);
+        send_ok(fd, req_id, payload);
+        return true;
+    }
+    if (strcmp(verb, "DIST_BARRIER") == 0) {
+        if (ntoks != 5) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_BARRIER expects 2 args");
+            return true;
+        }
+        int64_t pg_id = 0, seq_num = 0;
+        if (!rt_parse_i64(toks[3], &pg_id) || !rt_parse_i64(toks[4], &seq_num)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_BARRIER args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_barrier(st, (int)pg_id, seq_num, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        send_ok(fd, req_id, NULL);
+        return true;
+    }
+    if (strcmp(verb, "DIST_DESTROY") == 0) {
+        if (ntoks != 4) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "DIST_DESTROY expects 1 arg");
+            return true;
+        }
+        int64_t pg_id = 0;
+        if (!rt_parse_i64(toks[3], &pg_id)) {
+            send_err(fd, req_id, 0, "ERR_PARSE", "bad DIST_DESTROY args");
+            return true;
+        }
+        char errcode[64] = {0}, errbuf[256] = {0};
+        if (!rt_dist_destroy((int)pg_id, errcode, errbuf, sizeof(errbuf))) {
+            send_err(fd, req_id, 0, errcode[0] ? errcode : "ERR_INTERNAL", errbuf);
+            return true;
+        }
+        send_ok(fd, req_id, NULL);
         return true;
     }
     if (is_compute_verb(verb)) {
