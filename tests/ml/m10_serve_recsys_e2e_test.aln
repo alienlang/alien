@@ -1,0 +1,524 @@
+;;; tests/ml/m10_serve_recsys_e2e_test.aln -- Full live HTTP E2E test for production ACR
+;;; RecSys serving server (examples/ml/serve_recsys.aln) and pure core (lib/exp/ml/recsys_serve.aln).
+;;;
+;;; Verifies:
+;;;   1. --caps none purity probe + pure codec/coalescer/telemetry unit tests
+;;;   2. SHA-256 verified bundle creation (v1, v2) + tampered bundle (v3) via save-infer-bundle
+;;;   3. Offline exact reference predictions via rec/dlrm-forward-csr
+;;;   4. Live ACR server launch on ephemeral port, /healthz, /readyz
+;;;   5. Single /v1/predict numerical parity (< 1e-5 vs offline v1)
+;;;   6. 16 concurrent green-actor /v1/predict fan-out proving dynamic micro-batching
+;;;      (total_batches < total_requests, avg_batch_size > 1.0)
+;;;   7. Malformed /v1/predict -> HTTP 400
+;;;   8. Tampered v3 /v1/reload -> HTTP 422, v1 intact, reload_failures >= 1
+;;;   9. Valid v2 /v1/reload -> HTTP 200, subsequent /v1/predict matches offline v2 (< 1e-5)
+;;;  10. /metrics JSON + Prometheus text exposition + graceful /v1/shutdown
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_serve_recsys_e2e_test.aln --run main
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.sjson :as sjson)
+(import exp.ml.math_pure :as mp)
+(import exp.ml.tensor :as ten)
+(import exp.ml.recsys :as rec)
+(import exp.ml.data :as mdata)
+(import exp.ml.recsys_serve :as rs)
+
+;; ---------------------------------------------------------------------------
+;; Assertion & numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts cond-val is truthy, raising a descriptive error otherwise.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts structural equality between expected and actual values.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Asserts res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Returns |x| for f64.
+(def- abs-f64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Converts an exact integer or f64 JSON value to f64.
+(def- json-num-f64 ((v any)) -> f64
+  (if (f64p v) v (f64 v)))
+
+;; Asserts two f64 values agree within tol.
+(def- assert-close ((name str) (expected f64) (actual f64) (tol f64)) -> bool
+  (let ((diff (abs-f64 (f64- expected actual))))
+    (if (not (f64> diff tol))
+      t
+      (error (cat "ASSERTION FAILED in " name ": expected " (f64->str expected)
+                  " got " (f64->str actual) " (diff=" (f64->str diff) " > tol=" (f64->str tol) ")")))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien ACR HTTP/1.1 probe client (zero external deps, real green-actor fan-out)
+;; ---------------------------------------------------------------------------
+
+;; Returns the source code for a small ACR HTTP/1.1 client supporting single requests and concurrent fan-out.
+(def- http-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import exp.str :as strx)\n"
+      "(def- spawn-fanout ((port i64) (bodies (list str)) (idx i64) (parent pid)) -> i64 (!io !actors)\n"
+      "  (if (null bodies)\n"
+      "    idx\n"
+      "    (let ((b (car bodies)))\n"
+      "      (spawn (lambda ()\n"
+      "               (let ((r (http/acr-http-post \"127.0.0.1\" port \"/v1/predict\"\n"
+      "                          (map \"content-type\" \"application/json\") b)))\n"
+      "                 (if (null r)\n"
+      "                   (send parent (list idx 0 \"\"))\n"
+      "                   (send parent (list idx (get r ':status) (get r ':body))))\n"
+      "                 'ok))\n"
+      "             nil)\n"
+      "      (spawn-fanout port (cdr bodies) (fx+ idx 1) parent))))\n"
+      "(def- collect-fanout ((rem i64) (acc (map i64 any))) -> (map i64 any) (!io !actors)\n"
+      "  (if (fx<= rem 0)\n"
+      "    acc\n"
+      "    (let ((m (recv)))\n"
+      "      (collect-fanout (fx- rem 1) (put acc (nth 0 m) (cons (nth 1 m) (nth 2 m)))))))\n"
+      "(def- print-fanout ((m (map i64 any)) (i i64) (n i64)) -> i64 !io\n"
+      "  (if (fx>= i n)\n"
+      "    0\n"
+      "    (let ((p (get m i)))\n"
+      "      (print (cat (str (car p)) \"\\t\" (cdr p)))\n"
+      "      (print-fanout m (fx+ i 1) n))))\n"
+      "(def xa-cli-main () -> i64 (!io !fs-ro !actors)\n"
+      "  (let* ((args (cdr (sys-argv)))\n"
+      "         (port (strx/parse-int-strict (nth 0 args)))\n"
+      "         (mode (nth 1 args)))\n"
+      "    (cond\n"
+      "      ((equal mode \"GET\")\n"
+      "       (let ((r (http/acr-http-get \"127.0.0.1\" port (nth 2 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"POST\")\n"
+      "       (let ((r (http/acr-http-post \"127.0.0.1\" port (nth 2 args)\n"
+      "                  (map \"content-type\" \"application/json\") (nth 3 args))))\n"
+      "         (if (null r) 2 (progn (print (str (get r ':status))) (print (get r ':body)) 0))))\n"
+      "      ((equal mode \"FANOUT\")\n"
+      "       (let* ((lines (strx/split-lines (strx/trim (read-file (nth 2 args)))))\n"
+      "              (n (spawn-fanout port lines 0 (self)))\n"
+      "              (res (collect-fanout n (map))))\n"
+      "         (print-fanout res 0 n)))\n"
+      "      (t 1))))\n")))
+
+;; Compiles the embedded ACR HTTP/1.1 probe binary into tmpdir and returns its path.
+(def- build-http-probe! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((src-path (sh/path-join tmpdir "http_probe.aln"))
+         (bin-path (sh/path-join tmpdir "http_probe")))
+    (write-file src-path (http-probe-source))
+    (let ((rc (sh/exec-timeout 90 nil
+                (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                      "--file" src-path "--bin" bin-path)
+                "")))
+      (if (fx= (at rc 0) 0)
+        bin-path
+        (error (cat "failed compiling http_probe: " (at rc 2)))))))
+
+;; Executes one HTTP/1.1 request via http-probe binary and returns (status . body).
+(def- http-request! ((probe-bin str) (port i64) (method str) (path str) (body str)) -> (pair i64 str) (!fs-ro !exec !try)
+  (let* ((argv (if (equal method "GET")
+                 (list probe-bin (str port) "GET" path)
+                 (list probe-bin (str port) "POST" path body)))
+         (r (sh/exec-timeout 30 nil argv "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "http-request failed (" method " " path "): exit=" (str (at r 0)) " stderr=" (at r 2)))
+      (let* ((out (at r 1))
+             (nl (string-find out "\n" 0)))
+        (if (fx< nl 0)
+          (error (cat "malformed http_probe output: " out))
+          (let ((code (strx/parse-int-strict (sub out 0 nl)))
+                (resp-body (strx/rstrip-nl (sub out (fx+ nl 1) (len out)))))
+            (if (null code)
+              (error (cat "invalid HTTP status from http_probe: " (sub out 0 nl)))
+              (cons code resp-body))))))))
+
+;; Parses tab-separated "<status>\t<body>" lines from FANOUT mode into (list (status . body)).
+(def- parse-fanout-lines ((lines (list str)) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (tab (string-find ln "\t" 0)))
+      (if (fx< tab 0)
+        (parse-fanout-lines (cdr lines) acc)
+        (let ((code (strx/parse-int-strict (sub ln 0 tab)))
+              (body (sub ln (fx+ tab 1) (len ln))))
+          (parse-fanout-lines (cdr lines) (cons (cons (if (null code) 0 code) body) acc)))))))
+
+;; Fires N concurrent POST /v1/predict requests using spawned ACR green actors and returns list of (status . body).
+(def- http-fanout! ((probe-bin str) (tmpdir str) (port i64) (bodies (list str))) -> (list (pair i64 str)) (!fs !fs-ro !exec !try)
+  (let* ((bf (sh/path-join tmpdir "fanout_bodies.txt")))
+    (write-file bf (cat (string-join bodies "\n") "\n"))
+    (let ((r (sh/exec-timeout 60 nil (list probe-bin (str port) "FANOUT" bf) "")))
+      (if (not (fx= (at r 0) 0))
+        (error (cat "http-fanout failed: exit=" (str (at r 0)) " stderr=" (at r 2)))
+        (parse-fanout-lines (strx/split-lines (strx/trim (at r 1))) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Test fixture & offline reference helpers
+;; ---------------------------------------------------------------------------
+
+;; Builds the deterministic test DLRM configuration used across v1/v2 bundles.
+(def- make-test-cfg () -> rec/DlrmCfg
+  (rec/make-dlrmcfg 4 8 (list "user" "item" "ctx") (list 16 24 12) (list 16 8) (list 16 1) 'sum))
+
+;; Returns a deterministic single-item test feature pair (dense-list . sparse-bags) for index idx.
+(def- make-test-sample ((idx i64)) -> (pair (list f64) (list (list i64)))
+  (let* ((f0 (f64* (f64 (fx+ 1 (fxmod idx 7))) 0.15))
+         (f1 (f64* (f64 (fx- (fxmod idx 5) 2)) 0.25))
+         (f2 (f64* (f64 (fx+ 1 (fxmod (fx* idx 3) 9))) 0.1))
+         (f3 (f64- 0.5 (f64* (f64 (fxmod idx 4)) 0.2)))
+         (u0 (fxmod idx 16))
+         (u1 (fxmod (fx+ idx 5) 16))
+         (i0 (fxmod (fx* idx 3) 24))
+         (c0 (fxmod (fx+ idx 2) 12))
+         (c1 (fxmod (fx+ (fx* idx 2) 1) 12)))
+    (cons (list f0 f1 f2 f3)
+          (list (list u0 u1) (list i0) (list c0 c1)))))
+
+;; Formats a single-item /v1/predict JSON body for sample (dense . sparse).
+(def- sample-to-json ((samp (pair (list f64) (list (list i64)))) (rid str)) -> str
+  (let* ((d (car samp))
+         (s (cdr samp))
+         (b0 (nth 0 s))
+         (b1 (nth 1 s))
+         (b2 (nth 2 s)))
+    (cat "{\"request_id\":\"" rid "\",\"items\":[{\"dense\":["
+         (f64->str (nth 0 d)) "," (f64->str (nth 1 d)) ","
+         (f64->str (nth 2 d)) "," (f64->str (nth 3 d))
+         "],\"sparse\":[["
+         (str (nth 0 b0)) "," (str (nth 1 b0)) "],["
+         (str (nth 0 b1)) "],["
+         (str (nth 0 b2)) "," (str (nth 1 b2)) "]]}]}")))
+
+;; Computes offline exact reference (logit . prob) for one sample via rec/dlrm-forward-csr.
+(def- offline-predict-sample ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                              (samp (pair (list f64) (list (list i64))))) -> (pair f64 f64)
+  (let* ((dense-t (ten/tensor-from-f32-list (list 1 4) (car samp)))
+         (sp (cdr samp))
+         (b0 (rec/csr-bag-from-lengths (list (len (nth 0 sp))) (nth 0 sp) nil))
+         (b1 (rec/csr-bag-from-lengths (list (len (nth 1 sp))) (nth 1 sp) nil))
+         (b2 (rec/csr-bag-from-lengths (list (len (nth 2 sp))) (nth 2 sp) nil))
+         (bags (put (put (put (map) "user" b0) "item" b1) "ctx" b2))
+         (logits-t (rec/dlrm-forward-csr cfg params dense-t bags nil))
+         (logit (car (ten/tensor-to-list logits-t)))
+         (prob (mp/sigmoid logit)))
+    (cons logit prob)))
+
+;; Builds a list of N test samples 0..n-1.
+(def- make-samples-loop ((i i64) (n i64) (acc (list (pair (list f64) (list (list i64))))))
+                         -> (list (pair (list f64) (list (list i64))))
+  (if (fx>= i n) (reverse acc) (make-samples-loop (fx+ i 1) n (cons (make-test-sample i) acc))))
+
+;; Converts a list of samples into JSON bodies for /v1/predict.
+(def- samples-to-bodies-loop ((samps (list (pair (list f64) (list (list i64))))) (i i64)
+                              (acc (list str))) -> (list str)
+  (if (null samps)
+    (reverse acc)
+    (samples-to-bodies-loop (cdr samps) (fx+ i 1)
+                            (cons (sample-to-json (car samps) (cat "req-" (str i))) acc))))
+
+;; Computes offline reference (logit . prob) for every sample in samps.
+(def- offline-predict-all-loop ((cfg rec/DlrmCfg) (params (map str (map str ten/Tensor)))
+                                (samps (list (pair (list f64) (list (list i64)))))
+                                (acc (list (pair f64 f64)))) -> (list (pair f64 f64))
+  (if (null samps)
+    (reverse acc)
+    (offline-predict-all-loop cfg params (cdr samps)
+                              (cons (offline-predict-sample cfg params (car samps)) acc))))
+
+;; Verifies every concurrent HTTP response returned 200 with exact logit/prob parity (< 1e-5) and expected version.
+(def- verify-concurrent-responses! ((resps (list (pair i64 str))) (refs (list (pair f64 f64)))
+                                    (exp-ver i64) (idx i64)) -> bool
+  (if (null resps)
+    t
+    (let* ((resp (car resps))
+           (ref (car refs))
+           (label (cat "concurrent[" (str idx) "]")))
+      (assert-eq (cat label " status") 200 (car resp))
+      (let* ((j (assert-ok (cat label " json") (sjson/decode (cdr resp))))
+             (logits (get j "logits"))
+             (probs (get j "probs"))
+             (ver (get j "bundle_version")))
+        (assert-eq (cat label " version") exp-ver ver)
+        (assert-eq (cat label " logits len") 1 (len logits))
+        (assert-close (cat label " logit") (car ref) (json-num-f64 (at logits 0)) 0.00001)
+        (assert-close (cat label " prob") (cdr ref) (json-num-f64 (at probs 0)) 0.00001)
+        (verify-concurrent-responses! (cdr resps) (cdr refs) exp-ver (fx+ idx 1))))))
+
+;; Flips a single byte in the middle of weights.safetensors to create a SHA-256 tampered bundle.
+(def- tamper-weights-file! ((w-path str)) -> bool (!fs !fs-ro)
+  (let* ((raw (read-file w-path))
+         (n (len raw))
+         (mid (fx/ n 2))
+         (flipped (fxxor (byte raw mid) 1))
+         (tampered (cat (sub raw 0 mid) (bytes-byte flipped) (sub raw (fx+ mid 1) n))))
+    (write-file w-path tampered)
+    t))
+
+;; Polls port-file up to retries times (20ms sleep each) until bound TCP port is written.
+(def- wait-for-port-file! ((path str) (retries i64)) -> i64 (!io !fs-ro !exec !try)
+  (cond
+    ((fx<= retries 0) (error (cat "timed out waiting for server port file: " path)))
+    ((sh/file-p path)
+     (let ((p (strx/parse-int-strict (strx/trim (read-file path)))))
+       (if (and (not (null p)) (fx> p 0))
+         p
+         (progn
+           (sh/exec-cmd (list "sleep" "0.02") "")
+           (wait-for-port-file! path (fx- retries 1))))))
+    (t
+     (sh/exec-cmd (list "sleep" "0.02") "")
+     (wait-for-port-file! path (fx- retries 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none probe + unit tests of lib/exp/ml/recsys_serve.aln
+;; ---------------------------------------------------------------------------
+
+;; Verifies --caps none compilation of lib/exp/ml/recsys_serve.aln and tests pure codec/coalescer/telemetry.
+(def- test-pure-core! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((probe-src (sh/path-join tmpdir "caps_none_probe.aln"))
+         (probe-bin (sh/path-join tmpdir "caps_none_probe_bin")))
+    (write-file probe-src
+      "(import exp.ml.recsys_serve :as rs)\n(def xa-main () -> i64\n  (let ((t0 (rs/telemetry-init 1)))\n    (if (fx= (rs/servetelemetry-active-version t0) 1) 0 1)))\n")
+    (let ((cr (sh/exec-timeout 60 nil
+                (list "build/alien" "--caps" "none" "-O1" "--lib-dir" "lib"
+                      "--file" probe-src "--bin" probe-bin)
+                "")))
+      (assert-eq "caps-none compile exit" 0 (at cr 0))
+      (let ((rr (sh/exec-timeout 30 nil (list probe-bin) "")))
+        (assert-eq "caps-none run exit" 0 (at rr 0))))
+    ;; Pure codec, coalescer/splitter, bucketing, and telemetry assertions.
+    (let* ((r1 (assert-ok "parse req1"
+                 (rs/parse-predict-request "{\"request_id\":\"a\",\"items\":[{\"dense\":[1.0,2.0],\"sparse\":[[0,1],[2]]}]}" 2 2)))
+           (r2 (assert-ok "parse req2"
+                 (rs/parse-predict-request "{\"items\":[{\"dense\":[3.0,4.0],\"sparse\":[[1],[0,3]]},{\"dense\":[5.0,6.0],\"sparse\":[[2],[1]]}]}" 2 2)))
+           (bad (rs/parse-predict-request "{\"items\":[{\"dense\":[1.0],\"sparse\":[[0],[1]]}]}" 2 2))
+           (cb (rs/coalesce-predict-requests (list r1 r2) 2 2))
+           (splits (rs/split-predict-outputs (list 0.1 0.2 0.3) (rs/coalescedbatch-split-lengths cb))))
+      (assert-true "bad dense len rejected" (eq (car bad) 'err))
+      (assert-eq "coalesced batch size" 3 (rs/coalescedbatch-batch-size cb))
+      (assert-eq "split lengths" (list 1 2) (rs/coalescedbatch-split-lengths cb))
+      (assert-eq "split outputs count" 2 (len splits))
+      (assert-eq "bucket 3 -> 4" 4 (rs/bucket-batch-size 3 32))
+      (let* ((t0 (rs/telemetry-init 1))
+             (t1 (rs/telemetry-record-batch t0 2 3 (list 100 300)))
+             (t2 (rs/telemetry-record-reload-fail t1))
+             (t3 (rs/telemetry-record-reload-ok t2 2))
+             (pcts (rs/telemetry-percentiles t3))
+             (prom (rs/format-metrics-prom t3 1000)))
+        (assert-eq "telem active version" 2 (rs/servetelemetry-active-version t3))
+        (assert-eq "telem reload count" 1 (rs/servetelemetry-reload-count t3))
+        (assert-eq "telem reload failures" 1 (rs/servetelemetry-reload-failures t3))
+        (assert-eq "telem p50" 100 (at pcts 0))
+        (assert-eq "telem p99" 300 (at pcts 2))
+        (assert-true "prom has metric name" (strx/contains prom "recsys_serve_requests_total 2"))
+        (print "  [OK] Gate 1: --caps none purity probe + pure codec/coalescer/telemetry")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gates 2-12: Live ACR HTTP RecSys Server E2E Test
+;; ---------------------------------------------------------------------------
+
+;; Runs the complete live ACR HTTP RecSys serving E2E suite.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmpdir (sh/mktemp-dir "m10-serve-recsys-e2e"))
+         (_td (assert-true "mktemp-dir" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (run-res
+           (xa-try
+             (lambda ()
+               (print "=== M10 ACR RecSys Serving E2E Test Suite ===")
+               ;; Gate 1: Pure core + --caps none
+               (test-pure-core! tmpdir)
+
+               ;; Build native alien-ml-rt daemon + ACR HTTP probe client into tmpdir
+               (let* ((gcc-bin (sh/sys-which "gcc"))
+                      (_gcc (assert-true "gcc available" (not (null gcc-bin))))
+                      (rt-bin (sh/path-join tmpdir "alien-ml-rt"))
+                      (grc (sh/exec-cmd
+                             (list gcc-bin "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                   "-Wall" "-Wextra" "-Werror"
+                                   "ext/ml/alien_ml_rt.c" "-o" rt-bin "-pthread" "-ldl" "-lm")
+                             ""))
+                      (_grc (assert-eq "build alien-ml-rt" 0 (at grc 0)))
+                      (probe-bin (build-http-probe! tmpdir)))
+
+                 ;; Compile examples/ml/serve_recsys.aln with --acr
+                 (let* ((srv-bin (sh/path-join tmpdir "serve_recsys"))
+                        (src-rc (sh/exec-timeout 120 nil
+                                  (list "build/alien" "--acr" "-O1" "--lib-dir" "lib"
+                                        "--file" "examples/ml/serve_recsys.aln"
+                                        "--bin" srv-bin)
+                                  "")))
+                   (if (not (fx= (at src-rc 0) 0))
+                     (error (cat "failed compiling serve_recsys.aln: " (at src-rc 2)))
+                     (print "  [OK] Gate 2: Compiled examples/ml/serve_recsys.aln (--acr)"))
+
+                   ;; Create v1, v2 (valid), and v3 (tampered) DLRM bundles via save-infer-bundle
+                   (let* ((cfg (make-test-cfg))
+                          (cfg-map (rs/dlrm-cfg-to-config-map cfg))
+                          (params-v1 (rec/init-dlrm cfg (cons 101 202)))
+                          (params-v2 (rec/init-dlrm cfg (cons 909 808)))
+                          (v1-dir (sh/path-join tmpdir "bundle_v1"))
+                          (v2-dir (sh/path-join tmpdir "bundle_v2"))
+                          (v3-dir (sh/path-join tmpdir "bundle_v3_tampered")))
+                     (assert-ok "save bundle v1"
+                       (mdata/save-infer-bundle v1-dir "DLRM" 1 cfg-map (rec/flatten-param-tree params-v1)))
+                     (assert-ok "save bundle v2"
+                       (mdata/save-infer-bundle v2-dir "DLRM" 2 cfg-map (rec/flatten-param-tree params-v2)))
+                     (assert-ok "save bundle v3"
+                       (mdata/save-infer-bundle v3-dir "DLRM" 3 cfg-map (rec/flatten-param-tree params-v2)))
+                     (tamper-weights-file! (sh/path-join v3-dir "weights.safetensors"))
+                     (print "  [OK] Gate 3: Created v1, v2, and SHA-256 tampered v3 bundles")
+
+                     ;; Offline exact reference predictions under v1 and v2
+                     (let* ((sample0 (make-test-sample 0))
+                            (ref0-v1 (offline-predict-sample cfg params-v1 sample0))
+                            (ref0-v2 (offline-predict-sample cfg params-v2 sample0))
+                            (samps16 (make-samples-loop 0 16 nil))
+                            (bodies16 (samples-to-bodies-loop samps16 0 nil))
+                            (refs16-v1 (offline-predict-all-loop cfg params-v1 samps16 nil)))
+                       ;; Ensure v1 and v2 actually produce distinct predictions
+                       (assert-true "v1 vs v2 logits differ"
+                         (f64> (abs-f64 (f64- (car ref0-v1) (car ref0-v2))) 0.0001))
+
+                       ;; Spawn serve_recsys on ephemeral loopback port
+                       (let* ((port-file (sh/path-join tmpdir "server.port"))
+                              (ph (proc-spawn
+                                    (list srv-bin
+                                          "--port" "0"
+                                          "--port-file" port-file
+                                          "--bundle" v1-dir
+                                          "--rt-bin" rt-bin
+                                          "--max-batch" "8"
+                                          "--max-wait-ms" "5"
+                                          "--max-queue" "128"
+                                          "--backend" "cpu")))
+                              (port (wait-for-port-file! port-file 200))
+                              (srv-res
+                                (xa-try
+                                  (lambda ()
+                                    (print (cat "  [OK] Gate 4: Launched serve_recsys on 127.0.0.1:" (str port)))
+
+                                    ;; GET /healthz and GET /readyz
+                                    (let* ((hz (http-request! probe-bin port "GET" "/healthz" ""))
+                                           (rz (http-request! probe-bin port "GET" "/readyz" ""))
+                                           (rz-j (assert-ok "readyz json" (sjson/decode (cdr rz)))))
+                                      (assert-eq "healthz status" 200 (car hz))
+                                      (assert-eq "readyz status" 200 (car rz))
+                                      (assert-eq "readyz ready" '__sjson_true (get rz-j "ready"))
+                                      (assert-eq "readyz version" 1 (get rz-j "version"))
+                                      (print "  [OK] Gate 5: GET /healthz & GET /readyz (version=1)"))
+
+                                    ;; Single POST /v1/predict -> exact parity vs offline v1 (< 1e-5)
+                                    (let* ((pr (http-request! probe-bin port "POST" "/v1/predict" (sample-to-json sample0 "single-v1")))
+                                           (_st (if (fx= (car pr) 200) t (error (cat "single v1 status=" (str (car pr)) " body=" (cdr pr)))))
+                                           (pj (assert-ok "single v1 json" (sjson/decode (cdr pr)))))
+                                      (assert-eq "single v1 status" 200 (car pr))
+                                      (assert-eq "single v1 version" 1 (get pj "bundle_version"))
+                                      (assert-close "single v1 logit" (car ref0-v1) (json-num-f64 (at (get pj "logits") 0)) 0.00001)
+                                      (assert-close "single v1 prob" (cdr ref0-v1) (json-num-f64 (at (get pj "probs") 0)) 0.00001)
+                                      (print "  [OK] Gate 6: Single POST /v1/predict matches offline v1 (< 1e-5)"))
+
+                                    ;; 16 concurrent POST /v1/predict -> all 16 succeed + prove dynamic micro-batching
+                                    (let* ((resps (http-fanout! probe-bin tmpdir port bodies16))
+                                           (_n16 (assert-eq "16 concurrent count" 16 (len resps)))
+                                           (_chk (verify-concurrent-responses! resps refs16-v1 1 0))
+                                           (mr (http-request! probe-bin port "GET" "/metrics" ""))
+                                           (mj (assert-ok "metrics after 16 concurrent" (sjson/decode (cdr mr))))
+                                           (tot-reqs (get mj "total_requests"))
+                                           (tot-batches (get mj "total_batches"))
+                                           (avg-bs (json-num-f64 (get mj "avg_batch_size"))))
+                                      (assert-eq "metrics status" 200 (car mr))
+                                      (assert-eq "total_requests == 17" 17 tot-reqs)
+                                      (assert-true "dynamic batching: total_batches < total_requests" (fx< tot-batches tot-reqs))
+                                      (assert-true "dynamic batching: avg_batch_size > 1.0" (f64> avg-bs 1.0))
+                                      (print (cat "  [OK] Gate 7: 16 concurrent /v1/predict passed (< 1e-5); total_requests="
+                                                  (str tot-reqs) " total_batches=" (str tot-batches)
+                                                  " avg_batch_size=" (f64->str avg-bs))))
+
+                                    ;; Malformed POST /v1/predict -> HTTP 400
+                                    (let ((bad-r (http-request! probe-bin port "POST" "/v1/predict"
+                                                   "{\"items\":[{\"dense\":[1.0],\"sparse\":[]}]}")))
+                                      (assert-eq "malformed predict status" 400 (car bad-r))
+                                      (print "  [OK] Gate 8: Malformed POST /v1/predict rejected with HTTP 400"))
+
+                                    ;; Tampered v3 POST /v1/reload -> HTTP 422, v1 still serves exact v1
+                                    (let* ((rel-bad (http-request! probe-bin port "POST" "/v1/reload"
+                                                      (cat "{\"bundle_dir\":\"" v3-dir "\"}")))
+                                           (pr-still (http-request! probe-bin port "POST" "/v1/predict" (sample-to-json sample0 "still-v1")))
+                                           (pj-still (assert-ok "still v1 json" (sjson/decode (cdr pr-still)))))
+                                      (assert-true "tampered reload rejected 400/422"
+                                        (or (fx= (car rel-bad) 400) (fx= (car rel-bad) 422)))
+                                      (assert-eq "v1 intact status" 200 (car pr-still))
+                                      (assert-eq "v1 intact version" 1 (get pj-still "bundle_version"))
+                                      (assert-close "v1 intact logit" (car ref0-v1)
+                                        (json-num-f64 (at (get pj-still "logits") 0)) 0.00001)
+                                      (print "  [OK] Gate 9: Tampered v3 reload rejected; v1 untouched"))
+
+                                    ;; Valid v2 POST /v1/reload -> HTTP 200, subsequent /v1/predict matches offline v2 (< 1e-5)
+                                    (let* ((rel-ok (http-request! probe-bin port "POST" "/v1/reload"
+                                                     (cat "{\"bundle_dir\":\"" v2-dir "\"}")))
+                                           (rel-j (assert-ok "reload v2 json" (sjson/decode (cdr rel-ok))))
+                                           (pr-v2 (http-request! probe-bin port "POST" "/v1/predict" (sample-to-json sample0 "after-v2")))
+                                           (pj-v2 (assert-ok "predict v2 json" (sjson/decode (cdr pr-v2)))))
+                                      (assert-eq "valid reload status" 200 (car rel-ok))
+                                      (assert-eq "valid reload version" 2 (get rel-j "version"))
+                                      (assert-eq "v2 predict status" 200 (car pr-v2))
+                                      (assert-eq "v2 predict version" 2 (get pj-v2 "bundle_version"))
+                                      (assert-close "v2 logit parity" (car ref0-v2)
+                                        (json-num-f64 (at (get pj-v2 "logits") 0)) 0.00001)
+                                      (assert-close "v2 prob parity" (cdr ref0-v2)
+                                        (json-num-f64 (at (get pj-v2 "probs") 0)) 0.00001)
+                                      (print "  [OK] Gate 10: Atomic reload to v2 succeeded; /v1/predict matches offline v2 (< 1e-5)"))
+
+                                    ;; Verify final /metrics (JSON + Prometheus)
+                                    (let* ((mr-final (http-request! probe-bin port "GET" "/metrics" ""))
+                                           (mj-final (assert-ok "final metrics json" (sjson/decode (cdr mr-final))))
+                                           (mp-final (http-request! probe-bin port "GET" "/metrics?format=prom" "")))
+                                      (assert-eq "final metrics status" 200 (car mr-final))
+                                      (assert-eq "final active_version" 2 (get mj-final "active_version"))
+                                      (assert-eq "final reload_count" 1 (get mj-final "reload_count"))
+                                      (assert-eq "final reload_failures" 1 (get mj-final "reload_failures"))
+                                      (assert-true "p50_us >= 0" (fx>= (get mj-final "p50_us") 0))
+                                      (assert-true "p95_us >= p50_us" (fx>= (get mj-final "p95_us") (get mj-final "p50_us")))
+                                      (assert-true "p99_us >= p95_us" (fx>= (get mj-final "p99_us") (get mj-final "p95_us")))
+                                      (assert-eq "prom metrics status" 200 (car mp-final))
+                                      (assert-true "prom active_version 2"
+                                        (strx/contains (cdr mp-final) "recsys_serve_active_version 2"))
+                                      (print (cat "  [OK] Gate 11: Final /metrics verified (p50="
+                                                  (str (get mj-final "p50_us")) "us p95="
+                                                  (str (get mj-final "p95_us")) "us p99="
+                                                  (str (get mj-final "p99_us")) "us)"))
+                                      t))))
+                              ;; Always send graceful shutdown and reap server process
+                              (sd (xa-try (lambda () (http-request! probe-bin port "POST" "/v1/shutdown" ""))))
+                              (wrc (proc-wait ph)))
+                         (if (and (vecp srv-res) (eq (at srv-res 0) 'ok))
+                           (progn
+                             (assert-true "shutdown request succeeded" (and (vecp sd) (eq (at sd 0) 'ok)))
+                             (assert-eq "shutdown status" 200 (car (at sd 1)))
+                             (assert-eq "server exit code" 0 wrc)
+                             (print "  [OK] Gate 12: Graceful /v1/shutdown exited cleanly (code=0)"))
+                           (error (str (at srv-res 1)))))))))
+               0))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      (progn
+        (print "M10_SERVE_RECSYS_E2E_ALL_PASSED")
+        0)
+      (error (cat "M10_SERVE_RECSYS_E2E TEST FAILED: " (format-sexp run-res))))))
