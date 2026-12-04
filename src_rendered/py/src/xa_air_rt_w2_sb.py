@@ -52,6 +52,7 @@ def xa_air_rt_w2s_data():
         [sym("data"), "rt_d_w2s_iso_self_exe", "string", "/proc/self/exe"],
         [sym("data"), "rt_d_w2s_iso_worker_flag", "string", "--sandbox-worker"],
         [sym("data"), "rt_d_w2s_iso_notc_flag", "string", "--no-typecheck"],
+        [sym("data"), "rt_d_w2s_iso_strict_flag", "string", "--strict-types"],
         [sym("data"), "rt_d_w2s_iso_dashdash", "string", "--"],
         [sym("data"), "rt_d_w2s_iso_f_call", "string", "--call"],
         [sym("data"), "rt_d_w2s_iso_f_args", "string", "--args"],
@@ -7792,7 +7793,7 @@ def xa_air_rt_w2s_iso_routines():
                                                     [
                                                         sym("let"),
                                                         [
-                                                            [sym("av_exec"), sym("ptr"), [sym("alloca"), 32]],
+                                                            [sym("av_exec"), sym("ptr"), [sym("alloca"), 40]],
                                                             [sym("ev_exec"), sym("ptr"), [sym("alloca"), 8]],
                                                             [sym("notc"), sym("i64"), 0],
                                                             [
@@ -7851,7 +7852,31 @@ def xa_air_rt_w2s_iso_routines():
                                                                         ],
                                                                         0
                                                                     ],
-                                                                    [sym("progn"), [sym("set!"), sym("notc"), 1], [sym("break")]]
+                                                                    [
+                                                                        sym("progn"),
+                                                                        [sym("set!"), sym("notc"), [sym("or"), sym("notc"), 1]],
+                                                                        [sym("set!"), sym("ai"), [sym("+"), sym("ai"), 1]],
+                                                                        [sym("continue")]
+                                                                    ]
+                                                                ],
+                                                                [
+                                                                    sym("if"),
+                                                                    [
+                                                                        sym("!="),
+                                                                        [
+                                                                            sym("call"),
+                                                                            "rt_w2s_cstr_eq",
+                                                                            sym("ap"),
+                                                                            [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2], 16]
+                                                                        ],
+                                                                        0
+                                                                    ],
+                                                                    [
+                                                                        sym("progn"),
+                                                                        [sym("set!"), sym("notc"), [sym("or"), sym("notc"), 2]],
+                                                                        [sym("set!"), sym("ai"), [sym("+"), sym("ai"), 1]],
+                                                                        [sym("continue")]
+                                                                    ]
                                                                 ],
                                                                 [
                                                                     sym("if"),
@@ -8089,7 +8114,7 @@ def xa_air_rt_w2s_iso_routines():
                                                         ],
                                                         [
                                                             sym("if"),
-                                                            [sym("!="), sym("notc"), 0],
+                                                            [sym("=="), sym("notc"), 3],
                                                             [
                                                                 sym("progn"),
                                                                 [
@@ -8099,9 +8124,46 @@ def xa_air_rt_w2s_iso_routines():
                                                                     16,
                                                                     [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_notc_flag"]], 2], 16]
                                                                 ],
-                                                                [sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                [
+                                                                    sym("store"),
+                                                                    sym("i64"),
+                                                                    sym("av_exec"),
+                                                                    24,
+                                                                    [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2], 16]
+                                                                ],
+                                                                [sym("store"), sym("i64"), sym("av_exec"), 32, 0]
                                                             ],
-                                                            [sym("store"), sym("i64"), sym("av_exec"), 16, 0]
+                                                            [
+                                                                sym("if"),
+                                                                [sym("=="), sym("notc"), 1],
+                                                                [
+                                                                    sym("progn"),
+                                                                    [
+                                                                        sym("store"),
+                                                                        sym("i64"),
+                                                                        sym("av_exec"),
+                                                                        16,
+                                                                        [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_notc_flag"]], 2], 16]
+                                                                    ],
+                                                                    [sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                ],
+                                                                [
+                                                                    sym("if"),
+                                                                    [sym("=="), sym("notc"), 2],
+                                                                    [
+                                                                        sym("progn"),
+                                                                        [
+                                                                            sym("store"),
+                                                                            sym("i64"),
+                                                                            sym("av_exec"),
+                                                                            16,
+                                                                            [sym("+"), [sym("-"), [sym("val->i64"), [sym("data"), "rt_d_w2s_iso_strict_flag"]], 2], 16]
+                                                                        ],
+                                                                        [sym("store"), sym("i64"), sym("av_exec"), 24, 0]
+                                                                    ],
+                                                                    [sym("store"), sym("i64"), sym("av_exec"), 16, 0]
+                                                                ]
+                                                            ]
                                                         ],
                                                         [sym("store"), sym("i64"), sym("ev_exec"), 0, 0],
                                                         [

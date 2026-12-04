@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 8 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 12 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -17,6 +17,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
             return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
         return a / b
     raise TypeError("Cannot mix integer and float operands")
+def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+    if v is None: return None
+    return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -27,6 +30,10 @@ import result as result
 
 # Map associating string keys with 64-bit integer scores for lookup demos.
 type ScoreMap = dict[str, int]
+
+type OptScore = int | None
+
+type ScoreCard = tuple[str, int]
 
 newtype(score, i64)
 
@@ -40,22 +47,46 @@ def inc(n: int) -> int:
 def dbl(n: int) -> int:
     return (n * 2)
 
-# Returns the map value only when strictly positive, yielding nil otherwise to drive conditional macros.
+# Returns the map value only when strictly positive, yielding nil otherwise as a typed (? i64).
 # local
-def lookup_pos(m: ScoreMap, key: str):
+def lookup_pos(m: ScoreMap, key: str) -> OptScore:
     v = al_map_get_or(m, key, 0)
     if (v > 0):
         return v
     else:
         return None
 
-# Halves even integers and returns nil for odd ones to exercise nil-short-circuiting pipelines.
+# Halves even integers and returns nil for odd ones as (? i64) to drive nil-short-circuiting pipelines.
 # local
-def safe_half(n: int):
+def safe_half(n: int) -> OptScore:
     if al_num_eq((n % 2), 0):
         return al_div(n, 2)
     else:
         return None
+
+# Narrows a nullable OptScore to a guaranteed i64 via flow-sensitive null checking.
+# local
+def score_or(v: OptScore, fallback: int) -> int:
+    if (not (v is None)):
+        return v
+    else:
+        return fallback
+
+# Splits an integer into quotient and remainder using statically checked multiple return values.
+# local
+def split_score(n: int) -> tuple[int, int]:
+    return (al_div(n, 2), (n % 2))
+
+# Packs a label and narrowed optional score into a fixed-arity heterogeneous (tuple str i64).
+# local
+def make_score_card(label: str, v: OptScore) -> ScoreCard:
+    return [label, score_or(v, 0)]
+
+# Applies an effect-polymorphic unary transform (fn (i64) i64 !e) to an integer score.
+# local
+# !caps: !e
+def apply_score(f: Callable[[int], int], n: int) -> int:
+    return f(n)
 
 # Wraps positive numbers in (ok . n) and others in (err . msg) to exercise let-ok unwrapping.
 # local
@@ -82,8 +113,8 @@ def lookup_pos_opt(m: ScoreMap, key: str) -> result.Option[int]:
     else:
         return result.none()
 
-# Exercises all 16 standard macros from lib/macros.aln and returns a tagged summary list.
-def demo():
+# Exercises all 16 standard macros from lib/macros.aln alongside T7 typed helpers and returns a tagged summary list.
+def demo() -> list[Any]:
     scores: ScoreMap = {"alpha": 10, "beta": 0}
     a = when(al_bool((3 > 2)), 10, 11)
     b = unless(None, 22)
@@ -110,6 +141,9 @@ def demo():
         (x(lookup_pos_opt(scores, "alpha")))(_(result.some(0)), y(result.some(2))),
         result.some((x * y))
     )
+    card = make_score_card("alpha", lookup_pos(scores, "alpha"))
+    boosted = apply_score((lambda x: (x + 1)), al_at(card, 1))
+    split_sum = (lambda q, r: (q + r))(*(split_score(boosted)))
     return [
         sym("macros-ok"),
         [sym("when"), a, sym("unless"), b, sym("if-let"), c, sym("when-let"), d],
@@ -124,6 +158,7 @@ def demo():
             result.option_unwrap_or(ls, 0),
             sym("do-with"),
             result.option_unwrap_or(dw, 0)
-        ]
+        ],
+        [sym("card-label"), al_at(card, 0), sym("boosted"), boosted, sym("split-sum"), split_sum]
     ]
 

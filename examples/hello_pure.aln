@@ -1,10 +1,11 @@
 ;;; examples/hello_pure.aln -- Pure-by-default Alien v2 showcase
 ;;; Showcases: (module)/(import :as), generic (data)/(struct), (type ...) aliases,
-;;; parameterized containers ((vec T), (list T), (map K V), (!map K V), (!vec T)),
-;;; explicit function type params, checked (fn ...) types, inline refinements,
-;;; safe map-get-or/vec-get-or lookups, scoped (with-arena ...), deep match with :when,
-;;; 8/32-wide packed vecs, persistent HAMT, and bytes-*.
-;;; Run: build/alien --file examples/hello_pure.aln --run demo
+;;; nullable (? T) with flow-sensitive narrowing, heterogeneous (tuple ...),
+;;; typed bind over (values ...), typed lambda, effect-polymorphic (!e) helpers,
+;;; inline refinements, verified recursion (decreases), scoped (with-arena ...),
+;;; deep match with :when, linear !i32-vec + u8-vec SIMD ops, and full certification
+;;; under --strict-types, --verify (Lean 4), and --verify-native (alien-verify).
+;;; Run: build/alien --strict-types --file examples/hello_pure.aln --run demo
 
 (module adt.core
   (export Option None Some option-p none-p some-p some-val
@@ -31,106 +32,154 @@
   (def score-result ((opt (Option (Result i64 str)))) -> (i64 (>= result 0))
     (match opt
       (None 0)
-      ((Some (Ok n)) :when (> n 10) (* n 2))
-      ((Some (Ok n)) :when (> n 0) n)
-      ((Some (Ok _)) 0)
-      ((Some (Err _msg)) 0))))
+      ((Some res)
+       (match res
+         ((Ok n) :when (and (> n 10) (<= n 1000000)) (* n 2))
+         ((Ok n) :when (> n 0) n)
+         ((Ok _) 0)
+         ((Err _msg) 0))))))
 
 (import adt.core :as adt)
 
-;; Fixed-element integer vector representing one agent's `(index, index^2)` entry.
-(type EntryVec (vec i64))
+;; Optional integer score returning nil outside the supported tier range.
+(type OptScore (? i64))
 
-;; Map associating string keys with 64-bit integer scores.
-(type ScoreMap (map str i64))
+;; Fixed 2-tuple pairing quotient and remainder scores.
+(type ScorePair (tuple i64 i64))
 
-;; Map indexing agent name strings to their `EntryVec` pairs.
-(type EntryIndex (map str EntryVec))
+;; Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass.
+(type ArenaReport (tuple i64 i64 i64 i64 i64 i64))
 
-;; Generic polymorphic pair swap demonstrating explicit function-level type parameters.
-(def (swap a b) ((p (pair a b))) -> (pair b a)
-  (cons (cdr p) (car p)))
+;; Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id.
+(type ArenaStats (tuple i64 i64 i64 i64))
 
-;; Applies a statically checked unary endomorphism twice to a polymorphic value.
-(def (apply-twice a) ((f (fn (a) a)) (x a)) -> a
-  (f (f x)))
+;; Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes.
+(type AdtStats (tuple i64 i64))
+
+;; Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results.
+(type SimdStats (tuple i64 i64 i64 i64))
+
+;; Fixed 3-tuple packing magic tag, version number, and payload value.
+(type HeaderInfo (tuple str i64 i64))
+
+;; Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+(type DemoResult (tuple sym ArenaStats AdtStats SimdStats HeaderInfo))
+
+;; Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
+(def (swap a b) ((p (tuple a b))) -> (tuple b a)
+  (vec (vec-ref p 1) (vec-ref p 0)))
+
+;; Computes an optional tier bonus returning nil outside the supported 1..100 range.
+(def- lookup-bonus ((tier i64)) -> OptScore
+  (if (and (> tier 0) (<= tier 100))
+    (* tier 7)
+    nil))
+
+;; Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64.
+(def score-or ((opt OptScore) (fallback i64)) -> i64
+  (if (not (null opt)) opt fallback))
+
+;; Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e.
+(def (keep-seed a !e) ((_f (fn (a) a !e)) (x a)) -> a !e
+  x)
 
 ;; Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
 (def- clamp-pos ((x i64 (> x 0))) -> (i64 (>= result 0))
   (if (> x 100) 100 x))
 
-;; Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
-(def- build-unique-index ((i i64) (n i64) (m (!map str EntryVec))) -> (!map str EntryVec)
-  (if (>= i n)
-    m
-    (let* ((k (cat "agent-" (str i)))
-           ((v0 (!vec i64)) (vec 0 0))
-           ((v1 (!vec i64)) (put v0 0 i))
-           ((v2 (!vec i64)) (put v1 1 (* i i))))
-      (build-unique-index (+ i 1) n (put m k v2)))))
+;; Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
+(def- compute-adt-score ((seed i64)) -> i64
+  (let* ((clamped (if (> seed 0) (clamp-pos seed) 0))
+         (boxed (adt/make-box clamped)))
+    (adt/score-result (adt/Some (adt/Ok (adt/box-val boxed))))))
 
-;; Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
-(def- bump-i32 ((iv !i32-vec) (i i64) (n i64)) -> !i32-vec
-  (if (>= i n)
+;; Unwraps an empty Option against a non-negative fallback with verified refinements.
+(def- compute-adt-none ((fallback i64)) -> i64
+  (adt/unwrap-or (adt/None) (if (>= fallback 0) fallback 0)))
+
+;; Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
+(def- bump-i32 ((iv !i32-vec) (rem i64 (>= rem 0))) -> !i32-vec
+  (decreases rem)
+  (if (<= rem 0)
     iv
-    (bump-i32 (put iv i (+ (at iv i) 1)) (+ i 1) n)))
+    (let ((idx (- rem 1)))
+      (if (and (>= idx 0) (< idx (i32-vec-len iv)))
+        (let ((cur (i32-vec-ref iv idx)))
+          (bump-i32 (i32-vec-set iv idx (if (and (>= cur -1000000) (<= cur 1000000)) (+ cur 1) cur))
+                    idx))
+        iv))))
 
-;; Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
-(def- simd-summary () -> (list i64)
-  (let* ((fv (f32-vec-from-list (list (f64 1) (f64 2) (f64 3) (f64 4))))
-         (fv2 (f32-vec-scale fv (f64 2)))
-         (fdot (f64->int (f32-vec-dot fv fv2)))
-         ((iv0 !i32-vec) (i32-vec-make 4 10))
-         ((iv1 !i32-vec) (bump-i32 iv0 0 4))
-         (isum (i32-vec-sum iv1))
-         (uv (u8-vec-from-list '(65 76 73 69 78)))
-         (uidx (u8-vec-find uv 73 0))
-         (usum (u8-vec-sum uv)))
-    (list fdot isum uidx usum)))
+;; Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
+(def- make-bumped-i32 () -> !i32-vec
+  (bump-i32 (i32-vec-make 4 10) 4))
 
-;; Returns map length along with the indexed id and square for key as multiple return values.
-(def- stats ((m EntryIndex) (key str))
-  (let (((v EntryVec) (map-get-or m key (vec 0 0))))
-    (values (len m) (vec-get-or v 0 0) (vec-get-or v 1 0))))
+;; Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
+(def- simd-summary () -> SimdStats
+  (let* ((w0 (i32-vec-make 4 2))
+         (iv1 (make-bumped-i32))
+         (idot-raw (if (= (i32-vec-len w0) (i32-vec-len iv1)) (i32-vec-dot w0 iv1) 0))
+         (idot (if (and (>= idot-raw 0) (<= idot-raw 1000000)) idot-raw 0))
+         (isum-raw (i32-vec-sum iv1))
+         (isum (if (and (>= isum-raw 0) (<= isum-raw 1000000)) isum-raw 0))
+         (uv0 (u8-vec-make 5 65))
+         (uv1 (u8-vec-set uv0 2 73))
+         (uidx-raw (u8-vec-find uv1 73 0))
+         (uidx (if (and (>= uidx-raw -1) (<= uidx-raw 1000000)) uidx-raw -1))
+         (usum-raw (u8-vec-sum uv1))
+         (usum (if (and (>= usum-raw 0) (<= usum-raw 1000000)) usum-raw 0)))
+    (vec idot isum uidx usum)))
 
-;; Looks up a default score from a typed ScoreMap with a non-negative fallback.
-(def- default-score ((m ScoreMap) (key str)) -> i64
-  (map-get-or m key 0))
+;; Packs a fixed-arity heterogeneous header record as (tuple str i64 i64).
+(def- make-header ((magic str) (ver i64) (val i64)) -> HeaderInfo
+  (vec magic ver val))
 
-;; End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
-;; checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
-(def demo ()
-  (let* ((seed-pair (swap (cons 0 19)))
-         (seed-val (apply-twice (lambda (n) (+ n 1)) (car seed-pair)))
-         (boxed (adt/make-box (clamp-pos seed-val)))
-         (opt-hit (adt/Some (adt/Ok (adt/box-val boxed))))
-         (opt-miss (adt/None))
-         ((defaults ScoreMap) (map "fallback" 7))
-         (fallback (default-score defaults "fallback"))
-         (arena-res
-           (with-arena
-             (let* (((m0 (!map str EntryVec)) (map))
-                    ((m1 (!map str EntryVec)) (build-unique-index 0 100 m0))
-                    (orig-cnt (len m1))
-                    ((m2 (!map str EntryVec)) (del m1 "agent-0"))
-                    (s-score (adt/score-result opt-hit))
-                    (s-none (adt/unwrap-or opt-miss fallback)))
-               (bind (cnt id sq) (stats m2 "agent-42")
-                 (list orig-cnt cnt id sq s-score s-none)))))
-         (hdr (bytes-concat (list "ALIN" (bytes-u32 1) (bytes-u64 42))))
-         (simd (simd-summary)))
-    (list 'pure-ok
-          (list 'orig-len (nth 0 arena-res)
-                'after-del (nth 1 arena-res)
-                'id (nth 2 arena-res)
-                'sq (nth 3 arena-res))
-          (list 'adt-score (nth 4 arena-res)
-                'adt-none (nth 5 arena-res))
-          (list 'simd-f32-dot (nth 0 simd)
-                'i32-sum (nth 1 simd)
-                'u8-find (nth 2 simd)
-                'u8-sum (nth 3 simd))
-          (list 'bytes-len (len hdr)
-                'magic (sub hdr 0 4)
-                'ver (bytes-u32-at hdr 4)
-                'val (bytes-u64-at hdr 8)))))
+;; Returns a pure typed closure incrementing bounded integers by 2.
+(def- make-stepper () -> (fn (i64) i64 !pure)
+  (lambda ((n i64)) -> i64
+    (if (and (>= n -1000) (<= n 1000)) (+ n 2) 0)))
+
+;; Splits a bounded total into quotient and remainder via typed bind over (values ...).
+(def- split-budget ((total i64)) -> ScorePair
+  (if (and (>= total 0) (<= total 10000))
+    (bind ((q i64) (r i64)) (values (/ total 4) (mod total 4))
+      (vec q r))
+    (vec 0 0)))
+
+;; Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+(def- make-entry ((id i64)) -> (vec i64)
+  (if (and (>= id 0) (<= id 100000))
+    (vec id (* id id))
+    (vec 0 0)))
+
+;; Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple.
+(def- pack-arena-report ((q i64) (r i64) (id i64) (sq i64) (s-score i64) (s-none i64)) -> ArenaReport
+  (vec q r id sq s-score s-none))
+
+;; Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple.
+(def- run-arena-pass ((seed-val i64) (fallback i64)) -> ArenaReport
+  (with-arena
+    (let* ((budget (split-budget 170))
+           (s-score (compute-adt-score seed-val))
+           (s-none (compute-adt-none fallback))
+           (entry (make-entry 42)))
+      (bind ((q i64) (r i64) (id i64) (sq i64))
+            (values (vec-ref budget 0) (vec-ref budget 1)
+                    (vec-get-or entry 0 0) (vec-get-or entry 1 0))
+        (pack-arena-report q r id sq s-score s-none)))))
+
+;; End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+;; heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
+(def demo () -> DemoResult
+  (let* ((seed-pair (swap (vec 0 19)))
+         (_stepper (make-stepper))
+         (s0 (vec-ref seed-pair 0))
+         (seed-val (if (and (> s0 0) (<= s0 1000)) (+ s0 2) 1))
+         (fallback (score-or (lookup-bonus 1) 0))
+         (arena-res (run-arena-pass seed-val fallback))
+         (simd (simd-summary))
+         (hdr (make-header "ALIEN" 2 (vec-ref arena-res 2))))
+    (vec 'pure-ok
+         (vec (vec-ref arena-res 0) (vec-ref arena-res 1) (vec-ref arena-res 2) (vec-ref arena-res 3))
+         (vec (vec-ref arena-res 4) (vec-ref arena-res 5))
+         simd
+         hdr)))

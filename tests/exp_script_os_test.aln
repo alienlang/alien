@@ -455,9 +455,9 @@
 ;; Subprocess helper (run with a fake HOME/TMPDIR inside a scratch cwd) returning rm-rf verdicts for $HOME, its
 ;; ancestors, a symlinked path to $HOME, $TMPDIR (via a mktemp file), and the cwd plus whether they survived (M1).
 (def helper-rm-rf-guards (link) (!io !fs-ro !exec)
-  (let* ((home (sh/getenv "HOME"))
+  (let* ((home (or (sh/getenv "HOME") ""))
          (here (sh/cwd))
-         (tmpf (sh/mktemp-file nil "w1rm"))
+         (tmpf (or (sh/mktemp-file nil "w1rm") ""))
          (tdir (sh/dirname tmpf))
          (r (list (sh/rm-rf home)
                   (sh/rm-rf (cat home "/.."))
@@ -474,8 +474,8 @@
 ;; Subprocess helper (HOME is a symlink reached through another symlink, TMPDIR is a symlink) returning rm-rf
 ;; verdicts for those links and their aliases, plus deletions inside HOME that must stay allowed (Neon M5).
 (def helper-rm-rf-links (td) (!io !fs-ro !exec)
-  (let* ((home (sh/getenv "HOME"))
-         (tmpd (sh/getenv "TMPDIR")))
+  (let* ((home (or (sh/getenv "HOME") ""))
+         (tmpd (or (sh/getenv "TMPDIR") "")))
     (list (sh/rm-rf home)
           (sh/rm-rf (cat (sh/dirname home) "/./" (sh/basename home)))
           (sh/rm-rf "../../il/homelink")

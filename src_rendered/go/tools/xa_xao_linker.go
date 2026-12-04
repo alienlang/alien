@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 637 fns, 0 structs | 169 effectful]
+// [Alien pure view (go) | 641 fns, 0 structs | 169 effectful]
 // effects: sys-exec=32, spawn=7, pmap=2
 package alien
 
@@ -3996,6 +3996,23 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				tr2 := xalFlushModRefs(mst)
 				nmst := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(mst, 0, ""), 1, map[any]any{}), 2, nil), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, map[any]any{})
 				return xalScanLoop(s, alWrap((i + 1)), n, 0, nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+			} else if ((depth == alWrap((bdepth + 2))) && (hst == 16)) {
+				return xalScanLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth - 1)),
+					nil,
+					3,
+					hkind,
+					hname,
+					0,
+					defuns,
+					ldefuns,
+					topOrd,
+					refs,
+					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
+				)
 			} else if ((depth == alWrap((bdepth + 2))) && (hst == 4)) {
 				return xalScanLoop(
 					s,
@@ -4049,23 +4066,6 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					to2,
 					refs,
 					nmst,
-				)
-			} else if ((depth == alWrap((bdepth + 2))) && (hst == 16)) {
-				return xalScanLoop(
-					s,
-					alWrap((i + 1)),
-					n,
-					alWrap((depth - 1)),
-					nil,
-					3,
-					hkind,
-					hname,
-					0,
-					defuns,
-					ldefuns,
-					topOrd,
-					refs,
-					alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0),
 				)
 			} else {
 				nd := alWrap((depth - 1))
@@ -4367,7 +4367,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					alPut(mstTr, 10, cm),
 				)
 			} else if (hst == 15) {
-				if alTruthy(isInt) {
+				if (!alTruthy(isSym)) {
 					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 				} else {
 					return xalScanLoop(
@@ -4388,7 +4388,11 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 					)
 				}
 			} else if (hst == 16) {
-				return xalScanLoop(s, e, n, depth, nil, 16, hkind, hname, 0, defuns, ldefuns, topOrd, nrefs, mstTr)
+				if alTruthy(isSym) {
+					return xalScanLoop(s, e, n, depth, nil, 16, hkind, hname, 0, defuns, ldefuns, topOrd, nrefs, mstTr)
+				} else {
+					return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
+				}
 			} else {
 				return xalScanLoop(s, e, n, depth, nil, 0, 0, "", 0, defuns, ldefuns, topOrd, nrefs, mstTr)
 			}
@@ -9461,7 +9465,29 @@ func xalXifValidMetaP(m string) bool {
 	}
 }
 
-// Validate that an unescaped XIF1 'S' stub parses as one plain or generic def/defun matching the declared signature name.
+// Check that xs is a proper list of non-nil symbols (generic/effect-polymorphic def header params).
+func xalXifSymListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xalXifSymListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Check that xs is a proper nil-terminated list (rejecting dotted tails on XIF1 stubs).
+func xalXifProperListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if pairp(xs) {
+		return xalXifProperListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Validate that an unescaped XIF1 'S' stub parses as one plain or generic/effect-poly def/defun matching the declared signature name.
 func xalXifValidStubP(name string, stub string) bool {
 	r := tryParseLisp(stub)
 	if (!(alEq(alAt(r, 0), alSym("ok")))) {
@@ -9480,30 +9506,44 @@ func xalXifValidStubP(name string, stub string) bool {
 								pairp(f),
 								func() any {
 									return alAnd(
-										symbolp(alHead(f)),
+										xalXifProperListP(f),
 										func() any {
 											return alAnd(
-												func() any {
-													h := stringDowncase(alStr(alHead(f)))
-													return (alEqual(h, "def") || alEqual(h, "defun"))
-												}(),
+												symbolp(alHead(f)),
 												func() any {
 													return alAnd(
-														pairp(alTail(f)),
+														func() any {
+															h := stringDowncase(alStr(alHead(f)))
+															return (alEqual(h, "def") || alEqual(h, "defun"))
+														}(),
 														func() any {
 															return alAnd(
-																pairp(alTail(alTail(f))),
+																pairp(alTail(f)),
 																func() any {
-																	return func() any {
-																		hdr := nth(1, f)
-																		if symbolp(hdr) {
-																			return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
-																		} else if (pairp(hdr) && symbolp(alHead(hdr)) && pairp(alTail(hdr))) {
-																			return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
-																		} else {
-																			return nil
-																		}
-																	}()
+																	return alAnd(
+																		pairp(alTail(alTail(f))),
+																		func() any {
+																			return alAnd(
+																				pairp(alTail(alTail(alTail(f)))),
+																				func() any {
+																					return func() any {
+																						hdr := nth(1, f)
+																						if (symbolp(hdr) && (!(hdr == nil))) {
+																							return alEqual(stringDowncase(alStr(hdr)), stringDowncase(name))
+																						} else if (pairp(hdr) &&
+																							symbolp(alHead(hdr)) &&
+																							(!(alHead(hdr) == nil)) &&
+																							pairp(alTail(hdr)) &&
+																							alTruthy(xalXifSymListP(alTail(hdr)))) {
+																							return alEqual(stringDowncase(alStr(alHead(hdr))), stringDowncase(name))
+																						} else {
+																							return nil
+																						}
+																					}()
+																				},
+																			)
+																		},
+																	)
 																},
 															)
 														},
@@ -9677,11 +9717,11 @@ func xalUnitMayHaveIfaceLoop(s string, i int64, n int64, depth int64, hst int64)
 					xalMacSkipStr(s, alWrap((i + 1)), n),
 					n,
 					depth,
-					func() any { if (hst == 5) { return 0 }; return hst }(),
+					func() any { if ((hst == 5) || (hst == 6)) { return 0 }; return hst }(),
 				)
 			}
 		} else if (c == 124) {
-			if ((hst >= 1) && (hst <= 5)) {
+			if ((hst >= 1) && (hst <= 6)) {
 				return true
 			} else {
 				res := xalMacScanBar(s, alWrap((i + 1)), n, 0, true)
@@ -9692,7 +9732,7 @@ func xalUnitMayHaveIfaceLoop(s string, i int64, n int64, depth int64, hst int64)
 				}
 			}
 		} else if (c == 92) {
-			if ((hst >= 1) && (hst <= 5)) {
+			if ((hst >= 1) && (hst <= 6)) {
 				return true
 			} else {
 				return xalUnitMayHaveIfaceLoop(s, bytesScanAtom(s, alWrap((i + 1))), n, depth, 0)
@@ -9720,6 +9760,8 @@ func xalUnitMayHaveIfaceLoop(s string, i int64, n int64, depth int64, hst int64)
 				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 4)
 			} else if (hst == 4) {
 				return true
+			} else if (hst == 5) {
+				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 6)
 			} else {
 				return xalUnitMayHaveIfaceLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), 0)
 			}
@@ -9761,7 +9803,14 @@ func xalUnitMayHaveIfaceLoop(s string, i int64, n int64, depth int64, hst int64)
 					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 4)
 				}
 			} else if (hst == 5) {
-				if ((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) {
+				if (((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) ||
+					((c == 33) && (alWrap((e - i)) >= 2))) {
+					return true
+				} else {
+					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0)
+				}
+			} else if (hst == 6) {
+				if ((c == 33) && (alWrap((e - i)) >= 2)) {
 					return true
 				} else {
 					return xalUnitMayHaveIfaceLoop(s, e, n, depth, 0)
@@ -9788,10 +9837,11 @@ func xalXifPushTok(acc any, tok any) any {
 	return alCons(tok, alCons(bytesU32(alLen(tok)), acc))
 }
 
-// Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/module/export/import + def/defun headers),
+// Single-pass conservative scanner hashing only XIF-relevant forms (struct/defstruct/data/type/module/export/import + def/defun headers & caps),
 // skipping function bodies and comments while failing closed to full-h16 on defmacro, |...|, escapes, control bytes, or unusual syntax.
-// Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def name, 5=def params start,
-// 6=def params body, 7=after def params (expect -> or skip), 8=return-type start, 9=return-type list body.
+// Modes: 0=skip body, 1=form head at bdepth+1, 2=record full decl form, 3=module name, 4=def header start, 5=def params start,
+// 6=def params body, 7=after def params (expect -> or !cap or skip), 8=return-type start, 9=return-type list body,
+// 10=after return-type (expect !cap or skip), 11=tentative cap list start, 12=generic def header body, 13=cap list body.
 func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf any, acc any) (any, any) {
 	if (i >= n) {
 		if ((depth == 0) && (bdepth == 0)) {
@@ -9823,27 +9873,29 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 			ni := xalMacSkipStr(s, alWrap((i + 1)), n)
 			if (depth == bdepth) {
 				return nil, true
-			} else if ((mode == 1) || (mode == 3) || (mode == 4) || (mode == 5)) {
+			} else if ((mode == 1) || (mode == 3) || (mode == 4) || (mode == 5) || (mode == 12) || (mode == 13)) {
 				return nil, true
 			} else if ((mode == 2) || (mode == 6) || (mode == 9)) {
 				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, mode, mayIf, xalXifPushTok(acc, alSub(s, i, ni)))
-			} else if (mode == 7) {
-				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0, mayIf, acc)
 			} else if (mode == 8) {
-				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0, true, xalXifPushTok(acc, alSub(s, i, ni)))
+				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 10, true, xalXifPushTok(acc, alSub(s, i, ni)))
 			} else {
 				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, 0, mayIf, acc)
 			}
 		} else if ((c == 39) || (c == 96) || (c == 44)) {
 			if (depth == bdepth) {
 				return nil, true
-			} else if ((mode == 1) || (mode == 3) || (mode == 4) || (mode == 5) || (mode == 8)) {
+			} else if ((mode == 1) ||
+				(mode == 3) ||
+				(mode == 4) ||
+				(mode == 5) ||
+				(mode == 8) ||
+				(mode == 12) ||
+				(mode == 13)) {
 				return nil, true
 			} else if ((mode == 2) || (mode == 6) || (mode == 9)) {
 				ni := func() any { if ((c == 44) && (alWrap((i + 1)) < n) && (alAt(s, alWrap((i + 1))) == 64)) { return alWrap((i + 2)) }; return alWrap((i + 1)) }()
 				return xalIfaceHdrLoop(s, ni, n, depth, bdepth, mode, mayIf, xalXifPushTok(acc, alSub(s, i, ni)))
-			} else if (mode == 7) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, depth, bdepth, 0, mayIf, acc)
 			} else {
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, depth, bdepth, 0, mayIf, acc)
 			}
@@ -9856,7 +9908,9 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 				(mode == 5) ||
 				(mode == 6) ||
 				(mode == 8) ||
-				(mode == 9)) {
+				(mode == 9) ||
+				(mode == 12) ||
+				(mode == 13)) {
 				return nil, true
 			} else {
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, depth, bdepth, 0, mayIf, acc)
@@ -9864,8 +9918,19 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 		} else if (c == 40) {
 			if (depth == bdepth) {
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 1, mayIf, acc)
-			} else if ((mode == 1) || (mode == 3) || (mode == 4)) {
+			} else if ((mode == 1) || (mode == 3) || (mode == 12) || (mode == 13)) {
 				return nil, true
+			} else if (mode == 4) {
+				return xalIfaceHdrLoop(
+					s,
+					alWrap((i + 1)),
+					n,
+					alWrap((depth + 1)),
+					bdepth,
+					12,
+					true,
+					xalXifPushTok(acc, "("),
+				)
 			} else if (mode == 2) {
 				return xalIfaceHdrLoop(
 					s,
@@ -9899,20 +9964,9 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					true,
 					xalXifPushTok(acc, "("),
 				)
-			} else if (mode == 7) {
-				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 0, mayIf, acc)
-			} else if (mode == 8) {
-				return xalIfaceHdrLoop(
-					s,
-					alWrap((i + 1)),
-					n,
-					alWrap((depth + 1)),
-					bdepth,
-					9,
-					true,
-					xalXifPushTok(acc, "("),
-				)
-			} else if (mode == 9) {
+			} else if ((mode == 7) || (mode == 10)) {
+				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, alWrap((depth + 1)), bdepth, 11, mayIf, acc)
+			} else if ((mode == 8) || (mode == 9)) {
 				return xalIfaceHdrLoop(
 					s,
 					alWrap((i + 1)),
@@ -9933,6 +9987,20 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 				return xalIfaceHdrLoop(s, alWrap((i + 1)), n, 0, 0, 0, mayIf, xalXifPushTok(acc, ")mod"))
 			} else if ((mode == 1) || (mode == 3) || (mode == 4) || (mode == 5) || (mode == 8)) {
 				return nil, true
+			} else if (mode == 12) {
+				nd := alWrap((depth - 1))
+				if (nd == alWrap((bdepth + 1))) {
+					return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, 5, true, xalXifPushTok(acc, ")"))
+				} else {
+					return nil, true
+				}
+			} else if (mode == 13) {
+				nd := alWrap((depth - 1))
+				if (nd == alWrap((bdepth + 1))) {
+					return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, 0, true, xalXifPushTok(acc, ")!cap"))
+				} else {
+					return nil, true
+				}
 			} else if (mode == 2) {
 				nd := alWrap((depth - 1))
 				return xalIfaceHdrLoop(
@@ -9955,7 +10023,7 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 			} else if (mode == 9) {
 				nd := alWrap((depth - 1))
 				if (nd == alWrap((bdepth + 1))) {
-					return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, 0, mayIf, xalXifPushTok(acc, ")"))
+					return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, 10, mayIf, xalXifPushTok(acc, ")"))
 				} else {
 					return xalIfaceHdrLoop(s, alWrap((i + 1)), n, nd, bdepth, 9, mayIf, xalXifPushTok(acc, ")"))
 				}
@@ -10040,6 +10108,17 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 			} else if (mode == 7) {
 				if ((alWrap((e - i)) == 2) && (c == 45) && (alAt(s, alWrap((i + 1))) == 62)) {
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 8, true, xalXifPushTok(acc, "->"))
+				} else if ((c == 33) && (alWrap((e - i)) >= 2)) {
+					return xalIfaceHdrLoop(
+						s,
+						e,
+						n,
+						depth,
+						bdepth,
+						0,
+						true,
+						xalXifPushTok(acc, alCat("!cap:", stringDowncase(alSub(s, i, e)))),
+					)
 				} else {
 					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
 				}
@@ -10050,7 +10129,7 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					n,
 					depth,
 					bdepth,
-					0,
+					10,
 					true,
 					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
 				)
@@ -10062,6 +10141,58 @@ func xalIfaceHdrLoop(s any, i any, n any, depth any, bdepth any, mode any, mayIf
 					depth,
 					bdepth,
 					9,
+					true,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
+			} else if (mode == 10) {
+				if ((c == 33) && (alWrap((e - i)) >= 2)) {
+					return xalIfaceHdrLoop(
+						s,
+						e,
+						n,
+						depth,
+						bdepth,
+						0,
+						true,
+						xalXifPushTok(acc, alCat("!cap:", stringDowncase(alSub(s, i, e)))),
+					)
+				} else {
+					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
+				}
+			} else if (mode == 11) {
+				if ((c == 33) && (alWrap((e - i)) >= 2)) {
+					return xalIfaceHdrLoop(
+						s,
+						e,
+						n,
+						depth,
+						bdepth,
+						13,
+						true,
+						xalXifPushTok(xalXifPushTok(acc, "(!cap"), stringDowncase(alSub(s, i, e))),
+					)
+				} else {
+					return xalIfaceHdrLoop(s, e, n, depth, bdepth, 0, mayIf, acc)
+				}
+			} else if (mode == 12) {
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					12,
+					true,
+					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
+				)
+			} else if (mode == 13) {
+				return xalIfaceHdrLoop(
+					s,
+					e,
+					n,
+					depth,
+					bdepth,
+					13,
 					true,
 					xalXifPushTok(acc, stringDowncase(alSub(s, i, e))),
 				)
@@ -13889,9 +14020,152 @@ func xalRunSelfTestXif() any {
 				} else if (!(alTruthy(m6) && alEqual(k6, "fh6"))) {
 					return "Self-test failed: xal-iface-header-key did not fail closed on |...|"
 				} else {
-					return nil
+					return xalRunSelfTestT7Types()
 				}
 			}
+		}
+	}
+}
+
+// Verify XIF1 stub validation, header-key invalidation, and XSG8 sig scanning for T7 effect-poly defs and new types.
+func xalRunSelfTestT7Types() any {
+	stubOpt := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e nil)"
+	stubT7 := "(def (t7-fn !e) ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (!io !e) nil)"
+	stubBadHdr := "(def (bad-fn 123) ((x i64)) -> i64 nil)"
+	srcEff1 := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n"
+	srcEff2 := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None (None))))\n"
+	srcEff3 := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) (match o ((Some x) (Some (f x))) (None None)))\n"
+	srcEff4 := "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b (!io !e)))) -> (Option b) !e (match o ((Some x) (Some (f x))) (None None)))\n"
+	srcCap1 := "(def log-x ((x i64)) -> i64 !io x)\n"
+	srcCap2 := "(def log-x ((x i64)) -> i64 !net x)\n"
+	srcT7a := "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) (if (null x) nil (vec (force fut) \"ok\")))\n"
+	srcT7b := "(def f ((x (? i64)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n"
+	srcT7c := "(def f ((x (? str)) (t (tuple i64 str)) (fut (future i64))) -> (? (tuple i64 str)) nil)\n"
+	srcType1 := "(type OptInt (? i64))\n"
+	srcType2 := "(type OptInt (? str))\n"
+	sigEff := xalScanSigs(srcEff1)
+	sigIoe := xalScanSigs(srcEff3)
+	sigRev := xalScanSigs("(def (rev-cap !e) ((f (fn () i64 (!e !net)))) -> i64 (!e !net) (f))\n")
+	sigMod := xalScanSigs("(module em (export om) (def (om a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) (!io !e) o))\n")
+	dhT1 := alAt(xalScanSigs(srcType1), 7)
+	dhT2 := alAt(xalScanSigs(srcType2), 7)
+	if (!(alTruthy(xalXifValidStubP("option-map", stubOpt)))) {
+		return "Self-test failed: xal-xif-valid-stub-p rejected effect-poly option-map stub"
+	} else if (!(alTruthy(xalXifValidStubP("t7-fn", stubT7)))) {
+		return "Self-test failed: xal-xif-valid-stub-p rejected T7 (?/tuple/future/!e) stub"
+	} else if alTruthy(xalXifValidStubP("bad-fn", stubBadHdr)) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted non-symbol generic header"
+	} else if alTruthy(xalXifValidStubP("bad-dot", "(def (bad-dot a) (x) nil . tail)")) {
+		return "Self-test failed: xal-xif-valid-stub-p accepted improper stub list"
+	} else if (!((alGet(alAt(sigEff, 0), "option-map") == 2) &&
+		(!(alHas(alAt(sigEff, 9), "option-map"))) &&
+		(alGet(alAt(sigIoe, 0), "option-map") == 2) &&
+		(alGet(alAt(sigIoe, 9), "option-map") == 1) &&
+		(alGet(alAt(sigRev, 0), "rev-cap") == 1) &&
+		(alGet(alAt(sigRev, 9), "rev-cap") == 8) &&
+		(alGet(alAt(sigMod, 0), "em/om") == 2) &&
+		(alGet(alAt(sigMod, 9), "em/om") == 1) &&
+		(alLen(alAt(xalScanSigs("(def (. a) (x) x)\n(def (g . b) (x) x)\n"), 0)) == 0))) {
+		return "Self-test failed: XSG8 scanner missed generic/effect-poly def arity, cap mask, or malformed header rejection"
+	} else if alEqual(dhT1, dhT2) {
+		return "Self-test failed: XSG8 decl hash missed (type ...) alias change"
+	} else if (!(alTruthy(xalUnitMayHaveIfaceP(srcEff1)) &&
+		alTruthy(xalUnitMayHaveIfaceP(srcT7a)) &&
+		alTruthy(xalUnitMayHaveIfaceP(srcType1)) &&
+		alTruthy(xalUnitMayHaveIfaceP("(def f (x) !io (print x))\n")) &&
+		alTruthy(xalUnitMayHaveIfaceP("(def f (x) (!io !net) (print x))\n")) &&
+		alTruthy(xalUnitMayHaveIfaceP("(def f (x) (|!io|) (print x))\n")) &&
+		alTruthy(xalUnitMayHaveIfaceP("(def f (x) (\\!io) (print x))\n")) &&
+		alTruthy(xalUnitMayHaveIfaceP("(def f (x) (|!io| !net) (print x))\n")) &&
+		(!(alTruthy(xalUnitMayHaveIfaceP("(def plain (x) (+ x 1))\n")))))) {
+		return "Self-test failed: xal-unit-may-have-iface-p regression on T7 forms"
+	} else {
+		ke1, me1 := xalIfaceHeaderKey(srcEff1, "e1")
+		ke2, me2 := xalIfaceHeaderKey(srcEff2, "e2")
+		ke3, me3 := xalIfaceHeaderKey(srcEff3, "e3")
+		ke4, me4 := xalIfaceHeaderKey(srcEff4, "e4")
+		kc1, mc1 := xalIfaceHeaderKey(srcCap1, "c1")
+		kc2, mc2 := xalIfaceHeaderKey(srcCap2, "c2")
+		kt1, mt1 := xalIfaceHeaderKey(srcT7a, "t1")
+		kt2, mt2 := xalIfaceHeaderKey(srcT7b, "t2")
+		kt3, mt3 := xalIfaceHeaderKey(srcT7c, "t3")
+		if (!(alTruthy(me1) && alTruthy(me2) && alEqual(ke1, ke2) && (!(alEqual(ke1, "e1"))))) {
+			return "Self-test failed: xal-iface-header-key failed on effect-poly body-only edit"
+		} else if ((!alTruthy(me3)) || alEqual(ke1, ke3)) {
+			return "Self-test failed: xal-iface-header-key missed !e -> (!io !e) cap change"
+		} else if ((!alTruthy(me4)) || alEqual(ke1, ke4)) {
+			return "Self-test failed: xal-iface-header-key missed fn effect param change"
+		} else if ((!alTruthy(mc1)) || (!alTruthy(mc2)) || alEqual(kc1, kc2)) {
+			return "Self-test failed: xal-iface-header-key missed !io -> !net cap change"
+		} else if (!(alTruthy(mt1) && alTruthy(mt2) && alEqual(kt1, kt2) && (!(alEqual(kt1, "t1"))))) {
+			return "Self-test failed: xal-iface-header-key changed on (?/tuple/future) body-only edit"
+		} else if ((!alTruthy(mt3)) || alEqual(kt1, kt3)) {
+			return "Self-test failed: xal-iface-header-key missed (? i64) -> (? str) change"
+		} else {
+			return xalRunSelfTestT7MultiUnitEff()
+		}
+	}
+}
+
+// Verify multi-unit XIF1/XSG8 propagation and !e -> (!io !e) header-key invalidation for effect-polymorphic apply-e.
+func xalRunSelfTestT7MultiUnitEff() any {
+	stubAe := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e nil)"
+	stubAeIo := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) nil)"
+	srcU0E := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))\n"
+	srcU0E2 := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (+ (f x) 1))\n"
+	srcU0Ioe := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 (!io !e) (f x))\n"
+	srcU0NoretE := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) !e (f x))\n"
+	srcU0NoretIoe := "(def (apply-e !e) ((f (fn (i64) i64 !e)) (x i64)) (!io !e) (f x))\n"
+	srcU1 := "(def main () -> i64 !io (apply-e (lambda ((n i64)) -> i64 (+ n 1)) 41))\n"
+	xifU0Txt := alCat("XIF1\nT apply-e\nS apply-e 2 ", stubAe, "\n")
+	sumU0E := xalScanSummary(
+		srcU0E,
+		alLen(srcU0E),
+		1,
+		"1111111111111111111111111111111111111111111111111111111111111111",
+	)
+	sumU0Ioe := xalScanSummary(
+		srcU0Ioe,
+		alLen(srcU0Ioe),
+		2,
+		"2222222222222222222222222222222222222222222222222222222222222222",
+	)
+	sumU1 := xalScanSummary(
+		srcU1,
+		alLen(srcU1),
+		1,
+		"3333333333333333333333333333333333333333333333333333333333333333",
+	)
+	cmU0E := xalUnpackU64Map(alAt(sumU0E, 9))
+	cmU0Ioe := xalUnpackU64Map(alAt(sumU0Ioe, 9))
+	recU0, perr := xalXifParse(xifU0Txt)
+	if (alTruthy(perr) ||
+		(!(alTruthy(xalXifValidStubP("apply-e", stubAe)))) ||
+		(!(alTruthy(xalXifValidStubP("apply-e", stubAeIo))))) {
+		return "Self-test failed: XIF1 rejected apply-e effect-poly stub"
+	} else {
+		imap := alPut(alPut(map[any]any{}, 0, recU0), 1, []any{nil, nil, nil})
+		ictx := xalXifContext(imap, 2, map[any]any{})
+		xifForU1 := xalXifTextFor(1, alAt(sumU1, 5), alAt(sumU1, 10), "", ictx)
+		ka1, ma1 := xalIfaceHeaderKey(srcU0E, "ae1")
+		ka2, ma2 := xalIfaceHeaderKey(srcU0E2, "ae2")
+		ka3, ma3 := xalIfaceHeaderKey(srcU0Ioe, "ae3")
+		kn1, mn1 := xalIfaceHeaderKey(srcU0NoretE, "an1")
+		kn2, mn2 := xalIfaceHeaderKey(srcU0NoretIoe, "an2")
+		if (stringFind(xifForU1, alCat("(xif-sig \"apply-e\" 2 ", stubAe, ")"), 0) < 0) {
+			return "Self-test failed: multi-unit XIF1 did not propagate apply-e effect-poly stub to caller unit"
+		} else if (alHas(cmU0E, "apply-e") ||
+			(!(alGet(cmU0Ioe, "apply-e") == 1)) ||
+			alEqual(alAt(sumU0E, 7), alAt(sumU0Ioe, 7))) {
+			return "Self-test failed: XSG8 cmask or decl-hash missed apply-e !e -> (!io !e) change"
+		} else if (!(alTruthy(ma1) && alTruthy(ma2) && alEqual(ka1, ka2) && (!(alEqual(ka1, "ae1"))))) {
+			return "Self-test failed: xal-iface-header-key changed on apply-e body-only edit"
+		} else if ((!alTruthy(ma3)) || alEqual(ka1, ka3)) {
+			return "Self-test failed: xal-iface-header-key missed apply-e !e -> (!io !e) invalidation"
+		} else if ((!alTruthy(mn1)) || (!alTruthy(mn2)) || alEqual(kn1, kn2)) {
+			return "Self-test failed: xal-iface-header-key missed no-ret apply-e !e -> (!io !e) invalidation"
+		} else {
+			return nil
 		}
 	}
 }

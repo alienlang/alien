@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 16 fns, 1 structs | 9 effectful]
+// [Alien pure view (rust) | 19 fns, 1 structs | 12 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -28,13 +28,13 @@ pub enum JitMsg {
 }
 
 /// Pure 0-tag helpers
-/// Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+/// Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
 // local
 fn ast_push_vec(v: Vec<Val>, i: i64, n: i64, d: i64, stk: AstWorkStack) -> AstWorkStack {
     if (i >= n) {
         stk
     } else {
-        ast_push_vec(v, al_wrap((i + 1)), n, d, cons(cons(al_at(v, i), d), stk))
+        ast_push_vec(v, al_wrap((i + 1)), n, d, cons(vec![al_at(v, i), d], stk))
     }
 }
 
@@ -48,12 +48,12 @@ fn ast_bounded_loop(stk: AstWorkStack, rem: i64, max_depth: i64) -> bool {
     } else {
         let item = head(stk);
         let rest = tail(stk);
-        let node = head(item);
-        let d = tail(item);
+        let node = al_at(item, 0);
+        let d = al_at(item, 1);
         if (d > max_depth) {
             None
         } else if pairp(node) {
-            ast_bounded_loop(cons(cons(head(node), al_wrap((d + 1))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1)), max_depth)
+            ast_bounded_loop(cons(vec![head(node), al_wrap((d + 1))], cons(vec![tail(node), d], rest)), al_wrap((rem - 1)), max_depth)
         } else if vecp(node) {
             let n = node.len();
             if (n > rem) {
@@ -76,7 +76,7 @@ fn ast_bounded_loop(stk: AstWorkStack, rem: i64, max_depth: i64) -> bool {
 /// Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds.
 // local
 fn ast_bounded_p(form: Val, max_nodes: i64, max_depth: i64) -> bool {
-    ast_bounded_loop(vec![cons(form, 0)], max_nodes, max_depth)
+    ast_bounded_loop(vec![vec![form, 0]], max_nodes, max_depth)
 }
 
 /// Validates incoming JitReq fields (unprivileged reply port, bounded AST, and entry name <= 128 bytes)
@@ -125,18 +125,10 @@ fn rstrip_nl_loop(s: String, end: i64) -> String {
     }
 }
 
-/// Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999.
+/// Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999.
 // local
-fn parse_port_pair(p1: Port, p2_raw: Port) -> Port {
-    if (p2_raw == p1) {
-        if (p1 < 31999) {
-            al_wrap((p1 + 1))
-        } else {
-            20000
-        }
-    } else {
-        p2_raw
-    }
+fn parse_port_pair(p1: Port, p2_raw: Port) -> (Port, Port) {
+    (p1, (if (p2_raw == p1) { (if (p1 < 31999) { al_wrap((p1 + 1)) } else { 20000 }) } else { p2_raw }))
 }
 
 /// Server & Client shell functions with explicit minimal effect tags
@@ -268,10 +260,10 @@ fn wait_srv_ready(ready: String, deadline: i64) -> Val {
     }
 }
 
-/// Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output.
+/// Attempts to create a private 0700 temp directory (umask 077), returning nil on failure.
 // local
 // !caps: !exec
-fn mk_priv_dir() -> String {
+fn try_mk_priv_dir() -> Option<String> {
     let ex = sys_exec(
         vec![
             "/bin/sh",
@@ -285,14 +277,26 @@ fn mk_priv_dir() -> String {
     if ((rc == 0) && (td.len() > 0) && (al_at(td, 0) == 47)) {
         td
     } else {
+        None
+    }
+}
+
+/// Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring.
+// local
+// !caps: !exec
+fn mk_priv_dir() -> String {
+    let td = try_mk_priv_dir();
+    if (!td.is_none()) {
+        td
+    } else {
         panic!("{}", "failed to create private temp dir");
     }
 }
 
-/// Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock).
+/// Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure.
 // local
 // !caps: !exec
-fn random_port() -> Port {
+fn try_random_port() -> Option<Port> {
     let r = sys_exec(
         vec![
             "/bin/sh",
@@ -305,6 +309,18 @@ fn random_port() -> Port {
     if ((nth(0, r) == 0) && (out.len() > 0)) {
         (out as i64)
     } else {
+        None
+    }
+}
+
+/// Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring.
+// local
+// !caps: !exec
+fn random_port() -> Port {
+    let p = try_random_port();
+    if (!p.is_none()) {
+        p
+    } else {
         panic!("{}", "no random port");
     }
 }
@@ -315,10 +331,17 @@ fn server_exit_error(rc: i64, err: String) -> Val {
     panic!("{}", concat("Remote JIT server exited (rc=", rc.to_string(), "): ", err));
 }
 
+/// Invokes a client callback against server and client ports while tracking its static effect set.
+// local
+// !caps: (!actors !net)
+fn run_client_fn(f: impl Fn(Port, Port) -> Vec<Val>, p1: Port, p2: Port) -> Vec<Val> {
+    f(p1, p2)
+}
+
 /// Runs the client only after the staged server has bound the listener, reporting early server exits cleanly.
 // local
 // !caps: (!actors !io !net !fs !exec !try)
-fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Val {
+fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Vec<Val> {
     let srv_lp = concat(td, "/srv.aln");
     let ready = concat(td, "/ready");
     let _w = bytes_write_file(read_file("examples/remote_jit_tcp.aln"), srv_lp, 384);
@@ -326,8 +349,10 @@ fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Val {
     let _bg = spawn(spawn_srv, vec![self_(), compiler_bin, srv_lp, p1, ready]);
     let _wait = wait_srv_ready(ready, (sys_time_ns() + 10000000000));
     let attempt = xa_try(
-        (|| {
-            run_client(p1, p2)
+        (|| -> Vec<Val> {
+            run_client_fn((|sp: Port, cp: Port| -> Vec<Val> {
+                run_client(sp, cp)
+            }), p1, p2)
         })
     );
     {
@@ -359,12 +384,11 @@ fn run_demo(compiler_bin: String, td: String, p1: Port, p2: Port) -> Val {
 
 /// Orchestrates the two-process demo and removes its private staging directory on success or error.
 // !caps: (!actors !io !net !fs !exec !try)
-pub fn demo(compiler_bin: String) -> Val {
-    let p1 = random_port();
-    let p2 = parse_port_pair(p1, random_port());
+pub fn demo(compiler_bin: String) -> Vec<Val> {
+    let (p1, p2): (Port, Port) = parse_port_pair(random_port(), random_port());
     let td = mk_priv_dir();
     let res = xa_try(
-        (|| {
+        (|| -> Vec<Val> {
             run_demo(compiler_bin, td, p1, p2)
         })
     );

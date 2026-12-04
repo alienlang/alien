@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 411 fns, 0 structs | 22 effectful]
+// [Alien pure view (rust) | 416 fns, 0 structs | 23 effectful]
 // effects: sys-exec=24, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1942,12 +1942,21 @@ pub fn xaf_is_builtin_type_name_p(s: Val) -> Val {
                                                                                                                         (
                                                                                                                             (s == "list") ||
                                                                                                                             (
-                                                                                                                                (s == "fn") ||
+                                                                                                                                (s == "?") ||
                                                                                                                                 (
-                                                                                                                                    (s == "function") ||
+                                                                                                                                    (s == "tuple") ||
                                                                                                                                     (
-                                                                                                                                        (s == "values") ||
-                                                                                                                                        ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                        (s == "future") ||
+                                                                                                                                        (
+                                                                                                                                            (s == "fn") ||
+                                                                                                                                            (
+                                                                                                                                                (s == "function") ||
+                                                                                                                                                (
+                                                                                                                                                    (s == "values") ||
+                                                                                                                                                    ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
                                                                                                                                     )
                                                                                                                                 )
                                                                                                                             )
@@ -2155,13 +2164,20 @@ pub fn xaf_lhs_is_uniq_p(lhs_nd: Val, bmap: Val) -> Val {
     }
 }
 
-/// Record function/lambda/bind parameter names (tagging unique `!Type` params) in the lexical scope map.
+/// Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
 pub fn xaf_bind_params_map(pitems: Val, bmap: Val) -> Val {
     if pitems.is_none() {
         bmap
     } else {
         let pn = xaf_item_node(head(pitems));
-        let nm = (if al_truthy(xaf_is_sym_node(pn)) { al_at(pn, 2) } else { (if (al_eq(al_at(pn, 0), sym("list")) &&
+        let nm = (if al_truthy(xaf_is_sym_node(pn)) { {
+            let s = al_at(pn, 2);
+            if (s == "&rest") {
+                None
+            } else {
+                s
+            }
+        } } else { (if (al_eq(al_at(pn, 0), sym("list")) &&
             pairp(al_at(pn, 1)) &&
             al_truthy(xaf_is_sym_node(xaf_item_node(head(al_at(pn, 1)))))) { al_at(xaf_item_node(head(al_at(pn, 1))), 2) } else { None }) });
         let tag = (if al_truthy(xaf_lhs_is_uniq_p(pn, bmap)) { sym("uniq") } else { true });
@@ -3616,10 +3632,28 @@ pub fn xaf_type_hdr_name(nd: Val) -> Val {
     }
 }
 
-/// Collect generic type parameter names from a parameterized `struct`/`data` header.
+/// Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+pub fn xaf_bind_tparams_map(pitems: Val, bmap: Val) -> Val {
+    if pitems.is_none() {
+        bmap
+    } else {
+        let pn = xaf_item_node(head(pitems));
+        if (al_truthy(xaf_is_sym_node(pn)) &&
+            al_truthy({
+                let s = al_at(pn, 2);
+                ((s.len() > 0) && (!(al_at(s, 0) == 33)))
+            })) {
+            xaf_bind_tparams_map(tail(pitems), map_put(bmap, al_at(pn, 2), true))
+        } else {
+            xaf_bind_tparams_map(tail(pitems), bmap)
+        }
+    }
+}
+
+/// Collect generic value type parameter names from a parameterized `def`/`struct`/`data` header (excluding `!e` effect vars).
 pub fn xaf_type_hdr_tparams(nd: Val) -> Val {
     if (al_eq(al_at(nd, 0), sym("list")) && pairp(al_at(nd, 1)) && pairp(tail(al_at(nd, 1)))) {
-        xaf_bind_params_map(tail(al_at(nd, 1)), HashMap::new())
+        xaf_bind_tparams_map(tail(al_at(nd, 1)), HashMap::new())
     } else {
         HashMap::new()
     }
@@ -3660,18 +3694,24 @@ pub fn xaf_is_builtin_type_node_p(nd: Val, tparams: Val) -> Val {
                                                             (
                                                                 (s == "pair") ||
                                                                 (
-                                                                    (s == "f64-vec") ||
+                                                                    (s == "tuple") ||
                                                                     (
-                                                                        (s == "i64-vec") ||
+                                                                        (s == "future") ||
                                                                         (
-                                                                            (s == "f32-vec") ||
+                                                                            (s == "f64-vec") ||
                                                                             (
-                                                                                (s == "i32-vec") ||
+                                                                                (s == "i64-vec") ||
                                                                                 (
-                                                                                    (s == "u8-vec") ||
+                                                                                    (s == "f32-vec") ||
                                                                                     (
-                                                                                        (s == "bytes") ||
-                                                                                        ((s == "chan") || ((s == "pid") || ((s == "symbol") || ((s == "sym") || (s == "fn")))))
+                                                                                        (s == "i32-vec") ||
+                                                                                        (
+                                                                                            (s == "u8-vec") ||
+                                                                                            (
+                                                                                                (s == "bytes") ||
+                                                                                                ((s == "chan") || ((s == "pid") || ((s == "symbol") || ((s == "sym") || (s == "fn")))))
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -4228,6 +4268,44 @@ pub fn xaf_t2_validate_let_bnds(bitems: Val, pset: Val, gs_scope: Val, seq_p: Va
     }
 }
 
+/// Verify that a list of CST items inside a Tier-2 `lambda` return-type header contains no unquotes, splices, quasiquotes, or gensyms.
+pub fn xaf_t2_static_type_items_ok_p(items: Val) -> Val {
+    if items.is_none() {
+        true
+    } else if al_truthy(xaf_t2_static_type_ok_p(xaf_item_node(head(items)))) {
+        xaf_t2_static_type_items_ok_p(tail(items))
+    } else {
+        None
+    }
+}
+
+/// Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``, or `x#`).
+pub fn xaf_t2_static_type_ok_p(nd: Val) -> Val {
+    if (!xaf_unq_inner(nd).is_none()) {
+        None
+    } else if al_truthy(xaf_is_unq_splice_p(nd)) {
+        None
+    } else if al_truthy(xaf_is_any_qq_p(nd)) {
+        None
+    } else if al_truthy(xaf_has_trailing_hash_node_p(nd)) {
+        None
+    } else if al_eq(al_at(nd, 0), sym("quote")) {
+        None
+    } else if al_eq(al_at(nd, 0), sym("atom")) {
+        true
+    } else if (al_eq(al_at(nd, 0), sym("list")) || al_eq(al_at(nd, 0), sym("vec"))) {
+        xaf_t2_static_type_items_ok_p(al_at(nd, 1))
+    } else if al_eq(al_at(nd, 0), sym("dot")) {
+        if al_truthy(xaf_t2_static_type_items_ok_p(al_at(nd, 1))) {
+            xaf_t2_static_type_ok_p(xaf_item_node(al_at(nd, 2)))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders.
 pub fn xaf_t2_validate_sym_binders(vitems: Val, pset: Val, gs_scope: Val, used: Val, seen_lhs: Val, new_gs: Val, fctx: Val) -> Val {
     if vitems.is_none() {
@@ -4418,7 +4496,12 @@ pub fn xaf_t2_validate_tmpl(nd: Val, pset: Val, gs_scope: Val, used: Val, fctx: 
                     if okp.is_none() {
                         (None, None)
                     } else {
-                        xaf_t2_validate_items(tail(tail(items)), pset, gs2, up, fctx)
+                        let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                        if (!al_truthy(xaf_t2_static_type_items_ok_p(lhdr))) {
+                            (None, None)
+                        } else {
+                            xaf_t2_validate_items(lbody, pset, gs2, up, fctx)
+                        }
                     }
                 } else if (((hn == "mv-let") || (hn == "bind")) &&
                     (xaf_list_len(items) >= 4) &&
@@ -5287,11 +5370,17 @@ pub fn xaf_match_tmpl(tnd: Val, nd: Val, menv: Val, mst: Val, is_head: Val) -> V
                             al_eq(al_at(xaf_item_node(head(tail(tits))), 0), sym("list")) &&
                             al_eq(al_at(xaf_item_node(head(tail(nits))), 0), sym("list")) &&
                             al_truthy(xaf_core_unshadowed_p("lambda", bound, fctx))) {
-                            let (mst2, bmenv) = xaf_match_sym_binders(al_at(xaf_item_node(head(tail(tits))), 1), al_at(xaf_item_node(head(tail(nits))), 1), menv, menv, mst1, None, HashMap::new());
-                            if mst2.is_none() {
+                            let (lhdr_t, lbody_t) = xaf_skip_lambda_header(tail(tail(tits)));
+                            let (lhdr_n, lbody_n) = xaf_skip_lambda_header(tail(tail(nits)));
+                            if (!(al_truthy(xaf_node_struct_eq_list(lhdr_t, lhdr_n)))) {
                                 None
                             } else {
-                                xaf_match_tmpl_items(tail(tail(tits)), tail(tail(nits)), bmenv, mst2)
+                                let (mst2, bmenv) = xaf_match_sym_binders(al_at(xaf_item_node(head(tail(tits))), 1), al_at(xaf_item_node(head(tail(nits))), 1), menv, menv, mst1, None, HashMap::new());
+                                if mst2.is_none() {
+                                    None
+                                } else {
+                                    xaf_match_tmpl_items(lbody_t, lbody_n, bmenv, mst2)
+                                }
                             }
                         } else if (((thn == "mv-let") || (thn == "bind")) &&
                             (tlen >= 4) &&
@@ -5878,6 +5967,18 @@ pub fn xaf_skip_defun_header(rest: Val) -> Val {
     }
 }
 
+/// Partition an optional `-> RetType` return-type annotation from a `lambda` body list.
+pub fn xaf_skip_lambda_header(rest: Val) -> Val {
+    if (pairp(rest) &&
+        (xaf_sym_low(xaf_item_node(head(rest))) == "->") &&
+        pairp(tail(rest)) &&
+        pairp(tail(tail(rest)))) {
+        (vec![head(rest), head(tail(rest))], tail(tail(rest)))
+    } else {
+        (None, rest)
+    }
+}
+
 /// Separate leading `requires`/`ensures`/`decreases`/`invariant` contracts so formatting does not rewrite them.
 pub fn xaf_skip_defun_contracts(rest: Val, acc: Val) -> Val {
     if (pairp(rest) && pairp(tail(rest))) {
@@ -6005,8 +6106,9 @@ pub fn xaf_xform_node_inner(nd: Val, bound: Val, flags: Val) -> Val {
                 (xaf_list_len(items) >= 3) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
                 let b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound);
-                let (chg, bd2) = xaf_xform_items(tail(tail(items)), b2, flags);
-                xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), bd2)), al_at(nd, 2), nd, bound, flags)
+                let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                let (chg, bd2) = xaf_xform_items(lbody, b2, flags);
+                xaf_finish_list_node(chg, cons(head(items), cons(head(tail(items)), xaf_append(lhdr, bd2))), al_at(nd, 2), nd, bound, flags)
             } else if (hn == "if") {
                 xaf_xform_if_form(nd, bound, flags)
             } else if ((hn == "case") && (xaf_list_len(items) >= 2)) {
@@ -6528,7 +6630,23 @@ pub fn xaf_emit_node(src: Val, nd: Val, col: Val) -> Val {
                         concat("(", hd_s, " ", vs_s, "\n", xaf_emit_triv(xaf_item_triv(pr_it), al_wrap((col + 2)), None), xaf_spaces(al_wrap((col + 2))), xaf_emit_item_body(src, pr_it, al_wrap((col + 2))), "\n")
                     };
                     xaf_emit_close(concat(hdr, b_s), trail, al_wrap((col + 2)))
-                } else if (((hn == "lambda") || (hn == "case") || (hn == "match") || (hn == "module")) &&
+                } else if ((hn == "lambda") && pairp(args) && (!al_truthy(xaf_item_has_cmts_p(head(args))))) {
+                    let (lhdr, lbody) = xaf_skip_lambda_header(tail(args));
+                    let ps_col = (col + hn.len() + 2);
+                    let ps_s = xaf_emit_item_body(src, head(args), ps_col);
+                    let hdr_col = if al_truthy(xaf_has_nl(ps_s)) {
+                        al_wrap((col + 2))
+                    } else {
+                        al_wrap((al_wrap((ps_col + ps_s.len())) + 1))
+                    };
+                    let hdr_s = xaf_emit_defun_hdr(src, lhdr, col, hdr_col);
+                    let rest_s = if lbody.is_none() {
+                        ""
+                    } else {
+                        concat("\n", xaf_emit_lines_loop(src, lbody, al_wrap((col + 2)), None))
+                    };
+                    xaf_emit_close(concat("(", hd_s, " ", ps_s, hdr_s, rest_s), trail, al_wrap((col + 2)))
+                } else if (((hn == "case") || (hn == "match") || (hn == "module")) &&
                     pairp(args) &&
                     (!al_truthy(xaf_item_has_cmts_p(head(args))))) {
                     let a0_s = xaf_emit_item_body(src, head(args), (col + hn.len() + 2));
@@ -7117,10 +7235,12 @@ pub fn xaf_disc_alpha_node(nd: Val, rmap: Val, used_orig: Val, gcnt: Val) -> Val
                 (xaf_list_len(items) >= 3) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
                 let (ps2, rmap2, u1, g1) = xaf_disc_alpha_params(al_at(xaf_item_node(head(tail(items))), 1), rmap, used_orig, gcnt, None);
-                let (bd2, u2, g2) = xaf_disc_alpha_items(tail(tail(items)), rmap2, u1, g1, None);
+                let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                let lhdr2 = xaf_disc_strip_spans_items(lhdr, None);
+                let (bd2, u2, g2) = xaf_disc_alpha_items(lbody, rmap2, u1, g1, None);
                 (xaf_mk_list_node(cons(
                     xaf_mk_item(None, xaf_disc_strip_spans(xaf_item_node(head(items))), ""),
-                    cons(xaf_mk_item(None, ps2, ""), bd2)
+                    cons(xaf_mk_item(None, ps2, ""), xaf_append(lhdr2, bd2))
                 ), None), u2, g2)
             } else if (((hn == "mv-let") || (hn == "bind")) &&
                 (xaf_list_len(items) >= 4) &&
@@ -7436,7 +7556,8 @@ pub fn xaf_disc_walk_loop(stk: Val, file_idx: Val, fn_has_cmts: Val, file_has_in
                             (xaf_list_len(items) >= 3) &&
                             al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) { {
                             let b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), bound);
-                            xaf_disc_push_items(tail(tail(items)), b2, fctx, rem1)
+                            let (_lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                            xaf_disc_push_items(lbody, b2, fctx, rem1)
                         } } else { (if ((hn == "case") && (xaf_list_len(items) >= 2)) { {
                             let s1 = xaf_disc_push_case_cls(reverse(tail(tail(items))), bound, fctx, rem1);
                             cons(vec![sym("enter"), xaf_item_node(head(tail(items))), bound, fctx], s1)
@@ -8247,14 +8368,20 @@ pub fn xaf_disc_lgg_pair(a: Val, b: Val, hcnt: Val) -> Val {
             } else if ((ahn == "lambda") &&
                 (xaf_list_len(aitems) >= 3) &&
                 al_truthy(xaf_disc_exact_eq(xaf_item_node(head(tail(aitems))), xaf_item_node(head(tail(bitems)))))) {
-                let (okbd, bd2, hc1) = xaf_disc_lgg_items(tail(tail(aitems)), tail(tail(bitems)), hcnt, None);
-                if okbd.is_none() {
+                let (lhdr_a, lbody_a) = xaf_skip_lambda_header(tail(tail(aitems)));
+                let (lhdr_b, lbody_b) = xaf_skip_lambda_header(tail(tail(bitems)));
+                if (!(al_truthy(xaf_disc_exact_eq_list(lhdr_a, lhdr_b)))) {
                     (vec![sym("hole"), hcnt], al_wrap((hcnt + 1)))
                 } else {
-                    (xaf_mk_list_node(cons(
-                        xaf_mk_item(None, vec![sym("atom"), al_at(ahd, 1), ahn, -1, -1, -1, true], ""),
-                        cons(head(tail(aitems)), bd2)
-                    ), None), hc1)
+                    let (okbd, bd2, hc1) = xaf_disc_lgg_items(lbody_a, lbody_b, hcnt, None);
+                    if okbd.is_none() {
+                        (vec![sym("hole"), hcnt], al_wrap((hcnt + 1)))
+                    } else {
+                        (xaf_mk_list_node(cons(
+                            xaf_mk_item(None, vec![sym("atom"), al_at(ahd, 1), ahn, -1, -1, -1, true], ""),
+                            cons(head(tail(aitems)), xaf_append(lhdr_a, bd2))
+                        ), None), hc1)
+                    }
                 }
             } else if (((ahn == "mv-let") || (ahn == "bind")) &&
                 (xaf_list_len(aitems) >= 4) &&
@@ -8499,7 +8626,9 @@ pub fn xaf_disc_extract_holes(tnd: Val, nd: Val, gs_map: Val, cur_b: Val, hmap: 
                 al_eq(al_at(xaf_item_node(head(tail(nits))), 0), sym("list"))) {
                 let b2 = xaf_bind_params_map(al_at(xaf_item_node(head(tail(nits))), 1), cur_b);
                 let gs2 = xaf_disc_param_gensyms(al_at(xaf_item_node(head(tail(tits))), 1), gs_map);
-                xaf_disc_extract_items(tail(tail(tits)), tail(tail(nits)), gs2, b2, hmap)
+                let (_lhdr_t, lbody_t) = xaf_skip_lambda_header(tail(tail(tits)));
+                let (_lhdr_n, lbody_n) = xaf_skip_lambda_header(tail(tail(nits)));
+                xaf_disc_extract_items(lbody_t, lbody_n, gs2, b2, hmap)
             } else if (((thn == "mv-let") || (thn == "bind")) &&
                 (xaf_list_len(tits) >= 4) &&
                 al_eq(al_at(xaf_item_node(head(tail(nits))), 0), sym("list"))) {
@@ -8777,8 +8906,9 @@ pub fn xaf_disc_renum_gs(nd: Val, ren: Val, gcnt: Val) -> Val {
                 (xaf_list_len(items) >= 3) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
                 let (params, ren2, g1) = xaf_disc_renum_params(al_at(xaf_item_node(head(tail(items))), 1), ren, gcnt, None);
-                let (body, g2) = xaf_disc_renum_items(tail(tail(items)), ren2, g1, None);
-                (xaf_mk_list_node(cons(head(items), cons(xaf_mk_item(None, params, ""), body)), None), g2)
+                let (lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                let (body, g2) = xaf_disc_renum_items(lbody, ren2, g1, None);
+                (xaf_mk_list_node(cons(head(items), cons(xaf_mk_item(None, params, ""), xaf_append(lhdr, body))), None), g2)
             } else if (((hn == "mv-let") || (hn == "bind")) &&
                 (xaf_list_len(items) >= 4) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
@@ -8898,7 +9028,8 @@ pub fn xaf_disc_tmpl_free_syms(nd: Val, tloc: Val, acc: Val) -> Val {
             } else if ((hn == "lambda") &&
                 (xaf_list_len(items) >= 3) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
-                xaf_disc_tmpl_free_items(tail(tail(items)), xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), tloc), acc)
+                let (_lhdr, lbody) = xaf_skip_lambda_header(tail(tail(items)));
+                xaf_disc_tmpl_free_items(lbody, xaf_bind_params_map(al_at(xaf_item_node(head(tail(items))), 1), tloc), acc)
             } else if (((hn == "mv-let") || (hn == "bind")) &&
                 (xaf_list_len(items) >= 4) &&
                 al_eq(al_at(xaf_item_node(head(tail(items))), 0), sym("list"))) {
@@ -9908,6 +10039,27 @@ pub fn xaf_run_n08_n09_self_tests() -> Val {
     })
 }
 
+/// Self-test suite covering Wave-T7 typing & effect enhancements: typed `lambda` with `-> RetType`,
+/// typed `bind`/`mv-let`, effect-polymorphic `(def (f a !e) ... !e)`, `(? T)`, `(tuple ...)`, `(future T)`,
+/// `(values ...)`, and 3-arg `(fn ... eff)` across flattening, folding, and macro discovery.
+// !caps: (!io !fs !exec)
+pub fn xaf_run_wave_t7_self_tests() -> Val {
+    let all = vec![true, true, true, true, None, None];
+    let all_fold = vec![true, true, true, true, true, None];
+    let dcfg_low = vec![true, "auto-mac-", 1, 15, None];
+    xaf_all_pass(xaf_st_unchanged("t7-typed-lambda-unchanged", "(def make-fn () -> (fn (i64 any) (? i64))\n  (lambda ((x i64) y) -> (? i64)\n    (if (null y) nil (+ x y))))\n", all), xaf_st_case("t7-typed-lambda-letstar-and-header", "(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let ((a (+ x 1)))\n      (let ((b (* a 2)))\n        #(b \"ok\")))))\n", "(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let* ((a (+ x 1))\n           (b (* a 2)))\n      #(b \"ok\"))))\n", all), xaf_st_case("t7-typed-lambda-shadowing-safe", "(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (if a 1 (if b 2 3)))))\n", "(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n", all), xaf_st_case("t7-typed-bind-and-mvlet-flatten", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let ((x (+ c 1)))\n        (let ((y (+ x d)))\n          y)))))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let* ((x (+ c 1))\n             (y (+ x d)))\n        y))))\n", all), xaf_st_case("t7-typed-bind-shadowing-safe", "(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (if a 1 (if b 2 3)))))\n", "(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n", all), xaf_st_case("t7-effect-poly-def-and-3arg-fn", "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let ((x o))\n    (let ((y x))\n      (match y\n        (None None)\n        ((Some v) (Some (funcall f v)))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n", "(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let* ((x o)\n         (y x))\n    (match y\n      (None None)\n      ((Some v) (Some (funcall f v))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n", all), xaf_st_unchanged("t7-new-types-no-false-fold", "(defmacro mk-tup (a b) `(tuple ,a ,b))\n(type MaybeInt (? i64))\n(type Triple (tuple i64 str bool))\n(type IntFut (future i64))\n(type AnyFut future)\n(type Cb (fn (i64) str !io))\n(type PureCb (fn () i64 ()))\n(type Ret (values i64 str))\n(def f ((x (? i64))) -> (tuple i64 str)\n  (funcall (lambda ((a (? i64))) -> (tuple i64 str) #(1 \"ok\")) x))\n", all_fold), {
+        let s_disc = concat("(def f ()\n", "  (list\n", "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n", "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n", "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n", "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n");
+        let (ok, out, top) = xaf_discover_sources(vec![cons("t7.aln", s_disc)], dcfg_low);
+        if (al_truthy(ok) && top.is_none()) {
+            print("  [PASS] t7-typed-lambda-skip-discover");
+            true
+        } else {
+            print(concat("[FAIL] t7-typed-lambda-skip-discover:\n", out));
+            None
+        }
+    }, xaf_st_case("t7-ext-import-new-types-thread", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n", "(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n", all), xaf_st_case("t7-typed-lambda-and-bind-thread", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n", "(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n", all), xaf_st_unchanged("t7-t2-reject-unquote-in-lambda-ret-type", "(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n", all_fold))
+}
+
 /// Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 pub fn xaf_run_self_test() -> Val {
@@ -10065,9 +10217,9 @@ pub fn xaf_run_self_test() -> Val {
         }
     } else {
         None
-    }, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests());
+    }, xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests());
     if al_truthy(ok) {
-        print("[PASS] alien-fmt self-test: 166/166 cases passed");
+        print("[PASS] alien-fmt self-test: 177/177 cases passed");
         0
     } else {
         print("[FAIL] alien-fmt self-test failed");

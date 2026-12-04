@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 822 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 824 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1465,6 +1465,12 @@ func xaCgExpr(expr any, intail any, ctx any, mod any) any {
 				return xaCgRawI64Struct(args, intail, ctx, mod)
 			} else if alEqual(hname, "__xa_raw_i64_ref") {
 				return xaCgRawI64Ref(args, intail, ctx, mod)
+			} else if alEqual(hname, "__xa_plain_vec_p") {
+				return xaCgPlainVecP(args, intail, ctx, mod)
+			} else if alEqual(hname, "__xa_raw_f64_struct_p") {
+				return xaCgRawStructP(120, args, intail, ctx, mod)
+			} else if alEqual(hname, "__xa_raw_i64_struct_p") {
+				return xaCgRawStructP(152, args, intail, ctx, mod)
 			} else if alEqual(hname, "if") {
 				return xaCgIf(args, intail, ctx, mod)
 			} else if alEqual(hname, "let") {
@@ -3457,6 +3463,10 @@ func xaExprTypeCall(hname any, args any, ctx any, mod any) any {
 		return "f64"
 	} else if alEqual(hname, "__xa_raw_i64_ref") {
 		return 0
+	} else if (alEqual(hname, "__xa_plain_vec_p") ||
+		alEqual(hname, "__xa_raw_f64_struct_p") ||
+		alEqual(hname, "__xa_raw_i64_struct_p")) {
+		return "bool"
 	} else if alTruthy(xaSbHasP(hname, xaCmodXcmfuns(mod))) {
 		rt := xaTypFnRet(hname, mod)
 		if (rt == nil) {
@@ -12091,6 +12101,70 @@ func xaCgRawI64Ref(args any, intail any, ctx any, mod any) any {
 			return xaCgRawCheckedRef(152, ci, intail, ctx1, alTail(r1))
 		}
 	}
+}
+
+// Compile internal `__xa_plain_vec_p`, matching tag-5 boxed vector subtag 104 only (excluding raw structs 120/152).
+func xaCgPlainVecP(args any, intail any, ctx any, mod any) any {
+	saved := xaFnctxXfcslot(ctx)
+	r1 := xaCgExpr(alHead(args), nil, ctx, mod)
+	ctx1 := xaCtxRestoreCar(saved, r1)
+	lp := xaCmodLabel(".Lpv", alTail(r1))
+	ldone := alHead(lp)
+	return alCons(ctx1, xaEmit(
+		alTail(lp),
+		movRr(2, 0),
+		movRi(0, 7),
+		leaRm(1, 2, -5),
+		testRi(1, 7),
+		jcc("ne", ldone),
+		movRm(1, 2, -5),
+		andRi(1, 248),
+		cmpRi(1, 104),
+		movRrip(1, "rt_val_t"),
+		cmovcc("e", 0, 1),
+		label(ldone),
+		xaFinishTail(intail, ctx1),
+	))
+}
+
+// Compile internal `__xa_raw_{f64,i64}_struct_p`, matching tag-5 subtag (`120`/`152`), byte size (`16 + nf*8`),
+// and slot-0 interned struct tag symbol using only `rax`/`rcx`/`rdx`.
+func xaCgRawStructP(sub any, args any, intail any, ctx any, mod any) any {
+	nf := nth(1, args)
+	totb := (16 + (nf * 8))
+	tagQ := nth(2, args)
+	qv := func() any { if (pairp(tagQ) && symbolp(alHead(tagQ)) && alEqual(alStr(alHead(tagQ)), "quote")) { return nth(1, tagQ) }; return tagQ }()
+	saved := xaFnctxXfcslot(ctx)
+	r1 := xaCgExpr(alHead(args), nil, ctx, mod)
+	ctx1 := xaCtxRestoreCar(saved, r1)
+	lp := xaCmodLabel(".Lrp", alTail(r1))
+	ldone := alHead(lp)
+	m1 := xaEmit(
+		alTail(lp),
+		movRr(2, 0),
+		movRi(0, 7),
+		leaRm(1, 2, -5),
+		testRi(1, 7),
+		jcc("ne", ldone),
+		movRm(1, 2, -5),
+		andRi(1, 248),
+		cmpRi(1, sub),
+		jcc("ne", ldone),
+		movRm(1, 2, -5),
+		shrRi(1, 8),
+		cmpRi(1, totb),
+		jcc("ne", ldone),
+		movRm(1, 2, 3),
+	)
+	m2 := xaCgSymLitInto(alStr(qv), 2, m1)
+	return alCons(ctx1, xaEmit(
+		m2,
+		cmpRr(1, 2),
+		movRrip(1, "rt_val_t"),
+		cmovcc("e", 0, 1),
+		label(ldone),
+		xaFinishTail(intail, ctx1),
+	))
 }
 
 // Compile `(eq a b)` inline via immediate, register-direct, or single-load compare + `cmovcc` boolean materialization.

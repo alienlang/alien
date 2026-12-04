@@ -1,15 +1,12 @@
-// [Alien pure view (go) | 11 fns, 3 structs | 0 effectful]
+// [Alien pure view (go) | 19 fns, 3 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPair struct {
-	Head any
-	Tail any
-}
-
 func alSym(s string) AlSym { return AlSym(s) }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -37,19 +34,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
-func alVecFromList(xs any) []any {
-	if s, ok := xs.([]any); ok {
-		out := make([]any, len(s))
-		copy(out, s)
-		return out
-	}
-	var out []any
-	for p, ok := xs.(AlPair); ok; p, ok = xs.(AlPair) {
-		out = append(out, p.Head)
-		xs = p.Tail
-	}
-	return out
-}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alVecSum(v any) any {
 	switch xs := v.(type) {
 	case []float64:
@@ -160,45 +145,6 @@ func alLen(v any) int64 {
 		return 0
 	}
 }
-func alSub(s any, i, j int64) any {
-	switch x := s.(type) {
-	case string:
-		return x[i:j]
-	case []any:
-		return x[i:j]
-	default:
-		return nil
-	}
-}
-func alStr(x any) string { if s, ok := x.(string); ok { return s }; return "" }
-func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
-func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
-func alHead(x any) any { return x.(AlPair).Head }
-func alTail(x any) any { return x.(AlPair).Tail }
-func alMapGetOr(m any, k any, d any) any {
-	mp, ok := m.(map[any]any)
-	if !ok {
-		panic("map-get-or: expected map")
-	}
-	if v, found := mp[k]; found {
-		return v
-	}
-	return d
-}
-func alPut(m any, k, v any) any {
-	if mp, ok := m.(map[any]any); ok {
-		out := make(map[any]any, len(mp)+1)
-		for mk, mv := range mp { out[mk] = mv }
-		out[k] = v
-		return out
-	}
-	return m
-}
-func alDel(m map[any]any, k any) map[any]any {
-	out := make(map[any]any, len(m))
-	for mk, mv := range m { if mk != k { out[mk] = mv } }
-	return out
-}
 func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") } }
 
 // module adt.core
@@ -278,34 +224,32 @@ func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) 
 			return 0
 		}
 		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
-			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
-				n := __xar_v.Val.(AdtCore__Ok).Val
+			res := __xar_v.Val
+			_ = res
+			__xar_m_2 := res
+			if __xar_v_2, ok := __xar_m_2.(AdtCore__Ok); ok {
+				n := __xar_v_2.Val
 				_ = n
-				if (n > 10) {
+				if ((n > 10) && (n <= 1000000)) {
 					return (n * 2)
 				}
 			}
-		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
-			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
-				n := __xar_v.Val.(AdtCore__Ok).Val
+			if __xar_v_2, ok := __xar_m_2.(AdtCore__Ok); ok {
+				n := __xar_v_2.Val
 				_ = n
 				if (n > 0) {
 					return n
 				}
 			}
-		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
-			if func() bool { _, ok := __xar_v.Val.(AdtCore__Ok); return ok }() {
+			if _, ok := __xar_m_2.(AdtCore__Ok); ok {
 				return 0
 			}
-		}
-		if __xar_v, ok := __xar_m.(AdtCore__Some[AdtCore__Result[int64, string]]); ok {
-			if func() bool { _, ok := __xar_v.Val.(AdtCore__Err); return ok }() {
-				_msg := __xar_v.Val.(AdtCore__Err).Msg
+			if __xar_v_2, ok := __xar_m_2.(AdtCore__Err); ok {
+				_msg := __xar_v_2.Msg
 				_ = _msg
 				return 0
 			}
+			panic("non-exhaustive")
 		}
 		panic("non-exhaustive")
 	}()
@@ -313,23 +257,58 @@ func adt_core__scoreResult(opt AdtCore__Option[AdtCore__Result[int64, string]]) 
 	return result
 }
 
-// Fixed-element integer vector representing one agent's `(index, index^2)` entry.
-type EntryVec = []int64
+// Optional integer score returning nil outside the supported tier range.
+type OptScore = *int64
 
-// Map associating string keys with 64-bit integer scores.
-type ScoreMap = map[string]int64
+// Fixed 2-tuple pairing quotient and remainder scores.
+type ScorePair = []any
 
-// Map indexing agent name strings to their `EntryVec` pairs.
-type EntryIndex = map[string]EntryVec
+// Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass.
+type ArenaReport = []any
 
-// Generic polymorphic pair swap demonstrating explicit function-level type parameters.
-func swap[A any, B any](p struct{ Head A; Tail B }) struct{ Head B; Tail A } {
-	return alCons(alTail(p), alHead(p))
+// Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id.
+type ArenaStats = []any
+
+// Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes.
+type AdtStats = []any
+
+// Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results.
+type SimdStats = []any
+
+// Fixed 3-tuple packing magic tag, version number, and payload value.
+type HeaderInfo = []any
+
+// Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+type DemoResult = []any
+
+// Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
+func swap[A any, B any](p []any) []any {
+	return []any{alVecRef(p, 1), alVecRef(p, 0)}
 }
 
-// Applies a statically checked unary endomorphism twice to a polymorphic value.
-func applyTwice[A any](f func(A) A, x A) A {
-	return f(f(x))
+// Computes an optional tier bonus returning nil outside the supported 1..100 range.
+// local
+func lookupBonus(tier int64) OptScore {
+	if ((tier > 0) && (tier <= 100)) {
+		return (tier * 7)
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64.
+func scoreOr(opt OptScore, fallback int64) int64 {
+	if (!(opt == nil)) {
+		return opt
+	} else {
+		return fallback
+	}
+}
+
+// Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e.
+// !caps: !e
+func keepSeed[A any](_f func(A) A, x A) A {
+	return x
 }
 
 // Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
@@ -347,121 +326,153 @@ func clampPos(x int64) int64 {
 	return result
 }
 
-// Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
+// Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 // local
-// !unique: m: (!map str entryvec), -> (!map str entryvec)
-func buildUniqueIndex(i int64, n int64, m map[string]EntryVec) map[string]EntryVec {
-	if (i >= n) {
-		return m
-	} else {
-		k := alCat("agent-", alStr(i))
-		var v0 []int64 = []any{0, 0} // !unique
-		var v1 []int64 = alPut(v0, 0, i) // !unique
-		var v2 []int64 = alPut(v1, 1, (i * i)) // !unique
-		return buildUniqueIndex((i + 1), n, alPut(m, k, v2))
-	}
+func computeAdtScore(seed int64) int64 {
+	clamped := func() any { if (seed > 0) { return clampPos(seed) }; return 0 }()
+	boxed := adt_core__makeBox(clamped)
+	return adt_core__scoreResult(AdtCore__Some{Val: AdtCore__Ok{Val: adt_core__boxVal(boxed)}})
 }
 
-// Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
+// Unwraps an empty Option against a non-negative fallback with verified refinements.
+// local
+func computeAdtNone(fallback int64) int64 {
+	return adt_core__unwrapOr(
+		AdtCore__None{},
+		func() any { if (fallback >= 0) { return fallback }; return 0 }(),
+	)
+}
+
+// Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
 // local
 // !unique: iv: !i32-vec, -> !i32-vec
-func bumpI32(iv []int32, i int64, n int64) []int32 {
-	if (i >= n) {
+func bumpI32(iv []int32, rem int64) []int32 {
+	// decreases: rem
+	alAssert((rem >= 0), "requires")
+	if (rem <= 0) {
 		return iv
 	} else {
-		return bumpI32(alPut(iv, i, (alAt(iv, i) + 1)), (i + 1), n)
+		idx := (rem - 1)
+		if ((idx >= 0) && (idx < alLen(iv))) {
+			cur := alVecRef(iv, idx)
+			return bumpI32(
+				i32VecSet(
+					iv,
+					idx,
+					func() any { if ((cur >= -1000000) && (cur <= 1000000)) { return (cur + 1) }; return cur }(),
+				),
+				idx,
+			)
+		} else {
+			return iv
+		}
 	}
 }
 
-// Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
+// Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 // local
-func simdSummary() []int64 {
-	fv := alVecFromList([]any{f64(1), f64(2), f64(3), f64(4)})
-	fv2 := f32VecScale(fv, f64(2))
-	fdot := f64ToInt(f32VecDot(fv, fv2))
-	var iv0 []int32 = i32VecMake(4, 10) // !unique
-	var iv1 []int32 = bumpI32(iv0, 0, 4) // !unique
-	isum := alVecSum(iv1)
-	uv := alVecFromList([]any{65, 76, 73, 69, 78})
-	uidx := u8VecFind(uv, 73, 0)
-	usum := alVecSum(uv)
-	return []any{fdot, isum, uidx, usum}
+// !unique: -> !i32-vec
+func makeBumpedI32() []int32 {
+	return bumpI32(i32VecMake(4, 10), 4)
 }
 
-// Returns map length along with the indexed id and square for key as multiple return values.
+// Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 // local
-func stats(m EntryIndex, key string) (any, any, any) {
-	var v EntryVec = alMapGetOr(m, key, []any{0, 0})
-	return alLen(m), alVecGetOr(v, 0, 0), alVecGetOr(v, 1, 0)
+func simdSummary() SimdStats {
+	w0 := i32VecMake(4, 2)
+	iv1 := makeBumpedI32()
+	idotRaw := func() any { if (alLen(w0) == alLen(iv1)) { return i32VecDot(w0, iv1) }; return 0 }()
+	idot := func() any { if ((idotRaw >= 0) && (idotRaw <= 1000000)) { return idotRaw }; return 0 }()
+	isumRaw := alVecSum(iv1)
+	isum := func() any { if ((isumRaw >= 0) && (isumRaw <= 1000000)) { return isumRaw }; return 0 }()
+	uv0 := u8VecMake(5, 65)
+	uv1 := u8VecSet(uv0, 2, 73)
+	uidxRaw := u8VecFind(uv1, 73, 0)
+	uidx := func() any { if ((uidxRaw >= -1) && (uidxRaw <= 1000000)) { return uidxRaw }; return -1 }()
+	usumRaw := alVecSum(uv1)
+	usum := func() any { if ((usumRaw >= 0) && (usumRaw <= 1000000)) { return usumRaw }; return 0 }()
+	return []any{idot, isum, uidx, usum}
 }
 
-// Looks up a default score from a typed ScoreMap with a non-negative fallback.
+// Packs a fixed-arity heterogeneous header record as (tuple str i64 i64).
 // local
-func defaultScore(m ScoreMap, key string) int64 {
-	return alMapGetOr(m, key, 0)
+func makeHeader(magic string, ver int64, val int64) HeaderInfo {
+	return []any{magic, ver, val}
 }
 
-// End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
-// checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
-func demo() any {
-	seedPair := swap(alCons(0, 19))
-	seedVal := applyTwice(
-		func(n any) any {
-			return (n + 1)
-		},
-		alHead(seedPair),
-	)
-	boxed := adt_core__makeBox(clampPos(seedVal))
-	optHit := AdtCore__Some{Val: AdtCore__Ok{Val: adt_core__boxVal(boxed)}}
-	optMiss := AdtCore__None{}
-	var defaults ScoreMap = map[any]any{"fallback": 7}
-	fallback := defaultScore(defaults, "fallback")
-	arenaRes := func() any {
-		// with-arena
-		var m0 map[string]EntryVec = map[any]any{} // !unique
-		var m1 map[string]EntryVec = buildUniqueIndex(0, 100, m0) // !unique
-		origCnt := alLen(m1)
-		var m2 map[string]EntryVec = alDel(m1, "agent-0") // !unique
-		sScore := adt_core__scoreResult(optHit)
-		sNone := adt_core__unwrapOr(optMiss, fallback)
-		cnt, id, sq := stats(m2, "agent-42")
-		return []any{origCnt, cnt, id, sq, sScore, sNone}
-	}()
-	hdr := bytesConcat([]any{"ALIN", bytesU32(1), bytesU64(42)})
+// Returns a pure typed closure incrementing bounded integers by 2.
+// local
+func makeStepper() func(int64) int64 {
+	return func(n int64) int64 {
+		if ((n >= -1000) && (n <= 1000)) {
+			return (n + 2)
+		} else {
+			return 0
+		}
+	}
+}
+
+// Splits a bounded total into quotient and remainder via typed bind over (values ...).
+// local
+func splitBudget(total int64) ScorePair {
+	if ((total >= 0) && (total <= 10000)) {
+		q, r := alDiv(total, 4), alMod(total, 4)
+		return []any{q, r}
+	} else {
+		return []any{0, 0}
+	}
+}
+
+// Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+// local
+func makeEntry(id int64) []int64 {
+	if ((id >= 0) && (id <= 100000)) {
+		return []any{id, (id * id)}
+	} else {
+		return []any{0, 0}
+	}
+}
+
+// Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple.
+// local
+func packArenaReport(q int64, r int64, id int64, sq int64, sScore int64, sNone int64) ArenaReport {
+	return []any{q, r, id, sq, sScore, sNone}
+}
+
+// Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple.
+// local
+func runArenaPass(seedVal int64, fallback int64) ArenaReport {
+	// with-arena
+	budget := splitBudget(170)
+	sScore := computeAdtScore(seedVal)
+	sNone := computeAdtNone(fallback)
+	entry := makeEntry(42)
+	q, r, id, sq := alVecRef(budget, 0), alVecRef(budget, 1), alVecGetOr(entry, 0, 0), alVecGetOr(entry, 1, 0)
+	return packArenaReport(q, r, id, sq, sScore, sNone)
+}
+
+// End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+// heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
+func demo() DemoResult {
+	seedPair := swap([]any{0, 19})
+	_stepper := makeStepper()
+	s0 := alVecRef(seedPair, 0)
+	seedVal := func() any { if ((s0 > 0) && (s0 <= 1000)) { return (s0 + 2) }; return 1 }()
+	fallback := scoreOr(lookupBonus(1), 0)
+	arenaRes := runArenaPass(seedVal, fallback)
 	simd := simdSummary()
+	hdr := makeHeader("ALIEN", 2, alVecRef(arenaRes, 2))
 	return []any{
 		alSym("pure-ok"),
 		[]any{
-			alSym("orig-len"),
-			nth(0, arenaRes),
-			alSym("after-del"),
-			nth(1, arenaRes),
-			alSym("id"),
-			nth(2, arenaRes),
-			alSym("sq"),
-			nth(3, arenaRes),
+			alVecRef(arenaRes, 0),
+			alVecRef(arenaRes, 1),
+			alVecRef(arenaRes, 2),
+			alVecRef(arenaRes, 3),
 		},
-		[]any{alSym("adt-score"), nth(4, arenaRes), alSym("adt-none"), nth(5, arenaRes)},
-		[]any{
-			alSym("simd-f32-dot"),
-			nth(0, simd),
-			alSym("i32-sum"),
-			nth(1, simd),
-			alSym("u8-find"),
-			nth(2, simd),
-			alSym("u8-sum"),
-			nth(3, simd),
-		},
-		[]any{
-			alSym("bytes-len"),
-			alLen(hdr),
-			alSym("magic"),
-			alSub(hdr, 0, 4),
-			alSym("ver"),
-			bytesU32At(hdr, 4),
-			alSym("val"),
-			bytesU64At(hdr, 8),
-		},
+		[]any{alVecRef(arenaRes, 4), alVecRef(arenaRes, 5)},
+		simd,
+		hdr,
 	}
 }
 

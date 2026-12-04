@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 813 fns, 0 structs | 140 effectful]
+// [Alien pure view (js) | 883 fns, 0 structs | 141 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=1, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -149,6 +149,45 @@ function xaeFutureSentinel() {
   return null;
 }
 
+/** Unforgeable vector-slot-0 marker distinguishing genuine unboxed raw-struct instances from plain boxed vectors. */
+function xaeRawStructTag() {
+  return null;
+}
+
+/** Wraps an inner struct vector (#(__struct_name f1 ... fn)) as a genuine unboxed raw-i64 or raw-f64 struct instance. */
+/** @param {string} rkind @param {readonly unknown[]} inner @returns {readonly unknown[]} */
+function xaeMakeRawStruct(rkind, inner) {
+  return [xaeRawStructTag, rkind, inner];
+}
+
+/** Recognizes genuine unboxed raw-struct instances without matching user-forged boxed vectors. */
+/** @returns {boolean} */
+function xaeRawStructP(v) {
+  return (vecp(v) && (al_bool((al_len(v) === 3n)) && al_eq(al_at(v, 0n), xaeRawStructTag)));
+}
+
+/** Returns the raw-struct kind ('raw-i64 or 'raw-f64) stored on a genuine raw-struct wrapper. */
+/** @param {readonly unknown[]} v @returns {string} */
+function xaeRawStructRkind(v) {
+  return al_at(v, 1n);
+}
+
+/** Returns the inner #(__struct_name f1 ... fn) payload vector of a genuine raw-struct wrapper. */
+/** @param {readonly unknown[]} v @returns {readonly unknown[]} */
+function xaeRawStructInner(v) {
+  return al_at(v, 2n);
+}
+
+/** Returns the underlying payload vector for either a genuine raw-struct wrapper or a plain boxed vec. */
+/** @param {readonly unknown[]} v @returns {readonly unknown[]} */
+function xaeVecUnwrap(v) {
+  if (al_truthy(xaeRawStructP(v))) {
+    return al_at(v, 2n);
+  } else {
+    return v;
+  }
+}
+
 /** Unwinds evaluation to the enclosing evaluator boundary with an error envelope. */
 /** @param {string} msg @returns {unknown} */
 function xaeRaise(msg) {
@@ -272,6 +311,15 @@ function xaeMakeClo(params, body, lenv, genv, name) {
 /** @param {string} bname @returns {XaeCallable} */
 function xaeMakeBuiltin(bname) {
   const desc = [sym("xae-builtin"), bname];
+  return (() => {
+    return desc;
+  });
+}
+
+/** Wraps an unboxed raw-struct constructor descriptor so user code cannot forge raw struct instances via vec. */
+/** @param {string} tag @param {string} rkind @param {readonly unknown[]} genv @returns {XaeCallable} */
+function xaeMakeRawCtor(params, tag, rkind, ptypes, genv, name) {
+  const desc = [sym("xae-raw-ctor"), params, tag, rkind, ptypes, genv, name];
   return (() => {
     return desc;
   });
@@ -676,6 +724,8 @@ function xaeTypeName(v) {
     return "function";
   } else if (f64p(v)) {
     return "f64";
+  } else if (al_truthy(xaeRawStructP(v))) {
+    return "struct";
   } else if (vecp(v)) {
     return "vec";
   } else if (mapp(v)) {
@@ -1044,6 +1094,12 @@ function xaeFmtLoop(stk, out) {
       return xaeFmtLoop(rem, cons(String(item), out));
     } else if (stringp(item)) {
       return xaeFmtLoop(rem, cons(xaeEscapeStr(item), out));
+    } else if (al_truthy(xaeRawStructP(item))) {
+      const iv = xaeRawStructInner(item);
+      const n = al_len(iv);
+      const s1 = cons(cons(0n, ")"), rem);
+      const s2 = xaePushVecElems(iv, al_wrap((n - 1n)), s1);
+      return xaeFmtLoop(s2, cons("#(", out));
     } else if (vecp(item)) {
       const n = al_len(item);
       const s1 = cons(cons(0n, ")"), rem);
@@ -1760,6 +1816,8 @@ function xaePureLoop(stk) {
       return xaePureLoop(rem);
     } else if (pairp(item)) {
       return xaePureLoop(cons(head(item), cons(tail(item), rem)));
+    } else if (al_truthy(xaeRawStructP(item))) {
+      return xaePureLoop(cons(xaeRawStructInner(item), rem));
     } else if (vecp(item)) {
       return xaePureLoop(xaePushVecWork(item, al_wrap((al_len(item) - 1n)), rem));
     } else if (mapp(item)) {
@@ -1785,6 +1843,162 @@ function xaeCheckPure(val, who) {
     return val;
   } else {
     return xaeRaise((who + ": value is not pure immutable: " + xaeFormatSexp(val)));
+  }
+}
+
+/** Iteratively tests whether a value tree contains any raw-struct wrapper or reserved wire-marker vector. */
+/** @param {readonly unknown[]} stk @returns {boolean} */
+function xaeWireNeedsPackLoop(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const item = head(stk);
+    const rem = tail(stk);
+    if (al_truthy(xaeRawStructP(item))) {
+      return true;
+    } else if (vecp(item)) {
+      if (((al_len(item) >= 1n) &&
+        (al_eq(al_at(item, 0n), sym("__xae_wire_raw")) || al_eq(al_at(item, 0n), sym("__xae_wire_esc"))))) {
+        return true;
+      } else {
+        return xaeWireNeedsPackLoop(xaePushVecWork(item, al_wrap((al_len(item) - 1n)), rem));
+      }
+    } else if (pairp(item)) {
+      return xaeWireNeedsPackLoop(cons(head(item), cons(tail(item), rem)));
+    } else if (mapp(item)) {
+      return xaeWireNeedsPackLoop(xaePushMapWork(item, mapKeys(item), rem));
+    } else {
+      return xaeWireNeedsPackLoop(rem);
+    }
+  }
+}
+
+/** Packs each element of a boxed vector for pure actor wire transport. */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeWirePackVec(v, i, n, acc) {
+  if ((i >= n)) {
+    return vec(...reverse(acc));
+  } else {
+    return xaeWirePackVec(v, al_wrap((i + 1n)), n, cons(xaeWirePackGo(al_at(v, i)), acc));
+  }
+}
+
+/** Packs all keys and values of a map for pure actor wire transport. */
+/** @param {ReadonlyMap<unknown, unknown>} m @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
+function xaeWirePackMap(m, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaeWirePackMap(m, tail(ks), mapPut(acc, xaeWirePackGo(k), xaeWirePackGo(m.get(k))));
+  }
+}
+
+/** Recursively encodes raw-struct wrappers and escapes colliding user wire markers into native-pure values. */
+function xaeWirePackGo(val) {
+  if (al_truthy(xaeRawStructP(val))) {
+    return [sym("__xae_wire_raw"), xaeRawStructRkind(val), xaeRawStructInner(val)];
+  } else if (vecp(val)) {
+    const pv = xaeWirePackVec(val, 0n, al_len(val), null);
+    if (((al_len(pv) >= 1n) &&
+      (al_eq(al_at(pv, 0n), sym("__xae_wire_raw")) || al_eq(al_at(pv, 0n), sym("__xae_wire_esc"))))) {
+      return [sym("__xae_wire_esc"), pv];
+    } else {
+      return pv;
+    }
+  } else if (pairp(val)) {
+    return cons(xaeWirePackGo(head(val)), xaeWirePackGo(tail(val)));
+  } else if (mapp(val)) {
+    return xaeWirePackMap(val, mapKeys(val), new Map());
+  } else {
+    return val;
+  }
+}
+
+/** Encodes raw-struct wrappers for OS-thread actor spawn/send with a zero-allocation fast path when absent. */
+function xaeWirePack(val) {
+  if (al_truthy(xaeWireNeedsPackLoop([val]))) {
+    return xaeWirePackGo(val);
+  } else {
+    return val;
+  }
+}
+
+/** Iteratively tests whether a received actor payload contains any wire-encoded raw-struct or escape markers. */
+/** @param {readonly unknown[]} stk @returns {boolean} */
+function xaeWireNeedsUnpackLoop(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const item = head(stk);
+    const rem = tail(stk);
+    if (vecp(item)) {
+      if (((al_len(item) >= 1n) &&
+        (al_eq(al_at(item, 0n), sym("__xae_wire_raw")) || al_eq(al_at(item, 0n), sym("__xae_wire_esc"))))) {
+        return true;
+      } else {
+        return xaeWireNeedsUnpackLoop(xaePushVecWork(item, al_wrap((al_len(item) - 1n)), rem));
+      }
+    } else if (pairp(item)) {
+      return xaeWireNeedsUnpackLoop(cons(head(item), cons(tail(item), rem)));
+    } else if (mapp(item)) {
+      return xaeWireNeedsUnpackLoop(xaePushMapWork(item, mapKeys(item), rem));
+    } else {
+      return xaeWireNeedsUnpackLoop(rem);
+    }
+  }
+}
+
+/** Unpacks each element of a boxed vector received across an actor boundary. */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeWireUnpackVec(v, i, n, acc) {
+  if ((i >= n)) {
+    return vec(...reverse(acc));
+  } else {
+    return xaeWireUnpackVec(v, al_wrap((i + 1n)), n, cons(xaeWireUnpackGo(al_at(v, i)), acc));
+  }
+}
+
+/** Unpacks all keys and values of a map received across an actor boundary. */
+/** @param {ReadonlyMap<unknown, unknown>} m @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
+function xaeWireUnpackMap(m, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaeWireUnpackMap(m, tail(ks), mapPut(acc, xaeWireUnpackGo(k), xaeWireUnpackGo(m.get(k))));
+  }
+}
+
+/** Recursively decodes wire-packed raw-struct wrappers and unescapes user vectors after actor receipt. */
+function xaeWireUnpackGo(val) {
+  if (vecp(val)) {
+    if (((al_len(val) === 3n) &&
+      al_eq(al_at(val, 0n), sym("__xae_wire_raw")) &&
+      symbolp(al_at(val, 1n)) &&
+      vecp(al_at(val, 2n)))) {
+      return xaeMakeRawStruct(al_at(val, 1n), al_at(val, 2n));
+    } else if (((al_len(val) === 2n) && al_eq(al_at(val, 0n), sym("__xae_wire_esc")) && vecp(al_at(val, 1n)))) {
+      const inner = al_at(val, 1n);
+      return xaeWireUnpackVec(inner, 0n, al_len(inner), null);
+    } else {
+      return xaeWireUnpackVec(val, 0n, al_len(val), null);
+    }
+  } else if (pairp(val)) {
+    return cons(xaeWireUnpackGo(head(val)), xaeWireUnpackGo(tail(val)));
+  } else if (mapp(val)) {
+    return xaeWireUnpackMap(val, mapKeys(val), new Map());
+  } else {
+    return val;
+  }
+}
+
+/** Decodes wire-packed raw-struct wrappers after actor receipt with a zero-allocation fast path when absent. */
+function xaeWireUnpack(val) {
+  if (al_truthy(xaeWireNeedsUnpackLoop([val]))) {
+    return xaeWireUnpackGo(val);
+  } else {
+    return val;
   }
 }
 
@@ -1839,11 +2053,19 @@ function xaeSnapLenv(lenv, depth, acc) {
         return xaeSnapLenv(tail(lenv), depth, acc);
       }
     } else if (al_truthy(xaeIsPureP(v))) {
-      return xaeSnapLenv(tail(lenv), depth, cons(cons(sym_2, [sym("sv"), v]), acc));
+      return xaeSnapLenv(tail(lenv), depth, cons(cons(sym_2, [sym("sv"), xaeWirePack(v)]), acc));
     } else if (al_truthy(functionp(v))) {
       const desc = v();
       if (al_eq(al_at(desc, 0n), sym("xae-builtin"))) {
         return xaeSnapLenv(tail(lenv), depth, cons(cons(sym_2, [sym("sb"), al_at(desc, 1n)]), acc));
+      } else if (al_eq(al_at(desc, 0n), sym("xae-raw-ctor"))) {
+        return xaeSnapLenv(tail(lenv), depth, cons(
+          cons(
+            sym_2,
+            [sym("sraw"), al_at(desc, 1n), al_at(desc, 2n), al_at(desc, 3n), al_at(desc, 4n), al_at(desc, 6n)]
+          ),
+          acc
+        ));
       } else if ((al_eq(al_at(desc, 0n), sym("xae-clo")) && (depth > 0n))) {
         const sub = xaeSnapLenv(al_at(desc, 3n), al_wrap((depth - 1n)), null);
         return xaeSnapLenv(tail(lenv), depth, cons(cons(sym_2, xaeSnapClo(desc, sub)), acc));
@@ -1862,6 +2084,8 @@ function xaeSnapFn(fn) {
   const desc = fn();
   if (al_eq(al_at(desc, 0n), sym("xae-builtin"))) {
     return [sym("sb"), al_at(desc, 1n)];
+  } else if (al_eq(al_at(desc, 0n), sym("xae-raw-ctor"))) {
+    return [sym("sraw"), al_at(desc, 1n), al_at(desc, 2n), al_at(desc, 3n), al_at(desc, 4n), al_at(desc, 6n)];
   } else {
     return xaeSnapClo(desc, xaeSnapLenv(al_at(desc, 3n), 4n, null));
   }
@@ -1885,12 +2109,14 @@ function xaeSnapGenvLoop(m, ks, acc) {
         } else {
           return xaeSnapGenvLoop(m, tail(ks), mapPut(acc, sym_2, [sym("sb"), al_at(desc, 1n)]));
         }
+      } else if (al_eq(al_at(desc, 0n), sym("xae-raw-ctor"))) {
+        return xaeSnapGenvLoop(m, tail(ks), mapPut(acc, sym_2, [sym("sraw"), al_at(desc, 1n), al_at(desc, 2n), al_at(desc, 3n), al_at(desc, 4n), al_at(desc, 6n)]));
       } else {
         const sub = xaeSnapLenv(al_at(desc, 3n), 4n, null);
         return xaeSnapGenvLoop(m, tail(ks), mapPut(acc, sym_2, xaeSnapClo(desc, sub)));
       }
     } else if (al_truthy(xaeIsPureP(v))) {
-      return xaeSnapGenvLoop(m, tail(ks), mapPut(acc, sym_2, [sym("sv"), v]));
+      return xaeSnapGenvLoop(m, tail(ks), mapPut(acc, sym_2, [sym("sv"), xaeWirePack(v)]));
     } else {
       return xaeSnapGenvLoop(m, tail(ks), acc);
     }
@@ -1928,11 +2154,13 @@ function xaeRestoreLenv(entries, genv, acc) {
 function xaeRestoreVal(sval, genv) {
   const tag = al_at(sval, 0n);
   if (al_eq(tag, sym("sv"))) {
-    return al_at(sval, 1n);
+    return xaeWireUnpack(al_at(sval, 1n));
   } else if (al_eq(tag, sym("sfut"))) {
     return xaeMakeFuture(xaeRestoreVal(al_at(sval, 1n), genv));
   } else if (al_eq(tag, sym("sb"))) {
     return xaeGenvBindings(genv).get(al_at(sval, 1n));
+  } else if (al_eq(tag, sym("sraw"))) {
+    return xaeMakeRawCtor(al_at(sval, 1n), al_at(sval, 2n), al_at(sval, 3n), al_at(sval, 4n), genv, al_at(sval, 5n));
   } else {
     const rlenv = xaeRestoreLenv(al_at(sval, 3n), genv, null);
     const reqs = al_vec_get_or(sval, 5n, null);
@@ -1965,9 +2193,10 @@ function xaeActorEntry(fnSnap, args, genvSnap, spawnerPid) {
   const smap = al_at(genvSnap, 0n);
   const cgenv = xaeRestoreGenvLoop(smap, mapKeys(smap), cg4);
   const fn = xaeRestoreVal(fnSnap, cgenv);
+  const uargs = xaeWireUnpack(args);
   const res = (() => {
     try {
-      const [v, _ng] = xaeApplyTail(fn, args, cgenv);
+      const [v, _ng] = xaeApplyTail(fn, uargs, cgenv);
       return cons(xaeOkSentinel, v);
     } catch (_rv) {
       return _rv;
@@ -1984,22 +2213,24 @@ function xaeActorEntry(fnSnap, args, genvSnap, spawnerPid) {
 /** Blocking mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox. */
 /** @caps !actors */
 function xaeRecvRawBlocking(genv) {
-  return [recv(), genv];
+  return [xaeWireUnpack(recv()), genv];
 }
 
 /** Timed mailbox receive pulling directly from the host actor TLS[65480] stash and MPSC mailbox. */
 /** @caps !actors */
 function xaeRecvRawTimeout(ms, genv) {
-  return [recvTimeout(ms), genv];
+  const r = recvTimeout(ms);
+  return [((r === null) ? null : cons(head(r), xaeWireUnpack(tail(r)))), genv];
 }
 
 /** Polls the actor mailbox until a monotonic nanosecond deadline (or indefinitely if negative) for recv-match. */
 /** @caps (!io !actors) */
 function xaeRecvMboxUntil(deadline, genv) {
   if ((deadline < 0n)) {
-    return [cons(sym("ok"), recv()), genv];
+    return [cons(sym("ok"), xaeWireUnpack(recv())), genv];
   } else if ((deadline === 0n)) {
-    return [recvTimeout(0n), genv];
+    const r = recvTimeout(0n);
+    return [((r === null) ? null : cons(head(r), xaeWireUnpack(tail(r)))), genv];
   } else {
     const rem = (deadline - sysTimeNs());
     if ((rem <= 0n)) {
@@ -2011,7 +2242,7 @@ function xaeRecvMboxUntil(deadline, genv) {
       if ((hit === null)) {
         return xaeRecvMboxUntil(deadline, genv);
       } else {
-        return [hit, genv];
+        return [cons(head(hit), xaeWireUnpack(tail(hit))), genv];
       }
     }
   }
@@ -2296,7 +2527,7 @@ function xaeCaseMatchList(key, datums) {
   if ((datums === null)) {
     return null;
   } else if (pairp(datums)) {
-    if (al_equal(key, head(datums))) {
+    if (al_truthy(xaeEqual(key, head(datums)))) {
       return true;
     } else {
       return xaeCaseMatchList(key, tail(datums));
@@ -2459,6 +2690,8 @@ function xaeCalleeApplyName(fn) {
   const desc = fn();
   if (al_eq(al_at(desc, 0n), sym("xae-clo"))) {
     return xaeArityDisplayName(al_at(desc, 5n));
+  } else if (al_eq(al_at(desc, 0n), sym("xae-raw-ctor"))) {
+    return xaeArityDisplayName(al_at(desc, 6n));
   } else {
     return "function";
   }
@@ -2843,6 +3076,20 @@ function xaeApplyTailD(fn, argVals, genv, d) {
       } else {
         return xaeDispatchBuiltinD(bname, argVals, genv, d);
       }
+    } else if (al_eq(kind, sym("xae-raw-ctor"))) {
+      const params = al_at(desc, 1n);
+      const tag = al_at(desc, 2n);
+      const rkind = al_at(desc, 3n);
+      const ptypes = al_at(desc, 4n);
+      const cgenv = al_at(desc, 5n);
+      const cname = al_at(desc, 6n);
+      const sameEnv = al_eq(xaeGenvId(cgenv), xaeGenvId(genv));
+      const smap = xaeGenvStructs((al_truthy(sameEnv) ? genv : cgenv));
+      xaeBindParamsFast(params, argVals, null, cname);
+      if ((!(ptypes === null))) {
+        xaeCheckPtypes(ptypes, argVals, smap, cname);
+      }
+      return [xaeMakeRawStruct(rkind, vec(...(cons(tag, argVals)))), genv];
     } else {
       return xaeRaise("Not callable");
     }
@@ -3012,7 +3259,11 @@ function xaeMatchPat(pat, val, lenv, genv) {
         const nf = tail(st);
         if ((!(nf === 0n))) {
           return xaeRaise(("match: wrong arity for variant " + String(pat)));
-        } else if ((vecp(val) && (al_len(val) === 1n) && numberp(al_at(val, 0n)) && (al_at(val, 0n) === vtag))) {
+        } else if ((vecp(val) &&
+          (!al_truthy(xaeRawStructP(val))) &&
+          (al_len(val) === 1n) &&
+          numberp(al_at(val, 0n)) &&
+          (al_at(val, 0n) === vtag))) {
           return cons(true, lenv);
         } else {
           return null;
@@ -3022,7 +3273,7 @@ function xaeMatchPat(pat, val, lenv, genv) {
       }
     }
   } else if ((!pairp(pat))) {
-    if (al_equal(val, pat)) {
+    if (al_truthy(xaeEqual(val, pat))) {
       return cons(true, lenv);
     } else {
       return null;
@@ -3033,13 +3284,13 @@ function xaeMatchPat(pat, val, lenv, genv) {
     if ((!symbolp(hd))) {
       return xaeRaise("match: invalid pattern");
     } else if (al_eq(hd, sym("quote"))) {
-      if ((pairp(pargs) && al_equal(val, head(pargs)))) {
+      if ((pairp(pargs) && al_truthy(xaeEqual(val, head(pargs))))) {
         return cons(true, lenv);
       } else {
         return null;
       }
     } else if (al_eq(hd, sym("__xa_vec_lit"))) {
-      if (al_equal(val, vec(...pargs))) {
+      if (al_truthy(xaeEqual(val, vec(...pargs)))) {
         return cons(true, lenv);
       } else {
         return null;
@@ -3061,8 +3312,13 @@ function xaeMatchPat(pat, val, lenv, genv) {
       }
     } else if (al_eq(hd, sym("vec"))) {
       const k = xaeProperListLenLoop(pargs, 0n);
-      if ((vecp(val) && (al_len(val) === k))) {
-        return xaeMatchVecElems(pargs, val, 0n, k, lenv, genv);
+      if (vecp(val)) {
+        const iv = xaeVecUnwrap(val);
+        if ((al_len(iv) === k)) {
+          return xaeMatchVecElems(pargs, iv, 0n, k, lenv, genv);
+        } else {
+          return null;
+        }
       } else {
         return null;
       }
@@ -3078,8 +3334,21 @@ function xaeMatchPat(pat, val, lenv, genv) {
         const np = xaeProperListLenLoop(pargs, 0n);
         if ((!(np === nf))) {
           return xaeRaise(("match: wrong arity for struct " + String(hd)));
-        } else if ((vecp(val) && (al_len(val) === al_wrap((nf + 1n))) && al_equal(al_at(val, 0n), tag))) {
-          return xaeMatchVecElems(pargs, val, 1n, al_wrap((nf + 1n)), lenv, genv);
+        } else if (vecp(val)) {
+          if (symbolp(tag)) {
+            const iv = xaeVecUnwrap(val);
+            if (((al_len(iv) === al_wrap((nf + 1n))) && al_eq(al_at(iv, 0n), tag))) {
+              return xaeMatchVecElems(pargs, iv, 1n, al_wrap((nf + 1n)), lenv, genv);
+            } else {
+              return null;
+            }
+          } else if (((!al_truthy(xaeRawStructP(val))) &&
+            (al_len(val) === al_wrap((nf + 1n))) &&
+            al_equal(al_at(val, 0n), tag))) {
+            return xaeMatchVecElems(pargs, val, 1n, al_wrap((nf + 1n)), lenv, genv);
+          } else {
+            return null;
+          }
         } else {
           return null;
         }
@@ -3406,10 +3675,19 @@ function xaeKnownTypeSymP(sym_2) {
                                                                 (
                                                                   al_equal(s, "values") ||
                                                                   (
-                                                                    al_equal(s, "struct") ||
+                                                                    al_equal(s, "future") ||
                                                                     (
-                                                                      al_equal(s, "data") ||
-                                                                      (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                      al_equal(s, "tuple") ||
+                                                                      (
+                                                                        al_equal(s, "?") ||
+                                                                        (
+                                                                          al_equal(s, "struct") ||
+                                                                          (
+                                                                            al_equal(s, "data") ||
+                                                                            (al_equal(s, "type") || (al_equal(s, "module") || al_equal(s, "import")))
+                                                                          )
+                                                                        )
+                                                                      )
                                                                     )
                                                                   )
                                                                 )
@@ -3446,7 +3724,7 @@ function xaeKnownTypeSymP(sym_2) {
   }
 }
 
-/** Recognizes built-in atomic type names valid bare in type positions (excluding declaration keywords). */
+/** Recognizes built-in atomic type names valid bare in type positions (excluding declaration keywords and non-atomic ctors). */
 function xaeAtomicTypeSymP(sym_2) {
   if ((!symbolp(sym_2))) {
     return null;
@@ -3504,7 +3782,13 @@ function xaeAtomicTypeSymP(sym_2) {
                                                       al_equal(s, "nil") ||
                                                       (
                                                         al_equal(s, "_") ||
-                                                        (al_equal(s, "list") || (al_equal(s, "pair") || (al_equal(s, "fn") || al_equal(s, "function"))))
+                                                        (
+                                                          al_equal(s, "list") ||
+                                                          (
+                                                            al_equal(s, "pair") ||
+                                                            (al_equal(s, "fn") || (al_equal(s, "function") || al_equal(s, "future")))
+                                                          )
+                                                        )
                                                       )
                                                     )
                                                   )
@@ -3563,6 +3847,105 @@ function xaeSymBangP(x) {
   );
 }
 
+/** Checks whether a surface type expression carries a top-level !-prefixed uniqueness annotation. */
+/** @returns {boolean} */
+function xaeTypeHasTopBangP(texpr) {
+  return al_or(xaeSymBangP(texpr), () => (pairp(texpr) ? xaeSymBangP(head(texpr)) : null));
+}
+
+/** Checks whether a symbol has the syntactic shape of a single !cap/!e/!pure effect atom (length >= 2). */
+/** @returns {boolean} */
+function xaeFnEffSymShapeP(x) {
+  return (
+    symbolp(x)
+      ? (() => {
+        const s = String(x);
+        return (al_bool((al_len(s) >= 2n)) && al_bool((al_at(s, 0n) === 33n)));
+      })()
+      : null
+  );
+}
+
+/** Checks whether a non-empty list is a proper list of !-prefixed effect symbols. */
+/** @returns {boolean} */
+function xaeFnEffListShapeP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && al_truthy(xaeFnEffSymShapeP(head(xs))))) {
+    return xaeFnEffListShapeP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
+/** Checks whether an optional third argument to (fn (A ...) R eff) has valid effect clause syntax. */
+/** @returns {boolean} */
+function xaeFnEffShapeP(eff) {
+  if ((eff === null)) {
+    return true;
+  } else if (al_truthy(xaeFnEffSymShapeP(eff))) {
+    return true;
+  } else if (pairp(eff)) {
+    return xaeFnEffListShapeP(eff);
+  } else {
+    return null;
+  }
+}
+
+/** Raises a Type error when a (fn (A ...) R eff) effect clause fails basic syntactic shape validation. */
+function xaeValidateFnEffShape(eff) {
+  if (al_truthy(xaeFnEffShapeP(eff))) {
+    return true;
+  } else {
+    return xaeRaise(("Type error: invalid fn effect specifier " + xaeFormatSexp(eff)));
+  }
+}
+
+/** Validates every effect symbol inside a (fn (A ...) R (!cap1 !e ...)) effect list against builtin caps and effset. */
+function xaeValidateFnEffList(xs, effset) {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return xaeRaise("Type error: invalid fn effect list");
+  } else {
+    const c = head(xs);
+    if ((!al_truthy(xaeFnEffSymShapeP(c)))) {
+      return xaeRaise(("Type error: invalid fn effect specifier " + xaeFormatSexp(c)));
+    } else {
+      const low = stringDowncase(String(c));
+      const base = al_sub(low, 1n, al_len(low));
+      if ((al_truthy(xaeCapNameValidP(base)) || effset.has(low))) {
+        return xaeValidateFnEffList(tail(xs), effset);
+      } else {
+        return xaeRaise(("Type error: unknown effect " + low));
+      }
+    }
+  }
+}
+
+/** Validates a (fn (A ...) R eff) effect clause: (), !pure, a single !cap/declared !e, or a proper list of !cap/declared !e. */
+function xaeValidateFnEff(eff, effset) {
+  if ((eff === null)) {
+    return true;
+  } else if (symbolp(eff)) {
+    if ((!al_truthy(xaeFnEffSymShapeP(eff)))) {
+      return xaeRaise(("Type error: invalid fn effect specifier " + xaeFormatSexp(eff)));
+    } else {
+      const low = stringDowncase(String(eff));
+      const base = al_sub(low, 1n, al_len(low));
+      if ((al_equal(base, "pure") || al_truthy(xaeCapNameValidP(base)) || effset.has(low))) {
+        return true;
+      } else {
+        return xaeRaise(("Type error: unknown effect " + low));
+      }
+    }
+  } else if (pairp(eff)) {
+    return xaeValidateFnEffList(eff, effset);
+  } else {
+    return xaeRaise(("Type error: invalid fn effect specifier " + xaeFormatSexp(eff)));
+  }
+}
+
 /** Validates a !-prefixed uniqueness type annotation and returns its lowercase base container name. */
 function xaeCheckBangType(typ) {
   const s = (stringp(typ) ? typ : String(typ));
@@ -3595,6 +3978,7 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang) {
       return xaeRaise("Type error: invalid type argument nil");
     }
   } else if (symbolp(texpr)) {
+    const s = stringDowncase(String(texpr));
     if (al_truthy(xaeSymBangP(texpr))) {
       if (al_truthy(allowBang)) {
         xaeCheckBangType(texpr);
@@ -3602,8 +3986,9 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang) {
       } else {
         return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
       }
+    } else if ((al_equal(s, "?") || al_equal(s, "tuple"))) {
+      return xaeRaise(("Type error: invalid type expression " + s));
     } else if ((!al_truthy(allowBang))) {
-      const s = stringDowncase(String(texpr));
       if ((al_equal(s, "values") ||
         al_equal(s, "struct") ||
         al_equal(s, "data") ||
@@ -3643,7 +4028,11 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang) {
         }
       } else if (al_truthy(isb)) {
         return xaeRaise(("Type error: uniqueness annotation !" + s + " cannot be parameterized"));
-      } else if ((al_equal(s, "vec") || al_equal(s, "list") || al_equal(s, "pvec"))) {
+      } else if ((al_equal(s, "vec") ||
+        al_equal(s, "list") ||
+        al_equal(s, "pvec") ||
+        al_equal(s, "?") ||
+        al_equal(s, "future"))) {
         if ((!(n === 1n))) {
           return xaeRaise(("Type error: " + s + " expects 1 type argument"));
         } else {
@@ -3655,9 +4044,9 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang) {
         } else {
           return xaeValidateTypeExprList(args, null);
         }
-      } else if (al_equal(s, "values")) {
+      } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
         if ((n < 1n)) {
-          return xaeRaise("Type error: values expects at least 1 type argument");
+          return xaeRaise(("Type error: " + s + " expects at least 1 type argument"));
         } else {
           return xaeValidateTypeExprList(args, null);
         }
@@ -3668,11 +4057,16 @@ function xaeValidateTypeExprBangsIn(texpr, allowBang) {
           return true;
         }
       } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
-        if (((!(n === 2n)) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
+        if ((((!(n === 2n)) && (!(n === 3n))) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
           return xaeRaise(("Type error: invalid " + s + " type specifier"));
         } else {
           xaeValidateTypeExprList(head(args), null);
-          return xaeValidateTypeExprBangsIn(head(tail(args)), null);
+          xaeValidateTypeExprBangsIn(head(tail(args)), null);
+          if ((n === 3n)) {
+            return xaeValidateFnEffShape(nth(2n, args));
+          } else {
+            return true;
+          }
         }
       } else {
         return xaeValidateTypeExprList(args, null);
@@ -3694,7 +4088,7 @@ function xaeValidateTypeExprBangs(texpr) {
   return xaeValidateTypeExprBangsIn(texpr, true);
 }
 
-/** Recognizes built-in parameterized type constructors (vec, list, map, pair, values, fn, struct). */
+/** Recognizes built-in parameterized type constructors (vec, pvec, list, map, pair, values, fn, function, struct, ?, tuple, future). */
 function xaeBuiltinTypeCtorP(s) {
   return (
     al_equal(s, "vec") ||
@@ -3704,14 +4098,26 @@ function xaeBuiltinTypeCtorP(s) {
         al_equal(s, "list") ||
         (
           al_equal(s, "map") ||
-          (al_equal(s, "pair") || (al_equal(s, "values") || (al_equal(s, "fn") || al_equal(s, "struct"))))
+          (
+            al_equal(s, "pair") ||
+            (
+              al_equal(s, "values") ||
+              (
+                al_equal(s, "fn") ||
+                (
+                  al_equal(s, "function") ||
+                  (al_equal(s, "struct") || (al_equal(s, "?") || (al_equal(s, "tuple") || al_equal(s, "future"))))
+                )
+              )
+            )
+          )
         )
       )
     )
   );
 }
 
-/** Validates and lowercases generic type parameters, rejecting reserved names, slashes, !-prefixes, and duplicates. */
+/** Validates and lowercases generic type parameters for struct/data/type headers, rejecting reserved names, slashes, !-prefixes, and duplicates. */
 function xaeParseTparamsLoop(ps, nstr, seen, acc) {
   if ((ps === null)) {
     return reverse(acc);
@@ -3731,6 +4137,42 @@ function xaeParseTparamsLoop(ps, nstr, seen, acc) {
         return xaeRaise(("Type error: duplicate type parameter " + low + " in " + nstr));
       } else {
         return xaeParseTparamsLoop(tail(ps), nstr, mapPut(seen, low, true), cons(low, acc));
+      }
+    }
+  }
+}
+
+/** Validates generic type parameters and !-prefixed effect parameters in a def/defun header, returning (values tparams eparams). */
+function xaeParseFnTparamsLoop(ps, nstr, seen, tpacc, epacc) {
+  if ((ps === null)) {
+    return [reverse(tpacc), reverse(epacc)];
+  } else {
+    const p = head(ps);
+    if ((!symbolp(p))) {
+      return xaeRaise(("Type error: invalid type parameter " + String(p) + " in " + nstr));
+    } else {
+      const raw = String(p);
+      const low = stringDowncase(raw);
+      if (((al_len(raw) === 0n) || (stringFind(raw, "/", 0n) >= 0n))) {
+        return xaeRaise(("Type error: invalid type parameter " + raw + " in " + nstr));
+      } else if ((al_at(raw, 0n) === 33n)) {
+        const base = ((al_len(low) > 1n) ? al_sub(low, 1n, al_len(low)) : "");
+        if (((al_len(base) === 0n) ||
+          al_equal(base, "pure") ||
+          al_truthy(xaeCapNameValidP(base)) ||
+          al_truthy(xaeTypeFbipBaseP(base)))) {
+          return xaeRaise(("Type error: invalid effect parameter " + raw + " in " + nstr));
+        } else if (seen.has(low)) {
+          return xaeRaise(("Type error: duplicate effect parameter " + low + " in " + nstr));
+        } else {
+          return xaeParseFnTparamsLoop(tail(ps), nstr, mapPut(seen, low, true), tpacc, cons(low, epacc));
+        }
+      } else if (al_truthy(xaeKnownTypeSymP(p))) {
+        return xaeRaise(("Type error: invalid type parameter " + raw + " in " + nstr));
+      } else if (seen.has(low)) {
+        return xaeRaise(("Type error: duplicate type parameter " + low + " in " + nstr));
+      } else {
+        return xaeParseFnTparamsLoop(tail(ps), nstr, mapPut(seen, low, true), cons(low, tpacc), epacc);
       }
     }
   }
@@ -3767,10 +4209,10 @@ function xaeDefHdrName(hdr) {
   }
 }
 
-/** Parses a def/def-/defun/defun-local header (name or (name tp1 ...)) into #(name-sym tparams tpset), rejecting invalid headers. */
+/** Parses a def/def-/defun/defun-local header (name or (name tp1 ... !e ...)) into #(name-sym tparams tpset eparams effset). */
 function xaeParseFnHdr(hdr) {
   if ((symbolp(hdr) && (!(hdr === null)))) {
-    return [hdr, null, new Map()];
+    return [hdr, null, new Map(), null, new Map()];
   } else if (pairp(hdr)) {
     if ((xaeProperListLenLoop(hdr, 0n) < 0n)) {
       return xaeRaise("Type error: malformed generic function header");
@@ -3780,8 +4222,8 @@ function xaeParseFnHdr(hdr) {
       return xaeRaise(("Type error: generic " + stringDowncase(String(head(hdr))) + " expects at least 1 type parameter"));
     } else {
       const nstr = stringDowncase(String(head(hdr)));
-      const tps = xaeParseTparamsLoop(tail(hdr), nstr, new Map(), null);
-      return [head(hdr), tps, xaeTparamSet(tps, new Map())];
+      const [tps, eps] = xaeParseFnTparamsLoop(tail(hdr), nstr, new Map(), null, null);
+      return [head(hdr), tps, xaeTparamSet(tps, new Map()), eps, xaeTparamSet(eps, new Map())];
     }
   } else {
     return xaeRaise("defun requires name, params, and body");
@@ -3896,7 +4338,7 @@ function xaeAliasRefsLoop(texpr, tpset, smap, acc) {
     if (((al_equal(hs, "fn") || al_equal(hs, "function")) &&
       pairp(args) &&
       pairp(tail(args)) &&
-      (tail(tail(args)) === null))) {
+      ((tail(tail(args)) === null) || (tail(tail(tail(args))) === null)))) {
       return xaeAliasRefsLoop(head(tail(args)), tpset, smap, xaeAliasRefsList(head(args), tpset, smap, acc1));
     } else {
       return xaeAliasRefsList(args, tpset, smap, acc1);
@@ -3949,20 +4391,20 @@ function xaeAliasCheckAll(names, done, smap) {
   }
 }
 
-/** Validates every element of a type argument list against declared types, arities, and in-scope type parameters. */
-function xaeValidateTypeList(xs, smap, tpset, intarg) {
+/** Validates every element of a type argument list against declared types, arities, and in-scope type/effect parameters. */
+function xaeValidateTypeList(xs, smap, tpset, effset, intarg) {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
-    xaeValidateTypeExpr(head(xs), smap, tpset, intarg);
-    return xaeValidateTypeList(tail(xs), smap, tpset, intarg);
+    xaeValidateTypeExpr(head(xs), smap, tpset, effset, intarg);
+    return xaeValidateTypeList(tail(xs), smap, tpset, effset, intarg);
   } else {
     return xaeRaise("Type error: malformed type argument list");
   }
 }
 
-/** Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn types, and scoped type params. */
-function xaeValidateTypeExpr(texpr, smap, tpset, intarg) {
+/** Strictly validates a surface type expression: !-uniqueness, builtin/user/alias arities, fn/eff types, and scoped type params. */
+function xaeValidateTypeExpr(texpr, smap, tpset, effset, intarg) {
   if ((texpr === null)) {
     if (al_truthy(intarg)) {
       return xaeRaise("Type error: invalid type argument nil");
@@ -4013,33 +4455,37 @@ function xaeValidateTypeExpr(texpr, smap, tpset, intarg) {
         if ((!(n === 1n))) {
           return xaeRaise("Type error: !vec expects 1 type argument");
         } else {
-          return xaeValidateTypeExpr(head(args), smap, tpset, true);
+          return xaeValidateTypeExpr(head(args), smap, tpset, effset, true);
         }
       } else if ((al_truthy(isb) && al_equal(s, "map"))) {
         if ((!(n === 2n))) {
           return xaeRaise("Type error: !map expects 2 type arguments");
         } else {
-          return xaeValidateTypeList(args, smap, tpset, true);
+          return xaeValidateTypeList(args, smap, tpset, effset, true);
         }
       } else if (al_truthy(isb)) {
         return xaeRaise(("Type error: uniqueness annotation !" + s + " cannot be parameterized"));
-      } else if ((al_equal(s, "vec") || al_equal(s, "list") || al_equal(s, "pvec"))) {
+      } else if ((al_equal(s, "vec") ||
+        al_equal(s, "list") ||
+        al_equal(s, "pvec") ||
+        al_equal(s, "?") ||
+        al_equal(s, "future"))) {
         if ((!(n === 1n))) {
           return xaeRaise(("Type error: " + s + " expects 1 type argument"));
         } else {
-          return xaeValidateTypeExpr(head(args), smap, tpset, true);
+          return xaeValidateTypeExpr(head(args), smap, tpset, effset, true);
         }
       } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
         if ((!(n === 2n))) {
           return xaeRaise(("Type error: " + s + " expects 2 type arguments"));
         } else {
-          return xaeValidateTypeList(args, smap, tpset, true);
+          return xaeValidateTypeList(args, smap, tpset, effset, true);
         }
-      } else if (al_equal(s, "values")) {
+      } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
         if ((n < 1n)) {
-          return xaeRaise("Type error: values expects at least 1 type argument");
+          return xaeRaise(("Type error: " + s + " expects at least 1 type argument"));
         } else {
-          return xaeValidateTypeList(args, smap, tpset, true);
+          return xaeValidateTypeList(args, smap, tpset, effset, true);
         }
       } else if (al_equal(s, "struct")) {
         if (((!(n === 1n)) || (!symbolp(head(args))) || (head(args) === null))) {
@@ -4048,11 +4494,16 @@ function xaeValidateTypeExpr(texpr, smap, tpset, intarg) {
           return true;
         }
       } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
-        if (((!(n === 2n)) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
+        if ((((!(n === 2n)) && (!(n === 3n))) || (xaeProperListLenLoop(head(args), 0n) < 0n))) {
           return xaeRaise(("Type error: invalid " + s + " type specifier"));
         } else {
-          xaeValidateTypeList(head(args), smap, tpset, true);
-          return xaeValidateTypeExpr(head(tail(args)), smap, tpset, true);
+          xaeValidateTypeList(head(args), smap, tpset, effset, true);
+          xaeValidateTypeExpr(head(tail(args)), smap, tpset, effset, true);
+          if ((n === 3n)) {
+            return xaeValidateFnEff(nth(2n, args), effset);
+          } else {
+            return true;
+          }
         }
       } else {
         const ar = xaeLookupTdeclArity(s, smap);
@@ -4060,7 +4511,7 @@ function xaeValidateTypeExpr(texpr, smap, tpset, intarg) {
           if ((!(n === ar))) {
             return xaeRaise(("Type error: type " + s + " expects " + String(ar) + ((ar === 1n) ? " type argument, got " : " type arguments, got ") + String(n)));
           } else {
-            return xaeValidateTypeList(args, smap, tpset, true);
+            return xaeValidateTypeList(args, smap, tpset, effset, true);
           }
         } else if (al_truthy(xaeKnownTypeSymP(hd))) {
           return xaeRaise(("Type error: type " + s + " expects 0 type arguments, got " + String(n)));
@@ -4143,6 +4594,24 @@ function xaeExpandTypeIn(texpr, smap, tpset, submap, visiting, budget) {
           const [eparams, _pszs, psz, b1] = xaeExpandTypeListIn(head(args), smap, tpset, submap, visiting, b0, null, null, 0n);
           const [eret, rsz, b2] = xaeExpandTypeIn(head(tail(args)), smap, tpset, submap, visiting, b1);
           return [[hd, eparams, eret], al_wrap((1n + al_wrap((psz + rsz)))), b2];
+        } else if ((pairp(args) &&
+          pairp(tail(args)) &&
+          pairp(tail(tail(args))) &&
+          (tail(tail(tail(args))) === null))) {
+          const [eparams, _pszs, psz, b1] = xaeExpandTypeListIn(head(args), smap, tpset, submap, visiting, b0, null, null, 0n);
+          const [eret, rsz, b2] = xaeExpandTypeIn(head(tail(args)), smap, tpset, submap, visiting, b1);
+          return [[hd, eparams, eret, nth(2n, args)], al_wrap((2n + al_wrap((psz + rsz)))), b2];
+        } else {
+          return [texpr, 1n, b0];
+        }
+      } else if (al_equal(hs, "?")) {
+        if ((pairp(args) && (tail(args) === null))) {
+          const [et, esz, b1] = xaeExpandTypeIn(head(args), smap, tpset, submap, visiting, b0);
+          if ((pairp(et) && symbolp(head(et)) && al_equal(stringDowncase(String(head(et))), "?"))) {
+            return [et, esz, b1];
+          } else {
+            return [[hd, et], al_wrap((1n + esz)), b1];
+          }
         } else {
           return [texpr, 1n, b0];
         }
@@ -4188,27 +4657,41 @@ function xaeExpandType(texpr, smap, tpset, submap, visiting) {
 }
 
 /** Validates a surface type expression, expands all type aliases, and re-validates the expanded target type. */
-function xaeValidateAndExpandType(texpr, smap, tpset) {
-  xaeValidateTypeExpr(texpr, smap, tpset, null);
+function xaeValidateAndExpandType(texpr, smap, tpset, effset) {
+  xaeValidateTypeExpr(texpr, smap, tpset, effset, null);
   const et = xaeExpandType(texpr, smap, tpset, new Map(), new Map());
-  xaeValidateTypeExpr(et, smap, tpset, null);
+  xaeValidateTypeExpr(et, smap, tpset, effset, null);
   return et;
 }
 
-/** Walks elements of a quasiquoted vector literal to validate typed let annotations inside depth-0 unquote holes. */
-function xaeValidateQqVecTypes(v, i, n, depth, smap, tpset) {
-  if ((i >= n)) {
-    return true;
+/** Validates and expands a lambda/bind type annotation while rejecting top-level ! uniqueness annotations (directly or via alias). */
+function xaeValidateTypeNobang(texpr, smap, tpset, effset) {
+  if (al_truthy(xaeTypeHasTopBangP(texpr))) {
+    return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind");
   } else {
-    xaeValidateQqTypes(al_at(v, i), depth, smap, tpset);
-    return xaeValidateQqVecTypes(v, al_wrap((i + 1n)), n, depth, smap, tpset);
+    const et = xaeValidateAndExpandType(texpr, smap, tpset, effset);
+    if (al_truthy(xaeTypeHasTopBangP(et))) {
+      return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind");
+    } else {
+      return et;
+    }
   }
 }
 
-/** Walks quasiquote templates (lists and vectors) to validate typed let annotations inside depth-0 unquote holes. */
-function xaeValidateQqTypes(form, depth, smap, tpset) {
+/** Walks elements of a quasiquoted vector literal to validate typed annotations inside depth-0 unquote holes. */
+function xaeValidateQqVecTypes(v, i, n, depth, smap, tpset, effset) {
+  if ((i >= n)) {
+    return true;
+  } else {
+    xaeValidateQqTypes(al_at(v, i), depth, smap, tpset, effset);
+    return xaeValidateQqVecTypes(v, al_wrap((i + 1n)), n, depth, smap, tpset, effset);
+  }
+}
+
+/** Walks quasiquote templates (lists and vectors) to validate typed annotations inside depth-0 unquote holes. */
+function xaeValidateQqTypes(form, depth, smap, tpset, effset) {
   if (vecp(form)) {
-    return xaeValidateQqVecTypes(form, 0n, al_len(form), depth, smap, tpset);
+    return xaeValidateQqVecTypes(form, 0n, al_len(form), depth, smap, tpset, effset);
   } else if ((!pairp(form))) {
     return true;
   } else {
@@ -4222,39 +4705,39 @@ function xaeValidateQqTypes(form, depth, smap, tpset) {
       pairp(tl) &&
       (tail(tl) === null))) {
       if ((depth === 0n)) {
-        return xaeValidateExprTypes(head(tl), smap, tpset);
+        return xaeValidateExprTypes(head(tl), smap, tpset, effset);
       } else {
-        return xaeValidateQqTypes(head(tl), al_wrap((depth - 1n)), smap, tpset);
+        return xaeValidateQqTypes(head(tl), al_wrap((depth - 1n)), smap, tpset, effset);
       }
     } else if ((symbolp(hd) &&
       al_equal(stringDowncase(String(hd)), "quasiquote") &&
       pairp(tl) &&
       (tail(tl) === null))) {
-      return xaeValidateQqTypes(head(tl), al_wrap((depth + 1n)), smap, tpset);
+      return xaeValidateQqTypes(head(tl), al_wrap((depth + 1n)), smap, tpset, effset);
     } else {
-      xaeValidateQqTypes(hd, depth, smap, tpset);
-      return xaeValidateQqTypes(tl, depth, smap, tpset);
+      xaeValidateQqTypes(hd, depth, smap, tpset, effset);
+      return xaeValidateQqTypes(tl, depth, smap, tpset, effset);
     }
   }
 }
 
-/** Validates typed let annotations across both test and body expressions of every cond clause. */
-function xaeValidateCondTypes(cls, smap, tpset) {
+/** Validates typed annotations across both test and body expressions of every cond clause. */
+function xaeValidateCondTypes(cls, smap, tpset, effset) {
   if ((!pairp(cls))) {
     return true;
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
-      xaeValidateExprsTypes(cl, smap, tpset);
+      xaeValidateExprsTypes(cl, smap, tpset, effset);
     } else {
-      xaeValidateExprTypes(cl, smap, tpset);
+      xaeValidateExprTypes(cl, smap, tpset, effset);
     }
-    return xaeValidateCondTypes(tail(cls), smap, tpset);
+    return xaeValidateCondTypes(tail(cls), smap, tpset, effset);
   }
 }
 
 /** Validates type annotations and initializer expressions across a let/let* /par-let binding list. */
-function xaeValidateLetBndsTypes(bnds, smap, tpset) {
+function xaeValidateLetBndsTypes(bnds, smap, tpset, effset) {
   if ((!pairp(bnds))) {
     return true;
   } else {
@@ -4262,35 +4745,35 @@ function xaeValidateLetBndsTypes(bnds, smap, tpset) {
     if ((pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))) {
       const lhs = head(b);
       if ((pairp(lhs) && symbolp(head(lhs)) && pairp(tail(lhs)) && (tail(tail(lhs)) === null))) {
-        xaeValidateAndExpandType(head(tail(lhs)), smap, tpset);
+        xaeValidateAndExpandType(head(tail(lhs)), smap, tpset, effset);
       } else {
         true;
       }
-      xaeValidateExprTypes(head(tail(b)), smap, tpset);
+      xaeValidateExprTypes(head(tail(b)), smap, tpset, effset);
     } else {
       true;
     }
-    return xaeValidateLetBndsTypes(tail(bnds), smap, tpset);
+    return xaeValidateLetBndsTypes(tail(bnds), smap, tpset, effset);
   }
 }
 
-/** Validates typed let annotations inside case clause bodies while skipping literal datum keys. */
-function xaeValidateCaseTypes(cls, smap, tpset) {
+/** Validates typed annotations inside case clause bodies while skipping literal datum keys. */
+function xaeValidateCaseTypes(cls, smap, tpset, effset) {
   if ((!pairp(cls))) {
     return true;
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
-      xaeValidateExprsTypes(tail(cl), smap, tpset);
+      xaeValidateExprsTypes(tail(cl), smap, tpset, effset);
     } else {
       true;
     }
-    return xaeValidateCaseTypes(tail(cls), smap, tpset);
+    return xaeValidateCaseTypes(tail(cls), smap, tpset, effset);
   }
 }
 
-/** Validates typed let annotations inside match/recv-match guards, bodies, and :after timeouts while skipping patterns. */
-function xaeValidateMatchTypes(cls, isrecv, smap, tpset) {
+/** Validates typed annotations inside match/recv-match guards, bodies, and :after timeouts while skipping patterns. */
+function xaeValidateMatchTypes(cls, isrecv, smap, tpset, effset) {
   if ((!pairp(cls))) {
     return true;
   } else {
@@ -4303,83 +4786,102 @@ function xaeValidateMatchTypes(cls, isrecv, smap, tpset) {
         symbolp(head(pat)) &&
         al_equal(stringDowncase(String(head(pat))), ":after") &&
         pairp(tail(pat)))) {
-        xaeValidateExprTypes(head(tail(pat)), smap, tpset);
-        xaeValidateExprsTypes(rem, smap, tpset);
+        xaeValidateExprTypes(head(tail(pat)), smap, tpset, effset);
+        xaeValidateExprsTypes(rem, smap, tpset, effset);
       } else if ((pairp(rem) &&
         symbolp(head(rem)) &&
         al_equal(stringDowncase(String(head(rem))), ":when") &&
         pairp(tail(rem)))) {
-        xaeValidateExprsTypes(tail(rem), smap, tpset);
+        xaeValidateExprsTypes(tail(rem), smap, tpset, effset);
       } else {
-        xaeValidateExprsTypes(rem, smap, tpset);
+        xaeValidateExprsTypes(rem, smap, tpset, effset);
       }
     } else {
       true;
     }
-    return xaeValidateMatchTypes(tail(cls), isrecv, smap, tpset);
+    return xaeValidateMatchTypes(tail(cls), isrecv, smap, tpset, effset);
   }
 }
 
-/** Recursively validates typed let annotations across a list of expressions under the active function tpset. */
-function xaeValidateExprsTypes(exprs, smap, tpset) {
+/** Recursively validates typed annotations across a list of expressions under the active function tpset and effset. */
+function xaeValidateExprsTypes(exprs, smap, tpset, effset) {
   if ((!pairp(exprs))) {
     return true;
   } else {
-    xaeValidateExprTypes(head(exprs), smap, tpset);
-    return xaeValidateExprsTypes(tail(exprs), smap, tpset);
+    xaeValidateExprTypes(head(exprs), smap, tpset, effset);
+    return xaeValidateExprsTypes(tail(exprs), smap, tpset, effset);
   }
 }
 
-/** Walks an expression tree to enforce scoped type-parameter and alias validation on all nested typed let forms. */
-function xaeValidateExprTypes(expr, smap, tpset) {
+/** Walks an expression tree to enforce scoped type/effect parameter and alias validation on nested let/lambda/bind forms. */
+function xaeValidateExprTypes(expr, smap, tpset, effset) {
   if ((!pairp(expr))) {
     return true;
   } else {
     const hd = head(expr);
     const args = tail(expr);
     if ((!symbolp(hd))) {
-      return xaeValidateExprsTypes(expr, smap, tpset);
+      return xaeValidateExprsTypes(expr, smap, tpset, effset);
     } else {
       const hn = stringDowncase(String(hd));
       if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return true;
       } else if (al_equal(hn, "quasiquote")) {
         if ((pairp(args) && (tail(args) === null))) {
-          return xaeValidateQqTypes(head(args), 0n, smap, tpset);
+          return xaeValidateQqTypes(head(args), 0n, smap, tpset, effset);
         } else {
           return true;
         }
       } else if ((al_equal(hn, "let") || al_equal(hn, "let*") || al_equal(hn, "par-let"))) {
         if (pairp(args)) {
-          xaeValidateLetBndsTypes(head(args), smap, tpset);
-          return xaeValidateExprsTypes(tail(args), smap, tpset);
+          xaeValidateLetBndsTypes(head(args), smap, tpset, effset);
+          return xaeValidateExprsTypes(tail(args), smap, tpset, effset);
         } else {
           return true;
         }
-      } else if ((al_equal(hn, "lambda") || al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+      } else if (al_equal(hn, "lambda")) {
         if (pairp(args)) {
-          return xaeValidateExprsTypes(tail(args), smap, tpset);
+          const _ps = xaeParseLambdaBindParams(head(args), "lambda", smap, tpset, effset);
+          const after = tail(args);
+          const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
+          if (al_truthy(hasRet)) {
+            if ((pairp(tail(after)) && pairp(tail(tail(after))))) {
+              xaeValidateTypeNobang(head(tail(after)), smap, tpset, effset);
+              return xaeValidateExprsTypes(tail(tail(after)), smap, tpset, effset);
+            } else {
+              return xaeRaise("lambda -> requires return type and body");
+            }
+          } else {
+            return xaeValidateExprsTypes(after, smap, tpset, effset);
+          }
+        } else {
+          return true;
+        }
+      } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+        if (pairp(args)) {
+          xaeParseLambdaBindParams(head(args), hn, smap, tpset, effset);
+          return xaeValidateExprsTypes(tail(args), smap, tpset, effset);
         } else {
           return true;
         }
       } else if (al_equal(hn, "case")) {
         if (pairp(args)) {
-          xaeValidateExprTypes(head(args), smap, tpset);
-          return xaeValidateCaseTypes(tail(args), smap, tpset);
+          xaeValidateExprTypes(head(args), smap, tpset, effset);
+          return xaeValidateCaseTypes(tail(args), smap, tpset, effset);
         } else {
           return true;
         }
       } else if (al_equal(hn, "cond")) {
-        return xaeValidateCondTypes(args, smap, tpset);
+        return xaeValidateCondTypes(args, smap, tpset, effset);
       } else if (al_equal(hn, "match")) {
         if (pairp(args)) {
-          xaeValidateExprTypes(head(args), smap, tpset);
-          return xaeValidateMatchTypes(tail(args), null, smap, tpset);
+          xaeValidateExprTypes(head(args), smap, tpset, effset);
+          return xaeValidateMatchTypes(tail(args), null, smap, tpset, effset);
         } else {
           return true;
         }
       } else if (al_equal(hn, "recv-match")) {
-        return xaeValidateMatchTypes(args, true, smap, tpset);
+        return xaeValidateMatchTypes(args, true, smap, tpset, effset);
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
@@ -4390,13 +4892,13 @@ function xaeValidateExprTypes(expr, smap, tpset) {
         al_equal(hn, "export"))) {
         return true;
       } else {
-        return xaeValidateExprsTypes(args, smap, tpset);
+        return xaeValidateExprsTypes(args, smap, tpset, effset);
       }
     }
   }
 }
 
-/** Validates typed let annotations in top-level expressions (descending into top-level progn) using an empty tpset. */
+/** Validates typed annotations in top-level expressions (descending into top-level progn) using empty tpset and effset. */
 function xaeValidateTopTypes(forms, smap) {
   if ((forms === null)) {
     return true;
@@ -4414,7 +4916,7 @@ function xaeValidateTopTypes(forms, smap) {
       al_equal(stringDowncase(String(head(f))), "type"))) {
       true;
     } else {
-      xaeValidateExprTypes(f, smap, new Map());
+      xaeValidateExprTypes(f, smap, new Map(), new Map());
     }
     return xaeValidateTopTypes(tail(forms), smap);
   }
@@ -4446,7 +4948,7 @@ function xaeTypeExprP(expr, smap, tpset) {
   if (symbolp(expr)) {
     const s = xaeUnbangTypeStr(expr);
     return al_or(
-      xaeKnownTypeSymP(expr),
+      xaeAtomicTypeSymP(expr),
       () => al_or(
         (al_truthy(xaeSymBangP(expr)) ? xaeTypeFbipBaseP(s) : null),
         () => (
@@ -4476,17 +4978,21 @@ function xaeTypeExprP(expr, smap, tpset) {
       return ((n === 2n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if (al_truthy(isBang)) {
       return null;
-    } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
+    } else if ((al_equal(s, "list") ||
+      al_equal(s, "vec") ||
+      al_equal(s, "pvec") ||
+      al_equal(s, "?") ||
+      al_equal(s, "future"))) {
       return ((n === 1n) ? xaeTypeExprP(head(args), smap, tpset) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xaeTypeExprListP(args, smap, tpset) : null);
-    } else if (al_equal(s, "values")) {
-      return xaeTypeExprListP(args, smap, tpset);
+    } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
+      return ((n >= 1n) ? xaeTypeExprListP(args, smap, tpset) : null);
     } else if (al_equal(s, "struct")) {
       return ((n === 1n) ? xaeTypeExprP(head(args), smap, tpset) : null);
     } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
       return (
-        (n === 2n)
+        al_truthy(((n === 2n) ? true : ((n === 3n) ? xaeFnEffShapeP(nth(2n, args)) : null)))
           ? (
             (xaeProperListLenLoop(head(args), 0n) >= 0n)
               ? (
@@ -4648,8 +5154,36 @@ function xaeSplitRetRefinement(rawret, smap, tpset) {
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
     const resTp = al_bool(tpset.has("result"));
+    const resTy = (() => {
+      const ar = xaeLookupTdeclArity("result", smap);
+      return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
+    })();
+    const t0NonAtomic = (
+      symbolp(t0)
+        ? (
+          (!(t0 === null))
+            ? (() => {
+              const ts = stringDowncase(String(t0));
+              return (
+                al_equal(ts, "values") ||
+                (
+                  al_equal(ts, "fn") ||
+                  (
+                    al_equal(ts, "function") ||
+                    (al_equal(ts, "struct") || (al_equal(ts, "?") || al_equal(ts, "tuple")))
+                  )
+                )
+              );
+            })()
+            : null
+        )
+        : null
+    );
     const hasRes = ((!al_truthy(resTp)) ? xaeRetMentionsResultP(p0) : null);
-    if (((!al_truthy(resTp)) && al_eq(p0, sym("result")))) {
+    if (((!al_truthy(resTp)) &&
+      (!al_truthy(resTy)) &&
+      (!al_truthy(t0NonAtomic)) &&
+      al_eq(p0, sym("result")))) {
       return cons(t0, p0);
     } else if ((!pairp(p0))) {
       return cons(rawret, null);
@@ -4658,7 +5192,9 @@ function xaeSplitRetRefinement(rawret, smap, tpset) {
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "function") ||
-        al_equal(ts, "struct"))) {
+        al_equal(ts, "struct") ||
+        al_equal(ts, "?") ||
+        al_equal(ts, "tuple"))) {
         return cons(rawret, null);
       } else if ((al_equal(ts, "list") ||
         al_equal(ts, "vec") ||
@@ -4666,7 +5202,8 @@ function xaeSplitRetRefinement(rawret, smap, tpset) {
         al_equal(ts, "!vec") ||
         al_equal(ts, "map") ||
         al_equal(ts, "!map") ||
-        al_equal(ts, "pair"))) {
+        al_equal(ts, "pair") ||
+        al_equal(ts, "future"))) {
         if ((al_truthy(hasRes) || al_truthy(xaeRetPredHeadP(p0)))) {
           return cons(t0, p0);
         } else {
@@ -4722,8 +5259,8 @@ function xaeCapNameValidP(low) {
   );
 }
 
-/** Validates a single !cap annotation, explicitly rejecting the removed !pure annotation. */
-function xaeCheckOneCap(sym_2) {
+/** Validates a single !cap or declared !e annotation on a def header, rejecting the removed !pure annotation. */
+function xaeCheckOneCap(sym_2, effset) {
   if ((!symbolp(sym_2))) {
     return xaeRaise(("Unknown capability annotation: " + xaeFormatSexp(sym_2)));
   } else {
@@ -4731,11 +5268,14 @@ function xaeCheckOneCap(sym_2) {
     if (((al_len(raw) < 2n) || (!(al_at(raw, 0n) === 33n)))) {
       return xaeRaise(("Unknown capability annotation: " + raw));
     } else {
-      const low = stringDowncase(al_sub(raw, 1n, al_len(raw)));
+      const lowFull = stringDowncase(raw);
+      const low = al_sub(lowFull, 1n, al_len(lowFull));
       if (al_equal(low, "pure")) {
         return xaeRaise("Capability error: functions are pure by default; !pure is removed");
       } else if (al_truthy(xaeCapNameValidP(low))) {
         return low;
+      } else if (effset.has(lowFull)) {
+        return lowFull;
       } else {
         return xaeRaise(("Unknown capability annotation: " + raw));
       }
@@ -4743,36 +5283,36 @@ function xaeCheckOneCap(sym_2) {
   }
 }
 
-/** Validates every capability symbol inside a parenthesized (!cap1 !cap2 ...) capability list. */
-function xaeCheckCapListLoop(xs) {
+/** Validates every capability or declared effect-variable symbol inside a parenthesized (!cap1 !e ...) clause. */
+function xaeCheckCapListLoop(xs, effset) {
   if ((xs === null)) {
     return true;
   } else if ((!pairp(xs))) {
     return xaeRaise("Unknown capability annotation: invalid capability list");
   } else {
-    xaeCheckOneCap(head(xs));
-    return xaeCheckCapListLoop(tail(xs));
+    xaeCheckOneCap(head(xs), effset);
+    return xaeCheckCapListLoop(tail(xs), effset);
   }
 }
 
-/** Validates either a single capability symbol or a list of capability symbols on a function definition. */
-function xaeCheckCapSpec(c0) {
+/** Validates either a single capability/effect-var symbol or a list of them on a function definition. */
+function xaeCheckCapSpec(c0, effset) {
   if (symbolp(c0)) {
-    xaeCheckOneCap(c0);
+    xaeCheckOneCap(c0, effset);
     return true;
   } else if (pairp(c0)) {
-    return xaeCheckCapListLoop(c0);
+    return xaeCheckCapListLoop(c0, effset);
   } else {
     return xaeRaise("Unknown capability annotation: invalid capability spec");
   }
 }
 
-/** Consumes and validates an optional capability specification immediately before a function's contracts/body. */
-function xaeSplitDefunCap(rest) {
+/** Consumes and validates an optional capability/effect-var specification immediately before a function's contracts/body. */
+function xaeSplitDefunCap(rest, effset) {
   if ((pairp(rest) && pairp(tail(rest)))) {
     const c0 = head(rest);
     if ((al_truthy(xaeSymBangP(c0)) || (pairp(c0) && al_truthy(xaeSymBangP(head(c0)))))) {
-      xaeCheckCapSpec(c0);
+      xaeCheckCapSpec(c0, effset);
       return tail(rest);
     } else {
       return rest;
@@ -4820,7 +5360,7 @@ function xaeStripParamTypesLoop(xs, who, smap, tpset, acc) {
     if (symbolp(p)) {
       return xaeStripParamTypesLoop(tail(xs), who, smap, tpset, cons(p, acc));
     } else if ((pairp(p) && symbolp(head(p)) && pairp(tail(p)) && (tail(tail(p)) === null))) {
-      xaeValidateAndExpandType(head(tail(p)), smap, tpset);
+      xaeValidateAndExpandType(head(tail(p)), smap, tpset, new Map());
       return xaeStripParamTypesLoop(tail(xs), who, smap, tpset, cons(head(p), acc));
     } else {
       return xaeRaise((who + " expects symbol or (name type), got " + xaeFormatSexp(p)));
@@ -4836,24 +5376,24 @@ function xaeStripParamTypes(xs, who, smap, tpset) {
   return xaeStripParamTypesLoop(xs, who, smap, tpset, null);
 }
 
-/** Parses def/lambda parameters of shape x, (x T), or refined (x T pred), validating types and collecting inline requires. */
-function xaeParseParamsWithReqsLoop(xs, who, smap, tpset, pacc, racc) {
+/** Parses def parameters of shape x, (x T), or refined (x T pred), validating types/effects and collecting inline requires. */
+function xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, pacc, racc) {
   if ((xs === null)) {
     return cons(reverse(pacc), reverse(racc));
   } else if (pairp(xs)) {
     const p = head(xs);
     if (symbolp(p)) {
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, cons(p, pacc), racc);
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(p, pacc), racc);
     } else if ((pairp(p) && symbolp(head(p)) && pairp(tail(p)) && (tail(tail(p)) === null))) {
-      xaeValidateAndExpandType(head(tail(p)), smap, tpset);
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, cons(head(p), pacc), racc);
+      xaeValidateAndExpandType(head(tail(p)), smap, tpset, effset);
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), racc);
     } else if ((pairp(p) &&
       symbolp(head(p)) &&
       pairp(tail(p)) &&
       pairp(tail(tail(p))) &&
       (tail(tail(tail(p))) === null))) {
-      xaeValidateAndExpandType(head(tail(p)), smap, tpset);
-      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, cons(head(p), pacc), cons(nth(2n, p), racc));
+      xaeValidateAndExpandType(head(tail(p)), smap, tpset, effset);
+      return xaeParseParamsWithReqsLoop(tail(xs), who, smap, tpset, effset, cons(head(p), pacc), cons(nth(2n, p), racc));
     } else {
       return xaeRaise((who + " expects symbol, (name type), or (name type pred), got " + xaeFormatSexp(p)));
     }
@@ -4862,29 +5402,56 @@ function xaeParseParamsWithReqsLoop(xs, who, smap, tpset, pacc, racc) {
   }
 }
 
-/** Rejects typed parameter forms in lambda/mv-let/bind for parity with the AOT compiler. */
-function xaeRejectTypedBinders(ps) {
-  if (pairp(ps)) {
-    if (pairp(head(ps))) {
-      return xaeRaise("Malformed lambda form: typed parameters are not supported in lambda/bind");
+/** Parses lambda/bind/mv-let binders (bare non-nil symbol or (var Type)), rejecting duplicates, malformed entries, and ! unique types. */
+function xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, seen, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else if (pairp(xs)) {
+    const p = head(xs);
+    if ((symbolp(p) && (!(p === null)))) {
+      const key = stringDowncase(String(p));
+      if (seen.has(key)) {
+        return xaeRaise(("Duplicate " + (al_equal(who, "lambda") ? "parameter " : "variable ") + String(p) + " in " + who));
+      } else {
+        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(p, acc));
+      }
+    } else if ((pairp(p) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      pairp(tail(p)) &&
+      (tail(tail(p)) === null))) {
+      const nm = head(p);
+      const key = stringDowncase(String(nm));
+      if (seen.has(key)) {
+        return xaeRaise(("Duplicate " + (al_equal(who, "lambda") ? "parameter " : "variable ") + String(nm) + " in " + who));
+      } else {
+        xaeValidateTypeNobang(head(tail(p)), smap, tpset, effset);
+        return xaeParseLambdaBindParamsLoop(tail(xs), who, smap, tpset, effset, mapPut(seen, key, true), cons(nm, acc));
+      }
     } else {
-      return xaeRejectTypedBinders(tail(ps));
+      return xaeRaise((who + " expects symbol or (name type), got " + xaeFormatSexp(p)));
     }
   } else {
-    return true;
+    return xaeRaise((who + " expects proper list"));
   }
 }
 
+/** Extracts validated bare binder symbol names from a lambda, bind, or mv-let parameter list. */
+function xaeParseLambdaBindParams(xs, who, smap, tpset, effset) {
+  return xaeParseLambdaBindParamsLoop(xs, who, smap, tpset, effset, new Map(), null);
+}
+
 /** Extracts parameter names and any inline refinement predicates from a function parameter list. */
-function xaeParseParamsWithReqs(xs, who, smap, tpset) {
-  return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, null, null);
+function xaeParseParamsWithReqs(xs, who, smap, tpset, effset) {
+  return xaeParseParamsWithReqsLoop(xs, who, smap, tpset, effset, null, null);
 }
 
 /**
  * Runtime type descriptors (mirror of the compiler's normalised types):
  *   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
  *   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
- *   "u8-vec" "vec" "map" "pid" "pair" "list" "fn"
+ *   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+ *   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
  *   (name-sym . dtype-key-sym)  struct / data type reference
  * Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
  */
@@ -4920,12 +5487,39 @@ function xaeNormSymType(s) {
     al_equal(s, "map") ||
     al_equal(s, "pid") ||
     al_equal(s, "pair") ||
-    al_equal(s, "list"))) {
+    al_equal(s, "list") ||
+    al_equal(s, "future"))) {
     return s;
   } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
     return "fn";
   } else {
     return xaeStructPt(s);
+  }
+}
+
+/** Checks whether a runtime descriptor value is a string starting with the given prefix. */
+/** @param {string} pfx @returns {boolean} */
+function xaeStrPfxP(s, pfx) {
+  return (
+    stringp(s) &&
+    (al_bool((al_len(s) >= al_len(pfx))) && al_equal(al_sub(s, 0n, al_len(pfx)), pfx))
+  );
+}
+
+/** Normalizes the inner runtime descriptor of an optional (? T) type, collapsing nested optionals and preserving nil-compatible types. */
+function xaeNormOptType(inner) {
+  if ((al_equal(inner, 0n) || al_equal(inner, "bool") || al_equal(inner, "list"))) {
+    return inner;
+  } else if (al_equal(inner, 1n)) {
+    return "opt:i64";
+  } else if (al_truthy(xaeStrPfxP(inner, "opt:"))) {
+    return inner;
+  } else if (stringp(inner)) {
+    return ("opt:" + inner);
+  } else if (pairp(inner)) {
+    return ("opt:struct:" + String(head(inner)));
+  } else {
+    return 0n;
   }
 }
 
@@ -4949,12 +5543,22 @@ function xaeNormType(typ0, tpset, smap) {
       al_equal(hs, "pvec") ||
       al_equal(hs, "list") ||
       al_equal(hs, "map") ||
-      al_equal(hs, "pair"))) {
+      al_equal(hs, "pair") ||
+      al_equal(hs, "future"))) {
       return hs;
     } else if ((al_equal(hs, "fn") || al_equal(hs, "function"))) {
       return "fn";
     } else if (al_equal(hs, "values")) {
       return 0n;
+    } else if (al_equal(hs, "tuple")) {
+      const n = xaeProperListLenLoop(tail(typ), 0n);
+      if ((n >= 1n)) {
+        return ("tup:" + String(n));
+      } else {
+        return 0n;
+      }
+    } else if (al_equal(hs, "?")) {
+      return xaeNormOptType((pairp(tail(typ)) ? xaeNormType(head(tail(typ)), tpset, smap) : 0n));
     } else if ((al_equal(hs, "struct") && pairp(tail(typ)) && symbolp(head(tail(typ))))) {
       return xaeStructPt(stringDowncase(String(head(tail(typ)))));
     } else {
@@ -4990,12 +5594,91 @@ function xaeRetMarker(typ0, tpset, smap) {
   }
 }
 
-/** Checks whether an integer fits in signed 64-bit two's-complement raw i64 range. */
-function xaeFix64p(v) {
-  return (numberp(v) && (al_bool((v >= -9223372036854775808n)) && al_bool((v <= 9223372036854775807n))));
+/** Normalizes a list of surface return types into runtime descriptors for multi-value lambda return slot checks. */
+function xaeNormTypesList(ts, tpset, smap, acc) {
+  if ((ts === null)) {
+    return reverse(acc);
+  } else {
+    return xaeNormTypesList(tail(ts), tpset, smap, cons(xaeNormType(head(ts), tpset, smap), acc));
+  }
 }
 
-/** Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, and fixnum/raw-i64 checks. */
+/** Produces the return-type check marker for a lambda -> annotation, encoding multi-slot (values T1 ... TN) for per-slot runtime checks. */
+function xaeLamRetMarker(typ0, tpset, smap) {
+  const typ = xaeExpandType(typ0, smap, tpset, new Map(), new Map());
+  if (al_truthy(xaeValuesTypeP(typ))) {
+    const slots = tail(typ);
+    if ((!pairp(slots))) {
+      return null;
+    } else if ((tail(slots) === null)) {
+      return xaeNormType(head(slots), tpset, smap);
+    } else {
+      return cons(sym("mv"), xaeNormTypesList(slots, tpset, smap, null));
+    }
+  } else {
+    const nt = xaeNormType(typ, tpset, smap);
+    if (al_equal(nt, 0n)) {
+      return "any";
+    } else {
+      return nt;
+    }
+  }
+}
+
+/** Checks whether an integer fits in signed 64-bit two's-complement raw i64 range. */
+function xaeFix64p(v) {
+  return (
+    numberp(v) &&
+    (
+      al_bool((!f64p(v))) &&
+      (al_bool((v >= -9223372036854775808n)) && al_bool((v <= 9223372036854775807n)))
+    )
+  );
+}
+
+/** Parses an unsigned decimal integer suffix starting at index i in s, returning -1 on non-digits. */
+/** @param {string} s @param {bigint} i @param {bigint} n @param {bigint} acc @returns {bigint} */
+function xaeParseUintLoop(s, i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaeParseUintLoop(s, al_wrap((i + 1n)), n, al_wrap((al_wrap((acc * 10n)) + al_wrap((c - 48n)))));
+    } else {
+      return -1n;
+    }
+  }
+}
+
+/** Returns the raw-struct kind ('raw-i64 or 'raw-f64) for a struct tag symbol in smap, or nil for boxed structs and other values. */
+function xaeRawStructKind(tag, smap) {
+  if (symbolp(tag)) {
+    return smap.get(stringToSymbol(("__raw_tag:" + String(tag))));
+  } else {
+    return null;
+  }
+}
+
+/** Checks whether every field slot [i..nf] of a raw-i64 or raw-f64 struct vector satisfies its unboxed field representation. */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} nf @param {string} rkind @returns {boolean} */
+function xaeRawStructFieldsOkP(v, i, nf, rkind) {
+  if ((i > nf)) {
+    return true;
+  } else if (al_eq(rkind, sym("raw-i64"))) {
+    return (
+      al_truthy(xaeFix64p(al_at(v, i)))
+        ? xaeRawStructFieldsOkP(v, al_wrap((i + 1n)), nf, rkind)
+        : null
+    );
+  } else if (al_eq(rkind, sym("raw-f64"))) {
+    return (f64p(al_at(v, i)) ? xaeRawStructFieldsOkP(v, al_wrap((i + 1n)), nf, rkind) : null);
+  } else {
+    return true;
+  }
+}
+
+/** Evaluates a normalized runtime type guard against a value, matching AOT struct, ADT, tuple, future, optional, and i64 checks. */
 function xaeTypeOkP(pt, v, smap) {
   if (al_equal(pt, 0n)) {
     return true;
@@ -5006,10 +5689,33 @@ function xaeTypeOkP(pt, v, smap) {
   } else if (pairp(pt)) {
     const st = smap.get(head(pt));
     if (((!(st === null)) && symbolp(head(st)))) {
-      return (
-        vecp(v) &&
-        (al_bool((al_len(v) === al_wrap((tail(st) + 1n)))) && al_eq(al_at(v, 0n), head(st)))
-      );
+      const rk = xaeRawStructKind(head(st), smap);
+      if ((rk === null)) {
+        return (
+          vecp(v) &&
+          (
+            al_bool((!al_truthy(xaeRawStructP(v)))) &&
+            (al_bool((al_len(v) === al_wrap((tail(st) + 1n)))) && al_eq(al_at(v, 0n), head(st)))
+          )
+        );
+      } else {
+        return (
+          al_truthy(xaeRawStructP(v))
+            ? (
+              al_eq(xaeRawStructRkind(v), rk)
+                ? (() => {
+                  const iv = xaeRawStructInner(v);
+                  return (
+                    (al_len(iv) === al_wrap((tail(st) + 1n)))
+                      ? (al_eq(al_at(iv, 0n), head(st)) ? xaeRawStructFieldsOkP(iv, 1n, tail(st), rk) : null)
+                      : null
+                  );
+                })()
+                : null
+            )
+            : null
+        );
+      }
     } else {
       const dt = smap.get(tail(pt));
       if ((dt === null)) {
@@ -5018,19 +5724,23 @@ function xaeTypeOkP(pt, v, smap) {
         return (
           vecp(v)
             ? (
-              (al_len(v) >= 1n)
-                ? (() => {
-                  const tg = al_at(v, 0n);
-                  return (
-                    numberp(tg)
-                      ? (
-                        al_truthy(xaeFix61p(tg))
-                          ? (al_bool((tg >= head(dt))) && al_bool((tg < al_wrap((head(dt) + tail(dt))))))
+              (!al_truthy(xaeRawStructP(v)))
+                ? (
+                  (al_len(v) >= 1n)
+                    ? (() => {
+                      const tg = al_at(v, 0n);
+                      return (
+                        numberp(tg)
+                          ? (
+                            al_truthy(xaeFix61p(tg))
+                              ? (al_bool((tg >= head(dt))) && al_bool((tg < al_wrap((head(dt) + tail(dt))))))
+                              : null
+                          )
                           : null
-                      )
-                      : null
-                  );
-                })()
+                      );
+                    })()
+                    : null
+                )
                 : null
             )
             : null
@@ -5051,6 +5761,8 @@ function xaeTypeOkP(pt, v, smap) {
     return pairp(v);
   } else if (al_equal(pt, "fn")) {
     return (al_truthy(functionp(v)) ? al_bool((!al_truthy(xaeFuturep(v)))) : null);
+  } else if (al_equal(pt, "future")) {
+    return xaeFuturep(v);
   } else if (al_equal(pt, "vec")) {
     return vecp(v);
   } else if (al_equal(pt, "pvec")) {
@@ -5073,6 +5785,25 @@ function xaeTypeOkP(pt, v, smap) {
     return al_bool((v instanceof Float64Array));
   } else if (al_equal(pt, "i64raw")) {
     return xaeFix64p(v);
+  } else if ((stringp(pt) && (al_len(pt) > 4n) && al_equal(al_sub(pt, 0n, 4n), "tup:"))) {
+    const tn = xaeParseUintLoop(pt, 4n, al_len(pt), 0n);
+    return (
+      al_bool((tn >= 1n)) &&
+      (vecp(v) && (al_bool((!al_truthy(xaeRawStructP(v)))) && al_bool((al_len(v) === tn))))
+    );
+  } else if ((stringp(pt) && (al_len(pt) > 4n) && al_equal(al_sub(pt, 0n, 4n), "opt:"))) {
+    if ((v === null)) {
+      return true;
+    } else {
+      const inS = al_sub(pt, 4n, al_len(pt));
+      if (al_equal(inS, "i64")) {
+        return xaeTypeOkP(1n, v, smap);
+      } else if (((al_len(inS) > 7n) && al_equal(al_sub(inS, 0n, 7n), "struct:"))) {
+        return xaeTypeOkP(xaeStructPt(al_sub(inS, 7n, al_len(inS))), v, smap);
+      } else {
+        return xaeTypeOkP(inS, v, smap);
+      }
+    }
   } else {
     return true;
   }
@@ -5084,14 +5815,14 @@ function xaeCheckPtypes(pts, vals, smap, cname) {
     return true;
   } else if (al_truthy(xaeTypeOkP(head(pts), head(vals), smap))) {
     return xaeCheckPtypes(tail(pts), tail(vals), smap, cname);
-  } else if (al_equal(head(pts), 1n)) {
-    if (numberp(head(vals))) {
+  } else if ((al_equal(head(pts), 1n) || al_equal(head(pts), "opt:i64"))) {
+    if ((numberp(head(vals)) && (!f64p(head(vals))))) {
       return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
     } else {
       return xaeRaise(("Type error: expected i64, got " + xaeTypeName(head(vals))));
     }
   } else if (al_equal(head(pts), "i64raw")) {
-    if (numberp(head(vals))) {
+    if ((numberp(head(vals)) && (!f64p(head(vals))))) {
       return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
     } else {
       return xaeRaise(("Type error: expected i64, got " + xaeTypeName(head(vals))));
@@ -5101,26 +5832,58 @@ function xaeCheckPtypes(pts, vals, smap, cname) {
   }
 }
 
-/** Checks a function's return value against all accumulated tail-chain return-type descriptors. */
+/** Recognizes a multi-value lambda return descriptor (mv pt0 pt1 ...), distinct from (struct-name . __dtype:name) pairs. */
+/** @returns {boolean} */
+function xaeMvPtP(pt) {
+  return (pairp(pt) && (al_eq(head(pt), sym("mv")) && pairp(tail(pt))));
+}
+
+/** Validates each slot of a multi-value lambda return against its declared per-slot type descriptors, padding missing slots with nil. */
+/** @param {bigint} idx */
+function xaeCheckMvSlots(pts, mvals, idx, smap) {
+  if ((pts === null)) {
+    return true;
+  } else {
+    const v = (pairp(mvals) ? head(mvals) : null);
+    const rest = (pairp(mvals) ? tail(mvals) : null);
+    if (al_truthy(xaeTypeOkP(head(pts), v, smap))) {
+      return xaeCheckMvSlots(tail(pts), rest, al_wrap((idx + 1n)), smap);
+    } else {
+      return xaeRaise(("Type error: lambda return slot " + String(idx) + " failed runtime type check"));
+    }
+  }
+}
+
+/** Checks a function's return value against all accumulated tail-chain return-type descriptors, preserving multi-values unless truncated by a single-value marker. */
 function xaeCheckRets(pend, v, smap, cname) {
   if ((pend === null)) {
-    return true;
-  } else if (al_truthy(xaeTypeOkP(head(pend), v, smap))) {
-    return xaeCheckRets(tail(pend), v, smap, cname);
-  } else if (al_equal(head(pend), 1n)) {
-    if (numberp(v)) {
-      return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
-    } else {
-      return xaeRaise(("Type error: expected i64, got " + xaeTypeName(v)));
-    }
-  } else if (al_equal(head(pend), "i64raw")) {
-    if (numberp(v)) {
-      return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
-    } else {
-      return xaeRaise(("Type error: expected i64, got " + xaeTypeName(v)));
-    }
+    return v;
   } else {
-    return xaeRaise("Runtime type error");
+    const pt = head(pend);
+    if (al_truthy(xaeMvPtP(pt))) {
+      const mvals = (al_truthy(xaeMvp(v)) ? tail(v) : [v]);
+      xaeCheckMvSlots(tail(pt), mvals, 0n, smap);
+      return xaeCheckRets(tail(pend), v, smap, cname);
+    } else {
+      const sv = xaeSingle(v);
+      if (al_truthy(xaeTypeOkP(pt, sv, smap))) {
+        return xaeCheckRets(tail(pend), sv, smap, cname);
+      } else if ((al_equal(pt, 1n) || al_equal(pt, "opt:i64"))) {
+        if ((numberp(sv) && (!f64p(sv)))) {
+          return xaeRaise("i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)");
+        } else {
+          return xaeRaise(("Type error: expected i64, got " + xaeTypeName(sv)));
+        }
+      } else if (al_equal(pt, "i64raw")) {
+        if ((numberp(sv) && (!f64p(sv)))) {
+          return xaeRaise("i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)");
+        } else {
+          return xaeRaise(("Type error: expected i64, got " + xaeTypeName(sv)));
+        }
+      } else {
+        return xaeRaise("Runtime type error");
+      }
+    }
   }
 }
 
@@ -5166,8 +5929,8 @@ function xaeEvalSeqRtD(body, lenv, cgenv, rt, cname, d) {
     const pendPair = xaeGenvChk(ng);
     const pend = ((pairp(pendPair) && (head(pendPair) === nd)) ? tail(pendPair) : [rt]);
     const ng1 = (al_eq(ng, g1) ? cgenv : xaeGenvWithChk(ng, cur));
-    xaeCheckRets(pend, xaeSingle(res), xaeGenvStructs(ng1), cname);
-    return [xaeSingle(res), ng1];
+    const res1 = xaeCheckRets(pend, res, xaeGenvStructs(ng1), cname);
+    return [res1, ng1];
   }
 }
 
@@ -5272,6 +6035,14 @@ function xaeFieldPts(rawFields, tpset, smap) {
 function xaeAllI64PtsP(pts) {
   return xaeListAllP(((pt) => {
     return al_equal(pt, 1n);
+  }), pts);
+}
+
+/** Detects unboxed all-f64 structs (1..6 fields, non-generic) matching AOT's xa-raw-f64-struct-p. */
+/** @param {readonly unknown[]} pts @returns {boolean} */
+function xaeAllF64PtsP(pts) {
+  return xaeListAllP(((pt) => {
+    return al_equal(pt, "f64");
   }), pts);
 }
 
@@ -5424,16 +6195,22 @@ function xaeEvalDefstruct(args, genv) {
     const nf = xaeProperListLenLoop(fields, 0n);
     const pts = xaeFieldPts(rawFields, tpset, smap0);
     const rawi64 = ((ntparams === 0n) ? ((nf >= 1n) ? ((nf <= 6n) ? xaeAllI64PtsP(pts) : null) : null) : null);
+    const rawf64 = ((ntparams === 0n) ? ((nf >= 1n) ? ((nf <= 6n) ? xaeAllF64PtsP(pts) : null) : null) : null);
     const cpts = (al_truthy(rawi64) ? xaeRawI64Pts(pts) : pts);
     const tag = stringToSymbol(("__struct_" + nstr));
+    const rawKind = (al_truthy(rawi64) ? sym("raw-i64") : (al_truthy(rawf64) ? sym("raw-f64") : null));
     const mp = xaeSplitModPrefix(nstr);
     const mksym = stringToSymbol((head(mp) + "make-" + tail(mp)));
     const predsym = stringToSymbol((nstr + "-p"));
     const _rm = xaeChkReservedName(mksym);
     const _rp = xaeChkReservedName(predsym);
-    const smap1 = mapPut(mapPut(smap0, sname, cons(tag, nf)), stringToSymbol(("__stype:" + nstr)), true);
+    const smap1 = mapPut(mapPut(mapPut(smap0, sname, cons(tag, nf)), stringToSymbol(("__raw_tag:" + String(tag))), rawKind), stringToSymbol(("__stype:" + nstr)), true);
     const g1 = xaeGenvWithStructs(genv, smap1);
-    const g2 = xaeEnvDefineGlobal(mksym, xaeMakeCloT(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], null, g1, String(mksym), null, null, null, xaeOptPts(cpts), null), g1);
+    const g2 = xaeEnvDefineGlobal(mksym, (
+      (rawKind === null)
+        ? xaeMakeCloT(fields, [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))], null, g1, String(mksym), null, null, null, xaeOptPts(cpts), null)
+        : xaeMakeRawCtor(fields, tag, rawKind, xaeOptPts(cpts), g1, String(mksym))
+    ), g1);
     const g3 = xaeEnvDefineGlobal(predsym, xaeMakeClo([sym("v")], [
       [
         sym("and"),
@@ -5688,7 +6465,7 @@ function xaeEvalType(args, genv) {
     } else {
       const smap1 = mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + aname)), ntparams), stringToSymbol(("__typ_alias:" + aname)), [tparams, rhs]);
       const _cyc = xaeAliasCheckDfs(aname, new Map(), new Map(), smap1);
-      const _val = xaeValidateAndExpandType(rhs, smap1, xaeTparamSet(tparams, new Map()));
+      const _val = xaeValidateAndExpandType(rhs, smap1, xaeTparamSet(tparams, new Map()), new Map());
       return [null, xaeGenvWithStructs(genv, smap1)];
     }
   }
@@ -6425,10 +7202,11 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
       if (((!pairp(args)) || (!pairp(tail(args))) || (!pairp(tail(tail(args)))))) {
         return xaeRaise("mv-let requires vars, producer, and body");
       } else {
-        const vars = (() => {
-          xaeRejectTypedBinders(head(args));
-          return xaeStripParamTypes(head(args), "mv-let", xaeGenvStructs(genv), new Map());
-        })();
+        const smap = xaeGenvStructs(genv);
+        const tsent = xaeLenvFind(sym("__xa_tscope"), lenv);
+        const tpset = ((tsent === null) ? new Map() : head(tail(tsent)));
+        const effset = ((tsent === null) ? new Map() : tail(tail(tsent)));
+        const vars = xaeParseLambdaBindParams(head(args), stringDowncase(String(hd)), smap, tpset, effset);
         const prodE = head(tail(args));
         const body = tail(tail(args));
         const [prod, ng1] = xaeEvalNtRawD(prodE, lenv, genv, d);
@@ -6471,12 +7249,27 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
       if (((!pairp(args)) || (!pairp(tail(args))))) {
         return xaeRaise("lambda requires params and body");
       } else {
-        const _tb = xaeRejectTypedBinders(head(args));
-        const pinfo = xaeParseParamsWithReqs(head(args), "lambda", xaeGenvStructs(genv), new Map());
-        const params = head(pinfo);
-        const preqs = tail(pinfo);
-        const body = tail(args);
-        return [xaeMakeCloCd(params, body, lenv, genv, "<lambda>", preqs, null, null), genv];
+        const smap = xaeGenvStructs(genv);
+        const tsent = xaeLenvFind(sym("__xa_tscope"), lenv);
+        const tpset = ((tsent === null) ? new Map() : head(tail(tsent)));
+        const effset = ((tsent === null) ? new Map() : tail(tail(tsent)));
+        const params = xaeParseLambdaBindParams(head(args), "lambda", smap, tpset, effset);
+        const after = tail(args);
+        const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
+        const rawret = (
+          al_truthy(hasRet)
+            ? (
+              (pairp(tail(after)) && pairp(tail(tail(after))))
+                ? head(tail(after))
+                : xaeRaise("lambda -> requires return type and body")
+            )
+            : null
+        );
+        const _rchk = (al_truthy(hasRet) ? xaeValidateTypeNobang(rawret, smap, tpset, effset) : true);
+        const body = (al_truthy(hasRet) ? tail(tail(after)) : after);
+        const ptypes = xaeOptPts(xaeParamsPtypes(head(args), tpset, smap));
+        const rt = (al_truthy(hasRet) ? xaeLamRetMarker(rawret, tpset, smap) : null);
+        return [xaeMakeCloT(params, body, lenv, genv, "<lambda>", null, null, null, ptypes, rt), genv];
       }
     }
     case sym("let*"):
@@ -6563,12 +7356,9 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
         const fname = al_at(hinfo, 0n);
         const _reserved = xaeChkReservedName(fname);
         const smap = xaeGenvStructs(genv);
-        const tpset = (
-          (al_at(hinfo, 1n) === null)
-            ? al_map_get_or(smap, sym("__all_tparams"), new Map())
-            : al_at(hinfo, 2n)
-        );
-        const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset);
+        const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
+        const effset = al_at(hinfo, 4n);
+        const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
         const params = head(pinfo);
         const preqs = tail(pinfo);
         const after = tail(tail(args));
@@ -6583,21 +7373,26 @@ function xaeEvalSpecialD(hd, args, lenv, genv, d) {
             : null
         );
         const rpair = (al_truthy(hasRet) ? xaeSplitRetRefinement(rawret, smap, tpset) : cons(null, null));
-        const _retchk = (al_truthy(hasRet) ? xaeValidateAndExpandType(head(rpair), smap, tpset) : true);
+        const _retchk = (al_truthy(hasRet) ? xaeValidateAndExpandType(head(rpair), smap, tpset, effset) : true);
         const rpred = tail(rpair);
         const after1 = (al_truthy(hasRet) ? tail(tail(after)) : after);
-        const rem = xaeSplitDefunCap(after1);
+        const rem = xaeSplitDefunCap(after1, effset);
         const cinfo = xaeSplitContractsLoop(rem, null, null, null);
         const reqs = append(preqs, al_at(cinfo, 0n));
         const ens0 = al_at(cinfo, 1n);
         const ens = ((rpred === null) ? ens0 : cons(rpred, ens0));
         const decs = al_at(cinfo, 2n);
         const body = al_at(cinfo, 3n);
-        const _bchk = xaeValidateExprsTypes(body, smap, tpset);
-        const _qchk = xaeValidateExprsTypes(reqs, smap, tpset);
-        const _echk = xaeValidateExprsTypes(ens, smap, tpset);
-        const _dchk = xaeValidateExprsTypes(decs, smap, tpset);
-        const clo = xaeMakeCloT(params, body, lenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null));
+        const _bchk = xaeValidateExprsTypes(body, smap, tpset, effset);
+        const _qchk = xaeValidateExprsTypes(reqs, smap, tpset, effset);
+        const _echk = xaeValidateExprsTypes(ens, smap, tpset, effset);
+        const _dchk = xaeValidateExprsTypes(decs, smap, tpset, effset);
+        const clenv = (
+          ((!(al_len(tpset) === 0n)) || (!(al_len(effset) === 0n)))
+            ? cons(cons(sym("__xa_tscope"), cons(tpset, effset)), lenv)
+            : lenv
+        );
+        const clo = xaeMakeCloT(params, body, clenv, genv, String(fname), reqs, ens, decs, xaeOptPts(xaeParamsPtypes(head(tail(args)), tpset, smap)), (al_truthy(hasRet) ? xaeRetMarker(head(rpair), tpset, smap) : null));
         const ng = xaeEnvDefineGlobal(fname, clo, genv);
         return [fname, ng];
       }
@@ -6763,7 +7558,7 @@ function xaeEvalCaseClausesD(key, cls, lenv, genv, d) {
     } else {
       const chd = head(cl);
       const cbody = tail(cl);
-      const hit = ((al_eq(chd, sym("else")) || al_eq(chd, true)) ? true : (al_truthy(xaeCaseFloatKeyP(chd)) ? xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") : (pairp(chd) ? xaeCaseMatchList(key, xaeCaseCheckDatums(chd)) : ((chd === null) ? null : al_equal(key, chd)))));
+      const hit = ((al_eq(chd, sym("else")) || al_eq(chd, true)) ? true : (al_truthy(xaeCaseFloatKeyP(chd)) ? xaeRaise("Float literal not allowed as a case key (case keys are symbols, integers and strings; compare floats with f64= in an if)") : (pairp(chd) ? xaeCaseMatchList(key, xaeCaseCheckDatums(chd)) : ((chd === null) ? null : xaeEqual(key, chd)))));
       if (al_truthy(hit)) {
         if ((cbody === null)) {
           return [null, genv];
@@ -7356,7 +8151,204 @@ function xaeBFunctionp(args, genv) {
 
 xaeDefB(xaeBEq, "eq", eq, any, any);
 
-xaeDefB(xaeBEqual, "equal", equal, any, any);
+/** Pushes paired elements of two equal-length vectors with incremented depth onto the equality work stack. */
+/** @param {readonly unknown[]} a @param {readonly unknown[]} b @param {bigint} i @param {bigint} nd @param {readonly unknown[]} stk @returns {readonly unknown[]} */
+function xaePushEqVec(a, b, i, nd, stk) {
+  if ((i < 0n)) {
+    return stk;
+  } else {
+    return xaePushEqVec(a, b, al_wrap((i - 1n)), nd, cons(cons(nd, cons(al_at(a, i), al_at(b, i))), stk));
+  }
+}
+
+/** Scans map keys for one structurally equal to k via xae-equal, returning (cons t key) or nil. */
+/** @param {ReadonlyMap<unknown, unknown>} m @param {readonly unknown[]} ks */
+function xaeMapFindEqKey(m, k, ks) {
+  if ((ks === null)) {
+    return null;
+  } else if (al_truthy(xaeEqual(head(ks), k))) {
+    return cons(true, head(ks));
+  } else {
+    return xaeMapFindEqKey(m, k, tail(ks));
+  }
+}
+
+/** Looks up key k in map m with raw-struct-vs-vec structural key parity, returning default on miss. */
+/** @param {ReadonlyMap<unknown, unknown>} m */
+function xaeMapGetEq(m, k, default_) {
+  const hit = al_map_get_or(m, k, xaeUnboundSentinel);
+  if ((!(al_eq(hit, xaeUnboundSentinel)))) {
+    return hit;
+  } else if (al_truthy(xaeRawStructP(k))) {
+    const h2 = al_map_get_or(m, xaeRawStructInner(k), xaeUnboundSentinel);
+    if ((!(al_eq(h2, xaeUnboundSentinel)))) {
+      return h2;
+    } else {
+      return default_;
+    }
+  } else if ((vecp(k) || pairp(k) || mapp(k))) {
+    const found = xaeMapFindEqKey(m, k, mapKeys(m));
+    if (al_truthy(found)) {
+      return m.get(tail(found));
+    } else {
+      return default_;
+    }
+  } else {
+    return default_;
+  }
+}
+
+/** Tests whether map m contains any key structurally equal to k (including raw-struct/vec pairs). */
+/** @param {ReadonlyMap<unknown, unknown>} m @returns {boolean} */
+function xaeMapHasEq(m, k) {
+  return al_bool((!(al_eq(xaeMapGetEq(m, k, xaeUnboundSentinel), xaeUnboundSentinel))));
+}
+
+/** Inserts k -> v into map m while replacing any existing key structurally equal to k. */
+/** @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
+function xaeMapPutEq(m, k, v) {
+  if (m.has(k)) {
+    return mapPut(m, k, v);
+  } else if (al_truthy(xaeRawStructP(k))) {
+    const iv = xaeRawStructInner(k);
+    if (m.has(iv)) {
+      return mapPut(mapDel(m, iv), k, v);
+    } else {
+      return mapPut(m, k, v);
+    }
+  } else if ((vecp(k) || pairp(k) || mapp(k))) {
+    const found = xaeMapFindEqKey(m, k, mapKeys(m));
+    if (al_truthy(found)) {
+      return mapPut(mapDel(m, tail(found)), k, v);
+    } else {
+      return mapPut(m, k, v);
+    }
+  } else {
+    return mapPut(m, k, v);
+  }
+}
+
+/** Removes any key structurally equal to k from map m, matching AOT raw-struct/vec map key hashing. */
+/** @param {ReadonlyMap<unknown, unknown>} m @returns {ReadonlyMap<unknown, unknown>} */
+function xaeMapDelEq(m, k) {
+  if (m.has(k)) {
+    return mapDel(m, k);
+  } else if (al_truthy(xaeRawStructP(k))) {
+    const iv = xaeRawStructInner(k);
+    if (m.has(iv)) {
+      return mapDel(m, iv);
+    } else {
+      return m;
+    }
+  } else if ((vecp(k) || pairp(k) || mapp(k))) {
+    const found = xaeMapFindEqKey(m, k, mapKeys(m));
+    if (al_truthy(found)) {
+      return mapDel(m, tail(found));
+    } else {
+      return m;
+    }
+  } else {
+    return m;
+  }
+}
+
+/** Pushes paired map values with incremented depth onto the equality work stack, returning nil on missing key. */
+/** @param {ReadonlyMap<unknown, unknown>} ma @param {ReadonlyMap<unknown, unknown>} mb @param {readonly unknown[]} ks @param {bigint} nd @param {readonly unknown[]} stk */
+function xaePushEqMap(ma, mb, ks, nd, stk) {
+  if ((ks === null)) {
+    return cons(true, stk);
+  } else {
+    const k = head(ks);
+    const vb = xaeMapGetEq(mb, k, xaeUnboundSentinel);
+    if (al_eq(vb, xaeUnboundSentinel)) {
+      return null;
+    } else {
+      return xaePushEqMap(ma, mb, tail(ks), nd, cons(cons(nd, cons(ma.get(k), vb)), stk));
+    }
+  }
+}
+
+/** Checks pointer identity membership (eq) in a list without triggering structural hashing or equality. */
+/** @param {readonly unknown[]} xs @returns {boolean} */
+function xaeMemq(x, xs) {
+  if ((xs === null)) {
+    return null;
+  } else if (al_eq(x, head(xs))) {
+    return true;
+  } else {
+    return xaeMemq(x, tail(xs));
+  }
+}
+
+/**
+ * Iteratively compares depth-tagged pairs on stk matching AOT rt_equal_bool (512 depth limit, DAG-safe eq self-memo,
+ * IEEE NaN != NaN, and raw-struct vs boxed-vec structural equality).
+ */
+/** @param {readonly unknown[]} stk @param {readonly unknown[]} okSelf @param {bigint} okCnt @returns {boolean} */
+function xaeEqualLoop(stk, okSelf, okCnt) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const ent = head(stk);
+    const rem = tail(stk);
+    const d = head(ent);
+    const p = tail(ent);
+    if ((d < 0n)) {
+      if ((okCnt < 1024n)) {
+        return xaeEqualLoop(rem, cons(p, okSelf), al_wrap((okCnt + 1n)));
+      } else {
+        return xaeEqualLoop(rem, okSelf, okCnt);
+      }
+    } else if ((d > 512n)) {
+      return xaeRaise("Maximum recursion depth exceeded");
+    } else {
+      const a = head(p);
+      const b = tail(p);
+      if ((al_eq(a, b) && ((a === null) || symbolp(a) || stringp(a) || (numberp(a) && (!f64p(a)))))) {
+        return xaeEqualLoop(rem, okSelf, okCnt);
+      } else if ((al_eq(a, b) && al_truthy(xaeMemq(a, okSelf)))) {
+        return xaeEqualLoop(rem, okSelf, okCnt);
+      } else {
+        const aa = (al_truthy(xaeRawStructP(a)) ? xaeRawStructInner(a) : a);
+        const bb = (al_truthy(xaeRawStructP(b)) ? xaeRawStructInner(b) : b);
+        const rem2 = (al_eq(a, b) ? cons(cons(-1n, a), rem) : rem);
+        if ((pairp(aa) && pairp(bb))) {
+          const nd = al_wrap((d + 1n));
+          return xaeEqualLoop(cons(cons(nd, cons(head(aa), head(bb))), cons(cons(nd, cons(tail(aa), tail(bb))), rem2)), okSelf, okCnt);
+        } else if ((vecp(aa) && vecp(bb))) {
+          if ((al_len(aa) === al_len(bb))) {
+            return xaeEqualLoop(xaePushEqVec(aa, bb, al_wrap((al_len(aa) - 1n)), al_wrap((d + 1n)), rem2), okSelf, okCnt);
+          } else {
+            return null;
+          }
+        } else if ((mapp(aa) && mapp(bb))) {
+          if ((al_len(aa) === al_len(bb))) {
+            const pushed = xaePushEqMap(aa, bb, mapKeys(aa), al_wrap((d + 1n)), rem2);
+            if (al_truthy(pushed)) {
+              return xaeEqualLoop(tail(pushed), okSelf, okCnt);
+            } else {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        } else if (al_equal(aa, bb)) {
+          return xaeEqualLoop(rem, okSelf, okCnt);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** Structural equality matching AOT semantics (512 recursion depth limit, DAG-safe NaN, raw-struct vs boxed-vec parity). */
+/** @returns {boolean} */
+function xaeEqual(a, b) {
+  return xaeEqualLoop([cons(1n, cons(a, b))], null, 0n);
+}
+
+xaeDefB(xaeBEqual, "equal", xaeEqual, any, any);
 
 /** Validates that all non-final arguments to append are proper lists. */
 function xaeAppendCheckPrefix(xs) {
@@ -7447,9 +8439,31 @@ function xaeBElt(args, genv) {
   }
 }
 
-xaeDefB(xaeBAssoc, "assoc", assoc, any, any);
+/** Tail-recursively searches an alist using xae-equal, skipping non-pair entries for AOT parity. */
+function xaeAssocLoop(k, xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((pairp(head(xs)) && al_truthy(xaeEqual(caar(xs), k)))) {
+    return head(xs);
+  } else {
+    return xaeAssocLoop(k, tail(xs));
+  }
+}
 
-xaeDefB(xaeBMember, "member", member, any, any);
+/** Tail-recursively searches a list tail for an element matching k via xae-equal, tolerating non-list tails. */
+function xaeMemberLoop(k, xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_truthy(xaeEqual(head(xs), k))) {
+    return xs;
+  } else {
+    return xaeMemberLoop(k, tail(xs));
+  }
+}
+
+xaeDefB(xaeBAssoc, "assoc", xaeAssocLoop, any, any);
+
+xaeDefB(xaeBMember, "member", xaeMemberLoop, any, any);
 
 /** Validates that a value is an f64 float, raising a descriptive type error otherwise. */
 function xaeExpectF64(v, name) {
@@ -7835,27 +8849,214 @@ function xaeBVec(args, genv) {
   return vec(...args);
 }
 
-xaeDefBRef(xaeBVecRef, "vec-ref", vec, int, len, at);
+/** Returns the visible element count of a plain boxed vec or genuine raw-struct wrapper. */
+/** @param {readonly unknown[]} v @returns {bigint} */
+function xaeVecLenVal(v) {
+  return al_len(xaeVecUnwrap(v));
+}
 
-xaeDefBSet(xaeBVecSet, "vec-set", vec, any, len, put);
+/** Reads slot idx from a plain boxed vec or genuine raw-struct wrapper. */
+/** @param {readonly unknown[]} v @param {bigint} idx */
+function xaeVecRefVal(v, idx) {
+  return al_at(xaeVecUnwrap(v), idx);
+}
 
-xaeDefB(xaeBVecLen, "vec-len", len, vec);
+xaeDefBRef(xaeBVecRef, "vec-ref", vec, int, xaeVecLenVal, xaeVecRefVal);
+
+/** Builtin handler for vec-set matching AOT raw-struct preservation on representable field writes and widening to boxed vec otherwise. */
+function xaeBVecSet(args, genv) {
+  xaeArity3(args, "vec-set");
+  const v = xaeExpectVec(head(args), "vec-set");
+  const idx = xaeExpectInt(head(tail(args)), "vec-set");
+  const val = nth(2n, args);
+  const isRaw = xaeRawStructP(v);
+  const iv = (al_truthy(isRaw) ? xaeRawStructInner(v) : v);
+  const n = al_len(iv);
+  const ridx = ((idx < 0n) ? (idx + n) : idx);
+  if (((ridx < 0n) || (ridx >= n))) {
+    return xaeRaise("Index out of bounds");
+  } else {
+    const nv = mapPut(iv, ridx, val);
+    if (al_truthy(isRaw)) {
+      const rk = xaeRawStructRkind(v);
+      if (((ridx > 0n) &&
+        ((al_eq(rk, sym("raw-i64")) && al_truthy(xaeFix64p(val))) ||
+          (al_eq(rk, sym("raw-f64")) && f64p(val))))) {
+        return xaeMakeRawStruct(rk, nv);
+      } else {
+        return nv;
+      }
+    } else {
+      return nv;
+    }
+  }
+}
+
+xaeDefB(xaeBVecLen, "vec-len", xaeVecLenVal, vec);
 
 xaeDefB(xaeBVecp, "vecp", vecp, any);
 
 xaeDefB(xaeBMakeMap, "make-map", map);
 
-xaeDefB(xaeBMapGet, "map-get", get, map, any);
+/** Builtin handler for map-get / get supporting raw-struct and boxed-vec key equivalence. */
+function xaeBMapGet(args, genv) {
+  xaeArity2(args, "map-get");
+  return xaeMapGetEq(xaeExpectMap(head(args), "map-get"), head(tail(args)), null);
+}
 
-xaeDefB(xaeBMapPut, "map-put", put, map, any, any);
+xaeDefB(xaeBMapPut, "map-put", xaeMapPutEq, map, any, any);
 
-xaeDefB(xaeBMapDel, "map-del", del, map, any);
+xaeDefB(xaeBMapDel, "map-del", xaeMapDelEq, map, any);
 
-xaeDefB(xaeBMapHas, "map-has", has, map, any);
+xaeDefB(xaeBMapHas, "map-has", xaeMapHasEq, map, any);
 
 xaeDefB(xaeBMapLen, "map-len", len, map);
 
-xaeDefB(xaeBMapKeys, "map-keys", mapKeys, map);
+/** Tests whether a key value contains any nested raw-struct wrapper (DAG-safe via eq-list seen set). */
+/** @param {readonly unknown[]} stk @param {readonly unknown[]} seen @param {bigint} scnt @returns {boolean} */
+function xaeValHasRawLoop(stk, seen, scnt) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const item = head(stk);
+    const rem = tail(stk);
+    if (al_truthy(xaeRawStructP(item))) {
+      return true;
+    } else if ((pairp(item) || vecp(item) || mapp(item))) {
+      if (al_truthy(xaeMemq(item, seen))) {
+        return xaeValHasRawLoop(rem, seen, scnt);
+      } else {
+        const ns = ((scnt < 1024n) ? cons(item, seen) : seen);
+        const nc = ((scnt < 1024n) ? al_wrap((scnt + 1n)) : scnt);
+        if (pairp(item)) {
+          return xaeValHasRawLoop(cons(head(item), cons(tail(item), rem)), ns, nc);
+        } else if (vecp(item)) {
+          return xaeValHasRawLoop(xaePushVecWork(item, al_wrap((al_len(item) - 1n)), rem), ns, nc);
+        } else {
+          return xaeValHasRawLoop(xaePushMapWork(item, mapKeys(item), rem), ns, nc);
+        }
+      }
+    } else {
+      return xaeValHasRawLoop(rem, seen, scnt);
+    }
+  }
+}
+
+/** Recursively unwraps raw-struct wrappers inside a vector for canonical map-keys sorting. */
+/** @param {readonly unknown[]} v @param {bigint} i @param {bigint} n @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeUnwrapRawVec(v, i, n, acc) {
+  if ((i >= n)) {
+    return vec(...reverse(acc));
+  } else {
+    return xaeUnwrapRawVec(v, al_wrap((i + 1n)), n, cons(xaeUnwrapRawDeep(al_at(v, i)), acc));
+  }
+}
+
+/** Recursively unwraps raw-struct wrappers inside a map for canonical map-keys sorting. */
+/** @param {ReadonlyMap<unknown, unknown>} m @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
+function xaeUnwrapRawMap(m, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaeUnwrapRawMap(m, tail(ks), mapPut(acc, xaeUnwrapRawDeep(k), xaeUnwrapRawDeep(m.get(k))));
+  }
+}
+
+/** Recursively unwraps raw-struct wrappers to their inner boxed vectors for canonical sort comparison only. */
+function xaeUnwrapRawDeep(v) {
+  if (al_truthy(xaeRawStructP(v))) {
+    return xaeUnwrapRawDeep(xaeRawStructInner(v));
+  } else if (pairp(v)) {
+    return cons(xaeUnwrapRawDeep(head(v)), xaeUnwrapRawDeep(tail(v)));
+  } else if (vecp(v)) {
+    return xaeUnwrapRawVec(v, 0n, al_len(v), null);
+  } else if (mapp(v)) {
+    return xaeUnwrapRawMap(v, mapKeys(v), new Map());
+  } else {
+    return v;
+  }
+}
+
+/** Decorates each key with (xa-std-deco (xae-unwrap-raw-deep k)) while retaining original key identity. */
+/** @param {readonly unknown[]} ks @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeDecoKeysLoop(ks, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const k = head(ks);
+    return xaeDecoKeysLoop(tail(ks), cons(cons(xaStdDeco(xaeUnwrapRawDeep(k)), k), acc));
+  }
+}
+
+/** Merges two ascending decorated-key runs using xa-std-dcmp on their unwrapped sort decorations. */
+/** @param {readonly unknown[]} a @param {readonly unknown[]} b @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeRawMsMerge(a, b, acc) {
+  if ((a === null)) {
+    return append(reverse(acc), b);
+  } else if ((b === null)) {
+    return append(reverse(acc), a);
+  } else if ((xaStdDcmp(head(head(a)), head(head(b))) <= 0n)) {
+    return xaeRawMsMerge(tail(a), b, cons(head(a), acc));
+  } else {
+    return xaeRawMsMerge(a, tail(b), cons(head(b), acc));
+  }
+}
+
+/** Performs one bottom-up merge pass over decorated-key runs. */
+/** @param {readonly unknown[]} runs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeRawMsPass(runs, acc) {
+  if ((runs === null)) {
+    return reverse(acc);
+  } else if ((tail(runs) === null)) {
+    return reverse(cons(head(runs), acc));
+  } else {
+    return xaeRawMsPass(tail(tail(runs)), cons(xaeRawMsMerge(head(runs), head(tail(runs)), null), acc));
+  }
+}
+
+/** Iterates bottom-up merge passes until one sorted run remains, returning the original keys. */
+/** @param {readonly unknown[]} runs @returns {readonly unknown[]} */
+function xaeRawMsLoop(runs) {
+  if ((tail(runs) === null)) {
+    return xaeRawUndeco(head(runs), null);
+  } else {
+    return xaeRawMsLoop(xaeRawMsPass(runs, null));
+  }
+}
+
+/** Strips sort decorations from a sorted (deco . orig-key) list while preserving original key order. */
+/** @param {readonly unknown[]} xs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeRawUndeco(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaeRawUndeco(tail(xs), cons(tail(head(xs)), acc));
+  }
+}
+
+/** Wraps each decorated entry as a singleton run for bottom-up merge sort. */
+/** @param {readonly unknown[]} xs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeRawSingles(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaeRawSingles(tail(xs), cons([head(xs)], acc));
+  }
+}
+
+/** Returns map keys in canonical AOT order, sorting raw-struct keys by their unwrapped vector representation while preserving key identity. */
+/** @param {ReadonlyMap<unknown, unknown>} m @returns {readonly unknown[]} */
+function xaeMapKeys(m) {
+  const ks = mapKeys(m);
+  if (((ks === null) || (tail(ks) === null) || (!(al_truthy(xaeValHasRawLoop(ks, null, 0n)))))) {
+    return ks;
+  } else {
+    return xaeRawMsLoop(xaeRawSingles(xaeDecoKeysLoop(ks, null), null));
+  }
+}
+
+xaeDefB(xaeBMapKeys, "map-keys", xaeMapKeys, map);
 
 xaeDefB(xaeBMapp, "mapp", mapp, any);
 
@@ -7973,7 +9174,7 @@ function xaeBSpawn(args, genv) {
     xaeCheckPure(aList, "spawn");
     const fnSnap = xaeSnapFn(fn);
     const genvSnap = xaeSnapGenv(genv);
-    return spawn(xaeActorEntry, [fnSnap, aList, genvSnap, self()]);
+    return spawn(xaeActorEntry, [fnSnap, xaeWirePack(aList), genvSnap, self()]);
   }
 }
 
@@ -8013,7 +9214,7 @@ function xaeBSend(args, genv) {
       xaeRaise(("send: remote node " + String(tnid) + " is not connected"));
     }
   }
-  return send(pid, msg);
+  return send(pid, xaeWirePack(msg));
 }
 
 /** Builtin handler for recv pulling from the selective-receive stash or blocking on the actor mailbox. */
@@ -8992,7 +10193,7 @@ function xaeModEnvWithTpset(env, tpset) {
   ];
 }
 
-/** Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types and generics intact. */
+/** Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact. */
 function xaeModRwType(texpr, tpset, env) {
   if ((texpr === null)) {
     return null;
@@ -9004,7 +10205,32 @@ function xaeModRwType(texpr, tpset, env) {
       return xaeModRwSym(texpr, tpset, true, env);
     }
   } else if ((pairp(texpr) && (xaeProperListLenLoop(texpr, 0n) >= 0n))) {
-    return xaeModRwTypeList(texpr, tpset, env, null);
+    const hd = head(texpr);
+    const args = tail(texpr);
+    if ((symbolp(hd) &&
+      (!(hd === null)) &&
+      al_truthy((() => {
+        const hs = stringDowncase(String(hd));
+        return (al_equal(hs, "fn") || al_equal(hs, "function"));
+      })()) &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      ((tail(tail(args)) === null) || (tail(tail(tail(args))) === null)))) {
+      const ps = head(args);
+      const rps = (
+        (pairp(ps) && (xaeProperListLenLoop(ps, 0n) >= 0n))
+          ? xaeModRwTypeList(ps, tpset, env, null)
+          : xaeModRwType(ps, tpset, env)
+      );
+      const rret = xaeModRwType(head(tail(args)), tpset, env);
+      if ((tail(tail(args)) === null)) {
+        return [hd, rps, rret];
+      } else {
+        return [hd, rps, rret, nth(2n, args)];
+      }
+    } else {
+      return xaeModRwTypeList(texpr, tpset, env, null);
+    }
   } else {
     return texpr;
   }
@@ -9365,11 +10591,11 @@ function xaeMflNameInP(v, fv) {
   );
 }
 
-/** Checks whether any variable in a bind/mv-let target list is in the flowing-names set. */
+/** Checks whether any variable in a bind/mv-let target list (bare or typed pair) is in the flowing-names set. */
 function xaeMflNamesInP(vs, fv) {
   if ((pairp(vs) === null)) {
     return null;
-  } else if (al_truthy(xaeMflNameInP(head(vs), fv))) {
+  } else if (al_truthy(xaeMflNameInP((pairp(head(vs)) ? head(head(vs)) : head(vs)), fv))) {
     return true;
   } else {
     return xaeMflNamesInP(tail(vs), fv);
@@ -9624,7 +10850,16 @@ function xaeMflExpr(e, fl, fv, acc) {
         }
       } else if (al_equal(hn, "lambda")) {
         if (pairp(tl)) {
-          return xaeMflList(tail(tl), fl, fv, acc);
+          const after = tail(tl);
+          const body = (
+            (pairp(after) &&
+              symbolp(head(after)) &&
+              al_equal(stringDowncase(String(head(after))), "->") &&
+              pairp(tail(after)))
+              ? tail(tail(after))
+              : after
+          );
+          return xaeMflList(body, fl, fv, acc);
         } else {
           return acc;
         }
@@ -9918,7 +11153,7 @@ function xaeMtpRwTypeList(xs, mlex, env, acc) {
   }
 }
 
-/** Rewrites a type expression inside a macro template, honoring unquote holes and active generic tparams. */
+/** Rewrites a type expression inside a macro template, honoring unquote holes, active generic tparams, and fn effect clauses. */
 function xaeMtpRwType(texpr, mlex, env) {
   if ((texpr === null)) {
     return null;
@@ -9927,7 +11162,28 @@ function xaeMtpRwType(texpr, mlex, env) {
   } else if (symbolp(texpr)) {
     return xaeModRwType(texpr, xaeModEnvTpset(env), env);
   } else if ((pairp(texpr) && al_truthy(xaeProperListP(texpr)))) {
-    return xaeMtpRwTypeList(texpr, mlex, env, null);
+    const hd = head(texpr);
+    const args = tail(texpr);
+    if ((symbolp(hd) &&
+      (!(hd === null)) &&
+      al_truthy((() => {
+        const hs = stringDowncase(String(hd));
+        return (al_equal(hs, "fn") || al_equal(hs, "function"));
+      })()) &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      ((tail(tail(args)) === null) || (tail(tail(tail(args))) === null)))) {
+      const ps = head(args);
+      const rps = (al_truthy(xaeMtpHoleP(ps)) ? xaeMtpHole(ps, mlex, env) : ((pairp(ps) && al_truthy(xaeProperListP(ps))) ? xaeMtpRwTypeList(ps, mlex, env, null) : xaeMtpRwType(ps, mlex, env)));
+      const rret = xaeMtpRwType(head(tail(args)), mlex, env);
+      if ((tail(tail(args)) === null)) {
+        return [hd, rps, rret];
+      } else {
+        return [hd, rps, rret, xaeMtpOpaque(nth(2n, args), mlex, env)];
+      }
+    } else {
+      return xaeMtpRwTypeList(texpr, mlex, env, null);
+    }
   } else {
     return xaeMtpOpaque(texpr, mlex, env);
   }
@@ -9974,12 +11230,12 @@ function xaeMtpHdrOk(hdr) {
   );
 }
 
-/** Collects literal type-parameter names from a template generic def header into a tpset map. */
+/** Collects literal value type-parameter names (skipping ! effect params) from a template generic def header into a tpset map. */
 /** @param {XaeStrSet} acc @returns {XaeStrSet} */
 function xaeMtpHdrTpset(tps, acc) {
   if ((pairp(tps) === null)) {
     return acc;
-  } else if ((symbolp(head(tps)) && (!(head(tps) === null)))) {
+  } else if ((symbolp(head(tps)) && (!(head(tps) === null)) && (!al_truthy(xaeSymBangP(head(tps)))))) {
     return xaeMtpHdrTpset(tail(tps), mapPut(acc, stringDowncase(String(head(tps))), true));
   } else {
     return xaeMtpHdrTpset(tail(tps), acc);
@@ -10020,10 +11276,38 @@ function xaeMtpRwRet(rawret, sc, mlex, env) {
       const t0 = head(rawret);
       const p0 = head(tail(rawret));
       const resTp = al_bool(tpset.has("result"));
+      const resTy = (() => {
+        const ar = xaeModLookupTypeArity("result", typs, aliases, modmap);
+        return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
+      })();
+      const t0NonAtomic = (
+        symbolp(t0)
+          ? (
+            (!(t0 === null))
+              ? (() => {
+                const ts = stringDowncase(String(t0));
+                return (
+                  al_equal(ts, "values") ||
+                  (
+                    al_equal(ts, "fn") ||
+                    (
+                      al_equal(ts, "function") ||
+                      (al_equal(ts, "struct") || (al_equal(ts, "?") || al_equal(ts, "tuple")))
+                    )
+                  )
+                );
+              })()
+              : null
+          )
+          : null
+      );
       const hasRes = ((!al_truthy(resTp)) ? xaeRetMentionsResultP(p0) : null);
       if (al_truthy(xaeMtpHoleP(p0))) {
         return xaeMtpRwType(rawret, mlex, env);
-      } else if (((!al_truthy(resTp)) && al_eq(p0, sym("result")))) {
+      } else if (((!al_truthy(resTp)) &&
+        (!al_truthy(resTy)) &&
+        (!al_truthy(t0NonAtomic)) &&
+        al_eq(p0, sym("result")))) {
         return [xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)];
       } else if ((!pairp(p0))) {
         return xaeMtpRwType(rawret, mlex, env);
@@ -10032,7 +11316,9 @@ function xaeMtpRwRet(rawret, sc, mlex, env) {
         if ((al_equal(ts, "values") ||
           al_equal(ts, "fn") ||
           al_equal(ts, "function") ||
-          al_equal(ts, "struct"))) {
+          al_equal(ts, "struct") ||
+          al_equal(ts, "?") ||
+          al_equal(ts, "tuple"))) {
           return xaeMtpRwType(rawret, mlex, env);
         } else if ((al_equal(ts, "list") ||
           al_equal(ts, "vec") ||
@@ -10040,7 +11326,8 @@ function xaeMtpRwRet(rawret, sc, mlex, env) {
           al_equal(ts, "!vec") ||
           al_equal(ts, "map") ||
           al_equal(ts, "!map") ||
-          al_equal(ts, "pair"))) {
+          al_equal(ts, "pair") ||
+          al_equal(ts, "future"))) {
           if ((al_truthy(hasRes) || al_truthy(xaeRetPredHeadP(p0)))) {
             return [xaeMtpRwType(t0, mlex, env), xaeMtpSub(p0, sc, mlex, env)];
           } else {
@@ -10109,11 +11396,35 @@ function xaeMtpParams(ps, sc, mlex, env) {
   return cons(xaeMtpParamsLoop(ps, psc, mlex, env, null), psc);
 }
 
-/** Scope-aware template rewriter for (lambda params body...), falling back to opaque on non-standard shapes. */
+/** Scope-aware template rewriter for (lambda params [-> RetType] body...), falling back to opaque on non-standard shapes. */
 function xaeMtpLambda(f, sc, mlex, env) {
   if ((pairp(tail(f)) && al_truthy(xaeMtpParamsOk(nth(1n, f))))) {
     const pr = xaeMtpParams(nth(1n, f), sc, mlex, env);
-    return cons(head(f), cons(head(pr), xaeMtpList(tail(tail(f)), tail(pr), mlex, env)));
+    const after = tail(tail(f));
+    const hasret = (
+      pairp(after) &&
+      (
+        symbolp(head(after)) &&
+        (
+          al_equal(stringDowncase(String(head(after))), "->") &&
+          (pairp(tail(after)) && pairp(tail(tail(after))))
+        )
+      )
+    );
+    if (al_truthy(hasret)) {
+      return cons(
+        head(f),
+        cons(
+          head(pr),
+          cons(
+            head(after),
+            cons(xaeMtpRwType(head(tail(after)), mlex, env), xaeMtpList(tail(tail(after)), tail(pr), mlex, env))
+          )
+        )
+      );
+    } else {
+      return cons(head(f), cons(head(pr), xaeMtpList(after, tail(pr), mlex, env)));
+    }
   } else {
     return xaeMtpOpaque(f, mlex, env);
   }
@@ -10665,17 +11976,34 @@ function xaeModRwExpr(expr, lex, env) {
         pairp(args) &&
         pairp(tail(args)) &&
         al_truthy(xaeProperListP(head(args))))) {
-        const nlex = xaeModAddSymsLex(head(args), lex);
+        const pr = xaeModRwParams(head(args), lex, env);
+        const nbnds = head(pr);
+        const nlex = tail(pr);
         return cons(
           hd,
           cons(
-            head(args),
+            nbnds,
             cons(xaeModRwExpr(head(tail(args)), lex, env), xaeModRwExprs(tail(tail(args)), nlex, env))
           )
         );
       } else if ((al_equal(hn, "lambda") && pairp(args) && al_truthy(xaeProperListP(head(args))))) {
         const pr = xaeModRwParams(head(args), lex, env);
-        return cons(hd, cons(head(pr), xaeModRwExprs(tail(args), tail(pr), env)));
+        const nparams = head(pr);
+        const nlex = tail(pr);
+        const after = tail(args);
+        const hasret = (
+          pairp(after) &&
+          (
+            symbolp(head(after)) &&
+            (al_equal(stringDowncase(String(head(after))), "->") && pairp(tail(after)))
+          )
+        );
+        if (al_truthy(hasret)) {
+          const nret = xaeModRwType(head(tail(after)), xaeModEnvTpset(env), env);
+          return cons(hd, cons(nparams, cons(head(after), cons(nret, xaeModRwExprs(tail(tail(after)), nlex, env)))));
+        } else {
+          return cons(hd, cons(nparams, xaeModRwExprs(after, nlex, env)));
+        }
       } else if ((al_equal(hn, "case") && pairp(args) && al_truthy(xaeModAllProperPairsP(tail(args))))) {
         return cons(hd, cons(xaeModRwExpr(head(args), lex, env), xaeModRwCaseCls(tail(args), lex, env, null)));
       } else if ((al_equal(hn, "cond") && al_truthy(xaeModAllProperPairsP(args)))) {
@@ -10799,7 +12127,7 @@ function xaeModTypeExprP(expr, typs, aliases, modmap, tpset) {
   if (symbolp(expr)) {
     const ls = xaeUnbangTypeStr(expr);
     return al_or(
-      xaeKnownTypeSymP(expr),
+      xaeAtomicTypeSymP(expr),
       () => al_or(
         (al_truthy(xaeSymBangP(expr)) ? xaeTypeFbipBaseP(ls) : null),
         () => (
@@ -10829,17 +12157,21 @@ function xaeModTypeExprP(expr, typs, aliases, modmap, tpset) {
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
     } else if (al_truthy(isBang)) {
       return null;
-    } else if ((al_equal(s, "list") || al_equal(s, "vec") || al_equal(s, "pvec"))) {
+    } else if ((al_equal(s, "list") ||
+      al_equal(s, "vec") ||
+      al_equal(s, "pvec") ||
+      al_equal(s, "?") ||
+      al_equal(s, "future"))) {
       return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
     } else if ((al_equal(s, "map") || al_equal(s, "pair"))) {
       return ((n === 2n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
-    } else if (al_equal(s, "values")) {
-      return xaeModTypeExprListP(args, typs, aliases, modmap, tpset);
+    } else if ((al_equal(s, "values") || al_equal(s, "tuple"))) {
+      return ((n >= 1n) ? xaeModTypeExprListP(args, typs, aliases, modmap, tpset) : null);
     } else if (al_equal(s, "struct")) {
       return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
     } else if ((al_equal(s, "fn") || al_equal(s, "function"))) {
       return (
-        (n === 2n)
+        al_truthy(((n === 2n) ? true : ((n === 3n) ? xaeFnEffShapeP(nth(2n, args)) : null)))
           ? (
             (xaeProperListLenLoop(head(args), 0n) >= 0n)
               ? (
@@ -10878,8 +12210,36 @@ function xaeModRwRetSig(rawret, lex, env) {
     const t0 = head(rawret);
     const p0 = head(tail(rawret));
     const resTp = al_bool(tpset.has("result"));
+    const resTy = (() => {
+      const ar = xaeModLookupTypeArity("result", typs, aliases, modmap);
+      return (al_bool((!(ar === null))) && al_bool((ar === 0n)));
+    })();
+    const t0NonAtomic = (
+      symbolp(t0)
+        ? (
+          (!(t0 === null))
+            ? (() => {
+              const ts = stringDowncase(String(t0));
+              return (
+                al_equal(ts, "values") ||
+                (
+                  al_equal(ts, "fn") ||
+                  (
+                    al_equal(ts, "function") ||
+                    (al_equal(ts, "struct") || (al_equal(ts, "?") || al_equal(ts, "tuple")))
+                  )
+                )
+              );
+            })()
+            : null
+        )
+        : null
+    );
     const hasRes = ((!al_truthy(resTp)) ? xaeRetMentionsResultP(p0) : null);
-    if (((!al_truthy(resTp)) && al_eq(p0, sym("result")))) {
+    if (((!al_truthy(resTp)) &&
+      (!al_truthy(resTy)) &&
+      (!al_truthy(t0NonAtomic)) &&
+      al_eq(p0, sym("result")))) {
       return [xaeModRwType(t0, tpset, env), xaeModRwExpr(p0, mapPut(lex, "result", true), env)];
     } else if ((!pairp(p0))) {
       return xaeModRwType(rawret, tpset, env);
@@ -10888,7 +12248,9 @@ function xaeModRwRetSig(rawret, lex, env) {
       if ((al_equal(ts, "values") ||
         al_equal(ts, "fn") ||
         al_equal(ts, "function") ||
-        al_equal(ts, "struct"))) {
+        al_equal(ts, "struct") ||
+        al_equal(ts, "?") ||
+        al_equal(ts, "tuple"))) {
         return xaeModRwType(rawret, tpset, env);
       } else if ((al_equal(ts, "list") ||
         al_equal(ts, "vec") ||
@@ -10896,7 +12258,8 @@ function xaeModRwRetSig(rawret, lex, env) {
         al_equal(ts, "!vec") ||
         al_equal(ts, "map") ||
         al_equal(ts, "!map") ||
-        al_equal(ts, "pair"))) {
+        al_equal(ts, "pair") ||
+        al_equal(ts, "future"))) {
         if ((al_truthy(hasRes) || al_truthy(xaeRetPredHeadP(p0)))) {
           return [xaeModRwType(t0, tpset, env), xaeModRwExpr(p0, mapPut(lex, "result", true), env)];
         } else {
@@ -11004,10 +12367,9 @@ function xaeModRwDefForm(f, env) {
   const hdr = head(tail(f));
   const hinfo = xaeParseFnHdr(hdr);
   const fnm = al_at(hinfo, 0n);
-  const tparams = al_at(hinfo, 1n);
   const tpset = al_at(hinfo, 2n);
   const nfnm = ((curmod === null) ? fnm : stringToSymbol((curmod + "/" + stringDowncase(String(fnm)))));
-  const nhdr = ((tparams === null) ? nfnm : cons(nfnm, tail(hdr)));
+  const nhdr = (pairp(hdr) ? cons(nfnm, tail(hdr)) : nfnm);
   const env1 = xaeModEnvWithTpset(env, tpset);
   const pr = xaeModRwParams(nth(2n, f), new Map(), env1);
   const nparams = head(pr);
@@ -11578,7 +12940,7 @@ function xaePrescanValidateAliases(alNames, smap) {
   } else {
     const arec = xaeLookupAlias(head(alNames), smap);
     if ((!(arec === null))) {
-      xaeValidateAndExpandType(al_at(arec, 1n), smap, xaeTparamSet(al_at(arec, 0n), new Map()));
+      xaeValidateAndExpandType(al_at(arec, 1n), smap, xaeTparamSet(al_at(arec, 0n), new Map()), new Map());
     } else {
       true;
     }
@@ -11821,6 +13183,32 @@ function xaePvShapeParams(ps) {
   }
 }
 
+/** Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types. */
+function xaePvShapeLambdaBindParams(ps) {
+  if ((ps === null)) {
+    return true;
+  } else if ((pairp(ps) === null)) {
+    return xaeRaise("Malformed argument list");
+  } else {
+    const p = head(ps);
+    if ((symbolp(p) && (!(p === null)))) {
+      return xaePvShapeLambdaBindParams(tail(ps));
+    } else if ((pairp(p) &&
+      symbolp(head(p)) &&
+      (!(head(p) === null)) &&
+      pairp(tail(p)) &&
+      (tail(tail(p)) === null))) {
+      if (al_truthy(xaeTypeHasTopBangP(head(tail(p))))) {
+        return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind");
+      } else {
+        return xaePvShapeLambdaBindParams(tail(ps));
+      }
+    } else {
+      return xaeRaise("Malformed argument list");
+    }
+  }
+}
+
 /** Validates case clause shapes, proper datum lists, and rejects duplicate else/t clauses. */
 function xaePvShapeCaseCls(cls, seen) {
   if ((cls === null)) {
@@ -11965,15 +13353,26 @@ function xaePvShapeFormA(hn, args, n) {
     if ((n < 2n)) {
       return xaeRaise("lambda requires params and body");
     } else {
-      const _r = xaeRejectTypedBinders(head(args));
-      return xaePvShapeParams(head(args));
+      const _p = xaePvShapeLambdaBindParams(head(args));
+      const after = tail(args);
+      const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(String(head(after))), "->")));
+      if (al_truthy(hasRet)) {
+        if ((n < 4n)) {
+          return xaeRaise("lambda -> requires return type and body");
+        } else if (al_truthy(xaeTypeHasTopBangP(head(tail(after))))) {
+          return xaeRaise("Type error: uniqueness annotation ! is not supported in lambda/bind");
+        } else {
+          return true;
+        }
+      } else {
+        return true;
+      }
     }
   } else if ((al_equal(hn, "bind") || al_equal(hn, "mv-let"))) {
     if ((n < 3n)) {
       return xaeRaise("mv-let requires vars, producer, and body");
     } else {
-      const _r = xaeRejectTypedBinders(head(args));
-      return xaePvShapeParams(head(args));
+      return xaePvShapeLambdaBindParams(head(args));
     }
   } else {
     return xaePvShapeFormB(hn, args, n);
@@ -12203,9 +13602,25 @@ function xaePvDefForm(args) {
 
 /** Dispatches AST validation for lambda, bind, setq/defvar, top-level defs, struct/data/type, export, and module forms. */
 function xaePvFormB(hn, args, istop) {
-  if ((al_equal(hn, "lambda") || al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+  if (al_equal(hn, "lambda")) {
     if (pairp(args)) {
-      const _a = xaePvSymsOrExprs(head(args), null);
+      const _a = xaePvTypedParams(head(args));
+      const after = tail(args);
+      if ((pairp(after) &&
+        symbolp(head(after)) &&
+        al_equal(stringDowncase(String(head(after))), "->") &&
+        pairp(tail(after)))) {
+        const _r = xaePvDecl(head(tail(after)));
+        return xaePvExprs(tail(tail(after)), null);
+      } else {
+        return xaePvExprs(after, null);
+      }
+    } else {
+      return xaePvExprs(args, null);
+    }
+  } else if ((al_equal(hn, "mv-let") || al_equal(hn, "bind"))) {
+    if (pairp(args)) {
+      const _a = xaePvTypedParams(head(args));
       return xaePvExprs(tail(args), null);
     } else {
       return xaePvExprs(args, null);
@@ -13470,7 +14885,16 @@ function xaeMacUsesCode(stk, mset) {
         const nlex = xaeMacBindPs(head(tl), lex);
         return xaeMacUsesCode(cons(cons(head(tail(tl)), lex), xaeMacPushLex(tail(tail(tl)), nlex, rem)), mset);
       } else if ((al_equal(hn, "lambda") && pairp(tl))) {
-        return xaeMacUsesCode(xaeMacPushLex(tail(tl), xaeMacBindPs(head(tl), lex), rem), mset);
+        const after = tail(tl);
+        const body = (
+          (pairp(after) &&
+            symbolp(head(after)) &&
+            al_equal(stringDowncase(String(head(after))), "->") &&
+            pairp(tail(after)))
+            ? tail(tail(after))
+            : after
+        );
+        return xaeMacUsesCode(xaeMacPushLex(body, xaeMacBindPs(head(tl), lex), rem), mset);
       } else if ((al_equal(hn, "case") && pairp(tl))) {
         return xaeMacUsesCode(cons(cons(head(tl), lex), xaeMacUsesCaseCls(tail(tl), lex, rem)), mset);
       } else if ((al_equal(hn, "match") && pairp(tl))) {
@@ -13834,8 +15258,22 @@ function xaeMacExpExpr(expr, mmap, lex, step, mid, tot, menv) {
         const [nbody, m2, t2] = xaeMacExpList(tail(tail(args)), mmap, xaeMacBindPs(head(args), lex), m1, t1, menv, null);
         return [cons(hd, cons(head(args), cons(np, nbody))), m2, t2];
       } else if ((al_equal(hn, "lambda") && pairp(args))) {
-        const [nbody, m1, t1] = xaeMacExpList(tail(args), mmap, xaeMacBindPs(head(args), lex), mid, tot, menv, null);
-        return [cons(hd, cons(head(args), nbody)), m1, t1];
+        const after = tail(args);
+        const hasret = (
+          pairp(after) &&
+          (
+            symbolp(head(after)) &&
+            (al_equal(stringDowncase(String(head(after))), "->") && pairp(tail(after)))
+          )
+        );
+        const nlex = xaeMacBindPs(head(args), lex);
+        if (al_truthy(hasret)) {
+          const [nbody, m1, t1] = xaeMacExpList(tail(tail(after)), mmap, nlex, mid, tot, menv, null);
+          return [cons(hd, cons(head(args), cons(head(after), cons(head(tail(after)), nbody)))), m1, t1];
+        } else {
+          const [nbody, m1, t1] = xaeMacExpList(after, mmap, nlex, mid, tot, menv, null);
+          return [cons(hd, cons(head(args), nbody)), m1, t1];
+        }
       } else if (al_equal(hn, "cond")) {
         const [ncls, m1, t1] = xaeMacExpCond(args, mmap, lex, mid, tot, menv, null);
         return [cons(hd, ncls), m1, t1];
@@ -13913,6 +15351,41 @@ function xaeMacWrapMtopOnto(own, xs, acc) {
     return acc;
   } else {
     return xaeMacWrapMtopOnto(own, tail(xs), cons([sym("__xa_mod_top"), own, head(xs)], acc));
+  }
+}
+
+/** Checks whether a 2-element return-type form (t0 p0) carries a refinement predicate eligible for macro expansion rather than a compound type constructor. */
+/** @returns {boolean} */
+function xaeMacRetRefinementP(rawret) {
+  if ((pairp(rawret) && (xaeProperListLenLoop(rawret, 0n) === 2n) && pairp(head(tail(rawret))))) {
+    const t0 = head(rawret);
+    const p0 = head(tail(rawret));
+    if ((symbolp(t0) && (!(t0 === null)))) {
+      const ts = stringDowncase(String(t0));
+      if ((al_equal(ts, "values") ||
+        al_equal(ts, "fn") ||
+        al_equal(ts, "function") ||
+        al_equal(ts, "struct") ||
+        al_equal(ts, "?") ||
+        al_equal(ts, "tuple"))) {
+        return null;
+      } else if ((al_equal(ts, "list") ||
+        al_equal(ts, "vec") ||
+        al_equal(ts, "pvec") ||
+        al_equal(ts, "!vec") ||
+        al_equal(ts, "map") ||
+        al_equal(ts, "!map") ||
+        al_equal(ts, "pair") ||
+        al_equal(ts, "future"))) {
+        return al_or(xaeRetMentionsResultP(p0), () => xaeRetPredHeadP(p0));
+      } else {
+        return true;
+      }
+    } else {
+      return true;
+    }
+  } else {
+    return null;
   }
 }
 
@@ -13994,10 +15467,7 @@ function xaeMacExpTopLoop(todo, mmap, mid, tot, menv, acc) {
         const body = (al_truthy(hasCap) ? tail(after1) : after1);
         const [nps, m0, t0] = xaeMacExpParams(ps, mmap, lex, mid, tot, menv, null);
         const [nret, m1, t1] = (
-  (al_truthy(hasRet) &&
-    pairp(head(tail(after))) &&
-    (xaeProperListLenLoop(head(tail(after)), 0n) === 2n) &&
-    pairp(head(tail(head(tail(after))))))
+  (al_truthy(hasRet) && al_truthy(xaeMacRetRefinementP(head(tail(after)))))
     ? (() => {
       const [rp, mr, tr] = xaeMacExpExpr(head(tail(head(tail(after)))), mmap, mapPut(lex, "result", true), 0n, m0, t0, menv);
       return [[head(head(tail(after))), rp], mr, tr];
@@ -14493,7 +15963,7 @@ function xaeBXaJitCall(args, genv) {
     const fn = bm1.get(fnSym);
     if ((al_eq(fn, preVal) ||
       (!al_truthy(functionp(fn))) ||
-      (!(al_eq(al_at(fn(), 0n), sym("xae-clo")))))) {
+      (!(al_eq(al_at(fn(), 0n), sym("xae-clo")) || al_eq(al_at(fn(), 0n), sym("xae-raw-ctor")))))) {
       return xaeRaise(("Unknown user function in xa-jit-call: " + fnName));
     } else {
       const [cres, _jitEnv2] = xaeApplyTail(fn, callArgs, jitEnv1);
@@ -14632,14 +16102,16 @@ function xaePmapVecLoop(fn, v, i, n, genv, acc) {
   }
 }
 
-/** Builtin handler for pmap-vec validating callable and vector arguments before running task-isolated mapping. */
+/** Builtin handler for pmap-vec validating callable and boxed-vector arguments (rejecting raw structs for AOT parity) before task-isolated mapping. */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 function xaeBPmapVec(args, genv) {
   xaeArity2(args, "pmap-vec");
   const fn = head(args);
-  const v = xaeExpectVec(head(tail(args)), "pmap-vec");
+  const v = head(tail(args));
   if (((!al_truthy(functionp(fn))) || al_truthy(xaeFuturep(fn)))) {
     return xaeRaise("Not callable");
+  } else if (((!vecp(v)) || al_truthy(xaeRawStructP(v)))) {
+    return xaeRaise("Runtime type error");
   } else {
     return xaePmapVecLoop(fn, v, 0n, al_len(v), genv, null);
   }
@@ -14758,6 +16230,8 @@ function xaeBPfold(args, genv) {
     return xaeRaise("Not callable");
   } else if (((!al_truthy(functionp(combine))) || al_truthy(xaeFuturep(combine)))) {
     return xaeRaise("Not callable");
+  } else if (al_truthy(xaeRawStructP(coll))) {
+    return xaeRaise("Runtime type error");
   } else if (vecp(coll)) {
     return xaePfoldRun(fn, combine, init, coll, sym("vec"), al_len(coll), genv);
   } else if (Array.isArray(coll)) {
@@ -14862,18 +16336,46 @@ function xaeCheckAlist(xs, who) {
   }
 }
 
+/** Inserts key-value pairs from a validated alist into acc with raw-struct key equivalence. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
+function xaeMapFromPairsLoop(ps, acc) {
+  if ((ps === null)) {
+    return acc;
+  } else {
+    const p = head(ps);
+    return xaeMapFromPairsLoop(tail(ps), xaeMapPutEq(acc, head(p), tail(p)));
+  }
+}
+
 /** Builtin handler for map-from-pairs returning an empty map for non-list inputs and validating alists otherwise. */
 function xaeBMapFromPairs(args, genv) {
   const ps = xaeArity1(args, "map-from-pairs");
   if (((ps === null) || pairp(ps))) {
     xaeCheckAlist(ps, "map-from-pairs");
-    return mapFromPairs(ps);
+    return xaeMapFromPairsLoop(ps, new Map());
   } else {
     return new Map();
   }
 }
 
-xaeDefB(xaeBMapMerge, "map-merge", mapMerge, map, map);
+/** Merges entries of map b over map a with raw-struct key equivalence. */
+/** @param {ReadonlyMap<unknown, unknown>} b @param {readonly unknown[]} ks @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
+function xaeMapMergeLoop(b, ks, acc) {
+  if ((ks === null)) {
+    return acc;
+  } else {
+    const k = head(ks);
+    return xaeMapMergeLoop(b, tail(ks), xaeMapPutEq(acc, k, b.get(k)));
+  }
+}
+
+/** Builtin handler for map-merge overlaying b's keys onto a with raw-struct key equivalence. */
+function xaeBMapMerge(args, genv) {
+  xaeArity2(args, "map-merge");
+  const a = xaeExpectMap(head(args), "map-merge");
+  const b = xaeExpectMap(head(tail(args)), "map-merge");
+  return xaeMapMergeLoop(b, mapKeys(b), a);
+}
 
 /** Validates a proper list of f64 or integer values for f64-vec-from-list. */
 function xaeCheckF64numList(xs, who) {
@@ -15306,7 +16808,7 @@ function xaeMapKvLoop(xs, acc) {
   } else if ((tail(xs) === null)) {
     return xaeRaise("map expects even number of key/value arguments");
   } else {
-    return xaeMapKvLoop(tail(tail(xs)), mapPut(acc, head(xs), head(tail(xs))));
+    return xaeMapKvLoop(tail(tail(xs)), xaeMapPutEq(acc, head(xs), head(tail(xs))));
   }
 }
 
@@ -15323,7 +16825,7 @@ function xaeBLen(args, genv) {
   } else if (stringp(x)) {
     return al_len(x);
   } else if (vecp(x)) {
-    return al_len(x);
+    return al_len(xaeVecUnwrap(x));
   } else if (Array.isArray(x)) {
     return al_len(x);
   } else if ((x instanceof Float64Array)) {
@@ -15386,7 +16888,7 @@ function xaeBPut(args, genv) {
   xaeArity3(args, "put");
   const col = head(args);
   if (mapp(col)) {
-    return mapPut(col, head(tail(args)), nth(2n, args));
+    return xaeMapPutEq(col, head(tail(args)), nth(2n, args));
   } else if (vecp(col)) {
     return xaeBVecSet(args, genv);
   } else if (Array.isArray(col)) {
@@ -15471,7 +16973,7 @@ function xaeBMapGetOr(args, genv) {
   if ((!mapp(m))) {
     return xaeRaiseNonl("map-get-or: expected map");
   } else {
-    return al_map_get_or(m, k, default_);
+    return xaeMapGetEq(m, k, default_);
   }
 }
 
@@ -15486,7 +16988,7 @@ function xaeBVecGetOr(args, genv) {
   } else if ((!numberp(i))) {
     return xaeRaiseNonl("vec-get-or: expected integer index");
   } else {
-    return al_vec_get_or(v, i, default_);
+    return al_vec_get_or(xaeVecUnwrap(v), i, default_);
   }
 }
 
@@ -16984,7 +18486,7 @@ function xaeTryParseArgs(argsStr) {
 /** Self-test assertion comparing an actual value against expected via equal and printing diagnostic details on mismatch. */
 /** @caps !io */
 function xaeAssertOk(label, got, exp) {
-  if (al_equal(got, exp)) {
+  if (al_truthy(xaeEqual(got, exp))) {
     return true;
   } else {
     print("FAIL", label, "GOT:", xaeFormatSexp(got), "EXP:", xaeFormatSexp(exp));
@@ -18413,7 +19915,11 @@ function xaeTestParity() {
                                                                                                                                                                                                                                                                                                                                                                                             al_truthy(xaeAssertRun("par-xa-try-nested-jit-call", "(xa-try (lambda ()\n         (xa-jit-call '((def f () !try (xa-try (lambda () (error \"inner\"))))) \"f\" nil)))", [sym("ok"), [sym("err"), "inner"]], xaeMakeEnv()))
                                                                                                                                                                                                                                                                                                                                                                                               ? (
                                                                                                                                                                                                                                                                                                                                                                                                 al_truthy(xaeParityStateReuse())
-                                                                                                                                                                                                                                                                                                                                                                                                  ? (al_truthy(xaeParityErrorWording()) ? xaeParityWave2Typing() : null)
+                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeParityErrorWording())
+                                                                                                                                                                                                                                                                                                                                                                                                      ? (al_truthy(xaeParityWave2Typing()) ? xaeParityT7Types() : null)
+                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                  )
                                                                                                                                                                                                                                                                                                                                                                                                   : null
                                                                                                                                                                                                                                                                                                                                                                                               )
                                                                                                                                                                                                                                                                                                                                                                                               : null
@@ -18806,6 +20312,353 @@ function xaeParityWave2Typing() {
                                                                                                                                                                                                                                                                                                   )
                                                                                                                                                                                                                                                                                                   : null
                                                                                                                                                                                                                                                                                               )
+                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                              )
+                                                                                                                                                                                                              : null
+                                                                                                                                                                                                          )
+                                                                                                                                                                                                          : null
+                                                                                                                                                                                                      )
+                                                                                                                                                                                                      : null
+                                                                                                                                                                                                  )
+                                                                                                                                                                                                  : null
+                                                                                                                                                                                              )
+                                                                                                                                                                                              : null
+                                                                                                                                                                                          )
+                                                                                                                                                                                          : null
+                                                                                                                                                                                      )
+                                                                                                                                                                                      : null
+                                                                                                                                                                                  )
+                                                                                                                                                                                  : null
+                                                                                                                                                                              )
+                                                                                                                                                                              : null
+                                                                                                                                                                          )
+                                                                                                                                                                          : null
+                                                                                                                                                                      )
+                                                                                                                                                                      : null
+                                                                                                                                                                  )
+                                                                                                                                                                  : null
+                                                                                                                                                              )
+                                                                                                                                                              : null
+                                                                                                                                                          )
+                                                                                                                                                          : null
+                                                                                                                                                      )
+                                                                                                                                                      : null
+                                                                                                                                                  )
+                                                                                                                                                  : null
+                                                                                                                                              )
+                                                                                                                                              : null
+                                                                                                                                          )
+                                                                                                                                          : null
+                                                                                                                                      )
+                                                                                                                                      : null
+                                                                                                                                  )
+                                                                                                                                  : null
+                                                                                                                              )
+                                                                                                                              : null
+                                                                                                                          )
+                                                                                                                          : null
+                                                                                                                      )
+                                                                                                                      : null
+                                                                                                                  )
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
+                                                                      : null
+                                                                  )
+                                                                  : null
+                                                              )
+                                                              : null
+                                                          )
+                                                          : null
+                                                      )
+                                                      : null
+                                                  )
+                                                  : null
+                                              )
+                                              : null
+                                          )
+                                          : null
+                                      )
+                                      : null
+                                  )
+                                  : null
+                              )
+                              : null
+                          )
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs, typed lambda/bind. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeParityT7Types() {
+  return (
+    al_truthy(xaeAssertRun("t7-opt-core", "(struct Pt (x i64) (y i64))\n       (struct OptBox (v (? i64)))\n       (data Maybe (Just (v i64)) Nothing)\n       (type OptInt (? i64))\n       (type OptOptInt (? OptInt))\n       (def inc-opt ((x (? i64))) -> (? i64) (if (null x) nil (+ x 1)))\n       (def get-opt2 ((x OptOptInt)) -> (? (? i64)) x)\n       (def opt-str ((s (? str))) -> (? str) s)\n       (def opt-pt ((p (? Pt))) -> (? Pt) p)\n       (def opt-adt ((m (? Maybe))) -> (? Maybe) m)\n       (def opt-list ((xs (? (list i64)))) -> (? (list i64)) xs)\n       (def opt-any ((x (? any))) -> (? any) x)\n       (def opt-bool ((b (? bool))) -> (? bool) b)\n       (list\n         (inc-opt nil)\n         (inc-opt 41)\n         (get-opt2 nil)\n         (get-opt2 9)\n         (opt-str nil)\n         (opt-str \"ok\")\n         (opt-pt nil)\n         (pt-x (opt-pt (make-pt 7 8)))\n         (opt-adt nil)\n         (just-v (opt-adt (Just 5)))\n         (opt-list nil)\n         (opt-list '(1 2))\n         (opt-any \"anything\")\n         (opt-bool nil)\n         (optbox-v (make-optbox nil))\n         (optbox-v (make-optbox 99)))", [null, 42n, null, 9n, null, "ok", null, 7n, null, 5n, null, [1n, 2n], "anything", null, null, 99n], xaeMakeEnv()))
+      ? (
+        al_truthy(xaeAssertErr("t7-opt-param-guard", "(def f ((x (? i64))) -> (? i64) x) (f \"bad\")", xaeMakeEnv()))
+          ? (
+            al_truthy(xaeAssertErr("t7-opt-ret-guard", "(def f (x) -> (? str) x) (f 123)", xaeMakeEnv()))
+              ? (
+                al_truthy(xaeAssertErr("t7-opt-struct-field-guard", "(struct OptBox (v (? i64))) (make-optbox \"bad\")", xaeMakeEnv()))
+                  ? (
+                    al_truthy(xaeAssertErr("t7-opt-struct-ref-guard", "(struct Pt (x i64)) (def f ((p (? Pt))) p) (f 42)", xaeMakeEnv()))
+                      ? (
+                        al_truthy(xaeAssertErrMsg("t7-opt-bare-rejected", "(def f ((x ?)) x) 1", "Type error:", xaeMakeEnv()))
+                          ? (
+                            al_truthy(xaeAssertErrMsg("t7-opt-arity-rejected", "(def f ((x (? i64 str))) x) 1", "Type error:", xaeMakeEnv()))
+                              ? (
+                                al_truthy(xaeAssertErrMsg("t7-opt-nested-bang-rejected", "(def f ((x (? !vec))) x) 1", "Type error:", xaeMakeEnv()))
+                                  ? (
+                                    al_truthy(xaeAssertRun("t7-tuple-core", "(type Pair2 (tuple i64 str))\n       (struct WrapT (t (tuple i64 str bool)))\n       (def mk-t ((n i64) (s str)) -> Pair2 (vec n s))\n       (def fst-t ((t (tuple i64 str))) -> i64 (vec-ref t 0))\n       (def opt-t ((t (? (tuple i64 str)))) -> (? (tuple i64 str)) t)\n       (let ((p (mk-t 10 \"hi\"))\n             (w (make-wrapt (vec 1 \"a\" t))))\n         (list (fst-t p) (vec-ref (wrapt-t w) 1) (opt-t nil) (vec-len (opt-t p))))", [10n, "a", null, 2n], xaeMakeEnv()))
+                                      ? (
+                                        al_truthy(xaeAssertErr("t7-tuple-wrong-len-param", "(def f ((t (tuple i64 str))) t) (f #(1 2 3))", xaeMakeEnv()))
+                                          ? (
+                                            al_truthy(xaeAssertErr("t7-tuple-non-vec-param", "(def f ((t (tuple i64 str))) t) (f '(1 \"a\"))", xaeMakeEnv()))
+                                              ? (
+                                                al_truthy(xaeAssertErr("t7-tuple-wrong-len-ret", "(def f () -> (tuple i64 str) #(1)) (f)", xaeMakeEnv()))
+                                                  ? (
+                                                    al_truthy(xaeAssertErrMsg("t7-tuple-empty-rejected", "(def f ((t (tuple))) t) 1", "Type error:", xaeMakeEnv()))
+                                                      ? (
+                                                        al_truthy(xaeAssertErrMsg("t7-tuple-bare-rejected", "(def f ((t tuple)) t) 1", "Type error:", xaeMakeEnv()))
+                                                          ? (
+                                                            al_truthy(xaeAssertErrMsg("t7-tuple-nested-bang-rejected", "(def f ((t (tuple !vec i64))) t) 1", "Type error:", xaeMakeEnv()))
+                                                              ? (
+                                                                al_truthy(xaeAssertRun("t7-future-core", "(type IntFut (future i64))\n       (def mk-fut ((x i64)) -> (future i64) (future (+ x 1)))\n       (def run-fut ((f IntFut)) -> i64 (force f))\n       (def run-bare ((f future)) -> i64 (force f))\n       (def opt-fut ((f (? (future i64)))) -> (? i64) (if (null f) nil (force f)))\n       (list (run-fut (mk-fut 41)) (run-bare (future 7)) (opt-fut nil) (opt-fut (future 9)))", [42n, 7n, null, 9n], xaeMakeEnv()))
+                                                                  ? (
+                                                                    al_truthy(xaeAssertErr("t7-future-param-guard-int", "(def f ((x (future i64))) (force x)) (f 42)", xaeMakeEnv()))
+                                                                      ? (
+                                                                        al_truthy(xaeAssertErr("t7-future-param-guard-clo", "(def f ((x future)) (force x)) (f (lambda () 42))", xaeMakeEnv()))
+                                                                          ? (
+                                                                            al_truthy(xaeAssertErr("t7-future-ret-guard", "(def f () -> (future i64) 42) (f)", xaeMakeEnv()))
+                                                                              ? (
+                                                                                al_truthy(xaeAssertErrMsg("t7-future-arity-rejected", "(def f ((x (future i64 str))) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                  ? (
+                                                                                    al_truthy(xaeAssertErrMsg("t7-future-nested-bang-rejected", "(def f ((x (future !vec))) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                      ? (
+                                                                                        al_truthy(xaeAssertRun("t7-eff-poly-and-fn-eff", "(type (PureFn a b) (fn (a) b !pure))\n       (type (EmptyEffFn a b) (fn (a) b ()))\n       (type (IoFn a b) (fn (a) b !io))\n       (def (apply-eff a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))\n       (def (apply-io-eff a b !e) ((f (fn (a) b (!io !e))) (x a)) -> b (!io !e) (f x))\n       (def (run-only-eff !e) ((f (fn () i64 !e))) -> i64 !e (f))\n       (def (use-pure a b) ((f (PureFn a b)) (g (EmptyEffFn a b)) (x a)) -> (pair b b) (cons (f x) (g x)))\n       (module M\n         (export Box make-box box-v map-box)\n         (struct (Box a) (v a))\n         (def (map-box a b !e) ((bx (Box a)) (f (fn (a) b !e))) -> (Box b) !e\n           (make-box (f (box-v bx)))))\n       (import M :as m)\n       (list\n         (apply-eff (lambda ((n i64)) -> i64 (+ n 1)) 41)\n         (apply-io-eff (lambda ((n i64)) -> i64 (* n 2)) 21)\n         (run-only-eff (lambda () -> i64 99))\n         (use-pure (lambda (x) (+ x 1)) (lambda (x) (+ x 2)) 10)\n         (m/box-v (m/map-box (m/make-box 5) (lambda ((k i64)) -> i64 (* k 3)))))", [42n, 42n, 99n, cons(11n, 12n), 15n], xaeMakeEnv()))
+                                                                                          ? (
+                                                                                            al_truthy(xaeAssertErrMsg("t7-undeclared-eff-in-fn", "(def (f a) ((g (fn (a) a !e)) (x a)) -> a (g x)) 1", "Type error:", xaeMakeEnv()))
+                                                                                              ? (
+                                                                                                al_truthy(xaeAssertErrMsg("t7-undeclared-eff-in-cap", "(def (f a) ((x a)) -> a !e x) 1", "Unknown capability annotation:", xaeMakeEnv()))
+                                                                                                  ? (
+                                                                                                    al_truthy(xaeAssertErrMsg("t7-eff-param-builtin-cap-rejected", "(def (f !io) (x) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                                      ? (
+                                                                                                        al_truthy(xaeAssertErrMsg("t7-eff-param-pure-rejected", "(def (f !pure) (x) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                                          ? (
+                                                                                                            al_truthy(xaeAssertErrMsg("t7-eff-param-dup-rejected", "(def (f !e !E) (x) x) 1", "Type error:", xaeMakeEnv()))
+                                                                                                              ? (
+                                                                                                                al_truthy(xaeAssertErrMsg("t7-eff-param-in-struct-rejected", "(struct (S !e) (x i64)) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                  ? (
+                                                                                                                    al_truthy(xaeAssertErrMsg("t7-eff-param-in-data-rejected", "(data (D !e) (Mk (x i64))) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                      ? (
+                                                                                                                        al_truthy(xaeAssertErrMsg("t7-eff-param-in-type-rejected", "(type (T !e) i64) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                          ? (
+                                                                                                                            al_truthy(xaeAssertErrMsg("t7-fn-bad-eff-spec-rejected", "(def f ((g (fn (i64) i64 io))) g) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                              ? (
+                                                                                                                                al_truthy(xaeAssertErrMsg("t7-fn-pure-in-eff-list-rejected", "(def f ((g (fn (i64) i64 (!pure)))) g) 1", "Type error:", xaeMakeEnv()))
+                                                                                                                                  ? (
+                                                                                                                                    al_truthy(xaeAssertRun("t7-typed-lambda-core", "(type Score i64)\n       (module LM\n         (export Pt make-pt pt-x mk-adder)\n         (struct Pt (x i64))\n         (def mk-adder () -> (fn (Pt) Pt)\n           (lambda ((p Pt)) -> Pt (make-pt (+ (pt-x p) 1)))))\n       (import LM :as lm)\n       (def (wrap-lam a !e) ((x a) (f (fn (a) a !e))) -> a !e\n         (let ((g (lambda ((y a)) -> a (f y))))\n           (g x)))\n       (let* ((f1 (lambda ((x Score) y) -> Score (+ x y)))\n              (f2 (lambda ((x i64)) -> (values i64 str) (values (+ x 1) \"ok\")))\n              (f3 (lambda ((x (? i64))) -> (? i64) x))\n              (adder (lm/mk-adder)))\n         (bind ((a i64) (b str)) (f2 41)\n           (list (f1 10 20) a b (f3 nil) (f3 7) (lm/pt-x (adder (lm/make-pt 9)))\n                 (wrap-lam 5 (lambda ((n i64)) -> i64 (* n 4))))))", [30n, 42n, "ok", null, 7n, 10n, 20n], xaeMakeEnv()))
+                                                                                                                                      ? (
+                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-lambda-param-guard", "(let ((f (lambda ((x i64)) -> i64 (+ x 1)))) (f \"bad\"))", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                          ? (
+                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-lambda-ret-guard", "(let ((f (lambda (x) -> i64 x))) (f \"bad\"))", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                              ? (
+                                                                                                                                                al_truthy(xaeAssertErr("t7-typed-lambda-tuple-guard", "(let ((f (lambda ((t (tuple i64 str))) (vec-ref t 0)))) (f #(1)))", xaeMakeEnv()))
+                                                                                                                                                  ? (
+                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-typed-lambda-bang-param-rejected", "(lambda ((v !vec)) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                      ? (
+                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-lambda-bang-uvec-param-rejected", "(lambda ((v (!vec i64))) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                          ? (
+                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-lambda-bang-ret-rejected", "(lambda (v) -> !vec v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                              ? (
+                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-typed-lambda-bang-alias-rejected", "(type UV (!vec i64)) (lambda ((v UV)) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                                  ? (
+                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-typed-lambda-empty-body-after-arrow", "(lambda ((x i64)) -> i64)", "lambda -> requires return type and body", xaeMakeEnv()))
+                                                                                                                                                                      ? (
+                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-lambda-dup-param", "(lambda ((x i64) (X str)) x)", "Duplicate parameter", xaeMakeEnv()))
+                                                                                                                                                                          ? (
+                                                                                                                                                                            al_truthy(xaeAssertErr("t7-typed-lambda-malformed-param", "(lambda ((x i64 extra)) x)", xaeMakeEnv()))
+                                                                                                                                                                              ? (
+                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-typed-lambda-unknown-type", "(lambda ((x UnknownT)) x)", "Type error:", xaeMakeEnv()))
+                                                                                                                                                                                  ? (
+                                                                                                                                                                                    al_truthy(xaeAssertRun("t7-typed-bind-core", "(module BM\n         (export PairBox make-pairbox pairbox-a run-bm)\n         (struct PairBox (a i64))\n         (def run-bm () -> (tuple i64 str)\n           (bind ((p PairBox) (s str)) (values (make-pairbox 11) \"hi\")\n             (mv-let ((n i64) tag) (values (pairbox-a p) s)\n               (vec n tag)))))\n       (import BM :as bm)\n       (def (swap-mv a b) ((x a) (y b)) -> (pair b a)\n         (bind ((u a) (v b)) (values x y)\n           (cons v u)))\n       (list (bm/run-bm) (swap-mv 1 \"z\"))", [[11n, "hi"], cons("z", 1n)], xaeMakeEnv()))
+                                                                                                                                                                                      ? (
+                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-typed-bind-bang-rejected", "(bind ((v !vec)) (values #(1)) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                                                          ? (
+                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-mvlet-bang-uvec-rejected", "(mv-let ((v (!vec i64))) (values #(1)) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                                                              ? (
+                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-typed-bind-bang-alias-rejected", "(type UV (!vec i64)) (bind ((v UV)) (values #(1)) v)", "Type error: uniqueness annotation ! is not supported in lambda/bind", xaeMakeEnv()))
+                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-typed-bind-dup-var", "(bind ((a i64) (A str)) (values 1 \"x\") a)", "Duplicate variable", xaeMakeEnv()))
+                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                        al_truthy(xaeAssertErr("t7-typed-bind-malformed", "(bind ((a)) (values 1) a)", xaeMakeEnv()))
+                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-typed-bind-unknown-type", "(bind ((a UnknownT)) (values 1) a)", "Type error:", xaeMakeEnv()))
+                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                al_truthy(xaeAssertRun("t7-adv-mod-4param-fn-starting-with-fn", "(module M\n         (export Pt make-pt pt-x call4 mk)\n         (struct Pt (x i64))\n         (def (call4 !e) ((f (fn (fn i64 i64 Pt) i64 !e)) (g fn) (a i64) (b i64) (p Pt)) -> i64 !e\n           (f g a b p))\n         (defmacro mk ()\n           `(lambda ((f (fn (fn i64 i64 Pt) i64)) (g fn) (a i64) (b i64) (p Pt)) -> i64\n              (f g a b p))))\n       (import M :as m)\n       (let ((h (m/mk)))\n         (list\n           (m/call4 (lambda (g a b p) (+ a b (m/pt-x p))) (lambda (x) x) 10 20 (m/make-pt 12))\n           (h (lambda (g a b p) (+ a b (m/pt-x p))) (lambda (x) x) 1 2 (m/make-pt 3))))", [42n, 6n], xaeMakeEnv()))
+                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                    al_truthy(xaeAssertRun("t7-adv-user-type-named-result", "(data Result (Ok (v i64)) Err)\n       (def f ((x i64)) -> (? Result) (if (> x 0) (Ok x) nil))\n       (def g ((x i64)) -> (tuple Result) (vec (Ok x)))\n       (def h ((x i64)) -> (future Result) (future (Ok x)))\n       (module RM\n         (export Result make-result result-v mk)\n         (struct Result (v i64))\n         (def mk ((x i64)) -> (? Result) (if (> x 0) (make-result x) nil)))\n       (import RM :as rm)\n       (list (f 0) (ok-v (f 42)) (ok-v (vec-ref (g 7) 0)) (ok-v (force (h 9))) (rm/result-v (rm/mk 11)))", [null, 42n, 7n, 9n, 11n], xaeMakeEnvCt()))
+                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                        al_truthy(xaeAssertRun("t7-adv-macro-named-tuple-in-ret-type", "(defmacro tuple (&rest xs) `(vec ,@xs))\n       (def f () -> (? (tuple i64 str)) (tuple 1 \"a\"))\n       (vec-ref (f) 0)", 1n, xaeMakeEnv()))
+                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-ret-slot0", "(def mk (x y) (funcall (lambda () -> (values i64 str) (values x y))))\n       (bind (a b) (mk \"bad\" 123) a)", "Type error: lambda return slot 0 failed runtime type check", xaeMakeEnv()))
+                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-ret-slot1", "(def mk (x y) (funcall (lambda () -> (values i64 str) (values x y))))\n       (bind (a b) (mk 42 123) a)", "Type error: lambda return slot 1 failed runtime type check", xaeMakeEnv()))
+                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-ret-missing-slot", "(def mk (x) (funcall (lambda () -> (values i64 str) x)))\n       (bind (a b) (mk 42) a)", "Type error: lambda return slot 1 failed runtime type check", xaeMakeEnv()))
+                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-1slot-bad", "(def mk (x) (funcall (lambda () -> (values i64) x)))\n       (mk \"bad\")", "Type error: expected i64", xaeMakeEnv()))
+                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-h1-lam-mv-tail-in-def", "(def f (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))\n       (f 42 123)", "Type error: lambda return slot 1 failed runtime type check", xaeMakeEnv()))
+                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                al_truthy(xaeAssertRun("t7-h1-lam-mv-ret-ok-and-def-no-mv-guard", "(def mk-ok (x y) (funcall (lambda () -> (values i64 str) (values x y))))\n       (def mk-opt (x) (funcall (lambda () -> (values i64 (? str)) x)))\n       (def mk-1 (x) (funcall (lambda () -> (values i64) x)))\n       (def mk-def (x y) -> (values i64 str) (values x y))\n       (def tail-ok (x y) -> i64 (funcall (lambda () -> (values i64 str) (values x y))))\n       (bind (a b) (mk-ok 42 \"ok\")\n         (bind (c d) (mk-opt 7)\n           (bind (e f) (mk-def \"raw\" 99)\n             (list a b c d (mk-1 11) e f (tail-ok 5 \"z\")))))", [42n, "ok", 7n, null, 11n, "raw", 99n, 5n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-h2-raw-i64-forged-str", "(struct Pt (x i64) (y i64))\n       (def f ((p Pt)) -> i64 42)\n       (f (vec '__struct_pt \"bad\" 2))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-h2-raw-i64-forged-ovf", "(struct Pt (x i64) (y i64))\n       (def f ((p Pt)) -> i64 42)\n       (f (vec '__struct_pt 99999999999999999999 2))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t7-h2-raw-i64-opt-forged", "(struct Pt (x i64) (y i64))\n       (def f ((p (? Pt))) -> i64 42)\n       (f (vec '__struct_pt '(1) 2))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-h2-raw-f64-forged-int", "(struct V2 (x f64) (y f64))\n       (def f ((v V2)) -> i64 42)\n       (f (vec '__struct_v2 1 2))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-h2-tup-rejects-raw-i64-struct", "(struct Pt (x i64) (y i64))\n       (def f ((t (tuple any any any))) -> i64 (vec-len t))\n       (f (make-pt 1 2))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-h2-tup-rejects-raw-f64-struct", "(struct V2 (x f64) (y f64))\n       (def f ((t (tuple any any any))) -> i64 (vec-len t))\n       (f (make-v2 1.0 2.0))", "Runtime type error", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t7-h2-raw-struct-and-tup-valid", "(struct Pt (x i64) (y i64))\n       (struct V2 (x f64) (y f64))\n       (struct Boxed (s str) (n i64))\n       (def fp ((p Pt)) -> i64 (pt-y p))\n       (def fv ((v V2)) -> f64 (v2-x v))\n       (def ft ((t (tuple any any any))) -> i64 (vec-len t))\n       (list (fp (make-pt 2000000000000000000 7))\n             (f64->int (fv (make-v2 3.0 4.0)))\n             (ft (vec 'tag 1 2))\n             (ft (make-boxed \"a\" 1)))", [7n, 3n, 3n, 3n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-bigint-ovf", "(def f ((x (? i64))) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-ret-bigint-ovf", "(def f (x) -> (? i64) x)\n       (f 2000000000000000000)", "i64 overflow:", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t7-l2-opt-i64-param-non-int", "(def f ((x (? i64))) -> (? i64) x)\n       (f \"bad\")", "Type error: expected i64, got string", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t7-m3-raw-vs-boxed-both-directions", "(struct Pt (x i64) (y i64))\n       (struct FPt (x f64) (y f64))\n       (struct Pt1 (x i64))\n       (struct Pt4 (a i64) (b i64) (c i64) (d i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-fpt ((p FPt)) -> f64 (FPt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def take-opt-pt ((p (? Pt))) -> i64 (if (null p) -1 (Pt-x p)))\n       (def ok-val (th) !try\n         (let ((r (xa-try th)))\n           (if (and (vecp r) (eq (at r 0) 'ok)) (list 'ok (at r 1)) 'err)))\n       (let* ((rp (make-Pt 1 2))\n              (rfp (make-FPt 1.0 2.0))\n              (fp (vec '__struct_Pt 1 2))\n              (ffp (vec '__struct_FPt 1.0 2.0))\n              (rp2 (Pt-with-x rp 10))\n              (rfp2 (FPt-with-x rfp 10.0))\n              (vs-keep (vec-set rp 1 77))\n              (vs-prom0 (vec-set rp 0 '__struct_Pt))\n              (vs-proms (vec-set rp 1 \"hi\"))\n              (vs-fkeep (vec-set rfp 1 77.0))\n              (vs-fprom (vec-set rfp 1 5))\n              (f-lam-pt (lambda ((p Pt)) -> i64 (Pt-x p)))\n              (f-lam-tup3 (lambda ((t (tuple any any any))) -> i64 99))\n              (m1 (put (map) rp 'from-rp))\n              (m2 (put (map) fp 'from-fp)))\n         (list\n           ;; Forge rejection & real acceptance\n           (ok-val (lambda () (take-pt fp)))\n           (ok-val (lambda () (take-fpt ffp)))\n           (ok-val (lambda () (take-tup3 fp)))\n           (ok-val (lambda () (take-tup3 ffp)))\n           (ok-val (lambda () (take-pt rp)))\n           (ok-val (lambda () (take-tup3 rp)))\n           (ok-val (lambda () (take-tup3 rfp)))\n           (ok-val (lambda () (take-opt-pt fp)))\n           (ok-val (lambda () (take-opt-pt rp)))\n           (ok-val (lambda () (Pt-x fp)))\n           (ok-val (lambda () (FPt-x ffp)))\n           (ok-val (lambda () (Pt-with-x fp 10)))\n           (ok-val (lambda () (FPt-with-x ffp 10.0)))\n           ;; Updaters stay raw\n           (ok-val (lambda () (take-pt rp2)))\n           (ok-val (lambda () (take-tup3 rp2)))\n           (ok-val (lambda () (take-tup3 rfp2)))\n           ;; vec-set preserves on representable field write and promotes on slot-0 / non-representable write\n           (ok-val (lambda () (take-pt vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-keep)))\n           (ok-val (lambda () (take-tup3 vs-prom0)))\n           (ok-val (lambda () (take-pt vs-prom0)))\n           (ok-val (lambda () (take-tup3 vs-proms)))\n           (ok-val (lambda () (take-pt vs-proms)))\n           (ok-val (lambda () (take-tup3 vs-fkeep)))\n           (ok-val (lambda () (take-tup3 vs-fprom)))\n           (ok-val (lambda () (take-fpt vs-fprom)))\n           ;; Typed lambda\n           (ok-val (lambda () (f-lam-pt rp)))\n           (ok-val (lambda () (f-lam-pt fp)))\n           (ok-val (lambda () (f-lam-tup3 rp)))\n           (ok-val (lambda () (f-lam-tup3 fp)))\n           ;; Vector interop, lengths (1/2/4 fields), equal, format-sexp/str, predicates, match, pmap-vec/pfold, maps\n           (vecp rp) (vec-len rp) (len rp) (vec-len (make-Pt1 9)) (vec-len (make-Pt4 1 2 3 4))\n           (vec-ref rp 0) (vec-ref rp 1) (at rp -1) (vec-get-or rp 2 -1)\n           (equal rp fp) (equal fp rp) (equal rfp ffp) (equal (list rp) (list fp))\n           (format-sexp rp) (str rp)\n           (Pt-p rp) (Pt-p fp) (FPt-p rfp) (FPt-p ffp)\n           (match rp ((Pt x y) (+ x y)) (_ -1))\n           (match fp ((Pt x y) (+ x y)) (_ -1))\n           (ok-val (lambda () (pmap-vec (lambda (x) (str x)) rp)))\n           (ok-val (lambda () (pfold (lambda (a b) (cat a b)) (lambda (x) (str x)) \"\" rp)))\n           (get m1 (make-Pt 1 2)) (get m1 fp) (get m2 rp)\n           (ok-val (lambda () (take-pt (car (map-keys m1)))))))", [
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              [sym("ok"), 1n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 1n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 10n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 77n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 1n],
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 99n],
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              3n,
+                                                                                                                                                                                                                                                                                              3n,
+                                                                                                                                                                                                                                                                                              2n,
+                                                                                                                                                                                                                                                                                              5n,
+                                                                                                                                                                                                                                                                                              sym("__struct_pt"),
+                                                                                                                                                                                                                                                                                              1n,
+                                                                                                                                                                                                                                                                                              2n,
+                                                                                                                                                                                                                                                                                              2n,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              "#(__struct_pt 1 2)",
+                                                                                                                                                                                                                                                                                              "#(__struct_pt 1 2)",
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              true,
+                                                                                                                                                                                                                                                                                              3n,
+                                                                                                                                                                                                                                                                                              3n,
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("err"),
+                                                                                                                                                                                                                                                                                              sym("from-rp"),
+                                                                                                                                                                                                                                                                                              sym("from-rp"),
+                                                                                                                                                                                                                                                                                              sym("from-fp"),
+                                                                                                                                                                                                                                                                                              [sym("ok"), 1n]
+                                                                                                                                                                                                                                                                                            ], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                              ? xaeAssertRun("t7-m3-raw-struct-actor-roundtrip", "(struct Pt (x i64) (y i64))\n       (def take-pt ((p Pt)) -> i64 (Pt-x p))\n       (def take-tup3 ((t (tuple any any any))) -> i64 99)\n       (def echo (dst p) !actors (send dst p))\n       (let* ((rp (make-Pt 41 42))\n              (me (self))\n              (_c (spawn echo (list me rp)))\n              (got (recv))\n              (r-tup (xa-try (lambda () (take-tup3 got)))))\n         (list (take-pt got) (at r-tup 0)))", [41n, sym("err")], xaeMakeEnv())
                                                                                                                                                                                                                                                                                               : null
                                                                                                                                                                                                                                                                                           )
                                                                                                                                                                                                                                                                                           : null

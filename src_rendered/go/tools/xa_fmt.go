@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 411 fns, 0 structs | 22 effectful]
+// [Alien pure view (go) | 416 fns, 0 structs | 23 effectful]
 // effects: sys-exec=24, pmap=2
 package alien
 
@@ -1994,6 +1994,9 @@ func xafIsBuiltinTypeNameP(s any) any {
 		alEqual(s, "pid") ||
 		alEqual(s, "pair") ||
 		alEqual(s, "list") ||
+		alEqual(s, "?") ||
+		alEqual(s, "tuple") ||
+		alEqual(s, "future") ||
 		alEqual(s, "fn") ||
 		alEqual(s, "function") ||
 		alEqual(s, "values") ||
@@ -2198,7 +2201,7 @@ func xafLhsIsUniqP(lhsNd any, bmap any) any {
 	)
 }
 
-// Record function/lambda/bind parameter names (tagging unique `!Type` params) in the lexical scope map.
+// Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
 func xafBindParamsMap(pitems any, bmap any) any {
 	if (pitems == nil) {
 		return bmap
@@ -2206,7 +2209,12 @@ func xafBindParamsMap(pitems any, bmap any) any {
 		pn := xafItemNode(alHead(pitems))
 		nm := func() any {
 			if alTruthy(xafIsSymNode(pn)) {
-				return alAt(pn, 2)
+				s := alAt(pn, 2)
+				if alEqual(s, "&rest") {
+					return nil
+				} else {
+					return s
+				}
 			} else if (alEq(alAt(pn, 0), alSym("list")) &&
 				pairp(alAt(pn, 1)) &&
 				alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(pn, 1)))))) {
@@ -3512,10 +3520,28 @@ func xafTypeHdrName(nd any) any {
 	}
 }
 
-// Collect generic type parameter names from a parameterized `struct`/`data` header.
+// Collect value type parameter names from a header list, skipping `!`-prefixed effect variables.
+func xafBindTparamsMap(pitems any, bmap any) any {
+	if (pitems == nil) {
+		return bmap
+	} else {
+		pn := xafItemNode(alHead(pitems))
+		if (alTruthy(xafIsSymNode(pn)) &&
+			alTruthy(func() any {
+				s := alAt(pn, 2)
+				return ((alLen(s) > 0) && (!(alAt(s, 0) == 33)))
+			}())) {
+			return xafBindTparamsMap(alTail(pitems), alPut(bmap, alAt(pn, 2), true))
+		} else {
+			return xafBindTparamsMap(alTail(pitems), bmap)
+		}
+	}
+}
+
+// Collect generic value type parameter names from a parameterized `def`/`struct`/`data` header (excluding `!e` effect vars).
 func xafTypeHdrTparams(nd any) any {
 	if (alEq(alAt(nd, 0), alSym("list")) && pairp(alAt(nd, 1)) && pairp(alTail(alAt(nd, 1)))) {
-		return xafBindParamsMap(alTail(alAt(nd, 1)), map[any]any{})
+		return xafBindTparamsMap(alTail(alAt(nd, 1)), map[any]any{})
 	} else {
 		return map[any]any{}
 	}
@@ -3541,6 +3567,8 @@ func xafIsBuiltinTypeNodeP(nd any, tparams any) any {
 			alEqual(s, "pvec") ||
 			alEqual(s, "map") ||
 			alEqual(s, "pair") ||
+			alEqual(s, "tuple") ||
+			alEqual(s, "future") ||
 			alEqual(s, "f64-vec") ||
 			alEqual(s, "i64-vec") ||
 			alEqual(s, "f32-vec") ||
@@ -4108,6 +4136,45 @@ func xafT2ValidateLetBnds(bitems any, pset any, gsScope any, seqP any, used any,
 	}
 }
 
+// Verify that a list of CST items inside a Tier-2 `lambda` return-type header contains no unquotes, splices, quasiquotes, or gensyms.
+func xafT2StaticTypeItemsOkP(items any) any {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xafT2StaticTypeOkP(xafItemNode(alHead(items)))) {
+		return xafT2StaticTypeItemsOkP(alTail(items))
+	} else {
+		return nil
+	}
+}
+
+// Verify that a Tier-2 template `lambda` return-type CST node is purely static (no `,`, `,@`, `` ` ``, or `x#`).
+func xafT2StaticTypeOkP(nd any) any {
+	if (!(xafUnqInner(nd) == nil)) {
+		return nil
+	} else if alTruthy(xafIsUnqSpliceP(nd)) {
+		return nil
+	} else if alTruthy(xafIsAnyQqP(nd)) {
+		return nil
+	} else if alTruthy(xafHasTrailingHashNodeP(nd)) {
+		return nil
+	} else if alEq(alAt(nd, 0), alSym("quote")) {
+		return nil
+	} else if alEq(alAt(nd, 0), alSym("atom")) {
+		return true
+	} else if (alEq(alAt(nd, 0), alSym("list")) || alEq(alAt(nd, 0), alSym("vec"))) {
+		return xafT2StaticTypeItemsOkP(alAt(nd, 1))
+	} else if alEq(alAt(nd, 0), alSym("dot")) {
+		return alAnd(
+			xafT2StaticTypeItemsOkP(alAt(nd, 1)),
+			func() any {
+				return xafT2StaticTypeOkP(xafItemNode(alAt(nd, 2)))
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
 // Validate `lambda`/`bind` parameter lists in a Tier 2 template for unique gensyms and safe literal binders.
 func xafT2ValidateSymBinders(vitems any, pset any, gsScope any, used any, seenLhs any, newGs any, fctx any) (any, any, any) {
 	if (vitems == nil) {
@@ -4320,7 +4387,12 @@ func xafT2ValidateTmpl(nd any, pset any, gsScope any, used any, fctx any) any {
 					if (okp == nil) {
 						return alValues(nil, nil)
 					} else {
-						return xafT2ValidateItems(alTail(alTail(items)), pset, gs2, up, fctx)
+						lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+						if (!alTruthy(xafT2StaticTypeItemsOkP(lhdr))) {
+							return alValues(nil, nil)
+						} else {
+							return xafT2ValidateItems(lbody, pset, gs2, up, fctx)
+						}
 					}
 				} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) &&
 					(xafListLen(items) >= 4) &&
@@ -5188,7 +5260,12 @@ func xafMatchTmpl(tnd any, nd any, menv any, mst any, isHead any) any {
 							alEq(alAt(xafItemNode(alHead(alTail(tits))), 0), alSym("list")) &&
 							alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list")) &&
 							alTruthy(xafCoreUnshadowedP("lambda", bound, fctx))) {
-							mst2, bmenv := xafMatchSymBinders(
+							lhdrT, lbodyT := xafSkipLambdaHeader(alTail(alTail(tits)))
+							lhdrN, lbodyN := xafSkipLambdaHeader(alTail(alTail(nits)))
+							if (!(alTruthy(xafNodeStructEqList(lhdrT, lhdrN)))) {
+								return nil
+							} else {
+								mst2, bmenv := xafMatchSymBinders(
 	alAt(xafItemNode(alHead(alTail(tits))), 1),
 	alAt(xafItemNode(alHead(alTail(nits))), 1),
 	menv,
@@ -5197,10 +5274,11 @@ func xafMatchTmpl(tnd any, nd any, menv any, mst any, isHead any) any {
 	nil,
 	map[any]any{},
 )
-							if (mst2 == nil) {
-								return nil
-							} else {
-								return xafMatchTmplItems(alTail(alTail(tits)), alTail(alTail(nits)), bmenv, mst2)
+								if (mst2 == nil) {
+									return nil
+								} else {
+									return xafMatchTmplItems(lbodyT, lbodyN, bmenv, mst2)
+								}
 							}
 						} else if ((alEqual(thn, "mv-let") || alEqual(thn, "bind")) &&
 							(tlen >= 4) &&
@@ -5876,6 +5954,18 @@ func xafSkipDefunHeader(rest any) (any, any) {
 	}
 }
 
+// Partition an optional `-> RetType` return-type annotation from a `lambda` body list.
+func xafSkipLambdaHeader(rest any) (any, any) {
+	if (pairp(rest) &&
+		alEqual(xafSymLow(xafItemNode(alHead(rest))), "->") &&
+		pairp(alTail(rest)) &&
+		pairp(alTail(alTail(rest)))) {
+		return []any{alHead(rest), alHead(alTail(rest))}, alTail(alTail(rest))
+	} else {
+		return nil, rest
+	}
+}
+
 // Separate leading `requires`/`ensures`/`decreases`/`invariant` contracts so formatting does not rewrite them.
 func xafSkipDefunContracts(rest any, acc any) (any, any) {
 	if (pairp(rest) && pairp(alTail(rest))) {
@@ -6006,10 +6096,11 @@ func xafXformNodeInner(nd any, bound any, flags any) any {
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
 				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
-				chg, bd2 := xafXformItems(alTail(alTail(items)), b2, flags)
+				lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+				chg, bd2 := xafXformItems(lbody, b2, flags)
 				return xafFinishListNode(
 					chg,
-					alCons(alHead(items), alCons(alHead(alTail(items)), bd2)),
+					alCons(alHead(items), alCons(alHead(alTail(items)), xafAppend(lhdr, bd2))),
 					alAt(nd, 2),
 					nd,
 					bound,
@@ -6526,7 +6617,15 @@ func xafEmitNode(src any, nd any, col any) any {
 						}
 					}()
 					return xafEmitClose(alCat(hdr, bS), trail, alWrap((col + 2)))
-				} else if ((alEqual(hn, "lambda") || alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "module")) &&
+				} else if (alEqual(hn, "lambda") && pairp(args) && (!alTruthy(xafItemHasCmtsP(alHead(args))))) {
+					lhdr, lbody := xafSkipLambdaHeader(alTail(args))
+					psCol := (col + alLen(hn) + 2)
+					psS := xafEmitItemBody(src, alHead(args), psCol)
+					hdrCol := func() any { if alTruthy(xafHasNl(psS)) { return alWrap((col + 2)) }; return alWrap((alWrap((psCol + alLen(psS))) + 1)) }()
+					hdrS := xafEmitDefunHdr(src, lhdr, col, hdrCol)
+					restS := func() any { if (lbody == nil) { return "" }; return alCat("\n", xafEmitLinesLoop(src, lbody, alWrap((col + 2)), nil)) }()
+					return xafEmitClose(alCat("(", hdS, " ", psS, hdrS, restS), trail, alWrap((col + 2)))
+				} else if ((alEqual(hn, "case") || alEqual(hn, "match") || alEqual(hn, "module")) &&
 					pairp(args) &&
 					(!alTruthy(xafItemHasCmtsP(alHead(args))))) {
 					a0S := xafEmitItemBody(src, alHead(args), (col + alLen(hn) + 2))
@@ -7173,9 +7272,11 @@ func xafDiscAlphaNode(nd any, rmap any, usedOrig any, gcnt any) any {
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
 				ps2, rmap2, u1, g1 := xafDiscAlphaParams(alAt(xafItemNode(alHead(alTail(items))), 1), rmap, usedOrig, gcnt, nil)
-				bd2, u2, g2 := xafDiscAlphaItems(alTail(alTail(items)), rmap2, u1, g1, nil)
+				lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+				lhdr2 := xafDiscStripSpansItems(lhdr, nil)
+				bd2, u2, g2 := xafDiscAlphaItems(lbody, rmap2, u1, g1, nil)
 				return alValues(xafMkListNode(
-					alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, ps2, ""), bd2)),
+					alCons(xafMkItem(nil, xafDiscStripSpans(xafItemNode(alHead(items))), ""), alCons(xafMkItem(nil, ps2, ""), xafAppend(lhdr2, bd2))),
 					nil,
 				), u2, g2)
 			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) &&
@@ -7549,7 +7650,8 @@ func xafDiscWalkLoop(stk any, fileIdx any, fnHasCmts any, fileHasInt any, seq an
 								(xafListLen(items) >= 3) &&
 								alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
 								b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), bound)
-								return xafDiscPushItems(alTail(alTail(items)), b2, fctx, rem1)
+								_lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+								return xafDiscPushItems(lbody, b2, fctx, rem1)
 							} else if (alEqual(hn, "case") && (xafListLen(items) >= 2)) {
 								s1 := xafDiscPushCaseCls(reverse(alTail(alTail(items))), bound, fctx, rem1)
 								return alCons([]any{alSym("enter"), xafItemNode(alHead(alTail(items))), bound, fctx}, s1)
@@ -8428,14 +8530,20 @@ func xafDiscLggPair(a any, b any, hcnt any) any {
 			} else if (alEqual(ahn, "lambda") &&
 				(xafListLen(aitems) >= 3) &&
 				alTruthy(xafDiscExactEq(xafItemNode(alHead(alTail(aitems))), xafItemNode(alHead(alTail(bitems)))))) {
-				okbd, bd2, hc1 := xafDiscLggItems(alTail(alTail(aitems)), alTail(alTail(bitems)), hcnt, nil)
-				if (okbd == nil) {
+				lhdrA, lbodyA := xafSkipLambdaHeader(alTail(alTail(aitems)))
+				lhdrB, lbodyB := xafSkipLambdaHeader(alTail(alTail(bitems)))
+				if (!(alTruthy(xafDiscExactEqList(lhdrA, lhdrB)))) {
 					return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
 				} else {
-					return alValues(xafMkListNode(
-						alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(alHead(alTail(aitems)), bd2)),
-						nil,
-					), hc1)
+					okbd, bd2, hc1 := xafDiscLggItems(lbodyA, lbodyB, hcnt, nil)
+					if (okbd == nil) {
+						return alValues([]any{alSym("hole"), hcnt}, alWrap((hcnt + 1)))
+					} else {
+						return alValues(xafMkListNode(
+							alCons(xafMkItem(nil, []any{alSym("atom"), alAt(ahd, 1), ahn, -1, -1, -1, true}, ""), alCons(alHead(alTail(aitems)), xafAppend(lhdrA, bd2))),
+							nil,
+						), hc1)
+					}
 				}
 			} else if ((alEqual(ahn, "mv-let") || alEqual(ahn, "bind")) &&
 				(xafListLen(aitems) >= 4) &&
@@ -8696,7 +8804,9 @@ func xafDiscExtractHoles(tnd any, nd any, gsMap any, curB any, hmap any) any {
 				alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
 				b2 := xafBindParamsMap(alAt(xafItemNode(alHead(alTail(nits))), 1), curB)
 				gs2 := xafDiscParamGensyms(alAt(xafItemNode(alHead(alTail(tits))), 1), gsMap)
-				return xafDiscExtractItems(alTail(alTail(tits)), alTail(alTail(nits)), gs2, b2, hmap)
+				_lhdrT, lbodyT := xafSkipLambdaHeader(alTail(alTail(tits)))
+				_lhdrN, lbodyN := xafSkipLambdaHeader(alTail(alTail(nits)))
+				return xafDiscExtractItems(lbodyT, lbodyN, gs2, b2, hmap)
 			} else if ((alEqual(thn, "mv-let") || alEqual(thn, "bind")) &&
 				(xafListLen(tits) >= 4) &&
 				alEq(alAt(xafItemNode(alHead(alTail(nits))), 0), alSym("list"))) {
@@ -9061,8 +9171,12 @@ func xafDiscRenumGs(nd any, ren any, gcnt any) any {
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
 				params, ren2, g1 := xafDiscRenumParams(alAt(xafItemNode(alHead(alTail(items))), 1), ren, gcnt, nil)
-				body, g2 := xafDiscRenumItems(alTail(alTail(items)), ren2, g1, nil)
-				return alValues(xafMkListNode(alCons(alHead(items), alCons(xafMkItem(nil, params, ""), body)), nil), g2)
+				lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
+				body, g2 := xafDiscRenumItems(lbody, ren2, g1, nil)
+				return alValues(xafMkListNode(
+					alCons(alHead(items), alCons(xafMkItem(nil, params, ""), xafAppend(lhdr, body))),
+					nil,
+				), g2)
 			} else if ((alEqual(hn, "mv-let") || alEqual(hn, "bind")) &&
 				(xafListLen(items) >= 4) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
@@ -9195,8 +9309,9 @@ func xafDiscTmplFreeSyms(nd any, tloc any, acc any) any {
 			} else if (alEqual(hn, "lambda") &&
 				(xafListLen(items) >= 3) &&
 				alEq(alAt(xafItemNode(alHead(alTail(items))), 0), alSym("list"))) {
+				_lhdr, lbody := xafSkipLambdaHeader(alTail(alTail(items)))
 				return xafDiscTmplFreeItems(
-					alTail(alTail(items)),
+					lbody,
 					xafBindParamsMap(alAt(xafItemNode(alHead(alTail(items))), 1), tloc),
 					acc,
 				)
@@ -10773,6 +10888,86 @@ func xafRunN08N09SelfTests() any {
 	)
 }
 
+// Self-test suite covering Wave-T7 typing & effect enhancements: typed `lambda` with `-> RetType`,
+// typed `bind`/`mv-let`, effect-polymorphic `(def (f a !e) ... !e)`, `(? T)`, `(tuple ...)`, `(future T)`,
+// `(values ...)`, and 3-arg `(fn ... eff)` across flattening, folding, and macro discovery.
+// !caps: (!io !fs !exec)
+func xafRunWaveT7SelfTests() any {
+	all := []any{true, true, true, true, nil, nil}
+	allFold := []any{true, true, true, true, true, nil}
+	dcfgLow := []any{true, "auto-mac-", 1, 15, nil}
+	return xafAllPass(
+		xafStUnchanged(
+			"t7-typed-lambda-unchanged",
+			"(def make-fn () -> (fn (i64 any) (? i64))\n  (lambda ((x i64) y) -> (? i64)\n    (if (null y) nil (+ x y))))\n",
+			all,
+		),
+		xafStCase(
+			"t7-typed-lambda-letstar-and-header",
+			"(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let ((a (+ x 1)))\n      (let ((b (* a 2)))\n        #(b \"ok\")))))\n",
+			"(def mk ()\n  (lambda ((x i64) y) -> (tuple i64 str)\n    (let* ((a (+ x 1))\n           (b (* a 2)))\n      #(b \"ok\"))))\n",
+			all,
+		),
+		xafStCase(
+			"t7-typed-lambda-shadowing-safe",
+			"(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (if a 1 (if b 2 3)))))\n",
+			"(def f (a b)\n  (list\n    (lambda ((t i64) (x str)) -> i64\n      (if a 1 (if b 2 t)))\n    (lambda ((x t)) -> i64\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n",
+			all,
+		),
+		xafStCase(
+			"t7-typed-bind-and-mvlet-flatten",
+			"(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let ((x (+ c 1)))\n        (let ((y (+ x d)))\n          y)))))\n",
+			"(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"hi\")\n    (mv-let ((c (? i64)) d) (values a (len b))\n      (let* ((x (+ c 1))\n             (y (+ x d)))\n        y))))\n",
+			all,
+		),
+		xafStCase(
+			"t7-typed-bind-shadowing-safe",
+			"(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (if a 1 (if b 2 3)))))\n",
+			"(def f (a b)\n  (list\n    (bind ((t i64) (x str)) (values 1 \"a\")\n      (if a 1 (if b 2 t)))\n    (bind ((x t) (y i64)) (values 1 2)\n      (cond\n        (a 1)\n        (b 2)\n        (t 3)))))\n",
+			all,
+		),
+		xafStCase(
+			"t7-effect-poly-def-and-3arg-fn",
+			"(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let ((x o))\n    (let ((y x))\n      (match y\n        (None None)\n        ((Some v) (Some (funcall f v)))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n",
+			"(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e\n  (let* ((x o)\n         (y x))\n    (match y\n      (None None)\n      ((Some v) (Some (funcall f v))))))\n\n(def (with-io a !e) ((f (fn (a) a (!io !e))) (g (fn () i64 ())) (x a)) -> a (!io !e)\n  (funcall f x))\n",
+			all,
+		),
+		xafStUnchanged(
+			"t7-new-types-no-false-fold",
+			"(defmacro mk-tup (a b) `(tuple ,a ,b))\n(type MaybeInt (? i64))\n(type Triple (tuple i64 str bool))\n(type IntFut (future i64))\n(type AnyFut future)\n(type Cb (fn (i64) str !io))\n(type PureCb (fn () i64 ()))\n(type Ret (values i64 str))\n(def f ((x (? i64))) -> (tuple i64 str)\n  (funcall (lambda ((a (? i64))) -> (tuple i64 str) #(1 \"ok\")) x))\n",
+			allFold,
+		),
+		func() any {
+			sDisc := alCat("(def f ()\n", "  (list\n", "    (lambda ((a i64)) -> (tuple i64 str) #(a \"a\"))\n", "    (lambda ((b str)) -> (tuple i64 str) #(1 b))\n", "    (lambda ((c i64) (d str)) -> (tuple i64 str) #(c d))\n", "    (lambda () -> (tuple i64 str) #(0 \"\"))))\n")
+			ok, out, top := xafDiscoverSources([]any{alCons("t7.aln", sDisc)}, dcfgLow)
+			if (alTruthy(ok) && (top == nil)) {
+				print("  [PASS] t7-typed-lambda-skip-discover")
+				return true
+			} else {
+				print(alCat("[FAIL] t7-typed-lambda-skip-discover:\n", out))
+				return nil
+			}
+		}(),
+		xafStCase(
+			"t7-ext-import-new-types-thread",
+			"(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (let* ((a (step1 x))\n         (b (step2 a)))\n    (step3 b)))\n",
+			"(import ext)\n(def step1 ((x (? i64))) -> (? i64) x)\n(def step2 ((x (? i64))) -> (? i64) x)\n(def step3 ((x (? i64))) -> (? i64) x)\n(def f ((x (? i64)) (y (tuple i64 str)) (z (future i64))) -> (? i64)\n  (->> x\n    step1\n    step2\n    step3))\n",
+			all,
+		),
+		xafStCase(
+			"t7-typed-lambda-and-bind-thread",
+			"(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (let* ((p (g1 x))\n               (q (g2 p)))\n          (g3 q)))\n      a\n      b)))\n",
+			"(def f ((n i64)) -> i64\n  (bind ((a i64) (b str)) (values n \"ok\")\n    (funcall\n      (lambda ((x i64) y) -> i64\n        (->> x\n          g1\n          g2\n          g3))\n      a\n      b)))\n",
+			all,
+		),
+		xafStUnchanged(
+			"t7-t2-reject-unquote-in-lambda-ret-type",
+			"(defmacro m-splice (k) `(lambda (x) -> (tuple ,@k) (+ x ,k)))\n(def f () (lambda (x) -> (tuple ,@k) (+ x 10)))\n",
+			allFold,
+		),
+	)
+}
+
 // Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 // !caps: (!io !fs !exec !try)
 func xafRunSelfTest() any {
@@ -11204,9 +11399,10 @@ func xafRunSelfTest() any {
 		xafRunAuditRegressionTests(),
 		xafRunWave2TypingSelfTests(),
 		xafRunN08N09SelfTests(),
+		xafRunWaveT7SelfTests(),
 	)
 	if alTruthy(ok) {
-		print("[PASS] alien-fmt self-test: 166/166 cases passed")
+		print("[PASS] alien-fmt self-test: 177/177 cases passed")
 		return 0
 	} else {
 		print("[FAIL] alien-fmt self-test failed")

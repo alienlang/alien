@@ -1,9 +1,10 @@
-// [Alien pure view (ts) | 8 fns, 1 structs | 6 effectful]
+// [Alien pure view (ts) | 10 fns, 1 structs | 8 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DCFF stands for the raw byte 0x80..0xFF
   const out: number[] = [];
@@ -36,7 +37,16 @@ export type WorkerId = bigint;
 export type WorkerPids = readonly Pid[];
 
 /** Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors. */
-export type EchoTuple = readonly unknown[];
+export type EchoTuple = [bigint, bigint, string, Float32Array, Uint8Array];
+
+/** Summary tuple carrying worker count, worker total, and combined total with future result. */
+export type WorkerSummary = [bigint, bigint, bigint];
+
+/** Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums. */
+export type ZeroCopySummary = [bigint, boolean, boolean, bigint, bigint];
+
+/** Top-level result tuple returned by demo combining worker and zero-copy summaries. */
+export type ActorDemoResult = [string, WorkerSummary, ZeroCopySummary];
 
 /** Message protocol ADT exchanged between the demo parent and worker/echo actors. */
 export type ActorMsg = { tag: "WorkResult"; id: WorkerId; val: bigint } | { tag: "BinBatch"; buf: string; f32s: Float32Array; u8s: Uint8Array } | { tag: "EchoReply"; nbytes: bigint; b0: bigint; buf: string; f32s: Float32Array; u8s: Uint8Array };
@@ -69,12 +79,31 @@ function dblStr(s: string, k: bigint): string {
 
 /**
  * Actor shell functions (!actors)
- * Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
+ * Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
  */
 // local
 /** @caps !actors */
-function worker(parent: Pid, id: WorkerId, n: bigint): unknown {
-  return send(parent, WorkResult(id, fib(n, 0n, 1n)));
+function spawnFibFuture(n: bigint): Promise<bigint> {
+  return future(fib(n, 0n, 1n));
+}
+
+/** Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent. */
+// local
+/** @caps !actors */
+function awaitOptFuture(f: Promise<bigint> | null): bigint {
+  if (al_truthy(futurep(f))) {
+    return force(f);
+  } else {
+    return 0n;
+  }
+}
+
+/** Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent. */
+// local
+/** @caps !actors */
+function worker(parent: Pid, id: WorkerId, n: bigint): string {
+  send(parent, WorkResult(id, fib(n, 0n, 1n)));
+  return sym("sent");
 }
 
 /** Spawns one Fibonacci worker actor per worker id and returns their collected pids. */
@@ -115,7 +144,7 @@ function collectResults(k: bigint, acc: bigint): bigint {
 /** Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers. */
 // local
 /** @caps !actors */
-function echoBin(parent: Pid): unknown {
+function echoBin(parent: Pid): string {
   const __xar_msg = recvTimeout(5000n); // recv-match
   if (__xar_msg === null) {
     throw new Error("Timed out waiting for BinBatch");
@@ -125,13 +154,14 @@ function echoBin(parent: Pid): unknown {
       const b = __xar_m.buf;
       const fv = __xar_m.f32s;
       const uv = __xar_m.u8s;
-      return send(parent, EchoReply(al_len(b), al_at(b, 0n), b, fv, uv));
+      send(parent, EchoReply(al_len(b), al_at(b, 0n), b, fv, uv));
+      return sym("echoed");
     }
     return null;
   }
 }
 
-/** Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks. */
+/** Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple. */
 // local
 /** @caps !actors */
 function recvEcho(): EchoTuple {
@@ -154,12 +184,18 @@ function recvEcho(): EchoTuple {
   }
 }
 
-/** Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check. */
+/** Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check. */
 /** @caps !actors */
-export function demo(): unknown {
+export function demo(): ActorDemoResult {
   const me = self();
+  const futFib: Promise<bigint> = spawnFibFuture(30n);
   const _workers = spawnFibWorkers(me, [1n, 2n, 3n, 4n], 30n, null);
   const total = collectResults(4n, 0n);
+  const futVal = awaitOptFuture(futFib);
+  const combine = ((a: bigint, b: bigint): bigint => {
+    return (a + b);
+  });
+  const grandTotal = combine(total, futVal);
   const big = dblStr("ALIEN001", 17n);
   const _p = send(me, big);
   const sb = recv();
@@ -171,23 +207,18 @@ export function demo(): unknown {
   send(w2, BinBatch(sb, fv, uv));
   const r1 = recvEcho();
   const r2 = recvEcho();
-  const b1 = nth(2n, r1);
-  const b2 = nth(2n, r2);
-  const fv1 = nth(3n, r1);
-  const uv1 = nth(4n, r1);
+  const b1 = al_at(r1, 2n);
+  const b2 = al_at(r2, 2n);
+  const fv1 = al_at(r1, 3n);
+  const uv1 = al_at(r1, 4n);
   return [
     sym("actors-ok"),
-    [sym("workers"), 4n, sym("fib30x4"), total],
+    [4n, total, grandTotal],
     [
-      sym("zerocopy-bytes"),
-      nth(0n, r1),
-      sym("ptr-eq-1"),
+      al_at(r1, 0n),
       al_eq(sb, b1),
-      sym("ptr-eq-2"),
       al_eq(b1, b2),
-      sym("f32-sum"),
       f64ToInt(fv1.reduce((a, b) => a + b, 0)),
-      sym("u8-sum"),
       uv1.reduce((a, b) => a + BigInt(b), 0n)
     ]
   ];

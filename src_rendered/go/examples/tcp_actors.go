@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 6 fns, 1 structs | 4 effectful]
+// [Alien pure view (go) | 9 fns, 1 structs | 6 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -107,6 +107,8 @@ type Port = int64
 // Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = []int64
 
+type TcpReplyTuple = []any
+
 // Message protocol ADT exchanged between the TCP server and client actor nodes.
 type TcpMsg interface {
 	isTcpMsg()
@@ -140,6 +142,13 @@ func buildTcpReply(n any, vals PayloadVec) TcpMsg {
 	return TcpOk{Tag: alSym("tcp-actors-ok"), Doubled: (n * 2), Count: alLen(vals)}
 }
 
+// Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
+// local
+func choosePorts(now int64) (Port, Port) {
+	serverPort := (22000 + alMod(alDiv(now, 1000), 10000))
+	return serverPort, (serverPort + 1)
+}
+
 // TCP / Actor shell functions
 // Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 // !caps: (!actors !net)
@@ -164,9 +173,9 @@ func runServer(serverPort Port, clientPort Port) any {
 	}
 }
 
-// Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
+// Connects to node 1, sends a BigInt + vector TcpReq, and returns the verified TcpOk fields as a tuple.
 // !caps: (!actors !net)
-func runClient(serverPort Port) []any {
+func runClient(serverPort Port) TcpReplyTuple {
 	nodeConnect(1, "127.0.0.1", serverPort)
 	send(
 		makePid(1, 1),
@@ -192,6 +201,37 @@ func runClient(serverPort Port) []any {
 	}
 }
 
+// Waits up to timeout-ms for the background server actor exit code, returning nil on timeout.
+// local
+// !caps: !actors
+func awaitServerExit(timeoutMs int64) *int64 {
+	__xar_msg := alRecvTimeout(timeoutMs) // recv-match
+	if __xar_msg == nil {
+		return nil
+	} else {
+		__xar_m := alAt(__xar_msg, 1)
+		if (alIsPair(__xar_m) &&
+			(alIsPair(alTail(__xar_m)) &&
+				(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
+			rc := alHead(__xar_m)
+			_ = rc
+			_out := alHead(alTail(__xar_m))
+			_ = _out
+			_err := alHead(alTail(alTail(__xar_m)))
+			_ = _err
+			return rc
+		}
+		panic("non-exhaustive")
+	}
+}
+
+// Invokes an effect-annotated client runner against server-port without requiring !dyn.
+// local
+// !caps: (!actors !net)
+func callClient(f func(Port) TcpReplyTuple, serverPort Port) TcpReplyTuple {
+	return f(serverPort)
+}
+
 // Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 // !caps: (!actors !exec)
 func spawnServer(parent AlPid, program string, serverPort Port, clientPort Port) any {
@@ -212,59 +252,28 @@ func spawnServer(parent AlPid, program string, serverPort Port, clientPort Port)
 
 // Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 // !caps: (!io !net !exec !actors)
-func demo() any {
-	now := sysTimeNs()
-	serverPort := (22000 + alMod(alDiv(now, 1000), 10000))
-	clientPort := (serverPort + 1)
+func demo() []any {
+	serverPort, clientPort := choosePorts(sysTimeNs())
 	_ = nodeListen(2, clientPort)
 	parent := self()
 	program := alListHeadOr(sysArgv(), "")
 	_worker := spawn(spawnServer, []any{parent, program, serverPort, clientPort})
-	earlyExit := func() any {
-		__xar_msg := alRecvTimeout(200) // recv-match
-		if __xar_msg == nil {
-			return nil
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				rc := alHead(__xar_m)
-				_ = rc
-				_out := alHead(alTail(__xar_m))
-				_ = _out
-				_err := alHead(alTail(alTail(__xar_m)))
-				_ = _err
-				panic(alCat("Actor server exited early with code ", alStr(rc)))
-			}
-			return nil
-		}
-	}()
-	result := func() any { if alTruthy(earlyExit) { return earlyExit }; return runClient(serverPort) }()
-	serverRc := func() any {
-		__xar_msg := alRecvTimeout(2000) // recv-match
-		if __xar_msg == nil {
-			return -1
-		} else {
-			__xar_m := alAt(__xar_msg, 1)
-			if (alIsPair(__xar_m) &&
-				(alIsPair(alTail(__xar_m)) &&
-					(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
-				rc := alHead(__xar_m)
-				_ = rc
-				_out := alHead(alTail(__xar_m))
-				_ = _out
-				_err := alHead(alTail(alTail(__xar_m)))
-				_ = _err
-				return rc
-			}
-			return nil
-		}
-	}()
-	if (pairp(result) && alEq(alHead(result), alSym("tcp-actors-ok")) && (serverRc == 0)) {
-		return result
+	earlyRc := awaitServerExit(200)
+	if (!(earlyRc == nil)) {
+		panic(alCat("Actor server exited early with code ", alStr(earlyRc)))
 	} else {
-		panic("Actor exchange did not complete")
+		reply := callClient(
+			func(p Port) TcpReplyTuple {
+				return runClient(p)
+			},
+			serverPort,
+		)
+		serverRc := awaitServerExit(2000)
+		if (alEq(alAt(reply, 0), alSym("tcp-actors-ok")) && (!(serverRc == nil)) && (serverRc == 0)) {
+			return []any{alAt(reply, 0), alAt(reply, 1), alAt(reply, 2)}
+		} else {
+			panic("Actor exchange did not complete")
+		}
 	}
 }
 

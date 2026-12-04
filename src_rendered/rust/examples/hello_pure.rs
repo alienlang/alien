@@ -1,9 +1,11 @@
-// [Alien pure view (rust) | 11 fns, 3 structs | 0 effectful]
+// [Alien pure view (rust) | 19 fns, 3 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
 pub mod adt {
     pub mod core {
@@ -55,17 +57,21 @@ pub mod adt {
                     adt::core::Option::None => {
                         0
                     }
-                    adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 10) => {
-                        (n * 2)
-                    }
-                    adt::core::Option::Some(adt::core::Result::Ok(n)) if (n > 0) => {
-                        n
-                    }
-                    adt::core::Option::Some(adt::core::Result::Ok(_)) => {
-                        0
-                    }
-                    adt::core::Option::Some(adt::core::Result::Err(_msg)) => {
-                        0
+                    adt::core::Option::Some(res) => {
+                        match res {
+                            adt::core::Result::Ok(n) if ((n > 10) && (n <= 1000000)) => {
+                                (n * 2)
+                            }
+                            adt::core::Result::Ok(n) if (n > 0) => {
+                                n
+                            }
+                            adt::core::Result::Ok(_) => {
+                                0
+                            }
+                            adt::core::Result::Err(_msg) => {
+                                0
+                            }
+                        }
                     }
                 }
             };
@@ -78,23 +84,58 @@ pub mod adt {
 
 use crate::adt::core as adt;
 
-/// Fixed-element integer vector representing one agent's `(index, index^2)` entry.
-pub type EntryVec = Vec<i64>;
+/// Optional integer score returning nil outside the supported tier range.
+pub type OptScore = Option<i64>;
 
-/// Map associating string keys with 64-bit integer scores.
-pub type ScoreMap = HashMap<String, i64>;
+/// Fixed 2-tuple pairing quotient and remainder scores.
+pub type ScorePair = (i64, i64);
 
-/// Map indexing agent name strings to their `EntryVec` pairs.
-pub type EntryIndex = HashMap<String, EntryVec>;
+/// Fixed 6-tuple carrying budget, entry, and ADT scores produced inside the arena pass.
+pub type ArenaReport = (i64, i64, i64, i64, i64, i64);
 
-/// Generic polymorphic pair swap demonstrating explicit function-level type parameters.
+/// Fixed 4-tuple summarizing arena budget quotient, remainder, entry id, and squared id.
+pub type ArenaStats = (i64, i64, i64, i64);
+
+/// Fixed 2-tuple pairing scored Some/Ok and None fallback ADT outcomes.
+pub type AdtStats = (i64, i64);
+
+/// Fixed 4-tuple summarizing packed i32-vec and u8-vec SIMD dot, sum, and find results.
+pub type SimdStats = (i64, i64, i64, i64);
+
+/// Fixed 3-tuple packing magic tag, version number, and payload value.
+pub type HeaderInfo = (String, i64, i64);
+
+/// Top-level result tuple returned by demo combining arena, ADT, SIMD, and header summaries.
+pub type DemoResult = (Symbol, ArenaStats, AdtStats, SimdStats, HeaderInfo);
+
+/// Generic polymorphic tuple swap demonstrating explicit function-level type parameters.
 pub fn swap<A, B>(p: (A, B)) -> (B, A) {
-    cons(tail(p), head(p))
+    vec![p[1], p[0]]
 }
 
-/// Applies a statically checked unary endomorphism twice to a polymorphic value.
-pub fn apply_twice<A>(f: impl Fn(A) -> A, x: A) -> A {
-    f(f(x))
+/// Computes an optional tier bonus returning nil outside the supported 1..100 range.
+// local
+fn lookup_bonus(tier: i64) -> OptScore {
+    if ((tier > 0) && (tier <= 100)) {
+        (tier * 7)
+    } else {
+        None
+    }
+}
+
+/// Unwraps a nullable score via flow-sensitive narrowing to a guaranteed i64.
+pub fn score_or(opt: OptScore, fallback: i64) -> i64 {
+    if (!opt.is_none()) {
+        opt
+    } else {
+        fallback
+    }
+}
+
+/// Accepts any effect-annotated endomorphism and returns its seed value while preserving effect !e.
+// !caps: !e
+pub fn keep_seed<A>(_f: impl Fn(A) -> A, x: A) -> A {
+    x
 }
 
 /// Caps a refined positive integer at 100 while preserving the >= 0 postcondition.
@@ -106,117 +147,140 @@ fn clamp_pos(x: i64) -> i64 {
     result
 }
 
-/// Populates a linear (!map str EntryVec) with "agent-<i>" -> #(i, i^2) entries using in-place (!vec i64) updates.
+/// Computes a boxed, clamped, and scored ADT value from a seed integer with verified refinements.
 // local
-// !unique: m: (!map str entryvec), -> (!map str entryvec)
-fn build_unique_index(i: i64, n: i64, m: HashMap<String, EntryVec>) -> HashMap<String, EntryVec> {
-    if (i >= n) {
-        m
-    } else {
-        let k = concat("agent-", i.to_string());
-        let v0: Vec<i64> = vec![0, 0]; // !unique
-        let v1: Vec<i64> = map_put(v0, 0, i); // !unique
-        let v2: Vec<i64> = map_put(v1, 1, (i * i)); // !unique
-        build_unique_index((i + 1), n, map_put(m, k, v2))
-    }
+fn compute_adt_score(seed: i64) -> i64 {
+    let clamped = (if (seed > 0) { clamp_pos(seed) } else { 0 });
+    let boxed = adt::make_box(clamped);
+    adt::score_result(adt::core::Option::adt::Some(adt::core::Result::adt::Ok(adt::box_val(boxed))))
 }
 
-/// Increments every element in [i, n) of a linear !i32-vec in place via tail recursion.
+/// Unwraps an empty Option against a non-negative fallback with verified refinements.
+// local
+fn compute_adt_none(fallback: i64) -> i64 {
+    adt::unwrap_or(adt::core::Option::adt::None, (if (fallback >= 0) { fallback } else { 0 }))
+}
+
+/// Increments elements [0, rem) of a linear !i32-vec in place with verified bounds and termination.
 // local
 // !unique: iv: !i32-vec, -> !i32-vec
-fn bump_i32(iv: Vec<i32>, i: i64, n: i64) -> Vec<i32> {
-    if (i >= n) {
+fn bump_i32(iv: Vec<i32>, rem: i64) -> Vec<i32> {
+    // decreases: rem
+    debug_assert!((rem >= 0));
+    if (rem <= 0) {
         iv
     } else {
-        bump_i32(map_put(iv, i, (al_at(iv, i) + 1)), (i + 1), n)
+        let idx = (rem - 1);
+        if ((idx >= 0) && (idx < iv.len())) {
+            let cur = al_vec_ref(iv, idx);
+            bump_i32(i32_vec_set(iv, idx, (if ((cur >= -1000000) && (cur <= 1000000)) { (cur + 1) } else { cur })), idx)
+        } else {
+            iv
+        }
     }
 }
 
-/// Exercises packed f32-vec, !i32-vec, and u8-vec SIMD primitives and collects their scalar results.
+/// Allocates a 4-element !i32-vec initialized to 10 and increments every slot in place.
 // local
-fn simd_summary() -> Vec<i64> {
-    let fv = (vec![f64(1), f64(2), f64(3), f64(4)]).clone();
-    let fv2 = f32_vec_scale(fv, f64(2));
-    let fdot = f64_to_int(f32_vec_dot(fv, fv2));
-    let iv0: Vec<i32> = vec![10; (4) as usize]; // !unique
-    let iv1: Vec<i32> = bump_i32(iv0, 0, 4); // !unique
-    let isum = iv1.iter().sum();
-    let uv = (vec![65, 76, 73, 69, 78]).clone();
-    let uidx = u8_vec_find(uv, 73, 0);
-    let usum = uv.iter().sum();
-    vec![fdot, isum, uidx, usum]
+// !unique: -> !i32-vec
+fn make_bumped_i32() -> Vec<i32> {
+    bump_i32(vec![10; (4) as usize], 4)
 }
 
-/// Returns map length along with the indexed id and square for key as multiple return values.
+/// Exercises packed !i32-vec and u8-vec SIMD primitives and returns a fixed-arity SimdStats tuple.
 // local
-fn stats(m: EntryIndex, key: String) -> Val {
-    let v: EntryVec = al_map_get_or(m, key, vec![0, 0]);
-    (m.len(), al_vec_get_or(v, 0, 0), al_vec_get_or(v, 1, 0))
+fn simd_summary() -> SimdStats {
+    let w0 = vec![2; (4) as usize];
+    let iv1 = make_bumped_i32();
+    let idot_raw = (if (w0.len() == iv1.len()) { i32_vec_dot(w0, iv1) } else { 0 });
+    let idot = (if ((idot_raw >= 0) && (idot_raw <= 1000000)) { idot_raw } else { 0 });
+    let isum_raw = iv1.iter().sum();
+    let isum = (if ((isum_raw >= 0) && (isum_raw <= 1000000)) { isum_raw } else { 0 });
+    let uv0 = vec![65; (5) as usize];
+    let uv1 = u8_vec_set(uv0, 2, 73);
+    let uidx_raw = u8_vec_find(uv1, 73, 0);
+    let uidx = (if ((uidx_raw >= -1) && (uidx_raw <= 1000000)) { uidx_raw } else { -1 });
+    let usum_raw = uv1.iter().sum();
+    let usum = (if ((usum_raw >= 0) && (usum_raw <= 1000000)) { usum_raw } else { 0 });
+    vec![idot, isum, uidx, usum]
 }
 
-/// Looks up a default score from a typed ScoreMap with a non-negative fallback.
+/// Packs a fixed-arity heterogeneous header record as (tuple str i64 i64).
 // local
-fn default_score(m: ScoreMap, key: String) -> i64 {
-    al_map_get_or(m, key, 0)
+fn make_header(magic: String, ver: i64, val: i64) -> HeaderInfo {
+    vec![magic, ver, val]
 }
 
-/// End-to-end pure v2 showcase combining qualified ADTs, parameterized containers, generics,
-/// checked fn types, with-arena linear maps, SIMD vecs, and bytes-*.
-pub fn demo() -> Val {
-    let seed_pair = swap(cons(0, 19));
-    let seed_val = apply_twice((|n| {
-        (n + 1)
-    }), head(seed_pair));
-    let boxed = adt::make_box(clamp_pos(seed_val));
-    let opt_hit = adt::core::Option::adt::Some(adt::core::Result::adt::Ok(adt::box_val(boxed)));
-    let opt_miss = adt::core::Option::adt::None;
-    let defaults: ScoreMap = HashMap::from([("fallback", 7)]);
-    let fallback = default_score(defaults, "fallback");
-    let arena_res = {
-        let m0: HashMap<String, EntryVec> = HashMap::new(); // !unique
-        let m1: HashMap<String, EntryVec> = build_unique_index(0, 100, m0); // !unique
-        let orig_cnt = m1.len();
-        let m2: HashMap<String, EntryVec> = map_del(m1, "agent-0"); // !unique
-        let s_score = adt::score_result(opt_hit);
-        let s_none = adt::unwrap_or(opt_miss, fallback);
-        let (cnt, id, sq) = stats(m2, "agent-42");
-        vec![orig_cnt, cnt, id, sq, s_score, s_none]
-    };
-    let hdr = bytes_concat(vec!["ALIN", bytes_u32(1), bytes_u64(42)]);
+/// Returns a pure typed closure incrementing bounded integers by 2.
+// local
+fn make_stepper() -> impl Fn(i64) -> i64 {
+    (|n: i64| -> i64 {
+        if ((n >= -1000) && (n <= 1000)) {
+            (n + 2)
+        } else {
+            0
+        }
+    })
+}
+
+/// Splits a bounded total into quotient and remainder via typed bind over (values ...).
+// local
+fn split_budget(total: i64) -> ScorePair {
+    if ((total >= 0) && (total <= 10000)) {
+        let (q, r): (i64, i64) = (al_div(total, 4), al_mod(total, 4));
+        vec![q, r]
+    } else {
+        vec![0, 0]
+    }
+}
+
+/// Builds a 2-element (vec i64) holding (id, id^2) for bounded id values.
+// local
+fn make_entry(id: i64) -> Vec<i64> {
+    if ((id >= 0) && (id <= 100000)) {
+        vec![id, (id * id)]
+    } else {
+        vec![0, 0]
+    }
+}
+
+/// Packs the 6 arena-pass integers into a fixed-arity ArenaReport tuple.
+// local
+fn pack_arena_report(q: i64, r: i64, id: i64, sq: i64, s_score: i64, s_none: i64) -> ArenaReport {
+    vec![q, r, id, sq, s_score, s_none]
+}
+
+/// Runs the arena-scoped budget split, ADT scoring, and entry lookup, returning an ArenaReport tuple.
+// local
+fn run_arena_pass(seed_val: i64, fallback: i64) -> ArenaReport {
+    {
+        // with-arena
+        let budget = split_budget(170);
+        let s_score = compute_adt_score(seed_val);
+        let s_none = compute_adt_none(fallback);
+        let entry = make_entry(42);
+        let (q, r, id, sq): (i64, i64, i64, i64) = (budget[0], budget[1], al_vec_get_or(entry, 0, 0), al_vec_get_or(entry, 1, 0));
+        pack_arena_report(q, r, id, sq, s_score, s_none)
+    }
+}
+
+/// End-to-end pure showcase combining qualified ADTs, strict types, nullable narrowing,
+/// heterogeneous tuples, typed bind/lambda, effect polymorphism, arenas, and SIMD vecs.
+pub fn demo() -> DemoResult {
+    let seed_pair = swap(vec![0, 19]);
+    let _stepper = make_stepper();
+    let s0 = seed_pair[0];
+    let seed_val = (if ((s0 > 0) && (s0 <= 1000)) { (s0 + 2) } else { 1 });
+    let fallback = score_or(lookup_bonus(1), 0);
+    let arena_res = run_arena_pass(seed_val, fallback);
     let simd = simd_summary();
+    let hdr = make_header("ALIEN", 2, arena_res[2]);
     vec![
         sym("pure-ok"),
-        vec![
-            sym("orig-len"),
-            nth(0, arena_res),
-            sym("after-del"),
-            nth(1, arena_res),
-            sym("id"),
-            nth(2, arena_res),
-            sym("sq"),
-            nth(3, arena_res)
-        ],
-        vec![sym("adt-score"), nth(4, arena_res), sym("adt-none"), nth(5, arena_res)],
-        vec![
-            sym("simd-f32-dot"),
-            nth(0, simd),
-            sym("i32-sum"),
-            nth(1, simd),
-            sym("u8-find"),
-            nth(2, simd),
-            sym("u8-sum"),
-            nth(3, simd)
-        ],
-        vec![
-            sym("bytes-len"),
-            hdr.len(),
-            sym("magic"),
-            (&hdr[0..4] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-            sym("ver"),
-            bytes_u32_at(hdr, 4),
-            sym("val"),
-            bytes_u64_at(hdr, 8)
-        ]
+        vec![arena_res[0], arena_res[1], arena_res[2], arena_res[3]],
+        vec![arena_res[4], arena_res[5]],
+        simd,
+        hdr
     ]
 }
 

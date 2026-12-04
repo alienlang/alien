@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 8 fns, 1 structs | 6 effectful]
+// [Alien pure view (rust) | 10 fns, 1 structs | 8 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -13,7 +13,16 @@ pub type WorkerId = i64;
 pub type WorkerPids = Vec<Pid>;
 
 /// Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
-pub type EchoTuple = Vec<Val>;
+pub type EchoTuple = (i64, i64, String, Vec<f32>, Vec<u8>);
+
+/// Summary tuple carrying worker count, worker total, and combined total with future result.
+pub type WorkerSummary = (i64, i64, i64);
+
+/// Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums.
+pub type ZeroCopySummary = (i64, bool, bool, i64, i64);
+
+/// Top-level result tuple returned by demo combining worker and zero-copy summaries.
+pub type ActorDemoResult = (Symbol, WorkerSummary, ZeroCopySummary);
 
 /// Message protocol ADT exchanged between the demo parent and worker/echo actors.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,11 +54,30 @@ fn dbl_str(s: String, k: i64) -> String {
 }
 
 /// Actor shell functions (!actors)
+/// Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
+// local
+// !caps: !actors
+fn spawn_fib_future(n: i64) -> Future<i64> {
+    future(fib(n, 0, 1))
+}
+
+/// Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
+// local
+// !caps: !actors
+fn await_opt_future(f: Option<Future<i64>>) -> i64 {
+    if al_truthy(futurep(f)) {
+        force(f)
+    } else {
+        0
+    }
+}
+
 /// Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 // local
 // !caps: !actors
-fn worker(parent: Pid, id: WorkerId, n: i64) -> Val {
-    send(parent, ActorMsg::WorkResult(id, fib(n, 0, 1)))
+fn worker(parent: Pid, id: WorkerId, n: i64) -> Symbol {
+    send(parent, ActorMsg::WorkResult(id, fib(n, 0, 1)));
+    sym("sent")
 }
 
 /// Spawns one Fibonacci worker actor per worker id and returns their collected pids.
@@ -90,7 +118,7 @@ fn collect_results(k: i64, acc: i64) -> i64 {
 /// Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 // local
 // !caps: !actors
-fn echo_bin(parent: Pid) -> Val {
+fn echo_bin(parent: Pid) -> Symbol {
     let __xar_msg = recv_timeout(5000); // recv-match
     match __xar_msg {
         None => {
@@ -99,14 +127,15 @@ fn echo_bin(parent: Pid) -> Val {
         Some(__xar_m) => {
             match __xar_m {
                 ActorMsg::BinBatch(b, fv, uv) => {
-                    send(parent, ActorMsg::EchoReply(b.len(), al_at(b, 0), b, fv, uv))
+                    send(parent, ActorMsg::EchoReply(b.len(), al_at(b, 0), b, fv, uv));
+                    sym("echoed")
                 }
             }
         }
     }
 }
 
-/// Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
+/// Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple.
 // local
 // !caps: !actors
 fn recv_echo() -> EchoTuple {
@@ -126,14 +155,20 @@ fn recv_echo() -> EchoTuple {
     }
 }
 
-/// Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
+/// Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 // !caps: !actors
-pub fn demo() -> Val {
+pub fn demo() -> ActorDemoResult {
     let me = self_();
+    let fut_fib: Future<i64> = spawn_fib_future(30);
     let _workers = spawn_fib_workers(me, vec![1, 2, 3, 4], 30, None);
     let total = collect_results(4, 0);
+    let fut_val = await_opt_future(fut_fib);
+    let combine = (|a: i64, b: i64| -> i64 {
+        (a + b)
+    });
+    let grand_total = combine(total, fut_val);
     let big = dbl_str("ALIEN001", 17);
-    let _p = send(me, big);
+    let _p_2 = send(me, big);
     let sb = recv();
     let fv = (vec![f64(1), f64(2), f64(3), f64(4)]).clone();
     let uv = (vec![65, 76, 73, 69, 78]).clone();
@@ -143,25 +178,14 @@ pub fn demo() -> Val {
     send(w2, ActorMsg::BinBatch(sb, fv, uv));
     let r1 = recv_echo();
     let r2 = recv_echo();
-    let b1 = nth(2, r1);
-    let b2 = nth(2, r2);
-    let fv1 = nth(3, r1);
-    let uv1 = nth(4, r1);
+    let b1 = al_at(r1, 2);
+    let b2 = al_at(r2, 2);
+    let fv1 = al_at(r1, 3);
+    let uv1 = al_at(r1, 4);
     vec![
         sym("actors-ok"),
-        vec![sym("workers"), 4, sym("fib30x4"), total],
-        vec![
-            sym("zerocopy-bytes"),
-            nth(0, r1),
-            sym("ptr-eq-1"),
-            al_eq(sb, b1),
-            sym("ptr-eq-2"),
-            al_eq(b1, b2),
-            sym("f32-sum"),
-            f64_to_int(fv1.iter().sum()),
-            sym("u8-sum"),
-            uv1.iter().sum()
-        ]
+        vec![4, total, grand_total],
+        vec![al_at(r1, 0), al_eq(sb, b1), al_eq(b1, b2), f64_to_int(fv1.iter().sum()), uv1.iter().sum()]
     ]
 }
 

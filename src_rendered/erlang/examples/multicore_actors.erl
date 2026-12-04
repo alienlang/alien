@@ -1,8 +1,8 @@
-% [Alien pure view (erlang) | 8 fns, 1 structs | 6 effectful]
+% [Alien pure view (erlang) | 10 fns, 1 structs | 8 effectful]
 % effects: spawn=3
 -module(alien_mod).
 -export([demo/0]).
--export_type([workerid/0, workerpids/0, echotuple/0]).
+-export_type([workerid/0, workerpids/0, echotuple/0, workersummary/0, zerocopysummary/0, actordemoresult/0]).
 
 %% Integer identifier assigned to each spawned Fibonacci worker actor.
 -type workerid() :: integer().
@@ -11,7 +11,16 @@
 -type workerpids() :: list(pid()).
 
 %% Summary tuple carrying echoed byte count, sample byte, string, and SIMD vectors.
--type echotuple() :: list(any()).
+-type echotuple() :: {integer(), integer(), string(), list(float()), list(integer())}.
+
+%% Summary tuple carrying worker count, worker total, and combined total with future result.
+-type workersummary() :: {integer(), integer(), integer()}.
+
+%% Summary tuple carrying echoed byte count, pointer-identity flags, and SIMD vector sums.
+-type zerocopysummary() :: {integer(), boolean(), boolean(), integer(), integer()}.
+
+%% Top-level result tuple returned by demo combining worker and zero-copy summaries.
+-type actordemoresult() :: {atom(), workersummary(), zerocopysummary()}.
 
 %% Message protocol ADT exchanged between the demo parent and worker/echo actors.
 %% -type actormsg() :: {workresult, workerid(), integer()} | {binbatch, string(), list(float()), list(integer())} | {echoreply, integer(), integer(), string(), list(float()), list(integer())}.
@@ -36,12 +45,30 @@ dbl_str(S, K) ->
     end.
 
 %% Actor shell functions (!actors)
+%% Launches a typed (future i64) computing fib(n) concurrently alongside actor workers.
+% local
+% !caps: !actors
+% -spec spawn_fib_future(integer()) -> any().
+spawn_fib_future(N) ->
+    al_future(fun() -> fib(N, 0, 1) end).
+
+%% Forces a nullable future via flow-sensitive futurep narrowing, returning 0 when absent.
+% local
+% !caps: !actors
+% -spec await_opt_future(any() | nil) -> integer().
+await_opt_future(F) ->
+    case (is_tuple(F) andalso element(1, F) =:= al_future) of
+        true -> al_force(F);
+        false -> 0
+    end.
+
 %% Actor entry point that computes fib(n) on its own thread and sends WorkResult to parent.
 % local
 % !caps: !actors
-% -spec worker(pid(), workerid(), integer()) -> any().
+% -spec worker(pid(), workerid(), integer()) -> atom().
 worker(Parent, Id, N) ->
-    (Parent ! {workresult, Id, fib(N, 0, 1)}).
+    (Parent ! {workresult, Id, fib(N, 0, 1)}),
+    sent.
 
 %% Spawns one Fibonacci worker actor per worker id and returns their collected pids.
 % local
@@ -77,31 +104,37 @@ collect_results(K, Acc) ->
 %% Receives a BinBatch and echoes its byte length, first byte, and handles back without copying buffers.
 % local
 % !caps: !actors
-% -spec echo_bin(pid()) -> any().
+% -spec echo_bin(pid()) -> atom().
 echo_bin(Parent) ->
     receive
-        {binbatch, B, Fv, Uv} -> (Parent ! {echoreply, al_len(B), al_at(B, 0), B, Fv, Uv})
+        {binbatch, B, Fv, Uv} -> (Parent ! {echoreply, al_len(B), al_at(B, 0), B, Fv, Uv}),
+        echoed
     after 5000 ->
         error("Timed out waiting for BinBatch")
     end.
 
-%% Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields for identity and sum checks.
+%% Awaits a non-empty EchoReply (5-second timeout) and unpacks its fields into a typed EchoTuple.
 % local
 % !caps: !actors
 % -spec recv_echo() -> echotuple().
 recv_echo() ->
     receive
-        {echoreply, Nb, B0, Buf, Fv, Uv} when (Nb > 0) -> [Nb, B0, Buf, Fv, Uv]
+        {echoreply, Nb, B0, Buf, Fv, Uv} when (Nb > 0) -> al_vec([Nb, B0, Buf, Fv, Uv])
     after 5000 ->
         error("Timed out waiting for EchoReply")
     end.
 
-%% Runs 4 parallel Fibonacci workers and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD fan-out check.
+%% Runs 4 parallel Fibonacci workers plus a typed (future i64) and a 2-actor zero-copy 1 MiB SHARED_BIN + SIMD check.
 % !caps: !actors
+% -spec demo() -> actordemoresult().
 demo() ->
     Me = self(),
+    FutFib = spawn_fib_future(30),
     _Workers = spawn_fib_workers(Me, [1, 2, 3, 4], 30, nil),
     Total = collect_results(4, 0),
+    FutVal = await_opt_future(FutFib),
+    Combine = fun(A, B) -> (A + B) end,
+    GrandTotal = Combine(Total, FutVal),
     Big = dbl_str("ALIEN001", 17),
     _P = (Me ! Big),
     Sb = receive AlMsg_1 -> AlMsg_1 end,
@@ -113,26 +146,15 @@ demo() ->
     (W2 ! {binbatch, Sb, Fv, Uv}),
     R1 = recv_echo(),
     R2 = recv_echo(),
-    B1 = al_nth(2, R1),
-    B2 = al_nth(2, R2),
-    Fv1 = al_nth(3, R1),
-    Uv1 = al_nth(4, R1),
-    [
+    B1 = al_at(R1, 2),
+    B2 = al_at(R2, 2),
+    Fv1 = al_at(R1, 3),
+    Uv1 = al_at(R1, 4),
+    al_vec([
         'actors-ok',
-        [workers, 4, fib30x4, Total],
-        [
-            'zerocopy-bytes',
-            al_nth(0, R1),
-            'ptr-eq-1',
-            (Sb =:= B1),
-            'ptr-eq-2',
-            (B1 =:= B2),
-            'f32-sum',
-            trunc(al_vec_sum(Fv1)),
-            'u8-sum',
-            al_vec_sum(Uv1)
-        ]
-    ].
+        al_vec([4, Total, GrandTotal]),
+        al_vec([al_at(R1, 0), (Sb =:= B1), (B1 =:= B2), trunc(al_vec_sum(Fv1)), al_vec_sum(Uv1)])
+    ]).
 
 %% Alien semantics helpers
 
@@ -154,13 +176,6 @@ al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
 
-al_nth(I, L) when is_list(L), I >= 0 ->
-    case I < length(L) of
-        true -> lists:nth(I + 1, L);
-        false -> nil
-    end;
-al_nth(_, _) -> nil.
-
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].
 
@@ -172,4 +187,13 @@ al_cdr(_) -> nil.
 
 al_vec_sum({al_vec, L}) -> lists:sum(L);
 al_vec_sum(L) when is_list(L) -> lists:sum(L).
+
+al_future(Thunk) ->
+    Ref = make_ref(),
+    Parent = self(),
+    spawn(fun() -> Parent ! {Ref, Thunk()} end),
+    {al_future, Ref}.
+
+al_force({al_future, Ref}) ->
+    receive {Ref, Val} -> Val end.
 

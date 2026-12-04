@@ -1,14 +1,16 @@
-% [Alien pure view (erlang) | 6 fns, 1 structs | 4 effectful]
+% [Alien pure view (erlang) | 9 fns, 1 structs | 6 effectful]
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
 -export([run_server/2, run_client/1, spawn_server/4, demo/0]).
--export_type([payloadvec/0]).
+-export_type([payloadvec/0, tcpreplytuple/0]).
 
 %% TCP port number used for local loopback actor node communication.
 %% -type port() :: integer().
 
 %% Integer vector payload transmitted inside TCP actor request messages.
 -type payloadvec() :: list(integer()).
+
+-type tcpreplytuple() :: {atom(), any(), integer()}.
 
 %% Message protocol ADT exchanged between the TCP server and client actor nodes.
 %% -type tcpmsg() :: {tcpreq, any(), payloadvec()} | {tcpok, atom(), any(), integer()}.
@@ -28,6 +30,13 @@ valid_tcp_req_p(N, Vals) ->
 build_tcp_reply(N, Vals) ->
     {tcpok, 'tcp-actors-ok', (N * 2), al_len(Vals)}.
 
+%% Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
+% local
+% -spec choose_ports(integer()) -> {port(), port()}.
+choose_ports(Now) ->
+    ServerPort = (22000 + al_mod(al_div(Now, 1000), 10000)),
+    {values, ServerPort, (ServerPort + 1)}.
+
 %% TCP / Actor shell functions
 %% Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
 % !caps: (!actors !net)
@@ -46,17 +55,35 @@ run_server(ServerPort, ClientPort) ->
         error("Actor server timed out")
     end.
 
-%% Connects to node 1, sends a BigInt + vector TcpReq, and awaits the matching TcpOk within 2 seconds.
+%% Connects to node 1, sends a BigInt + vector TcpReq, and returns the verified TcpOk fields as a tuple.
 % !caps: (!actors !net)
-% -spec run_client(port()) -> list(any()).
+% -spec run_client(port()) -> tcpreplytuple().
 run_client(ServerPort) ->
     node_connect(1, "127.0.0.1", ServerPort),
     (make_pid(1, 1) ! {tcpreq, 1000000000000000000000000000000, al_vec([10, 20, 30, 40])}),
     receive
-        {tcpok, Tag, Doubled, Count} when (Tag =:= 'tcp-actors-ok') -> [Tag, Doubled, Count]
+        {tcpok, Tag, Doubled, Count} when (Tag =:= 'tcp-actors-ok') -> al_vec([Tag, Doubled, Count])
     after 2000 ->
         error("Actor client timed out")
     end.
+
+%% Waits up to timeout-ms for the background server actor exit code, returning nil on timeout.
+% local
+% !caps: !actors
+% -spec await_server_exit(integer()) -> integer() | nil.
+await_server_exit(TimeoutMs) ->
+    receive
+        [Rc, _Out, _Err] -> Rc
+    after TimeoutMs ->
+        nil
+    end.
+
+%% Invokes an effect-annotated client runner against server-port without requiring !dyn.
+% local
+% !caps: (!actors !net)
+% -spec call_client(fun((port()) -> tcpreplytuple()), port()) -> tcpreplytuple().
+call_client(F, ServerPort) ->
+    F(ServerPort).
 
 %% Background actor that re-execs this binary with --call run-server and forwards its exit tuple.
 % !caps: (!actors !exec)
@@ -75,33 +102,25 @@ spawn_server(Parent, Program, ServerPort, ClientPort) ->
 
 %% Picks a local port pair, listens as node 2, spawns the server process, and verifies the client round-trip.
 % !caps: (!io !net !exec !actors)
+% -spec demo() -> list(any()).
 demo() ->
-    Now = sys_time_ns(),
-    ServerPort = (22000 + al_mod(al_div(Now, 1000), 10000)),
-    ClientPort = (ServerPort + 1),
+    {values, ServerPort, ClientPort} = choose_ports(sys_time_ns()),
     _ = node_listen(2, ClientPort),
     Parent = self(),
     Program = al_list_head_or(sys_argv(), ""),
     _Worker = spawn(fun() -> spawn_server(Parent, Program, ServerPort, ClientPort) end),
-    EarlyExit = receive
-        [Rc, _Out, _Err] -> error(("Actor server exited early with code " ++ al_str(Rc)))
-    after 200 ->
-        nil
-    end,
-    Result = case al_truthy(EarlyExit) of
-        true -> EarlyExit;
-        false -> run_client(ServerPort)
-    end,
-    ServerRc = receive
-        [Rc_1, _Out_1, _Err_1] -> Rc_1
-    after 2000 ->
-        -1
-    end,
-    case ((is_list(Result) andalso Result =/= []) andalso
-        (al_car(Result) =:= 'tcp-actors-ok') andalso
-        (ServerRc == 0)) of
-        true -> Result;
-        false -> error("Actor exchange did not complete")
+    EarlyRc = await_server_exit(200),
+    case (not (EarlyRc =:= nil orelse EarlyRc =:= [])) of
+        true -> error(("Actor server exited early with code " ++ al_str(EarlyRc)));
+        false ->
+            Reply = call_client(fun(P) -> run_client(P) end, ServerPort),
+            ServerRc = await_server_exit(2000),
+            case ((al_at(Reply, 0) =:= 'tcp-actors-ok') andalso
+                (not (ServerRc =:= nil orelse ServerRc =:= [])) andalso
+                (ServerRc == 0)) of
+                true -> [al_at(Reply, 0), al_at(Reply, 1), al_at(Reply, 2)];
+                false -> error("Actor exchange did not complete")
+            end
     end.
 
 %% Alien semantics helpers
@@ -128,6 +147,16 @@ al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
 
 al_vec(Xs) -> {al_vec, Xs}.
 
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
+
 al_list_head_or(nil, D) -> D;
 al_list_head_or([], D) -> D;
 al_list_head_or([H | _], _) -> H;
@@ -138,9 +167,6 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
-
-al_car([H | _]) -> H;
-al_car(_) -> nil.
 
 al_str(X) when is_integer(X) -> integer_to_list(X);
 al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);

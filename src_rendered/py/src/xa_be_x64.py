@@ -18640,10 +18640,11 @@ def xa_be_x64_compile_jit(forms, symalist, jitvbase):
     uforms = xa_expand_user_macros(forms)
     mforms = xa_prep_forms_with(uforms, xa_forms_use_std_p([uforms]))
     no_tc = xa_cli_no_typecheck_p()
+    strict_tc = xa_cli_strict_types_p()
     mod0a = xa_cmod_new()
     mod0 = (
-        xa_cmod_set_o2(mod0a, [None, None, None, xa_cflags_with_no_tc(None, True)])
-        if al_truthy(no_tc)
+        xa_cmod_set_o2(mod0a, [None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+        if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
     mod1 = xa_scan_top_loop_pre(mforms, mod0)
@@ -18673,7 +18674,11 @@ def xa_be_x64_compile_jit_sandbox(forms0, symalist, jitvbase, caps):
     _nstd = xa_sb_check_no_std_redef(expanded)
     pforms = xa_append_fast(xa_prep_std_forms(expanded), expanded)
     cspec = xa_sandbox_caps_spec(caps)
-    cf = xa_cflags_with_no_tc([None, cspec, True], xa_cli_no_typecheck_direct_p())
+    cf = xa_cflags_with_tc(
+        [None, cspec, True],
+        xa_cli_no_typecheck_direct_p(),
+        xa_cli_strict_types_direct_p()
+    )
     mod0a = xa_cmod_new()
     mod0 = xa_be_x64_cmod_set_pure_o2(mod0a, [None, None, None, cf])
     mod1 = xa_scan_top_loop(pforms, mod0)

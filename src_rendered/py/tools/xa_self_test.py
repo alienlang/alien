@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 653 fns, 0 structs | 316 effectful]
+# [Alien pure view (python) | 661 fns, 0 structs | 316 effectful]
 # effects: sys-exec=113, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1002,6 +1002,10 @@ def xat_stage0_vm_names():
         "xa-try",
         "xa-jit-sandbox",
         "xa-jit-sandbox-stats",
+        "bytes-byte",
+        "bytes-u32",
+        "bytes-u64",
+        "bytes-concat",
         "pmap",
         "pmap-vec",
         "pfold",
@@ -1082,21 +1086,51 @@ def xat_is_struct_head(hd):
 def xat_is_type_head(hd):
     return al_eq(hd, sym("type"))
 
-# Validate that a generic header tail is a proper list of distinct non-reserved symbol type parameters.
-def xat_tparams_valid_p(tps, seen):
+# Validate that a `!`-prefixed effect parameter has a non-empty suffix not colliding with builtin caps or unique bases.
+def xat_eff_param_valid_p(nm):
+    if ((al_len(nm) <= 1) or (not al_num_eq(al_at(nm, 0), 33))):
+        return None
+    else:
+        suf = al_sub(nm, 1, al_len(nm))
+        return al_bool((not (al_equal(suf, "io") or
+            al_equal(suf, "fs") or
+            al_equal(suf, "fs-ro") or
+            al_equal(suf, "fs-rw") or
+            al_equal(suf, "net") or
+            al_equal(suf, "exec") or
+            al_equal(suf, "actors") or
+            al_equal(suf, "jit") or
+            al_equal(suf, "try") or
+            al_equal(suf, "dyn") or
+            al_equal(suf, "pure") or
+            al_equal(suf, "vec") or
+            al_equal(suf, "map") or
+            al_equal(suf, "i64-vec") or
+            al_equal(suf, "f64-vec") or
+            al_equal(suf, "f32-vec") or
+            al_equal(suf, "i32-vec") or
+            al_equal(suf, "u8-vec"))))
+
+# Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
+def xat_tparams_valid_p(tps, seen, allow_eff):
     if (tps is None):
         return True
     elif (pairp(tps) and (not (head(tps) is None)) and symbolp(head(tps))):
         nm = string_downcase(str(head(tps)))
         if (al_equal(nm, "t") or (nm in seen)):
             return None
+        elif ((al_len(nm) > 0) and al_num_eq(al_at(nm, 0), 33)):
+            if (al_truthy(allow_eff) and al_truthy(xat_eff_param_valid_p(nm))):
+                return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff)
+            else:
+                return None
         else:
-            return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True))
+            return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff)
     else:
         return None
 
-# Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, or nil if invalid.
-def xat_def_hdr_sym(hdr):
+# Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
+def xat_hdr_sym(hdr, allow_eff):
     if ((not (hdr is None)) and symbolp(hdr) and (not al_equal(string_downcase(str(hdr)), "t"))):
         return hdr
     elif (pairp(hdr) and
@@ -1104,10 +1138,18 @@ def xat_def_hdr_sym(hdr):
         symbolp(head(hdr)) and
         (not al_equal(string_downcase(str(head(hdr))), "t")) and
         pairp(tail(hdr)) and
-        al_truthy(xat_tparams_valid_p(tail(hdr), {}))):
+        al_truthy(xat_tparams_valid_p(tail(hdr), {}, allow_eff))):
         return head(hdr)
     else:
         return None
+
+# Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+def xat_def_hdr_sym(hdr):
+    return xat_hdr_sym(hdr, True)
+
+# Extract the defined symbol from a `type`/`struct`/`data` header, rejecting `!`-prefixed parameters.
+def xat_type_hdr_sym(hdr):
+    return xat_hdr_sym(hdr, None)
 
 # Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 def xat_hdr_tparams_map_loop(tps, acc):
@@ -1191,7 +1233,19 @@ def xat_is_type_spec(t0, tpset, tdecls):
                                                                                                                         al_equal(s, "bytes") or
                                                                                                                         (
                                                                                                                             al_equal(s, "fn") or
-                                                                                                                            (al_equal(s, "function") or (al_bool((s in tpset)) or al_bool((s in tdecls))))
+                                                                                                                            (
+                                                                                                                                al_equal(s, "function") or
+                                                                                                                                (
+                                                                                                                                    al_equal(s, "?") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(s, "tuple") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(s, "future") or
+                                                                                                                                            (al_equal(s, "values") or (al_bool((s in tpset)) or al_bool((s in tdecls))))
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
                                                                                                                         )
                                                                                                                     )
                                                                                                                 )
@@ -1288,6 +1342,39 @@ def xat_let_bind_sym(lhs):
     else:
         return None
 
+# Check whether a type annotation carries a `!` uniqueness prefix (symbol, string, or parameterized `(!vec T)`).
+def xat_type_is_unique_p(typ):
+    if symbolp(typ):
+        s = str(typ)
+        return (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33)))
+    elif stringp(typ):
+        return (al_bool((al_len(typ) > 0)) and al_bool(al_num_eq(al_at(typ, 0), 33)))
+    elif pairp(typ):
+        hd = head(typ)
+        if symbolp(hd):
+            s = str(hd)
+            return (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33)))
+        elif stringp(hd):
+            return (al_bool((al_len(hd) > 0)) and al_bool(al_num_eq(al_at(hd, 0), 33)))
+        else:
+            return None
+    else:
+        return None
+
+# Extract the bound variable symbol from a bare `x` or typed `(x Type)` lambda/bind spec, rejecting `!` unique types.
+def xat_lam_bind_sym(spec):
+    if ((not (spec is None)) and symbolp(spec)):
+        return spec
+    elif (pairp(spec) and
+        (not (head(spec) is None)) and
+        symbolp(head(spec)) and
+        pairp(tail(spec)) and
+        (tail(tail(spec)) is None) and
+        (not al_truthy(xat_type_is_unique_p(head(tail(spec)))))):
+        return head(spec)
+    else:
+        return None
+
 # Strip an optional `-> ReturnType` annotation from a `lambda` body form list.
 def xat_lambda_body(rest):
     if (pairp(rest) and
@@ -1315,6 +1402,17 @@ def xat_strip_contracts(rest):
     else:
         return rest
 
+# Verify every element of a parenthesized capability clause is a `!`-prefixed symbol in a proper list.
+def xat_eff_list_p(xs):
+    if (xs is None):
+        return True
+    elif (pairp(xs) and
+        symbolp(head(xs)) and
+        al_truthy((lambda s: (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33))))(str(head(xs))))):
+        return xat_eff_list_p(tail(xs))
+    else:
+        return None
+
 # Strip an optional `!cap` or `(!cap ...)` annotation before auditing a function body.
 def xat_strip_cap(rest):
     if (pairp(rest) and pairp(tail(rest))):
@@ -1322,9 +1420,7 @@ def xat_strip_cap(rest):
         if (symbolp(c0) and
             al_truthy((lambda s: (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33))))(str(c0)))):
             return tail(rest)
-        elif (pairp(c0) and
-            symbolp(head(c0)) and
-            al_truthy((lambda s: (al_bool((al_len(s) > 0)) and al_bool(al_num_eq(al_at(s, 0), 33))))(str(head(c0))))):
+        elif (pairp(c0) and al_truthy(xat_eff_list_p(c0))):
             return tail(rest)
         else:
             return rest
@@ -1362,7 +1458,7 @@ def xat_collect_arities_loop(forms, arities, names, tdecls):
                 else:
                     return xat_collect_arities_loop(tail(forms), arities, names, tdecls)
             elif (al_truthy(xat_is_struct_head(head(f))) and pairp(tail(f))):
-                hsym = xat_def_hdr_sym(head(tail(f)))
+                hsym = xat_type_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
                     nstr = string_downcase(str(hsym))
                     tpset = xat_hdr_tparams_map(head(tail(f)))
@@ -1391,13 +1487,13 @@ def xat_collect_type_names_loop(forms, acc):
                 pairp(tail(f)) and
                 pairp(tail(tail(f))) and
                 (tail(tail(tail(f))) is None)):
-                hsym = xat_def_hdr_sym(head(tail(f)))
+                hsym = xat_type_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
                     return xat_collect_type_names_loop(tail(forms), cons(string_downcase(str(hsym)), acc))
                 else:
                     return xat_collect_type_names_loop(tail(forms), acc)
             elif (al_truthy(xat_is_struct_head(head(f))) and pairp(tail(f))):
-                hsym = xat_def_hdr_sym(head(tail(f)))
+                hsym = xat_type_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
                     return xat_collect_type_names_loop(tail(forms), cons(string_downcase(str(hsym)), acc))
                 else:
@@ -1500,16 +1596,39 @@ def xat_audit_case_push(cls, bmap, stk):
         else:
             return xat_audit_case_push(tail(cls), bmap, stk)
 
-# Validate and bind target variable names of a `mv-let`/`bind` form.
-def xat_audit_mv_vars(vars, bmap, fn, issues):
+# Validate bare or typed `(x Type)` lambda parameter specs (rejecting duplicates and `!` unique types) into scope.
+def xat_audit_lam_params(params, bmap, seen, fn, issues):
+    if (params is None):
+        return (bmap, issues)
+    elif (pairp(params) is None):
+        return (bmap, cons((fn + ":bad_lambda"), issues))
+    else:
+        ps = xat_lam_bind_sym(head(params))
+        if (ps is None):
+            return xat_audit_lam_params(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues))
+        else:
+            pnm = str(ps)
+            if (pnm in seen):
+                return xat_audit_lam_params(tail(params), bmap, seen, fn, cons((fn + ":bad_lambda"), issues))
+            else:
+                return xat_audit_lam_params(tail(params), map_put(bmap, pnm, True), map_put(seen, pnm, True), fn, issues)
+
+# Validate and bind bare or typed `(var Type)` target variable names of a `mv-let`/`bind` form.
+def xat_audit_mv_vars(vars, bmap, seen, fn, issues):
     if (vars is None):
         return (bmap, issues)
     elif (pairp(vars) is None):
         return (bmap, cons((fn + ":bad_mv_let"), issues))
-    elif (symbolp(head(vars)) is None):
-        return xat_audit_mv_vars(tail(vars), bmap, fn, cons((fn + ":bad_mv_let"), issues))
     else:
-        return xat_audit_mv_vars(tail(vars), map_put(bmap, str(head(vars)), True), fn, issues)
+        vs = xat_lam_bind_sym(head(vars))
+        if (vs is None):
+            return xat_audit_mv_vars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues))
+        else:
+            vnm = str(vs)
+            if (vnm in seen):
+                return xat_audit_mv_vars(tail(vars), bmap, seen, fn, cons((fn + ":bad_mv_let"), issues))
+            else:
+                return xat_audit_mv_vars(tail(vars), map_put(bmap, vnm, True), map_put(seen, vnm, True), fn, issues)
 
 # Reject special forms that cannot legally appear as `->>` thread steps during static auditing.
 def xat_thread_bad_head_p(h):
@@ -1732,7 +1851,7 @@ def xat_audit_walk(fn, stk, arities, builtins, specials, issues):
                         (not al_truthy(xat_proper_list_p(tail(tail(args)))))):
                         return xat_audit_walk(fn, rem, arities, builtins, specials, cons((fn + ":bad_mv_let"), issues))
                     else:
-                        nb, iss1 = xat_audit_mv_vars(head(args), bound, fn, issues)
+                        nb, iss1 = xat_audit_mv_vars(head(args), bound, {}, fn, issues)
                         return xat_audit_walk(fn, cons(cons(head(tail(args)), bound), xat_push_same_bound(tail(tail(args)), nb, rem)), arities, builtins, specials, iss1)
                 elif al_equal(h, "lambda"):
                     if ((pairp(args) is None) or
@@ -1740,8 +1859,17 @@ def xat_audit_walk(fn, stk, arities, builtins, specials, issues):
                         (not al_truthy(xat_proper_list_p(tail(args))))):
                         return xat_audit_walk(fn, rem, arities, builtins, specials, cons((fn + ":bad_lambda"), issues))
                     else:
-                        nb, iss1 = xat_audit_params(head(args), bound, fn, issues)
-                        return xat_audit_walk(fn, xat_push_same_bound(xat_lambda_body(tail(args)), nb, rem), arities, builtins, specials, iss1)
+                        nb, iss1 = xat_audit_lam_params(head(args), bound, {}, fn, issues)
+                        rest = tail(args)
+                        has_arrow = (
+                            pairp(rest) and
+                            (symbolp(head(rest)) and (al_equal(str(head(rest)), "->") and pairp(tail(rest))))
+                        )
+                        if (al_truthy(has_arrow) and
+                            ((pairp(tail(tail(rest))) is None) or al_truthy(xat_type_is_unique_p(head(tail(rest)))))):
+                            return xat_audit_walk(fn, rem, arities, builtins, specials, cons((fn + ":bad_lambda"), iss1))
+                        else:
+                            return xat_audit_walk(fn, xat_push_same_bound(xat_lambda_body(rest), nb, rem), arities, builtins, specials, iss1)
                 elif al_equal(h, "cond"):
                     return xat_audit_walk(fn, xat_audit_cond_push(args, bound, rem), arities, builtins, specials, issues)
                 elif al_equal(h, "case"):
@@ -1789,10 +1917,20 @@ def xat_static_audit_loop(forms, arities, builtins, specials, issues):
                 if (pairp(tail(f)) and
                     pairp(tail(tail(f))) and
                     (tail(tail(tail(f))) is None) and
-                    (not (xat_def_hdr_sym(head(tail(f))) is None))):
+                    (not (xat_type_hdr_sym(head(tail(f))) is None))):
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
                 else:
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("type:bad_decl", issues))
+            elif al_truthy(xat_is_struct_head(head(f))):
+                if (pairp(tail(f)) and (not (xat_type_hdr_sym(head(tail(f))) is None))):
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                else:
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("struct:bad_hdr", issues))
+            elif al_eq(head(f), sym("data")):
+                if (pairp(tail(f)) and (not (xat_type_hdr_sym(head(tail(f))) is None))):
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                else:
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("data:bad_hdr", issues))
             else:
                 return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
         else:
@@ -2256,6 +2394,61 @@ def xat_phase0_wave12_selfcheck():
     else:
         return None
 
+# Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
+def xat_phase0_t7_selfcheck():
+    ok_src = ("(type xa-OptInt (? i64))\n" + "(type xa-PairIS (tuple i64 str))\n" + "(type xa-FutInt (future i64))\n" + "(type xa-MvIS (values i64 str))\n" + "(struct xa-s-opt (v ?))\n" + "(struct xa-s-tup (v tuple))\n" + "(struct xa-s-fut (v future))\n" + "(struct xa-s-val (v values))\n" + "(def (xa-t7-poly a !e) ((x a) (f (fn (a) a !e))) -> a !e (funcall f x))\n" + "(def (xa-t7-poly2 a !e) ((x a) (f (fn (a) a !e))) -> a (!io !e) (funcall f x))\n" + "(def xa-t7-tail-bind ((x i64)) -> i64\n" + "  (if (fx<= x 0) 0 (bind ((a i64)) (values (fx- x 1)) (xa-t7-tail-bind a))))\n" + "(def xa-t7-use ((o (? i64)) (p (tuple i64 str)) (fut (future i64))) -> (values i64 str)\n" + "  (let ((inc (lambda ((n i64) d) -> i64 (+ n d)))\n" + "        (so (make-xa-s-opt o))\n" + "        (st (make-xa-s-tup p))\n" + "        (sf (make-xa-s-fut fut))\n" + "        (sv (make-xa-s-val (values 1 2))))\n" + "    (bind ((a i64) (b str)) (values (funcall inc (if (null o) 0 o) (at p 0)) (at p 1))\n" + "      (mv-let ((k i64) s) (values (+ a (force fut)) b)\n" + "        (let ((_keep (list so st sf sv)))\n" + "          (values (xa-t7-poly k inc) s))))))\n")
+    ok_forms = xa_std_parse_lisp(ok_src)
+    ok_tnames = xat_collect_type_names_loop(ok_forms, None)
+    ok_tdecls = xat_map_put_list({}, ok_tnames)
+    bad_tr_forms = xa_std_parse_lisp(("(def xa-t7-nt-lam ((x i64)) -> i64 (let ((f (lambda ((y i64)) -> i64 (xa-t7-nt-lam y)))) (funcall f x)))\n" + "(def xa-t7-nt-bind1 ((x i64)) -> i64 (bind ((a i64)) (values (xa-t7-nt-bind1 x)) a))\n" + "(def xa-t7-nt-bind2 ((x i64)) -> i64 (bind ((a i64)) (values x) (+ 1 (xa-t7-nt-bind2 a))))\n"))
+    bad_st_forms = xa_std_parse_lisp(("(def xa-t7-ub-lam ((x i64)) -> i64 (funcall (lambda ((y i64)) -> i64 (+ y z)) x))\n" + "(def xa-t7-ub-bind ((x i64)) -> i64 (bind ((a i64)) (values x) (+ a w)))\n" + "(def xa-t7-bad-lu () (lambda ((v !vec)) (at v 0)))\n" + "(def xa-t7-bad-lup () (lambda ((v (!vec i64))) (at v 0)))\n" + "(def xa-t7-bad-lus () (lambda ((v \"!vec\")) (at v 0)))\n" + "(def xa-t7-bad-lret () (lambda ((x i64)) -> !vec x))\n" + "(def xa-t7-bad-ldup () (lambda ((x i64) x) x))\n" + "(def xa-t7-bad-lnb () (lambda ((x i64)) -> i64))\n" + "(def xa-t7-bad-bu () (bind ((v !vec)) (values (vec 1)) v))\n" + "(def xa-t7-bad-bus () (bind ((v \"!vec\")) (values (vec 1)) v))\n" + "(def xa-t7-bad-bd () (bind ((a i64) (a str)) (values 1 \"x\") a))\n" + "(def (xa-t7-bad-cl a !e) ((x a)) -> a (!io missing-v) x)\n" + "(type (xa-t7-bad-te !e) i64)\n" + "(struct (xa-t7-bad-se !e) (x i64))\n" + "(data (xa-t7-bad-de !e) (xa-c i64))\n"))
+    bad_cap_forms = xa_std_parse_lisp("(def (xa-t7-bad-cap !io) ((x i64)) x)\n")
+    bad_uniq_forms = xa_std_parse_lisp("(def (xa-t7-bad-uniq !vec) ((x i64)) x)\n")
+    bad_empty_forms = xa_std_parse_lisp("(def (xa-t7-bad-empty !) ((x i64)) x)\n")
+    ok_ar, ok_names = xat_collect_arities_loop(ok_forms, {}, None, ok_tdecls)
+    bs_ar, _bs_names = xat_collect_arities_loop(bad_st_forms, {}, None, {})
+    ok_iss = xat_static_audit(ok_forms, ok_ar)
+    ok_tr = xat_audit_tail_rec(ok_forms)
+    ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None))
+    btr = xat_audit_tail_rec(bad_tr_forms)
+    bst = xat_static_audit(bad_st_forms, bs_ar)
+    bcap = xat_static_audit(bad_cap_forms, {})
+    buniq = xat_static_audit(bad_uniq_forms, {})
+    bemp = xat_static_audit(bad_empty_forms, {})
+    if (not (ok_iss is None)):
+        return ("t7 positive static issues: " + string_join(ok_iss, ", "))
+    elif (not (ok_tr is None)):
+        return ("t7 positive false non-tail: " + head(ok_tr))
+    elif (not (ok_ns is None)):
+        return ("t7 positive false ns: " + head(ok_ns))
+    elif ((member("xa-t7-nt-lam", btr) is None) or
+        (member("xa-t7-nt-bind1", btr) is None) or
+        (member("xa-t7-nt-bind2", btr) is None)):
+        return "t7 missed non-tail self-rec in typed lambda or bind"
+    elif ((member("xa-t7-ub-lam:unbound:z", bst) is None) or
+        (member("xa-t7-ub-bind:unbound:w", bst) is None) or
+        (member("xa-t7-bad-cl:unbound:missing-v", bst) is None)):
+        return "t7 missed unbound var in typed lambda, bind, or malformed cap list"
+    elif ((member("xa-t7-bad-lu:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-lup:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-lus:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-lret:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-ldup:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-lnb:bad_lambda", bst) is None) or
+        (member("xa-t7-bad-bu:bad_mv_let", bst) is None) or
+        (member("xa-t7-bad-bus:bad_mv_let", bst) is None) or
+        (member("xa-t7-bad-bd:bad_mv_let", bst) is None)):
+        return "t7 missed invalid typed lambda or bind form"
+    elif ((member("def:bad_hdr", bcap) is None) or
+        (member("def:bad_hdr", buniq) is None) or
+        (member("def:bad_hdr", bemp) is None) or
+        (member("type:bad_decl", bst) is None) or
+        (member("struct:bad_hdr", bst) is None) or
+        (member("data:bad_hdr", bst) is None)):
+        return "t7 missed invalid effect/type parameter header"
+    else:
+        return None
+
 # Phase 0: verify 34-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
@@ -2323,11 +2516,14 @@ def xat_run_phase0(cfg):
                     sib_map, fcnt = xat_scan_siblings_loop(tools_dir, entries, {}, 0)
                     dups = xat_find_collisions_loop(names, sib_map, None)
                     w12_sc = xat_phase0_wave12_selfcheck()
+                    t7_sc = xat_phase0_t7_selfcheck()
                     ms = xat_ms_since(t0)
                     if (not (dups is None)):
                         return ("Phase 0 tools/src name collision: " + head(dups))
                     elif (not (w12_sc is None)):
                         return ("Phase 0 Wave 1+2 auditor self-check: " + w12_sc)
+                    elif (not (t7_sc is None)):
+                        return ("Phase 0 Wave T7 auditor self-check: " + t7_sc)
                     elif (not (xat_objdump_selfcheck() is None)):
                         return ("Phase 0 objdump sanity self-check: " + xat_objdump_selfcheck())
                     elif (not (xat_check_std_embed_parity(dir) is None)):
@@ -12769,7 +12965,7 @@ def xat_check_p16a(cli_bin, comp, td):
                     "p16a_rej_lam",
                     "(def f () (lambda ((v !vec)) (at v 0)))\n",
                     None,
-                    ["typed parameters are not supported"],
+                    ["not supported in lambda/bind"],
                     "Phase16A-rej-lambda-uniq"
                 ]
             ])

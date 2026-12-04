@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 121 fns, 0 structs | 30 effectful]
+// [Alien pure view (rust) | 122 fns, 0 structs | 32 effectful]
 // effects: sys-exec=8, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -36,19 +36,34 @@ pub type XafzOkStr = (bool, String);
 /// Success/failure status paired with an optional payload or diagnostic value.
 pub type XafzOkAny = (bool, Val);
 
-/// List of actor pool job descriptors or curated regression case tuples.
+/// List of actor pool job descriptors.
 pub type XafzJobList = Vec<Vec<Val>>;
+
+/// Curated self-test case descriptor #(mode name src).
+pub type XafzCuratedCase = (i64, String, String);
+
+/// List of curated self-test case descriptors.
+pub type XafzCuratedList = Vec<XafzCuratedCase>;
+
+/// Active-worker job metadata #(idx case-id).
+pub type XafzJobMetaT = (i64, String);
+
+/// Settled worker result #(idx case-id err-or-nil tier2-cnt jit-eval-cnt).
+pub type XafzWorkerRes = (i64, String, Option<String>, i64, i64);
+
+/// Stored pool result #(case-id err-or-nil tier2-cnt jit-eval-cnt).
+pub type XafzPoolRes = (String, Option<String>, i64, i64);
 
 /// List of worker actor process IDs in the bounded parallel pool.
 pub type XafzPidList = Vec<Pid>;
 
 /// Map from worker actor PID to active job metadata.
-pub type XafzActiveMap = HashMap<Pid, Vec<Val>>;
+pub type XafzActiveMap = HashMap<Pid, XafzJobMetaT>;
 
 /// Map from deterministic job index to settled worker result tuple.
-pub type XafzPoolResMap = HashMap<i64, Vec<Val>>;
+pub type XafzPoolResMap = HashMap<i64, XafzPoolRes>;
 
-/// Predicate over an ASCII byte code for string scanning helpers.
+/// Pure predicate over an ASCII byte code for string scanning helpers.
 pub type XafzBytePred = Box<dyn Fn(i64) -> bool>;
 
 /// Check whether a byte code is ASCII whitespace (space, tab, LF, CR).
@@ -61,8 +76,9 @@ pub fn xaf_is_nl(cc: i64) -> bool {
     ((cc == 10) || (cc == 13))
 }
 
-/// Advance from idx up to n while ASCII bytes satisfy the given byte predicate.
-pub fn xaf_scan_left_while(s: String, idx: i64, n: i64, pred: XafzBytePred) -> i64 {
+/// Advance from idx up to n while ASCII bytes satisfy the given effect-polymorphic byte predicate.
+// !caps: !e
+pub fn xaf_scan_left_while(s: String, idx: i64, n: i64, pred: impl Fn(i64) -> bool) -> i64 {
     if (idx >= n) {
         n
     } else if al_truthy(pred(al_at(s, idx))) {
@@ -72,8 +88,9 @@ pub fn xaf_scan_left_while(s: String, idx: i64, n: i64, pred: XafzBytePred) -> i
     }
 }
 
-/// Retreat from end down to lo while preceding ASCII bytes satisfy the given byte predicate.
-pub fn xaf_scan_right_while(s: String, end: i64, lo: i64, pred: XafzBytePred) -> i64 {
+/// Retreat from end down to lo while preceding ASCII bytes satisfy the given effect-polymorphic byte predicate.
+// !caps: !e
+pub fn xaf_scan_right_while(s: String, end: i64, lo: i64, pred: impl Fn(i64) -> bool) -> i64 {
     if (end <= lo) {
         lo
     } else if al_truthy(pred(al_at(s, al_wrap((end - 1))))) {
@@ -191,7 +208,7 @@ pub fn xaf_nth_list_or<A>(xs: Vec<A>, idx: i64, default: A) -> A {
 }
 
 /// Return the element at a zero-based index in a list, or nil if out of range.
-pub fn xaf_nth_list<A>(xs: Vec<A>, idx: i64) -> Val {
+pub fn xaf_nth_list<A>(xs: Vec<A>, idx: i64) -> Option<A> {
     if xs.is_none() {
         None
     } else if (idx <= 0) {
@@ -231,7 +248,7 @@ pub fn xaf_filter_fix_vars(vars: XafzVarList, seen: XafzStrList, acc: XafzVarLis
 }
 
 /// Step the deterministic 32-bit Xorshift PRNG (seeding 0 to a nonzero default) and return state + 31-bit value.
-pub fn xaf_rng_next(seed: i64) -> Val {
+pub fn xaf_rng_next(seed: i64) -> (i64, i64) {
     let s0 = (seed & 4294967295);
     let s1 = (if (s0 == 0) { 2463534242 } else { s0 });
     let x1 = ((s1 ^ al_wrap((s1 << 13))) & 4294967295);
@@ -241,15 +258,22 @@ pub fn xaf_rng_next(seed: i64) -> Val {
 }
 
 /// Sample a uniform integer in [0, n) from the pure Xorshift32 PRNG stream.
-pub fn xaf_rng_range(seed: i64, n: i64) -> Val {
-    let (s2, r) = xaf_rng_next(seed);
+pub fn xaf_rng_range(seed: i64, n: i64) -> (i64, i64) {
+    let (s2, r): (i64, i64) = xaf_rng_next(seed);
     (s2, (if (n <= 0) { 0 } else { al_mod(r, n) }))
 }
 
-/// Select a random element from a list using the pure PRNG stream.
-pub fn xaf_rng_pick<A>(seed: i64, xs: Vec<A>) -> Val {
+/// Select a random element from a list using the pure PRNG stream, returning default if empty.
+pub fn xaf_rng_pick_or<A>(seed: i64, xs: Vec<A>, default: A) -> (i64, A) {
     let n = xaf_list_len(xs);
-    let (s2, idx) = xaf_rng_range(seed, n);
+    let (s2, idx): (i64, i64) = xaf_rng_range(seed, n);
+    (s2, xaf_nth_list_or(xs, idx, default))
+}
+
+/// Select a random element from a list using the pure PRNG stream.
+pub fn xaf_rng_pick<A>(seed: i64, xs: Vec<A>) -> (i64, Option<A>) {
+    let n = xaf_list_len(xs);
+    let (s2, idx): (i64, i64) = xaf_rng_range(seed, n);
     (s2, xaf_nth_list(xs, idx))
 }
 
@@ -294,21 +318,21 @@ pub fn xaf_shift_amt_pool() -> XafzStrList {
 }
 
 /// Generate an integer expression leaf, picking an in-scope variable 50% of the time or a boundary constant.
-pub fn xaf_gen_int_leaf(seed: i64, vars: XafzVarList, fix_only: bool) -> Val {
+pub fn xaf_gen_int_leaf(seed: i64, vars: XafzVarList, fix_only: bool) -> (i64, String) {
     let pool = (if al_truthy(fix_only) { xaf_filter_fix_vars(vars, None, None) } else { vars });
-    let (s2, k) = xaf_rng_range(seed, 4);
+    let (s2, k): (i64, i64) = xaf_rng_range(seed, 4);
     if ((!pool.is_none()) && (k < 2)) {
-        let (s3, ent) = xaf_rng_pick(s2, pool);
-        (s3, head(ent))
+        let (s3, ent): (i64, Option<XafzVarEntry>) = xaf_rng_pick(s2, pool);
+        (s3, (if (!ent.is_none()) { head(ent) } else { "0" }))
     } else {
-        xaf_rng_pick(s2, xaf_int_boundary_pool())
+        xaf_rng_pick_or(s2, xaf_int_boundary_pool(), "0")
     }
 }
 
 /// Note: xa_lean.aln xal-fix61-expr-p accepts constants, fix-marked vars,
 /// fx* binary/unary ops, and (if ...) of fix61 exprs (never let/let*/cond/case inside fx args).
 /// Recursively synthesize a random integer/fixnum S-expression with arithmetic, div/mod, bitwise, shifts, unary -, cond, case, let, and shadowing let*.
-pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_only: bool) -> Val {
+pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_only: bool) -> (i64, i64, String) {
     if (depth <= 0) {
         let (s2, leaf) = xaf_gen_int_leaf(seed, vars, fix_only);
         (s2, vid, leaf)
@@ -349,7 +373,7 @@ pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_
             let op = (if (sh_dir == 0) { "fxshl" } else { "fxshr" });
             let (s5, v2, e1) = xaf_gen_int_expr(s4, al_wrap((depth - 1)), vars, vid, true);
             if (dyn_r == 0) {
-                let (s6, amt) = xaf_rng_pick(s5, xaf_shift_amt_pool());
+                let (s6, amt) = xaf_rng_pick_or(s5, xaf_shift_amt_pool(), "0");
                 (s6, v2, concat("(", op, " ", e1, " ", amt, ")"))
             } else {
                 let (s6, leaf) = xaf_gen_int_leaf(s5, vars, true);
@@ -431,9 +455,9 @@ pub fn xaf_gen_int_expr(seed: i64, depth: i64, vars: XafzVarList, vid: i64, fix_
 }
 
 /// Synthesize a full typed integer/fixnum fuzz program (f-rec + f-help + fuzz-main) compatible with Lean 4 and AIR-eval oracles.
-pub fn xaf_gen_int_prog(seed: i64) -> Val {
+pub fn xaf_gen_int_prog(seed: i64) -> (i64, String) {
     let hvars = vec![cons("a", true), cons("b", true)];
-    let (s1, rk) = xaf_rng_pick(seed, vec!["1", "2", "3", "5", "7"]);
+    let (s1, rk) = xaf_rng_pick_or(seed, vec!["1", "2", "3", "5", "7"], "1");
     let (s2, rn_raw) = xaf_rng_range(s1, 8);
     let (s3, rinit_raw) = xaf_rng_range(s2, 11);
     let (s4, v1, hbody) = xaf_gen_int_expr(s3, 2, hvars, 0, None);
@@ -454,13 +478,13 @@ pub fn xaf_gen_int_prog(seed: i64) -> Val {
 }
 
 /// Recursively synthesize a random FTree ADT literal up to the requested nesting depth.
-pub fn xaf_gen_ftree(seed: i64, depth: i64) -> Val {
+pub fn xaf_gen_ftree(seed: i64, depth: i64) -> (i64, String) {
     if (depth <= 0) {
         let (s2, kind) = xaf_rng_range(seed, 3);
         if (kind == 0) {
             (s2, "(FZero)")
         } else {
-            let (s3, c) = xaf_rng_pick(s2, xaf_small_int_pool());
+            let (s3, c) = xaf_rng_pick_or(s2, xaf_small_int_pool(), "0");
             (s3, concat("(FLeaf ", c, ")"))
         }
     } else {
@@ -468,7 +492,7 @@ pub fn xaf_gen_ftree(seed: i64, depth: i64) -> Val {
         if (kind == 0) {
             (s2, "(FZero)")
         } else if (kind == 1) {
-            let (s3, c) = xaf_rng_pick(s2, xaf_small_int_pool());
+            let (s3, c) = xaf_rng_pick_or(s2, xaf_small_int_pool(), "0");
             (s3, concat("(FLeaf ", c, ")"))
         } else {
             let (s3, l) = xaf_gen_ftree(s2, al_wrap((depth - 1)));
@@ -479,11 +503,11 @@ pub fn xaf_gen_ftree(seed: i64, depth: i64) -> Val {
 }
 
 /// Synthesize an ADT/struct/nested-match fuzz program exercising FTree constructors, FPair updates, and wildcards.
-pub fn xaf_gen_adt_prog(seed: i64) -> Val {
-    let (s2, w1) = xaf_rng_pick(seed, xaf_small_int_pool());
-    let (s3, w2) = xaf_rng_pick(s2, xaf_small_int_pool());
-    let (s4, w3) = xaf_rng_pick(s3, xaf_small_int_pool());
-    let (s5, w4) = xaf_rng_pick(s4, xaf_small_int_pool());
+pub fn xaf_gen_adt_prog(seed: i64) -> (i64, String) {
+    let (s2, w1) = xaf_rng_pick_or(seed, xaf_small_int_pool(), "0");
+    let (s3, w2) = xaf_rng_pick_or(s2, xaf_small_int_pool(), "0");
+    let (s4, w3) = xaf_rng_pick_or(s3, xaf_small_int_pool(), "0");
+    let (s5, w4) = xaf_rng_pick_or(s4, xaf_small_int_pool(), "0");
     let (s6, t1) = xaf_gen_ftree(s5, 3);
     let (s7, t2) = xaf_gen_ftree(s6, 2);
     let (s8, wild_kind) = xaf_rng_range(s7, 2);
@@ -526,12 +550,12 @@ pub fn xaf_gen_adt_prog(seed: i64) -> Val {
 
 /// Synthesize a -O2 stress program covering lexical shadowing, closure capture, FBIP vector loops, aliasing, real XMM/GPR LICM hoisting, and LICM hygiene bailout.
 /// Avoids reserved __xa_licm_0 naming when generating programs destined for the JIT batch harness.
-pub fn xaf_gen_o2_stress_prog_ex(seed: i64, for_jit: bool) -> Val {
+pub fn xaf_gen_o2_stress_prog_ex(seed: i64, for_jit: bool) -> (i64, String) {
     let (s2, n_raw) = xaf_rng_range(seed, 20);
     let (s3, it_raw) = xaf_rng_range(s2, 35);
-    let (s4, k1) = xaf_rng_pick(s3, xaf_small_int_pool());
-    let (s5, k2) = xaf_rng_pick(s4, xaf_small_int_pool());
-    let (s6, k3) = xaf_rng_pick(s5, xaf_small_int_pool());
+    let (s4, k1) = xaf_rng_pick_or(s3, xaf_small_int_pool(), "0");
+    let (s5, k2) = xaf_rng_pick_or(s4, xaf_small_int_pool(), "0");
+    let (s6, k3) = xaf_rng_pick_or(s5, xaf_small_int_pool(), "0");
     let (s7, licm_n) = xaf_rng_range(s6, 15);
     let vlen = al_wrap((8 + n_raw));
     let iters = al_wrap((12 + it_raw));
@@ -593,7 +617,7 @@ pub fn xaf_gen_o2_stress_prog_ex(seed: i64, for_jit: bool) -> Val {
 }
 
 /// Synthesize the default AOT -O2 stress program (including __xa_licm_0 collision testing).
-pub fn xaf_gen_o2_stress_prog(seed: i64) -> Val {
+pub fn xaf_gen_o2_stress_prog(seed: i64) -> (i64, String) {
     xaf_gen_o2_stress_prog_ex(seed, None)
 }
 
@@ -608,9 +632,9 @@ pub fn xaf_adv_bad_pool() -> XafzStrList {
 }
 
 /// Synthesize one adversarial xa-try check probing OOB indexing or wrong-type string/vector operations.
-pub fn xaf_adv_pick_one(seed: i64, idx: i64) -> Val {
-    let (s2, oob) = xaf_rng_pick(seed, xaf_adv_oob_pool());
-    let (s3, bad) = xaf_rng_pick(s2, xaf_adv_bad_pool());
+pub fn xaf_adv_pick_one(seed: i64, idx: i64) -> (i64, String) {
+    let (s2, oob) = xaf_rng_pick_or(seed, xaf_adv_oob_pool(), "1000");
+    let (s3, bad) = xaf_rng_pick_or(s2, xaf_adv_bad_pool(), "0");
     let (s4, kind) = xaf_rng_range(s3, 14);
     let expr = {
         match kind {
@@ -662,7 +686,7 @@ pub fn xaf_adv_pick_one(seed: i64, idx: i64) -> Val {
 }
 
 /// Generate a list of k adversarial safety check expressions for a single fuzz program.
-pub fn xaf_adv_gen_list(seed: i64, k: i64, acc: XafzStrList) -> Val {
+pub fn xaf_adv_gen_list(seed: i64, k: i64, acc: XafzStrList) -> (i64, XafzStrList) {
     if (k <= 0) {
         (seed, reverse(acc))
     } else {
@@ -672,7 +696,7 @@ pub fn xaf_adv_gen_list(seed: i64, k: i64, acc: XafzStrList) -> Val {
 }
 
 /// Synthesize a !try adversarial safety program pairing mandatory core probes with randomized OOB/type checks.
-pub fn xaf_gen_adv_prog(seed: i64) -> Val {
+pub fn xaf_gen_adv_prog(seed: i64) -> (i64, String) {
     let (s2, checks) = xaf_adv_gen_list(seed, 7, None);
     let all_chks = cons(
         "(adv-err-p (xa-try (lambda () (string-length (adv-dyn 0)))))",
@@ -740,19 +764,19 @@ pub fn xaf_int_key_pool_b() -> XafzStrList {
 }
 
 /// Synthesize a comprehensive stress program targeting builtin shadowing, closures, multi-values, HAMT maps, f64->int BigInt, and GC64K TCO.
-pub fn xaf_gen_jit_stress_prog(seed: i64) -> Val {
-    let (s1, k1) = xaf_rng_pick(seed, xaf_small_int_pool());
-    let (s2, k2) = xaf_rng_pick(s1, xaf_small_int_pool());
-    let (s3, k3) = xaf_rng_pick(s2, xaf_small_int_pool());
-    let (s4, c1) = xaf_rng_pick(s3, xaf_small_coef_pool());
-    let (s5, c2) = xaf_rng_pick(s4, xaf_small_coef_pool());
-    let (s6, c3) = xaf_rng_pick(s5, xaf_small_coef_pool());
-    let (s7, sk1) = xaf_rng_pick(s6, xaf_str_key_pool_a());
-    let (s8, sk2) = xaf_rng_pick(s7, xaf_str_key_pool_b());
-    let (s9, sk3) = xaf_rng_pick(s8, xaf_str_key_pool_c());
-    let (s10, ik1) = xaf_rng_pick(s9, xaf_int_key_pool_a());
-    let (s11, ik2) = xaf_rng_pick(s10, xaf_int_key_pool_b());
-    let (s12, big_mul) = xaf_rng_pick(s11, xaf_big_f64_mul_pool());
+pub fn xaf_gen_jit_stress_prog(seed: i64) -> (i64, String) {
+    let (s1, k1) = xaf_rng_pick_or(seed, xaf_small_int_pool(), "0");
+    let (s2, k2) = xaf_rng_pick_or(s1, xaf_small_int_pool(), "0");
+    let (s3, k3) = xaf_rng_pick_or(s2, xaf_small_int_pool(), "0");
+    let (s4, c1) = xaf_rng_pick_or(s3, xaf_small_coef_pool(), "2");
+    let (s5, c2) = xaf_rng_pick_or(s4, xaf_small_coef_pool(), "2");
+    let (s6, c3) = xaf_rng_pick_or(s5, xaf_small_coef_pool(), "2");
+    let (s7, sk1) = xaf_rng_pick_or(s6, xaf_str_key_pool_a(), "\"ka\"");
+    let (s8, sk2) = xaf_rng_pick_or(s7, xaf_str_key_pool_b(), "\"kb\"");
+    let (s9, sk3) = xaf_rng_pick_or(s8, xaf_str_key_pool_c(), "\"kc\"");
+    let (s10, ik1) = xaf_rng_pick_or(s9, xaf_int_key_pool_a(), "-7");
+    let (s11, ik2) = xaf_rng_pick_or(s10, xaf_int_key_pool_b(), "77");
+    let (s12, big_mul) = xaf_rng_pick_or(s11, xaf_big_f64_mul_pool(), "1500000000");
     let (s13, mv_raw) = xaf_rng_range(s12, 12);
     let (s14, it_raw) = xaf_rng_range(s13, 141);
     let (s15, top_sh_kind) = xaf_rng_range(s14, 2);
@@ -830,7 +854,7 @@ pub fn xaf_gen_jit_stress_prog(seed: i64) -> Val {
 }
 
 /// Synthesize a randomized Wave-2 fuzz program covering module/import, generic data/struct, !unique, contracts, match :when/or, defmacro, packed vectors, f64 NaN/Inf, catch-return, and !actors.
-pub fn xaf_gen_wave2_prog(seed: i64) -> Val {
+pub fn xaf_gen_wave2_prog(seed: i64) -> (i64, String) {
     let (s1, k1_raw) = xaf_rng_range(seed, 25);
     let (s2, k2_raw) = xaf_rng_range(s1, 20);
     let (s3, bv_raw) = xaf_rng_range(s2, 30);
@@ -926,7 +950,7 @@ pub fn xaf_gen_wave2_prog(seed: i64) -> Val {
 }
 
 /// Return the 6 deterministic curated regression programs run under --self-test across all generator families.
-pub fn xaf_curated_cases() -> XafzJobList {
+pub fn xaf_curated_cases() -> XafzCuratedList {
     vec![
         vec![
             0,
@@ -1147,7 +1171,7 @@ pub fn xaf_curated_cases() -> XafzJobList {
 
 /// Locate an executable Lean 4 binary from an explicit path (failing closed without fallback) or owner-verified host installs/PATH.
 // !caps: (!fs-ro !exec)
-pub fn xaf_resolve_lean(explicit: Val) -> Val {
+pub fn xaf_resolve_lean(explicit: Option<String>) -> Option<String> {
     if (!explicit.is_none()) {
         if al_truthy(xaf_executable_p(explicit)) {
             explicit
@@ -1172,7 +1196,7 @@ pub fn xaf_resolve_lean(explicit: Val) -> Val {
 
 /// Execute a subprocess and classify exit codes into ok output, normal failure, or signal crash diagnostics.
 // !caps: !exec
-pub fn xaf_run_cmd(argv: XafzStrList, label: String) -> Val {
+pub fn xaf_run_cmd(argv: XafzStrList, label: String) -> (bool, String) {
     let res = sys_exec(argv, "");
     let rc = nth(0, res);
     let out = nth(1, res);
@@ -1197,7 +1221,7 @@ pub fn xaf_format_lean_int(s: String) -> String {
 
 /// Scan forward from an offset to the next LF byte or end of string.
 pub fn xaf_find_nl(s: String, i: i64, n: i64) -> i64 {
-    xaf_scan_left_while(s, i, n, (|c| {
+    xaf_scan_left_while(s, i, n, (|c: i64| -> bool {
         (!(c == 10))
     }))
 }
@@ -1272,14 +1296,14 @@ pub fn xaf_verify_oracle_axioms_loop(text: String, i: i64, n: i64, found_ok: boo
 
 /// Extract a fuzz case to Lean 4 via alien-lean, append an oracle_match proof, and kernel-check it with zero sorry/warnings.
 // !caps: (!fs !exec)
-pub fn xaf_verify_lean_oracle(cfg: XafzCfg, td: String, case_id: String, lp: String, native_out: String) -> Val {
+pub fn xaf_verify_lean_oracle(cfg: XafzCfg, td: String, case_id: String, lp: String, native_out: String) -> Option<String> {
     let lean_tool = cfg.get("lean");
     let lean_bin = cfg.get("lean-bin");
     if (lean_bin.is_none() || (!al_truthy(xaf_executable_p(lean_tool)))) {
         concat(case_id, " Lean oracle requested but lean tool/binary unavailable")
     } else {
         let lean_file = xaf_path_join(td, concat(case_id, ".lean"));
-        let (ok_ex, msg_ex) = xaf_run_cmd(vec![lean_tool, "--file", lp, "--module", "FuzzCheck", "--out", lean_file], concat(case_id, " alien-lean"));
+        let (ok_ex, msg_ex): (bool, String) = xaf_run_cmd(vec![lean_tool, "--file", lp, "--module", "FuzzCheck", "--out", lean_file], concat(case_id, " alien-lean"));
         if ok_ex.is_none() {
             msg_ex
         } else {
@@ -1341,7 +1365,7 @@ pub fn xaf_verify_lean_oracle(cfg: XafzCfg, td: String, case_id: String, lp: Str
 
 /// Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.
 // !caps: !exec
-pub fn xaf_verify_ir_case(cfg: XafzCfg, case_id: String, lp: String) -> Val {
+pub fn xaf_verify_ir_case(cfg: XafzCfg, case_id: String, lp: String) -> Option<String> {
     if (!al_truthy(cfg.get("ir-verify"))) {
         None
     } else {
@@ -1365,7 +1389,7 @@ pub fn xaf_verify_ir_case(cfg: XafzCfg, case_id: String, lp: String) -> Val {
 
 /// Emit AIR-H via the compiler and cross-check fuzz-main execution under alien-air-eval --check-facts.
 // !caps: (!fs !exec)
-pub fn xaf_verify_air_eval_case(cfg: XafzCfg, td: String, case_id: String, lp: String, expected: String) -> Val {
+pub fn xaf_verify_air_eval_case(cfg: XafzCfg, td: String, case_id: String, lp: String, expected: String) -> Option<String> {
     let comp = cfg.get("compiler");
     let air_bin = cfg.get("air-eval");
     let air_lp = xaf_path_join(td, concat(case_id, ".air"));
@@ -1458,7 +1482,7 @@ pub fn xaf_adv_expected_output(src: String) -> XafzOkStr {
 
 /// Compile and execute an adversarial !try case across -O1, -O2, GC64K, alien-opt + -O2, alien-eval, and IR verify against exact expected (t ... t).
 // !caps: (!fs !exec)
-pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String, src: String) -> Val {
+pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String, src: String) -> Option<String> {
     let exp_res = xaf_adv_expected_output(src);
     if head(exp_res).is_none() {
         concat(case_id, " ", tail(exp_res))
@@ -1559,7 +1583,7 @@ pub fn xaf_verify_adv_case(cfg: XafzCfg, td: String, case_id: String, lp: String
 
 /// Run the full differential pipeline on a pure case: -O1, -O2, GC64K, alien-opt + -O2, alien-eval, AIR-eval (modes 0/1), IR verify, and Lean 4 oracle.
 // !caps: (!fs !exec)
-pub fn xaf_verify_pure_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, lp: String) -> Val {
+pub fn xaf_verify_pure_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, lp: String) -> Option<String> {
     let comp = cfg.get("compiler");
     let eval_bin = cfg.get("eval");
     let opt_bin = cfg.get("opt");
@@ -1670,7 +1694,7 @@ pub fn xaf_verify_pure_case(cfg: XafzCfg, td: String, case_id: String, mode: i64
 
 /// Materialize a fuzz case source file in the temp workspace and dispatch to either adversarial or pure verification.
 // !caps: (!fs !exec)
-pub fn xaf_run_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, src: String) -> Val {
+pub fn xaf_run_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, src: String) -> Option<String> {
     let lp = xaf_path_join(td, concat(case_id, ".aln"));
     write_file(lp, src);
     if (mode == 3) {
@@ -1682,14 +1706,14 @@ pub fn xaf_run_case(cfg: XafzCfg, td: String, case_id: String, mode: i64, src: S
 
 /// Sequentially execute curated --self-test cases, stopping on the first mismatch while tallying Lean, IR, and AIR-eval checks.
 // !caps: (!fs !exec)
-pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzJobList, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> Val {
+pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzCuratedList, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> (Option<String>, i64, i64, i64) {
     if cases.is_none() {
         (None, lean_cnt, ir_cnt, air_cnt)
     } else {
         let c = head(cases);
-        let mode = nth(0, c);
-        let cname = nth(1, c);
-        let src = nth(2, c);
+        let mode = al_at(c, 0);
+        let cname = al_at(c, 1);
+        let src = al_at(c, 2);
         let err = xaf_run_case(cfg, td, cname, mode, src);
         if (!err.is_none()) {
             (err, lean_cnt, ir_cnt, air_cnt)
@@ -1707,7 +1731,7 @@ pub fn xaf_run_curated_loop(cfg: XafzCfg, td: String, cases: XafzJobList, lean_c
 }
 
 /// Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
-pub fn xaf_gen_by_mode(seed: i64, mode: i64) -> Val {
+pub fn xaf_gen_by_mode(seed: i64, mode: i64) -> (i64, String) {
     match mode {
         0 => {
             xaf_gen_int_prog(seed)
@@ -1732,13 +1756,13 @@ pub fn xaf_gen_by_mode(seed: i64, mode: i64) -> Val {
 
 /// Sequentially synthesize and differentially verify random fuzz cases cycling across all 6 generator modes.
 // !caps: (!fs !exec)
-pub fn xaf_run_fuzz_loop(cfg: XafzCfg, td: String, i: i64, total: i64, seed: i64, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> Val {
+pub fn xaf_run_fuzz_loop(cfg: XafzCfg, td: String, i: i64, total: i64, seed: i64, lean_cnt: i64, ir_cnt: i64, air_cnt: i64) -> (Option<String>, i64, i64, i64, i64) {
     if (i >= total) {
         (None, lean_cnt, ir_cnt, air_cnt, seed)
     } else {
         let mode = al_mod(i, 6);
         let cid = concat("fuzz_", i.to_string());
-        let (s2, src) = xaf_gen_by_mode(seed, mode);
+        let (s2, src): (i64, String) = xaf_gen_by_mode(seed, mode);
         let err = xaf_run_case(cfg, td, cid, mode, src);
         if (!err.is_none()) {
             (err, lean_cnt, ir_cnt, air_cnt, s2)
@@ -1761,7 +1785,7 @@ pub fn xaf_jit_t2_sample_p(idx: i64) -> bool {
 }
 
 /// Dispatch a JIT-batch generator mode (0,1,2,4) to a pure synthesizer safe for in-process JIT sandboxing.
-pub fn xaf_gen_jit_batch_by_mode(seed: i64, mode: i64) -> Val {
+pub fn xaf_gen_jit_batch_by_mode(seed: i64, mode: i64) -> (i64, String) {
     match mode {
         0 => {
             xaf_gen_int_prog(seed)
@@ -1779,7 +1803,7 @@ pub fn xaf_gen_jit_batch_by_mode(seed: i64, mode: i64) -> Val {
 }
 
 /// Synthesize all JIT-batch cases into one S-expression table while retaining every case for batched alien-eval and sampled cases for GC64K Tier-2 seccomp-bpf.
-pub fn xaf_gen_jit_batch_loop(i: i64, n: i64, seed: i64, acc_lines: XafzStrList, eval_cases: XafzEvalCaseList, t2_cases: XafzEvalCaseList) -> Val {
+pub fn xaf_gen_jit_batch_loop(i: i64, n: i64, seed: i64, acc_lines: XafzStrList, eval_cases: XafzEvalCaseList, t2_cases: XafzEvalCaseList) -> (i64, String, XafzEvalCaseList, XafzEvalCaseList) {
     if (i >= n) {
         (seed, string_join(reverse(acc_lines), "\n"), reverse(eval_cases), reverse(t2_cases))
     } else {
@@ -1842,7 +1866,7 @@ pub fn xaf_jit_batch_driver_src() -> String {
 }
 
 /// Parse CASE, BATCH_OK, and BATCH_ERR lines from the JIT batch driver and verify exact case and Tier-2 counts.
-pub fn xaf_parse_batch_out_loop(text: String, i: i64, n: i64, exp_n: i64, exp_t2: i64, res_map: XafzStrMap, ok_p: bool, t2_cnt: i64) -> Val {
+pub fn xaf_parse_batch_out_loop(text: String, i: i64, n: i64, exp_n: i64, exp_t2: i64, res_map: XafzStrMap, ok_p: bool, t2_cnt: i64) -> (bool, XafzStrMap, i64, Option<String>) {
     if (i >= n) {
         if (al_truthy(ok_p) && (res_map.len() == exp_n)) {
             (true, res_map, t2_cnt, None)
@@ -1888,7 +1912,7 @@ pub fn xaf_parse_batch_out_loop(text: String, i: i64, n: i64, exp_n: i64, exp_t2
 }
 
 /// Compare two JIT result maps for every case index 0..n-1, returning nil on exact parity or the first mismatch diagnostic.
-pub fn xaf_diff_res_maps(m1: XafzStrMap, m2: XafzStrMap, i: i64, n: i64, label: String) -> Val {
+pub fn xaf_diff_res_maps(m1: XafzStrMap, m2: XafzStrMap, i: i64, n: i64, label: String) -> Option<String> {
     if (i >= n) {
         None
     } else {
@@ -2016,7 +2040,7 @@ pub fn xaf_wire_dec_sbw_reply(raw: String) -> XafzOkAny {
 
 /// Run every sampled Tier-2 case directly under comp --sandbox-worker --gc-size 65536 and assert exact parity with Run 1.
 // !caps: !exec
-pub fn xaf_verify_jit_t2_gc64k_loop(comp: String, t2_cases: XafzEvalCaseList, res_map: XafzStrMap, checked: i64) -> Val {
+pub fn xaf_verify_jit_t2_gc64k_loop(comp: String, t2_cases: XafzEvalCaseList, res_map: XafzStrMap, checked: i64) -> (Option<String>, i64) {
     if t2_cases.is_none() {
         (None, checked)
     } else {
@@ -2055,7 +2079,7 @@ pub fn xaf_verify_jit_t2_gc64k_loop(comp: String, t2_cases: XafzEvalCaseList, re
 }
 
 /// Split up to k elements off the front of a JIT-batch case list for chunked alien-eval verification.
-pub fn xaf_take_chunk(xs: XafzEvalCaseList, k: i64, acc: XafzEvalCaseList) -> Val {
+pub fn xaf_take_chunk(xs: XafzEvalCaseList, k: i64, acc: XafzEvalCaseList) -> (XafzEvalCaseList, XafzEvalCaseList) {
     if (xs.is_none() || (k <= 0)) {
         (reverse(acc), xs)
     } else {
@@ -2089,7 +2113,7 @@ pub fn xaf_build_eval_chunk_src(chunk: XafzEvalCaseList, mod_lines: XafzStrList,
 }
 
 /// Parse batched alien-eval CASE/EVAL_OK lines, asserting every case in the chunk is unique across chunks and matches JIT Tier-1 exactly.
-pub fn xaf_parse_eval_chunk_out(text: String, i: i64, n: i64, exp_n: i64, res_map: XafzStrMap, seen: XafzStrMap, got_n: i64, ok_p: bool) -> Val {
+pub fn xaf_parse_eval_chunk_out(text: String, i: i64, n: i64, exp_n: i64, res_map: XafzStrMap, seen: XafzStrMap, got_n: i64, ok_p: bool) -> (Option<String>, XafzStrMap) {
     if (i >= n) {
         if (al_truthy(ok_p) && (got_n == exp_n)) {
             (None, seen)
@@ -2135,7 +2159,7 @@ pub fn xaf_parse_eval_chunk_out(text: String, i: i64, n: i64, exp_n: i64, res_ma
 
 /// Cross-check 100% of JIT-batch cases against standalone alien-eval in module-isolated chunks of 50, tracking seen IDs across all chunks.
 // !caps: (!fs !exec)
-pub fn xaf_verify_jit_eval_batched(eval_bin: String, td: String, eval_cases: XafzEvalCaseList, res_map: XafzStrMap, seen: XafzStrMap, chunk_idx: i64, checked: i64) -> Val {
+pub fn xaf_verify_jit_eval_batched(eval_bin: String, td: String, eval_cases: XafzEvalCaseList, res_map: XafzStrMap, seen: XafzStrMap, chunk_idx: i64, checked: i64) -> (Option<String>, i64) {
     if eval_cases.is_none() {
         (None, checked)
     } else {
@@ -2160,7 +2184,7 @@ pub fn xaf_verify_jit_eval_batched(eval_bin: String, td: String, eval_cases: Xaf
 
 /// Execute the fast JIT batch harness across normal Tier-1/Tier-2, GC64K Tier-1, real GC64K Tier-2 seccomp-bpf, and 100% batched alien-eval oracle.
 // !caps: (!fs !exec)
-pub fn xaf_run_jit_batch(cfg: XafzCfg, td: String, jit_n: i64, seed: i64) -> Val {
+pub fn xaf_run_jit_batch(cfg: XafzCfg, td: String, jit_n: i64, seed: i64) -> (Option<String>, i64, i64) {
     if (jit_n <= 0) {
         (None, 0, 0)
     } else {
@@ -2168,19 +2192,19 @@ pub fn xaf_run_jit_batch(cfg: XafzCfg, td: String, jit_n: i64, seed: i64) -> Val
         let eval_bin = cfg.get("eval");
         let data_lp = xaf_path_join(td, "jit_batch.aln");
         let drv_lp = xaf_path_join(td, "jit_batch_drv.aln");
-        let (_s2, data_src, eval_cases, t2_cases) = xaf_gen_jit_batch_loop(0, jit_n, (seed ^ 1659781337), None, None, None);
+        let (_s2, data_src, eval_cases, t2_cases): (i64, String, XafzEvalCaseList, XafzEvalCaseList) = xaf_gen_jit_batch_loop(0, jit_n, (seed ^ 1659781337), None, None, None);
         let exp_t2 = xaf_list_len(t2_cases);
         write_file(data_lp, data_src);
         write_file(drv_lp, xaf_jit_batch_driver_src());
-        let (ok1, out1) = xaf_run_cmd(vec![comp, "--jit-aln", drv_lp, "--call", "xaf-jit-batch-run", "--aln-file-arg", data_lp], "jit-batch Run 1 (Tier1 + Tier2 seccomp)");
+        let (ok1, out1): (bool, String) = xaf_run_cmd(vec![comp, "--jit-aln", drv_lp, "--call", "xaf-jit-batch-run", "--aln-file-arg", data_lp], "jit-batch Run 1 (Tier1 + Tier2 seccomp)");
         if ok1.is_none() {
             (out1, 0, 0)
         } else {
-            let (pok1, res_map, t2_cnt, perr1) = xaf_parse_batch_out_loop(out1, 0, out1.len(), jit_n, exp_t2, HashMap::new(), None, 0);
+            let (pok1, res_map, t2_cnt, perr1): (bool, XafzStrMap, i64, Option<String>) = xaf_parse_batch_out_loop(out1, 0, out1.len(), jit_n, exp_t2, HashMap::new(), None, 0);
             if pok1.is_none() {
-                (concat("jit-batch Run 1 failed: ", perr1), 0, 0)
+                (concat("jit-batch Run 1 failed: ", (if al_truthy(perr1) { perr1 } else { "unknown" })), 0, 0)
             } else {
-                let (ok2, out2) = xaf_run_cmd(vec![
+                let (ok2, out2): (bool, String) = xaf_run_cmd(vec![
     comp,
     "--gc-size",
     "65536",
@@ -2194,21 +2218,21 @@ pub fn xaf_run_jit_batch(cfg: XafzCfg, td: String, jit_n: i64, seed: i64) -> Val
                 if ok2.is_none() {
                     (out2, 0, 0)
                 } else {
-                    let (pok2, res_map2, _t2_2, perr2) = xaf_parse_batch_out_loop(out2, 0, out2.len(), jit_n, 0, HashMap::new(), None, 0);
+                    let (pok2, res_map2, _t2_2, perr2): (bool, XafzStrMap, i64, Option<String>) = xaf_parse_batch_out_loop(out2, 0, out2.len(), jit_n, 0, HashMap::new(), None, 0);
                     if pok2.is_none() {
-                        (concat("jit-batch Run 2 failed: ", perr2), 0, 0)
+                        (concat("jit-batch Run 2 failed: ", (if al_truthy(perr2) { perr2 } else { "unknown" })), 0, 0)
                     } else {
                         let derr = xaf_diff_res_maps(res_map, res_map2, 0, jit_n, "GC64K_T1");
                         if (!derr.is_none()) {
                             (derr, 0, 0)
                         } else {
-                            let (et2, t2_gc_cnt) = xaf_verify_jit_t2_gc64k_loop(comp, t2_cases, res_map, 0);
+                            let (et2, t2_gc_cnt): (Option<String>, i64) = xaf_verify_jit_t2_gc64k_loop(comp, t2_cases, res_map, 0);
                             if (!et2.is_none()) {
                                 (et2, 0, 0)
                             } else if (!(t2_gc_cnt == t2_cnt)) {
                                 (concat("jit-batch Tier2 GC64K count mismatch: expected=", t2_cnt.to_string(), " got=", t2_gc_cnt.to_string()), 0, 0)
                             } else {
-                                let (eev, je_cnt) = xaf_verify_jit_eval_batched(eval_bin, td, eval_cases, res_map, HashMap::new(), 0, 0);
+                                let (eev, je_cnt): (Option<String>, i64) = xaf_verify_jit_eval_batched(eval_bin, td, eval_cases, res_map, HashMap::new(), 0, 0);
                                 if (!eev.is_none()) {
                                     (eev, 0, 0)
                                 } else {
@@ -2249,7 +2273,7 @@ pub fn xaf_worker_cfg(comp: String, opt_bin: String, eval_bin: String, air_eval_
 
 /// Execute one queued pool job (either a full differential case or the JIT batch) inside a worker actor.
 // !caps: (!fs !exec)
-pub fn xaf_exec_pool_job(cfg: XafzCfg, td: String, job: Vec<Val>) -> Vec<Val> {
+pub fn xaf_exec_pool_job(cfg: XafzCfg, td: String, job: Vec<Val>) -> XafzWorkerRes {
     let kind = nth(0, job);
     let idx = nth(1, job);
     if al_eq(kind, sym("case")) {
@@ -2261,13 +2285,13 @@ pub fn xaf_exec_pool_job(cfg: XafzCfg, td: String, job: Vec<Val>) -> Vec<Val> {
     } else {
         let jit_n = nth(2, job);
         let seed_after = nth(3, job);
-        let (err, t2_n, je_n) = xaf_run_jit_batch(cfg, td, jit_n, seed_after);
+        let (err, t2_n, je_n): (Option<String>, i64, i64) = xaf_run_jit_batch(cfg, td, jit_n, seed_after);
         vec![idx, "jit-batch", err, t2_n, je_n]
     }
 }
 
 /// Extract the job index and human-readable case id for active-worker tracking and crash attribution.
-pub fn xaf_job_meta(job: Vec<Val>) -> Vec<Val> {
+pub fn xaf_job_meta(job: Vec<Val>) -> XafzJobMetaT {
     let idx = nth(1, job);
     let cid = (if al_eq(nth(0, job), sym("case")) { nth(2, job) } else { "jit-batch" });
     vec![idx, cid]
@@ -2284,7 +2308,7 @@ pub fn xaf_pool_worker_loop(parent: Pid, cfg: XafzCfg, td: String) -> Val {
             }
             job => {
                 let tr = xa_try(
-                    (|| {
+                    (|| -> XafzWorkerRes {
                         xaf_exec_pool_job(cfg, td, job)
                     })
                 );
@@ -2293,8 +2317,8 @@ pub fn xaf_pool_worker_loop(parent: Pid, cfg: XafzCfg, td: String) -> Val {
                 } else {
                     {
                         let meta = xaf_job_meta(job);
-                        let idx = nth(0, meta);
-                        let cid = nth(1, meta);
+                        let idx = al_at(meta, 0);
+                        let cid = al_at(meta, 1);
                         vec![idx, cid, concat("fuzz worker exception: ", (al_vec_get_or(tr, 1, None)).to_string()), 0, 0]
                     }
                 };
@@ -2346,7 +2370,7 @@ pub fn xaf_spawn_pool_workers(parent: Pid, n: i64, td: String, cfg: XafzCfg, acc
 
 /// Prime each spawned worker actor with its first queued job (or nil if fewer jobs than workers).
 // !caps: !actors
-pub fn xaf_dispatch_init(pids: XafzPidList, jobs: XafzJobList, pending: i64, active: XafzActiveMap) -> Val {
+pub fn xaf_dispatch_init(pids: XafzPidList, jobs: XafzJobList, pending: i64, active: XafzActiveMap) -> (XafzJobList, i64, XafzActiveMap) {
     if pids.is_none() {
         (jobs, pending, active)
     } else if jobs.is_none() {
@@ -2366,8 +2390,8 @@ pub fn xaf_fail_queued(rem_jobs: XafzJobList, reason: Val, res_map: XafzPoolResM
         res_map
     } else {
         let meta = xaf_job_meta(head(rem_jobs));
-        let idx = nth(0, meta);
-        let cid = nth(1, meta);
+        let idx = al_at(meta, 0);
+        let cid = al_at(meta, 1);
         let msg = concat("fuzz worker crashed on ", cid, ": ", reason.to_string());
         xaf_fail_queued(tail(rem_jobs), reason, map_put(res_map, idx, vec![cid, msg, 0, 0]))
     }
@@ -2383,14 +2407,14 @@ pub fn xaf_pool_loop(rem_jobs: XafzJobList, pending: i64, res_map: XafzPoolResMa
         if (pairp(wrap) && al_eq(head(wrap), sym("down"))) {
             let wpid = nth(1, wrap);
             let reason = nth(2, wrap);
-            let meta = al_map_get_or(active, wpid, None);
-            if meta.is_none() {
+            if (!active.contains_key(wpid)) {
                 xaf_pool_loop(rem_jobs, pending, res_map, active)
             } else {
-                let idx = nth(0, meta);
-                let cid = nth(1, meta);
+                let meta = active.get(wpid);
+                let idx = al_at(meta, 0);
+                let cid = al_at(meta, 1);
                 let msg = concat("fuzz worker crashed on ", cid, ": ", reason.to_string());
-                let nactive = (if active.contains_key(wpid) { map_del(active, wpid) } else { active });
+                let nactive = map_del(active, wpid);
                 let nrm = map_put(res_map, idx, vec![cid, msg, 0, 0]);
                 let npend = al_wrap((pending - 1));
                 if ((npend <= 0) && pairp(rem_jobs)) {
@@ -2402,9 +2426,9 @@ pub fn xaf_pool_loop(rem_jobs: XafzJobList, pending: i64, res_map: XafzPoolResMa
         } else {
             let wpid = head(wrap);
             let res = tail(wrap);
-            let idx = nth(0, res);
+            let idx = al_at(res, 0);
             let nactive = (if active.contains_key(wpid) { map_del(active, wpid) } else { active });
-            let nrm = map_put(res_map, idx, tail(res));
+            let nrm = map_put(res_map, idx, vec![al_at(res, 1), al_at(res, 2), al_at(res, 3), al_at(res, 4)]);
             if rem_jobs.is_none() {
                 send(wpid, None);
                 xaf_pool_loop(None, al_wrap((pending - 1)), nrm, nactive)
@@ -2418,14 +2442,14 @@ pub fn xaf_pool_loop(rem_jobs: XafzJobList, pending: i64, res_map: XafzPoolResMa
 }
 
 /// Wrap curated --self-test cases into indexed actor pool jobs and pre-count expected Lean, IR, and AIR-eval checks.
-pub fn xaf_build_curated_jobs(cases: XafzJobList, idx: i64, want_lean: bool, want_ir: bool, lean_cnt: i64, ir_cnt: i64, air_cnt: i64, acc: XafzJobList) -> Val {
+pub fn xaf_build_curated_jobs(cases: XafzCuratedList, idx: i64, want_lean: bool, want_ir: bool, lean_cnt: i64, ir_cnt: i64, air_cnt: i64, acc: XafzJobList) -> (XafzJobList, i64, i64, i64, i64) {
     if cases.is_none() {
         (reverse(acc), idx, lean_cnt, ir_cnt, air_cnt)
     } else {
         let c = head(cases);
-        let mode = nth(0, c);
-        let cname = nth(1, c);
-        let src = nth(2, c);
+        let mode = al_at(c, 0);
+        let cname = al_at(c, 1);
+        let src = al_at(c, 2);
         let job = vec![sym("case"), idx, cname, mode, src];
         let nlean = if (al_truthy(want_lean) && ((mode == 0) || (mode == 1))) {
             al_wrap((lean_cnt + 1))
@@ -2439,13 +2463,13 @@ pub fn xaf_build_curated_jobs(cases: XafzJobList, idx: i64, want_lean: bool, wan
 }
 
 /// Pre-generate deterministic random fuzz programs (6 modes) into indexed actor pool jobs so parallelism preserves seed order.
-pub fn xaf_build_fuzz_jobs(i: i64, total: i64, idx: i64, seed: i64, want_lean: bool, want_ir: bool, lean_cnt: i64, ir_cnt: i64, air_cnt: i64, acc: XafzJobList) -> Val {
+pub fn xaf_build_fuzz_jobs(i: i64, total: i64, idx: i64, seed: i64, want_lean: bool, want_ir: bool, lean_cnt: i64, ir_cnt: i64, air_cnt: i64, acc: XafzJobList) -> (XafzJobList, i64, i64, i64, i64, i64) {
     if (i >= total) {
         (reverse(acc), idx, seed, lean_cnt, ir_cnt, air_cnt)
     } else {
         let mode = al_mod(i, 6);
         let cid = concat("fuzz_", i.to_string());
-        let (s2, src) = xaf_gen_by_mode(seed, mode);
+        let (s2, src): (i64, String) = xaf_gen_by_mode(seed, mode);
         let job = vec![sym("case"), idx, cid, mode, src];
         let nlean = if (al_truthy(want_lean) && ((mode == 0) || (mode == 1))) {
             al_wrap((lean_cnt + 1))
@@ -2459,15 +2483,16 @@ pub fn xaf_build_fuzz_jobs(i: i64, total: i64, idx: i64, seed: i64, want_lean: b
 }
 
 /// Scan settled pool results in deterministic index order and return the first missing or failing case error.
-pub fn xaf_check_pool_cases(res_map: XafzPoolResMap, i: i64, total: i64) -> Val {
+pub fn xaf_check_pool_cases(res_map: XafzPoolResMap, i: i64, total: i64) -> Option<String> {
     if (i >= total) {
         None
+    } else if (!res_map.contains_key(i)) {
+        concat("missing pool result for case idx=", i.to_string())
     } else {
-        let ent = al_map_get_or(res_map, i, None);
-        if ent.is_none() {
-            concat("missing pool result for case idx=", i.to_string())
-        } else if (!(nth(1, ent)).is_none()) {
-            nth(1, ent)
+        let ent = res_map.get(i);
+        let err = al_at(ent, 1);
+        if (!err.is_none()) {
+            err
         } else {
             xaf_check_pool_cases(res_map, al_wrap((i + 1)), total)
         }
@@ -2476,8 +2501,8 @@ pub fn xaf_check_pool_cases(res_map: XafzPoolResMap, i: i64, total: i64) -> Val 
 
 /// Run curated, random, and JIT-batch fuzz suites sequentially (--jobs 1).
 // !caps: (!fs !exec)
-pub fn xaf_run_serial(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit_n: i64) -> Val {
-    let (e_cur, lean_c0, ir_c0, air_c0) = if al_truthy(self_test) {
+pub fn xaf_run_serial(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit_n: i64) -> (Option<String>, i64, i64, i64, i64, i64) {
+    let (e_cur, lean_c0, ir_c0, air_c0): (Option<String>, i64, i64, i64) = if al_truthy(self_test) {
     xaf_run_curated_loop(cfg, td, xaf_curated_cases(), 0, 0, 0)
 } else {
     (None, 0, 0, 0)
@@ -2485,11 +2510,11 @@ pub fn xaf_run_serial(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit
     if (!e_cur.is_none()) {
         (e_cur, lean_c0, ir_c0, air_c0, 0, 0)
     } else {
-        let (e_rnd, lean_c1, ir_c1, air_c1, seed_after) = xaf_run_fuzz_loop(cfg, td, 0, count, al_map_get_or(cfg, "seed", 1337), lean_c0, ir_c0, air_c0);
+        let (e_rnd, lean_c1, ir_c1, air_c1, seed_after): (Option<String>, i64, i64, i64, i64) = xaf_run_fuzz_loop(cfg, td, 0, count, al_map_get_or(cfg, "seed", 1337), lean_c0, ir_c0, air_c0);
         if (!e_rnd.is_none()) {
             (e_rnd, lean_c1, ir_c1, air_c1, 0, 0)
         } else {
-            let (e_jb, t2_n, je_n) = xaf_run_jit_batch(cfg, td, jit_n, seed_after);
+            let (e_jb, t2_n, je_n): (Option<String>, i64, i64) = xaf_run_jit_batch(cfg, td, jit_n, seed_after);
             if (!e_jb.is_none()) {
                 (e_jb, lean_c1, ir_c1, air_c1, 0, 0)
             } else {
@@ -2501,16 +2526,16 @@ pub fn xaf_run_serial(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit
 
 /// Run curated, random, and JIT-batch fuzz suites across a bounded !actors worker pool with deterministic failure reporting.
 // !caps: (!actors !fs !exec !try)
-pub fn xaf_run_parallel(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit_n: i64, jobs: i64) -> Val {
+pub fn xaf_run_parallel(cfg: XafzCfg, td: String, self_test: bool, count: i64, jit_n: i64, jobs: i64) -> (Option<String>, i64, i64, i64, i64, i64) {
     let want_lean = al_map_get_or(cfg, "lean-oracle", None);
     let want_ir = al_map_get_or(cfg, "ir-verify", None);
     let seed0 = al_map_get_or(cfg, "seed", 1337);
-    let (cur_jobs, idx1, lean_c0, ir_c0, air_c0) = if al_truthy(self_test) {
+    let (cur_jobs, idx1, lean_c0, ir_c0, air_c0): (XafzJobList, i64, i64, i64, i64) = if al_truthy(self_test) {
     xaf_build_curated_jobs(xaf_curated_cases(), 0, want_lean, want_ir, 0, 0, 0, None)
 } else {
     (None, 0, 0, 0, 0)
 };
-    let (rnd_jobs, idx2, seed_after, lean_c1, ir_c1, air_c1) = xaf_build_fuzz_jobs(0, count, idx1, seed0, want_lean, want_ir, lean_c0, ir_c0, air_c0, None);
+    let (rnd_jobs, idx2, seed_after, lean_c1, ir_c1, air_c1): (XafzJobList, i64, i64, i64, i64, i64) = xaf_build_fuzz_jobs(0, count, idx1, seed0, want_lean, want_ir, lean_c0, ir_c0, air_c0, None);
     let case_jobs = append(cur_jobs, rnd_jobs);
     let all_jobs = if (jit_n > 0) {
         cons(vec![sym("jit"), idx2, jit_n, seed_after], case_jobs)
@@ -2523,7 +2548,7 @@ pub fn xaf_run_parallel(cfg: XafzCfg, td: String, self_test: bool, count: i64, j
     } else {
         let nw = xaf_min2(jobs, tot_jobs);
         let pids = xaf_spawn_pool_workers(self_(), nw, td, cfg, None);
-        let (rem, pend, active) = xaf_dispatch_init(pids, all_jobs, 0, HashMap::new());
+        let (rem, pend, active): (XafzJobList, i64, XafzActiveMap) = xaf_dispatch_init(pids, all_jobs, 0, HashMap::new());
         let res_map = xaf_pool_loop(rem, pend, HashMap::new(), active);
         let case_err = xaf_check_pool_cases(res_map, 0, idx2);
         if (!case_err.is_none()) {
@@ -2531,13 +2556,16 @@ pub fn xaf_run_parallel(cfg: XafzCfg, td: String, self_test: bool, count: i64, j
         } else if (jit_n <= 0) {
             (None, lean_c1, ir_c1, air_c1, 0, 0)
         } else {
-            let jres = al_map_get_or(res_map, idx2, None);
-            if jres.is_none() {
+            if (!res_map.contains_key(idx2)) {
                 ("missing pool result for jit-batch", lean_c1, ir_c1, air_c1, 0, 0)
-            } else if (!(nth(1, jres)).is_none()) {
-                (nth(1, jres), lean_c1, ir_c1, air_c1, 0, 0)
             } else {
-                (None, lean_c1, ir_c1, air_c1, nth(2, jres), nth(3, jres))
+                let jres = res_map.get(idx2);
+                let jerr = al_at(jres, 1);
+                if (!jerr.is_none()) {
+                    (jerr, lean_c1, ir_c1, air_c1, 0, 0)
+                } else {
+                    (None, lean_c1, ir_c1, air_c1, al_at(jres, 2), al_at(jres, 3))
+                }
             }
         }
     }
@@ -2584,7 +2612,7 @@ pub fn xaf_last_slash(s: String, i: i64) -> i64 {
 
 /// Resolve the directory containing the running alien-fuzz binary via /proc/$PPID/exe.
 // !caps: !exec
-pub fn xaf_self_dir() -> Val {
+pub fn xaf_self_dir() -> Option<String> {
     let ex = sys_exec(vec!["/bin/sh", "-c", "/bin/readlink -f \"/proc/$PPID/exe\" 2>/dev/null"], "");
     let raw = nth(1, ex);
     let n0 = raw.len();
@@ -2607,7 +2635,7 @@ pub fn xaf_self_dir() -> Val {
 }
 
 /// Construct a sibling binary path under the resolved executable directory.
-pub fn xaf_default_path(dir: Val, name: String) -> String {
+pub fn xaf_default_path(dir: Option<String>, name: String) -> String {
     if dir.is_none() {
         ""
     } else if (dir == "/") {
@@ -2618,7 +2646,7 @@ pub fn xaf_default_path(dir: Val, name: String) -> String {
 }
 
 /// Populate an unset tool-path config key with its default sibling executable path.
-pub fn xaf_fill_default(cfg: XafzCfg, key: String, name: String, dir: Val) -> XafzCfg {
+pub fn xaf_fill_default(cfg: XafzCfg, key: String, name: String, dir: Option<String>) -> XafzCfg {
     if (al_map_get_or(cfg, key, None)).is_none() {
         map_put(cfg, key, xaf_default_path(dir, name))
     } else {
@@ -2806,7 +2834,7 @@ pub fn xaf_mktemp_dir() -> XafzOkStr {
 
 /// Remove the temporary fuzz workspace, print the timed PASS/SKIP/FAIL summary, and return the exit status.
 // !caps: (!io !exec)
-pub fn xaf_cleanup_and_exit(td: Val, t0: Val, ok_p: Val, msg: String) -> i64 {
+pub fn xaf_cleanup_and_exit(td: Option<String>, t0: Val, ok_p: Val, msg: String) -> i64 {
     let _rm = if ((!td.is_none()) && (td.len() > 0) && (al_at(td, 0) == 47)) {
         sys_exec(vec!["/bin/rm", "-rf", "--", td], "")
     } else {
@@ -2932,7 +2960,7 @@ pub fn xa_cli_main() -> i64 {
                     1
                 } else {
                     let td = tail(td_res);
-                    let (run_err, lean_c1, ir_c1, air_c1, t2_n, je_n) = if (jobs <= 1) {
+                    let (run_err, lean_c1, ir_c1, air_c1, t2_n, je_n): (Option<String>, i64, i64, i64, i64, i64) = if (jobs <= 1) {
     xaf_run_serial(cfg, td, self_test, count, jit_n)
 } else {
     xaf_run_parallel(cfg, td, self_test, count, jit_n, jobs)

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 400 fns, 0 structs | 57 effectful]
+// [Alien pure view (rust) | 400 fns, 0 structs | 60 effectful]
 // effects: sys-exec=5, spawn=1
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -120,12 +120,12 @@ pub fn xav_neg_framed(name: Val, noalloc: Val, fn_name: Val, nslots: Val, body: 
 }
 
 /// Return a 2-value failure tuple for xav-bind-ok error-chaining.
-pub fn xav_fail2(msg: String) -> Val {
+pub fn xav_fail2(msg: String) -> (bool, String) {
     (None, msg)
 }
 
 /// Return a 3-value failure tuple for xav-bind-ok error-chaining.
-pub fn xav_fail3(msg: String) -> Val {
+pub fn xav_fail3(msg: String) -> (bool, Val, String) {
     (None, None, msg)
 }
 
@@ -180,8 +180,9 @@ pub fn xav_append_fast<A>(xs: Vec<A>, ys: Vec<A>) -> Vec<A> {
     xav_rev_append(reverse(xs), ys)
 }
 
-/// Return true if every element of a list satisfies a checked predicate.
-pub fn xav_list_all_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
+/// Return true if every element of a list satisfies an effect-polymorphic predicate.
+// !caps: !e
+pub fn xav_list_all_p<A>(pred: impl Fn(A) -> bool, xs: Vec<A>) -> bool {
     if xs.is_none() {
         true
     } else if al_truthy(pred(head(xs))) {
@@ -191,8 +192,9 @@ pub fn xav_list_all_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
     }
 }
 
-/// Return true if any element of a list satisfies a checked predicate.
-pub fn xav_list_any_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
+/// Return true if any element of a list satisfies an effect-polymorphic predicate.
+// !caps: !e
+pub fn xav_list_any_p<A>(pred: impl Fn(A) -> bool, xs: Vec<A>) -> bool {
     if xs.is_none() {
         None
     } else if al_truthy(pred(head(xs))) {
@@ -202,7 +204,8 @@ pub fn xav_list_any_p<A>(pred: XaiPred<A>, xs: Vec<A>) -> bool {
     }
 }
 
-/// Left-fold a list using a checked accumulator step function.
+/// Left-fold a list using an effect-polymorphic accumulator step function.
+// !caps: !e
 pub fn xav_list_fold<A, B>(f: impl Fn(B, A) -> B, acc: B, xs: Vec<A>) -> B {
     if xs.is_none() {
         acc
@@ -454,7 +457,7 @@ pub fn xav_executable_p(path: String) -> bool {
 
 /// Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 // !caps: (!fs-ro !exec)
-pub fn xav_resolve_tool(name: String) -> Val {
+pub fn xav_resolve_tool(name: String) -> Option<String> {
     if al_truthy(xav_executable_p(concat("/usr/bin/", name))) {
         concat("/usr/bin/", name)
     } else if al_truthy(xav_executable_p(concat("/bin/", name))) {
@@ -495,7 +498,7 @@ pub fn xav_mktemp_dir() -> (bool, String) {
 
 /// Recursively delete an absolute scratch directory after verification completes.
 // !caps: !exec
-pub fn xav_rm_rf(td: Val) -> Val {
+pub fn xav_rm_rf(td: Option<String>) -> Val {
     if ((!td.is_none()) && (td.len() > 0) && (al_at(td, 0) == 47)) {
         sys_exec(vec!["/bin/rm", "-rf", "--", td], "")
     } else {
@@ -505,7 +508,7 @@ pub fn xav_rm_rf(td: Val) -> Val {
 
 /// Run a subprocess via sys-exec and flag signal crashes or non-zero exits with truncated diagnostics.
 // !caps: !exec
-pub fn xav_run_cmd(argv: XaiStrList, label: String) -> Val {
+pub fn xav_run_cmd(argv: XaiStrList, label: String) -> (bool, String) {
     let res = sys_exec(argv, "");
     let rc = nth(0, res);
     let out = nth(1, res);
@@ -789,7 +792,7 @@ pub fn xav_scan_str_fast(s: String, start: i64, n: i64) -> Val {
 }
 
 /// Parse a short decimal integer slice directly into a fixnum without intermediate substrings.
-pub fn xav_scan_fixnum(s: String, idx: i64, end: i64, acc: i64) -> Val {
+pub fn xav_scan_fixnum(s: String, idx: i64, end: i64, acc: i64) -> Option<i64> {
     if (idx >= end) {
         acc
     } else {
@@ -803,7 +806,7 @@ pub fn xav_scan_fixnum(s: String, idx: i64, end: i64, acc: i64) -> Val {
 }
 
 /// Intern a symbol slice case-insensitively using a slice-keyed cache to avoid duplicate allocations.
-pub fn xav_intern_sym(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> Val {
+pub fn xav_intern_sym(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> (Symbol, XaiSymCache) {
     let sl = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let hit = symtab.get(sl);
     if al_truthy(hit) {
@@ -816,7 +819,7 @@ pub fn xav_intern_sym(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> Val
 }
 
 /// Decode an unquoted S-expression atom slice into a fixnum, bigint, nil, t, or interned symbol.
-pub fn xav_parse_atom_slice(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> Val {
+pub fn xav_parse_atom_slice(s: String, idx: i64, end: i64, symtab: XaiSymCache) -> (Val, XaiSymCache) {
     let nlen = al_wrap((end - idx));
     let c0 = al_at(s, idx);
     if ((c0 >= 48) && (c0 <= 57)) {
@@ -1163,14 +1166,14 @@ pub fn xav_trap_label_p(lbl: Val) -> bool {
 
 /// Populate a HAMT membership set from a list of keys via checked higher-order fold.
 pub fn xav_build_set_loop<K>(xs: Vec<K>, m: HashMap<K, bool>) -> HashMap<K, bool> {
-    xav_list_fold((|acc, x| {
+    xav_list_fold((|acc: HashMap<K, bool>, x: K| -> HashMap<K, bool> {
         map_put(acc, x, true)
     }), m, xs)
 }
 
 /// Map a list of keys to a shared value via checked higher-order fold.
 pub fn xav_build_mask_map_loop<K, V>(xs: Vec<K>, mask: V, m: HashMap<K, V>) -> HashMap<K, V> {
-    xav_list_fold((|acc, x| {
+    xav_list_fold((|acc: HashMap<K, V>, x: K| -> HashMap<K, V> {
         map_put(acc, x, mask)
     }), m, xs)
 }
@@ -1579,7 +1582,7 @@ pub fn xav_norm_callee_fn(lbl: Val) -> Val {
 }
 
 /// Returns (values gpr-set-clob gpr-clear-clob xmm-set-clob xmm-clear-clob) for a call target
-pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap) -> Val {
+pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntMap) -> (i64, i64, i64, i64) {
     let rax_only = nth(1, rt_tbls);
     let cca_set = nth(2, rt_tbls);
     let xmm_pres = nth(3, rt_tbls);
@@ -2228,7 +2231,7 @@ pub fn xav_min_tail_mv_loop(tcs: XaiStrList, cur: XaiStrIntMap, acc: i64) -> i64
 }
 
 /// Run one relaxation pass propagating minimum MV return counts across interprocedural tail calls.
-pub fn xav_mv_fixpt_pass(names: XaiStrList, info: HashMap<String, (i64, XaiStrList)>, cur: XaiStrIntMap, changed: bool) -> Val {
+pub fn xav_mv_fixpt_pass(names: XaiStrList, info: HashMap<String, (i64, XaiStrList)>, cur: XaiStrIntMap, changed: bool) -> (XaiStrIntMap, bool) {
     if names.is_none() {
         (cur, changed)
     } else {
@@ -2249,7 +2252,7 @@ pub fn xav_mv_fixpt_loop(names: XaiStrList, info: HashMap<String, (i64, XaiStrLi
     if (iters <= 0) {
         cur
     } else {
-        let (cur2, ch) = xav_mv_fixpt_pass(names, info, cur, None);
+        let (cur2, ch): (XaiStrIntMap, bool) = xav_mv_fixpt_pass(names, info, cur, None);
         if ch.is_none() {
             cur2
         } else {
@@ -7176,27 +7179,27 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet) -> Val {
 
 /// Mark every parameter name in `ps` in a lookup set (used to identify entry function parameters).
 pub fn xav_air_p1_add_param_ptrs_all(ps: XaiStrPairList, m: XaiStrSet) -> XaiStrSet {
-    xav_list_fold((|acc, p| {
+    xav_list_fold((|acc: XaiStrSet, p: XaiStrPair| -> XaiStrSet {
         map_put(acc, head(p), true)
     }), m, ps)
 }
 
 /// Initialize an SSA metadata map (`def-blk` or `def-pos`) with a uniform value `val` for all function parameters.
 pub fn xav_air_init_fp_map<K, A, V>(ps: Vec<(K, A)>, val: V, m: HashMap<K, V>) -> HashMap<K, V> {
-    xav_list_fold((|acc, p| {
+    xav_list_fold((|acc: HashMap<K, V>, p: (K, A)| -> HashMap<K, V> {
         map_put(acc, head(p), val)
     }), m, ps)
 }
 
 /// Seed the SSA value-type map with the declared types of all function parameters.
 pub fn xav_air_init_fp_ty(ps: XaiStrPairList, m: XaiStrStrMap) -> XaiStrStrMap {
-    xav_list_fold((|acc, p| {
+    xav_list_fold((|acc: XaiStrStrMap, p: XaiStrPair| -> XaiStrStrMap {
         map_put(acc, head(p), tail(p))
     }), m, ps)
 }
 
 /// Collect function effect summary map (fname -> alloc/move/hp-p) and list of func forms, rejecting dotted tails.
-pub fn xav_air_scan_mod_items(items: Val, fns: Vec<Val>, fn_eff_map: XaiStrSet) -> Val {
+pub fn xav_air_scan_mod_items(items: Val, fns: Vec<Val>, fn_eff_map: XaiStrSet) -> (bool, Vec<Val>, XaiStrSet, Option<String>) {
     if items.is_none() {
         (true, reverse(fns), fn_eff_map, None)
     } else if (!pairp(items)) {
@@ -7225,7 +7228,7 @@ pub fn xav_air_scan_mod_items(items: Val, fns: Vec<Val>, fn_eff_map: XaiStrSet) 
 }
 
 /// Verify every AIR `(func ...)` form in a module against `fn-eff-map`, stopping on the first failure and counting verified functions.
-pub fn xav_air_verify_fns_loop(fns: Vec<Val>, fn_eff_map: XaiStrSet, cnt: i64) -> Val {
+pub fn xav_air_verify_fns_loop(fns: Vec<Val>, fn_eff_map: XaiStrSet, cnt: i64) -> (bool, String, i64) {
     if fns.is_none() {
         (true, "OK", cnt)
     } else {
@@ -7793,7 +7796,7 @@ pub fn xav_amir_rslots_has_gc_p(rslots: XaiRslotsMap, framed: bool, has_pushi: b
 
 /// Check whether a stack write spanning `[lo, hi)` overlaps any 8-byte slot holding a saved callee-saved register.
 pub fn xav_amir_soffs_overlap_p(ks: XaiIntList, soffs: XaiIntIntMap, lo: i64, hi: i64) -> bool {
-    xav_list_any_p((|k| {
+    xav_list_any_p((|k: i64| -> bool {
         let off = soffs.get(k);
         ((lo < al_wrap((off + 8))) && (hi > off))
     }), ks)
@@ -7801,14 +7804,14 @@ pub fn xav_amir_soffs_overlap_p(ks: XaiIntList, soffs: XaiIntIntMap, lo: i64, hi
 
 /// True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
 pub fn xav_amir_soffs_popped_p(ks: XaiIntList, soffs: XaiIntIntMap, nrsp_rbp: i64) -> bool {
-    xav_list_any_p((|k| {
+    xav_list_any_p((|k: i64| -> bool {
         (soffs.get(k) < nrsp_rbp)
     }), ks)
 }
 
 /// Compare every key in `ks` for identical saved-register stack offsets across two `soffs` maps.
 pub fn xav_amir_soffs_eq_loop(ks: XaiIntList, a: XaiIntIntMap, b: XaiIntIntMap) -> bool {
-    xav_list_all_p((|k| {
+    xav_list_all_p((|k: i64| -> bool {
         (b.contains_key(k) && (a.get(k) == b.get(k)))
     }), ks)
 }
@@ -7856,7 +7859,7 @@ pub fn xav_amir_st_eq_p(s1: Vec<Val>, s2: Vec<Val>) -> bool {
 }
 
 /// Merge AIR MIR states at CFG join: rsp, framed(1), has-pushi(2), rbp-saved(4), saved-cs(56), nslots MUST match!
-pub fn xav_amir_st_merge(old: Vec<Val>, new: Vec<Val>, fn_name: String, blk: i64) -> Val {
+pub fn xav_amir_st_merge(old: Vec<Val>, new: Vec<Val>, fn_name: String, blk: i64) -> (bool, Val) {
     let rsp1 = nth(0, old);
     let rsp2 = nth(0, new);
     let ns1 = nth(1, old);
@@ -9320,12 +9323,12 @@ pub fn xav_verify_air_form(form: Val) -> Val {
 
 /// Read, parse via try-parse-lisp, and verify an `.airdump` S-expression file using pre-built runtime tables.
 // !caps: (!fs-ro !try)
-pub fn xav_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> Val {
+pub fn xav_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
     if (!al_truthy(xav_file_exists_p(air_path))) {
         (None, concat("AIR file not found: ", air_path), 0, 0, 0)
     } else {
         let rf = xa_try(
-            (|| {
+            (|| -> String {
                 read_file(air_path)
             })
         );
@@ -9349,7 +9352,7 @@ pub fn xav_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> Val {
 
 /// Read, parse, and verify an `.airdump` S-expression file containing AIR-H, AIR-L, and lowered x86-64 MIR.
 // !caps: (!fs-ro !try)
-pub fn xav_verify_air_file(air_path: String) -> Val {
+pub fn xav_verify_air_file(air_path: String) -> (bool, String, i64, i64, i64) {
     xav_verify_air_file_rt(air_path, xav_make_rt_tables())
 }
 
@@ -9952,10 +9955,10 @@ pub fn xav_st_run_one_raw(job: Val, comp: String, td: String, rt_tbls: Vec<Val>,
 
 /// Execute one parallel self-test work unit under `xa-try`, converting exceptions into kind-matched failure vectors.
 // !caps: (!fs !exec !try)
-pub fn xav_st_run_one(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Val {
+pub fn xav_st_run_one(job: Val, comp: String, td: String, rt_tbls: Vec<Val>, verbose: Val) -> Vec<Val> {
     let kind = al_at(job, 0);
     let tr = xa_try(
-        (|| {
+        (|| -> Vec<Val> {
             xav_st_run_one_raw(job, comp, td, rt_tbls, verbose)
         })
     );
@@ -10003,7 +10006,7 @@ pub fn xav_st_init_live(pids: Val, m: Val) -> Val {
 
 /// Deal the initial wave of self-test jobs to spawned worker actors, recording active job vectors and shutting down excess workers.
 // !caps: !actors
-pub fn xav_st_dispatch_init(pids: Val, jobs: Val, pend: i64, active: Val) -> Val {
+pub fn xav_st_dispatch_init(pids: Vec<Pid>, jobs: Vec<Val>, pend: i64, active: HashMap<Pid, Vec<Val>>) -> (Vec<Val>, i64, HashMap<Pid, Vec<Val>>) {
     if pids.is_none() {
         (jobs, pend, active)
     } else if jobs.is_none() {

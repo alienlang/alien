@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 16 fns, 1 structs | 9 effectful]
+// [Alien pure view (ts) | 19 fns, 1 structs | 12 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -62,14 +62,14 @@ export function JitBye(): JitMsg { return { _tag: "JitBye" }; }
 
 /**
  * Pure 0-tag helpers
- * Pushes vector elements paired with depth d onto the explicit traversal stack for ast-bounded-loop.
+ * Pushes vector elements paired with depth d as (tuple any i64) onto the traversal stack for ast-bounded-loop.
  */
 // local
 function astPushVec(v: readonly unknown[], i: bigint, n: bigint, d: bigint, stk: AstWorkStack): AstWorkStack {
   if ((i >= n)) {
     return stk;
   } else {
-    return astPushVec(v, al_wrap((i + 1n)), n, d, cons(cons(al_at(v, i), d), stk));
+    return astPushVec(v, al_wrap((i + 1n)), n, d, cons([al_at(v, i), d], stk));
   }
 }
 
@@ -83,12 +83,12 @@ function astBoundedLoop(stk: AstWorkStack, rem: bigint, maxDepth: bigint): boole
   } else {
     const item = head(stk);
     const rest = tail(stk);
-    const node = head(item);
-    const d = tail(item);
+    const node = al_at(item, 0n);
+    const d = al_at(item, 1n);
     if ((d > maxDepth)) {
       return null;
     } else if (pairp(node)) {
-      return astBoundedLoop(cons(cons(head(node), al_wrap((d + 1n))), cons(cons(tail(node), d), rest)), al_wrap((rem - 1n)), maxDepth);
+      return astBoundedLoop(cons([head(node), al_wrap((d + 1n))], cons([tail(node), d], rest)), al_wrap((rem - 1n)), maxDepth);
     } else if (vecp(node)) {
       const n = al_len(node);
       if ((n > rem)) {
@@ -111,7 +111,7 @@ function astBoundedLoop(stk: AstWorkStack, rem: bigint, maxDepth: bigint): boole
 /** Checks that an untrusted remote AST obeys strict node-count, depth, and string-length bounds. */
 // local
 function astBoundedP(form: unknown, maxNodes: bigint, maxDepth: bigint): boolean {
-  return astBoundedLoop([cons(form, 0n)], maxNodes, maxDepth);
+  return astBoundedLoop([[form, 0n]], maxNodes, maxDepth);
 }
 
 /**
@@ -162,18 +162,10 @@ function rstripNlLoop(s: string, end: bigint): string {
   }
 }
 
-/** Ensures the client port differs from server port p1 by stepping colliding random draws in 20000..31999. */
+/** Returns a distinct (server-port, client-port) pair as multiple return values in 20000..31999. */
 // local
-function parsePortPair(p1: Port, p2Raw: Port): Port {
-  if ((p2Raw === p1)) {
-    if ((p1 < 31999n)) {
-      return al_wrap((p1 + 1n));
-    } else {
-      return 20000n;
-    }
-  } else {
-    return p2Raw;
-  }
+function parsePortPair(p1: Port, p2Raw: Port): [Port, Port] {
+  return [p1, ((p2Raw === p1) ? ((p1 < 31999n) ? al_wrap((p1 + 1n)) : 20000n) : p2Raw)];
 }
 
 /**
@@ -302,10 +294,10 @@ function waitSrvReady(ready: string, deadline: bigint): unknown {
   }
 }
 
-/** Creates a private 0700 temp directory (umask 077) for staging the server script, failing on bad output. */
+/** Attempts to create a private 0700 temp directory (umask 077), returning nil on failure. */
 // local
 /** @caps !exec */
-function mkPrivDir(): string {
+function tryMkPrivDir(): string | null {
   const ex = sysExec(
     [
       "/bin/sh",
@@ -319,14 +311,26 @@ function mkPrivDir(): string {
   if (((rc === 0n) && (al_len(td) > 0n) && (al_at(td, 0n) === 47n))) {
     return td;
   } else {
+    return null;
+  }
+}
+
+/** Creates a private 0700 temp directory for staging the server script, narrowing (? str) or erroring. */
+// local
+/** @caps !exec */
+function mkPrivDir(): string {
+  const td = tryMkPrivDir();
+  if ((!(td === null))) {
+    return td;
+  } else {
     throw new Error("failed to create private temp dir");
   }
 }
 
-/** Random port in 20000..31999 from the kernel CSPRNG (not predictable from the clock). */
+/** Draws a random port in 20000..31999 from the kernel CSPRNG, returning nil on command failure. */
 // local
 /** @caps !exec */
-function randomPort(): Port {
+function tryRandomPort(): Port | null {
   const r = sysExec(
     [
       "/bin/sh",
@@ -339,6 +343,18 @@ function randomPort(): Port {
   if (((nth(0n, r) === 0n) && (al_len(out) > 0n))) {
     return al_int(out);
   } else {
+    return null;
+  }
+}
+
+/** Random port in 20000..31999 from the kernel CSPRNG, narrowing (? Port) or erroring. */
+// local
+/** @caps !exec */
+function randomPort(): Port {
+  const p = tryRandomPort();
+  if ((!(p === null))) {
+    return p;
+  } else {
     throw new Error("no random port");
   }
 }
@@ -349,10 +365,17 @@ function serverExitError(rc: bigint, err: string): unknown {
   throw new Error(("Remote JIT server exited (rc=" + String(rc) + "): " + err));
 }
 
+/** Invokes a client callback against server and client ports while tracking its static effect set. */
+// local
+/** @caps (!actors !net) */
+function runClientFn(f: ((a0: Port, a1: Port) => readonly unknown[]), p1: Port, p2: Port): readonly unknown[] {
+  return f(p1, p2);
+}
+
 /** Runs the client only after the staged server has bound the listener, reporting early server exits cleanly. */
 // local
 /** @caps (!actors !io !net !fs !exec !try) */
-function runDemo(compilerBin: string, td: string, p1: Port, p2: Port): unknown {
+function runDemo(compilerBin: string, td: string, p1: Port, p2: Port): readonly unknown[] {
   const srvLp = (td + "/srv.aln");
   const ready = (td + "/ready");
   const _w = bytesWriteFile(readFile("examples/remote_jit_tcp.aln"), srvLp, 384n);
@@ -360,8 +383,10 @@ function runDemo(compilerBin: string, td: string, p1: Port, p2: Port): unknown {
   const _bg = spawn(spawnSrv, [self(), compilerBin, srvLp, p1, ready]);
   const _wait = waitSrvReady(ready, (sysTimeNs() + 10000000000n));
   const attempt = xaTry(
-    (() => {
-      return runClient(p1, p2);
+    ((): readonly unknown[] => {
+      return runClientFn(((sp: Port, cp: Port): readonly unknown[] => {
+        return runClient(sp, cp);
+      }), p1, p2);
     })
   );
   {
@@ -391,12 +416,11 @@ function runDemo(compilerBin: string, td: string, p1: Port, p2: Port): unknown {
 
 /** Orchestrates the two-process demo and removes its private staging directory on success or error. */
 /** @caps (!actors !io !net !fs !exec !try) */
-export function demo(compilerBin: string): unknown {
-  const p1 = randomPort();
-  const p2 = parsePortPair(p1, randomPort());
+export function demo(compilerBin: string): readonly unknown[] {
+  const [p1, p2]: [Port, Port] = parsePortPair(randomPort(), randomPort());
   const td = mkPrivDir();
   const res = xaTry(
-    (() => {
+    ((): readonly unknown[] => {
       return runDemo(compilerBin, td, p1, p2);
     })
   );

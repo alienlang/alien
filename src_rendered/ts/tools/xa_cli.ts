@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 452 fns, 0 structs | 175 effectful]
+// [Alien pure view (ts) | 453 fns, 0 structs | 175 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1452,6 +1452,7 @@ export function xacPrintHelp(): bigint {
   print("  --check-contracts         Enable runtime requires/ensures contract checks");
   print("  --no-typecheck            Skip offline static type checking for fast scripting/JIT iteration");
   print("                            (preserves runtime type/memory safety guards and capability checks)");
+  print("  --strict-types            Require explicit type annotations on all top-level defs and reject implicit any");
   print("  --caps <list>             Restrict static capabilities: none, all, or a comma list of io, fs-ro, fs-rw, fs, net, exec, actors, jit, try");
   print("                            Valid names: io, fs-ro, fs-rw, fs, net, exec, actors, jit, try (unknown names are an error)");
   print("  --                        End of options; arguments after -- are rejected (use --args for function arguments)");
@@ -1875,6 +1876,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacParseArgsLoop(rest, mapPut(opts, "check-contracts", true));
     } else if (al_equal(a, "--no-typecheck")) {
       return xacParseArgsLoop(rest, mapPut(opts, "no-typecheck", true));
+    } else if (al_equal(a, "--strict-types")) {
+      return xacParseArgsLoop(rest, mapPut(opts, "strict-types", true));
     } else if (al_equal(a, "--caps")) {
       return xacTakeCaps(rest, opts);
     } else if (al_equal(a, "--backend")) {
@@ -2238,7 +2241,8 @@ export function xacDoDaemon(opts: XacOpts, selfDir: string, t0: bigint): bigint 
       const gcszS = opts.get("gc-size");
       const r2 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r1, "--gc-size", gcszS) : r1);
       const r3 = xacPushOptFlag(r2, "--no-typecheck", opts.get("no-typecheck"));
-      const cmd = reverse(r3);
+      const r4 = xacPushOptFlag(r3, "--strict-types", opts.get("strict-types"));
+      const cmd = reverse(r4);
       const ex = sysExec(cmd, inStr);
       const rc = nth(0n, ex);
       const out = nth(1n, ex);
@@ -2823,6 +2827,8 @@ export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown 
     return secErr;
   } else if (al_truthy(opts.get("no-typecheck"))) {
     return (mode + " does not support --no-typecheck");
+  } else if (al_truthy(opts.get("strict-types"))) {
+    return (mode + " does not support --strict-types");
   } else if (al_equal(b, "air")) {
     return (mode + " does not support --backend air (use --backend air-m4b for portable AIR XAO7 or --backend elf for legacy XAO)");
   } else if (al_equal(b, "air-m4a")) {
@@ -2844,7 +2850,7 @@ export function xacUnsupportedXaoFlagsErr(opts: XacOpts, mode: string): unknown 
 
 /** Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values. */
 export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: boolean): string {
-  const e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (xac-proper-list-p (car raw-args))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
+  const e0 = "(if (and (pairp raw-args) (null (cdr raw-args)) (let ((a0 (car raw-args))) (or (null a0) (and (pairp a0) (xac-proper-list-p a0))))) (car raw-args) (error \"invalid --args: expected single proper list\"))";
   const e1 = (
     (fargSnap === null)
       ? e0
@@ -2857,8 +2863,13 @@ export function xacSjitArgsExpr(fargSnap: unknown, hasLfarg: boolean): string {
 /** Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp). */
 export function xacSjitDriverSrc(fargSnap: unknown, hasLfarg: boolean, fnName: string, capsStr: string, maxBytes: string, maxSteps: string, timeoutMs: string, safeJit: boolean): string {
   const argsExpr = xacSjitArgsExpr(fargSnap, hasLfarg);
-  const progVar = (al_truthy(safeJit) ? "src-str" : "forms");
-  const params = (al_truthy(hasLfarg) ? ("(" + progVar + " raw-args lfval)") : ("(" + progVar + " raw-args)"));
+  const hdr = ((al_truthy(safeJit) && al_truthy(hasLfarg)) ? "(xac-safe-jit-run b c r)" : (al_truthy(safeJit) ? "(xac-safe-jit-run b r)" : (al_truthy(hasLfarg) ? "(xac-safe-jit-run a b c r)" : "(xac-safe-jit-run a b r)")));
+  const progParam = (al_truthy(safeJit) ? "(src-str str)" : "(forms (list a))");
+  const params = (
+    al_truthy(hasLfarg)
+      ? ("(" + progParam + " (raw-args (list (list b))) (lfval (list c)))")
+      : ("(" + progParam + " (raw-args (list (list b))))")
+  );
   const capsAnn = ((fargSnap === null) ? "!jit" : "(!jit !fs-ro)");
   const sbCall = (
     al_truthy(safeJit)
@@ -2867,11 +2878,13 @@ export function xacSjitDriverSrc(fargSnap: unknown, hasLfarg: boolean, fnName: s
   );
   return bytesConcat(
     [
-      "(def xac-proper-list-p (xs)\n",
-      "  (if (null xs) t (if (pairp xs) (xac-proper-list-p (cdr xs)) nil)))\n",
-      "(def xac-safe-jit-run ",
-      params,
+      "(def (xac-proper-list-p a) ((xs (list a))) -> bool\n",
+      "  (if (null xs) t (let ((tl (cdr xs))) (if (null tl) t (if (pairp tl) (xac-proper-list-p tl) nil)))))\n",
+      "(def ",
+      hdr,
       " ",
+      params,
+      " -> r ",
       capsAnn,
       "\n",
       "  (let* ((args ",
@@ -3308,7 +3321,8 @@ export function xacSjitRunDriver(opts: XacOpts, execPfx: XacStrList, compiler: s
     const gcszS = opts.get("gc-size");
     const r4 = (al_truthy(xacPosUintStr(gcszS)) ? xacPushOptKv(r3, "--gc-size", gcszS) : r3);
     const r5 = xacPushOptFlag(r4, "--no-typecheck", opts.get("no-typecheck"));
-    const cmd = reverse(r5);
+    const r6 = xacPushOptFlag(r5, "--strict-types", opts.get("strict-types"));
+    const cmd = reverse(r6);
     const ex = sysExec(cmd, "");
     const _rm = xacRmTempDir(tmpDir);
     const rc = nth(0n, ex);
@@ -3450,11 +3464,7 @@ export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
           const runFn = opts.get("run");
           const base0 = append(
             head(runner),
-            (
-              al_truthy(opts.get("no-typecheck"))
-                ? [compiler, "--no-typecheck", "--jit-aln", workPath]
-                : [compiler, "--jit-aln", workPath]
-            )
+            (al_truthy(opts.get("no-typecheck")) ? [compiler, "--no-typecheck", "--jit-aln", workPath] : (al_truthy(opts.get("strict-types")) ? [compiler, "--strict-types", "--jit-aln", workPath] : [compiler, "--jit-aln", workPath]))
           );
           const base1 = ((runFn === null) ? base0 : append(base0, ["--call", runFn]));
           const cmd = xacAppendRunFlags(base1, opts);
@@ -3729,7 +3739,7 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
         ? ["--out-elf", binPath, "--gc-size", gcszS]
         : ["--out-elf", binPath]
     );
-    const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : tail0);
+    const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
     const cmd = ((al_truthy(opts.get("acr")) && (opts.get("acr-fastpath") === null)) ? (() => {
       const coop = opts.get("acr-coop");
       const o2 = opts.get("o2");
@@ -3908,7 +3918,7 @@ export function xacTryBuildFast(opts: XacOpts, compiler: string, binPath: string
         return null;
       } else {
         const m4b = al_equal(opts.get("backend"), "air-m4b");
-        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(m4b) ? " nil" : ""));
+        const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : (al_truthy(m4b) ? " nil" : "")));
         const shk = (al_truthy(m4b) ? al_bool((opts.get("no-shake") === null)) : opts.get("shake"));
         const req = bytesConcat(
           [
@@ -4025,7 +4035,7 @@ export function xacCompileGas(opts: XacOpts, compiler: string, sPath: string, bi
       ? ["--raw", "--out", sPath, "--gc-size", gcszS]
       : ["--raw", "--out", sPath]
   );
-  const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : tail0);
+  const tail_2 = (al_truthy(opts.get("no-typecheck")) ? append(tail0, ["--no-typecheck"]) : (al_truthy(opts.get("strict-types")) ? append(tail0, ["--strict-types"]) : tail0));
   const cmd = append([compiler, "--call", "xa-compile-to-gas"], inFlags, tail_2);
   const ex = sysExec(cmd, "");
   const rc = head(ex);
@@ -4977,7 +4987,7 @@ export function xacDoEvalFast(opts: XacOpts, t0: bigint): bigint {
         } else if (al_equal(sockSt, "missing")) {
           return xacErrOpts(opts, "eval-fast", "eval-fast requires a running daemon (run --daemon-start first)", 1n, t0);
         } else {
-          const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : "");
+          const noTcPart = (al_truthy(opts.get("no-typecheck")) ? " t" : (al_truthy(opts.get("strict-types")) ? " strict" : ""));
           const req = bytesConcat(
             [
               "(eval ",
@@ -5776,7 +5786,10 @@ export function xacEmitAirAllowedKeyP(k: string): boolean {
                           al_equal(k, "o2") ||
                           (
                             al_equal(k, "o1-set") ||
-                            (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble")))
+                            (
+                              al_equal(k, "strict-types") ||
+                              (al_equal(k, "json") || (al_equal(k, "backend") || al_equal(k, "assemble")))
+                            )
                           )
                         )
                       )
@@ -5852,10 +5865,9 @@ export function xacDoEmitAir(opts: XacOpts, selfDir: string, t0: bigint): bigint
         return xacErrOpts(opts, stage, oerr, 1n, t0);
       } else {
         const entry = (al_truthy(isL) ? "xa-emit-air-l-text" : "xa-emit-air-text");
-        const ex = sysExec(
-          [compiler, "--call", entry, "--aln-file-arg", workPath, "--args", xacEmitAirArgsStr(opts), "--raw"],
-          ""
-        );
+        const cmd0 = [compiler, "--call", entry, "--aln-file-arg", workPath, "--args", xacEmitAirArgsStr(opts), "--raw"];
+        const cmd = (al_truthy(opts.get("strict-types")) ? append(cmd0, ["--strict-types"]) : cmd0);
+        const ex = sysExec(cmd, "");
         const rc = nth(0n, ex);
         const out = nth(1n, ex);
         const err = nth(2n, ex);
@@ -8745,7 +8757,10 @@ export function xacVerifyNativeAllowedKeyP(k: string): boolean {
                               al_equal(k, "compiler") ||
                               (
                                 al_equal(k, "lib-dir") ||
-                                (al_equal(k, "json") || (al_equal(k, "o2") || al_equal(k, "o1-set")))
+                                (
+                                  al_equal(k, "json") ||
+                                  (al_equal(k, "o2") || (al_equal(k, "o1-set") || al_equal(k, "strict-types")))
+                                )
                               )
                             )
                           )
@@ -9624,6 +9639,36 @@ export function xacReaderSelfTest(): bigint {
   }
 }
 
+/** Reject --strict-types when combined with --no-typecheck or with non-compiling modes. */
+export function xacStrictTypesConflictErr(opts: XacOpts): unknown {
+  if ((opts.get("strict-types") === null)) {
+    return null;
+  } else if (al_truthy(opts.get("no-typecheck"))) {
+    return cons("cli", "--strict-types cannot be combined with --no-typecheck");
+  } else if (al_truthy(opts.get("lean"))) {
+    return cons("lean", "--lean cannot be combined with --strict-types");
+  } else if ((!(opts.get("render") === null))) {
+    return cons("render", "--render cannot be combined with --strict-types");
+  } else if (al_truthy(opts.get("daemon-start"))) {
+    return cons(
+      "daemon-start",
+      "--daemon-start cannot be combined with --strict-types (pass --strict-types per request on --fast or --eval-fast)"
+    );
+  } else if (al_truthy(opts.get("daemon-stop"))) {
+    return cons("daemon-stop", "--daemon-stop cannot be combined with --strict-types");
+  } else if (al_truthy(opts.get("daemon-status"))) {
+    return cons("daemon-status", "--daemon-status cannot be combined with --strict-types");
+  } else if ((!(opts.get("setup-git-diff") === null))) {
+    return cons("setup-git-diff", "--setup-git-diff cannot be combined with --strict-types");
+  } else if (al_truthy(opts.get("reader-self-test"))) {
+    return cons("cli", "--reader-self-test cannot be combined with --strict-types");
+  } else if (((!(opts.get("assemble") === null)) && (!al_truthy(xacHasActionAfterAssemble(opts))))) {
+    return cons("assemble", "--assemble cannot be combined with --strict-types");
+  } else {
+    return null;
+  }
+}
+
 /** Reject invalid --acr option combinations and ACR-only flags used without --acr. */
 export function xacAcrConflictErr(opts: XacOpts): unknown {
   if ((opts.get("acr") === null)) {
@@ -9745,7 +9790,7 @@ export function xaCliMain(): bigint {
   } else {
     return xacLetOkWith(e((al_truthy(xacListContainsP(args, "--json")) ? xacEmitJsonErr("cli", e, 1n, t0) : xacErr(e))), (opts0(xacParseArgsLoop(args, xacDefaultOpts())))(_args(xacValidateArgs(opts0.get("args")))), (() => {
       const sourceOutputErr = xacSourceOutputConflictErr(opts0);
-      const preErr = (al_truthy(opts0.get("help")) ? null : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
+      const preErr = (al_truthy(opts0.get("help")) ? null : ((al_truthy(opts0.get("strict-types")) && al_truthy(opts0.get("no-typecheck"))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((al_truthy(opts0.get("native")) &&
         (opts0.get("verify") === null) &&
         (opts0.get("verify-native") === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy(opts0.get("verify-native")) ||
         (al_truthy(opts0.get("verify")) && al_truthy(opts0.get("native")))) ? (() => {
@@ -9755,7 +9800,7 @@ export function xaCliMain(): bigint {
         } else {
           return cons("verify-native", ce);
         }
-      })() : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
+      })() : ((!(xacStrictTypesConflictErr(opts0) === null)) ? xacStrictTypesConflictErr(opts0) : ((!(xacAcrConflictErr(opts0) === null)) ? xacAcrConflictErr(opts0) : ((!(xacNoTypecheckConflictErr(opts0) === null)) ? xacNoTypecheckConflictErr(opts0) : ((!(xacFmtOnlyOptErr(opts0) === null)) ? cons("cli", xacFmtOnlyOptErr(opts0)) : (al_truthy(opts0.get("fmt")) ? (() => {
         const ce = xacFmtConflictErr(opts0);
         if ((ce === null)) {
           return null;
@@ -9776,7 +9821,7 @@ export function xaCliMain(): bigint {
         } else {
           return cons((al_truthy(opts0.get("emit-air-l")) ? "emit-air-l" : "emit-air"), ce);
         }
-      })() : null))))))))));
+      })() : null))))))))))));
       if ((!(preErr === null))) {
         return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
       } else {
