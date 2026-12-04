@@ -61,7 +61,7 @@
     (if (= ef 0) vals (error "kernel fault"))))
 
 ;; Launches a verified custom kernel on CPU or CUDA inside with-ml-epoch and verifies parity.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((backend-req (pick-backend (cdr (sys-argv))))
          (rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
          ;; Same code runs unchanged on CUDA ("cuda") or auto-detected CPU/CUDA ("auto").
