@@ -119,9 +119,9 @@
       nil))
 
   ;; Frees a Tensor's runtime handle if it is backed by alien-ml-rt.
-  (def- free-tensor! ((sess rt/RtSession) (t any)) -> any (!io !fs !net !try)
-    (if (and (ten/tensor-p t) (ten/tensor-is-rt-p t))
-      (rt/rt-free sess (ten/tensor-rt-handle t))
+  (def- free-tensor! ((sess rt/RtSession) (x (? ten/Tensor))) -> any (!io !fs !net !try)
+    (if (and x (ten/tensor-p x) (ten/tensor-is-rt-p x))
+      (rt/rt-free sess (ten/tensor-rt-handle x))
       nil))
 
   ;; Frees all runtime-backed Tensor leaves in a list of Tensors.
@@ -437,7 +437,7 @@
                    (cons 'ok (cons 0.0 (zeros-like-param-map params ks (map))))
                    (let* ((lv-f (f64 local-valid))
                           (vg (ag/value-and-grad
-                                (lambda (p)
+                                (lambda ((p any)) -> ten/Tensor
                                   (ops/t-mul (nn/minigpt-loss cfg p input-ids target-ids ignore-index)
                                              (ten/tensor-full '() 'f32 lv-f)))
                                 params))
@@ -747,7 +747,7 @@
           (let* ((w-full (car (cdr ag-r)))
                  (seq1 (cdr (cdr ag-r)))
                  (vg (ag/value-and-grad
-                       (lambda (pair)
+                       (lambda ((pair any)) -> ten/Tensor
                          (let* ((lin (ops/t-linear (cdr pair) (car pair) nil))
                                 (y (if is-last lin (ops/t-silu lin))))
                            (ops/t-sum (ops/t-mul y dy) nil nil)))
@@ -831,7 +831,7 @@
                        (acts (car (cdr fwd-xs)))
                        (seq1 (car (cdr (cdr fwd-xs))))
                        (loss-vg (ag/value-and-grad
-                                  (lambda (y)
+                                  (lambda ((y any)) -> ten/Tensor
                                     (let ((diff (ops/t-sub y targets)))
                                       (ops/t-mean (ops/t-mul diff diff) nil nil)))
                                   y-out))
@@ -870,7 +870,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Shards a column-parallel linear weight (out, in) and optional bias (out,) across pg.
-  (def tp-shard-col! ((pg DistGroup) (w-full ten/Tensor) (b-full any)) -> (pair sym any)
+  (def tp-shard-col! ((pg DistGroup) (w-full ten/Tensor) (b-full (? ten/Tensor))) -> (pair sym any)
     (let* ((wsh (ten/tensor-shape w-full))
            (out-dim (nth-i64 wsh 0))
            (bounds (dist-chunk-bounds out-dim (distgroup-rank pg) (distgroup-world-size pg)))
@@ -894,8 +894,8 @@
 
   ;; Runs 1D TP MLP forward and backward with post-allreduce bias and replicated cotangent dy.
   (def tp-mlp-fwd-bwd! ((tp-pg DistGroup) (seq i64) (x ten/Tensor)
-                        (w1-col ten/Tensor) (b1-col any)
-                        (w2-row ten/Tensor) (b2-rep any)
+                        (w1-col ten/Tensor) (b1-col (? ten/Tensor))
+                        (w2-row ten/Tensor) (b2-rep (? ten/Tensor))
                         (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess tp-pg))
            (h-lazy (ops/t-silu (ops/t-linear x w1-col b1-col)))
@@ -926,7 +926,7 @@
                        (n-rows (if (fx> d-out 0) (fx/ (ten/tensor-numel dy) d-out) 0))
                        (dy-2d (ten/t-reshape dy (list n-rows d-out)))
                        (vg2 (ag/value-and-grad
-                              (lambda (p)
+                              (lambda ((p any)) -> ten/Tensor
                                 (ops/t-sum (ops/t-mul (ops/t-linear (car p) (cdr p) nil) dy) nil nil))
                               (cons h-sh w2-row)))
                        (bwd2-list (if (null b2-rep)
@@ -944,14 +944,14 @@
                            (bwd1-r
                              (if (null b1-col)
                                (let* ((vg1 (ag/value-and-grad
-                                             (lambda (p)
+                                             (lambda ((p any)) -> ten/Tensor
                                                (let ((h (ops/t-silu (ops/t-linear (car p) (cdr p) nil))))
                                                  (ops/t-sum (ops/t-mul h dh-sh) nil nil)))
                                              (cons x w1-col)))
                                       (g1 (cdr vg1)))
                                  (ex/ml-run! sess (list (car g1) (cdr g1)) nil))
                                (let* ((vg1 (ag/value-and-grad
-                                             (lambda (p)
+                                             (lambda ((p any)) -> ten/Tensor
                                                (let* ((x0 (car p))
                                                       (w1 (car (cdr p)))
                                                       (b1 (car (cdr (cdr p))))
@@ -1005,7 +1005,7 @@
       (if (null leaves)
         (cons 'ok tree)
         (let* ((scaled-tree (ag/tree-map
-                              (lambda (g)
+                              (lambda ((g ten/Tensor)) -> ten/Tensor
                                 (ops/t-mul g (ten/tensor-full '() (ten/tensor-dtype g) scale)))
                               tree))
                (scaled-leaves (ag/tree-leaves scaled-tree))

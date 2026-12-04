@@ -100,11 +100,11 @@
        (cons 'ok "1"))
       (t (cons 'err (cat "format-one-scalar: unsupported dtype: " (str dt))))))
 
-  ;; Formats a list of i64 values as batch KERNEL_LAUNCH scalar tokens ("s:i64:<v>").
-  (def- fmt-i64-scalar-args-loop ((xs (list i64)) (acc (list str))) -> (list str)
+  ;; Appends batch KERNEL_LAUNCH scalar tokens ("s:i64:<v>") onto reversed acc.
+  (def- fmt-i64-scalar-args-acc ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs)
-      (reverse acc)
-      (fmt-i64-scalar-args-loop (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
+      acc
+      (fmt-i64-scalar-args-acc (cdr xs) (cons (cat "s:i64:" (str (car xs))) acc))))
 
   ;; Joins a list of i64 integers with separator sep.
   (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
@@ -116,11 +116,15 @@
   (def- join-ints ((xs (list i64)) (sep str)) -> str
     (string-join (join-ints-loop xs nil) sep))
 
+  ;; Tail-recursively collects the first k elements of a list of i64 into reversed acc.
+  (def- list-take-i64-loop ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      (reverse acc)
+      (list-take-i64-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
   ;; Returns the first k elements of a list of i64.
   (def- list-take-i64 ((xs (list i64)) (k i64)) -> (list i64)
-    (if (or (fx<= k 0) (null xs))
-      nil
-      (cons (car xs) (list-take-i64 (cdr xs) (fx- k 1)))))
+    (list-take-i64-loop xs k nil))
 
   ;; Drops the first k elements of a list of i64.
   (def- list-drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
@@ -134,13 +138,19 @@
       (car xs)
       (list-nth-i64 (cdr xs) (fx- idx 1))))
 
-  ;; Normalizes a 1-to-3 element dimension list into (dx dy dz).
+  ;; Normalizes a 1-to-3 element dimension list into (dx dy dz) without nth scans.
   (def- norm-dims3 ((dims (list i64))) -> (list i64)
-    (let ((n (len dims)))
-      (cond
-        ((fx= n 1) (list (nth 0 dims) 1 1))
-        ((fx= n 2) (list (nth 0 dims) (nth 1 dims) 1))
-        (t (list (nth 0 dims) (nth 1 dims) (nth 2 dims))))))
+    (if (null dims)
+      (list 1 1 1)
+      (let ((d0 (car dims))
+            (r1 (cdr dims)))
+        (if (null r1)
+          (list d0 1 1)
+          (let ((d1 (car r1))
+                (r2 (cdr r1)))
+            (if (null r2)
+              (list d0 d1 1)
+              (list d0 d1 (car r2))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; CUDA primitive kernel synthesis and preloading
@@ -349,6 +359,96 @@
   ;; Plan compilation and kernel preloading
   ;; ---------------------------------------------------------------------------
 
+  ;; Collects input and const nodes once at compile time to avoid full-graph scans per execution.
+  (def- collect-io-nodes-loop ((nodes (list gr/MlNode))
+                               (ins-acc (list gr/MlNode))
+                               (consts-acc (list gr/MlNode))) -> (pair (list gr/MlNode) (list gr/MlNode))
+    (if (null nodes)
+      (cons (reverse ins-acc) (reverse consts-acc))
+      (let* ((nd (car nodes))
+             (kind (gr/mlnode-kind nd)))
+        (cond
+          ((eq kind 'input)
+           (collect-io-nodes-loop (cdr nodes) (cons nd ins-acc) consts-acc))
+          ((eq kind 'const)
+           (collect-io-nodes-loop (cdr nodes) ins-acc (cons nd consts-acc)))
+          (t
+           (collect-io-nodes-loop (cdr nodes) ins-acc consts-acc))))))
+
+  ;; Precomputes static arg descriptors for a fused-kernel step once at compile time.
+  (def- precompute-kernel-args-loop ((params (list ir/GirParam))
+                                     (in-idxs (list i64))
+                                     (out-idxs (list i64))
+                                     (sc-args (list any))
+                                     (alias-map any)
+                                     (node-map any)
+                                     (nargs i64)
+                                     (acc (list any))) -> (pair sym any)
+    (if (null params)
+      (cons 'ok (cons nargs (reverse acc)))
+      (let* ((p (car params))
+             (kind (ir/girparam-kind p))
+             (dt (ir/girparam-elem-ty p))
+             (dt-s (str dt)))
+        (cond
+          ((eq kind 'slice-ro)
+           (if (null in-idxs)
+             (cons 'err "ml-compile-plan: fused kernel missing slice-ro input")
+             (precompute-kernel-args-loop (cdr params) (cdr in-idxs) out-idxs sc-args
+                                          alias-map node-map (fx+ nargs 1)
+                                          (cons (list 'ro (car in-idxs) (cat "r:" dt-s ":")) acc))))
+          ((eq kind 'slice-mut)
+           (if (null out-idxs)
+             (cons 'err "ml-compile-plan: fused kernel missing slice-mut output")
+             (let* ((oidx (car out-idxs))
+                    (aliased (and (mapp alias-map) (has alias-map oidx))))
+               (if aliased
+                 (let ((src-idx (get alias-map oidx)))
+                   (precompute-kernel-args-loop (cdr params) in-idxs (cdr out-idxs) sc-args
+                                                alias-map node-map (fx+ nargs 1)
+                                                (cons (list 'mut-alias oidx src-idx (cat "w:" dt-s ":")) acc)))
+                 (let* ((ond (get node-map oidx))
+                        (numel (sh/shape-numel (gr/mlnode-shape ond)))
+                        (rz (format-zero-scalar dt)))
+                   (if (eq (car rz) 'err)
+                     rz
+                     (let ((fill-line (cat "FILL " dt-s " " (str numel) " " (cdr rz))))
+                       (precompute-kernel-args-loop (cdr params) in-idxs (cdr out-idxs) sc-args
+                                                    alias-map node-map (fx+ nargs 1)
+                                                    (cons (list 'mut-alloc oidx fill-line (cat "w:" dt-s ":")) acc)))))))))
+          ((eq kind 'scalar)
+           (if (null sc-args)
+             (cons 'err "ml-compile-plan: fused kernel missing scalar arg")
+             (let* ((raw-v (unwrap-scalar-arg (car sc-args)))
+                    (rf (format-wire-scalar dt raw-v)))
+               (if (eq (car rf) 'err)
+                 rf
+                 (precompute-kernel-args-loop (cdr params) in-idxs out-idxs (cdr sc-args)
+                                              alias-map node-map (fx+ nargs 1)
+                                              (cons (list 'scalar (cat "s:" dt-s ":" (cdr rf))) acc))))))
+          (t
+           (cons 'err (cat "ml-compile-plan: unknown GirParam kind: " (str kind))))))))
+
+  ;; Formats a static KERNEL_LAUNCH prefix string once at compile time.
+  (def- format-launch-prefix ((kid i64)
+                              (gd (list i64))
+                              (bd (list i64))
+                              (chk-s str)
+                              (nargs i64)) -> str
+    (let* ((g1 (cdr gd))
+           (b1 (cdr bd)))
+      (string-join (list "KERNEL_LAUNCH"
+                         (str kid)
+                         (str (car gd))
+                         (str (car g1))
+                         (str (car (cdr g1)))
+                         (str (car bd))
+                         (str (car b1))
+                         (str (car (cdr b1)))
+                         chk-s
+                         (str nargs))
+                   " ")))
+
   ;; Preloads every fused-kernel step (and on CUDA, every unfused rt-op PTX kernel) once.
   (def- preload-kernels-loop! ((sess rt/RtSession)
                                (steps (list fu/FusedStep))
@@ -364,20 +464,42 @@
              (kind (fu/fusedstep-kind st)))
         (cond
           ((eq kind 'fused-kernel)
-           (let ((rk (if is-cuda
-                       (rt/rt-kernel-load-arch sess (ir/gir-with-checked (fu/fusedstep-gir st) nil) cuda-arch)
-                       (rt/rt-kernel-load sess (fu/fusedstep-gir st)))))
-             (if (eq (car rk) 'err)
-               rk
-               (let ((kid (cdr rk)))
-                 (preload-kernels-loop! sess
-                                        (cdr steps)
-                                        node-map
-                                        is-cuda
-                                        has-cublas
-                                        cuda-arch
-                                        (put step-kids (fu/fusedstep-step-idx st) kid)
-                                        (cons kid kids-acc))))))
+           (let* ((gir (fu/fusedstep-gir st))
+                  (ra (precompute-kernel-args-loop (ir/girkernel-params gir)
+                                                   (fu/fusedstep-in-node-idxs st)
+                                                   (fu/fusedstep-out-node-idxs st)
+                                                   (fu/fusedstep-scalar-args st)
+                                                   (fu/fusedstep-alias-out-map st)
+                                                   node-map
+                                                   0
+                                                   nil)))
+             (if (eq (car ra) 'err)
+               ra
+               (let ((rk (if is-cuda
+                           (rt/rt-kernel-load-arch sess (ir/gir-with-checked gir nil) cuda-arch)
+                           (rt/rt-kernel-load sess gir))))
+                 (if (eq (car rk) 'err)
+                   rk
+                   (let* ((kid (cdr rk))
+                          (sidx (fu/fusedstep-step-idx st))
+                          (sidx-s (str sidx))
+                          (nargs (car (cdr ra)))
+                          (arg-descs (cdr (cdr ra)))
+                          (gd (norm-dims3 (fu/fusedstep-grid-dims st)))
+                          (bd (norm-dims3 (fu/fusedstep-block-dims st)))
+                          (chk-s (if is-cuda "0" "1"))
+                          (pfx (format-launch-prefix kid gd bd chk-s nargs))
+                          (sk1 (put (put (put step-kids sidx kid)
+                                         (cat "__launch:" sidx-s) pfx)
+                                    (cat "__args:" sidx-s) arg-descs)))
+                     (preload-kernels-loop! sess
+                                            (cdr steps)
+                                            node-map
+                                            is-cuda
+                                            has-cublas
+                                            cuda-arch
+                                            sk1
+                                            (cons kid kids-acc))))))))
           ((and is-cuda (eq kind 'rt-op))
            (let ((rp (preload-rt-op-cuda! sess (fu/fusedstep-rt-node st) node-map has-cublas cuda-arch step-kids kids-acc)))
              (if (eq (car rp) 'err)
@@ -393,14 +515,14 @@
           (t
            (preload-kernels-loop! sess (cdr steps) node-map is-cuda has-cublas cuda-arch step-kids kids-acc))))))
 
-  ;; Captures, fuses, and preloads all Alien-S-GPU kernels (and CUDA op kernels) for fn on sess.
-  (def ml-compile-plan ((sess rt/RtSession)
-                        (name str)
-                        (version i64)
-                        (fn any)
-                        (input-specs (list any))
-                        (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !dyn)
-    (let ((rc (gr/ml-capture name version fn input-specs fast-math-p)))
+  ;; Captures, fuses, and preloads all Alien-S-GPU kernels (and CUDA op kernels) for f on sess.
+  (def (ml-compile-plan !e) ((sess rt/RtSession)
+                             (name str)
+                             (version i64)
+                             (f (fn (any) any !e))
+                             (input-specs (list any))
+                             (fast-math-p bool)) -> (pair sym any) (!io !fs !net !try !e)
+    (let ((rc (gr/ml-capture name version f input-specs fast-math-p)))
       (if (eq (car rc) 'err)
         rc
         (let ((rf (fu/fuse-graph (cdr rc))))
@@ -408,13 +530,18 @@
             rf
             (let* ((plan (cdr rf))
                    (g (fu/fusedplan-graph plan))
-                   (node-map (build-node-map-loop (gr/mlgraph-nodes g) (map)))
+                   (nodes (gr/mlgraph-nodes g))
+                   (node-map (build-node-map-loop nodes (map)))
+                   (io-pair (collect-io-nodes-loop nodes nil nil))
                    (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
                    (has-cublas (if is-cuda (rt/rt-session-has-cublas sess) nil))
                    (cuda-arch (if is-cuda (rt/rt-session-arch sess) 'sm_80))
+                   (sk-base (put (put (put (map) "__plan:node-map" node-map)
+                                      "__plan:in-nodes" (car io-pair))
+                                 "__plan:const-nodes" (cdr io-pair)))
                    (sk0 (if is-cuda
-                          (put (put (map) "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch)
-                          (map)))
+                          (put (put sk-base "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch)
+                          sk-base))
                    (rp (preload-kernels-loop! sess (fu/fusedplan-steps plan) node-map is-cuda has-cublas cuda-arch sk0 nil)))
               (if (eq (car rp) 'err)
                 rp
@@ -510,15 +637,16 @@
            (sh-u (if is-scalar (list 1) shape))
            (ist-u (if is-scalar (list 1) in-strides))
            (ost-u (if is-scalar (list 1) out-strides)))
-      (cat "COPY_STRIDED "
-           in-ref " "
-           (str (length sh-u)) " "
-           (str in-off) " "
-           (join-ints sh-u ",") " "
-           (join-ints ist-u ",") " "
-           (str out-numel) " "
-           (str out-off) " "
-           (join-ints ost-u ","))))
+      (string-join (list "COPY_STRIDED"
+                         in-ref
+                         (str (length sh-u))
+                         (str in-off)
+                         (join-ints sh-u ",")
+                         (join-ints ist-u ",")
+                         (str out-numel)
+                         (str out-off)
+                         (join-ints ost-u ","))
+                   " ")))
 
   ;; Frees a list of temporary uploaded handles, ignoring individual free errors.
   (def- free-handles-loop! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
@@ -535,16 +663,16 @@
        (cons 'err "ml-exec-compiled!: input tensor count mismatch"))
       (t
        (let* ((sp (car specs))
-              (x (car ts))
+              (tn (car ts))
               (exp-dt (car (cdr sp)))
               (exp-sh (car (cdr (cdr sp)))))
          (cond
-           ((not (eq (ten/tensor-dtype x) exp-dt))
+           ((not (eq (ten/tensor-dtype tn) exp-dt))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " dtype mismatch: expected "
-                            (str exp-dt) " got " (str (ten/tensor-dtype x)))))
-           ((not (equal (ten/tensor-shape x) exp-sh))
+                            (str exp-dt) " got " (str (ten/tensor-dtype tn)))))
+           ((not (equal (ten/tensor-shape tn) exp-sh))
             (cons 'err (cat "ml-exec-compiled!: input " (str idx) " shape mismatch: expected "
-                            (str exp-sh) " got " (str (ten/tensor-shape x)))))
+                            (str exp-sh) " got " (str (ten/tensor-shape tn)))))
            (t (validate-inputs-loop (cdr specs) (cdr ts) (fx+ idx 1))))))))
 
   ;; Extracts rt-handle integers from donate-tensors list.
@@ -596,10 +724,38 @@
                  (st1 (add-temp-h (bind-node st nidx href) h)))
             (cons 'ok st1))))))
 
+  ;; Pre-binds pre-extracted input nodes using O(1) vector indexing instead of nth.
+  (def- prebind-input-nodes! ((sess rt/RtSession)
+                              (in-nodes (list gr/MlNode))
+                              (in-vec vec)
+                              (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (if (null in-nodes)
+      (cons 'ok st)
+      (let* ((nd (car in-nodes))
+             (nidx (gr/mlnode-idx nd))
+             (in-pos (gr/mlnode-attrs nd))
+             (tn (at in-vec in-pos))
+             (rb (bind-tensor-to-node! sess nidx tn st)))
+        (if (eq (car rb) 'err)
+          rb
+          (prebind-input-nodes! sess (cdr in-nodes) in-vec (cdr rb))))))
+
+  ;; Pre-binds pre-extracted const nodes without scanning compute nodes.
+  (def- prebind-const-nodes! ((sess rt/RtSession)
+                              (const-nodes (list gr/MlNode))
+                              (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (if (null const-nodes)
+      (cons 'ok st)
+      (let* ((nd (car const-nodes))
+             (rb (bind-tensor-to-node! sess (gr/mlnode-idx nd) (gr/mlnode-const-tensor nd) st)))
+        (if (eq (car rb) 'err)
+          rb
+          (prebind-const-nodes! sess (cdr const-nodes) (cdr rb))))))
+
   ;; Pre-binds all 'input and 'const nodes in the graph before lowering compute steps.
   (def- prebind-inputs-consts! ((sess rt/RtSession)
                                 (nodes (list gr/MlNode))
-                                (input-tensors (list ten/Tensor))
+                                (in-vec vec)
                                 (st ExecState)) -> (pair sym any) (!io !fs !net !try)
     (if (null nodes)
       (cons 'ok st)
@@ -609,19 +765,19 @@
         (cond
           ((eq kind 'input)
            (let* ((in-pos (gr/mlnode-attrs nd))
-                  (t (nth in-pos input-tensors))
+                  (t (at in-vec in-pos))
                   (rb (bind-tensor-to-node! sess nidx t st)))
              (if (eq (car rb) 'err)
                rb
-               (prebind-inputs-consts! sess (cdr nodes) input-tensors (cdr rb)))))
+               (prebind-inputs-consts! sess (cdr nodes) in-vec (cdr rb)))))
           ((eq kind 'const)
            (let* ((ct (gr/mlnode-const-tensor nd))
                   (rb (bind-tensor-to-node! sess nidx ct st)))
              (if (eq (car rb) 'err)
                rb
-               (prebind-inputs-consts! sess (cdr nodes) input-tensors (cdr rb)))))
+               (prebind-inputs-consts! sess (cdr nodes) in-vec (cdr rb)))))
           (t
-           (prebind-inputs-consts! sess (cdr nodes) input-tensors st))))))
+           (prebind-inputs-consts! sess (cdr nodes) in-vec st))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Fused kernel step lowering
@@ -700,44 +856,86 @@
           (t
            (cons 'err (cons (cat "ml-exec-compiled!: unknown GirParam kind: " (str kind)) st)))))))
 
+  ;; Lowers precomputed fused-kernel arg descriptors into wire tokens without re-formatting scalars/FILLs.
+  (def- exec-kernel-args-loop ((descs (list any))
+                               (st ExecState)
+                               (toks-acc (list str))) -> (pair sym any)
+    (if (null descs)
+      (cons 'ok (cons (reverse toks-acc) st))
+      (let* ((d (car descs))
+             (tag (car d)))
+        (cond
+          ((eq tag 'ro)
+           (let* ((nidx (car (cdr d)))
+                  (pfx (car (cdr (cdr d))))
+                  (refs (execstate-node-refs st)))
+             (if (not (has refs nidx))
+               (cons 'err (cons (cat "ml-exec-compiled!: unbound input node " (str nidx)) st))
+               (exec-kernel-args-loop (cdr descs) st (cons (cat pfx (get refs nidx)) toks-acc)))))
+          ((eq tag 'mut-alias)
+           (let* ((oidx (car (cdr d)))
+                  (src-idx (car (cdr (cdr d))))
+                  (pfx (car (cdr (cdr (cdr d)))))
+                  (refs (execstate-node-refs st)))
+             (if (not (has refs src-idx))
+               (cons 'err (cons (cat "ml-exec-compiled!: unbound aliased source node " (str src-idx)) st))
+               (let* ((ref (get refs src-idx))
+                      (st1 (bind-node st oidx ref)))
+                 (exec-kernel-args-loop (cdr descs) st1 (cons (cat pfx ref) toks-acc))))))
+          ((eq tag 'mut-alloc)
+           (let* ((oidx (car (cdr d)))
+                  (fill-line (car (cdr (cdr d))))
+                  (pfx (car (cdr (cdr (cdr d)))))
+                  (em (emit-op st fill-line))
+                  (out-ref (car em))
+                  (st1 (bind-node (cdr em) oidx out-ref)))
+             (exec-kernel-args-loop (cdr descs) st1 (cons (cat pfx out-ref) toks-acc))))
+          (t
+           (exec-kernel-args-loop (cdr descs) st (cons (car (cdr d)) toks-acc)))))))
+
   ;; Lowers one 'fused-kernel step into output FILLs + one KERNEL_LAUNCH batch op line.
   (def- lower-fused-kernel-step ((step fu/FusedStep)
                                   (step-kids any)
                                   (node-map any)
                                   (st ExecState)) -> (pair sym any)
-    (let ((sidx (fu/fusedstep-step-idx step)))
-      (if (not (has step-kids sidx))
-        (cons 'err (cons (cat "ml-exec-compiled!: missing preloaded kernel for step " (str sidx)) st))
-        (let* ((kid (get step-kids sidx))
-               (gir (fu/fusedstep-gir step))
-               (ra (build-kernel-args-loop (ir/girkernel-params gir)
-                                           (fu/fusedstep-in-node-idxs step)
-                                           (fu/fusedstep-out-node-idxs step)
-                                           (fu/fusedstep-scalar-args step)
-                                           (fu/fusedstep-alias-out-map step)
-                                           node-map
-                                           st
-                                           nil)))
-          (if (eq (car ra) 'err)
-            ra
-            (let* ((arg-toks (car (cdr ra)))
-                   (st1 (cdr (cdr ra)))
-                   (gd (norm-dims3 (fu/fusedstep-grid-dims step)))
-                   (bd (norm-dims3 (fu/fusedstep-block-dims step)))
-                   (chk-s (if (execstate-is-cuda st1) "0" "1"))
-                   (head (list "KERNEL_LAUNCH"
-                               (str kid)
-                               (str (nth 0 gd))
-                               (str (nth 1 gd))
-                               (str (nth 2 gd))
-                               (str (nth 0 bd))
-                               (str (nth 1 bd))
-                               (str (nth 2 bd))
-                               chk-s
-                               (str (len arg-toks))))
-                   (line (string-join (append head arg-toks) " "))
-                   (em (emit-op st1 line)))
-              (cons 'ok (cdr em))))))))
+    (let* ((sidx (fu/fusedstep-step-idx step))
+           (sidx-s (str sidx))
+           (launch-key (cat "__launch:" sidx-s))
+           (args-key (cat "__args:" sidx-s)))
+      (cond
+        ((and (has step-kids launch-key) (has step-kids args-key))
+         (let ((ra (exec-kernel-args-loop (get step-kids args-key) st nil)))
+           (if (eq (car ra) 'err)
+             ra
+             (let* ((arg-toks (car (cdr ra)))
+                    (st1 (cdr (cdr ra)))
+                    (line (string-join (cons (get step-kids launch-key) arg-toks) " "))
+                    (em (emit-op st1 line)))
+               (cons 'ok (cdr em))))))
+        ((not (has step-kids sidx))
+         (cons 'err (cons (cat "ml-exec-compiled!: missing preloaded kernel for step " sidx-s) st)))
+        (t
+         (let* ((kid (get step-kids sidx))
+                (gir (fu/fusedstep-gir step))
+                (ra (build-kernel-args-loop (ir/girkernel-params gir)
+                                            (fu/fusedstep-in-node-idxs step)
+                                            (fu/fusedstep-out-node-idxs step)
+                                            (fu/fusedstep-scalar-args step)
+                                            (fu/fusedstep-alias-out-map step)
+                                            node-map
+                                            st
+                                            nil)))
+           (if (eq (car ra) 'err)
+             ra
+             (let* ((arg-toks (car (cdr ra)))
+                    (st1 (cdr (cdr ra)))
+                    (gd (norm-dims3 (fu/fusedstep-grid-dims step)))
+                    (bd (norm-dims3 (fu/fusedstep-block-dims step)))
+                    (chk-s (if (execstate-is-cuda st1) "0" "1"))
+                    (pfx (format-launch-prefix kid gd bd chk-s (len arg-toks)))
+                    (line (string-join (cons pfx arg-toks) " "))
+                    (em (emit-op st1 line)))
+               (cons 'ok (cdr em)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Tier-1 'rt-op step lowering (matching exec_rt.aln)
@@ -992,17 +1190,20 @@
                          (gd (list i64))
                          (bd (list i64))
                          (arg-toks (list str))) -> str
-    (let ((head (list "KERNEL_LAUNCH"
-                      (str kid)
-                      (str (nth 0 gd))
-                      (str (nth 1 gd))
-                      (str (nth 2 gd))
-                      (str (nth 0 bd))
-                      (str (nth 1 bd))
-                      (str (nth 2 bd))
-                      "0"
-                      (str (len arg-toks)))))
-      (string-join (append head arg-toks) " ")))
+    (let* ((g1 (cdr gd))
+           (b1 (cdr bd))
+           (toks (cons "KERNEL_LAUNCH"
+                       (cons (str kid)
+                             (cons (str (car gd))
+                                   (cons (str (car g1))
+                                         (cons (str (car (cdr g1)))
+                                               (cons (str (car bd))
+                                                     (cons (str (car b1))
+                                                           (cons (str (car (cdr b1)))
+                                                                 (cons "0"
+                                                                       (cons (str (len arg-toks))
+                                                                             arg-toks))))))))))))
+      (string-join toks " ")))
 
   ;; Allocates a zero-filled GPU output buffer register via native FILL.
   (def- cuda-alloc-zero ((dt sym) (numel i64) (st ExecState)) -> (pair sym any)
@@ -1040,14 +1241,14 @@
             (let* ((bx (cops/cuda-op-block-1d))
                    (gd (cops/cuda-op-grid-1d iter-n bx))
                    (bd (list bx 1 1))
-                   (args (append (list (cat "r:" dt-s ":" in-ref)
-                                       (cat "w:" dt-s ":" out-ref)
-                                       (cat "s:i64:" (str iter-n))
-                                       (cat "s:i64:" (str in-off))
-                                       (cat "s:i64:" (str out-off)))
-                                 (append (fmt-i64-scalar-args-loop sh-u nil)
-                                         (append (fmt-i64-scalar-args-loop ist-u nil)
-                                                 (fmt-i64-scalar-args-loop ost-u nil)))))
+                   (acc0 (list (cat "s:i64:" (str out-off))
+                               (cat "s:i64:" (str in-off))
+                               (cat "s:i64:" (str iter-n))
+                               (cat "w:" dt-s ":" out-ref)
+                               (cat "r:" dt-s ":" in-ref)))
+                   (acc1 (fmt-i64-scalar-args-acc sh-u acc0))
+                   (acc2 (fmt-i64-scalar-args-acc ist-u acc1))
+                   (args (reverse (fmt-i64-scalar-args-acc ost-u acc2)))
                    (em (emit-op st1 (fmt-cuda-launch kid gd bd args))))
               (cons 'ok (cdr em))))))))
 
@@ -1421,9 +1622,10 @@
                       (if (eq (car dims-res) 'err)
                         (cons 'err (cons (cdr dims-res) st))
                         (let* ((dims (cdr dims-res))
-                               (outer (nth 0 dims))
-                               (alen (nth 1 dims))
-                               (inner (nth 2 dims))
+                               (outer (car dims))
+                               (d1 (cdr dims))
+                               (alen (car d1))
+                               (inner (car (cdr d1)))
                                (out-n (fx* outer inner))
                                (rk (cuda-ensure-kernel! sess st (cat "reduce:" (str rop-sym) ":" dt-s) 'reduce-axis rop-sym dt)))
                           (if (eq (car rk) 'err)
@@ -1669,8 +1871,10 @@
             rd
             (let* ((donate-hs (cdr rd))
                    (out-idxs (gr/mlgraph-output-idxs g))
-                   (node-map (build-node-map-loop (gr/mlgraph-nodes g) (map)))
                    (sk (compiledgraph-step-kids cg))
+                   (node-map (if (has sk "__plan:node-map")
+                               (get sk "__plan:node-map")
+                               (build-node-map-loop (gr/mlgraph-nodes g) (map))))
                    (is-cuda (equal (rt/rtsession-backend sess) "cuda"))
                    (has-cublas (if is-cuda
                                  (if (has sk "__cuda:has-cublas")
@@ -1683,7 +1887,13 @@
                                   (rt/rt-session-arch sess))
                                 'sm_80))
                    (st0 (make-execstate nil 0 (map) nil is-cuda has-cublas cuda-arch sk))
-                   (rp (prebind-inputs-consts! sess (gr/mlgraph-nodes g) input-tensors st0)))
+                   (in-vec (if (null input-tensors) (vec) (apply vec input-tensors)))
+                   (rp (if (and (has sk "__plan:in-nodes") (has sk "__plan:const-nodes"))
+                         (let ((ri (prebind-input-nodes! sess (get sk "__plan:in-nodes") in-vec st0)))
+                           (if (eq (car ri) 'err)
+                             ri
+                             (prebind-const-nodes! sess (get sk "__plan:const-nodes") (cdr ri))))
+                         (prebind-inputs-consts! sess (gr/mlgraph-nodes g) in-vec st0))))
               (if (eq (car rp) 'err)
                 (let ((_fr (free-handles-loop! sess (execstate-temp-hs (cdr (cdr rp))))))
                   (cons 'err (car (cdr rp))))

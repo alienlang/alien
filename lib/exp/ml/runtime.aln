@@ -15,11 +15,13 @@
   (import exp.ml.ptx_emit :as ptx)
   (export RtSession rtsession-p rtsession-backend rtsession-dir
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc
-          rt-ping rt-info rt-session-arch rt-session-has-cublas
+          rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
           rt-reset-peak rt-sync rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allgather rt-dist-reducescatter
           rt-dist-broadcast rt-dist-barrier rt-dist-destroy
           with-ml-epoch
+          rt-upload-f16 rt-download-f16
+          rt-upload-bf16 rt-download-bf16
           rt-upload-f32 rt-download-f32
           rt-upload-f64 rt-download-f64
           rt-upload-i32 rt-download-i32
@@ -54,6 +56,14 @@
   ;; Returns the lowercase hexadecimal digit string for a 4-bit nibble in [0, 15].
   (def- hex-nibble-lo ((v i64)) -> str
     (string-ref "0123456789abcdef" (fxand v 15)))
+
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string.
+  (def- u16-to-hex4 ((v i64)) -> str
+    (let ((u (fxand v 65535)))
+      (cat (hex-nibble-lo (fxshr u 12))
+           (hex-nibble-lo (fxshr u 8))
+           (hex-nibble-lo (fxshr u 4))
+           (hex-nibble-lo u))))
 
   ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
   (def- u32-to-hex8 ((v i64)) -> str
@@ -108,9 +118,19 @@
         ((fx= (byte s 0) 45) (and (fx> n 1) (all-digits-loop s 1 n)))
         (t (all-digits-loop s 0 n)))))
 
-  ;; Formats a scalar value for the V1 wire protocol (0x-prefixed hex IEEE bits for f32/f64, dec for ints).
+  ;; Formats a scalar value for the V1 wire protocol (0x-prefixed hex IEEE bits for floats, dec for ints).
   (def- format-scalar-val ((dt str) (val any)) -> (pair sym any)
     (cond
+      ((equal dt "f16")
+       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
+         (if (null fv)
+           (cons 'err (cat "invalid f16 scalar value: " (str val)))
+           (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits fv)))))))
+      ((equal dt "bf16")
+       (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
+         (if (null fv)
+           (cons 'err (cat "invalid bf16 scalar value: " (str val)))
+           (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits fv)))))))
       ((equal dt "f32")
        (let ((fv (cond ((f64p val) val) ((numberp val) (f64 val)) (t nil))))
          (if (null fv)
@@ -142,6 +162,19 @@
             (cons 'ok val)
             (cons 'err (cat "invalid scalar value for " dt ": " val))))
          (t (cons 'err (cat "invalid scalar value for " dt ": " (str val))))))))
+
+  ;; Formats a prefix and integer list as "<pfx> <count> <x0> <x1> ..." in a single pass.
+  (def- format-prefixed-ints-loop ((xs (list i64)) (n i64) (acc (list str))) -> (pair i64 (list str))
+    (if (null xs)
+      (cons n (reverse acc))
+      (format-prefixed-ints-loop (cdr xs) (fx+ n 1) (cons (str (car xs)) acc))))
+
+  ;; Formats a prefix and integer list for V1 batch headers without redundant length scans.
+  (def- format-prefixed-ints ((pfx str) (xs (list i64))) -> str
+    (if (null xs)
+      (cat pfx " 0")
+      (let ((res (format-prefixed-ints-loop xs 0 nil)))
+        (string-join (cons pfx (cons (str (car res)) (cdr res))) " "))))
 
   ;; Joins a list of i64 integers into a single string separated by sep.
   (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
@@ -219,6 +252,53 @@
            ((out !u8-vec) (u8-vec-make n 0)))
       (bytes->u8-vec-loop raw out 0 n)))
 
+  ;; Writes a 16-bit unsigned word in little-endian order into affine !u8-vec at byte offset off.
+  (def- put-u16-le ((v !u8-vec) (off i64) (u i64)) -> !u8-vec
+    (let (((v1 !u8-vec) (put v off (fxand u 255))))
+      (put v1 (fx+ off 1) (fxand (fxshr u 8) 255))))
+
+  ;; Packs f32-vec elements [i, n) as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-f32-vec-loop ((fv f32-vec) (out !u8-vec) (i i64) (n i64) (is-bf16 bool)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f32-vec-ref fv i))
+             (bits (if is-bf16 (bc/bf16-to-bits x) (bc/f16-to-bits x)))
+             ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+        (pack-half-f32-vec-loop fv out1 (fx+ i 1) n is-bf16))))
+
+  ;; Packs f64-vec elements [i, n) as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-f64-vec-loop ((fv f64-vec) (out !u8-vec) (i i64) (n i64) (is-bf16 bool)) -> !u8-vec
+    (if (fx>= i n)
+      out
+      (let* ((x (f64-vec-ref fv i))
+             (bits (if is-bf16 (bc/bf16-to-bits x) (bc/f16-to-bits x)))
+             ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+        (pack-half-f64-vec-loop fv out1 (fx+ i 1) n is-bf16))))
+
+  ;; Packs a list of numeric values as little-endian f16 or bf16 into affine !u8-vec out.
+  (def- pack-half-list-loop ((xs (list any)) (out !u8-vec) (i i64) (is-bf16 bool)) -> (pair sym any)
+    (if (null xs)
+      (cons 'ok out)
+      (let* ((v (car xs))
+             (fv (cond ((f64p v) v) ((numberp v) (f64 v)) (t nil))))
+        (if (null fv)
+          (cons 'err (cat "rt-upload-half: non-numeric element at index " (str i)))
+          (let* ((bits (if is-bf16 (bc/bf16-to-bits fv) (bc/f16-to-bits fv)))
+                 ((out1 !u8-vec) (put-u16-le out (fx* i 2) bits)))
+            (pack-half-list-loop (cdr xs) out1 (fx+ i 1) is-bf16))))))
+
+  ;; Unpacks little-endian 16-bit f16 or bf16 elements from raw into affine !f32-vec out.
+  (def- unpack-half-to-f32-loop ((raw str) (out !f32-vec) (i i64) (n i64) (is-bf16 bool)) -> !f32-vec
+    (if (fx>= i n)
+      out
+      (let* ((off (fx* i 2))
+             (lo (byte raw off))
+             (hi (byte raw (fx+ off 1)))
+             (u16 (fxor lo (fxshl hi 8)))
+             (fv (if is-bf16 (bc/bits-to-bf16 u16) (bc/bits-to-f16 u16)))
+             ((out1 !f32-vec) (put out i fv)))
+        (unpack-half-to-f32-loop raw out1 (fx+ i 1) n is-bf16))))
+
   ;; Packs i32-vec elements [i, n) as little-endian 4-byte chunks into a byte string.
   (def- pack-i32-loop ((iv i32-vec) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
@@ -258,22 +338,64 @@
   ;; Daemon build, startup, shutdown, and V1 RPC transport
   ;; ---------------------------------------------------------------------------
 
+  ;; Filters directory entry names to C source and header files (*.c and *.h).
+  (def- filter-c-h-files ((entries (list str)) (acc (list str))) -> (list str)
+    (if (null entries)
+      acc
+      (let ((e (car entries)))
+        (if (or (s/ends-with e ".c") (s/ends-with e ".h"))
+          (filter-c-h-files (cdr entries) (cons e acc))
+          (filter-c-h-files (cdr entries) acc)))))
+
+  ;; Hashes each sorted source file in src-dir into a deterministic manifest entry list.
+  (def- hash-rt-sources-loop ((src-dir str) (files (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null files)
+      (reverse acc)
+      (let* ((fname (car files))
+             (fpath (sh/path-join src-dir fname)))
+        (if (sh/file-p fpath)
+          (let* ((content (read-file fpath))
+                 (digest (s/bytes-to-hex (sha256 content)))
+                 (entry (string-join (list fname (str (len content)) digest) ":")))
+            (hash-rt-sources-loop src-dir (cdr files) (cons entry acc)))
+          (hash-rt-sources-loop src-dir (cdr files) acc)))))
+
+  ;; Computes a deterministic SHA-256 hex digest over all ext/ml/*.c and *.h sources and build mode.
+  (def- compute-rt-src-hash ((src-dir str) (asan-p bool)) -> str !fs-ro
+    (let* ((entries (sys-readdir src-dir))
+           (c-h-files (s/sort-strings (filter-c-h-files entries nil)))
+           (mode-tag (if asan-p "rt-v1:asan=1" "rt-v1:asan=0:-O3-march=native"))
+           (parts (cons mode-tag (hash-rt-sources-loop src-dir c-h-files nil))))
+      (s/bytes-to-hex (sha256 (string-join parts "\n")))))
+
   ;; Tries compiling src-path into out-path with the first working compiler in ccs.
+  ;; Non-ASan builds prefer -O3 -march=native -ffp-contract=off -fno-fast-math and fall back to -O2.
   (def- try-compile-daemon ((ccs (list str)) (src-path str) (out-path str) (asan-p bool) (last-err str)) -> (pair sym any) (!exec)
     (if (null ccs)
       (cons 'err (cat "rt-build-daemon failed: " last-err))
-      (let* ((cc (car ccs))
-             (argv (if asan-p
-                     (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
-                           "-Wall" "-Wextra" "-Werror"
-                           src-path "-o" out-path "-pthread" "-ldl" "-lm")
-                     (list cc "-std=c11" "-O2"
-                           "-Wall" "-Wextra" "-Werror"
-                           src-path "-o" out-path "-pthread" "-ldl" "-lm")))
-             (res (sh/exec-cmd argv "")))
-        (if (fx= (at res 0) 0)
-          (cons 'ok out-path)
-          (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res 2))))))
+      (let ((cc (car ccs)))
+        (if asan-p
+          (let* ((argv (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                             "-Wall" "-Wextra" "-Werror"
+                             src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+                 (res (sh/exec-cmd argv "")))
+            (if (fx= (at res 0) 0)
+              (cons 'ok out-path)
+              (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res 2))))
+          (let* ((argv-opt (list cc "-std=c11" "-O3" "-march=native"
+                                 "-ffp-contract=off" "-fno-fast-math"
+                                 "-Wall" "-Wextra" "-Werror"
+                                 src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+                 (res-opt (sh/exec-cmd argv-opt "")))
+            (if (fx= (at res-opt 0) 0)
+              (cons 'ok out-path)
+              (let* ((argv-fb (list cc "-std=c11" "-O2"
+                                    "-Wall" "-Wextra" "-Werror"
+                                    src-path "-o" out-path "-pthread" "-ldl" "-lm"))
+                     (res-fb (sh/exec-cmd argv-fb "")))
+                (if (fx= (at res-fb 0) 0)
+                  (cons 'ok out-path)
+                  (try-compile-daemon (cdr ccs) src-path out-path asan-p (at res-fb 2))))))))))
 
   ;; Collects available C11 compilers (preferring fbcode clang.par for ASan/UBSan if present).
   (def- find-c-compilers ((asan-p bool)) -> (list str) (!fs-ro !exec)
@@ -289,24 +411,37 @@
         ((sh/file-p fbcl) (append base (list fbcl)))
         (t base))))
 
-  ;; Compiles ext/ml/alien_ml_rt.c into out-or-repo-dir (binary path or repo root) via cc/gcc/clang.
+  ;; Compiles ext/ml/alien_ml_rt.c into out-or-repo-dir (binary path or repo root) via cc/gcc/clang,
+  ;; reusing the existing binary when its content-hash sidecar matches all ext/ml/*.c and *.h inputs.
   (def rt-build-daemon ((out-or-repo str) (asan-p bool)) -> (pair sym any) (!fs !fs-ro !exec)
-    (let ((ccs (find-c-compilers asan-p)))
-      (if (null ccs)
-        (cons 'err "rt-build-daemon: no C11 compiler found")
-        (let* ((is-repo (and (sh/dir-p out-or-repo)
-                             (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
-               (src-path (if is-repo
-                           (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c")
-                           "ext/ml/alien_ml_rt.c"))
-               (out-path (if is-repo
-                           (let ((bdir (sh/path-join out-or-repo "ext/ml/build")))
-                             (sh/mkdir-p bdir)
-                             (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt")))
-                           out-or-repo)))
-          (if (not (sh/file-p src-path))
-            (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
-            (try-compile-daemon ccs src-path out-path asan-p "no compiler succeeded"))))))
+    (let* ((is-repo (and (sh/dir-p out-or-repo)
+                         (sh/file-p (sh/path-join out-or-repo "ext/ml/alien_ml_rt.c"))))
+           (src-dir (if is-repo (sh/path-join out-or-repo "ext/ml") "ext/ml"))
+           (src-path (sh/path-join src-dir "alien_ml_rt.c"))
+           (bdir (if is-repo (sh/path-join out-or-repo "ext/ml/build") ""))
+           (out-path (if is-repo
+                       (sh/path-join bdir (if asan-p "alien-ml-rt-asan" "alien-ml-rt"))
+                       out-or-repo))
+           (sidecar-path (if is-repo
+                           (sh/path-join bdir (if asan-p ".rt_src_asan.sha256" ".rt_src.sha256"))
+                           (cat out-or-repo ".rt_src.sha256"))))
+      (if (not (sh/file-p src-path))
+        (cons 'err (cat "rt-build-daemon: source file not found: " src-path))
+        (let ((src-hash (compute-rt-src-hash src-dir asan-p)))
+          (if (and (sh/file-p out-path)
+                   (sh/exec-p out-path)
+                   (sh/file-p sidecar-path)
+                   (equal (s/trim (read-file sidecar-path)) src-hash))
+            (cons 'ok out-path)
+            (let ((ccs (find-c-compilers asan-p)))
+              (if (null ccs)
+                (cons 'err "rt-build-daemon: no C11 compiler found")
+                (let* ((_mk (if is-repo (sh/mkdir-p bdir) nil))
+                       (res (try-compile-daemon ccs src-path out-path asan-p "no compiler succeeded")))
+                  (if (eq (car res) 'ok)
+                    (let ((_wr (write-file sidecar-path (cat src-hash "\n"))))
+                      res)
+                    res)))))))))
 
   ;; Closes child stdin and reaps a failed daemon process without deadlocking.
   (def- cleanup-failed-proc ((ph i64)) -> any (!exec !try)
@@ -315,7 +450,7 @@
       nil))
 
   ;; Spawns alien-ml-rt for backend with optional device-id, reads READY handshake, and connects AF_UNIX.
-  (def- rt-start-args ((rt-bin str) (backend str) (device-id any)) -> (pair sym any) (!net !exec !try)
+  (def- rt-start-args ((rt-bin str) (backend str) (device-id (? i64))) -> (pair sym any) (!net !exec !try)
     (let* ((argv (if (null device-id)
                    (list rt-bin "--backend" backend)
                    (list rt-bin "--backend" backend "--device" (str device-id))))
@@ -359,7 +494,8 @@
 
   ;; Sends one raw ASCII protocol line over AF_UNIX and reads one bounded response line.
   (def rt-raw-rpc ((sess RtSession) (line str)) -> (pair sym any) (!net !try)
-    (let* ((wire (if (s/ends-with line "\n") line (cat line "\n")))
+    (let* ((n (len line))
+           (wire (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 10)) line (cat line "\n")))
            (fd (rtsession-sock sess))
            (wr (xa-try (lambda () (unix-write-bounded fd wire 30000)))))
       (if (or (not (eq (at wr 0) 'ok)) (null (at wr 1)))
@@ -377,7 +513,7 @@
       (cons 'err "rt-rpc: invalid control character in command")
       (let* ((req-id (next-req-id))
              (id-str (str req-id))
-             (line (cat "V1 " id-str " " cmd))
+             (line (string-join (list "V1" id-str cmd) " "))
              (rr (rt-raw-rpc sess line)))
         (if (eq (car rr) 'err)
           rr
@@ -466,6 +602,13 @@
         nil
         (equal (map-get-or (cdr ri) "cublas" "0") "1"))))
 
+  ;; Queries daemon INFO and returns t iff cublasGemmEx is active (cublas_gemm_ex=1), else nil.
+  (def rt-session-has-cublas-gemm-ex ((sess RtSession)) -> bool (!io !net !try)
+    (let ((ri (rt-info sess)))
+      (if (eq (car ri) 'err)
+        nil
+        (equal (map-get-or (cdr ri) "cublas_gemm_ex" "0") "1"))))
+
   ;; Resets peak_bytes to current active_bytes in the daemon.
   (def rt-reset-peak ((sess RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess "RESET_PEAK")))
@@ -482,11 +625,7 @@
 
   ;; Pops the current epoch, exporting keep-handles to parent, and returns freed count.
   (def rt-epoch-pop ((sess RtSession) (keep-handles (list i64))) -> (pair sym any) (!io !net !try)
-    (let* ((nkeep (len keep-handles))
-           (cmd (if (fx= nkeep 0)
-                  "EPOCH_POP 0"
-                  (cat "EPOCH_POP " (str nkeep) " " (join-ints keep-handles " ")))))
-      (rt-rpc-i64 sess cmd "rt-epoch-pop")))
+    (rt-rpc-i64 sess (format-prefixed-ints "EPOCH_POP" keep-handles) "rt-epoch-pop"))
 
   ;; Explicitly frees a single device/host buffer handle.
   (def rt-free ((sess RtSession) (h i64)) -> (pair sym any) (!io !net !try)
@@ -494,7 +633,7 @@
       (if (eq (car r) 'err) r (cons 'ok t))))
 
   ;; Runs body-fn inside a pushed epoch, exporting handles on normal return and popping on all paths.
-  (def with-ml-epoch ((sess RtSession) (body-fn (fn () any)) (export-handles-fn any)) -> (pair sym any) (!io !net !try !dyn)
+  (def (with-ml-epoch !e) ((sess RtSession) (body-fn (fn () any !e)) (export-handles-fn (? (fn (any) (list i64) !e)))) -> (pair sym any) (!io !net !try !e)
     (let ((rpush (rt-epoch-push sess)))
       (if (eq (car rpush) 'err)
         rpush
@@ -587,6 +726,60 @@
                             (cons 'err (cat "rt-download-bytes: size mismatch: expected "
                                             (str nbytes) " got " (str (len data))))
                             (cons 'ok data))))))))))))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list as little-endian IEEE f16 or bf16 buffer.
+  (def- rt-upload-half ((sess RtSession) (vals any) (dt str) (is-bf16 bool)) -> (pair sym any) (!io !fs !net !try)
+    (cond
+      ((f32-vecp vals)
+       (let* ((n (f32-vec-len vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (packed (pack-half-f32-vec-loop vals buf 0 n is-bf16)))
+         (rt-upload-bytes sess dt n packed)))
+      ((f64-vecp vals)
+       (let* ((n (f64-vec-len vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (packed (pack-half-f64-vec-loop vals buf 0 n is-bf16)))
+         (rt-upload-bytes sess dt n packed)))
+      ((or (null vals) (pairp vals))
+       (let* ((n (length vals))
+              ((buf !u8-vec) (u8-vec-make (fx* n 2) 0))
+              (rp (pack-half-list-loop vals buf 0 is-bf16)))
+         (if (eq (car rp) 'err)
+           rp
+           (rt-upload-bytes sess dt n (cdr rp)))))
+      (t (cons 'err (cat "rt-upload-" dt ": expected f32-vec, f64-vec, or list")))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list in little-endian IEEE-754 f16 layout and returns (ok . handle).
+  (def rt-upload-f16 ((sess RtSession) (vals any)) -> (pair sym any) (!io !fs !net !try)
+    (rt-upload-half sess vals "f16" nil))
+
+  ;; Downloads an f16 buffer handle into a lossless f32-vec.
+  (def rt-download-f16 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 2) 0))
+            (cons 'err "rt-download-f16: byte length not divisible by 2")
+            (let* ((n (fx/ (len raw) 2))
+                   ((out !f32-vec) (f32-vec-make n 0.0)))
+              (cons 'ok (unpack-half-to-f32-loop raw out 0 n nil))))))))
+
+  ;; Uploads an f32-vec, f64-vec, or numeric list in little-endian bfloat16 layout and returns (ok . handle).
+  (def rt-upload-bf16 ((sess RtSession) (vals any)) -> (pair sym any) (!io !fs !net !try)
+    (rt-upload-half sess vals "bf16" t))
+
+  ;; Downloads a bf16 buffer handle into a lossless f32-vec.
+  (def rt-download-bf16 ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (let ((rb (rt-download-bytes sess h)))
+      (if (eq (car rb) 'err)
+        rb
+        (let ((raw (cdr rb)))
+          (if (not (fx= (fxmod (len raw) 2) 0))
+            (cons 'err "rt-download-bf16: byte length not divisible by 2")
+            (let* ((n (fx/ (len raw) 2))
+                   ((out !f32-vec) (f32-vec-make n 0.0)))
+              (cons 'ok (unpack-half-to-f32-loop raw out 0 n t))))))))
 
   ;; Uploads an f32-vec in little-endian IEEE-754 layout and returns (ok . handle).
   (def rt-upload-f32 ((sess RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
@@ -835,40 +1028,37 @@
                        (all-toks (append head-toks arg-toks)))
                   (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
 
-  ;; Rejects any batch op-line containing NUL, LF, or CR.
-  (def- check-op-lines-loop ((ops (list str))) -> bool
+  ;; Validates all batch op-lines contain no NUL/LF/CR and returns their count (or -1 on error).
+  (def- check-op-lines-count ((ops (list str)) (n i64)) -> i64
     (cond
-      ((null ops) t)
-      ((has-ctl-char-p (car ops)) nil)
-      (t (check-op-lines-loop (cdr ops)))))
+      ((null ops) n)
+      ((has-ctl-char-p (car ops)) -1)
+      (t (check-op-lines-count (cdr ops) (fx+ n 1)))))
 
   ;; Submits a batch of op lines with donated handles and output register indices via BATCH_RUN.
   (def rt-batch-run ((sess RtSession)
                      (donate-hs (list i64))
                      (out-regs (list i64))
                      (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (if (not (check-op-lines-loop op-lines))
-      (cons 'err "rt-batch-run: invalid control character in op line")
-      (let* ((l1 (if (null donate-hs)
-                   "DONATE 0"
-                   (cat "DONATE " (str (len donate-hs)) " " (join-ints donate-hs " "))))
-             (l2 (if (null out-regs)
-                   "OUTPUTS 0"
-                   (cat "OUTPUTS " (str (len out-regs)) " " (join-ints out-regs " "))))
-             (l3 (cat "NOPS " (str (len op-lines))))
-             (body (cat (string-join (append (list l1 l2 l3) op-lines) "\n") "\n"))
-             (rb (alloc-and-write-blob sess body)))
-        (if (eq (car rb) 'err)
-          rb
-          (let* ((blob-id (cdr rb))
-                 (rr (rt-rpc sess (cat "BATCH_RUN " blob-id))))
-            (if (eq (car rr) 'err)
-              (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                rr)
-              (let ((payload (s/trim (cdr rr))))
-                (if (equal payload "")
-                  (cons 'ok nil)
-                  (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil)))))))))
+    (let ((nops (check-op-lines-count op-lines 0)))
+      (if (fx< nops 0)
+        (cons 'err "rt-batch-run: invalid control character in op line")
+        (let* ((l1 (format-prefixed-ints "DONATE" donate-hs))
+               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+               (l3 (cat "NOPS " (str nops)))
+               (body (cat (string-join (cons l1 (cons l2 (cons l3 op-lines))) "\n") "\n"))
+               (rb (alloc-and-write-blob sess body)))
+          (if (eq (car rb) 'err)
+            rb
+            (let* ((blob-id (cdr rb))
+                   (rr (rt-rpc sess (cat "BATCH_RUN " blob-id))))
+              (if (eq (car rr) 'err)
+                (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                  rr)
+                (let ((payload (s/trim (cdr rr))))
+                  (if (equal payload "")
+                    (cons 'ok nil)
+                    (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in compute op wrappers (12 ops)

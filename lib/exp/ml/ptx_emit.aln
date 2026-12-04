@@ -40,7 +40,8 @@
         (equal s "cvt") (equal s "setp") (equal s "selp") (equal s "and") (equal s "or")
         (equal s "xor") (equal s "not") (equal s "shl") (equal s "shr") (equal s "abs")
         (equal s "neg") (equal s "min") (equal s "max") (equal s "bar") (equal s "shfl")
-        (equal s "atom") (equal s "red") (equal s "fma") (equal s "_")))
+        (equal s "atom") (equal s "red") (equal s "fma")
+        (equal s "cp") (equal s "mma") (equal s "_")))
 
   ;; Sanitizes a kernel entry name so it is never empty, digit-leading, or a PTX keyword.
   (def- sanitize-kernel-name ((name str)) -> str
@@ -161,6 +162,8 @@
     (n-fd i64)
     (n-rb i64)
     (n-rdb i64)
+    (n-rhb i64)
+    (n-rhu i64)
     (n-lbl i64)
     (checked bool)
     (warp-aligned bool)
@@ -172,7 +175,7 @@
 
   ;; Constructs an initial empty EmitState with the given checked flag, warp alignment, and smem table.
   (def- init-state ((checked bool) (warp-aligned bool) (smems any)) -> EmitState
-    (make-emitstate 0 0 0 0 0 0 0 0 0 0 checked warp-aligned "" (map) (map) smems nil))
+    (make-emitstate 0 0 0 0 0 0 0 0 0 0 0 0 checked warp-aligned "" (map) (map) smems nil))
 
   ;; Emits a race-free checked-mode fault flag update.
   (def- emit-fault-flag ((st EmitState)) -> EmitState
@@ -213,6 +216,12 @@
       ((eq cls 'rb)
        (let ((n (emitstate-n-rb st)))
          (cons (cat "%rb" (str n)) (emitstate-with-n-rb st (fx+ n 1)))))
+      ((eq cls 'rhb)
+       (let ((n (emitstate-n-rhb st)))
+         (cons (cat "%rhb" (str n)) (emitstate-with-n-rhb st (fx+ n 1)))))
+      ((eq cls 'rhu)
+       (let ((n (emitstate-n-rhu st)))
+         (cons (cat "%rhu" (str n)) (emitstate-with-n-rhu st (fx+ n 1)))))
       (t
        (let ((n (emitstate-n-rdb st)))
          (cons (cat "%rdb" (str n)) (emitstate-with-n-rdb st (fx+ n 1)))))))
@@ -379,6 +388,42 @@
          (if (eq ty 'f32)
            (cons 'ok (cons dst (emit-line st1 (cat "lg2.approx.f32 " dst ", " ra ";"))))
            (cons 'err (cat "log2-approx requires f32, got: " (str ty)))))
+        ((eq op 'f32-to-bf16-u32)
+         (if (eq ty 'u32)
+           (let* ((rhb (alloc-reg st1 'rhb))
+                  (rhu (alloc-reg (cdr rhb) 'rhu))
+                  (s1 (emit-line (cdr rhu) (cat "cvt.rn.bf16.f32 " (car rhb) ", " ra ";")))
+                  (s2 (emit-line s1 (cat "mov.b16 " (car rhu) ", " (car rhb) ";")))
+                  (s3 (emit-line s2 (cat "cvt.u32.u16 " dst ", " (car rhu) ";"))))
+             (cons 'ok (cons dst s3)))
+           (cons 'err (cat "f32-to-bf16-u32 requires u32 result, got: " (str ty)))))
+        ((eq op 'bf16-u32-to-f32)
+         (if (eq ty 'f32)
+           (let* ((b0 (alloc-reg st1 'rb))
+                  (b1 (alloc-reg (cdr b0) 'rb))
+                  (s1 (emit-line (cdr b1) (cat "mov.b32 " (car b0) ", " ra ";")))
+                  (s2 (emit-line s1 (cat "shl.b32 " (car b1) ", " (car b0) ", 16;")))
+                  (s3 (emit-line s2 (cat "mov.b32 " dst ", " (car b1) ";"))))
+             (cons 'ok (cons dst s3)))
+           (cons 'err (cat "bf16-u32-to-f32 requires f32 result, got: " (str ty)))))
+        ((eq op 'f32-to-f16-u32)
+         (if (eq ty 'u32)
+           (let* ((rhb (alloc-reg st1 'rhb))
+                  (rhu (alloc-reg (cdr rhb) 'rhu))
+                  (s1 (emit-line (cdr rhu) (cat "cvt.rn.f16.f32 " (car rhb) ", " ra ";")))
+                  (s2 (emit-line s1 (cat "mov.b16 " (car rhu) ", " (car rhb) ";")))
+                  (s3 (emit-line s2 (cat "cvt.u32.u16 " dst ", " (car rhu) ";"))))
+             (cons 'ok (cons dst s3)))
+           (cons 'err (cat "f32-to-f16-u32 requires u32 result, got: " (str ty)))))
+        ((eq op 'f16-u32-to-f32)
+         (if (eq ty 'f32)
+           (let* ((rhu (alloc-reg st1 'rhu))
+                  (rhb (alloc-reg (cdr rhu) 'rhb))
+                  (s1 (emit-line (cdr rhb) (cat "cvt.u16.u32 " (car rhu) ", " ra ";")))
+                  (s2 (emit-line s1 (cat "mov.b16 " (car rhb) ", " (car rhu) ";")))
+                  (s3 (emit-line s2 (cat "cvt.f32.f16 " dst ", " (car rhb) ";"))))
+             (cons 'ok (cons dst s3)))
+           (cons 'err (cat "f16-u32-to-f32 requires f32 result, got: " (str ty)))))
         (t (cons 'err (cat "unsupported unop: " (str op)))))))
 
   ;; Returns t iff op is a relational comparison operator.
@@ -714,13 +759,32 @@
                (s23 (emit-label s22 (car ldone))))
           (cons 'ok (cons dst s23))))))
 
-  ;; Emits PTX for scalar cast from src-ty to dst-ty.
+  ;; Returns log2(n) for positive power-of-2 integer literals (1..2^30), or -1 otherwise.
+  (def- pow2-shift-amt ((n i64) (acc i64)) -> i64
+    (cond
+      ((fx<= n 0) -1)
+      ((fx= n 1) acc)
+      ((not (fx= (fxand n 1) 0)) -1)
+      (t (pow2-shift-amt (fxshr n 1) (fx+ acc 1)))))
+
+  ;; Extracts a small non-negative integer shift amount if e is a power-of-2 literal, else -1.
+  (def- lit-pow2-shift ((e any)) -> i64
+    (if (not (eq (ir/expr-tag e) 'e-lit))
+      -1
+      (let ((v (nth 2 e)))
+        (cond
+          ((pairp v)
+           (if (fx= (cdr v) 0)
+             (pow2-shift-amt (car v) 0)
+             -1))
+          ((numberp v) (pow2-shift-amt v 0))
+          (t -1)))))
+
+  ;; Emits PTX for scalar cast from src-ty to dst-ty, eliding identity casts.
   (def- emit-cast ((st EmitState) (dst-ty sym) (src-ty sym) (ra str)) -> (pair sym any)
     (cond
       ((eq dst-ty src-ty)
-       (let* ((rd (alloc-ty st dst-ty))
-              (s1 (emit-mov-ty (cdr rd) dst-ty (car rd) ra)))
-         (cons 'ok (cons (car rd) s1))))
+       (cons 'ok (cons ra st)))
       ((and (ir/float-ty-p src-ty) (ir/int-ty-p dst-ty))
        (emit-float-to-int-cast st dst-ty src-ty ra))
       ((and (ir/int-ty-p src-ty) (ir/float-ty-p dst-ty))
@@ -787,37 +851,29 @@
                (s1 (emit-line (cdr ra) (cat "add.u64 " (car ra) ", " ptr-reg ", " idx-u64-reg ";"))))
           (cons (car ra) s1))
         (let* ((sh (elem-shift-str esz))
-               (b0 (alloc-reg st 'rdb))
-               (b1 (alloc-reg (cdr b0) 'rdb))
-               (off (alloc-reg (cdr b1) 'rdu))
+               (off (alloc-reg st 'rdu))
                (ra (alloc-reg (cdr off) 'rdu))
-               (s1 (emit-line (cdr ra) (cat "mov.b64 " (car b0) ", " idx-u64-reg ";")))
-               (s2 (emit-line s1 (cat "shl.b64 " (car b1) ", " (car b0) ", " sh ";")))
-               (s3 (emit-line s2 (cat "mov.b64 " (car off) ", " (car b1) ";")))
-               (s4 (emit-line s3 (cat "add.u64 " (car ra) ", " ptr-reg ", " (car off) ";"))))
-          (cons (car ra) s4)))))
+               (s1 (emit-line (cdr ra) (cat "shl.b64 " (car off) ", " idx-u64-reg ", " sh ";")))
+               (s2 (emit-line s1 (cat "add.u64 " (car ra) ", " ptr-reg ", " (car off) ";"))))
+          (cons (car ra) s2)))))
 
   ;; Emits PTX to compute shared byte address (smem_<aname> + %rIdx * esz), returning (cons addr st2).
   (def- emit-shared-addr ((st EmitState) (aname str) (idx-s32-reg str) (ty sym)) -> (pair str EmitState)
     (let* ((esz (ir/ty-bytes ty))
            (base (alloc-reg st 'ru))
-           (uidx (alloc-reg (cdr base) 'ru))
-           (s1 (emit-line (cdr uidx) (cat "mov.u32 " (car base) ", smem_" (ptx-ident aname) ";")))
-           (s2 (emit-line s1 (cat "cvt.u32.s32 " (car uidx) ", " idx-s32-reg ";"))))
+           (s1 (emit-line (cdr base) (cat "mov.u32 " (car base) ", smem_" (ptx-ident aname) ";"))))
       (if (fx= esz 1)
-        (let* ((ra (alloc-reg s2 'ru))
-               (s3 (emit-line (cdr ra) (cat "add.u32 " (car ra) ", " (car base) ", " (car uidx) ";"))))
+        (let* ((uidx (alloc-reg s1 'ru))
+               (ra (alloc-reg (cdr uidx) 'ru))
+               (s2 (emit-line (cdr ra) (cat "cvt.u32.s32 " (car uidx) ", " idx-s32-reg ";")))
+               (s3 (emit-line s2 (cat "add.u32 " (car ra) ", " (car base) ", " (car uidx) ";"))))
           (cons (car ra) s3))
         (let* ((sh (elem-shift-str esz))
-               (b0 (alloc-reg s2 'rb))
-               (b1 (alloc-reg (cdr b0) 'rb))
-               (off (alloc-reg (cdr b1) 'ru))
+               (off (alloc-reg s1 'ru))
                (ra (alloc-reg (cdr off) 'ru))
-               (s3 (emit-line (cdr ra) (cat "mov.b32 " (car b0) ", " (car uidx) ";")))
-               (s4 (emit-line s3 (cat "shl.b32 " (car b1) ", " (car b0) ", " sh ";")))
-               (s5 (emit-line s4 (cat "mov.b32 " (car off) ", " (car b1) ";")))
-               (s6 (emit-line s5 (cat "add.u32 " (car ra) ", " (car base) ", " (car off) ";"))))
-          (cons (car ra) s6)))))
+               (s2 (emit-line (cdr ra) (cat "shl.b32 " (car off) ", " idx-s32-reg ", " sh ";")))
+               (s3 (emit-line s2 (cat "add.u32 " (car ra) ", " (car base) ", " (car off) ";"))))
+          (cons (car ra) s3)))))
 
   ;; Emits a global or shared load instruction from addr-reg into dst-reg for GIR scalar type ty.
   (def- emit-load-inst ((st EmitState) (space str) (ty sym) (dst str) (addr str)) -> EmitState
@@ -974,16 +1030,31 @@
              ra
              (emit-unop (cdr (cdr ra)) ty (nth 2 e) (car (cdr ra))))))
         ((eq tag 'e-binop)
-         (let* ((a-e (nth 3 e))
+         (let* ((op (nth 2 e))
+                (a-e (nth 3 e))
                 (b-e (nth 4 e))
-                (ra (emit-expr st a-e)))
-           (if (eq (car ra) 'err)
-             ra
-             (let ((rb (emit-expr (cdr (cdr ra)) b-e)))
-               (if (eq (car rb) 'err)
-                 rb
-                 (emit-binop (cdr (cdr rb)) ty (ir/expr-ty a-e) (nth 2 e)
-                             (car (cdr ra)) (car (cdr rb))))))))
+                (sh-b (if (and (eq op 'mul) (ir/int-ty-p ty)) (lit-pow2-shift b-e) -1)))
+           (cond
+             ((fx= sh-b 0)
+              (emit-expr st a-e))
+             ((and (fx> sh-b 0) (or (eq ty 'i64) (eq ty 'u64) (eq ty 'u32)))
+              (let ((ra (emit-expr st a-e)))
+                (if (eq (car ra) 'err)
+                  ra
+                  (let* ((st1 (cdr (cdr ra)))
+                         (rd (alloc-ty st1 ty))
+                         (sh-op (if (eq ty 'u32) "shl.b32 " "shl.b64 "))
+                         (s1 (emit-line (cdr rd) (cat sh-op (car rd) ", " (car (cdr ra)) ", " (str sh-b) ";"))))
+                    (cons 'ok (cons (car rd) s1))))))
+             (t
+              (let ((ra (emit-expr st a-e)))
+                (if (eq (car ra) 'err)
+                  ra
+                  (let ((rb (emit-expr (cdr (cdr ra)) b-e)))
+                    (if (eq (car rb) 'err)
+                      rb
+                      (emit-binop (cdr (cdr rb)) ty (ir/expr-ty a-e) op
+                                  (car (cdr ra)) (car (cdr rb)))))))))))
         ((eq tag 'e-fma)
          (let ((ra (emit-expr st (nth 2 e))))
            (if (eq (car ra) 'err)
@@ -1147,6 +1218,116 @@
                    (t10 (emit-label t9 (car ldone))))
               (cons 'ok t10)))))))
 
+  ;; Emits PTX for async 4-byte global-to-shared copy (cp.async.ca.shared.global) with optional checked OOB.
+  (def- emit-cp-async ((st EmitState) (aname str) (ty sym) (sidx-reg str) (sname str) (gidx-reg str)) -> (pair sym any)
+    (let ((sinfo (map-get-or (emitstate-smems st) aname nil))
+          (ginfo (map-get-or (emitstate-slices st) sname nil)))
+      (cond
+        ((null sinfo)
+         (cons 'err (cat "unknown shared array in cp-async: " aname)))
+        ((null ginfo)
+         (cons 'err (cat "unknown slice in cp-async: " sname)))
+        ((not (fx= (ir/ty-bytes ty) 4))
+         (cons 'err (cat "cp-async requires 4-byte element type, got: " (str ty))))
+        (t
+         (let* ((scnt (cdr sinfo))
+                (ptr-reg (nth 1 ginfo))
+                (len-reg (nth 2 ginfo))
+                (ruidx (alloc-reg st 'rdu))
+                (s1 (emit-line (cdr ruidx) (cat "cvt.u64.s64 " (car ruidx) ", " gidx-reg ";"))))
+           (if (not (emitstate-checked s1))
+             (let* ((sa (emit-shared-addr s1 aname sidx-reg ty))
+                    (ga (emit-global-addr (cdr sa) ptr-reg (car ruidx) ty))
+                    (s2 (emit-line (cdr ga)
+                                   (cat "cp.async.ca.shared.global [" (car sa) "], [" (car ga) "], 4;"))))
+               (cons 'ok s2))
+             (let* ((psneg (alloc-reg s1 'p))
+                    (psge (alloc-reg (cdr psneg) 'p))
+                    (pgneg (alloc-reg (cdr psge) 'p))
+                    (pgge (alloc-reg (cdr pgneg) 'p))
+                    (poob1 (alloc-reg (cdr pgge) 'p))
+                    (poob2 (alloc-reg (cdr poob1) 'p))
+                    (poob (alloc-reg (cdr poob2) 'p))
+                    (rcnt (alloc-reg (cdr poob) 'r))
+                    (loob (alloc-lbl (cdr rcnt)))
+                    (ldone (alloc-lbl (cdr loob)))
+                    (t0 (cdr ldone))
+                    (t1 (emit-line t0 (cat "setp.lt.s32 " (car psneg) ", " sidx-reg ", 0;")))
+                    (t2 (emit-line t1 (cat "mov.s32 " (car rcnt) ", " (str scnt) ";")))
+                    (t3 (emit-line t2 (cat "setp.ge.s32 " (car psge) ", " sidx-reg ", " (car rcnt) ";")))
+                    (t4 (emit-line t3 (cat "setp.lt.s64 " (car pgneg) ", " gidx-reg ", 0;")))
+                    (t5 (emit-line t4 (cat "setp.ge.u64 " (car pgge) ", " (car ruidx) ", " len-reg ";")))
+                    (t6 (emit-line t5 (cat "or.pred " (car poob1) ", " (car psneg) ", " (car psge) ";")))
+                    (t7 (emit-line t6 (cat "or.pred " (car poob2) ", " (car pgneg) ", " (car pgge) ";")))
+                    (t8 (emit-line t7 (cat "or.pred " (car poob) ", " (car poob1) ", " (car poob2) ";")))
+                    (t9 (emit-line t8 (cat "@" (car poob) " bra " (car loob) ";")))
+                    (sa (emit-shared-addr t9 aname sidx-reg ty))
+                    (ga (emit-global-addr (cdr sa) ptr-reg (car ruidx) ty))
+                    (t10 (emit-line (cdr ga)
+                                    (cat "cp.async.ca.shared.global [" (car sa) "], [" (car ga) "], 4;")))
+                    (t11 (emit-line t10 (cat "bra " (car ldone) ";")))
+                    (t12 (emit-label t11 (car loob)))
+                    (t13 (emit-fault-flag t12))
+                    (t14 (emit-label t13 (car ldone))))
+               (cons 'ok t14))))))))
+
+  ;; Emits a list of expressions into registers, returning (ok (regs-list . st)) or (err msg).
+  (def- emit-expr-list ((st EmitState) (es (list any)) (acc (list str))) -> (pair sym any)
+    (if (null es)
+      (cons 'ok (cons (reverse acc) st))
+      (let ((r (emit-expr st (car es))))
+        (if (eq (car r) 'err)
+          r
+          (emit-expr-list (cdr (cdr r)) (cdr es) (cons (car (cdr r)) acc))))))
+
+  ;; Copies each register in regs into a fresh .b32 register, returning (b32-regs . st).
+  (def- copy-to-b32-list ((st EmitState) (regs (list str)) (acc (list str))) -> (pair any EmitState)
+    (if (null regs)
+      (cons (reverse acc) st)
+      (let* ((rb (alloc-reg st 'rb))
+             (s1 (emit-line (cdr rb) (cat "mov.b32 " (car rb) ", " (car regs) ";"))))
+        (copy-to-b32-list s1 (cdr regs) (cons (car rb) acc)))))
+
+  ;; Resolves a list of f32 local variable names to their PTX registers.
+  (def- resolve-f32-vars ((st EmitState) (names (list str)) (acc (list str))) -> (pair sym any)
+    (if (null names)
+      (cons 'ok (reverse acc))
+      (let ((vinfo (map-get-or (emitstate-vars st) (car names) nil)))
+        (cond
+          ((null vinfo)
+           (cons 'err (cat "unbound variable in mma-m16n8k16: " (car names))))
+          ((not (eq (car vinfo) 'f32))
+           (cons 'err (cat "mma-m16n8k16 output must be f32: " (car names))))
+          (t (resolve-f32-vars st (cdr names) (cons (cdr vinfo) acc)))))))
+
+  ;; Emits PTX for warp-level Tensor Core MMA m16n8k16 bf16->f32.
+  (def- emit-mma-m16n8k16 ((st EmitState) (a-es (list any)) (b-es (list any))
+                           (c-es (list any)) (d-vars (list str))) -> (pair sym any)
+    (if (not (emitstate-warp-aligned st))
+      (cons 'err "mma-m16n8k16 requires block size to be a positive multiple of 32")
+      (let ((rd (resolve-f32-vars st d-vars nil)))
+        (if (eq (car rd) 'err)
+          rd
+          (let ((ra (emit-expr-list st a-es nil)))
+            (if (eq (car ra) 'err)
+              ra
+              (let ((rb (emit-expr-list (cdr (cdr ra)) b-es nil)))
+                (if (eq (car rb) 'err)
+                  rb
+                  (let ((rc (emit-expr-list (cdr (cdr rb)) c-es nil)))
+                    (if (eq (car rc) 'err)
+                      rc
+                      (let* ((st1 (cdr (cdr rc)))
+                             (ba (copy-to-b32-list st1 (car (cdr ra)) nil))
+                             (bb (copy-to-b32-list (cdr ba) (car (cdr rb)) nil))
+                             (d-str (string-join (cdr rd) ", "))
+                             (a-str (string-join (car ba) ", "))
+                             (b-str (string-join (car bb) ", "))
+                             (c-str (string-join (car (cdr rc)) ", "))
+                             (inst (cat "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {"
+                                        d-str "}, {" a-str "}, {" b-str "}, {" c-str "};")))
+                        (cons 'ok (emit-line (cdr bb) inst)))))))))))))
+
   ;; Emits PTX for a single GIR statement node s, returning (ok st2) or (err msg).
   (def- emit-stmt ((st EmitState) (s any)) -> (pair sym any)
     (let ((tag (ir/stmt-tag s)))
@@ -1204,6 +1385,21 @@
                    (if (eq (car ra) 'err)
                      ra
                      (cons 'ok (cdr (cdr ra))))))))))
+        ((eq tag 's-cp-async)
+         (let ((rsi (emit-expr st (nth 3 s))))
+           (if (eq (car rsi) 'err)
+             rsi
+             (let ((rgi (emit-expr (cdr (cdr rsi)) (nth 5 s))))
+               (if (eq (car rgi) 'err)
+                 rgi
+                 (emit-cp-async (cdr (cdr rgi)) (nth 1 s) (nth 2 s)
+                                (car (cdr rsi)) (nth 4 s) (car (cdr rgi))))))))
+        ((eq tag 's-cp-async-commit)
+         (cons 'ok (emit-line st "cp.async.commit_group;")))
+        ((eq tag 's-cp-async-wait)
+         (cons 'ok (emit-line st (cat "cp.async.wait_group " (str (nth 1 s)) ";"))))
+        ((eq tag 's-mma-m16n8k16)
+         (emit-mma-m16n8k16 st (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)))
         ((eq tag 's-sync)
          (cons 'ok (emit-line st "bar.sync 0;")))
         ((eq tag 's-return)
@@ -1410,8 +1606,10 @@
            (a6 (add-reg-decl a5 "f32" "f" (emitstate-n-f st)))
            (a7 (add-reg-decl a6 "f64" "fd" (emitstate-n-fd st)))
            (a8 (add-reg-decl a7 "b32" "rb" (emitstate-n-rb st)))
-           (a9 (add-reg-decl a8 "b64" "rdb" (emitstate-n-rdb st))))
-      (reverse a9)))
+           (a9 (add-reg-decl a8 "b64" "rdb" (emitstate-n-rdb st)))
+           (a10 (add-reg-decl a9 "b16" "rhb" (emitstate-n-rhb st)))
+           (a11 (add-reg-decl a10 "u16" "rhu" (emitstate-n-rhu st))))
+      (reverse a11)))
 
   ;; Emits complete PTX source for GirKernel k targeting 'sm_80 (7.0) or 'sm_90 (7.8).
   (def emit-ptx ((k ir/GirKernel) (target sym)) -> (pair sym any)

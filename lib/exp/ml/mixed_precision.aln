@@ -1,0 +1,372 @@
+;;; lib/exp/ml/mixed_precision.aln -- Pure mixed-precision autocast, dynamic GradScaler,
+;;; and FP32 master-weight AdamW optimizer for bf16/f16 training.
+;;;
+;;; 100% pure (--caps none). Runs linear/matmul projections in bf16 or f16 while keeping
+;;; RMSNorm, Softmax, residual accumulations, CrossEntropy, and master weights in f32.
+
+(module exp.ml.mixed_precision
+  (import exp.ml.num :as num)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.nn :as nn)
+  (import exp.ml.autograd :as ag)
+  (import exp.ml.optim :as opt)
+  (export AutocastPolicy make-autocastpolicy autocastpolicy-p
+          autocastpolicy-compute-dtype autocastpolicy-keep-fp32-ops
+          make-bf16-policy make-f16-policy
+          autocast-cast-in autocast-cast-out
+          autocast-linear autocast-causal-sdpa autocast-causal-mha
+          autocast-swiglu autocast-transformer-block
+          autocast-minigpt-forward autocast-minigpt-loss
+          GradScaler make-gradscaler gradscaler-p
+          gradscaler-scale gradscaler-growth-factor gradscaler-backoff-factor
+          gradscaler-growth-interval gradscaler-good-steps
+          gradscaler-min-scale gradscaler-max-scale
+          grad-scaler-init grad-scaler-scale-loss grad-scaler-unscale-grads
+          grad-scaler-has-nonfinite-p grad-scaler-update
+          mp-adamw-step)
+
+  ;; Policy controlling low-precision compute dtype ('bf16 or 'f16) and FP32-pinned ops.
+  (struct AutocastPolicy
+    (compute-dtype sym)
+    (keep-fp32-ops (list sym)))
+
+  ;; Dynamic loss-scaling state for overflow-safe fp16/bf16 mixed-precision training.
+  (struct GradScaler
+    (scale f64)
+    (growth-factor f64)
+    (backoff-factor f64)
+    (growth-interval i64)
+    (good-steps i64)
+    (min-scale f64)
+    (max-scale f64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the default list of numerically sensitive ops pinned to f32.
+  (def- default-fp32-ops () -> (list sym)
+    '(rmsnorm layernorm softmax log-softmax cross-entropy sum mean reduce-max))
+
+  ;; Returns t iff dtype is a floating-point tensor dtype.
+  (def- float-dtype-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'f64) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; Validates that an AutocastPolicy uses 'bf16 or 'f16 as compute-dtype.
+  (def- policy-compute-dtype ((policy AutocastPolicy)) -> sym
+    (let ((dt (autocastpolicy-compute-dtype policy)))
+      (if (or (eq dt 'bf16) (eq dt 'f16))
+        dt
+        (error (cat "mixed_precision: unsupported autocast compute-dtype: " (str dt))))))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def- nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Looks up a required parameter Tensor by key in params or raises an error.
+  (def- param-get ((params (map str ten/Tensor)) (k str)) -> ten/Tensor
+    (let ((v (map-get-or params k nil)))
+      (if (null v)
+        (error (cat "mixed_precision: missing parameter key: " k))
+        v)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Autocast policies and casting helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Constructs the standard bfloat16 autocast policy with norms, softmax, and losses in f32.
+  (def make-bf16-policy () -> AutocastPolicy
+    (make-autocastpolicy 'bf16 (default-fp32-ops)))
+
+  ;; Constructs the standard float16 autocast policy with norms, softmax, and losses in f32.
+  (def make-f16-policy () -> AutocastPolicy
+    (make-autocastpolicy 'f16 (default-fp32-ops)))
+
+  ;; Casts floating-point tensor x into policy's low-precision compute dtype (bf16 or f16).
+  (def autocast-cast-in ((policy AutocastPolicy) (x ten/Tensor)) -> ten/Tensor
+    (let ((dst-dt (policy-compute-dtype policy))
+          (src-dt (ten/tensor-dtype x)))
+      (cond
+        ((not (float-dtype-p src-dt)) x)
+        ((eq src-dt dst-dt) x)
+        (t (ops/t-cast x dst-dt)))))
+
+  ;; Casts floating-point tensor x back to f32 for reductions, norms, softmax, and losses.
+  (def autocast-cast-out ((x ten/Tensor)) -> ten/Tensor
+    (let ((src-dt (ten/tensor-dtype x)))
+      (cond
+        ((not (float-dtype-p src-dt)) x)
+        ((eq src-dt 'f32) x)
+        (t (ops/t-cast x 'f32)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Autocast layers and Mini-GPT forward/loss
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs linear projection x @ transpose(w, -2, -1) in compute-dtype, returning f32 (with optional bias in f32).
+  (def autocast-linear ((policy AutocastPolicy) (x ten/Tensor) (w ten/Tensor) (b (? ten/Tensor))) -> ten/Tensor
+    (let* ((x-lp (autocast-cast-in policy x))
+           (w-lp (autocast-cast-in policy w))
+           (wt-lp (ten/t-transpose w-lp -2 -1))
+           (y-lp (ops/t-matmul x-lp wt-lp))
+           (y-f32 (autocast-cast-out y-lp)))
+      (if (null b)
+        y-f32
+        (ops/t-add y-f32 (autocast-cast-out b)))))
+
+  ;; Runs causal SDPA with Q@K^T and P@V matmuls in compute-dtype and scaling, masking, and softmax in f32.
+  (def autocast-causal-sdpa ((policy AutocastPolicy)
+                             (q ten/Tensor)
+                             (k ten/Tensor)
+                             (v ten/Tensor)) -> ten/Tensor
+    (let* ((qsh (ten/tensor-shape q))
+           (s (nth-i64 qsh 2))
+           (d (nth-i64 qsh 3))
+           (q-lp (autocast-cast-in policy q))
+           (kt-lp (ten/t-transpose (autocast-cast-in policy k) -2 -1))
+           (scores-raw (autocast-cast-out (ops/t-matmul q-lp kt-lp)))
+           (scale (ten/tensor-full '() 'f32 (f64/ 1.0 (f64sqrt (f64 d)))))
+           (scores (ops/t-mul scores-raw scale))
+           (mask (ops/t-tril-mask s 'f32))
+           (weights-f32 (ops/t-softmax (ops/t-add scores mask) -1))
+           (weights-lp (autocast-cast-in policy weights-f32))
+           (v-lp (autocast-cast-in policy v)))
+      (autocast-cast-out (ops/t-matmul weights-lp v-lp))))
+
+  ;; Runs causal multi-head self-attention with low-precision projections/matmuls and f32 RoPE/softmax.
+  (def autocast-causal-mha ((policy AutocastPolicy)
+                            (wq ten/Tensor)
+                            (wk ten/Tensor)
+                            (wv ten/Tensor)
+                            (wo ten/Tensor)
+                            (n-heads i64)
+                            (rope-base f64)
+                            (x ten/Tensor)) -> ten/Tensor
+    (let* ((xsh (ten/tensor-shape x))
+           (b (nth-i64 xsh 0))
+           (s (nth-i64 xsh 1))
+           (d (nth-i64 xsh 2))
+           (dh (fx/ d n-heads))
+           (q-proj (autocast-linear policy x wq nil))
+           (k-proj (autocast-linear policy x wk nil))
+           (v-proj (autocast-linear policy x wv nil))
+           (q (ten/t-transpose (ten/t-reshape q-proj (list b s n-heads dh)) 1 2))
+           (k (ten/t-transpose (ten/t-reshape k-proj (list b s n-heads dh)) 1 2))
+           (v (ten/t-transpose (ten/t-reshape v-proj (list b s n-heads dh)) 1 2))
+           (q-rot (ops/t-rope q rope-base))
+           (k-rot (ops/t-rope k rope-base))
+           (attn (autocast-causal-sdpa policy q-rot k-rot v))
+           (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b s d))))
+      (autocast-linear policy merged wo nil)))
+
+  ;; Runs SwiGLU MLP with low-precision linear projections and f32 SiLU/gating.
+  (def autocast-swiglu ((policy AutocastPolicy)
+                        (w-gate ten/Tensor)
+                        (w-up ten/Tensor)
+                        (w-down ten/Tensor)
+                        (x ten/Tensor)) -> ten/Tensor
+    (let* ((gate (ops/t-silu (autocast-linear policy x w-gate nil)))
+           (up (autocast-linear policy x w-up nil)))
+      (autocast-linear policy (ops/t-mul gate up) w-down nil)))
+
+  ;; Applies one pre-norm Transformer block under autocast with f32 RMSNorm and residual streams.
+  (def autocast-transformer-block ((policy AutocastPolicy)
+                                   (params (map str ten/Tensor))
+                                   (prefix str)
+                                   (n-heads i64)
+                                   (rope-base f64)
+                                   (eps f64)
+                                   (x ten/Tensor)) -> ten/Tensor
+    (let* ((norm1-w (autocast-cast-out (param-get params (cat prefix ".norm1.w"))))
+           (wq (param-get params (cat prefix ".attn.wq")))
+           (wk (param-get params (cat prefix ".attn.wk")))
+           (wv (param-get params (cat prefix ".attn.wv")))
+           (wo (param-get params (cat prefix ".attn.wo")))
+           (norm2-w (autocast-cast-out (param-get params (cat prefix ".norm2.w"))))
+           (w-gate (param-get params (cat prefix ".mlp.w_gate")))
+           (w-up (param-get params (cat prefix ".mlp.w_up")))
+           (w-down (param-get params (cat prefix ".mlp.w_down")))
+           (x-f32 (autocast-cast-out x))
+           (h1 (nn/rmsnorm-fwd norm1-w eps x-f32))
+           (attn-out (autocast-causal-mha policy wq wk wv wo n-heads rope-base h1))
+           (x1 (ops/t-add x-f32 attn-out))
+           (h2 (nn/rmsnorm-fwd norm2-w eps x1))
+           (mlp-out (autocast-swiglu policy w-gate w-up w-down h2)))
+      (ops/t-add x1 mlp-out)))
+
+  ;; Runs transformer blocks li .. n-layers - 1 sequentially under autocast.
+  (def- autocast-blocks-loop ((policy AutocastPolicy)
+                              (cfg nn/MiniGptCfg)
+                              (params (map str ten/Tensor))
+                              (li i64)
+                              (n-layers i64)
+                              (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= li n-layers)
+      x
+      (let* ((prefix (cat "blocks." (str li)))
+             (nx (autocast-transformer-block policy params prefix
+                                             (nn/minigptcfg-n-heads cfg)
+                                             (nn/minigptcfg-rope-base cfg)
+                                             (nn/minigptcfg-eps cfg)
+                                             x)))
+        (autocast-blocks-loop policy cfg params (fx+ li 1) n-layers nx))))
+
+  ;; Runs Mini-GPT forward pass under autocast, returning f32 logits of shape (B, S, V).
+  (def autocast-minigpt-forward ((policy AutocastPolicy)
+                                 (cfg nn/MiniGptCfg)
+                                 (params (map str ten/Tensor))
+                                 (x-ids ten/Tensor)) -> ten/Tensor
+    (let* ((_dt (policy-compute-dtype policy)))
+      (cond
+        ((not (fx= (ten/tensor-rank x-ids) 2))
+         (error "autocast-minigpt-forward: x-ids must have rank 2 (B, S)"))
+        ((fx> (nth-i64 (ten/tensor-shape x-ids) 1) (nn/minigptcfg-max-seq cfg))
+         (error "autocast-minigpt-forward: input sequence length exceeds max-seq"))
+        (t
+         (let* ((tok-emb (autocast-cast-out (param-get params "tok_emb")))
+                (ln-f-w (autocast-cast-out (param-get params "ln_f.w")))
+                (lm-head-w (param-get params "lm_head.w"))
+                (x0 (nn/embedding-fwd tok-emb x-ids))
+                (x-out (autocast-blocks-loop policy cfg params 0 (nn/minigptcfg-n-layers cfg) x0))
+                (h (nn/rmsnorm-fwd ln-f-w (nn/minigptcfg-eps cfg) x-out)))
+           (autocast-linear policy h lm-head-w nil))))))
+
+  ;; Runs Mini-GPT forward + cross-entropy loss under autocast (projections in bf16/f16, norms/softmax/loss in f32).
+  (def autocast-minigpt-loss ((policy AutocastPolicy)
+                              (cfg nn/MiniGptCfg)
+                              (params (map str ten/Tensor))
+                              (x-ids ten/Tensor)
+                              (y-ids ten/Tensor)
+                              (ignore-idx i64)) -> ten/Tensor
+    (cond
+      ((not (fx= (ten/tensor-rank x-ids) 2))
+       (error "autocast-minigpt-loss: x-ids must have rank 2 (B, S)"))
+      ((not (equal (ten/tensor-shape x-ids) (ten/tensor-shape y-ids)))
+       (error "autocast-minigpt-loss: y-ids shape must match x-ids shape (B, S)"))
+      (t
+       (let* ((logits (autocast-minigpt-forward policy cfg params x-ids))
+              (lsh (ten/tensor-shape logits))
+              (b (nth-i64 lsh 0))
+              (s (nth-i64 lsh 1))
+              (v (nth-i64 lsh 2))
+              (bs (fx* b s))
+              (flat-logits (ten/t-reshape logits (list bs v)))
+              (flat-targets (ten/t-reshape y-ids (list bs))))
+         (ops/t-cross-entropy flat-logits flat-targets ignore-idx)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dynamic GradScaler for overflow-safe mixed-precision training
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamps loss scale s to the closed interval [min-s, max-s].
+  (def- clamp-scale ((s f64) (min-s f64) (max-s f64)) -> f64
+    (cond
+      ((f64< s min-s) min-s)
+      ((f64> s max-s) max-s)
+      (t s)))
+
+  ;; Initializes a GradScaler with init-scale clamped to [1.0, 16777216.0], growth-factor 2.0, backoff-factor 0.5, and interval 2000.
+  (def grad-scaler-init ((init-scale f64)) -> GradScaler
+    (if (not (and (num/f64-finite-p init-scale) (f64> init-scale 0.0)))
+      (error "grad-scaler-init: init-scale must be finite and positive")
+      (make-gradscaler (clamp-scale init-scale 1.0 16777216.0) 2.0 0.5 2000 0 1.0 16777216.0)))
+
+  ;; Multiplies scalar loss Tensor by the current GradScaler loss scale, promoting f16/bf16 loss to f32 first.
+  (def grad-scaler-scale-loss ((scaler GradScaler) (loss ten/Tensor)) -> ten/Tensor
+    (let ((sc (gradscaler-scale scaler)))
+      (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
+        (error "grad-scaler: invalid non-positive/non-finite scale")
+        (let* ((src-dt (ten/tensor-dtype loss))
+               (loss-fp (if (or (eq src-dt 'f16) (eq src-dt 'bf16))
+                          (ops/t-cast loss 'f32)
+                          loss))
+               (dt (ten/tensor-dtype loss-fp))
+               (s-t (ten/tensor-full '() dt sc)))
+          (ops/t-mul loss-fp s-t)))))
+
+  ;; Unscales every leaf Tensor in gradient PyTree grads by 1 / scale.
+  (def grad-scaler-unscale-grads ((scaler GradScaler) (grads any)) -> any
+    (let ((sc (gradscaler-scale scaler)))
+      (if (not (and (num/f64-finite-p sc) (f64> sc 0.0)))
+        (error "grad-scaler: invalid non-positive/non-finite scale")
+        (let ((inv-s (f64/ 1.0 sc)))
+          (ag/tree-map
+            (lambda (g)
+              (let ((dt (ten/tensor-dtype g)))
+                (ops/t-mul g (ten/tensor-full '() dt inv-s))))
+            grads)))))
+
+  ;; Checks whether any value in map m across keys ks contains a non-finite float.
+  (def- map-nonfinite-loop ((m any) (ks (list any))) -> bool
+    (cond
+      ((null ks) nil)
+      ((host-list-nonfinite-p (get m (car ks))) t)
+      (t (map-nonfinite-loop m (cdr ks)))))
+
+  ;; Checks whether any element of vector v at index i..n-1 contains a non-finite float.
+  (def- vec-nonfinite-loop ((v any) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((host-list-nonfinite-p (at v i)) t)
+      (t (vec-nonfinite-loop v (fx+ i 1) n))))
+
+  ;; Checks recursively whether any float leaf in host lists, pairs, maps, vectors, or pure Tensors is NaN or Inf.
+  (def- host-list-nonfinite-p ((xs any)) -> bool
+    (cond
+      ((null xs) nil)
+      ((f64p xs) (not (num/f64-finite-p xs)))
+      ((ten/tensor-p xs)
+       (if (ten/tensor-is-rt-p xs)
+         (error "grad-scaler-has-nonfinite-p: runtime tensor must be copied to host list first")
+         (host-list-nonfinite-p (ten/tensor-to-list xs))))
+      ((pairp xs)
+       (if (host-list-nonfinite-p (car xs))
+         t
+         (host-list-nonfinite-p (cdr xs))))
+      ((mapp xs) (map-nonfinite-loop xs (map-keys xs)))
+      ((vecp xs) (vec-nonfinite-loop xs 0 (len xs)))
+      (t nil)))
+
+  ;; Returns t iff any value across grads-host-lists (nested lists, pairs, maps, vectors, or pure Tensors) is Inf or NaN.
+  (def grad-scaler-has-nonfinite-p ((grads-host-lists any)) -> bool
+    (host-list-nonfinite-p grads-host-lists))
+
+  ;; Updates GradScaler state after a step: backs off on non-finite grads, or grows after growth-interval good steps.
+  (def grad-scaler-update ((scaler GradScaler) (found-inf-p bool)) -> GradScaler
+    (let* ((sc (gradscaler-scale scaler))
+           (gf (gradscaler-growth-factor scaler))
+           (bf (gradscaler-backoff-factor scaler))
+           (gi (gradscaler-growth-interval scaler))
+           (gs (gradscaler-good-steps scaler))
+           (min-s (gradscaler-min-scale scaler))
+           (max-s (gradscaler-max-scale scaler)))
+      (if found-inf-p
+        (let* ((backed (f64* sc bf))
+               (clamped (clamp-scale backed min-s max-s)))
+          (make-gradscaler clamped gf bf gi 0 min-s max-s))
+        (let ((gs1 (fx+ gs 1)))
+          (if (fx>= gs1 gi)
+            (let* ((grown (f64* sc gf))
+                   (clamped (clamp-scale grown min-s max-s)))
+              (make-gradscaler clamped gf bf gi 0 min-s max-s))
+            (make-gradscaler (clamp-scale sc min-s max-s) gf bf gi gs1 min-s max-s))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; FP32 master-weight AdamW step
+  ;; ---------------------------------------------------------------------------
+
+  ;; Updates FP32 master parameters and moments from unscaled mixed-precision gradients via AdamW.
+  (def mp-adamw-step ((master-params any)
+                      (grads any)
+                      (opt-state opt/AdamState)
+                      (lr f64)
+                      (beta1 f64)
+                      (beta2 f64)
+                      (eps f64)
+                      (wd f64)) -> (pair any opt/AdamState)
+    (let* ((master-f32 (ag/tree-map autocast-cast-out master-params))
+           (grads-f32 (ag/tree-map autocast-cast-out grads)))
+      (opt/adamw-step master-f32 grads-f32 opt-state lr beta1 beta2 eps wd))))

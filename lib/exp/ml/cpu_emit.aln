@@ -154,6 +154,8 @@
          (expr-has-shfl-p (nth 3 s)))
         ((or (eq tag 's-store-global) (eq tag 's-store-shared) (eq tag 's-atomic-add-void))
          (or (expr-has-shfl-p (nth 3 s)) (expr-has-shfl-p (nth 4 s))))
+        ((eq tag 's-cp-async)
+         (or (expr-has-shfl-p (nth 3 s)) (expr-has-shfl-p (nth 5 s))))
         (t nil))))
 
   ;; Collects unique (name . ty) pairs from all s-let statements, rejecting param shadowing or duplicates.
@@ -340,6 +342,14 @@
        (if (eq ty 'f32) (cat "exp2f(" va ")") (cat "exp2(" va ")")))
       ((eq op 'log2-approx)
        (if (eq ty 'f32) (cat "log2f(" va ")") (cat "log2(" va ")")))
+      ((eq op 'f32-to-bf16-u32)
+       (cat "alien_f32_to_bf16_u32(" va ")"))
+      ((eq op 'bf16-u32-to-f32)
+       (cat "alien_bf16_u32_to_f32(" va ")"))
+      ((eq op 'f32-to-f16-u32)
+       (cat "alien_f32_to_f16_u32(" va ")"))
+      ((eq op 'f16-u32-to-f32)
+       (cat "alien_f16_u32_to_f32(" va ")"))
       (t va)))
 
   ;; Maps a comparison operator symbol to its C11 infix token.
@@ -949,6 +959,34 @@
                                 (st5 (emit-line (push-indent st4) (cat "(void)" call ";")))
                                 (st6 (emit-line (pop-indent st5) "}")))
                            (cons 'ok st6)))))))))))
+        ((eq tag 's-cp-async)
+         (let ((aname (nth 1 s))
+               (sname (nth 4 s)))
+           (cond
+             ((not (map-has-p (cstate-smem-cnames st) aname))
+              (cons 'err (cat "emit-c11: unknown shared array in cp-async: " aname)))
+             ((not (map-has-p (cstate-slice-cnames st) sname))
+              (cons 'err (cat "emit-c11: unknown global slice in cp-async: " sname)))
+             (t
+              (let ((rsi (emit-expr st (nth 3 s))))
+                (if (eq (car rsi) 'err)
+                  rsi
+                  (let ((rgi (emit-expr (cdr (cdr rsi)) (nth 5 s))))
+                    (if (eq (car rgi) 'err)
+                      rgi
+                      (let* ((vsi (car (cdr rsi)))
+                             (vgi (car (cdr rgi)))
+                             (st1 (cdr (cdr rgi)))
+                             (scname (get (cstate-smem-cnames st1) aname))
+                             (scnt (get (cstate-smem-counts st1) aname))
+                             (gcname (get (cstate-slice-cnames st1) sname))
+                             (st2 (emit-line st1 (cat "if (" vsi " < 0 || " vsi " >= " (str scnt)
+                                                      " || " vgi " < 0 || " vgi " >= _sl_" gcname ") {")))
+                             (st3 (emit-line (push-indent st2) "atomic_fetch_or_explicit(_err_flag, 1u, memory_order_relaxed);"))
+                             (st4 (emit-line (pop-indent st3) "} else {"))
+                             (st5 (emit-line (push-indent st4) (cat scname "[" vsi "] = _sp_" gcname "[" vgi "];")))
+                             (st6 (emit-line (pop-indent st5) "}")))
+                        (cons 'ok st6))))))))))
         ((eq tag 's-return)
          (let* ((st1 (emit-line st "_done[_tid] = 1u;"))
                 (st2 (emit-line st1 (cat "goto " (cstate-loop-lbl st1) ";"))))
@@ -970,6 +1008,10 @@
       (cond
         ((eq tag 's-sync)
          (cons 'err "emit-c11: s-sync is not permitted inside divergent control flow"))
+        ((or (eq tag 's-cp-async-commit) (eq tag 's-cp-async-wait))
+         (cons 'err "emit-c11: cp-async commit/wait is not permitted inside divergent control flow"))
+        ((eq tag 's-mma-m16n8k16)
+         (cons 'err "emit-c11: s-mma-m16n8k16 is not permitted inside divergent control flow"))
         ((eq tag 's-if)
          (let ((rc (emit-expr st (nth 1 s))))
            (if (eq (car rc) 'err)
@@ -1038,6 +1080,18 @@
                                 ((eq tag 's-store-shared) (ir/s-store-shared (nth 1 s) (nth 2 s) i2 v2))
                                 (t (ir/s-atomic-add-void (nth 1 s) (nth 2 s) i2 v2)))))
                      (emit-simple-in-loop (ensure-loop-open st1) s2)))))))
+          ((eq tag 's-cp-async)
+           (let ((ri (hoist-shfl-expr st (nth 3 s))))
+             (if (eq (car ri) 'err)
+               ri
+               (let ((rg (hoist-shfl-expr (cdr (cdr ri)) (nth 5 s))))
+                 (if (eq (car rg) 'err)
+                   rg
+                   (let* ((i2 (car (cdr ri)))
+                          (g2 (car (cdr rg)))
+                          (st1 (cdr (cdr rg)))
+                          (s2 (ir/s-cp-async (nth 1 s) (nth 2 s) i2 (nth 4 s) g2)))
+                     (emit-simple-in-loop (ensure-loop-open st1) s2)))))))
           (t (emit-simple-in-loop (ensure-loop-open st) s))))))
 
   ;; Emits a search for the first active lane (!_done[_k]), returning (act-var . st).
@@ -1074,12 +1128,100 @@
                    (st9 (emit-line (pop-indent st8) "}")))
               (cons 'ok (cons uvar st9))))))))
 
+  ;; Evaluates a list of expressions into per-lane C arrays of type ty, returning (ok (arr-names . st)).
+  (def- emit-mma-eval-arrs ((st CState) (es (list any)) (ty sym) (prefix str) (acc (list str))) -> (pair sym any)
+    (if (null es)
+      (cons 'ok (cons (reverse acc) st))
+      (let ((rh (hoist-shfl-expr st (car es))))
+        (if (eq (car rh) 'err)
+          rh
+          (let* ((e2 (car (cdr rh)))
+                 (st1 (cdr (cdr rh)))
+                 (ra (alloc-tmp st1 prefix))
+                 (aname (car ra))
+                 (st2 (cdr ra))
+                 (bdim-s (cat (str (cstate-bdim st2)) "u"))
+                 (ct (c-ty ty))
+                 (st3 (emit-line st2 (cat ct " " aname "[" bdim-s "];")))
+                 (st4 (emit-line st3 (cat "for (uint32_t _tid = 0u; _tid < " bdim-s "; ++_tid) {")))
+                 (st5 (emit-line (push-indent st4) "if (_done[_tid]) continue;"))
+                 (re (emit-expr st5 e2)))
+            (if (eq (car re) 'err)
+              re
+              (let* ((ve (car (cdr re)))
+                     (st6 (cdr (cdr re)))
+                     (st7 (emit-line st6 (cat aname "[_tid] = " ve ";")))
+                     (st8 (emit-line (pop-indent st7) "}")))
+                (emit-mma-eval-arrs st8 (cdr es) ty prefix (cons aname acc)))))))))
+
+  ;; Resolves 4 local variable C names for s-mma-m16n8k16 outputs.
+  (def- resolve-mma-c-dvars ((st CState) (dvars (list str)) (acc (list str))) -> (pair sym any)
+    (if (null dvars)
+      (cons 'ok (reverse acc))
+      (let ((name (car dvars)))
+        (if (not (map-has-p (cstate-local-cnames st) name))
+          (cons 'err (cat "emit-c11: unknown local variable in mma-m16n8k16: " name))
+          (resolve-mma-c-dvars st (cdr dvars) (cons (get (cstate-local-cnames st) name) acc))))))
+
+  ;; Emits C11 code for warp-level Tensor Core MMA m16n8k16 bf16->f32 at uniform block level.
+  (def- emit-mma-uniform ((st CState) (a-es (list any)) (b-es (list any))
+                          (c-es (list any)) (d-vars (list str))) -> (pair sym any)
+    (let* ((st0 (ensure-loop-closed st))
+           (bdim (cstate-bdim st0)))
+      (if (not (fx= (fxand bdim 31) 0))
+        (cons 'err "emit-c11: s-mma-m16n8k16 requires block size to be a multiple of 32")
+        (let ((rd (resolve-mma-c-dvars st0 d-vars nil)))
+          (if (eq (car rd) 'err)
+            rd
+            (let ((ra (emit-mma-eval-arrs st0 a-es 'u32 "_mma_a" nil)))
+              (if (eq (car ra) 'err)
+                ra
+                (let ((rb (emit-mma-eval-arrs (cdr (cdr ra)) b-es 'u32 "_mma_b" nil)))
+                  (if (eq (car rb) 'err)
+                    rb
+                    (let ((rc (emit-mma-eval-arrs (cdr (cdr rb)) c-es 'f32 "_mma_c" nil)))
+                      (if (eq (car rc) 'err)
+                        rc
+                        (let* ((as (car (cdr ra)))
+                               (bs (car (cdr rb)))
+                               (cs (car (cdr rc)))
+                               (ds (cdr rd))
+                               (s0 (cdr (cdr rc)))
+                               (bdim-s (cat (str bdim) "u"))
+                               (s1 (emit-line s0 (cat "for (uint32_t _wb = 0u; _wb < " bdim-s "; _wb += 32u) {")))
+                               (s2 (emit-line (push-indent s1) "float _ma[256]; float _mb[128];"))
+                               (s3 (emit-line s2 "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"))
+                               (s4 (emit-line (push-indent s3) "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"))
+                               (s5 (emit-line s4 (cat "uint32_t _v0 = " (nth 0 as) "[_t]; uint32_t _v1 = " (nth 1 as) "[_t]; uint32_t _v2 = " (nth 2 as) "[_t]; uint32_t _v3 = " (nth 3 as) "[_t];")))
+                               (s6 (emit-line s5 "_ma[(_g << 4u) + _t2] = alien_bf16_u32_to_f32(_v0); _ma[(_g << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v0 >> 16u);"))
+                               (s7 (emit-line s6 "_ma[((_g + 8u) << 4u) + _t2] = alien_bf16_u32_to_f32(_v1); _ma[((_g + 8u) << 4u) + _t2 + 1u] = alien_bf16_u32_to_f32(_v1 >> 16u);"))
+                               (s8 (emit-line s7 "_ma[(_g << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v2); _ma[(_g << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v2 >> 16u);"))
+                               (s9 (emit-line s8 "_ma[((_g + 8u) << 4u) + _t2 + 8u] = alien_bf16_u32_to_f32(_v3); _ma[((_g + 8u) << 4u) + _t2 + 9u] = alien_bf16_u32_to_f32(_v3 >> 16u);"))
+                               (s10 (emit-line s9 (cat "uint32_t _w0 = " (nth 0 bs) "[_t]; uint32_t _w1 = " (nth 1 bs) "[_t];")))
+                               (s11 (emit-line s10 "_mb[(_t2 << 3u) + _g] = alien_bf16_u32_to_f32(_w0); _mb[((_t2 + 1u) << 3u) + _g] = alien_bf16_u32_to_f32(_w0 >> 16u);"))
+                               (s12 (emit-line s11 "_mb[((_t2 + 8u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1); _mb[((_t2 + 9u) << 3u) + _g] = alien_bf16_u32_to_f32(_w1 >> 16u);"))
+                               (s13 (emit-line (pop-indent s12) "}"))
+                               (s14 (emit-line s13 "for (uint32_t _ln = 0u; _ln < 32u; ++_ln) {"))
+                               (s15 (emit-line (push-indent s14) "uint32_t _t = _wb + _ln; uint32_t _g = _ln >> 2u; uint32_t _t2 = (_ln & 3u) << 1u;"))
+                               (s16 (emit-line s15 (cat "float _d0 = " (nth 0 cs) "[_t]; float _d1 = " (nth 1 cs) "[_t]; float _d2 = " (nth 2 cs) "[_t]; float _d3 = " (nth 3 cs) "[_t];")))
+                               (s17 (emit-line s16 "for (uint32_t _k = 0u; _k < 16u; ++_k) {"))
+                               (s18 (emit-line (push-indent s17) "float _a0 = _ma[(_g << 4u) + _k]; float _a1 = _ma[((_g + 8u) << 4u) + _k];"))
+                               (s19 (emit-line s18 "float _b0 = _mb[(_k << 3u) + _t2]; float _b1 = _mb[(_k << 3u) + _t2 + 1u];"))
+                               (s20 (emit-line s19 "_d0 = fmaf(_a0, _b0, _d0); _d1 = fmaf(_a0, _b1, _d1); _d2 = fmaf(_a1, _b0, _d2); _d3 = fmaf(_a1, _b1, _d3);"))
+                               (s21 (emit-line (pop-indent s20) "}"))
+                               (s22 (emit-line s21 (cat (nth 0 ds) "[_t] = _d0; " (nth 1 ds) "[_t] = _d1; " (nth 2 ds) "[_t] = _d2; " (nth 3 ds) "[_t] = _d3;")))
+                               (s23 (emit-line (pop-indent s22) "}"))
+                               (s24 (emit-line (pop-indent s23) "}")))
+                          (cons 'ok s24)))))))))))))
+
   ;; Emits a single statement at uniform (block) level with work-item coalescing.
   (def- emit-stmt-uniform ((st CState) (s any)) -> (pair sym any)
     (let ((tag (ir/stmt-tag s)))
       (cond
-        ((eq tag 's-sync)
+        ((or (eq tag 's-sync) (eq tag 's-cp-async-commit) (eq tag 's-cp-async-wait))
          (cons 'ok (ensure-loop-closed st)))
+        ((eq tag 's-mma-m16n8k16)
+         (emit-mma-uniform st (nth 1 s) (nth 2 s) (nth 3 s) (nth 4 s)))
         ((eq tag 's-if)
          (if (nth 4 s)
            (let* ((st0 (ensure-loop-closed st))
@@ -1230,6 +1372,52 @@
   ;; Public entry point
   ;; ---------------------------------------------------------------------------
 
+  ;; Returns static inline C11 bf16/f16 conversion helpers prepended to emitted kernels.
+  (def- bf16-f16-c-helpers () -> str
+    (string-join
+      (list
+        "static inline uint32_t alien_f32_to_bf16_u32(float x) {"
+        "  uint32_t u = alien_f32_to_u32(x);"
+        "  if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) return 0x7FC0u;"
+        "  uint32_t r = u + 0x7FFFu + ((u >> 16u) & 1u);"
+        "  return (r >> 16u) & 0xFFFFu;"
+        "}"
+        "static inline float alien_bf16_u32_to_f32(uint32_t u) {"
+        "  return alien_u32_to_f32((u & 0xFFFFu) << 16u);"
+        "}"
+        "static inline uint32_t alien_f32_to_f16_u32(float x) {"
+        "  uint32_t u = alien_f32_to_u32(x);"
+        "  uint32_t sign = (u >> 16u) & 0x8000u;"
+        "  int32_t exp = (int32_t)((u >> 23u) & 0xFFu) - 127;"
+        "  uint32_t mant = u & 0x007FFFFFu;"
+        "  if (exp == 128) return (mant != 0u) ? 0x7E00u : (sign | 0x7C00u);"
+        "  if (exp > 15) return sign | 0x7C00u;"
+        "  if (exp >= -14) {"
+        "    uint32_t q = mant >> 13u; uint32_t rem = mant & 0x1FFFu;"
+        "    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) q += 1u;"
+        "    if (q == 0x400u) { exp += 1; q = 0u; if (exp > 15) return sign | 0x7C00u; }"
+        "    return sign | ((uint32_t)(exp + 15) << 10u) | q;"
+        "  }"
+        "  if (exp < -25) return sign;"
+        "  uint32_t sig = 0x00800000u | mant;"
+        "  uint32_t sh = (uint32_t)(-exp - 1);"
+        "  uint32_t q = sig >> sh; uint32_t half = 1u << (sh - 1u); uint32_t rem = sig & ((1u << sh) - 1u);"
+        "  if (rem > half || (rem == half && (q & 1u))) q += 1u;"
+        "  return sign | q;"
+        "}"
+        "static inline float alien_f16_u32_to_f32(uint32_t u) {"
+        "  uint32_t b = u & 0xFFFFu; uint32_t sign = (b >> 15u) << 31u;"
+        "  uint32_t e = (b >> 10u) & 31u; uint32_t m = b & 1023u;"
+        "  if (e == 31u) return alien_u32_to_f32(sign | 0x7F800000u | (m ? 0x00400000u : 0u));"
+        "  if (e == 0u) {"
+        "    if (m == 0u) return alien_u32_to_f32(sign);"
+        "    int32_t ev = -14; while ((m & 1024u) == 0u) { m <<= 1u; ev -= 1; }"
+        "    return alien_u32_to_f32(sign | ((uint32_t)(ev + 127) << 23u) | ((m & 1023u) << 13u));"
+        "  }"
+        "  return alien_u32_to_f32(sign | ((e + 112u) << 23u) | (m << 13u));"
+        "}")
+      "\n"))
+
   ;; Lowers a verified GirKernel to a C11 kernel body matching the Section 1 ABI.
   (def emit-c11 ((k ir/GirKernel)) -> (pair sym any)
     (if (not (ir/girkernel-p k))
@@ -1266,4 +1454,5 @@
                    rb
                    (let* ((st11 (ensure-loop-closed (cdr rb)))
                           (st12 (emit-line (pop-indent st11) "}")))
-                     (cons 'ok (cat (string-join (reverse (cstate-lines st12)) "\n") "\n")))))))))))))
+                     (cons 'ok (cat (bf16-f16-c-helpers) "\n"
+                                    (string-join (reverse (cstate-lines st12)) "\n") "\n")))))))))))))

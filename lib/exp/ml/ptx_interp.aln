@@ -548,6 +548,14 @@
        (cons 'ok (u64-to-f64 (eval-op ctx tid regs src 's64) t)))
       ((equal op "cvt.rn.f64.u64")
        (cons 'ok (u64-to-f64 (eval-op ctx tid regs src 'u64) nil)))
+      ((equal op "cvt.rn.bf16.f32")
+       (cons 'ok (bc/bf16-to-bits (num/f32-round (eval-op ctx tid regs src 'f32)))))
+      ((equal op "cvt.f32.bf16")
+       (cons 'ok (num/f32-round (bc/bits-to-bf16 (fxand (eval-op ctx tid regs src 'b16) 65535)))))
+      ((equal op "cvt.rn.f16.f32")
+       (cons 'ok (bc/f16-to-bits (num/f32-round (eval-op ctx tid regs src 'f32)))))
+      ((equal op "cvt.f32.f16")
+       (cons 'ok (num/f32-round (bc/bits-to-f16 (fxand (eval-op ctx tid regs src 'b16) 65535)))))
       (t (eval-cvt-to-int op ctx tid regs src))))
 
   ;; Executes PTX cvt.* instructions targeting integer types.
@@ -574,6 +582,10 @@
        (cons 'ok (num/u32-mask (num/u64-lo (eval-op ctx tid regs src 'u64)))))
       ((or (equal op "cvt.u32.s32") (equal op "cvt.u32.u32"))
        (cons 'ok (num/u32-mask (eval-op ctx tid regs src 's32))))
+      ((equal op "cvt.u32.u16")
+       (cons 'ok (fxand (eval-op ctx tid regs src 'u16) 65535)))
+      ((equal op "cvt.u16.u32")
+       (cons 'ok (fxand (eval-op ctx tid regs src 'u32) 65535)))
       ((or (equal op "cvt.s32.u32") (equal op "cvt.s32.s32"))
        (cons 'ok (num/u32-to-i32 (eval-op ctx tid regs src 'u32))))
       ((or (equal op "cvt.u64.s64") (equal op "cvt.s64.u64")
@@ -682,6 +694,8 @@
       ((equal s "u64") 'u64)
       ((equal s "b32") 'b32)
       ((equal s "b64") 'b64)
+      ((equal s "b16") 'b16)
+      ((equal s "u16") 'u16)
       ((equal s "pred") 'pred)
       (t 'invalid)))
 
@@ -994,6 +1008,11 @@
               (val (eval-op ctx tid regs (cadr args) 'u64))
               (regs1 (pvec-set regs (cadr dst) val)))
          (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
+      ((equal op "mov.b16")
+       (let* ((dst (car args))
+              (val (fxand (eval-op ctx tid regs (cadr args) 'b16) 65535))
+              (regs1 (pvec-set regs (cadr dst) val)))
+         (cons 'ok (list (make-lane (fx+ pc 1) nil nil nil regs1) smem gmem))))
       ((equal op "mov.b32")
        (let* ((dst (car args))
               (bits (op-to-b32 ctx tid regs (cadr args)))
@@ -1044,6 +1063,25 @@
          (if (eq (car res) 'err)
            res
            (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr res) gmem)))))
+      ((equal op "cp.async.ca.shared.global")
+       (if (not (fx= (length args) 3))
+         (cons 'err "PTX malformed cp.async.ca.shared.global operands")
+         (let* ((dst-mem (car args))
+                (src-mem (cadr args))
+                (nbytes (eval-op ctx tid regs (nth 2 args) 'u32)))
+           (if (not (fx= nbytes 4))
+             (cons 'err (cat "PTX cp.async unsupported byte count: " (str nbytes)))
+             (let* ((off (smem-addr-off regs (cadr dst-mem)))
+                    (addr (pvec-ref regs (cadr src-mem)))
+                    (ld-res (gmem-load gmem addr 'u32)))
+               (if (eq (car ld-res) 'err)
+                 ld-res
+                 (let ((st-res (smem-store smem off 'u32 (cdr ld-res))))
+                   (if (eq (car st-res) 'err)
+                     st-res
+                     (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) (cdr st-res) gmem))))))))))
+      ((or (equal op "cp.async.commit_group") (equal op "cp.async.wait_group"))
+       (cons 'ok (list (lane-with-pc lane (fx+ pc 1)) smem gmem)))
       ((str-starts-with op "atom.global.")
        (let* ((res (exec-atom-global op ctx tid regs args gmem)))
          (if (eq (car res) 'err)
@@ -1177,7 +1215,95 @@
              (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
         (apply-warp-shfl ctx (pvec-set lanes i l1) inst snap wstart (fx+ i 1) wend))))
 
-  ;; Checks and resolves any ready warp shuffles across all warps in the block.
+  ;; Decodes low 16 bits of u32 word w as bf16 rounded to f32.
+  (def- mma-bf16-lo ((w i64)) -> f64
+    (num/f32-round (bc/bits-to-bf16 (fxand w 65535))))
+
+  ;; Decodes high 16 bits of u32 word w as bf16 rounded to f32.
+  (def- mma-bf16-hi ((w i64)) -> f64
+    (num/f32-round (bc/bits-to-bf16 (fxand (fxshr w 16) 65535))))
+
+  ;; Assembles the 16x16 BF16 A matrix (decoded to f32) from warp lane fragments a-regs.
+  (def- ptx-mma-assemble-a ((ctx any) (lanes any) (a-regs (list any)) (wstart i64) (lane i64) (mat any)) -> any
+    (if (fx>= lane 32)
+      mat
+      (let* ((tid (fx+ wstart lane))
+             (regs (lane-regs (pvec-ref lanes tid)))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (v0 (op-to-b32 ctx tid regs (nth 0 a-regs)))
+             (v1 (op-to-b32 ctx tid regs (nth 1 a-regs)))
+             (v2 (op-to-b32 ctx tid regs (nth 2 a-regs)))
+             (v3 (op-to-b32 ctx tid regs (nth 3 a-regs)))
+             (r0 (fxshl g 4))
+             (r1 (fxshl (fx+ g 8) 4))
+             (m1 (pvec-set (pvec-set mat (fx+ r0 t2) (mma-bf16-lo v0)) (fx+ r0 (fx+ t2 1)) (mma-bf16-hi v0)))
+             (m2 (pvec-set (pvec-set m1 (fx+ r1 t2) (mma-bf16-lo v1)) (fx+ r1 (fx+ t2 1)) (mma-bf16-hi v1)))
+             (m3 (pvec-set (pvec-set m2 (fx+ r0 (fx+ t2 8)) (mma-bf16-lo v2)) (fx+ r0 (fx+ t2 9)) (mma-bf16-hi v2)))
+             (m4 (pvec-set (pvec-set m3 (fx+ r1 (fx+ t2 8)) (mma-bf16-lo v3)) (fx+ r1 (fx+ t2 9)) (mma-bf16-hi v3))))
+        (ptx-mma-assemble-a ctx lanes a-regs wstart (fx+ lane 1) m4))))
+
+  ;; Assembles the 16x8 BF16 B matrix (decoded to f32, [k*8+n]) from warp lane fragments b-regs.
+  (def- ptx-mma-assemble-b ((ctx any) (lanes any) (b-regs (list any)) (wstart i64) (lane i64) (mat any)) -> any
+    (if (fx>= lane 32)
+      mat
+      (let* ((tid (fx+ wstart lane))
+             (regs (lane-regs (pvec-ref lanes tid)))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (v0 (op-to-b32 ctx tid regs (nth 0 b-regs)))
+             (v1 (op-to-b32 ctx tid regs (nth 1 b-regs)))
+             (m1 (pvec-set (pvec-set mat (fx+ (fxshl t2 3) g) (mma-bf16-lo v0))
+                           (fx+ (fxshl (fx+ t2 1) 3) g) (mma-bf16-hi v0)))
+             (m2 (pvec-set (pvec-set m1 (fx+ (fxshl (fx+ t2 8) 3) g) (mma-bf16-lo v1))
+                           (fx+ (fxshl (fx+ t2 9) 3) g) (mma-bf16-hi v1))))
+        (ptx-mma-assemble-b ctx lanes b-regs wstart (fx+ lane 1) m2))))
+
+  ;; Computes acc + sum_{k=0..15} A[row, k] * B[k, col] using exact f32-fma in k=0..15 order.
+  (def- ptx-mma-dot16 ((mat-a any) (mat-b any) (row i64) (col i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k 16)
+      acc
+      (let ((av (pvec-ref mat-a (fx+ (fxshl row 4) k)))
+            (bv (pvec-ref mat-b (fx+ (fxshl k 3) col))))
+        (ptx-mma-dot16 mat-a mat-b row col (fx+ k 1) (bc/f32-fma av bv acc)))))
+
+  ;; Writes MMA m16n8k16 outputs d0..d3 into all 32 lanes of warp wstart and advances their PCs.
+  (def- ptx-mma-scatter ((ctx any) (lanes any) (mat-a any) (mat-b any)
+                         (c-regs (list any)) (d-regs (list any)) (wstart i64) (lane i64)) -> any
+    (if (fx>= lane 32)
+      lanes
+      (let* ((tid (fx+ wstart lane))
+             (l (pvec-ref lanes tid))
+             (regs (lane-regs l))
+             (g (fxshr lane 2))
+             (t2 (fxshl (fxand lane 3) 1))
+             (c0 (eval-op ctx tid regs (nth 0 c-regs) 'f32))
+             (c1 (eval-op ctx tid regs (nth 1 c-regs) 'f32))
+             (c2 (eval-op ctx tid regs (nth 2 c-regs) 'f32))
+             (c3 (eval-op ctx tid regs (nth 3 c-regs) 'f32))
+             (d0 (ptx-mma-dot16 mat-a mat-b g t2 0 c0))
+             (d1 (ptx-mma-dot16 mat-a mat-b g (fx+ t2 1) 0 c1))
+             (d2 (ptx-mma-dot16 mat-a mat-b (fx+ g 8) t2 0 c2))
+             (d3 (ptx-mma-dot16 mat-a mat-b (fx+ g 8) (fx+ t2 1) 0 c3))
+             (regs1 (pvec-set (pvec-set (pvec-set (pvec-set regs (cadr (nth 0 d-regs)) d0)
+                                                  (cadr (nth 1 d-regs)) d1)
+                                        (cadr (nth 2 d-regs)) d2)
+                              (cadr (nth 3 d-regs)) d3))
+             (l1 (make-lane (fx+ (lane-pc l) 1) nil nil nil regs1)))
+        (ptx-mma-scatter ctx (pvec-set lanes tid l1) mat-a mat-b c-regs d-regs wstart (fx+ lane 1)))))
+
+  ;; Applies a warp-synchronous mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 instruction.
+  (def- apply-warp-mma ((ctx any) (lanes any) (inst any) (wstart i64)) -> any
+    (let* ((args (pp/ptxinst-args inst))
+           (d-regs (cadr (nth 0 args)))
+           (a-regs (cadr (nth 1 args)))
+           (b-regs (cadr (nth 2 args)))
+           (c-regs (cadr (nth 3 args)))
+           (mat-a (ptx-mma-assemble-a ctx lanes a-regs wstart 0 (pvec-fill 256 0.0 (pvec-empty))))
+           (mat-b (ptx-mma-assemble-b ctx lanes b-regs wstart 0 (pvec-fill 128 0.0 (pvec-empty)))))
+      (ptx-mma-scatter ctx lanes mat-a mat-b c-regs d-regs wstart 0)))
+
+  ;; Checks and resolves any ready warp shuffles or warp MMA ops across all warps in the block.
   (def- resolve-warp-shfls ((ctx any) (insts any) (lanes any) (wstart i64) (bdim i64)) -> any
     (if (fx>= wstart bdim)
       lanes
@@ -1186,9 +1312,14 @@
              (lanes1 (if (and (lane-wait-shfl-p l0)
                               (warp-ready-shfl-p lanes wstart wend (lane-pc l0)))
                        (let* ((inst (vec-ref insts (lane-pc l0)))
-                              (src-op (cadr (pp/ptxinst-args inst)))
-                              (snap (snapshot-warp-bits ctx lanes src-op wstart wend (pvec-empty))))
-                         (apply-warp-shfl ctx lanes inst snap wstart wstart wend))
+                              (op (pp/ptxinst-op inst)))
+                         (if (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+                           (if (fx= (fx- wend wstart) 32)
+                             (apply-warp-mma ctx lanes inst wstart)
+                             lanes)
+                           (let* ((src-op (cadr (pp/ptxinst-args inst)))
+                                  (snap (snapshot-warp-bits ctx lanes src-op wstart wend (pvec-empty))))
+                             (apply-warp-shfl ctx lanes inst snap wstart wstart wend))))
                        lanes)))
         (resolve-warp-shfls ctx insts lanes1 (fx+ wstart 32) bdim))))
 
@@ -1223,7 +1354,8 @@
                                         (pvec-set lanes i (lane-with-wait-bar-p l t))
                                         (fx+ i 1) bdim smem gmem))
                       ((or (equal op "shfl.sync.down.b32")
-                           (equal op "shfl.sync.bfly.b32"))
+                           (equal op "shfl.sync.bfly.b32")
+                           (equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
                        (step-lanes-loop ctx insts ninsts
                                         (pvec-set lanes i (lane-with-wait-shfl-p l t))
                                         (fx+ i 1) bdim smem gmem))

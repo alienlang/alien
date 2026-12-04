@@ -235,6 +235,21 @@ CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
     return CUDA_SUCCESS;
 }
 
+CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us, size_t N) {
+    mock_log_call("cuMemsetD16_v2");
+    if (N == 0) {
+        return CUDA_SUCCESS;
+    }
+    if (dstDevice == 0) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    uint16_t *p = (uint16_t *)(uintptr_t)dstDevice;
+    for (size_t i = 0; i < N; ++i) {
+        p[i] = (uint16_t)us;
+    }
+    return CUDA_SUCCESS;
+}
+
 CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
     mock_log_call("cuMemsetD32_v2");
     if (N == 0) {

@@ -39,8 +39,36 @@
 #define RT_MAX_KERNELS 512
 #define RT_MAX_POOL 2048
 #define RT_MAX_ALIASES 32
+#define RT_POOL_MAX_THREADS 8
 #define RT_MAX_LINE_BYTES (4 * 1024 * 1024)
 #define RT_MAX_BLOB_READ_BYTES (256ULL * 1024ULL * 1024ULL)
+
+typedef void (*RtPoolTaskFn)(void *ctx, int tid, int nthreads);
+
+typedef struct RtPool RtPool;
+
+typedef struct {
+    RtPool *pool;
+    int tid;
+} RtPoolWorkerArg;
+
+struct RtPool {
+    bool initialized;
+    bool shutdown;
+    bool main_waiting;
+    int nthreads;
+    int nworkers;
+    int job_nthreads;
+    uint64_t job_gen;
+    _Atomic int workers_done;
+    RtPoolTaskFn fn;
+    void *ctx;
+    pthread_mutex_t mu;
+    pthread_cond_t cv_work;
+    pthread_cond_t cv_done;
+    pthread_t threads[RT_POOL_MAX_THREADS];
+    RtPoolWorkerArg wargs[RT_POOL_MAX_THREADS];
+};
 
 /* Dtype codes matching AlienArg */
 typedef enum {
@@ -58,7 +86,7 @@ typedef enum {
 
 typedef struct {
     int32_t kind;     /* 0=scalar, 1=slice_ro, 2=slice_mut */
-    int32_t dtype;    /* 0=f32, 1=f64, 2=i32, 3=u32, 4=i64, 5=u64, 6=bool */
+    int32_t dtype;    /* 0=f32, 1=f64, 2=i32, 3=u32, 4=i64, 5=u64, 6=bool, 7=f16, 8=bf16, 9=u8 */
     void *ptr;        /* for slices */
     int64_t len;      /* element count for slices */
     union {
@@ -68,6 +96,7 @@ typedef struct {
         uint32_t u32;
         int64_t i64;
         uint64_t u64;
+        uint16_t u16;
         uint8_t b;
     } val;
 } AlienArg;
@@ -126,7 +155,9 @@ typedef struct {
     CUresult (*cuDeviceGetAttribute)(int *, int, CUdevice);
     CUresult (*cuEventElapsedTime)(float *, CUevent, CUevent);
     CUresult (*cuMemsetD8Async)(CUdeviceptr, unsigned char, size_t, CUstream);
+    CUresult (*cuMemsetD16Async)(CUdeviceptr, unsigned short, size_t, CUstream);
     CUresult (*cuMemsetD32Async)(CUdeviceptr, unsigned int, size_t, CUstream);
+    CUresult (*cuMemsetD16_v2)(CUdeviceptr, unsigned short, size_t);
     CUresult (*cuMemcpyDtoD_v2)(CUdeviceptr, CUdeviceptr, size_t);
     CUresult (*cuMemcpyHtoDAsync_v2)(CUdeviceptr, const void *, size_t, CUstream);
     CUresult (*cuMemcpyDtoHAsync_v2)(void *, CUdeviceptr, size_t, CUstream);
@@ -145,6 +176,24 @@ typedef enum {
     CUBLAS_DEFAULT_MATH = 0,
     CUBLAS_PEDANTIC_MATH = 2
 } cublasMath_t;
+
+typedef enum {
+    CUDA_R_32F = 0,
+    CUDA_R_64F = 1,
+    CUDA_R_16F = 2,
+    CUDA_R_16BF = 14
+} cudaDataType_t;
+
+typedef enum {
+    CUBLAS_COMPUTE_32F = 68,
+    CUBLAS_COMPUTE_32F_PEDANTIC = 69,
+    CUBLAS_COMPUTE_64F = 70
+} cublasComputeType_t;
+
+typedef enum {
+    CUBLAS_GEMM_DEFAULT = -1,
+    CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
+} cublasGemmAlgo_t;
 
 #define CUBLAS_STATUS_SUCCESS 0
 
@@ -186,6 +235,23 @@ typedef struct {
                                                 const double *,
                                                 double *, int, long long int,
                                                 int);
+    cublasStatus_t (*cublasGemmEx)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                   int, int, int,
+                                   const void *,
+                                   const void *, cudaDataType_t, int,
+                                   const void *, cudaDataType_t, int,
+                                   const void *,
+                                   void *, cudaDataType_t, int,
+                                   cublasComputeType_t, cublasGemmAlgo_t);
+    cublasStatus_t (*cublasGemmStridedBatchedEx)(cublasHandle_t, cublasOperation_t, cublasOperation_t,
+                                                 int, int, int,
+                                                 const void *,
+                                                 const void *, cudaDataType_t, int, long long int,
+                                                 const void *, cudaDataType_t, int, long long int,
+                                                 const void *,
+                                                 void *, cudaDataType_t, int, long long int,
+                                                 int,
+                                                 cublasComputeType_t, cublasGemmAlgo_t);
 } CublasApi;
 
 typedef struct {
@@ -266,6 +332,7 @@ typedef struct {
     uint64_t cuda_syncs;
     uint64_t cublas_calls;
     double last_batch_ms;
+    RtPool pool;
     RtSlot slots[RT_MAX_SLOTS];
     RtBlob blobs[RT_MAX_BLOBS];
     RtKernel kernels[RT_MAX_KERNELS];
@@ -372,6 +439,205 @@ static inline bool rt_parse_hex_u64(const char *s, uint64_t *out) {
     return true;
 }
 
+/* Exact IEEE-754 binary16 (FP16) and bfloat16 (BF16) bit conversions */
+static inline float rt_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp = ((uint32_t)h >> 10) & 0x1fu;
+    uint32_t mant = (uint32_t)h & 0x03ffu;
+    uint32_t u;
+    if (exp == 0x1fu) {
+        if (mant == 0u) {
+            u = sign | 0x7f800000u;
+        } else {
+            u = sign | 0x7fc00000u | (mant << 13);
+        }
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t f32_exp = 113u; /* 127 - 14 */
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                f32_exp--;
+            }
+            mant &= 0x03ffu;
+            u = sign | (f32_exp << 23) | (mant << 13);
+        }
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline uint16_t rt_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
+    uint32_t exp32 = (u >> 23) & 0xffu;
+    uint32_t mant23 = u & 0x7fffffu;
+    if (exp32 == 0xffu) {
+        if (mant23 == 0u) {
+            return (uint16_t)(sign16 | 0x7c00u);
+        }
+        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant23 >> 13));
+    }
+    if (exp32 == 0u) {
+        return sign16;
+    }
+    int32_t e = (int32_t)exp32 - 127;
+    if (e > 15) {
+        return (uint16_t)(sign16 | 0x7c00u);
+    }
+    if (e < -25) {
+        return sign16;
+    }
+    uint32_t sig24 = 0x00800000u | mant23;
+    if (e >= -14) {
+        uint32_t q = sig24 >> 13;
+        uint32_t rem = sig24 & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
+            q++;
+        }
+        if (q == 2048u) {
+            e++;
+            if (e > 15) {
+                return (uint16_t)(sign16 | 0x7c00u);
+            }
+            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
+        }
+        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
+    } else {
+        uint32_t shift = (uint32_t)(-1 - e); /* 14..24 */
+        uint32_t q = sig24 >> shift;
+        uint32_t half = 1u << (shift - 1u);
+        uint32_t rem = sig24 & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            q++;
+        }
+        return (uint16_t)(sign16 | (uint16_t)q);
+    }
+}
+
+static inline uint16_t rt_f64_to_f16(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    uint16_t sign16 = (uint16_t)((u >> 48) & 0x8000u);
+    uint32_t exp64 = (uint32_t)((u >> 52) & 0x7ffu);
+    uint64_t mant52 = u & 0x000fffffffffffffull;
+    if (exp64 == 0x7ffu) {
+        if (mant52 == 0ull) {
+            return (uint16_t)(sign16 | 0x7c00u);
+        }
+        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant52 >> 42));
+    }
+    if (exp64 == 0u) {
+        return sign16;
+    }
+    int32_t e = (int32_t)exp64 - 1023;
+    if (e > 15) {
+        return (uint16_t)(sign16 | 0x7c00u);
+    }
+    if (e < -25) {
+        return sign16;
+    }
+    uint64_t sig53 = 0x0010000000000000ull | mant52;
+    if (e >= -14) {
+        uint64_t q = sig53 >> 42;
+        uint64_t half = 1ull << 41;
+        uint64_t rem = sig53 & ((1ull << 42) - 1ull);
+        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
+            q++;
+        }
+        if (q == 2048ull) {
+            e++;
+            if (e > 15) {
+                return (uint16_t)(sign16 | 0x7c00u);
+            }
+            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
+        }
+        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
+    } else {
+        uint32_t shift = (uint32_t)(28 - e); /* 43..53 */
+        uint64_t q = sig53 >> shift;
+        uint64_t half = 1ull << (shift - 1u);
+        uint64_t rem = sig53 & ((1ull << shift) - 1ull);
+        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
+            q++;
+        }
+        return (uint16_t)(sign16 | (uint16_t)q);
+    }
+}
+
+static inline float rt_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static inline uint16_t rt_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounding_bias = 0x7fffu + lsb;
+    return (uint16_t)((u + rounding_bias) >> 16);
+}
+
+static inline uint16_t rt_f64_to_bf16(double d) {
+    uint64_t u;
+    memcpy(&u, &d, sizeof(u));
+    uint16_t sign16 = (uint16_t)((u >> 48) & 0x8000u);
+    uint32_t exp64 = (uint32_t)((u >> 52) & 0x7ffu);
+    uint64_t mant52 = u & 0x000fffffffffffffull;
+    if (exp64 == 0x7ffu) {
+        if (mant52 == 0ull) {
+            return (uint16_t)(sign16 | 0x7f80u);
+        }
+        return (uint16_t)(sign16 | 0x7fc0u | (uint16_t)(mant52 >> 45));
+    }
+    if (exp64 == 0u) {
+        return sign16;
+    }
+    int32_t e = (int32_t)exp64 - 1023;
+    if (e > 127) {
+        return (uint16_t)(sign16 | 0x7f80u);
+    }
+    if (e < -134) {
+        return sign16;
+    }
+    uint64_t sig53 = 0x0010000000000000ull | mant52;
+    if (e >= -126) {
+        uint64_t q = sig53 >> 45;
+        uint64_t half = 1ull << 44;
+        uint64_t rem = sig53 & ((1ull << 45) - 1ull);
+        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
+            q++;
+        }
+        if (q == 256ull) {
+            e++;
+            if (e > 127) {
+                return (uint16_t)(sign16 | 0x7f80u);
+            }
+            return (uint16_t)(sign16 | ((uint16_t)(e + 127) << 7));
+        }
+        return (uint16_t)(sign16 | ((uint16_t)(e + 127) << 7) | (uint16_t)(q & 0x007fu));
+    } else {
+        uint32_t shift = (uint32_t)(-81 - e); /* 46..53 */
+        uint64_t q = sig53 >> shift;
+        uint64_t half = 1ull << (shift - 1u);
+        uint64_t rem = sig53 & ((1ull << shift) - 1ull);
+        if (rem > half || (rem == half && (q & 1ull) != 0ull)) {
+            q++;
+        }
+        return (uint16_t)(sign16 | (uint16_t)q);
+    }
+}
+
 static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *arg) {
     memset(&arg->val, 0, sizeof(arg->val));
     arg->kind = 0;
@@ -402,6 +668,19 @@ static inline bool rt_parse_scalar_val(RtDtype dt, const char *tok, AlienArg *ar
         double dv = strtod(tok, &end);
         if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
         arg->val.f64 = dv;
+        return true;
+    } else if (dt == DT_F16 || dt == DT_BF16) {
+        uint64_t bits = 0;
+        if (tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X') &&
+            strlen(tok) == 6 && rt_parse_hex_u64(tok, &bits)) {
+            arg->val.u16 = (uint16_t)bits;
+            return true;
+        }
+        char *end = NULL;
+        errno = 0;
+        double dv = strtod(tok, &end);
+        if (!end || *end != '\0' || (errno == ERANGE && (dv == 0.0 || isinf(dv))) || (errno != 0 && errno != ERANGE)) return false;
+        arg->val.u16 = (dt == DT_F16) ? rt_f64_to_f16(dv) : rt_f64_to_bf16(dv);
         return true;
     } else if (dt == DT_I32) {
         int64_t iv = 0;
@@ -525,6 +804,174 @@ static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h
 static void rt_free_slot_idx(RtState *st, int slot);
 static bool rt_read_file_all(int dirfd, const char *name, uint8_t **out_buf, size_t *out_len);
 static bool rt_write_file_all(int fd, const void *buf, size_t len);
+static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx);
+static void rt_pool_destroy(RtPool *p);
+
+static int rt_pool_default_threads(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    int nt = (n > 0) ? (int)n : 1;
+    const char *env = getenv("ALIEN_ML_THREADS");
+    if (env && env[0] != '\0') {
+        long v = strtol(env, NULL, 10);
+        if (v > 0) nt = (int)v;
+    }
+    if (nt < 1) nt = 1;
+    if (nt > RT_POOL_MAX_THREADS) nt = RT_POOL_MAX_THREADS;
+    return nt;
+}
+
+static void *rt_pool_worker_main(void *arg) {
+    RtPoolWorkerArg *wa = (RtPoolWorkerArg *)arg;
+    RtPool *p = wa->pool;
+    int tid = wa->tid;
+    uint64_t my_gen = 0;
+
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->shutdown && p->job_gen == my_gen) {
+            pthread_cond_wait(&p->cv_work, &p->mu);
+        }
+        if (p->shutdown) {
+            pthread_mutex_unlock(&p->mu);
+            break;
+        }
+        my_gen = p->job_gen;
+        RtPoolTaskFn fn = p->fn;
+        void *ctx = p->ctx;
+        int job_nt = p->job_nthreads;
+        pthread_mutex_unlock(&p->mu);
+
+        if (tid < job_nt && fn) {
+            fn(ctx, tid, job_nt);
+        }
+
+        if (atomic_fetch_add_explicit(&p->workers_done, 1, memory_order_acq_rel) + 1 == p->nworkers) {
+            pthread_mutex_lock(&p->mu);
+            if (p->main_waiting) {
+                pthread_cond_signal(&p->cv_done);
+            }
+            pthread_mutex_unlock(&p->mu);
+        }
+    }
+    return NULL;
+}
+
+static void rt_pool_init(RtPool *p) {
+    if (p->initialized) return;
+    p->initialized = true;
+    p->shutdown = false;
+    p->main_waiting = false;
+    p->job_gen = 0;
+    p->job_nthreads = 1;
+    p->fn = NULL;
+    p->ctx = NULL;
+    atomic_store_explicit(&p->workers_done, 0, memory_order_relaxed);
+
+    int nt = rt_pool_default_threads();
+    if (nt <= 1) {
+        p->nthreads = 1;
+        p->nworkers = 0;
+        return;
+    }
+
+    if (pthread_mutex_init(&p->mu, NULL) != 0) {
+        p->nthreads = 1;
+        p->nworkers = 0;
+        return;
+    }
+    if (pthread_cond_init(&p->cv_work, NULL) != 0) {
+        pthread_mutex_destroy(&p->mu);
+        p->nthreads = 1;
+        p->nworkers = 0;
+        return;
+    }
+    if (pthread_cond_init(&p->cv_done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+        p->nthreads = 1;
+        p->nworkers = 0;
+        return;
+    }
+
+    int created = 0;
+    for (int t = 1; t < nt; ++t) {
+        p->wargs[t].pool = p;
+        p->wargs[t].tid = t;
+        if (pthread_create(&p->threads[t], NULL, rt_pool_worker_main, &p->wargs[t]) != 0) {
+            break;
+        }
+        created++;
+    }
+    p->nworkers = created;
+    p->nthreads = created + 1;
+    if (created == 0) {
+        pthread_cond_destroy(&p->cv_done);
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+    }
+}
+
+static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) {
+    if (!fn) return;
+    if (!p || max_threads <= 1) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    if (!p->initialized) {
+        rt_pool_init(p);
+    }
+    if (p->nworkers <= 0) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    int nt = max_threads < p->nthreads ? max_threads : p->nthreads;
+    if (nt <= 1) {
+        fn(ctx, 0, 1);
+        return;
+    }
+
+    pthread_mutex_lock(&p->mu);
+    p->fn = fn;
+    p->ctx = ctx;
+    p->job_nthreads = nt;
+    p->main_waiting = false;
+    atomic_store_explicit(&p->workers_done, 0, memory_order_release);
+    p->job_gen++;
+    pthread_cond_broadcast(&p->cv_work);
+    pthread_mutex_unlock(&p->mu);
+
+    fn(ctx, 0, nt);
+
+    if (atomic_load_explicit(&p->workers_done, memory_order_acquire) < p->nworkers) {
+        pthread_mutex_lock(&p->mu);
+        p->main_waiting = true;
+        while (atomic_load_explicit(&p->workers_done, memory_order_acquire) < p->nworkers) {
+            pthread_cond_wait(&p->cv_done, &p->mu);
+        }
+        p->main_waiting = false;
+        pthread_mutex_unlock(&p->mu);
+    }
+}
+
+static void rt_pool_destroy(RtPool *p) {
+    if (!p || !p->initialized) return;
+    if (p->nworkers > 0) {
+        pthread_mutex_lock(&p->mu);
+        p->shutdown = true;
+        pthread_cond_broadcast(&p->cv_work);
+        pthread_mutex_unlock(&p->mu);
+        for (int t = 1; t <= p->nworkers; ++t) {
+            pthread_join(p->threads[t], NULL);
+        }
+        pthread_cond_destroy(&p->cv_done);
+        pthread_cond_destroy(&p->cv_work);
+        pthread_mutex_destroy(&p->mu);
+    }
+    p->initialized = false;
+    p->shutdown = false;
+    p->nworkers = 0;
+    p->nthreads = 0;
+}
 
 /* Fixed C11 prologue prepended before every compiled Alien-S-GPU CPU kernel */
 static const char ALIEN_KERNEL_PROLOGUE[] =
@@ -547,6 +994,7 @@ static const char ALIEN_KERNEL_PROLOGUE[] =
 "        uint32_t u32;\n"
 "        int64_t i64;\n"
 "        uint64_t u64;\n"
+"        uint16_t u16;\n"
 "        uint8_t b;\n"
 "    } val;\n"
 "} AlienArg;\n"

@@ -1,0 +1,483 @@
+;;; tests/ml/m7_track3_test.aln -- M7 Track 3 verification suite:
+;;;   1. defkernel staged macro (3 unquoted GPU kernels: gpu_verify, simt_sim == ptx_interp, ptxas sm_80/sm_90 0 spills)
+;;;   2. air_ptx Typed Alien-S / AIR-L -> GirKernel -> PTX 7.x (saxpy, relu-inplace, dot-partial, affine-transform)
+;;;   3. pytree_uniq nested PyTree flatten/unflatten, valid linear donation on alien-ml-rt (0 leaked handles),
+;;;      and 3 negative rejections (ERR_DOUBLE_DONATE, ERR_ALIAS_LIVE_INPUT, ERR_USE_AFTER_DONATE).
+
+(import exp.str :as strx)
+(import exp.sh :as sh)
+(import exp.ml.gpu_ir :as ir)
+(import exp.ml.gpu_verify :as gv)
+(import exp.ml.simt_sim :as sim)
+(import exp.ml.ptx_emit :as pe)
+(import exp.ml.ptx_interp :as pi)
+(import exp.ml.defkernel :as dk)
+(import exp.ml.air_ptx :as ap)
+(import exp.ml.tensor :as ten)
+(import exp.ml.ops :as ops)
+(import exp.ml.runtime :as rt)
+(import exp.ml.exec_rt :as ex)
+(import exp.ml.pytree_uniq :as pu)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and test harness helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) pair or aborts with a descriptive test failure.
+(def assert-ok (label r)
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "ASSERTION FAILED [" label "]: expected (ok . v), got " (format-sexp r)))))
+
+;; Asserts that r is (err (expected-code . msg)) and returns msg.
+(def assert-err-code (label expected-code r)
+  (if (and (pairp r)
+           (eq (car r) 'err)
+           (pairp (cdr r))
+           (eq (car (cdr r)) expected-code))
+    (cdr (cdr r))
+    (error (cat "ASSERTION FAILED [" label "]: expected (err (" (str expected-code)
+                " . msg)), got " (format-sexp r)))))
+
+;; Asserts exact value equality between expected and actual.
+(def assert-eq (label expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED [" label "]: expected " (format-sexp expected)
+                ", got " (format-sexp actual)))))
+
+;; Asserts condition is non-nil.
+(def assert-true (label cond-v)
+  (if cond-v
+    t
+    (error (cat "ASSERTION FAILED [" label "]: expected true"))))
+
+;; Asserts two f64/f32 numeric lists match element-wise within tol.
+(def assert-allclose-loop (label xs ys idx tol)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED [" label "]: list length mismatch at index " (str idx))))
+    (t
+     (let* ((a (f64 (car xs)))
+            (b (f64 (car ys)))
+            (raw-diff (f64- a b))
+            (diff (if (f64< raw-diff 0.0) (f64- 0.0 raw-diff) raw-diff)))
+       (if (or (not (f64= a a)) (not (f64= b b)) (f64> diff tol))
+         (error (cat "ASSERTION FAILED [" label "] at idx " (str idx)
+                     ": expected " (str a) ", got " (str b) " (diff=" (str diff) ")"))
+         (assert-allclose-loop label (cdr xs) (cdr ys) (fx+ idx 1) tol))))))
+
+;; Asserts two numeric lists match within tolerance tol.
+(def assert-allclose (label expected actual tol)
+  (assert-allclose-loop label expected actual 0 tol))
+
+;; Returns t iff path is an existing executable file.
+(def exe-path-p (p) (!fs-ro)
+  (and (stringp p) (sh/file-p p) (sh/exec-p p)))
+
+;; Locates NVIDIA ptxas via PATH or standard CUDA install directories.
+(def find-ptxas () (!fs-ro !exec)
+  (let ((w (sh/which "ptxas"))
+        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
+        (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+        (u0 "/usr/local/cuda/bin/ptxas"))
+    (cond
+      ((exe-path-p w) w)
+      ((exe-path-p c13) c13)
+      ((exe-path-p c12) c12)
+      ((exe-path-p u0) u0)
+      (t nil))))
+
+;; Compiles PTX text with real ptxas --verbose for arch, asserting rc == 0 and 0 register spills.
+(def run-ptxas-one! (ptxas-bin tmpdir ident arch ptx-str) (!fs !exec)
+  (let* ((base (cat ident "_" arch))
+         (ptx-path (sh/path-join tmpdir (cat base ".ptx")))
+         (cubin-path (sh/path-join tmpdir (cat base ".cubin")))
+         (_wr (bytes-write-file ptx-str ptx-path 420))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" arch) "--verbose" ptx-path "-o" cubin-path) ""))
+         (rc (at res 0))
+         (combined (cat (at res 1) "\n" (at res 2))))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "ptxas FAILED for " base " (rc=" (str rc) "):\n" combined)))
+      ((not (strx/contains combined "0 bytes spill stores, 0 bytes spill loads"))
+       (error (cat "ptxas SPILL DETECTED for " base ":\n" combined)))
+      (t t))))
+
+;; Verifies a GirKernel through gpu_verify, ptx_emit (sm_80/sm_90), ptx-parse, and ptxas 0-spill.
+(def verify-kernel-ptx-0spill! (ptxas-bin tmpdir label k) (!io !fs !fs-ro !exec)
+  (let* ((_vk (assert-ok (cat label " gv/verify-kernel") (gv/verify-kernel k)))
+         (p80 (assert-ok (cat label " emit-ptx sm_80") (pe/emit-ptx k 'sm_80)))
+         (p90 (assert-ok (cat label " emit-ptx sm_90") (pe/emit-ptx k 'sm_90)))
+         (_pp80 (assert-ok (cat label " ptx-parse sm_80") (pi/ptx-parse p80)))
+         (_pp90 (assert-ok (cat label " ptx-parse sm_90") (pi/ptx-parse p90)))
+         (ident (pe/ptx-ident label)))
+    (if (exe-path-p ptxas-bin)
+      (let* ((_c80 (run-ptxas-one! ptxas-bin tmpdir ident "sm_80" p80))
+             (_c90 (run-ptxas-one! ptxas-bin tmpdir ident "sm_90" p90)))
+        t)
+      (print (cat "  [SKIP] ptxas not found for " label)))
+    p80))
+
+;; Runs simt_sim and ptx_interp on kernel k, checks err-flag == 0 and bit-close parity, and returns output list.
+(def verify-sim-eq-ptx (label k ptx-80 grid-dims args out-name)
+  (let* ((sim-res (assert-ok (cat label " simt_sim") (sim/sim-launch k grid-dims args 200000)))
+         (ptx-res (assert-ok (cat label " ptx_interp") (pi/ptx-launch-for-kernel ptx-80 k grid-dims args 200000)))
+         (sim-out (sim/buf-f32-to-list (get (cadr sim-res) out-name)))
+         (ptx-out (sim/buf-f32-to-list (get (cadr ptx-res) out-name))))
+    (assert-eq (cat label " sim err-flag") 0 (car sim-res))
+    (assert-eq (cat label " ptx err-flag") 0 (car ptx-res))
+    (assert-allclose (cat label " ptx_interp==simt_sim") sim-out ptx-out 1e-5)
+    sim-out))
+
+;; Queries active_handles from daemon INFO and returns it as i64.
+(def get-active-handles! (sess) (!io !net !try)
+  (let* ((info (assert-ok "rt-info" (rt/rt-info sess)))
+         (s (get info "active_handles")))
+    (int s)))
+
+;; Frees a list of rt-handle Tensors on sess.
+(def free-rt-tensors! (sess ts) (!io !net !try)
+  (if (null ts)
+    t
+    (let ((_fr (assert-ok "rt-free" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))))
+      (free-rt-tensors! sess (cdr ts)))))
+
+;; ---------------------------------------------------------------------------
+;; Track 1: defkernel staged macro (3 unquoted GPU kernels)
+;; ---------------------------------------------------------------------------
+
+;; Unquoted GPU kernel 1 (defkernel): out[i] = fma(alpha, x[i], y[i]).
+(dk/defkernel k-dk-scale-add
+  ((x (slice f32 global))
+   (y (slice f32 global))
+   (out (slice f32 global mut))
+   (alpha f32)
+   (n i64))
+  (:block (32 1 1))
+  (let ((i i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x)))))
+    (if (< i n)
+      (put! out i (fma alpha (at x i) (at y i))))))
+
+;; Unquoted GPU kernel 2 (defkernel-checked): out[i] = max(x[i] + bias[i], 0.0) with checked mode enforced.
+(dk/defkernel-checked k-dk-relu-bias
+  ((x (slice f32 global))
+   (bias (slice f32 global))
+   (out (slice f32 global mut))
+   (n i64))
+  (:block (32 1 1))
+  (let ((i i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x)))))
+    (if (< i n)
+      (let ((v f32 (+ (at x i) (at bias i))))
+        (put! out i (if (< v 0.0) 0.0 v))))))
+
+;; Unquoted GPU kernel 3 (defkernel-ptx): shared-memory block dot product reduction into out[bid-x].
+(dk/defkernel-ptx k-dk-block-dot sm_80
+  ((a (slice f32 global))
+   (b (slice f32 global))
+   (out (slice f32 global mut))
+   (n i64))
+  (:block (32 1 1)
+   :smem ((sdata f32 32)))
+  (let* ((tid i32 (tid-x))
+         (gid i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 tid)))
+         (prod f32 (if (< gid n) (* (at a gid) (at b gid)) 0.0)))
+    (shared-put! sdata tid prod)
+    (sync-threads)
+    (let ((stride i32 16))
+      (while (> stride 0)
+        (if (< tid stride)
+          (shared-put! sdata tid (+ (shared-at sdata tid) (shared-at sdata (+ tid stride)))))
+        (sync-threads)
+        (set! stride (/ stride 2))))
+    (if (= tid 0)
+      (put! out (cast i64 (bid-x)) (shared-at sdata 0)))))
+
+;; Runs Gate 1: verifies all 3 unquoted defkernel macros via gpu_verify, simt_sim == ptx_interp, and ptxas 0-spill.
+(def test-track1-defkernel! (ptxas-bin tmpdir) (!io !fs !fs-ro !exec)
+  (print "[Track 1] Testing defkernel staged macro (3 unquoted kernels, gpu_verify + sim==ptx + ptxas 0-spill)...")
+  ;; 1a. k-dk-scale-add
+  (let* ((k1 (k-dk-scale-add))
+         (p1 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "dk_scale_add" k1))
+         (xs '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+         (ys '(10.0 20.0 30.0 40.0 50.0 60.0 70.0 80.0))
+         (zeros '(0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+         (args1 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list ys))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list zeros))
+                      (sim/sim-arg-scalar 'f32 2.5)
+                      (sim/sim-arg-scalar 'i64 8)))
+         (out1 (verify-sim-eq-ptx "dk_scale_add" k1 p1 '(1 1 1) args1 "out"))
+         (exp1 '(12.5 25.0 37.5 50.0 62.5 75.0 87.5 100.0)))
+    (assert-allclose "dk_scale_add values" exp1 out1 1e-5))
+
+  ;; 1b. k-dk-relu-bias (also verify checked-mode was injected)
+  (let* ((k2 (k-dk-relu-bias))
+         (_chk (assert-true "defkernel-checked injects :checked t" (ir/girkernel-checked k2)))
+         (p2 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "dk_relu_bias" k2))
+         (xs '(-3.0 -1.0 0.5 2.0 -0.25 4.0))
+         (bs '(1.0 2.0 -1.0 0.5 0.25 -5.0))
+         (zeros '(0.0 0.0 0.0 0.0 0.0 0.0))
+         (args2 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list xs))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list bs))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list zeros))
+                      (sim/sim-arg-scalar 'i64 6)))
+         (out2 (verify-sim-eq-ptx "dk_relu_bias" k2 p2 '(1 1 1) args2 "out"))
+         (exp2 '(0.0 1.0 0.0 2.5 0.0 0.0)))
+    (assert-allclose "dk_relu_bias values" exp2 out2 1e-5))
+
+  ;; 1c. k-dk-block-dot (defkernel-ptx returns (cons GirKernel ptx-str))
+  (let* ((kp3 (k-dk-block-dot))
+         (k3 (car kp3))
+         (p3-direct (cdr kp3))
+         (_pp3 (assert-ok "dk_block_dot direct ptx-parse" (pi/ptx-parse p3-direct)))
+         (p3 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "dk_block_dot" k3))
+         (a '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+         (b '(2.0 1.0 2.0 1.0 2.0 1.0 2.0 1.0))
+         (args3 (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list a))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list b))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))
+                      (sim/sim-arg-scalar 'i64 8)))
+         (out3 (verify-sim-eq-ptx "dk_block_dot" k3 p3 '(1 1 1) args3 "out")))
+    ;; 1*2 + 2*1 + 3*2 + 4*1 + 5*2 + 6*1 + 7*2 + 8*1 = 2+2+6+4+10+6+14+8 = 52.0
+    (assert-allclose "dk_block_dot value" '(52.0) out3 1e-5))
+  (print "  [PASS] 3 defkernel kernels verified (gpu_verify, simt_sim == ptx_interp, ptxas sm_80/sm_90 0 spills)"))
+
+;; ---------------------------------------------------------------------------
+;; Track 2: air_ptx Typed Alien-S / AIR-L -> GirKernel -> PTX 7.x
+;; ---------------------------------------------------------------------------
+
+;; Runs Gate 2: verifies saxpy, relu-inplace, dot-partial, and affine-transform via air_ptx, ptxas 0-spill, and sim==ptx.
+(def test-track2-air-ptx! (ptxas-bin tmpdir) (!io !fs !fs-ro !exec)
+  (print "[Track 2] Testing air_ptx (saxpy, relu-inplace, dot-partial, affine-transform)...")
+
+  ;; 2a. saxpy: y[i] = fma(a, x[i], y[i])
+  (let* ((form-saxpy '(routine saxpy ((n i64) (a f32) (x (slice f32)) (y (slice f32 mut)))
+                        (par-for (i 0 n)
+                          (put! y i (fma a (at x i) (at y i))))))
+         (r80 (assert-ok "air_ptx saxpy sm_80" (ap/air-routine->ptx form-saxpy 32 'sm_80)))
+         (k (car r80))
+         (p80 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "air_saxpy" k))
+         (args (list (sim/sim-arg-scalar 'i64 6)
+                     (sim/sim-arg-scalar 'f32 3.0)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0 5.0 6.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.5 1.0 1.5 2.0 2.5 3.0)))))
+         (out (verify-sim-eq-ptx "air_saxpy" k p80 '(1 1 1) args "y"))
+         (exp '(3.5 7.0 10.5 14.0 17.5 21.0)))
+    (assert-allclose "air_saxpy values" exp out 1e-5))
+
+  ;; 2b. relu-inplace: x[i] = max(x[i], 0.0)
+  (let* ((form-relu '(routine relu_inplace ((n i64) (x (slice f32 mut)))
+                       (par-for (i 0 n)
+                         (let ((v f32 (at x i)))
+                           (if (< v 0.0)
+                             (put! x i 0.0))))))
+         (r80 (assert-ok "air_ptx relu_inplace sm_80" (ap/air-routine->ptx form-relu 32 'sm_80)))
+         (k (car r80))
+         (p80 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "air_relu_inplace" k))
+         (args (list (sim/sim-arg-scalar 'i64 8)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(-4.0 0.0 2.5 -0.1 7.0 -9.0 1.25 -0.0)))))
+         (out (verify-sim-eq-ptx "air_relu_inplace" k p80 '(1 1 1) args "x"))
+         (exp '(0.0 0.0 2.5 0.0 7.0 0.0 1.25 0.0)))
+    (assert-allclose "air_relu_inplace values" exp out 1e-5))
+
+  ;; 2c. dot-partial: sequential reduction lowered to lane-0 single-thread GPU kernel
+  (let* ((form-dot '(routine dot_partial ((n i64) (x (slice f32)) (y (slice f32)) (out (slice f32 mut)))
+                      (let ((acc f32 0.0)
+                            (i i64 0))
+                        (while (< i n)
+                          (set! acc (fma (at x i) (at y i) acc))
+                          (set! i (+ i 1)))
+                        (put! out 0 acc))))
+         (r80 (assert-ok "air_ptx dot_partial sm_80" (ap/air-routine->ptx form-dot 32 'sm_80)))
+         (k (car r80))
+         (p80 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "air_dot_partial" k))
+         (args (list (sim/sim-arg-scalar 'i64 5)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0 5.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(2.0 3.0 4.0 5.0 6.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))))
+         (out (verify-sim-eq-ptx "air_dot_partial" k p80 '(1 1 1) args "out")))
+    ;; 1*2 + 2*3 + 3*4 + 4*5 + 5*6 = 2+6+12+20+30 = 70.0
+    (assert-allclose "air_dot_partial value" '(70.0) out 1e-5))
+
+  ;; 2d. affine-transform: out[i] = fma(w, x[i], b)
+  (let* ((form-aff '(routine affine_transform ((n i64) (w f32) (b f32) (x (slice f32)) (out (slice f32 mut)))
+                      (par-for (i 0 n)
+                        (let ((v f32 (fma w (at x i) b)))
+                          (put! out i v)))))
+         (r80 (assert-ok "air_ptx affine_transform sm_80" (ap/air-routine->ptx form-aff 32 'sm_80)))
+         (k (car r80))
+         (p80 (verify-kernel-ptx-0spill! ptxas-bin tmpdir "air_affine_transform" k))
+         (args (list (sim/sim-arg-scalar 'i64 6)
+                     (sim/sim-arg-scalar 'f32 -2.0)
+                     (sim/sim-arg-scalar 'f32 5.0)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0 1.0 2.0 3.0 -1.0 0.5)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0 0.0 0.0 0.0 0.0 0.0)))))
+         (out (verify-sim-eq-ptx "air_affine_transform" k p80 '(1 1 1) args "out"))
+         (exp '(5.0 3.0 1.0 -1.0 7.0 4.0)))
+    (assert-allclose "air_affine_transform values" exp out 1e-5))
+  (print "  [PASS] 4 air_ptx routines verified (saxpy, relu-inplace, dot-partial, affine-transform; ptxas 0 spills + sim==ptx)"))
+
+;; ---------------------------------------------------------------------------
+;; Track 3: pytree_uniq nested PyTree + linear !T donation + 3 rejections
+;; ---------------------------------------------------------------------------
+
+;; Runs Gate 3: nested PyTree flatten/unflatten, alien-ml-rt zero-leak donation, and 3 negative rejections.
+(def test-track3-pytree-uniq! (tmpdir) (!io !fs !fs-ro !net !exec !try)
+  (print "[Track 3] Testing pytree_uniq (flatten/unflatten, alien-ml-rt 0-leak donation, 3 negative rejections)...")
+
+  ;; 3a. Nested PyTree flatten / unflatten round-trip (map, list, vec, pair, nil, static const, Tensor leaves)
+  (let* ((t1 (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (t2 (ten/tensor-from-f32-list '(3) '(3.0 4.0 5.0)))
+         (t3 (ten/tensor-from-f32-list '(1) '(6.0)))
+         (t4 (ten/tensor-from-f32-list '(2) '(7.0 8.0)))
+         (nested (map "encoder" (map "w" t1 "meta" "gelu" "empty" nil)
+                      'head (list (vec t2 t3) (cons t4 42))))
+         (flat (pu/pytree-flatten nested))
+         (leaves (car flat))
+         (tdef (cdr flat))
+         (_cnt (assert-eq "nested leaf count" 4 (length leaves)))
+         (rebuilt (pu/pytree-unflatten! tdef leaves))
+         (flat2 (pu/pytree-flatten rebuilt)))
+    (assert-true "treedef round-trip equal" (pu/pytree-treedef-eq-p tdef (cdr flat2)))
+    (assert-allclose "rebuilt encoder.w" '(1.0 2.0) (ten/tensor-to-list (get (get rebuilt "encoder") "w")) 1e-6)
+    (assert-eq "rebuilt encoder.meta" "gelu" (get (get rebuilt "encoder") "meta"))
+    (assert-eq "rebuilt encoder.empty" nil (get (get rebuilt "encoder") "empty"))
+    (assert-allclose "rebuilt head[0][0]" '(3.0 4.0 5.0) (ten/tensor-to-list (at (nth 0 (get rebuilt 'head)) 0)) 1e-6)
+    (assert-allclose "rebuilt head[0][1]" '(6.0) (ten/tensor-to-list (at (nth 0 (get rebuilt 'head)) 1)) 1e-6)
+    (assert-allclose "rebuilt head[1].car" '(7.0 8.0) (ten/tensor-to-list (car (nth 1 (get rebuilt 'head)))) 1e-6)
+    (assert-eq "rebuilt head[1].cdr" 42 (cdr (nth 1 (get rebuilt 'head)))))
+
+  ;; 3b. Valid linear donation plan on real alien-ml-rt daemon (0 leaked handles!)
+  (let* ((rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu")))
+         (run-res
+          (xa-try
+           (lambda ()
+             (let* ((w0 (assert-ok "upload w0" (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(1.0 2.0 3.0 4.0)))))
+                    (b0 (assert-ok "upload b0" (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(0.5 0.5 0.5 0.5)))))
+                    (w1 (assert-ok "upload w1" (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(2.0 4.0 6.0 8.0)))))
+                    (b1 (assert-ok "upload b1" (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(1.0 1.0 1.0 1.0)))))
+                    (x0 (assert-ok "upload x0" (ex/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4) '(10.0 20.0 30.0 40.0)))))
+                    (params (map "layer0" (map "w" w0 "b" b0) "layer1" (list w1 b1)))
+                    (inputs (map "x" x0)))
+               ;; 3c. Negative rejection 1: ERR_DOUBLE_DONATE (same rt-handle at 2 paths in nested PyTree)
+               (let ((bad-dup (map "a" w0 "b" (list w1 w0))))
+                 (assert-err-code "dynamic ERR_DOUBLE_DONATE" 'ERR_DOUBLE_DONATE
+                                  (pu/plan-pytree-donation bad-dup inputs)))
+               (assert-err-code "static ERR_DOUBLE_DONATE" 'ERR_DOUBLE_DONATE
+                                (pu/analyze-donation-ast '(params params) '(inputs) '((step params inputs)) nil))
+
+               ;; 3d. Negative rejection 2: ERR_ALIAS_LIVE_INPUT (donated handle aliases live input handle)
+               (let ((bad-live (map "x" x0 "aliased_w" w0)))
+                 (assert-err-code "dynamic ERR_ALIAS_LIVE_INPUT" 'ERR_ALIAS_LIVE_INPUT
+                                  (pu/plan-pytree-donation params bad-live)))
+               (assert-err-code "static ERR_ALIAS_LIVE_INPUT" 'ERR_ALIAS_LIVE_INPUT
+                                (pu/analyze-donation-ast '(params) '(inputs params) '((step params inputs)) nil))
+
+               ;; 3e. Valid staged with-donated-pytree execution on alien-ml-rt (donating all 4 param handles)
+               (let* ((step-out
+                       (pu/with-donated-pytree (plan d-leaves d-tdef :donate (params) :live (inputs))
+                         (let* ((_n4 (assert-eq "donated leaf count" 4 (length d-leaves)))
+                                (nw0 (ops/t-add (get (get params "layer0") "w") x0))
+                                (nb0 (ops/t-add (get (get params "layer0") "b") (ten/tensor-full '(4) 'f32 1.0)))
+                                (nw1 (ops/t-mul (nth 0 (get params "layer1")) (ten/tensor-full '(4) 'f32 0.5)))
+                                (nb1 (ops/t-add (nth 1 (get params "layer1")) (ten/tensor-full '(4) 'f32 2.0)))
+                                (out-order (car (pu/pytree-flatten (map "layer0" (map "w" nw0 "b" nb0)
+                                                                        "layer1" (list nw1 nb1)))))
+                                (new-leaves (assert-ok "ml-run! with donated PyTree"
+                                                       (ex/ml-run! sess out-order d-leaves)))
+                                (new-params (pu/pytree-unflatten! d-tdef new-leaves))
+                                (consumed-plan (pu/plan-consume-donated plan)))
+                           (cons new-params consumed-plan))))
+                      (new-params (car step-out))
+                      (consumed-plan (cdr step-out)))
+                 ;; Verify updated nested PyTree values and intact live input x0
+                 (assert-allclose "donated new layer0.w" '(11.0 22.0 33.0 44.0)
+                                  (assert-ok "dl nw0" (ex/ml-to-host-list! sess (get (get new-params "layer0") "w"))) 1e-5)
+                 (assert-allclose "donated new layer0.b" '(1.5 1.5 1.5 1.5)
+                                  (assert-ok "dl nb0" (ex/ml-to-host-list! sess (get (get new-params "layer0") "b"))) 1e-5)
+                 (assert-allclose "donated new layer1[0]" '(1.0 2.0 3.0 4.0)
+                                  (assert-ok "dl nw1" (ex/ml-to-host-list! sess (nth 0 (get new-params "layer1")))) 1e-5)
+                 (assert-allclose "donated new layer1[1]" '(3.0 3.0 3.0 3.0)
+                                  (assert-ok "dl nb1" (ex/ml-to-host-list! sess (nth 1 (get new-params "layer1")))) 1e-5)
+                 (assert-allclose "live input x0 intact" '(10.0 20.0 30.0 40.0)
+                                  (assert-ok "dl x0" (ex/ml-to-host-list! sess x0)) 1e-5)
+
+                 ;; 3f. Negative rejection 3: ERR_USE_AFTER_DONATE (dynamic + static + shadowing check)
+                 (assert-err-code "dynamic ERR_USE_AFTER_DONATE leaf" 'ERR_USE_AFTER_DONATE
+                                  (pu/plan-check-use consumed-plan w0))
+                 (assert-err-code "dynamic ERR_USE_AFTER_DONATE tree" 'ERR_USE_AFTER_DONATE
+                                  (pu/plan-check-use-tree consumed-plan params))
+                 (assert-ok "live input still usable after donation"
+                            (pu/plan-check-use-tree consumed-plan inputs))
+                 (assert-err-code "static ERR_USE_AFTER_DONATE" 'ERR_USE_AFTER_DONATE
+                                  (pu/analyze-donation-ast '(params) '(inputs) '((step params)) '((read params))))
+                 (assert-ok "static shadowed binding allowed after donation"
+                            (pu/analyze-donation-ast '(params) '(inputs) '((step params))
+                                                     '((let ((params 99)) (+ params 1)))))
+
+                 ;; Free remaining live handles (4 new_params + 1 live x0) and assert 0 leaked handles!
+                 (free-rt-tensors! sess (car (pu/pytree-flatten new-params)))
+                 (free-rt-tensors! sess (list x0))
+                 (assert-eq "alien-ml-rt active_handles == 0 (0 leaks)" 0 (get-active-handles! sess))
+                 t))))))
+    (rt/rt-stop sess)
+    (if (not (eq (at run-res 0) 'ok))
+      (error (cat "Track 3 runtime test failed: " (str (at run-res 1))))
+      t))
+
+  ;; 3g. Regression (Hunter 3 #5): with-donated-pytree :after hygiene does not capture __pu_body_res
+  (let* ((p-hyg (ten/tensor-from-f32-list '(2) '(1.0 2.0)))
+         (l-hyg (ten/tensor-from-f32-list '(2) '(3.0 4.0)))
+         (__pu_body_res 999)
+         (hyg-out (pu/with-donated-pytree (h-plan h-leaves h-tdef :donate (p-hyg) :live (l-hyg)
+                                           :after (__pu_body_res))
+                    (assert-eq "body sees outer __pu_body_res" 999 __pu_body_res)
+                    42)))
+    (assert-eq "with-donated-pytree :after preserves outer __pu_body_res" 999 hyg-out))
+
+  ;; 3h. Regression (Hunter 3 #2): with-donated-pytree rejects leaves-var referenced in :after
+  (let ((alien-bin (if (exe-path-p "build/alien") "build/alien" (sh/which "alien"))))
+    (if (exe-path-p alien-bin)
+      (let* ((bad-src (cat "(import exp.ml.tensor :as ten)\n"
+                           "(import exp.ml.pytree_uniq :as pu)\n"
+                           "(def main ()\n"
+                           "  (let ((p (ten/tensor-from-f32-list '(2) '(1.0 2.0))))\n"
+                           "    (pu/with-donated-pytree (plan d-leaves d-tdef :donate (p) :after ((length d-leaves)))\n"
+                           "      0)))\n"))
+             (bad-path (sh/path-join tmpdir "bad_leaves_after.aln"))
+             (bad-bin (sh/path-join tmpdir "bad_leaves_after.bin"))
+             (_wr (sh/write-atomic bad-path bad-src 384))
+             (res (sh/exec-cmd (list alien-bin "-O1" "--lib-dir" "lib"
+                                     "--file" bad-path "--out-elf" bad-bin) ""))
+             (rc (at res 0))
+             (combined (cat (at res 1) "\n" (at res 2))))
+        (assert-true "with-donated-pytree rejects leaves-var in :after (rc != 0)" (not (fx= rc 0)))
+        (assert-true "rejection mentions ERR_USE_AFTER_DONATE or d-leaves"
+                     (or (strx/contains combined "ERR_USE_AFTER_DONATE")
+                         (strx/contains combined "d-leaves"))))
+      (print "  [SKIP] alien binary not found for leaves-var :after macro-rejection check")))
+  (print "  [PASS] pytree_uniq verified (flatten/unflatten, 0 leaked handles on alien-ml-rt, 3 negative rejections)"))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs all 3 M7 Track 3 gates and prints M7_TRACK3_ALL_PASSED on success.
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((ptxas-bin (find-ptxas))
+         (tmpdir (sh/mktemp-dir "m7-track3"))
+         (res (xa-try
+               (lambda ()
+                 (test-track1-defkernel! ptxas-bin tmpdir)
+                 (test-track2-air-ptx! ptxas-bin tmpdir)
+                 (test-track3-pytree-uniq! tmpdir)
+                 t))))
+    (sh/rm-rf tmpdir)
+    (if (not (eq (at res 0) 'ok))
+      (error (cat "M7 Track 3 FAILED: " (str (at res 1))))
+      (progn
+        (print "M7_TRACK3_ALL_PASSED")
+        "M7_TRACK3_ALL_PASSED"))))

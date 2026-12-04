@@ -1,6 +1,10 @@
 #ifndef ALIEN_ML_RT_OPS_H
 #define ALIEN_ML_RT_OPS_H
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 static inline bool rt_op_err(char *errcode, char *errbuf, size_t errsz,
                              const char *code, const char *msg) {
     if (errcode) strcpy(errcode, code);
@@ -9,8 +13,8 @@ static inline bool rt_op_err(char *errcode, char *errbuf, size_t errsz,
 }
 
 static inline bool rt_is_std_dtype(RtDtype dt) {
-    return dt == DT_F32 || dt == DT_F64 || dt == DT_I32 || dt == DT_U32 ||
-           dt == DT_I64 || dt == DT_U64 || dt == DT_BOOL;
+    return dt == DT_F32 || dt == DT_F64 || dt == DT_F16 || dt == DT_BF16 ||
+           dt == DT_I32 || dt == DT_U32 || dt == DT_I64 || dt == DT_U64 || dt == DT_BOOL;
 }
 
 static inline float rt_max_f32(float a, float b) {
@@ -37,6 +41,8 @@ static inline double rt_get_f64(const RtSlot *s, int64_t i) {
     switch (s->dtype) {
         case DT_F32:  return (double)((const float *)s->host_ptr)[i];
         case DT_F64:  return ((const double *)s->host_ptr)[i];
+        case DT_F16:  return (double)rt_f16_to_f32(((const uint16_t *)s->host_ptr)[i]);
+        case DT_BF16: return (double)rt_bf16_to_f32(((const uint16_t *)s->host_ptr)[i]);
         case DT_I32:  return (double)((const int32_t *)s->host_ptr)[i];
         case DT_U32:  return (double)((const uint32_t *)s->host_ptr)[i];
         case DT_I64:  return (double)((const int64_t *)s->host_ptr)[i];
@@ -76,6 +82,8 @@ static inline int64_t rt_get_i64(const RtSlot *s, int64_t i) {
     switch (s->dtype) {
         case DT_F32:  return rt_f64_to_i64((double)((const float *)s->host_ptr)[i]);
         case DT_F64:  return rt_f64_to_i64(((const double *)s->host_ptr)[i]);
+        case DT_F16:  return rt_f64_to_i64((double)rt_f16_to_f32(((const uint16_t *)s->host_ptr)[i]));
+        case DT_BF16: return rt_f64_to_i64((double)rt_bf16_to_f32(((const uint16_t *)s->host_ptr)[i]));
         case DT_I32:  return (int64_t)((const int32_t *)s->host_ptr)[i];
         case DT_U32:  return (int64_t)((const uint32_t *)s->host_ptr)[i];
         case DT_I64:  return ((const int64_t *)s->host_ptr)[i];
@@ -89,6 +97,8 @@ static inline uint64_t rt_get_u64(const RtSlot *s, int64_t i) {
     switch (s->dtype) {
         case DT_F32:  return rt_f64_to_u64((double)((const float *)s->host_ptr)[i]);
         case DT_F64:  return rt_f64_to_u64(((const double *)s->host_ptr)[i]);
+        case DT_F16:  return rt_f64_to_u64((double)rt_f16_to_f32(((const uint16_t *)s->host_ptr)[i]));
+        case DT_BF16: return rt_f64_to_u64((double)rt_bf16_to_f32(((const uint16_t *)s->host_ptr)[i]));
         case DT_I32:  return (uint64_t)((const int32_t *)s->host_ptr)[i];
         case DT_U32:  return (uint64_t)((const uint32_t *)s->host_ptr)[i];
         case DT_I64:  return (uint64_t)((const int64_t *)s->host_ptr)[i];
@@ -102,6 +112,8 @@ static inline void rt_set_f64(RtSlot *s, int64_t i, double v) {
     switch (s->dtype) {
         case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
         case DT_F64:  ((double *)s->host_ptr)[i] = v; break;
+        case DT_F16:  ((uint16_t *)s->host_ptr)[i] = rt_f64_to_f16(v); break;
+        case DT_BF16: ((uint16_t *)s->host_ptr)[i] = rt_f64_to_bf16(v); break;
         case DT_I32:  ((int32_t *)s->host_ptr)[i] = rt_f64_to_i32(v); break;
         case DT_U32:  ((uint32_t *)s->host_ptr)[i] = rt_f64_to_u32(v); break;
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = rt_f64_to_i64(v); break;
@@ -115,6 +127,8 @@ static inline void rt_set_i64(RtSlot *s, int64_t i, int64_t v) {
     switch (s->dtype) {
         case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
         case DT_F64:  ((double *)s->host_ptr)[i] = (double)v; break;
+        case DT_F16:  ((uint16_t *)s->host_ptr)[i] = rt_f64_to_f16((double)v); break;
+        case DT_BF16: ((uint16_t *)s->host_ptr)[i] = rt_f64_to_bf16((double)v); break;
         case DT_I32:  ((int32_t *)s->host_ptr)[i] = (int32_t)v; break;
         case DT_U32:  ((uint32_t *)s->host_ptr)[i] = (uint32_t)v; break;
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = v; break;
@@ -128,6 +142,8 @@ static inline void rt_set_u64(RtSlot *s, int64_t i, uint64_t v) {
     switch (s->dtype) {
         case DT_F32:  ((float *)s->host_ptr)[i] = (float)v; break;
         case DT_F64:  ((double *)s->host_ptr)[i] = (double)v; break;
+        case DT_F16:  ((uint16_t *)s->host_ptr)[i] = rt_f64_to_f16((double)v); break;
+        case DT_BF16: ((uint16_t *)s->host_ptr)[i] = rt_f64_to_bf16((double)v); break;
         case DT_I32:  ((int32_t *)s->host_ptr)[i] = (int32_t)v; break;
         case DT_U32:  ((uint32_t *)s->host_ptr)[i] = (uint32_t)v; break;
         case DT_I64:  ((int64_t *)s->host_ptr)[i] = (int64_t)v; break;
@@ -142,7 +158,7 @@ static bool rt_op_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg *v
                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda)
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
-    if (!val || numel < 0 || !rt_is_std_dtype(dt))
+    if (!val || numel < 0 || (!rt_is_std_dtype(dt) && dt != DT_U8))
         return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "invalid fill args");
     int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
@@ -150,11 +166,14 @@ static bool rt_op_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg *v
     switch (dt) {
         case DT_F32:  { float *p = (float *)out->host_ptr; float v = val->val.f32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_F64:  { double *p = (double *)out->host_ptr; double v = val->val.f64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
+        case DT_F16:
+        case DT_BF16: { uint16_t *p = (uint16_t *)out->host_ptr; uint16_t v = val->val.u16; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_I32:  { int32_t *p = (int32_t *)out->host_ptr; int32_t v = val->val.i32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_U32:  { uint32_t *p = (uint32_t *)out->host_ptr; uint32_t v = val->val.u32; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_I64:  { int64_t *p = (int64_t *)out->host_ptr; int64_t v = val->val.i64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_U64:  { uint64_t *p = (uint64_t *)out->host_ptr; uint64_t v = val->val.u64; for (int64_t i = 0; i < numel; ++i) p[i] = v; break; }
         case DT_BOOL: { uint8_t *p = (uint8_t *)out->host_ptr; uint8_t v = val->val.b ? 1 : 0; if (numel > 0) memset(p, v, (size_t)numel); break; }
+        case DT_U8:   { uint8_t *p = (uint8_t *)out->host_ptr; if (numel > 0) memset(p, val->val.b, (size_t)numel); break; }
         default: break;
     }
     return true;
@@ -173,6 +192,8 @@ static bool rt_op_arange(RtState *st, RtDtype dt, int64_t n, uint64_t *out_h,
     switch (dt) {
         case DT_F32:  { float *p = (float *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (float)i; break; }
         case DT_F64:  { double *p = (double *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (double)i; break; }
+        case DT_F16:  { uint16_t *p = (uint16_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = rt_f64_to_f16((double)i); break; }
+        case DT_BF16: { uint16_t *p = (uint16_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = rt_f64_to_bf16((double)i); break; }
         case DT_I32:  { int32_t *p = (int32_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (int32_t)i; break; }
         case DT_U32:  { uint32_t *p = (uint32_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = (uint32_t)i; break; }
         case DT_I64:  { int64_t *p = (int64_t *)out->host_ptr; for (int64_t i = 0; i < n; ++i) p[i] = i; break; }
@@ -237,13 +258,42 @@ static bool rt_op_ew_unary(RtState *st, const char *op, const RtSlot *in, uint64
     RtSlot *out = &st->slots[slot];
     int64_t n = in->numel;
     if (in->dtype == DT_F32) {
-        const float *ip = (const float *)in->host_ptr;
-        float *op_p = (float *)out->host_ptr;
-        for (int64_t i = 0; i < n; ++i) op_p[i] = (float)rt_eval_unary_f64(uop, (double)ip[i]);
+        const float * __restrict__ ip = (const float *)in->host_ptr;
+        float * __restrict__ op_p = (float *)out->host_ptr;
+        switch (uop) {
+            case UOP_RELU:
+                for (int64_t i = 0; i < n; ++i) {
+                    float x = ip[i];
+                    op_p[i] = isnan(x) ? x : (x > 0.0f ? x : 0.0f);
+                }
+                break;
+            case UOP_NEG:
+                for (int64_t i = 0; i < n; ++i) op_p[i] = -ip[i];
+                break;
+            case UOP_ABS:
+                for (int64_t i = 0; i < n; ++i) op_p[i] = fabsf(ip[i]);
+                break;
+            case UOP_SQRT:
+                for (int64_t i = 0; i < n; ++i) op_p[i] = sqrtf(ip[i]);
+                break;
+            default:
+                for (int64_t i = 0; i < n; ++i) op_p[i] = (float)rt_eval_unary_f64(uop, (double)ip[i]);
+                break;
+        }
     } else if (in->dtype == DT_F64) {
         const double *ip = (const double *)in->host_ptr;
         double *op_p = (double *)out->host_ptr;
         for (int64_t i = 0; i < n; ++i) op_p[i] = rt_eval_unary_f64(uop, ip[i]);
+    } else if (in->dtype == DT_F16) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i)
+            op_p[i] = rt_f32_to_f16((float)rt_eval_unary_f64(uop, (double)rt_f16_to_f32(ip[i])));
+    } else if (in->dtype == DT_BF16) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i)
+            op_p[i] = rt_f32_to_bf16((float)rt_eval_unary_f64(uop, (double)rt_bf16_to_f32(ip[i])));
     } else {
         for (int64_t i = 0; i < n; ++i) rt_set_f64(out, i, rt_eval_unary_f64(uop, rt_get_f64(in, i)));
     }
@@ -305,8 +355,36 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
                          (bop == BOP_GT) ? (x > y)  : (x >= y);
                 op_p[i] = (uint8_t)(r ? 1 : 0);
             }
+        } else if (sa == 1 && sb == 1) {
+            const float * __restrict__ rap = ap;
+            const float * __restrict__ rbp = bp;
+            float * __restrict__ op_p = (float *)out->host_ptr;
+            switch (bop) {
+                case BOP_ADD:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rap[i] + rbp[i];
+                    break;
+                case BOP_SUB:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rap[i] - rbp[i];
+                    break;
+                case BOP_MUL:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rap[i] * rbp[i];
+                    break;
+                case BOP_DIV:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rap[i] / rbp[i];
+                    break;
+                case BOP_POW:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = powf(rap[i], rbp[i]);
+                    break;
+                case BOP_MAX:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rt_max_f32(rap[i], rbp[i]);
+                    break;
+                case BOP_MIN:
+                    for (int64_t i = 0; i < n; ++i) op_p[i] = rt_min_f32(rap[i], rbp[i]);
+                    break;
+                default: break;
+            }
         } else {
-            float *op_p = (float *)out->host_ptr;
+            float * __restrict__ op_p = (float *)out->host_ptr;
             for (int64_t i = 0; i < n; ++i) {
                 float x = ap[i * sa], y = bp[i * sb];
                 switch (bop) {
@@ -347,6 +425,39 @@ static bool rt_op_ew_binary(RtState *st, const char *op, const RtSlot *a, const 
                     case BOP_MIN: op_p[i] = rt_min_f64(x, y); break;
                     default: break;
                 }
+            }
+        }
+    } else if (a->dtype == DT_F16 || a->dtype == DT_BF16) {
+        const uint16_t *ap = (const uint16_t *)a->host_ptr;
+        const uint16_t *bp = (const uint16_t *)b->host_ptr;
+        bool is_f16 = (a->dtype == DT_F16);
+        if (is_cmp) {
+            uint8_t *op_p = (uint8_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                float x = is_f16 ? rt_f16_to_f32(ap[i * sa]) : rt_bf16_to_f32(ap[i * sa]);
+                float y = is_f16 ? rt_f16_to_f32(bp[i * sb]) : rt_bf16_to_f32(bp[i * sb]);
+                bool r = (bop == BOP_EQ) ? (x == y) : (bop == BOP_NE) ? (x != y) :
+                         (bop == BOP_LT) ? (x < y)  : (bop == BOP_LE) ? (x <= y) :
+                         (bop == BOP_GT) ? (x > y)  : (x >= y);
+                op_p[i] = (uint8_t)(r ? 1 : 0);
+            }
+        } else {
+            uint16_t *op_p = (uint16_t *)out->host_ptr;
+            for (int64_t i = 0; i < n; ++i) {
+                float x = is_f16 ? rt_f16_to_f32(ap[i * sa]) : rt_bf16_to_f32(ap[i * sa]);
+                float y = is_f16 ? rt_f16_to_f32(bp[i * sb]) : rt_bf16_to_f32(bp[i * sb]);
+                float r = 0.0f;
+                switch (bop) {
+                    case BOP_ADD: r = x + y; break;
+                    case BOP_SUB: r = x - y; break;
+                    case BOP_MUL: r = x * y; break;
+                    case BOP_DIV: r = x / y; break;
+                    case BOP_POW: r = powf(x, y); break;
+                    case BOP_MAX: r = rt_max_f32(x, y); break;
+                    case BOP_MIN: r = rt_min_f32(x, y); break;
+                    default: break;
+                }
+                op_p[i] = is_f16 ? rt_f32_to_f16(r) : rt_f32_to_bf16(r);
             }
         }
     } else if (a->dtype == DT_U32 || a->dtype == DT_U64 || a->dtype == DT_BOOL) {
@@ -435,7 +546,8 @@ static bool rt_op_ew_ternary_where(RtState *st, const RtSlot *cond, const RtSlot
     const uint8_t *ap = (const uint8_t *)a->host_ptr;
     const uint8_t *bp = (const uint8_t *)b->host_ptr;
     uint8_t *op_p = (uint8_t *)out->host_ptr;
-    bool cond_is_float = (cond->dtype == DT_F32 || cond->dtype == DT_F64);
+    bool cond_is_float = (cond->dtype == DT_F32 || cond->dtype == DT_F64 ||
+                          cond->dtype == DT_F16 || cond->dtype == DT_BF16);
 
     for (int64_t i = 0; i < n; ++i) {
         bool c = cond_is_float ? (rt_get_f64(cond, i * sc) != 0.0) : (rt_get_u64(cond, i * sc) != 0);
@@ -466,6 +578,30 @@ static bool rt_op_cast(RtState *st, RtDtype dst_dt, const RtSlot *in, uint64_t *
         const double *ip = (const double *)in->host_ptr;
         float *op_p = (float *)out->host_ptr;
         for (int64_t i = 0; i < n; ++i) op_p[i] = (float)ip[i];
+    } else if (in->dtype == DT_F16 && dst_dt == DT_F32) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        float *op_p = (float *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f16_to_f32(ip[i]);
+    } else if (in->dtype == DT_F32 && dst_dt == DT_F16) {
+        const float *ip = (const float *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f32_to_f16(ip[i]);
+    } else if (in->dtype == DT_BF16 && dst_dt == DT_F32) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        float *op_p = (float *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_bf16_to_f32(ip[i]);
+    } else if (in->dtype == DT_F32 && dst_dt == DT_BF16) {
+        const float *ip = (const float *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f32_to_bf16(ip[i]);
+    } else if (in->dtype == DT_F16 && dst_dt == DT_BF16) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f32_to_bf16(rt_f16_to_f32(ip[i]));
+    } else if (in->dtype == DT_BF16 && dst_dt == DT_F16) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t i = 0; i < n; ++i) op_p[i] = rt_f32_to_f16(rt_bf16_to_f32(ip[i]));
     } else if (in->dtype == DT_U64) {
         for (int64_t i = 0; i < n; ++i) rt_set_u64(out, i, rt_get_u64(in, i));
     } else if (in->dtype == DT_I64) {
@@ -502,6 +638,38 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
     size_t esz = rt_dtype_size(in->dtype);
     const uint8_t *ip = (const uint8_t *)in->host_ptr;
     uint8_t *op_p = (uint8_t *)out->host_ptr;
+
+    if (in_strides[rank - 1] == 1 && out_strides[rank - 1] == 1) {
+        int64_t inner_len = shape[rank - 1];
+        int64_t outer_total = total / inner_len;
+        size_t row_bytes = (size_t)inner_len * esz;
+        int64_t coord[8] = {0};
+        for (int64_t step = 0; step < outer_total; ++step) {
+            int64_t si = in_off, di = out_off;
+            for (int d = 0; d < rank - 1; ++d) {
+                int64_t sd = 0, dd = 0;
+                if (__builtin_mul_overflow(coord[d], in_strides[d], &sd) ||
+                    __builtin_add_overflow(si, sd, &si) ||
+                    __builtin_mul_overflow(coord[d], out_strides[d], &dd) ||
+                    __builtin_add_overflow(di, dd, &di)) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index overflow");
+                }
+            }
+            if (si < 0 || inner_len > in->numel || si > in->numel - inner_len ||
+                di < 0 || inner_len > out_numel || di > out_numel - inner_len) {
+                rt_free_slot_idx(st, slot); *out_h = 0;
+                return rt_op_err(errcode, errbuf, errsz, "OOB", "copy_strided index out of bounds");
+            }
+            memcpy(op_p + (size_t)di * esz, ip + (size_t)si * esz, row_bytes);
+            for (int d = rank - 2; d >= 0; --d) {
+                if (++coord[d] < shape[d]) break;
+                coord[d] = 0;
+            }
+        }
+        return true;
+    }
+
     int64_t coord[8] = {0};
     for (int64_t step = 0; step < total; ++step) {
         int64_t si = in_off, di = out_off;
@@ -529,10 +697,339 @@ static bool rt_op_copy_strided(RtState *st, const RtSlot *in, int rank, int64_t 
 }
 
 /* 8 & 9. GEMM and BMM */
-static void rt_gemm_f32(const float *A, const float *B, float *C,
-                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+#if defined(__AVX2__)
+static void rt_gemm_f32_kernel_avx2(const float * __restrict__ Ablk, int64_t lda,
+                                    const float * __restrict__ Bblk, int64_t ldb,
+                                    float * __restrict__ Cblk, int64_t ldc,
+                                    int64_t mc, int64_t nc, int64_t kc) {
+    int64_t i = 0;
+    for (; i + 4 <= mc; i += 4) {
+        const float *a0 = Ablk + (i + 0) * lda;
+        const float *a1 = Ablk + (i + 1) * lda;
+        const float *a2 = Ablk + (i + 2) * lda;
+        const float *a3 = Ablk + (i + 3) * lda;
+        float *c0 = Cblk + (i + 0) * ldc;
+        float *c1 = Cblk + (i + 1) * ldc;
+        float *c2 = Cblk + (i + 2) * ldc;
+        float *c3 = Cblk + (i + 3) * ldc;
+        int64_t j = 0;
+        for (; j + 16 <= nc; j += 16) {
+            __m256 r00 = _mm256_loadu_ps(c0 + j);
+            __m256 r01 = _mm256_loadu_ps(c0 + j + 8);
+            __m256 r10 = _mm256_loadu_ps(c1 + j);
+            __m256 r11 = _mm256_loadu_ps(c1 + j + 8);
+            __m256 r20 = _mm256_loadu_ps(c2 + j);
+            __m256 r21 = _mm256_loadu_ps(c2 + j + 8);
+            __m256 r30 = _mm256_loadu_ps(c3 + j);
+            __m256 r31 = _mm256_loadu_ps(c3 + j + 8);
+            for (int64_t k = 0; k < kc; ++k) {
+                const float *bk = Bblk + k * ldb + j;
+                __m256 vb0 = _mm256_loadu_ps(bk);
+                __m256 vb1 = _mm256_loadu_ps(bk + 8);
+                __m256 va0 = _mm256_set1_ps(a0[k]);
+                r00 = _mm256_add_ps(r00, _mm256_mul_ps(va0, vb0));
+                r01 = _mm256_add_ps(r01, _mm256_mul_ps(va0, vb1));
+                __m256 va1 = _mm256_set1_ps(a1[k]);
+                r10 = _mm256_add_ps(r10, _mm256_mul_ps(va1, vb0));
+                r11 = _mm256_add_ps(r11, _mm256_mul_ps(va1, vb1));
+                __m256 va2 = _mm256_set1_ps(a2[k]);
+                r20 = _mm256_add_ps(r20, _mm256_mul_ps(va2, vb0));
+                r21 = _mm256_add_ps(r21, _mm256_mul_ps(va2, vb1));
+                __m256 va3 = _mm256_set1_ps(a3[k]);
+                r30 = _mm256_add_ps(r30, _mm256_mul_ps(va3, vb0));
+                r31 = _mm256_add_ps(r31, _mm256_mul_ps(va3, vb1));
+            }
+            _mm256_storeu_ps(c0 + j, r00);
+            _mm256_storeu_ps(c0 + j + 8, r01);
+            _mm256_storeu_ps(c1 + j, r10);
+            _mm256_storeu_ps(c1 + j + 8, r11);
+            _mm256_storeu_ps(c2 + j, r20);
+            _mm256_storeu_ps(c2 + j + 8, r21);
+            _mm256_storeu_ps(c3 + j, r30);
+            _mm256_storeu_ps(c3 + j + 8, r31);
+        }
+        if (j + 8 <= nc) {
+            __m256 r00 = _mm256_loadu_ps(c0 + j);
+            __m256 r10 = _mm256_loadu_ps(c1 + j);
+            __m256 r20 = _mm256_loadu_ps(c2 + j);
+            __m256 r30 = _mm256_loadu_ps(c3 + j);
+            for (int64_t k = 0; k < kc; ++k) {
+                __m256 vb0 = _mm256_loadu_ps(Bblk + k * ldb + j);
+                r00 = _mm256_add_ps(r00, _mm256_mul_ps(_mm256_set1_ps(a0[k]), vb0));
+                r10 = _mm256_add_ps(r10, _mm256_mul_ps(_mm256_set1_ps(a1[k]), vb0));
+                r20 = _mm256_add_ps(r20, _mm256_mul_ps(_mm256_set1_ps(a2[k]), vb0));
+                r30 = _mm256_add_ps(r30, _mm256_mul_ps(_mm256_set1_ps(a3[k]), vb0));
+            }
+            _mm256_storeu_ps(c0 + j, r00);
+            _mm256_storeu_ps(c1 + j, r10);
+            _mm256_storeu_ps(c2 + j, r20);
+            _mm256_storeu_ps(c3 + j, r30);
+            j += 8;
+        }
+        for (; j < nc; ++j) {
+            float s0 = c0[j], s1 = c1[j], s2 = c2[j], s3 = c3[j];
+            for (int64_t k = 0; k < kc; ++k) {
+                float bv = Bblk[k * ldb + j];
+                s0 += a0[k] * bv;
+                s1 += a1[k] * bv;
+                s2 += a2[k] * bv;
+                s3 += a3[k] * bv;
+            }
+            c0[j] = s0; c1[j] = s1; c2[j] = s2; c3[j] = s3;
+        }
+    }
+    for (; i < mc; ++i) {
+        const float *ai = Ablk + i * lda;
+        float *ci = Cblk + i * ldc;
+        int64_t j = 0;
+        for (; j + 16 <= nc; j += 16) {
+            __m256 r0 = _mm256_loadu_ps(ci + j);
+            __m256 r1 = _mm256_loadu_ps(ci + j + 8);
+            for (int64_t k = 0; k < kc; ++k) {
+                const float *bk = Bblk + k * ldb + j;
+                __m256 va = _mm256_set1_ps(ai[k]);
+                r0 = _mm256_add_ps(r0, _mm256_mul_ps(va, _mm256_loadu_ps(bk)));
+                r1 = _mm256_add_ps(r1, _mm256_mul_ps(va, _mm256_loadu_ps(bk + 8)));
+            }
+            _mm256_storeu_ps(ci + j, r0);
+            _mm256_storeu_ps(ci + j + 8, r1);
+        }
+        if (j + 8 <= nc) {
+            __m256 r0 = _mm256_loadu_ps(ci + j);
+            for (int64_t k = 0; k < kc; ++k) {
+                __m256 va = _mm256_set1_ps(ai[k]);
+                r0 = _mm256_add_ps(r0, _mm256_mul_ps(va, _mm256_loadu_ps(Bblk + k * ldb + j)));
+            }
+            _mm256_storeu_ps(ci + j, r0);
+            j += 8;
+        }
+        for (; j < nc; ++j) {
+            float s = ci[j];
+            for (int64_t k = 0; k < kc; ++k) s += ai[k] * Bblk[k * ldb + j];
+            ci[j] = s;
+        }
+    }
+}
+
+static void rt_gemm_f32_range(const float *A, const float *B, float *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
+    if (m_start >= m_end || N <= 0 || K <= 0) return;
+    enum { MC = 64, KC = 64, NC = 64 };
+    float packA[MC * KC];
+    float packB[KC * NC];
+    for (int64_t pc = 0; pc < K; pc += KC) {
+        int64_t kc = (K - pc < KC) ? (K - pc) : KC;
+        for (int64_t jc = 0; jc < N; jc += NC) {
+            int64_t nc = (N - jc < NC) ? (N - jc) : NC;
+            const float *Bblk;
+            int64_t ldb;
+            if (!trans_b) {
+                Bblk = B + pc * N + jc;
+                ldb = N;
+            } else {
+                for (int64_t k = 0; k < kc; ++k) {
+                    float *dst = packB + k * nc;
+                    for (int64_t j = 0; j < nc; ++j) {
+                        dst[j] = B[(jc + j) * K + (pc + k)];
+                    }
+                }
+                Bblk = packB;
+                ldb = nc;
+            }
+            for (int64_t ic = m_start; ic < m_end; ic += MC) {
+                int64_t mc = (m_end - ic < MC) ? (m_end - ic) : MC;
+                const float *Ablk;
+                int64_t lda;
+                if (!trans_a) {
+                    Ablk = A + ic * K + pc;
+                    lda = K;
+                } else {
+                    for (int64_t i = 0; i < mc; ++i) {
+                        float *dst = packA + i * kc;
+                        for (int64_t k = 0; k < kc; ++k) {
+                            dst[k] = A[(pc + k) * M + (ic + i)];
+                        }
+                    }
+                    Ablk = packA;
+                    lda = kc;
+                }
+                rt_gemm_f32_kernel_avx2(Ablk, lda, Bblk, ldb, C + ic * N + jc, N, mc, nc, kc);
+            }
+        }
+    }
+}
+
+static void rt_gemm_f64_kernel_avx2(const double * __restrict__ Ablk, int64_t lda,
+                                    const double * __restrict__ Bblk, int64_t ldb,
+                                    double * __restrict__ Cblk, int64_t ldc,
+                                    int64_t mc, int64_t nc, int64_t kc) {
+    int64_t i = 0;
+    for (; i + 4 <= mc; i += 4) {
+        const double *a0 = Ablk + (i + 0) * lda;
+        const double *a1 = Ablk + (i + 1) * lda;
+        const double *a2 = Ablk + (i + 2) * lda;
+        const double *a3 = Ablk + (i + 3) * lda;
+        double *c0 = Cblk + (i + 0) * ldc;
+        double *c1 = Cblk + (i + 1) * ldc;
+        double *c2 = Cblk + (i + 2) * ldc;
+        double *c3 = Cblk + (i + 3) * ldc;
+        int64_t j = 0;
+        for (; j + 8 <= nc; j += 8) {
+            __m256d r00 = _mm256_loadu_pd(c0 + j);
+            __m256d r01 = _mm256_loadu_pd(c0 + j + 4);
+            __m256d r10 = _mm256_loadu_pd(c1 + j);
+            __m256d r11 = _mm256_loadu_pd(c1 + j + 4);
+            __m256d r20 = _mm256_loadu_pd(c2 + j);
+            __m256d r21 = _mm256_loadu_pd(c2 + j + 4);
+            __m256d r30 = _mm256_loadu_pd(c3 + j);
+            __m256d r31 = _mm256_loadu_pd(c3 + j + 4);
+            for (int64_t k = 0; k < kc; ++k) {
+                const double *bk = Bblk + k * ldb + j;
+                __m256d vb0 = _mm256_loadu_pd(bk);
+                __m256d vb1 = _mm256_loadu_pd(bk + 4);
+                __m256d va0 = _mm256_set1_pd(a0[k]);
+                r00 = _mm256_add_pd(r00, _mm256_mul_pd(va0, vb0));
+                r01 = _mm256_add_pd(r01, _mm256_mul_pd(va0, vb1));
+                __m256d va1 = _mm256_set1_pd(a1[k]);
+                r10 = _mm256_add_pd(r10, _mm256_mul_pd(va1, vb0));
+                r11 = _mm256_add_pd(r11, _mm256_mul_pd(va1, vb1));
+                __m256d va2 = _mm256_set1_pd(a2[k]);
+                r20 = _mm256_add_pd(r20, _mm256_mul_pd(va2, vb0));
+                r21 = _mm256_add_pd(r21, _mm256_mul_pd(va2, vb1));
+                __m256d va3 = _mm256_set1_pd(a3[k]);
+                r30 = _mm256_add_pd(r30, _mm256_mul_pd(va3, vb0));
+                r31 = _mm256_add_pd(r31, _mm256_mul_pd(va3, vb1));
+            }
+            _mm256_storeu_pd(c0 + j, r00);
+            _mm256_storeu_pd(c0 + j + 4, r01);
+            _mm256_storeu_pd(c1 + j, r10);
+            _mm256_storeu_pd(c1 + j + 4, r11);
+            _mm256_storeu_pd(c2 + j, r20);
+            _mm256_storeu_pd(c2 + j + 4, r21);
+            _mm256_storeu_pd(c3 + j, r30);
+            _mm256_storeu_pd(c3 + j + 4, r31);
+        }
+        if (j + 4 <= nc) {
+            __m256d r00 = _mm256_loadu_pd(c0 + j);
+            __m256d r10 = _mm256_loadu_pd(c1 + j);
+            __m256d r20 = _mm256_loadu_pd(c2 + j);
+            __m256d r30 = _mm256_loadu_pd(c3 + j);
+            for (int64_t k = 0; k < kc; ++k) {
+                __m256d vb0 = _mm256_loadu_pd(Bblk + k * ldb + j);
+                r00 = _mm256_add_pd(r00, _mm256_mul_pd(_mm256_set1_pd(a0[k]), vb0));
+                r10 = _mm256_add_pd(r10, _mm256_mul_pd(_mm256_set1_pd(a1[k]), vb0));
+                r20 = _mm256_add_pd(r20, _mm256_mul_pd(_mm256_set1_pd(a2[k]), vb0));
+                r30 = _mm256_add_pd(r30, _mm256_mul_pd(_mm256_set1_pd(a3[k]), vb0));
+            }
+            _mm256_storeu_pd(c0 + j, r00);
+            _mm256_storeu_pd(c1 + j, r10);
+            _mm256_storeu_pd(c2 + j, r20);
+            _mm256_storeu_pd(c3 + j, r30);
+            j += 4;
+        }
+        for (; j < nc; ++j) {
+            double s0 = c0[j], s1 = c1[j], s2 = c2[j], s3 = c3[j];
+            for (int64_t k = 0; k < kc; ++k) {
+                double bv = Bblk[k * ldb + j];
+                s0 += a0[k] * bv;
+                s1 += a1[k] * bv;
+                s2 += a2[k] * bv;
+                s3 += a3[k] * bv;
+            }
+            c0[j] = s0; c1[j] = s1; c2[j] = s2; c3[j] = s3;
+        }
+    }
+    for (; i < mc; ++i) {
+        const double *ai = Ablk + i * lda;
+        double *ci = Cblk + i * ldc;
+        int64_t j = 0;
+        for (; j + 8 <= nc; j += 8) {
+            __m256d r0 = _mm256_loadu_pd(ci + j);
+            __m256d r1 = _mm256_loadu_pd(ci + j + 4);
+            for (int64_t k = 0; k < kc; ++k) {
+                const double *bk = Bblk + k * ldb + j;
+                __m256d va = _mm256_set1_pd(ai[k]);
+                r0 = _mm256_add_pd(r0, _mm256_mul_pd(va, _mm256_loadu_pd(bk)));
+                r1 = _mm256_add_pd(r1, _mm256_mul_pd(va, _mm256_loadu_pd(bk + 4)));
+            }
+            _mm256_storeu_pd(ci + j, r0);
+            _mm256_storeu_pd(ci + j + 4, r1);
+        }
+        if (j + 4 <= nc) {
+            __m256d r0 = _mm256_loadu_pd(ci + j);
+            for (int64_t k = 0; k < kc; ++k) {
+                __m256d va = _mm256_set1_pd(ai[k]);
+                r0 = _mm256_add_pd(r0, _mm256_mul_pd(va, _mm256_loadu_pd(Bblk + k * ldb + j)));
+            }
+            _mm256_storeu_pd(ci + j, r0);
+            j += 4;
+        }
+        for (; j < nc; ++j) {
+            double s = ci[j];
+            for (int64_t k = 0; k < kc; ++k) s += ai[k] * Bblk[k * ldb + j];
+            ci[j] = s;
+        }
+    }
+}
+
+static void rt_gemm_f64_range(const double *A, const double *B, double *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
+    if (m_start >= m_end || N <= 0 || K <= 0) return;
+    enum { MC = 32, KC = 64, NC = 32 };
+    double packA[MC * KC];
+    double packB[KC * NC];
+    for (int64_t pc = 0; pc < K; pc += KC) {
+        int64_t kc = (K - pc < KC) ? (K - pc) : KC;
+        for (int64_t jc = 0; jc < N; jc += NC) {
+            int64_t nc = (N - jc < NC) ? (N - jc) : NC;
+            const double *Bblk;
+            int64_t ldb;
+            if (!trans_b) {
+                Bblk = B + pc * N + jc;
+                ldb = N;
+            } else {
+                for (int64_t k = 0; k < kc; ++k) {
+                    double *dst = packB + k * nc;
+                    for (int64_t j = 0; j < nc; ++j) {
+                        dst[j] = B[(jc + j) * K + (pc + k)];
+                    }
+                }
+                Bblk = packB;
+                ldb = nc;
+            }
+            for (int64_t ic = m_start; ic < m_end; ic += MC) {
+                int64_t mc = (m_end - ic < MC) ? (m_end - ic) : MC;
+                const double *Ablk;
+                int64_t lda;
+                if (!trans_a) {
+                    Ablk = A + ic * K + pc;
+                    lda = K;
+                } else {
+                    for (int64_t i = 0; i < mc; ++i) {
+                        double *dst = packA + i * kc;
+                        for (int64_t k = 0; k < kc; ++k) {
+                            dst[k] = A[(pc + k) * M + (ic + i)];
+                        }
+                    }
+                    Ablk = packA;
+                    lda = kc;
+                }
+                rt_gemm_f64_kernel_avx2(Ablk, lda, Bblk, ldb, C + ic * N + jc, N, mc, nc, kc);
+            }
+        }
+    }
+}
+#else
+static void rt_gemm_f32_range(const float *A, const float *B, float *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
     if (!trans_b) {
-        for (int64_t m = 0; m < M; ++m) {
+        for (int64_t m = m_start; m < m_end; ++m) {
             float *cm = C + m * N;
             for (int64_t k = 0; k < K; ++k) {
                 float av = trans_a ? A[k * M + m] : A[m * K + k];
@@ -541,7 +1038,7 @@ static void rt_gemm_f32(const float *A, const float *B, float *C,
             }
         }
     } else {
-        for (int64_t m = 0; m < M; ++m) {
+        for (int64_t m = m_start; m < m_end; ++m) {
             for (int64_t n = 0; n < N; ++n) {
                 const float *bn = B + n * K;
                 float acc = 0.0f;
@@ -557,10 +1054,12 @@ static void rt_gemm_f32(const float *A, const float *B, float *C,
     }
 }
 
-static void rt_gemm_f64(const double *A, const double *B, double *C,
-                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+static void rt_gemm_f64_range(const double *A, const double *B, double *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
     if (!trans_b) {
-        for (int64_t m = 0; m < M; ++m) {
+        for (int64_t m = m_start; m < m_end; ++m) {
             double *cm = C + m * N;
             for (int64_t k = 0; k < K; ++k) {
                 double av = trans_a ? A[k * M + m] : A[m * K + k];
@@ -569,7 +1068,7 @@ static void rt_gemm_f64(const double *A, const double *B, double *C,
             }
         }
     } else {
-        for (int64_t m = 0; m < M; ++m) {
+        for (int64_t m = m_start; m < m_end; ++m) {
             for (int64_t n = 0; n < N; ++n) {
                 const double *bn = B + n * K;
                 double acc = 0.0;
@@ -584,14 +1083,91 @@ static void rt_gemm_f64(const double *A, const double *B, double *C,
         }
     }
 }
+#endif
+
+static void rt_gemm_f32(const float *A, const float *B, float *C,
+                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    rt_gemm_f32_range(A, B, C, M, N, K, trans_a, trans_b, 0, M);
+}
+
+static void rt_gemm_f64(const double *A, const double *B, double *C,
+                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b) {
+    rt_gemm_f64_range(A, B, C, M, N, K, trans_a, trans_b, 0, M);
+}
+
+static void rt_gemm_f16_range(const uint16_t *A, const uint16_t *B, uint16_t *C,
+                              int64_t M, int64_t N, int64_t K,
+                              bool trans_a, bool trans_b,
+                              int64_t m_start, int64_t m_end) {
+    for (int64_t m = m_start; m < m_end; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                float av = rt_f16_to_f32(trans_a ? A[k * M + m] : A[m * K + k]);
+                float bv = rt_f16_to_f32(trans_b ? B[n * K + k] : B[k * N + n]);
+                acc += av * bv;
+            }
+            C[m * N + n] = rt_f32_to_f16(acc);
+        }
+    }
+}
+
+static void rt_gemm_bf16_range(const uint16_t *A, const uint16_t *B, uint16_t *C,
+                               int64_t M, int64_t N, int64_t K,
+                               bool trans_a, bool trans_b,
+                               int64_t m_start, int64_t m_end) {
+    for (int64_t m = m_start; m < m_end; ++m) {
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+                float av = rt_bf16_to_f32(trans_a ? A[k * M + m] : A[m * K + k]);
+                float bv = rt_bf16_to_f32(trans_b ? B[n * K + k] : B[k * N + n]);
+                acc += av * bv;
+            }
+            C[m * N + n] = rt_f32_to_bf16(acc);
+        }
+    }
+}
+
+typedef struct {
+    RtDtype dtype;
+    const void *A;
+    const void *B;
+    void *C;
+    int64_t M, N, K;
+    bool trans_a, trans_b;
+} RtGemmPoolCtx;
+
+static void rt_gemm_pool_task(void *ctx, int tid, int nthreads) {
+    RtGemmPoolCtx *c = (RtGemmPoolCtx *)ctx;
+    int64_t chunk = (c->M + nthreads - 1) / nthreads;
+    if (c->M >= 4 * (int64_t)nthreads) chunk = (chunk + 3) & ~3LL;
+    int64_t m0 = (int64_t)tid * chunk;
+    int64_t m1 = m0 + chunk;
+    if (m0 >= c->M) return;
+    if (m1 > c->M) m1 = c->M;
+    if (c->dtype == DT_F32)
+        rt_gemm_f32_range((const float *)c->A, (const float *)c->B, (float *)c->C,
+                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
+    else if (c->dtype == DT_F64)
+        rt_gemm_f64_range((const double *)c->A, (const double *)c->B, (double *)c->C,
+                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
+    else if (c->dtype == DT_F16)
+        rt_gemm_f16_range((const uint16_t *)c->A, (const uint16_t *)c->B, (uint16_t *)c->C,
+                          c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
+    else
+        rt_gemm_bf16_range((const uint16_t *)c->A, (const uint16_t *)c->B, (uint16_t *)c->C,
+                           c->M, c->N, c->K, c->trans_a, c->trans_b, m0, m1);
+}
 
 static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
                        int64_t M, int64_t N, int64_t K, bool trans_a, bool trans_b,
                        uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
-    if (!a || !b || a->dtype != b->dtype || (a->dtype != DT_F32 && a->dtype != DT_F64))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "gemm requires matching f32/f64");
+    if (!a || !b || a->dtype != b->dtype ||
+        (a->dtype != DT_F32 && a->dtype != DT_F64 && a->dtype != DT_F16 && a->dtype != DT_BF16))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "gemm requires matching f32/f64/f16/bf16");
     int64_t mk = 0, kn = 0, mn = 0;
     if (M < 0 || N < 0 || K < 0 ||
         __builtin_mul_overflow(M, K, &mk) ||
@@ -603,13 +1179,74 @@ static bool rt_op_gemm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
-    if (a->dtype == DT_F32)
+    if (M >= 2 && (double)M * (double)N * (double)K >= 65536.0) {
+        RtGemmPoolCtx gctx = {
+            a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
+            M, N, K, trans_a, trans_b
+        };
+        int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
+        rt_pool_run(&st->pool, max_t, rt_gemm_pool_task, &gctx);
+    } else if (a->dtype == DT_F32) {
         rt_gemm_f32((const float *)a->host_ptr, (const float *)b->host_ptr,
                     (float *)out->host_ptr, M, N, K, trans_a, trans_b);
-    else
+    } else if (a->dtype == DT_F64) {
         rt_gemm_f64((const double *)a->host_ptr, (const double *)b->host_ptr,
                     (double *)out->host_ptr, M, N, K, trans_a, trans_b);
+    } else if (a->dtype == DT_F16) {
+        rt_gemm_f16_range((const uint16_t *)a->host_ptr, (const uint16_t *)b->host_ptr,
+                          (uint16_t *)out->host_ptr, M, N, K, trans_a, trans_b, 0, M);
+    } else {
+        rt_gemm_bf16_range((const uint16_t *)a->host_ptr, (const uint16_t *)b->host_ptr,
+                           (uint16_t *)out->host_ptr, M, N, K, trans_a, trans_b, 0, M);
+    }
     return true;
+}
+
+typedef struct {
+    RtDtype dtype;
+    const void *A;
+    const void *B;
+    void *C;
+    int64_t B_cnt, M, N, K;
+    int64_t mk, kn, mn;
+    bool trans_a, trans_b;
+} RtBmmPoolCtx;
+
+static void rt_bmm_pool_task(void *ctx, int tid, int nthreads) {
+    RtBmmPoolCtx *c = (RtBmmPoolCtx *)ctx;
+    int64_t base = c->B_cnt / nthreads;
+    int64_t rem = c->B_cnt % nthreads;
+    int64_t b0 = (int64_t)tid * base + (tid < rem ? tid : rem);
+    int64_t b1 = b0 + base + (tid < rem ? 1 : 0);
+    if (c->dtype == DT_F32) {
+        const float *ap = (const float *)c->A;
+        const float *bp = (const float *)c->B;
+        float *cp = (float *)c->C;
+        for (int64_t bi = b0; bi < b1; ++bi)
+            rt_gemm_f32(ap + bi * c->mk, bp + bi * c->kn, cp + bi * c->mn,
+                        c->M, c->N, c->K, c->trans_a, c->trans_b);
+    } else if (c->dtype == DT_F64) {
+        const double *ap = (const double *)c->A;
+        const double *bp = (const double *)c->B;
+        double *cp = (double *)c->C;
+        for (int64_t bi = b0; bi < b1; ++bi)
+            rt_gemm_f64(ap + bi * c->mk, bp + bi * c->kn, cp + bi * c->mn,
+                        c->M, c->N, c->K, c->trans_a, c->trans_b);
+    } else if (c->dtype == DT_F16) {
+        const uint16_t *ap = (const uint16_t *)c->A;
+        const uint16_t *bp = (const uint16_t *)c->B;
+        uint16_t *cp = (uint16_t *)c->C;
+        for (int64_t bi = b0; bi < b1; ++bi)
+            rt_gemm_f16_range(ap + bi * c->mk, bp + bi * c->kn, cp + bi * c->mn,
+                              c->M, c->N, c->K, c->trans_a, c->trans_b, 0, c->M);
+    } else {
+        const uint16_t *ap = (const uint16_t *)c->A;
+        const uint16_t *bp = (const uint16_t *)c->B;
+        uint16_t *cp = (uint16_t *)c->C;
+        for (int64_t bi = b0; bi < b1; ++bi)
+            rt_gemm_bf16_range(ap + bi * c->mk, bp + bi * c->kn, cp + bi * c->mn,
+                               c->M, c->N, c->K, c->trans_a, c->trans_b, 0, c->M);
+    }
 }
 
 static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
@@ -617,8 +1254,9 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
                       uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
     if (st->is_cuda || (a && a->is_cuda) || (b && b->is_cuda))
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
-    if (!a || !b || a->dtype != b->dtype || (a->dtype != DT_F32 && a->dtype != DT_F64))
-        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "bmm requires matching f32/f64");
+    if (!a || !b || a->dtype != b->dtype ||
+        (a->dtype != DT_F32 && a->dtype != DT_F64 && a->dtype != DT_F16 && a->dtype != DT_BF16))
+        return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "bmm requires matching f32/f64/f16/bf16");
     int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
     if (B < 0 || M < 0 || N < 0 || K < 0 ||
         __builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(B, mk, &bmk) ||
@@ -630,18 +1268,37 @@ static bool rt_op_bmm(RtState *st, const RtSlot *a, const RtSlot *b,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
-    if (a->dtype == DT_F32) {
+    if (B >= 2 && (double)B * (double)M * (double)N * (double)K >= 32768.0) {
+        RtBmmPoolCtx bctx = {
+            a->dtype, a->host_ptr, b->host_ptr, out->host_ptr,
+            B, M, N, K, mk, kn, mn, trans_a, trans_b
+        };
+        int max_t = B < RT_POOL_MAX_THREADS ? (int)B : RT_POOL_MAX_THREADS;
+        rt_pool_run(&st->pool, max_t, rt_bmm_pool_task, &bctx);
+    } else if (a->dtype == DT_F32) {
         const float *ap = (const float *)a->host_ptr;
         const float *bp = (const float *)b->host_ptr;
         float *cp = (float *)out->host_ptr;
         for (int64_t bi = 0; bi < B; ++bi)
             rt_gemm_f32(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b);
-    } else {
+    } else if (a->dtype == DT_F64) {
         const double *ap = (const double *)a->host_ptr;
         const double *bp = (const double *)b->host_ptr;
         double *cp = (double *)out->host_ptr;
         for (int64_t bi = 0; bi < B; ++bi)
             rt_gemm_f64(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b);
+    } else if (a->dtype == DT_F16) {
+        const uint16_t *ap = (const uint16_t *)a->host_ptr;
+        const uint16_t *bp = (const uint16_t *)b->host_ptr;
+        uint16_t *cp = (uint16_t *)out->host_ptr;
+        for (int64_t bi = 0; bi < B; ++bi)
+            rt_gemm_f16_range(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b, 0, M);
+    } else {
+        const uint16_t *ap = (const uint16_t *)a->host_ptr;
+        const uint16_t *bp = (const uint16_t *)b->host_ptr;
+        uint16_t *cp = (uint16_t *)out->host_ptr;
+        for (int64_t bi = 0; bi < B; ++bi)
+            rt_gemm_bf16_range(ap + bi * mk, bp + bi * kn, cp + bi * mn, M, N, K, trans_a, trans_b, 0, M);
     }
     return true;
 }
@@ -674,18 +1331,40 @@ static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
     if (axis_len == 0 || outer == 0 || inner == 0) return true;
 
     if (in->dtype == DT_F32) {
-        const float *ip = (const float *)in->host_ptr;
-        float *op_p = (float *)out->host_ptr;
-        for (int64_t o = 0; o < outer; ++o) {
-            float *dst = op_p + o * inner;
-            const float *base = ip + o * axis_len * inner;
+        const float * __restrict__ ip = (const float *)in->host_ptr;
+        float * __restrict__ op_p = (float *)out->host_ptr;
+        if (inner == 1) {
             if (is_sum) {
-                for (int64_t a = 0; a < axis_len; ++a)
-                    for (int64_t i = 0; i < inner; ++i) dst[i] += base[a * inner + i];
+                for (int64_t o = 0; o < outer; ++o) {
+                    const float * __restrict__ base = ip + o * axis_len;
+                    float acc = 0.0f;
+                    for (int64_t a = 0; a < axis_len; ++a) acc += base[a];
+                    op_p[o] = acc;
+                }
             } else {
-                for (int64_t i = 0; i < inner; ++i) dst[i] = base[i];
-                for (int64_t a = 1; a < axis_len; ++a)
-                    for (int64_t i = 0; i < inner; ++i) dst[i] = rt_max_f32(dst[i], base[a * inner + i]);
+                for (int64_t o = 0; o < outer; ++o) {
+                    const float * __restrict__ base = ip + o * axis_len;
+                    float acc = base[0];
+                    for (int64_t a = 1; a < axis_len; ++a) acc = rt_max_f32(acc, base[a]);
+                    op_p[o] = acc;
+                }
+            }
+        } else {
+            for (int64_t o = 0; o < outer; ++o) {
+                float * __restrict__ dst = op_p + o * inner;
+                const float * __restrict__ base = ip + o * axis_len * inner;
+                if (is_sum) {
+                    for (int64_t a = 0; a < axis_len; ++a) {
+                        const float * __restrict__ src = base + a * inner;
+                        for (int64_t i = 0; i < inner; ++i) dst[i] += src[i];
+                    }
+                } else {
+                    for (int64_t i = 0; i < inner; ++i) dst[i] = base[i];
+                    for (int64_t a = 1; a < axis_len; ++a) {
+                        const float * __restrict__ src = base + a * inner;
+                        for (int64_t i = 0; i < inner; ++i) dst[i] = rt_max_f32(dst[i], src[i]);
+                    }
+                }
             }
         }
     } else if (in->dtype == DT_F64) {
@@ -701,6 +1380,33 @@ static bool rt_op_reduce_axis(RtState *st, const char *op, const RtSlot *in,
                 for (int64_t i = 0; i < inner; ++i) dst[i] = base[i];
                 for (int64_t a = 1; a < axis_len; ++a)
                     for (int64_t i = 0; i < inner; ++i) dst[i] = rt_max_f64(dst[i], base[a * inner + i]);
+            }
+        }
+    } else if (in->dtype == DT_F16 || in->dtype == DT_BF16) {
+        const uint16_t *ip = (const uint16_t *)in->host_ptr;
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        bool is_f16 = (in->dtype == DT_F16);
+        for (int64_t o = 0; o < outer; ++o) {
+            uint16_t *dst = op_p + o * inner;
+            const uint16_t *base = ip + o * axis_len * inner;
+            for (int64_t i = 0; i < inner; ++i) {
+                if (is_sum) {
+                    float acc = 0.0f;
+                    for (int64_t a = 0; a < axis_len; ++a) {
+                        uint16_t bits = base[a * inner + i];
+                        acc += is_f16 ? rt_f16_to_f32(bits) : rt_bf16_to_f32(bits);
+                    }
+                    dst[i] = is_f16 ? rt_f32_to_f16(acc) : rt_f32_to_bf16(acc);
+                } else {
+                    uint16_t b0 = base[i];
+                    float acc = is_f16 ? rt_f16_to_f32(b0) : rt_bf16_to_f32(b0);
+                    for (int64_t a = 1; a < axis_len; ++a) {
+                        uint16_t bits = base[a * inner + i];
+                        float v = is_f16 ? rt_f16_to_f32(bits) : rt_bf16_to_f32(bits);
+                        acc = rt_max_f32(acc, v);
+                    }
+                    dst[i] = is_f16 ? rt_f32_to_f16(acc) : rt_f32_to_bf16(acc);
+                }
             }
         }
     } else if (in->dtype == DT_I32 || in->dtype == DT_I64) {
@@ -771,7 +1477,7 @@ static bool rt_op_scatter_add(RtState *st, int64_t rows, int64_t cols,
         return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU op not supported on CUDA backend");
     int64_t ic = 0, rc = 0;
     if (!idx || !src || (idx->dtype != DT_I32 && idx->dtype != DT_I64) ||
-        (src->dtype != DT_F32 && src->dtype != DT_F64) ||
+        (src->dtype != DT_F32 && src->dtype != DT_F64 && src->dtype != DT_F16 && src->dtype != DT_BF16) ||
         rows < 0 || cols < 0 ||
         __builtin_mul_overflow(idx->numel, cols, &ic) ||
         __builtin_mul_overflow(rows, cols, &rc) ||
@@ -781,6 +1487,34 @@ static bool rt_op_scatter_add(RtState *st, int64_t rows, int64_t cols,
     if (slot < 0) return rt_op_err(errcode, NULL, 0, "ALLOC_FAIL", "");
     RtSlot *out = &st->slots[slot];
     if (out->nbytes > 0) memset(out->host_ptr, 0, out->nbytes);
+    if (src->dtype == DT_F16 || src->dtype == DT_BF16) {
+        bool is_f16 = (src->dtype == DT_F16);
+        float *acc = (float *)calloc((size_t)(rc > 0 ? rc : 1), sizeof(float));
+        if (!acc) {
+            rt_free_slot_idx(st, slot); *out_h = 0;
+            return rt_op_err(errcode, errbuf, errsz, "ALLOC_FAIL", "scatter_add f32 accumulator OOM");
+        }
+        for (int64_t i = 0; i < idx->numel; ++i) {
+            int64_t r = (idx->dtype == DT_I32) ? (int64_t)((const int32_t *)idx->host_ptr)[i]
+                                               : ((const int64_t *)idx->host_ptr)[i];
+            if (r < 0 || r >= rows) {
+                free(acc);
+                rt_free_slot_idx(st, slot); *out_h = 0;
+                return rt_op_err(errcode, errbuf, errsz, "OOB", "scatter_add index out of bounds");
+            }
+            const uint16_t *sp = (const uint16_t *)src->host_ptr + i * cols;
+            float *dp = acc + r * cols;
+            for (int64_t c = 0; c < cols; ++c) {
+                dp[c] += is_f16 ? rt_f16_to_f32(sp[c]) : rt_bf16_to_f32(sp[c]);
+            }
+        }
+        uint16_t *op_p = (uint16_t *)out->host_ptr;
+        for (int64_t j = 0; j < rc; ++j) {
+            op_p[j] = is_f16 ? rt_f32_to_f16(acc[j]) : rt_f32_to_bf16(acc[j]);
+        }
+        free(acc);
+        return true;
+    }
     for (int64_t i = 0; i < idx->numel; ++i) {
         int64_t r = (idx->dtype == DT_I32) ? (int64_t)((const int32_t *)idx->host_ptr)[i]
                                            : ((const int64_t *)idx->host_ptr)[i];
