@@ -211,7 +211,7 @@
 
   ;; Scales every gradient leaf by min(1.0, max-norm / (total-norm + 1e-6)), returning (clipped . total-norm).
   (def clip-grad-norm-with-total ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> (pair any ten/Tensor)
-    (if (f64< max-norm 0.0)
+    (if (or (num/f64-nan-p max-norm) (f64< max-norm 0.0))
       (error "clip-grad-norm-with-total: max-norm must be non-negative")
       (let* ((dt (ten/tensor-dtype total-norm))
              (eps-t (ten/tensor-full '() dt 1e-6))

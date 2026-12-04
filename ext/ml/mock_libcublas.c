@@ -176,12 +176,12 @@ cublasStatus_t cublasSetStream_v2(cublasHandle_t handle, CUstream streamId) {
 }
 
 cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) {
-    (void)mode;
     mock_cublas_log("cublasSetMathMode");
     if (!handle) {
         return CUBLAS_STATUS_NOT_INITIALIZED;
     }
-    return CUBLAS_STATUS_SUCCESS;
+    return mode == CUBLAS_PEDANTIC_MATH && !getenv("ALIEN_ML_MOCK_CUBLAS_FAIL_MATH")
+        ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
 }
 
 cublasStatus_t cublasSgemm_v2(cublasHandle_t handle,

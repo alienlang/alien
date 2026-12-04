@@ -47,6 +47,12 @@ struct MockEvent {
 };
 
 static struct MockCtx g_primary_ctx = {0, 0};
+static CUstream g_stream;
+
+static int mock_fault(const char *name) {
+    const char *setting = getenv(name);
+    return setting && strcmp(setting, "1") == 0;
+}
 
 static void mock_log_call(const char *name) {
     const char *log_path = getenv("ALIEN_ML_MOCK_CUDA_LOG");
@@ -173,6 +179,9 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     size_t sz = bytesize ? bytesize : 1;
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC") && sz > 256) {
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
     void *p = malloc(sz);
     if (!p) {
         return CUDA_ERROR_OUT_OF_MEMORY;
@@ -203,6 +212,7 @@ CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t Byte
 
 CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount) {
     mock_log_call("cuMemcpyDtoH_v2");
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_DTOH")) return CUDA_ERROR_INVALID_VALUE;
     if (ByteCount == 0) {
         return CUDA_SUCCESS;
     }
@@ -238,6 +248,18 @@ CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
         p[i] = (uint32_t)ui;
     }
     return CUDA_SUCCESS;
+}
+
+CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N, CUstream stream) {
+    mock_log_call("cuMemsetD8Async");
+    if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    return cuMemsetD8_v2(dstDevice, uc, N);
+}
+
+CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N, CUstream stream) {
+    mock_log_call("cuMemsetD32Async");
+    if (!stream || stream != g_stream) return CUDA_ERROR_INVALID_VALUE;
+    return cuMemsetD32_v2(dstDevice, ui, N);
 }
 
 CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount) {
@@ -344,11 +366,10 @@ CUresult cuLaunchKernel(CUfunction f,
     (void)blockDimY;
     (void)blockDimZ;
     (void)sharedMemBytes;
-    (void)hStream;
     (void)kernelParams;
     (void)extra;
     mock_log_call("cuLaunchKernel");
-    if (!f) {
+    if (!f || !hStream || hStream != g_stream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     return CUDA_SUCCESS;
@@ -359,18 +380,22 @@ CUresult cuStreamCreate(CUstream *phStream, unsigned int Flags) {
     if (!phStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    if (mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_STREAM_CREATE")) return CUDA_ERROR_OUT_OF_MEMORY;
     struct MockStream *s = (struct MockStream *)calloc(1, sizeof(*s));
     if (!s) {
         return CUDA_ERROR_OUT_OF_MEMORY;
     }
     s->flags = Flags;
     *phStream = s;
+    g_stream = s;
     return CUDA_SUCCESS;
 }
 
 CUresult cuStreamSynchronize(CUstream hStream) {
-    (void)hStream;
     mock_log_call("cuStreamSynchronize");
+    if (!hStream || hStream != g_stream || mock_fault("ALIEN_ML_MOCK_CUDA_FAIL_SYNC")) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
     return CUDA_SUCCESS;
 }
 
@@ -379,6 +404,7 @@ CUresult cuStreamDestroy_v2(CUstream hStream) {
     if (!hStream) {
         return CUDA_ERROR_INVALID_VALUE;
     }
+    g_stream = NULL;
     free(hStream);
     return CUDA_SUCCESS;
 }
