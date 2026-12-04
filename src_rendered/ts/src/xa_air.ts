@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 511 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 512 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5557,6 +5557,34 @@ export function xaAirVMemOperands(args: unknown): unknown {
   }
 }
 
+/**
+ * Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
+ * refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
+ * this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
+ * header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
+ * applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+ */
+export function xaAirVOffsetWindow(bname: unknown, valtbl: unknown, blocks: unknown): unknown {
+  const kf = xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, new Map(), 0n);
+  if ((kf === null)) {
+    return null;
+  } else {
+    const kname = tail(kf);
+    const kinfo = xaAirKindInfo(kname);
+    if ((kinfo === null)) {
+      return null;
+    } else {
+      const tf = xaAirVChainGetFactLoop(bname, "tag", valtbl, blocks, new Map(), 0n);
+      const tg = ((tf === null) ? null : tail(tf));
+      if ((numberp(tg) && (!(tg === nth(1n, kinfo))))) {
+        return [("tag " + String(tg)), tg, (0n - tg), -1n, true];
+      } else {
+        return [kname, nth(1n, kinfo), nth(2n, kinfo), nth(3n, kinfo), nth(4n, kinfo)];
+      }
+    }
+  }
+}
+
 /** Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width. */
 export function xaAirVCheckConstOffset(opstr: unknown, args: unknown, valtbl: unknown, blocks: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
   if ((xaAirVMemOpP(opstr) === null)) {
@@ -5570,40 +5598,35 @@ export function xaAirVCheckConstOffset(opstr: unknown, args: unknown, valtbl: un
       const bname = xaAirVOpArg1(baseOp);
       const bty = xaAirVValType(bname, valtbl);
       const off = xaAirVOpArg1(offOp);
-      const kf = xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, new Map(), 0n);
-      if ((kf === null)) {
+      const win = xaAirVOffsetWindow(bname, valtbl, blocks);
+      if ((win === null)) {
         return errs;
       } else {
-        const kname = tail(kf);
-        const kinfo = xaAirKindInfo(kname);
-        if ((kinfo === null)) {
-          return errs;
+        const kname = nth(0n, win);
+        const tag = nth(1n, win);
+        const minOff = nth(2n, win);
+        const maxOff = nth(3n, win);
+        const varP = nth(4n, win);
+        const tb = ((mty === null) ? 8n : xaAirTypeBytes(mty));
+        const w = ((tb > 0n) ? tb : 8n);
+        const lo = (al_truthy(xaAirVTypeIsP(bty, "ptr")) ? (minOff + tag) : minOff);
+        const hiEnd = (al_truthy(xaAirVTypeIsP(bty, "ptr")) ? ((maxOff + tag) + 8n) : (maxOff + 8n));
+        if (((off < lo) || ((varP === null) && ((off + w) > hiEnd)))) {
+          return xaAirVPushErr(errs, fnName, blkName, src, xaCat5(
+            "Constant offset ",
+            String(off),
+            " (width ",
+            String(w),
+            xaCat5(
+              ") out of bounds for kind ",
+              String(kname),
+              " [",
+              String(lo),
+              (".." + (String((hiEnd - w)) + "]"))
+            )
+          ));
         } else {
-          const tag = nth(1n, kinfo);
-          const minOff = nth(2n, kinfo);
-          const maxOff = nth(3n, kinfo);
-          const varP = nth(4n, kinfo);
-          const tb = ((mty === null) ? 8n : xaAirTypeBytes(mty));
-          const w = ((tb > 0n) ? tb : 8n);
-          const lo = (al_truthy(xaAirVTypeIsP(bty, "ptr")) ? (minOff + tag) : minOff);
-          const hiEnd = (al_truthy(xaAirVTypeIsP(bty, "ptr")) ? ((maxOff + tag) + 8n) : (maxOff + 8n));
-          if (((off < lo) || ((varP === null) && ((off + w) > hiEnd)))) {
-            return xaAirVPushErr(errs, fnName, blkName, src, xaCat5(
-              "Constant offset ",
-              String(off),
-              " (width ",
-              String(w),
-              xaCat5(
-                ") out of bounds for kind ",
-                String(kname),
-                " [",
-                String(lo),
-                (".." + (String((hiEnd - w)) + "]"))
-              )
-            ));
-          } else {
-            return errs;
-          }
+          return errs;
         }
       }
     } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 818 fns, 0 structs | 97 effectful]
+// [Alien pure view (js) | 826 fns, 0 structs | 97 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4187,10 +4187,12 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
-  const mod1 = (
-    (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
-      ? mod1a
-      : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
+  const mod1 = xaRstlLowerCmod(
+    (
+      (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
+        ? mod1a
+        : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
+    )
   );
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
@@ -4577,10 +4579,12 @@ function xaCompileXaoAirX64CoreFmt(forms0, objid, extalist, forcehooks, ifitems,
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, ifitems, ifm, privmap, mod0e);
-  const mod1 = (
-    (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
-      ? mod1a
-      : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
+  const mod1 = xaRstlLowerCmod(
+    (
+      (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
+        ? mod1a
+        : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
+    )
   );
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(mod1u, null);
@@ -4804,6 +4808,28 @@ function xaXifStripParams(ps, acc) {
   }
 }
 
+/**
+ * Test whether a parameter-list entry is the `&rest` marker, which names no parameter of its own: the spec after
+ * it (bare `xs` or typed `(xs (list T))`) is the one bound parameter the tail contributes.
+ */
+function xaXifRestMarkerP(p) {
+  return (symbolp(p) && (al_bool((!(p === null))) && al_equal(stringDowncase(String(p)), "&rest")));
+}
+
+/**
+ * Count the parameters an XIF1 `S` line declares, skipping `&rest` markers so a typed `&rest (xs (list T))` tail
+ * is counted once, as the definition itself binds it.
+ */
+function xaXifParamCount(ps, n) {
+  if ((pairp(ps) === null)) {
+    return n;
+  } else if (al_truthy(xaXifRestMarkerP(head(ps)))) {
+    return xaXifParamCount(tail(ps), n);
+  } else {
+    return xaXifParamCount(tail(ps), (n + 1n));
+  }
+}
+
 /** Test syntactically whether any parameter in `ps` carries a type annotation `(param type ...)`. */
 function xaXifParamsTypedP(ps) {
   if ((pairp(ps) === null)) {
@@ -4815,7 +4841,14 @@ function xaXifParamsTypedP(ps) {
   }
 }
 
-/** Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names. */
+/**
+ * Syntactically strip a `(Type (pred ...))` return refinement without validating unknown sibling type names.
+ * `(or ...)` joins the compound type heads that are never a refinement, so a union return type survives the
+ * round trip; `(pid M)` needs no entry because its module argument is a bare symbol, and adding one would stop
+ * a genuine `(pid (not (null result)))` refinement from being stripped. A nested union argument
+ * (`(list (or i64 str))`, `(pid (or i64 str))`) is a type too: `or` heads both a union and a refinement
+ * predicate, and only the predicate mentions `result`.
+ */
 function xaXifStripRetRef(rawret, fntpset) {
   if ((pairp(rawret) &&
     al_truthy(xaProperListP(rawret)) &&
@@ -4831,8 +4864,11 @@ function xaXifStripRetRef(rawret, fntpset) {
         al_equal(stringDowncase(String(t0)), "fn") ||
         al_equal(stringDowncase(String(t0)), "struct") ||
         al_equal(stringDowncase(String(t0)), "?") ||
+        al_equal(stringDowncase(String(t0)), "or") ||
         al_equal(stringDowncase(String(t0)), "tuple") ||
         al_equal(stringDowncase(String(t0)), "future")))) {
+      return rawret;
+    } else if (al_truthy(xaXifUnionTypeArgP(p0, mentRes))) {
       return rawret;
     } else if ((al_truthy(mentRes) || al_truthy(xaRetPredHeadP(p0)))) {
       return t0;
@@ -4842,6 +4878,17 @@ function xaXifStripRetRef(rawret, fntpset) {
   } else {
     return rawret;
   }
+}
+
+/**
+ * True when the second item of a 2-element return spec is a closed union type argument rather than a
+ * refinement predicate, so `-> (list (or i64 str))` keeps its element type through an XIF1 stub.
+ */
+function xaXifUnionTypeArgP(p0, mentRes) {
+  return (
+    al_bool((mentRes === null)) &&
+    (pairp(p0) && (symbolp(head(p0)) && al_equal(stringDowncase(String(head(p0))), "or")))
+  );
 }
 
 /** Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars. */
@@ -4997,8 +5044,10 @@ function xaXifBodyMvCount(body) {
 }
 
 /**
- * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
+ * Format a typed, generic, unique-annotated, effect-polymorphic, untyped-MV, variadic, or generated function definition as an `S <name> <arity> <stub>` XIF1 line
  * without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
+ * A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
+ * has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
  */
 function xaXifSigLine(f, stypes, isgen) {
   const hdr = nth(1n, f);
@@ -5016,7 +5065,8 @@ function xaXifSigLine(f, stypes, isgen) {
   if ((al_truthy(isgen) ||
     al_truthy(isgenfn) ||
     al_truthy(hasret) ||
-    al_truthy(xaXifParamsTypedP(params)))) {
+    al_truthy(xaXifParamsTypedP(params)) ||
+    (xaRestMarkerIdx(params, 0n) >= 0n))) {
     const sp = xaXifStripParams(params, null);
     const pts = xaXifParamRawTypes(sp, null);
     const rawtypes = (al_truthy(hasret) ? cons(rawret, pts) : pts);
@@ -5033,7 +5083,7 @@ function xaXifSigLine(f, stypes, isgen) {
       "S ",
       xaXaoEsc(fname),
       " ",
-      String(xaListLen(params)),
+      String(xaXifParamCount(params, 0n)),
       (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
     );
   } else if ((mvCnt > 1n)) {
@@ -5043,7 +5093,7 @@ function xaXifSigLine(f, stypes, isgen) {
       "S ",
       xaXaoEsc(fname),
       " ",
-      String(xaListLen(params)),
+      String(xaXifParamCount(params, 0n)),
       (" " + xaXifEscLine(xaStdFormatSexp(stub)) + "\n")
     );
   } else {
@@ -5571,11 +5621,30 @@ function xaXifApplySigIf(name, stub0, ifm, mod) {
       : xaXifRecordGfn(sname, rawptypes, rawret, retOk, fntps, needGen, mod4)
   );
   const mod6 = xaScanRecordFneff(name, fneff, fneffdecl, mod5);
+  const ridx = xaRestMarkerIdx(rawparams, 0n);
+  const mod7 = ((ridx < 0n) ? mod6 : xaXifRecordRest(name, ridx, mod6));
   if (al_equal(sname, name)) {
-    return mod6;
+    return mod7;
   } else {
-    return xaScanRecordFneff(sname, fneff, fneffdecl, mod6);
+    const mod8 = xaScanRecordFneff(sname, fneff, fneffdecl, mod7);
+    if ((ridx < 0n)) {
+      return mod8;
+    } else {
+      return xaXifRecordRest(sname, ridx, mod8);
+    }
   }
+}
+
+/**
+ * Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
+ * the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
+ */
+function xaXifRecordRest(name, ridx, mod) {
+  const tt = xaCmodTyptbl(mod);
+  const ft = ((tt === null) ? null : head(tt));
+  const st = ((tt === null) ? null : head(tail(tt)));
+  const st1 = xaSbPut((" ?rest:" + name), ridx, st);
+  return xaCmodSetTyptbl(mod, [ft, xaSbPut(" ?rest_ext", cons(name, xaSbGetVal(" ?rest_ext", st1)), st1)]);
 }
 
 /** Append an external function's `(ptypes . rtype)` signature to the `?extft` entry of the module's type table. */
@@ -10710,6 +10779,35 @@ function xaXaoParamNamesOnly(ps, acc) {
   }
 }
 
+/**
+ * Argument list a forwarding alias passes on: the bound parameter names only. The `&rest` marker names no
+ * value, so it is dropped here while the alias keeps it in its own parameter list, and the rest parameter
+ * (`&rest (xs (list T))` -> `xs`) forwards as the one positional slot that holds its list.
+ */
+function xaXaoParamArgsOnly(ps, acc) {
+  if ((pairp(ps) === null)) {
+    return reverse(acc);
+  } else if (al_truthy(xaXifRestMarkerP(head(ps)))) {
+    return xaXaoParamArgsOnly(tail(ps), acc);
+  } else {
+    const p = head(ps);
+    return xaXaoParamArgsOnly(tail(ps), cons((pairp(p) ? head(p) : p), acc));
+  }
+}
+
+/**
+ * Body a forwarding alias calls its target with. A variadic alias forwards through `apply` so the rest
+ * list it received is spread back into the target's rest slot; a plain call would hand that list on as
+ * one more extra argument and the variadic lowering would pack it a second time.
+ */
+function xaXaoAliasCall(msym, ps, pargs) {
+  if ((xaRestMarkerIdx(ps, 0n) < 0n)) {
+    return cons(msym, pargs);
+  } else {
+    return cons(sym("apply"), cons(msym, pargs));
+  }
+}
+
 /** Generate `xao-pre-alias` forwarding stubs for public helpers referenced by macro-generating macros. */
 function xaXaoCollectMgPubSyms(syms, pubRaw, seen, extraTodo, aliases) {
   if ((syms === null)) {
@@ -10727,8 +10825,9 @@ function xaXaoCollectMgPubSyms(syms, pubRaw, seen, extraTodo, aliases) {
         const huid = nth(0n, info);
         const onm = nth(1n, info);
         const ps = xaXaoParamNamesOnly(nth(2n, info), null);
+        const pargs = xaXaoParamArgsOnly(nth(2n, info), null);
         const msym = nth(3n, info);
-        const fdef = [sym("def"), stringToSymbol(onm), ps, cons(msym, ps)];
+        const fdef = [sym("def"), stringToSymbol(onm), ps, xaXaoAliasCall(msym, ps, pargs)];
         const aitem = [sym("xao-pre-alias"), huid, onm, fdef];
         return xaXaoCollectMgPubSyms(tail(syms), pubRaw, xaAvlPut(nm, true, seen), cons(cons(null, stringDowncase(String(msym))), extraTodo), cons(aitem, aliases));
       }
@@ -10774,8 +10873,9 @@ function xaXaoCollectMgPrivSyms(syms, muid, privRaw, pubRaw, seen, privOwners, e
       } else {
         const onm = nth(1n, info);
         const ps = xaXaoParamNamesOnly(nth(2n, info), null);
+        const pargs = xaXaoParamArgsOnly(nth(2n, info), null);
         const msym = nth(3n, info);
-        const fdef = [sym("def"), stringToSymbol(onm), ps, cons(msym, ps)];
+        const fdef = [sym("def"), stringToSymbol(onm), ps, xaXaoAliasCall(msym, ps, pargs)];
         const aitem = [sym("xao-pre-alias"), huid, onm, fdef];
         return xaXaoCollectMgPrivSyms(tail(syms), muid, privRaw, pubRaw, xaAvlPut(nm, true, seen), xaAvlPut(nm, huid, privOwners), cons(cons(null, stringDowncase(String(msym))), extraTodo), cons(aitem, aliases));
       }
@@ -10863,8 +10963,9 @@ function xaXaoCollectPubAliases(helpers, pubRaw, seen, acc) {
           const info = tail(hit);
           const huid = nth(0n, info);
           const ps = xaXaoParamNamesOnly(nth(2n, info), null);
+          const pargs = xaXaoParamArgsOnly(nth(2n, info), null);
           const msym = nth(3n, info);
-          const fdef = [sym("def"), stringToSymbol(onm), ps, cons(msym, ps)];
+          const fdef = [sym("def"), stringToSymbol(onm), ps, xaXaoAliasCall(msym, ps, pargs)];
           const aitem = [sym("xao-pre-alias"), huid, onm, fdef];
           return xaXaoCollectPubAliases(tail(helpers), pubRaw, xaAvlPut(onm, true, seen), cons(aitem, acc));
         }
@@ -11415,6 +11516,35 @@ function xaAirNeededHookMask(forms, noStdHooksP, hasUserStd) {
   }
 }
 
+/**
+ * Walks forms for a reference to `apply`, the only head whose variadic lowering can emit a runtime
+ * proper-list guard.
+ */
+function xaAirHasApplyLoop(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(stk);
+    const rem = tail(stk);
+    if ((symbolp(e) && al_equal(stringDowncase(String(e)), "apply"))) {
+      return true;
+    } else if (pairp(e)) {
+      return xaAirHasApplyLoop(cons(head(e), cons(tail(e), rem)));
+    } else {
+      return xaAirHasApplyLoop(rem);
+    }
+  }
+}
+
+/**
+ * True when a program can make the variadic lowering emit its runtime proper-list guard, which calls the
+ * embedded `xa-std-proper-list-p`: that happens only for an `apply` whose callee is a `&rest` function or
+ * lambda, so a program carrying both a `&rest` marker and an `apply` has to keep the prelude alive.
+ */
+function xaAirRestApplyPlpP(forms) {
+  return (al_truthy(xaRstlHasRestLoop([forms])) ? xaAirHasApplyLoop([forms]) : null);
+}
+
 /** Derive the minimal list of embedded stdlib root functions to keep alive during AIR tree-shaking. */
 function xaAirStdRoots(noStdHooksP, mask, tfn) {
   const r0 = (((!(tfn === null)) && (al_len(tfn) > 0n)) ? ["xa-std-json-str"] : null);
@@ -11598,21 +11728,28 @@ function xaAirPrepCmodCore(forms, capsStr, shk, prof, pure, o2, contracts, trace
   const uforms = (al_truthy(preP) ? forms : xaExpandUserMacrosOpts(forms, allowStash));
   const hasUserStd = al_bool((!(xaPrepUserStdDefs(uforms, null) === null)));
   const hmask = xaAirNeededHookMask(uforms, noStdHooksP, hasUserStd);
+  const needsPlp = xaAirRestApplyPlpP(uforms);
   const needEmbed = (
     (noStdHooksP === null)
       ? true
       : (
         al_truthy(hasUserStd)
           ? hasUserStd
-          : (al_bool((!(tfn === null))) || al_bool((!((hmask & 96n) === 0n))))
+          : (
+            al_truthy(needsPlp)
+              ? needsPlp
+              : (al_bool((!(tfn === null))) || al_bool((!((hmask & 96n) === 0n))))
+          )
       )
   );
   const pforms = xaPrepFormsOpts(uforms, needEmbed, allowStash);
-  const stdRoots = xaAirStdRoots(noStdHooksP, hmask, tfn);
+  const stdRoots0 = xaAirStdRoots(noStdHooksP, hmask, tfn);
+  const stdRoots = (al_truthy(needsPlp) ? cons("xa-std-proper-list-p", stdRoots0) : stdRoots0);
   const mod0a = xaCmodNew();
   const xcmo2 = ((al_truthy(o2) || (!(cflags === null))) ? [o2, null, null, cflags] : null);
   const mod0 = xaCmodUpd(mod0a, _prof, prof, _pure, (al_truthy(pure) ? true : true), _o2, xcmo2);
-  const mod1 = xaScanTopLoopPre(pforms, mod0);
+  const mod1r = xaScanTopLoopPre(pforms, mod0);
+  const mod1 = xaRstlLowerCmod(mod1r);
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, al_bool((shk === null))));
   const mod1s = xaAirShakeMod(mod1u, shk, stdRoots, hasUserStd);
   const _dead = xaAirCheckDroppedUserFns(mod1u, mod1s);

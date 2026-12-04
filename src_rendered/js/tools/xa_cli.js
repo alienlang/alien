@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 455 fns, 0 structs | 170 effectful]
+// [Alien pure view (js) | 457 fns, 0 structs | 170 effectful]
 // effects: sys-exec=58, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1500,7 +1500,7 @@ function xacPrintHelp() {
   print("  --verify-native           Verify pure compilation + zero-dep native certifying verifier (alien-verify)");
   print("  --native                  Use native verifier backend with --verify (alias for --verify-native)");
   print("  --lean                    Extract pure Alien --file to Lean 4 via alien-lean");
-  print("  --render <py|js|ts|rust|go|erl|compact>");
+  print("  --render <py|js|ts|rust|go|erl|cpp|compact>");
   print("                            Render Alien --file to human-readable or compact Alien syntax via alien-render");
   print("  --fmt                     Format/flatten Alien --file (let->let*, ->>, cond, and/or) via alien-fmt");
   print("  --fmt-in-place, -i        Format --file in place (implies --fmt; requires regular file)");
@@ -1699,7 +1699,7 @@ function xacTakeTarget(rest, opts) {
   }
 }
 
-/** Validate a --render target language alias (py, js, ts, rust, go, erl, compact/alien). */
+/** Validate a --render target language alias (py, js, ts, rust, go, erl, cpp/c++/cxx, compact/alien). */
 /** @param {string} raw @returns {boolean} */
 function xacValidRenderLangP(raw) {
   const low = stringDowncase(raw);
@@ -1725,7 +1725,16 @@ function xacValidRenderLangP(raw) {
                       al_equal(low, "golang") ||
                       (
                         al_equal(low, "erl") ||
-                        (al_equal(low, "erlang") || (al_equal(low, "compact") || al_equal(low, "alien")))
+                        (
+                          al_equal(low, "erlang") ||
+                          (
+                            al_equal(low, "cpp") ||
+                            (
+                              al_equal(low, "c++") ||
+                              (al_equal(low, "cxx") || (al_equal(low, "compact") || al_equal(low, "alien")))
+                            )
+                          )
+                        )
                       )
                     )
                   )
@@ -1743,7 +1752,7 @@ function xacValidRenderLangP(raw) {
 /** @param {XacStrList} rest @param {XacOpts} opts @returns {XacResult<unknown>} */
 function xacTakeRender(rest, opts) {
   if ((rest === null)) {
-    return cons(null, "missing value for --render (expected py, js, ts, rust, go, erl, or compact)");
+    return cons(null, "missing value for --render (expected py, js, ts, rust, go, erl, cpp, or compact)");
   } else {
     const lang = head(rest);
     if (al_truthy(xacValidRenderLangP(lang))) {
@@ -1751,7 +1760,7 @@ function xacTakeRender(rest, opts) {
     } else {
       return cons(
         null,
-        ("invalid --render value: " + lang + " (expected py, js, ts, rust, go, erl, or compact)")
+        ("invalid --render value: " + lang + " (expected py, js, ts, rust, go, erl, cpp, or compact)")
       );
     }
   }
@@ -4170,7 +4179,7 @@ function xacDoLean(opts, selfDir, t0) {
   }
 }
 
-/** Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, or compact syntax. */
+/** Invoke alien-render on a prepared source file to translate Alien into py, js, ts, rust, go, erl, cpp, or compact syntax. */
 /** @param {XacOpts} opts @param {string} selfDir @param {string} srcPath @param {string} origPath @param {bigint} t0 @caps (!io !fs !exec !try) @returns {bigint} */
 function xacRunRenderOn(opts, selfDir, srcPath, origPath, t0) {
   return xacLetOkWith(e(xacErrOpts(opts, "render", e, 1n, t0)), (renderBin(xacResolveRenderBin(opts, selfDir)))(), (() => {
@@ -7029,6 +7038,36 @@ function xacTypeExprListP(xs, tmap) {
   }
 }
 
+/** Check closed-union members, where the nullable `nil` member is legal beside ordinary type expressions. */
+/** @param {unknown} xs @param {XacStrIntMap} tmap @returns {boolean} */
+function xacUnionMemberListP(xs, tmap) {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && ((head(xs) === null) || al_truthy(xacTypeExprP(head(xs), tmap))))) {
+    return xacUnionMemberListP(tail(xs), tmap);
+  } else {
+    return null;
+  }
+}
+
+/** Recognize a well-formed closed union so `(list (or i64 str))` is read as a type, never as a refinement predicate. */
+/** @param {unknown} p0 @param {XacStrIntMap} tmap @returns {boolean} */
+function xacOrTypeExprP(p0, tmap) {
+  return (
+    pairp(p0)
+      ? (
+        symbolp(head(p0))
+          ? (
+            (!(head(p0) === null))
+              ? (al_equal(stringDowncase(String(head(p0))), "or") ? xacTypeExprP(p0, tmap) : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
 /** Check whether an AST node is a syntactically valid `!cap` or `!e` effect symbol inside a 3-arg `fn` type. */
 /** @param {unknown} x @param {boolean} allowPure @returns {boolean} */
 function xacFnEffSymP(x, allowPure) {
@@ -7122,6 +7161,10 @@ function xacTypeExprP(expr, tmap) {
       return ((n === 1n) ? xacTypeExprP(head(args), tmap) : null);
     } else if ((al_equal(hs, "pair") || al_equal(s, "map"))) {
       return ((n === 2n) ? xacTypeExprListP(args, tmap) : null);
+    } else if (al_equal(hs, "pid")) {
+      return ((n === 1n) ? xacTypeExprP(head(args), tmap) : null);
+    } else if (al_equal(hs, "or")) {
+      return ((n >= 2n) ? xacUnionMemberListP(args, tmap) : null);
     } else if (al_equal(hs, "values")) {
       return xacTypeExprListP(args, tmap);
     } else if (al_equal(hs, "tuple")) {
@@ -7290,6 +7333,8 @@ function xacRetHasRefinementP(rawret, tmap, resIsTp) {
         al_equal(ts, "?") ||
         al_equal(ts, "tuple"))) {
         return null;
+      } else if ((al_equal(ts, "or") || al_equal(ts, "pid"))) {
+        return al_bool((!(al_truthy(xacTypeExprP(rawret, tmap)))));
       } else if ((ar > 0n)) {
         return ment;
       } else if ((al_equal(ts, "list") ||
@@ -7297,7 +7342,11 @@ function xacRetHasRefinementP(rawret, tmap, resIsTp) {
         al_equal(ts, "pvec") ||
         al_equal(ts, "!vec") ||
         al_equal(ts, "future"))) {
-        return (al_truthy(ment) ? ment : xacRetPredHeadP(p0));
+        return (
+          al_truthy(ment)
+            ? ment
+            : (al_truthy(xacRetPredHeadP(p0)) ? al_bool((!(al_truthy(xacOrTypeExprP(p0, tmap))))) : null)
+        );
       } else {
         return true;
       }
@@ -8289,24 +8338,27 @@ function xacPreludeThmP(tname) {
   return (
     al_equal(tname, "aTruth_aBool") ||
     (
-      al_equal(tname, "aMapGetList_remove_ne") ||
+      al_equal(tname, "aTruth_if_true_nil") ||
       (
-        al_equal(tname, "aMapGetOrList_remove_ne") ||
+        al_equal(tname, "aMapGetList_remove_ne") ||
         (
-          al_equal(tname, "aMapHasList_put_eq") ||
+          al_equal(tname, "aMapGetOrList_remove_ne") ||
           (
-            al_equal(tname, "aMapHasList_put_ne") ||
+            al_equal(tname, "aMapHasList_put_eq") ||
             (
-              al_equal(tname, "aMapHasList_remove_eq") ||
+              al_equal(tname, "aMapHasList_put_ne") ||
               (
-                al_equal(tname, "aMapHasList_remove_ne") ||
+                al_equal(tname, "aMapHasList_remove_eq") ||
                 (
-                  al_equal(tname, "aI64VecLenTyped_set") ||
+                  al_equal(tname, "aMapHasList_remove_ne") ||
                   (
-                    al_equal(tname, "aI32VecLenTyped_set") ||
+                    al_equal(tname, "aI64VecLenTyped_set") ||
                     (
-                      al_equal(tname, "aU8VecLenTyped_set") ||
-                      (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                      al_equal(tname, "aI32VecLenTyped_set") ||
+                      (
+                        al_equal(tname, "aU8VecLenTyped_set") ||
+                        (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                      )
                     )
                   )
                 )

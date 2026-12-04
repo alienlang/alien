@@ -5,7 +5,7 @@ package acr_http
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -222,14 +222,14 @@ type TlsStreamCmd interface {
 }
 
 type TlsStreamWrite struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	Wire string
 }
 
 func (TlsStreamWrite) isTlsStreamCmd() {}
 
 type TlsStreamFinish struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	Wire string
 }
 
@@ -249,14 +249,14 @@ type TlsStreamAns interface {
 }
 
 type TlsStreamWriteRes struct {
-	From AlPid
+	From AlPid[any]
 	Ok bool
 }
 
 func (TlsStreamWriteRes) isTlsStreamAns() {}
 
 type TlsStreamFinishRes struct {
-	From AlPid
+	From AlPid[any]
 	Ok bool
 	Conn *tls.Tlsconnection
 }
@@ -1879,7 +1879,7 @@ func tlsCloseRawFd(conn *tls.Tlsconnection) bool {
 // closes on normal exit while the HTTPS reaper owns crash cleanup so the fd is closed exactly once.
 // local
 // !caps: (!io !actors)
-func tlsStreamWriterLoop(conn *tls.Tlsconnection, owner AlPid, reaperOwned bool) AlSym {
+func tlsStreamWriterLoop(conn *tls.Tlsconnection, owner AlPid[any], reaperOwned bool) AlSym {
 	wself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -2487,7 +2487,7 @@ func connServeLoop[V any, W any](fd int64, buf string, handler func(map[AlSym]V)
 // Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
 // local
 // !caps: (!io !actors !dyn)
-func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid) AlSym {
+func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[any]) AlSym {
 	connServeLoop(fd, "", handler, cfg, alGet(cfg, alSym(":max-keep-alive-requests")))
 	net.acrTcpClose(fd)
 	send(reaper, []any{alSym("closed"), self()})
@@ -2497,7 +2497,7 @@ func connActor[V any, W any](fd int64, handler func(map[AlSym]V) map[AlSym]W, cf
 // Close every active connection socket (when fd >= 0) and forcefully kill its actor during server shutdown.
 // local
 // !caps: (!io !actors)
-func reaperKillAll(active map[AlPid]int64, pids []AlPid) bool {
+func reaperKillAll(active map[AlPid[any]]int64, pids []AlPid[any]) bool {
 	if (pids == nil) {
 		return true
 	} else {
@@ -2514,7 +2514,7 @@ func reaperKillAll(active map[AlPid]int64, pids []AlPid) bool {
 // Wait for 'down from every killed plain-HTTP connection actor (or deadline), closing any late accepted sockets.
 // local
 // !caps: (!io !actors)
-func reaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
+func reaperAwaitDowns(active map[AlPid[any]]int64, deadlineNs int64) bool {
 	if (alLen(active) == 0) {
 		return true
 	} else {
@@ -2551,7 +2551,7 @@ func reaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
 // and immediately closes any client fd whose connection actor crashed before normal cleanup.
 // local
 // !caps: (!io !actors !dyn)
-func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid, active map[AlPid]int64) AlSym {
+func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[any], active map[AlPid[any]]int64) AlSym {
 	msg := recv()
 	if (numberp(msg) && (!f64p(msg))) {
 		cfd := msg
@@ -2601,7 +2601,7 @@ func connReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map
 // Supervised TCP accept loop forwarding each accepted client fd to the connection reaper.
 // local
 // !caps: (!io !actors)
-func acceptLoopActor(lfd int64, reaper AlPid, pollMs int64) AlSym {
+func acceptLoopActor(lfd int64, reaper AlPid[any], pollMs int64) AlSym {
 	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
 	if (!(cfd == nil)) {
 		send(reaper, cfd)
@@ -2916,7 +2916,7 @@ func tlsReadHttpRequest[V any](conn tls.Tlsconnection, buf string, cfg map[AlSym
 // Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
 // local
 // !caps: (!io !actors !dyn)
-func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, reaper AlPid) *tls.Tlsconnection {
+func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, remReqs int64, reaper AlPid[any]) *tls.Tlsconnection {
 	if (remReqs <= 0) {
 		return conn
 	} else {
@@ -2975,7 +2975,7 @@ func httpsConnServeLoop[V any, W any](conn tls.Tlsconnection, buf string, handle
 // Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
 // local
 // !caps: (!io !actors !dyn)
-func httpsConnActor[V any, W any](conn tls.Tlsconnection, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid) AlSym {
+func httpsConnActor[V any, W any](conn tls.Tlsconnection, handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaper AlPid[any]) AlSym {
 	finalConn := httpsConnServeLoop(
 		conn,
 		"",
@@ -2994,7 +2994,7 @@ func httpsConnActor[V any, W any](conn tls.Tlsconnection, handler func(map[AlSym
 // Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late TLS sockets raw.
 // local
 // !caps: (!io !actors)
-func httpsReaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
+func httpsReaperAwaitDowns(active map[AlPid[any]]int64, deadlineNs int64) bool {
 	if (alLen(active) == 0) {
 		return true
 	} else {
@@ -3028,7 +3028,7 @@ func httpsReaperAwaitDowns(active map[AlPid]int64, deadlineNs int64) bool {
 // Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
 // local
 // !caps: (!io !actors !dyn)
-func httpsReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid, active map[AlPid]int64) AlSym {
+func httpsReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg map[AlSym]int64, reaperSelf AlPid[any], active map[AlPid[any]]int64) AlSym {
 	msg := recv()
 	if (pairp(msg) && alEq(alHead(msg), alSym("accept-tls"))) {
 		conn := nth(1, msg)
@@ -3074,7 +3074,7 @@ func httpsReaperLoop[V any, W any](handler func(map[AlSym]V) map[AlSym]W, cfg ma
 // Supervised TLS 1.3 accept loop forwarding each authenticated TLSConnection to the HTTPS reaper.
 // local
 // !caps: (!io !fs-ro !actors)
-func httpsAcceptLoopActor(lfd int64, certDer string, privSeed string, reaper AlPid, hsTmo int64) AlSym {
+func httpsAcceptLoopActor(lfd int64, certDer string, privSeed string, reaper AlPid[any], hsTmo int64) AlSym {
 	conn := tls.acrTlsAccept(lfd, certDer, privSeed, hsTmo)
 	if (!(conn == nil)) {
 		send(reaper, []any{alSym("accept-tls"), conn})

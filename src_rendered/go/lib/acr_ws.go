@@ -5,7 +5,7 @@ package acr_ws
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -195,13 +195,13 @@ type WsConn struct {
 	IsClient bool
 	MaxFrameBytes int64
 	TimeoutMs int64
-	Writer AlPid
-	Reader AlPid
+	Writer AlPid[any]
+	Reader AlPid[any]
 	Path string
 	Headers map[string]string
 }
 
-func makeWsconn(fd int64, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid, reader AlPid, path string, headers map[string]string) WsConn {
+func makeWsconn(fd int64, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[any], reader AlPid[any], path string, headers map[string]string) WsConn {
 	return WsConn{Fd: fd, IsClient: isClient, MaxFrameBytes: maxFrameBytes, TimeoutMs: timeoutMs, Writer: writer, Reader: reader, Path: path, Headers: headers}
 }
 
@@ -221,11 +221,11 @@ func makeWsmessage(kind AlSym, data string, code int64) WsMessage {
 type WsServer struct {
 	Lfd int64
 	Port int64
-	Sup AlPid
-	Reaper AlPid
+	Sup AlPid[any]
+	Reaper AlPid[any]
 }
 
-func makeWsserver(lfd int64, port int64, sup AlPid, reaper AlPid) WsServer {
+func makeWsserver(lfd int64, port int64, sup AlPid[any], reaper AlPid[any]) WsServer {
 	return WsServer{Lfd: lfd, Port: port, Sup: sup, Reaper: reaper}
 }
 
@@ -235,7 +235,7 @@ type WsWriterCmd interface {
 }
 
 type WsWriteFrame struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	Opcode int64
 	Fin bool
 	Payload string
@@ -244,7 +244,7 @@ type WsWriteFrame struct {
 func (WsWriteFrame) isWsWriterCmd() {}
 
 type WsWriteClose struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	Code int64
 	Reason string
 	ShutdownFd bool
@@ -253,7 +253,7 @@ type WsWriteClose struct {
 func (WsWriteClose) isWsWriterCmd() {}
 
 type WsWriterStop struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 }
 
 func (WsWriterStop) isWsWriterCmd() {}
@@ -264,7 +264,7 @@ type WsWriterReply interface {
 }
 
 type WsWriteAck struct {
-	From AlPid
+	From AlPid[any]
 	Ok bool
 	AlreadyClosed bool
 }
@@ -277,21 +277,21 @@ type WsReaderCmd interface {
 }
 
 type WsReadMsg struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	TimeoutMs int64
 }
 
 func (WsReadMsg) isWsReaderCmd() {}
 
 type WsReaderDrainClose struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 	TimeoutMs int64
 }
 
 func (WsReaderDrainClose) isWsReaderCmd() {}
 
 type WsReaderStop struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 }
 
 func (WsReaderStop) isWsReaderCmd() {}
@@ -302,7 +302,7 @@ type WsReaderReply interface {
 }
 
 type WsReadAns struct {
-	From AlPid
+	From AlPid[any]
 	Msg *WsMessage
 }
 
@@ -320,21 +320,21 @@ type WsReaperAccept struct {
 func (WsReaperAccept) isWsReaperMsg() {}
 
 type WsReaperTrack struct {
-	Cpid AlPid
-	Writer AlPid
-	Reader AlPid
+	Cpid AlPid[any]
+	Writer AlPid[any]
+	Reader AlPid[any]
 }
 
 func (WsReaperTrack) isWsReaperMsg() {}
 
 type WsReaperClosed struct {
-	Cpid AlPid
+	Cpid AlPid[any]
 }
 
 func (WsReaperClosed) isWsReaperMsg() {}
 
 type WsReaperStop struct {
-	ReplyTo AlPid
+	ReplyTo AlPid[any]
 }
 
 func (WsReaperStop) isWsReaperMsg() {}
@@ -342,11 +342,11 @@ func (WsReaperStop) isWsReaperMsg() {}
 // Tracked resource record for one active server connection actor.
 type WsConnTrack struct {
 	Cfd int64
-	Writer *AlPid
-	Reader *AlPid
+	Writer *AlPid[any]
+	Reader *AlPid[any]
 }
 
-func makeWsconntrack(cfd int64, writer *AlPid, reader *AlPid) WsConnTrack {
+func makeWsconntrack(cfd int64, writer *AlPid[any], reader *AlPid[any]) WsConnTrack {
 	return WsConnTrack{Cfd: cfd, Writer: writer, Reader: reader}
 }
 
@@ -1433,7 +1433,7 @@ func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, time
 // Synchronously request writer actor to transmit one frame, returning t on success.
 // local
 // !caps: !actors
-func writerSendFrame(writer AlPid, opcode int64, fin bool, payload string) bool {
+func writerSendFrame(writer AlPid[any], opcode int64, fin bool, payload string) bool {
 	me := self()
 	send(writer, WsWriteFrame{ReplyTo: me, Opcode: opcode, Fin: fin, Payload: payload})
 	__xar_msg := alRecvTimeout(30000) // recv-match
@@ -1457,7 +1457,7 @@ func writerSendFrame(writer AlPid, opcode int64, fin bool, payload string) bool 
 // Synchronously request writer actor to send a Close frame (at most once), returning WsWriterReply.
 // local
 // !caps: !actors
-func writerSendCloseAck(writer AlPid, code int64, reason string, shutdownFd bool) WsWriterReply {
+func writerSendCloseAck(writer AlPid[any], code int64, reason string, shutdownFd bool) WsWriterReply {
 	me := self()
 	send(writer, WsWriteClose{ReplyTo: me, Code: code, Reason: reason, ShutdownFd: shutdownFd})
 	__xar_msg := alRecvTimeout(15000) // recv-match
@@ -1483,7 +1483,7 @@ func writerSendCloseAck(writer AlPid, code int64, reason string, shutdownFd bool
 // Synchronously request writer actor to send a Close frame (at most once), returning t on success.
 // local
 // !caps: !actors
-func writerSendClose(writer AlPid, code int64, reason string, shutdownFd bool) bool {
+func writerSendClose(writer AlPid[any], code int64, reason string, shutdownFd bool) bool {
 	__xar_m := writerSendCloseAck(writer, code, reason, shutdownFd)
 	if __xar_v, ok := __xar_m.(WsWriteAck); ok {
 		ok := __xar_v.Ok
@@ -1496,7 +1496,7 @@ func writerSendClose(writer AlPid, code int64, reason string, shutdownFd bool) b
 // Dedicated per-connection writer actor serializing all outgoing frames and close handshake on fd.
 // local
 // !caps: (!io !fs-ro !actors)
-func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClosed bool, owner *AlPid) AlSym {
+func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClosed bool, owner *AlPid[any]) AlSym {
 	wself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -1574,7 +1574,7 @@ func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClo
 // Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
 // local
 // !caps: (!io !actors)
-func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid, fragOp int64, fragLen int64, fragParts []string) WsReadStep {
+func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[any], fragOp int64, fragLen int64, fragParts []string) WsReadStep {
 	__xar_m := readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs)
 	if _, ok := __xar_m.(WsFrameTimeout); ok {
 		if (fragOp == 0) {
@@ -1733,7 +1733,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 // Dedicated per-connection reader actor owning the leftover byte buffer and reassembly state.
 // local
 // !caps: (!io !actors)
-func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid, closed bool, owner *AlPid) AlSym {
+func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writer AlPid[any], closed bool, owner *AlPid[any]) AlSym {
 	rself := self()
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
@@ -1797,7 +1797,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 // Construct a WsConn spawning its dedicated writer and reader green actors (monitoring owner when set).
 // local
 // !caps: (!io !fs-ro !actors)
-func wsMakeConn(fd int64, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid) WsConn {
+func wsMakeConn(fd int64, isClient bool, opts WsOpts, leftover string, path string, headers map[string]string, owner *AlPid[any]) WsConn {
 	maxFb := wsoptsMaxFrameBytes(opts)
 	rdTmo := wsoptsReadTimeoutMs(opts)
 	wrTmo := wsoptsWriteTimeoutMs(opts)
@@ -1873,7 +1873,7 @@ func wsValidHostP(host string) bool {
 // Internal HTTP/1.1 Upgrade handshake allowing server connections to bind reader/writer lifetime to owner.
 // local
 // !caps: (!io !fs-ro !actors)
-func wsUpgradeImpl(fd int64, opts WsOpts, owner *AlPid) *WsConn {
+func wsUpgradeImpl(fd int64, opts WsOpts, owner *AlPid[any]) *WsConn {
 	rdTmo := wsoptsReadTimeoutMs(opts)
 	wrTmo := wsoptsWriteTimeoutMs(opts)
 	__xar_m := readHttpHdrBlock(fd, "", 16384, rdTmo, 0)
@@ -2250,7 +2250,7 @@ func acrWsClose(conn WsConn, code int64, reason string) bool {
 // Per-connection green actor: performs Upgrade handshake, invokes user handler, and cleans up.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func wsConnActor[R any](cfd int64, handler func(WsConn) R, opts WsOpts, reaper AlPid) AlSym {
+func wsConnActor[R any](cfd int64, handler func(WsConn) R, opts WsOpts, reaper AlPid[any]) AlSym {
 	conn := wsUpgradeImpl(cfd, opts, self())
 	if (conn == nil) {
 		net.acrTcpClose(cfd)
@@ -2287,7 +2287,7 @@ func wsReaperCleanup(tr WsConnTrack) bool {
 // Close every active connection socket, monitor helper actors, kill all active actors, and return pending pids.
 // local
 // !caps: (!io !actors)
-func wsReaperKillAll(active map[AlPid]WsConnTrack, pids []AlPid, pending map[AlPid]bool) map[AlPid]bool {
+func wsReaperKillAll(active map[AlPid[any]]WsConnTrack, pids []AlPid[any], pending map[AlPid[any]]bool) map[AlPid[any]]bool {
 	if (pids == nil) {
 		return pending
 	} else {
@@ -2327,7 +2327,7 @@ func wsReaperKillAll(active map[AlPid]WsConnTrack, pids []AlPid, pending map[AlP
 // Wait for 'down from every killed connection/reader/writer actor (or deadline), cleaning up late arrivals.
 // local
 // !caps: (!io !actors)
-func wsReaperAwaitDowns(pending map[AlPid]bool, deadlineNs int64) bool {
+func wsReaperAwaitDowns(pending map[AlPid[any]]bool, deadlineNs int64) bool {
 	if (alLen(pending) == 0) {
 		return true
 	} else {
@@ -2377,7 +2377,7 @@ func wsReaperAwaitDowns(pending map[AlPid]bool, deadlineNs int64) bool {
 // Connection spawner & crash-cleanup reaper for supervised WebSocket servers.
 // local
 // !caps: (!io !fs-ro !actors !e)
-func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid, active map[AlPid]WsConnTrack) AlSym {
+func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid[any], active map[AlPid[any]]WsConnTrack) AlSym {
 	__xar_msg := alRecv() // recv-match
 	if (alIsPair(__xar_msg) &&
 		(alHead(__xar_msg) == alSym("down")) &&
@@ -2453,7 +2453,7 @@ func wsReaperLoop[R any](handler func(WsConn) R, opts WsOpts, reaperSelf AlPid, 
 // Supervised TCP accept loop forwarding each accepted socket to the WebSocket reaper.
 // local
 // !caps: (!io !actors)
-func wsAcceptLoop(lfd int64, reaper AlPid, pollMs int64) AlSym {
+func wsAcceptLoop(lfd int64, reaper AlPid[any], pollMs int64) AlSym {
 	cfd := net.acrTcpAcceptOpt(lfd, pollMs)
 	if (!(cfd == nil)) {
 		send(reaper, WsReaperAccept{Cfd: cfd})

@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; A false `<Struct>-p` branch drops exactly the matched member and keeps the rest of the union.
+(struct Pt (x i64) (y i64))
+
+(struct Qt (a i64))
+
+(def bad ((v (or Pt Qt))) -> Pt
+  (if (Pt-p v) (make-Pt 0 0) v))
+
+(def main () -> i64 0)

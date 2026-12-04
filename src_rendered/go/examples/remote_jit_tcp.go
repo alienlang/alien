@@ -5,7 +5,7 @@ package alien
 // Alien semantics helpers used below
 type AlSym string
 
-type AlPid any
+type AlPid[M any] any
 
 type AlPair struct {
 	Head any
@@ -124,7 +124,7 @@ type JitMsg interface {
 }
 
 type JitReq struct {
-	ReplyPid AlPid
+	ReplyPid AlPid[any]
 	ReplyPort Port
 	Code []any
 	FnName string
@@ -135,7 +135,7 @@ func (JitReq) isJitMsg() {}
 
 type JitResp struct {
 	Tag AlSym
-	Worker AlPid
+	Worker AlPid[any]
 	Ans any
 }
 
@@ -358,7 +358,7 @@ func runClient(srvPort Port, cliPort Port) []any {
 
 // Launches the separate JIT server process and reports its exit tuple to the parent.
 // !caps: (!actors !exec)
-func spawnSrv(parent AlPid, comp string, srvLp string, port Port, ready string) any {
+func spawnSrv(parent AlPid[any], comp string, srvLp string, port Port, ready string) any {
 	return send(
 		parent,
 		sysExec(

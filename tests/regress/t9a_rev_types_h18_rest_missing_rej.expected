@@ -1,0 +1,1 @@
+COMPILE-ERROR: &rest must be followed by a rest parameter

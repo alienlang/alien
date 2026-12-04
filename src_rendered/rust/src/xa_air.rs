@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 511 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 512 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -5490,6 +5490,32 @@ pub fn xa_air_v_mem_operands(args: Val) -> Val {
     }
 }
 
+/// Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
+/// refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
+/// this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
+/// header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
+/// applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+pub fn xa_air_v_offset_window(bname: Val, valtbl: Val, blocks: Val) -> Val {
+    let kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, HashMap::new(), 0);
+    if kf.is_none() {
+        None
+    } else {
+        let kname = tail(kf);
+        let kinfo = xa_air_kind_info(kname);
+        if kinfo.is_none() {
+            None
+        } else {
+            let tf = xa_air_v_chain_get_fact_loop(bname, "tag", valtbl, blocks, HashMap::new(), 0);
+            let tg = (if tf.is_none() { None } else { tail(tf) });
+            if (numberp(tg) && (!(tg == nth(1, kinfo)))) {
+                vec![concat("tag ", tg.to_string()), tg, (0 - tg), -1, true]
+            } else {
+                vec![kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)]
+            }
+        }
+    }
+}
+
 /// Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
 pub fn xa_air_v_check_const_offset(opstr: Val, args: Val, valtbl: Val, blocks: Val, fn_name: Val, blk_name: Val, src: Val, errs: Val) -> Val {
     if xa_air_v_mem_op_p(opstr).is_none() {
@@ -5503,40 +5529,35 @@ pub fn xa_air_v_check_const_offset(opstr: Val, args: Val, valtbl: Val, blocks: V
             let bname = xa_air_v_op_arg1(base_op);
             let bty = xa_air_v_val_type(bname, valtbl);
             let off = xa_air_v_op_arg1(off_op);
-            let kf = xa_air_v_chain_get_fact_loop(bname, "kind", valtbl, blocks, HashMap::new(), 0);
-            if kf.is_none() {
+            let win = xa_air_v_offset_window(bname, valtbl, blocks);
+            if win.is_none() {
                 errs
             } else {
-                let kname = tail(kf);
-                let kinfo = xa_air_kind_info(kname);
-                if kinfo.is_none() {
-                    errs
+                let kname = nth(0, win);
+                let tag = nth(1, win);
+                let min_off = nth(2, win);
+                let max_off = nth(3, win);
+                let var_p = nth(4, win);
+                let tb = (if mty.is_none() { 8 } else { xa_air_type_bytes(mty) });
+                let w = (if (tb > 0) { tb } else { 8 });
+                let lo = (if al_truthy(xa_air_v_type_is_p(bty, "ptr")) { (min_off + tag) } else { min_off });
+                let hi_end = (if al_truthy(xa_air_v_type_is_p(bty, "ptr")) { ((max_off + tag) + 8) } else { (max_off + 8) });
+                if ((off < lo) || (var_p.is_none() && ((off + w) > hi_end))) {
+                    xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5(
+                        "Constant offset ",
+                        off.to_string(),
+                        " (width ",
+                        w.to_string(),
+                        xa_cat5(
+                            ") out of bounds for kind ",
+                            kname.to_string(),
+                            " [",
+                            lo.to_string(),
+                            concat("..", concat((hi_end - w).to_string(), "]"))
+                        )
+                    ))
                 } else {
-                    let tag = nth(1, kinfo);
-                    let min_off = nth(2, kinfo);
-                    let max_off = nth(3, kinfo);
-                    let var_p = nth(4, kinfo);
-                    let tb = (if mty.is_none() { 8 } else { xa_air_type_bytes(mty) });
-                    let w = (if (tb > 0) { tb } else { 8 });
-                    let lo = (if al_truthy(xa_air_v_type_is_p(bty, "ptr")) { (min_off + tag) } else { min_off });
-                    let hi_end = (if al_truthy(xa_air_v_type_is_p(bty, "ptr")) { ((max_off + tag) + 8) } else { (max_off + 8) });
-                    if ((off < lo) || (var_p.is_none() && ((off + w) > hi_end))) {
-                        xa_air_v_push_err(errs, fn_name, blk_name, src, xa_cat5(
-                            "Constant offset ",
-                            off.to_string(),
-                            " (width ",
-                            w.to_string(),
-                            xa_cat5(
-                                ") out of bounds for kind ",
-                                kname.to_string(),
-                                " [",
-                                lo.to_string(),
-                                concat("..", concat((hi_end - w).to_string(), "]"))
-                            )
-                        ))
-                    } else {
-                        errs
-                    }
+                    errs
                 }
             }
         } else {
