@@ -1115,7 +1115,7 @@ exists on x86-64:
 | BCE (IPA, seeded) | H: range facts |
 | `$u` entries, param guards | H: `call.u` |
 | f64 unboxing, `$f64` ABI | H: rep selection |
-| FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3129) | H: reuse ops (§4.2) |
+| FBIP [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3314) | H: reuse ops (§4.2) |
 | exact MV, MV leaf finish | H: static arity |
 | dense case jump tables | H→L: `switch` / balanced BST ([`xa-air-l-emit-case-plan`](../src/xa_air_lower.aln#L4428)) |
 | symbol PHF / by-length | H→L: portable PHF `switch` + `h.eq` slot check ([`xa-air-l-symcase-emit`](../src/xa_air_lower.aln#L4200)) |
