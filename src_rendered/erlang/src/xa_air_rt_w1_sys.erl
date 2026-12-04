@@ -2980,20 +2980,20 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             while,
                             ['u<', sb, se],
                             [
-                                'let*',
-                                [[ov, i64, [load, i64, ['i64->ptr', sb], 0]], [tg, i64, ['and', ov, 7]]],
+                                'let',
+                                [[ov, i64, [load, i64, ['i64->ptr', sb], 0]]],
                                 [
                                     'if',
-                                    ['u<', ['-', tg, 1], 6],
+                                    ['or', ['u<', ['-', ov, os], osz], ['u<', ['-', ov, ns], nsz]],
                                     [
                                         'let',
-                                        [[obj, i64, ['-', ov, tg]]],
+                                        [[tg, i64, ['and', ov, 7]]],
                                         [
                                             'if',
-                                            ['or', ['u<', ['-', obj, os], osz], ['u<', ['-', obj, ns], nsz]],
+                                            ['u<', ['-', tg, 1], 6],
                                             [
                                                 'let*',
-                                                [[op, ptr, ['i64->ptr', obj]], [chdr, i64, [load, i64, op, 0]]],
+                                                [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
                                                 [
                                                     'if',
                                                     ['!=', ['and', chdr, 1], 0],
@@ -3038,14 +3038,18 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                                                                     [store, i64, to_p, 40, [load, i64, op, 40]]
                                                                                 ],
                                                                                 [
-                                                                                    'let',
-                                                                                    [['end', i64, ['-', ctot, 16]], [off, i64, 8]],
-                                                                                    [vstore, [vec, i8, 16], to_p, 'end', [vload, [vec, i8, 16], op, 'end']],
+                                                                                    'if',
+                                                                                    ['u>=', ctot, 56],
                                                                                     [
-                                                                                        while,
-                                                                                        ['<', off, 'end'],
-                                                                                        [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                                                        ['set!', off, ['+', off, 16]]
+                                                                                        'let',
+                                                                                        [[off, i64, ['-', ctot, 16]]],
+                                                                                        [
+                                                                                            while,
+                                                                                            ['>=', off, 8],
+                                                                                            [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                                            ['set!', off, ['-', off, 16]]
+                                                                                        ],
+                                                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
                                                                                     ]
                                                                                 ]
                                                                             ]
@@ -3492,85 +3496,81 @@ xa_air_rt_w1s_gc_arena_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[cur, i64, s_i], [to_p, i64, [load, i64, ['i64->ptr', to_slot], 0]]],
+                [[cur, i64, s_i], [to_p, ptr, ['i64->ptr', [load, i64, ['i64->ptr', to_slot], 0]]]],
                 [
                     while,
                     ['u<', cur, e_i],
                     [
-                        'let*',
-                        [[ov, i64, [load, i64, ['i64->ptr', cur], 0]], [tg, i64, ['and', ov, 7]]],
+                        'let',
+                        [[ov, i64, [load, i64, ['i64->ptr', cur], 0]]],
                         [
                             'if',
-                            ['u<', ['-', tg, 1], 6],
+                            ['u<', ['-', ov, ns], nsz],
                             [
                                 'let',
-                                [[obj, i64, ['-', ov, tg]]],
+                                [[tg, i64, ['and', ov, 7]]],
                                 [
                                     'if',
-                                    ['u<', ['-', obj, ns], nsz],
+                                    ['u<', ['-', tg, 1], 6],
                                     [
-                                        'let',
-                                        [[chdr, i64, [load, i64, ['i64->ptr', obj], 0]]],
+                                        'let*',
+                                        [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
                                         [
                                             'if',
                                             ['!=', ['and', chdr, 1], 0],
                                             [store, i64, ['i64->ptr', cur], 0, ['or', ['-', chdr, 1], tg]],
                                             [
                                                 progn,
-                                                [store, i64, ['i64->ptr', to_p], 0, chdr],
+                                                [store, i64, to_p, 0, chdr],
                                                 [
                                                     'let',
                                                     [[ctot, i64, [shr, chdr, 8]]],
                                                     [
                                                         'if',
                                                         ['==', ctot, 24],
-                                                        [
-                                                            progn,
-                                                            [store, i64, ['i64->ptr', to_p], 8, [load, i64, ['i64->ptr', obj], 8]],
-                                                            [store, i64, ['i64->ptr', to_p], 16, [load, i64, ['i64->ptr', obj], 16]]
-                                                        ],
+                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
                                                         [
                                                             'if',
                                                             ['==', ctot, 16],
-                                                            [store, i64, ['i64->ptr', to_p], 8, [load, i64, ['i64->ptr', obj], 8]],
+                                                            [store, i64, to_p, 8, [load, i64, op, 8]],
                                                             [
                                                                 'if',
                                                                 ['==', ctot, 32],
                                                                 [
                                                                     progn,
-                                                                    [store, i64, ['i64->ptr', to_p], 8, [load, i64, ['i64->ptr', obj], 8]],
-                                                                    [store, i64, ['i64->ptr', to_p], 16, [load, i64, ['i64->ptr', obj], 16]],
-                                                                    [store, i64, ['i64->ptr', to_p], 24, [load, i64, ['i64->ptr', obj], 24]]
+                                                                    [store, i64, to_p, 8, [load, i64, op, 8]],
+                                                                    [vstore, [vec, i8, 16], to_p, 16, [vload, [vec, i8, 16], op, 16]]
                                                                 ],
                                                                 [
                                                                     'if',
                                                                     ['==', ctot, 40],
                                                                     [
                                                                         progn,
-                                                                        [store, i64, ['i64->ptr', to_p], 8, [load, i64, ['i64->ptr', obj], 8]],
-                                                                        [store, i64, ['i64->ptr', to_p], 16, [load, i64, ['i64->ptr', obj], 16]],
-                                                                        [store, i64, ['i64->ptr', to_p], 24, [load, i64, ['i64->ptr', obj], 24]],
-                                                                        [store, i64, ['i64->ptr', to_p], 32, [load, i64, ['i64->ptr', obj], 32]]
+                                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                                        [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]]
                                                                     ],
                                                                     [
                                                                         'if',
                                                                         ['==', ctot, 48],
                                                                         [
                                                                             progn,
-                                                                            [store, i64, ['i64->ptr', to_p], 8, [load, i64, ['i64->ptr', obj], 8]],
-                                                                            [store, i64, ['i64->ptr', to_p], 16, [load, i64, ['i64->ptr', obj], 16]],
-                                                                            [store, i64, ['i64->ptr', to_p], 24, [load, i64, ['i64->ptr', obj], 24]],
-                                                                            [store, i64, ['i64->ptr', to_p], 32, [load, i64, ['i64->ptr', obj], 32]],
-                                                                            [store, i64, ['i64->ptr', to_p], 40, [load, i64, ['i64->ptr', obj], 40]]
+                                                                            [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]],
+                                                                            [vstore, [vec, i8, 16], to_p, 24, [vload, [vec, i8, 16], op, 24]],
+                                                                            [store, i64, to_p, 40, [load, i64, op, 40]]
                                                                         ],
                                                                         [
-                                                                            'let',
-                                                                            [[off, i64, 8]],
+                                                                            'if',
+                                                                            ['u>=', ctot, 56],
                                                                             [
-                                                                                while,
-                                                                                ['u<', off, ctot],
-                                                                                [store, i64, ['i64->ptr', ['+', to_p, off]], 0, [load, i64, ['i64->ptr', ['+', obj, off]], 0]],
-                                                                                ['set!', off, ['+', off, 8]]
+                                                                                'let',
+                                                                                [[off, i64, ['-', ctot, 16]]],
+                                                                                [
+                                                                                    while,
+                                                                                    ['>=', off, 8],
+                                                                                    [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                                    ['set!', off, ['-', off, 16]]
+                                                                                ],
+                                                                                [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
                                                                             ]
                                                                         ]
                                                                     ]
@@ -3578,9 +3578,9 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                                             ]
                                                         ]
                                                     ],
-                                                    [store, i64, ['i64->ptr', obj], 0, ['or', to_p, 1]],
-                                                    [store, i64, ['i64->ptr', cur], 0, ['or', to_p, tg]],
-                                                    ['set!', to_p, ['+', to_p, ctot]]
+                                                    [store, i64, op, 0, ['or', ['ptr->i64', to_p], 1]],
+                                                    [store, i64, ['i64->ptr', cur], 0, ['or', ['ptr->i64', to_p], tg]],
+                                                    ['set!', to_p, ['ptr+', to_p, ctot]]
                                                 ]
                                             ]
                                         ]
@@ -3591,7 +3591,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     ],
                     ['set!', cur, ['+', cur, 8]]
                 ],
-                [store, i64, ['i64->ptr', to_slot], 0, to_p]
+                [store, i64, ['i64->ptr', to_slot], 0, ['ptr->i64', to_p]]
             ]
         ],
         [
@@ -3670,20 +3670,20 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             while,
                             ['u<', sb, se],
                             [
-                                'let*',
-                                [[ov, i64, [load, i64, ['i64->ptr', sb], 0]], [tg, i64, ['and', ov, 7]]],
+                                'let',
+                                [[ov, i64, [load, i64, ['i64->ptr', sb], 0]]],
                                 [
                                     'if',
-                                    ['u<', ['-', tg, 1], 6],
+                                    ['u<', ['-', ov, ns], nsz],
                                     [
                                         'let',
-                                        [[obj, i64, ['-', ov, tg]]],
+                                        [[tg, i64, ['and', ov, 7]]],
                                         [
                                             'if',
-                                            ['u<', ['-', obj, ns], nsz],
+                                            ['u<', ['-', tg, 1], 6],
                                             [
                                                 'let*',
-                                                [[op, ptr, ['i64->ptr', obj]], [chdr, i64, [load, i64, op, 0]]],
+                                                [[op, ptr, ['i64->ptr', ['-', ov, tg]]], [chdr, i64, [load, i64, op, 0]]],
                                                 [
                                                     'if',
                                                     ['!=', ['and', chdr, 1], 0],
@@ -3728,14 +3728,18 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                                                                     [store, i64, to_p, 40, [load, i64, op, 40]]
                                                                                 ],
                                                                                 [
-                                                                                    'let',
-                                                                                    [['end', i64, ['-', ctot, 16]], [off, i64, 8]],
-                                                                                    [vstore, [vec, i8, 16], to_p, 'end', [vload, [vec, i8, 16], op, 'end']],
+                                                                                    'if',
+                                                                                    ['u>=', ctot, 56],
                                                                                     [
-                                                                                        while,
-                                                                                        ['<', off, 'end'],
-                                                                                        [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
-                                                                                        ['set!', off, ['+', off, 16]]
+                                                                                        'let',
+                                                                                        [[off, i64, ['-', ctot, 16]]],
+                                                                                        [
+                                                                                            while,
+                                                                                            ['>=', off, 8],
+                                                                                            [vstore, [vec, i8, 16], to_p, off, [vload, [vec, i8, 16], op, off]],
+                                                                                            ['set!', off, ['-', off, 16]]
+                                                                                        ],
+                                                                                        [vstore, [vec, i8, 16], to_p, 8, [vload, [vec, i8, 16], op, 8]]
                                                                                     ]
                                                                                 ]
                                                                             ]
@@ -5119,7 +5123,7 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 [
                                     'if',
                                     ['==', totb, 24],
-                                    [progn, [store, i64, dp, 8, [load, i64, op, 8]], [store, i64, dp, 16, [load, i64, op, 16]]],
+                                    [vstore, [vec, i8, 16], dp, 8, [vload, [vec, i8, 16], op, 8]],
                                     [
                                         'if',
                                         ['==', totb, 16],
@@ -5130,34 +5134,39 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                             [
                                                 progn,
                                                 [store, i64, dp, 8, [load, i64, op, 8]],
-                                                [store, i64, dp, 16, [load, i64, op, 16]],
-                                                [store, i64, dp, 24, [load, i64, op, 24]]
+                                                [vstore, [vec, i8, 16], dp, 16, [vload, [vec, i8, 16], op, 16]]
                                             ],
                                             [
                                                 'if',
                                                 ['==', totb, 40],
                                                 [
                                                     progn,
-                                                    [store, i64, dp, 8, [load, i64, op, 8]],
-                                                    [store, i64, dp, 16, [load, i64, op, 16]],
-                                                    [store, i64, dp, 24, [load, i64, op, 24]],
-                                                    [store, i64, dp, 32, [load, i64, op, 32]]
+                                                    [vstore, [vec, i8, 16], dp, 8, [vload, [vec, i8, 16], op, 8]],
+                                                    [vstore, [vec, i8, 16], dp, 24, [vload, [vec, i8, 16], op, 24]]
                                                 ],
                                                 [
                                                     'if',
                                                     ['==', totb, 48],
                                                     [
                                                         progn,
-                                                        [store, i64, dp, 8, [load, i64, op, 8]],
-                                                        [store, i64, dp, 16, [load, i64, op, 16]],
-                                                        [store, i64, dp, 24, [load, i64, op, 24]],
-                                                        [store, i64, dp, 32, [load, i64, op, 32]],
+                                                        [vstore, [vec, i8, 16], dp, 8, [vload, [vec, i8, 16], op, 8]],
+                                                        [vstore, [vec, i8, 16], dp, 24, [vload, [vec, i8, 16], op, 24]],
                                                         [store, i64, dp, 40, [load, i64, op, 40]]
                                                     ],
                                                     [
                                                         'if',
-                                                        ['u>', totb, 8],
-                                                        [memcpy, ['i64->ptr', ['+', dst, 8]], ['i64->ptr', ['+', obj, 8]], ['-', totb, 8]]
+                                                        ['u>=', totb, 56],
+                                                        [
+                                                            'let',
+                                                            [[off, i64, ['-', totb, 16]]],
+                                                            [
+                                                                while,
+                                                                ['>=', off, 8],
+                                                                [vstore, [vec, i8, 16], dp, off, [vload, [vec, i8, 16], op, off]],
+                                                                ['set!', off, ['-', off, 16]]
+                                                            ],
+                                                            [vstore, [vec, i8, 16], dp, 8, [vload, [vec, i8, 16], op, 8]]
+                                                        ]
                                                     ]
                                                 ]
                                             ]
