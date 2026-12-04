@@ -535,20 +535,66 @@ For full 6-language steady-state, 5-language concurrency, verification-surface, 
 
 ## Alien-ML: Experimental Unified, Verified & Fast ML Stack
 
-**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that unifies model authoring, reverse-mode autodiff, GPU kernel compilation, distributed training, and quantized inference in **one pure, immutable S-expression language**, adding zero bytes to core Alien (`src/xa_*.aln` and static ELF64 defaults stay untouched):
+**Alien-ML (`exp.ml`)** is an opt-in experimental ML stack ([`lib/exp/ml/`](lib/exp/ml/), [`ext/ml/`](ext/ml/)) that unifies model authoring, reverse-mode autodiff, GPU kernel compilation, distributed training, and quantized inference in **one pure, immutable S-expression language**, adding zero bytes to core Alien (`src/xa_*.aln` and static ELF64 defaults stay untouched). See the **[Alien-ML User Guide](docs/ML-GUIDE.md)** for full walkthroughs across PyTorch-style models, GPU kernels, distributed training, verification, and `sm_80+` GPU deployment.
 
-- **One AST from Transformers down to PTX (zero LLVM, zero compile-time CUDA/NCCL SDK)**: Pure functional `nn`/`ops`/`AdamW` + higher-order `autograd` (`TagLeaf`, `--caps none`, verified 5-step PyTorch `f32` parity within 1 ULP), HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA + strict `.safetensors`, custom SIMT kernels (`Alien-S-GPU` / `defkernel` and the certifying Triton-like `deftile` DSL emitting direct PTX 7.x for `sm_80`/`sm_90` with `cp.async`, `mma.sync`, and CUDA Graphs, or headerless C11), distributed training (`DDP`, `ZeRO-1`, layer-level `FSDP` at **2.16x** lower peak memory, `1D TP`, `2x2 DPxTP`), and M9 quantized/PagedAttention inference (`q8_0`/`q8_vnni`/`q4`, ACR HTTP server). Runtime `dlopen` loads `libcuda.so.1`, `libcublas`, and `libnccl.so.2` on GPU hosts with no compile-time SDK.
+- **One AST from Transformers down to PTX (zero LLVM, zero compile-time CUDA/NCCL SDK)**: Pure functional `nn`/`ops`/`AdamW` + higher-order `autograd` (`TagLeaf`, `--caps none`, verified 5-step PyTorch `f32` parity within 1 ULP), HuggingFace GPT-2 & Llama-3/Qwen + BPE + KV-cache + LoRA + strict `.safetensors`, custom SIMT kernels (`Alien-S-GPU` / `def-kernel` and the certifying Triton-like `deftile` DSL emitting direct PTX 7.x for `sm_80`/`sm_90` with `cp.async`, `mma.sync`, and CUDA Graphs, or headerless C11), distributed training (`DDP`, `ZeRO-1`, layer-level `FSDP` at **2.16x** lower peak memory, `1D TP`, `2x2 DPxTP`), and M9 quantized/PagedAttention inference (`q8_0`/`q8_vnni`/`q4`, ACR HTTP server). Runtime `dlopen` loads `libcuda.so.1`, `libcublas`, and `libnccl.so.2` on GPU hosts with no compile-time SDK.
 - **Formally verified & fail-closed**: **123 Lean 4 `0 sorry` theorems** (`1,066` VCs, `811` kernel certs), compile-time SIMT barrier uniformity and 32-bank SMEM bank-conflict analyzers, deterministic SIMT race simulation, 4-way GPU/PTX/C11 differential fuzzing, preflight collective schedule checks (`ERR_DIST_SCHEDULE_MISMATCH`) that prevent silent distributed hangs, and whole-graph `:donate` linear buffer ownership (`ERR_DOUBLE_DONATE`, `ERR_STALE_HANDLE`).
 - **Fast on CPU & GPU, readable by humans**: AVX-512F CPU microkernels hit up to **233 GF/s** (beating 8-thread PyTorch MKL on `gemm_f32_256`), `ptxas`/`nvdisasm` auto-tuned `sm_80`/`sm_90` Tensor Core kernels reach 100% occupancy with 0 register spills, and `alien-render --lang py` (models/autograd) and `--lang cpp` (GPU kernels/verifiers) render idiomatic review views on demand.
 
+**Pure Functional Model Block & Higher-Order Autograd** ([`block-loss`](examples/ml/guide/guide_02_autograd.aln#L20) in [`guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln), `--caps none`, zero `.grad` mutation; see [Track 1: PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) and the full MiniGPT + AdamW + `:donate` loop in [`guide_01_minigpt.aln`](examples/ml/guide/guide_01_minigpt.aln)):
+
+```lisp
+;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees)
+(def block-loss (params x target)
+  (let* ((mlp (get params "mlp"))
+         (h (nn/rmsnorm-fwd (get params "norm") 1e-5 x))
+         (out (F/t-add x (nn/swiglu-fwd (get mlp "w_gate") (get mlp "w_up") (get mlp "w_down") h)))
+         (diff (F/t-sub out target)))
+    (F/t-mean (F/t-mul diff diff) nil nil)))
+
+;; 1st-order PyTree reverse-mode AD and 2nd-order grad(grad(f)) without perturbation confusion
+(let* ((vg  (ag/value-and-grad (lambda (p) (block-loss p x target)) params))
+       (d2x (ag/grad-tagged
+              (lambda (z) (ag/grad-tagged (lambda (u) (F/t-mul (F/t-mul u u) u)) z "d1"))
+              (ten/tensor-full nil 'f64 2.5) "d2")))  ; => 15.0 (d^2/dx^2 x^3 at x=2.5)
+  ...)
+```
+
+**Certifying Triton-Like Tile GPU Kernel -> Direct PTX 7.x** ([`tile-fused-rmsnorm-silu`](lib/exp/ml/triton.aln#L2017) in [`lib/exp/ml/triton.aln`](lib/exp/ml/triton.aln), `--caps none`, zero LLVM / `nvcc`; see [Track 2: GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers), [Certifying Tile GPU DSL](docs/ML-GUIDE.md#certifying-triton-like-tile-gpu-dsl-expmltriton--deftile), and the explicit warp-shuffle + SMEM barrier kernel [`swish-gate-row-kernel`](examples/ml/guide/guide_03_custom_kernel.aln#L17) in [`guide_03_custom_kernel.aln`](examples/ml/guide/guide_03_custom_kernel.aln)):
+
+```lisp
+;; Fused row RMSNorm + SiLU gate lowered through 5 pure passes (SMEM bank-conflict padding,
+;; cp.async pipelining, warp shuffles, register epilogue fusion) straight to verified PTX 7.x
+(def tile-fused-rmsnorm-silu () -> TileSpec
+  (make-tile-spec-from-ast
+    'tile-fused-rmsnorm-silu
+    '((x (slice f32 global)) (w (slice f32 global)) (gate (slice f32 global))
+      (out (slice f32 global mut)) (rows i32) (cols i32) (eps f32))
+    '(BLOCK_N)
+    '((tl-let ((row (tl-program-id 0))
+               (offs (tl-arange 0 BLOCK_N))
+               (x-tile (tl-load x (row offs) :mask (< offs cols) :other 0.0))
+               (w-tile (tl-load w (offs) :mask (< offs cols) :other 0.0))
+               (g-tile (tl-load gate (row offs) :mask (< offs cols) :other 0.0))
+               (sq (tl-mul x-tile x-tile))
+               (sum-sq (tl-sum sq :axis 0))
+               (mean-sq (tl-div sum-sq cols))
+               (inv-rms (tl-rsqrt (tl-add mean-sq eps)))
+               (normed (tl-mul (tl-mul x-tile inv-rms) w-tile))
+               (gated (tl-mul (tl-silu normed) g-tile)))
+        (tl-store out (row offs) gated :mask (< offs cols))))))
+```
+
 ```bash
-# Run pure --caps none higher-order autograd or a 2-layer MiniGPT step (no GPU required)
+# Run pure --caps none higher-order autograd, 2-layer MiniGPT, or custom SIMT+PTX kernel (no GPU required)
 ./build/alien -O1 --caps none --lib-dir lib --file examples/ml/guide/guide_02_autograd.aln --run main
+# => "loss=0.7584502100944519 d2(x^3)=15.0 nested_tag=2.0 GUIDE_02_OK"
 ./build/alien -O1 --lib-dir lib --file examples/ml/guide/guide_01_minigpt.aln --run main
+./build/alien -O1 --caps none --lib-dir lib --file examples/ml/guide/guide_03_custom_kernel.aln --run main
 ./build/alien-render --lang cpp --file examples/ml/guide/guide_03_custom_kernel.aln
 ```
 
-See the **[Alien-ML User Guide](docs/ML-GUIDE.md)** (PyTorch, GPU kernel, distributed, verification, and `sm_80+` GPU runbooks), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
+**Start here:** **[Alien-ML User Guide](docs/ML-GUIDE.md)** ([60-Second Quickstart](docs/ML-GUIDE.md#60-second-quickstart) · [PyTorch Developers](docs/ML-GUIDE.md#track-1-for-pytorch-developers) · [GPU Kernel Hackers](docs/ML-GUIDE.md#track-2-for-gpu-kernel-hackers) · [Distributed Systems](docs/ML-GUIDE.md#track-3-for-distributed-systems-engineers) · [123 Lean 4 Theorems](docs/ML-GUIDE.md#m8-full-stack-verifiability-and-turnkey-proof-certificates) · [Live `sm_80+` GPU Runbook](docs/ML-GUIDE.md#turnkey-nvidia-gpu-runbook-sm_80)), **[EXP-ML Architecture Spec](docs/EXP-ML.md)**, and **[M9 Inference & RLVR Spec](docs/EXP-ML-INFER.md)**.
 
 ---
 
