@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 375 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 446 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_opt_fx_wrap/1, xa_air_opt_pow2_exp_loop/3, xa_air_opt_pow2_exp/1, xa_air_opt_pow2_val/2, xa_air_opt_u64_lt/2, xa_air_opt_list_has_eq_p/2, xa_air_opt_facts_add/2, xa_air_opt_facts_merge/2, xa_air_opt_attrs_del_loop/3, xa_air_opt_attrs_set/3, xa_air_opt_attrs_del/2, xa_air_opt_fmap_empty/0, xa_air_opt_fmap_get/2, xa_air_opt_fmap_put/3, xa_air_opt_fmap_put_once/3, xa_air_opt_fmap_add/3, xa_air_opt_fmap_add_list/3, xa_air_opt_facts_inter_loop/3, xa_air_opt_fmap_inter_loop/4, xa_air_opt_lca_walk/7, xa_air_opt_fmap_inter_delta/6, xa_air_opt_join_limit/0, xa_air_opt_fmap_inter/2, xa_air_opt_pmap_empty/0, xa_air_opt_pmap_get/2, xa_air_opt_pmap_has_p/2, xa_air_opt_pmap_put/3, xa_air_opt_pmap_add/3, xa_air_opt_pmap_inter_delta/6, xa_air_opt_pmap_inter_keys/4, xa_air_opt_pmap_inter/2, xa_air_opt_subst_resolve/3, xa_air_opt_subst_blkref/2, xa_air_opt_subst_op/2, xa_air_opt_subst_ops_if_changed/3, xa_air_opt_subst_ops/3, xa_air_opt_subst_facts_need_p/2, xa_air_opt_subst_facts/3, xa_air_opt_subst_inst/2, xa_air_opt_subst_insts_loop/5, xa_air_opt_subst_term/2, xa_air_opt_subst_insts_if_changed/4, xa_air_opt_apply_subst_blks/5, xa_air_opt_reg_params_vt/5, xa_air_opt_reg_dsts_vt/8, xa_air_opt_reg_insts_vt/7, xa_air_opt_rebuild_blks_loop/8, xa_air_opt_rebuild_fn/2, xa_air_opt_int_in_list_p/2, xa_air_opt_ints_to_map/2, xa_air_opt_blk_succs_args/5, xa_air_opt_blk_succs_insts/7, xa_air_opt_has_handler_p/3, xa_air_opt_blk_succs_opt/3, xa_air_opt_blk_succs/2, xa_air_opt_build_rpo_num/3, xa_air_opt_rpo_dfs_loop_opt/6, xa_air_opt_rpo_dfs_loop/5, xa_air_opt_blks_rpo_opt/3, xa_air_opt_blks_rpo/2, xa_air_opt_fn_rpo/1, xa_air_opt_blks_cfg_rpo/2, xa_air_opt_fn_cfg_rpo/1, xa_air_opt_remap_rpo/3, xa_air_opt_prune_renum_loop/8, xa_air_opt_prune_unreachable_with_rpo/3, xa_air_opt_prune_unreachable_core/2, xa_air_opt_prune_unreachable/1, xa_air_opt_inst_eff_with_info/2, xa_air_opt_inst_eff_mask/1, xa_air_opt_protected_op_p/1, xa_air_opt_dce_droppable_p/2, xa_air_opt_all_dsts_unused_p/2, xa_air_opt_count_uses_ops/2, xa_air_opt_inc_vars_uses/2, xa_air_opt_dec_vars_uses/2, xa_air_opt_count_uses_insts/4, xa_air_opt_count_uses_blks/4, xa_air_opt_dec_uses_ops/2, xa_air_opt_dce_filter_rev/5, xa_air_opt_dce_copy_suffix/4, xa_air_opt_dce_rev_rpo_blks/5, xa_air_opt_dce_rev_idx_blks/5, xa_air_opt_dce_loop_st/3, xa_air_opt_dce_loop/2, xa_air_opt_h_kind_to_fact/1, xa_air_opt_h_fact_tag/1, xa_air_opt_h_facts_known_tag/1, xa_air_opt_h_facts_known_kind/1, xa_air_opt_h_kind_norm/1, xa_air_opt_h_vec_subkind_p/1, xa_air_opt_h_kind_tag/1, xa_air_opt_h_known_kind_p/1, xa_air_opt_h_kind_satisfy_p/2, xa_air_opt_h_fact_satisfy_p/2, xa_air_opt_h_facts_satisfy_p/2, xa_air_opt_h_kind_disjoint_p/2, xa_air_opt_h_fact_disjoint_p/2, xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_op_facts/2, xa_air_opt_h_seed_params/2, xa_air_opt_h_filter_rpreds/3, xa_air_opt_h_all_done_p/2, xa_air_opt_h_inter_preds_fm/3, xa_air_opt_h_inter_preds_chk/3, xa_air_opt_h_edge_param_facts/4, xa_air_opt_h_inter_param_maps/4, xa_air_opt_h_collect_in_param_facts/5, xa_air_opt_h_apply_edge_pfacts/3, xa_air_opt_h_add_carcdr_parents/4, xa_air_opt_h_branch_edge_fact/5, xa_air_opt_h_rt_proven_fact/1, xa_air_opt_h_def_proven_fact/2, xa_air_opt_h_chk_key/2, xa_air_opt_h_b1_fold_inst/4, xa_air_opt_h_op_int_const/2, xa_air_opt_h_op_small_const_p/2, xa_air_opt_h_op_shr1_p/2, xa_air_opt_h_inter_sb_loop/4, xa_air_opt_h_inter_sb/2, xa_air_opt_h_inter_preds_meta/3, xa_air_opt_h_facts_insts/15, xa_air_opt_h_fix2_op_p/1, xa_air_opt_h_enrich_consumer/4, xa_air_opt_h_filter_ir_facts/2, xa_air_opt_h_attach_param_facts/4, xa_air_opt_h_has_backedge_p/3, xa_air_opt_h_find_lh_bparams/6, xa_air_opt_h_lh_scan_insts/8, xa_air_opt_h_lh_scan_rpo/11, xa_air_opt_h_filter_pm_loop/3, xa_air_opt_h_lh_update_all/7, xa_air_opt_h_lh_fixpoint/9, xa_air_opt_h_has_handler_in_edge_p/1, xa_air_opt_h_facts_rpo_loop/16, xa_air_opt_h_merge_blks/5, xa_air_opt_h_cfg_loop/8, xa_air_opt_h_any_backedge_p/3, xa_air_opt_h_facts_with_rpo/2, xa_air_opt_h_facts_core/2, xa_air_opt_h_facts/1, xa_air_opt_h_resolve_cval/2, xa_air_opt_h_eval_eq/3, xa_air_opt_h_eval_fx_bin/3, xa_air_opt_h_eval_fx_cmp/3, xa_air_opt_h_eval_gen_arith/3, xa_air_opt_h_cfold_insts/7, xa_air_opt_facts_del_unique/1, xa_air_opt_cfold_term/2, xa_air_opt_h_cfold_rpo_loop/5, xa_air_opt_h_cfold_with_rpo/3, xa_air_opt_h_cfold_core/2, xa_air_opt_h_cfold/1, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_h_dce/1, xa_air_opt_h_inline_fn_forbidden_attr_p/1, xa_air_opt_h_inline_dsts_unique_p/2, xa_air_opt_h_inline_params_ok_p/2, xa_air_opt_h_inline_data_ok_p/2, xa_air_opt_h_inline_inst_ok_p/3, xa_air_opt_h_inline_insts_ok_p/5, xa_air_opt_h_inline_term_ok_p/4, xa_air_opt_h_inline_term_refs_valid_p/2, xa_air_opt_h_inline_entry_has_pred_p/4, xa_air_opt_h_inline_dfs_acyclic/4, xa_air_opt_h_inline_acyclic_all_p/5, xa_air_opt_h_inline_acyclic_p/2, xa_air_opt_h_inline_multi_blks_ok_p/8, xa_air_opt_h_inline_callee_ok_p/2, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_inline_build_cands/3, xa_air_opt_h_inline_args_match_p/3, xa_air_opt_h_inline_dsts_match_p/2, xa_air_opt_h_inline_subst_op/2, xa_air_opt_h_inline_subst_ops/3, xa_air_opt_h_inline_rename_fact/2, xa_air_opt_h_inline_rename_facts/3, xa_air_opt_h_inline_bind_params/9, xa_air_opt_h_inline_rename_dsts/8, xa_air_opt_h_inline_clone_insts/9, xa_air_opt_h_inline_bind_rets/6, xa_air_opt_h_inline_count_insts_blks/4, xa_air_opt_h_inline_seed_bnames/4, xa_air_opt_h_inline_alloc_bnames/6, xa_air_opt_h_inline_rename_bparams/6, xa_air_opt_h_inline_rewrite_blk_ref/3, xa_air_opt_h_inline_rewrite_term_op/3, xa_air_opt_h_inline_rewrite_term_ops/4, xa_air_opt_h_inline_clone_term/5, xa_air_opt_h_inline_clone_blks_rpo/11, xa_air_opt_h_inline_insts/23, xa_air_opt_h_inline_rpo_loop/16, xa_air_opt_vec_to_rev_list/4, xa_air_opt_h_inline_append_extra/4, xa_air_opt_h_inline_fn/2, xa_air_opt_h_inline_fns_loop/3, xa_air_opt_h_inline_local_fns/2, xa_air_opt_h_known_clo_origin/2, xa_air_opt_h_known_clo_call/3, xa_air_opt_h_known_clo_attrs_p/1, xa_air_opt_h_known_clo_inst/3, xa_air_opt_h_known_clo_term/3, xa_air_opt_h_known_clo_insts/7, xa_air_opt_h_scalar_tail_target/2, xa_air_opt_h_scalar_tail_term/2, xa_air_opt_h_known_clo_blks/6, xa_air_opt_h_known_clo_dead_p/3, xa_air_opt_h_known_clo_live_insts/6, xa_air_opt_h_known_clo_live_blks/6, xa_air_opt_h_known_clo_fn/2, xa_air_opt_h_known_clo_targets/2, xa_air_opt_h_known_clo_fns/3, xa_air_opt_h_known_clo_local/1, xa_air_opt_h_inline_m4b_fns/2, xa_air_opt_h_inline_mod/1, xa_air_opt_h_fn/1, xa_air_opt_h_fns_loop/2, xa_air_opt_h_mod_opts/2, xa_air_opt_h_mod/1, xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/4, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_pred_add/3, xa_air_opt_l_spred_args/4, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_insts/10, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_rpo_opt/11, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_add_edges_ops/4, xa_air_opt_l_sc_scan_body_insts/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fn/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_selftest/0, xa_air_opt_st_collect_fails/2]).
+-export([xa_air_opt_fx_wrap/1, xa_air_opt_pow2_exp_loop/3, xa_air_opt_pow2_exp/1, xa_air_opt_pow2_val/2, xa_air_opt_u64_lt/2, xa_air_opt_list_has_eq_p/2, xa_air_opt_facts_add/2, xa_air_opt_facts_merge/2, xa_air_opt_attrs_del_loop/3, xa_air_opt_attrs_set/3, xa_air_opt_attrs_del/2, xa_air_opt_fmap_empty/0, xa_air_opt_fmap_get/2, xa_air_opt_fmap_put/3, xa_air_opt_fmap_put_once/3, xa_air_opt_fmap_add/3, xa_air_opt_fmap_add_list/3, xa_air_opt_facts_inter_loop/3, xa_air_opt_fmap_inter_loop/4, xa_air_opt_lca_walk/7, xa_air_opt_fmap_inter_delta/6, xa_air_opt_join_limit/0, xa_air_opt_fmap_inter/2, xa_air_opt_pmap_empty/0, xa_air_opt_pmap_get/2, xa_air_opt_pmap_has_p/2, xa_air_opt_pmap_put/3, xa_air_opt_pmap_add/3, xa_air_opt_pmap_inter_delta/6, xa_air_opt_pmap_inter_keys/4, xa_air_opt_pmap_inter/2, xa_air_opt_subst_resolve/3, xa_air_opt_subst_blkref/2, xa_air_opt_subst_op/2, xa_air_opt_subst_ops_if_changed/3, xa_air_opt_subst_ops/3, xa_air_opt_subst_facts_need_p/2, xa_air_opt_subst_facts/3, xa_air_opt_subst_inst/2, xa_air_opt_subst_insts_loop/5, xa_air_opt_subst_term/2, xa_air_opt_subst_insts_if_changed/4, xa_air_opt_apply_subst_blks/5, xa_air_opt_reg_params_vt/5, xa_air_opt_reg_dsts_vt/8, xa_air_opt_reg_insts_vt/7, xa_air_opt_rebuild_blks_loop/8, xa_air_opt_rebuild_fn/2, xa_air_opt_int_in_list_p/2, xa_air_opt_ints_to_map/2, xa_air_opt_blk_succs_args/5, xa_air_opt_blk_succs_insts/7, xa_air_opt_has_handler_p/3, xa_air_opt_blk_succs_opt/3, xa_air_opt_blk_succs/2, xa_air_opt_build_rpo_num/3, xa_air_opt_rpo_dfs_loop_opt/6, xa_air_opt_rpo_dfs_loop/5, xa_air_opt_blks_rpo_opt/3, xa_air_opt_blks_rpo/2, xa_air_opt_fn_rpo/1, xa_air_opt_blks_cfg_rpo/2, xa_air_opt_fn_cfg_rpo/1, xa_air_opt_remap_rpo/3, xa_air_opt_prune_renum_loop/8, xa_air_opt_prune_unreachable_with_rpo/3, xa_air_opt_prune_unreachable_core/2, xa_air_opt_prune_unreachable/1, xa_air_opt_inst_eff_with_info/2, xa_air_opt_inst_eff_mask/1, xa_air_opt_protected_op_p/1, xa_air_opt_dce_droppable_p/2, xa_air_opt_all_dsts_unused_p/2, xa_air_opt_count_uses_ops/2, xa_air_opt_inc_vars_uses/2, xa_air_opt_dec_vars_uses/2, xa_air_opt_count_uses_insts/4, xa_air_opt_count_uses_blks/4, xa_air_opt_dec_uses_ops/2, xa_air_opt_dce_filter_rev/5, xa_air_opt_dce_copy_suffix/4, xa_air_opt_dce_rev_rpo_blks/5, xa_air_opt_dce_rev_idx_blks/5, xa_air_opt_dce_loop_st/3, xa_air_opt_dce_loop/2, xa_air_opt_h_kind_to_fact/1, xa_air_opt_h_fact_tag/1, xa_air_opt_h_facts_known_tag/1, xa_air_opt_h_facts_known_kind/1, xa_air_opt_h_kind_norm/1, xa_air_opt_h_vec_subkind_p/1, xa_air_opt_h_kind_tag/1, xa_air_opt_h_known_kind_p/1, xa_air_opt_h_kind_satisfy_p/2, xa_air_opt_h_fact_satisfy_p/2, xa_air_opt_h_facts_satisfy_p/2, xa_air_opt_h_kind_disjoint_p/2, xa_air_opt_h_fact_disjoint_p/2, xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_op_facts/2, xa_air_opt_h_seed_params/2, xa_air_opt_h_filter_rpreds/3, xa_air_opt_h_all_done_p/2, xa_air_opt_h_inter_preds_fm/3, xa_air_opt_h_inter_preds_chk/3, xa_air_opt_h_edge_param_facts/4, xa_air_opt_h_inter_param_maps/4, xa_air_opt_h_collect_in_param_facts/5, xa_air_opt_h_apply_edge_pfacts/3, xa_air_opt_h_add_carcdr_parents/4, xa_air_opt_h_branch_edge_fact/5, xa_air_opt_h_type_facts/2, xa_air_opt_h_eq_edge_facts/4, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_rt_proven_fact/1, xa_air_opt_h_def_proven_fact/2, xa_air_opt_h_chk_key/2, xa_air_opt_h_b1_fold_inst/4, xa_air_opt_h_op_int_const/2, xa_air_opt_h_op_small_const_p/2, xa_air_opt_h_op_shr1_p/2, xa_air_opt_h_inter_sb_loop/4, xa_air_opt_h_inter_sb/2, xa_air_opt_h_inter_preds_meta/3, xa_air_opt_h_facts_insts/15, xa_air_opt_h_fix2_op_p/1, xa_air_opt_h_enrich_consumer/4, xa_air_opt_h_filter_ir_facts/2, xa_air_opt_h_attach_param_facts/4, xa_air_opt_h_has_backedge_p/3, xa_air_opt_h_find_lh_bparams/6, xa_air_opt_h_lh_scan_insts/8, xa_air_opt_h_lh_scan_rpo/11, xa_air_opt_h_filter_pm_loop/3, xa_air_opt_h_lh_update_all/7, xa_air_opt_h_lh_fixpoint/9, xa_air_opt_h_has_handler_in_edge_p/1, xa_air_opt_h_facts_rpo_loop/16, xa_air_opt_h_merge_blks/5, xa_air_opt_h_cfg_loop/8, xa_air_opt_h_any_backedge_p/3, xa_air_opt_h_facts_with_rpo/2, xa_air_opt_h_facts_core/2, xa_air_opt_h_facts/1, xa_air_opt_h_resolve_cval/2, xa_air_opt_h_eval_eq/3, xa_air_opt_h_eval_fx_bin/3, xa_air_opt_h_eval_fx_cmp/3, xa_air_opt_h_eval_gen_arith/3, xa_air_opt_h_cfold_insts/7, xa_air_opt_facts_del_unique/1, xa_air_opt_cfold_term/2, xa_air_opt_h_cfold_rpo_loop/5, xa_air_opt_h_cfold_with_rpo/3, xa_air_opt_h_cfold_core/2, xa_air_opt_h_cfold/1, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_h_dce/1, xa_air_opt_h_inline_fn_forbidden_attr_p/1, xa_air_opt_h_inline_dsts_unique_p/2, xa_air_opt_h_inline_params_ok_p/2, xa_air_opt_h_inline_data_ok_p/2, xa_air_opt_h_inline_inst_ok_p/3, xa_air_opt_h_inline_insts_ok_p/5, xa_air_opt_h_inline_term_ok_p/4, xa_air_opt_h_inline_term_refs_valid_p/2, xa_air_opt_h_inline_entry_has_pred_p/4, xa_air_opt_h_inline_dfs_acyclic/4, xa_air_opt_h_inline_acyclic_all_p/5, xa_air_opt_h_inline_acyclic_p/2, xa_air_opt_h_inline_multi_blks_ok_p/8, xa_air_opt_h_inline_callee_ok_p/2, xa_air_opt_h_inline_build_data_kinds/2, xa_air_opt_h_inline_build_cands/3, xa_air_opt_h_inline_args_match_p/3, xa_air_opt_h_inline_dsts_match_p/2, xa_air_opt_h_inline_subst_op/2, xa_air_opt_h_inline_subst_ops/3, xa_air_opt_h_inline_rename_fact/2, xa_air_opt_h_inline_rename_facts/3, xa_air_opt_h_inline_bind_params/9, xa_air_opt_h_inline_rename_dsts/8, xa_air_opt_h_inline_clone_insts/9, xa_air_opt_h_inline_bind_rets/6, xa_air_opt_h_inline_count_insts_blks/4, xa_air_opt_h_inline_seed_bnames/4, xa_air_opt_h_inline_alloc_bnames/6, xa_air_opt_h_inline_rename_bparams/6, xa_air_opt_h_inline_rewrite_blk_ref/3, xa_air_opt_h_inline_rewrite_term_op/3, xa_air_opt_h_inline_rewrite_term_ops/4, xa_air_opt_h_inline_clone_term/5, xa_air_opt_h_inline_clone_blks_rpo/11, xa_air_opt_h_inline_insts/23, xa_air_opt_h_inline_rpo_loop/16, xa_air_opt_vec_to_rev_list/4, xa_air_opt_h_inline_append_extra/4, xa_air_opt_h_inline_fn/2, xa_air_opt_h_inline_fns_loop/3, xa_air_opt_h_inline_local_fns/2, xa_air_opt_h_known_clo_origin/2, xa_air_opt_h_known_clo_call/3, xa_air_opt_h_known_clo_attrs_p/1, xa_air_opt_h_known_clo_inst/3, xa_air_opt_h_known_clo_term/3, xa_air_opt_h_known_clo_insts/7, xa_air_opt_h_scalar_tail_target/2, xa_air_opt_h_scalar_tail_term/2, xa_air_opt_h_known_clo_blks/6, xa_air_opt_h_known_clo_dead_p/3, xa_air_opt_h_known_clo_live_insts/6, xa_air_opt_h_known_clo_live_blks/6, xa_air_opt_h_known_clo_fn/2, xa_air_opt_h_known_clo_targets/2, xa_air_opt_h_known_clo_fns/3, xa_air_opt_h_known_clo_local/1, xa_air_opt_h_inline_m4b_fns/2, xa_air_opt_h_inline_mod/1, xa_air_opt_h_fn/1, xa_air_opt_h_fns_loop/2, xa_air_opt_h_mod_opts/2, xa_air_opt_h_mod/1, xa_air_opt_l_op_tag0_p/2, xa_air_opt_u64_pow2_exp_loop/3, xa_air_opt_u64_pow2_exp/1, xa_air_opt_ceil_log2_pair/3, xa_air_opt_u64_wrap/1, xa_air_opt_i64_wrap/1, xa_air_opt_fresh_var/3, xa_air_opt_val_kind/2, xa_air_opt_match_eq7_var/2, xa_air_opt_l_op_const_i64/2, xa_air_opt_l_eval_bin/3, xa_air_opt_l_eval_cmp/3, xa_air_opt_l_same_cmp_truth/1, xa_air_opt_l_b1_fold_inst/4, xa_air_opt_l_val_has_fix_p/3, xa_air_opt_l_bin_op_p/1, xa_air_opt_l_cmp_op_p/1, xa_air_opt_l_cmp_result_p/2, xa_air_opt_l_unmask_shift_count/3, xa_air_opt_remove_nearby_block/4, xa_air_opt_loop_layout_body/4, xa_air_opt_loop_layout/5, xa_air_opt_l_fact_fit61_p/1, xa_air_opt_l_facts_fit61_p/1, xa_air_opt_l_op_fit61_p/3, xa_air_opt_l_sr_kills_mem_p/1, xa_air_opt_l_match_tag_valbits/2, xa_air_opt_l_match_add_imm/6, xa_air_opt_l_match_f64_load/4, xa_air_opt_l_update_fstore/3, xa_air_opt_l_copy_to_op/9, xa_air_opt_l_emit_udivrem_sr/10, xa_air_opt_sdiv_magic_loop/4, xa_air_opt_sdiv_magic/1, xa_air_opt_trunc_sdiv/2, xa_air_opt_trunc_srem/2, xa_air_opt_l_emit_sdivrem_sr/10, xa_air_opt_l_match_zext_b1/6, xa_air_opt_l_sr_insts/15, xa_air_opt_l_sr_term/3, xa_air_opt_l_sr_rpo_loop/14, xa_air_opt_l_sr_with_rpo_opt/4, xa_air_opt_l_sr_with_rpo/3, xa_air_opt_l_sr_core/3, xa_air_opt_l_sr/1, xa_air_opt_l_const_alloc_size/1, xa_air_opt_l_coalesce_barrier_p/1, xa_air_opt_l_strip_batch_attrs/1, xa_air_opt_l_clear_batch_inst/1, xa_air_opt_l_mark_batch_insts/5, xa_air_opt_l_flush_batch/4, xa_air_opt_l_flush_members/2, xa_air_opt_l_scan_coalesce/7, xa_air_opt_l_coalesce_blk/1, xa_air_opt_l_coalesce_blks/5, xa_air_opt_l_coalesce/1, xa_air_opt_l_passthru_target/1, xa_air_opt_l_cbr_candidate/1, xa_air_opt_l_cbr_single_uses_p/2, xa_air_opt_l_build_pt_cbr_maps/6, xa_air_opt_l_scan_pred_selects/6, xa_air_opt_l_resolve_blkref/4, xa_air_opt_l_thread_op/2, xa_air_opt_l_thread_ops/4, xa_air_opt_l_thread_br_arm/5, xa_air_opt_l_thread_cbr_term/4, xa_air_opt_l_thread_term/4, xa_air_opt_l_thread_insts/6, xa_air_opt_l_thread_blks_opt/8, xa_air_opt_l_thread_blks/7, xa_air_opt_l_jump_thread_core_opt/2, xa_air_opt_l_jump_thread_core/1, xa_air_opt_l_jump_thread/1, xa_air_opt_l_cfg_dce/1, xa_air_opt_gvn_nonbarrier_fast_p/1, xa_air_opt_gvn_barrier_p/2, xa_air_opt_gvn_special_attrs_p/1, xa_air_opt_gvn_special_key_p/1, xa_air_opt_tags_has_p/2, xa_air_opt_gvn_op_p/2, xa_air_opt_gvn_test_key/3, xa_air_opt_gvn_key/4, xa_air_opt_gvn_cands_insts/5, xa_air_opt_gvn_cands_blks_p/5, xa_air_opt_gvn_pred_add/3, xa_air_opt_l_spred_args/4, xa_air_opt_gvn_abnormal_args/3, xa_air_opt_gvn_body_preds/5, xa_air_opt_gvn_preds/4, xa_air_opt_gvn_def/2, xa_air_opt_gvn_prefix/4, xa_air_opt_gvn_insts/10, xa_air_opt_gvn_in_edge/2, xa_air_opt_gvn_in_rest/4, xa_air_opt_gvn_in/3, xa_air_opt_gvn_branch/3, xa_air_opt_gvn_term/3, xa_air_opt_gvn_rpo_opt/11, xa_air_opt_gvn_rpo/10, xa_air_opt_gvn_preds_opt/5, xa_air_opt_gvn_opt_aux/7, xa_air_opt_gvn_opt/7, xa_air_opt_jt_pure_insts_p/3, xa_air_opt_jt_cand/2, xa_air_opt_jt_find_cands/6, xa_air_opt_jt_low3/1, xa_air_opt_jt_imm_info/2, xa_air_opt_jt_facts_info/1, xa_air_opt_jt_def_info/1, xa_air_opt_jt_param_info/2, xa_air_opt_jt_inst_info/4, xa_air_opt_jt_scan_blk/3, xa_air_opt_jt_scan_blks/3, xa_air_opt_jt_const_scan/4, xa_air_opt_jt_info/4, xa_air_opt_jt_val_facts_info/2, xa_air_opt_jt_b1/1, xa_air_opt_jt_eq_info/5, xa_air_opt_jt_and_info/2, xa_air_opt_jt_is_info/2, xa_air_opt_jt_eval_op/6, xa_air_opt_jt_opnd_ty/2, xa_air_opt_jt_aget/2, xa_air_opt_jt_args_bound_p/2, xa_air_opt_jt_subst_args/2, xa_air_opt_jt_subst_args_loop/3, xa_air_opt_jt_key_truth/3, xa_air_opt_jt_eval_insts/10, xa_air_opt_jt_cond_truth/7, xa_air_opt_jt_edge_ref/2, xa_air_opt_jt_edge_ref_loop/4, xa_air_opt_jt_bind_params/3, xa_air_opt_jt_decide_edge/9, xa_air_opt_jt_decide_preds/10, xa_air_opt_jt_decide_cands/9, xa_air_opt_jt_blk_defs/5, xa_air_opt_jt_dsts_put/3, xa_air_opt_jt_params_put/3, xa_air_opt_jt_defs_map/3, xa_air_opt_jt_use_name/4, xa_air_opt_jt_use_args/4, xa_air_opt_jt_use_ops/4, xa_air_opt_jt_use_insts/6, xa_air_opt_jt_use_blk/4, xa_air_opt_jt_use_blocks/5, xa_air_opt_jt_use_rpo/5, xa_air_opt_jt_min_rpo/3, xa_air_opt_jt_need_dom_p/2, xa_air_opt_jt_subst_sargs/5, xa_air_opt_jt_isect/5, xa_air_opt_jt_idom_preds/5, xa_air_opt_jt_idom_pass/6, xa_air_opt_jt_idom/5, xa_air_opt_jt_dom_p/4, xa_air_opt_jt_all_dom_p/4, xa_air_opt_jt_dom_ok_p/5, xa_air_opt_jt_valid_loop/7, xa_air_opt_jt_rewrite_args/3, xa_air_opt_jt_rep_get/2, xa_air_opt_jt_group/2, xa_air_opt_jt_apply/5, xa_air_opt_jt/5, xa_air_opt_gvn_jt/7, xa_air_opt_gvn/5, xa_air_opt_l_sc_add_edges_ops/4, xa_air_opt_l_sc_scan_body_insts/7, xa_air_opt_l_sc_scan_rpo/8, xa_air_opt_l_sc_fact_compat_p/2, xa_air_opt_l_sc_facts_compat_p/2, xa_air_opt_l_sc_droppable_fact_p/1, xa_air_opt_l_sc_protected_fact_p/1, xa_air_opt_l_sc_bparam_set/2, xa_air_opt_l_sc_check_param/4, xa_air_opt_l_sc_params_loop/12, xa_air_opt_l_sc_find_elim/10, xa_air_opt_l_sc_filter_mask/3, xa_air_opt_l_sc_strip_blkref/2, xa_air_opt_l_sc_strip_op/2, xa_air_opt_l_sc_strip_ops/4, xa_air_opt_l_sc_strip_term/2, xa_air_opt_l_sc_apply_rpo/6, xa_air_opt_l_sc_blk_at/3, xa_air_opt_l_sc_merge_attrs_ok_p/2, xa_air_opt_l_sc_starts_pinned_p/1, xa_air_opt_l_sc_jump_target_id/2, xa_air_opt_l_sc_merge_chain/13, xa_air_opt_l_sc_merge_rpo/9, xa_air_opt_l_sc_compact_loop/11, xa_air_opt_l_simp_cfg_core/7, xa_air_opt_l_fn/1, xa_air_opt_l_fns_loop/2, xa_air_opt_l_mod/1, xa_air_opt_st_find_fn/2, xa_air_opt_st_find_fn_loop/2, xa_air_opt_st_count_op_insts/5, xa_air_opt_st_count_op/2, xa_air_opt_st_count_op_blks/5, xa_air_opt_st_find_inst_op_loop/4, xa_air_opt_st_find_inst/2, xa_air_opt_st_find_inst_blks/4, xa_air_opt_st_count_attr_insts/7, xa_air_opt_st_count_attr/4, xa_air_opt_st_count_attr_blks/7, xa_air_opt_st_has_const_i_p/2, xa_air_opt_st_has_const_blks/4, xa_air_opt_st_has_const_insts/4, xa_air_opt_st_all_heq_true_p/3, xa_air_opt_st_jump_target/2, xa_air_opt_st_jt_bigint_p/0, xa_air_opt_st_jt_fix_word_p/0, xa_air_opt_st_jt_narrow_p/0, xa_air_opt_st_check/2, xa_air_opt_st_chain_blks/3, xa_air_opt_st_long_chain_p/0, xa_air_opt_st_call_specialization_p/0, xa_air_opt_st_dce_vector_p/0, xa_air_opt_selftest/0, xa_air_opt_st_collect_fails/2]).
 -export_type([xa_air_opt_int_list/0, xa_air_opt_str_list/0, xa_air_opt_use_map/0, xa_air_opt_str_set/0, xa_air_opt_int_set/0, xa_air_opt_str_map/0]).
 
 %% List of integer basic-block IDs (e.g., RPO orderings and CFG successor lists).
@@ -907,7 +907,7 @@ xa_air_opt_blk_succs_insts(Insts, I, N, Blkidx, Acc, Seen, Cnt) ->
 xa_air_opt_has_handler_p(Blocks, B, Nb) ->
     case (B >= Nb) of
         true -> nil;
-        false -> case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler")) of
+        false -> case al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(al_at(Blocks, B)), "handler")) of
             true -> true;
             false -> xa_air_opt_has_handler_p(Blocks, al_wrap((B + 1)), Nb)
         end
@@ -1976,8 +1976,9 @@ xa_air_opt_h_add_carcdr_parents(V, CarcdrM, Fm, Steps) ->
     end.
 
 %% Refines a single-predecessor block's entry fact-map along the true edge of an h.is or h.null? branch,
-%% records internal `non-nil` along the false edge of an h.null? branch, and propagates (kind pair)
-%% up any h.car/h.cdr provenance chain when a value is proven non-nil.
+%% records internal `non-nil` along the false edge of an h.null? branch, propagates (kind pair) up any h.car/h.cdr
+%% provenance chain when a value is proven non-nil, and on the true edge of `h.eq a b` shares each operand's type
+%% facts with the other.
 xa_air_opt_h_branch_edge_fact(PredBlk, CurBname, CondM, CarcdrM, Fm) ->
     Term = xa_air_blk_term(PredBlk),
     case ((not (Term =:= nil orelse Term =:= [])) andalso (al_str(xa_air_term_op(Term)) =:= "br")) of
@@ -2008,7 +2009,10 @@ xa_air_opt_h_branch_edge_fact(PredBlk, CurBname, CondM, CarcdrM, Fm) ->
                                 end;
                                 false -> case (al_car(Ci) =:= null) of
                                     true -> xa_air_opt_fmap_add(Fm, al_nth(1, Ci), ["tag", 7]);
-                                    false -> Fm
+                                    false -> case (al_car(Ci) =:= eq) of
+                                        true -> xa_air_opt_h_eq_edge_facts(Fm, CarcdrM, al_nth(1, Ci), al_nth(2, Ci));
+                                        false -> Fm
+                                    end
                                 end
                             end;
                             false -> case ((CurBname =:= FName) andalso (al_car(Ci) =:= null)) of
@@ -2022,6 +2026,70 @@ xa_air_opt_h_branch_edge_fact(PredBlk, CurBname, CondM, CarcdrM, Fm) ->
                 false -> Fm
             end;
         false -> Fm
+    end.
+
+%% Keeps only representation facts (fix, kind, tag, non-nil) that hold for every word identical to a value.
+xa_air_opt_h_type_facts(Flist, Acc) ->
+    case (Flist =:= nil orelse Flist =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Flist),
+            xa_air_opt_h_type_facts(
+                al_cdr(Flist),
+                case ((F =:= "fix") orelse
+                    (F =:= "non-nil") orelse
+                    ((is_list(F) andalso F =/= []) andalso ((al_car(F) =:= "kind") orelse (al_car(F) =:= "tag")))) of
+                    true -> al_cons(F, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% True edge of `h.eq a b`: both operands are the same word, so each var operand inherits the other's representation
+%% facts, and a non-nil operand proves pair sources along both operands' h.car/h.cdr provenance chains.
+xa_air_opt_h_eq_edge_facts(Fm, CarcdrM, AOp, BOp) ->
+    Af = xa_air_opt_h_type_facts(xa_air_opt_h_op_facts(AOp, Fm), nil),
+    Bf = xa_air_opt_h_type_facts(xa_air_opt_h_op_facts(BOp, Fm), nil),
+    An = case (xa_air_v_op_tag(AOp) =:= var) of
+        true -> xa_air_v_op_arg1(AOp);
+        false -> nil
+    end,
+    Bn = case (xa_air_v_op_tag(BOp) =:= var) of
+        true -> xa_air_v_op_arg1(BOp);
+        false -> nil
+    end,
+    Fm1 = case (An =:= nil orelse An =:= []) of
+        true -> Fm;
+        false -> xa_air_opt_fmap_add_list(Fm, An, Bf)
+    end,
+    Fm2 = case (Bn =:= nil orelse Bn =:= []) of
+        true -> Fm1;
+        false -> xa_air_opt_fmap_add_list(Fm1, Bn, Af)
+    end,
+    case (al_truthy(xa_air_opt_h_facts_non_nil_p(Af)) orelse al_truthy(xa_air_opt_h_facts_non_nil_p(Bf))) of
+        true ->
+            Fm3 = case (An =:= nil orelse An =:= []) of
+                true -> Fm2;
+                false -> xa_air_opt_h_add_carcdr_parents(An, CarcdrM, Fm2, 0)
+            end,
+            case (Bn =:= nil orelse Bn =:= []) of
+                true -> Fm3;
+                false -> xa_air_opt_h_add_carcdr_parents(Bn, CarcdrM, Fm3, 0)
+            end;
+        false -> Fm2
+    end.
+
+%% Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
+%% descriptors) so its true edge can share facts between the operands.
+xa_air_opt_h_note_cond_src(CondM, Opstr, D0, Args) ->
+    case (is_list(D0) andalso
+        (al_len(Opstr) =:= 4) andalso
+        (Opstr =:= "h.eq") andalso
+        (is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        ((xa_air_v_op_tag(al_nth(0, Args)) =:= var) orelse (xa_air_v_op_tag(al_nth(1, Args)) =:= var))) of
+        true -> al_put(CondM, D0, [eq, al_nth(0, Args), al_nth(1, Args)]);
+        false -> CondM
     end.
 
 %% Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
@@ -2343,7 +2411,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                 Xf = xa_air_opt_h_op_facts(XOp, Fm),
                 CanElide = case al_truthy(xa_air_opt_h_facts_satisfy_p(Xf, Kind)) of
                     true ->
-                        (not al_truthy(xa_air_v_has_fact_p(Facts0, "unique")));
+                        (not al_truthy(xa_air_opt_tags_has_p(Facts0, "unique")));
                     false -> nil
                 end,
                 case al_truthy(CanElide) of
@@ -2691,7 +2759,7 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                             N,
                             Nfm_1,
                             ChkM,
-                            CondM,
+                            xa_air_opt_h_note_cond_src(CondM, Opstr, D0, Args),
                             Ncarcdr,
                             Ncint,
                             Nshr1,
@@ -2984,7 +3052,7 @@ xa_air_opt_h_find_lh_bparams(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Acc) ->
             Blk = al_at(Blocks, B),
             case ((not (B =:= 0)) andalso
                 al_pairp(xa_air_blk_params(Blk)) andalso
-                (not al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) andalso
+                (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler"))) andalso
                 (not al_truthy(xa_air_opt_h_has_handler_in_edge_p(maps:get(B, InEdgesM, nil)))) andalso
                 al_truthy(xa_air_opt_h_has_backedge_p(maps:get(B, PredsM, nil), maps:get(B, RpoNum, nil), RpoNum))) of
                 true -> xa_air_opt_h_find_lh_bparams(al_cdr(Rpo), Blocks, PredsM, InEdgesM, RpoNum, al_cons(B, Acc));
@@ -3110,7 +3178,16 @@ xa_air_opt_h_lh_scan_insts(Insts, I, N, Fm, CondM, CarcdrM, PreFm, HasCe) ->
                                 false -> CarcdrM
                             end
                         end,
-                        xa_air_opt_h_lh_scan_insts(Insts, al_wrap((I + 1)), N, Fm3, CondM, Ncarcdr, Npre, Nce)
+                        xa_air_opt_h_lh_scan_insts(
+                            Insts,
+                            al_wrap((I + 1)),
+                            N,
+                            Fm3,
+                            xa_air_opt_h_note_cond_src(CondM, Opstr, D0, Args),
+                            Ncarcdr,
+                            Npre,
+                            Nce
+                        )
                     end
                 end
             end
@@ -3130,7 +3207,7 @@ xa_air_opt_h_lh_scan_rpo(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Idom, LhPfacts, 
             IsHandler = case xa_air_opt_h_has_handler_in_edge_p(InEdges) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")
+                    xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")
             end,
             Rpreds = case ((B =:= 0) orelse al_truthy(IsHandler)) of
                 true -> nil;
@@ -3343,7 +3420,7 @@ xa_air_opt_h_facts_rpo_loop(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Idom, LhPfact
             IsHandler = case xa_air_opt_h_has_handler_in_edge_p(InEdges) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")
+                    xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")
             end,
             Rpreds = case ((B =:= 0) orelse al_truthy(IsHandler)) of
                 true -> nil;
@@ -5712,7 +5789,19 @@ xa_air_opt_h_fn(Fn) ->
     Blkidx0 = xa_air_fn_blkidx(Fn),
     Fr = xa_air_opt_h_facts_with_rpo(Blocks0, Blkidx0),
     Rr0 = al_nth(2, Fr),
-    Gv = xa_air_opt_gvn(al_nth(0, Fr), Blkidx0, Rr0, true, xa_air_fn_valtbl(Fn)),
+    Nbh = al_len(al_nth(0, Fr)),
+    Gv = xa_air_opt_gvn_jt(
+        al_nth(0, Fr),
+        Blkidx0,
+        Rr0,
+        true,
+        xa_air_fn_valtbl(Fn),
+        case (Nbh =< 1) of
+            true -> nil;
+            false -> xa_air_opt_has_handler_p(al_nth(0, Fr), 0, Nbh)
+        end,
+        true
+    ),
     Cr = xa_air_opt_h_cfold_with_rpo(
         al_nth(0, Gv),
         Blkidx0,
@@ -6987,7 +7076,7 @@ xa_air_opt_l_sr_insts(Insts, I, N, Valtbl, Blocks, Tag0M, Ci64M, Cb1M, NotB1M, D
                                     true
                                 );
                                 false -> case al_truthy(xa_air_opt_l_op_tag0_p(A0_1, Tag0M)) of
-                                    true -> HasT0 = xa_air_v_has_attr_p(Attrs, "tag0"),
+                                    true -> HasT0 = xa_air_opt_tags_has_p(Attrs, "tag0"),
                                     Nattrs = case al_truthy(HasT0) of
                                         true -> Attrs;
                                         false -> xa_air_opt_attrs_set(Attrs, "tag0", true)
@@ -8792,8 +8881,8 @@ xa_air_opt_l_passthru_target(Blk) ->
     case ((not (Bid =:= 0)) andalso
         al_null(xa_air_blk_params(Blk)) andalso
         (al_len(xa_air_blk_insts(Blk)) =:= 0) andalso
-        (not al_truthy(xa_air_v_has_attr_p(Battrs, "handler"))) andalso
-        (not al_truthy(xa_air_v_has_attr_p(Battrs, "loop-header"))) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "handler"))) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "loop-header"))) andalso
         (not (Term =:= nil orelse Term =:= [])) andalso
         (al_str(xa_air_term_op(Term)) =:= "jump") andalso
         al_pairp(xa_air_term_args(Term))) of
@@ -8818,8 +8907,8 @@ xa_air_opt_l_cbr_candidate(Blk) ->
     case ((not (Bid =:= 0)) andalso
         (is_list(Bparams) andalso Bparams =/= []) andalso
         al_null(al_cdr(Bparams)) andalso
-        (not al_truthy(xa_air_v_has_attr_p(Battrs, "handler"))) andalso
-        (not al_truthy(xa_air_v_has_attr_p(Battrs, "loop-header"))) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "handler"))) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "loop-header"))) andalso
         (not (Term =:= nil orelse Term =:= [])) andalso
         (al_str(xa_air_term_op(Term)) =:= "br") andalso
         al_pairp(xa_air_term_args(Term)) andalso
@@ -9407,22 +9496,34 @@ xa_air_opt_gvn_barrier_p(Op, Attrs) ->
 
 %% Explicit effects, reuse, or safepoints must not be discarded or crossed by GVN.
 xa_air_opt_gvn_special_attrs_p(Attrs) ->
-    case (is_list(Attrs) andalso Attrs =/= []) of
-        true ->
-            case xa_air_v_has_attr_p(Attrs, "eff") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case xa_air_v_has_attr_p(Attrs, "effects") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case xa_air_v_has_attr_p(Attrs, "safepoint") of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                _ ->
-                                    xa_air_v_has_attr_p(Attrs, "reuse")
-                            end
-                    end
-            end;
-        false -> nil
+    case (not (is_list(Attrs) andalso Attrs =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xa_air_opt_gvn_special_key_p(al_car(Attrs))) of
+            true -> true;
+            false -> xa_air_opt_gvn_special_attrs_p(al_cdr(Attrs))
+        end
+    end.
+
+%% Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
+xa_air_opt_gvn_special_key_p(It) ->
+    K = al_str(case (is_list(It) andalso It =/= []) of
+    true -> al_car(It);
+    false -> It
+end),
+    ((K =:= "eff") orelse (K =:= "effects") orelse (K =:= "safepoint") orelse (K =:= "reuse")).
+
+%% Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), matching
+%% xa-air-v-has-tag-p without printing list entries.
+xa_air_opt_tags_has_p(Items, Key) ->
+    case (not (is_list(Items) andalso Items =/= [])) of
+        true -> nil;
+        false -> case (al_str(case al_pairp(al_car(Items)) of
+            true -> al_car(al_car(Items));
+            false -> al_car(Items)
+        end) =:= Key) of
+            true -> true;
+            false -> xa_air_opt_tags_has_p(al_cdr(Items), Key)
+        end
     end.
 
 %% Selects only single-result expressions whose reuse never creates an effect or hoists a trap,
@@ -9529,6 +9630,7 @@ xa_air_opt_gvn_key(Op, Args, Hi, Valtbl) ->
                         (xa_air_v_op_tag(al_nth(2, Args)) =:= 'imm-i') andalso
                         ((Op =:= "l.load.imm") orelse
                             (Btag =:= 'imm-data') orelse
+                            al_truthy(xa_air_v_type_is_p(xa_air_v_val_type(xa_air_v_op_arg1(B), Valtbl), "val")) orelse
                             al_truthy(xa_air_v_has_fact_p(xa_air_v_val_facts(xa_air_v_op_arg1(B), Valtbl), "immutable")))) of
                         true -> Ty = xa_air_v_op_arg1(A),
                         (Op ++ case (Btag =:= var) of
@@ -9733,8 +9835,8 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Subst, Tests, Acc, Chg, Hi, Valtbl) ->
                 al_null(al_cdr(Dsts)) andalso
                 al_truthy(xa_air_opt_gvn_op_p(Op, Hi)) andalso
                 ((Facts =:= nil orelse Facts =:= []) orelse
-                    (not (al_truthy(xa_air_v_has_fact_p(Facts, "unique")) orelse
-                        al_truthy(xa_air_v_has_fact_p(Facts, "young"))))) andalso
+                    (not (al_truthy(xa_air_opt_tags_has_p(Facts, "unique")) orelse
+                        al_truthy(xa_air_opt_tags_has_p(Facts, "young"))))) andalso
                 (not al_truthy(xa_air_opt_gvn_special_attrs_p(Attrs)))) of
                 true -> xa_air_opt_gvn_key(Op, xa_air_inst_args(Ins), Hi, Valtbl);
                 false -> nil
@@ -9974,13 +10076,13 @@ xa_air_opt_gvn_term(Term, Av, Tests) ->
 %% Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables.
 xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, ExitM, Subst, Tests, Edits, CfgChg, Hi, Valtbl, HasHnd) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
-        true -> [Subst, Edits, CfgChg];
+        true -> [Subst, Edits, CfgChg, ExitM, Tests];
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
             Bname = xa_air_blk_name(Blk),
             Preds = case ((B =:= 0) orelse
-                (al_truthy(HasHnd) andalso al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler")))) of
+                (al_truthy(HasHnd) andalso al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler")))) of
                 true -> nil;
                 false -> maps:get(B, PredM, nil)
             end,
@@ -10045,12 +10147,13 @@ xa_air_opt_gvn_preds_opt(Rpo, Blocks, Blkidx, Preds, ScanInstsP) ->
             xa_air_opt_gvn_preds_opt(al_cdr(Rpo), Blocks, Blkidx, P2, ScanInstsP)
     end.
 
-%% Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
-%% returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
-xa_air_opt_gvn_opt(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
+%% Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
+%% cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
+%% (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
+xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
     Nb = al_len(Blocks),
     case (not al_truthy(xa_air_opt_gvn_cands_blks_p(Blocks, 0, Nb, 0, Hi))) of
-        true -> [Blocks, nil, nil, RrOpt];
+        true -> [Blocks, nil, nil, RrOpt, nil];
         false ->
             RrIn = case (RrOpt =:= nil orelse RrOpt =:= []) of
                 true -> xa_air_opt_blks_rpo_opt(Blocks, Blkidx, HasHnd);
@@ -10069,13 +10172,14 @@ xa_air_opt_gvn_opt(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
                 end
             ),
             case (PredM =:= nil orelse PredM =:= []) of
-                true -> [Blocks, nil, nil, RrIn];
+                true -> [Blocks, nil, nil, RrIn, nil];
                 false ->
                     Rr = xa_air_opt_gvn_rpo_opt(Rpo, Blocks, PredM, #{}, #{}, #{}, #{}, nil, Hi, Valtbl, HasHnd),
                     Subst = al_nth(0, Rr),
                     Edits = al_nth(1, Rr),
+                    Aux = [al_nth(3, Rr), al_nth(4, Rr), PredM, RrIn, al_nth(2, Rr)],
                     case (al_len(Edits) =:= 0) of
-                        true -> [Blocks, nil, nil, RrIn];
+                        true -> [Blocks, nil, nil, RrIn, Aux];
                         false ->
                             Merged = xa_air_opt_h_merge_blks(Blocks, 0, Nb, Edits, nil),
                             AllVis = (xa_list_len(Rpo) =:= Nb),
@@ -10090,10 +10194,1358 @@ xa_air_opt_gvn_opt(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
                                 case al_truthy(CfgChg) of
                                     true -> nil;
                                     false -> RrIn
-                                end
+                                end,
+                                Aux
                             ]
                     end
             end
+    end.
+
+%% Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
+%% returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
+xa_air_opt_gvn_opt(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
+    R = xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP),
+    [al_nth(0, R), al_nth(1, R), al_nth(2, R), al_nth(3, R)].
+
+%% Jump threading over GVN facts (AIR-H and AIR-L)
+%% A join instruction can be bypassed only when it is pure: no effects, no op flags, not protected, no explicit effects.
+xa_air_opt_jt_pure_insts_p(Insts, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            Ins = al_at(Insts, I),
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            Info = xa_air_op_info(Op),
+            case ((not (Info =:= nil orelse Info =:= [])) andalso
+                (al_nth(4, Info) =:= 0) andalso
+                (al_nth(5, Info) =:= 0) andalso
+                (not al_truthy(xa_air_opt_protected_op_p(Op))) andalso
+                (not al_truthy(xa_air_opt_gvn_special_attrs_p(xa_air_inst_attrs(Ins))))) of
+                true -> xa_air_opt_jt_pure_insts_p(Insts, al_wrap((I + 1)), N);
+                false -> nil
+            end
+    end.
+
+%% Returns (cond-name t-ref f-ref) when a block is a bypassable two-way join: not a handler or a loop header, at most
+%% `lim` pure instructions, and a `br` on a var between two distinct blk-refs that are not the block itself.
+% -spec xa_air_opt_jt_cand(any(), integer()) -> any().
+xa_air_opt_jt_cand(Blk, Lim) ->
+    Term = xa_air_blk_term(Blk),
+    Insts = xa_air_blk_insts(Blk),
+    Battrs = xa_air_blk_attrs(Blk),
+    Bname = xa_air_blk_name(Blk),
+    case ((not (Term =:= nil orelse Term =:= [])) andalso
+        (al_str(xa_air_term_op(Term)) =:= "br") andalso
+        (al_len(Insts) =< Lim) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "handler"))) andalso
+        (not al_truthy(xa_air_opt_tags_has_p(Battrs, "loop-header")))) of
+        true ->
+            Targs = xa_air_term_args(Term),
+            C = al_nth(0, Targs),
+            Tr = al_nth(1, Targs),
+            Fr = al_nth(2, Targs),
+            case ((xa_air_v_op_tag(C) =:= var) andalso
+                (xa_air_v_op_tag(Tr) =:= 'blk-ref') andalso
+                (xa_air_v_op_tag(Fr) =:= 'blk-ref') andalso
+                (not (xa_air_v_op_arg1(Tr) =:= xa_air_v_op_arg1(Fr))) andalso
+                (not (xa_air_v_op_arg1(Tr) =:= Bname)) andalso
+                (not (xa_air_v_op_arg1(Fr) =:= Bname)) andalso
+                al_truthy(xa_air_opt_jt_pure_insts_p(Insts, 0, al_len(Insts)))) of
+                true -> [xa_air_v_op_arg1(C), Tr, Fr];
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Lists (b cond-name t-ref f-ref) for every non-entry candidate join with at least two normal predecessors: up to 8
+%% instructions at AIR-H, and at AIR-L only parameter-less joins with no instructions, so they define no names.
+xa_air_opt_jt_find_cands(Blocks, B, Nb, PredM, Hi, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            Blk = al_at(Blocks, B),
+            Lim = case al_truthy(Hi) of
+                true -> 8;
+                false -> 0
+            end,
+            Ps = case ((B > 0) andalso
+                (al_len(xa_air_blk_insts(Blk)) =< Lim) andalso
+                (al_truthy(Hi) orelse al_null(xa_air_blk_params(Blk)))) of
+                true -> maps:get(B, PredM, nil);
+                false -> nil
+            end,
+            Cand = case ((is_list(Ps) andalso Ps =/= []) andalso al_pairp(al_cdr(Ps))) of
+                true -> xa_air_opt_jt_cand(Blk, Lim);
+                false -> nil
+            end,
+            xa_air_opt_jt_find_cands(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                PredM,
+                Hi,
+                case (Cand =:= nil orelse Cand =:= []) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(B, Cand), Acc)
+                end
+            )
+    end.
+
+%% Low three bits (the tag) of an integer word, BigInt-safe so an out-of-range constant can never reach `fxand`.
+xa_air_opt_jt_low3(N) ->
+    case al_truthy(xa_air_l_fixnum_fits(N)) of
+        true -> (N band 7);
+        false ->
+            R = al_mod(N, 8),
+            case (R < 0) of
+                true -> (R + 8);
+                false -> R
+            end
+    end.
+
+%% Value info used by threading evaluation: ('b . n) exact word bits (always fixnum-sized), ('t . k) known low-3-bit
+%% tag, or nil. Reads an immediate as a raw i64 (`raw`, AIR-L ops) or as a tagged fixnum (AIR-H ops and h.const);
+%% a fixnum outside +-2^57 has a tagged word beyond the fixnum range, so it yields only its tag 0.
+xa_air_opt_jt_imm_info(O, Raw) ->
+    Tg = xa_air_v_op_tag(O),
+    case (Tg =:= 'imm-i') of
+        true -> N = xa_air_v_op_arg1(O),
+        case (not (is_number(N) andalso (not is_float(N)) andalso al_truthy(xa_air_l_fixnum_fits(N)))) of
+            true -> nil;
+            false -> case al_truthy(Raw) of
+                true -> al_cons(b, N);
+                false -> case ((N >= -144115188075855872) andalso (N =< 144115188075855871)) of
+                    true -> al_cons(b, (N * 8));
+                    false -> al_cons(true, 0)
+                end
+            end
+        end;
+        false -> case (Tg =:= 'imm-nil') of
+            true -> al_cons(b, 7);
+            false -> case ((Tg =:= 'imm-t') orelse (Tg =:= 'imm-sym')) of
+                true -> xa_air_opt_jt_facts_info([["kind", "symbol"]]);
+                false -> nil
+            end
+        end
+    end.
+
+%% Derives value info from a fact list (fix, tag or kind facts); a tag-7 value is exactly nil.
+xa_air_opt_jt_facts_info(Flist) ->
+    Tg = xa_air_opt_h_facts_known_tag(Flist),
+    case (Tg =:= 7) of
+        true -> al_cons(b, 7);
+        false -> case (Tg >= 0) of
+            true -> al_cons(true, Tg);
+            false -> nil
+        end
+    end.
+
+%% Value info proven by a val-producing definition: constants, pointer tagging, fixnum words, or its facts.
+xa_air_opt_jt_def_info(Ins) ->
+    Op0 = xa_air_inst_op(Ins),
+    Op = case is_list(Op0) of
+        true -> Op0;
+        false -> al_str(Op0)
+    end,
+    Args = xa_air_inst_args(Ins),
+    case ((Op =:= "h.const") andalso (is_list(Args) andalso Args =/= [])) of
+        true -> Ci = xa_air_opt_jt_imm_info(al_car(Args), nil),
+        case (Ci =:= nil orelse Ci =:= []) of
+            true -> xa_air_opt_jt_facts_info(xa_air_inst_facts(Ins));
+            false -> Ci
+        end;
+        false -> case ((Op =:= "l.tag") andalso
+            (is_list(Args) andalso Args =/= []) andalso
+            al_pairp(al_cdr(Args)) andalso
+            (xa_air_v_op_tag(al_nth(1, Args)) =:= 'imm-i')) of
+            true -> Tg = xa_air_v_op_arg1(al_nth(1, Args)),
+            case (not (is_number(Tg) andalso (Tg >= 0) andalso (Tg =< 6))) of
+                true -> nil;
+                false -> al_cons(true, Tg)
+            end;
+            false -> case (Op =:= "l.fix.word") of
+                true -> al_cons(true, 0);
+                false -> xa_air_opt_jt_facts_info(xa_air_inst_facts(Ins))
+            end
+        end
+    end.
+
+%% Records value info for val block parameters carrying fix/tag/kind facts.
+xa_air_opt_jt_param_info(Params, Cst) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Cst;
+        false ->
+            P = al_car(Params),
+            Inf = case (al_str(xa_air_v_param_type(P)) =:= "val") of
+                true -> xa_air_opt_jt_facts_info(xa_air_v_param_facts(P));
+                false -> nil
+            end,
+            xa_air_opt_jt_param_info(
+                al_cdr(Params),
+                case (Inf =:= nil orelse Inf =:= []) of
+                    true -> Cst;
+                    false -> al_put(Cst, xa_air_v_param_name(P), Inf)
+                end
+            )
+    end.
+
+%% Records value info for every single-destination val definition in a block's instructions.
+xa_air_opt_jt_inst_info(Insts, I, N, Cst) ->
+    case (I >= N) of
+        true -> Cst;
+        false ->
+            Ins = al_at(Insts, I),
+            Dsts = xa_air_inst_dsts(Ins),
+            Inf = case ((is_list(Dsts) andalso Dsts =/= []) andalso
+                al_null(al_cdr(Dsts)) andalso
+                (al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "val")) of
+                true -> xa_air_opt_jt_def_info(Ins);
+                false -> nil
+            end,
+            xa_air_opt_jt_inst_info(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (Inf =:= nil orelse Inf =:= []) of
+                    true -> Cst;
+                    false -> al_put(Cst, xa_air_v_dst_name(al_car(Dsts)), Inf)
+                end
+            )
+    end.
+
+%% Records value info for one block's parameters and instructions unless the block was already scanned.
+xa_air_opt_jt_scan_blk(Blocks, B, Cst) ->
+    case (not al_null(maps:get(B, Cst, nil))) of
+        true -> Cst;
+        false ->
+            Blk = al_at(Blocks, B),
+            C1 = xa_air_opt_jt_param_info(xa_air_blk_params(Blk), al_put(Cst, B, true)),
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_opt_jt_inst_info(Insts, 0, al_len(Insts), C1)
+    end.
+
+%% Records value info for a list of block ids.
+xa_air_opt_jt_scan_blks(Blocks, Bs, Cst) ->
+    case (not (is_list(Bs) andalso Bs =/= [])) of
+        true -> Cst;
+        false -> xa_air_opt_jt_scan_blks(Blocks, al_cdr(Bs), xa_air_opt_jt_scan_blk(Blocks, al_car(Bs), Cst))
+    end.
+
+%% Builds the name -> value-info map from candidate joins and their predecessors only (where edge constants are
+%% defined), keeping the threader linear in the size of the candidate neighbourhoods. AIR-H only: AIR-L joins have no
+%% parameters, so constant operands could not differ between incoming edges.
+xa_air_opt_jt_const_scan(Cands, Blocks, PredM, Cst) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> Cst;
+        false ->
+            B = al_car(al_car(Cands)),
+            xa_air_opt_jt_const_scan(
+                al_cdr(Cands),
+                Blocks,
+                PredM,
+                xa_air_opt_jt_scan_blks(Blocks, maps:get(B, PredM, nil), xa_air_opt_jt_scan_blk(Blocks, B, Cst))
+            )
+    end.
+
+%% Resolves an operand to value info: evaluated join results first, then scanned definitions, declared facts, and
+%% immediates. `cst` is (info-map . valtbl).
+xa_air_opt_jt_info(O, Raw, Kap, Cst) ->
+    case (xa_air_v_op_tag(O) =:= var) of
+        true ->
+            Nm = xa_air_v_op_arg1(O),
+            K = xa_air_opt_jt_aget(Kap, Nm),
+            case (not (K =:= nil orelse K =:= [])) of
+                true -> K;
+                false -> C = maps:get(Nm, al_car(Cst), nil),
+                case (C =:= nil orelse C =:= []) of
+                    true -> xa_air_opt_jt_val_facts_info(Nm, al_cdr(Cst));
+                    false -> C
+                end
+            end;
+        false -> xa_air_opt_jt_imm_info(O, Raw)
+    end.
+
+%% Value info from the declared facts of a val-typed SSA name, or nil for any other type.
+xa_air_opt_jt_val_facts_info(Nm, Valtbl) ->
+    E = xa_air_v_val_entry(Nm, Valtbl),
+    case ((is_list(E) andalso E =/= []) andalso al_truthy(xa_air_v_type_is_p(al_nth(1, E), "val"))) of
+        true -> xa_air_opt_jt_facts_info(al_nth(2, E));
+        false -> nil
+    end.
+
+%% Wraps a boolean as exact b1 value info.
+xa_air_opt_jt_b1(V) ->
+    al_cons(b, case al_truthy(V) of
+    true -> 1;
+    false -> 0
+end).
+
+%% Equality (`eqp`) or inequality of two operands: same var, two exact words, or a word whose tag rules out the other.
+xa_air_opt_jt_eq_info(Eqp, A0, A1, A, B) ->
+    Same = case ((xa_air_v_op_tag(A0) =:= var) andalso
+        (xa_air_v_op_tag(A1) =:= var) andalso
+        (xa_air_v_op_arg1(A0) =:= xa_air_v_op_arg1(A1))) of
+        true -> yes;
+        false -> case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+            true -> nil;
+            false -> case ((al_car(A) =:= b) andalso (al_car(B) =:= b)) of
+                true -> case (al_cdr(A) == al_cdr(B)) of
+                    true -> yes;
+                    false -> no
+                end;
+                false -> case ((al_car(A) =:= b) andalso (al_car(B) =:= true)) of
+                    true -> case (xa_air_opt_jt_low3(al_cdr(A)) =:= al_cdr(B)) of
+                        true -> nil;
+                        false -> no
+                    end;
+                    false -> case ((al_car(A) =:= true) andalso (al_car(B) =:= b)) of
+                        true -> case (xa_air_opt_jt_low3(al_cdr(B)) =:= al_cdr(A)) of
+                            true -> nil;
+                            false -> no
+                        end;
+                        false -> case (not (al_cdr(A) =:= al_cdr(B))) of
+                            true -> no;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end,
+    case (Same =:= nil orelse Same =:= []) of
+        true -> nil;
+        false -> xa_air_opt_jt_b1(
+            case al_truthy(Eqp) of
+                true -> (Same =:= yes);
+                false -> (Same =:= no)
+            end
+        )
+    end.
+
+%% Bitwise and of two infos: fixnum-sized exact words fold, and masking a word with 7 yields its tag.
+xa_air_opt_jt_and_info(A, B) ->
+    case ((al_car(A) =:= b) andalso (al_car(B) =:= b)) of
+        true -> case (al_truthy(xa_air_l_fixnum_fits(al_cdr(A))) andalso al_truthy(xa_air_l_fixnum_fits(al_cdr(B)))) of
+            true -> al_cons(b, (al_cdr(A) band al_cdr(B)));
+            false -> case (al_cdr(B) == 7) of
+                true -> al_cons(b, xa_air_opt_jt_low3(al_cdr(A)));
+                false -> case (al_cdr(A) == 7) of
+                    true -> al_cons(b, xa_air_opt_jt_low3(al_cdr(B)));
+                    false -> nil
+                end
+            end
+        end;
+        false -> case ((al_car(A) =:= true) andalso (al_car(B) =:= b) andalso (al_cdr(B) == 7)) of
+            true -> al_cons(b, al_cdr(A));
+            false -> case ((al_car(A) =:= b) andalso (al_car(B) =:= true) andalso (al_cdr(A) == 7)) of
+                true -> al_cons(b, al_cdr(B));
+                false -> nil
+            end
+        end
+    end.
+
+%% Folds `h.is kind x` from x's value info through the AIR-H fact satisfaction and disjointness rules.
+xa_air_opt_jt_is_info(Kind, X) ->
+    case (X =:= nil orelse X =:= []) of
+        true -> nil;
+        false ->
+            Tg = case (al_car(X) =:= b) of
+                true -> xa_air_opt_jt_low3(al_cdr(X));
+                false -> al_cdr(X)
+            end,
+            F = case (Tg =:= 0) of
+                true -> "fix";
+                false -> ["tag", Tg]
+            end,
+            case al_truthy(xa_air_opt_h_fact_satisfy_p(F, Kind)) of
+                true -> xa_air_opt_jt_b1(true);
+                false -> case al_truthy(xa_air_opt_h_fact_disjoint_p(F, Kind)) of
+                    true -> xa_air_opt_jt_b1(nil);
+                    false -> nil
+                end
+            end
+    end.
+
+%% Evaluates one pure join instruction (operands already parameter-substituted) to value info, or nil when unknown.
+%% `dty` is the result type and `oty` the operand type of a raw AIR-L op: arithmetic, masking and ordered comparisons
+%% are evaluated only at i64, since narrower integer types wrap, and exact-word equality only on i64, val or ptr words.
+%% `l.fix.word` clears the low three bits (as both backends do).
+xa_air_opt_jt_eval_op(Op, Args, Kap, Cst, Dty, Oty) ->
+    Raw = ((al_len(Op) > 1) andalso (al_at(Op, 0) =:= 108)),
+    A0 = case (is_list(Args) andalso Args =/= []) of
+        true -> al_car(Args);
+        false -> nil
+    end,
+    A1 = case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+        true -> al_nth(1, Args);
+        false -> nil
+    end,
+    A = case (A0 =:= nil orelse A0 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_jt_info(A0, Raw, Kap, Cst)
+    end,
+    B = case (A1 =:= nil orelse A1 =:= []) of
+        true -> nil;
+        false -> xa_air_opt_jt_info(A1, Raw, Kap, Cst)
+    end,
+    case (Op =:= "h.const") of
+        true -> A;
+        false -> case (Op =:= "l.val.bits") of
+            true -> case (xa_air_v_op_tag(A0) =:= var) of
+                true -> A;
+                false -> nil
+            end;
+            false -> case (Op =:= "l.fix.word") of
+                true -> case ((is_list(A) andalso A =/= []) andalso (al_car(A) =:= b)) of
+                    true -> al_cons(b, (al_cdr(A) - xa_air_opt_jt_low3(al_cdr(A))));
+                    false -> al_cons(true, 0)
+                end;
+                false -> case (Op =:= "h.null?") of
+                    true -> case (A =:= nil orelse A =:= []) of
+                        true -> nil;
+                        false -> case (al_car(A) =:= b) of
+                            true -> xa_air_opt_jt_b1((al_cdr(A) == 7));
+                            false -> xa_air_opt_jt_b1((al_cdr(A) =:= 7))
+                        end
+                    end;
+                    false -> case (Op =:= "h.is") of
+                        true -> case (xa_air_v_op_tag(A0) =:= 'imm-kind') of
+                            true -> xa_air_opt_jt_is_info(xa_air_v_op_arg1(A0), B);
+                            false -> nil
+                        end;
+                        false -> case ((Op =:= "h.eq") orelse (Op =:= "h.ne")) of
+                            true -> xa_air_opt_jt_eq_info((Op =:= "h.eq"), A0, A1, A, B);
+                            false -> case ((Op =:= "l.eq") orelse (Op =:= "l.ne")) of
+                                true -> Ok = case xa_air_v_type_is_p(Oty, "i64") of
+                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                    _ ->
+                                        case xa_air_v_type_is_p(Oty, "val") of
+                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                            _ ->
+                                                xa_air_v_type_is_p(Oty, "ptr")
+                                        end
+                                end,
+                                xa_air_opt_jt_eq_info(
+                                    (Op =:= "l.eq"),
+                                    A0,
+                                    A1,
+                                    case al_truthy(Ok) of
+                                        true -> A;
+                                        false -> nil
+                                    end,
+                                    case al_truthy(Ok) of
+                                        true -> B;
+                                        false -> nil
+                                    end
+                                );
+                                false -> case ((A =:= nil orelse A =:= []) orelse (B =:= nil orelse B =:= [])) of
+                                    true -> nil;
+                                    false -> case (Op =:= "l.and") of
+                                        true -> case al_truthy(xa_air_v_type_is_p(Dty, "i64")) of
+                                            true -> xa_air_opt_jt_and_info(A, B);
+                                            false -> nil
+                                        end;
+                                        false -> case (not ((al_car(A) =:= b) andalso (al_car(B) =:= b))) of
+                                            true -> nil;
+                                            false -> case al_truthy(xa_air_opt_l_cmp_op_p(Op)) of
+                                                true -> case al_truthy(xa_air_v_type_is_p(Oty, "i64")) of
+                                                    true -> xa_air_opt_jt_b1(al_cdr(xa_air_opt_l_eval_cmp(Op, al_cdr(A), al_cdr(B))));
+                                                    false -> nil
+                                                end;
+                                                false -> case al_truthy(xa_air_opt_l_bin_op_p(Op)) of
+                                                    true -> case al_truthy(xa_air_v_type_is_p(Dty, "i64")) of
+                                                        true ->
+                                                            R = xa_air_opt_l_eval_bin(Op, al_cdr(A), al_cdr(B)),
+                                                            case (R =:= nil orelse R =:= []) of
+                                                                true -> nil;
+                                                                false -> al_cons(b, al_cdr(R))
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                    false -> nil
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Type of the first SSA var among an instruction's operands, or nil when it has none.
+xa_air_opt_jt_opnd_ty(Args, Valtbl) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case (xa_air_v_op_tag(al_car(Args)) =:= var) of
+            true -> xa_air_v_val_type(xa_air_v_op_arg1(al_car(Args)), Valtbl);
+            false -> xa_air_opt_jt_opnd_ty(al_cdr(Args), Valtbl)
+        end
+    end.
+
+%% Looks up a name in a small association list of (name . value) bindings, or nil.
+xa_air_opt_jt_aget(Al, Nm) ->
+    case (Al =:= nil orelse Al =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Al)) =:= Nm) of
+            true -> al_cdr(al_car(Al));
+            false -> xa_air_opt_jt_aget(al_cdr(Al), Nm)
+        end
+    end.
+
+%% Tests whether an operand list mentions a var bound in `sig`.
+xa_air_opt_jt_args_bound_p(Args, Sig) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> nil;
+        false -> case ((xa_air_v_op_tag(al_car(Args)) =:= var) andalso
+            (not al_null(xa_air_opt_jt_aget(Sig, xa_air_v_op_arg1(al_car(Args)))))) of
+            true -> true;
+            false -> xa_air_opt_jt_args_bound_p(al_cdr(Args), Sig)
+        end
+    end.
+
+%% Substitutes join parameters (and earlier reused join results) in an operand list, keeping it when none applies.
+xa_air_opt_jt_subst_args(Args, Sig) ->
+    case ((Sig =:= nil orelse Sig =:= []) orelse (not al_truthy(xa_air_opt_jt_args_bound_p(Args, Sig)))) of
+        true -> Args;
+        false -> xa_air_opt_jt_subst_args_loop(Args, Sig, nil)
+    end.
+
+%% Rebuilds an operand list with `sig` bindings applied.
+xa_air_opt_jt_subst_args_loop(Args, Sig, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            R = case (xa_air_v_op_tag(A) =:= var) of
+                true -> xa_air_opt_jt_aget(Sig, xa_air_v_op_arg1(A));
+                false -> nil
+            end,
+            xa_air_opt_jt_subst_args_loop(
+                al_cdr(Args),
+                Sig,
+                al_cons(case (R =:= nil orelse R =:= []) of
+                    true -> A;
+                    false -> R
+                end, Acc)
+            )
+    end.
+
+%% Truth of GVN predicate `key` on the edge from a predecessor with exit state `st` (av . branch) into block `bname`:
+%% a truth already recorded in av, else the predecessor's own branch outcome on that edge (as xa-air-opt-gvn-in-edge
+%% would record it), without building the edge state.
+xa_air_opt_jt_key_truth(St, Bname, Key) ->
+    E = maps:get(("?" ++ Key), al_at(al_car(St), 0), nil),
+    Tr = case (is_list(E) andalso E =/= []) of
+        true -> al_nth(3, E);
+        false -> nil
+    end,
+    Br = al_cdr(St),
+    case (not (Tr =:= nil orelse Tr =:= [])) of
+        true -> Tr;
+        false -> case ((Br =:= nil orelse Br =:= []) orelse
+            (not (al_nth(0, Br) =:= Key)) orelse
+            (al_nth(1, Br) =:= al_nth(2, Br))) of
+            true -> nil;
+            false -> case (Bname =:= al_nth(1, Br)) of
+                true -> true;
+                false -> case (Bname =:= al_nth(2, Br)) of
+                    true -> false;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Evaluates a join block's instructions along one edge: exact infos where computable, else GVN predicate truths and
+%% available equivalent values from the predecessor's exit state `st`. `sig` and `kap` are association lists.
+%% Returns (sig . kap).
+xa_air_opt_jt_eval_insts(Insts, I, N, Sig, Kap, St, Bname, Hi, Valtbl, Cst) ->
+    case (I >= N) of
+        true -> al_cons(Sig, Kap);
+        false ->
+            Ins = al_at(Insts, I),
+            Op0 = xa_air_inst_op(Ins),
+            Op = case is_list(Op0) of
+                true -> Op0;
+                false -> al_str(Op0)
+            end,
+            Dsts = xa_air_inst_dsts(Ins),
+            D0 = case ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts))) of
+                true -> xa_air_v_dst_name(al_car(Dsts));
+                false -> nil
+            end,
+            Args0 = xa_air_inst_args(Ins),
+            Args = xa_air_opt_jt_subst_args(Args0, Sig),
+            RawP = ((al_len(Op) > 1) andalso (al_at(Op, 0) =:= 108)),
+            Info = case (D0 =:= nil orelse D0 =:= []) of
+                true -> nil;
+                false ->
+                    xa_air_opt_jt_eval_op(
+                        Op,
+                        Args,
+                        Kap,
+                        Cst,
+                        case al_truthy(RawP) of
+                            true -> xa_air_v_dst_type(al_car(Dsts));
+                            false -> nil
+                        end,
+                        case al_truthy(RawP) of
+                            true -> xa_air_opt_jt_opnd_ty(Args0, Valtbl);
+                            false -> nil
+                        end
+                    )
+            end,
+            Key = case (is_list(D0) andalso al_truthy(xa_air_opt_gvn_op_p(Op, Hi))) of
+                true -> xa_air_opt_gvn_key(Op, Args, Hi, Valtbl);
+                false -> nil
+            end,
+            Tr = case (Key =:= nil orelse Key =:= []) of
+                true -> nil;
+                false -> xa_air_opt_jt_key_truth(St, Bname, Key)
+            end,
+            Hit = case (Key =:= nil orelse Key =:= []) of
+                true -> nil;
+                false -> maps:get(Key, al_at(al_car(St), 0), nil)
+            end,
+            xa_air_opt_jt_eval_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                case (is_list(Hit) andalso Hit =/= []) of
+                    true -> al_cons([D0 | [var, al_car(Hit)]], Sig);
+                    false -> Sig
+                end,
+                case ((not (Info =:= nil orelse Info =:= [])) andalso (is_list(Hit) andalso Hit =/= [])) of
+                    true -> [al_cons(D0, Info) | al_cons(al_cons(al_car(Hit), Info), Kap)];
+                    false -> case (not (Info =:= nil orelse Info =:= [])) of
+                        true -> al_cons(al_cons(D0, Info), Kap);
+                        false -> case (Tr =:= true) of
+                            true -> al_cons(al_cons(D0, xa_air_opt_jt_b1(true)), Kap);
+                            false -> case (Tr =:= false) of
+                                true -> al_cons(al_cons(D0, xa_air_opt_jt_b1(nil)), Kap);
+                                false -> Kap
+                            end
+                        end
+                    end
+                end,
+                St,
+                Bname,
+                Hi,
+                Valtbl,
+                Cst
+            )
+    end.
+
+%% Decides a join's branch condition on one edge: exact evaluated info, else the GVN predicate truth of the
+%% (substituted) condition on the edge. Returns 'true, 'false or nil.
+xa_air_opt_jt_cond_truth(C, Sig, Kap, Tests, St, Bname, Cst) ->
+    R = xa_air_opt_jt_aget(Sig, C),
+    Cop = case (R =:= nil orelse R =:= []) of
+        true -> [var, C];
+        false -> R
+    end,
+    Inf = xa_air_opt_jt_info(Cop, true, Kap, Cst),
+    case ((is_list(Inf) andalso Inf =/= []) andalso (al_car(Inf) =:= b) andalso (al_cdr(Inf) == 0)) of
+        true -> false;
+        false -> case ((is_list(Inf) andalso Inf =/= []) andalso (al_car(Inf) =:= b) andalso (al_cdr(Inf) == 1)) of
+            true -> true;
+            false -> case (not (xa_air_v_op_tag(Cop) =:= var)) of
+                true -> nil;
+                false -> Tk = maps:get(xa_air_v_op_arg1(Cop), Tests, nil),
+                case is_list(Tk) of
+                    true -> xa_air_opt_jt_key_truth(St, Bname, Tk);
+                    false -> case ((Tk =:= true) orelse (Tk =:= false)) of
+                        true -> Tk;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
+%% Returns a predecessor terminator's single blk-ref to block `bname` (jump or br only), or nil.
+xa_air_opt_jt_edge_ref(Pblk, Bname) ->
+    Term = xa_air_blk_term(Pblk),
+    case (Term =:= nil orelse Term =:= []) of
+        true -> nil;
+        false ->
+            Top = al_str(xa_air_term_op(Term)),
+            case (not ((Top =:= "jump") orelse (Top =:= "br"))) of
+                true -> nil;
+                false -> xa_air_opt_jt_edge_ref_loop(xa_air_term_args(Term), Bname, nil, 0)
+            end
+    end.
+
+%% Scans terminator operands for blk-refs to `bname`, returning the ref only when there is exactly one.
+% -spec xa_air_opt_jt_edge_ref_loop(any(), any(), any(), integer()) -> any().
+xa_air_opt_jt_edge_ref_loop(Args, Bname, Found, Cnt) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> case (Cnt =:= 1) of
+            true -> Found;
+            false -> nil
+        end;
+        false -> case ((xa_air_v_op_tag(al_car(Args)) =:= 'blk-ref') andalso
+            (xa_air_v_op_arg1(al_car(Args)) =:= Bname)) of
+            true -> xa_air_opt_jt_edge_ref_loop(al_cdr(Args), Bname, al_car(Args), al_wrap((Cnt + 1)));
+            false -> xa_air_opt_jt_edge_ref_loop(al_cdr(Args), Bname, Found, Cnt)
+        end
+    end.
+
+%% Binds join parameter names to a predecessor's edge arguments as an association list.
+xa_air_opt_jt_bind_params(Params, Args, Sig) ->
+    case ((Params =:= nil orelse Params =:= []) orelse (Args =:= nil orelse Args =:= [])) of
+        true -> Sig;
+        false ->
+            xa_air_opt_jt_bind_params(
+                al_cdr(Params),
+                al_cdr(Args),
+                al_cons(al_cons(xa_air_v_param_name(al_car(Params)), al_car(Args)), Sig)
+            )
+    end.
+
+%% Decides one predecessor edge into candidate `cand` = (b c t-ref f-ref): returns (p b s-ref o-name sig0) when the
+%% branch outcome is known on that edge, else nil.
+xa_air_opt_jt_decide_edge(P, Pref, Cand, Blk, St, Tests, Cst, Hi, Valtbl) ->
+    Bparams = xa_air_blk_params(Blk),
+    Pargs = xa_air_v_op_arg2(Pref),
+    case (not (xa_list_len(Bparams) =:= xa_list_len(Pargs))) of
+        true -> nil;
+        false ->
+            Sig0 = xa_air_opt_jt_bind_params(Bparams, Pargs, nil),
+            Bname = xa_air_blk_name(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            Ev = xa_air_opt_jt_eval_insts(Insts, 0, al_len(Insts), Sig0, nil, St, Bname, Hi, Valtbl, Cst),
+            Truth = xa_air_opt_jt_cond_truth(al_nth(1, Cand), al_car(Ev), al_cdr(Ev), Tests, St, Bname, Cst),
+            Tref = al_nth(2, Cand),
+            Fref = al_nth(3, Cand),
+            case (Truth =:= true) of
+                true -> [P, al_car(Cand), Tref, xa_air_v_op_arg1(Fref), Sig0];
+                false -> case (Truth =:= false) of
+                    true -> [P, al_car(Cand), Fref, xa_air_v_op_arg1(Tref), Sig0];
+                    false -> nil
+                end
+            end
+    end.
+
+%% Collects the decided predecessor edges of one candidate join.
+xa_air_opt_jt_decide_preds(Preds, Cand, Blk, Blocks, ExitM, Tests, Cst, Hi, Valtbl, Acc) ->
+    case (Preds =:= nil orelse Preds =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Preds),
+            St = maps:get(P, ExitM, nil),
+            Pref = case ((St =:= nil orelse St =:= []) orelse
+                (al_null(xa_air_blk_params(Blk)) andalso
+                    al_null(al_cdr(St)) andalso
+                    (al_len(al_at(al_car(St), 0)) =:= 0))) of
+                true -> nil;
+                false -> xa_air_opt_jt_edge_ref(al_at(Blocks, P), xa_air_blk_name(Blk))
+            end,
+            Dec = case (Pref =:= nil orelse Pref =:= []) of
+                true -> nil;
+                false -> xa_air_opt_jt_decide_edge(P, Pref, Cand, Blk, St, Tests, Cst, Hi, Valtbl)
+            end,
+            xa_air_opt_jt_decide_preds(
+                al_cdr(Preds),
+                Cand,
+                Blk,
+                Blocks,
+                ExitM,
+                Tests,
+                Cst,
+                Hi,
+                Valtbl,
+                case (Dec =:= nil orelse Dec =:= []) of
+                    true -> Acc;
+                    false -> al_cons(Dec, Acc)
+                end
+            )
+    end.
+
+%% Collects decided edges across all candidate joins.
+xa_air_opt_jt_decide_cands(Cands, Blocks, ExitM, Tests, PredM, Cst, Hi, Valtbl, Acc) ->
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> Acc;
+        false ->
+            Cand = al_car(Cands),
+            xa_air_opt_jt_decide_cands(
+                al_cdr(Cands),
+                Blocks,
+                ExitM,
+                Tests,
+                PredM,
+                Cst,
+                Hi,
+                Valtbl,
+                xa_air_opt_jt_decide_preds(
+                    maps:get(al_car(Cand), PredM, nil),
+                    Cand,
+                    al_at(Blocks, al_car(Cand)),
+                    Blocks,
+                    ExitM,
+                    Tests,
+                    Cst,
+                    Hi,
+                    Valtbl,
+                    Acc
+                )
+            )
+    end.
+
+%% Maps a block's parameter and destination names to its id.
+xa_air_opt_jt_blk_defs(Insts, I, N, B, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            xa_air_opt_jt_blk_defs(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                xa_air_opt_jt_dsts_put(xa_air_inst_dsts(al_at(Insts, I)), B, M)
+            )
+    end.
+
+%% Maps each destination name to block id `b`.
+xa_air_opt_jt_dsts_put(Dsts, B, M) ->
+    case (Dsts =:= nil orelse Dsts =:= []) of
+        true -> M;
+        false -> xa_air_opt_jt_dsts_put(al_cdr(Dsts), B, al_put(M, xa_air_v_dst_name(al_car(Dsts)), B))
+    end.
+
+%% Maps each block parameter name to block id `b`.
+xa_air_opt_jt_params_put(Params, B, M) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> M;
+        false -> xa_air_opt_jt_params_put(al_cdr(Params), B, al_put(M, xa_air_v_param_name(al_car(Params)), B))
+    end.
+
+%% Maps every name defined by a decided join (parameters and instruction results) to the join's id.
+xa_air_opt_jt_defs_map(Decs, Blocks, M) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> M;
+        false ->
+            B = al_nth(1, al_car(Decs)),
+            Blk = al_at(Blocks, B),
+            Insts = xa_air_blk_insts(Blk),
+            xa_air_opt_jt_defs_map(
+                al_cdr(Decs),
+                Blocks,
+                xa_air_opt_jt_blk_defs(
+                    Insts,
+                    0,
+                    al_len(Insts),
+                    B,
+                    xa_air_opt_jt_params_put(xa_air_blk_params(Blk), B, M)
+                )
+            )
+    end.
+
+%% Records block `b` as a use site of the decided join defining SSA name `nm` (other than the join itself).
+xa_air_opt_jt_use_name(Nm, B, DefsM, Acc) ->
+    D = maps:get(Nm, DefsM, nil),
+    case ((D =:= nil orelse D =:= []) orelse (D =:= B)) of
+        true -> Acc;
+        false ->
+            Prev = maps:get(D, Acc, nil),
+            case ((is_list(Prev) andalso Prev =/= []) andalso (al_car(Prev) =:= B)) of
+                true -> Acc;
+                false -> al_put(Acc, D, al_cons(B, Prev))
+            end
+    end.
+
+%% Records use sites for the SSA names among a blk-ref's edge arguments.
+xa_air_opt_jt_use_args(Args, B, DefsM, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> Acc;
+        false -> case (xa_air_v_op_tag(al_car(Args)) =:= var) of
+            true -> xa_air_opt_jt_use_args(
+                al_cdr(Args),
+                B,
+                DefsM,
+                xa_air_opt_jt_use_name(xa_air_v_op_arg1(al_car(Args)), B, DefsM, Acc)
+            );
+            false -> xa_air_opt_jt_use_args(al_cdr(Args), B, DefsM, Acc)
+        end
+    end.
+
+%% Records use sites for every SSA name in an operand list, including blk-ref and sw-arm edge arguments.
+xa_air_opt_jt_use_ops(Ops, B, DefsM, Acc) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> Acc;
+        false ->
+            Op = al_car(Ops),
+            Tag = case (is_list(Op) andalso Op =/= []) of
+                true -> al_car(Op);
+                false -> nil
+            end,
+            xa_air_opt_jt_use_ops(
+                al_cdr(Ops),
+                B,
+                DefsM,
+                case (Tag =:= var) of
+                    true -> xa_air_opt_jt_use_name(al_nth(1, Op), B, DefsM, Acc);
+                    false -> case (Tag =:= 'blk-ref') of
+                        true -> xa_air_opt_jt_use_args(al_nth(2, Op), B, DefsM, Acc);
+                        false -> case ((Tag =:= 'sw-arm') andalso
+                            al_pairp(al_nth(2, Op)) andalso
+                            (al_car(al_nth(2, Op)) =:= 'blk-ref')) of
+                            true -> xa_air_opt_jt_use_args(al_nth(2, al_nth(2, Op)), B, DefsM, Acc);
+                            false -> Acc
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Records the use sites in one block's instructions.
+xa_air_opt_jt_use_insts(Insts, I, N, B, DefsM, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_air_opt_jt_use_insts(
+                Insts,
+                al_wrap((I + 1)),
+                N,
+                B,
+                DefsM,
+                xa_air_opt_jt_use_ops(xa_air_inst_args(al_at(Insts, I)), B, DefsM, Acc)
+            )
+    end.
+
+%% Records the use sites in one block's instructions and terminator.
+xa_air_opt_jt_use_blk(Blocks, B, DefsM, Acc) ->
+    Blk = al_at(Blocks, B),
+    Insts = xa_air_blk_insts(Blk),
+    A1 = xa_air_opt_jt_use_insts(Insts, 0, al_len(Insts), B, DefsM, Acc),
+    Term = xa_air_blk_term(Blk),
+    case (Term =:= nil orelse Term =:= []) of
+        true -> A1;
+        false -> xa_air_opt_jt_use_ops(xa_air_term_args(Term), B, DefsM, A1)
+    end.
+
+%% Maps each decided join id to the other blocks that use one of its names, scanning every block.
+xa_air_opt_jt_use_blocks(Blocks, B, Nb, DefsM, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false ->
+            xa_air_opt_jt_use_blocks(
+                Blocks,
+                al_wrap((B + 1)),
+                Nb,
+                DefsM,
+                xa_air_opt_jt_use_blk(Blocks, B, DefsM, Acc)
+            )
+    end.
+
+%% Same map, scanning only the RPO suffix after the earliest decided join: every reachable use of a join's names
+%% is dominated by that join and so follows it in RPO, and unreachable blocks stay unreachable after threading.
+% -spec xa_air_opt_jt_use_rpo(any(), integer(), any(), any(), any()) -> any().
+xa_air_opt_jt_use_rpo(Rpo, Skip, Blocks, DefsM, Acc) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> Acc;
+        false -> case (Skip > 0) of
+            true -> xa_air_opt_jt_use_rpo(al_cdr(Rpo), al_wrap((Skip - 1)), Blocks, DefsM, Acc);
+            false -> xa_air_opt_jt_use_rpo(
+                al_cdr(Rpo),
+                0,
+                Blocks,
+                DefsM,
+                xa_air_opt_jt_use_blk(Blocks, al_car(Rpo), DefsM, Acc)
+            )
+        end
+    end.
+
+%% Smallest RPO position among the decided joins.
+% -spec xa_air_opt_jt_min_rpo(any(), any(), integer()) -> any().
+xa_air_opt_jt_min_rpo(Decs, RpoNum, M) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> M;
+        false ->
+            R = maps:get(al_nth(1, al_car(Decs)), RpoNum, nil),
+            xa_air_opt_jt_min_rpo(
+                al_cdr(Decs),
+                RpoNum,
+                case ((not (R =:= nil orelse R =:= [])) andalso (R < M)) of
+                    true -> R;
+                    false -> M
+                end
+            )
+    end.
+
+%% Tests whether some decided edge bypasses a join whose names are used outside it (dominators are then needed).
+xa_air_opt_jt_need_dom_p(Decs, UsesM) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> nil;
+        false -> case al_pairp(maps:get(al_nth(1, al_car(Decs)), UsesM, nil)) of
+            true -> true;
+            false -> xa_air_opt_jt_need_dom_p(al_cdr(Decs), UsesM)
+        end
+    end.
+
+%% Substitutes the bypassed join's parameters in the chosen successor's edge arguments; 'bad if an argument names
+%% one of the join's instruction results, which the predecessor cannot supply.
+xa_air_opt_jt_subst_sargs(Args, Sig0, B, DefsM, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            Nm = case (xa_air_v_op_tag(A) =:= var) of
+                true -> xa_air_v_op_arg1(A);
+                false -> nil
+            end,
+            R = case (Nm =:= nil orelse Nm =:= []) of
+                true -> nil;
+                false -> xa_air_opt_jt_aget(Sig0, Nm)
+            end,
+            case (not (R =:= nil orelse R =:= [])) of
+                true -> xa_air_opt_jt_subst_sargs(al_cdr(Args), Sig0, B, DefsM, al_cons(R, Acc));
+                false -> case (is_list(Nm) andalso (maps:get(Nm, DefsM, nil) =:= B)) of
+                    true -> bad;
+                    false -> xa_air_opt_jt_subst_sargs(al_cdr(Args), Sig0, B, DefsM, al_cons(A, Acc))
+                end
+            end
+    end.
+
+%% Intersects two dominator-tree paths (Cooper-Harvey-Kennedy) by RPO number; -1 stands for the virtual root that
+%% joins the entry and handler roots.
+% -spec xa_air_opt_jt_isect(integer(), integer(), any(), any(), integer()) -> integer().
+xa_air_opt_jt_isect(A, B, Idom, RpoNum, Fuel) ->
+    case ((A < 0) orelse (B < 0) orelse (Fuel =< 0)) of
+        true -> -1;
+        false -> case (A =:= B) of
+            true -> A;
+            false -> case (maps:get(A, RpoNum, nil) > maps:get(B, RpoNum, nil)) of
+                true -> Pa = maps:get(A, Idom, nil),
+                case ((Pa =:= nil orelse Pa =:= []) orelse (Pa =:= A)) of
+                    true -> -1;
+                    false -> xa_air_opt_jt_isect(Pa, B, Idom, RpoNum, al_wrap((Fuel - 1)))
+                end;
+                false -> Pb = maps:get(B, Idom, nil),
+                case ((Pb =:= nil orelse Pb =:= []) orelse (Pb =:= B)) of
+                    true -> -1;
+                    false -> xa_air_opt_jt_isect(A, Pb, Idom, RpoNum, al_wrap((Fuel - 1)))
+                end
+            end
+        end
+    end.
+
+%% Folds the processed predecessors of a block into its immediate-dominator candidate.
+% -spec xa_air_opt_jt_idom_preds(any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_jt_idom_preds(Ps, Cur, Idom, RpoNum, Fuel) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Cur;
+        false -> case al_null(maps:get(al_car(Ps), Idom, nil)) of
+            true -> xa_air_opt_jt_idom_preds(al_cdr(Ps), Cur, Idom, RpoNum, Fuel);
+            false -> case (Cur =:= nil orelse Cur =:= []) of
+                true -> xa_air_opt_jt_idom_preds(al_cdr(Ps), al_car(Ps), Idom, RpoNum, Fuel);
+                false -> xa_air_opt_jt_idom_preds(
+                    al_cdr(Ps),
+                    xa_air_opt_jt_isect(al_car(Ps), Cur, Idom, RpoNum, Fuel),
+                    Idom,
+                    RpoNum,
+                    Fuel
+                )
+            end
+        end
+    end.
+
+%% One RPO pass of the iterative dominator computation; returns (idom . changed). Roots (entry, handler targets)
+%% are their own immediate dominators.
+% -spec xa_air_opt_jt_idom_pass(any(), any(), any(), any(), integer(), any()) -> any().
+xa_air_opt_jt_idom_pass(Rpo, PredM, Idom, RpoNum, Fuel, Chg) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> al_cons(Idom, Chg);
+        false ->
+            B = al_car(Rpo),
+            Ps = maps:get(B, PredM, nil),
+            case ((B =:= 0) orelse (not (is_list(Ps) andalso Ps =/= []))) of
+                true ->
+                    xa_air_opt_jt_idom_pass(
+                        al_cdr(Rpo),
+                        PredM,
+                        case al_null(maps:get(B, Idom, nil)) of
+                            true -> al_put(Idom, B, B);
+                            false -> Idom
+                        end,
+                        RpoNum,
+                        Fuel,
+                        Chg
+                    );
+                false ->
+                    Nd = xa_air_opt_jt_idom_preds(Ps, nil, Idom, RpoNum, Fuel),
+                    case ((Nd =:= nil orelse Nd =:= []) orelse (Nd =:= maps:get(B, Idom, nil))) of
+                        true -> xa_air_opt_jt_idom_pass(al_cdr(Rpo), PredM, Idom, RpoNum, Fuel, Chg);
+                        false -> xa_air_opt_jt_idom_pass(al_cdr(Rpo), PredM, al_put(Idom, B, Nd), RpoNum, Fuel, true)
+                    end
+            end
+    end.
+
+%% Computes immediate dominators over GVN's RPO and predecessor map, or nil if not stable within a few passes.
+% -spec xa_air_opt_jt_idom(any(), any(), any(), any(), integer()) -> any().
+xa_air_opt_jt_idom(Rpo, PredM, RpoNum, Idom, Rem) ->
+    R = xa_air_opt_jt_idom_pass(Rpo, PredM, Idom, RpoNum, al_wrap((al_len(RpoNum) + 2)), nil),
+    case al_null(al_cdr(R)) of
+        true -> al_car(R);
+        false -> case (Rem =< 1) of
+            true -> nil;
+            false -> xa_air_opt_jt_idom(Rpo, PredM, RpoNum, al_car(R), al_wrap((Rem - 1)))
+        end
+    end.
+
+%% Tests whether `o` dominates block `x` by walking x's immediate-dominator chain.
+% -spec xa_air_opt_jt_dom_p(integer(), integer(), any(), integer()) -> any().
+xa_air_opt_jt_dom_p(O, X, Idom, Fuel) ->
+    case (O =:= X) of
+        true -> true;
+        false -> case (Fuel =< 0) of
+            true -> nil;
+            false -> P = maps:get(X, Idom, nil),
+            case ((P =:= nil orelse P =:= []) orelse (P < 0) orelse (P =:= X)) of
+                true -> nil;
+                false -> xa_air_opt_jt_dom_p(O, P, Idom, al_wrap((Fuel - 1)))
+            end
+        end
+    end.
+
+%% Tests whether every block in `us` is dominated by `o`.
+% -spec xa_air_opt_jt_all_dom_p(any(), any(), any(), integer()) -> any().
+xa_air_opt_jt_all_dom_p(Us, O, Idom, Fuel) ->
+    case (Us =:= nil orelse Us =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_air_opt_jt_dom_p(O, al_car(Us), Idom, Fuel)) of
+            true -> xa_air_opt_jt_all_dom_p(al_cdr(Us), O, Idom, Fuel);
+            false -> nil
+        end
+    end.
+
+%% A bypass of join `b` toward `s` keeps every outside use of b's names fresh when those uses lie in the dominator
+%% subtree of the other successor `o`, `o` is entered only from `b`, and `s` is outside that subtree: any path from
+%% `s` to such a use must then pass through `b`. `dm` is (idom . pred-m) over the unthreaded CFG.
+xa_air_opt_jt_dom_ok_p(B, O, S, Us, Dm) ->
+    Idom = al_car(Dm),
+    Ops = case (O =:= nil orelse O =:= []) of
+        true -> nil;
+        false -> maps:get(O, al_cdr(Dm), nil)
+    end,
+    Fuel = al_wrap((al_len(Idom) + 2)),
+    case (not (O =:= nil orelse O =:= [])) of
+        true ->
+            case (not (S =:= nil orelse S =:= [])) of
+                true ->
+                    case (is_list(Ops) andalso Ops =/= []) of
+                        true ->
+                            case al_null(al_cdr(Ops)) of
+                                true ->
+                                    case (al_car(Ops) =:= B) of
+                                        true ->
+                                            case (not al_truthy(xa_air_opt_jt_dom_p(O, S, Idom, Fuel))) of
+                                                true ->
+                                                    xa_air_opt_jt_all_dom_p(Us, O, Idom, Fuel);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Validates decided edges, returning (p join-name new-ref) rewrites for the threadable ones.
+xa_air_opt_jt_valid_loop(Decs, Blocks, Blkidx, DefsM, UsesM, Cr, Acc) ->
+    case (Decs =:= nil orelse Decs =:= []) of
+        true -> Acc;
+        false ->
+            Dec = al_car(Decs),
+            B = al_nth(1, Dec),
+            SRef = al_nth(2, Dec),
+            Nargs = xa_air_opt_jt_subst_sargs(xa_air_v_op_arg2(SRef), al_nth(4, Dec), B, DefsM, nil),
+            Us = maps:get(B, UsesM, nil),
+            Ok = case (Nargs =:= bad) of
+                true -> nil;
+                false -> case (Us =:= nil orelse Us =:= []) of
+                    true -> true;
+                    false -> case (Cr =:= nil orelse Cr =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_jt_dom_ok_p(
+                            B,
+                            maps:get(al_nth(3, Dec), Blkidx, nil),
+                            maps:get(xa_air_v_op_arg1(SRef), Blkidx, nil),
+                            Us,
+                            Cr
+                        )
+                    end
+                end
+            end,
+            xa_air_opt_jt_valid_loop(
+                al_cdr(Decs),
+                Blocks,
+                Blkidx,
+                DefsM,
+                UsesM,
+                Cr,
+                case al_truthy(Ok) of
+                    true -> al_cons([al_nth(0, Dec), xa_air_blk_name(al_at(Blocks, B)), ['blk-ref', xa_air_v_op_arg1(SRef), Nargs]], Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Replaces terminator blk-refs to bypassed joins (assoc list name -> new ref) in one operand list.
+xa_air_opt_jt_rewrite_args(Args, Reps, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            A = al_car(Args),
+            Hit = case (xa_air_v_op_tag(A) =:= 'blk-ref') of
+                true -> xa_air_opt_jt_rep_get(Reps, xa_air_v_op_arg1(A));
+                false -> nil
+            end,
+            xa_air_opt_jt_rewrite_args(
+                al_cdr(Args),
+                Reps,
+                al_cons(case (Hit =:= nil orelse Hit =:= []) of
+                    true -> A;
+                    false -> Hit
+                end, Acc)
+            )
+    end.
+
+%% Looks up the replacement blk-ref recorded for a bypassed join name in a (name . ref) list.
+xa_air_opt_jt_rep_get(Reps, Nm) ->
+    case (Reps =:= nil orelse Reps =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Reps)) =:= Nm) of
+            true -> al_cdr(al_car(Reps));
+            false -> xa_air_opt_jt_rep_get(al_cdr(Reps), Nm)
+        end
+    end.
+
+%% Groups threading rewrites by predecessor id: p -> assoc list (join-name . new-ref).
+xa_air_opt_jt_group(Oks, M) ->
+    case (Oks =:= nil orelse Oks =:= []) of
+        true -> M;
+        false ->
+            Ok = al_car(Oks),
+            P = al_nth(0, Ok),
+            xa_air_opt_jt_group(
+                al_cdr(Oks),
+                al_put(M, P, al_cons(al_cons(al_nth(1, Ok), al_nth(2, Ok)), maps:get(P, M, nil)))
+            )
+    end.
+
+%% Applies grouped terminator rewrites to the block vector.
+xa_air_opt_jt_apply(Blocks, B, Nb, Grp, Acc) ->
+    case (B >= Nb) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Blk = al_at(Blocks, B),
+            Reps = maps:get(B, Grp, nil),
+            Nblk = case (Reps =:= nil orelse Reps =:= []) of
+                true -> Blk;
+                false ->
+                    Term = xa_air_blk_term(Blk),
+                    xa_air_mk_blk(
+                        xa_air_blk_id(Blk),
+                        xa_air_blk_name(Blk),
+                        xa_air_blk_params(Blk),
+                        xa_air_blk_insts(Blk),
+                        xa_air_mk_term(
+                            xa_air_term_op(Term),
+                            xa_air_opt_jt_rewrite_args(xa_air_term_args(Term), Reps, nil),
+                            xa_air_term_src(Term),
+                            xa_air_term_attrs(Term)
+                        ),
+                        xa_air_blk_attrs(Blk)
+                    )
+            end,
+            xa_air_opt_jt_apply(Blocks, al_wrap((B + 1)), Nb, Grp, al_cons(Nblk, Acc))
+    end.
+
+%% Threads every predecessor edge whose target join's branch the GVN dataflow state decides, sending it straight to
+%% the known successor; returns the rewritten blocks, or nil when nothing was threaded. AIR-H also bypasses joins
+%% whose names are used later (dominance-checked on GVN's unchanged CFG). AIR-L, run on many more blocks, keeps to
+%% instruction-free parameter-less joins (decided by GVN predicate truths alone), which define no names to check.
+xa_air_opt_jt(Blocks, Blkidx, Aux, Hi, Valtbl) ->
+    ExitM = al_nth(0, Aux),
+    Tests = al_nth(1, Aux),
+    PredM = al_nth(2, Aux),
+    Nb = al_len(Blocks),
+    Cands = xa_air_opt_jt_find_cands(Blocks, 0, Nb, PredM, Hi, nil),
+    case (Cands =:= nil orelse Cands =:= []) of
+        true -> nil;
+        false ->
+            Cst = al_cons(case al_truthy(Hi) of
+    true -> xa_air_opt_jt_const_scan(Cands, Blocks, PredM, #{});
+    false -> #{}
+end, Valtbl),
+            Decs = xa_air_opt_jt_decide_cands(Cands, Blocks, ExitM, Tests, PredM, Cst, Hi, Valtbl, nil),
+            case (Decs =:= nil orelse Decs =:= []) of
+                true -> nil;
+                false ->
+                    DefsM = xa_air_opt_jt_defs_map(Decs, Blocks, #{}),
+                    Rr = al_nth(3, Aux),
+                    RpoOk = ((not al_truthy(al_nth(4, Aux))) andalso (is_list(Rr) andalso Rr =/= [])),
+                    UsesM = case (al_len(DefsM) =:= 0) of
+                        true -> DefsM;
+                        false -> case al_truthy(RpoOk) of
+                            true -> xa_air_opt_jt_use_rpo(
+                                al_car(Rr),
+                                al_wrap((xa_air_opt_jt_min_rpo(Decs, al_cdr(Rr), Nb) + 1)),
+                                Blocks,
+                                DefsM,
+                                #{}
+                            );
+                            false -> xa_air_opt_jt_use_blocks(Blocks, 0, Nb, DefsM, #{})
+                        end
+                    end,
+                    Idom = case (al_truthy(Hi) andalso
+                        al_truthy(RpoOk) andalso
+                        al_truthy(xa_air_opt_jt_need_dom_p(Decs, UsesM))) of
+                        true -> xa_air_opt_jt_idom(al_car(Rr), PredM, al_cdr(Rr), #{}, 6);
+                        false -> nil
+                    end,
+                    Cr = case (Idom =:= nil orelse Idom =:= []) of
+                        true -> nil;
+                        false -> al_cons(Idom, PredM)
+                    end,
+                    Oks = xa_air_opt_jt_valid_loop(Decs, Blocks, Blkidx, DefsM, UsesM, Cr, nil),
+                    case (Oks =:= nil orelse Oks =:= []) of
+                        true -> nil;
+                        false -> xa_air_opt_jt_apply(Blocks, 0, Nb, xa_air_opt_jt_group(Oks, #{}), nil)
+                    end
+            end
+    end.
+
+%% GVN followed by one jump-threading pass over its dataflow facts; returns (blocks changed cfg-changed rpo-pair) like
+%% xa-air-opt-gvn-opt, with no RPO once edges were threaded. AIR-H reports the CFG change; AIR-L reports only GVN's
+%% own, so its callers skip re-running jump-thread cleanup (which finds nothing new there) yet still re-walk for pruning.
+xa_air_opt_gvn_jt(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP) ->
+    G = xa_air_opt_gvn_opt_aux(Blocks, Blkidx, RrOpt, Hi, Valtbl, HasHnd, ScanBodyP),
+    Gb = al_nth(0, G),
+    Aux = al_nth(4, G),
+    Jb = case (Aux =:= nil orelse Aux =:= []) of
+        true -> nil;
+        false -> xa_air_opt_jt(Gb, Blkidx, Aux, Hi, Valtbl)
+    end,
+    case (Jb =:= nil orelse Jb =:= []) of
+        true -> [Gb, al_nth(1, G), al_nth(2, G), al_nth(3, G)];
+        false -> case al_truthy(Hi) of
+            true -> [Jb, true, true, nil];
+            false -> [Jb, true, al_nth(2, G), nil]
+        end
     end.
 
 %% Runs availability-driven GVN and branch folding; returns (blocks changed cfg-changed rpo-pair).
@@ -10325,8 +11777,8 @@ xa_air_opt_l_sc_params_loop(Bparams, J, Edges, BpSet, BRpo, RpoNum, Valtbl, Orig
                                                 true ->
                                                     case al_truthy(xa_air_opt_l_sc_facts_compat_p(Vfacts, al_nth(2, Ve))) of
                                                         true ->
-                                                            ((not al_truthy(xa_air_v_has_fact_p(al_nth(2, Ve), "unique"))) andalso
-                                                                (not al_truthy(xa_air_v_has_fact_p(al_nth(2, Ve), "young"))) andalso
+                                                            ((not al_truthy(xa_air_opt_tags_has_p(al_nth(2, Ve), "unique"))) andalso
+                                                                (not al_truthy(xa_air_opt_tags_has_p(al_nth(2, Ve), "young"))) andalso
                                                                 (not al_truthy(xa_air_v_val_immutable_p(RootNm, Valtbl, OrigBlocks))));
                                                         false -> nil
                                                     end;
@@ -10385,7 +11837,7 @@ xa_air_opt_l_sc_find_elim(Rpo, Blocks, OrigBlocks, InEdgesM, AbnormalM, RpoNum, 
             case ((B =:= 0) orelse
                 (Bparams =:= nil orelse Bparams =:= []) orelse
                 maps:is_key(B, AbnormalM) orelse
-                al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "handler"))) of
+                al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "handler"))) of
                 true ->
                     xa_air_opt_l_sc_find_elim(
                         al_cdr(Rpo),
@@ -10583,7 +12035,7 @@ xa_air_opt_l_sc_merge_attrs_ok_p(Tattrs, CurCold) ->
                 true ->
                     case (is_list(Tattrs) andalso Tattrs =/= []) of
                         true ->
-                            case al_null(al_cdr(Tattrs)) of true -> xa_air_v_has_attr_p(Tattrs, "cold"); false -> nil end;
+                            case al_null(al_cdr(Tattrs)) of true -> xa_air_opt_tags_has_p(Tattrs, "cold"); false -> nil end;
                         false -> nil
                     end;
                 false -> nil
@@ -10692,7 +12144,7 @@ xa_air_opt_l_sc_merge_rpo(Rpo, Blocks, BlksM, Blkidx, InCntM, AbnormalM, HasCeM,
                     );
                 false ->
                     Blk = xa_air_opt_l_sc_blk_at(B, Blocks, BlksM),
-                    ColdP = xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold"),
+                    ColdP = xa_air_opt_tags_has_p(xa_air_blk_attrs(Blk), "cold"),
                     Mc = xa_air_opt_l_sc_merge_chain(
                         B,
                         xa_air_blk_term(Blk),
@@ -10911,7 +12363,7 @@ xa_air_opt_l_fn(Fn) ->
     ScBlkidx = al_nth(1, Sc),
     ScChg = al_nth(2, Sc),
     ScRr = al_nth(3, Sc),
-    Gv = xa_air_opt_gvn_opt(ScBlks, ScBlkidx, ScRr, nil, Valtbl0, HasHnd, HasHcase),
+    Gv = xa_air_opt_gvn_jt(ScBlks, ScBlkidx, ScRr, nil, Valtbl0, HasHnd, HasHcase),
     Tr1 = case al_truthy(al_nth(2, Gv)) of
         true -> xa_air_opt_l_jump_thread_core_opt(al_car(Gv), HasHcase);
         false -> [al_car(Gv)]
@@ -11149,6 +12601,49 @@ xa_air_opt_st_all_heq_true_p(Insts, I, N) ->
             end
     end.
 
+%% Self-test helper returning the target block name of a named block's `jump` terminator, or nil.
+xa_air_opt_st_jump_target(Fn, Bname) ->
+    B = maps:get(Bname, xa_air_fn_blkidx(Fn), nil),
+    case (B =:= nil orelse B =:= []) of
+        true -> nil;
+        false ->
+            Term = xa_air_blk_term(al_at(xa_air_fn_blocks(Fn), B)),
+            case ((not (Term =:= nil orelse Term =:= [])) andalso
+                (al_str(xa_air_term_op(Term)) =:= "jump") andalso
+                (xa_air_v_op_tag(al_car(xa_air_term_args(Term))) =:= 'blk-ref')) of
+                true -> xa_air_v_op_arg1(al_car(xa_air_term_args(Term)));
+                false -> nil
+            end
+    end.
+
+%% Self-test: tagged constants beyond +-2^57 only prove tag 0, raw words beyond the fixnum range give nothing, and
+%% tag extraction and masking stay BigInt-safe.
+xa_air_opt_st_jt_bigint_p() ->
+    ((xa_air_opt_jt_imm_info(['imm-i', 144115188075855872], nil) =:= al_cons(true, 0)) andalso
+        (xa_air_opt_jt_imm_info(['imm-i', -144115188075855872], nil) =:= al_cons(b, -1152921504606846976)) andalso
+        al_null(xa_air_opt_jt_imm_info(['imm-i', 1152921504606846976], true)) andalso
+        (xa_air_opt_jt_low3(-9223372036854775807) =:= 1) andalso
+        (xa_air_opt_jt_and_info(al_cons(b, 9223372036854775807), al_cons(b, 7)) =:= al_cons(b, 7)) andalso
+        al_null(xa_air_opt_jt_and_info(al_cons(b, 9223372036854775807), al_cons(b, 12)))).
+
+%% Self-test: `l.fix.word` clears the low three bits of an exact word and proves tag 0 otherwise.
+xa_air_opt_st_jt_fix_word_p() ->
+    Cst = al_cons(#{}, #{}),
+    ((xa_air_opt_jt_eval_op("l.fix.word", [['imm-i', 7]], nil, Cst, "val", nil) =:= al_cons(b, 0)) andalso
+        (xa_air_opt_jt_eval_op("l.fix.word", [['imm-i', 13]], nil, Cst, "val", nil) =:= al_cons(b, 8)) andalso
+        (xa_air_opt_jt_eval_op("l.fix.word", [[var, "w"]], [["w" | al_cons(true, 5)]], Cst, "val", "i64") =:= al_cons(true, 0))).
+
+%% Self-test: raw arithmetic and ordered comparisons fold only at i64, never at a narrower wrapping width.
+xa_air_opt_st_jt_narrow_p() ->
+    Cst = al_cons(#{}, #{}),
+    Big = [['imm-i', 2147483647], ['imm-i', 1]],
+    Cmp = [['imm-i', 2147483648], ['imm-i', 0]],
+    (al_null(xa_air_opt_jt_eval_op("l.add", Big, nil, Cst, "i32", "i32")) andalso
+        (xa_air_opt_jt_eval_op("l.add", Big, nil, Cst, "i64", "i64") =:= al_cons(b, 2147483648)) andalso
+        al_null(xa_air_opt_jt_eval_op("l.lt", Cmp, nil, Cst, "b1", "i32")) andalso
+        (xa_air_opt_jt_eval_op("l.lt", Cmp, nil, Cst, "b1", "i64") =:= al_cons(b, 0)) andalso
+        al_null(xa_air_opt_jt_eval_op("l.eq", Cmp, nil, Cst, "b1", "i8"))).
+
 %% Converts a self-test boolean assertion into nil on pass or the check's name string on failure.
 xa_air_opt_st_check(Ok, Name) ->
     case al_truthy(Ok) of
@@ -11264,7 +12759,7 @@ xa_air_opt_st_dce_vector_p() ->
 %% End-to-end optimizer self-test suite verifying AIR-H (facts, check elision, catch isolation, subkinds, cfold,
 %% inlining/caps), AIR-L (strength reduction, div/rem, tag0, f64 box forwarding, jump threading, coalescing), and H->L.
 xa_air_opt_selftest() ->
-    HSrc = ("(air-module opt_h_test\n" ++ "  (func h_facts ((a val) (b val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (s val) (h.fx.add a b))\n" ++ "      (= (s2 val) (h.check (kind fix) s))\n" ++ "      (= (c0 b1) (h.is (kind fix) s2))\n" ++ "      (br c0 ok dead))\n" ++ "    (block ok ()\n" ++ "      (= (p val) (h.cons s2 b))\n" ++ "      (= (p2 val) (h.check (kind pair) p))\n" ++ "      (= (np b1) (h.null? p2))\n" ++ "      (br np dead ok2))\n" ++ "    (block ok2 ()\n" ++ "      (= (v val) (h.vec.new s2 b))\n" ++ "      (= (v2 val) (h.check (kind vec) v))\n" ++ "      (ret v2))\n" ++ "    (block dead ()\n" ++ "      (= (z val) (h.const (i 99)))\n" ++ "      (ret z)))\n" ++ "  (func h_refine_no_hoist ((x val)) -> (val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c0 b1) (h.is (kind pair) x))\n" ++ "      (br c0 then_b else_b))\n" ++ "    (block then_b ()\n" ++ "      (= (xr val) (h.refine x (fact (kind pair))))\n" ++ "      (= (xc val) (h.check (kind pair) xr))\n" ++ "      (ret xc))\n" ++ "    (block else_b ()\n" ++ "      (= (xe val) (h.check (kind pair) x))\n" ++ "      (ret xe)))\n" ++ "  (func h_gvn_diamond ((x val) (f b1)) -> (val val)\n" ++ "    (block entry ((x val) (f b1))\n" ++ "      (= (a val) (h.car x))\n" ++ "      (br f yes no))\n" ++ "    (block yes () (jump join))\n" ++ "    (block no () (jump join))\n" ++ "    (block join ()\n" ++ "      (= (b val) (h.car x))\n" ++ "      (ret a b)))\n" ++ "  (func h_gvn_false ((x val)) -> (b1)\n" ++ "    (block entry ((x val))\n" ++ "      (= (a b1) (h.is (kind pair) x))\n" ++ "      (br a yes no))\n" ++ "    (block yes () (ret a))\n" ++ "    (block no ()\n" ++ "      (= (b b1) (h.is (kind pair) x))\n" ++ "      (ret b)))\n" ++ "  (func h_cfold_wrap ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (hi val) (h.const (i 1152921504606846975)))\n" ++ "      (= (one val) (h.const (i 1)))\n" ++ "      (= (w val) (h.fx.add hi one))\n" ++ "      (= (big val) (h.add hi one))\n" ++ "      (= (c0 b1) (h.fx.lt w one))\n" ++ "      (br c0 yes_b no_b))\n" ++ "    (block yes_b ()\n" ++ "      (= (s val) (h.fx.add w big))\n" ++ "      (ret s))\n" ++ "    (block no_b ()\n" ++ "      (ret big)))\n" ++ "  (func h_catch_keep () -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ()\n" ++ "      (h.catch.enter (blk hnd))\n" ++ "      (= (c b1) (h.eq nil nil))\n" ++ "      (br c ok dead))\n" ++ "    (block ok ()\n" ++ "      (h.catch.exit)\n" ++ "      (= (r val) (h.const (i 7)))\n" ++ "      (ret r))\n" ++ "    (block dead ()\n" ++ "      (h.catch.exit)\n" ++ "      (= (d val) (h.const (i 8)))\n" ++ "      (ret d))\n" ++ "    (block hnd ((hv val)) (attrs handler)\n" ++ "      (ret hv)))\n" ++ "  (func catch_leak ((x val)) -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ((x val))\n" ++ "      (h.catch.enter (blk hnd))\n" ++ "      (= (r val) (call may_throw))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (h.catch.exit)\n" ++ "      (ret xf))\n" ++ "    (block hnd ((hv val)) (attrs handler)\n" ++ "      (= (x2 val) (h.check (kind fix) x))\n" ++ "      (ret x2)))\n" ++ "  (func vec_subkind ((s val)) -> (b1)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((s val))\n" ++ "      (= (v val) (h.check (kind vec) s))\n" ++ "      (= (is_rf b1) (h.is (kind raw-f64-struct) v))\n" ++ "      (ret is_rf)))\n" ++ "  (func h_eq_t_sym () -> (b1 b1)\n" ++ "    (block entry ()\n" ++ "      (= (ct val) (h.const t))\n" ++ "      (= (cst val) (h.const (sym t)))\n" ++ "      (= (e1 b1) (h.eq ct cst))\n" ++ "      (= (cfoo_u val) (h.const (sym FOO)))\n" ++ "      (= (cfoo_l val) (h.const (sym foo)))\n" ++ "      (= (e2 b1) (h.eq cfoo_u cfoo_l))\n" ++ "      (ret e1 e2)))\n" ++ "  (func h_inl_leaf ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c1 val) (h.const (i 1)))\n" ++ "      (= (r val) (h.fx.add x c1))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_ret_nil ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (ret nil)))\n" ++ "  (func h_inl_noinline ((x val)) -> (val)\n" ++ "    (attrs noinline)\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_cap_io ((x val)) -> (val)\n" ++ "    (attrs (caps io))\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_2blk ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y)))\n" ++ "  (func h_inl_diamond ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (= (c b1) (h.null? x))\n" ++ "      (br c tb fb))\n" ++ "    (block tb ()\n" ++ "      (= (t0 val) (h.const (i 10)))\n" ++ "      (jump (join t0)))\n" ++ "    (block fb ()\n" ++ "      (= (f0 val) (h.const (i 20)))\n" ++ "      (jump (join f0)))\n" ++ "    (block join ((res val))\n" ++ "      (ret res)))\n" ++ "  (func h_inl_loop ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (hdr x)))\n" ++ "    (block hdr ((v val))\n" ++ "      (= (c b1) (h.null? v))\n" ++ "      (br c done hdr_loop))\n" ++ "    (block hdr_loop ()\n" ++ "      (jump (hdr v)))\n" ++ "    (block done ()\n" ++ "      (ret x)))\n" ++ "  (func h_inl_mv ((x val)) -> (val val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y x)))\n" ++ "  (func h_inl_caller ((a val) (b val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap) (caps))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (r1 val) (call (sym h_inl_leaf) a))\n" ++ "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n" ++ "      (= (r3 val) (call (sym h_inl_noinline) r1))\n" ++ "      (= (r4 val) (call (sym h_inl_2blk) r2))\n" ++ "      (= (r5 val) (call (sym h_inl_diamond) r4))\n" ++ "      (= (r6 val) (h.cons r3 r5))\n" ++ "      (ret r6 r1)))\n" ++ "  (func h_inl_rej_multi ((x val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((x val))\n" ++ "      (= (a val) (call (sym h_inl_loop) x))\n" ++ "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n" ++ "      (ret b c)))\n" ++ "  (func h_fxshr_add_fix ((x val)) -> (val val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (= (k1 val) (h.const (i 1)))\n" ++ "      (= (sh val) (h.fx.shr xf k1))\n" ++ "      (= (c1 val) (h.const (i 10)))\n" ++ "      (= (c5 val) (h.const (i 5)))\n" ++ "      (= (s1 val) (h.add sh c1))\n" ++ "      (= (s2 val) (h.sub c5 sh))\n" ++ "      (= (c2 val) (h.check (kind fix) s1))\n" ++ "      (= (c3 val) (h.check (kind fix) s2))\n" ++ "      (ret c2 c3)))\n" ++ "  (func h_inl_self ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_inl_self) n))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_cap_ok ((a val)) -> (val)\n" ++ "    (attrs (effects trap) (caps io))\n" ++ "    (block entry ((a val))\n" ++ "      (= (r val) (call (sym h_inl_cap_io) a))\n" ++ "      (ret r)))\n" ++ "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n" ++ "    (attrs (effects read write alloc move hp trap div sync))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n" ++ "      (= (fc val) (h.check (kind f64) f))\n" ++ "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n" ++ "      (= (sc val) (h.check (kind string) s))\n" ++ "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n" ++ "      (= (nc val) (h.check (kind fix) n))\n" ++ "      (= (m val) (call.rt (sym rt_b_make_map)))\n" ++ "      (= (mc val) (h.check (kind map) m))\n" ++ "      (= (y val) (call.rt (sym rt_b_sym) sc))\n" ++ "      (= (yc val) (h.check (kind symbol) y))\n" ++ "      (ret fc sc nc mc yc))))\n"),
+    HSrc = ("(air-module opt_h_test\n" ++ "  (func h_facts ((a val) (b val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (s val) (h.fx.add a b))\n" ++ "      (= (s2 val) (h.check (kind fix) s))\n" ++ "      (= (c0 b1) (h.is (kind fix) s2))\n" ++ "      (br c0 ok dead))\n" ++ "    (block ok ()\n" ++ "      (= (p val) (h.cons s2 b))\n" ++ "      (= (p2 val) (h.check (kind pair) p))\n" ++ "      (= (np b1) (h.null? p2))\n" ++ "      (br np dead ok2))\n" ++ "    (block ok2 ()\n" ++ "      (= (v val) (h.vec.new s2 b))\n" ++ "      (= (v2 val) (h.check (kind vec) v))\n" ++ "      (ret v2))\n" ++ "    (block dead ()\n" ++ "      (= (z val) (h.const (i 99)))\n" ++ "      (ret z)))\n" ++ "  (func h_refine_no_hoist ((x val)) -> (val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c0 b1) (h.is (kind pair) x))\n" ++ "      (br c0 then_b else_b))\n" ++ "    (block then_b ()\n" ++ "      (= (xr val) (h.refine x (fact (kind pair))))\n" ++ "      (= (xc val) (h.check (kind pair) xr))\n" ++ "      (ret xc))\n" ++ "    (block else_b ()\n" ++ "      (= (xe val) (h.check (kind pair) x))\n" ++ "      (ret xe)))\n" ++ "  (func h_caret_names ((x val)) -> (val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (^r b1) (h.null? x))\n" ++ "      (= (r val) (h.cdr x))\n" ++ "      (br ^r none some))\n" ++ "    (block none ()\n" ++ "      (= (e val) (h.const (i 0)))\n" ++ "      (ret e))\n" ++ "    (block some () (ret r)))\n" ++ "  (func h_jt_join ((x val)) -> (val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c0 b1) (h.is (kind pair) x))\n" ++ "      (br c0 isp notp))\n" ++ "    (block isp ()\n" ++ "      (= (hd val) (h.car x))\n" ++ "      (jump (join hd)))\n" ++ "    (block notp ()\n" ++ "      (= (nv val) (h.const nil))\n" ++ "      (jump (join nv)))\n" ++ "    (block join ((v val))\n" ++ "      (= (z b1) (h.null? v))\n" ++ "      (br z empty full))\n" ++ "    (block empty ()\n" ++ "      (= (e val) (h.const (i 0)))\n" ++ "      (ret e))\n" ++ "    (block full () (ret v)))\n" ++ "  (func h_cc_chain ((x val)) -> (val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (r val) (h.cdr x))\n" ++ "      (= (z b1) (h.null? r))\n" ++ "      (br z none some))\n" ++ "    (block none ()\n" ++ "      (= (e val) (h.const (i 0)))\n" ++ "      (ret e))\n" ++ "    (block some ()\n" ++ "      (= (a val) (h.car x))\n" ++ "      (ret a)))\n" ++ "  (func h_eq_facts ((x val) (y val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val) (y val))\n" ++ "      (= (p val) (h.cons y y))\n" ++ "      (= (e b1) (h.eq x p))\n" ++ "      (br e same diff))\n" ++ "    (block same ()\n" ++ "      (= (a val) (h.car x))\n" ++ "      (ret a))\n" ++ "    (block diff () (ret y)))\n" ++ "  (func h_gvn_diamond ((x val) (f b1)) -> (val val)\n" ++ "    (block entry ((x val) (f b1))\n" ++ "      (= (a val) (h.car x))\n" ++ "      (br f yes no))\n" ++ "    (block yes () (jump join))\n" ++ "    (block no () (jump join))\n" ++ "    (block join ()\n" ++ "      (= (b val) (h.car x))\n" ++ "      (ret a b)))\n" ++ "  (func h_gvn_false ((x val)) -> (b1)\n" ++ "    (block entry ((x val))\n" ++ "      (= (a b1) (h.is (kind pair) x))\n" ++ "      (br a yes no))\n" ++ "    (block yes () (ret a))\n" ++ "    (block no ()\n" ++ "      (= (b b1) (h.is (kind pair) x))\n" ++ "      (ret b)))\n" ++ "  (func h_cfold_wrap ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (hi val) (h.const (i 1152921504606846975)))\n" ++ "      (= (one val) (h.const (i 1)))\n" ++ "      (= (w val) (h.fx.add hi one))\n" ++ "      (= (big val) (h.add hi one))\n" ++ "      (= (c0 b1) (h.fx.lt w one))\n" ++ "      (br c0 yes_b no_b))\n" ++ "    (block yes_b ()\n" ++ "      (= (s val) (h.fx.add w big))\n" ++ "      (ret s))\n" ++ "    (block no_b ()\n" ++ "      (ret big)))\n" ++ "  (func h_catch_keep () -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ()\n" ++ "      (h.catch.enter (blk hnd))\n" ++ "      (= (c b1) (h.eq nil nil))\n" ++ "      (br c ok dead))\n" ++ "    (block ok ()\n" ++ "      (h.catch.exit)\n" ++ "      (= (r val) (h.const (i 7)))\n" ++ "      (ret r))\n" ++ "    (block dead ()\n" ++ "      (h.catch.exit)\n" ++ "      (= (d val) (h.const (i 8)))\n" ++ "      (ret d))\n" ++ "    (block hnd ((hv val)) (attrs handler)\n" ++ "      (ret hv)))\n" ++ "  (func catch_leak ((x val)) -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ((x val))\n" ++ "      (h.catch.enter (blk hnd))\n" ++ "      (= (r val) (call may_throw))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (h.catch.exit)\n" ++ "      (ret xf))\n" ++ "    (block hnd ((hv val)) (attrs handler)\n" ++ "      (= (x2 val) (h.check (kind fix) x))\n" ++ "      (ret x2)))\n" ++ "  (func vec_subkind ((s val)) -> (b1)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((s val))\n" ++ "      (= (v val) (h.check (kind vec) s))\n" ++ "      (= (is_rf b1) (h.is (kind raw-f64-struct) v))\n" ++ "      (ret is_rf)))\n" ++ "  (func h_eq_t_sym () -> (b1 b1)\n" ++ "    (block entry ()\n" ++ "      (= (ct val) (h.const t))\n" ++ "      (= (cst val) (h.const (sym t)))\n" ++ "      (= (e1 b1) (h.eq ct cst))\n" ++ "      (= (cfoo_u val) (h.const (sym FOO)))\n" ++ "      (= (cfoo_l val) (h.const (sym foo)))\n" ++ "      (= (e2 b1) (h.eq cfoo_u cfoo_l))\n" ++ "      (ret e1 e2)))\n" ++ "  (func h_inl_leaf ((x val)) -> (val)\n" ++ "    (attrs (effects alloc trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (c1 val) (h.const (i 1)))\n" ++ "      (= (r val) (h.fx.add x c1))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_ret_nil ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (ret nil)))\n" ++ "  (func h_inl_noinline ((x val)) -> (val)\n" ++ "    (attrs noinline)\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_cap_io ((x val)) -> (val)\n" ++ "    (attrs (caps io))\n" ++ "    (block entry ((x val))\n" ++ "      (ret x)))\n" ++ "  (func h_inl_2blk ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y)))\n" ++ "  (func h_inl_diamond ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (= (c b1) (h.null? x))\n" ++ "      (br c tb fb))\n" ++ "    (block tb ()\n" ++ "      (= (t0 val) (h.const (i 10)))\n" ++ "      (jump (join t0)))\n" ++ "    (block fb ()\n" ++ "      (= (f0 val) (h.const (i 20)))\n" ++ "      (jump (join f0)))\n" ++ "    (block join ((res val))\n" ++ "      (ret res)))\n" ++ "  (func h_inl_loop ((x val)) -> (val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (hdr x)))\n" ++ "    (block hdr ((v val))\n" ++ "      (= (c b1) (h.null? v))\n" ++ "      (br c done hdr_loop))\n" ++ "    (block hdr_loop ()\n" ++ "      (jump (hdr v)))\n" ++ "    (block done ()\n" ++ "      (ret x)))\n" ++ "  (func h_inl_mv ((x val)) -> (val val)\n" ++ "    (block entry ((x val))\n" ++ "      (jump (done x)))\n" ++ "    (block done ((y val))\n" ++ "      (ret y x)))\n" ++ "  (func h_inl_caller ((a val) (b val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap) (caps))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (r1 val) (call (sym h_inl_leaf) a))\n" ++ "      (= (r2 val) (call (sym h_inl_ret_nil) nil))\n" ++ "      (= (r3 val) (call (sym h_inl_noinline) r1))\n" ++ "      (= (r4 val) (call (sym h_inl_2blk) r2))\n" ++ "      (= (r5 val) (call (sym h_inl_diamond) r4))\n" ++ "      (= (r6 val) (h.cons r3 r5))\n" ++ "      (ret r6 r1)))\n" ++ "  (func h_inl_rej_multi ((x val)) -> (val val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((x val))\n" ++ "      (= (a val) (call (sym h_inl_loop) x))\n" ++ "      (= ((b val) (c val)) (call (sym h_inl_mv) a))\n" ++ "      (ret b c)))\n" ++ "  (func h_fxshr_add_fix ((x val)) -> (val val)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x val))\n" ++ "      (= (xf val) (h.check (kind fix) x))\n" ++ "      (= (k1 val) (h.const (i 1)))\n" ++ "      (= (sh val) (h.fx.shr xf k1))\n" ++ "      (= (c1 val) (h.const (i 10)))\n" ++ "      (= (c5 val) (h.const (i 5)))\n" ++ "      (= (s1 val) (h.add sh c1))\n" ++ "      (= (s2 val) (h.sub c5 sh))\n" ++ "      (= (c2 val) (h.check (kind fix) s1))\n" ++ "      (= (c3 val) (h.check (kind fix) s2))\n" ++ "      (ret c2 c3)))\n" ++ "  (func h_inl_self ((n val)) -> (val)\n" ++ "    (attrs (effects read write alloc move hp trap div))\n" ++ "    (block entry ((n val))\n" ++ "      (= (r val) (call (sym h_inl_self) n))\n" ++ "      (ret r)))\n" ++ "  (func h_inl_cap_ok ((a val)) -> (val)\n" ++ "    (attrs (effects trap) (caps io))\n" ++ "    (block entry ((a val))\n" ++ "      (= (r val) (call (sym h_inl_cap_io) a))\n" ++ "      (ret r)))\n" ++ "  (func h_rt_facts ((a val) (b val)) -> (val val val val val)\n" ++ "    (attrs (effects read write alloc move hp trap div sync))\n" ++ "    (block entry ((a val) (b val))\n" ++ "      (= (f val) (call.rt (sym rt_b_f64_add) a b))\n" ++ "      (= (fc val) (h.check (kind f64) f))\n" ++ "      (= (s val) (call.rt (sym rt_b_f64_to_str) fc))\n" ++ "      (= (sc val) (h.check (kind string) s))\n" ++ "      (= (n val) (call.rt (sym rt_b_string_length) sc))\n" ++ "      (= (nc val) (h.check (kind fix) n))\n" ++ "      (= (m val) (call.rt (sym rt_b_make_map)))\n" ++ "      (= (mc val) (h.check (kind map) m))\n" ++ "      (= (y val) (call.rt (sym rt_b_sym) sc))\n" ++ "      (= (yc val) (h.check (kind symbol) y))\n" ++ "      (ret fc sc nc mc yc))))\n"),
     Hp = xa_air_parse_str(HSrc),
     Hr = case al_truthy(xa_air_err_p(Hp)) of
         true -> Hp;
@@ -11353,7 +12848,7 @@ xa_air_opt_selftest() ->
         true -> nil;
         false -> xa_air_opt_st_find_inst(FnHf, "h.vec.new")
     end,
-    LSrc = ("(air-module opt_l_test\n" ++ "  (func l_sr_tag0 ((x i64) (fv val fix)) -> (val val i64)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (fv val fix))\n" ++ "      (= (w0 i64) (l.val.bits fv))\n" ++ "      (= (w1 i64) (l.mul x (i 8)))\n" ++ "      (= (w2 i64) (l.add w0 w1))\n" ++ "      (= (w3 i64) (l.add w2 (i 0)))\n" ++ "      (= (fx0 val) (l.fix.word w3))\n" ++ "      (= (rt1 i64) (l.val.bits fx0))\n" ++ "      (= (rt2 val) (l.fix.word w0))\n" ++ "      (= (dead i64) (l.add (i 10) (i 20)))\n" ++ "      (= (cmp b1) (l.lt (i 3) (i 5)))\n" ++ "      (br cmp pt deadb))\n" ++ "    (block pt ()\n" ++ "      (jump (done fx0 rt2 rt1)))\n" ++ "    (block deadb ()\n" ++ "      (= (z i64) (l.sdiv x (i 0)))\n" ++ "      (ret fv fv x))\n" ++ "    (block done ((r0 val) (r1 val) (r2 i64))\n" ++ "      (ret r0 r1 r2)))\n" ++ "  (func l_coalesce_ok ((a val) (b val) (c val)) -> (val)\n" ++ "    (attrs (effects alloc move hp))\n" ++ "    (block entry ((a val) (b val) (c val))\n" ++ "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p1 (i 8) a)\n" ++ "      (l.store (type val) p1 (i 16) b)\n" ++ "      (= (v1 val) (l.tag p1 (i 1)))\n" ++ "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p2 (i 8) v1)\n" ++ "      (l.store (type val) p2 (i 16) c)\n" ++ "      (= (v2 val) (l.tag p2 (i 1)))\n" ++ "      (ret v2)))\n" ++ "  (func l_coalesce_barrier ((a val) (b val) (d i64) (d2 i64)) -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ((a val) (b val) (d i64) (d2 i64))\n" ++ "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p1 (i 8) a)\n" ++ "      (l.store (type val) p1 (i 16) b)\n" ++ "      (= (v1 val) (l.tag p1 (i 1)))\n" ++ "      (= (q i64) (l.sdiv d d2))\n" ++ "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p2 (i 8) v1)\n" ++ "      (l.store (type val) p2 (i 16) b)\n" ++ "      (= (v2 val) (l.tag p2 (i 1)))\n" ++ "      (ret v2)))\n" ++ "  (func l_valbits_const ((x i64)) -> (i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (c8 val) (h.const (i 8)))\n" ++ "      (= (w8 i64) (l.val.bits c8))\n" ++ "      (= (m i64) (l.mul x w8))\n" ++ "      (= (c0 val) (h.const (i 0)))\n" ++ "      (= (w0 i64) (l.val.bits c0))\n" ++ "      (= (r i64) (l.add m w0))\n" ++ "      (= (cn val) (h.const nil))\n" ++ "      (= (wn i64) (l.val.bits cn))\n" ++ "      (= (rn b1) (l.eq wn (i 7)))\n" ++ "      (br rn then_b else_b))\n" ++ "    (block then_b ()\n" ++ "      (ret r))\n" ++ "    (block else_b ()\n" ++ "      (ret x)))\n" ++ "  (func l_udivrem_sr ((x i64) (y i32)) -> (i64 i64 i64 i64 i64 i32)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (y i32))\n" ++ "      (= (q8 i64) (l.udiv x (i 8)))\n" ++ "      (= (r8 i64) (l.urem x (i 8)))\n" ++ "      (= (q3 i64) (l.udiv x (i 3)))\n" ++ "      (= (r7 i64) (l.urem x (i 7)))\n" ++ "      (= (q0 i64) (l.udiv x (i 0)))\n" ++ "      (= (q32 i32) (l.udiv y (i 3)))\n" ++ "      (ret q8 r8 q3 r7 q0 q32)))\n" ++ "  (func l_cbr_select ((a f64) (b f64) (flag b1)) -> (i64)\n" ++ "    (block entry ((a f64) (b f64) (flag b1))\n" ++ "      (br flag fast slow))\n" ++ "    (block fast ()\n" ++ "      (= (c b1) (l.fcmp (sym ogt) a b))\n" ++ "      (= (vt val) (h.const t))\n" ++ "      (= (vn val) (h.const nil))\n" ++ "      (= (s val) (l.select c vt vn))\n" ++ "      (jump (join s)))\n" ++ "    (block slow ()\n" ++ "      (= (k b1) (l.fcmp (sym olt) a b))\n" ++ "      (= (vt2 val) (h.const t))\n" ++ "      (= (vn2 val) (h.const nil))\n" ++ "      (= (sv val) (l.select k vt2 vn2))\n" ++ "      (jump (join sv)))\n" ++ "    (block join ((r0 val))\n" ++ "      (= (bits i64) (l.val.bits r0))\n" ++ "      (= (is_nil b1) (l.eq bits (i 7)))\n" ++ "      (br is_nil f_blk t_blk))\n" ++ "    (block t_blk ()\n" ++ "      (ret (i 1)))\n" ++ "    (block f_blk ()\n" ++ "      (ret (i 0))))\n" ++ "  (func l_cbr_keep_multi ((a f64) (b f64)) -> (val)\n" ++ "    (block entry ((a f64) (b f64))\n" ++ "      (= (c b1) (l.fcmp (sym ogt) a b))\n" ++ "      (= (vt val) (h.const t))\n" ++ "      (= (vn val) (h.const nil))\n" ++ "      (= (s val) (l.select c vt vn))\n" ++ "      (jump (join s)))\n" ++ "    (block join ((r0 val))\n" ++ "      (= (bits i64) (l.val.bits r0))\n" ++ "      (= (is_nil b1) (l.eq bits (i 7)))\n" ++ "      (br is_nil f_blk t_blk))\n" ++ "    (block t_blk ()\n" ++ "      (ret r0))\n" ++ "    (block f_blk ()\n" ++ "      (ret r0)))\n" ++ "  (func l_tag_valbits_and7 () -> (i64)\n" ++ "    (attrs (effects alloc move hp))\n" ++ "    (block entry ()\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (b i64) (l.val.bits v))\n" ++ "      (= (tg i64) (l.and b (i 7)))\n" ++ "      (= (c b1) (l.eq tg (i 5)))\n" ++ "      (br c ok bad))\n" ++ "    (block ok ()\n" ++ "      (ret tg))\n" ++ "    (block bad ()\n" ++ "      (ret (i 0))))\n" ++ "  (func l_f64_box_fwd ((x f64)) -> (f64)\n" ++ "    (attrs (effects read write alloc move hp))\n" ++ "    (block entry ((x f64))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (y f64) (l.load (type f64) v (i 3)))\n" ++ "      (= (z f64) (l.fadd y x))\n" ++ "      (ret z)))\n" ++ "  (func l_f64_box_barrier ((x f64) (k i64)) -> (f64 val)\n" ++ "    (attrs (effects read write alloc move hp))\n" ++ "    (block entry ((x f64) (k i64))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (p2 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type i64) p2 (i 8) k)\n" ++ "      (= (v2 val) (l.tag p2 (i 5)))\n" ++ "      (= (y f64) (l.load (type f64) v (i 3)))\n" ++ "      (ret y v2)))\n" ++ "  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n" ++ "    (block entry ((b8 i8) (u i64))\n" ++ "      (= (z i64) (l.zext (type i64) b8))\n" ++ "      (= (s1 i64) (l.shl z (i 3)))\n" ++ "      (= (r1 i64) (l.sar s1 (i 3)))\n" ++ "      (= (s2 i64) (l.shl u (i 3)))\n" ++ "      (= (r2 i64) (l.sar s2 (i 3)))\n" ++ "      (ret r1 r2)))\n" ++ "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n" ++ "    (block entry ((x i64) (n i64) (w i32))\n" ++ "      (= (m i64) (l.and (i 63) n))\n" ++ "      (jump (shift)))\n" ++ "    (block shift ()\n" ++ "      (= (a i64) (l.shr x m))\n" ++ "      (= (b i32) (l.sar w m))\n" ++ "      (ret a b m)))\n" ++ "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (fv val fix))\n" ++ "      (= (q2 i64) (l.sdiv x (i 2)))\n" ++ "      (= (r4 i64) (l.srem x (i 4)))\n" ++ "      (= (q3 i64) (l.sdiv x (i 3)))\n" ++ "      (= (r7 i64) (l.srem x (i 7)))\n" ++ "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n" ++ "      (= (wb i64) (l.val.bits fv))\n" ++ "      (= (tg0 i64) (l.and wb (i 7)))\n" ++ "      (ret q2 r4 q3 r7 q1b tg0)))\n" ++ "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (a1 i64) (l.add x (i 8)))\n" ++ "      (= (a2 i64) (l.add a1 (i 16)))\n" ++ "      (= (b1 i64) (l.add x (i 10)))\n" ++ "      (= (b2 i64) (l.sub b1 (i 10)))\n" ++ "      (= (c1 i64) (l.add x (i 5)))\n" ++ "      (= (c2 i64) (l.sub c1 (i 12)))\n" ++ "      (= (d1 i64) (l.add x (i 2000000000)))\n" ++ "      (= (d2 i64) (l.add d1 (i 2000000000)))\n" ++ "      (ret a2 b2 c2 d2)))\n" ++ "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n" ++ "    (block entry ((x i64) (n i64))\n" ++ "      (= (a b1) (l.ult x n))\n" ++ "      (br a yes no))\n" ++ "    (block yes ()\n" ++ "      (= (yt b1) (l.ult x n))\n" ++ "      (br yt (out (i 1)) wrong))\n" ++ "    (block no ()\n" ++ "      (= (nt b1) (l.ult x n))\n" ++ "      (br nt wrong (out (i 2))))\n" ++ "    (block wrong () (ret (i 3)))\n" ++ "    (block out ((v i64)) (ret v)))\n" ++ "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n" ++ "    (block entry ((p ptr))\n" ++ "      (= (a i64) (l.load (type i64) p (i 0)))\n" ++ "      (l.store (type i64) p (i 0) (i 42))\n" ++ "      (= (b i64) (l.load (type i64) p (i 0)))\n" ++ "      (ret a b)))\n" ++ "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n" ++ "    (block entry ((v val) (flag b1))\n" ++ "      (= (a i64) (l.val.bits v))\n" ++ "      (br flag call_arm join))\n" ++ "    (block call_arm ()\n" ++ "      (= (w val) (call.rt (sym rt_b_cons) v v))\n" ++ "      (jump join))\n" ++ "    (block join ()\n" ++ "      (= (b i64) (l.val.bits v))\n" ++ "      (ret a b)))\n" ++ "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n" ++ "    (block entry ((v val (immutable)))\n" ++ "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n" ++ "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n" ++ "      (ret a b)))\n" ++ "  (func l_zext_cmp ((f b1)) -> (b1)\n" ++ "    (block entry ((f b1))\n" ++ "      (= (w i64) (l.zext (type i64) f))\n" ++ "      (= (p b1) (l.eq (i 1) w))\n" ++ "      (ret p)))\n" ++ "  (func l_tag_cse_spred ((v val) (flag b1)) -> (i64 i64)\n" ++ "    (block entry ((v val) (flag b1))\n" ++ "      (= (b0 i64) (l.val.bits v))\n" ++ "      (= (t0 i64) (l.and b0 (i 7)))\n" ++ "      (br flag single_p other_p))\n" ++ "    (block single_p ()\n" ++ "      (= (b1 i64) (l.val.bits v))\n" ++ "      (= (t1 i64) (l.and b1 (i 7)))\n" ++ "      (jump (join t1)))\n" ++ "    (block other_p ()\n" ++ "      (jump (join t0)))\n" ++ "    (block join ((jv i64))\n" ++ "      (= (b2 i64) (l.val.bits v))\n" ++ "      (ret jv b2)))\n" ++ "  (func l_inv_bparam ((x val) (n i64)) -> (val i64)\n" ++ "    (block entry ((x val) (n i64))\n" ++ "      (jump (hdr x n)))\n" ++ "    (block hdr ((px val) (pn i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.gt pn (i 0)))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (n1 i64) (l.sub pn (i 1)))\n" ++ "      (jump (hdr px n1)))\n" ++ "    (block done ()\n" ++ "      (ret px pn)))\n" ++ "  (func l_merge_chain ((x i64)) -> (i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (a i64) (l.add x (i 1)))\n" ++ "      (jump (b1 a)))\n" ++ "    (block b1 ((p1 i64))\n" ++ "      (= (b i64) (l.add p1 (i 2)))\n" ++ "      (jump (b2 b)))\n" ++ "    (block b2 ((p2 i64))\n" ++ "      (ret p2)))\n" ++ "  (func l_merge_cold_split ((x i64) (f b1)) -> (i64)\n" ++ "    (block entry ((x i64) (f b1))\n" ++ "      (br f hot_b cold_pre))\n" ++ "    (block hot_b ()\n" ++ "      (jump cold_dst))\n" ++ "    (block cold_pre ()\n" ++ "      (ret x))\n" ++ "    (block cold_dst () (attrs cold)\n" ++ "      (ret (i 0))))\n" ++ "  (func l_sc_imm_keep ((x val (immutable)) (v val)) -> (val)\n" ++ "    (attrs (effects write) (caps))\n" ++ "    (block entry ((x val (immutable)) (v val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val))\n" ++ "      (l.store.wb p (i 8) v)\n" ++ "      (ret p)))\n" ++ "  (func l_sc_const_keep ((v val)) -> (val)\n" ++ "    (attrs (effects write) (caps))\n" ++ "    (block entry ((v val))\n" ++ "      (= (c val) (h.const (i 0)))\n" ++ "      (jump (b1 c)))\n" ++ "    (block b1 ((p val))\n" ++ "      (l.store.wb p (i 8) v)\n" ++ "      (ret p)))\n" ++ "  (func l_sc_hrefine_keep ((x val)) -> (val i64)\n" ++ "    (attrs (effects) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (= (k i64) (l.val.bits x))\n" ++ "      (jump b1))\n" ++ "    (block b1 ()\n" ++ "      (= (rx val) (h.refine x (fact fix)))\n" ++ "      (ret rx k)))\n" ++ "  (func l_sc_hcase_keep ((x val) (a i64) (b i64)) -> (i64)\n" ++ "    (attrs (effects trap) (caps))\n" ++ "    (block entry ((x val) (a i64) (b i64))\n" ++ "      (h.case x (((i 1) (t1 b))) (default (t1 b)))\n" ++ "      (jump (t1 a)))\n" ++ "    (block t1 ((p i64))\n" ++ "      (ret p)))\n" ++ "  (func l_sc_lenof_rename ((x val) (base ptr)) -> (i64)\n" ++ "    (attrs (effects read) (caps))\n" ++ "    (block entry ((x val) (base ptr))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val))\n" ++ "      (= (n i64) (l.load (type i64) base (i 0)) (facts (len-of p)))\n" ++ "      (ret n)))\n" ++ "  (func l_sc_atomic_tag ((x val)) -> (i64)\n" ++ "    (attrs (effects read sync) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val (tag 1)))\n" ++ "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n" ++ "      (ret v)))\n" ++ "  (func l_sc_atomic_kind ((x val)) -> (i64)\n" ++ "    (attrs (effects read sync) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val (kind pair)))\n" ++ "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n" ++ "      (ret v))))\n"),
+    LSrc = ("(air-module opt_l_test\n" ++ "  (func l_sr_tag0 ((x i64) (fv val fix)) -> (val val i64)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (fv val fix))\n" ++ "      (= (w0 i64) (l.val.bits fv))\n" ++ "      (= (w1 i64) (l.mul x (i 8)))\n" ++ "      (= (w2 i64) (l.add w0 w1))\n" ++ "      (= (w3 i64) (l.add w2 (i 0)))\n" ++ "      (= (fx0 val) (l.fix.word w3))\n" ++ "      (= (rt1 i64) (l.val.bits fx0))\n" ++ "      (= (rt2 val) (l.fix.word w0))\n" ++ "      (= (dead i64) (l.add (i 10) (i 20)))\n" ++ "      (= (cmp b1) (l.lt (i 3) (i 5)))\n" ++ "      (br cmp pt deadb))\n" ++ "    (block pt ()\n" ++ "      (jump (done fx0 rt2 rt1)))\n" ++ "    (block deadb ()\n" ++ "      (= (z i64) (l.sdiv x (i 0)))\n" ++ "      (ret fv fv x))\n" ++ "    (block done ((r0 val) (r1 val) (r2 i64))\n" ++ "      (ret r0 r1 r2)))\n" ++ "  (func l_coalesce_ok ((a val) (b val) (c val)) -> (val)\n" ++ "    (attrs (effects alloc move hp))\n" ++ "    (block entry ((a val) (b val) (c val))\n" ++ "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p1 (i 8) a)\n" ++ "      (l.store (type val) p1 (i 16) b)\n" ++ "      (= (v1 val) (l.tag p1 (i 1)))\n" ++ "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p2 (i 8) v1)\n" ++ "      (l.store (type val) p2 (i 16) c)\n" ++ "      (= (v2 val) (l.tag p2 (i 1)))\n" ++ "      (ret v2)))\n" ++ "  (func l_coalesce_barrier ((a val) (b val) (d i64) (d2 i64)) -> (val)\n" ++ "    (attrs (effects alloc move hp trap))\n" ++ "    (block entry ((a val) (b val) (d i64) (d2 i64))\n" ++ "      (= (p1 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p1 (i 8) a)\n" ++ "      (l.store (type val) p1 (i 16) b)\n" ++ "      (= (v1 val) (l.tag p1 (i 1)))\n" ++ "      (= (q i64) (l.sdiv d d2))\n" ++ "      (= (p2 ptr) (l.alloc (i 24) (i 6152)))\n" ++ "      (l.store (type val) p2 (i 8) v1)\n" ++ "      (l.store (type val) p2 (i 16) b)\n" ++ "      (= (v2 val) (l.tag p2 (i 1)))\n" ++ "      (ret v2)))\n" ++ "  (func l_valbits_const ((x i64)) -> (i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (c8 val) (h.const (i 8)))\n" ++ "      (= (w8 i64) (l.val.bits c8))\n" ++ "      (= (m i64) (l.mul x w8))\n" ++ "      (= (c0 val) (h.const (i 0)))\n" ++ "      (= (w0 i64) (l.val.bits c0))\n" ++ "      (= (r i64) (l.add m w0))\n" ++ "      (= (cn val) (h.const nil))\n" ++ "      (= (wn i64) (l.val.bits cn))\n" ++ "      (= (rn b1) (l.eq wn (i 7)))\n" ++ "      (br rn then_b else_b))\n" ++ "    (block then_b ()\n" ++ "      (ret r))\n" ++ "    (block else_b ()\n" ++ "      (ret x)))\n" ++ "  (func l_udivrem_sr ((x i64) (y i32)) -> (i64 i64 i64 i64 i64 i32)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (y i32))\n" ++ "      (= (q8 i64) (l.udiv x (i 8)))\n" ++ "      (= (r8 i64) (l.urem x (i 8)))\n" ++ "      (= (q3 i64) (l.udiv x (i 3)))\n" ++ "      (= (r7 i64) (l.urem x (i 7)))\n" ++ "      (= (q0 i64) (l.udiv x (i 0)))\n" ++ "      (= (q32 i32) (l.udiv y (i 3)))\n" ++ "      (ret q8 r8 q3 r7 q0 q32)))\n" ++ "  (func l_cbr_select ((a f64) (b f64) (flag b1)) -> (i64)\n" ++ "    (block entry ((a f64) (b f64) (flag b1))\n" ++ "      (br flag fast slow))\n" ++ "    (block fast ()\n" ++ "      (= (c b1) (l.fcmp (sym ogt) a b))\n" ++ "      (= (vt val) (h.const t))\n" ++ "      (= (vn val) (h.const nil))\n" ++ "      (= (s val) (l.select c vt vn))\n" ++ "      (jump (join s)))\n" ++ "    (block slow ()\n" ++ "      (= (k b1) (l.fcmp (sym olt) a b))\n" ++ "      (= (vt2 val) (h.const t))\n" ++ "      (= (vn2 val) (h.const nil))\n" ++ "      (= (sv val) (l.select k vt2 vn2))\n" ++ "      (jump (join sv)))\n" ++ "    (block join ((r0 val))\n" ++ "      (= (bits i64) (l.val.bits r0))\n" ++ "      (= (is_nil b1) (l.eq bits (i 7)))\n" ++ "      (br is_nil f_blk t_blk))\n" ++ "    (block t_blk ()\n" ++ "      (ret (i 1)))\n" ++ "    (block f_blk ()\n" ++ "      (ret (i 0))))\n" ++ "  (func l_cbr_keep_multi ((a f64) (b f64)) -> (val)\n" ++ "    (block entry ((a f64) (b f64))\n" ++ "      (= (c b1) (l.fcmp (sym ogt) a b))\n" ++ "      (= (vt val) (h.const t))\n" ++ "      (= (vn val) (h.const nil))\n" ++ "      (= (s val) (l.select c vt vn))\n" ++ "      (jump (join s)))\n" ++ "    (block join ((r0 val))\n" ++ "      (= (bits i64) (l.val.bits r0))\n" ++ "      (= (is_nil b1) (l.eq bits (i 7)))\n" ++ "      (br is_nil f_blk t_blk))\n" ++ "    (block t_blk ()\n" ++ "      (ret r0))\n" ++ "    (block f_blk ()\n" ++ "      (ret r0)))\n" ++ "  (func l_tag_valbits_and7 () -> (i64)\n" ++ "    (attrs (effects alloc move hp))\n" ++ "    (block entry ()\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (b i64) (l.val.bits v))\n" ++ "      (= (tg i64) (l.and b (i 7)))\n" ++ "      (= (c b1) (l.eq tg (i 5)))\n" ++ "      (br c ok bad))\n" ++ "    (block ok ()\n" ++ "      (ret tg))\n" ++ "    (block bad ()\n" ++ "      (ret (i 0))))\n" ++ "  (func l_f64_box_fwd ((x f64)) -> (f64)\n" ++ "    (attrs (effects read write alloc move hp))\n" ++ "    (block entry ((x f64))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (y f64) (l.load (type f64) v (i 3)))\n" ++ "      (= (z f64) (l.fadd y x))\n" ++ "      (ret z)))\n" ++ "  (func l_f64_box_barrier ((x f64) (k i64)) -> (f64 val)\n" ++ "    (attrs (effects read write alloc move hp))\n" ++ "    (block entry ((x f64) (k i64))\n" ++ "      (= (p ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type f64) p (i 8) x)\n" ++ "      (= (v val) (l.tag p (i 5)))\n" ++ "      (= (p2 ptr) (l.alloc (i 16) (i 4312)))\n" ++ "      (l.store (type i64) p2 (i 8) k)\n" ++ "      (= (v2 val) (l.tag p2 (i 5)))\n" ++ "      (= (y f64) (l.load (type f64) v (i 3)))\n" ++ "      (ret y v2)))\n" ++ "  (func l_sar_shl_61 ((b8 i8) (u i64)) -> (i64 i64)\n" ++ "    (block entry ((b8 i8) (u i64))\n" ++ "      (= (z i64) (l.zext (type i64) b8))\n" ++ "      (= (s1 i64) (l.shl z (i 3)))\n" ++ "      (= (r1 i64) (l.sar s1 (i 3)))\n" ++ "      (= (s2 i64) (l.shl u (i 3)))\n" ++ "      (= (r2 i64) (l.sar s2 (i 3)))\n" ++ "      (ret r1 r2)))\n" ++ "  (func l_masked_shifts ((x i64) (n i64) (w i32)) -> (i64 i32 i64)\n" ++ "    (block entry ((x i64) (n i64) (w i32))\n" ++ "      (= (m i64) (l.and (i 63) n))\n" ++ "      (jump (shift)))\n" ++ "    (block shift ()\n" ++ "      (= (a i64) (l.shr x m))\n" ++ "      (= (b i32) (l.sar w m))\n" ++ "      (ret a b m)))\n" ++ "  (func l_sdivrem_sr ((x i64) (fv val fix)) -> (i64 i64 i64 i64 i64 i64)\n" ++ "    (attrs (effects trap))\n" ++ "    (block entry ((x i64) (fv val fix))\n" ++ "      (= (q2 i64) (l.sdiv x (i 2)))\n" ++ "      (= (r4 i64) (l.srem x (i 4)))\n" ++ "      (= (q3 i64) (l.sdiv x (i 3)))\n" ++ "      (= (r7 i64) (l.srem x (i 7)))\n" ++ "      (= (q1b i64) (l.sdiv x (i 1000000007)))\n" ++ "      (= (wb i64) (l.val.bits fv))\n" ++ "      (= (tg0 i64) (l.and wb (i 7)))\n" ++ "      (ret q2 r4 q3 r7 q1b tg0)))\n" ++ "  (func l_add_sub_reassoc ((x i64)) -> (i64 i64 i64 i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (a1 i64) (l.add x (i 8)))\n" ++ "      (= (a2 i64) (l.add a1 (i 16)))\n" ++ "      (= (b1 i64) (l.add x (i 10)))\n" ++ "      (= (b2 i64) (l.sub b1 (i 10)))\n" ++ "      (= (c1 i64) (l.add x (i 5)))\n" ++ "      (= (c2 i64) (l.sub c1 (i 12)))\n" ++ "      (= (d1 i64) (l.add x (i 2000000000)))\n" ++ "      (= (d2 i64) (l.add d1 (i 2000000000)))\n" ++ "      (ret a2 b2 c2 d2)))\n" ++ "  (func l_gvn_guard ((x i64) (n i64)) -> (i64)\n" ++ "    (block entry ((x i64) (n i64))\n" ++ "      (= (a b1) (l.ult x n))\n" ++ "      (br a yes no))\n" ++ "    (block yes ()\n" ++ "      (= (yt b1) (l.ult x n))\n" ++ "      (br yt (out (i 1)) wrong))\n" ++ "    (block no ()\n" ++ "      (= (nt b1) (l.ult x n))\n" ++ "      (br nt wrong (out (i 2))))\n" ++ "    (block wrong () (ret (i 3)))\n" ++ "    (block out ((v i64)) (ret v)))\n" ++ "  (func l_gvn_valload ((v val)) -> (i64 i64)\n" ++ "    (block entry ((v val))\n" ++ "      (= (a i64) (l.load (type i64) v (i -5)))\n" ++ "      (= (b i64) (l.load (type i64) v (i -5)))\n" ++ "      (ret a b)))\n" ++ "  (func l_jt_noparam ((x i64)) -> (i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (c b1) (l.eq x (i 7)))\n" ++ "      (br c pa j))\n" ++ "    (block pa ()\n" ++ "      (= (y i64) (l.add x (i 1)))\n" ++ "      (= (e b1) (l.eq y (i 9)))\n" ++ "      (br e out j))\n" ++ "    (block out () (ret y))\n" ++ "    (block j ()\n" ++ "      (= (d b1) (l.eq x (i 7)))\n" ++ "      (br d yes no))\n" ++ "    (block yes () (ret (i 1)))\n" ++ "    (block no () (ret (i 2))))\n" ++ "  (func l_gvn_store ((p ptr)) -> (i64 i64)\n" ++ "    (block entry ((p ptr))\n" ++ "      (= (a i64) (l.load (type i64) p (i 0)))\n" ++ "      (l.store (type i64) p (i 0) (i 42))\n" ++ "      (= (b i64) (l.load (type i64) p (i 0)))\n" ++ "      (ret a b)))\n" ++ "  (func l_gvn_safepoint ((v val) (flag b1)) -> (i64 i64)\n" ++ "    (block entry ((v val) (flag b1))\n" ++ "      (= (a i64) (l.val.bits v))\n" ++ "      (br flag call_arm join))\n" ++ "    (block call_arm ()\n" ++ "      (= (w val) (call.rt (sym rt_b_cons) v v))\n" ++ "      (jump join))\n" ++ "    (block join ()\n" ++ "      (= (b i64) (l.val.bits v))\n" ++ "      (ret a b)))\n" ++ "  (func l_gvn_immutable ((v val (immutable))) -> (i64 i64)\n" ++ "    (block entry ((v val (immutable)))\n" ++ "      (= (a i64) (l.load.imm (type i64) v (i 0)))\n" ++ "      (= (b i64) (l.load.imm (type i64) v (i 0)))\n" ++ "      (ret a b)))\n" ++ "  (func l_zext_cmp ((f b1)) -> (b1)\n" ++ "    (block entry ((f b1))\n" ++ "      (= (w i64) (l.zext (type i64) f))\n" ++ "      (= (p b1) (l.eq (i 1) w))\n" ++ "      (ret p)))\n" ++ "  (func l_tag_cse_spred ((v val) (flag b1)) -> (i64 i64)\n" ++ "    (block entry ((v val) (flag b1))\n" ++ "      (= (b0 i64) (l.val.bits v))\n" ++ "      (= (t0 i64) (l.and b0 (i 7)))\n" ++ "      (br flag single_p other_p))\n" ++ "    (block single_p ()\n" ++ "      (= (b1 i64) (l.val.bits v))\n" ++ "      (= (t1 i64) (l.and b1 (i 7)))\n" ++ "      (jump (join t1)))\n" ++ "    (block other_p ()\n" ++ "      (jump (join t0)))\n" ++ "    (block join ((jv i64))\n" ++ "      (= (b2 i64) (l.val.bits v))\n" ++ "      (ret jv b2)))\n" ++ "  (func l_inv_bparam ((x val) (n i64)) -> (val i64)\n" ++ "    (block entry ((x val) (n i64))\n" ++ "      (jump (hdr x n)))\n" ++ "    (block hdr ((px val) (pn i64)) (attrs loop-header)\n" ++ "      (= (c b1) (l.gt pn (i 0)))\n" ++ "      (br c body done))\n" ++ "    (block body ()\n" ++ "      (= (n1 i64) (l.sub pn (i 1)))\n" ++ "      (jump (hdr px n1)))\n" ++ "    (block done ()\n" ++ "      (ret px pn)))\n" ++ "  (func l_merge_chain ((x i64)) -> (i64)\n" ++ "    (block entry ((x i64))\n" ++ "      (= (a i64) (l.add x (i 1)))\n" ++ "      (jump (b1 a)))\n" ++ "    (block b1 ((p1 i64))\n" ++ "      (= (b i64) (l.add p1 (i 2)))\n" ++ "      (jump (b2 b)))\n" ++ "    (block b2 ((p2 i64))\n" ++ "      (ret p2)))\n" ++ "  (func l_merge_cold_split ((x i64) (f b1)) -> (i64)\n" ++ "    (block entry ((x i64) (f b1))\n" ++ "      (br f hot_b cold_pre))\n" ++ "    (block hot_b ()\n" ++ "      (jump cold_dst))\n" ++ "    (block cold_pre ()\n" ++ "      (ret x))\n" ++ "    (block cold_dst () (attrs cold)\n" ++ "      (ret (i 0))))\n" ++ "  (func l_sc_imm_keep ((x val (immutable)) (v val)) -> (val)\n" ++ "    (attrs (effects write) (caps))\n" ++ "    (block entry ((x val (immutable)) (v val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val))\n" ++ "      (l.store.wb p (i 8) v)\n" ++ "      (ret p)))\n" ++ "  (func l_sc_const_keep ((v val)) -> (val)\n" ++ "    (attrs (effects write) (caps))\n" ++ "    (block entry ((v val))\n" ++ "      (= (c val) (h.const (i 0)))\n" ++ "      (jump (b1 c)))\n" ++ "    (block b1 ((p val))\n" ++ "      (l.store.wb p (i 8) v)\n" ++ "      (ret p)))\n" ++ "  (func l_sc_hrefine_keep ((x val)) -> (val i64)\n" ++ "    (attrs (effects) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (= (k i64) (l.val.bits x))\n" ++ "      (jump b1))\n" ++ "    (block b1 ()\n" ++ "      (= (rx val) (h.refine x (fact fix)))\n" ++ "      (ret rx k)))\n" ++ "  (func l_sc_hcase_keep ((x val) (a i64) (b i64)) -> (i64)\n" ++ "    (attrs (effects trap) (caps))\n" ++ "    (block entry ((x val) (a i64) (b i64))\n" ++ "      (h.case x (((i 1) (t1 b))) (default (t1 b)))\n" ++ "      (jump (t1 a)))\n" ++ "    (block t1 ((p i64))\n" ++ "      (ret p)))\n" ++ "  (func l_sc_lenof_rename ((x val) (base ptr)) -> (i64)\n" ++ "    (attrs (effects read) (caps))\n" ++ "    (block entry ((x val) (base ptr))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val))\n" ++ "      (= (n i64) (l.load (type i64) base (i 0)) (facts (len-of p)))\n" ++ "      (ret n)))\n" ++ "  (func l_sc_atomic_tag ((x val)) -> (i64)\n" ++ "    (attrs (effects read sync) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val (tag 1)))\n" ++ "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n" ++ "      (ret v)))\n" ++ "  (func l_sc_atomic_kind ((x val)) -> (i64)\n" ++ "    (attrs (effects read sync) (caps))\n" ++ "    (block entry ((x val))\n" ++ "      (jump (b1 x)))\n" ++ "    (block b1 ((p val (kind pair)))\n" ++ "      (= (v i64) (l.load.acq (type i64) p (i 7)))\n" ++ "      (ret v))))\n"),
     Lp = xa_air_parse_str(LSrc),
     Lr = case al_truthy(xa_air_err_p(Lp)) of
         true -> Lp;
@@ -11450,6 +12945,30 @@ xa_air_opt_selftest() ->
     FnGvi = case (Lmod =:= nil orelse Lmod =:= []) of
         true -> nil;
         false -> xa_air_opt_st_find_fn(Lmod, "l_gvn_immutable")
+    end,
+    FnJtj = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_jt_join")
+    end,
+    FnCrt = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_caret_names")
+    end,
+    FnCcc = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_cc_chain")
+    end,
+    FnEqf = case (Hmod =:= nil orelse Hmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Hmod, "h_eq_facts")
+    end,
+    FnGvv = case (Lmod =:= nil orelse Lmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Lmod, "l_gvn_valload")
+    end,
+    FnJtl = case (Lmod =:= nil orelse Lmod =:= []) of
+        true -> nil;
+        false -> xa_air_opt_st_find_fn(Lmod, "l_jt_noparam")
     end,
     FnZb = case (Lmod =:= nil orelse Lmod =:= []) of
         true -> nil;
@@ -11866,6 +13385,59 @@ xa_air_opt_selftest() ->
             end,
             "l-gvn-immutable-load"
         ),
+        xa_air_opt_st_check(
+            case al_truthy(FnJtj) of
+                true ->
+                    ((xa_air_opt_st_jump_target(FnJtj, "notp") =:= "empty") andalso
+                        (xa_air_opt_st_count_op(FnJtj, "h.null?") =:= 1));
+                false -> nil
+            end,
+            "h-jt-decided-nil-edge"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(FnCcc) of
+                true ->
+                    (xa_air_opt_st_count_attr(FnCcc, "h.car", "k0", "pair") =:= 1);
+                false -> nil
+            end,
+            "h-cdr-non-nil-pair-src"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(FnEqf) of
+                true ->
+                    (xa_air_opt_st_count_attr(FnEqf, "h.car", "k0", "pair") =:= 1);
+                false -> nil
+            end,
+            "h-eq-edge-shares-facts"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(FnGvv) of
+                true ->
+                    (xa_air_opt_st_count_op(FnGvv, "l.load") =:= 1);
+                false -> nil
+            end,
+            "l-gvn-val-base-load"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(FnJtl) of
+                true ->
+                    (al_null(maps:get("j", xa_air_fn_blkidx(FnJtl), nil)) andalso
+                        (xa_air_opt_st_count_op(FnJtl, "l.eq") =:= 2));
+                false -> nil
+            end,
+            "l-jt-paramless-join"
+        ),
+        xa_air_opt_st_check(
+            case al_truthy(FnCrt) of
+                true ->
+                    (xa_air_opt_st_count_op(FnCrt, "h.cdr") =:= 1);
+                false -> nil
+            end,
+            "h-caret-ssa-names"
+        ),
+        xa_air_opt_st_check(xa_air_opt_st_jt_bigint_p(), "jt-bigint-words"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_fix_word_p(), "jt-fix-word-masks"),
+        xa_air_opt_st_check(xa_air_opt_st_jt_narrow_p(), "jt-narrow-int-no-fold"),
         xa_air_opt_st_check(
             case al_truthy(FnZb) of
                 true ->
