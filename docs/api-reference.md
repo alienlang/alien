@@ -622,21 +622,21 @@ Pure, bounded RFC 8259 JSON parser and serializer (`--caps none` compatible). Wh
 
 | Function / Form | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse`](../lib/exp/json.aln#L318) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
-| [`stringify`](../lib/exp/json.aln#L524) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
-| [`get-str`](../lib/exp/json.aln#L536) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
-| [`get-int`](../lib/exp/json.aln#L547) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
-| [`get-bool`](../lib/exp/json.aln#L562) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
-| [`quote-str`](../lib/exp/json.aln#L365) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
-| [`json-null`](../lib/exp/json.aln#L575) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
-| [`json-true`](../lib/exp/json.aln#L577) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
-| [`json-false`](../lib/exp/json.aln#L579) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
-| [`json-null-p`](../lib/exp/json.aln#L581) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
-| [`json-true-p`](../lib/exp/json.aln#L583) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
-| [`json-false-p`](../lib/exp/json.aln#L585) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
-| [`json-bool-p`](../lib/exp/json.aln#L587) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
+| [`parse`](../lib/exp/json.aln#L331) | `(parse s)` | `pure` | Parse JSON string into `(cons t val)` or `(cons nil err-msg)`. Enforces strict RFC 8259 (rejects leading zeros, non-finite floats, unpaired surrogates, control characters; nesting limit 128). |
+| [`stringify`](../lib/exp/json.aln#L538) | `(stringify val)` | `pure` | Serialize Alien values (maps, vectors, strings, numbers, booleans, null) to RFC 8259 JSON string (non-finite floats serialize to `null`). |
+| [`get-str`](../lib/exp/json.aln#L550) | `(get-str m key fallback)` | `pure` | Safe string lookup from JSON map `m` returning `fallback` if key is missing or not a string. |
+| [`get-int`](../lib/exp/json.aln#L561) | `(get-int m key fallback)` | `pure` | Safe integer lookup with 61-bit fixnum bounds protection `[-1152921504606846976, 1152921504606846975]`, avoiding runtime integer conversion overflow. |
+| [`get-bool`](../lib/exp/json.aln#L576) | `(get-bool m key fallback)` | `pure` | Safe boolean lookup returning native `t` or `nil` (recognizes `'json-true`, `'json-false`, `t`, `nil`). |
+| [`quote-str`](../lib/exp/json.aln#L378) | `(quote-str s)` | `pure` | Escape and quote raw string `s` as a JSON string literal. |
+| [`json-null`](../lib/exp/json.aln#L589) | `(json-null)` | `pure` | Returns canonical JSON null sentinel `'json-null`. |
+| [`json-true`](../lib/exp/json.aln#L591) | `(json-true)` | `pure` | Returns canonical JSON true sentinel `'json-true`. |
+| [`json-false`](../lib/exp/json.aln#L593) | `(json-false)` | `pure` | Returns canonical JSON false sentinel `'json-false`. |
+| [`json-null-p`](../lib/exp/json.aln#L596) | `(json-null-p v)` | `pure` | Predicate testing if `v` equals `'json-null`. |
+| [`json-true-p`](../lib/exp/json.aln#L598) | `(json-true-p v)` | `pure` | Predicate testing if `v` equals `'json-true`. |
+| [`json-false-p`](../lib/exp/json.aln#L600) | `(json-false-p v)` | `pure` | Predicate testing if `v` equals `'json-false`. |
+| [`json-bool-p`](../lib/exp/json.aln#L602) | `(json-bool-p v)` | `pure` | Predicate testing if `v` is `'json-true` or `'json-false`. |
 
-*Aliases*: [`json-parse`](../lib/exp/json.aln#L330), [`json-stringify`](../lib/exp/json.aln#L528), [`json-get-str`](../lib/exp/json.aln#L543), [`json-get-int`](../lib/exp/json.aln#L558), [`json-get-bool`](../lib/exp/json.aln#L572), and [`json-quote-str`](../lib/exp/json.aln#L373) are exported aliases.
+*Aliases*: [`json-parse`](../lib/exp/json.aln#L343), [`json-stringify`](../lib/exp/json.aln#L542), [`json-get-str`](../lib/exp/json.aln#L557), [`json-get-int`](../lib/exp/json.aln#L572), [`json-get-bool`](../lib/exp/json.aln#L586), and [`json-quote-str`](../lib/exp/json.aln#L386) are exported aliases.
 
 ### `exp.path` ([`lib/exp/path.aln`](../lib/exp/path.aln))
 
@@ -659,10 +659,10 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`parse-lines`](../lib/exp/jsonl.aln#L46) | `(parse-lines text)` | `pure` | Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1. |
-| [`parse-lines-recover`](../lib/exp/jsonl.aln#L51) | `(parse-lines-recover text)` | `pure` | Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error. |
-| [`encode-line`](../lib/exp/jsonl.aln#L55) | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
-| [`encode-lines`](../lib/exp/jsonl.aln#L65) | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
+| [`parse-lines`](../lib/exp/jsonl.aln#L49) | `(parse-lines text)` | `pure` | Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1. |
+| [`parse-lines-recover`](../lib/exp/jsonl.aln#L54) | `(parse-lines-recover text)` | `pure` | Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error. |
+| [`encode-line`](../lib/exp/jsonl.aln#L59) | `(encode-line val)` | `pure` | Serialize `val` to JSON string terminated by newline `\n`. |
+| [`encode-lines`](../lib/exp/jsonl.aln#L69) | `(encode-lines vals)` | `pure` | Serialize list of values into multi-line JSONL document string. |
 
 ### `exp.fs_safe` ([`lib/exp/fs_safe.aln`](../lib/exp/fs_safe.aln))
 
@@ -707,23 +707,23 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
 
 | Function | Signature | Cap | Description |
 |---|---|---|---|
-| [`err-parse`](../lib/exp/jsonrpc.aln#L59) | `(err-parse)` | `pure` | Returns JSON-RPC 2.0 Parse error code `-32700`. |
-| [`err-invalid-request`](../lib/exp/jsonrpc.aln#L62) | `(err-invalid-request)` | `pure` | Returns JSON-RPC 2.0 Invalid Request error code `-32600`. |
-| [`err-method-not-found`](../lib/exp/jsonrpc.aln#L65) | `(err-method-not-found)` | `pure` | Returns JSON-RPC 2.0 Method not found error code `-32601`. |
-| [`err-invalid-params`](../lib/exp/jsonrpc.aln#L68) | `(err-invalid-params)` | `pure` | Returns JSON-RPC 2.0 Invalid params error code `-32602`. |
-| [`err-internal`](../lib/exp/jsonrpc.aln#L71) | `(err-internal)` | `pure` | Returns JSON-RPC 2.0 Internal error code `-32603`. |
-| [`valid-id-p`](../lib/exp/jsonrpc.aln#L156) | `(valid-id-p v)` | `pure` | Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols). |
-| [`valid-error-code-p`](../lib/exp/jsonrpc.aln#L164) | `(valid-error-code-p v)` | `pure` | Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers). |
-| [`valid-params-p`](../lib/exp/jsonrpc.aln#L169) | `(valid-params-p v)` | `pure` | Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols. |
-| [`parse-single-frame`](../lib/exp/jsonrpc.aln#L280) | `(parse-single-frame line)` | `pure` | Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`). |
-| [`parse-frame`](../lib/exp/jsonrpc.aln#L288) | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
-| [`dispatch-frame`](../lib/exp/jsonrpc.aln#L487) | `(dispatch-frame line handler)` | `!e` *(pure for a pure handler)* | Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through an effect-polymorphic handler. Returns an encoded response or `nil` if no reply is required. |
-| [`encode-request`](../lib/exp/jsonrpc.aln#L427) / [`try-encode-request`](../lib/exp/jsonrpc.aln#L311) | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-notification`](../lib/exp/jsonrpc.aln#L433) / [`try-encode-notification`](../lib/exp/jsonrpc.aln#L331) | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-result`](../lib/exp/jsonrpc.aln#L439) / [`try-encode-result`](../lib/exp/jsonrpc.aln#L347) | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-error`](../lib/exp/jsonrpc.aln#L445) / [`try-encode-error`](../lib/exp/jsonrpc.aln#L358) | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-error-data`](../lib/exp/jsonrpc.aln#L451) / [`try-encode-error-data`](../lib/exp/jsonrpc.aln#L371) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
-| [`encode-batch`](../lib/exp/jsonrpc.aln#L457) / [`try-encode-batch`](../lib/exp/jsonrpc.aln#L411) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
+| [`err-parse`](../lib/exp/jsonrpc.aln#L84) | `(err-parse)` | `pure` | Returns JSON-RPC 2.0 Parse error code `-32700`. |
+| [`err-invalid-request`](../lib/exp/jsonrpc.aln#L87) | `(err-invalid-request)` | `pure` | Returns JSON-RPC 2.0 Invalid Request error code `-32600`. |
+| [`err-method-not-found`](../lib/exp/jsonrpc.aln#L90) | `(err-method-not-found)` | `pure` | Returns JSON-RPC 2.0 Method not found error code `-32601`. |
+| [`err-invalid-params`](../lib/exp/jsonrpc.aln#L93) | `(err-invalid-params)` | `pure` | Returns JSON-RPC 2.0 Invalid params error code `-32602`. |
+| [`err-internal`](../lib/exp/jsonrpc.aln#L96) | `(err-internal)` | `pure` | Returns JSON-RPC 2.0 Internal error code `-32603`. |
+| [`valid-id-p`](../lib/exp/jsonrpc.aln#L182) | `(valid-id-p v)` | `pure` | Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols). |
+| [`valid-error-code-p`](../lib/exp/jsonrpc.aln#L190) | `(valid-error-code-p v)` | `pure` | Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers). |
+| [`valid-params-p`](../lib/exp/jsonrpc.aln#L195) | `(valid-params-p v)` | `pure` | Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols. |
+| [`parse-single-frame`](../lib/exp/jsonrpc.aln#L306) | `(parse-single-frame line)` | `pure` | Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`). |
+| [`parse-frame`](../lib/exp/jsonrpc.aln#L314) | `(parse-frame line)` | `pure` | Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`). |
+| [`dispatch-frame`](../lib/exp/jsonrpc.aln#L514) | `(dispatch-frame line handler)` | `!e` *(pure for a pure handler)* | Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through an effect-polymorphic handler. Returns an encoded response or `nil` if no reply is required. |
+| [`encode-request`](../lib/exp/jsonrpc.aln#L453) / [`try-encode-request`](../lib/exp/jsonrpc.aln#L337) | `(encode-request id method params)` | `pure` | Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-notification`](../lib/exp/jsonrpc.aln#L459) / [`try-encode-notification`](../lib/exp/jsonrpc.aln#L357) | `(encode-notification method params)` | `pure` | Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-result`](../lib/exp/jsonrpc.aln#L465) / [`try-encode-result`](../lib/exp/jsonrpc.aln#L373) | `(encode-result id result)` | `pure` | Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-error`](../lib/exp/jsonrpc.aln#L471) / [`try-encode-error`](../lib/exp/jsonrpc.aln#L384) | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-error-data`](../lib/exp/jsonrpc.aln#L477) / [`try-encode-error-data`](../lib/exp/jsonrpc.aln#L397) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
+| [`encode-batch`](../lib/exp/jsonrpc.aln#L483) / [`try-encode-batch`](../lib/exp/jsonrpc.aln#L437) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
 
 ### Scripting Extensions (`exp.str`, `exp.sjson`, `exp.cli`, `exp.sh`, `exp.bench`, `exp.testkit`)
 

@@ -11,10 +11,13 @@
   ;; Ordered list of raw or encoded JSONL line strings.
   (type LineList (list str))
 
-  ;; Ordered list of decoded JSON values from a JSONL stream.
+  ;; Ordered list of decoded JSON values from a JSONL stream. Elements stay gradual because a JSON value is
+  ;; recursive and Alien rejects the cyclic alias a precise element type would need.
   (type ValueList (list any))
 
-  ;; Tagged JSONL parse result: `(t . values)` on success, `(nil . err-msg)` on failure.
+  ;; Tagged JSONL parse result: `(t . values)` on success, `(nil . err-msg)` on failure. The payload stays
+  ;; gradual rather than the closed union `(or str ValueList)`: callers read it with a bare `(cdr result)`,
+  ;; and a union there would force every one of them to narrow before touching the record list.
   (type ParseResult (pair bool any))
 
   ;; Detects blank physical lines without trimming the slices passed to the JSON parser.
@@ -52,7 +55,8 @@
     (parse-lines-loop text 0 (len text) 1 t nil))
 
   ;; Serializes a single value to JSON string terminated by newline character.
-  (def encode-line (val) -> str
+  ;; The value stays gradual: exp.json/stringify accepts any Alien value, not only decoded JSON.
+  (def encode-line ((val any)) -> str
     (cat (json/stringify val) "\n"))
 
   ;; Collects JSON records without copying each one to append its LF; the last empty field adds a final LF.
