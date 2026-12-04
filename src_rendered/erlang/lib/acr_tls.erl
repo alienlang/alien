@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 285 fns, 6 structs | 46 effectful]
+% [Alien pure view (erlang) | 292 fns, 6 structs | 46 effectful]
 % effects: spawn=2
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_ca/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_write/2, acr_tls_read/2, acr_tls_close/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -17,10 +17,10 @@
 -record(x509publickey, {kind, key, exponent}).
 
 %% Parsed extension state accumulated while walking an Extensions sequence.
--record(x509extensions, {san_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign}).
+-record(x509extensions, {san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth}).
 
 %% Parsed certificate fields required by path and endpoint validation.
--record(x509certificate, {der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, public_key}).
+-record(x509certificate, {der, tbs, sig_alg, signature, issuer, subject, not_before, not_after, common_name, san_dns_names, san_ip_names, san_present, is_ca, path_len, key_usage_present, key_cert_sign, digital_signature, eku_server_auth, public_key}).
 
 %% Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
 -type field() :: list(integer()).
@@ -324,10 +324,42 @@ hostname_ip_literal(S) ->
         (not al_null(parse_ipv4_bytes(S))) orelse
         (not al_null(parse_ipv6_bytes(S)))).
 
-%% Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+%% Match one RFC 6125 DNS identity (exact or single left-most wildcard), rejecting IP literals and NULs.
 % local
-% -spec hostname_pattern_match(string(), string()) -> boolean().
-hostname_pattern_match(Host, Pattern) ->
+% -spec hostname_dns_pattern_match(string(), string()) -> boolean().
+hostname_dns_pattern_match(Host, Pattern) ->
+    case ((al_len(Host) =:= 0) orelse
+        (al_len(Pattern) =:= 0) orelse
+        (bytes_find_byte(Host, 0, 0) >= 0) orelse
+        (bytes_find_byte(Pattern, 0, 0) >= 0) orelse
+        al_truthy(hostname_ip_literal(Host)) orelse
+        al_truthy(hostname_ip_literal(Pattern))) of
+        true -> nil;
+        false -> case (not ((al_len(Pattern) > 2) andalso (al_at(Pattern, 0) =:= 42) andalso (al_at(Pattern, 1) =:= 46))) of
+            true -> dns_equal(Host, Pattern);
+            false -> Suffix = al_sub(Pattern, 1, al_len(Pattern)),
+            Dot2 = bytes_find_byte(Suffix, 1, 46),
+            Split = bytes_find_byte(Host, 0, 46),
+            case (Dot2 >= 0) of
+                true ->
+                    case (Split > 0) of
+                        true ->
+                            case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
+                                true ->
+                                    dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Match one IPv4 or IPv6 literal against a presented iPAddress SAN string.
+% local
+% -spec hostname_ip_pattern_match(string(), string()) -> boolean().
+hostname_ip_pattern_match(Host, Pattern) ->
     case ((al_len(Host) =:= 0) orelse
         (al_len(Pattern) =:= 0) orelse
         (bytes_find_byte(Host, 0, 0) >= 0) orelse
@@ -345,50 +377,67 @@ hostname_pattern_match(Host, Pattern) ->
                 ((not (Hb_1 =:= nil orelse Hb_1 =:= [])) andalso
                     (not (Pb_1 =:= nil orelse Pb_1 =:= [])) andalso
                     (Hb_1 =:= Pb_1));
-                false -> case (not ((al_len(Pattern) > 2) andalso (al_at(Pattern, 0) =:= 42) andalso (al_at(Pattern, 1) =:= 46))) of
-                    true -> dns_equal(Host, Pattern);
-                    false -> case al_truthy(hostname_ip_literal(Host)) of
-                        true -> nil;
-                        false -> Suffix = al_sub(Pattern, 1, al_len(Pattern)),
-                        Dot2 = bytes_find_byte(Suffix, 1, 46),
-                        Split = bytes_find_byte(Host, 0, 46),
-                        case (Dot2 >= 0) of
-                            true ->
-                                case (Split > 0) of
-                                    true ->
-                                        case (al_wrap((al_len(Host) - Split)) =:= al_len(Suffix)) of
-                                            true ->
-                                                dns_equal(al_sub(Host, Split, al_len(Host)), Suffix);
-                                            false -> nil
-                                        end;
-                                    false -> nil
-                                end;
-                            false -> nil
-                        end
-                    end
-                end
+                false -> nil
             end
+        end
+    end.
+
+%% Match one RFC 6125 DNS or IP identity, allowing wildcards only on non-IP DNS names.
+% local
+% -spec hostname_pattern_match(string(), string()) -> boolean().
+hostname_pattern_match(Host, Pattern) ->
+    case al_truthy(hostname_ip_literal(Host)) of
+        true -> hostname_ip_pattern_match(Host, Pattern);
+        false -> hostname_dns_pattern_match(Host, Pattern)
+    end.
+
+%% Match an endpoint against typed SAN dNSName and iPAddress lists per RFC 6125 section 6.4.4.
+% local
+% -spec x509_endpoint_match(string(), list(string()), list(string()), string(), boolean()) -> boolean().
+x509_endpoint_match(Host, SanDns, SanIps, CommonName, SanPresent) ->
+    case al_truthy(hostname_ip_literal(Host)) of
+        true -> hostname_ip_any_match(Host, SanIps);
+        false -> case al_truthy(SanPresent) of
+            true -> hostname_dns_any_match(Host, SanDns);
+            false -> hostname_dns_pattern_match(Host, CommonName)
         end
     end.
 
 %% Match a host against SAN identities, falling back to CN only when SAN is absent.
 % -spec acr_tls_hostname_match(string(), list(string()), string(), boolean()) -> boolean().
 acr_tls_hostname_match(Host, SanNames, CommonName, SanPresent) ->
-    case al_truthy(SanPresent) of
-        true -> hostname_any_match(Host, SanNames);
-        false -> hostname_pattern_match(Host, CommonName)
+    case al_truthy(hostname_ip_literal(Host)) of
+        true -> case al_truthy(SanPresent) of true -> hostname_ip_any_match(Host, SanNames); false -> nil end;
+        false -> case al_truthy(SanPresent) of
+            true -> hostname_dns_any_match(Host, SanNames);
+            false -> hostname_dns_pattern_match(Host, CommonName)
+        end
     end.
 
-%% Match a host against any presented SAN identity.
+%% Match a DNS host against any presented dNSName SAN identity.
 % local
-% -spec hostname_any_match(string(), list(string())) -> boolean().
-hostname_any_match(Host, Names) ->
+% -spec hostname_dns_any_match(string(), list(string())) -> boolean().
+hostname_dns_any_match(Host, Names) ->
     case (not (Names =:= nil orelse Names =:= [])) of
         true ->
-            case hostname_pattern_match(Host, al_car(Names)) of
+            case hostname_dns_pattern_match(Host, al_car(Names)) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
-                    hostname_any_match(Host, al_cdr(Names))
+                    hostname_dns_any_match(Host, al_cdr(Names))
+            end;
+        false -> nil
+    end.
+
+%% Match an IP literal against any presented iPAddress SAN identity.
+% local
+% -spec hostname_ip_any_match(string(), list(string())) -> boolean().
+hostname_ip_any_match(Host, Names) ->
+    case (not (Names =:= nil orelse Names =:= [])) of
+        true ->
+            case hostname_ip_pattern_match(Host, al_car(Names)) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    hostname_ip_any_match(Host, al_cdr(Names))
             end;
         false -> nil
     end.
@@ -3403,10 +3452,12 @@ x509publickey_with_key(Rec, Val) -> Rec#x509publickey{key = Val}.
 x509publickey_exponent(#x509publickey{exponent = Val}) -> Val.
 x509publickey_with_exponent(Rec, Val) -> Rec#x509publickey{exponent = Val}.
 
-make_x509extensions(SanNames, SanPresent, IsCa, PathLen, KeyUsagePresent, KeyCertSign) -> #x509extensions{san_names = SanNames, san_present = SanPresent, is_ca = IsCa, path_len = PathLen, key_usage_present = KeyUsagePresent, key_cert_sign = KeyCertSign}.
+make_x509extensions(SanDnsNames, SanIpNames, SanPresent, IsCa, PathLen, KeyUsagePresent, KeyCertSign, DigitalSignature, EkuServerAuth) -> #x509extensions{san_dns_names = SanDnsNames, san_ip_names = SanIpNames, san_present = SanPresent, is_ca = IsCa, path_len = PathLen, key_usage_present = KeyUsagePresent, key_cert_sign = KeyCertSign, digital_signature = DigitalSignature, eku_server_auth = EkuServerAuth}.
 x509extensions_p(X) -> is_record(X, x509extensions).
-x509extensions_san_names(#x509extensions{san_names = Val}) -> Val.
-x509extensions_with_san_names(Rec, Val) -> Rec#x509extensions{san_names = Val}.
+x509extensions_san_dns_names(#x509extensions{san_dns_names = Val}) -> Val.
+x509extensions_with_san_dns_names(Rec, Val) -> Rec#x509extensions{san_dns_names = Val}.
+x509extensions_san_ip_names(#x509extensions{san_ip_names = Val}) -> Val.
+x509extensions_with_san_ip_names(Rec, Val) -> Rec#x509extensions{san_ip_names = Val}.
 x509extensions_san_present(#x509extensions{san_present = Val}) -> Val.
 x509extensions_with_san_present(Rec, Val) -> Rec#x509extensions{san_present = Val}.
 x509extensions_is_ca(#x509extensions{is_ca = Val}) -> Val.
@@ -3417,8 +3468,12 @@ x509extensions_key_usage_present(#x509extensions{key_usage_present = Val}) -> Va
 x509extensions_with_key_usage_present(Rec, Val) -> Rec#x509extensions{key_usage_present = Val}.
 x509extensions_key_cert_sign(#x509extensions{key_cert_sign = Val}) -> Val.
 x509extensions_with_key_cert_sign(Rec, Val) -> Rec#x509extensions{key_cert_sign = Val}.
+x509extensions_digital_signature(#x509extensions{digital_signature = Val}) -> Val.
+x509extensions_with_digital_signature(Rec, Val) -> Rec#x509extensions{digital_signature = Val}.
+x509extensions_eku_server_auth(#x509extensions{eku_server_auth = Val}) -> Val.
+x509extensions_with_eku_server_auth(Rec, Val) -> Rec#x509extensions{eku_server_auth = Val}.
 
-make_x509certificate(Der, Tbs, SigAlg, Signature, Issuer, Subject, NotBefore, NotAfter, CommonName, SanNames, SanPresent, IsCa, PathLen, KeyUsagePresent, KeyCertSign, PublicKey) -> #x509certificate{der = Der, tbs = Tbs, sig_alg = SigAlg, signature = Signature, issuer = Issuer, subject = Subject, not_before = NotBefore, not_after = NotAfter, common_name = CommonName, san_names = SanNames, san_present = SanPresent, is_ca = IsCa, path_len = PathLen, key_usage_present = KeyUsagePresent, key_cert_sign = KeyCertSign, public_key = PublicKey}.
+make_x509certificate(Der, Tbs, SigAlg, Signature, Issuer, Subject, NotBefore, NotAfter, CommonName, SanDnsNames, SanIpNames, SanPresent, IsCa, PathLen, KeyUsagePresent, KeyCertSign, DigitalSignature, EkuServerAuth, PublicKey) -> #x509certificate{der = Der, tbs = Tbs, sig_alg = SigAlg, signature = Signature, issuer = Issuer, subject = Subject, not_before = NotBefore, not_after = NotAfter, common_name = CommonName, san_dns_names = SanDnsNames, san_ip_names = SanIpNames, san_present = SanPresent, is_ca = IsCa, path_len = PathLen, key_usage_present = KeyUsagePresent, key_cert_sign = KeyCertSign, digital_signature = DigitalSignature, eku_server_auth = EkuServerAuth, public_key = PublicKey}.
 x509certificate_p(X) -> is_record(X, x509certificate).
 x509certificate_der(#x509certificate{der = Val}) -> Val.
 x509certificate_with_der(Rec, Val) -> Rec#x509certificate{der = Val}.
@@ -3438,8 +3493,10 @@ x509certificate_not_after(#x509certificate{not_after = Val}) -> Val.
 x509certificate_with_not_after(Rec, Val) -> Rec#x509certificate{not_after = Val}.
 x509certificate_common_name(#x509certificate{common_name = Val}) -> Val.
 x509certificate_with_common_name(Rec, Val) -> Rec#x509certificate{common_name = Val}.
-x509certificate_san_names(#x509certificate{san_names = Val}) -> Val.
-x509certificate_with_san_names(Rec, Val) -> Rec#x509certificate{san_names = Val}.
+x509certificate_san_dns_names(#x509certificate{san_dns_names = Val}) -> Val.
+x509certificate_with_san_dns_names(Rec, Val) -> Rec#x509certificate{san_dns_names = Val}.
+x509certificate_san_ip_names(#x509certificate{san_ip_names = Val}) -> Val.
+x509certificate_with_san_ip_names(Rec, Val) -> Rec#x509certificate{san_ip_names = Val}.
 x509certificate_san_present(#x509certificate{san_present = Val}) -> Val.
 x509certificate_with_san_present(Rec, Val) -> Rec#x509certificate{san_present = Val}.
 x509certificate_is_ca(#x509certificate{is_ca = Val}) -> Val.
@@ -3450,6 +3507,10 @@ x509certificate_key_usage_present(#x509certificate{key_usage_present = Val}) -> 
 x509certificate_with_key_usage_present(Rec, Val) -> Rec#x509certificate{key_usage_present = Val}.
 x509certificate_key_cert_sign(#x509certificate{key_cert_sign = Val}) -> Val.
 x509certificate_with_key_cert_sign(Rec, Val) -> Rec#x509certificate{key_cert_sign = Val}.
+x509certificate_digital_signature(#x509certificate{digital_signature = Val}) -> Val.
+x509certificate_with_digital_signature(Rec, Val) -> Rec#x509certificate{digital_signature = Val}.
+x509certificate_eku_server_auth(#x509certificate{eku_server_auth = Val}) -> Val.
+x509certificate_with_eku_server_auth(Rec, Val) -> Rec#x509certificate{eku_server_auth = Val}.
 x509certificate_public_key(#x509certificate{public_key = Val}) -> Val.
 x509certificate_with_public_key(Rec, Val) -> Rec#x509certificate{public_key = Val}.
 
@@ -3525,6 +3586,7 @@ x509_parse_spki(Buf, Spki) ->
         (Bits =:= nil orelse Bits =:= []) orelse
         (not (al_nth(0, Alg) =:= 48)) orelse
         (not (al_nth(0, Bits) =:= 3)) orelse
+        (al_nth(2, Bits) =< al_nth(1, Bits)) orelse
         (not (al_at(Buf, al_nth(1, Bits)) =:= 0)) orelse
         (not (al_nth(3, Bits) =:= al_nth(2, Spki)))) of
         true -> nil;
@@ -3590,13 +3652,12 @@ x509_parse_rsa_key(Wire) ->
                     NLen = al_wrap((al_nth(2, Nt) - NStart_1)),
                     case ((E =:= nil orelse E =:= []) orelse
                         (not (al_nth(0, Nt) =:= 2)) orelse
-                        (al_nth(1, Nt) =:= al_nth(2, Nt)) orelse
-                        (not (al_at(Wire, al_nth(1, Nt)) =:= 0)) orelse
-                        (not ((al_at(Wire, NStart_1) band 128) =:= 128)) orelse
-                        (al_wrap((al_nth(2, Nt) - al_nth(1, Nt))) =:= 1) orelse
-                        ((al_at(Wire, al_wrap((al_nth(1, Nt) + 1))) band 128) =:= 0) orelse
                         (NLen < 256) orelse
                         (NLen > 512) orelse
+                        (al_wrap((al_nth(2, Nt) - al_nth(1, Nt))) =< 1) orelse
+                        (not (al_at(Wire, al_nth(1, Nt)) =:= 0)) orelse
+                        (not ((al_at(Wire, NStart_1) band 128) =:= 128)) orelse
+                        ((al_at(Wire, al_wrap((al_nth(1, Nt) + 1))) band 128) =:= 0) orelse
                         (E =< 1) orelse
                         ((E band 1) =:= 0)) of
                         true -> nil;
@@ -3768,18 +3829,18 @@ x509_name_cn(Buf, Name, Off) ->
             end
     end.
 
-%% Default extension state: SANs, SAN-presence, CA, pathLen, KU-presence and keyCertSign.
+%% Default extension state: DNS/IP SANs, SAN-presence, CA, pathLen, KU, keyCertSign, digitalSignature, EKU.
 % local
 % -spec x509_extension_defaults() -> x509extensions().
 x509_extension_defaults() ->
-    make_x509extensions(nil, nil, nil, -1, nil, nil).
+    make_x509extensions(nil, nil, nil, nil, -1, nil, nil, nil, true).
 
-%% Decode dNSName and IPv4/IPv6 iPAddress GeneralNames, returning (cons t names) or nil on malformed SAN DER.
+%% Decode dNSName and IPv4/IPv6 iPAddress GeneralNames into typed lists, or nil on malformed SAN DER.
 % local
-% -spec x509_san_loop(string(), integer(), integer(), list(string())) -> {boolean(), list(string())} | nil.
-x509_san_loop(Buf, Off, End, Acc) ->
+% -spec x509_san_loop(string(), integer(), integer(), list(string()), list(string())) -> {list(string()), list(string())} | nil.
+x509_san_loop(Buf, Off, End, DnsAcc, IpAcc) ->
     case (Off =:= End) of
-        true -> al_cons(true, lists:reverse(Acc));
+        true -> al_cons(lists:reverse(DnsAcc), lists:reverse(IpAcc));
         false ->
             Name = der_read_tlv(Buf, Off, End),
             case (Name =:= nil orelse Name =:= []) of
@@ -3789,7 +3850,8 @@ x509_san_loop(Buf, Off, End, Acc) ->
                         Buf,
                         al_nth(3, Name),
                         End,
-                        al_cons(al_sub(Buf, al_nth(1, Name), al_nth(2, Name)), Acc)
+                        al_cons(al_sub(Buf, al_nth(1, Name), al_nth(2, Name)), DnsAcc),
+                        IpAcc
                     );
                     false -> case (al_nth(0, Name) =:= 135) of
                         true -> N = al_wrap((al_nth(2, Name) - al_nth(1, Name))),
@@ -3798,21 +3860,65 @@ x509_san_loop(Buf, Off, End, Acc) ->
                                 Buf,
                                 al_nth(3, Name),
                                 End,
-                                al_cons((al_str(al_at(Buf, al_nth(1, Name))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 1)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 2)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 3))))), Acc)
+                                DnsAcc,
+                                al_cons((al_str(al_at(Buf, al_nth(1, Name))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 1)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 2)))) ++ "." ++ al_str(al_at(Buf, al_wrap((al_nth(1, Name) + 3))))), IpAcc)
                             );
                             false -> case (N =:= 16) of
                                 true -> x509_san_loop(
                                     Buf,
                                     al_nth(3, Name),
                                     End,
-                                    al_cons(format_ipv6_hex(al_sub(Buf, al_nth(1, Name), al_nth(2, Name)), 0, nil), Acc)
+                                    DnsAcc,
+                                    al_cons(format_ipv6_hex(al_sub(Buf, al_nth(1, Name), al_nth(2, Name)), 0, nil), IpAcc)
                                 );
                                 false -> nil
                             end
                         end;
-                        false -> x509_san_loop(Buf, al_nth(3, Name), End, Acc)
+                        false -> x509_san_loop(Buf, al_nth(3, Name), End, DnsAcc, IpAcc)
                     end
                 end
+            end
+    end.
+
+%% Validate X.690 DER OID value octets: non-empty, terminated, no leading 0x80 subidentifier padding.
+% local
+% -spec der_oid_valid_loop(string(), integer(), integer(), boolean()) -> boolean().
+der_oid_valid_loop(Buf, Off, End, AtStart) ->
+    case (Off >= End) of
+        true -> AtStart;
+        false ->
+            B = al_at(Buf, Off),
+            case (al_truthy(AtStart) andalso (B =:= 128)) of
+                true -> nil;
+                false -> case (B >= 128) of
+                    true -> der_oid_valid_loop(Buf, al_wrap((Off + 1)), End, nil);
+                    false -> der_oid_valid_loop(Buf, al_wrap((Off + 1)), End, true)
+                end
+            end
+    end.
+
+%% Validate all EKU OID TLVs in a SEQUENCE and return (cons t has-server-auth), or nil on malformed DER.
+% local
+% -spec x509_eku_walk(string(), integer(), integer(), boolean()) -> {boolean(), boolean()} | nil.
+x509_eku_walk(Buf, Off, End, Found) ->
+    case (Off >= End) of
+        true -> al_cons(true, Found);
+        false ->
+            Tlv = der_read_tlv(Buf, Off, End),
+            case ((Tlv =:= nil orelse Tlv =:= []) orelse
+                (not (al_nth(0, Tlv) =:= 6)) orelse
+                (al_nth(1, Tlv) >= al_nth(2, Tlv)) orelse
+                (not al_truthy(der_oid_valid_loop(Buf, al_nth(1, Tlv), al_nth(2, Tlv), true)))) of
+                true -> nil;
+                false ->
+                    Ov = al_sub(Buf, al_nth(1, Tlv), al_nth(2, Tlv)),
+                    Hit = case Found of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            ((Ov =:= (bytes_byte(43) ++ bytes_byte(6) ++ bytes_byte(1) ++ bytes_byte(5) ++ bytes_byte(5) ++ bytes_byte(7) ++ bytes_byte(3) ++ bytes_byte(1))) orelse
+                                (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(37) ++ bytes_byte(0))))
+                    end,
+                    x509_eku_walk(Buf, al_nth(3, Tlv), End, Hit)
             end
     end.
 
@@ -3846,41 +3952,86 @@ x509_apply_extension(Buf, Ext, State) ->
                     (not (al_nth(3, Seq) =:= InnerEnd))) of
                     true -> nil;
                     false ->
-                        Parsed = x509_san_loop(Buf, al_nth(1, Seq), al_nth(2, Seq), nil),
+                        Parsed = x509_san_loop(Buf, al_nth(1, Seq), al_nth(2, Seq), nil, nil),
                         case (Parsed =:= nil orelse Parsed =:= []) of
                             true -> nil;
                             false ->
                                 make_x509extensions(
+                                    al_car(Parsed),
                                     al_cdr(Parsed),
                                     true,
                                     x509extensions_is_ca(State),
                                     x509extensions_path_len(State),
                                     x509extensions_key_usage_present(State),
-                                    x509extensions_key_cert_sign(State)
+                                    x509extensions_key_cert_sign(State),
+                                    x509extensions_digital_signature(State),
+                                    x509extensions_eku_server_auth(State)
                                 )
                         end
                 end;
                 false -> case (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(19))) of
                     true -> x509_parse_basic_constraints(Buf, InnerStart, InnerEnd, State);
-                    false -> case (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(15))) of
-                        true -> Bits = der_read_tlv(Buf, InnerStart, InnerEnd),
-                        case ((Bits =:= nil orelse Bits =:= []) orelse
-                            (not (al_nth(0, Bits) =:= 3)) orelse
-                            (al_wrap((al_nth(2, Bits) - al_nth(1, Bits))) < 2)) of
-                            true -> nil;
-                            false ->
-                                make_x509extensions(
-                                    x509extensions_san_names(State),
-                                    x509extensions_san_present(State),
-                                    x509extensions_is_ca(State),
-                                    x509extensions_path_len(State),
-                                    true,
-                                    (not ((al_at(Buf, al_wrap((al_nth(1, Bits) + 1))) band 4) =:= 0))
-                                )
-                        end;
-                        false -> case al_truthy(Critical) of
-                            true -> nil;
-                            false -> State
+                    false -> case (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(30))) of
+                        true -> nil;
+                        false -> case (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(15))) of
+                            true -> Bits = der_read_tlv(Buf, InnerStart, InnerEnd),
+                            case ((Bits =:= nil orelse Bits =:= []) orelse
+                                (not (al_nth(0, Bits) =:= 3)) orelse
+                                (not (al_nth(3, Bits) =:= InnerEnd)) orelse
+                                (al_wrap((al_nth(2, Bits) - al_nth(1, Bits))) < 2)) of
+                                true -> nil;
+                                false ->
+                                    Unused = al_at(Buf, al_nth(1, Bits)),
+                                    Last = al_at(Buf, al_wrap((al_nth(2, Bits) - 1))),
+                                    B0 = al_at(Buf, al_wrap((al_nth(1, Bits) + 1))),
+                                    case ((Unused > 7) orelse
+                                        (not ((Last band al_wrap((al_wrap((1 bsl (Unused band 63))) - 1))) =:= 0)) orelse
+                                        ((Last band al_wrap((1 bsl (Unused band 63)))) =:= 0)) of
+                                        true -> nil;
+                                        false ->
+                                            make_x509extensions(
+                                                x509extensions_san_dns_names(State),
+                                                x509extensions_san_ip_names(State),
+                                                x509extensions_san_present(State),
+                                                x509extensions_is_ca(State),
+                                                x509extensions_path_len(State),
+                                                true,
+                                                (not ((B0 band 4) =:= 0)),
+                                                (not ((B0 band 128) =:= 0)),
+                                                x509extensions_eku_server_auth(State)
+                                            )
+                                    end
+                            end;
+                            false -> case (Ov =:= (bytes_byte(85) ++ bytes_byte(29) ++ bytes_byte(37))) of
+                                true -> Seq_1 = der_read_tlv(Buf, InnerStart, InnerEnd),
+                                case ((Seq_1 =:= nil orelse Seq_1 =:= []) orelse
+                                    (not (al_nth(0, Seq_1) =:= 48)) orelse
+                                    (not (al_nth(3, Seq_1) =:= InnerEnd)) orelse
+                                    (al_nth(1, Seq_1) >= al_nth(2, Seq_1))) of
+                                    true -> nil;
+                                    false ->
+                                        Ek = x509_eku_walk(Buf, al_nth(1, Seq_1), al_nth(2, Seq_1), nil),
+                                        case (Ek =:= nil orelse Ek =:= []) of
+                                            true -> nil;
+                                            false ->
+                                                make_x509extensions(
+                                                    x509extensions_san_dns_names(State),
+                                                    x509extensions_san_ip_names(State),
+                                                    x509extensions_san_present(State),
+                                                    x509extensions_is_ca(State),
+                                                    x509extensions_path_len(State),
+                                                    x509extensions_key_usage_present(State),
+                                                    x509extensions_key_cert_sign(State),
+                                                    x509extensions_digital_signature(State),
+                                                    al_cdr(Ek)
+                                                )
+                                        end
+                                end;
+                                false -> case al_truthy(Critical) of
+                                    true -> nil;
+                                    false -> State
+                                end
+                            end
                         end
                     end
                 end
@@ -3922,7 +4073,8 @@ x509_parse_basic_constraints(Buf, Start, End, State) ->
                 true -> nil;
                 false ->
                     make_x509extensions(
-                        x509extensions_san_names(State),
+                        x509extensions_san_dns_names(State),
+                        x509extensions_san_ip_names(State),
                         x509extensions_san_present(State),
                         Ca,
                         case (Pt =:= nil orelse Pt =:= []) of
@@ -3930,7 +4082,9 @@ x509_parse_basic_constraints(Buf, Start, End, State) ->
                             false -> al_int(Pv)
                         end,
                         x509extensions_key_usage_present(State),
-                        x509extensions_key_cert_sign(State)
+                        x509extensions_key_cert_sign(State),
+                        x509extensions_digital_signature(State),
+                        x509extensions_eku_server_auth(State)
                     )
             end
     end.
@@ -4012,6 +4166,7 @@ x509_parse_certificate(Der) ->
                 (not (al_nth(0, Tbs) =:= 48)) orelse
                 (not (al_nth(0, OuterAlg) =:= 48)) orelse
                 (not (al_nth(0, Sigbits) =:= 3)) orelse
+                (al_nth(2, Sigbits) =< al_nth(1, Sigbits)) orelse
                 (not (al_nth(3, Sigbits) =:= al_nth(2, Cert))) orelse
                 (not (al_at(Der, al_nth(1, Sigbits)) =:= 0))) of
                 true -> nil;
@@ -4092,12 +4247,15 @@ x509_parse_certificate(Der) ->
                                         NbSec,
                                         NaSec,
                                         x509_name_cn(Der, Subject, al_nth(1, Subject)),
-                                        x509extensions_san_names(Ext),
+                                        x509extensions_san_dns_names(Ext),
+                                        x509extensions_san_ip_names(Ext),
                                         x509extensions_san_present(Ext),
                                         x509extensions_is_ca(Ext),
                                         x509extensions_path_len(Ext),
                                         x509extensions_key_usage_present(Ext),
                                         x509extensions_key_cert_sign(Ext),
+                                        x509extensions_digital_signature(Ext),
+                                        x509extensions_eku_server_auth(Ext),
                                         Key
                                     )
                             end
@@ -4297,7 +4455,8 @@ x509_try_roots(Cert, Roots, Now, CaBelow) ->
 x509_try_intermediates(Cert, Cands, AllInter, Roots, Now, CaBelow, Depth) ->
     case (Cands =:= nil orelse Cands =:= []) of
         true -> nil;
-        false -> case (al_truthy(x509_issuer_signs_cert(Cert, al_car(Cands), Now, CaBelow)) andalso
+        false -> case (al_truthy(x509certificate_eku_server_auth(al_car(Cands))) andalso
+            al_truthy(x509_issuer_signs_cert(Cert, al_car(Cands), Now, CaBelow)) andalso
             al_truthy(x509_validate_path_loop(
                 al_car(Cands),
                 AllInter,
@@ -4325,7 +4484,18 @@ x509_validate_path_loop(Cert, Intermediates, Roots, Now, CaBelow, Depth) ->
             end
     end.
 
-%% Validate endpoint identity, validity and its path to one PEM trust anchor.
+%% Require leaf digitalSignature when keyUsage is present and EKU serverAuth when EKU is present.
+% local
+% -spec x509_leaf_usage_ok(x509certificate()) -> boolean().
+x509_leaf_usage_ok(Cert) ->
+    case ((not al_truthy(x509certificate_key_usage_present(Cert))) orelse
+        al_truthy(x509certificate_digital_signature(Cert))) of
+        true ->
+            x509certificate_eku_server_auth(Cert);
+        false -> nil
+    end.
+
+%% Validate endpoint identity, validity, usage constraints and its path to one PEM trust anchor.
 % local
 % -spec x509_validate_chain(list(x509certificate()), list(x509certificate()), string(), integer()) -> boolean().
 x509_validate_chain(Chain, Roots, Hostname, Now) ->
@@ -4341,14 +4511,19 @@ x509_validate_chain(Chain, Roots, Hostname, Now) ->
                                     true ->
                                         case (Now =< x509certificate_not_after(Leaf)) of
                                             true ->
-                                                case al_truthy(acr_tls_hostname_match(
-                                                    Hostname,
-                                                    x509certificate_san_names(Leaf),
-                                                    x509certificate_common_name(Leaf),
-                                                    x509certificate_san_present(Leaf)
-                                                )) of
+                                                case al_truthy(x509_leaf_usage_ok(Leaf)) of
                                                     true ->
-                                                        x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0);
+                                                        case al_truthy(x509_endpoint_match(
+                                                            Hostname,
+                                                            x509certificate_san_dns_names(Leaf),
+                                                            x509certificate_san_ip_names(Leaf),
+                                                            x509certificate_common_name(Leaf),
+                                                            x509certificate_san_present(Leaf)
+                                                        )) of
+                                                            true ->
+                                                                x509_validate_path_loop(Leaf, al_cdr(Chain), Roots, Now, 0, 0);
+                                                            false -> nil
+                                                        end;
                                                     false -> nil
                                                 end;
                                             false -> nil
