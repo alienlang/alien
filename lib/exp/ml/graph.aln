@@ -194,14 +194,14 @@
             (t
              (cons 'err "ml-capture: unsupported tensor node")))))))
 
-  ;; Captures a pure function over symbolic input specs into an MlGraph.
-  (def ml-capture ((name str) (version i64) (fn any) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any)
+  ;; Captures a function over symbolic input specs into an MlGraph, propagating its effects.
+  (def (ml-capture !e) ((name str) (version i64) (f (fn (any) any !e)) (input-specs (list any)) (fast-math-p bool)) -> (pair sym any) !e
     (let* ((init-res (init-inputs-loop input-specs 0 '() '() (map)))
            (sym-tensors (car init-res))
            (nodes-rev0 (car (cdr init-res)))
            (id->idx0 (car (cdr (cdr init-res))))
            (next-idx0 (car (cdr (cdr (cdr init-res)))))
-           (raw-out (fn sym-tensors))
+           (raw-out (f sym-tensors))
            (out-tensors (ag/tree-leaves raw-out))
            (cap-res (capture-visit-list out-tensors nodes-rev0 id->idx0 next-idx0 '())))
       (if (eq (car cap-res) 'err)

@@ -1,0 +1,149 @@
+;;; lib/exp/ml/lora.aln -- Pure Low-Rank Adaptation (LoRA) adapters, application, and merging
+;;;
+;;; 100% pure (--caps none). Implements LoRA adapter initialization with exact
+;;; zero-perturbation (scaled Gaussian A, exact zero B), pure lazy effective
+;;; parameter construction so autograd differentiates only with respect to
+;;; adapters while base weights remain frozen, zero-overhead weight merging,
+;;; and parameter efficiency accounting.
+
+(module exp.ml.lora
+  (import exp.str :as s)
+  (import exp.ml.num :as num)
+  (import exp.ml.philox :as ph)
+  (import exp.ml.tensor :as ten)
+  (import exp.ml.ops :as ops)
+  (import exp.ml.nn :as nn)
+  (import exp.ml.autograd :as ag)
+  (export LoraConfig make-loraconfig loraconfig-p
+          loraconfig-rank loraconfig-alpha loraconfig-target-suffixes
+          lora-target-key-p
+          lora-init-adapters lora-apply-params lora-merge-into-base
+          lora-param-count lora-base-param-count)
+
+  ;; Configuration for LoRA low-rank adapters targeting matching parameter key suffixes.
+  (struct LoraConfig
+    (rank i64)
+    (alpha f64)
+    (target-suffixes (list str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Internal helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates LoraConfig rank and alpha hyperparameters.
+  (def- validate-lora-cfg ((cfg LoraConfig)) -> bool
+    (let* ((r (loraconfig-rank cfg))
+           (a (loraconfig-alpha cfg)))
+      (cond
+        ((fx<= r 0) (error "lora: rank must be positive"))
+        ((not (num/f64-finite-p a)) (error "lora: alpha must be finite"))
+        ((f64< a 0.0) (error "lora: alpha must be non-negative"))
+        (t t))))
+
+  ;; Converts an integer seed or Philox key pair into a normalized Philox key pair.
+  (def- seed-to-key ((seed any)) -> (pair i64 i64)
+    (if (pairp seed)
+      (ph/rng-key (car seed) (cdr seed))
+      (ph/rng-key-from-int seed)))
+
+  ;; Returns t iff string key ends with any suffix in suffixes.
+  (def- matches-any-suffix-p ((k str) (suffixes (list str))) -> bool
+    (cond
+      ((null suffixes) nil)
+      ((s/ends-with k (car suffixes)) t)
+      (t (matches-any-suffix-p k (cdr suffixes)))))
+
+  ;; Returns t iff parameter key k matches one of lora-cfg's target suffixes.
+  (def lora-target-key-p ((k str) (lora-cfg LoraConfig)) -> bool
+    (matches-any-suffix-p k (loraconfig-target-suffixes lora-cfg)))
+
+  ;; Initializes LoRA A/B adapter tensors for all matching 2D weights in sorted key order.
+  (def- init-adapters-loop ((ks (list str)) (base-params (map str ten/Tensor))
+                            (lora-cfg LoraConfig) (key (pair i64 i64))
+                            (idx i64) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (w (get base-params k)))
+        (if (and (lora-target-key-p k lora-cfg) (fx= (ten/tensor-rank w) 2))
+          (let* ((sh (ten/tensor-shape w))
+                 (d0 (car sh))
+                 (d1 (car (cdr sh)))
+                 (dt (ten/tensor-dtype w))
+                 (r (loraconfig-rank lora-cfg))
+                 (std (f64/ 1.0 (f64sqrt (f64 d0))))
+                 (a-f32 (nn/init-normal-tensor (ph/rng-split key idx) (list d0 r) std))
+                 (a (if (eq dt 'f32) a-f32 (ten/ml-eval-pure (ops/t-cast a-f32 dt))))
+                 (b (ten/ml-eval-pure (ten/tensor-zeros (list r d1) dt)))
+                 (acc1 (put acc (cat k ".lora_A") a))
+                 (acc2 (put acc1 (cat k ".lora_B") b)))
+            (init-adapters-loop (cdr ks) base-params lora-cfg key (fx+ idx 1) acc2))
+          (init-adapters-loop (cdr ks) base-params lora-cfg key idx acc)))))
+
+  ;; Builds effective or materialized merged parameters from base-params and adapters.
+  (def- apply-or-merge-loop ((ks (list str)) (base-params (map str ten/Tensor))
+                             (adapters (map str ten/Tensor)) (lora-cfg LoraConfig)
+                             (scale f64) (materialize-p bool)
+                             (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (w (get base-params k))
+             (ka (cat k ".lora_A"))
+             (kb (cat k ".lora_B")))
+        (if (and (lora-target-key-p k lora-cfg) (has adapters ka) (has adapters kb))
+          (let* ((a (get adapters ka))
+                 (b (get adapters kb))
+                 (dt (ten/tensor-dtype w))
+                 (scale-t (ten/tensor-full '() dt scale))
+                 (delta (ops/t-mul (ops/t-matmul a b) scale-t))
+                 (combined (ops/t-add w delta))
+                 (has-rt (or (ten/tensor-is-rt-p w)
+                             (ten/tensor-is-rt-p a)
+                             (ten/tensor-is-rt-p b)))
+                 (out-w (if (and materialize-p (not has-rt))
+                          (ten/ml-eval-pure combined)
+                          combined)))
+            (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale
+                                 materialize-p (put acc k out-w)))
+          (let ((out-w (if (and materialize-p (not (ten/tensor-is-rt-p w)) (not (ten/tensor-is-pure-p w)))
+                         (ten/ml-eval-pure w)
+                         w)))
+            (apply-or-merge-loop (cdr ks) base-params adapters lora-cfg scale
+                                 materialize-p (put acc k out-w)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Public LoRA API
+  ;; ---------------------------------------------------------------------------
+
+  ;; Creates trainable LoRA adapter map (<key>.lora_A Gaussian [d0, r], <key>.lora_B exact zeros [r, d1]).
+  (def lora-init-adapters ((base-params (map str ten/Tensor)) (lora-cfg LoraConfig) (seed any))
+    -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (key (seed-to-key seed))
+           (sorted-ks (s/sort-strings (map-keys base-params))))
+      (init-adapters-loop sorted-ks base-params lora-cfg key 0 (map))))
+
+  ;; Returns lazy effective parameter map where targeted weights equal W + (alpha / r) * (lora_A @ lora_B).
+  (def lora-apply-params ((base-params (map str ten/Tensor))
+                          (adapters (map str ten/Tensor))
+                          (lora-cfg LoraConfig)) -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg)))))
+      (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale nil (map))))
+
+  ;; Materializes merged weights W + (alpha / r) * (lora_A @ lora_B) for zero-overhead inference/export.
+  (def lora-merge-into-base ((base-params (map str ten/Tensor))
+                             (adapters (map str ten/Tensor))
+                             (lora-cfg LoraConfig)) -> (map str ten/Tensor)
+    (let* ((_ (validate-lora-cfg lora-cfg))
+           (scale (f64/ (loraconfig-alpha lora-cfg) (f64 (loraconfig-rank lora-cfg)))))
+      (apply-or-merge-loop (map-keys base-params) base-params adapters lora-cfg scale t (map))))
+
+  ;; Returns the total number of trainable scalar parameters across all LoRA adapter tensors.
+  (def lora-param-count ((adapters (map str ten/Tensor))) -> i64
+    (ag/tree-count-params adapters))
+
+  ;; Returns the total number of scalar parameters across all base model tensors.
+  (def lora-base-param-count ((base-params (map str ten/Tensor))) -> i64
+    (ag/tree-count-params base-params)))

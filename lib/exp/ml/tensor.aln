@@ -726,7 +726,7 @@
         (reduce-outer-loop op dt pv (fx+ o 1) outer alen inner dst2))))
 
   ;; Evaluates sum or reduce-max (full when axis is nil, or along an integer axis).
-  (def- eval-reduce ((op sym) (src Tensor) (axis any) (keepdim bool)) -> any
+  (def- eval-reduce ((op sym) (src Tensor) (axis (? i64)) (keepdim bool)) -> any
     (let* ((pv (ensure-pure-contiguous-vec src))
            (dt (tensor-dtype src)))
       (if (null axis)

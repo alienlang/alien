@@ -347,6 +347,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
     rt_dist_cleanup_all(st);
+    rt_pool_destroy(&st->pool);
     rt_kernels_cleanup(st);
     rt_cuda_shutdown(st);
     if (st->dir_fd >= 0) {
@@ -596,6 +597,10 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
         case DT_U8:
             elem[0] = val->val.b;
             break;
+        case DT_F16:
+        case DT_BF16:
+            memcpy(elem, &val->val.u16, 2);
+            break;
         case DT_F32:
             memcpy(elem, &val->val.f32, 4);
             break;
@@ -638,6 +643,23 @@ static bool rt_cuda_fill(RtState *st, RtDtype dt, int64_t numel, const AlienArg 
             *out_h = 0;
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "CUDA stream fill failed: %d", r);
+            return false;
+        }
+        return true;
+    }
+
+    if (es == 2 && (st->cu.cuMemsetD16Async || st->cu.cuMemsetD16_v2)) {
+        uint16_t u16 = 0;
+        memcpy(&u16, elem, 2);
+        CUresult r = st->cu.cuMemsetD16Async
+                         ? st->cu.cuMemsetD16Async(out->dev_ptr, (unsigned short)u16,
+                                                   (size_t)numel, st->cu.stream)
+                         : st->cu.cuMemsetD16_v2(out->dev_ptr, (unsigned short)u16, (size_t)numel);
+        if (r != CUDA_SUCCESS) {
+            rt_free_slot_idx(st, slot);
+            *out_h = 0;
+            strcpy(errcode, "ERR_CUDA");
+            snprintf(errbuf, errsz, "CUDA 16-bit fill failed: %d", r);
             return false;
         }
         return true;
@@ -785,9 +807,11 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                 return false;
             }
             if (!sa || !sb || !sa->is_cuda || !sb->is_cuda ||
-                sa->dtype != sb->dtype || (sa->dtype != DT_F32 && sa->dtype != DT_F64)) {
+                sa->dtype != sb->dtype ||
+                (sa->dtype != DT_F32 && sa->dtype != DT_F64 &&
+                 sa->dtype != DT_F16 && sa->dtype != DT_BF16)) {
                 strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "CUDA GEMM requires matching f32/f64 CUDA slots");
+                snprintf(errbuf, errsz, "CUDA GEMM requires matching f32/f64/f16/bf16 CUDA slots");
                 return false;
             }
             int64_t mk = 0, kn = 0, mn = 0;
@@ -836,9 +860,11 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
                 return false;
             }
             if (!sa || !sb || !sa->is_cuda || !sb->is_cuda ||
-                sa->dtype != sb->dtype || (sa->dtype != DT_F32 && sa->dtype != DT_F64)) {
+                sa->dtype != sb->dtype ||
+                (sa->dtype != DT_F32 && sa->dtype != DT_F64 &&
+                 sa->dtype != DT_F16 && sa->dtype != DT_BF16)) {
                 strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, errsz, "CUDA BMM requires matching f32/f64 CUDA slots");
+                snprintf(errbuf, errsz, "CUDA BMM requires matching f32/f64/f16/bf16 CUDA slots");
                 return false;
             }
             int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
@@ -1328,7 +1354,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     if (strcmp(verb, "INFO") == 0) {
         char payload[PATH_MAX * 2 + 1024];
         snprintf(payload, sizeof(payload),
-                 "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d "
+                 "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
                  "active_handles=%d active_blobs=%d epoch_depth=%d "
                  "active_bytes=%zu peak_bytes=%zu "
                  "pool_bytes=%zu cuda_allocs=%" PRIu64 " cuda_reuses=%" PRIu64 " "
@@ -1340,6 +1366,9 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  (st->is_cuda && st->device_name[0]) ? st->device_name : "cpu",
                  (st->is_cuda && st->sm_arch[0]) ? st->sm_arch : "none",
                  (st->is_cuda && st->cublas.loaded) ? 1 : 0,
+                 (st->is_cuda && st->cublas.loaded &&
+                  st->cublas.cublasGemmEx != NULL &&
+                  st->cublas.cublasGemmStridedBatchedEx != NULL) ? 1 : 0,
                  st->active_handles, st->active_blobs, st->epoch_depth,
                  st->active_bytes, st->peak_bytes,
                  st->cu_pool_bytes, st->cuda_allocs, st->cuda_reuses,

@@ -22,6 +22,24 @@ typedef enum {
     CUBLAS_PEDANTIC_MATH = 2
 } cublasMath_t;
 
+typedef enum {
+    CUDA_R_32F = 0,
+    CUDA_R_64F = 1,
+    CUDA_R_16F = 2,
+    CUDA_R_16BF = 14
+} cudaDataType_t;
+
+typedef enum {
+    CUBLAS_COMPUTE_32F = 68,
+    CUBLAS_COMPUTE_32F_PEDANTIC = 69,
+    CUBLAS_COMPUTE_64F = 70
+} cublasComputeType_t;
+
+typedef enum {
+    CUBLAS_GEMM_DEFAULT = -1,
+    CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
+} cublasGemmAlgo_t;
+
 #define CUBLAS_STATUS_SUCCESS 0
 #define CUBLAS_STATUS_NOT_INITIALIZED 1
 #define CUBLAS_STATUS_ALLOC_FAILED 3
@@ -288,6 +306,333 @@ cublasStatus_t cublasDgemmStridedBatched(cublasHandle_t handle,
         const double *Bb = B ? (B + (ptrdiff_t)b * (ptrdiff_t)strideB) : NULL;
         double *Cb = C + (ptrdiff_t)b * (ptrdiff_t)strideC;
         colmajor_dgemm_one(transa, transb, m, n, k, *alpha, Ab, lda, Bb, ldb, *beta, Cb, ldc);
+    }
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+static float mock_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)h & 0x8000u) << 16;
+    uint32_t exp = ((uint32_t)h >> 10) & 0x1fu;
+    uint32_t mant = (uint32_t)h & 0x03ffu;
+    uint32_t u;
+    if (exp == 0x1fu) {
+        if (mant == 0u) {
+            u = sign | 0x7f800000u;
+        } else {
+            u = sign | 0x7fc00000u | (mant << 13);
+        }
+    } else if (exp == 0u) {
+        if (mant == 0u) {
+            u = sign;
+        } else {
+            uint32_t f32_exp = 113u;
+            while ((mant & 0x0400u) == 0u) {
+                mant <<= 1;
+                f32_exp--;
+            }
+            mant &= 0x03ffu;
+            u = sign | (f32_exp << 23) | (mant << 13);
+        }
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static uint16_t mock_f32_to_f16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    uint16_t sign16 = (uint16_t)((u >> 16) & 0x8000u);
+    uint32_t exp32 = (u >> 23) & 0xffu;
+    uint32_t mant23 = u & 0x7fffffu;
+    if (exp32 == 0xffu) {
+        if (mant23 == 0u) {
+            return (uint16_t)(sign16 | 0x7c00u);
+        }
+        return (uint16_t)(sign16 | 0x7e00u | (uint16_t)(mant23 >> 13));
+    }
+    if (exp32 == 0u) {
+        return sign16;
+    }
+    int32_t e = (int32_t)exp32 - 127;
+    if (e > 15) {
+        return (uint16_t)(sign16 | 0x7c00u);
+    }
+    if (e < -25) {
+        return sign16;
+    }
+    uint32_t sig24 = 0x00800000u | mant23;
+    if (e >= -14) {
+        uint32_t q = sig24 >> 13;
+        uint32_t rem = sig24 & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (q & 1u) != 0u)) {
+            q++;
+        }
+        if (q == 2048u) {
+            e++;
+            if (e > 15) {
+                return (uint16_t)(sign16 | 0x7c00u);
+            }
+            return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10));
+        }
+        return (uint16_t)(sign16 | ((uint16_t)(e + 15) << 10) | (uint16_t)(q & 0x03ffu));
+    } else {
+        uint32_t shift = (uint32_t)(-1 - e);
+        uint32_t q = sig24 >> shift;
+        uint32_t half = 1u << (shift - 1u);
+        uint32_t rem = sig24 & ((1u << shift) - 1u);
+        if (rem > half || (rem == half && (q & 1u) != 0u)) {
+            q++;
+        }
+        return (uint16_t)(sign16 | (uint16_t)q);
+    }
+}
+
+static float mock_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float out;
+    memcpy(&out, &u, sizeof(out));
+    return out;
+}
+
+static uint16_t mock_f32_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return (uint16_t)((u >> 16) | 0x0040u);
+    }
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounding_bias = 0x7fffu + lsb;
+    return (uint16_t)((u + rounding_bias) >> 16);
+}
+
+static size_t mock_cuda_dtype_size(cudaDataType_t dt) {
+    switch (dt) {
+        case CUDA_R_16F:
+        case CUDA_R_16BF:
+            return 2;
+        case CUDA_R_32F:
+            return 4;
+        case CUDA_R_64F:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+static float mock_load_elem_f32(const void *ptr, cudaDataType_t dt, ptrdiff_t idx) {
+    switch (dt) {
+        case CUDA_R_16F:
+            return mock_f16_to_f32(((const uint16_t *)ptr)[idx]);
+        case CUDA_R_16BF:
+            return mock_bf16_to_f32(((const uint16_t *)ptr)[idx]);
+        case CUDA_R_32F:
+            return ((const float *)ptr)[idx];
+        case CUDA_R_64F:
+            return (float)((const double *)ptr)[idx];
+        default:
+            return 0.0f;
+    }
+}
+
+static void mock_store_elem_f32(void *ptr, cudaDataType_t dt, ptrdiff_t idx, float v) {
+    switch (dt) {
+        case CUDA_R_16F:
+            ((uint16_t *)ptr)[idx] = mock_f32_to_f16(v);
+            break;
+        case CUDA_R_16BF:
+            ((uint16_t *)ptr)[idx] = mock_f32_to_bf16(v);
+            break;
+        case CUDA_R_32F:
+            ((float *)ptr)[idx] = v;
+            break;
+        case CUDA_R_64F:
+            ((double *)ptr)[idx] = (double)v;
+            break;
+        default:
+            break;
+    }
+}
+
+static double mock_load_elem_f64(const void *ptr, cudaDataType_t dt, ptrdiff_t idx) {
+    switch (dt) {
+        case CUDA_R_16F:
+            return (double)mock_f16_to_f32(((const uint16_t *)ptr)[idx]);
+        case CUDA_R_16BF:
+            return (double)mock_bf16_to_f32(((const uint16_t *)ptr)[idx]);
+        case CUDA_R_32F:
+            return (double)((const float *)ptr)[idx];
+        case CUDA_R_64F:
+            return ((const double *)ptr)[idx];
+        default:
+            return 0.0;
+    }
+}
+
+static void mock_store_elem_f64(void *ptr, cudaDataType_t dt, ptrdiff_t idx, double v) {
+    switch (dt) {
+        case CUDA_R_16F:
+            ((uint16_t *)ptr)[idx] = mock_f32_to_f16((float)v);
+            break;
+        case CUDA_R_16BF:
+            ((uint16_t *)ptr)[idx] = mock_f32_to_bf16((float)v);
+            break;
+        case CUDA_R_32F:
+            ((float *)ptr)[idx] = (float)v;
+            break;
+        case CUDA_R_64F:
+            ((double *)ptr)[idx] = v;
+            break;
+        default:
+            break;
+    }
+}
+
+static int valid_compute_type(cublasComputeType_t ct) {
+    return ct == CUBLAS_COMPUTE_32F ||
+           ct == CUBLAS_COMPUTE_32F_PEDANTIC ||
+           ct == CUBLAS_COMPUTE_64F;
+}
+
+static void colmajor_gemm_ex_one(cublasOperation_t transa, cublasOperation_t transb,
+                                 int m, int n, int k,
+                                 const void *alpha,
+                                 const void *A, cudaDataType_t Atype, int lda,
+                                 const void *B, cudaDataType_t Btype, int ldb,
+                                 const void *beta,
+                                 void *C, cudaDataType_t Ctype, int ldc,
+                                 cublasComputeType_t computeType) {
+    if (computeType == CUBLAS_COMPUTE_64F) {
+        double a = *(const double *)alpha;
+        double b = *(const double *)beta;
+        if (Atype == CUDA_R_64F && Btype == CUDA_R_64F && Ctype == CUDA_R_64F) {
+            colmajor_dgemm_one(transa, transb, m, n, k, a,
+                               (const double *)A, lda,
+                               (const double *)B, ldb,
+                               b, (double *)C, ldc);
+            return;
+        }
+        int ta = (transa != CUBLAS_OP_N);
+        int tb = (transb != CUBLAS_OP_N);
+        for (int j = 0; j < n; ++j) {
+            for (int i = 0; i < m; ++i) {
+                double acc = 0.0;
+                for (int p = 0; p < k; ++p) {
+                    ptrdiff_t aidx = ta ? ((ptrdiff_t)p + (ptrdiff_t)i * (ptrdiff_t)lda)
+                                        : ((ptrdiff_t)i + (ptrdiff_t)p * (ptrdiff_t)lda);
+                    ptrdiff_t bidx = tb ? ((ptrdiff_t)j + (ptrdiff_t)p * (ptrdiff_t)ldb)
+                                        : ((ptrdiff_t)p + (ptrdiff_t)j * (ptrdiff_t)ldb);
+                    acc += mock_load_elem_f64(A, Atype, aidx) * mock_load_elem_f64(B, Btype, bidx);
+                }
+                ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+                double out = (b == 0.0) ? (a * acc) : (a * acc + b * mock_load_elem_f64(C, Ctype, cidx));
+                mock_store_elem_f64(C, Ctype, cidx, out);
+            }
+        }
+        return;
+    }
+
+    float a = *(const float *)alpha;
+    float b = *(const float *)beta;
+    if (Atype == CUDA_R_32F && Btype == CUDA_R_32F && Ctype == CUDA_R_32F) {
+        colmajor_sgemm_one(transa, transb, m, n, k, a,
+                           (const float *)A, lda,
+                           (const float *)B, ldb,
+                           b, (float *)C, ldc);
+        return;
+    }
+    int ta = (transa != CUBLAS_OP_N);
+    int tb = (transb != CUBLAS_OP_N);
+    for (int j = 0; j < n; ++j) {
+        for (int i = 0; i < m; ++i) {
+            float acc = 0.0f;
+            for (int p = 0; p < k; ++p) {
+                ptrdiff_t aidx = ta ? ((ptrdiff_t)p + (ptrdiff_t)i * (ptrdiff_t)lda)
+                                    : ((ptrdiff_t)i + (ptrdiff_t)p * (ptrdiff_t)lda);
+                ptrdiff_t bidx = tb ? ((ptrdiff_t)j + (ptrdiff_t)p * (ptrdiff_t)ldb)
+                                    : ((ptrdiff_t)p + (ptrdiff_t)j * (ptrdiff_t)ldb);
+                acc += mock_load_elem_f32(A, Atype, aidx) * mock_load_elem_f32(B, Btype, bidx);
+            }
+            ptrdiff_t cidx = (ptrdiff_t)i + (ptrdiff_t)j * (ptrdiff_t)ldc;
+            float out = (b == 0.0f) ? (a * acc) : (a * acc + b * mock_load_elem_f32(C, Ctype, cidx));
+            mock_store_elem_f32(C, Ctype, cidx, out);
+        }
+    }
+}
+
+cublasStatus_t cublasGemmEx(cublasHandle_t handle,
+                            cublasOperation_t transa, cublasOperation_t transb,
+                            int m, int n, int k,
+                            const void *alpha,
+                            const void *A, cudaDataType_t Atype, int lda,
+                            const void *B, cudaDataType_t Btype, int ldb,
+                            const void *beta,
+                            void *C, cudaDataType_t Ctype, int ldc,
+                            cublasComputeType_t computeType,
+                            cublasGemmAlgo_t algo) {
+    (void)algo;
+    char buf[160];
+    snprintf(buf, sizeof(buf), "cublasGemmEx m=%d n=%d k=%d atype=%d btype=%d ctype=%d",
+             m, n, k, (int)Atype, (int)Btype, (int)Ctype);
+    mock_cublas_log(buf);
+    if (mock_cuda_dtype_size(Atype) == 0 ||
+        mock_cuda_dtype_size(Btype) == 0 ||
+        mock_cuda_dtype_size(Ctype) == 0 ||
+        !valid_compute_type(computeType)) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    int rc = check_gemm_args(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+    if (rc != CUBLAS_STATUS_SUCCESS) {
+        return rc;
+    }
+    if (m == 0 || n == 0) {
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    colmajor_gemm_ex_one(transa, transb, m, n, k,
+                         alpha, A, Atype, lda, B, Btype, ldb, beta, C, Ctype, ldc,
+                         computeType);
+    return CUBLAS_STATUS_SUCCESS;
+}
+
+cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t handle,
+                                          cublasOperation_t transa, cublasOperation_t transb,
+                                          int m, int n, int k,
+                                          const void *alpha,
+                                          const void *A, cudaDataType_t Atype, int lda, long long int strideA,
+                                          const void *B, cudaDataType_t Btype, int ldb, long long int strideB,
+                                          const void *beta,
+                                          void *C, cudaDataType_t Ctype, int ldc, long long int strideC,
+                                          int batchCount,
+                                          cublasComputeType_t computeType,
+                                          cublasGemmAlgo_t algo) {
+    (void)algo;
+    char buf[192];
+    snprintf(buf, sizeof(buf),
+             "cublasGemmStridedBatchedEx m=%d n=%d k=%d batch=%d atype=%d btype=%d ctype=%d",
+             m, n, k, batchCount, (int)Atype, (int)Btype, (int)Ctype);
+    mock_cublas_log(buf);
+    size_t asz = mock_cuda_dtype_size(Atype);
+    size_t bsz = mock_cuda_dtype_size(Btype);
+    size_t csz = mock_cuda_dtype_size(Ctype);
+    if (batchCount < 0 || asz == 0 || bsz == 0 || csz == 0 || !valid_compute_type(computeType)) {
+        return CUBLAS_STATUS_INVALID_VALUE;
+    }
+    int rc = check_gemm_args(handle, transa, transb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc);
+    if (rc != CUBLAS_STATUS_SUCCESS) {
+        return rc;
+    }
+    if (batchCount == 0 || m == 0 || n == 0) {
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    for (int b = 0; b < batchCount; ++b) {
+        const void *Ab = A ? (const void *)((const uint8_t *)A + (ptrdiff_t)b * (ptrdiff_t)strideA * (ptrdiff_t)asz) : NULL;
+        const void *Bb = B ? (const void *)((const uint8_t *)B + (ptrdiff_t)b * (ptrdiff_t)strideB * (ptrdiff_t)bsz) : NULL;
+        void *Cb = (void *)((uint8_t *)C + (ptrdiff_t)b * (ptrdiff_t)strideC * (ptrdiff_t)csz);
+        colmajor_gemm_ex_one(transa, transb, m, n, k,
+                             alpha, Ab, Atype, lda, Bb, Btype, ldb, beta, Cb, Ctype, ldc,
+                             computeType);
     }
     return CUBLAS_STATUS_SUCCESS;
 }

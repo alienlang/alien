@@ -193,7 +193,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Applies a linear projection x @ transpose(w, -2, -1) + optional bias.
-  (def linear-fwd ((w ten/Tensor) (bias-opt any) (x ten/Tensor)) -> ten/Tensor
+  (def linear-fwd ((w ten/Tensor) (bias-opt (? ten/Tensor)) (x ten/Tensor)) -> ten/Tensor
     (ops/t-linear x w bias-opt))
 
   ;; Looks up token embeddings from table w using integer token indices ids.
@@ -205,7 +205,7 @@
     (ops/t-rmsnorm x w eps))
 
   ;; Applies LayerNorm over the last dimension of x with gain w, optional bias, and eps.
-  (def layernorm-fwd ((w ten/Tensor) (b-opt any) (eps f64) (x ten/Tensor)) -> ten/Tensor
+  (def layernorm-fwd ((w ten/Tensor) (b-opt (? ten/Tensor)) (eps f64) (x ten/Tensor)) -> ten/Tensor
     (ops/t-layernorm x w b-opt eps))
 
   ;; Applies SwiGLU feed-forward network: linear(w_down, silu(linear(w_gate, x)) * linear(w_up, x)).

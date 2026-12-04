@@ -33,11 +33,21 @@
       (car xs)
       (nth-i64 (cdr xs) (fx- idx 1))))
 
+  ;; Prepends elements of rev-pfx in reverse order onto tail in O(len(rev-pfx)).
+  (def- rev-prepend-i64 ((rev-pfx (list i64)) (tail (list i64))) -> (list i64)
+    (if (null rev-pfx)
+      tail
+      (rev-prepend-i64 (cdr rev-pfx) (cons (car rev-pfx) tail))))
+
+  ;; Tail-recursively replaces the element at index idx in xs with val.
+  (def- set-nth-i64-loop ((xs (list i64)) (idx i64) (val i64) (acc (list i64))) -> (list i64)
+    (if (fx= idx 0)
+      (rev-prepend-i64 acc (cons val (cdr xs)))
+      (set-nth-i64-loop (cdr xs) (fx- idx 1) val (cons (car xs) acc))))
+
   ;; Replaces the element at index idx in a list of i64 with val.
   (def- set-nth-i64 ((xs (list i64)) (idx i64) (val i64)) -> (list i64)
-    (if (fx= idx 0)
-      (cons val (cdr xs))
-      (cons (car xs) (set-nth-i64 (cdr xs) (fx- idx 1) val))))
+    (set-nth-i64-loop xs idx val nil))
 
   ;; Joins a parent PyTree path prefix and a child segment with "/".
   (def- join-path ((prefix str) (seg str)) -> str
@@ -130,8 +140,8 @@
   (def tree-leaves ((tree any)) -> (list ten/Tensor)
     (strip-paths (tree-leaves-with-paths tree) '()))
 
-  ;; Maps f over a PyTree passing (path leaf-tensor) to f.
-  (def- tree-map-with-path-loop ((f any) (x any) (path str)) -> any
+  ;; Maps f over a PyTree passing (path leaf-tensor) to f, propagating effects.
+  (def- (tree-map-with-path-loop !e) ((f (fn (str ten/Tensor) any !e)) (x any) (path str)) -> any !e
     (cond
       ((ten/tensor-p x)
        (f path x))
@@ -150,7 +160,7 @@
       (t x)))
 
   ;; Maps f over map entries in sorted key order, preserving original keys.
-  (def- map-map-loop ((f any) (m any) (ks (list str)) (lookup any) (path str) (acc any)) -> any
+  (def- (map-map-loop !e) ((f (fn (str ten/Tensor) any !e)) (m any) (ks (list str)) (lookup any) (path str) (acc any)) -> any !e
     (if (null ks)
       acc
       (let* ((kstr (car ks))
@@ -160,29 +170,29 @@
         (map-map-loop f m (cdr ks) lookup path (put acc orig-k nv)))))
 
   ;; Maps f over vector elements in index order, collecting reversed results.
-  (def- map-vec-loop ((f any) (v any) (i i64) (n i64) (path str) (acc (list any))) -> (list any)
+  (def- (map-vec-loop !e) ((f (fn (str ten/Tensor) any !e)) (v any) (i i64) (n i64) (path str) (acc (list any))) -> (list any) !e
     (if (fx>= i n)
       acc
       (map-vec-loop f v (fx+ i 1) n path
                     (cons (tree-map-with-path-loop f (at v i) (join-path path (cat "v" (str i)))) acc))))
 
   ;; Maps f over proper list elements in index order, collecting reversed results.
-  (def- map-list-loop ((f any) (xs (list any)) (i i64) (path str) (acc (list any))) -> (list any)
+  (def- (map-list-loop !e) ((f (fn (str ten/Tensor) any !e)) (xs (list any)) (i i64) (path str) (acc (list any))) -> (list any) !e
     (if (null xs)
       acc
       (map-list-loop f (cdr xs) (fx+ i 1) path
                      (cons (tree-map-with-path-loop f (car xs) (join-path path (cat "l" (str i)))) acc))))
 
-  ;; Applies f(path, leaf) to every Tensor leaf in tree, preserving structure.
-  (def tree-map-with-path ((f any) (tree any)) -> any
+  ;; Applies f(path, leaf) to every Tensor leaf in tree, preserving structure and propagating effects.
+  (def (tree-map-with-path !e) ((f (fn (str ten/Tensor) any !e)) (tree any)) -> any !e
     (tree-map-with-path-loop f tree ""))
 
-  ;; Applies f(leaf) to every Tensor leaf in tree, preserving structure.
-  (def tree-map ((f any) (tree any)) -> any
-    (tree-map-with-path-loop (lambda (_p leaf) (f leaf)) tree ""))
+  ;; Applies f(leaf) to every Tensor leaf in tree, preserving structure and propagating effects.
+  (def (tree-map !e) ((f (fn (ten/Tensor) any !e)) (tree any)) -> any !e
+    (tree-map-with-path-loop (lambda ((_p str) (leaf ten/Tensor)) -> any (f leaf)) tree ""))
 
   ;; Zips two structurally identical maps in sorted key order with f.
-  (def- map2-map-loop ((f any) (a any) (b any) (ks (list str)) (lookup any) (acc any)) -> any
+  (def- (map2-map-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any) (ks (list str)) (lookup any) (acc any)) -> any !e
     (if (null ks)
       acc
       (let* ((kstr (car ks))
@@ -193,20 +203,20 @@
             (map2-map-loop f a b (cdr ks) lookup (put acc orig-k nv)))))))
 
   ;; Zips two equal-length vectors elementwise with f, collecting reversed results.
-  (def- map2-vec-loop ((f any) (a any) (b any) (i i64) (n i64) (acc (list any))) -> (list any)
+  (def- (map2-vec-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any) (i i64) (n i64) (acc (list any))) -> (list any) !e
     (if (fx>= i n)
       acc
       (map2-vec-loop f a b (fx+ i 1) n (cons (tree-map2 f (at a i) (at b i)) acc))))
 
   ;; Zips two equal-length proper lists elementwise with f, collecting reversed results.
-  (def- map2-list-loop ((f any) (a (list any)) (b (list any)) (acc (list any))) -> (list any)
+  (def- (map2-list-loop !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a (list any)) (b (list any)) (acc (list any))) -> (list any) !e
     (cond
       ((and (null a) (null b)) acc)
       ((or (null a) (null b)) (error "tree-map2: list length mismatch"))
       (t (map2-list-loop f (cdr a) (cdr b) (cons (tree-map2 f (car a) (car b)) acc)))))
 
   ;; Zips two structurally identical PyTrees by applying f(leaf-a, leaf-b) at each leaf.
-  (def tree-map2 ((f any) (a any) (b any)) -> any
+  (def (tree-map2 !e) ((f (fn (ten/Tensor ten/Tensor) any !e)) (a any) (b any)) -> any !e
     (cond
       ((and (ten/tensor-p a) (ten/tensor-p b))
        (f a b))
@@ -243,18 +253,18 @@
       (t a)))
 
   ;; Folds f(acc, leaf) left-to-right over a list of leaf Tensors.
-  (def- fold-leaves-loop ((f any) (acc any) (leaves (list ten/Tensor))) -> any
+  (def- (fold-leaves-loop a !e) ((f (fn (a ten/Tensor) a !e)) (acc a) (leaves (list ten/Tensor))) -> a !e
     (if (null leaves)
       acc
       (fold-leaves-loop f (f acc (car leaves)) (cdr leaves))))
 
-  ;; Folds f(acc, leaf) over all Tensor leaves of tree in canonical order.
-  (def tree-fold ((f any) (init any) (tree any)) -> any
+  ;; Folds f(acc, leaf) over all Tensor leaves of tree in canonical order, propagating effects.
+  (def (tree-fold a !e) ((f (fn (a ten/Tensor) a !e)) (init a) (tree any)) -> a !e
     (fold-leaves-loop f init (tree-leaves tree)))
 
   ;; Counts the total number of scalar parameters across all Tensor leaves in tree.
   (def tree-count-params ((tree any)) -> i64
-    (tree-fold (lambda (acc leaf) (fx+ acc (ten/tensor-numel leaf))) 0 tree))
+    (tree-fold (lambda ((acc i64) (leaf ten/Tensor)) -> i64 (fx+ acc (ten/tensor-numel leaf))) 0 tree))
 
   ;; ---------------------------------------------------------------------------
   ;; TagLeaf identity and invocation trace-tag hashing
@@ -582,17 +592,19 @@
         ((eq op 'mul)
          (let* ((a (car inputs))
                 (b (cadr inputs))
-                (pa (if (has active (ten/tensor-id a)) (list (cons a (ops/t-mul dout b))) nil)))
-           (if (has active (ten/tensor-id b))
-             (append pa (list (cons b (ops/t-mul dout a))))
-             pa)))
+                (pb (if (has active (ten/tensor-id b)) (list (cons b (ops/t-mul dout a))) nil)))
+           (if (has active (ten/tensor-id a))
+             (cons (cons a (ops/t-mul dout b)) pb)
+             pb)))
         ((eq op 'div)
          (let* ((a (car inputs))
                 (b (cadr inputs))
-                (pa (if (has active (ten/tensor-id a)) (list (cons a (ops/t-div dout b))) nil)))
-           (if (has active (ten/tensor-id b))
-             (append pa (list (cons b (ops/t-div (ops/t-neg (ops/t-mul dout a)) (ops/t-mul b b)))))
-             pa)))
+                (pb (if (has active (ten/tensor-id b))
+                      (list (cons b (ops/t-div (ops/t-neg (ops/t-mul dout a)) (ops/t-mul b b))))
+                      nil)))
+           (if (has active (ten/tensor-id a))
+             (cons (cons a (ops/t-div dout b)) pb)
+             pb)))
         ((eq op 'pow)
          (let* ((a (car inputs))
                 (b (car (cdr inputs)))
@@ -817,11 +829,11 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using an explicit tag string.
-  (def value-and-grad-tagged ((loss-fn any) (params any) (tag-str str)) -> (pair ten/Tensor any)
+  (def (value-and-grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> (pair ten/Tensor any) !e
     (let* ((lwp (tree-leaves-with-paths params))
            (trace-tag (compute-trace-tag tag-str lwp))
            (stamped-params (tree-map-with-path
-                             (lambda (p leaf)
+                             (lambda ((p str) (leaf ten/Tensor)) -> ten/Tensor
                                (make-tag-leaf leaf p trace-tag))
                              params))
            (leaf-id-set (build-leaf-id-set (tree-leaves stamped-params) (map)))
@@ -836,7 +848,7 @@
         (t
          (let* ((grad-map (backward loss trace-tag leaf-id-set))
                 (grad-tree (tree-map
-                             (lambda (stamped-leaf)
+                             (lambda ((stamped-leaf ten/Tensor)) -> ten/Tensor
                                (let* ((tid (ten/tensor-id stamped-leaf)))
                                  (if (has grad-map tid)
                                    (get grad-map tid)
@@ -846,13 +858,13 @@
            (cons loss grad-tree))))))
 
   ;; Evaluates (loss-fn params) and computes gradients wrt params using the default tag.
-  (def value-and-grad ((loss-fn any) (params any)) -> (pair ten/Tensor any)
+  (def (value-and-grad !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)) -> (pair ten/Tensor any) !e
     (value-and-grad-tagged loss-fn params "default"))
 
   ;; Computes gradients of (loss-fn params) wrt params using an explicit tag string.
-  (def grad-tagged ((loss-fn any) (params any) (tag-str str)) -> any
+  (def (grad-tagged !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any) (tag-str str)) -> any !e
     (cdr (value-and-grad-tagged loss-fn params tag-str)))
 
   ;; Computes gradients of (loss-fn params) wrt params using the default tag.
-  (def grad ((loss-fn any) (params any)) -> any
+  (def (grad !e) ((loss-fn (fn (any) ten/Tensor !e)) (params any)) -> any !e
     (cdr (value-and-grad loss-fn params))))
