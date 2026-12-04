@@ -509,30 +509,21 @@
   ;; 120-bit deterministic hash (two non-negative 60-bit fixnum limbs)
   ;; ---------------------------------------------------------------------------
 
-  ;; Converts a non-negative 60-bit fixnum limb into a 64-bit limb pair.
-  (def- u60-to-u64 ((x i64)) -> U64
-    (cons (fxand x 4294967295) (fxand (fxshr x 32) 268435455)))
+  ;; Multiplies a 60-bit non-negative fixnum x by a 29-bit constant c modulo 2^60 without overflow.
+  (def- mul60 ((x i64) (c i64)) -> i64
+    (let* ((lo (fxand x 1073741823))
+           (hi (fxand (fxshr x 30) 1073741823))
+           (plo (fx* lo c))
+           (phi (fx* hi c))
+           (rlo (fxand plo 1073741823))
+           (rhi (fxand (fx+ phi (fxshr plo 30)) 1073741823)))
+      (fxor rlo (fxshl rhi 30))))
 
-  ;; Truncates a 64-bit limb pair to a non-negative 60-bit fixnum in [0, 2^60 - 1].
-  (def- u64-to-u60 ((u U64)) -> i64
-    (fxor (car u) (fxshl (fxand (cdr u) 268435455) 32)))
-
-  ;; Mixes a 64-bit limb pair into a 120-bit hash state using SplitMix64 rounds.
-  (def- hash120-mix-u64 ((h U64) (v U64)) -> U64
-    (let* ((m1 (cons 484763065 3210233709))
-           (m2 (cons 321982955 2496678331))
-           (m3 (cons 2135587861 2654435769))
-           (a0 (u64-xor (u60-to-u64 (car h)) v))
-           (b0 (u64-xor (u60-to-u64 (cdr h)) (u64-add v m3)))
-           (a1 (u64-mul (u64-xor a0 (u64-shr a0 30)) m1))
-           (a2 (u64-mul (u64-xor a1 (u64-shr a1 27)) m2))
-           (a3 (u64-xor a2 (u64-shr a2 31)))
-           (b1 (u64-xor b0 (u64-add a3 m3)))
-           (b2 (u64-mul (u64-xor b1 (u64-shr b1 30)) m2))
-           (b3 (u64-mul (u64-xor b2 (u64-shr b2 27)) m1))
-           (b4 (u64-xor b3 (u64-shr b3 31)))
-           (a4 (u64-xor a3 (u64-shr b4 17))))
-      (cons (u64-to-u60 a4) (u64-to-u60 b4))))
+  ;; Applies a 60-bit bijective SplitMix-style avalanche mixer, returning [0, 2^60 - 1].
+  (def- mix60 ((x i64) (c1 i64) (c2 i64)) -> i64
+    (let* ((x1 (mul60 (fxxor x (fxshr x 30)) c1))
+           (x2 (mul60 (fxxor x1 (fxshr x1 27)) c2)))
+      (fxand (fxxor x2 (fxshr x2 31)) 1152921504606846975)))
 
   ;; Returns the initial 120-bit hash state with both limbs in [0, 2^60 - 1].
   (def hash120-init () -> U64
@@ -540,31 +531,47 @@
 
   ;; Mixes a 61-bit signed fixnum into a 120-bit hash state.
   (def hash120-mix-int ((h U64) (n i64)) -> U64
-    (hash120-mix-u64 h (u64-from-fixnum n)))
+    (let* ((v0 (fxand n 1152921504606846975))
+           (sgn (if (fx< n 0) 2654435769 1013904223))
+           (a0 (fxxor (car h) v0))
+           (b0 (fxxor (cdr h) (fxxor (fxshr v0 1) sgn)))
+           (a1 (mix60 a0 484763065 321982955))
+           (b1 (mix60 (fxxor b0 a1) 321982955 484763065))
+           (a2 (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975)))
+      (cons a2 b1)))
 
-  ;; Loops over string bytes in 4-byte chunks to mix into a 120-bit hash state.
-  (def- hash120-mix-str-loop ((h U64) (s str) (i i64) (n i64)) -> U64
+  ;; Loops over string bytes in 7-byte chunks to mix into a 120-bit hash state.
+  (def- hash120-mix-str-loop ((a i64) (b i64) (s str) (i i64) (n i64)) -> U64
     (cond
-      ((fx>= i n) h)
-      ((fx<= (fx+ i 4) n)
-       (let* ((w0 (byte s i))
-              (w1 (fxshl (byte s (fx+ i 1)) 8))
-              (w2 (fxshl (byte s (fx+ i 2)) 16))
-              (w3 (fxshl (byte s (fx+ i 3)) 24))
-              (w (fxor (fxor w0 w1) (fxor w2 w3))))
-         (hash120-mix-str-loop (hash120-mix-u64 h (cons w (u32-mask i))) s (fx+ i 4) n)))
+      ((fx>= i n) (cons a b))
+      ((fx<= (fx+ i 7) n)
+       (let* ((w0 (fxor (byte s i) (fxshl (byte s (fx+ i 1)) 8)))
+              (w1 (fxor (fxshl (byte s (fx+ i 2)) 16) (fxshl (byte s (fx+ i 3)) 24)))
+              (w2 (fxor (fxshl (byte s (fx+ i 4)) 32) (fxshl (byte s (fx+ i 5)) 40)))
+              (w (fxor (fxor w0 w1) (fxor w2 (fxshl (byte s (fx+ i 6)) 48))))
+              (a1 (mix60 (fxxor a w) 484763065 321982955))
+              (b1 (mix60 (fxxor b (fxxor a1 i)) 321982955 484763065))
+              (a2 (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975)))
+         (hash120-mix-str-loop a2 b1 s (fx+ i 7) n)))
       (t
-        (hash120-mix-str-loop (hash120-mix-u64 h (cons (byte s i) (u32-mask i))) s (fx+ i 1) n))))
+       (let* ((w (fxor (byte s i) (fxshl (fxand i 268435455) 8)))
+              (a1 (mix60 (fxxor a w) 484763065 321982955))
+              (b1 (mix60 (fxxor b (fxxor a1 1013904223)) 321982955 484763065))
+              (a2 (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975)))
+         (hash120-mix-str-loop a2 b1 s (fx+ i 1) n)))))
 
   ;; Mixes a string (length-prefixed) into a 120-bit hash state.
   (def hash120-mix-str ((h U64) (s str)) -> U64
     (let* ((n (len s))
            (h1 (hash120-mix-int h n)))
-      (hash120-mix-str-loop h1 s 0 n)))
+      (hash120-mix-str-loop (car h1) (cdr h1) s 0 n)))
 
   ;; Mixes another 120-bit hash ID pair into a 120-bit hash state.
   (def hash120-mix-id ((h U64) (id U64)) -> U64
-    (hash120-mix-int (hash120-mix-int h (car id)) (cdr id)))
+    (let* ((a1 (mix60 (fxxor (car h) (car id)) 484763065 321982955))
+           (b1 (mix60 (fxxor (cdr h) (fxxor (cdr id) a1)) 321982955 484763065))
+           (a2 (fxand (fxxor a1 (fxshr b1 17)) 1152921504606846975)))
+      (cons a2 b1)))
 
   ;; Returns t iff two 120-bit hash values are equal.
   (def hash120-eq ((a U64) (b U64)) -> bool

@@ -77,17 +77,11 @@
            (hex-nibble-lo (fxshr u 4))
            (hex-nibble-lo u))))
 
-  ;; Returns t iff s contains NUL (0), LF (10), or CR (13).
-  (def- has-ctl-char-loop ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      nil
-      (let ((c (byte s i)))
-        (if (or (fx= c 0) (fx= c 10) (fx= c 13))
-          t
-          (has-ctl-char-loop s (fx+ i 1) n)))))
-
+  ;; Returns t iff s contains NUL (0), LF (10), or CR (13) using native string-find.
   (def- has-ctl-char-p ((s str)) -> bool
-    (has-ctl-char-loop s 0 (len s)))
+    (or (fx>= (string-find s "\n" 0) 0)
+        (fx>= (string-find s "\r" 0) 0)
+        (fx>= (string-find s (bytes-byte 0) 0) 0)))
 
   ;; Returns t iff s contains any ASCII control char (<=32 or 127) or whitespace.
   (def- has-ws-or-ctl-loop ((s str) (i i64) (n i64)) -> bool
@@ -509,30 +503,34 @@
                             (if (eq (at rd 0) 'ok) "EOF/timeout" (str (at rd 1)))))
             (cons 'ok (s/rstrip-nl (at rd 1))))))))
 
+  ;; Sends a pre-validated V1 framed command (caller guarantees no NUL/LF/CR) and returns payload.
+  (def- rt-rpc-checked ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((req-id (next-req-id))
+           (id-str (str req-id))
+           (line (cat "V1 " id-str " " cmd))
+           (rr (rt-raw-rpc sess line)))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id id-str))
+                 (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str " got " resp-id))
+                 (cons 'ok payload))))
+            ((s/starts-with resp "ERR ")
+             (cons 'err resp))
+            (t
+             (cons 'err (cat "rt-rpc: unexpected response: " resp))))))))
+
   ;; Sends a V1 framed command, validates the response prefix and req-id, and returns payload.
   (def- rt-rpc ((sess RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (if (has-ctl-char-p cmd)
       (cons 'err "rt-rpc: invalid control character in command")
-      (let* ((req-id (next-req-id))
-             (id-str (str req-id))
-             (line (string-join (list "V1" id-str cmd) " "))
-             (rr (rt-raw-rpc sess line)))
-        (if (eq (car rr) 'err)
-          rr
-          (let ((resp (cdr rr)))
-            (cond
-              ((s/starts-with resp "OK ")
-               (let* ((rest (sub resp 3 (len resp)))
-                      (sp (s/index-of rest " "))
-                      (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
-                      (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
-                 (if (not (equal resp-id id-str))
-                   (cons 'err (cat "rt-rpc: req-id mismatch: expected " id-str " got " resp-id))
-                   (cons 'ok payload))))
-              ((s/starts-with resp "ERR ")
-               (cons 'err resp))
-              (t
-               (cons 'err (cat "rt-rpc: unexpected response: " resp)))))))))
+      (rt-rpc-checked sess cmd)))
 
   ;; Sends an RPC command and parses the single integer handle/value payload.
   (def- rt-rpc-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
@@ -689,45 +687,75 @@
                      (t nil))))
       (if (null raw-str)
         (cons 'err "rt-upload-bytes: expected str or u8-vec")
-        (let ((rb (alloc-and-write-blob sess raw-str)))
-          (if (eq (car rb) 'err)
-            rb
-            (let* ((blob-id (cdr rb))
-                   (ru (rt-rpc-i64 sess
-                                   (cat "UPLOAD " blob-id " " (sym-or-str dtype) " " (str numel))
-                                   "rt-upload-bytes")))
-              (if (eq (car ru) 'err)
-                (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                  ru)
-                ru)))))))
+        (let ((rlen (len raw-str)))
+          (if (fx<= rlen 256)
+            (let* ((dt-s (sym-or-str dtype))
+                   (cmd (if (fx= rlen 0)
+                          (cat "UPLOAD_INLINE " dt-s " " (str numel))
+                          (cat "UPLOAD_INLINE " dt-s " " (str numel) " " (s/bytes-to-hex raw-str)))))
+              (rt-rpc-i64 sess cmd "rt-upload-bytes"))
+            (let ((rb (alloc-and-write-blob sess raw-str)))
+              (if (eq (car rb) 'err)
+                rb
+                (let* ((blob-id (cdr rb))
+                       (ru (rt-rpc-i64 sess
+                                       (cat "UPLOAD " blob-id " " (sym-or-str dtype) " " (str numel))
+                                       "rt-upload-bytes")))
+                  (if (eq (car ru) 'err)
+                    (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                      ru)
+                    ru)))))))))
 
-  ;; Downloads a buffer handle to a binary-safe byte string via DOWNLOAD + mmap-file + BLOB_ACK.
+  ;; Downloads a buffer handle to a binary-safe byte string via DOWNLOAD_INLINE (inline hex or blob mmap).
   (def rt-download-bytes ((sess RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
-    (let ((rd (rt-rpc sess (cat "DOWNLOAD " (str h)))))
+    (let ((rd (rt-rpc-checked sess (cat "DOWNLOAD_INLINE " (str h)))))
       (if (eq (car rd) 'err)
         rd
-        (let ((parts (s/split-ws (cdr rd))))
-          (if (not (fx= (len parts) 3))
-            (cons 'err (cat "rt-download-bytes: malformed DOWNLOAD payload: " (cdr rd)))
-            (let* ((blob-id (nth 0 parts))
-                   (abs-path (nth 1 parts))
-                   (rnb (parse-i64-res (nth 2 parts) "rt-download-bytes")))
-              (if (eq (car rnb) 'err)
-                (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                  rnb)
-                (let ((nbytes (cdr rnb)))
-                  (if (fx= nbytes 0)
-                    (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                      (cons 'ok ""))
-                    (let* ((mm (xa-try (lambda () (mmap-file abs-path))))
-                           (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                      (if (not (eq (at mm 0) 'ok))
-                        (cons 'err (cat "rt-download-bytes: mmap-file failed: " (str (at mm 1))))
-                        (let ((data (at mm 1)))
-                          (if (not (fx= (len data) nbytes))
-                            (cons 'err (cat "rt-download-bytes: size mismatch: expected "
-                                            (str nbytes) " got " (str (len data))))
-                            (cons 'ok data))))))))))))))
+        (let ((payload (cdr rd)))
+          (cond
+            ((s/starts-with payload "INLINE ")
+             (let ((parts (s/split-ws payload)))
+               (cond
+                 ((fx= (len parts) 2)
+                  (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
+                    (cond
+                      ((eq (car rnb) 'err) rnb)
+                      ((fx= (cdr rnb) 0) (cons 'ok ""))
+                      (t (cons 'err "rt-download-bytes: missing inline hex payload")))))
+                 ((fx= (len parts) 3)
+                  (let ((rnb (parse-i64-res (nth 1 parts) "rt-download-bytes")))
+                    (if (eq (car rnb) 'err)
+                      rnb
+                      (let* ((nbytes (cdr rnb))
+                             (decoded (s/hex-to-bytes (nth 2 parts))))
+                        (if (or (null decoded) (not (fx= (len decoded) nbytes)))
+                          (cons 'err "rt-download-bytes: invalid inline hex payload")
+                          (cons 'ok decoded))))))
+                 (t (cons 'err (cat "rt-download-bytes: malformed INLINE payload: " payload))))))
+            ((s/starts-with payload "BLOB ")
+             (let ((parts (s/split-ws payload)))
+               (if (not (fx= (len parts) 4))
+                 (cons 'err (cat "rt-download-bytes: malformed BLOB payload: " payload))
+                 (let* ((blob-id (nth 1 parts))
+                        (abs-path (nth 2 parts))
+                        (rnb (parse-i64-res (nth 3 parts) "rt-download-bytes")))
+                   (if (eq (car rnb) 'err)
+                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                       rnb)
+                     (let ((nbytes (cdr rnb)))
+                       (if (fx= nbytes 0)
+                         (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                           (cons 'ok ""))
+                         (let* ((mm (xa-try (lambda () (mmap-file abs-path))))
+                                (_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                           (if (not (eq (at mm 0) 'ok))
+                             (cons 'err (cat "rt-download-bytes: mmap-file failed: " (str (at mm 1))))
+                             (let ((data (at mm 1)))
+                               (if (not (fx= (len data) nbytes))
+                                 (cons 'err (cat "rt-download-bytes: size mismatch: expected "
+                                                 (str nbytes) " got " (str (len data))))
+                                 (cons 'ok data))))))))))))
+            (t (cons 'err (cat "rt-download-bytes: malformed DOWNLOAD_INLINE payload: " payload))))))))
 
   ;; Uploads an f32-vec, f64-vec, or numeric list as little-endian IEEE f16 or bf16 buffer.
   (def- rt-upload-half ((sess RtSession) (vals any) (dt str) (is-bf16 bool)) -> (pair sym any) (!io !fs !net !try)
@@ -1030,37 +1058,65 @@
                        (all-toks (append head-toks arg-toks)))
                   (rt-rpc-i64 sess (string-join all-toks " ") "rt-kernel-launch")))))))))
 
-  ;; Validates all batch op-lines contain no NUL/LF/CR and returns their count (or -1 on error).
-  (def- check-op-lines-count ((ops (list str)) (n i64)) -> i64
-    (cond
-      ((null ops) n)
-      ((has-ctl-char-p (car ops)) -1)
-      (t (check-op-lines-count (cdr ops) (fx+ n 1)))))
+  ;; Counts op-lines and checks if any line contains ';' using native string-find.
+  (def- count-ops-semi ((ops (list str)) (n i64) (has-semi bool)) -> (pair i64 bool)
+    (if (null ops)
+      (cons n has-semi)
+      (let ((s (or has-semi (fx>= (string-find (car ops) ";" 0) 0))))
+        (count-ops-semi (cdr ops) (fx+ n 1) s))))
 
-  ;; Submits a batch of op lines with donated handles and output register indices via BATCH_RUN.
+  ;; Parses the space-separated handle list returned by BATCH_RUN or BATCH_INLINE.
+  (def- parse-batch-handles ((rr (pair sym any))) -> (pair sym any)
+    (if (eq (car rr) 'err)
+      rr
+      (let ((payload (s/trim (cdr rr))))
+        (if (equal payload "")
+          (cons 'ok nil)
+          (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil)))))
+
+  ;; Submits a batch of op lines with donated handles and output register indices via BATCH_INLINE or BATCH_RUN.
   (def rt-batch-run ((sess RtSession)
                      (donate-hs (list i64))
                      (out-regs (list i64))
                      (op-lines (list str))) -> (pair sym any) (!io !fs !net !try)
-    (let ((nops (check-op-lines-count op-lines 0)))
-      (if (fx< nops 0)
-        (cons 'err "rt-batch-run: invalid control character in op line")
-        (let* ((l1 (format-prefixed-ints "DONATE" donate-hs))
-               (l2 (format-prefixed-ints "OUTPUTS" out-regs))
-               (l3 (cat "NOPS " (str nops)))
-               (body (cat (string-join (cons l1 (cons l2 (cons l3 op-lines))) "\n") "\n"))
-               (rb (alloc-and-write-blob sess body)))
-          (if (eq (car rb) 'err)
-            rb
-            (let* ((blob-id (cdr rb))
-                   (rr (rt-rpc sess (cat "BATCH_RUN " blob-id))))
-              (if (eq (car rr) 'err)
-                (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
-                  rr)
-                (let ((payload (s/trim (cdr rr))))
-                  (if (equal payload "")
-                    (cons 'ok nil)
-                    (parse-i64-list-loop (s/split-ws payload) "rt-batch-run" nil))))))))))
+    (let* ((cs (count-ops-semi op-lines 0 nil))
+           (nops (car cs))
+           (has-semi (cdr cs))
+           (l1 (format-prefixed-ints "DONATE" donate-hs))
+           (l2 (format-prefixed-ints "OUTPUTS" out-regs))
+           (l3 (cat "NOPS " (str nops)))
+           (all-lines (cons l1 (cons l2 (cons l3 op-lines)))))
+      (if (not has-semi)
+        (let ((joined (string-join all-lines ";")))
+          (cond
+            ((has-ctl-char-p joined)
+             (cons 'err "rt-batch-run: invalid control character in op line"))
+            ((fx<= (len joined) 2097152)
+             (parse-batch-handles (rt-rpc-checked sess (cat "BATCH_INLINE " joined))))
+            (t
+             (let* ((body (cat (string-join all-lines "\n") "\n"))
+                    (rb (alloc-and-write-blob sess body)))
+               (if (eq (car rb) 'err)
+                 rb
+                 (let* ((blob-id (cdr rb))
+                        (rr (rt-rpc-checked sess (cat "BATCH_RUN " blob-id))))
+                   (if (eq (car rr) 'err)
+                     (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                       rr)
+                     (parse-batch-handles rr))))))))
+        (let ((bad (has-ctl-char-p (string-join op-lines " "))))
+          (if bad
+            (cons 'err "rt-batch-run: invalid control character in op line")
+            (let* ((body (cat (string-join all-lines "\n") "\n"))
+                   (rb (alloc-and-write-blob sess body)))
+              (if (eq (car rb) 'err)
+                rb
+                (let* ((blob-id (cdr rb))
+                       (rr (rt-rpc-checked sess (cat "BATCH_RUN " blob-id))))
+                  (if (eq (car rr) 'err)
+                    (let ((_ack (rt-rpc sess (cat "BLOB_ACK " blob-id))))
+                      rr)
+                    (parse-batch-handles rr))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Built-in compute op wrappers (12 ops)
