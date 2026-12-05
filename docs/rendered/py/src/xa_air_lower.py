@@ -8073,26 +8073,30 @@ def xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, idx, valtbl, valord_rev, vid):
         dty = nth(1, d)
         return xa_air_l_reg_dsts_vt(tail(dsts), op, facts, blk_id, idx, map_put(valtbl, dname, [vid, dty, facts, blk_id, idx, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
 
-# Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+# Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+# 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
     if (i >= n):
         return [valtbl, valord_rev, vid]
     else:
-        fields = tail(al_vec_ref(insts, i))
-        dsts = head(fields)
+        ins = al_vec_ref(insts, i)
+        ia = (tail(ins) if pairp(ins) else None)
+        dsts = (head(ia) if pairp(ia) else None)
         if (dsts is None):
             return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         else:
-            tail_2 = tail(fields)
-            op = head(tail_2)
-            facts = head(tail(tail(tail_2)))
+            ib = (tail(ia) if pairp(ia) else None)
+            op = (head(ib) if pairp(ib) else None)
+            ic = (tail(ib) if pairp(ib) else None)
+            id = (tail(ic) if pairp(ic) else None)
+            facts = (head(id) if pairp(id) else None)
             if (tail(dsts) is None):
                 d = head(dsts)
                 dname = head(d)
                 return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, map_put(valtbl, dname, [vid, head(tail(d)), facts, blk_id, i, op]), cons(dname, valord_rev), al_wrap((vid + 1)))
             else:
                 st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
-                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, head(st), head(tail(st)), nth(2, st))
+                return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
 # Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 # building `valtbl`, `valord`, and `blkidx`.
@@ -8101,11 +8105,15 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         return [reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     else:
         rb = head(raw_blks)
-        bname = nth(0, rb)
-        bparams = nth(1, rb)
-        insts_vec = xa_air_list_to_vec(nth(2, rb))
-        term = nth(3, rb)
-        battrs0 = head(tail(tail(tail(tail(rb)))))
+        r1 = (tail(rb) if pairp(rb) else None)
+        r2 = (tail(r1) if pairp(r1) else None)
+        r3 = (tail(r2) if pairp(r2) else None)
+        r4 = (tail(r3) if pairp(r3) else None)
+        bname = (head(rb) if pairp(rb) else None)
+        bparams = (head(r1) if pairp(r1) else None)
+        insts_vec = xa_air_list_to_vec((head(r2) if pairp(r2) else None))
+        term = (head(r3) if pairp(r3) else None)
+        battrs0 = head(r4)
         battrs = (
             cons("loop-header", battrs0)
             if (al_truthy(loophdr) and al_equal(bname, self_tgt))
