@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 300 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 303 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -121,6 +121,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m map[any]any, k any) any { return m[k] }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m map[any]any, k any) bool { _, ok := m[k]; return ok }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 
 // Normalizes an Alien-S v2 keyword (symbol, string, or nil) to a lowercase string for dispatch.
@@ -5145,10 +5156,12 @@ func xaAirRtMergeRoutines(baseRoutines any, overrideRoutines any) any {
 	}
 }
 
-// Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
+// Merges raw routine layers, keeping the pairwise semantics for an explicitly supplied base list.
 func xaAirRtMergeRoutineGroups(routineLists any, acc any) any {
 	if (routineLists == nil) {
 		return acc
+	} else if (acc == nil) {
+		return xaAirRtMergeRoutineGroupsIndexed(routineLists)
 	} else {
 		return xaAirRtMergeRoutineGroups(alTail(routineLists), xaAirRtMergeRoutines(acc, alHead(routineLists)))
 	}
@@ -20261,10 +20274,78 @@ func xaAirRtSelftest() any {
 	)
 	vbadSel := xaAirVerifyModOpts(badSelMod, true)
 	e11 := func() any { if (alHead(vbadSel) == nil) { return e10 }; return alCons("non-b1 (select x 1 0) unexpectedly passed verification", e10) }()
-	if (e11 == nil) {
+	merged := xaAirRtMergeRoutineGroups(
+		[]any{
+			nil,
+			[]any{
+				[]any{alSym("routine"), "b", 1},
+				[]any{alSym("routine"), alSym("a"), 2},
+				"b",
+				nil,
+				[]any{alSym("routine"), "b", 3},
+			},
+			[]any{
+				[]any{alSym("routine"), "c", 4},
+				[]any{alSym("routine"), alSym("b"), 5},
+				[]any{alSym("extra"), alSym("form")},
+				[]any{alSym("routine"), "c", 6},
+			},
+		},
+		nil,
+	)
+	e12 := func() any {
+		if alEqual(merged, []any{
+			[]any{alSym("routine"), alSym("b"), 5},
+			[]any{alSym("routine"), alSym("a"), 2},
+			"b",
+			nil,
+			[]any{alSym("routine"), "c", 6},
+			[]any{alSym("extra"), alSym("form")},
+		}) {
+			return e11
+		} else {
+			return alCons("indexed runtime merge changed declaration order or override semantics", e11)
+		}
+	}()
+	if (e12 == nil) {
 		return []any{true, "xa-air-rt-selftest", xaListLen(xaAirModFuncs(mX64))}
 	} else {
-		return []any{nil, "xa-air-rt-selftest", reverse(e11)}
+		return []any{nil, "xa-air-rt-selftest", reverse(e12)}
 	}
+}
+
+// Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
+func xaAirRtIndexRoutineGroups(groups any, forms any, byName any, order any) any {
+	if (!(forms == nil)) {
+		f := alHead(forms)
+		nm := xaAirRtRoutineName(f)
+		if stringp(nm) {
+			order1 := func() any { if alHas(byName, nm) { return order }; return alCons(nm, order) }()
+			return xaAirRtIndexRoutineGroups(groups, alTail(forms), alPut(byName, nm, f), order1)
+		} else {
+			return xaAirRtIndexRoutineGroups(groups, alTail(forms), byName, alCons(alCons(nil, f), order))
+		}
+	} else if (groups == nil) {
+		return alCons(byName, order)
+	} else {
+		return xaAirRtIndexRoutineGroups(alTail(groups), alHead(groups), byName, order)
+	}
+}
+
+// Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
+func xaAirRtEmitRoutineGroups(order any, byName any, acc any) any {
+	if (order == nil) {
+		return acc
+	} else {
+		item := alHead(order)
+		form := func() any { if stringp(item) { return alGet(byName, item) }; return alTail(item) }()
+		return xaAirRtEmitRoutineGroups(alTail(order), byName, alCons(form, acc))
+	}
+}
+
+// Merge raw runtime waves from an empty base in one index pass and one emission pass.
+func xaAirRtMergeRoutineGroupsIndexed(groups any) any {
+	indexed := xaAirRtIndexRoutineGroups(groups, nil, map[any]any{}, nil)
+	return xaAirRtEmitRoutineGroups(alTail(indexed), alHead(indexed), nil)
 }
 

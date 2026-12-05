@@ -1592,8 +1592,8 @@
         (store i64 (i64->ptr to_slot) 0 to_p)))
 
     ;; Leaf Cheney BFS scan loop for 2-gen major GC (no shared binaries): returns updated to_p directly, checks
-    ;; heap bounds before tag decode, and uses 16B SIMD payload copies with a single-register >48B loop. Pairs take
-    ;; a straight-line car/cdr path that touches the cdr target's header first so the two misses overlap.
+    ;; heap bounds before tag decode, and uses 16B SIMD payload copies with a single-register >48B loop.
+    ;; The pair fast path preserves forwarding order by updating car before cdr.
     (routine "rt_w1s_gc_scan_major_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64) (os i64) (osz i64)) -> (i64)
       (attrs noguard)
       (let ((scan i64 scan_s)
@@ -1606,10 +1606,10 @@
                     (ov0 i64 (load i64 (i64->ptr scan) 8))
                     (ov1 i64 (load i64 (i64->ptr scan) 16)))
                 (set! scan (+ scan 24))
-                ;; A word inside either from-space range is a readable address, so this early touch is safe.
-                (if (or (u< (- ov1 os) osz) (u< (- ov1 ns) nsz))
-                  (let ((pf i64 (load-vol i64 (i64->ptr (and ov1 -8)) 0)))
-                    (set! pf 0)))
+                ;; A range hit is only a candidate, not proof of a pointer tag.
+                ;; Do not read a header merely to warm the cdr's cache line.
+                ;; When both slots alias, the cdr must read the forwarding
+                ;; header installed by the car copy, not an earlier header.
                 (if (or (u< (- ov0 os) osz) (u< (- ov0 ns) nsz))
                   (let ((tg i64 (and ov0 7)))
                     (if (u< (- tg 1) 6)
@@ -1947,8 +1947,8 @@
 
     ;; Leaf Cheney BFS scan loop for 2-gen minor GC: returns updated to_p directly, checks nursery bounds before
     ;; tag decode on every slot, and uses 16B SIMD payload copies with a single-register >48B loop (zero scan spill).
-    ;; Pairs (the commonest promoted object) take a straight-line car/cdr path with no slot-loop setup, and the cdr
-    ;; target's header is touched (volatile load) before the car copy so the two nursery misses overlap.
+    ;; Pairs take a straight-line car/cdr path with no slot-loop setup. The cdr is examined only once the
+    ;; car's forwarding update, if any, has been installed.
     (routine "rt_w1s_gc_scan_minor_loop" ((scan_s i64) (to_p_in i64) (ns i64) (nsz i64)) -> (i64)
       (attrs noguard)
       (let ((scan i64 scan_s)
@@ -1964,10 +1964,10 @@
                     (ov0 i64 (load i64 (i64->ptr scan) 8))
                     (ov1 i64 (load i64 (i64->ptr scan) 16)))
                 (set! scan (+ scan 24))
-                ;; Any word in the nursery range is a readable address, so this early touch is always safe.
-                (if (u< (- ov1 ns) tagged_span)
-                  (let ((pf i64 (load-vol i64 (i64->ptr (and ov1 -8)) 0)))
-                    (set! pf 0)))
+                ;; Use the rounded span for both range guards, but only load
+                ;; after validating the individual slot's tag. Process the cdr
+                ;; after the car so pair slots that alias observe the fresh
+                ;; forwarding header.
                 (if (u< (- ov0 ns) tagged_span)
                   (let ((tg i64 (and ov0 7)))
                     ;; A fixnum whose bits look like a nursery address must never be dereferenced.
@@ -2918,8 +2918,8 @@
                                 (let ((ndp ptr (i64->ptr ndst))
                                       (dop ptr (i64->ptr dobj)))
                                   (store i64 ndp 0 dhdr)
-                                  (store i64 ndp 8 (load i64 dop 8))
-                                  (store i64 ndp 16 (load i64 dop 16))
+                                  ;; The pair's two payload words fit in one unaligned 16-byte copy.
+                                  (vstore (vec i8 16) ndp 8 (vload (vec i8 16) dop 8))
                                   (store i64 dop 0 (or ndst 1))
                                   (store i64 (i64->ptr cur_dst) 16 (or ndst 1))
                                   (set! cur_dst ndst)

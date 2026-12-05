@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 300 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 303 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3532,10 +3532,12 @@ def xa_air_rt_merge_routines(base_routines, override_routines):
         r0 = xa_air_rt_merge_base_loop(base_routines, ov_map, {}, None)
         return xa_air_rt_merge_ov_loop(override_routines, ov_map, head(r0), tail(r0))
 
-# Folds multiple layered runtime wave routine lists (core, W1, W2) into one merged list.
+# Merges raw routine layers, keeping the pairwise semantics for an explicitly supplied base list.
 def xa_air_rt_merge_routine_groups(routine_lists, acc):
     if (routine_lists is None):
         return acc
+    elif (acc is None):
+        return xa_air_rt_merge_routine_groups_indexed(routine_lists)
     else:
         return xa_air_rt_merge_routine_groups(tail(routine_lists), xa_air_rt_merge_routines(acc, head(routine_lists)))
 
@@ -14967,8 +14969,59 @@ def xa_air_rt_selftest():
         if (head(vbad_sel) is None)
         else cons("non-b1 (select x 1 0) unexpectedly passed verification", e10)
     )
-    if (e11 is None):
+    merged = xa_air_rt_merge_routine_groups([
+        None,
+        [[sym("routine"), "b", 1], [sym("routine"), sym("a"), 2], "b", None, [sym("routine"), "b", 3]],
+        [
+            [sym("routine"), "c", 4],
+            [sym("routine"), sym("b"), 5],
+            [sym("extra"), sym("form")],
+            [sym("routine"), "c", 6]
+        ]
+    ], None)
+    e12 = (
+        e11
+        if al_equal(merged, [
+            [sym("routine"), sym("b"), 5],
+            [sym("routine"), sym("a"), 2],
+            "b",
+            None,
+            [sym("routine"), "c", 6],
+            [sym("extra"), sym("form")]
+        ])
+        else cons("indexed runtime merge changed declaration order or override semantics", e11)
+    )
+    if (e12 is None):
         return [True, "xa-air-rt-selftest", xa_list_len(xa_air_mod_funcs(m_x64))]
     else:
-        return [None, "xa-air-rt-selftest", reverse(e11)]
+        return [None, "xa-air-rt-selftest", reverse(e12)]
+
+# Index each named routine once: keep its first position and last definition, and retain unnamed forms in place.
+def xa_air_rt_index_routine_groups(groups, forms, by_name, order):
+    if (not (forms is None)):
+        f = head(forms)
+        nm = xa_air_rt_routine_name(f)
+        if stringp(nm):
+            order1 = (order if (nm in by_name) else cons(nm, order))
+            return xa_air_rt_index_routine_groups(groups, tail(forms), map_put(by_name, nm, f), order1)
+        else:
+            return xa_air_rt_index_routine_groups(groups, tail(forms), by_name, cons(cons(None, f), order))
+    elif (groups is None):
+        return cons(by_name, order)
+    else:
+        return xa_air_rt_index_routine_groups(tail(groups), head(groups), by_name, order)
+
+# Resolve names in declaration order without rescanning earlier waves; boxed unnamed forms bypass lookup.
+def xa_air_rt_emit_routine_groups(order, by_name, acc):
+    if (order is None):
+        return acc
+    else:
+        item = head(order)
+        form = (by_name.get(item) if stringp(item) else tail(item))
+        return xa_air_rt_emit_routine_groups(tail(order), by_name, cons(form, acc))
+
+# Merge raw runtime waves from an empty base in one index pass and one emission pass.
+def xa_air_rt_merge_routine_groups_indexed(groups):
+    indexed = xa_air_rt_index_routine_groups(groups, None, {}, None)
+    return xa_air_rt_emit_routine_groups(tail(indexed), head(indexed), None)
 
