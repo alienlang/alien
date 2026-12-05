@@ -194,8 +194,16 @@
          (s13 (fv2-ok s12 "ffi-callback canonical encoding round-trips"
                 (and (xa-ffi-cb-canon-p enc) (equal (nth 1 dec) "my-cb") (equal (nth 3 dec) "bool")
                      (xa-ffi-sigs-equal-p (nth 2 dec) "bool" (nth 2 cb) "bool"))
-                (list enc dec))))
-    s13))
+                (list enc dec)))
+         (s14 (fv2-expect-err s13 "export-c cannot claim a callback trampoline label"
+                (lambda () (xa-ffi-collect-decls (parse-lisp "(export-c \"__alien_cb_0_add7\" f-run () -> i64)")))
+                "reserved internal prefix"))
+         (s15 (fv2-expect-err s14 "extern-c cannot name a callback trampoline"
+                (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c cb \"__alien_cb_0_add7\" () -> i64)")))
+                "reserved internal prefix")))
+    (fv2-expect-err s15 "extern-c cannot name an internal runtime routine"
+      (lambda () (xa-ffi-collect-decls (parse-lisp "(extern-c cb \"rt_lib_enter\" () -> i64)")))
+      "reserved internal prefix")))
 
 ;; Source prelude declaring an extern-c taking a `c-fn` callback and two candidate Alien callback targets.
 (def fv2-cb-prelude ()
