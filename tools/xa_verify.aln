@@ -6341,24 +6341,18 @@
         (t
          (xan-s-enrich-nl (cdr tids) all-tids terms lom him st done))))))
 
-;; Polynomial equality shortcut over linear defs + mul terms (structural HAMT keys, zero string allocs!)
-;; Collect opposite inequality pairs (l <= 0 and -l <= 0) representing exact linear equalities in the active set.
-(def xan-s-find-lin-defs (act seen-map)
-  ;; Build map: opposite-lin -> (idx . lin) to find exact equalities
-  (xan-s-find-eq-pairs act (map) nil))
-
-;; Hash-match opposing active inequalities (l and -l) to identify exact equalities in O(n).
-(def xan-s-find-eq-pairs ((act (list any)) (tbl xan-AnyUMap) (eqs (list any))) -> (list any)
+;; Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
+;; so the constant need not be part of the key, but must be compared exactly before returning a pair.
+(def- xan-s-find-eq-pairs ((act (list any)) (tbl xan-AnyUMap) (eqs (list any))) -> (list any)
   (if (null act)
     eqs
     (let* ((it (car act))
            (lin (cdr it))
            (cs-key (xan-s-cs-key (cdr lin)))
-           (opp-key (cons (- 0 (car lin)) (xan-s-cs-opposite-key cs-key)))
-           (hit (get tbl opp-key)))
-      (if (not (null hit))
+           (hit (get tbl (xan-s-cs-opposite-key cs-key))))
+      (if (and (not (null hit)) (= (+ (car lin) (cadr hit)) 0))
         (xan-s-find-eq-pairs (cdr act) tbl (cons (cons it hit) eqs))
-        (xan-s-find-eq-pairs (cdr act) (put tbl (cons (car lin) cs-key) it) eqs)))))
+        (xan-s-find-eq-pairs (cdr act) (put tbl cs-key it) eqs)))))
 
 ;; Iteratively extract acyclic lin-def and mul-def polynomial definitions for the polynomial contradiction shortcut.
 (def xan-s-build-poly-defs (eq-pairs mul-tids terms pmap dsteps-rev rounds)
@@ -14134,8 +14128,14 @@
          (edge (list (cons 134217726 1) (cons 134217727 -1)))
          (wide (list (cons 134217727 1) (cons 134217728 -1)))
          (hyps (list (xan-lin-var 0) (xan-lin-const 7) (xan-lin-const 8)))
-         (first (xan-s-load-hyps hyps 0 (map) nil)))
-    (and (equal (xan-s-cs-key unit) unit)
+         (first (xan-s-load-hyps hyps 0 (map) nil))
+         (large 1152921504606846977)
+         (pos (cons 0 (cons large mixed)))
+         (neg (cons 1 (cons (- 0 large) (xan-lin-neg-coeffs mixed nil))))
+         (loose (cons 1 (cons (- -1 large) (cddr neg)))))
+    (and (equal (xan-s-find-eq-pairs (list pos neg) (map) nil) (list (cons neg pos)))
+         (null (xan-s-find-eq-pairs (list pos loose) (map) nil))
+         (equal (xan-s-cs-key unit) unit)
          (equal (xan-s-cs-opposite-key (xan-s-cs-key unit)) (list (cons vmax -1)))
          (eq (xan-s-cs-key (cdr (xan-lin-var 0))) 0)
          (eq (xan-s-cs-key (cdr (xan-lin-var-c 0 -1))) -1)

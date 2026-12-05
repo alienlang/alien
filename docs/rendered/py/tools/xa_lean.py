@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1145 fns, 0 structs | 79 effectful]
+# [Alien pure view (python) | 1146 fns, 0 structs | 79 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -18704,9 +18704,39 @@ def xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, u
 def xal_translate_emit(mod_name, defuns, tdecls_ord, laws, def_map, tenv):
     return xal_translate_emit_opts(mod_name, defuns, tdecls_ord, laws, def_map, tenv, None)
 
+# Test for a possible normalizer target before rebuilding ordinary programs. Dotted and quoted data can
+# trigger the slow path, but no match/recv-match head that the rewriter could visit is missed.
+# local
+def xal_mnorm_needed_p(e: Any, pending: list[Any]) -> bool:
+    if pairp(e):
+        hd = head(e)
+        return (
+            True
+            if al_eq(hd, sym("match"))
+            else (
+                True
+                if al_eq(hd, sym("recv-match"))
+                else (
+                    xal_mnorm_needed_p(hd, cons(tail(e), pending))
+                    if pairp(hd)
+                    else xal_mnorm_needed_p(tail(e), pending)
+                )
+            )
+        )
+    elif (pending is None):
+        return None
+    else:
+        return xal_mnorm_needed_p(head(pending), tail(pending))
+
 # End-to-end AST-to-Lean 4 pipeline with optional precompiled AlienPrelude import (for --self-test).
 def xal_translate_program_opts(forms0, mod_name, use_pre):
-    return xal_let_ok_or(xal_fail_mv4, (nforms(xal_mnorm_eval(forms0, None)))(
+    return xal_let_ok_or(xal_fail_mv4, (nforms(
+        (
+            xal_mnorm_eval(forms0, None)
+            if al_truthy(xal_mnorm_needed_p(forms0, None))
+            else cons(True, forms0)
+        )
+    ))(
         tforms(xal_t9c_desugar(nforms)),
         mforms(xal_expand_modules(tforms)),
         forms(xal_expand_thread_forms(mforms)),

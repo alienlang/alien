@@ -3,6 +3,7 @@
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
+const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
@@ -652,7 +653,7 @@ export function xaAcrCompileElfCoopPacked(forms: unknown): unknown {
 // local
 /** @caps !io */
 function xaAcrCShowSelftest(res: unknown): unknown {
-  return print((stringp(res) ? res : String(res)));
+  return print((stringp(res) ? res : al_str(res)));
 }
 
 /** True when the quad right after (label lbl) in normalized .data xs holds exactly v. */
@@ -703,9 +704,9 @@ export function xaAcrSelftestFrameGuard(): unknown {
     })
   );
   if ((!(al_equal(fb, 4344n)))) {
-    throw new Error(("acr-frame-guard-selftest: frame bytes " + String(fb) + " != 4344"));
+    throw new Error(("acr-frame-guard-selftest: frame bytes " + al_str(fb) + " != 4344"));
   } else if ((!(al_equal(mf, 4344n)))) {
-    throw new Error(("acr-frame-guard-selftest: max frame " + String(mf) + " != 4344"));
+    throw new Error(("acr-frame-guard-selftest: max frame " + al_str(mf) + " != 4344"));
   } else if ((!(al_truthy(xaAcrCQuadAfterP(pd, "acr_max_frame", 12345n))))) {
     throw new Error("acr-frame-guard-selftest: acr_max_frame was not patched");
   } else if ((!(al_equal(xaListLen(pd), xaListLen(dn))))) {
