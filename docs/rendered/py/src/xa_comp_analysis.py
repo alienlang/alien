@@ -1005,6 +1005,10 @@ def xa_builtin_info_ffi(name):
         return [2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"]
     elif al_equal(name, "ffi-write-i64-vec"):
         return [3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"]
+    elif al_equal(name, "ffi-f64-dot-ptr"):
+        return [3, "rt_ffi_f64_dot_ptr", "rt_clo_ffi_f64_dot_ptr"]
+    elif al_equal(name, "ffi-f64-dot-norm-ptr"):
+        return [3, "rt_ffi_f64_dot_norm_ptr", "rt_clo_ffi_f64_dot_norm_ptr"]
     else:
         return None
 
@@ -3087,7 +3091,8 @@ def xa_typ_builtin_ret(hname, argc):
             elif ((al_equal(argc, 1) and
                     al_truthy(xa_str_in(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) or
                 (al_equal(argc, 2) and
-                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64")))):
+                    al_truthy(xa_str_in(hname, "f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64"))) or
+                (al_equal(argc, 3) and al_equal(hname, "ffi-f64-dot-ptr"))):
                 return "f64"
             elif ((al_equal(argc, 1) and al_equal(hname, "f64-vec-from-list")) or
                 (al_equal(argc, 2) and
@@ -21473,7 +21478,9 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-read-f64-vec-into!") or
                 al_equal(nm, "ffi-write-f64-vec") or
                 al_equal(nm, "ffi-read-i64-vec") or
-                al_equal(nm, "ffi-write-i64-vec")):
+                al_equal(nm, "ffi-write-i64-vec") or
+                al_equal(nm, "ffi-f64-dot-ptr") or
+                al_equal(nm, "ffi-f64-dot-norm-ptr")):
                 return "ffi"
             else:
                 return None
