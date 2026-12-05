@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 382 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 383 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_bases/4, xar_mangle_fresh/4, xar_mangle_assign/6, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_ty_unique_base/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/3, xar_stbl_bounds_map/4, xar_stbl_with_bounds/4, xar_cur_bound_tvs/2, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_methods/1, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_impl_base_raw/2, xar_impl_member_rename/2, xar_impl_member_name/1, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_defs/2, xar_expand_impl_forms/2, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_defs_list/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_prescan_trait_methods/3, xar_prescan_trait/3, xar_prescan_impl_names/3, xar_prescan_impl/3, xar_trait_form_of/2, xar_trait_impls/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_py_tvar_lines/3, xar_render_banner/2]).
+-export([xar_write_stdout/1, xar_write_stderr/1, xar_err/1, xar_rev_append/2, xar_append_fast/2, xar_map_list_loop/3, xar_map_list/2, xar_all_p/2, xar_filter_loop/3, xar_filter/2, xar_proper_list_len_loop/2, xar_proper_list_len/1, xar_proper_list_p/1, xar_ms_since/1, xar_format_ms/1, xar_regular_file_p/1, xar_safe_unlink/1, xar_path_join/2, xar_count_lines_loop/4, xar_count_lines/1, xar_str_contains_p/2, xar_spaces_loop/2, xar_indent/1, xar_indent2/1, xar_lang_indent/2, xar_lang_unit/1, xar_indent_cont_loop/6, xar_indent_cont/2, xar_list_needs_wrap_p/3, xar_fmt_delim_items_loop/4, xar_fmt_delim/6, xar_fmt_bin_chain_loop/5, xar_fmt_bin_chain/4, xar_has_depth0_nl_loop/6, xar_wrap_py_cond/1, xar_hex_nibble/1, xar_escape_ctrl/1, xar_escape_str_loop/5, xar_escape_str/1, xar_cont_p/5, xar_utf8_seq_len/3, xar_bad_byte_esc/2, xar_ascii_scan4/3, xar_find_non_ascii/3, xar_find_non_ascii_tail/3, xar_fix_bytes/2, xar_list_to_set_loop/2, xar_list_to_set/1, xar_vec_to_list_loop/3, xar_vec_to_list/1, xar_compact_str_loop/6, xar_sanitize_comment_loop/6, xar_sanitize_comment/2, xar_annotate_line/2, xar_skip_shebang/2, xar_skip_ws/3, xar_find_bs_before/3, xar_bar_end/3, xar_atom_end/4, xar_vl_list/2, xar_vl_vec/3, xar_vl/1, xar_lc_first/1, xar_has_vec_loop/1, xar_parse_lisp/1, xar_kw_py/0, xar_kw_js/0, xar_kw_rust/0, xar_kw_map/1, xar_is_alnum_or_under/1, xar_cap_cc/1, xar_is_camel/1, xar_san_special/3, xar_san_loop/7, xar_fix_ident_head/2, xar_last_slash_loop/4, xar_split_dot_loop/5, xar_fmt_mod_segs/4, xar_fmt_mod_path/3, xar_kw_lang_from_map/1, xar_sanitize_ident/3, xar_qual_prefix_ok/3, xar_top_slash_sym_p/2, xar_sanitize_ident_base/3, xar_pascal_loop/5, xar_pascal_ident/2, xar_mod_flat_segs_loop/4, xar_mod_pascal_segs_loop/3, xar_mod_flat_pfx/3, xar_mod_pascal_pfx/2, xar_inline_mod_p/2, xar_inline_mod_root_p/2, xar_ts_resolve_alias_pfx/3, xar_mod_has_def_p/3, xar_mod_has_type_p/3, xar_top_type_p/2, xar_resolve_mod_sym/4, xar_lookup_pascal_in/5, xar_lookup_pascal/3, xar_env_empty/1, xar_env_empty_s/2, xar_env_rmap/1, xar_env_used/1, xar_env_kw/1, xar_env_curmod/1, xar_env_aliases/1, xar_env_unqual/1, xar_env_with_mod/4, xar_env_with_used/2, xar_merge_used_loop/2, xar_env_fresh_loop/4, xar_env_alloc/4, xar_env_loc_marks_loop/2, xar_env_loc_marks/1, xar_env_alloc_wild/4, xar_env_lookup_in_opt/5, xar_env_lookup_in/4, xar_env_lookup/3, xar_env_lookup_str/3, xar_mangle_fresh/4, xar_mangle_reserved/1, xar_internal_names/0, xar_mangle_marks/2, xar_user_defs_loop/2, xar_qual_mods_loop/2, xar_mangle_marks_pfx/3, xar_mangle_bases_and_map/5, xar_mangle_assign2/10, xar_mark_internal/2, xar_top_slash_mark_one/3, xar_top_slash_field_marks/4, xar_top_slash_marks_loop/3, xar_top_slash_marks/2, xar_synth_ctor_names/3, xar_name_set/2, xar_build_mangle/3, xar_merge_map/2, xar_merge_keys/3, xar_stbl_kw/2, xar_pascal_key_p/1, xar_pascal_ulow/2, xar_pascal_collect/4, xar_pascal_fresh/4, xar_pascal_assign/4, xar_pascal_apply/3, xar_fix_pascal_collisions/1, xar_strip_bang/1, xar_ty_is_unique_p/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/3, xar_stbl_bounds_map/4, xar_stbl_with_bounds/4, xar_cur_bound_tvs/2, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_methods/1, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_impl_base_raw/2, xar_impl_member_rename/2, xar_impl_member_name/1, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_defs/2, xar_expand_impl_forms/2, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_prescan_trait_methods/3, xar_prescan_trait/3, xar_prescan_impl_names/3, xar_prescan_impl/3, xar_trait_form_of/2, xar_trait_impls/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/2, xar_sized_vec_form_p/2, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_banner/2]).
 -export_type([xar_strlist/0, xar_strset/0, xar_strmap/0, xar_parseres/0, xar_mapfn/2, xar_pred/1]).
 
 %% Shared type aliases for common renderer containers and pure higher-order callbacks.
@@ -26,6 +26,11 @@ xar_lang_case(Lang, PyExpr, JsExpr, RsExpr) ->
 % @macro
 xar_str_eq2(X, A, B) ->
     ['or', [equal, X, A], [equal, X, B]].
+
+%% Flush the pending source span [seg, i) of a byte-slicing scanner onto its reversed output list.
+% @macro
+xar_core_m_flush(S, Seg, I, Acc) ->
+    ['if', ['fx>', I, Seg], [cons, [sub, S, Seg, I], Acc], Acc].
 
 %% Hygienic multi-substring assertion helper (evaluates hay once).
 % @macro
@@ -313,13 +318,7 @@ xar_lang_unit(Lang) ->
 xar_indent_cont_loop(S, I, N, Pad, Seg, Acc) ->
     Pos = string_find(S, "\n", I),
     case (Pos < 0) of
-        true ->
-            bytes_concat(
-                lists:reverse(case (Seg < N) of
-                    true -> al_cons(al_sub(S, Seg, N), Acc);
-                    false -> Acc
-                end)
-            );
+        true -> bytes_concat(lists:reverse(xar_core_m_flush(S, Seg, N, Acc)));
         false ->
             Nxt = al_wrap((Pos + 1)),
             case ((Nxt >= N) orelse (al_at(S, Nxt) =:= 10)) of
@@ -499,19 +498,13 @@ xar_escape_ctrl(Cc) ->
 xar_escape_str_loop(S, I, N, Seg, Acc) ->
     case (I >= N) of
         true ->
-            Acc2 = case (I > Seg) of
-                true -> al_cons(al_sub(S, Seg, I), Acc);
-                false -> Acc
-            end,
+            Acc2 = xar_core_m_flush(S, Seg, I, Acc),
             bytes_concat(al_cons("\"", lists:reverse(al_cons("\"", Acc2))));
         false ->
             Cc = al_at(S, I),
             case ((Cc =:= 34) orelse (Cc =:= 92) orelse (Cc < 32) orelse (Cc =:= 127)) of
                 true ->
-                    Acc2_1 = case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end,
+                    Acc2_1 = xar_core_m_flush(S, Seg, I, Acc),
                     xar_escape_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(xar_escape_ctrl(Cc), Acc2_1));
                 false -> xar_escape_str_loop(S, al_wrap((I + 1)), N, Seg, Acc)
             end
@@ -642,13 +635,7 @@ xar_fix_bytes_loop(S, I, N, Seg, Nul, Lang, Acc) ->
         true ->
             case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0)) of
                 true -> S;
-                false ->
-                    bytes_concat(
-                        lists:reverse(case (N > Seg) of
-                            true -> al_cons(al_sub(S, Seg, N), Acc);
-                            false -> Acc
-                        end)
-                    )
+                false -> bytes_concat(lists:reverse(xar_core_m_flush(S, Seg, N, Acc)))
             end;
         false ->
             C = al_at(S, I),
@@ -661,10 +648,7 @@ xar_fix_bytes_loop(S, I, N, Seg, Nul, Lang, Acc) ->
                     Next,
                     xar_find_nul(S, Next, N),
                     Lang,
-                    al_cons("?", case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end)
+                    al_cons("?", xar_core_m_flush(S, Seg, I, Acc))
                 );
                 false -> case (C < 128) of
                     true -> xar_fix_bytes_loop(S, xar_find_non_ascii(S, al_wrap((I + 1)), Nul), N, Seg, Nul, Lang, Acc);
@@ -679,10 +663,7 @@ xar_fix_bytes_loop(S, I, N, Seg, Nul, Lang, Acc) ->
                                 al_wrap((I + 1)),
                                 Nul,
                                 Lang,
-                                al_cons(xar_bad_byte_esc(C, Lang), case (I > Seg) of
-                                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                                    false -> Acc
-                                end)
+                                al_cons(xar_bad_byte_esc(C, Lang), xar_core_m_flush(S, Seg, I, Acc))
                             )
                     end
                 end
@@ -728,15 +709,21 @@ xar_vec_to_list_loop(V, I, Acc) ->
 xar_vec_to_list(V) ->
     xar_vec_to_list_loop(V, al_wrap((al_len(V) - 1)), nil).
 
+%% Detect the 3-byte UTF-8 U+2028/U+2029 line/paragraph separators (E2 80 A8/A9) that start at byte I.
+% local
+% -spec xar_core_m_ls_ps_p(any(), any(), any(), any()) -> boolean().
+xar_core_m_ls_ps_p(S, I, N, Cc) ->
+    ((Cc =:= 226) andalso
+        (al_wrap((I + 2)) < N) andalso
+        (al_at(S, al_wrap((I + 1))) =:= 128) andalso
+        ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))).
+
 %% Collapse whitespace (including UTF-8 U+2028/U+2029), replace NUL and ill-formed UTF-8 bytes, and
 %% truncate to 120 bytes for `--annotate` comments.
 xar_compact_str_loop(S, I, N, Seg, Acc, LastWs) ->
     case ((I >= N) orelse (I >= 120)) of
         true ->
-            Acc2 = case (I > Seg) of
-                true -> al_cons(al_sub(S, Seg, I), Acc);
-                false -> Acc
-            end,
+            Acc2 = xar_core_m_flush(S, Seg, I, Acc),
             Out = case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0) andalso (I >= N)) of
                 true -> S;
                 false -> bytes_concat(lists:reverse(Acc2))
@@ -748,41 +735,40 @@ xar_compact_str_loop(S, I, N, Seg, Acc, LastWs) ->
         false ->
             Cc = al_at(S, I),
             case (Cc =:= 0) of
-                true -> Acc2_1 = case (I > Seg) of
-                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                    false -> Acc
-                end,
+                true -> Acc2_1 = xar_core_m_flush(S, Seg, I, Acc),
                 xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons("?", Acc2_1), nil);
-                false -> case ((Cc =:= 226) andalso
-                    (al_wrap((I + 2)) < N) andalso
-                    (al_at(S, al_wrap((I + 1))) =:= 128) andalso
-                    ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))) of
-                    true -> Acc2_2 = case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end,
-                    case al_truthy(LastWs) of
-                        true -> xar_compact_str_loop(S, al_wrap((I + 3)), N, al_wrap((I + 3)), Acc2_2, true);
-                        false -> xar_compact_str_loop(S, al_wrap((I + 3)), N, al_wrap((I + 3)), al_cons(" ", Acc2_2), true)
-                    end;
-                    false -> case ((Cc =:= 10) orelse (Cc =:= 13) orelse (Cc =:= 9) orelse (Cc =:= 32)) of
-                        true -> Acc2_3 = case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end,
+                false -> case al_truthy(xar_core_m_ls_ps_p(S, I, N, Cc)) of
+                    true -> Acc2_2 = xar_core_m_flush(S, Seg, I, Acc),
+                    xar_compact_str_loop(
+                        S,
+                        al_wrap((I + 3)),
+                        N,
+                        al_wrap((I + 3)),
                         case al_truthy(LastWs) of
-                            true -> xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Acc2_3, true);
-                            false -> xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons(" ", Acc2_3), true)
-                        end;
+                            true -> Acc2_2;
+                            false -> al_cons(" ", Acc2_2)
+                        end,
+                        true
+                    );
+                    false -> case ((Cc =:= 10) orelse (Cc =:= 13) orelse (Cc =:= 9) orelse (Cc =:= 32)) of
+                        true -> Acc2_3 = xar_core_m_flush(S, Seg, I, Acc),
+                        xar_compact_str_loop(
+                            S,
+                            al_wrap((I + 1)),
+                            N,
+                            al_wrap((I + 1)),
+                            case al_truthy(LastWs) of
+                                true -> Acc2_3;
+                                false -> al_cons(" ", Acc2_3)
+                            end,
+                            true
+                        );
                         false -> case (Cc >= 128) of
                             true -> K = xar_utf8_seq_len(S, I, N),
                             case (K > 0) of
                                 true -> xar_compact_str_loop(S, al_wrap((I + K)), N, Seg, Acc, nil);
                                 false ->
-                                    Acc2_4 = case (I > Seg) of
-                                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                                        false -> Acc
-                                    end,
+                                    Acc2_4 = xar_core_m_flush(S, Seg, I, Acc),
                                     xar_compact_str_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), al_cons("?", Acc2_4), nil)
                             end;
                             false -> xar_compact_str_loop(S, al_wrap((I + 1)), N, Seg, Acc, nil)
@@ -799,55 +785,31 @@ xar_sanitize_comment_loop(S, I, N, Seg, IsBlock, Acc) ->
         true ->
             case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0)) of
                 true -> S;
-                false ->
-                    bytes_concat(
-                        lists:reverse(case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end)
-                    )
+                false -> bytes_concat(lists:reverse(xar_core_m_flush(S, Seg, I, Acc)))
             end;
         false ->
             Cc = al_at(S, I),
             case (Cc =:= 0) of
-                true -> Acc2 = case (I > Seg) of
-                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                    false -> Acc
-                end,
+                true -> Acc2 = xar_core_m_flush(S, Seg, I, Acc),
                 xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons("?", Acc2));
                 false -> case ((Cc =:= 10) orelse (Cc =:= 13)) of
-                    true -> Acc2_1 = case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end,
+                    true -> Acc2_1 = xar_core_m_flush(S, Seg, I, Acc),
                     xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons(" ", Acc2_1));
-                    false -> case ((Cc =:= 226) andalso
-                        (al_wrap((I + 2)) < N) andalso
-                        (al_at(S, al_wrap((I + 1))) =:= 128) andalso
-                        ((al_at(S, al_wrap((I + 2))) =:= 168) orelse (al_at(S, al_wrap((I + 2))) =:= 169))) of
-                        true -> Acc2_2 = case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end,
+                    false -> case al_truthy(xar_core_m_ls_ps_p(S, I, N, Cc)) of
+                        true -> Acc2_2 = xar_core_m_flush(S, Seg, I, Acc),
                         xar_sanitize_comment_loop(S, al_wrap((I + 3)), N, al_wrap((I + 3)), IsBlock, al_cons(" ", Acc2_2));
                         false -> case (al_truthy(IsBlock) andalso
                             (Cc =:= 42) andalso
                             (al_wrap((I + 1)) < N) andalso
                             (al_at(S, al_wrap((I + 1))) =:= 47)) of
-                            true -> Acc2_3 = case (I > Seg) of
-                                true -> al_cons(al_sub(S, Seg, I), Acc);
-                                false -> Acc
-                            end,
+                            true -> Acc2_3 = xar_core_m_flush(S, Seg, I, Acc),
                             xar_sanitize_comment_loop(S, al_wrap((I + 2)), N, al_wrap((I + 2)), IsBlock, al_cons("* /", Acc2_3));
                             false -> case (Cc >= 128) of
                                 true -> K = xar_utf8_seq_len(S, I, N),
                                 case (K > 0) of
                                     true -> xar_sanitize_comment_loop(S, al_wrap((I + K)), N, Seg, IsBlock, Acc);
                                     false ->
-                                        Acc2_4 = case (I > Seg) of
-                                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                                            false -> Acc
-                                        end,
+                                        Acc2_4 = xar_core_m_flush(S, Seg, I, Acc),
                                         xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), IsBlock, al_cons("?", Acc2_4))
                                 end;
                                 false -> xar_sanitize_comment_loop(S, al_wrap((I + 1)), N, Seg, IsBlock, Acc)
@@ -1309,21 +1271,12 @@ xar_san_loop(S, I, N, Seg, Camel, CapNext, Acc) ->
         true ->
             case ((Acc =:= nil orelse Acc =:= []) andalso (Seg =:= 0)) of
                 true -> S;
-                false ->
-                    bytes_concat(
-                        lists:reverse(case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end)
-                    )
+                false -> bytes_concat(lists:reverse(xar_core_m_flush(S, Seg, I, Acc)))
             end;
         false ->
             Cc = al_at(S, I),
             case ((Cc =:= 45) andalso (al_wrap((I + 1)) < N) andalso (al_at(S, al_wrap((I + 1))) =:= 62)) of
-                true -> Acc2 = case (I > Seg) of
-                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                    false -> Acc
-                end,
+                true -> Acc2 = xar_core_m_flush(S, Seg, I, Acc),
                 Tok = case al_truthy(Camel) of
                     true ->
                         case (Acc2 =:= nil orelse Acc2 =:= []) of
@@ -1334,10 +1287,7 @@ xar_san_loop(S, I, N, Seg, Camel, CapNext, Acc) ->
                 end,
                 xar_san_loop(S, al_wrap((I + 2)), N, al_wrap((I + 2)), Camel, Camel, al_cons(Tok, Acc2));
                 false -> case (Cc =:= 45) of
-                    true -> Acc2_1 = case (I > Seg) of
-                        true -> al_cons(al_sub(S, Seg, I), Acc);
-                        false -> Acc
-                    end,
+                    true -> Acc2_1 = xar_core_m_flush(S, Seg, I, Acc),
                     case al_truthy(Camel) of
                         true ->
                             xar_san_loop(
@@ -1357,17 +1307,11 @@ xar_san_loop(S, I, N, Seg, Camel, CapNext, Acc) ->
                     false -> case al_truthy(xar_is_alnum_or_under(Cc)) of
                         true -> case (al_truthy(CapNext) andalso (Cc >= 97) andalso (Cc =< 122)) of
                             true ->
-                                Acc2_2 = case (I > Seg) of
-                                    true -> al_cons(al_sub(S, Seg, I), Acc);
-                                    false -> Acc
-                                end,
+                                Acc2_2 = xar_core_m_flush(S, Seg, I, Acc),
                                 xar_san_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Camel, nil, al_cons(xar_cap_cc(Cc), Acc2_2));
                             false -> xar_san_loop(S, al_wrap((I + 1)), N, Seg, Camel, nil, Acc)
                         end;
-                        false -> Acc2_3 = case (I > Seg) of
-                            true -> al_cons(al_sub(S, Seg, I), Acc);
-                            false -> Acc
-                        end,
+                        false -> Acc2_3 = xar_core_m_flush(S, Seg, I, Acc),
                         Tok_1 = xar_san_special(Cc, Camel, (not (Acc2_3 =:= nil orelse Acc2_3 =:= []))),
                         xar_san_loop(S, al_wrap((I + 1)), N, al_wrap((I + 1)), Camel, nil, al_cons(Tok_1, Acc2_3))
                     end
@@ -1406,6 +1350,18 @@ xar_last_slash_loop(S, I, N, Last) ->
                     false -> Last
                 end
             )
+    end.
+
+%% Return the `mod/member` split index of a symbol name (its last `/`), or -1 for slash-free names and
+%% the division operators `/`, `fx/` and `f64/`.
+% local
+xar_core_m_sym_slash(Raw, N) ->
+    case ((Raw =:= "/") orelse
+        (Raw =:= "fx/") orelse
+        (Raw =:= "f64/") orelse
+        (bytes_find_byte(Raw, 0, 47) < 0)) of
+        true -> -1;
+        false -> xar_last_slash_loop(Raw, 0, N, -1)
     end.
 
 %% Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
@@ -1495,13 +1451,7 @@ xar_sanitize_ident_base(Raw, Lang, Kw) ->
         true -> "_";
         false ->
             N = al_len(Raw),
-            Sl = case ((Raw =:= "/") orelse
-                (Raw =:= "fx/") orelse
-                (Raw =:= "f64/") orelse
-                (bytes_find_byte(Raw, 0, 47) < 0)) of
-                true -> -1;
-                false -> xar_last_slash_loop(Raw, 0, N, -1)
-            end,
+            Sl = xar_core_m_sym_slash(Raw, N),
             case ((Sl > 0) andalso
                 (al_wrap((Sl + 1)) < N) andalso
                 al_truthy(xar_qual_prefix_ok(Raw, al_sub(Raw, 0, Sl), Kw))) of
@@ -1610,10 +1560,7 @@ xar_ts_resolve_alias_pfx(Raw, Env, Stbl) ->
         true -> {values, nil, nil};
         false ->
             N = al_len(Raw),
-            Sl = case ((Raw =:= "/") orelse (Raw =:= "fx/") orelse (Raw =:= "f64/")) of
-                true -> -1;
-                false -> xar_last_slash_loop(Raw, 0, N, -1)
-            end,
+            Sl = xar_core_m_sym_slash(Raw, N),
             case ((Sl > 0) andalso
                 (al_wrap((Sl + 1)) < N) andalso
                 (not al_truthy(xar_top_slash_sym_p(Raw, xar_env_kw(Env))))) of
@@ -1681,10 +1628,7 @@ xar_resolve_mod_sym(Raw, IsType, Env, Stbl) ->
                 true -> {values, Cm, Raw};
                 false ->
                     N = al_len(Raw),
-                    Sl = case ((Raw =:= "/") orelse (Raw =:= "fx/") orelse (Raw =:= "f64/")) of
-                        true -> -1;
-                        false -> xar_last_slash_loop(Raw, 0, N, -1)
-                    end,
+                    Sl = xar_core_m_sym_slash(Raw, N),
                     case ((Sl > 0) andalso (al_wrap((Sl + 1)) < N)) of
                         true ->
                             Pfx = string:lowercase(al_sub(Raw, 0, Sl)),
@@ -1724,6 +1668,32 @@ xar_resolve_mod_sym(Raw, IsType, Env, Stbl) ->
             end
     end.
 
+%% Return the collision-resolved `__pascal_<key>` base recorded by the pre-scan, or NAME's plain
+%% PascalCase spelling when the symbol table has no entry.
+% local
+xar_core_m_pascal_base(Stbl, Key, Name) ->
+    Hit = case (Stbl =:= nil orelse Stbl =:= []) of
+        true -> nil;
+        false -> maps:get(("__pascal_" ++ Key), Stbl, nil)
+    end,
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> xar_pascal_loop(Name, 0, al_len(Name), true, nil);
+        false -> Hit
+    end.
+
+%% Look up the PascalCase base the enclosing inline module declared for a type name, or nil outside a
+%% module or when the module declares no such type.
+% local
+xar_core_m_curmod_pascal(Raw, Env, Stbl) ->
+    Cm = case (Env =:= nil orelse Env =:= []) of
+        true -> nil;
+        false -> xar_env_curmod(Env)
+    end,
+    case ((not (Cm =:= nil orelse Cm =:= [])) andalso (not (Stbl =:= nil orelse Stbl =:= []))) of
+        true -> maps:get(("__pascal_" ++ Cm ++ "/" ++ string:lowercase(Raw)), Stbl, nil);
+        false -> nil
+    end.
+
 %% Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 %% types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
 xar_lookup_pascal_in(Raw, Env, Stbl, Kw, Lang) ->
@@ -1731,27 +1701,12 @@ xar_lookup_pascal_in(Raw, Env, Stbl, Kw, Lang) ->
         true -> {values, Tmod, Mem} = xar_resolve_mod_sym(Raw, true, Env, Stbl),
         case (not (Tmod =:= nil orelse Tmod =:= [])) of
             true ->
-                Qlow = (Tmod ++ "/" ++ string:lowercase(Mem)),
-                Hit = case (Stbl =:= nil orelse Stbl =:= []) of
-                    true -> nil;
-                    false -> maps:get(("__pascal_" ++ Qlow), Stbl, nil)
-                end,
-                Mbase = case (Hit =:= nil orelse Hit =:= []) of
-                    true -> xar_pascal_loop(Mem, 0, al_len(Mem), true, nil);
-                    false -> Hit
-                end,
+                Mbase = xar_core_m_pascal_base(Stbl, (Tmod ++ "/" ++ string:lowercase(Mem)), Mem),
                 xar_fix_ident_head((xar_mod_pascal_pfx(Tmod, Kw) ++ "__" ++ Mbase), Kw);
             false -> xar_lookup_pascal(Raw, Stbl, Kw)
         end;
         false -> case (Lang =:= "ts") of
-            true -> Cm = case (Env =:= nil orelse Env =:= []) of
-                true -> nil;
-                false -> xar_env_curmod(Env)
-            end,
-            HitCm = case ((not (Cm =:= nil orelse Cm =:= [])) andalso (not (Stbl =:= nil orelse Stbl =:= []))) of
-                true -> maps:get(("__pascal_" ++ Cm ++ "/" ++ string:lowercase(Raw)), Stbl, nil);
-                false -> nil
-            end,
+            true -> HitCm = xar_core_m_curmod_pascal(Raw, Env, Stbl),
             case (not (HitCm =:= nil orelse HitCm =:= [])) of
                 true -> xar_fix_ident_head(HitCm, Kw);
                 false -> case al_truthy(xar_top_type_p(Raw, Stbl)) of
@@ -1766,31 +1721,17 @@ xar_lookup_pascal_in(Raw, Env, Stbl, Kw, Lang) ->
                                 true -> nil;
                                 false -> maps:get(PfxLow, Al, nil)
                             end,
-                            Qlow_1 = case (Tm =:= nil orelse Tm =:= []) of
+                            Qlow = case (Tm =:= nil orelse Tm =:= []) of
                                 true -> string:lowercase(Mem_1);
                                 false -> (Tm ++ "/" ++ string:lowercase(Mem_1))
                             end,
-                            Hit_1 = case (Stbl =:= nil orelse Stbl =:= []) of
-                                true -> nil;
-                                false -> maps:get(("__pascal_" ++ Qlow_1), Stbl, nil)
-                            end,
-                            Mbase_1 = case (Hit_1 =:= nil orelse Hit_1 =:= []) of
-                                true -> xar_pascal_loop(Mem_1, 0, al_len(Mem_1), true, nil);
-                                false -> Hit_1
-                            end,
+                            Mbase_1 = xar_core_m_pascal_base(Stbl, Qlow, Mem_1),
                             (Tpfx ++ "." ++ xar_fix_ident_head(Mbase_1, Kw));
                         false -> xar_lookup_pascal(Raw, Stbl, Kw)
                     end
                 end
             end;
-            false -> Cm_1 = case (Env =:= nil orelse Env =:= []) of
-                true -> nil;
-                false -> xar_env_curmod(Env)
-            end,
-            HitCm_1 = case ((not (Cm_1 =:= nil orelse Cm_1 =:= [])) andalso (not (Stbl =:= nil orelse Stbl =:= []))) of
-                true -> maps:get(("__pascal_" ++ Cm_1 ++ "/" ++ string:lowercase(Raw)), Stbl, nil);
-                false -> nil
-            end,
+            false -> HitCm_1 = xar_core_m_curmod_pascal(Raw, Env, Stbl),
             case (not (HitCm_1 =:= nil orelse HitCm_1 =:= [])) of
                 true -> xar_fix_ident_head(HitCm_1, Kw);
                 false -> xar_lookup_pascal(Raw, Stbl, Kw)
@@ -1802,10 +1743,7 @@ xar_lookup_pascal_in(Raw, Env, Stbl, Kw, Lang) ->
 %% `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 xar_lookup_pascal(Raw, Stbl, Kw) ->
     N = al_len(Raw),
-    Sl = case ((Raw =:= "/") orelse (Raw =:= "fx/") orelse (Raw =:= "f64/")) of
-        true -> -1;
-        false -> xar_last_slash_loop(Raw, 0, N, -1)
-    end,
+    Sl = xar_core_m_sym_slash(Raw, N),
     case ((Sl > 0) andalso
         (al_wrap((Sl + 1)) < N) andalso
         al_truthy(xar_qual_prefix_ok(Raw, al_sub(Raw, 0, Sl), Kw)) andalso
@@ -1818,27 +1756,9 @@ xar_lookup_pascal(Raw, Stbl, Kw) ->
                 true -> "::";
                 false -> "."
             end,
-            Low = string:lowercase(Raw),
-            Hit = case (Stbl =:= nil orelse Stbl =:= []) of
-                true -> nil;
-                false -> maps:get(("__pascal_" ++ Low), Stbl, nil)
-            end,
-            Mbase = case (Hit =:= nil orelse Hit =:= []) of
-                true -> xar_pascal_loop(Mem, 0, al_len(Mem), true, nil);
-                false -> Hit
-            end,
+            Mbase = xar_core_m_pascal_base(Stbl, string:lowercase(Raw), Mem),
             (xar_fmt_mod_path(Pfx, Lang, Kw) ++ Sep ++ xar_fix_ident_head(Mbase, Kw));
-        false ->
-            Low_1 = string:lowercase(Raw),
-            Hit_1 = case (Stbl =:= nil orelse Stbl =:= []) of
-                true -> nil;
-                false -> maps:get(("__pascal_" ++ Low_1), Stbl, nil)
-            end,
-            Base = case (Hit_1 =:= nil orelse Hit_1 =:= []) of
-                true -> xar_pascal_loop(Raw, 0, al_len(Raw), true, nil);
-                false -> Hit_1
-            end,
-            xar_fix_ident_head(Base, Kw)
+        false -> xar_fix_ident_head(xar_core_m_pascal_base(Stbl, string:lowercase(Raw), Raw), Kw)
     end.
 
 %% Scope env: (vec rmap used kw curmod aliases unqual)
@@ -2083,21 +2003,6 @@ end);
         end
     end.
 
-%% Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
-%% another symbol's base.
-% -spec xar_mangle_bases(xar_strlist(), string(), map(), xar_strset()) -> xar_strset().
-xar_mangle_bases(Names, Lang, Kw, Acc) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> Acc;
-        false ->
-            xar_mangle_bases(
-                al_cdr(Names),
-                Lang,
-                Kw,
-                al_put(Acc, xar_sanitize_ident_base(al_car(Names), Lang, Kw), true)
-            )
-    end.
-
 %% Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 %% form.
 % -spec xar_mangle_fresh(string(), integer(), map(), xar_strset()) -> string().
@@ -2106,30 +2011,6 @@ xar_mangle_fresh(Base, K, Taken, Bases) ->
     case (maps:is_key(Cand, Taken) orelse maps:is_key(Cand, Bases)) of
         true -> xar_mangle_fresh(Base, al_wrap((K + 1)), Taken, Bases);
         false -> Cand
-    end.
-
-%% Legacy first-occurrence injective mangling pass assigning `_2`/`_3` overrides for colliding
-%% sanitized names.
-% -spec xar_mangle_assign(xar_strlist(), string(), map(), xar_strset(), map(), xar_strmap()) -> any().
-xar_mangle_assign(Names, Lang, Kw, Bases, Taken, Ov) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> {values, Taken, Ov};
-        false ->
-            Raw = al_car(Names),
-            B = xar_sanitize_ident_base(Raw, Lang, Kw),
-            case ((Raw =:= "_") orelse (not maps:is_key(B, Taken))) of
-                true -> xar_mangle_assign(al_cdr(Names), Lang, Kw, Bases, al_put(Taken, B, Raw), Ov);
-                false ->
-                    Cand = xar_mangle_fresh(B, 2, Taken, Bases),
-                    xar_mangle_assign(
-                        al_cdr(Names),
-                        Lang,
-                        Kw,
-                        Bases,
-                        al_put(Taken, Cand, Raw),
-                        al_put(Ov, ("mg: " ++ Raw), Cand)
-                    )
-            end
     end.
 
 %% Seed the taken-name table with all `al_*` runtime helper names so user identifiers never shadow
@@ -2618,21 +2499,6 @@ xar_ty_is_unique_p(Ty) ->
             true -> {values, Isb, Hn} = xar_strip_bang(string:lowercase(al_str(al_car(Ty)))),
             case al_truthy(Isb) of true -> xar_str_eq2(Hn, "vec", "map"); false -> nil end;
             false -> nil
-        end
-    end.
-
-%% Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
-xar_ty_unique_base(Ty) ->
-    case (not al_truthy(xar_ty_is_unique_p(Ty))) of
-        true -> Ty;
-        false -> case is_atom(Ty) of
-            true -> S = al_str(Ty),
-            al_sym(al_sub(S, 1, al_len(S)));
-            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty))) of
-                true -> S_1 = al_str(al_car(Ty)),
-                al_cons(al_sym(al_sub(S_1, 1, al_len(S_1))), al_cdr(Ty));
-                false -> Ty
-            end
         end
     end.
 
@@ -6310,13 +6176,6 @@ xar_add_tparams_map(Tps, Stbl) ->
             al_put(al_put(al_put(Stbl, "__all_tparams", M1), "__all_tvar_names", V1), "__has_generics", true)
     end.
 
-%% Register a list of value/function symbols as members defined inside an inline module.
-xar_mod_add_defs_list(Mdefs, Names) ->
-    case (Names =:= nil orelse Names =:= []) of
-        true -> Mdefs;
-        false -> xar_mod_add_defs_list(al_put(Mdefs, string:lowercase(al_str(al_car(Names))), true), al_cdr(Names))
-    end.
-
 %% Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 %% module's definition set.
 xar_mod_add_struct_def_names(Mdefs, Slow, Fnames) ->
@@ -6545,6 +6404,12 @@ xar_trait_owns_method_p(Tlow, Mlow, Stbl) ->
         false -> nil
     end.
 
+%% Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
+% local
+% -spec xar_core_m_type_hdr_p(any()) -> boolean().
+xar_core_m_type_hdr_p(Hdr) ->
+    (is_atom(Hdr) orelse ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr)))).
+
 %% Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
 %% trait is declared in another compilation unit.
 % -spec xar_trait_pascal(any(), any(), any()) -> string().
@@ -6599,8 +6464,7 @@ xar_prescan_type_hdrs_loop(Forms, Stbl, Cases, ModPfx) ->
                                         false -> case ((Hn =:= "type") andalso
                                             al_pairp(al_cdr(F)) andalso
                                             al_pairp(al_cdr(al_cdr(F))) andalso
-                                            (is_atom(al_car(al_cdr(F))) orelse
-                                                (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                            al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
                                             true -> {values, _Tsym, Traw, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
                                             Tlow = string:lowercase(Traw),
                                             Tpbase = xar_pascal_base_for(Traw, Cases),
@@ -6625,8 +6489,7 @@ end ++ Key), true),
                                             xar_prescan_type_hdrs_loop(Rem, St2, Cases, ModPfx);
                                             false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
                                                 al_pairp(al_cdr(F)) andalso
-                                                (is_atom(al_car(al_cdr(F))) orelse
-                                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
                                                 true -> {values, _Ssym, Sname, Tps_1} = xar_split_type_hdr(al_car(al_cdr(F))),
                                                 Slow = string:lowercase(Sname),
                                                 Pbase = xar_pascal_base_for(Sname, Cases),
@@ -6651,8 +6514,7 @@ end ++ Key_1), true),
                                                 xar_prescan_type_hdrs_loop(Rem, St2_1, Cases, ModPfx);
                                                 false -> case ((Hn =:= "data") andalso
                                                     al_pairp(al_cdr(F)) andalso
-                                                    (is_atom(al_car(al_cdr(F))) orelse
-                                                        (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                    al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
                                                     true -> {values, _Tsym_1, Traw_1, Tps_2} = xar_split_type_hdr(al_car(al_cdr(F))),
                                                     Tlow_1 = string:lowercase(Traw_1),
                                                     Tpbase_1 = xar_pascal_base_for(Traw_1, Cases),
@@ -6789,8 +6651,7 @@ xar_prescan_type_fields_loop(Forms, Stbl, ModCtx, ModPfx) ->
                             true -> xar_prescan_type_fields_loop(Rem, Stbl, xar_mod_ctx_apply_import(ModCtx, F, Stbl), ModPfx);
                             false -> case (al_truthy(xar_str_eq2(Hn, "defstruct", "struct")) andalso
                                 al_pairp(al_cdr(F)) andalso
-                                (is_atom(al_car(al_cdr(F))) orelse
-                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
                                 true -> {values, _Ssym, Sname, Tps} = xar_split_type_hdr(al_car(al_cdr(F))),
                                 Slow = string:lowercase(Sname),
                                 Tpset = xar_tparam_strs_to_set(Tps, #{}),
@@ -6865,21 +6726,7 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                     xar_mod_ctx_empty(Mpfx),
                                     Mpfx
                                 ),
-                                xar_prescan_top_loop_mod(
-                                    Rem,
-                                    al_at(Mres, 0),
-                                    al_at(Mres, 1),
-                                    al_at(Mres, 2),
-                                    al_at(Mres, 3),
-                                    al_at(Mres, 4),
-                                    al_at(Mres, 5),
-                                    al_at(Mres, 6),
-                                    al_at(Mres, 8),
-                                    al_at(Mres, 7),
-                                    Cases,
-                                    ModCtx,
-                                    ModPfx
-                                );
+                                xar_core_m_prescan_resume(Rem, Mres, Cases, ModCtx, ModPfx);
                                 false -> case (Hn =:= "import") of
                                     true -> xar_prescan_top_loop_mod(
                                         Rem,
@@ -6916,21 +6763,7 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                                     ModCtx,
                                                     ModPfx
                                                 ),
-                                                xar_prescan_top_loop_mod(
-                                                    Rem,
-                                                    al_at(Mres_1, 0),
-                                                    al_at(Mres_1, 1),
-                                                    al_at(Mres_1, 2),
-                                                    al_at(Mres_1, 3),
-                                                    al_at(Mres_1, 4),
-                                                    al_at(Mres_1, 5),
-                                                    al_at(Mres_1, 6),
-                                                    al_at(Mres_1, 8),
-                                                    al_at(Mres_1, 7),
-                                                    Cases,
-                                                    ModCtx,
-                                                    ModPfx
-                                                );
+                                                xar_core_m_prescan_resume(Rem, Mres_1, Cases, ModCtx, ModPfx);
                                                 false -> case ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-")) of
                                                     true -> Tps0 = case (al_pairp(al_cdr(F)) andalso al_truthy(xar_fn_hdr_p(al_car(al_cdr(F))))) of
                                                         true ->
@@ -6994,9 +6827,7 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                                                     false -> case ((Hn =:= "type") andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F)))) of
                                                         true -> xar_prescan_top_loop_mod(Rem, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, ModCtx, ModPfx);
                                                         false -> case ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data")) of
-                                                            true -> case (al_pairp(al_cdr(F)) andalso
-                                                                (is_atom(al_car(al_cdr(F))) orelse
-                                                                    (al_pairp(al_car(al_cdr(F))) andalso is_atom(al_car(al_car(al_cdr(F))))))) of
+                                                            true -> case (al_pairp(al_cdr(F)) andalso al_truthy(xar_core_m_type_hdr_p(al_car(al_cdr(F))))) of
                                                                 true ->
                                                                     xar_prescan_top_loop_mod(
                                                                         Rem,
@@ -7042,6 +6873,26 @@ xar_prescan_top_loop_mod(Forms, Df, St, Ef, Sx, Jt, Sp, Pm, Io, Stbl, Cases, Mod
                     end
             end
     end.
+
+%% Continue the top-level pre-scan over REM from the counters and symbol table a nested module or
+%% impl-body pre-scan returned as #(df st ef sx jt sp pm stbl io).
+% local
+xar_core_m_prescan_resume(Rem, Mres, Cases, ModCtx, ModPfx) ->
+    xar_prescan_top_loop_mod(
+        Rem,
+        al_at(Mres, 0),
+        al_at(Mres, 1),
+        al_at(Mres, 2),
+        al_at(Mres, 3),
+        al_at(Mres, 4),
+        al_at(Mres, 5),
+        al_at(Mres, 6),
+        al_at(Mres, 8),
+        al_at(Mres, 7),
+        Cases,
+        ModCtx,
+        ModPfx
+    ).
 
 %% Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
 %% target without variadics (Rust) can pack a call's trailing arguments into the single tail argument
@@ -7359,16 +7210,6 @@ xar_render_py_tvar_names(Vs, Acc) ->
         false ->
             Tv = al_car(Vs),
             xar_render_py_tvar_names(al_cdr(Vs), al_cons((Tv ++ " = TypeVar(\"" ++ Tv ++ "\")\n"), Acc))
-    end.
-
-%% Emit `T = TypeVar("T")` declarations for all generic type parameters used in a Python rendering.
-% -spec xar_render_py_tvar_lines(xar_strlist(), map(), xar_strlist()) -> string().
-xar_render_py_tvar_lines(Ks, Kw, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Tv = xar_pascal_ident(al_car(Ks), Kw),
-            xar_render_py_tvar_lines(al_cdr(Ks), Kw, al_cons((Tv ++ " = TypeVar(\"" ++ Tv ++ "\")\n"), Acc))
     end.
 
 %% Emit the target-language file header banner (summary stats, effects, JS BigInt note, and Python

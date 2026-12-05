@@ -32,6 +32,18 @@
     (reg-tys vec)
     (insts vec))
 
+  ;; CUDA per-block thread limit (also the bx and by bound), as gpu_verify rule 1 enforces.
+  (def- max-block-threads () -> i64 1024)
+
+  ;; CUDA per-block z-dimension limit, as gpu_verify rule 1 enforces.
+  (def- max-block-z () -> i64 64)
+
+  ;; Static shared memory limit in bytes (48 KiB), as gpu_verify rule 2 enforces.
+  (def- max-static-smem () -> i64 49152)
+
+  ;; Virtual register slot cap, so one hostile .reg line cannot demand billions of map entries.
+  (def- max-reg-slots () -> i64 65536)
+
   ;; Returns a tagged success result (ok . val).
   (def- ok ((v any)) -> (pair sym any)
     (cons 'ok v))
@@ -331,6 +343,11 @@
                 ((not (ok-p r2)) r2)
                 ((or (fx<= (cdr r0) 0) (fx<= (cdr r1) 0) (fx<= (cdr r2) 0))
                  (err (cat ".maxntid dimensions must be positive: " line)))
+                ;; Each dim is bounded first, so the product below cannot overflow a fixnum.
+                ((or (fx> (cdr r0) (max-block-threads)) (fx> (cdr r1) (max-block-threads))
+                     (fx> (cdr r2) (max-block-z))
+                     (fx> (fx* (fx* (cdr r0) (cdr r1)) (cdr r2)) (max-block-threads)))
+                 (err (cat ".maxntid exceeds the 1024-thread block limit: " line)))
                 (t (ok (list (cdr r0) (cdr r1) (cdr r2)))))))))))
 
   ;; Registers count parameterized registers %<pfx>0..%<pfx><count-1> into reg-map and reg-tys.
@@ -367,8 +384,11 @@
                        (cond
                          ((not (ok-p cr)) cr)
                          ((fx<= (cdr cr) 0) (err (cat ".reg count must be positive: " line)))
+                         ((fx> (cdr cr) (fx- (max-reg-slots) slot))
+                          (err (cat "too many PTX registers (limit 65536): " line)))
                          (t (add-regs-loop pfx (cdr tr) 0 (cdr cr) slot rmap tys-rev)))))
                     ((has rmap spec) (err (cat "duplicate .reg name: " spec)))
+                    ((fx>= slot (max-reg-slots)) (err (cat "too many PTX registers (limit 65536): " line)))
                     (t
                      (ok (list (fx+ slot 1)
                                (put rmap spec (cons slot (cdr tr)))
@@ -430,12 +450,19 @@
                         (err (cat "malformed .shared decl: " line))
                         (let* ((sname (sub spec 0 lb))
                                (br (parse-uint (sub spec (fx+ lb 1) rb))))
-                          (if (not (ok-p br))
-                            br
-                            (let* ((al (if (fx> req-align 0) req-align ew))
-                                   (base (align-up cur-off al))
-                                   (nb (fx* (cdr br) ew)))
-                              (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))
+                          ;; Bound the count and alignment before multiplying: an unchecked count * ew
+                          ;; wraps the fixnum (e.g. .b64 x[2^58] became a 0-byte array).
+                          (cond
+                            ((not (ok-p br)) br)
+                            ((or (fx> (cdr br) (max-static-smem)) (fx> req-align (max-static-smem)))
+                             (err (cat "shared memory exceeds 49152 bytes: " line)))
+                            (t
+                             (let* ((al (if (fx> req-align 0) req-align ew))
+                                    (base (align-up cur-off al))
+                                    (nb (fx* (cdr br) ew)))
+                               (if (fx> (fx+ base nb) (max-static-smem))
+                                 (err (cat "total shared memory exceeds 49152 bytes: " line))
+                                 (ok (cons (make-ptxsmem sname base nb) (fx+ base nb)))))))))))))))))))
 
   ;; Parses header lines (.version, .target, .address_size, .entry, params, .maxntid) up to "{".
   (def- parse-header-loop ((lines (list str)) (ver str) (tgt str) (ename str) (in-params bool) (params-rev (list PtxParam)) (bdims (list i64))) -> (pair sym any)
@@ -559,9 +586,14 @@
         ((fx= n 0) (err "empty operand"))
         ((and (fx>= n 2) (fx= (byte s 0) 123) (fx= (byte s (fx- n 1)) 125))
          (let* ((inner (trim-str (sub s 1 (fx- n 1))))
-                (pr (if (fx= (len inner) 0)
-                      (err (cat "empty register vector operand: " s))
-                      (split-byte-strict-loop inner 44 0 0 (len inner) nil))))
+                (in (len inner))
+                ;; Vector operands hold registers only: reject nested braces up front instead of
+                ;; recursing once per level (quadratic time and deep recursion on hostile input).
+                (pr (cond
+                      ((fx= in 0) (err (cat "empty register vector operand: " s)))
+                      ((or (fx>= (find-byte inner 123 0 in) 0) (fx>= (find-byte inner 125 0 in) 0))
+                       (err (cat "nested braces in register vector operand: " s)))
+                      (t (split-byte-strict-loop inner 44 0 0 in nil)))))
            (if (not (ok-p pr))
              pr
              (let ((er (parse-operands-loop (cdr pr) rmap smem-map lmap pmap nil nil)))

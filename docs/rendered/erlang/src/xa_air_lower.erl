@@ -15142,7 +15142,14 @@ xa_air_l_cw_ev_form(E, Argc, Env, Ks, Vs, Ctx) ->
                             Ctx
                         );
                         false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_vec_lit")) of
-                            true -> xa_air_l_cw_run(Ks, al_cons(xa_air_l_cw_vec_lit_kind(Args, Argc), Vs), Ctx);
+                            true -> K = case ((Argc >= 1) andalso
+                                is_number(al_car(Args)) andalso
+                                (not is_float(al_car(Args))) andalso
+                                al_truthy(xa_air_l_fixnum_fits(al_car(Args)))) of
+                                true -> [r, al_car(Args), al_car(Args), Argc];
+                                false -> [s, tup, Argc]
+                            end,
+                            xa_air_l_cw_run(Ks, al_cons(K, Vs), Ctx);
                             false -> case ((C0 =:= 95) andalso (Hn =:= "__xa_uniq")) of
                                 true -> case (Argc >= 2) of
                                     true -> xa_air_l_cw_ev(al_nth(1, Args), Env, Ks, Vs, Ctx);

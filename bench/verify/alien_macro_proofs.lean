@@ -10,7 +10,7 @@
 -- `xa-xao-expand-unit`, `xa-xao-unit-fn-names`, `xa-xao-collect-mg-aliases`,
 -- `xa-xao-collect-pub-aliases`, `xa-xao-run-base-waves`, `xa-xao-expand-priv-mod-macs`,
 -- `xa-xao-pick-gen-macs`, `xa-umac-struct-field-type-syms`, `xa-umac-ret-ref-p`),
--- `src/xa_comp_analysis.aln` (`xa-cap-allowed-p`, `xa-check-no-internal-ops`),
+-- `src/xa_comp_traits.aln` (`xa-cap-allowed-p`), `src/xa_comp_mac.aln` (`xa-check-no-internal-ops`),
 -- `src/xa_stdlib.aln` (`xa-std-esc-char`, `xa-std-scan-str`), and `tools/xa_xao_linker.aln`
 -- (`xal-package-unit-srcs-loop`, `xal-frame-parts-loop`, `xal-sha256-multi-hex`,
 -- `xal-mac-msg`, `xal-read-regular`, `xal-read-authentic`, `xal-exec-mexp-job-nt`,
@@ -152,14 +152,14 @@ end
 
 /-! ============================================================================
     PART 1: Pure-Macro Determinism, Capability Lattice & Adaptive OOM Batching
-            (`src/xa_comp_analysis.aln:7723-7733`,
+            (`src/xa_comp_traits.aln:4963-4983`,
              `src/xa_comp_mod.aln`: `xa-umac-collect-macros` (4335),
              `xa-umac-index-helpers` (4008), `__xam_expand_batch` (4447-4448),
              `xa-umac-exec-batches` (4506))
     ============================================================================ -/
 
 /-- Exact Alien capability atoms including `fs-ro`, `fs-rw`, `fs`
-    (`src/xa_comp_analysis.aln:1724, 8065-8074`). -/
+    (`src/xa_comp_mac.aln:1724, 8065-8074`). -/
 inductive Cap where
   | io | fsRo | fsRw | fs | net | exec | actors | jit | tryCap
   deriving DecidableEq, Repr
@@ -173,7 +173,7 @@ abbrev CapSet := Cap → Bool
 /-- Full capability set (used in counterexample demonstrating why `--caps none` is required). -/
 @[simp] def CapSet.all : CapSet := fun _ => true
 
-/-- Exact capability implication matching `xa-cap-allowed-p` (`src/xa_comp_analysis.aln:7723-7733`):
+/-- Exact capability implication matching `xa-cap-allowed-p` (`src/xa_comp_traits.aln:4963-4983`):
     `fs-ro ⊆ fs-rw ⊆ fs`, and `(fs-ro ∧ fs-rw) → fs`. -/
 @[simp] def capAllowed (granted : CapSet) (req : Cap) : Bool :=
   granted req ||
@@ -216,7 +216,7 @@ theorem capNone_forbids_all_effects (op : EffectOp) :
   cases op <;> rfl
 
 /-- Exact `fs-ro ⊆ fs-rw ⊆ fs` and `(fs-ro ∧ fs-rw) ↔ fs` lattice soundness
-    matching `xa-cap-allowed-p` (`src/xa_comp_analysis.aln:7723-7733`). -/
+    matching `xa-cap-allowed-p` (`src/xa_comp_traits.aln:4963-4983`). -/
 theorem fs_cap_lattice_sound :
     let onlyRo   : CapSet := fun c => decide (c = .fsRo)
     let onlyRw   : CapSet := fun c => decide (c = .fsRw)
@@ -2291,7 +2291,7 @@ theorem rwGsEval_eq_rwGs (expr : SExp) (qqmode : Bool) (depth : Nat) :
     PART 3: Two-Layer Internal-Symbol Confinement
             Layer 1: `__xam_chk_out_l` / `__xam_chk_out` (`src/xa_comp_mod.aln:4419-4420`,
                      including `(vecp x)` element scanning from CRITICAL-3)
-            Layer 2: `xa-check-no-internal-ops` (`src/xa_comp_analysis.aln:4178-4203, 4597-4770`)
+            Layer 2: `xa-check-no-internal-ops` (`src/xa_comp_mac.aln:4178-4203, 4597-4770`)
     ============================================================================ -/
 
 /-- Symbol matches reserved compiler prefix `__xa_*` (case-insensitive). -/
@@ -2302,7 +2302,7 @@ theorem rwGsEval_eq_rwGs (expr : SExp) (qqmode : Bool) (depth : Nat) :
 @[simp] def isXamHarnessSym (s : String) : Bool :=
   strStartsWithCI s "__xam_"
 
-/-- Symbol matches LICM compiler-hoisted temp prefix `__xa_licm_*` (`src/xa_comp_analysis.aln:4182`). -/
+/-- Symbol matches LICM compiler-hoisted temp prefix `__xa_licm_*` (`src/xa_comp_mac.aln:4182`). -/
 @[simp] def isLicmSym (s : String) : Bool :=
   strStartsWithCI s "__xa_licm_"
 
@@ -2861,24 +2861,24 @@ theorem chkOut_spliceTree (marker : String) (elems : List SExp)
 /-! --- CRITICAL-2: Faithful Layer-2 Model (`xa-check-no-internal-ops`) & Conjunctive Soundness --- -/
 
 /-- Exact value-position rejection matching `xa-chk-bad-val-sym-p`
-    (`src/xa_comp_analysis.aln:4192-4196`): rejects `__xa_vec_lit` and all `__xa_*` EXCEPT
+    (`src/xa_comp_mac.aln:4192-4196`): rejects `__xa_vec_lit` and all `__xa_*` EXCEPT
     `__xa_licm_*`; does NOT check `__xam_*`. -/
 @[simp] def isBadValSym (s : String) : Bool :=
   isVecLitSym s || (isXaInternalSym s && !isLicmSym s)
 
 /-- Exact operator-head rejection matching `xa-chk-bad-op-head-p`
-    (`src/xa_comp_analysis.aln:4198-4202`): rejects all `__xa_*` except `__xa_vec_lit`
+    (`src/xa_comp_mac.aln:4198-4202`): rejects all `__xa_*` except `__xa_vec_lit`
     (including `__xa_licm_*` and `__xa_mod_top`); does NOT check `__xam_*`. -/
 @[simp] def isBadOpHead (s : String) : Bool :=
   isXaInternalSym s && !isVecLitSym s
 
-/-- Proper-list shape check matching `(>= (xa-chk-plen args 0) 0)` (`src/xa_comp_analysis.aln:4602`). -/
+/-- Proper-list shape check matching `(>= (xa-chk-plen args 0) 0)` (`src/xa_comp_mac.aln:4602`). -/
 def isProperList : SExp → Bool
   | .nil        => true
   | .cons _ tl  => isProperList tl
   | _           => false
 
--- Faithful model of `xa-check-no-internal-ops` (`src/xa_comp_analysis.aln:4178-4203, 4597-4770`):
+-- Faithful model of `xa-check-no-internal-ops` (`src/xa_comp_mac.aln:4178-4203, 4597-4770`):
 --   * Skips `(quote ...)` completely (line 4600).
 --   * For `(__xa_vec_lit . tl)`, checks proper-list shape (`isProperList tl`) and skips body (line 4601-4604).
 --   * For `(quasiquote body)`, inspects ONLY depth-0 `unquote`/`unquote-splicing` expressions (line 4609-4632, 4678-4681).
@@ -6152,14 +6152,14 @@ theorem type_reach_never_captures_val_or_macro (decls : List TopHelperDecl)
   | _ => false
 
 /-- Exact non-refinement compound return type head predicate matching `xa-split-ret-refinement-in`
-    (`src/xa_comp_analysis.aln:1617`) and walker `__xam_ret_ref_p` (`src/xa_comp_mod.aln:4444`). -/
+    (`src/xa_comp_mac.aln:1617`) and walker `__xam_ret_ref_p` (`src/xa_comp_mod.aln:4444`). -/
 @[simp] def isNonRefRetHead (s : String) : Bool :=
   strEqCI s "values" || strEqCI s "fn" || strEqCI s "struct"
 
 /-- Exact compiler return-refinement predicate matching `xa-umac-ret-ref-p`
     (`src/xa_comp_mod.aln:4235-4236`), which delegates directly to
     `(not (null (cdr (xa-split-ret-refinement-in rt nil nil))))`
-    (`src/xa_comp_analysis.aln:1606-1635`):
+    (`src/xa_comp_mac.aln:1606-1635`):
     - Requires 2-element proper list `(t0 p0)` with `p0` a cons pair;
     - Excludes `values`/`fn`/`struct`;
     - For `list`/`vec`, rejects when `!mentionsResult p0 && isTypeExpr p0` (e.g. `(list (vec i64))`);
@@ -6216,7 +6216,7 @@ def retTypeSyms (rt : SExp) : List HelperKey :=
   (allSExpSyms rt).map HelperKey.type
 
 /-- Faithful `xa-umac-ret-ref-p`, `__xam_ret_ref_p`, & `xa-umac-ret-type-syms` Classification Theorem
-    (`src/xa_comp_mod.aln:4235-4239, 4442-4444`; `src/xa_comp_analysis.aln:1606-1635`):
+    (`src/xa_comp_mod.aln:4235-4239, 4442-4444`; `src/xa_comp_mac.aln:1606-1635`):
     1. BOTH compiler `retRefP` and walker `walkerRetRefP` exclude `values`/`fn`/`struct` (any casing);
     2. For `list`/`vec`, `retRefP` rejects type-expression second elements without `result`, while
        `walkerRetRefP` checks `mentionsResult p0 || !typeCtorP p0`;

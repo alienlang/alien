@@ -948,20 +948,24 @@
            (dense-m (init-mlp (ph/rng-split key 2) "over_arch" over-in (dlrmcfg-over-arch-layers cfg) dense-m0)))
       (put (put (map) "sparse" sparse-m) "dense" dense-m)))
 
+  ;; Emit the next sparse-feature lookup, retaining the caller's missing-bag diagnostic.
+  ;; The success form uses tbl and bag to pool and advance the typed traversal.
+  (defmacro sparse-feature-lookup (missing-bag success)
+    `(if (null names)
+       (reverse acc)
+       (let* ((nm (car names))
+              (tbl (param-get sparse-params nm))
+              (bag (map-get-or bags nm nil)))
+         (if (null bag) ,missing-bag ,success))))
+
   ;; Looks up and stacks sparse table embeddings into shape (B, F, D) in canonical table order.
   (def- dlrm-sparse-stack-loop ((sparse-params (map str ten/Tensor)) (names (list str))
                                 (bags (map str JaggedBag)) (mode sym)
                                 (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (null names)
-      (reverse acc)
-      (let* ((nm (car names))
-             (tbl (param-get sparse-params nm))
-             (bag (map-get-or bags nm nil)))
-        (if (null bag)
-          (error (cat "dlrm: missing JaggedBag input for feature: " nm))
-          (let* ((emb (embedding-bag-fwd tbl bag mode))
-                 (emb3 (ten/t-unsqueeze emb 1)))
-            (dlrm-sparse-stack-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))))
+    (sparse-feature-lookup (error (cat "dlrm: missing JaggedBag input for feature: " nm))
+      (let* ((emb (embedding-bag-fwd tbl bag mode))
+             (emb3 (ten/t-unsqueeze emb 1)))
+        (dlrm-sparse-stack-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))
 
   ;; Gathers caller-selected Gram entries, using the row-major layout directly for batch 1.
   (def- dlrm-interaction-combined ((dense-emb ten/Tensor) (combined ten/Tensor)
@@ -1025,16 +1029,10 @@
   (def- dlrm-sparse-csr-loop ((sparse-params (map str ten/Tensor)) (names (list str))
                               (bags (map str CsrBag)) (mode sym)
                               (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (null names)
-      (reverse acc)
-      (let* ((nm (car names))
-             (tbl (param-get sparse-params nm))
-             (bag (map-get-or bags nm nil)))
-        (if (null bag)
-          (error (cat "dlrm-csr: missing CsrBag input for feature: " nm))
-          (let* ((emb (embedding-bag-csr-fwd tbl bag mode))
-                 (emb3 (ten/t-unsqueeze emb 1)))
-            (dlrm-sparse-csr-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))))
+    (sparse-feature-lookup (error (cat "dlrm-csr: missing CsrBag input for feature: " nm))
+      (let* ((emb (embedding-bag-csr-fwd tbl bag mode))
+             (emb3 (ten/t-unsqueeze emb 1)))
+        (dlrm-sparse-csr-loop sparse-params (cdr names) bags mode (cons emb3 acc)))))
 
   ;; Evaluates fused CSR DLRM forward returning logits of shape (B, out_dim).
   (def dlrm-forward-csr ((cfg DlrmCfg) (params (map str (map str ten/Tensor)))
@@ -1177,15 +1175,9 @@
   (def- esr-tower-sparse-loop ((sparse-params (map str ten/Tensor)) (names (list str))
                                (bags (map str JaggedBag)) (mode sym)
                                (acc (list ten/Tensor))) -> (list ten/Tensor)
-    (if (null names)
-      (reverse acc)
-      (let* ((nm (car names))
-             (tbl (param-get sparse-params nm))
-             (bag (map-get-or bags nm nil)))
-        (if (null bag)
-          (error (cat "esr-forward: missing JaggedBag input for feature: " nm))
-          (esr-tower-sparse-loop sparse-params (cdr names) bags mode
-                                 (cons (embedding-bag-fwd tbl bag mode) acc))))))
+    (sparse-feature-lookup (error (cat "esr-forward: missing JaggedBag input for feature: " nm))
+      (esr-tower-sparse-loop sparse-params (cdr names) bags mode
+                             (cons (embedding-bag-fwd tbl bag mode) acc))))
 
   ;; Evaluates Two-Tower ESR forward returning per-row temperature-scaled cosine logits of shape (B,).
   (def esr-forward ((cfg EsrCfg) (params (map str (map str ten/Tensor)))

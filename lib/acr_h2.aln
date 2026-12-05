@@ -1357,29 +1357,23 @@
            (m2 (put m1 ':body (H2VStr body))))
       m2))
 
+  ;; Preserve the typed H2Val patterns while sharing absent-key and wrong-tag handling.
+  (defmacro h2-map-field (m k tag fallback)
+    `(if (has ,m ,k)
+       (match (get ,m ,k) ((,tag v) v) (_ ,fallback))
+       ,fallback))
+
   ;; Extract a string field from an H2Val map, returning fallback if missing or wrong tag.
   (def- h2-map-str ((m (map sym H2Val)) (k sym) (fallback str)) -> str
-    (if (has m k)
-      (match (get m k)
-        ((H2VStr v) v)
-        (_ fallback))
-      fallback))
+    (h2-map-field m k H2VStr fallback))
 
   ;; Extract an integer field from an H2Val map, returning fallback if missing or wrong tag.
   (def- h2-map-i64 ((m (map sym H2Val)) (k sym) (fallback i64)) -> i64
-    (if (has m k)
-      (match (get m k)
-        ((H2VInt v) v)
-        (_ fallback))
-      fallback))
+    (h2-map-field m k H2VInt fallback))
 
   ;; Extract a string-to-string header map from an H2Val map, returning empty map if missing.
   (def- h2-map-hdrs ((m (map sym H2Val)) (k sym)) -> (map str str)
-    (if (has m k)
-      (match (get m k)
-        ((H2VHdrs v) v)
-        (_ (map)))
-      (map)))
+    (h2-map-field m k H2VHdrs (map)))
 
   ;; Return the :method string from an HTTP/2 request map.
   (def acr-h2-req-method ((req H2ReqMap)) -> str

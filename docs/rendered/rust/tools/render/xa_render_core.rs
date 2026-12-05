@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 382 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 383 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,6 +19,12 @@ pub fn xar_lang_case(lang: Val, py_expr: Val, js_expr: Val, rs_expr: Val) -> Val
 // macro
 pub fn xar_str_eq2(x: Val, a: Val, b: Val) -> Val {
     vec![sym("or"), vec![sym("equal"), x, a], vec![sym("equal"), x, b]]
+}
+
+/// Flush the pending source span [seg, i) of a byte-slicing scanner onto its reversed output list.
+// macro
+pub fn xar_core_m_flush(s: Val, seg: Val, i: Val, acc: Val) -> Val {
+    vec![sym("if"), vec![sym("fx>"), i, seg], vec![sym("cons"), vec![sym("sub"), s, seg, i], acc], acc]
 }
 
 /// Hygienic multi-substring assertion helper (evaluates hay once).
@@ -355,15 +361,7 @@ pub fn xar_lang_unit(lang: String) -> String {
 pub fn xar_indent_cont_loop(s: String, i: i64, n: i64, pad: String, seg: i64, acc: XarStrList) -> String {
     let pos = string_find(s, "\n", i);
     if (pos < 0) {
-        bytes_concat(
-            reverse(
-                if (seg < n) {
-                    cons((&s[seg..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                } else {
-                    acc
-                }
-            )
-        )
+        bytes_concat(reverse(xar_core_m_flush(s, seg, n, acc)))
     } else {
         let nxt = al_wrap((pos + 1));
         if ((nxt >= n) || (al_at(s, nxt) == 10)) {
@@ -529,20 +527,12 @@ pub fn xar_escape_ctrl(cc: i64) -> String {
 /// Tail-recursively slice and escape a byte string into a double-quoted host string literal.
 pub fn xar_escape_str_loop(s: String, i: i64, n: i64, seg: i64, acc: XarStrList) -> String {
     if (i >= n) {
-        let acc2 = if (i > seg) {
-            cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-        } else {
-            acc
-        };
+        let acc2 = xar_core_m_flush(s, seg, i, acc);
         bytes_concat(cons("\"", reverse(cons("\"", acc2))))
     } else {
         let cc = al_at(s, i);
         if ((cc == 34) || (cc == 92) || (cc < 32) || (cc == 127)) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_escape_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(xar_escape_ctrl(cc), acc2))
         } else {
             xar_escape_str_loop(s, al_wrap((i + 1)), n, seg, acc)
@@ -683,28 +673,13 @@ fn xar_fix_bytes_loop(s: String, i: i64, n: i64, seg: i64, nul: i64, lang: Strin
         if (acc.is_none() && (seg == 0)) {
             s
         } else {
-            bytes_concat(
-                reverse(
-                    if (n > seg) {
-                        cons((&s[seg..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                    } else {
-                        acc
-                    }
-                )
-            )
+            bytes_concat(reverse(xar_core_m_flush(s, seg, n, acc)))
         }
     } else {
         let c = al_at(s, i);
         if (c == 0) {
             let next = al_wrap((i + 1));
-            xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons(
-                "?",
-                if (i > seg) {
-                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                } else {
-                    acc
-                }
-            ))
+            xar_fix_bytes_loop(s, next, n, next, xar_find_nul(s, next, n), lang, cons("?", xar_core_m_flush(s, seg, i, acc)))
         } else if (c < 128) {
             xar_fix_bytes_loop(s, xar_find_non_ascii(s, al_wrap((i + 1)), nul), n, seg, nul, lang, acc)
         } else {
@@ -712,14 +687,7 @@ fn xar_fix_bytes_loop(s: String, i: i64, n: i64, seg: i64, nul: i64, lang: Strin
             if (k > 0) {
                 xar_fix_bytes_loop(s, al_wrap((i + k)), n, seg, nul, lang, acc)
             } else {
-                xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(
-                    xar_bad_byte_esc(c, lang),
-                    if (i > seg) {
-                        cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                    } else {
-                        acc
-                    }
-                ))
+                xar_fix_bytes_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), nul, lang, cons(xar_bad_byte_esc(c, lang), xar_core_m_flush(s, seg, i, acc)))
             }
         }
     }
@@ -767,15 +735,26 @@ pub fn xar_vec_to_list<A>(v: Vec<A>) -> Vec<A> {
     xar_vec_to_list_loop(v, al_wrap((v.len() - 1)), None)
 }
 
+/// Detect the 3-byte UTF-8 U+2028/U+2029 line/paragraph separators (E2 80 A8/A9) that start at byte I.
+// local
+fn xar_core_m_ls_ps_p(s: Val, i: Val, n: Val, cc: Val) -> bool {
+    (
+        (cc == 226) &&
+        (
+            (al_wrap((i + 2)) < n) &&
+            (
+                (al_at(s, al_wrap((i + 1))) == 128) &&
+                ((al_at(s, al_wrap((i + 2))) == 168) || (al_at(s, al_wrap((i + 2))) == 169))
+            )
+        )
+    )
+}
+
 /// Collapse whitespace (including UTF-8 U+2028/U+2029), replace NUL and ill-formed UTF-8 bytes, and
 /// truncate to 120 bytes for `--annotate` comments.
 pub fn xar_compact_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val, last_ws: Val) -> Val {
     if ((i >= n) || (i >= 120)) {
-        let acc2 = if (i > seg) {
-            cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-        } else {
-            acc
-        };
+        let acc2 = xar_core_m_flush(s, seg, i, acc);
         let out = (if (acc.is_none() && (seg == 0) && (i >= n)) { s } else { bytes_concat(reverse(acc2)) });
         if (i < n) {
             concat(out, "...")
@@ -785,47 +764,20 @@ pub fn xar_compact_str_loop(s: Val, i: Val, n: Val, seg: Val, acc: Val, last_ws:
     } else {
         let cc = al_at(s, i);
         if (cc == 0) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
-        } else if ((cc == 226) &&
-            (al_wrap((i + 2)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 128) &&
-            ((al_at(s, al_wrap((i + 2))) == 168) || (al_at(s, al_wrap((i + 2))) == 169))) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
-            if al_truthy(last_ws) {
-                xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), acc2, true)
-            } else {
-                xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), cons(" ", acc2), true)
-            }
+        } else if al_truthy(xar_core_m_ls_ps_p(s, i, n, cc)) {
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
+            xar_compact_str_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), (if al_truthy(last_ws) { acc2 } else { cons(" ", acc2) }), true)
         } else if ((cc == 10) || (cc == 13) || (cc == 9) || (cc == 32)) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
-            if al_truthy(last_ws) {
-                xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), acc2, true)
-            } else {
-                xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons(" ", acc2), true)
-            }
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
+            xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), (if al_truthy(last_ws) { acc2 } else { cons(" ", acc2) }), true)
         } else if (cc >= 128) {
             let k = xar_utf8_seq_len(s, i, n);
             if (k > 0) {
                 xar_compact_str_loop(s, al_wrap((i + k)), n, seg, acc, None)
             } else {
-                let acc2 = if (i > seg) {
-                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                } else {
-                    acc
-                };
+                let acc2 = xar_core_m_flush(s, seg, i, acc);
                 xar_compact_str_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), cons("?", acc2), None)
             }
         } else {
@@ -841,62 +793,31 @@ pub fn xar_sanitize_comment_loop(s: Val, i: Val, n: Val, seg: Val, is_block: Val
         if (acc.is_none() && (seg == 0)) {
             s
         } else {
-            bytes_concat(
-                reverse(
-                    if (i > seg) {
-                        cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                    } else {
-                        acc
-                    }
-                )
-            )
+            bytes_concat(reverse(xar_core_m_flush(s, seg, i, acc)))
         }
     } else {
         let cc = al_at(s, i);
         if (cc == 0) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
         } else if ((cc == 10) || (cc == 13)) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons(" ", acc2))
-        } else if ((cc == 226) &&
-            (al_wrap((i + 2)) < n) &&
-            (al_at(s, al_wrap((i + 1))) == 128) &&
-            ((al_at(s, al_wrap((i + 2))) == 168) || (al_at(s, al_wrap((i + 2))) == 169))) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+        } else if al_truthy(xar_core_m_ls_ps_p(s, i, n, cc)) {
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 3)), n, al_wrap((i + 3)), is_block, cons(" ", acc2))
         } else if (al_truthy(is_block) &&
             (cc == 42) &&
             (al_wrap((i + 1)) < n) &&
             (al_at(s, al_wrap((i + 1))) == 47)) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             xar_sanitize_comment_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), is_block, cons("* /", acc2))
         } else if (cc >= 128) {
             let k = xar_utf8_seq_len(s, i, n);
             if (k > 0) {
                 xar_sanitize_comment_loop(s, al_wrap((i + k)), n, seg, is_block, acc)
             } else {
-                let acc2 = if (i > seg) {
-                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                } else {
-                    acc
-                };
+                let acc2 = xar_core_m_flush(s, seg, i, acc);
                 xar_sanitize_comment_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), is_block, cons("?", acc2))
             }
         } else {
@@ -1385,32 +1306,16 @@ pub fn xar_san_loop(s: Val, i: Val, n: Val, seg: Val, camel: Val, cap_next: Val,
         if (acc.is_none() && (seg == 0)) {
             s
         } else {
-            bytes_concat(
-                reverse(
-                    if (i > seg) {
-                        cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                    } else {
-                        acc
-                    }
-                )
-            )
+            bytes_concat(reverse(xar_core_m_flush(s, seg, i, acc)))
         }
     } else {
         let cc = al_at(s, i);
         if ((cc == 45) && (al_wrap((i + 1)) < n) && (al_at(s, al_wrap((i + 1))) == 62)) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             let tok = (if al_truthy(camel) { (if acc2.is_none() { "to" } else { "To" }) } else { "_to_" });
             xar_san_loop(s, al_wrap((i + 2)), n, al_wrap((i + 2)), camel, camel, cons(tok, acc2))
         } else if (cc == 45) {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             if al_truthy(camel) {
                 xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, (!acc2.is_none()), (if acc2.is_none() { cons("_", acc2) } else { acc2 }))
             } else {
@@ -1418,21 +1323,13 @@ pub fn xar_san_loop(s: Val, i: Val, n: Val, seg: Val, camel: Val, cap_next: Val,
             }
         } else if al_truthy(xar_is_alnum_or_under(cc)) {
             if (al_truthy(cap_next) && (cc >= 97) && (cc <= 122)) {
-                let acc2 = if (i > seg) {
-                    cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-                } else {
-                    acc
-                };
+                let acc2 = xar_core_m_flush(s, seg, i, acc);
                 xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, None, cons(xar_cap_cc(cc), acc2))
             } else {
                 xar_san_loop(s, al_wrap((i + 1)), n, seg, camel, None, acc)
             }
         } else {
-            let acc2 = if (i > seg) {
-                cons((&s[seg..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc)
-            } else {
-                acc
-            };
+            let acc2 = xar_core_m_flush(s, seg, i, acc);
             let tok = xar_san_special(cc, camel, (!acc2.is_none()));
             xar_san_loop(s, al_wrap((i + 1)), n, al_wrap((i + 1)), camel, None, cons(tok, acc2))
         }
@@ -1458,6 +1355,17 @@ pub fn xar_last_slash_loop(s: Val, i: Val, n: Val, last: Val) -> Val {
         last
     } else {
         xar_last_slash_loop(s, al_wrap((i + 1)), n, (if (al_at(s, i) == 47) { i } else { last }))
+    }
+}
+
+/// Return the `mod/member` split index of a symbol name (its last `/`), or -1 for slash-free names and
+/// the division operators `/`, `fx/` and `f64/`.
+// local
+fn xar_core_m_sym_slash(raw: Val, n: Val) -> Val {
+    if ((raw == "/") || (raw == "fx/") || (raw == "f64/") || (bytes_find_byte(raw, 0, 47) < 0)) {
+        -1
+    } else {
+        xar_last_slash_loop(raw, 0, n, -1)
     }
 }
 
@@ -1550,11 +1458,7 @@ pub fn xar_sanitize_ident_base(raw: Val, lang: Val, kw: Val) -> Val {
         "_"
     } else {
         let n = raw.len();
-        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/") || (bytes_find_byte(raw, 0, 47) < 0)) {
-            -1
-        } else {
-            xar_last_slash_loop(raw, 0, n, -1)
-        };
+        let sl = xar_core_m_sym_slash(raw, n);
         if ((sl > 0) &&
             (al_wrap((sl + 1)) < n) &&
             al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw))) {
@@ -1655,11 +1559,7 @@ pub fn xar_ts_resolve_alias_pfx(raw: Val, env: Val, stbl: Val) -> Val {
         (None, None)
     } else {
         let n = raw.len();
-        let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
-            -1
-        } else {
-            xar_last_slash_loop(raw, 0, n, -1)
-        };
+        let sl = xar_core_m_sym_slash(raw, n);
         if ((sl > 0) &&
             (al_wrap((sl + 1)) < n) &&
             (!(al_truthy(xar_top_slash_sym_p(raw, xar_env_kw(env)))))) {
@@ -1726,11 +1626,7 @@ pub fn xar_resolve_mod_sym(raw: Val, is_type: Val, env: Val, stbl: Val) -> Val {
             (cm, raw)
         } else {
             let n = raw.len();
-            let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
-                -1
-            } else {
-                xar_last_slash_loop(raw, 0, n, -1)
-            };
+            let sl = xar_core_m_sym_slash(raw, n);
             if ((sl > 0) && (al_wrap((sl + 1)) < n)) {
                 let pfx = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                 let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -1767,26 +1663,43 @@ pub fn xar_resolve_mod_sym(raw: Val, is_type: Val, env: Val, stbl: Val) -> Val {
     }
 }
 
+/// Return the collision-resolved `__pascal_<key>` base recorded by the pre-scan, or NAME's plain
+/// PascalCase spelling when the symbol table has no entry.
+// local
+fn xar_core_m_pascal_base(stbl: Val, key: Val, name: Val) -> Val {
+    let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", key)) });
+    if hit.is_none() {
+        xar_pascal_loop(name, 0, name.len(), true, None)
+    } else {
+        hit
+    }
+}
+
+/// Look up the PascalCase base the enclosing inline module declared for a type name, or nil outside a
+/// module or when the module declares no such type.
+// local
+fn xar_core_m_curmod_pascal(raw: Val, env: Val, stbl: Val) -> Val {
+    let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
+    if ((!cm.is_none()) && (!stbl.is_none())) {
+        stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
+    } else {
+        None
+    }
+}
+
 /// Resolve a type/variant name to its collision-free PascalCase identifier, prefixing inline-module
 /// types in Py/JS and honoring module-local declaration casing and colliding TS namespace aliases.
 pub fn xar_lookup_pascal_in(raw: Val, env: Val, stbl: Val, kw: Val, lang: Val) -> Val {
     if al_truthy(xar_str_eq2(lang, "py", "js")) {
         let (tmod, mem) = xar_resolve_mod_sym(raw, true, env, stbl);
         if (!tmod.is_none()) {
-            let qlow = concat(tmod, "/", string_downcase(mem));
-            let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
-            let mbase = (if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit });
+            let mbase = xar_core_m_pascal_base(stbl, concat(tmod, "/", string_downcase(mem)), mem);
             xar_fix_ident_head(concat(xar_mod_pascal_pfx(tmod, kw), "__", mbase), kw)
         } else {
             xar_lookup_pascal(raw, stbl, kw)
         }
     } else if (lang == "ts") {
-        let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
-        let hit_cm = if ((!cm.is_none()) && (!stbl.is_none())) {
-            stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
-        } else {
-            None
-        };
+        let hit_cm = xar_core_m_curmod_pascal(raw, env, stbl);
         if (!hit_cm.is_none()) {
             xar_fix_ident_head(hit_cm, kw)
         } else if al_truthy(xar_top_type_p(raw, stbl)) {
@@ -1799,20 +1712,14 @@ pub fn xar_lookup_pascal_in(raw: Val, env: Val, stbl: Val, kw: Val, lang: Val) -
                 let pfx_low = string_downcase((&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
                 let tm = (if al.is_none() { None } else { al.get(pfx_low) });
                 let qlow = (if tm.is_none() { string_downcase(mem) } else { concat(tm, "/", string_downcase(mem)) });
-                let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", qlow)) });
-                let mbase = (if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit });
+                let mbase = xar_core_m_pascal_base(stbl, qlow, mem);
                 concat(tpfx, ".", xar_fix_ident_head(mbase, kw))
             } else {
                 xar_lookup_pascal(raw, stbl, kw)
             }
         }
     } else {
-        let cm = (if env.is_none() { None } else { xar_env_curmod(env) });
-        let hit_cm = if ((!cm.is_none()) && (!stbl.is_none())) {
-            stbl.get(concat("__pascal_", cm, "/", string_downcase(raw)))
-        } else {
-            None
-        };
+        let hit_cm = xar_core_m_curmod_pascal(raw, env, stbl);
         if (!hit_cm.is_none()) {
             xar_fix_ident_head(hit_cm, kw)
         } else {
@@ -1825,11 +1732,7 @@ pub fn xar_lookup_pascal_in(raw: Val, env: Val, stbl: Val, kw: Val, lang: Val) -
 /// `mod/Type` paths only when the prefix is a declared module/alias and the name is not a top-level bare type.
 pub fn xar_lookup_pascal(raw: Val, stbl: Val, kw: Val) -> Val {
     let n = raw.len();
-    let sl = if ((raw == "/") || (raw == "fx/") || (raw == "f64/")) {
-        -1
-    } else {
-        xar_last_slash_loop(raw, 0, n, -1)
-    };
+    let sl = xar_core_m_sym_slash(raw, n);
     if ((sl > 0) &&
         (al_wrap((sl + 1)) < n) &&
         al_truthy(xar_qual_prefix_ok(raw, (&raw[0..sl] /* approximate: byte-string sub, panics off a UTF-8 boundary */), kw)) &&
@@ -1838,15 +1741,10 @@ pub fn xar_lookup_pascal(raw: Val, stbl: Val, kw: Val) -> Val {
         let mem = (&raw[al_wrap((sl + 1))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
         let lang = xar_kw_lang_from_map(kw);
         let sep = (if (lang == "rust") { "::" } else { "." });
-        let low = string_downcase(raw);
-        let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", low)) });
-        let mbase = (if hit.is_none() { xar_pascal_loop(mem, 0, mem.len(), true, None) } else { hit });
+        let mbase = xar_core_m_pascal_base(stbl, string_downcase(raw), mem);
         concat(xar_fmt_mod_path(pfx, lang, kw), sep, xar_fix_ident_head(mbase, kw))
     } else {
-        let low = string_downcase(raw);
-        let hit = (if stbl.is_none() { None } else { stbl.get(concat("__pascal_", low)) });
-        let base = (if hit.is_none() { xar_pascal_loop(raw, 0, raw.len(), true, None) } else { hit });
-        xar_fix_ident_head(base, kw)
+        xar_fix_ident_head(xar_core_m_pascal_base(stbl, string_downcase(raw), raw), kw)
     }
 }
 
@@ -2076,16 +1974,6 @@ fn xar_collect_syms(x: Val, stk: Vec<Val>, seen: HashMap<Val, bool>, acc: XarStr
     }
 }
 
-/// Precompute the set of all base-sanitized identifiers so fresh `_N` suffixes never collide with
-/// another symbol's base.
-pub fn xar_mangle_bases(names: XarStrList, lang: String, kw: HashMap<Val, Val>, acc: XarStrSet) -> XarStrSet {
-    if names.is_none() {
-        acc
-    } else {
-        xar_mangle_bases(tail(names), lang, kw, map_put(acc, xar_sanitize_ident_base(head(names), lang, kw), true))
-    }
-}
-
 /// Find the lowest `base_N` candidate unused by both already-assigned names and every symbol's base
 /// form.
 pub fn xar_mangle_fresh(base: String, k: i64, taken: HashMap<Val, Val>, bases: XarStrSet) -> String {
@@ -2094,23 +1982,6 @@ pub fn xar_mangle_fresh(base: String, k: i64, taken: HashMap<Val, Val>, bases: X
         xar_mangle_fresh(base, al_wrap((k + 1)), taken, bases)
     } else {
         cand
-    }
-}
-
-/// Legacy first-occurrence injective mangling pass assigning `_2`/`_3` overrides for colliding
-/// sanitized names.
-pub fn xar_mangle_assign(names: XarStrList, lang: String, kw: HashMap<Val, Val>, bases: XarStrSet, taken: HashMap<Val, Val>, ov: XarStrMap) -> Val {
-    if names.is_none() {
-        (taken, ov)
-    } else {
-        let raw = head(names);
-        let b = xar_sanitize_ident_base(raw, lang, kw);
-        if ((raw == "_") || (!taken.contains_key(b))) {
-            xar_mangle_assign(tail(names), lang, kw, bases, map_put(taken, b, raw), ov)
-        } else {
-            let cand = xar_mangle_fresh(b, 2, taken, bases);
-            xar_mangle_assign(tail(names), lang, kw, bases, map_put(taken, cand, raw), map_put(ov, concat("mg: ", raw), cand))
-        }
     }
 }
 
@@ -2552,24 +2423,6 @@ pub fn xar_ty_is_unique_p(ty: Val) -> Val {
         (if al_truthy(isb) { xar_str_eq2(hn, "vec", "map") } else { None })
     } else {
         None
-    }
-}
-
-/// Strip a leading `!` from a unique type symbol or parameterized unique container to recover its underlying base type.
-pub fn xar_ty_unique_base(ty: Val) -> Val {
-    if (!al_truthy(xar_ty_is_unique_p(ty))) {
-        ty
-    } else if symbolp(ty) {
-        let s = ty.to_string();
-        string_to_symbol((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-    } else if (pairp(ty) && symbolp(head(ty))) {
-        let s = head(ty).to_string();
-        cons(
-            string_to_symbol((&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
-            tail(ty)
-        )
-    } else {
-        ty
     }
 }
 
@@ -5677,15 +5530,6 @@ pub fn xar_add_tparams_map(tps: Val, stbl: Val) -> Val {
     }
 }
 
-/// Register a list of value/function symbols as members defined inside an inline module.
-pub fn xar_mod_add_defs_list(mdefs: Val, names: Val) -> Val {
-    if names.is_none() {
-        mdefs
-    } else {
-        xar_mod_add_defs_list(map_put(mdefs, string_downcase(head(names).to_string()), true), tail(names))
-    }
-}
-
 /// Register generated `<struct>-<field>` getters and `<struct>-with-<field>` updaters in an inline
 /// module's definition set.
 pub fn xar_mod_add_struct_def_names(mdefs: Val, slow: Val, fnames: Val) -> Val {
@@ -5891,6 +5735,12 @@ pub fn xar_trait_owns_method_p(tlow: String, mlow: String, stbl: Val) -> bool {
     }
 }
 
+/// Accept a `struct`/`type`/`data` header that is a bare name symbol or a `(Name tparam ...)` list.
+// local
+fn xar_core_m_type_hdr_p(hdr: Val) -> bool {
+    (symbolp(hdr) || (pairp(hdr) && symbolp(head(hdr))))
+}
+
 /// Rendered trait name for a target identifier namespace, falling back to the raw spelling when the
 /// trait is declared in another compilation unit.
 pub fn xar_trait_pascal(traw: Val, stbl: Val, kw: Val) -> String {
@@ -5931,7 +5781,7 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
             } else if ((hn == "type") &&
                 pairp(tail(f)) &&
                 pairp(tail(tail(f))) &&
-                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                 let (_tsym, traw, tps) = xar_split_type_hdr(head(tail(f)));
                 let tlow = string_downcase(traw);
                 let tpbase = xar_pascal_base_for(traw, cases);
@@ -5948,7 +5798,7 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
             } else if (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) &&
                 pairp(tail(f)) &&
-                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                 let (_ssym, sname, tps) = xar_split_type_hdr(head(tail(f)));
                 let slow = string_downcase(sname);
                 let pbase = xar_pascal_base_for(sname, cases);
@@ -5962,9 +5812,7 @@ pub fn xar_prescan_type_hdrs_loop(forms: Val, stbl: Val, cases: Val, mod_pfx: Va
                 };
                 let st2 = xar_mod_put_def(xar_mod_put_def(xar_mod_put_def(st1, mod_pfx, slow), mod_pfx, concat("make-", slow)), mod_pfx, concat(slow, "-p"));
                 xar_prescan_type_hdrs_loop(rem, st2, cases, mod_pfx)
-            } else if ((hn == "data") &&
-                pairp(tail(f)) &&
-                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+            } else if ((hn == "data") && pairp(tail(f)) && al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                 let (_tsym, traw, tps) = xar_split_type_hdr(head(tail(f)));
                 let tlow = string_downcase(traw);
                 let tpbase = xar_pascal_base_for(traw, cases);
@@ -6080,7 +5928,7 @@ pub fn xar_prescan_type_fields_loop(forms: Val, stbl: Val, mod_ctx: Val, mod_pfx
                 xar_prescan_type_fields_loop(rem, stbl, xar_mod_ctx_apply_import(mod_ctx, f, stbl), mod_pfx)
             } else if (al_truthy(xar_str_eq2(hn, "defstruct", "struct")) &&
                 pairp(tail(f)) &&
-                (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                 let (_ssym, sname, tps) = xar_split_type_hdr(head(tail(f)));
                 let slow = string_downcase(sname);
                 let tpset = xar_tparam_strs_to_set(tps, HashMap::new());
@@ -6137,7 +5985,7 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
                 if ((hn == "module") && pairp(tail(f)) && symbolp(head(tail(f)))) {
                     let mpfx = string_downcase(head(tail(f)).to_string());
                     let mres = xar_prescan_top_loop_mod(tail(tail(f)), df, st, ef, sx, jt, sp, pm, io, stbl, cases, xar_mod_ctx_empty(mpfx), mpfx);
-                    xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
+                    xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx)
                 } else if (hn == "import") {
                     xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, xar_mod_ctx_apply_import(mod_ctx, f, stbl), mod_pfx)
                 } else if (hn == "export") {
@@ -6146,7 +5994,7 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
                     xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 } else if al_truthy(xar_impl_form_p(f)) {
                     let mres = xar_prescan_top_loop_mod(xar_impl_renamed_members(f), df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx);
-                    xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
+                    xar_core_m_prescan_resume(rem, mres, cases, mod_ctx, mod_pfx)
                 } else if ((hn == "defun") || (hn == "defun-local") || (hn == "def") || (hn == "def-")) {
                     let tps0 = if (pairp(tail(f)) && al_truthy(xar_fn_hdr_p(head(tail(f))))) {
                         {
@@ -6179,8 +6027,7 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
                 } else if ((hn == "type") && pairp(tail(f)) && pairp(tail(tail(f)))) {
                     xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                 } else if ((hn == "defstruct") || (hn == "struct") || (hn == "data")) {
-                    if (pairp(tail(f)) &&
-                        (symbolp(head(tail(f))) || (pairp(head(tail(f))) && symbolp(head(head(tail(f))))))) {
+                    if (pairp(tail(f)) && al_truthy(xar_core_m_type_hdr_p(head(tail(f))))) {
                         xar_prescan_top_loop_mod(rem, df, al_wrap((st + 1)), ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
                     } else {
                         xar_prescan_top_loop_mod(rem, df, st, ef, sx, jt, sp, pm, io, stbl, cases, mod_ctx, mod_pfx)
@@ -6192,6 +6039,13 @@ pub fn xar_prescan_top_loop_mod(forms: Val, df: Val, st: Val, ef: Val, sx: Val, 
             }
         }
     }
+}
+
+/// Continue the top-level pre-scan over REM from the counters and symbol table a nested module or
+/// impl-body pre-scan returned as #(df st ef sx jt sp pm stbl io).
+// local
+fn xar_core_m_prescan_resume(rem: Val, mres: Val, cases: Val, mod_ctx: Val, mod_pfx: Val) -> Val {
+    xar_prescan_top_loop_mod(rem, al_at(mres, 0), al_at(mres, 1), al_at(mres, 2), al_at(mres, 3), al_at(mres, 4), al_at(mres, 5), al_at(mres, 6), al_at(mres, 8), al_at(mres, 7), cases, mod_ctx, mod_pfx)
 }
 
 /// Record every variadic `&rest` function as `__varfn_<key>` -> fixed leading parameter count, so a
@@ -6456,16 +6310,6 @@ pub fn xar_render_py_tvar_names(vs: XarStrList, acc: XarStrList) -> String {
     } else {
         let tv = head(vs);
         xar_render_py_tvar_names(tail(vs), cons(concat(tv, " = TypeVar(\"", tv, "\")\n"), acc))
-    }
-}
-
-/// Emit `T = TypeVar("T")` declarations for all generic type parameters used in a Python rendering.
-pub fn xar_render_py_tvar_lines(ks: XarStrList, kw: HashMap<Val, Val>, acc: XarStrList) -> String {
-    if ks.is_none() {
-        bytes_concat(reverse(acc))
-    } else {
-        let tv = xar_pascal_ident(head(ks), kw);
-        xar_render_py_tvar_lines(tail(ks), kw, cons(concat(tv, " = TypeVar(\"", tv, "\")\n"), acc))
     }
 }
 

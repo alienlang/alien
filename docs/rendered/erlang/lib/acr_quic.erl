@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 263 fns, 23 structs | 46 effectful]
+% [Alien pure view (erlang) | 262 fns, 23 structs | 46 effectful]
 % effects: spawn=5
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect/4, quic_open_stream/2, quic_stream_send/4, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -127,13 +127,13 @@ rd24(S, I) ->
 rd32(S, I) ->
     (al_wrap((rd24(S, I) bsl 8)) bor al_at(S, al_wrap((I + 3)))).
 
-%% Interpret a short big-endian byte string as an unsigned integer.
+%% Fold a bounded big-endian byte span into an integer for packet numbers and varints.
 % local
-% -spec be_int(string(), integer(), integer()) -> integer().
-be_int(S, I, Acc) ->
-    case (I >= al_len(S)) of
+% -spec be_int(string(), integer(), integer(), integer()) -> integer().
+be_int(S, I, End, Acc) ->
+    case (I >= End) of
         true -> Acc;
-        false -> be_int(S, al_wrap((I + 1)), (al_wrap((Acc bsl 8)) bor al_at(S, I)))
+        false -> be_int(S, al_wrap((I + 1)), End, (al_wrap((Acc bsl 8)) bor al_at(S, I)))
     end.
 
 %% Accumulate n copies of byte b into chunk list acc.
@@ -348,20 +348,11 @@ vlq_ok(S, Off, End) ->
         (al_wrap((Off + vlq_size_at(S, Off))) =< End) andalso
         ((al_at(S, Off) < 192) orelse ((al_at(S, Off) band 63) < 16))).
 
-%% Fold the continuation bytes of a varint into acc.
-% local
-% -spec vlq_acc(string(), integer(), integer(), integer()) -> integer().
-vlq_acc(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false -> vlq_acc(S, al_wrap((I + 1)), N, (al_wrap((Acc bsl 8)) bor al_at(S, I)))
-    end.
-
 %% Value of the varint at off (caller has checked vlq-ok).
 % local
 % -spec vlq_at(string(), integer()) -> integer().
 vlq_at(S, Off) ->
-    vlq_acc(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63)).
+    be_int(S, al_wrap((Off + 1)), al_wrap((Off + vlq_size_at(S, Off))), (al_at(S, Off) band 63)).
 
 %% Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
 % -spec quic_vlq_decode(string(), integer()) -> {integer(), integer()} | nil.
@@ -1062,7 +1053,7 @@ unprotect_any(Pkt, H, K, Largest) ->
 end)),
             Pnlen = al_wrap(((B0 band 3) + 1)),
             Pnraw = xor_bytes(al_sub(Pkt, Pnoff, al_wrap((Pnoff + Pnlen))), al_sub(Mask, 1, al_wrap((1 + Pnlen)))),
-            Pn = quic_pn_decode(Largest, be_int(Pnraw, 0, 0), al_wrap((8 * Pnlen))),
+            Pn = quic_pn_decode(Largest, be_int(Pnraw, 0, al_len(Pnraw), 0), al_wrap((8 * Pnlen))),
             case ((not al_truthy(Long)) andalso ((B0 band 4) =:= 4)) of
                 true -> nil;
                 false ->
@@ -4848,20 +4839,27 @@ quic_listener_port(L) ->
 quic_accept_async(L, Tag, Tmo) ->
     (quiclistener_pid(L) ! {qaccept, self(), Tag, Tmo}).
 
+%% Wait for a reply whose first field matches the request tag, or use the timeout result.
+% @macro
+quic_await(Tag, Wait, Reply, Result, TimedOut) ->
+    ['recv-match', [Reply, ':when', ['fx=', al_car(al_cdr(Reply)), Tag], Result], [[':after', Wait], TimedOut]].
+
 %% Wait up to tmo ms for the next established server connection.
 % !caps: (!io !actors)
 % -spec quic_accept(quiclistener(), integer()) -> quicconn() | nil.
 quic_accept(L, Tmo) ->
     Tag = call_tag(),
     quic_accept_async(L, Tag, Tmo),
-    receive
-        {qrconn, Tg, P} when (Tg =:= Tag) -> case is_pid(P) of
-            true -> make_quicconn(P, nil);
+    quic_await(
+        Tag,
+        al_wrap((Tmo + 5000)),
+        {qrconn, tg, p},
+        case is_pid(p) of
+            true -> make_quicconn(p, nil);
             false -> nil
-        end
-    after al_wrap((Tmo + 5000)) ->
+        end,
         nil
-    end.
+    ).
 
 %% Number of live server connection actors of a listener (handshaking, established or lingering),
 %% or -1 when the listener does not answer.
@@ -4870,11 +4868,7 @@ quic_accept(L, Tmo) ->
 quic_listener_conns(L) ->
     Tag = call_tag(),
     (quiclistener_pid(L) ! {qinfo, self(), Tag}),
-    receive
-        {qrint, Tg, V} when (Tg =:= Tag) -> V
-    after 5000 ->
-        -1
-    end.
+    quic_await(Tag, 5000, {qrint, tg, v}, v, -1).
 
 %% Close every connection of the listener, stop it and release its socket; true only when every
 %% connection actor and the reader confirmed their exit before the socket was closed.
@@ -4883,11 +4877,7 @@ quic_listener_conns(L) ->
 quic_listener_close(L) ->
     Tag = call_tag(),
     (quiclistener_pid(L) ! {qstop, self(), Tag}),
-    receive
-        {qrbool, Tg, Ok} when (Tg =:= Tag) -> Ok
-    after 60000 ->
-        nil
-    end.
+    quic_await(Tag, 60000, {qrbool, tg, ok}, ok, nil).
 
 %% Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
 % !caps: (!io !actors !fs-ro)
@@ -4913,12 +4903,8 @@ quic_connect(Host, Port, Cfg, Tmo) ->
             Pid = spawn(fun() -> al_apply(fun() -> client_actor(Fd, Ip, Port, Cfg, Seed) end, nil) end),
             Tag = call_tag(),
             (Pid ! {qwaitready, self(), Tag, Tmo}),
-            Ok_1 = receive
-                {qrbool, Tg, Ok} when (Tg =:= Tag) -> Ok
-            after al_wrap((Tmo + 5000)) ->
-                nil
-            end,
-            case al_truthy(Ok_1) of
+            Ok = quic_await(Tag, al_wrap((Tmo + 5000)), {qrbool, tg, ok}, ok, nil),
+            case al_truthy(Ok) of
                 true -> make_quicconn(Pid, true);
                 false ->
                     Ctag = call_tag(),
@@ -4933,11 +4919,7 @@ quic_connect(Host, Port, Cfg, Tmo) ->
 % -spec call_int(quicconn(), qmsg(), integer(), integer()) -> integer().
 call_int(C, Msg, Tag, Wait) ->
     (quicconn_pid(C) ! Msg),
-    receive
-        {qrint, Tg, V} when (Tg =:= Tag) -> V
-    after Wait ->
-        -1
-    end.
+    quic_await(Tag, Wait, {qrint, tg, v}, v, -1).
 
 %% Send a request and wait for its QRBool reply.
 % local
@@ -4945,11 +4927,7 @@ call_int(C, Msg, Tag, Wait) ->
 % -spec call_bool(quicconn(), qmsg(), integer(), integer()) -> boolean().
 call_bool(C, Msg, Tag, Wait) ->
     (quicconn_pid(C) ! Msg),
-    receive
-        {qrbool, Tg, V} when (Tg =:= Tag) -> V
-    after Wait ->
-        nil
-    end.
+    quic_await(Tag, Wait, {qrbool, tg, v}, v, nil).
 
 %% Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
 % !caps: (!io !actors)
@@ -4971,14 +4949,16 @@ quic_stream_send(C, Sid, Data, Fin) ->
 quic_stream_recv(C, Sid, Tmo) ->
     Tag = call_tag(),
     (quicconn_pid(C) ! {qrecv, self(), Tag, Sid, Tmo}),
-    receive
-        {qrdata, Tg, D, Fin, Ok} when (Tg =:= Tag) -> case al_truthy(Ok) of
-            true -> al_cons(D, Fin);
+    quic_await(
+        Tag,
+        al_wrap((Tmo + 5000)),
+        {qrdata, tg, d, fin, ok},
+        case al_truthy(ok) of
+            true -> al_cons(d, fin);
             false -> nil
-        end
-    after al_wrap((Tmo + 5000)) ->
+        end,
         nil
-    end.
+    ).
 
 %% Abort sending on a stream with RESET_STREAM and an application error code.
 % !caps: (!io !actors)
@@ -5014,11 +4994,7 @@ quic_close(C, Code, Reason) ->
 quic_stats(C) ->
     Tag = call_tag(),
     (quicconn_pid(C) ! {qinfo, self(), Tag}),
-    receive
-        {qrinfo, Tg, Info} when (Tg =:= Tag) -> Info
-    after 5000 ->
-        nil
-    end.
+    quic_await(Tag, 5000, {qrinfo, tg, info}, info, nil).
 
 %% Alien semantics helpers
 

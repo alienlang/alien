@@ -148,33 +148,51 @@ static uint32_t ht_cap_for(uint32_t n) {
     return cap;
 }
 
-/* Checks sibling identity uniqueness under every parent + global field/list ids. */
+/* Checks sibling identity uniqueness under every parent + global field/list ids.
+ * Small parents (<= 8 children) run an O(n^2) linear scan over identity to
+ * avoid allocating and zeroing a hash table; the global scan also skips the
+ * HT alloc entirely when the tree has no TEXT_FIELD or LAZY_LIST nodes. */
 static int rec_check_dups(Rec *R) {
     AmArena *s = &R->app->scratch;
     uint32_t N = R->nh->node_count;
     if (am_ctx_charge_work(R->ctx, (int64_t)N) != AM_OK) return AM_ERR_FUEL;
+    uint32_t ided = 0;
     for (uint32_t p = 0; p < N; ++p) {
         AmTNode *P = &R->nn[p];
+        if (P->kind == AM_VIEW_TEXT_FIELD || P->kind == AM_VIEW_LAZY_LIST) ided += 1U;
         if (P->child_count < 2U) continue;
+        uint32_t cn = P->child_count;
+        uint32_t fc = P->first_child;
+        if (cn <= 8U) {
+            for (uint32_t i = 1U; i < cn; ++i) {
+                for (uint32_t j = 0; j < i; ++j) {
+                    if (ident_eq(&R->nn[fc + j], &R->nn[fc + i])) return AM_ERR_DUP_KEY;
+                }
+            }
+            continue;
+        }
         size_t mark = s->used;
-        uint32_t cap = ht_cap_for(P->child_count);
+        uint32_t cap = ht_cap_for(cn);
+        uint32_t mask = cap - 1U;
         uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cap);
         if (ht == NULL) return AM_ERR_OOM;
         am_memset(ht, 0, 4U * (size_t)cap);
-        for (uint32_t i = 0; i < P->child_count; ++i) {
-            uint32_t c = P->first_child + i;
-            uint32_t slot = (uint32_t)(ident_hash(&R->nn[c]) & (cap - 1U));
+        for (uint32_t i = 0; i < cn; ++i) {
+            uint32_t c = fc + i;
+            uint32_t slot = (uint32_t)(ident_hash(&R->nn[c]) & mask);
             while (ht[slot] != 0U) {
                 if (ident_eq(&R->nn[ht[slot] - 1U], &R->nn[c])) return AM_ERR_DUP_KEY;
-                slot = (slot + 1U) & (cap - 1U);
+                slot = (slot + 1U) & mask;
             }
             ht[slot] = c + 1U;
         }
         s->used = mark;
     }
+    if (ided == 0U) return AM_OK;
     /* global TEXT_FIELD field_id / LAZY_LIST list_id uniqueness */
     size_t mark = s->used;
-    uint32_t cap = ht_cap_for(N + 1U);
+    uint32_t cap = ht_cap_for(ided + 1U);
+    uint32_t mask = cap - 1U;
     uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cap);
     if (ht == NULL) return AM_ERR_OOM;
     am_memset(ht, 0, 4U * (size_t)cap);
@@ -184,14 +202,14 @@ static int rec_check_dups(Rec *R) {
         if (n->kind == AM_VIEW_TEXT_FIELD) id = n->field_id;
         else if (n->kind == AM_VIEW_LAZY_LIST) id = n->list_id;
         else continue;
-        uint32_t slot = (uint32_t)(((uint64_t)id * 0x9E3779B97F4A7C15ULL + n->kind) >> 7) & (cap - 1U);
+        uint32_t slot = (uint32_t)(((uint64_t)id * 0x9E3779B97F4A7C15ULL + n->kind) >> 7) & mask;
         while (ht[slot] != 0U) {
             const AmTNode *o = &R->nn[ht[slot] - 1U];
             if (o->kind == n->kind &&
                 (n->kind == AM_VIEW_TEXT_FIELD ? o->field_id == id : o->list_id == id)) {
                 return AM_ERR_DUP_KEY;
             }
-            slot = (slot + 1U) & (cap - 1U);
+            slot = (slot + 1U) & mask;
         }
         ht[slot] = i + 1U;
     }
@@ -213,26 +231,54 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
     if (O->child_count == 0U || N->child_count == 0U) return AM_OK;
     if (depth > AM_MAX_TREE_DEPTH + 2U) return AM_ERR_INVALID;
     if (am_ctx_charge_work(R->ctx, (int64_t)O->child_count + N->child_count) != AM_OK) return AM_ERR_FUEL;
+    uint32_t ofirst = O->first_child, ocount = O->child_count;
+    uint32_t nfirst = N->first_child, ncount = N->child_count;
+    /* Small-parent fast path: avoids the two scratch allocs and the hash-table
+     * memset. Fires on container nodes with <= 6 children, which covers the
+     * vast majority of real layouts (counter, chat threads, nav screens). */
+    if (ocount <= 6U && ncount <= 6U) {
+        uint32_t pairs[12];
+        uint32_t np = 0;
+        for (uint32_t i = 0; i < ncount; ++i) {
+            uint32_t c = nfirst + i;
+            for (uint32_t j = 0; j < ocount; ++j) {
+                uint32_t oc = ofirst + j;
+                if (R->old_to_new[oc] != 0U) continue;
+                if (!ident_eq(&R->on[oc], &R->nn[c])) continue;
+                R->old_to_new[oc] = c + 1U;
+                R->nn[c].match = oc + 1U;
+                pairs[2U * np] = oc;
+                pairs[2U * np + 1U] = c;
+                np += 1U;
+                break;
+            }
+        }
+        for (uint32_t k = 0; k < np; ++k) {
+            int rc = rec_match_children(R, pairs[2U * k], pairs[2U * k + 1U], depth + 1U);
+            if (rc != AM_OK) return rc;
+        }
+        return AM_OK;
+    }
     AmArena *s = &R->app->scratch;
     size_t mark = s->used;
-    uint32_t cap = ht_cap_for(O->child_count);
+    uint32_t cap = ht_cap_for(ocount);
+    uint32_t mask = cap - 1U;
     uint32_t *ht = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cap);
     if (ht == NULL) return AM_ERR_OOM;
     am_memset(ht, 0, 4U * (size_t)cap);
-    for (uint32_t i = 0; i < O->child_count; ++i) {
-        uint32_t c = O->first_child + i;
-        uint32_t slot = (uint32_t)(ident_hash(&R->on[c]) & (cap - 1U));
-        while (ht[slot] != 0U) slot = (slot + 1U) & (cap - 1U);
+    for (uint32_t i = 0; i < ocount; ++i) {
+        uint32_t c = ofirst + i;
+        uint32_t slot = (uint32_t)(ident_hash(&R->on[c]) & mask);
+        while (ht[slot] != 0U) slot = (slot + 1U) & mask;
         ht[slot] = c + 1U;
     }
-    uint32_t nfirst = N->first_child, ncount = N->child_count;
     /* first collect matches (hash lives in scratch), then recurse */
     uint32_t *pairs = (uint32_t *)am_arena_alloc_raw(s, 8U * (size_t)ncount);
     if (pairs == NULL) return AM_ERR_OOM;
     uint32_t np = 0;
     for (uint32_t i = 0; i < ncount; ++i) {
         uint32_t c = nfirst + i;
-        uint32_t slot = (uint32_t)(ident_hash(&R->nn[c]) & (cap - 1U));
+        uint32_t slot = (uint32_t)(ident_hash(&R->nn[c]) & mask);
         while (ht[slot] != 0U) {
             uint32_t oc = ht[slot] - 1U;
             if (R->old_to_new[oc] == 0U && ident_eq(&R->on[oc], &R->nn[c])) {
@@ -243,7 +289,7 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
                 np += 1U;
                 break;
             }
-            slot = (slot + 1U) & (cap - 1U);
+            slot = (slot + 1U) & mask;
         }
     }
     for (uint32_t k = 0; k < np; ++k) {
@@ -256,9 +302,12 @@ static int rec_match_children(Rec *R, uint32_t oi, uint32_t ni, uint32_t depth) 
 
 static int rec_match(Rec *R) {
     uint32_t N = R->nh->node_count;
+    /* `match` lives mid-struct inside each 144-byte AmTNode, so a scatter
+     * store is the right shape. The compiler vectorizes the scalar loop. */
     for (uint32_t i = 0; i < N; ++i) R->nn[i].match = 0;
     if (R->ob == NULL) return AM_OK;
-    for (uint32_t i = 0; i < R->oh->node_count; ++i) R->old_to_new[i] = 0;
+    /* old_to_new[] is contiguous: one memset beats N scalar stores. */
+    am_memset(R->old_to_new, 0, 4U * (size_t)R->oh->node_count);
     int rc;
     if (R->nh->main_root != 0U && R->oh->main_root != 0U) {
         uint32_t oi = R->oh->main_root - 1U, ni = R->nh->main_root - 1U;
@@ -548,34 +597,43 @@ static int v_children(Rec *R, uint32_t idx, void *arg) {
     if (am_ctx_charge_work(R->ctx, (int64_t)cn) != AM_OK) return AM_ERR_FUEL;
     if (!e->full && P->match != 0U) {
         const AmTNode *O = &R->on[P->match - 1U];
-        AmArena *s = &R->app->scratch;
-        size_t mark = s->used;
-        uint32_t *rank = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(O->child_count + 1U));
-        uint32_t *opos = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
-        uint32_t *tk = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
-        uint32_t *out_k = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
-        uint32_t *out_ti = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
-        uint32_t *scr = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)AM_LIS_SCRATCH(cn));
-        if (rank == NULL || opos == NULL || tk == NULL || out_k == NULL || out_ti == NULL || scr == NULL) {
-            return AM_ERR_OOM;
-        }
-        uint32_t r = 0;
-        for (uint32_t i = 0; i < O->child_count; ++i) {
-            rank[i] = (R->old_to_new[O->first_child + i] != 0U) ? r++ : LIS_NONE;
-        }
-        uint32_t m = 0;
+        /* Pre-count matched children: skips LIS planner setup when a parent
+         * contains no surviving children (append-only inserts / rebuilds) or
+         * only one (nothing to reorder). */
+        uint32_t matched = 0;
         for (uint32_t i = 0; i < cn; ++i) {
-            const AmTNode *c = &R->nn[P->first_child + i];
-            if (c->match == 0U) continue;
-            opos[m] = rank[c->match - 1U - O->first_child];
-            tk[m] = P->first_child + i;
-            m += 1U;
+            if (R->nn[P->first_child + i].match != 0U) matched += 1U;
         }
-        uint32_t mv = am_lis_moves(opos, m, out_k, out_ti, scr);
-        for (uint32_t i = 0; i < mv; ++i) {
-            am_pw_move_child(e->w, P->node_id, R->nn[tk[out_k[i]]].node_id, out_ti[i]);
+        if (matched >= 2U) {
+            AmArena *s = &R->app->scratch;
+            size_t mark = s->used;
+            uint32_t *rank = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(O->child_count + 1U));
+            uint32_t *opos = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
+            uint32_t *tk = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
+            uint32_t *out_k = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
+            uint32_t *out_ti = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)cn);
+            uint32_t *scr = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)AM_LIS_SCRATCH(cn));
+            if (rank == NULL || opos == NULL || tk == NULL || out_k == NULL || out_ti == NULL || scr == NULL) {
+                return AM_ERR_OOM;
+            }
+            uint32_t r = 0;
+            for (uint32_t i = 0; i < O->child_count; ++i) {
+                rank[i] = (R->old_to_new[O->first_child + i] != 0U) ? r++ : LIS_NONE;
+            }
+            uint32_t m = 0;
+            for (uint32_t i = 0; i < cn; ++i) {
+                const AmTNode *c = &R->nn[P->first_child + i];
+                if (c->match == 0U) continue;
+                opos[m] = rank[c->match - 1U - O->first_child];
+                tk[m] = P->first_child + i;
+                m += 1U;
+            }
+            uint32_t mv = am_lis_moves(opos, m, out_k, out_ti, scr);
+            for (uint32_t i = 0; i < mv; ++i) {
+                am_pw_move_child(e->w, P->node_id, R->nn[tk[out_k[i]]].node_id, out_ti[i]);
+            }
+            s->used = mark;
         }
-        s->used = mark;
     }
     for (uint32_t i = 0; i < cn; ++i) {
         const AmTNode *c = &R->nn[P->first_child + i];
@@ -667,7 +725,13 @@ static int v_order(Rec *R, uint32_t idx, void *arg) {
     return AM_OK;
 }
 
-/* Builds R->order = new nodes sorted ascending by node_id (LSD radix). */
+/* Builds R->order = new nodes sorted ascending by node_id. Full resets emit
+ * IDs in pre-order (already sorted, next_id monotonically increasing), so the
+ * sort is skipped. For incremental turns we use an insertion sort below the
+ * 32-node threshold and a 4-pass 8-bit LSD radix above it; the 4x1KB bucket
+ * clears beat the former 2x256KB (65k-bucket) zero on every tree size,
+ * especially the tiny counter / detail-screen views where the 512KB memset
+ * previously dominated the reconcile step. */
 static int rec_sort_ids(Rec *R, bool full) {
     uint32_t N = R->nh->node_count;
     AmArena *s = &R->app->scratch;
@@ -679,18 +743,35 @@ static int rec_sort_ids(Rec *R, bool full) {
     int rc = rec_preorder(R, R->nb, v_order, &oa);
     if (rc != AM_OK) return rc;
     if (oa.pos != N) return AM_ERR_INVALID;
-    if (full) return AM_OK;
+    if (full || N < 2U) return AM_OK;
+    /* Insertion sort for small trees: zero scratch bytes and no bucket init. */
+    if (N <= 32U) {
+        AmTNode *nn = R->nn;
+        for (uint32_t i = 1U; i < N; ++i) {
+            uint32_t x = R->order[i];
+            uint32_t xi = nn[x].node_id;
+            uint32_t j = i;
+            while (j > 0U && nn[R->order[j - 1U]].node_id > xi) {
+                R->order[j] = R->order[j - 1U];
+                j -= 1U;
+            }
+            R->order[j] = x;
+        }
+        return AM_OK;
+    }
     size_t mark = s->used;
     uint32_t *tmp = (uint32_t *)am_arena_alloc_raw(s, 4U * (size_t)(N + 1U));
-    uint32_t *cnt = (uint32_t *)am_arena_alloc_raw(s, 4U * 65537U);
-    if (tmp == NULL || cnt == NULL) return AM_ERR_OOM;
-    for (uint32_t pass = 0; pass < 2U; ++pass) {
-        uint32_t shift = pass * 16U;
-        am_memset(cnt, 0, 4U * 65537U);
-        for (uint32_t i = 0; i < N; ++i) cnt[((R->nn[R->order[i]].node_id >> shift) & 0xFFFFU) + 1U] += 1U;
-        for (uint32_t i = 0; i < 65536U; ++i) cnt[i + 1U] += cnt[i];
+    if (tmp == NULL) return AM_ERR_OOM;
+    uint32_t cnt[257];
+    /* 4-pass LSD radix on 8-bit digits: 4 * (257*4) bytes of counter init vs
+     * the previous 2 * (65537*4) = 524KB. */
+    for (uint32_t pass = 0; pass < 4U; ++pass) {
+        uint32_t shift = pass * 8U;
+        for (uint32_t i = 0; i < 257U; ++i) cnt[i] = 0;
+        for (uint32_t i = 0; i < N; ++i) cnt[((R->nn[R->order[i]].node_id >> shift) & 0xFFU) + 1U] += 1U;
+        for (uint32_t i = 0; i < 256U; ++i) cnt[i + 1U] += cnt[i];
         for (uint32_t i = 0; i < N; ++i) {
-            uint32_t b = (R->nn[R->order[i]].node_id >> shift) & 0xFFFFU;
+            uint32_t b = (R->nn[R->order[i]].node_id >> shift) & 0xFFU;
             tmp[cnt[b]++] = R->order[i];
         }
         for (uint32_t i = 0; i < N; ++i) R->order[i] = tmp[i];

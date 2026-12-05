@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1051 fns, 0 structs | 35 effectful]
+// [Alien pure view (go) | 1072 fns, 0 structs | 35 effectful]
 // effects: pmap=2
 package alien
 
@@ -58,6 +58,7 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -187,6 +188,7 @@ func alDel(m map[any]any, k any) map[any]any {
 	for mk, mv := range m { if mk != k { out[mk] = mv } }
 	return out
 }
+func alApply(fn any, args any) any { _ = args; return fn }
 func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
 func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
@@ -11077,34 +11079,31 @@ func xanSCcCollectIntEqs(tids any, terms any, adj any, acc any) any {
 	}
 }
 
-// Solver state: (vec bank bank-n steps-rev active step-limit)
-// Append a derived linear inequality and its kernel-checkable proof step to the solver's CG bank.
+// Solver state: (vec mixes bank-n steps-rev active step-limit)
+// The solver never reads bank rows back (live rows travel in `active` as (idx . lin), and the kernel rebuilds its
+// own bank from the hypotheses and steps), so only bank-n, the index the next derived row takes, is tracked. Slot 0
+// holds the read-only per-refutation term weight table of xan-s-make-mixes.
+// Append a derived linear inequality and its kernel-checkable proof step at the next CG bank index.
 func xanSEmitStep(st any, step any, lin any) any {
-	bank := alAt(st, 0)
+	mixes := alAt(st, 0)
 	bn := alAt(st, 1)
 	srev := alAt(st, 2)
 	act := alAt(st, 3)
 	lim := alAt(st, 4)
-	nbank := alPut(bank, bn, lin)
-	return []any{nbank, alWrap((bn + 1)), alCons(step, srev), alCons(alCons(bn, lin), act), lim}
+	return []any{mixes, alWrap((bn + 1)), alCons(step, srev), alCons(alCons(bn, lin), act), lim}
 }
 
 // Load inequalities in bank order, or return the first constant contradiction without building its suffix.
 // local
-func xanSLoadHyps(hyps []any, idx int64, bank XanIntAnyUMap, actRev []any) any {
+func xanSLoadHyps(hyps []any, idx int64, mixes []int64, actRev []any) any {
 	if (hyps == nil) {
-		return alCons(nil, []any{bank, idx, nil, reverse(actRev), 6000})
+		return alCons(nil, []any{mixes, idx, nil, reverse(actRev), 6000})
 	} else {
 		h := alHead(hyps)
 		if alTruthy(xanLinIsContraP(h)) {
 			return alCons(idx, nil)
 		} else {
-			return xanSLoadHyps(
-				alTail(hyps),
-				alWrap((idx + 1)),
-				alPut(bank, idx, h),
-				alCons(alCons(idx, h), actRev),
-			)
+			return xanSLoadHyps(alTail(hyps), alWrap((idx + 1)), mixes, alCons(alCons(idx, h), actRev))
 		}
 	}
 }
@@ -11195,160 +11194,390 @@ func xanSInjectStaticNl(tids any, allTids any, terms any, st any) any {
 }
 
 // GCD normalize active list & deduplicate/subsume identical coeff vectors (keep max c0)
-func xanSGcdNormLoop(act any, bank any, bn any, srev any, outAct any) any {
+// Rows below the watermark `wm` already passed this loop (gcd 1, neither contradiction nor tautology) and rows are
+// immutable, so they are kept as is without recomputing the gcd; every row at or above `wm` is new since that pass.
+func xanSGcdNormLoop(act any, mixes any, bn any, srev any, outAct any, wm int64) any {
 	if (act == nil) {
-		return []any{nil, bank, bn, srev, reverse(outAct)}
+		return []any{nil, mixes, bn, srev, reverse(outAct)}
 	} else {
 		item := alHead(act)
 		idx := alHead(item)
 		lin := alTail(item)
-		if alTruthy(xanLinIsContraP(lin)) {
-			return []any{idx, bank, bn, srev, outAct}
-		} else if alTruthy(xanLinIsTautP(lin)) {
-			return xanSGcdNormLoop(alTail(act), bank, bn, srev, outAct)
+		if (idx < wm) {
+			return xanSGcdNormLoop(alTail(act), mixes, bn, srev, alCons(item, outAct), wm)
+		} else if (alTail(lin) == nil) {
+			if (alHead(lin) > 0) {
+				return []any{idx, mixes, bn, srev, outAct}
+			} else {
+				return xanSGcdNormLoop(alTail(act), mixes, bn, srev, outAct, wm)
+			}
 		} else {
-			g := xanLinCoeffsGcd(alTail(lin), 0)
+			g := xanSCoeffsGcd(alTail(lin), 0)
 			if (g > 1) {
-				nlin := xanLinCgDiv(lin, g)
-				if alTruthy(xanLinIsContraP(nlin)) {
-					return []any{
-						bn,
-						alPut(bank, bn, nlin),
-						alWrap((bn + 1)),
-						alCons([]any{alSym("div"), idx, g}, srev),
-						outAct,
-					}
-				} else if alTruthy(xanLinIsTautP(nlin)) {
-					return xanSGcdNormLoop(alTail(act), bank, bn, srev, outAct)
-				} else {
+				nlin := alCons(xanCeilDiv(alHead(lin), g), xanLinDivCoeffs(alTail(lin), g, nil))
+				if (!(alTail(nlin) == nil)) {
 					return xanSGcdNormLoop(
 						alTail(act),
-						alPut(bank, bn, nlin),
+						mixes,
 						alWrap((bn + 1)),
 						alCons([]any{alSym("div"), idx, g}, srev),
 						alCons(alCons(bn, nlin), outAct),
+						wm,
 					)
+				} else if (alHead(nlin) > 0) {
+					return []any{bn, mixes, alWrap((bn + 1)), alCons([]any{alSym("div"), idx, g}, srev), outAct}
+				} else {
+					return xanSGcdNormLoop(alTail(act), mixes, bn, srev, outAct, wm)
 				}
 			} else {
-				return xanSGcdNormLoop(alTail(act), bank, bn, srev, alCons(item, outAct))
+				return xanSGcdNormLoop(alTail(act), mixes, bn, srev, alCons(item, outAct), wm)
 			}
 		}
 	}
 }
 
-// Pack two small term IDs and their relative unit sign into a disjoint key range.
-// The first sign picks k or -1-k, so complementing a packed key still negates the whole vector.
+// The exact gcd of a nonempty coefficient list (as xan-lin-coeffs-gcd), stopping at the first unit coefficient or
+// unit partial gcd; g is the gcd so far (0 to start).
 // local
-func xanSCsUnitPairKey(p struct{ Head int64; Tail int64 }, q struct{ Head int64; Tail int64 }, fallback []any) any {
-	v := alHead(p)
-	w := alHead(q)
-	c := alTail(p)
-	d := alTail(q)
-	if ((v >= 0) &&
-		(v < w) &&
-		(w < 134217728) &&
-		(alEq(c, 1) || alEq(c, -1)) &&
-		(alEq(d, 1) || alEq(d, -1))) {
-		k := alWrap((func() any { if alEq(c, d) { return 54043195528445952 }; return 36028797018963968 }() + alWrap((alWrap((v * 134217728)) + w))))
-		if alEq(c, 1) {
-			return k
-		} else {
-			return alWrap((-1 - k))
-		}
+func xanSCoeffsGcd(cs []any, g any) any {
+	if (cs == nil) {
+		return g
 	} else {
-		return fallback
+		c := alTail(alHead(cs))
+		if (alEq(c, 1) || alEq(c, -1)) {
+			return 1
+		} else {
+			ac := func() any { if (c < 0) { return (0 - c) }; return c }()
+			ng := func() any {
+				if (g == 0) {
+					return ac
+				} else if (ac == 0) {
+					return g
+				} else {
+					return xanGcdLoop(g, ac)
+				}
+			}()
+			if (ng == 1) {
+				return 1
+			} else {
+				return xanSCoeffsGcd(alTail(cs), ng)
+			}
+		}
 	}
 }
 
-// Encode common unit directions as fixnums, using exact structural keys outside the packed ranges.
+// Pseudo-random direction-hash weight of a small term ID (xorshift-multiply mix).
 // local
-func xanSCsKey(cs []any) any {
+func xanSVarMix(v int64) int64 {
+	x1 := alWrap((alWrap((v + 40503)) * 1024819115206086677))
+	x2 := (x1 ^ alShr(x1, 29))
+	x3 := alWrap((x2 * 945431628472861957))
+	return (x3 ^ alShr(x3, 31))
+}
+
+// Fill slots v..n-1 of a weight table with xan-s-var-mix.
+// local
+// !unique: tb: !i64-vec, -> !i64-vec
+func xanSFillMixes(tb []int64, v int64, n int64) []int64 {
+	if (v >= n) {
+		return tb
+	} else {
+		return xanSFillMixes(alPut(tb, v, xanSVarMix(v)), alWrap((v + 1)), n)
+	}
+}
+
+// Per-refutation table of the direction-hash weight of every term ID below n (at least one slot). It rides in solver
+// state slot 0, and its length also bounds the term IDs counted in a vector by xan-s-count-signs-fused.
+// local
+func xanSMakeMixes(n int64) []int64 {
+	m := func() any { if (n > 0) { return n }; return 1 }()
+	return xanSFillMixes(i64VecMake(m, 0), 0, m)
+}
+
+// Linear direction hash sum(c_i * mix(v_i)) of a coefficient vector in wrapping fixnum arithmetic (mix read from the
+// table for IDs it covers), so the opposite vector hashes to the exact negation. Returns nil unless every term ID and
+// coefficient is an exact integer strictly inside (-2^40, 2^40) (other vectors take the structural path).
+// local
+func xanSCsHash(cs []any, mixes []int64, h int64) any {
 	if (cs == nil) {
-		return cs
+		return h
 	} else {
 		p := alHead(cs)
-		tail := alTail(cs)
-		if (tail == nil) {
-			v := alHead(p)
-			c := alTail(p)
-			if ((v < 0) || (v >= 36028797018963968)) {
-				return cs
-			} else if alEq(c, 1) {
-				return v
-			} else if alEq(c, -1) {
-				return alWrap((-1 - v))
-			} else {
-				return cs
-			}
-		} else if (alTail(tail) == nil) {
-			return xanSCsUnitPairKey(p, alHead(tail), cs)
+		v := alHead(p)
+		c := alTail(p)
+		if (numberp(v) &&
+			numberp(c) &&
+			(v > -1099511627776) &&
+			(v < 1099511627776) &&
+			(c > -1099511627776) &&
+			(c < 1099511627776)) {
+			return xanSCsHash(
+				alTail(cs),
+				mixes,
+				alWrap((h + alWrap((c * func() any { if ((v >= 0) && (v < alLen(mixes))) { return alAt(mixes, v) }; return xanSVarMix(v) }())))),
+			)
 		} else {
-			return cs
+			return nil
 		}
 	}
 }
 
-// Look up the opposite direction using the fixnum encoding or exact coefficient negation.
+// True when two small-valued coefficient vectors are identical term by term (exact `equal` on hashed vectors).
 // local
-func xanSCsOppositeKey(key any) any {
-	if numberp(key) {
-		return alWrap((-1 - key))
+func xanSCsEqP(a []any, b []any) bool {
+	if (a == nil) {
+		return (b == nil)
+	} else if (b == nil) {
+		return nil
 	} else {
-		return xanLinNegCoeffs(key, nil)
+		pa := alHead(a)
+		pb := alHead(b)
+		if ((alHead(pa) == alHead(pb)) && (alTail(pa) == alTail(pb))) {
+			return xanSCsEqP(alTail(a), alTail(b))
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
-// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term.
-func xanSDedupActiveLoop(act []any, bestMap XanAnyUMap, keyOrder []any) any {
-	if (act == nil) {
-		return alCons(nil, xanSDedupCollect(keyOrder, bestMap, nil))
+// True when small-valued vector b is exactly the negation of a (same term IDs, opposite coefficients).
+// local
+func xanSCsNegP(a []any, b []any) bool {
+	if (a == nil) {
+		return (b == nil)
+	} else if (b == nil) {
+		return nil
 	} else {
+		pa := alHead(a)
+		pb := alHead(b)
+		if ((alHead(pa) == alHead(pb)) && (alWrap((alTail(pa) + alTail(pb))) == 0)) {
+			return xanSCsNegP(alTail(a), alTail(b))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Table slot where probing for a vector with direction hash h starts: a final xorshift-multiply avalanche (the linear
+// hash keeps the low-bit patterns of its coefficients) masked to the table size.
+// local
+func xanSSlot(h int64, mask int64) int64 {
+	x := alWrap(((h ^ alShr(h, 31)) * 945431628472861957))
+	return ((x ^ alShr(x, 29)) & mask)
+}
+
+// Smallest power of two m >= 2n (from the given start): an open-addressing table that is at most half full.
+// local
+func xanSTableSize(n int64, m int64) int64 {
+	if (m >= alWrap((2 * n))) {
+		return m
+	} else {
+		return xanSTableSize(n, alWrap((m * 2)))
+	}
+}
+
+// One open-addressing pass of the direction dedup. Small vectors live in `tbl` (2^k slots, linear probing), each slot
+// holding 1 + the position in `rows` of the current best row of one exact coefficient vector (0 = empty slot); any
+// other vector keeps its exact structural key in `slow`. A vector and its negation always take the same path. Modes:
+// 0 starts row p, 1 probes from slot s for the opposite vector, 2 probes from slot s for the same vector (s2 is where
+// the same-vector probe starts). `key-order` collects the slot (or structural key) of every distinct vector, newest
+// first.
+// local
+// !unique: tbl: !i64-vec
+func xanSDedupTblLoop(act []any, mixes []int64, p int64, tbl []int64, rows []any, mask int64, slow XanAnyUMap, keyOrder []any, mode int64, s int64, s2 int64) any {
+	if (act == nil) {
+		return alCons(nil, xanSDedupCollect(keyOrder, tbl, rows, slow, nil))
+	} else if (mode == 0) {
 		item := alHead(act)
 		lin := alTail(item)
-		key := xanSCsKey(alTail(lin))
-		opp := alGet(bestMap, xanSCsOppositeKey(key))
-		if ((!(opp == nil)) && ((alHead(lin) + alHead(alTail(opp))) > 0)) {
-			return alCons(alCons(item, opp), nil)
-		} else {
-			prev := alGet(bestMap, key)
-			if (!(prev == nil)) {
-				if (alHead(lin) > alHead(alTail(prev))) {
-					return xanSDedupActiveLoop(alTail(act), alPut(bestMap, key, item), keyOrder)
-				} else {
-					return xanSDedupActiveLoop(alTail(act), bestMap, keyOrder)
-				}
+		cs := alTail(lin)
+		hh := xanSCsHash(cs, mixes, 0)
+		if (hh == nil) {
+			opp := alGet(slow, xanLinNegCoeffs(cs, nil))
+			if ((!(opp == nil)) && ((alHead(lin) + alHead(alTail(opp))) > 0)) {
+				return alCons(alCons(item, opp), nil)
 			} else {
-				return xanSDedupActiveLoop(alTail(act), alPut(bestMap, key, item), alCons(key, keyOrder))
+				prev := alGet(slow, cs)
+				if (prev == nil) {
+					return xanSDedupTblLoop(
+						alTail(act),
+						mixes,
+						alWrap((p + 1)),
+						tbl,
+						rows,
+						mask,
+						alPut(slow, cs, item),
+						alCons(cs, keyOrder),
+						0,
+						0,
+						0,
+					)
+				} else if (alHead(lin) > alHead(alTail(prev))) {
+					return xanSDedupTblLoop(
+						alTail(act),
+						mixes,
+						alWrap((p + 1)),
+						tbl,
+						rows,
+						mask,
+						alPut(slow, cs, item),
+						keyOrder,
+						0,
+						0,
+						0,
+					)
+				} else {
+					return xanSDedupTblLoop(alTail(act), mixes, alWrap((p + 1)), tbl, rows, mask, slow, keyOrder, 0, 0, 0)
+				}
+			}
+		} else {
+			return xanSDedupTblLoop(
+				act,
+				mixes,
+				p,
+				tbl,
+				rows,
+				mask,
+				slow,
+				keyOrder,
+				1,
+				xanSSlot(alWrap((0 - hh)), mask),
+				xanSSlot(hh, mask),
+			)
+		}
+	} else if (mode == 1) {
+		v := alAt(tbl, s)
+		if (v == 0) {
+			return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 2, s2, s2)
+		} else {
+			r := alAt(rows, alWrap((v - 1)))
+			item := alHead(act)
+			if (!(alTruthy(xanSCsNegP(alTail(alTail(r)), alTail(alTail(item)))))) {
+				return xanSDedupTblLoop(
+					act,
+					mixes,
+					p,
+					tbl,
+					rows,
+					mask,
+					slow,
+					keyOrder,
+					1,
+					(alWrap((s + 1)) & mask),
+					s2,
+				)
+			} else if ((alHead(alTail(item)) + alHead(alTail(r))) > 0) {
+				return alCons(alCons(item, r), nil)
+			} else {
+				return xanSDedupTblLoop(act, mixes, p, tbl, rows, mask, slow, keyOrder, 2, s2, s2)
+			}
+		}
+	} else {
+		v := alAt(tbl, s)
+		if (v == 0) {
+			return xanSDedupTblLoop(
+				alTail(act),
+				mixes,
+				alWrap((p + 1)),
+				alPut(tbl, s, alWrap((p + 1))),
+				rows,
+				mask,
+				slow,
+				alCons(s, keyOrder),
+				0,
+				0,
+				0,
+			)
+		} else {
+			r := alAt(rows, alWrap((v - 1)))
+			item := alHead(act)
+			if (!(alTruthy(xanSCsEqP(alTail(alTail(r)), alTail(alTail(item)))))) {
+				return xanSDedupTblLoop(
+					act,
+					mixes,
+					p,
+					tbl,
+					rows,
+					mask,
+					slow,
+					keyOrder,
+					2,
+					(alWrap((s + 1)) & mask),
+					s2,
+				)
+			} else if (alHead(alTail(item)) > alHead(alTail(r))) {
+				return xanSDedupTblLoop(
+					alTail(act),
+					mixes,
+					alWrap((p + 1)),
+					alPut(tbl, s, alWrap((p + 1))),
+					rows,
+					mask,
+					slow,
+					keyOrder,
+					0,
+					0,
+					0,
+				)
+			} else {
+				return xanSDedupTblLoop(alTail(act), mixes, alWrap((p + 1)), tbl, rows, mask, slow, keyOrder, 0, 0, 0)
 			}
 		}
 	}
 }
 
-// Materialize the deduplicated active inequality list from the best-per-direction map.
-func xanSDedupCollect(keys any, bestMap any, acc any) any {
+// Materialize the deduplicated active inequality list (final best row per vector) in first-occurrence order.
+// local
+// !unique: tbl: !i64-vec
+func xanSDedupCollect(keys []any, tbl []int64, rows []any, slow XanAnyUMap, acc []any) []any {
 	if (keys == nil) {
 		return acc
 	} else {
-		return xanSDedupCollect(alTail(keys), bestMap, alCons(alGet(bestMap, alHead(keys)), acc))
+		k := alHead(keys)
+		row := func() any { if numberp(k) { return alAt(rows, alWrap((alAt(tbl, k) - 1))) }; return alGet(slow, k) }()
+		return xanSDedupCollect(alTail(keys), tbl, rows, slow, alCons(row, acc))
 	}
 }
 
-// Returns (cons contra-idx-or-nil updated-st)
-func xanSNormAndDedup(st any) any {
-	nr := xanSGcdNormLoop(alAt(st, 3), alAt(st, 0), alAt(st, 1), alAt(st, 2), nil)
+// Deduplicate active inequalities sharing the same coefficient vector, keeping only the tightest constant term (the
+// first row on ties) at the vector's first position. Returns (cons nil rows), or (cons (cons row opp) nil) for the
+// first row whose opposite vector's current best makes the constant sum positive.
+func xanSDedupActive(act []any, mixes []int64) any {
+	n := xanProperListLen(act)
+	if (n == 0) {
+		return alCons(nil, nil)
+	} else {
+		m := xanSTableSize(n, 8)
+		return xanSDedupTblLoop(
+			act,
+			mixes,
+			0,
+			i64VecMake(m, 0),
+			alApply(vec, act),
+			alWrap((m - 1)),
+			map[any]any{},
+			nil,
+			0,
+			0,
+			0,
+		)
+	}
+}
+
+// Returns (cons contra-idx-or-nil updated-st); rows of st with bank index below wm are already normalized.
+func xanSNormAndDedup(st any, wm int64) any {
+	nr := xanSGcdNormLoop(alAt(st, 3), alAt(st, 0), alAt(st, 1), alAt(st, 2), nil, wm)
 	if (!(alAt(nr, 0) == nil)) {
 		return alCons(alAt(nr, 0), []any{alAt(nr, 1), alAt(nr, 2), alAt(nr, 3), nil, alAt(st, 4)})
 	} else {
-		dr := xanSDedupActiveLoop(alAt(nr, 4), map[any]any{}, nil)
+		dr := xanSDedupActive(alAt(nr, 4), alAt(st, 0))
 		if (!(alHead(dr) == nil)) {
 			pair := alHead(dr)
 			it1 := alHead(pair)
 			it2 := alTail(pair)
 			bn := alAt(nr, 2)
-			cLin := xanLinConst((alHead(alTail(it1)) + alHead(alTail(it2))))
 			step := []any{alSym("comb"), []any{alCons(alHead(it1), 1), alCons(alHead(it2), 1)}}
-			nbank := alPut(alAt(nr, 1), bn, cLin)
-			return alCons(bn, []any{nbank, alWrap((bn + 1)), alCons(step, alAt(nr, 3)), nil, alAt(st, 4)})
+			return alCons(bn, []any{alAt(nr, 1), alWrap((bn + 1)), alCons(step, alAt(nr, 3)), nil, alAt(st, 4)})
 		} else {
 			return alCons(nil, []any{alAt(nr, 1), alAt(nr, 2), alAt(nr, 3), alTail(dr), alAt(st, 4)})
 		}
@@ -11527,22 +11756,137 @@ func xanSEnrichNl(tids any, allTids any, terms any, lom any, him any, st any, do
 	}
 }
 
+// One open-addressing pass of the equality-pair search, keyed exactly like `xan-s-dedup-tbl-loop` (same modes): a row
+// whose opposite vector is stored with the negated constant pairs with it (and is not stored); any other row is stored
+// under its vector, replacing an earlier row with the same vector.
+// local
+// !unique: tbl: !i64-vec
+func xanSEqTblLoop(act []any, mixes []int64, p int64, tbl []int64, rows []any, mask int64, slow XanAnyUMap, eqs []any, mode int64, s int64, s2 int64) []any {
+	if (act == nil) {
+		return eqs
+	} else if (mode == 0) {
+		it := alHead(act)
+		lin := alTail(it)
+		cs := alTail(lin)
+		hh := xanSCsHash(cs, mixes, 0)
+		if (hh == nil) {
+			hit := alGet(slow, xanLinNegCoeffs(cs, nil))
+			if ((!(hit == nil)) && ((alHead(lin) + alHead(alTail(hit))) == 0)) {
+				return xanSEqTblLoop(
+					alTail(act),
+					mixes,
+					alWrap((p + 1)),
+					tbl,
+					rows,
+					mask,
+					slow,
+					alCons(alCons(it, hit), eqs),
+					0,
+					0,
+					0,
+				)
+			} else {
+				return xanSEqTblLoop(
+					alTail(act),
+					mixes,
+					alWrap((p + 1)),
+					tbl,
+					rows,
+					mask,
+					alPut(slow, cs, it),
+					eqs,
+					0,
+					0,
+					0,
+				)
+			}
+		} else {
+			return xanSEqTblLoop(
+				act,
+				mixes,
+				p,
+				tbl,
+				rows,
+				mask,
+				slow,
+				eqs,
+				1,
+				xanSSlot(alWrap((0 - hh)), mask),
+				xanSSlot(hh, mask),
+			)
+		}
+	} else if (mode == 1) {
+		v := alAt(tbl, s)
+		if (v == 0) {
+			return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+		} else {
+			r := alAt(rows, alWrap((v - 1)))
+			it := alHead(act)
+			if (!(alTruthy(xanSCsNegP(alTail(alTail(r)), alTail(alTail(it)))))) {
+				return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 1, (alWrap((s + 1)) & mask), s2)
+			} else if ((alHead(alTail(it)) + alHead(alTail(r))) == 0) {
+				return xanSEqTblLoop(
+					alTail(act),
+					mixes,
+					alWrap((p + 1)),
+					tbl,
+					rows,
+					mask,
+					slow,
+					alCons(alCons(it, r), eqs),
+					0,
+					0,
+					0,
+				)
+			} else {
+				return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, s2, s2)
+			}
+		}
+	} else {
+		v := alAt(tbl, s)
+		if ((v == 0) ||
+			alTruthy(xanSCsEqP(alTail(alTail(alAt(rows, alWrap((v - 1))))), alTail(alTail(alHead(act)))))) {
+			return xanSEqTblLoop(
+				alTail(act),
+				mixes,
+				alWrap((p + 1)),
+				alPut(tbl, s, alWrap((p + 1))),
+				rows,
+				mask,
+				slow,
+				eqs,
+				0,
+				0,
+				0,
+			)
+		} else {
+			return xanSEqTblLoop(act, mixes, p, tbl, rows, mask, slow, eqs, 2, (alWrap((s + 1)) & mask), s2)
+		}
+	}
+}
+
 // Match normalized inequalities by coefficient direction. Dedup leaves at most one row per direction,
 // so the constant need not be part of the key, but must be compared exactly before returning a pair.
 // local
-func xanSFindEqPairs(act []any, tbl XanAnyUMap, eqs []any) []any {
-	if (act == nil) {
-		return eqs
+func xanSFindEqPairs(act []any, mixes []int64) []any {
+	n := xanProperListLen(act)
+	if (n == 0) {
+		return nil
 	} else {
-		it := alHead(act)
-		lin := alTail(it)
-		csKey := xanSCsKey(alTail(lin))
-		hit := alGet(tbl, xanSCsOppositeKey(csKey))
-		if ((!(hit == nil)) && ((alHead(lin) + alHead(alTail(hit))) == 0)) {
-			return xanSFindEqPairs(alTail(act), tbl, alCons(alCons(it, hit), eqs))
-		} else {
-			return xanSFindEqPairs(alTail(act), alPut(tbl, csKey, it), eqs)
-		}
+		m := xanSTableSize(n, 8)
+		return xanSEqTblLoop(
+			act,
+			mixes,
+			0,
+			i64VecMake(m, 0),
+			alApply(vec, act),
+			alWrap((m - 1)),
+			map[any]any{},
+			nil,
+			0,
+			0,
+			0,
+		)
 	}
 }
 
@@ -11643,7 +11987,7 @@ func xanSPolyDefPassMuls(tids any, terms any, pmap any, dstepsRev any, changed a
 
 // Attempt to refute the active set by finding a strict inequality v1 < v2 whose polynomial normal forms are equal.
 func xanSTryPolyContra(act any, allTids any, terms any, st any) any {
-	eqs := xanSFindEqPairs(act, map[any]any{}, nil)
+	eqs := xanSFindEqPairs(act, alAt(st, 0))
 	pr := xanSBuildPolyDefs(eqs, allTids, terms, map[any]any{}, nil, 12)
 	pmap := alHead(pr)
 	dsteps := alTail(pr)
@@ -11747,15 +12091,15 @@ func xanSPickUnitVar(cs any, nlVars any, best any) any {
 }
 
 // Substitute a unit equality across all other active inequalities using certified positive-weight 'comb steps.
-func xanSSubstVarLoop(act any, v any, posIdx any, posLin any, negIdx any, negLin any, bank any, bn any, srev any, outAct any) any {
+func xanSSubstVarLoop(act any, v any, posIdx any, posLin any, negIdx any, negLin any, mixes any, bn any, srev any, outAct any) any {
 	if (act == nil) {
-		return []any{nil, bank, bn, srev, reverse(outAct)}
+		return []any{nil, mixes, bn, srev, reverse(outAct)}
 	} else {
 		it := alHead(act)
 		idx := alHead(it)
 		lin := alTail(it)
 		if ((idx == posIdx) || (idx == negIdx)) {
-			return xanSSubstVarLoop(alTail(act), v, posIdx, posLin, negIdx, negLin, bank, bn, srev, outAct)
+			return xanSSubstVarLoop(alTail(act), v, posIdx, posLin, negIdx, negLin, mixes, bn, srev, outAct)
 		} else {
 			c := xanLinCoeff(alTail(lin), v)
 			if (c == 0) {
@@ -11766,7 +12110,7 @@ func xanSSubstVarLoop(act any, v any, posIdx any, posLin any, negIdx any, negLin
 					posLin,
 					negIdx,
 					negLin,
-					bank,
+					mixes,
 					bn,
 					srev,
 					alCons(it, outAct),
@@ -11775,12 +12119,12 @@ func xanSSubstVarLoop(act any, v any, posIdx any, posLin any, negIdx any, negLin
 				useIdx := func() any { if (c > 0) { return negIdx }; return posIdx }()
 				useLin := func() any { if (c > 0) { return negLin }; return posLin }()
 				w := xanAbs(c)
-				nlin := xanLinAdd(lin, xanLinScale(useLin, w))
+				nlin := xanSLinComb2(lin, 1, useLin, w)
 				step := []any{alSym("comb"), []any{alCons(idx, 1), alCons(useIdx, w)}}
 				if alTruthy(xanLinIsContraP(nlin)) {
-					return []any{bn, alPut(bank, bn, nlin), alWrap((bn + 1)), alCons(step, srev), outAct}
+					return []any{bn, mixes, alWrap((bn + 1)), alCons(step, srev), outAct}
 				} else if alTruthy(xanLinIsTautP(nlin)) {
-					return xanSSubstVarLoop(alTail(act), v, posIdx, posLin, negIdx, negLin, bank, bn, srev, outAct)
+					return xanSSubstVarLoop(alTail(act), v, posIdx, posLin, negIdx, negLin, mixes, bn, srev, outAct)
 				} else {
 					return xanSSubstVarLoop(
 						alTail(act),
@@ -11789,7 +12133,7 @@ func xanSSubstVarLoop(act any, v any, posIdx any, posLin any, negIdx any, negLin
 						posLin,
 						negIdx,
 						negLin,
-						alPut(bank, bn, nlin),
+						mixes,
 						alWrap((bn + 1)),
 						alCons(step, srev),
 						alCons(alCons(bn, nlin), outAct),
@@ -11805,7 +12149,7 @@ func xanSElimUnitEqs(st any, nlVars any, eqTrace any, maxIters any) any {
 	if (maxIters <= 0) {
 		return []any{nil, st, eqTrace}
 	} else {
-		eqs := xanSFindEqPairs(alAt(st, 3), map[any]any{}, nil)
+		eqs := xanSFindEqPairs(alAt(st, 3), alAt(st, 0))
 		u := xanSFindUnitEq(eqs, nlVars)
 		if (u == nil) {
 			return []any{nil, st, eqTrace}
@@ -11832,7 +12176,7 @@ func xanSElimUnitEqs(st any, nlVars any, eqTrace any, maxIters any) any {
 				return []any{alAt(sr, 0), []any{alAt(sr, 1), alAt(sr, 2), alAt(sr, 3), nil, alAt(st, 4)}, eqTrace}
 			} else {
 				st1 := []any{alAt(sr, 1), alAt(sr, 2), alAt(sr, 3), alAt(sr, 4), alAt(st, 4)}
-				nr := xanSNormAndDedup(st1)
+				nr := xanSNormAndDedup(st1, alAt(st, 1))
 				if (!(alHead(nr) == nil)) {
 					return []any{alHead(nr), alTail(nr), eqTrace}
 				} else {
@@ -11848,40 +12192,68 @@ func xanSElimUnitEqs(st any, nlVars any, eqTrace any, maxIters any) any {
 	}
 }
 
-// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with linear !map counters
-func xanSCountSignsFused(act []any, cs []any, pcnt XanIntCntUMap, ncnt XanIntCntUMap, vlist XanIntList, seen XanIntUSet) any {
+// Packed sign counter of one variable: positive count in bits 33 and up, negative count in bits 1..32 (both are
+// below the row count) and a seen bit 0, updated for one coefficient c (a zero coefficient only marks it seen).
+// local
+func xanSBumpSigns(e int64, c any) int64 {
+	return (func() any {
+		if (c > 0) {
+			return alWrap((e + 8589934592))
+		} else if (c < 0) {
+			return alWrap((e + 2))
+		} else {
+			return e
+		}
+	}() | 1)
+}
+
+// Fourier-Motzkin variable selection (minimum fill-in |pos|*|neg|) with one packed counter per variable, in the
+// !i64-vec `cnt` for term IDs below its length and in the linear !map `big` otherwise; the first sighting of a variable
+// conses it onto vlist.
+// !unique: cnt: !i64-vec
+func xanSCountSignsFused(act []any, cs []any, cnt []int64, big XanIntCntUMap, vlist XanIntList) any {
 	if (!(cs == nil)) {
 		p := alHead(cs)
 		v := alHead(p)
 		c := alTail(p)
-		isNew := (!(alHas(seen, v)))
-		vlist1 := func() any { if alTruthy(isNew) { return alCons(v, vlist) }; return vlist }()
-		var seen1 XanIntUSet = func() any { if alTruthy(isNew) { return alPut(seen, v, true) }; return seen }()
-		oldP := func() any { if (c > 0) { return alMapGetOr(pcnt, v, 0) }; return 0 }()
-		var pcnt1 XanIntCntUMap = func() any { if (c > 0) { return alPut(pcnt, v, alWrap((oldP + 1))) }; return pcnt }()
-		oldN := func() any { if (c < 0) { return alMapGetOr(ncnt, v, 0) }; return 0 }()
-		var ncnt1 XanIntCntUMap = func() any { if (c < 0) { return alPut(ncnt, v, alWrap((oldN + 1))) }; return ncnt }()
-		return xanSCountSignsFused(act, alTail(cs), pcnt1, ncnt1, vlist1, seen1)
+		if ((v >= 0) && (v < alLen(cnt))) {
+			e := alAt(cnt, v)
+			return xanSCountSignsFused(
+				act,
+				alTail(cs),
+				alPut(cnt, v, xanSBumpSigns(e, c)),
+				big,
+				func() any { if (e == 0) { return alCons(v, vlist) }; return vlist }(),
+			)
+		} else {
+			e := alMapGetOr(big, v, 0)
+			return xanSCountSignsFused(
+				act,
+				alTail(cs),
+				cnt,
+				alPut(big, v, xanSBumpSigns(e, c)),
+				func() any { if (e == 0) { return alCons(v, vlist) }; return vlist }(),
+			)
+		}
 	} else if (!(act == nil)) {
-		return xanSCountSignsFused(alTail(act), alTail(alTail(alHead(act))), pcnt, ncnt, vlist, seen)
+		return xanSCountSignsFused(alTail(act), alTail(alTail(alHead(act))), cnt, big, vlist)
 	} else {
-		return xanSPickBestVar(vlist, pcnt, ncnt, nil, 0)
+		return xanSPickBestVar(vlist, cnt, big, nil, 0)
 	}
 }
 
-// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in.
-func xanSPickBestVar(vlist XanIntList, pcnt map[int64]int64, ncnt map[int64]int64, bestV any, bestScore any) any {
+// Select the next Fourier-Motzkin elimination variable minimizing |pos| * |neg| fill-in (first minimum in vlist).
+func xanSPickBestVar(vlist XanIntList, cnt []int64, big map[int64]int64, bestV any, bestScore any) any {
 	if (vlist == nil) {
 		return bestV
 	} else {
 		v := alHead(vlist)
-		pc := alMapGetOr(pcnt, v, 0)
-		nc := alMapGetOr(ncnt, v, 0)
-		sc := (pc * nc)
+		e := func() any { if ((v >= 0) && (v < alLen(cnt))) { return alAt(cnt, v) }; return alMapGetOr(big, v, 0) }()
+		sc := (alShr(e, 33) * (alShr(e, 1) & 4294967295))
 		if ((bestV == nil) || (sc < bestScore)) {
-			return xanSPickBestVar(alTail(vlist), pcnt, ncnt, v, sc)
+			return xanSPickBestVar(alTail(vlist), cnt, big, v, sc)
 		} else {
-			return xanSPickBestVar(alTail(vlist), pcnt, ncnt, bestV, bestScore)
+			return xanSPickBestVar(alTail(vlist), cnt, big, bestV, bestScore)
 		}
 	}
 }
@@ -11903,57 +12275,152 @@ func xanSPartByVar(act any, v any, pos any, neg any, zero any) any {
 	}
 }
 
-// Eliminate one variable between a single positive inequality and all negative inequalities via GCD-scaled 'comb steps.
-func xanSFmCrossInner(ip any, lp any, a any, negs any, v any, bank any, bn any, srev any, outAct any, lim any) any {
-	if (negs == nil) {
-		return []any{nil, bank, bn, srev, outAct}
-	} else if (bn >= lim) {
-		return []any{alSym("budget"), bank, bn, srev, outAct}
+// Exact product of a coefficient and a combination weight, keeping the value itself for a unit weight.
+// local
+func xanSMulw(c any, w any) any {
+	if alEq(w, 1) {
+		return c
 	} else {
-		nit := alHead(negs)
-		in := alHead(nit)
-		ln := alTail(nit)
-		b := (0 - xanLinCoeff(alTail(ln), v))
-		g := xanGcd(a, b)
-		wp := alDiv(b, g)
-		wq := alDiv(a, g)
-		nlin := xanLinAdd(xanLinScale(lp, wp), xanLinScale(ln, wq))
-		step := []any{alSym("comb"), []any{alCons(ip, wp), alCons(in, wq)}}
-		if alTruthy(xanLinIsContraP(nlin)) {
-			return []any{bn, alPut(bank, bn, nlin), alWrap((bn + 1)), alCons(step, srev), outAct}
-		} else if alTruthy(xanLinIsTautP(nlin)) {
-			return xanSFmCrossInner(ip, lp, a, alTail(negs), v, bank, bn, srev, outAct, lim)
+		return (c * w)
+	}
+}
+
+// Scale the untouched tail of one side of a fused combination exactly like xan-lin-scale: a unit weight shares the
+// tail, any other weight copies it with scaled coefficients, dropping zero products.
+// local
+func xanSScaleTail(cs []any, w any) []any {
+	if alEq(w, 1) {
+		return cs
+	} else {
+		return xanLinScaleCoeffs(cs, w, nil)
+	}
+}
+
+// Merge two ascending sparse coefficient lists scaled by wa and wb in one pass, cancelling zero sums; the result is
+// the list xan-lin-add returns for the two scaled forms, without building either scaled list.
+// local
+func xanSMergeScaled(a []any, wa any, b []any, wb any, acc []any) []any {
+	if (a == nil) {
+		return xanRevAppend(acc, xanSScaleTail(b, wb))
+	} else if (b == nil) {
+		return xanRevAppend(acc, xanSScaleTail(a, wa))
+	} else {
+		pa := alHead(a)
+		pb := alHead(b)
+		va := alHead(pa)
+		vb := alHead(pb)
+		if (va < vb) {
+			if alEq(wa, 1) {
+				return xanSMergeScaled(alTail(a), wa, b, wb, alCons(pa, acc))
+			} else {
+				x := (alTail(pa) * wa)
+				return xanSMergeScaled(
+					alTail(a),
+					wa,
+					b,
+					wb,
+					func() any { if (x == 0) { return acc }; return alCons(alCons(va, x), acc) }(),
+				)
+			}
+		} else if (va > vb) {
+			if alEq(wb, 1) {
+				return xanSMergeScaled(a, wa, alTail(b), wb, alCons(pb, acc))
+			} else {
+				x := (alTail(pb) * wb)
+				return xanSMergeScaled(
+					a,
+					wa,
+					alTail(b),
+					wb,
+					func() any { if (x == 0) { return acc }; return alCons(alCons(vb, x), acc) }(),
+				)
+			}
 		} else {
-			return xanSFmCrossInner(
-				ip,
-				lp,
-				a,
-				alTail(negs),
-				v,
-				alPut(bank, bn, nlin),
-				alWrap((bn + 1)),
-				alCons(step, srev),
-				alCons(alCons(bn, nlin), outAct),
-				lim,
+			sc := (func() any { if alEq(wa, 1) { return alTail(pa) }; return (alTail(pa) * wa) }() + func() any { if alEq(wb, 1) { return alTail(pb) }; return (alTail(pb) * wb) }())
+			return xanSMergeScaled(
+				alTail(a),
+				wa,
+				alTail(b),
+				wb,
+				func() any { if (sc == 0) { return acc }; return alCons(alCons(va, sc), acc) }(),
 			)
 		}
 	}
 }
 
+// Fused exact combination l1*w1 + l2*w2 of two canonical forms (w1, w2 >= 1), equal to
+// (xan-lin-add (xan-lin-scale l1 w1) (xan-lin-scale l2 w2)).
+// local
+func xanSLinComb2(l1 any, w1 any, l2 any, w2 any) any {
+	return alCons((xanSMulw(alHead(l1), w1) + xanSMulw(alHead(l2), w2)), xanSMergeScaled(alTail(l1), w1, alTail(l2), w2, nil))
+}
+
+// Pair every negative row with b, the negated (positive) coefficient of the eliminated variable v, once per step.
+// local
+func xanSNegWeights(negs []any, v any, acc []any) []any {
+	if (negs == nil) {
+		return reverse(acc)
+	} else {
+		return xanSNegWeights(
+			alTail(negs),
+			v,
+			alCons(alCons((0 - xanLinCoeff(alTail(alTail(alHead(negs))), v)), alHead(negs)), acc),
+		)
+	}
+}
+
+// Eliminate one variable between a single positive inequality (coefficient a > 0) and all negative inequalities
+// (pre-paired with their b > 0 by xan-s-neg-weights) via GCD-scaled 'comb steps.
+func xanSFmCrossInner(ip any, lp any, a any, bnegs any, mixes any, bn any, srev any, outAct any, lim any) any {
+	if (bnegs == nil) {
+		return []any{nil, mixes, bn, srev, outAct}
+	} else if (bn >= lim) {
+		return []any{alSym("budget"), mixes, bn, srev, outAct}
+	} else {
+		bnit := alHead(bnegs)
+		b := alHead(bnit)
+		nit := alTail(bnit)
+		in := alHead(nit)
+		ln := alTail(nit)
+		g := xanGcdLoop(a, b)
+		wp := alDiv(b, g)
+		wq := alDiv(a, g)
+		nlin := xanSLinComb2(lp, wp, ln, wq)
+		step := []any{alSym("comb"), []any{alCons(ip, wp), alCons(in, wq)}}
+		if (!(alTail(nlin) == nil)) {
+			return xanSFmCrossInner(
+				ip,
+				lp,
+				a,
+				alTail(bnegs),
+				mixes,
+				alWrap((bn + 1)),
+				alCons(step, srev),
+				alCons(alCons(bn, nlin), outAct),
+				lim,
+			)
+		} else if (alHead(nlin) > 0) {
+			return []any{bn, mixes, alWrap((bn + 1)), alCons(step, srev), outAct}
+		} else {
+			return xanSFmCrossInner(ip, lp, a, alTail(bnegs), mixes, bn, srev, outAct, lim)
+		}
+	}
+}
+
 // Compute all pairwise Fourier-Motzkin cross-combinations for one variable elimination step within the budget.
-func xanSFmCross(pos any, negs any, v any, bank any, bn any, srev any, outAct any, lim any) any {
+func xanSFmCross(pos any, bnegs any, v any, mixes any, bn any, srev any, outAct any, lim any) any {
 	if (pos == nil) {
-		return []any{nil, bank, bn, srev, outAct}
+		return []any{nil, mixes, bn, srev, outAct}
 	} else {
 		pit := alHead(pos)
 		ip := alHead(pit)
 		lp := alTail(pit)
 		a := xanLinCoeff(alTail(lp), v)
-		ir := xanSFmCrossInner(ip, lp, a, negs, v, bank, bn, srev, outAct, lim)
+		ir := xanSFmCrossInner(ip, lp, a, bnegs, mixes, bn, srev, outAct, lim)
 		if (!(alAt(ir, 0) == nil)) {
 			return ir
 		} else {
-			return xanSFmCross(alTail(pos), negs, v, alAt(ir, 1), alAt(ir, 2), alAt(ir, 3), alAt(ir, 4), lim)
+			return xanSFmCross(alTail(pos), bnegs, v, alAt(ir, 1), alAt(ir, 2), alAt(ir, 3), alAt(ir, 4), lim)
 		}
 	}
 }
@@ -11966,7 +12433,7 @@ func xanSFmLoop(st any, trace any) any {
 	} else if (alAt(st, 1) >= alAt(st, 4)) {
 		return []any{alSym("budget"), nil, st, trace}
 	} else {
-		v := xanSCountSignsFused(act, nil, map[any]any{}, map[any]any{}, nil, map[any]any{})
+		v := xanSCountSignsFused(act, nil, i64VecMake(alLen(alAt(st, 0)), 0), map[any]any{}, nil)
 		if (v == nil) {
 			return []any{alSym("sat"), nil, st, trace}
 		} else {
@@ -11980,7 +12447,16 @@ func xanSFmLoop(st any, trace any) any {
 			} else if (xanProperListLen(zero) > 350) {
 				return []any{alSym("budget"), nil, st, trace}
 			} else {
-				cr := xanSFmCross(pos, neg, v, alAt(st, 0), alAt(st, 1), alAt(st, 2), zero, alAt(st, 4))
+				cr := xanSFmCross(
+					pos,
+					xanSNegWeights(neg, v, nil),
+					v,
+					alAt(st, 0),
+					alAt(st, 1),
+					alAt(st, 2),
+					zero,
+					alAt(st, 4),
+				)
 				if alEq(alAt(cr, 0), alSym("budget")) {
 					return []any{alSym("budget"), nil, st, trace}
 				} else if (!(alAt(cr, 0) == nil)) {
@@ -11992,7 +12468,7 @@ func xanSFmLoop(st any, trace any) any {
 					}
 				} else {
 					st1 := []any{alAt(cr, 1), alAt(cr, 2), alAt(cr, 3), alAt(cr, 4), alAt(st, 4)}
-					nr := xanSNormAndDedup(st1)
+					nr := xanSNormAndDedup(st1, alAt(st, 1))
 					if (!(alHead(nr) == nil)) {
 						return []any{alSym("contra"), alHead(nr), alTail(nr), ntrace}
 					} else {
@@ -12151,26 +12627,33 @@ func xanSClassifyNl(allTids any, terms any) any {
 // Certifying single-pass interval bound propagation for nonlinear terms:
 // Given active inequalities and current single-var bounds (lom/him), derive tighter
 // single-var bounds for variables (e.g. from y+z=w or q+r<=K) using exact CG comb/div steps.
-func xanSTryBoundComb(cs any, targetV any, cTarget any, lom any, him any, accW any, accLin any) any {
+// Each bound row scaled by |cu| cancels exactly the u term it is combined with, so the sum of the inequality and
+// all scaled bounds is c0 + sum(|cu| * k_u) on the target term alone (pair `tp`, shared from the input row): build it
+// directly, without the intermediate forms. Returns (cons weights combined-row), or nil when a bound is missing.
+func xanSTryBoundComb(cs any, targetV any, lom any, him any, accW any, c0 any, tp any) any {
 	if (cs == nil) {
-		return alCons(accW, accLin)
+		return alCons(accW, alCons(c0, []any{tp}))
 	} else {
 		p := alHead(cs)
 		u := alHead(p)
 		cu := alTail(p)
 		if (u == targetV) {
-			return xanSTryBoundComb(alTail(cs), targetV, cTarget, lom, him, accW, accLin)
+			return xanSTryBoundComb(alTail(cs), targetV, lom, him, accW, c0, p)
 		} else {
 			b := func() any { if (cu > 0) { return alGet(lom, u) }; return alGet(him, u) }()
 			if (b == nil) {
 				return nil
 			} else {
 				w := xanAbs(cu)
-				bIdx := alTail(b)
-				bK := alHead(b)
-				bLin := alCons(bK, []any{alCons(u, func() any { if (cu > 0) { return -1 }; return 1 }())})
-				nlin := xanLinAdd(accLin, xanLinScale(bLin, w))
-				return xanSTryBoundComb(alTail(cs), targetV, cTarget, lom, him, alCons(alCons(bIdx, w), accW), nlin)
+				return xanSTryBoundComb(
+					alTail(cs),
+					targetV,
+					lom,
+					him,
+					alCons(alCons(alTail(b), w), accW),
+					(c0 + xanSMulw(alHead(b), w)),
+					tp,
+				)
 			}
 		}
 	}
@@ -12184,7 +12667,7 @@ func xanSPropOneIneqVars(csRem any, idx any, lin any, lom any, him any, st any, 
 		p := alHead(csRem)
 		v := alHead(p)
 		cv := alTail(p)
-		res := xanSTryBoundComb(alTail(lin), v, cv, lom, him, []any{alCons(idx, 1)}, lin)
+		res := xanSTryBoundComb(alTail(lin), v, lom, him, []any{alCons(idx, 1)}, alHead(lin), nil)
 		if (res == nil) {
 			return xanSPropOneIneqVars(alTail(csRem), idx, lin, lom, him, st, chg)
 		} else {
@@ -12253,7 +12736,7 @@ func xanSPropBoundsRounds(act any, lom any, him any, st any, rounds any) any {
 
 // Top-level certifying refutation search (with B&B split depth limit & preclassified NL info)
 func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any, nlInfo any, bbDepth any) any {
-	initial := xanSLoadHyps(hypsLe, 0, map[any]any{}, nil)
+	initial := xanSLoadHyps(hypsLe, 0, xanSMakeMixes(xanProperListLen(allTids)), nil)
 	c0 := alHead(initial)
 	if (!(c0 == nil)) {
 		return []any{alSym("cg"), nil, c0}
@@ -12265,7 +12748,7 @@ func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any,
 		nlVars := alAt(nlInfo, 3)
 		st1 := func() any { if (ccEqs == nil) { return st0 }; return xanSInjectCcEqs(ccEqs, st0) }()
 		st2 := func() any { if (staticNl == nil) { return st1 }; return xanSInjectStaticNl(staticNl, allTids, terms, st1) }()
-		nr0 := xanSNormAndDedup(st2)
+		nr0 := xanSNormAndDedup(st2, 0)
 		if (!(alHead(nr0) == nil)) {
 			return []any{alSym("cg"), reverse(alAt(alTail(nr0), 2)), alHead(nr0)}
 		} else {
@@ -12279,7 +12762,7 @@ func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any,
 					return xanSEnrichNl(dynNl, allTids, terms, alAt(pb0, 0), alAt(pb0, 1), alAt(pb0, 2), map[any]any{})
 				}
 			}()
-			nr1 := func() any { if (alAt(alHead(er0), 1) == alAt(st3, 1)) { return alCons(nil, alHead(er0)) }; return xanSNormAndDedup(alHead(er0)) }()
+			nr1 := func() any { if (alAt(alHead(er0), 1) == alAt(st3, 1)) { return alCons(nil, alHead(er0)) }; return xanSNormAndDedup(alHead(er0), alAt(st3, 1)) }()
 			if (!(alHead(nr1) == nil)) {
 				return []any{alSym("cg"), reverse(alAt(alTail(nr1), 2)), alHead(nr1)}
 			} else {
@@ -12303,7 +12786,7 @@ func xanSRefuteLiaEx(hypsLe any, hypsTeq any, allTids any, terms any, ccEqs any,
 								if (alAt(alHead(er1), 1) == alAt(st4, 1)) {
 									return alCons(nil, alHead(er1))
 								} else {
-									return xanSNormAndDedup(alHead(er1))
+									return xanSNormAndDedup(alHead(er1), alAt(st4, 1))
 								}
 							}
 						}()
@@ -25922,7 +26405,131 @@ func xanStDirectCg() bool {
 	)
 }
 
-// Exercise the solver's compact keys, exact fallback, and first-contradiction bank indexing.
+// Reference direction dedup with exact structural map keys: the specification `xan-s-dedup-active` must match.
+// local
+func xanStRefDedup(act []any, best any, keyOrder []any) any {
+	if (act == nil) {
+		return alCons(nil, xanListMap(
+			func(k any) any {
+				return alGet(best, k)
+			},
+			reverse(keyOrder),
+		))
+	} else {
+		item := alHead(act)
+		lin := alTail(item)
+		key := alTail(lin)
+		opp := alGet(best, xanLinNegCoeffs(key, nil))
+		if ((!(opp == nil)) && ((alHead(lin) + alHead(alTail(opp))) > 0)) {
+			return alCons(alCons(item, opp), nil)
+		} else {
+			prev := alGet(best, key)
+			if (prev == nil) {
+				return xanStRefDedup(alTail(act), alPut(best, key, item), alCons(key, keyOrder))
+			} else if (alHead(lin) > alHead(alTail(prev))) {
+				return xanStRefDedup(alTail(act), alPut(best, key, item), keyOrder)
+			} else {
+				return xanStRefDedup(alTail(act), best, keyOrder)
+			}
+		}
+	}
+}
+
+// Reference equality-pair search with exact structural map keys: the specification `xan-s-find-eq-pairs` must match.
+// local
+func xanStRefEqPairs(act []any, tbl any, eqs []any) []any {
+	if (act == nil) {
+		return eqs
+	} else {
+		it := alHead(act)
+		lin := alTail(it)
+		hit := alGet(tbl, xanLinNegCoeffs(alTail(lin), nil))
+		if ((!(hit == nil)) && ((alHead(lin) + alHead(alTail(hit))) == 0)) {
+			return xanStRefEqPairs(alTail(act), tbl, alCons(alCons(it, hit), eqs))
+		} else {
+			return xanStRefEqPairs(alTail(act), alPut(tbl, alTail(lin), it), eqs)
+		}
+	}
+}
+
+// Next state of the self-test's deterministic linear congruential generator (31-bit).
+// local
+func xanStLcg(x int64) int64 {
+	return (alWrap((alWrap((x * 1103515245)) + 12345)) & 2147483647)
+}
+
+// Pseudo-random nonzero coefficient: mostly small, sometimes 2^62 (forcing the structural fallback path).
+// local
+func xanStRandCoeff(x int64) any {
+	k := alMod(alShr(x, 8), 9)
+	if (k == 0) {
+		if ((x & 1) == 0) {
+			return 4611686018427387904
+		} else {
+			return -4611686018427387904
+		}
+	} else if (k < 5) {
+		return alWrap((k - 5))
+	} else {
+		return alWrap((k - 4))
+	}
+}
+
+// Pseudo-random canonical coefficient vector over term IDs 0..4 (ascending, nonzero), never empty.
+// local
+func xanStRandCs(x int64, v int64, acc []any) []any {
+	if (v > 4) {
+		if (acc == nil) {
+			return []any{alCons(2, 1)}
+		} else {
+			return reverse(acc)
+		}
+	} else if ((alShr(x, alWrap((v + 3))) & 1) == 1) {
+		return xanStRandCs(xanStLcg(x), alWrap((v + 1)), alCons(alCons(v, xanStRandCoeff(xanStLcg(x))), acc))
+	} else {
+		return xanStRandCs(x, alWrap((v + 1)), acc)
+	}
+}
+
+// Pseudo-random active rows (idx . (c0 . cs)) dense in repeated and opposite directions.
+// local
+func xanStRandRows(x int64, i int64, n int64, acc []any) []any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		x1 := xanStLcg(x)
+		return xanStRandRows(
+			xanStLcg(x1),
+			alWrap((i + 1)),
+			n,
+			alCons(alCons(i, alCons(alWrap((alMod(alShr(x1, 5), 7) - 3)), xanStRandCs(x1, 0, nil))), acc),
+		)
+	}
+}
+
+// Compare the table-based dedup and equality search against the structural references on many random batches.
+// local
+func xanStDedupMatchesRef(seed int64, k int64) bool {
+	if (k <= 0) {
+		return true
+	} else {
+		rows := xanStRandRows(seed, 0, alWrap((1 + alMod(seed, 100))), nil)
+		mixes := xanSMakeMixes(alMod(seed, 6))
+		d := xanSDedupActive(rows, mixes)
+		ref := xanStRefDedup(rows, map[any]any{}, nil)
+		if (alEqual(d, ref) &&
+			alEqual(xanSFindEqPairs(rows, mixes), xanStRefEqPairs(rows, map[any]any{}, nil)) &&
+			((!(alHead(d) == nil)) ||
+				alEqual(xanSFindEqPairs(alTail(d), mixes), xanStRefEqPairs(alTail(d), map[any]any{}, nil)))) {
+			return xanStDedupMatchesRef(xanStLcg(alWrap((seed + k))), alWrap((k - 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Exercise the solver's direction hashing, exact structural fallback, open-addressing dedup against a structural
+// reference, normalization watermark, and first-contradiction bank indexing.
 // local
 func xanStSolverKeys() bool {
 	vmax := xanFxMax()
@@ -25930,60 +26537,156 @@ func xanStSolverKeys() bool {
 	nonunit := []any{alCons(0, 1152921504606846976)}
 	mixed := []any{alCons(0, -1), alCons(1, 1)}
 	same := []any{alCons(0, -1), alCons(1, -1)}
-	edge := []any{alCons(134217726, 1), alCons(134217727, -1)}
-	wide := []any{alCons(134217727, 1), alCons(134217728, -1)}
+	edge := []any{alCons(7, -1099511627775), alCons(1099511627775, 1)}
+	wide := []any{alCons(7, -1), alCons(1099511627776, 1)}
 	hyps := []any{xanLinVar(0), xanLinConst(7), xanLinConst(8)}
-	first := xanSLoadHyps(hyps, 0, map[any]any{}, nil)
+	mx := xanSMakeMixes(3)
+	first := xanSLoadHyps(hyps, 0, mx, nil)
 	large := 1152921504606846977
 	pos := alCons(0, alCons(large, mixed))
 	neg := alCons(1, alCons((0 - large), xanLinNegCoeffs(mixed, nil)))
 	loose := alCons(1, alCons((-1 - large), alTail(alTail(neg))))
+	hm := xanSCsHash(mixed, mx, 0)
+	bp := alCons(2, alCons(0, nonunit))
+	bq := alCons(3, alCons(1, xanLinNegCoeffs(nonunit, nil)))
+	ra := alCons(4, alCons(-5, mixed))
+	rb := alCons(5, alCons(-6, same))
+	rc := alCons(6, alCons(-1, mixed))
+	rn := alCons(7, alCons(6, xanLinNegCoeffs(mixed, nil)))
+	row := alCons(0, alCons(1, []any{alCons(0, 2), alCons(1, 2)}))
+	n0 := xanSGcdNormLoop([]any{row}, map[any]any{}, 1, nil, nil, 0)
+	n1 := xanSGcdNormLoop([]any{row}, map[any]any{}, 1, nil, nil, 1)
 	return alAnd(
-		alEqual(xanSFindEqPairs([]any{pos, neg}, map[any]any{}, nil), []any{alCons(neg, pos)}),
+		alEqual(xanSFindEqPairs([]any{pos, neg}, mx), []any{alCons(neg, pos)}),
 		func() any {
 			return alAnd(
-				(xanSFindEqPairs([]any{pos, loose}, map[any]any{}, nil) == nil),
+				(xanSFindEqPairs([]any{pos, loose}, mx) == nil),
 				func() any {
 					return alAnd(
-						alEqual(xanSCsKey(unit), unit),
+						(xanSCsHash(unit, mx, 0) == nil),
 						func() any {
 							return alAnd(
-								alEqual(xanSCsOppositeKey(xanSCsKey(unit)), []any{alCons(vmax, -1)}),
+								(xanSCsHash(nonunit, mx, 0) == nil),
 								func() any {
 									return alAnd(
-										alEq(xanSCsKey(alTail(xanLinVar(0))), 0),
+										(xanSCsHash(wide, mx, 0) == nil),
 										func() any {
 											return alAnd(
-												alEq(xanSCsKey(alTail(xanLinVarC(0, -1))), -1),
+												numberp(xanSCsHash(edge, mx, 0)),
 												func() any {
 													return alAnd(
-														alEqual(xanSCsOppositeKey(xanSCsKey(nonunit)), []any{alCons(0, -1152921504606846976)}),
+														numberp(hm),
 														func() any {
 															return alAnd(
-																alEq(xanSCsOppositeKey(xanSCsKey(mixed)), xanSCsKey([]any{alCons(0, 1), alCons(1, -1)})),
+																alEq(xanSCsHash(xanLinNegCoeffs(mixed, nil), mx, 0), alWrap((0 - hm))),
 																func() any {
 																	return alAnd(
-																		alEq(xanSCsOppositeKey(xanSCsKey(same)), xanSCsKey([]any{alCons(0, 1), alCons(1, 1)})),
+																		alEq(xanSCsHash(mixed, xanSMakeMixes(0), 0), hm),
 																		func() any {
 																			return alAnd(
-																				(!(alEq(xanSCsKey(same), xanSCsKey(mixed)))),
+																				(!(alEq(xanSCsHash(same, mx, 0), hm))),
 																				func() any {
 																					return alAnd(
-																						numberp(xanSCsKey(edge)),
+																						xanSCsNegP(mixed, xanLinNegCoeffs(mixed, nil)),
 																						func() any {
 																							return alAnd(
-																								alEqual(xanSCsKey(wide), wide),
+																								(!(alTruthy(xanSCsNegP(mixed, same)))),
 																								func() any {
 																									return alAnd(
-																										alEqual(xanSCsKey([]any{alCons(36028797018963968, 1)}), []any{alCons(36028797018963968, 1)}),
+																										(!(alTruthy(xanSCsEqP(mixed, []any{alCons(0, -1)})))),
 																										func() any {
 																											return alAnd(
-																												alEq(alHead(first), 1),
+																												alEq(xanSTableSize(4, 8), 8),
 																												func() any {
 																													return alAnd(
-																														xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																														alEq(xanSTableSize(5, 8), 16),
 																														func() any {
-																															return xanStDirectCg()
+																															return alAnd(
+																																alEqual(xanSDedupActive(nil, mx), alCons(nil, nil)),
+																																func() any {
+																																	return alAnd(
+																																		alEqual(xanSDedupActive([]any{bp, bq}, mx), alCons(alCons(bq, bp), nil)),
+																																		func() any {
+																																			return alAnd(
+																																				alEqual(xanSDedupActive([]any{ra, rb, rc}, mx), alCons(nil, []any{rc, rb})),
+																																				func() any {
+																																					return alAnd(
+																																						alEqual(xanSDedupActive([]any{ra, rn}, mx), alCons(alCons(rn, ra), nil)),
+																																						func() any {
+																																							return alAnd(
+																																								alEq(xanSCountSignsFused(
+																																									[]any{
+																																										ra,
+																																										rb,
+																																										alCons(8, alCons(0, []any{alCons(9, 1)})),
+																																										alCons(9, alCons(0, []any{alCons(9, -1)})),
+																																									},
+																																									nil,
+																																									i64VecMake(3, 0),
+																																									map[any]any{},
+																																									nil,
+																																								), 0),
+																																								func() any {
+																																									return alAnd(
+																																										alEq(xanSCountSignsFused(
+																																											[]any{
+																																												alCons(8, alCons(0, []any{alCons(1, 1), alCons(9, 1)})),
+																																												alCons(9, alCons(0, []any{alCons(1, -1), alCons(9, 1)})),
+																																											},
+																																											nil,
+																																											i64VecMake(3, 0),
+																																											map[any]any{},
+																																											nil,
+																																										), 9),
+																																										func() any {
+																																											return alAnd(
+																																												xanStDedupMatchesRef(12345, 64),
+																																												func() any {
+																																													return alAnd(
+																																														alEqual(alAt(n0, 3), []any{[]any{alSym("div"), 0, 2}}),
+																																														func() any {
+																																															return alAnd(
+																																																alEqual(alAt(n0, 4), []any{alCons(1, alCons(1, []any{alCons(0, 1), alCons(1, 1)}))}),
+																																																func() any {
+																																																	return alAnd(
+																																																		alEq(alAt(n1, 2), 1),
+																																																		func() any {
+																																																			return alAnd(
+																																																				alEqual(alAt(n1, 4), []any{row}),
+																																																				func() any {
+																																																					return alAnd(
+																																																						alEq(alHead(first), 1),
+																																																						func() any {
+																																																							return alAnd(
+																																																								xanKCheckRefutation(hyps, nil, nil, map[any]any{}, []any{alSym("cg"), nil, alHead(first)}, 0),
+																																																								func() any {
+																																																									return xanStDirectCg()
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
 																														},
 																													)
 																												},

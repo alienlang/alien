@@ -65,9 +65,30 @@
   ;; Formats a boolean flag as "1" / "0".
   (def- b01 ((b bool)) -> str (if b "1" "0"))
 
-  ;; Issues an XFORM verb with pre-formatted string arguments.
+  ;; True when tok contains whitespace or ASCII control bytes that would break V1 tokenization.
+  (def- bad-tok-loop ((tok str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx<= (byte tok i) 32) t)
+      ((fx= (byte tok i) 127) t)
+      (t (bad-tok-loop tok (fx+ i 1) n))))
+
+  ;; True when tok is a non-empty single V1 wire token.
+  (def- clean-tok-p ((tok str)) -> bool
+    (and (fx> (len tok) 0) (not (bad-tok-loop tok 0 (len tok)))))
+
+  ;; True when every element of xs is a clean non-empty single V1 wire token.
+  (def- all-clean-toks-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) t)
+      ((clean-tok-p (car xs)) (all-clean-toks-p (cdr xs)))
+      (t nil)))
+
+  ;; Issues an XFORM verb with pre-formatted string arguments after validating wire tokens.
   (def xf-call! ((sess rt/RtSession) (verb str) (args (list str))) -> (pair sym any) (!io !net !try)
-    (rpc! sess (string-join (cons verb args) " ")))
+    (if (not (and (clean-tok-p verb) (all-clean-toks-p args)))
+      (cons 'err "xf-call!: verb and args must be non-empty single tokens without whitespace or control bytes")
+      (rpc! sess (string-join (cons verb args) " "))))
 
   ;; Accumulates xf-tok of each tensor argument (reversed) for toks.
   (def- toks-go ((xs (list any)) (acc (list str))) -> (list str)
@@ -176,16 +197,20 @@
                      (b i64) (s-len i64) (h i64) (dh i64) (n-rot i64)
                      (in-layout i64) (in-ld i64) (out-layout i64) (out-ld i64)
                      (pos any) (pos-off i64)) -> (pair sym any) (!io !net !try)
-    (xf-call! sess "XFORM_ROPE_FWD"
-              (rope-args ins outs cos sin b s-len h dh n-rot in-layout in-ld out-layout out-ld pos pos-off)))
+    (if (not (and (fx= (len ins) 3) (fx= (len outs) 3)))
+      (cons 'err "xf-rope-fwd!: ins and outs must each have length 3")
+      (xf-call! sess "XFORM_ROPE_FWD"
+                (rope-args ins outs cos sin b s-len h dh n-rot in-layout in-ld out-layout out-ld pos pos-off))))
 
   ;; RoPE backward (rotation by -theta) with the same layout semantics as xf-rope-fwd!.
   (def xf-rope-bwd! ((sess rt/RtSession) (ins (list any)) (outs (list any)) (cos any) (sin any)
                      (b i64) (s-len i64) (h i64) (dh i64) (n-rot i64)
                      (in-layout i64) (in-ld i64) (out-layout i64) (out-ld i64)
                      (pos any) (pos-off i64)) -> (pair sym any) (!io !net !try)
-    (xf-call! sess "XFORM_ROPE_BWD"
-              (rope-args ins outs cos sin b s-len h dh n-rot in-layout in-ld out-layout out-ld pos pos-off)))
+    (if (not (and (fx= (len ins) 3) (fx= (len outs) 3)))
+      (cons 'err "xf-rope-bwd!: ins and outs must each have length 3")
+      (xf-call! sess "XFORM_ROPE_BWD"
+                (rope-args ins outs cos sin b s-len h dh n-rot in-layout in-ld out-layout out-ld pos pos-off))))
 
   ;; Appends s-len tokens of k/v (from fused qkv rows, + optional bias, RoPE when rope is t) into
   ;; [b, hkv, max-seq, dh] caches at the GPU-resident position *pos, and writes rotated q.

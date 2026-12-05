@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 128 fns, 22 structs | 81 effectful]
+// [Alien pure view (ts) | 129 fns, 22 structs | 79 effectful]
 // effects: spawn=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1015,19 +1015,22 @@ export namespace acr_reload {
    */
   export type VersionSpec<S, Q, R, K, X> = VersionSpecE<S, Q, R, K, X>;
 
-  /** Stable accessor name for the version symbol at any effect instantiation. */
+  /**
+   * Stable accessor name for the version symbol at any effect instantiation. Reading a field runs no
+   * callback, so it stays pure like the pre-port struct accessor (a !dyn spec must not demand !dyn here).
+   */
   /** @caps !e */
   export function versionspecVersion<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): string {
     return versionspeceVersion(spec);
   }
 
-  /** Stable accessor name for the release metadata at any effect instantiation. */
+  /** Stable, pure accessor name for the release metadata at any effect instantiation. */
   /** @caps !e */
   export function versionspecMetadata<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): ReadonlyMap<string, string> {
     return versionspeceMetadata(spec);
   }
 
-  /** Stable accessor name for the attached artifact record at any effect instantiation. */
+  /** Stable, pure accessor name for the attached artifact record at any effect instantiation. */
   /** @caps !e */
   export function versionspecXaoInfo<S, Q, R, K, X>(spec: VersionSpecE<S, Q, R, K, X>): XaoInfo | null {
     return versionspeceXaoInfo(spec);
@@ -1440,6 +1443,21 @@ export namespace acr_reload {
     readonly committed: readonly Pid<string>[];
   }
 
+  /** Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other. */
+  // macro
+  export function regRpc(reg: unknown, msgForm: unknown, timeoutExpr: unknown, default_: unknown, pat: unknown, expr: unknown): unknown {
+    return [
+      sym("let"),
+      [[sym("__resp"), [sym("otp/gen-call"), reg, msgForm, timeoutExpr]]],
+      [
+        sym("if"),
+        [sym("null"), sym("__resp")],
+        default_,
+        [sym("match"), sym("__resp"), [pat, expr], [sym("_"), default_]]
+      ]
+    ];
+  }
+
   /** Append a timestamped audit entry to the registry state. */
   // local
   /** @caps !io */
@@ -1614,17 +1632,14 @@ export namespace acr_reload {
     return al_bool((!(resp === null)));
   }
 
-  /**
-   * Register an immutable version identity. Reusing a version name would invalidate saved entries.
-   * The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-   * needs no dynamic dispatch.
-   */
+  /** Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection. */
+  // local
   /** @caps (!io !actors !try !e) */
-  export function reloadRegisterVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>): res.Result<string, string> {
+  function regInstallVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>, xao: XaoInfo | null, action: string, detail: string): res.Result<string, string> {
     const vsn = versionspeceVersion(spec);
     const mpid = spawnModActor(spec);
-    const ent = makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), versionspeceXaoInfo(spec));
-    const resp = otp.genCall(reg, RegRegister(ent, sym("register"), "registered"), 5000n);
+    const ent = makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), xao);
+    const resp = otp.genCall(reg, RegRegister(ent, action, detail), 5000n);
     if ((resp === null)) {
       send(mpid, ModStop());
       return res.err("registry call failed");
@@ -1645,6 +1660,16 @@ export namespace acr_reload {
   }
 
   /**
+   * Register an immutable version identity. Reusing a version name would invalidate saved entries.
+   * The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+   * needs no dynamic dispatch.
+   */
+  /** @caps (!io !actors !try !e) */
+  export function reloadRegisterVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, spec: VersionSpecE<S, Q, R, K, X>): res.Result<string, string> {
+    return regInstallVersion(reg, spec, versionspeceXaoInfo(spec), sym("register"), "registered");
+  }
+
+  /**
    * Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
    * This neither loads the XAO's code nor proves that the behavior was built from the artifact.
    */
@@ -1657,26 +1682,15 @@ export namespace acr_reload {
       return res.err(reason);
     }
     if (false) {
-      const mpid = spawnModActor(spec);
-      const ent = makeRegmodentry(vsn, mpid, versionspeceMetadata(spec), info);
       const detail = ("manifest-only (behavior registered separately): xao=" + xaoinfoObjId(info) + " sha256=" + xaoinfoSha256Hex(info));
-      const resp = otp.genCall(reg, RegRegister(ent, sym("load-xao"), detail), 5000n);
-      if ((resp === null)) {
-        send(mpid, ModStop());
-        return res.err("registry call failed");
-      } else {
-        const __xar_m_2 = resp;
-        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "RegOk")) {
-          return res.ok(info);
-        }
-        if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "RegErr")) {
-          const reason = __xar_m_2.reason;
-          send(mpid, ModStop());
-          return res.err(reason);
-        }
-        send(mpid, ModStop());
-        return res.err("unexpected registry reply");
+      const __xar_m_2 = regInstallVersion(reg, spec, info, sym("load-xao"), detail);
+      if (false) {
+        return res.ok(info);
       }
+      if (false) {
+        return res.err(e);
+      }
+      return null;
     }
     return null;
   }
@@ -1684,66 +1698,26 @@ export namespace acr_reload {
   /** Look up a registered module entry by version symbol, returning nil if absent. */
   /** @caps (!io !actors) */
   export function reloadGetVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, vsn: string): RegModEntry<S, Q, R, K, X> | null {
-    const resp = otp.genCall(reg, RegGetEntry(vsn), 5000n);
-    if ((resp === null)) {
-      return null;
-    } else {
-      const __xar_m = resp;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RegEntry")) {
-        const ent = __xar_m.entry;
-        return ent;
-      }
-      return null;
-    }
+    return regRpc(reg, RegGetEntry(vsn), 5000n, null, RegEntry(ent), ent);
   }
 
   /** Query the registry's current active version symbol. */
   /** @caps (!io !actors) */
   export function reloadCurrentVersion<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>): string | null {
-    const resp = otp.genCall(reg, RegGetCurrent(), 5000n);
-    if ((resp === null)) {
-      return null;
-    } else {
-      const __xar_m = resp;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RegCurrent")) {
-        const vsn = __xar_m.vsn;
-        return vsn;
-      }
-      return null;
-    }
+    return regRpc(reg, RegGetCurrent(), 5000n, null, RegCurrent(vsn), vsn);
   }
 
   /** Return the chronological audit history of all registry and reload events. */
   /** @caps (!io !actors) */
   export function reloadHistory<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>): readonly ReloadAuditEntry[] {
-    const resp = otp.genCall(reg, RegGetHistory(), 5000n);
-    if ((resp === null)) {
-      return null;
-    } else {
-      const __xar_m = resp;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RegHistory")) {
-        const entries = __xar_m.entries;
-        return entries;
-      }
-      return null;
-    }
+    return regRpc(reg, RegGetHistory(), 5000n, null, RegHistory(entries), entries);
   }
 
   /** Read the entry using only the remaining shared transition budget. */
   // local
   /** @caps (!io !actors) */
   function regGetBefore<S, Q, R, K, X>(reg: ReloadRegPid<S, Q, R, K, X>, vsn: string, deadline: bigint): RegModEntry<S, Q, R, K, X> | null {
-    const answer = otp.genCall(reg, RegGetEntry(vsn), remainingMs(deadline));
-    if ((answer === null)) {
-      return null;
-    } else {
-      const __xar_m = answer;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "RegEntry")) {
-        const ent = __xar_m.entry;
-        return ent;
-      }
-      return null;
-    }
+    return regRpc(reg, RegGetEntry(vsn), remainingMs(deadline), null, RegEntry(ent), ent);
   }
 
   /** Recover the fleet decision, keeping absence distinct from a failed registry query. */
@@ -1880,58 +1854,77 @@ export namespace acr_reload {
     );
   }
 
+  /** Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st. */
+  // macro
+  export function updSrvstate(st: unknown, ...updates: readonly unknown[]): unknown {
+    const fields = [
+      cons(sym(":reg"), sym("srvstate-reg")),
+      cons(sym(":entry"), sym("srvstate-entry")),
+      cons(sym(":app"), sym("srvstate-app")),
+      cons(sym(":lease"), sym("srvstate-lease")),
+      cons(sym(":queue"), sym("srvstate-queue")),
+      cons(sym(":snap"), sym("srvstate-snap")),
+      cons(sym(":ups"), sym("srvstate-ups")),
+      cons(sym(":downs"), sym("srvstate-downs")),
+      cons(sym(":rollbacks"), sym("srvstate-rollbacks")),
+      cons(sym(":last-error"), sym("srvstate-last-error")),
+      cons(sym(":divergences"), sym("srvstate-divergences"))
+    ];
+    const findU = ((self, f, accFn, us) => {
+      if ((us === null)) {
+        return [accFn, st];
+      } else if (al_eq(head(head(us)), f)) {
+        return head(tail(head(us)));
+      } else {
+        return self(self, f, accFn, tail(us));
+      }
+    });
+    const args = ((self, fs, acc) => {
+      if ((fs === null)) {
+        return reverse(acc);
+      } else {
+        return self(self, tail(fs), cons(findU(findU, head(head(fs)), tail(head(fs)), updates), acc));
+      }
+    });
+    return cons(sym("make-srvstate"), args(args, fields, null));
+  }
+
+  /** Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch. */
+  // macro
+  export function srvCallRpc(srv: unknown, msgForm: unknown, deadlineExpr: unknown, default_: unknown, pat: unknown, expr: unknown): unknown {
+    return [
+      sym("let"),
+      [
+        [
+          sym("__reply"),
+          [sym("srv-rpc"), srv, [sym("lambda"), [sym("__from")], [sym("send"), srv, msgForm]], deadlineExpr]
+        ]
+      ],
+      [
+        sym("if"),
+        [sym("null"), sym("__reply")],
+        default_,
+        [sym("match"), sym("__reply"), [pat, expr], [sym("_"), default_]]
+      ]
+    ];
+  }
+
   /** Change only the lease and queue, preserving the exact committed application state. */
   // local
   function srvFlow<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, lease: Lease | null, qu: ReloadQueue<Q, R, K>): SrvState<S, Q, R, K, X> {
-    return makeSrvstate(
-      srvstateReg(st),
-      srvstateEntry(st),
-      srvstateApp(st),
-      lease,
-      qu,
-      srvstateSnap(st),
-      srvstateUps(st),
-      srvstateDowns(st),
-      srvstateRollbacks(st),
-      srvstateLastError(st),
-      srvstateDivergences(st)
-    );
+    return updSrvstate(st, _lease(lease), _queue(qu));
   }
 
   /** Commit application state or update the rollback shadow without changing queue order. */
   // local
   function srvApp<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, app: S, snap: RollbackSnap<S, Q, R, K, X> | null, err: string): SrvState<S, Q, R, K, X> {
-    return makeSrvstate(
-      srvstateReg(st),
-      srvstateEntry(st),
-      app,
-      srvstateLease(st),
-      srvstateQueue(st),
-      snap,
-      srvstateUps(st),
-      srvstateDowns(st),
-      srvstateRollbacks(st),
-      err,
-      srvstateDivergences(st)
-    );
+    return updSrvstate(st, _app(app), _snap(snap), _lastError(err));
   }
 
   /** Count one canary request the old version could not replay and record why as the last error. */
   // local
   function srvDiverged<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, why: string): SrvState<S, Q, R, K, X> {
-    return makeSrvstate(
-      srvstateReg(st),
-      srvstateEntry(st),
-      srvstateApp(st),
-      srvstateLease(st),
-      srvstateQueue(st),
-      srvstateSnap(st),
-      srvstateUps(st),
-      srvstateDowns(st),
-      srvstateRollbacks(st),
-      ("canary shadow diverged: " + why),
-      al_wrap((srvstateDivergences(st) + 1n))
-    );
+    return updSrvstate(st, _lastError(("canary shadow diverged: " + why)), _divergences(al_wrap((srvstateDivergences(st) + 1n))));
   }
 
   /**
@@ -2154,19 +2147,7 @@ export namespace acr_reload {
       srvRegCast(reg, RegSetCurrent(vsn, 0n));
     }
     regAuditAsync(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason);
-    return makeSrvstate(
-      reg,
-      old,
-      app,
-      srvstateLease(st),
-      srvstateQueue(st),
-      saved,
-      srvstateUps(st),
-      srvstateDowns(st),
-      al_wrap((srvstateRollbacks(st) + 1n)),
-      reason,
-      srvstateDivergences(st)
-    );
+    return updSrvstate(st, _entry(old), _app(app), _snap(saved), _rollbacks(al_wrap((srvstateRollbacks(st) + 1n))), _lastError(reason));
   }
 
   /**
@@ -2322,19 +2303,7 @@ export namespace acr_reload {
   function srvTransitionError<S, Q, R, K, X>(st: SrvState<S, Q, R, K, X>, vsn: string, reason: string): [SrvState<S, Q, R, K, X>, res.Result<string, string>] {
     regAuditAsync(srvstateReg(st), sym("rollback"), regmodentryVersion(srvstateEntry(st)), vsn, sym("rolled-back"), reason);
     return cons(
-      makeSrvstate(
-        srvstateReg(st),
-        srvstateEntry(st),
-        srvstateApp(st),
-        srvstateLease(st),
-        srvstateQueue(st),
-        srvstateSnap(st),
-        srvstateUps(st),
-        srvstateDowns(st),
-        al_wrap((srvstateRollbacks(st) + 1n)),
-        reason,
-        srvstateDivergences(st)
-      ),
+      updSrvstate(st, _rollbacks(al_wrap((srvstateRollbacks(st) + 1n))), _lastError(reason)),
       res.err(reason)
     );
   }
@@ -2381,19 +2350,7 @@ export namespace acr_reload {
           }
           if (false) {
             const snap = makeRollbacksnap(old, app, app, deadlineIn(canaryMs), null);
-            const next = makeSrvstate(
-              reg,
-              ent,
-              migrated,
-              lease,
-              srvstateQueue(st),
-              snap,
-              al_wrap((srvstateUps(st) + (al_truthy(down) ? 0n : 1n))),
-              al_wrap((srvstateDowns(st) + (al_truthy(down) ? 1n : 0n))),
-              srvstateRollbacks(st),
-              "",
-              srvstateDivergences(st)
-            );
+            const next = updSrvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((srvstateUps(st) + (al_truthy(down) ? 0n : 1n)))), _downs(al_wrap((srvstateDowns(st) + (al_truthy(down) ? 1n : 0n)))), _lastError(""));
             if ((remainingMs(limit) === 0n)) {
               return srvTransitionError(st, target, "reload: upgrade deadline expired");
             } else {
@@ -2820,20 +2777,8 @@ export namespace acr_reload {
   function requestUpgrade<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, vsn: string, extra: X, timeoutMs: bigint, canary: bigint, owner: Pid<string> | null, down: boolean): res.Result<string, string> {
     const deadline = deadlineIn(boundedMs(timeoutMs, 5000n));
     const window = boundedMs(canary, 0n);
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvUpgrade(0n, from, vsn, extra, deadline, window, owner, down));
-    }), al_wrap((deadline + 100000000n)));
-    const err = "reload: upgrade reply timed out or server unavailable";
-    if ((reply === null)) {
-      return res.err(err);
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvUpgradeReply")) {
-        const outcome = __xar_m.res;
-        return outcome;
-      }
-      return res.err(err);
-    }
+    const err = res.err("reload: upgrade reply timed out or server unavailable");
+    return srvCallRpc(srv, SrvUpgrade(0n, __from, vsn, extra, deadline, window, owner, down), al_wrap((deadline + 100000000n)), err, SrvUpgradeReply(_, outcome), outcome);
   }
 
   /** Migrate and health-check under one caller deadline, optionally protecting canary writes. */
@@ -2854,19 +2799,7 @@ export namespace acr_reload {
   function requestSuspend<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint, leaseMs: bigint, owner: Pid<string> | null, hold: boolean): boolean {
     const deadline = deadlineIn(boundedMs(timeoutMs, 5000n));
     const lease = deadlineIn(leaseMs);
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvSuspend(0n, from, deadline, lease, owner, hold));
-    }), deadline);
-    if ((reply === null)) {
-      return null;
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvBoolReply")) {
-        const ok = __xar_m.ok;
-        return ok;
-      }
-      return null;
-    }
+    return srvCallRpc(srv, SrvSuspend(0n, __from, deadline, lease, owner, hold), deadline, null, SrvBoolReply(_, ok), ok);
   }
 
   /** Buffer business traffic until explicitly resumed or the positive suspend lease elapses. */
@@ -2885,19 +2818,7 @@ export namespace acr_reload {
   // local
   /** @caps (!io !actors !try) */
   function requestResume<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint, owner: Pid<string> | null, commit: boolean): boolean {
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvResume(0n, from, owner, commit));
-    }), deadlineIn(boundedMs(timeoutMs, 5000n)));
-    if ((reply === null)) {
-      return null;
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvBoolReply")) {
-        const ok = __xar_m.ok;
-        return ok;
-      }
-      return null;
-    }
+    return srvCallRpc(srv, SrvResume(0n, __from, owner, commit), deadlineIn(boundedMs(timeoutMs, 5000n)), null, SrvBoolReply(_, ok), ok);
   }
 
   /** Resume pending work in FIFO order without waiting for handlers to finish. */
@@ -2909,36 +2830,13 @@ export namespace acr_reload {
   /** Query committed live status, or return nil if the server does not respond. */
   /** @caps (!io !actors !try) */
   export function reloadStatus<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): ReloadStatus | null {
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvGetStatus(0n, from));
-    }), deadlineIn(boundedMs(timeoutMs, 5000n)));
-    if ((reply === null)) {
-      return null;
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvStatusReply")) {
-        const st = __xar_m.status;
-        return st;
-      }
-      return null;
-    }
+    return srvCallRpc(srv, SrvGetStatus(0n, __from), deadlineIn(boundedMs(timeoutMs, 5000n)), null, SrvStatusReply(_, st), st);
   }
 
   /** Stop at the next FIFO control opportunity, even when business traffic is suspended. */
   /** @caps (!io !actors !try) */
   export function reloadServerStop<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, timeoutMs: bigint): boolean {
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvStop(0n, from));
-    }), deadlineIn(boundedMs(timeoutMs, 5000n)));
-    if ((reply === null)) {
-      return null;
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvStopped")) {
-        return true;
-      }
-      return null;
-    }
+    return srvCallRpc(srv, SrvStop(0n, __from), deadlineIn(boundedMs(timeoutMs, 5000n)), null, SrvStopped(_), true);
   }
 
   /** Kill servers started by a fleet start that failed part-way, so no orphan keeps running. */
@@ -3130,19 +3028,7 @@ export namespace acr_reload {
   // local
   /** @caps (!io !actors !try) */
   function requestFleetStatus<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<string>, timeout: bigint): ReloadStatus | null {
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvGetFleetStatus(0n, from, owner));
-    }), deadlineIn(timeout));
-    if ((reply === null)) {
-      return null;
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvStatusReply")) {
-        const st = __xar_m.status;
-        return st;
-      }
-      return null;
-    }
+    return srvCallRpc(srv, SrvGetFleetStatus(0n, __from, owner), deadlineIn(timeout), null, SrvStatusReply(_, st), st);
   }
 
   /** Check every held worker and reject missing status or uncommitted versions before publication. */
@@ -3164,19 +3050,7 @@ export namespace acr_reload {
   // local
   /** @caps (!io !actors !try) */
   function requestRestore<S, Q, R, K, X>(srv: ReloadSrvPid<S, Q, R, K, X>, owner: Pid<string>, timeout: bigint): string {
-    const reply = srvRpc(srv, ((from) => {
-      return send(srv, SrvRestoreSnapshot(0n, from, owner));
-    }), deadlineIn(timeout));
-    if ((reply === null)) {
-      return sym("restore-failed");
-    } else {
-      const __xar_m = reply;
-      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SrvRestored")) {
-        const outcome = __xar_m.outcome;
-        return outcome;
-      }
-      return sym("restore-failed");
-    }
+    return srvCallRpc(srv, SrvRestoreSnapshot(0n, __from, owner), deadlineIn(timeout), sym("restore-failed"), SrvRestored(_, outcome), outcome);
   }
 
   /** Verify restore and resume independently, and report unavailable versions explicitly as nil. */

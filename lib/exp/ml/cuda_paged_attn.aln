@@ -78,13 +78,15 @@
   ;; Returns (ok . (gc nc part-blocks num-parts ws-bytes ctas)) for a static decode shape ("f32" or "bf16").
   (def pa-plan! ((sess rt/RtSession) (dt str) (b i64) (h-q i64) (h-kv i64) (d i64) (max-blocks i64) (part-blocks i64))
     -> (pair sym any) (!io !net !try)
-    (let ((r (rpc! sess (string-join (cons "PAGED_ATTN_PLAN" (cons dt (strs (list b h-q h-kv d max-blocks part-blocks)))) " "))))
-      (if (eq (car r) 'err)
-        r
-        (let ((vals (parse-ints (s/split-ws (s/trim (cdr r))))))
-          (if (or (not (fx= (length vals) 6)) (any-null vals))
-            (cons 'err (cat "PAGED_ATTN_PLAN: bad payload: " (cdr r)))
-            (cons 'ok vals))))))
+    (if (not (or (equal dt "f32") (equal dt "bf16")))
+      (cons 'err (cat "PAGED_ATTN_PLAN: dtype must be 'f32' or 'bf16', got: " dt))
+      (let ((r (rpc! sess (string-join (cons "PAGED_ATTN_PLAN" (cons dt (strs (list b h-q h-kv d max-blocks part-blocks)))) " "))))
+        (if (eq (car r) 'err)
+          r
+          (let ((vals (parse-ints (s/split-ws (s/trim (cdr r))))))
+            (if (or (not (fx= (length vals) 6)) (any-null vals))
+              (cons 'err (cat "PAGED_ATTN_PLAN: bad payload: " (cdr r)))
+              (cons 'ok vals)))))))
 
   (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
     (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
@@ -110,7 +112,10 @@
 
   ;; Number of block-size pages needed to hold ctx tokens.
   (def pa-blocks-needed ((ctx i64) (block-size i64)) -> i64
-    (if (fx<= ctx 0) 0 (fx/ (fx+ ctx (fx- block-size 1)) block-size)))
+    (cond
+      ((fx<= block-size 0) (error "pa-blocks-needed: block-size must be positive"))
+      ((fx<= ctx 0) 0)
+      (t (fx/ (fx+ ctx (fx- block-size 1)) block-size))))
 
   (def- iota-go ((i i64) (acc (list i64))) -> (list i64)
     (if (fx< i 0) acc (iota-go (fx- i 1) (cons i acc))))
@@ -126,11 +131,13 @@
   (def- take-go ((free (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64))
     (if (fx<= n 0) (cons (reverse acc) free) (take-go (cdr free) (fx- n 1) (cons (car free) acc))))
 
-  ;; Takes n blocks: (ok . (taken . rest-free)), or (err . msg) when the pool is exhausted.
+  ;; Takes n blocks: (ok . (taken . rest-free)), or (err . msg) when n < 0 or the pool is exhausted.
   (def pa-bm-alloc ((free (list i64)) (n i64)) -> (pair sym any)
-    (if (fx> n (length free))
-      (cons 'err (cat "paged KV pool exhausted: need " (str n) " blocks, " (str (length free)) " free"))
-      (cons 'ok (take-go free n nil))))
+    (cond
+      ((fx< n 0) (cons 'err (cat "pa-bm-alloc: block count must be non-negative, got " (str n))))
+      ((fx> n (length free))
+       (cons 'err (cat "paged KV pool exhausted: need " (str n) " blocks, " (str (length free)) " free")))
+      (t (cons 'ok (take-go free n nil)))))
 
   ;; Returns a finished sequence's blocks to the free list.
   (def pa-bm-release ((free (list i64)) (blocks (list i64))) -> (list i64)
@@ -138,21 +145,25 @@
 
   ;; Grows a sequence's block list to cover ctx tokens: (ok . (blocks . free)) or (err . msg).
   (def pa-seq-ensure ((free (list i64)) (blocks (list i64)) (ctx i64) (block-size i64)) -> (pair sym any)
-    (let ((need (fx- (pa-blocks-needed ctx block-size) (length blocks))))
-      (if (fx<= need 0)
-        (cons 'ok (cons blocks free))
-        (let ((r (pa-bm-alloc free need)))
-          (if (eq (car r) 'err)
-            r
-            (cons 'ok (cons (append blocks (car (cdr r))) (cdr (cdr r)))))))))
+    (if (fx<= block-size 0)
+      (cons 'err "pa-seq-ensure: block-size must be positive")
+      (let ((need (fx- (pa-blocks-needed ctx block-size) (length blocks))))
+        (if (fx<= need 0)
+          (cons 'ok (cons blocks free))
+          (let ((r (pa-bm-alloc free need)))
+            (if (eq (car r) 'err)
+              r
+              (cons 'ok (cons (append blocks (car (cdr r))) (cdr (cdr r))))))))))
 
   ;; Physical slot (block * block-size + offset) of logical token position pos, or -1 (a padding slot
-  ;; the kernel skips) when the sequence has no block for pos yet; grow it with pa-seq-ensure first.
+  ;; the kernel skips) when block-size <= 0 or the sequence has no block for pos yet.
   (def pa-slot ((blocks (list i64)) (pos i64) (block-size i64)) -> i64
-    (let ((bi (fx/ pos block-size)))
-      (if (or (fx< pos 0) (fx>= bi (length blocks)))
-        -1
-        (fx+ (fx* (nth bi blocks) block-size) (fxmod pos block-size)))))
+    (if (or (fx<= block-size 0) (fx< pos 0))
+      -1
+      (let ((bi (fx/ pos block-size)))
+        (if (fx>= bi (length blocks))
+          -1
+          (fx+ (fx* (nth bi blocks) block-size) (fxmod pos block-size))))))
 
   (def- pad-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (cond ((fx<= n 0) (reverse acc))
@@ -166,18 +177,22 @@
     (if (null seqs) nil (append (pad-go (car seqs) max-blocks nil) (table-go (cdr seqs) max-blocks))))
 
   ;; Row-major [B, max-blocks] block table (unused entries padded with block 0) as (ok . list), or
-  ;; (err . msg) when a sequence holds more blocks than a row can address (it would be truncated).
+  ;; (err . msg) when max-blocks < 0 or a sequence holds more blocks than a row can address.
   (def pa-block-table-flat ((seqs (list (list i64))) (max-blocks i64)) -> (pair sym any)
-    (if (too-long seqs max-blocks)
-      (cons 'err (cat "pa-block-table-flat: a sequence needs more than " (str max-blocks) " blocks"))
-      (cons 'ok (table-go seqs max-blocks))))
+    (cond
+      ((fx< max-blocks 0) (cons 'err "pa-block-table-flat: max-blocks must be non-negative"))
+      ((too-long seqs max-blocks)
+       (cons 'err (cat "pa-block-table-flat: a sequence needs more than " (str max-blocks) " blocks")))
+      (t (cons 'ok (table-go seqs max-blocks)))))
 
   ;; Slot mapping for one new token per sequence at the given logical positions (-1 = padding row).
   (def pa-slot-mapping ((seqs (list (list i64))) (positions (list i64)) (block-size i64)) -> (list i64)
-    (if (null seqs)
-      nil
-      (cons (if (fx< (car positions) 0) -1 (pa-slot (car seqs) (car positions) block-size))
-            (pa-slot-mapping (cdr seqs) (cdr positions) block-size))))
+    (cond
+      ((and (null seqs) (null positions)) nil)
+      ((or (null seqs) (null positions))
+       (error "pa-slot-mapping: seqs and positions must have equal length"))
+      (t (cons (if (fx< (car positions) 0) -1 (pa-slot (car seqs) (car positions) block-size))
+               (pa-slot-mapping (cdr seqs) (cdr positions) block-size)))))
 
   ;; Slot mapping for a decode step: each sequence appends its next token at position ctx (current length);
   ;; sequences must already own a block for position ctx (pa-seq-ensure with ctx + 1), else the slot is -1.
