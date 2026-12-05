@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 325 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 326 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -15156,20 +15156,56 @@ function xaAirRtEmitTailGuardX64Onto(acc) {
   );
 }
 
-/** Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. */
-function xaAirRtJitSkipKeyP(s) {
+/**
+ * Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+ * their entry routines and builtin closures.
+ */
+function xaAirRtRawFdPtrSymP(s) {
   return (
-    stringp(s) &&
+    al_equal(s, "rt_b_sys_fd_read_ptr") ||
     (
-      (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_lib_")) ||
+      al_equal(s, "rt_b_sys_fd_read_exact_ptr") ||
       (
-        (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_pal_")) ||
+        al_equal(s, "rt_b_sys_fd_write_ptr") ||
         (
-          (al_bool((al_len(s) >= 7n)) && al_equal(al_sub(s, 0n, 7n), "rt_ffi_")) ||
-          al_equal(s, "rt_init_main_tc")
+          al_equal(s, "rt_clo_sys_fd_read_ptr") ||
+          (al_equal(s, "rt_clo_sys_fd_read_exact_ptr") || al_equal(s, "rt_clo_sys_fd_write_ptr"))
         )
       )
     )
+  );
+}
+
+/**
+ * Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+ * sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+ * the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
+ */
+function xaAirRtJitSkipKeyP(s) {
+  return (
+    stringp(s)
+      ? (
+        ((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 7n), "rt_lib_"))
+          ? true
+          : (
+            ((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 7n), "rt_pal_"))
+              ? true
+              : (
+                ((al_len(s) >= 7n) && al_equal(al_sub(s, 0n, 7n), "rt_ffi_"))
+                  ? true
+                  : (
+                    ((al_len(s) >= 12n) && al_equal(al_sub(s, 0n, 12n), "rt_fbip_ffi_"))
+                      ? true
+                      : (
+                        ((al_len(s) >= 11n) && al_equal(al_sub(s, 0n, 11n), "rt_clo_ffi_"))
+                          ? true
+                          : al_or(xaAirRtRawFdPtrSymP(s), () => al_equal(s, "rt_init_main_tc"))
+                      )
+                  )
+              )
+          )
+      )
+      : null
   );
 }
 
@@ -15308,7 +15344,7 @@ function xaAirRtJitSymsFrom(lmap) {
   ];
   const all = xaAppendFast(
     xaAirRtJitFilterKeys(mapKeys(lmap), null),
-    xaAppendFast(tramps, xaAppendFast(globals, mapKeys(bclo)))
+    xaAppendFast(tramps, xaAppendFast(globals, xaAirRtJitFilterKeys(mapKeys(bclo), null)))
   );
   return xaAirRtJitSymsDedup(all, new Map(), null);
 }

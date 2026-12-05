@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 2586 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 2590 fns, 0 structs | 0 effectful]
 # effects: pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -20844,11 +20844,12 @@ def xa_op_required_cap(hname0):
             else:
                 return None
         elif al_equal(__xar_case_k, 115):
-            if (al_equal(nm, "sys-argv") or
-                al_equal(nm, "sys-time-ns") or
-                al_equal(nm, "sys-fd-read-bytes") or
-                al_equal(nm, "sys-fd-write-bytes")):
+            if (al_equal(nm, "sys-argv") or al_equal(nm, "sys-time-ns")):
                 return "io"
+            elif al_equal(nm, "sys-fd-read-bytes"):
+                return "io+fs-ro"
+            elif al_equal(nm, "sys-fd-write-bytes"):
+                return "io+fs-rw"
             elif (al_equal(nm, "sys-fd-read-ptr") or
                 al_equal(nm, "sys-fd-read-exact-ptr") or
                 al_equal(nm, "sys-fd-write-ptr")):
@@ -20905,30 +20906,79 @@ def xa_op_required_cap(hname0):
         else:
             return None
 
-# A sandbox can never be granted "jit" or "ffi": both escape sandbox containment.
+# Literal stdio fd test for a raw-fd byte builtin call: the first argument is the fixnum 0, 1 or 2.
+def xa_op_stdio_fd_lit_p(args):
+    return (
+        (
+            lambda a:
+                (
+                    numberp(a) and
+                    (al_bool((not f64p(a))) and (al_equal(a, 0) or (al_equal(a, 1) or al_equal(a, 2))))
+                )
+        )(head(args))
+        if pairp(args)
+        else None
+    )
+
+# Whether `(nm . args)` is a `sys-fd-read-bytes` / `sys-fd-write-bytes` call on a literal stdin, stdout or stderr fd.
+def xa_op_stdio_fd_call_p(nm, args):
+    return (
+        xa_op_stdio_fd_lit_p(args)
+        if (al_equal(nm, "sys-fd-read-bytes") or al_equal(nm, "sys-fd-write-bytes"))
+        else None
+    )
+
+# Call-site capability of builtin `hname0` on `args`: a raw-fd byte call on a literal stdio fd needs only `io`; any other
+# call or first-class reference keeps `xa-op-required-cap` (`io+fs-ro` / `io+fs-rw` contain `io`, so -O2 only weakens it).
+def xa_op_call_required_cap(hname0, args):
+    if al_truthy(xa_op_stdio_fd_call_p(xa_bi_name(hname0), args)):
+        return "io"
+    else:
+        return xa_op_required_cap(hname0)
+
+# A sandbox can never be granted "jit" or "ffi" (both escape sandbox containment), nor an unknown or internal composite
+# token (`io+ffi`): only the single capability names the Tier-1 runtime parser (rt_sb_parse_cap_tok) grants survive.
 def xa_caps_drop_jit(xs: XaCompAnaStrList, acc: XaCompAnaStrList) -> XaCompAnaStrList:
     if (xs is None):
         return reverse(acc)
-    elif (al_equal(head(xs), "jit") or al_equal(head(xs), "ffi")):
+    elif (al_equal(head(xs), "jit") or
+        al_equal(head(xs), "ffi") or
+        (not al_truthy(xa_cap_name_valid_p(head(xs))))):
         return xa_caps_drop_jit(tail(xs), acc)
     else:
         return xa_caps_drop_jit(tail(xs), cons(head(xs), acc))
 
 # Checks whether a required capability is granted by an allowlist, including hierarchy rules (`fs` implies
-# `fs-ro`/`fs-rw`).
+# `fs-ro`/`fs-rw`). A composite requirement (`io+ffi`, `io+fs-ro`, `io+fs-rw`) is always split into its parts first, so a
+# literal composite token in a caller-supplied allowlist (an `xa-jit-sandbox` caps string) never grants it.
 def xa_cap_allowed_p(reqcap: str, allowed_list: XaCompAnaStrList) -> bool:
-    if al_truthy(xa_str_in_list_p(reqcap, allowed_list)):
-        return True
-    elif al_equal(reqcap, "fs-ro"):
-        return al_or(xa_str_in_list_p("fs", allowed_list), lambda: xa_str_in_list_p("fs-rw", allowed_list))
-    elif al_equal(reqcap, "fs-rw"):
-        return xa_str_in_list_p("fs", allowed_list)
-    elif al_equal(reqcap, "io+ffi"):
+    if al_equal(reqcap, "io+ffi"):
         return (
             xa_str_in_list_p("ffi", allowed_list)
             if al_truthy(xa_str_in_list_p("io", allowed_list))
             else None
         )
+    elif al_equal(reqcap, "io+fs-ro"):
+        return (
+            al_or(
+                xa_str_in_list_p("fs-ro", allowed_list),
+                lambda: al_or(xa_str_in_list_p("fs", allowed_list), lambda: xa_str_in_list_p("fs-rw", allowed_list))
+            )
+            if al_truthy(xa_str_in_list_p("io", allowed_list))
+            else None
+        )
+    elif al_equal(reqcap, "io+fs-rw"):
+        return (
+            al_or(xa_str_in_list_p("fs-rw", allowed_list), lambda: xa_str_in_list_p("fs", allowed_list))
+            if al_truthy(xa_str_in_list_p("io", allowed_list))
+            else None
+        )
+    elif al_truthy(xa_str_in_list_p(reqcap, allowed_list)):
+        return True
+    elif al_equal(reqcap, "fs-ro"):
+        return al_or(xa_str_in_list_p("fs", allowed_list), lambda: xa_str_in_list_p("fs-rw", allowed_list))
+    elif al_equal(reqcap, "fs-rw"):
+        return xa_str_in_list_p("fs", allowed_list)
     else:
         return (
             (
@@ -21127,6 +21177,13 @@ def xa_cap_check_form(hd, hname, args, bnd, rem, allowed, exts, fnname):
         al_equal(hname, "values") or
         al_equal(hname, "with-arena")):
         return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
+    elif (al_truthy(xa_op_stdio_fd_call_p(xa_bi_name(hname), args)) and
+        (al_truthy(xa_bi_alias_p(hname)) or
+            ((xa_sb_has_p(hname, bnd) is None) and (xa_extern_c_p(hname, exts) is None)))):
+        if al_truthy(xa_cap_allowed_p("io", allowed)):
+            return xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
+        else:
+            raise RuntimeError(("Capability error in " + (fnname + (": " + (hname + " requires capability io")))))
     else:
         s1 = xa_push_exprs_with(bnd, rem, args)
         return xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, exts, fnname)
@@ -31158,7 +31215,7 @@ def xa_gtyp_lam_eff_loop(stk, env, state, subst, mask, evs):
                     return xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | xa_cap_one_mask("ffi")), evs)
                 else:
                     bn = xa_bi_name(hn)
-                    rc = xa_op_required_cap(bn)
+                    rc = xa_op_call_required_cap(bn, args)
                     hk = xa_fncap_ho_kind(bn)
                     if al_equal(hk, 3):
                         if (pairp(args) is None):
@@ -44213,6 +44270,17 @@ def xa_o2_pre_cap_guard(hname, cspec):
         else:
             return True
 
+# `xa-o2-pre-cap-guard` for a direct builtin call, using its call-site capability (`xa-op-call-required-cap`).
+def xa_o2_pre_call_cap_guard(hname, args, cspec):
+    if (cspec is None):
+        return True
+    else:
+        rc = xa_op_call_required_cap(hname, args)
+        if ((not (rc is None)) and (xa_cap_allowed_p(rc, tail(cspec)) is None)):
+            raise RuntimeError(("Capability error in codegen: " + (hname + (" requires capability " + rc))))
+        else:
+            return True
+
 # Validates `let`/`let*` binding lists are proper lists of 2-element `(sym expr)` pairs during `-O2` precheck.
 def xa_o2_pre_let_bnds_ok_p(bnds):
     if (bnds is None):
@@ -44336,7 +44404,7 @@ def xa_o2_pre_check_call(hn, args, argc, lex, rem, funs, globs, cspec, intop):
             bn = xa_bi_name(hn)
             binfo = xa_builtin_info(bn)
             if (al_bool((binfo is None)) is None):
-                _cg = xa_o2_pre_cap_guard(bn, cspec)
+                _cg = xa_o2_pre_call_cap_guard(bn, args, cspec)
                 _ac = xa_arity_check(bn, xa_builtin_arity_range(bn, head(binfo)), argc)
                 return xa_o2_pre_loop(xa_push_exprs_with(lex, rem, args), funs, globs, cspec, intop)
             elif (al_equal(hn, "t") or al_equal(hn, "nil")):
@@ -45468,9 +45536,9 @@ def xa_o2_function_single_ret_p(callee, funs, globs, retcnts):
         return xa_o2_single_ret_loop([[xa_o2_mv_last_expr(nth(3, frec)), callee, 0, xa_sym_set_add_list(nth(2, frec), None)]], xa_avl_put(callee, True, None), [funs, globs, retcnts])
 
 # Maps one capability name to its bitmask (`io`=1, `fs-ro`=2, `fs-rw`=4, `fs`=6, `net`=8, `exec`=16,
-# `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
+# `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512; composites `io+ffi`, `io+fs-ro`, `io+fs-rw` OR theirs).
 def xa_cap_one_mask(c):
-    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), t(0))
+    return xa_str_case(c, "io"(1), "fs-ro"(2), "fs-rw"(4), "fs"(6), "net"(8), "exec"(16), "actors"(32), "jit"(64), "try"(128), "dyn"(256), "ffi"(512), "io+ffi"(513), "io+fs-ro"(3), "io+fs-rw"(5), t(0))
 
 # Folds a list of capability names into a combined capability bitmask.
 def xa_caps_to_mask_loop(caps, acc):
@@ -46808,7 +46876,7 @@ def xa_fncap_scan_call(hn, args, bnd, rem, funs, st, effctx):
                         (not (xa_fncap_bnd_peff(str(head(args)), bnd) is None)))
                     else s1
                 )
-                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
+                return xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_call_required_cap(hn, args)), effctx)
 
 # Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 def xa_fncap_sym_in_list_p(nm, syms):

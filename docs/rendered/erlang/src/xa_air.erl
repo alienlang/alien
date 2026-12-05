@@ -915,7 +915,13 @@ xa_air_cap_bit(Name) ->
                                                 true -> 512;
                                                 false -> case (Name =:= "io+ffi") of
                                                     true -> 513;
-                                                    false -> 0
+                                                    false -> case (Name =:= "io+fs-ro") of
+                                                        true -> 3;
+                                                        false -> case (Name =:= "io+fs-rw") of
+                                                            true -> 5;
+                                                            false -> 0
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end

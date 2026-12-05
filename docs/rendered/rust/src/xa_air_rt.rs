@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 325 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 326 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16306,30 +16306,58 @@ pub fn xa_air_rt_emit_tail_guard_x64_onto(acc: Val) -> Val {
     )
 }
 
-/// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
-pub fn xa_air_rt_jit_skip_key_p(s: Val) -> Val {
+/// Raw-pointer FD builtins (`sys-fd-read-ptr`, `sys-fd-read-exact-ptr`, `sys-fd-write-ptr`, which need `io` + `ffi`):
+/// their entry routines and builtin closures.
+pub fn xa_air_rt_raw_fd_ptr_sym_p(s: Val) -> Val {
     (
-        stringp(s) &&
+        (s == "rt_b_sys_fd_read_ptr") ||
         (
+            (s == "rt_b_sys_fd_read_exact_ptr") ||
             (
-                (s.len() >= 7) &&
-                ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_lib_")
-            ) ||
-            (
+                (s == "rt_b_sys_fd_write_ptr") ||
                 (
-                    (s.len() >= 7) &&
-                    ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_pal_")
-                ) ||
-                (
-                    (
-                        (s.len() >= 7) &&
-                        ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_ffi_")
-                    ) ||
-                    (s == "rt_init_main_tc")
+                    (s == "rt_clo_sys_fd_read_ptr") ||
+                    ((s == "rt_clo_sys_fd_read_exact_ptr") || (s == "rt_clo_sys_fd_write_ptr"))
                 )
             )
         )
     )
+}
+
+/// Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table. JIT units, Tier-1
+/// sandboxes included, are never granted `ffi`, so nothing that touches raw memory is linkable from one: `rt_ffi_*`,
+/// the in-place `rt_fbip_ffi_*`, the `rt_clo_ffi_*` builtin closures and the raw-pointer `sys-fd-*-ptr` symbols.
+pub fn xa_air_rt_jit_skip_key_p(s: Val) -> Val {
+    if stringp(s) {
+        if ((s.len() >= 7) &&
+                ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_lib_")) {
+            true
+        } else {
+            if ((s.len() >= 7) &&
+                    ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_pal_")) {
+                true
+            } else {
+                if ((s.len() >= 7) &&
+                        ((&s[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_ffi_")) {
+                    true
+                } else {
+                    if ((s.len() >= 12) &&
+                            ((&s[0..12] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_fbip_ffi_")) {
+                        true
+                    } else {
+                        if ((s.len() >= 11) &&
+                                ((&s[0..11] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "rt_clo_ffi_")) {
+                            true
+                        } else {
+                            al_or(xa_air_rt_raw_fd_ptr_sym_p(s), || (s == "rt_init_main_tc"))
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    }
 }
 
 /// Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
@@ -16467,7 +16495,7 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
     ];
     let all = xa_append_fast(
         xa_air_rt_jit_filter_keys(map_keys(lmap), None),
-        xa_append_fast(tramps, xa_append_fast(globals, map_keys(bclo)))
+        xa_append_fast(tramps, xa_append_fast(globals, xa_air_rt_jit_filter_keys(map_keys(bclo), None)))
     );
     xa_air_rt_jit_syms_dedup(all, HashMap::new(), None)
 }
