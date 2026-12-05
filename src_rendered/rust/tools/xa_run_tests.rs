@@ -1538,7 +1538,7 @@ pub fn xrt_stage0_vm_selftest(repo_root: String, cc_cmd: Val, aug_path: String) 
     }
 }
 
-/// Canonical ordered list of the 33 compiler modules matching Makefile COMPILER_MODULES.
+/// Canonical ordered list of the 40 compiler modules matching Makefile COMPILER_MODULES.
 pub fn xrt_compiler_modules() -> Val {
     vec![
         "src/xa_ir_asm.aln",
@@ -1557,6 +1557,13 @@ pub fn xrt_compiler_modules() -> Val {
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_par.aln",
         "src/xa_air_rt_x64_tmpl.aln",
+        "src/xa_air_rt_x64_tmpl_core.aln",
+        "src/xa_air_rt_x64_tmpl_num.aln",
+        "src/xa_air_rt_x64_tmpl_data.aln",
+        "src/xa_air_rt_x64_tmpl_sys.aln",
+        "src/xa_air_rt_x64_tmpl_sb.aln",
+        "src/xa_air_rt_x64_tmpl_par.aln",
+        "src/xa_air_rt_x64_tmpl_pal.aln",
         "src/xa_air_opt.aln",
         "src/xa_air_ra.aln",
         "src/xa_be_x64.aln",

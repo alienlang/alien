@@ -961,7 +961,7 @@ export function xatFirstErr(errs: unknown): unknown {
   }
 }
 
-/** Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`. */
+/** Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`. */
 export function xatCompilerModules(): unknown {
   return [
     "xa_ir_asm",
@@ -980,6 +980,13 @@ export function xatCompilerModules(): unknown {
     "xa_air_rt_w2_sb",
     "xa_air_rt_w2_par",
     "xa_air_rt_x64_tmpl",
+    "xa_air_rt_x64_tmpl_core",
+    "xa_air_rt_x64_tmpl_num",
+    "xa_air_rt_x64_tmpl_data",
+    "xa_air_rt_x64_tmpl_sys",
+    "xa_air_rt_x64_tmpl_sb",
+    "xa_air_rt_x64_tmpl_par",
+    "xa_air_rt_x64_tmpl_pal",
     "xa_air_opt",
     "xa_air_ra",
     "xa_be_x64",
@@ -3018,7 +3025,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
           } else if ((fcnt < 8n)) {
             return ("Phase 0 tools scan found only " + String(fcnt) + " tools/*.aln files (expected >= 8) in " + toolsDir);
           } else {
-            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "29-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
+            print(("  [PASS] Phase 0 (" + String(ms) + " ms): " + String(ndefs) + " defuns (" + String(al_len(assembled)) + " B), " + "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + String(al_len(sibMap)) + " tool defuns (" + String(fcnt) + " tools/*.aln files)"));
             return null;
           }
         }
