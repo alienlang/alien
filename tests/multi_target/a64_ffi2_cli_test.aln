@@ -844,6 +844,70 @@
                 (sa-tc-x64-live st2 gcc alien tdir "x86-64-linux"))))
     (sa-tc-win64-struct st3 (get tools "objdump") alien tdir)))
 
+;; ------------------------------------------------------------------------------------------------
+;; Group 10: `&rest` calls with >= 2 rest arguments at -O2 on every --out-obj target (R5 #3), plus BigInt literals in
+;; standalone objects (their `rt_cstr_to_num` init root).
+;; ------------------------------------------------------------------------------------------------
+
+;; Program calling a `&rest` function with 3 rest arguments, plus a BigInt literal and a quoted constant.
+(def rest-o2-aln-src ()
+  (cat "(def rest-gc (a b &rest xs) (list a b (len xs) (car xs)))\n"
+       "(def xa-cli-main () !io\n  (print (rest-gc (cat \"r\" \"1\") (cat \"r\" \"2\") (cons 1 2) (cons 3 4) (cons 5 6)))\n"
+       "  (print (+ 999999999999999999999999999999 1))\n  (print '(q 123456789012345678901234567890 #(1 2)))\n  0)\n"))
+
+;; Expected stdout of the `&rest` program on every target.
+(def rest-o2-expected ()
+  "(\"r1\" \"r2\" 3 (1 . 2))\n1000000000000000000000000000000\n(q 123456789012345678901234567890 #(1 2))\n")
+
+;; Run the -O2 object for target tgt with the matching host tool and return the exec result (or a failure vector).
+(def rest-o2-exec (tgt tools o tdir) (!fs !exec !try)
+  (cond
+    ((equal tgt "x86-64-linux")
+     (let ((gcc (get tools "gcc")) (exe (pj tdir "rest_o2_x64")))
+       (if (null gcc)
+         nil
+         (let ((l (run (list gcc "-no-pie" o "-o" exe "-lpthread"))))
+           (if (ok-p l) (run (list "timeout" "30" exe)) (vec 1 "" (combined-out l)))))))
+    ((equal tgt "aarch64-linux")
+     (let ((lld (get tools "lld")) (qemu (get tools "qemu")) (exe (pj tdir "rest_o2_a64.elf")))
+       (if (or (null lld) (null qemu) (not (sh/file-p (pj tdir "start.o"))))
+         nil
+         (let ((l (ld-a64 lld (list (pj tdir "start.o") (pj tdir "rt_stub.o") o) exe)))
+           (if (ok-p l)
+             (run (list "/bin/sh" "-c" "ulimit -c 0; exec timeout 30 \"$0\" \"$1\"" qemu exe))
+             (vec 1 "" (combined-out l)))))))
+    (t
+     (let ((node (get tools "node")) (js (pj tdir "rest_o2_wasi.mjs")))
+       (if (null node)
+         nil
+         (progn
+           (write-file js (cat "import { WASI } from 'node:wasi'; import fs from 'node:fs';\n"
+                               "const wasi = new WASI({ version: 'preview1', args: ['x'], env: {} });\n"
+                               "const m = await WebAssembly.compile(fs.readFileSync(process.argv[2]));\n"
+                               "wasi.start(await WebAssembly.instantiate(m, wasi.getImportObject()));\n"))
+           (run (list "timeout" "60" node "--no-warnings" js o))))))))
+
+;; Compile the `&rest` program at -O2 for one target and run it when the target's host tool is present.
+(def rest-o2-target (st tools alien tdir tgt) (!io !fs !exec !try)
+  (let* ((o (pj tdir (cat "rest_o2_" (tgt-stem tgt) (obj-ext tgt))))
+         (r (run (list alien "--target" tgt "-O2" "--out-obj" o "--file" (pj tdir "rest_o2.aln"))))
+         (st1 (chk st (ok-p r) (cat tgt " -O2 --out-obj compiles a 3-rest-argument &rest call"
+                                    (if (ok-p r) "" (cat ": " (s/trim (s/trunc (combined-out r) 300 "...")))))))
+         (x (if (ok-p r) (rest-o2-exec tgt tools o tdir) (vec 1 "" ""))))
+    (cond
+      ((not (ok-p r)) st1)
+      ((null x) (skip st1 (cat tgt " -O2 &rest live run") "gcc / ld.lld+qemu-aarch64 / node not found"))
+      (t (chk st1 (and (ok-p x) (equal (at x 1) (rest-o2-expected)))
+              (cat tgt " -O2 &rest + BigInt program runs with the native output rc=" (str (at x 0))
+                   " out=" (s/trim (s/trunc (combined-out x) 200 "..."))))))))
+
+;; Run the -O2 `&rest` regression on x86-64-linux, aarch64-linux and wasm32-wasi.
+(def run-rest-o2-group (st tools alien tdir) (!io !fs !exec !try)
+  (let* ((_w (write-file (pj tdir "rest_o2.aln") (rest-o2-aln-src)))
+         (st1 (rest-o2-target st tools alien tdir "x86-64-linux"))
+         (st2 (rest-o2-target st1 tools alien tdir "aarch64-linux")))
+    (rest-o2-target st2 tools alien tdir "wasm32-wasi")))
+
 ;; Print the preflight result for each optional tool.
 (def print-tools (tools keys) !io
   (if (null keys)
@@ -858,9 +922,10 @@
          (m1 (put m0 "lld" (find-lld)))
          (m2 (put m1 "qemu" (sh/find-qemu-aarch64)))
          (m3 (put m2 "objdump" (find-tool "LLVM_OBJDUMP" "llvm-objdump" (list "/opt/llvm/bin/llvm-objdump"))))
-         (m4 (put m3 "nm" (find-tool "LLVM_NM" "llvm-nm" (list "/opt/llvm/bin/llvm-nm")))))
-    (put (put m4 "readobj" (find-tool "LLVM_READOBJ" "llvm-readobj" (list "/opt/llvm/bin/llvm-readobj")))
-         "gcc" (find-tool "GCC" "gcc" (list "/usr/bin/gcc")))))
+         (m4 (put m3 "nm" (find-tool "LLVM_NM" "llvm-nm" (list "/opt/llvm/bin/llvm-nm"))))
+         (m5 (put m4 "readobj" (find-tool "LLVM_READOBJ" "llvm-readobj" (list "/opt/llvm/bin/llvm-readobj"))))
+         (m6 (put m5 "gcc" (find-tool "GCC" "gcc" (list "/usr/bin/gcc")))))
+    (put m6 "node" (find-tool "NODE" "node" (list "/usr/local/bin/node")))))
 
 ;; Entry point: preflight optional tools, run every group, and print the PASS/FAIL/SKIP summary.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -872,7 +937,7 @@
       (let* ((alien (pj bin-dir "alien"))
              (comp (pj bin-dir "alien-compiler"))
              (tools (preflight-tools))
-             (_pf (print-tools tools (list "clang" "lld" "qemu" "objdump" "nm" "readobj" "gcc")))
+             (_pf (print-tools tools (list "clang" "lld" "qemu" "objdump" "nm" "readobj" "gcc" "node")))
              (src (pj tdir "w5.aln"))
              (_ws (write-file src "(def add2 (a b) (+ a b))\n(export-c \"w5_add2\" add2 ((a i64) (b i64)) -> i64)\n(def xa-cli-main () !io (print (add2 1 2)) 0)\n"))
              (s1 (run-live-linux-group (mk-stats) tools alien tdir))
@@ -884,7 +949,8 @@
              (s7 (run-cli-forwarding-group s6 alien tdir))
              (s8a (run-ndk-shim-group s7 tools alien tdir))
              (s8b (run-xcframework-group s8a bin-dir tdir))
-             (s8 (run-sa-tc-group s8b tools alien tdir))
+             (s8c (run-sa-tc-group s8b tools alien tdir))
+             (s8 (run-rest-o2-group s8c tools alien tdir))
              (_rm (sh/rm-rf tdir)))
         (print (cat "=== W5 A64 FFI v2 / CLI SUMMARY: PASS=" (str (at s8 0)) " FAIL=" (str (at s8 1)) " SKIP=" (str (at s8 2)) " ==="))
         (if (fx= (at s8 1) 0) 0 1)))))
