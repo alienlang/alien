@@ -215924,7 +215924,8 @@ oD U2 ^ !oD0 xA8w
 ;;;       bytes-write-file, sys-stat, sys-lstat, sys-mkdir, sys-rename, sys-unlink, sys-readlink,
 ;;;       sys-getcwd, sys-readdir, and shm-ring-call (OP 20), never HOL-blocked by slow subprocesses or FIFOs
 ;;;     * Slow lane (cap 64, max 56 blocking waits): epoll_wait_fd, read-line, sys-exec,
-;;;       proc-spawn, proc-write, proc-read-line, proc-wait, and non-regular read-file streams (OP 21)
+;;;       proc-spawn, proc-write, proc-read-line, proc-wait, non-regular read-file streams (OP 21),
+;;;       and unblocking slow-lane write-file/append-file/bytes-write-file streams (OP 22)
 ;;;   - Zero-mmap small-read fast path: read-file (<= 4 KiB regular, zero-stat, or slow-lane stream) and
 ;;;     sys-readdir (<= 4 KiB packed names) write directly into caller-pinned stack scratch buffers,
 ;;;     escalating to mmap only when payloads exceed 4 KiB
@@ -215993,7 +215994,8 @@ oD U2 ^ !oD0 xA8w
         (label "acr_dio_slow")
         (quad-data 0)
         ;; Running jobs that may wait indefinitely on external readiness (read-line, proc-read-line,
-        ;; proc-wait), capped at 56 so 8 of the 64 workers always stay free for unblocking jobs (proc-write).
+        ;; proc-wait, OP 21 read-file stream), capped at 56 so 8 of the 64 workers always stay free for
+        ;; unblocking jobs (proc-write and OP 22 write-file/append-file/bytes-write-file streams).
         (label "acr_dio_readers")
         (quad-data 0)
         ;; Cached stdin read strategy (0 = unprobed), see rt_acr_dio_stdin_mode.
@@ -216146,6 +216148,8 @@ oD U2 ^ !oD0 xA8w
 ;;;                       6=mkdir 7=rename 8=unlink 9=epoll_wait_fd ... 19=proc_wait
 ;;;                       20=shm-ring-call wait (arg0 = rt_shm_tab entry, arg1 = deadline ns)
 ;;;                       21=read-file slow-lane stream (arg0 = open nonblocking fd, arg1 = scratch)
+;;;                       22=write-file/append-file/bytes-write-file slow-lane stream (arg0 = fd or -1,
+;;;                          arg1 = buf, arg2 = len, arg3 = mode|65536 or mode, +96 = cpath, +104 = oflags)
 ;;;   +24: arg0     (i64) cpath1 or fd
 ;;;   +32: arg1     (i64) cpath2 / data_buf / events_mask
 ;;;   +40: arg2     (i64) data_len / timeout_ms
@@ -216154,8 +216158,8 @@ oD U2 ^ !oD0 xA8w
 ;;;   +64: res1     (i64) out_len / st_mode
 ;;;   +72: res2     (i64) out_cap / st_size
 ;;;   +80: res3     (i64) st_mtime
-;;;   +88: err_code (i64) 0=ok, 1=io_err, <0=errno
-;;;   +96..+112: sys-exec stderr buffer, used length and capacity
+;;;   +88: err_code (i64) 0=ok, 1=io_err, 7=slow-lane handoff, 8=OP 22 cooperative yield, <0=errno
+;;;   +96..+112: sys-exec stderr buffer/len/cap; OP 22 saved cpath (+96) and openat oflags (+104)
 ;;;   +120: done    (i64) 0 while queued; the dirty worker publishes 1 with release after the last
 ;;;                       result write and never touches the job again (the submitter loops on it)
 ;;; ============================================================================
@@ -216956,6 +216960,7 @@ oD U2 ^ !oD0 xA8w
     (routine "rt_acr_dio_cancelled" ((job i64)) -> (i64)
       (attrs noguard)
       (let ((act i64 (load i64 (i64->ptr job) 8)))
+        (if (== act 0) (ret 0))
         (ret (if (== (load-acq i64 (i64->ptr act) 192) 2) 1 0))))
 
     ;; Clear job+120 and barrier on act.mbox_lock so no concurrent force_exit can read the old child PID.
@@ -217228,12 +217233,26 @@ oD U2 ^ !oD0 xA8w
                 (call-void "rt_acr_dio_cancel_proc" job hi)
                 (store i64 (i64->ptr job) 88 6)))))))
 
-    ;; Write all n bytes to a nonblocking subprocess pipe, waiting while it is full.
+    ;; Write up to n bytes to a nonblocking fd without waiting.
+    ;; Returns (status, off): status 0 = complete, 1 = EAGAIN at off (hand off to slow lane), -1 = write error.
+    (routine "rt_acr_dio_write_nonblock" ((fd i64) (buf i64) (n i64)) -> (i64 i64)
+      (attrs noguard)
+      (let ((off i64 0))
+        (while (< off n)
+          (let ((rc i64 (sys write fd (+ buf off) (- n off))))
+            (if (== rc -4) (continue))
+            (if (== rc -11) (ret 1 off))
+            (if (<= rc 0) (ret -1 off))
+            (set! off (+ off rc))))
+        (ret 0 off)))
+
+    ;; Write all n bytes to a nonblocking subprocess pipe or stream fd, waiting via POLLOUT while it is full.
     ;; Returns 0 on success, -1 on a write error (EPIPE included) or once the job's actor is force-exited.
     (routine "rt_acr_dio_write_all" ((fd i64) (buf i64) (n i64) (job i64)) -> (i64)
       (attrs noguard)
       (let ((off i64 0))
         (while (< off n)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0) (ret -1))
           (let ((rc i64 (sys write fd (+ buf off) (- n off))))
             (if (== rc -4) (continue))
             (if (== rc -11)
@@ -217307,6 +217326,128 @@ oD U2 ^ !oD0 xA8w
                    (code i64 (if (== sig 0) (and (shr status 8) 255) (+ 128 sig))))
               (store i64 (i64->ptr job) 56 code)
               (store i64 (i64->ptr job) 88 0))))))
+
+    ;; Execute OP 22 (write-file/append-file/bytes-write-file slow-lane stream handoff) on a slow-lane worker.
+    ;; When arg0 < 0 (came from -ENXIO on a readerless FIFO), retries openat(O_NONBLOCK) in 20 ms slices until
+    ;; a reader opens the FIFO (preserving stock blocking-open parity without ever stalling the fast lane).
+    ;; Once open, writes all remaining bytes via POLLOUT slices. Checks forced actor exit on every slice,
+    ;; accounts blocked time in acr_dio_slow + maybe_grow, and yields cooperatively (err_code=8) after an idle
+    ;; slice whenever other slow-lane jobs are queued so 64+ concurrent reader/writer pairs never deadlock.
+    (routine "rt_acr_dio_exec_write_slow" ((job i64)) -> ()
+      (attrs noguard)
+      (let* ((fd i64 (load i64 (i64->ptr job) 24))
+            (buf i64 (load i64 (i64->ptr job) 32))
+            (n i64 (load i64 (i64->ptr job) 40))
+            (mflags i64 (load i64 (i64->ptr job) 48))
+            (cpath i64 (load i64 (i64->ptr job) 96))
+            (oflags i64 (load i64 (i64->ptr job) 104))
+            (mode i64 (and mflags 4095))
+            (scnt i64 (sym-addr "acr_dio_slow"))
+            (qcnt i64 (sym-addr "acr_dio_queued"))
+            (ts i64 (ptr->i64 (alloca 16)))
+            (pfd i64 (ptr->i64 (alloca 8)))
+            (blocked i64 0)
+            (off i64 0))
+        (while (< fd 0)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn
+              (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+              (store i64 (i64->ptr job) 88 1)
+              (ret)))
+          (let ((ofd i64 (sys openat -100 cpath oflags mode)))
+            (if (>= ofd 0)
+              (progn
+                (set! fd ofd)
+                (break)))
+            (if (== ofd -4) (continue))
+            (if (!= ofd -6)
+              (progn
+                (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
+            (if (== blocked 0)
+              (progn
+                (set! blocked 1)
+                (xadd i64 (i64->ptr scnt) 0 1)))
+            (call-void "rt_acr_dio_maybe_grow")
+            (store i64 (i64->ptr ts) 0 0)
+            (store i64 (i64->ptr ts) 8 20000000)
+            (sys-void nanosleep ts 0)
+            (if (!= (call "rt_acr_dio_cancelled" job) 0)
+              (progn
+                (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
+            (if (> (load-acq i64 (i64->ptr qcnt) 0) 0)
+              (let ((ofd2 i64 (sys openat -100 cpath oflags mode)))
+                (if (>= ofd2 0)
+                  (progn (set! fd ofd2) (break)))
+                (if (and (!= ofd2 -6) (!= ofd2 -4))
+                  (progn
+                    (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                    (store i64 (i64->ptr job) 88 1)
+                    (ret)))
+                (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                (store i64 (i64->ptr job) 56 -1)
+                (store i64 (i64->ptr job) 64 0)
+                (store i64 (i64->ptr job) 88 8)
+                (ret)))))
+        (while (< off n)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn
+              (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+              (sys-void close fd)
+              (store i64 (i64->ptr job) 88 1)
+              (ret)))
+          (let ((rc i64 (sys write fd (+ buf off) (- n off))))
+            (if (== rc -4) (continue))
+            (if (== rc -11)
+              (progn
+                (store i32 (i64->ptr pfd) 0 (trunc i32 fd))
+                (store i16 (i64->ptr pfd) 4 (trunc i16 4))
+                (store i16 (i64->ptr pfd) 6 (trunc i16 0))
+                (store i64 (i64->ptr ts) 0 0)
+                (store i64 (i64->ptr ts) 8 20000000)
+                (let ((prc i64 (sys ppoll pfd 1 ts 0 8)))
+                  (if (> prc 0) (continue))
+                  (if (== prc 0)
+                    (progn
+                      (if (== blocked 0)
+                        (progn
+                          (set! blocked 1)
+                          (xadd i64 (i64->ptr scnt) 0 1)))
+                      (call-void "rt_acr_dio_maybe_grow")
+                      (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                        (progn
+                          (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                          (sys-void close fd)
+                          (store i64 (i64->ptr job) 88 1)
+                          (ret)))
+                      (if (> (load-acq i64 (i64->ptr qcnt) 0) 0)
+                        (progn
+                          (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                          (store i64 (i64->ptr job) 56 fd)
+                          (store i64 (i64->ptr job) 64 off)
+                          (store i64 (i64->ptr job) 88 8)
+                          (ret)))))
+                  (continue))))
+            (if (<= rc 0)
+              (progn
+                (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+                (sys-void close fd)
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
+            (set! off (+ off rc))))
+        (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
+        (if (!= (call "rt_acr_dio_cancelled" job) 0)
+          (progn
+            (sys-void close fd)
+            (store i64 (i64->ptr job) 88 1)
+            (ret)))
+        (if (!= (and mflags 65536) 0)
+          (sys-void fchmod fd mode))
+        (sys-void close fd)
+        (store i64 (i64->ptr job) 88 0)))
 
     ;; Execute one dirty I/O job on a dirty worker OS thread (zero Alien GC access).
     (routine "rt_acr_dio_exec_job" ((job i64)) -> ()
@@ -217414,15 +217555,32 @@ oD U2 ^ !oD0 xA8w
                   (store i64 (i64->ptr job) 72 cap)
                   (store i64 (i64->ptr job) 88 0)
                   (ret))))))
-        ;; OP 2: write-file (O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC = 524865, plus O_NOFOLLOW in sandbox)
-        ;; OP 3: append-file (O_WRONLY|O_CREAT|O_APPEND|O_CLOEXEC = 525377, always O_NOFOLLOW matching stock)
+        ;; OP 2: write-file (O_WRONLY|O_CREAT|O_TRUNC|O_NONBLOCK|O_CLOEXEC = 526913, plus O_NOFOLLOW in sandbox)
+        ;; OP 3: append-file (O_WRONLY|O_CREAT|O_APPEND|O_NONBLOCK|O_CLOEXEC = 527425, always O_NOFOLLOW matching stock)
+        ;; On a readerless FIFO (-ENXIO + S_IFIFO, non-sandbox) or a connected FIFO/pipe hitting -EAGAIN,
+        ;; hand off to unblocking slow-lane OP 22 (err_code=7) so the fast lane never stalls, late readers
+        ;; preserve stock blocking-open parity, and forced actor exit cancels cleanly.
         (if (or (== op 2) (== op 3))
           (let* ((sb i64 arg3)
-                 (base_fl i64 (if (== op 2) 524865 525377))
+                 (base_fl i64 (if (== op 2) 526913 527425))
                  (oflags i64 (or base_fl (if (or (== op 3) (== sb 2)) nofollow 0)))
                  (fd i64 (sys openat -100 arg0 oflags 420)))
             (if (< fd 0)
-              (progn (store i64 (i64->ptr job) 88 1) (ret)))
+              (progn
+                (if (and (== fd -6) (!= sb 2) (== (call "rt_acr_dio_cancelled" job) 0))
+                  (let* ((st_i i64 (ptr->i64 (alloca 48)))
+                         (src i64 (call "rt_acr_dio_stat_path" arg0 st_i))
+                         (mode i64 (if (< src 0) 0 (load i64 (i64->ptr st_i) 0))))
+                    (if (and (>= src 0) (== (and mode 61440) 4096))
+                      (progn
+                        ;; Strip O_CREAT (64) so unlinking the FIFO while waiting fails with -ENOENT.
+                        (store i64 (i64->ptr job) 56 -1)
+                        (store i64 (i64->ptr job) 64 0)
+                        (store i64 (i64->ptr job) 104 (and oflags -65))
+                        (store i64 (i64->ptr job) 88 7)
+                        (ret)))))
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
             (if (== sb 2)
               (let* ((st_i i64 (ptr->i64 (alloca 48)))
                      (src i64 (call "rt_acr_dio_stat_fd" fd st_i))
@@ -217432,18 +217590,43 @@ oD U2 ^ !oD0 xA8w
                     (sys-void close fd)
                     (store i64 (i64->ptr job) 88 1)
                     (ret)))))
-            (let ((wrc i64 (call "rt_w1s_write_all_chk" fd arg1 arg2)))
+            (let-mv ((wst i64) (woff i64)) (call "rt_acr_dio_write_nonblock" fd arg1 arg2)
+              (if (== wst 1)
+                (progn
+                  (if (or (== sb 2) (!= (call "rt_acr_dio_cancelled" job) 0))
+                    (progn
+                      (sys-void close fd)
+                      (store i64 (i64->ptr job) 88 1)
+                      (ret)))
+                  (store i64 (i64->ptr job) 56 fd)
+                  (store i64 (i64->ptr job) 64 woff)
+                  (store i64 (i64->ptr job) 104 (and oflags -65))
+                  (store i64 (i64->ptr job) 88 7)
+                  (ret)))
               (sys-void close fd)
-              (store i64 (i64->ptr job) 88 (if (< wrc 0) 1 0))
+              (store i64 (i64->ptr job) 88 (if (< wst 0) 1 0))
               (ret))))
-        ;; OP 4: bytes-write-file (O_WRONLY|O_CREAT|O_TRUNC|O_CLOEXEC = 524865, plus O_NOFOLLOW in sandbox)
+        ;; OP 4: bytes-write-file (O_WRONLY|O_CREAT|O_TRUNC|O_NONBLOCK|O_CLOEXEC = 526913, plus O_NOFOLLOW in sandbox)
         (if (== op 4)
           (let* ((m i64 (and arg3 4095))
                  (sb i64 (sar arg3 16))
-                 (oflags i64 (or 524865 (if (== sb 2) nofollow 0)))
+                 (oflags i64 (or 526913 (if (== sb 2) nofollow 0)))
                  (fd i64 (sys openat -100 arg0 oflags m)))
             (if (< fd 0)
-              (progn (store i64 (i64->ptr job) 88 1) (ret)))
+              (progn
+                (if (and (== fd -6) (!= sb 2) (== (call "rt_acr_dio_cancelled" job) 0))
+                  (let* ((st_i i64 (ptr->i64 (alloca 48)))
+                         (src i64 (call "rt_acr_dio_stat_path" arg0 st_i))
+                         (st_mode i64 (if (< src 0) 0 (load i64 (i64->ptr st_i) 0))))
+                    (if (and (>= src 0) (== (and st_mode 61440) 4096))
+                      (progn
+                        (store i64 (i64->ptr job) 56 -1)
+                        (store i64 (i64->ptr job) 64 0)
+                        (store i64 (i64->ptr job) 104 (and oflags -65))
+                        (store i64 (i64->ptr job) 88 7)
+                        (ret)))))
+                (store i64 (i64->ptr job) 88 1)
+                (ret)))
             (if (== sb 2)
               (let* ((st_i i64 (ptr->i64 (alloca 48)))
                      (src i64 (call "rt_acr_dio_stat_fd" fd st_i))
@@ -217453,16 +217636,24 @@ oD U2 ^ !oD0 xA8w
                     (sys-void close fd)
                     (store i64 (i64->ptr job) 88 1)
                     (ret)))))
-            (let ((off i64 0))
-              (while (< off arg2)
-                (let ((rc i64 (sys write fd (+ arg1 off) (- arg2 off))))
-                  (if (== rc -4) (continue))
-                  (if (<= rc 0)
+            (let-mv ((wst i64) (woff i64)) (call "rt_acr_dio_write_nonblock" fd arg1 arg2)
+              (if (== wst 1)
+                (progn
+                  (if (or (== sb 2) (!= (call "rt_acr_dio_cancelled" job) 0))
                     (progn
                       (sys-void close fd)
                       (store i64 (i64->ptr job) 88 1)
                       (ret)))
-                  (set! off (+ off rc))))
+                  (store i64 (i64->ptr job) 56 fd)
+                  (store i64 (i64->ptr job) 64 woff)
+                  (store i64 (i64->ptr job) 104 (and oflags -65))
+                  (store i64 (i64->ptr job) 88 7)
+                  (ret)))
+              (if (< wst 0)
+                (progn
+                  (sys-void close fd)
+                  (store i64 (i64->ptr job) 88 1)
+                  (ret)))
               (sys-void fchmod fd m)
               (sys-void close fd)
               (store i64 (i64->ptr job) 88 0)
@@ -217634,11 +217825,18 @@ oD U2 ^ !oD0 xA8w
             (store i64 (i64->ptr job) 64 n)
             (store i64 (i64->ptr job) 72 c)
             (store i64 (i64->ptr job) 88 e)
+            (ret)))
+        ;; OP 22: write-file/append-file/bytes-write-file slow-lane stream handoff (unblocking class, like
+        ;; proc-write, so writers can always run on the 8 reserved workers while 56 readers/proc-waits park,
+        ;; and cooperatively yield under queue pressure so writer-first bursts never starve readers).
+        (if (== op 22)
+          (progn
+            (call-void "rt_acr_dio_exec_write_slow" job)
             (ret)))))
 
     ;; Return 1 if dirty-I/O op belongs to the fast lane (FS ops 1..8, 10..13, and SHM OP 20),
     ;; or 0 for the slow lane (epoll_wait_fd OP 9, read-line OP 14, sys-exec/proc-* OPs 15..19,
-    ;; and slow-lane stream read-file OP 21).
+    ;; slow-lane stream read-file OP 21, and slow-lane stream write OP 22).
     (routine "rt_acr_dio_op_is_fast" ((op i64)) -> (i64)
       (attrs noguard)
       (ret (if (or (and (>= op 1) (<= op 8))
@@ -217671,19 +217869,23 @@ oD U2 ^ !oD0 xA8w
     ;; that would unblock a parked proc-read-line can never queue behind it forever.
     (routine "rt_acr_dio_maybe_grow" () -> ()
       (attrs noguard)
-      (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0))
-            (q i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_queued")) 0))
-            (r i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_running")) 0))
-            (s i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_slow")) 0))
-            (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_base")) 0)))
-        (if (or (<= q 0) (<= (+ q r) nw) (>= nw (+ base s)) (>= nw 64)) (ret))
+      (let* ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0))
+             (q i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_queued")) 0))
+             (r i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_running")) 0))
+             (s i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_slow")) 0))
+             (b i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_readers")) 0))
+             (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_base")) 0))
+             (lim i64 (if (and (>= b 56) (< (+ base s) 64)) 64 (+ base s))))
+        (if (or (<= q 0) (<= (+ q r) nw) (>= nw lim) (>= nw 64)) (ret))
         (let ((lk i64 (sym-addr "acr_dio_init_lock")))
           (call-void "rt_spin_lock" lk)
           (set! nw (load-acq i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0))
           (set! q (load-acq i64 (i64->ptr (sym-addr "acr_dio_queued")) 0))
           (set! r (load-acq i64 (i64->ptr (sym-addr "acr_dio_running")) 0))
           (set! s (load-acq i64 (i64->ptr (sym-addr "acr_dio_slow")) 0))
-          (if (and (> q 0) (> (+ q r) nw) (< nw (+ base s)) (< nw 64))
+          (set! b (load-acq i64 (i64->ptr (sym-addr "acr_dio_readers")) 0))
+          (set! lim (if (and (>= b 56) (< (+ base s) 64)) 64 (+ base s)))
+          (if (and (> q 0) (> (+ q r) nw) (< nw lim) (< nw 64))
             (if (== (call "rt_acr_dio_spawn_worker" nw 0) 0)
               (store-rel i64 (i64->ptr (sym-addr "acr_dio_nworkers")) 0 (+ nw 1))))
           (call-void "rt_spin_unlock" lk))))
@@ -217692,33 +217894,80 @@ oD U2 ^ !oD0 xA8w
     ;; slow/stalled SHM ring calls (acr_dio_fast_slow) occupy capacity beyond the configured fast base.
     (routine "rt_acr_dio_fast_maybe_grow" () -> ()
       (attrs noguard)
-      (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0))
-            (q i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_queued")) 0))
-            (r i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_running")) 0))
-            (s i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_slow")) 0))
-            (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_base")) 0)))
-        (if (or (<= q 0) (<= (+ q r) nw) (>= nw (+ base s)) (>= nw 32)) (ret))
+      (let* ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0))
+             (q i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_queued")) 0))
+             (r i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_running")) 0))
+             (s i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_slow")) 0))
+             (b i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_readers")) 0))
+             (base i64 (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_base")) 0))
+             (lim i64 (if (and (>= b 24) (< (+ base s) 25)) 25 (+ base s))))
+        (if (or (<= q 0) (<= (+ q r) nw) (>= nw lim) (>= nw 32)) (ret))
         (let ((lk i64 (sym-addr "acr_dio_fast_init_lock")))
           (call-void "rt_spin_lock" lk)
           (set! nw (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0))
           (set! q (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_queued")) 0))
           (set! r (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_running")) 0))
           (set! s (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_slow")) 0))
-          (if (and (> q 0) (> (+ q r) nw) (< nw (+ base s)) (< nw 32))
+          (set! b (load-acq i64 (i64->ptr (sym-addr "acr_dio_fast_readers")) 0))
+          (set! lim (if (and (>= b 24) (< (+ base s) 25)) 25 (+ base s)))
+          (if (and (> q 0) (> (+ q r) nw) (< nw lim) (< nw 32))
             (if (== (call "rt_acr_dio_spawn_worker" nw 1) 0)
               (store-rel i64 (i64->ptr (sym-addr "acr_dio_fast_nworkers")) 0 (+ nw 1))))
           (call-void "rt_spin_unlock" lk))))
 
-    ;; Return 1 for job ops that may wait indefinitely on external readiness: OP 14 read-line, OP 18
-    ;; proc-read-line, OP 19 proc-wait, OP 20 shm-ring-call, and OP 21 slow-lane stream read-file.
+    ;; Return 1 for blocking-class job ops capped at 56/64 (slow lane) or 24/32 (fast lane):
+    ;; OP 14 read-line, OP 18 proc-read-line, OP 19 proc-wait, OP 20 shm-ring-call, and OP 21 read-file stream.
+    ;; OP 22 (slow-lane write stream) stays in the unblocking class alongside OP 17 (proc-write) so writers can
+    ;; always run on the 8 reserved workers to unblock 56 parked readers/proc-waits.
     (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64)
       (attrs noguard)
       (let ((op i64 (load i64 (i64->ptr job) 16)))
         (ret (if (or (== op 14) (or (== op 18) (or (== op 19) (or (== op 20) (== op 21))))) 1 0))))
 
+    ;; Immediately cancel a queued blocking dirty-I/O job whose owning actor is already force-exited,
+    ;; releasing any job-owned fd or subprocess slot without consuming a blocking-worker cap slot.
+    (routine "rt_acr_dio_cancel_job" ((job i64)) -> ()
+      (attrs noguard)
+      (let ((op i64 (load i64 (i64->ptr job) 16))
+            (arg0 i64 (load i64 (i64->ptr job) 24)))
+        (if (or (== op 21) (== op 22))
+          (progn
+            (if (>= arg0 0) (sys-void close arg0))
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 64 0)
+            (store i64 (i64->ptr job) 72 0)
+            (store i64 (i64->ptr job) 88 1)
+            (ret)))
+        (if (== op 18)
+          (progn
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 64 0)
+            (store i64 (i64->ptr job) 72 0)
+            (store i64 (i64->ptr job) 80 0)
+            (call-void "rt_acr_dio_cancel_proc" job arg0)
+            (store i64 (i64->ptr job) 88 6)
+            (ret)))
+        (if (== op 19)
+          (progn
+            (call-void "rt_acr_dio_exec_proc_wait" job)
+            (ret)))
+        (if (== op 20)
+          (progn
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 88 0)
+            (ret)))
+        ;; OP 14 (read-line): report got=0, err=0 -> nil, matching normal rt_acr_dio_fd_read_line cancellation.
+        (store i64 (i64->ptr job) 56 0)
+        (store i64 (i64->ptr job) 64 0)
+        (store i64 (i64->ptr job) 72 0)
+        (store i64 (i64->ptr job) 80 0)
+        (store i64 (i64->ptr job) 88 (if (== op 14) 0 1))))
+
     ;; Shared dirty I/O worker loop for lane 0 (slow lane, bcap=56/64) and lane 1 (fast lane, bcap=24/32).
     ;; Takes the oldest runnable job from the lane's FIFO futex queue, executes it and wakes the actor.
-    ;; Blocking-class jobs are skipped while bcap already run, so at the cap at least 8 workers stay free.
+    ;; Blocking-class jobs are skipped while bcap already run, so at the cap at least 8 workers stay free;
+    ;; queued blocking jobs whose owning actor is already force-exited are always dequeued and cancelled
+    ;; immediately without consuming a cap slot, so killed actors never hang or leak fds behind a full cap.
     (routine "rt_acr_dio_worker_loop" ((lane i64)) -> ()
       (attrs noguard)
       (let ((qlk i64 (if (!= lane 0) (sym-addr "acr_dio_fast_q_lock") (sym-addr "acr_dio_q_lock")))
@@ -217728,17 +217977,28 @@ oD U2 ^ !oD0 xA8w
             (qcnt i64 (if (!= lane 0) (sym-addr "acr_dio_fast_queued") (sym-addr "acr_dio_queued")))
             (rcnt i64 (if (!= lane 0) (sym-addr "acr_dio_fast_running") (sym-addr "acr_dio_running")))
             (bcnt i64 (if (!= lane 0) (sym-addr "acr_dio_fast_readers") (sym-addr "acr_dio_readers")))
-            (bcap i64 (if (!= lane 0) 24 56)))
+            (bcap i64 (if (!= lane 0) 24 56))
+            (ts i64 (ptr->i64 (alloca 16))))
         (while (== 1 1)
           (let ((job i64 0)
                 (prev i64 0)
                 (blk i64 0)
+                (can_cancel i64 0)
+                (skipped i64 0)
                 (seq i64 0))
             (call-void "rt_spin_lock" qlk)
             (set! job (load i64 (i64->ptr qhd) 0))
             (while (!= job 0)
               (set! blk (call "rt_acr_dio_job_blocking" job))
-              (if (or (== blk 0) (< (load-acq i64 (i64->ptr bcnt) 0) bcap)) (break))
+              (if (!= blk 0)
+                (if (!= (call "rt_acr_dio_cancelled" job) 0)
+                  (progn
+                    (set! can_cancel 1)
+                    (break))
+                  (if (< (load-acq i64 (i64->ptr bcnt) 0) bcap)
+                    (break)
+                    (set! skipped 1)))
+                (break))
               (set! prev job)
               (set! job (load i64 (i64->ptr job) 0)))
             (if (!= job 0)
@@ -217750,18 +218010,25 @@ oD U2 ^ !oD0 xA8w
                 (if (== nxt 0) (store i64 (i64->ptr qtl) 0 prev))
                 (store-rel i64 (i64->ptr qcnt) 0 (- (load i64 (i64->ptr qcnt) 0) 1))
                 (xadd i64 (i64->ptr rcnt) 0 1)
-                (if (!= blk 0) (xadd i64 (i64->ptr bcnt) 0 1)))
+                (if (and (!= blk 0) (== can_cancel 0)) (xadd i64 (i64->ptr bcnt) 0 1)))
               (set! seq (load i64 (i64->ptr qft) 0)))
             (call-void "rt_spin_unlock" qlk)
             (if (== job 0)
               (progn
-                (sys-void futex qft 128 seq 0 0 0)
+                (if (!= skipped 0)
+                  (progn
+                    (store i64 (i64->ptr ts) 0 0)
+                    (store i64 (i64->ptr ts) 8 20000000)
+                    (sys-void futex qft 128 seq ts 0 0))
+                  (sys-void futex qft 128 seq 0 0 0))
                 (continue)))
             (let ((act i64 (load i64 (i64->ptr job) 8)))
               (store-rel i64 (i64->ptr job) 120 -1)
-              (call-void "rt_acr_dio_exec_job" job)
+              (if (!= can_cancel 0)
+                (call-void "rt_acr_dio_cancel_job" job)
+                (call-void "rt_acr_dio_exec_job" job))
               (xadd i64 (i64->ptr rcnt) 0 -1)
-              (if (!= blk 0) (xadd i64 (i64->ptr bcnt) 0 -1))
+              (if (and (!= blk 0) (== can_cancel 0)) (xadd i64 (i64->ptr bcnt) 0 -1))
               ;; Pin the parked submitter, then hand the stack-pinned job back by publishing done (+120):
               ;; past that store the submitter may return and reuse the job bytes, so never touch job again.
               (xadd i64 (i64->ptr act) 208 1)
@@ -217965,6 +218232,37 @@ oD U2 ^ !oD0 xA8w
               (call-void "rt_acr_dio_free_buf" rbuf rcap)
               (ret out))))))
 
+    ;; Finish a slow-lane OP 22 write handoff (err_code == 7 from OP 2/3/4) for write-file, append-file,
+    ;; or bytes-write-file. Keeps pbuf and dbuf pinned across cooperative OP 22 yields (err_code == 8)
+    ;; under slow-lane queue pressure, closing any open fd immediately on forced actor exit.
+    (routine "rt_acr_dio_finish_write_handoff"
+      ((act i64) (job i64) (pbuf i64) (dbuf i64) (dlen i64) (mflags i64)) -> ()
+      (attrs noguard)
+      (let ((sfd i64 (load i64 (i64->ptr job) 56))
+            (soff i64 (load i64 (i64->ptr job) 64))
+            (oflags i64 (load i64 (i64->ptr job) 104)))
+        (while (== 1 1)
+          (if (!= (call "rt_acr_dio_cancelled" job) 0)
+            (progn
+              (if (>= sfd 0) (sys-void close sfd))
+              (store i64 (i64->ptr job) 88 1)
+              (ret)))
+          (store i64 (i64->ptr job) 16 22)
+          (store i64 (i64->ptr job) 24 sfd)
+          (store i64 (i64->ptr job) 32 (+ dbuf soff))
+          (store i64 (i64->ptr job) 40 (- dlen soff))
+          (store i64 (i64->ptr job) 48 mflags)
+          (store i64 (i64->ptr job) 56 -1)
+          (store i64 (i64->ptr job) 64 0)
+          (store i64 (i64->ptr job) 88 0)
+          (store i64 (i64->ptr job) 96 pbuf)
+          (store i64 (i64->ptr job) 104 oflags)
+          (call-void "rt_acr_dio_submit_and_wait" act job)
+          (let ((err i64 (load i64 (i64->ptr job) 88)))
+            (if (!= err 8) (ret))
+            (set! sfd (load i64 (i64->ptr job) 56))
+            (set! soff (+ soff (load i64 (i64->ptr job) 64)))))))
+
     ;; Nonblocking dirty-pool wrapper for (write-file path content).
     (routine "rt_acr_io_write_file" ((path val) (content val)) -> (val)
       (call-void "rt_w1s_chk_cap" 4)
@@ -217996,7 +218294,12 @@ oD U2 ^ !oD0 xA8w
             (store i64 (i64->ptr job) 32 dbuf)
             (store i64 (i64->ptr job) 40 clen)
             (store i64 (i64->ptr job) 48 sb)
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 64 0)
+            (store i64 (i64->ptr job) 88 0)
             (call-void "rt_acr_dio_submit_and_wait" act job)
+            (if (== (load i64 (i64->ptr job) 88) 7)
+              (call-void "rt_acr_dio_finish_write_handoff" act job pbuf dbuf clen 420))
             (call-void "rt_acr_dio_free_buf" dbuf dcap)
             (call-void "rt_acr_dio_free_buf" pbuf pcap)
             (if (!= (load i64 (i64->ptr job) 88) 0)
@@ -218034,7 +218337,12 @@ oD U2 ^ !oD0 xA8w
             (store i64 (i64->ptr job) 32 dbuf)
             (store i64 (i64->ptr job) 40 clen)
             (store i64 (i64->ptr job) 48 sb)
+            (store i64 (i64->ptr job) 56 0)
+            (store i64 (i64->ptr job) 64 0)
+            (store i64 (i64->ptr job) 88 0)
             (call-void "rt_acr_dio_submit_and_wait" act job)
+            (if (== (load i64 (i64->ptr job) 88) 7)
+              (call-void "rt_acr_dio_finish_write_handoff" act job pbuf dbuf clen 420))
             (call-void "rt_acr_dio_free_buf" dbuf dcap)
             (call-void "rt_acr_dio_free_buf" pbuf pcap)
             (if (!= (load i64 (i64->ptr job) 88) 0)
@@ -218080,7 +218388,12 @@ oD U2 ^ !oD0 xA8w
                 (store i64 (i64->ptr job) 32 dbuf)
                 (store i64 (i64->ptr job) 40 dlen)
                 (store i64 (i64->ptr job) 48 (or m (shl sb 16)))
+                (store i64 (i64->ptr job) 56 0)
+                (store i64 (i64->ptr job) 64 0)
+                (store i64 (i64->ptr job) 88 0)
                 (call-void "rt_acr_dio_submit_and_wait" act job)
+                (if (== (load i64 (i64->ptr job) 88) 7)
+                  (call-void "rt_acr_dio_finish_write_handoff" act job pbuf dbuf dlen (or m 65536)))
                 (call-void "rt_acr_dio_free_buf" dbuf dcap)
                 (call-void "rt_acr_dio_free_buf" pbuf pcap)
                 (if (!= (load i64 (i64->ptr job) 88) 0)
@@ -218618,18 +218931,21 @@ oD U2 ^ !oD0 xA8w
     (list "rt_acr_dio_cancelled" (list "i64") (list "i64"))
     (list "rt_acr_dio_unpublish_child" (list "i64") nil)
     (list "rt_acr_dio_reap_child" (list "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_dio_write_nonblock" (list "i64" "i64" "i64") (list "i64" "i64"))
     (list "rt_acr_dio_write_all" (list "i64" "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_dio_cancel_proc" (list "i64" "i64") nil)
     (list "rt_acr_dio_exec_proc_spawn" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_write" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_read_line" (list "i64") nil)
     (list "rt_acr_dio_exec_proc_wait" (list "i64") nil)
+    (list "rt_acr_dio_exec_write_slow" (list "i64") nil)
     (list "rt_acr_dio_exec_job" (list "i64") nil)
     (list "rt_acr_dio_op_is_fast" (list "i64") (list "i64"))
     (list "rt_acr_dio_spawn_worker" (list "i64" "i64") (list "i64"))
     (list "rt_acr_dio_maybe_grow" nil nil)
     (list "rt_acr_dio_fast_maybe_grow" nil nil)
     (list "rt_acr_dio_job_blocking" (list "i64") (list "i64"))
+    (list "rt_acr_dio_cancel_job" (list "i64") nil)
     (list "rt_acr_dio_worker_loop" (list "i64") nil)
     (list "rt_acr_dio_worker_entry" (list "i64") nil)
     (list "rt_acr_dio_fast_worker_entry" (list "i64") nil)
@@ -218638,6 +218954,7 @@ oD U2 ^ !oD0 xA8w
     (list "rt_acr_dio_submit_and_wait" (list "i64" "i64") nil)
     (list "rt_acr_epoll_wait_fd" (list "i64" "i64" "i64") (list "i64"))
     (list "rt_acr_io_read_file" (list "val") (list "val"))
+    (list "rt_acr_dio_finish_write_handoff" (list "i64" "i64" "i64" "i64" "i64" "i64") nil)
     (list "rt_acr_io_write_file" (list "val" "val") (list "val"))
     (list "rt_acr_io_append_file" (list "val" "val") (list "val"))
     (list "rt_acr_io_bytes_write_file" (list "val" "val" "val") (list "val"))
