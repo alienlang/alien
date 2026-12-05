@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Nor can an untyped `(pair sym any)` be relabeled as a union holding `(Router !pure)`: the guard stays closed in the
+;; any-to-union direction too, so a pure caller never runs a callback whose effect it cannot see.
+(struct (Router !e) (routes (list (fn (i64) i64 !e))))
+
+(def take-u ((p (pair sym (or (Router !pure) i64)))) -> i64 (if (pairp p) 1 0))
+
+(def go ((p (pair sym any))) -> i64 (take-u p))
+
+(def main () -> i64 0)

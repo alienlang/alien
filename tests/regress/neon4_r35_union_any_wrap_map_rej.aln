@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; rev-4 R38 HIGH-1 PoC 3: monomorphic struct `WrapIo` holding `(Router !io)` inside `(map sym (or WrapIo i64))`
+;; must stay guarded against gradual `(map sym any)` in `launder`.
+(struct (Router !e) (routes (list (fn (i64) i64 !e))))
+
+(struct WrapIo (r (Router !io)))
+
+(def launder ((m (map sym (or WrapIo i64)))) -> (map sym any) m)
+
+(def main () -> i64 0)

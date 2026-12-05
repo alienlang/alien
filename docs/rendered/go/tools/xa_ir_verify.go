@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 394 fns, 0 structs | 49 effectful]
+// [Alien pure view (go) | 400 fns, 0 structs | 51 effectful]
 // effects: sys-exec=5, spawn=1
 package alien
 
@@ -8357,9 +8357,11 @@ func xavVkFxMaskLoop(vk int64, mask int64, r int64) int64 {
 }
 
 // Drop from a fixnum-guard mask the registers R2-03 keeps raw even when their low bits are clear: rsp, rbp, r12, r13,
-// frame-derived copies (`fpm`, field 10) and allocation-pointer copies (`amask`, field 3) of state `st`.
+// frame-derived copies (`fpm`, field 10), allocation-pointer copies (`amask`, field 3), and untagged heap-object
+// pointers (`aux >> 32`, field 8) of state `st`.
 func xavFxVkMask(mask int64, st []any) int64 {
-	return xavFxVkMaskLoop((mask & ((12336 ^ 65535) & ((nth(3, st) & 65535) ^ 65535))), nth(10, st), 0)
+	deny := (12336 | ((nth(3, st) & 65535) | (alShr(nth(8, st), 32) & 65535)))
+	return xavFxVkMaskLoop((mask & (deny ^ 65535)), nth(10, st), 0)
 }
 
 // Clear the bits of `mask` whose register has a frame-pointer provenance entry in `fpm`.
@@ -13548,6 +13550,60 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-untag-ptr",
+			"xfn_aneg149",
+			2,
+			true,
+			[]any{0, "xfn_aneg149"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 5, -24},
+			[]any{14, 1, 0, -1},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 1, 5, -24},
+			[]any{2, 2, 1, 8},
+			[]any{3, 5, -24, 2},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-fx-guard-untag-imul-launder",
+			"xfn_aneg150",
+			2,
+			true,
+			[]any{0, "xfn_aneg150"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{2, 0, 5, -24},
+			[]any{14, 1, 0, -1},
+			[]any{13, 1, 7},
+			[]any{5, "ne", 9},
+			[]any{4, 11, 1},
+			[]any{37, 1, 11},
+			[]any{3, 5, -24, 1},
+			[]any{9, "rt_b_cons"},
+			[]any{0, 9},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -14007,6 +14063,8 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-fixconst-guard-nontag0", "xfn_aneg146@12: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-fixconst-guard-polarity", "xfn_aneg147@12: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"),
 	}
 }
 
@@ -14058,6 +14116,12 @@ func xavAirFuncallMvPath() string {
 	return "tests/regress/sol1_r5_funcall_mv.aln"
 }
 
+// Regression source shared with the runtime corpus: generic `*` by a constant against fact-trusted fixnums (typed call
+// results, closed-world parameters) kept live across allocating calls must stay R1-clean at -O1, M4b and -O2.
+func xavAirMulfxPath() string {
+	return "tests/regress/sol4_r28_mul_const_trusted_ok.aln"
+}
+
 // Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 func xavAirSelfTestTargets() XaiStrPairList {
 	return []any{
@@ -14071,7 +14135,7 @@ func xavAirSelfTestTargets() XaiStrPairList {
 
 // Construct a kind-matched failure result vector when a self-test worker throws or crashes on a job.
 func xavStCrashRes(kind any, msg string) any {
-	if (alEq(kind, alSym("neg-air")) || alEq(kind, alSym("gcd"))) {
+	if (alEq(kind, alSym("neg-air")) || alEq(kind, alSym("gcd")) || alEq(kind, alSym("sh"))) {
 		return []any{nil, 0, 0, nil, msg}
 	} else if alEq(kind, alSym("enc")) {
 		return []any{nil, msg, nil}
@@ -14116,8 +14180,8 @@ func xavStShapeErrors(rtTbls []any) *string {
 	}
 }
 
-// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'enc`, or `'neg-air`: the fault injections, then
-// the positive MIR fixtures and module-shape checks) using shared runtime tables.
+// Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
+// injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
 // !caps: (!fs !exec !try)
 func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) any {
 	kind := alAt(job, 0)
@@ -14143,6 +14207,10 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 	} else if alEq(kind, alSym("gcd")) {
 		cases := xavGcdUnitCases()
 		ok, ncnt, logs, err := xavRunGcdUnitsRtLoop(cases, comp, 0, verbose, nil)
+		return []any{ok, ncnt, xavListLen(cases), logs, err}
+	} else if alEq(kind, alSym("sh")) {
+		cases := xavShUnitCases()
+		ok, ncnt, logs, err := xavRunShUnitsRtLoop(cases, comp, rtTbls, 0, verbose, nil)
 		return []any{ok, ncnt, xavListLen(cases), logs, err}
 	} else if alEq(kind, alSym("enc")) {
 		ok, msg, skipMsg := xavRunCheckEncoderQuiet(comp, td)
@@ -14411,20 +14479,27 @@ func xavCollectAirO2Loop(targets XaiStrPairList, rmap any, totAf int64, totMf in
 	}
 }
 
-// Final self-test summary: fail when the xa-gcd-run unit check job failed (printing its logs), else join the
-// AIR part HEAD, the gcd unit count and the encoder part REST.
+// Final self-test summary: fail when the xa-gcd-run unit job `rg` or the stub-hoist pass unit job `rs` failed
+// (printing their logs), else join the AIR part HEAD, both unit counts and the encoder part REST.
 // !caps: !io
-func xavStGcdSummary(rg any, head string, rest string) any {
+func xavStGcdSummary(rg any, rs any, head string, rest string) any {
 	if (rg == nil) {
 		return alValues(nil, "xa-gcd-run unit checks: missing worker result")
+	} else if (rs == nil) {
+		return alValues(nil, "stub-hoist unit checks: missing worker result")
 	} else {
 		if pairp(alAt(rg, 3)) {
 			xavPrintLines(alAt(rg, 3))
 		}
+		if pairp(alAt(rs, 3)) {
+			xavPrintLines(alAt(rs, 3))
+		}
 		if (alAt(rg, 0) == nil) {
 			return alValues(nil, alStr(alAt(rg, 4)))
+		} else if (alAt(rs, 0) == nil) {
+			return alValues(nil, alStr(alAt(rs, 4)))
 		} else {
-			return alValues(true, alCat(head, " gcd_units=", alStr(alAt(rg, 1)), "/", alStr(alAt(rg, 2)), " ", rest))
+			return alValues(true, alCat(head, " gcd_units=", alStr(alAt(rg, 1)), "/", alStr(alAt(rg, 2)), " sh_units=", alStr(alAt(rs, 1)), "/", alStr(alAt(rs, 2)), " ", rest))
 		}
 	}
 }
@@ -14470,7 +14545,7 @@ func xavCollectAirRegTailfall(rmap any, af int64, mf int64, mi int64, verbose an
 	}
 }
 
-// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_tailfall) into the running AIR totals.
+// Collect all positive AIR regression sources (reg_n22, reg_r3, reg_mulfx, reg_tailfall) into the running AIR totals.
 // !caps: !io
 func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any, any, any, any, any) {
 	ok1, af1, mf1, mi1, err1 := xavCollectAirReg(rmap, "reg_n22", af, mf, mi, verbose)
@@ -14481,7 +14556,12 @@ func xavCollectAirRegs(rmap any, af int64, mf int64, mi int64, verbose any) (any
 		if (ok2 == nil) {
 			return nil, af2, mf2, mi2, err2
 		} else {
-			return xavCollectAirRegTailfall(rmap, af2, mf2, mi2, verbose)
+			ok3, af3, mf3, mi3, err3 := xavCollectAirReg(rmap, "reg_mulfx", af2, mf2, mi2, verbose)
+			if (ok3 == nil) {
+				return nil, af3, mf3, mi3, err3
+			} else {
+				return xavCollectAirRegTailfall(rmap, af3, mf3, mi3, verbose)
+			}
 		}
 	}
 }
@@ -14564,8 +14644,367 @@ func xavRunGcdUnitsRtLoop(cases any, comp string, cnt int64, verbose any, logsRe
 	}
 }
 
-// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/tailfall regressions), the AIR
-// fault-injection negative tests, the xa-gcd-run unit checks, and the encoder cross-check in parallel LPT order.
+// Counted two-slot frame prologue shared by the stub-hoist pass units: `push-i 2` and two nil-initialized GC slots.
+func xavShPro2() []any {
+	return []any{
+		[]any{0, "xfn_p"},
+		[]any{18, 5},
+		[]any{1, 5, 4},
+		[]any{20, 2},
+		[]any{20, 7},
+		[]any{20, 7},
+		[]any{12, 4, 16},
+	}
+}
+
+// Stub-hoist pass units `(name gc-count mir hoisted-p)` over verifier-clean functions. The six fixnum-guard hazards
+// (a GC-root or raw-area store above `test r, 7`, an `or`/`and`/reload guard split, a copy across an implied
+// `test f, f` guard) must stay unrewritten, and two `sete`-function copies whose implied proof an in-block write
+// kills (a `cmov` of the flag, a reload of the copied register) must still hoist.
+func xavShUnitCases() []any {
+	return []any{
+		[]any{
+			"sh-fx-groot",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 0, 7},
+					[]any{4, 11, 3},
+					[]any{37, 0, 11},
+					[]any{13, 0, 7},
+					[]any{5, "e", ".Ls"},
+					[]any{142, 5, -24, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{7, ".Lt"},
+					[]any{0, ".Ls"},
+					[]any{3, 5, -24, 0},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{9, "rt_b_cons"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			nil,
+		},
+		[]any{
+			"sh-fx-or",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 6, 7},
+					[]any{4, 11, 3},
+					[]any{37, 6, 11},
+					[]any{1, 0, 7},
+					[]any{25, 0, 6},
+					[]any{13, 0, 7},
+					[]any{5, "e", ".Ls"},
+					[]any{4, 8, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{4, 8, 16},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			nil,
+		},
+		[]any{
+			"sh-fx-and",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 6, 7},
+					[]any{4, 11, 3},
+					[]any{37, 6, 11},
+					[]any{1, 0, 6},
+					[]any{31, 0, 7},
+					[]any{28, 0, 0},
+					[]any{5, "ne", ".Ls"},
+					[]any{3, 5, -24, 6},
+					[]any{9, "rt_b_cons"},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{4, 8, 16},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{9, "rt_b_cons"},
+					[]any{7, ".Lend"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			nil,
+		},
+		[]any{
+			"sh-fx-rld",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{3, 5, -24, 7},
+					[]any{2, 1, 5, -24},
+					[]any{13, 1, 7},
+					[]any{5, "e", ".Ls"},
+					[]any{4, 8, 7},
+					[]any{9, "rt_b_cons"},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{4, 8, 16},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{2, 0, 5, -24},
+					[]any{4, 11, 3},
+					[]any{37, 0, 11},
+					[]any{3, 5, -16, 0},
+					[]any{9, "rt_b_cons"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			nil,
+		},
+		[]any{
+			"sh-fx-impl2",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 6, 7},
+					[]any{4, 11, 3},
+					[]any{37, 6, 11},
+					[]any{1, 1, 6},
+					[]any{31, 1, 7},
+					[]any{140, "e", 2},
+					[]any{141, 2},
+					[]any{7, ".L2"},
+					[]any{0, ".L2"},
+					[]any{28, 2, 2},
+					[]any{5, "ne", ".Ls"},
+					[]any{4, 8, 7},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{1, 8, 6},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{3, 5, -24, 8},
+					[]any{9, "rt_b_cons"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			nil,
+		},
+		[]any{
+			"sh-fx-rawslot",
+			4,
+			[]any{
+				[]any{0, "xfn_p"},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 4},
+				[]any{20, 7},
+				[]any{20, 7},
+				[]any{20, 7},
+				[]any{20, 7},
+				[]any{12, 4, 16},
+				[]any{0, ".L1"},
+				[]any{1, 0, 7},
+				[]any{4, 11, 3},
+				[]any{37, 0, 11},
+				[]any{13, 0, 7},
+				[]any{5, "e", ".Ls"},
+				[]any{3, 5, -56, 6},
+				[]any{9, "rt_b_cons"},
+				[]any{7, ".Lend"},
+				[]any{0, ".Ls"},
+				[]any{3, 5, -56, 0},
+				[]any{7, ".Lt"},
+				[]any{0, ".Lt"},
+				[]any{4, 2, 8},
+				[]any{2, 1, 5, -56},
+				[]any{3, 5, -40, 1},
+				[]any{9, "rt_b_cons"},
+				[]any{0, ".Lend"},
+				[]any{1, 4, 5},
+				[]any{19, 5},
+				[]any{21},
+			},
+			nil,
+		},
+		[]any{
+			"sh-sete-cmov",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 6, 7},
+					[]any{4, 11, 3},
+					[]any{37, 6, 11},
+					[]any{1, 1, 6},
+					[]any{31, 1, 7},
+					[]any{140, "e", 2},
+					[]any{141, 2},
+					[]any{7, ".L2"},
+					[]any{0, ".L2"},
+					[]any{76, "ne", 2, 7},
+					[]any{28, 2, 2},
+					[]any{5, "ne", ".Ls"},
+					[]any{4, 8, 7},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{1, 8, 7},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{3, 5, -24, 8},
+					[]any{9, "rt_b_cons"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			true,
+		},
+		[]any{
+			"sh-sete-reload",
+			2,
+			xavAppendFast(
+				xavShPro2(),
+				[]any{
+					[]any{0, ".L1"},
+					[]any{1, 6, 7},
+					[]any{4, 11, 3},
+					[]any{37, 6, 11},
+					[]any{1, 1, 6},
+					[]any{31, 1, 7},
+					[]any{140, "e", 2},
+					[]any{141, 2},
+					[]any{7, ".L2"},
+					[]any{0, ".L2"},
+					[]any{2, 6, 5, -16},
+					[]any{28, 2, 2},
+					[]any{5, "ne", ".Ls"},
+					[]any{4, 8, 7},
+					[]any{7, ".Lend"},
+					[]any{0, ".Ls"},
+					[]any{1, 8, 6},
+					[]any{7, ".Lt"},
+					[]any{0, ".Lt"},
+					[]any{3, 5, -24, 8},
+					[]any{9, "rt_b_cons"},
+					[]any{0, ".Lend"},
+					[]any{1, 4, 5},
+					[]any{19, 5},
+					[]any{21},
+				},
+			),
+			true,
+		},
+	}
+}
+
+// One MIR function wrapped as the xa-air-mir-dump form the verifier checks (frame metadata `gc-count`, 80, guarded).
+func xavShDump(mir []any, ngc int64) []any {
+	return []any{alSym("xa-air-mir-dump"), "sh", nil, nil, []any{[]any{"xfn_p", ngc, 80, true, mir, nil}}}
+}
+
+// Check one stub-hoist pass unit end to end: the fixture verifies, the live compiler's `xa-be-x64-stub-hoist` output
+// still verifies, and the pass rewrote the fixture exactly when expected. Returns nil or an error message.
+// !caps: (!exec !try)
+func xavShUnitErr(c any, comp string, rtTbls []any) *string {
+	name := nth(0, c)
+	ngc := nth(1, c)
+	mir := nth(2, c)
+	ok0, msg0, _a0, _f0, _i0 := xavVerifyAirFormRt(xavShDump(mir, ngc), rtTbls)
+	if (ok0 == nil) {
+		return alCat(name, ": fixture is not verifier-clean (", msg0, ")")
+	} else {
+		okc, out := xavRunCmd(
+	[]any{
+		comp,
+		"--call",
+		"xa-be-x64-stub-hoist",
+		"--args",
+		alCat("(", alStr(mir), " nil nil -1000000000)"),
+	},
+	name,
+)
+		if (okc == nil) {
+			return alCat(name, ": ", out)
+		} else {
+			pr := xaTry(
+				func() any {
+					return parseLisp(out)
+				},
+			)
+			if (!(vecp(pr) && alEq(alAt(pr, 0), alSym("ok")) && pairp(alAt(pr, 1)) && pairp(alHead(alAt(pr, 1))))) {
+				return alCat(name, ": unreadable stub-hoist output ", xavTrunc(out, 120))
+			} else {
+				res := alHead(alAt(pr, 1))
+				hoisted := (!(alEqual(res, mir)))
+				ok1, msg1, _a1, _f1, _i1 := xavVerifyAirFormRt(xavShDump(res, ngc), rtTbls)
+				if (ok1 == nil) {
+					return alCat(name, ": stub-hoist output fails verification: ", msg1)
+				} else if (!(alEq(hoisted, nth(3, c)))) {
+					return alCat(name, ": stub-hoist ", func() any { if alTruthy(hoisted) { return "rewrote" }; return "refused" }(), " the fixture (expected ", func() any { if alTruthy(nth(3, c)) { return "a hoist" }; return "no rewrite" }(), ")")
+				} else {
+					return nil
+				}
+			}
+		}
+	}
+}
+
+// Run every stub-hoist pass unit against the compiler, collecting log lines instead of printing (worker-safe):
+// (values ok-p passed logs err), failing on the first mismatch.
+// !caps: (!exec !try)
+func xavRunShUnitsRtLoop(cases any, comp string, rtTbls []any, cnt int64, verbose any, logsRev any) (any, any, any, any) {
+	if (cases == nil) {
+		return true, cnt, reverse(logsRev), nil
+	} else {
+		e := xavShUnitErr(alHead(cases), comp, rtTbls)
+		if (!(e == nil)) {
+			return nil, cnt, reverse(logsRev), alCat("stub-hoist unit ", e)
+		} else {
+			return xavRunShUnitsRtLoop(
+				alTail(cases),
+				comp,
+				rtTbls,
+				alWrap((cnt + 1)),
+				verbose,
+				func() any { if alTruthy(verbose) { return alCons(alCat("  [OK] ", nth(0, alHead(cases)), " -> output verifies"), logsRev) }; return logsRev }(),
+			)
+		}
+	}
+}
+
+// Self-test driver: run the AIR/MIR positive targets (5x2 + 4x `-O2` + the N-22/R3/mul-fx/tailfall regressions), the
+// AIR fault-injection negative tests, the xa-gcd-run unit checks, the stub-hoist pass units, and the encoder
+// cross-check in parallel LPT order.
 // !caps: (!io !fs !exec !actors !try)
 func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) {
 	rtTbls := xavMakeRtTables()
@@ -14627,10 +15066,14 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 		[]any{alSym("air-o2"), "air:reg_r3:o2", r3Lp, "reg_r3_air_o2"},
 		[]any{alSym("air"), "air:reg_tailfall:air", tfLp, "reg_tailfall_air", nil},
 		[]any{alSym("air"), "air:reg_tailfall:m4b", tfLp, "reg_tailfall_m4b", true},
+		[]any{alSym("air"), "air:reg_mulfx:air", xavAirMulfxPath(), "reg_mulfx_air", nil},
+		[]any{alSym("air"), "air:reg_mulfx:m4b", xavAirMulfxPath(), "reg_mulfx_m4b", true},
+		[]any{alSym("air-o2"), "air:reg_mulfx:o2", xavAirMulfxPath(), "reg_mulfx_air_o2"},
 		[]any{alSym("air"), "air:funcall_mv:air", xavAirFuncallMvPath(), "funcall_mv_air", nil},
 		[]any{alSym("air"), "air:funcall_mv:m4b", xavAirFuncallMvPath(), "funcall_mv_m4b", true},
 		[]any{alSym("air-o2"), "air:funcall_mv:o2", xavAirFuncallMvPath(), "funcall_mv_air_o2"},
 		[]any{alSym("gcd"), "gcd"},
+		[]any{alSym("sh"), "sh"},
 		[]any{alSym("neg-air"), "neg:air"},
 	}
 	rmap := xavStRunPool(allJobs, comp, td, rtTbls, verbose, jobs)
@@ -14664,6 +15107,7 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 						} else {
 							return xavStGcdSummary(
 								alGet(rmap, "gcd"),
+								alGet(rmap, "sh"),
 								alCat("targets=5x2+4xO2 air_fns=", alStr(af), " mir_fns=", alStr(mf), " mir_insts=", alStr(mi), " neg_rejected=", alStr(alAt(rnAir, 1)), "/", alStr(alAt(rnAir, 2))),
 								alAt(renc, 1),
 							)
@@ -14676,9 +15120,10 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 }
 
 // The --self-test usage line, counted from the live suites so it cannot drift: AIR/M4b targets, -O2 AIR targets,
-// the AIR regress jobs (reg_n22 air/m4b/-O2, reg_r3 air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, and gcd units.
+// the AIR regress jobs (reg_n22, reg_r3 and reg_mulfx air/m4b/-O2, reg_tailfall air/m4b), AIR negatives, gcd units
+// and stub-hoist pass units.
 func xavSelfTestUsage() string {
-	return alCat("  --self-test         Run AIR/MIR (", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 + 8 regress + ", alStr(xavListLen(xavAirNegativeTests())), " neg), ", alStr(xavListLen(xavGcdUnitCases())), " gcd units & encoder cross-check")
+	return alCat("  --self-test         Run AIR/MIR (", alStr(xavListLen(xavAirSelfTestTargets())), "x2+", alStr(xavListLen(xavAirO2SelfTestTargets())), "xO2 + 11 regress + ", alStr(xavListLen(xavAirNegativeTests())), " neg), ", alStr(xavListLen(xavGcdUnitCases())), " gcd + ", alStr(xavListLen(xavShUnitCases())), " stub-hoist units & encoder cross-check")
 }
 
 // Print CLI usage and option descriptions for alien-ir-verify.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2465 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2473 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -28399,14 +28399,174 @@ pub fn xa_gtyp_open_uv_p(d: Val) -> Val {
     (pairp(d) && (head(d) == "uv"))
 }
 
+/// Initial `(subst . next-uid)` state for one generic-checker run, seeding `subst` with `st0` under `" ?st0"` so
+/// unifier guards (`xa-gtyp-eff-opaque-p`) can resolve nominal struct/ADT field types without extra threading.
+pub fn xa_gtyp_init_dyn(st0: Val, wlim: Val, w: Val) -> Val {
+    cons(
+        (if st0.is_none() { None } else { xa_avl_put(" ?st0", st0, None) }),
+        (if wlim.is_none() { 1 } else { w })
+    )
+}
+
+/// True when string atom `s` is a known scalar or bare container name carrying no hidden effect parameter or
+/// function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
+pub fn xa_gtyp_eff_opaque_atom_ok_p(s: Val) -> Val {
+    al_or(
+        xa_str_in(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+        || al_or(
+            xa_str_in(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"),
+            || xa_str_in(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__")
+        )
+    )
+}
+
+/// Builtin generic container constructors whose type arguments alone determine effect opacity.
+pub fn xa_gtyp_eff_opaque_builtin_g_p(nm: Val) -> Val {
+    xa_str_in(nm, "vec", "list", "pvec", "map", "pair", "tuple", "pid", "future")
+}
+
+/// True when a nominal type's formal parameter list `tps` declares any effect parameter (leading `!`).
+pub fn xa_gtyp_tparams_has_eff_p(tps: Val) -> Val {
+    if tps.is_none() {
+        None
+    } else if (stringp(head(tps)) && (head(tps).len() > 0) && (al_at(head(tps), 0) == 33)) {
+        true
+    } else {
+        xa_gtyp_tparams_has_eff_p(tail(tps))
+    }
+}
+
+/// Maps every non-effect formal type parameter in `tps` to the effect-free scalar `"i64"` so expanding a generic
+/// nominal type's body checks only concrete types introduced by its declaration (its actual type arguments are
+/// checked directly on the worklist).
+pub fn xa_gtyp_eff_opaque_tmap(tps: Val, acc: Val) -> Val {
+    if tps.is_none() {
+        acc
+    } else {
+        xa_gtyp_eff_opaque_tmap(tail(tps), xa_avl_put(head(tps), "i64", acc))
+    }
+}
+
+/// Resolves nominal struct/ADT `nm` through `st0`'s `" ?typmeta:"` table for `xa-gtyp-eff-opaque-p`, skipping
+/// already-visited names (`seen`) to terminate on recursive declarations, failing closed on missing metadata,
+/// effect-parameterized headers, or unapplied generics, and returning `(opaque . (rem . seen))`.
+pub fn xa_gtyp_eff_opaque_nom_expand(nm: Val, targs: Val, has_args: Val, rem: Val, st0: Val, seen: Val) -> Val {
+    if al_truthy(xa_sb_has_p(nm, seen)) {
+        cons(None, cons(rem, seen))
+    } else {
+        let tm = (if st0.is_none() { None } else { xa_sb_get_val(concat(" ?typmeta:", nm), st0) });
+        if tm.is_none() {
+            cons(true, None)
+        } else if (has_args.is_none() && (nth(0, tm) > 0)) {
+            cons(true, None)
+        } else if al_truthy(xa_gtyp_tparams_has_eff_p(nth(1, tm))) {
+            cons(true, None)
+        } else if (al_truthy(has_args) && (xa_list_len(targs) < nth(0, tm))) {
+            cons(true, None)
+        } else {
+            let tmap = (if al_truthy(has_args) { xa_gtyp_eff_opaque_tmap(nth(1, tm), None) } else { None });
+            let rawts = (if al_truthy(nth(3, tm)) { xa_data_vars_raw_types(nth(2, tm), None) } else { nth(2, tm) });
+            let ftys = xa_gtyp_raw_list(rawts, tmap, st0, None);
+            let seen1 = xa_sb_put(nm, true, seen);
+            cons(None, cons(xa_rev_prepend(ftys, rem), seen1))
+        }
+    }
+}
+
+/// Explicit-stack structural test whether a type term may carry an effect that runtime guards cannot see: a
+/// function type (bare `"fn"` or `("fn" ...)`), an effect argument (`(Router !io)` and `(Router !pure)` share one
+/// runtime layout), a type/unification variable, or a nominal `struct`/`data` type whose declared fields/payloads
+/// transitively reach one (resolved via `st0` with cycle detection `seen`). Walks type-AST constructors explicitly
+/// (never raw cons tails) and fails closed on unknown forms or budget exhaustion, so closed-union checking stays
+/// member-order-independent and blocks monomorphic struct/ADT wrappers holding effect-parameterized values.
+pub fn xa_gtyp_eff_opaque_p(stk: Val, subst: Val, st0: Val, seen: Val, n: Val) -> Val {
+    if stk.is_none() {
+        None
+    } else {
+        let t0 = xa_gtyp_deref(head(stk), subst);
+        let rem = tail(stk);
+        if (n > (4 * xa_gtyp_size_lim())) {
+            true
+        } else if t0.is_none() {
+            xa_gtyp_eff_opaque_p(rem, subst, st0, seen, (n + 1))
+        } else if stringp(t0) {
+            if al_truthy(xa_gtyp_eff_opaque_atom_ok_p(t0)) {
+                xa_gtyp_eff_opaque_p(rem, subst, st0, seen, (n + 1))
+            } else if al_truthy(xa_typ_is_struct_p(t0)) {
+                let er = xa_gtyp_eff_opaque_nom_expand((&t0[7..t0.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), None, None, rem, st0, seen);
+                if al_truthy(head(er)) {
+                    true
+                } else {
+                    xa_gtyp_eff_opaque_p(head(tail(er)), subst, st0, tail(tail(er)), (n + 1))
+                }
+            } else {
+                true
+            }
+        } else if pairp(t0).is_none() {
+            true
+        } else if al_truthy(xa_str_in(head(t0), "eff", "tp", "uv", "fn", "poly")) {
+            true
+        } else if ((head(t0) == "g") || (head(t0) == "m")) {
+            let nm = nth(1, t0);
+            let targs = nth(2, t0);
+            let lits = xa_nth_safe(3, t0);
+            let s1 = xa_rev_prepend(targs, (if pairp(lits) { xa_rev_prepend(lits, rem) } else { rem }));
+            if al_truthy(xa_gtyp_eff_opaque_builtin_g_p(nm)) {
+                xa_gtyp_eff_opaque_p(s1, subst, st0, seen, (n + 1))
+            } else {
+                let er = xa_gtyp_eff_opaque_nom_expand(nm, targs, true, s1, st0, seen);
+                if al_truthy(head(er)) {
+                    true
+                } else {
+                    xa_gtyp_eff_opaque_p(head(tail(er)), subst, st0, tail(tail(er)), (n + 1))
+                }
+            }
+        } else if (head(t0) == "h") {
+            let lits = xa_nth_safe(2, t0);
+            if pairp(lits) {
+                xa_gtyp_eff_opaque_p(xa_rev_prepend(lits, rem), subst, st0, seen, (n + 1))
+            } else {
+                true
+            }
+        } else if ((head(t0) == "or") || (head(t0) == "values")) {
+            xa_gtyp_eff_opaque_p(xa_rev_prepend(nth(1, t0), rem), subst, st0, seen, (n + 1))
+        } else if (head(t0) == "?") {
+            xa_gtyp_eff_opaque_p(cons(nth(1, t0), rem), subst, st0, seen, (n + 1))
+        } else if (head(t0) == "u") {
+            xa_gtyp_eff_opaque_p(cons(nth(1, t0), cons(nth(2, t0), rem)), subst, st0, seen, (n + 1))
+        } else if (head(t0) == "vn") {
+            xa_gtyp_eff_opaque_p(cons(nth(2, t0), rem), subst, st0, seen, (n + 1))
+        } else {
+            true
+        }
+    }
+}
+
+/// Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+/// is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+/// union holds an effect-opaque member (`xa-gtyp-eff-opaque-p`), which keeps the closed-union guard.
+pub fn xa_gtyp_gradual_union_ok_p(da: Val, db: Val, subst: Val) -> Val {
+    let st0 = xa_sb_get_val(" ?st0", subst);
+    if ((da.is_none() || (da == "__err__")) && al_truthy(xa_gtyp_or_p(db))) {
+        (xa_gtyp_eff_opaque_p(vec![db], subst, st0, None, 0)).is_none()
+    } else if ((db.is_none() || (db == "__err__")) && al_truthy(xa_gtyp_or_p(da))) {
+        (xa_gtyp_eff_opaque_p(vec![da], subst, st0, None, 0)).is_none()
+    } else {
+        None
+    }
+}
+
 /// Invariance guard for a container's type argument: a closed union may only meet an identical union
 /// there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
 /// is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
-/// sides identical, so union-keyed containers reach every generic builtin and user generic.
+/// sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+/// meets an effect-free union in either direction (`xa-gtyp-gradual-union-ok-p`).
 pub fn xa_gtyp_inv_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
     let da = xa_gtyp_deref(a, subst);
     let db = xa_gtyp_deref(b, subst);
     if (al_truthy(xa_gtyp_open_uv_p(da)) || al_truthy(xa_gtyp_open_uv_p(db))) {
+        true
+    } else if al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)) {
         true
     } else if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
         xa_gtyp_or_set_eq_p(nth(1, da), nth(1, db))
@@ -28422,11 +28582,14 @@ pub fn xa_gtyp_inv_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
 /// Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
 /// may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
 /// variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-/// narrower expected element stays rejected.
+/// narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+/// (`(list (or i64 str))` into `(list any)`, `xa-gtyp-gradual-union-ok-p`).
 pub fn xa_gtyp_cov_arg_ok_p(a: Val, b: Val, subst: Val) -> Val {
     let da = xa_gtyp_deref(a, subst);
     let db = xa_gtyp_deref(b, subst);
-    if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
+    if al_truthy(xa_gtyp_gradual_union_ok_p(da, db, subst)) {
+        true
+    } else if (al_truthy(xa_gtyp_or_p(da)) && al_truthy(xa_gtyp_or_p(db))) {
         xa_gtyp_or_subset_p(nth(1, da), nth(1, db))
     } else if (al_truthy(xa_gtyp_or_p(da)) && xa_gtyp_open_uv_p(db).is_none()) {
         None
@@ -35043,7 +35206,7 @@ pub fn xa_gtyp_probe_body(fn_: Val, funs: Val, ft2: Val, st0: Val, msets: Val, g
     let ptypes = xa_gtyp_raw_list(rawps, ptmap, st0, None);
     let env0 = xa_gtyp_env_bind_params(nth(2, frec), ptypes, cons(None, None));
     let state = xa_gtyp_make_state(fn_, funs, ft2, st0, msets.get(fn_), grtbl, true, sktmap, wlim);
-    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (if wlim.is_none() { 1 } else { w })));
+    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w));
     cons(
         xa_gtyp_resolve_eval(head(er), head(tail(er)), None),
         (if wlim.is_none() { w } else { tail(tail(er)) })
@@ -36746,7 +36909,7 @@ pub fn xa_gtyp_infer_round(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: V
 pub fn xa_gtyp_infer_one(fn_: Val, params: Val, body: Val, ptypes: Val, sktmap: Val, funs: Val, ft2: Val, st0: Val, mset: Val, grtbl: Val, wlim: Val, w: Val) -> Val {
     let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
     let state = xa_gtyp_make_state(fn_, funs, ft2, st0, mset, grtbl, true, sktmap, wlim);
-    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, cons(None, (if wlim.is_none() { 1 } else { w })));
+    let er = xa_gtyp_eval(xa_typ_last_expr(body), env0, None, state, xa_gtyp_init_dyn(st0, wlim, w));
     let w1 = (if wlim.is_none() { w } else { tail(tail(er)) });
     let inf0 = xa_gtyp_resolve_eval(head(er), head(tail(er)), None);
     let inf = (if (pairp(inf0) &&
@@ -36933,7 +37096,7 @@ pub fn xa_gtyp_chk_defuns(names: Val, funs: Val, ft2: Val, st0: Val, has_gen: Va
             let mset = msets.get(fn_);
             let env0 = xa_gtyp_env_bind_params(params, ptypes, cons(None, None));
             let state = xa_gtyp_make_state(fn_, funs, ft2, st0, mset, grtbl, None, sktmap, wlim);
-            let dyn_ = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, cons(None, (if wlim.is_none() { 1 } else { w })));
+            let dyn_ = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(body, env0, ret, None), state, xa_gtyp_init_dyn(st0, wlim, w));
             xa_gtyp_chk_defuns(tail(names), funs, ft2, st0, has_gen, msets, grtbl, wlim, (if wlim.is_none() { w } else { tail(dyn_) }))
         }
     }
@@ -36990,7 +37153,7 @@ pub fn xa_gtyp_check_mod_lim(names: Val, funs: Val, tops: Val, ft2: Val, st0: Va
         true
     } else {
         let tmset = xa_typ_scan_mset_loop(tops, None);
-        let _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim), cons(None, (if wlim.is_none() { 1 } else { w3 })));
+        let _dyn = xa_gtyp_chk_loop(xa_gtyp_chk_push_seq(tops, cons(None, None), None, None), xa_gtyp_make_state("<top>", funs, ft2, st0_2, tmset, gr3, None, None, wlim), xa_gtyp_init_dyn(st0_2, wlim, w3));
         true
     }
 }
