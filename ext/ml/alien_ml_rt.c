@@ -576,7 +576,10 @@ static bool rt_create_session_dir(RtState *st, char *errbuf, size_t errsz) {
 
 static void rt_plans_free_all(RtState *st);
 
+static void pq_cleanup(void);
+
 static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
+    pq_cleanup();
     rt_shm_cleanup(st);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
@@ -2744,6 +2747,7 @@ static bool rt_parse_header3(char *line, char **t0, char **t1, char **t2, char *
 }
 
 #include "rt_plan.h"
+#include "rt_parquet_ops.h"
 
 /* -------------------------------------------------------------------------
  * V1 ASCII-Line Protocol Dispatcher
@@ -2770,6 +2774,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_err(fd, req_id, 0, "ERR_CAPTURE", RT_CGRAPH_NO_DOWNLOAD);
         return true;
     }
+
+    if ((verb[0] == 'P' || verb[0] == 'A') && pq_dispatch(st, fd, req_id, verb, rest)) return true;
 
     /* Fast dispatch for highest-frequency verbs before generic split_ws. */
     switch (verb[0]) {
