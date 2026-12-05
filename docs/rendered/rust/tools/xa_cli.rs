@@ -1,5 +1,5 @@
-// [Alien pure view (rust) | 605 fns, 0 structs | 241 effectful]
-// effects: sys-exec=66, io=3
+// [Alien pure view (rust) | 608 fns, 0 structs | 243 effectful]
+// effects: sys-exec=65, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1163,17 +1163,70 @@ pub fn xac_realpath_missing(path: Val) -> Val {
     xac_realpath_core(path, true)
 }
 
-/// Directory of the running binary, read directly from /proc/self/exe without forking, never from argv[0]/CWD.
-// !caps: !fs-ro
+/// Directory of the running binary, read from /proc/self/exe without forking (Linux, never argv[0]/CWD); without
+/// /proc (macOS) an absolute argv[0], or a relative one containing '/' (`build/alien`) canonicalized against the CWD.
+// !caps: (!fs-ro !try)
 pub fn xac_real_self_dir(argv0: String) -> String {
     let out = sys_readlink("/proc/self/exe");
     if ((!out.is_none()) && (out.len() > 1) && al_truthy(xac_abs_path_p(out))) {
         xac_dirname(out)
     } else if al_truthy(xac_abs_path_p(argv0)) {
         xac_dirname(argv0)
+    } else if ((argv0.len() > 0) && (string_find(argv0, "/", 0) >= 0)) {
+        let rp = xac_realpath(argv0);
+        if (stringp(rp) && al_truthy(xac_abs_path_p(rp))) {
+            xac_dirname(rp)
+        } else {
+            ""
+        }
     } else {
         ""
     }
+}
+
+/// Zero-fork macOS host probe for the BSD userland and Apple OS symlink rules: no /proc and the SystemVersion.plist
+/// every macOS install ships is a regular file, so every Linux code path stays unchanged.
+// !caps: (!fs-ro !try)
+pub fn xac_host_is_macos_p() -> bool {
+    if xac_try_lstat("/proc/self").is_none() {
+        xac_regular_file_p("/System/Library/CoreServices/SystemVersion.plist")
+    } else {
+        None
+    }
+}
+
+/// Physical directory ("/private/tmp" or "/private/var") behind the two root-owned Apple OS symlinks /tmp and /var
+/// on a macOS host, or nil for every other path, link target or host (which the symlink guards keep refusing).
+// !caps: (!fs-ro !try)
+pub fn xac_apple_os_symlink_target(p: String) -> Val {
+    if (((p == "/tmp") || (p == "/var")) && al_truthy(xac_host_is_macos_p())) {
+        let r = xa_try(
+            (|| {
+                sys_readlink(p)
+            })
+        );
+        let tg = (if al_eq(al_at(r, 0), sym("ok")) { al_at(r, 1) } else { None });
+        let phys = concat("/private", p);
+        if (stringp(tg) &&
+            ((tg == concat("private", p)) || (tg == phys)) &&
+            (!al_truthy(xac_lstat_symlink_p("/private"))) &&
+            (!al_truthy(xac_lstat_symlink_p(phys))) &&
+            al_truthy(xac_dir_p(phys))) {
+            phys
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// POSIX shell prelude for macOS-reachable scripts (GNU coreutils on Linux, BSD userland on macOS): `st FMT ARGS`
+/// runs GNU `stat -c FMT` or the BSD `stat -f` translation (%a %h %Y %Z %s %f %A), `cm_d` applies a directory mode
+/// clearing setgid (GNU 5-digit form), `mv_t` replaces a non-directory (`mv -fT` / `mv -fh`), `cp_mode` copies a
+/// mode (`chmod --reference`), `os_lnk` admits only the Apple /tmp and /var root symlinks, `sha256_` hashes stdin.
+pub fn xac_sh_portable_fns() -> String {
+    "xp_bsd() { [ ! -e /proc/self ] && [ -f /System/Library/CoreServices/SystemVersion.plist ]; }; st() { _sf=$1; shift; if ! xp_bsd; then stat -c \"$_sf\" \"$@\"; return; fi; _so=; _sa=0; while [ -n \"$_sf\" ]; do case $_sf in %a*) _so=\"$_so@%Mp%Lp\"; _sa=1;; %h*) _so=\"$_so%l\";; %Y*) _so=\"$_so%m\";; %Z*) _so=\"$_so%c\";; %s*) _so=\"$_so%z\";; %f*) _so=\"$_so%Xp\";; %A*) _so=\"$_so%Sp\";; %?*) _so=\"$_so${_sf%\"${_sf#??}\"}\";; *) _so=\"$_so${_sf%\"${_sf#?}\"}\"; _sf=${_sf#?}; continue;; esac; _sf=${_sf#??}; done; if [ \"$_sa\" = 0 ]; then stat -f \"$_so\" \"$@\"; return; fi; _sr=$(stat -f \"$_so\" \"$@\") || return 1; printf '%s\\n' \"$_sr\" | sed 's/@0*\\([0-7]\\)/\\1/g'; }; cm_d() { chmod \"0$1\" -- \"$2\" 2>/dev/null || chmod \"$1\" -- \"$2\"; }; mv_t() { if xp_bsd; then if [ -d \"$2\" ] && [ ! -L \"$2\" ]; then return 1; fi; mv -fh -- \"$1\" \"$2\"; else mv -fT -- \"$1\" \"$2\"; fi; }; cp_mode() { if xp_bsd; then _cm=$(stat -f %Mp%Lp -- \"$1\") && chmod \"$_cm\" -- \"$2\"; else chmod --reference=\"$1\" -- \"$2\"; fi; }; os_lnk() { case $1 in /tmp|/var) ;; *) return 1;; esac; xp_bsd || return 1; _ot=$(readlink -- \"$1\" 2>/dev/null) || return 1; case $_ot in \"private$1\"|\"/private$1\") ;; *) return 1;; esac; [ ! -L /private ] && [ -d \"/private$1\" ] && [ ! -L \"/private$1\" ]; }; sha256_() { if xp_bsd; then shasum -a 256; else sha256sum; fi; }; "
 }
 
 /// Join a candidate binary name onto dir only when dir is an absolute path.
@@ -2712,7 +2765,7 @@ pub fn xac_do_assemble(dir: String, opts: XacOpts, emit_ok: bool, t0: i64) -> i6
     xac_let_ok_with(e(xac_err_opts(opts, "assemble", e, 1, t0)), (parts(xac_read_modules_loop(dir, xac_compiler_modules(), true, None)))(), {
         let prog = bytes_concat(parts);
         let out_path = xac_path_join(dir, "xa_compiler_all.aln");
-        let script = concat("set -eu; PATH=/usr/bin:/bin; t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); ", "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; ", "mv -fT -- \"$t\" \"$2\"");
+        let script = concat("set -eu; PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); ", "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod 644 -- \"$t\"; ", "mv_t \"$t\" \"$2\"");
         let run = sys_exec(vec!["/bin/sh", "-c", script, "_", dir, out_path], prog);
         if (!(head(run) == 0)) {
             xac_err_opts(opts, "assemble", "failed to publish assembled compiler source", 1, t0)
@@ -2764,12 +2817,12 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
             concat("Security error: refusing symlinked daemon runtime directory: ", xac_path_symlink_hit(xdg))
         )
     } else {
-        let sh_pfx = concat("chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ");
+        let sh_pfx = concat(xac_sh_portable_fns(), "chk_pfx() { p=\"$1\"; ", "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; ", "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; ", "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; ", "chk_pfx \"$d\" || exit 1; ");
         let sh_def = "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"";
         let sh_chk = if al_truthy(create_p) {
-            concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(stat -c '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; chmod 00700 -- \"$d\" || exit 1; [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
+            concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; cm_d 0700 \"$d\" || exit 1; [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
         } else {
-            concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(stat -c '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")
+            concat(sh_pfx, "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")
         };
         let ex = if d.is_none() {
             sys_exec(vec!["/bin/sh", "-c", concat(sh_def, "; ", sh_chk)], "")
@@ -2803,7 +2856,7 @@ pub fn xac_resolve_daemon_dir(opts: XacOpts, create_p: bool) -> XacResult<String
 /// Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
 // !caps: !exec
 pub fn xac_check_daemon_sock(ddir: String, sock: String) -> String {
-    let sh_cmd = "PATH=/usr/bin:/bin; if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(stat -c '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1";
+    let sh_cmd = concat("PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(st '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me\n$me\" ] || exit 2; exit 0; fi; exit 1");
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", ddir, sock], "");
     let rc = nth(0, ex);
     if (rc == 0) {
@@ -2929,7 +2982,7 @@ fn xac_daemon_client_endpoint(opts: XacOpts, compiler: Val) -> XacResult<Val> {
 /// Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
 // !caps: !exec
 pub fn xac_read_trusted_pid(pidfile: String) -> String {
-    let sh_cmd = "PATH=/usr/bin:/bin; [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(stat -c '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"";
+    let sh_cmd = concat("PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\"");
     let ex = sys_exec(vec!["/bin/sh", "-c", sh_cmd, "_", pidfile], "");
     let rc = nth(0, ex);
     let raw = xac_trim(nth(1, ex));
@@ -3179,7 +3232,7 @@ pub fn xac_acquire_start_lock(lockdir: String, tries: i64) -> bool {
     if (rc == 0) {
         true
     } else if (tries <= 0) {
-        let sh_stale = "PATH=/usr/bin:/bin; if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(stat -c '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null";
+        let sh_stale = concat("PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(st '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null");
         let ex2 = sys_exec(vec!["/bin/sh", "-c", sh_stale, "_", lockdir], "");
         (nth(0, ex2) == 0)
     } else {
@@ -3217,7 +3270,16 @@ pub fn xac_launch_daemon(ddir: String, sock: String, pidfile: String, compiler: 
 /// The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
 // !caps: !exec
 pub fn xac_daemon_socket_id(sock: String) -> Val {
-    let r = sys_exec(vec!["/usr/bin/stat", "-c", "%d:%i:%u:%f", "--", sock], "");
+    let r = sys_exec(
+        vec![
+            "/bin/sh",
+            "-c",
+            concat("PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "st '%d:%i:%u:%f' -- \"$1\""),
+            "_",
+            sock
+        ],
+        ""
+    );
     if (head(r) == 0) {
         head(tail(r))
     } else {
@@ -3229,7 +3291,7 @@ pub fn xac_daemon_socket_id(sock: String) -> Val {
 /// bound socket in the kernel table (including a daemon that has bound but not called listen).
 // !caps: !exec
 pub fn xac_reap_stale_daemon_sock(sock: String, socket_id: String) -> bool {
-    let cmd = concat("set -eu; PATH=/usr/bin:/bin; ", "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; ", "[ \"$(stat -c '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; ", "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; ", "while IFS= read -r p; do case \"$p\" in ", "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; ", "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n", "[ \"$(stat -c '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"");
+    let cmd = concat("set -eu; PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; ", "[ \"$(st '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; ", "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; ", "while IFS= read -r p; do case \"$p\" in ", "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; ", "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n", "[ \"$(st '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\"");
     let ex = sys_exec(vec!["/bin/sh", "-c", cmd, "_", sock, xac_trim(socket_id)], "");
     (head(ex) == 0)
 }
@@ -3403,7 +3465,7 @@ pub fn xac_ensure_gitattributes(attr_line: String) -> Vec<Val> {
         vec![
             "/bin/sh",
             "-c",
-            "PATH=/usr/bin:/bin; if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then chmod --reference=.gitattributes -- \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv -fT -- \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }",
+            concat("PATH=/usr/bin:/bin; ", xac_sh_portable_fns(), "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod 644 -- \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }"),
             "_",
             attr_line
         ],
@@ -5680,8 +5742,13 @@ pub fn xac_ensure_bundle_cached(xao_dir: Val, bundle_src: String) -> XacResult<S
         if (!shit.is_none()) {
             cons(None, concat("Security error: refusing symlinked --xao-cache path: ", shit))
         } else {
-            let script = concat("set -eu; PATH=/usr/bin:/bin; umask 077; ", "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "[ ! -L \"$cur\" ] || return 1; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$(realpath -m -- \"$1\"); chk_pfx \"$directory\"; me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(/usr/bin/stat -c %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(/usr/bin/stat -c %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(/usr/bin/stat -c %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(stat -c %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256sum < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(stat -c %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv -fT -- \"$t\" \"$f\"; fi; printf %s \"$f\"");
-            let ex = sys_exec(vec!["/bin/sh", "-c", script, "_", xao_dir], bundle_src);
+            let script = concat("set -eu; PATH=/usr/bin:/bin; umask 077; ", xac_sh_portable_fns(), "chk_pfx() { p=\"$1\"; while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; ", "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; ", "cur=\"/\"; p=\"${p#/}\"; while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; ", "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; ", "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; ", "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; ", "chk_pfx \"$1\"; [ ! -L \"$1\" ]; directory=$2; case $directory in /*) ;; *) exit 1;; esac; chk_pfx \"$directory\"; me=$(id -u); ", "pgdecide() { dg=$1; dgn=$2; dn=$3; dme=$4; dgr=$5; dpw=$6; gc() { case $1 in 0) return 0;; [1-9]*) case $1 in *[!0-9]*) return 1;; esac; [ ${#1} -le 10 ] && [ \"$1\" -le 4294967295 ];; *) return 1;; esac; }; gc \"$dg\" || return 1; [ -n \"$dgr\" ] && [ -n \"$dpw\" ] || return 1; nl=$(printf '\\n_'); nl=${nl%_}; cnt=0; own=0; bad=0; set -f; IFS=$nl; for l in $dgr; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*) ;; *) continue;; esac; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then cnt=$((cnt+1)); [ \"${l%%:*}\" = \"$dgn\" ] || bad=1; mem=${r#*:}; case $mem in ''|\"$dn\") ;; *) bad=1;; esac; fi; done; for l in $dpw; do case $l in ''|'#'*) continue;; esac; r=${l#*:}; r=${r#*:}; case $r in *:*:*) ;; *) continue;; esac; pu=${r%%:*}; r=${r#*:}; gv=${r%%:*}; gc \"$gv\" || { bad=1; continue; }; if [ \"$gv\" -eq \"$dg\" ]; then if [ \"$pu\" = \"$dme\" ]; then own=1; else bad=1; fi; fi; done; unset IFS; set +f; [ \"$cnt\" -eq 1 ] && [ \"$own\" -eq 1 ] && [ \"$bad\" -eq 0 ]; }; ", "pgsafe() { g=$(/usr/bin/id -g) && gn=$(/usr/bin/id -gn) && n=$(/usr/bin/id -un) || return 1; [ -n \"$g\" ] && [ -n \"$gn\" ] && [ -n \"$n\" ] || return 1; [ \"$(st %g -- \"$1\")\" = \"$g\" ] || return 1; [ $((0$2 & 002)) -eq 0 ] || return 1; [ -x /usr/bin/getent ] && [ -r /etc/group ] && [ -r /etc/passwd ] || return 1; gg=$(/usr/bin/getent group) || return 1; pp=$(/usr/bin/getent passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$gg\" \"$pp\" || return 1; eg=$(/usr/bin/cat /etc/group) || return 1; ep=$(/usr/bin/cat /etc/passwd) || return 1; pgdecide \"$g\" \"$gn\" \"$n\" \"$me\" \"$eg\" \"$ep\"; }; ", "parent=$directory; while :; do ", "if [ -e \"$parent\" ]; then ", "owner=$(st %u -- \"$parent\"); [ \"$owner\" = \"$me\" ] || [ \"$owner\" = 0 ]; ", "mode=$(st %a -- \"$parent\"); ", "[ $((0$mode & 022)) -eq 0 ] || [ $((0$mode & 01000)) -ne 0 ] || pgsafe \"$parent\" \"$mode\"; fi; ", "[ \"$parent\" != / ] || break; parent=${parent%/*}; parent=${parent:-/}; done; ", "mkdir -p -- \"$directory\"; chk_pfx \"$directory\"; [ ! -L \"$directory\" ]; _ua=$(st %u:%a -- \"$directory\"); { [ \"$_ua\" = \"$me:700\" ] || [ \"$_ua\" = \"$me:2700\" ]; }; ", "t=$(mktemp -- \"$directory/.bundle.XXXXXXXX\"); trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; ", "digest=$(sha256_ < \"$t\"); f=$directory/_bundle_${digest%% *}.aln; ", "if [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(st %u:%a:%h -- \"$f\")\" = \"$me:600:1\" ] && cmp -s -- \"$t\" \"$f\"; then :; ", "else mv_t \"$t\" \"$f\"; fi; printf %s \"$f\"");
+            let phys = xac_realpath_missing(xao_dir);
+            let ex = if stringp(phys) {
+                sys_exec(vec!["/bin/sh", "-c", script, "_", xao_dir, phys], bundle_src)
+            } else {
+                vec![1, "", ""]
+            };
             if (head(ex) == 0) {
                 cons(true, head(tail(ex)))
             } else {
@@ -7096,21 +7163,36 @@ fn xac_macro_digest(src: String) -> String {
 }
 
 /// Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+/// GNU dd byte-offset flags on Linux; macOS (BSD dd has no iflag=skip_bytes) reads the span with tail -c | head -c.
 // local
-// !caps: !exec
+// !caps: (!fs-ro !exec !try)
 fn xac_macro_compiler_span(path: String, offset: i64) -> Val {
-    let r = sys_exec(
-        vec![
-            "dd",
-            concat("if=", path),
-            "bs=4096",
-            "iflag=skip_bytes,fullblock",
-            concat("skip=", offset.to_string()),
-            "count=1",
-            "status=none"
-        ],
-        ""
-    );
+    let r = if al_truthy(xac_host_is_macos_p()) {
+        sys_exec(
+            vec![
+                "/bin/sh",
+                "-c",
+                "PATH=/usr/bin:/bin; tail -c \"+$2\" -- \"$1\" | head -c 4096",
+                "_",
+                path,
+                (al_wrap((offset + 1))).to_string()
+            ],
+            ""
+        )
+    } else {
+        sys_exec(
+            vec![
+                "dd",
+                concat("if=", path),
+                "bs=4096",
+                "iflag=skip_bytes,fullblock",
+                concat("skip=", offset.to_string()),
+                "count=1",
+                "status=none"
+            ],
+            ""
+        )
+    };
     if ((head(r) == 0) && ((nth(1, r)).len() == 4096)) {
         nth(1, r)
     } else {
@@ -8194,7 +8276,12 @@ pub fn xac_walk_abs_symlink_stack(segs: XacStrList, stk: XacStrList) -> Val {
         } else {
             let next_p = (if stk.is_none() { concat("/", seg) } else { concat(head(stk), "/", seg) });
             if al_truthy(xac_lstat_symlink_p(next_p)) {
-                next_p
+                let os = (if stk.is_none() { xac_apple_os_symlink_target(next_p) } else { None });
+                if os.is_none() {
+                    next_p
+                } else {
+                    xac_walk_abs_symlink_stack(rem, vec![os, "/private"])
+                }
             } else {
                 xac_walk_abs_symlink_stack(rem, cons(next_p, stk))
             }
@@ -11008,10 +11095,9 @@ pub fn xac_verify_opt_cert(lean_exe: String, opt_dir: String, self_dir: String, 
 /// Fingerprint the verified source with SHA-256 and print the --verify success report in JSON or text format.
 // !caps: (!io !fs !exec)
 pub fn xac_emit_verify_ok(opts: XacOpts, path: String, source: String, contracts: i64, theorems: i64, opt_thms: i64, lean_lines: i64, t0: i64) -> i64 {
-    let hash_run = sys_exec(vec!["/usr/bin/sha256sum"], read_file(source));
-    let hash_line = head(tail(hash_run));
+    let hash_line = xac_macro_digest(read_file(source));
     let ms = xac_format_ms((sys_time_ns() - t0));
-    if ((!(head(hash_run) == 0)) || (hash_line.len() < 64)) {
+    if (hash_line.len() < 64) {
         xac_err_opts(opts, "verify", "could not fingerprint checked source", 1, t0)
     } else {
         let digest = (&hash_line[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
@@ -11244,10 +11330,9 @@ pub fn xac_run_opt_for_verify_native(opts: XacOpts, self_dir: String, verify_bin
 /// Fingerprint the verified source with SHA-256 and print the --verify-native success report in JSON or text format.
 // !caps: (!io !fs !exec)
 pub fn xac_emit_verify_native_ok(opts: XacOpts, path: String, source: String, contracts: i64, specs: i64, laws: i64, vcs: i64, certs: i64, opt_rw: i64, opt_certs: i64, t0: i64) -> i64 {
-    let hash_run = sys_exec(vec!["/usr/bin/sha256sum"], read_file(source));
-    let hash_line = head(tail(hash_run));
+    let hash_line = xac_macro_digest(read_file(source));
     let ms = xac_format_ms((sys_time_ns() - t0));
-    if ((!(head(hash_run) == 0)) || (hash_line.len() < 64)) {
+    if (hash_line.len() < 64) {
         xac_err_opts(opts, "verify-native", "could not fingerprint checked source", 1, t0)
     } else {
         let digest = (&hash_line[0..64] /* approximate: byte-string sub, panics off a UTF-8 boundary */);

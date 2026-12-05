@@ -56,6 +56,35 @@
            (hit (if (null w) (p2b-probe-dirs (car names) (p2b-llvm-dirs)) w)))
       (if (fx> (len hit) 0) hit (p2b-tool (cdr names))))))
 
+;; On a macOS host without Homebrew llvm: the Xcode toolchain's LLVM build of a tool (`xcrun --find` each name, e.g.
+;; llvm-nm then the Apple `nm`), accepted only when `--version` reports LLVM; "" when none qualifies or off macOS.
+(def p2b-xcrun-tool ((names (list str)) (macos bool)) -> str !exec
+  (if (or (not macos) (null names))
+    ""
+    (let* ((r (sys-exec (list "/usr/bin/xcrun" "--find" (car names)) ""))
+           (out (if (fx= (nth 0 r) 0) (nth 1 r) ""))
+           (nl (string-find out "\n" 0))
+           (p (if (fx< nl 0) out (sub out 0 nl)))
+           (v (if (fx> (len p) 0) (sys-exec (list p "--version") "") (list 1 "" "")))
+           (ok (and (fx= (nth 0 v) 0) (fx>= (string-find (nth 1 v) "LLVM" 0) 0))))
+      (if ok p (p2b-xcrun-tool (cdr names) macos)))))
+
+;; A Homebrew / distro LLVM tool among names, else (macOS) the Xcode LLVM tool among apple-names, else "".
+(def p2b-llvm-tool ((names (list str)) (apple-names (list str)) (macos bool)) -> str (!fs-ro !exec)
+  (let ((hit (p2b-tool names)))
+    (if (fx> (len hit) 0) hit (p2b-xcrun-tool apple-names macos))))
+
+;; Number of relocation records `llvm-objdump -r` lists for the Mach-O __data section (the llvm-readobj fallback).
+(def p2b-od-data-relocs ((od-out str)) -> i64
+  (let* ((k (string-find od-out "RELOCATION RECORDS FOR [__data]:\n" 0))
+         (b (if (fx< k 0) -1 (string-find od-out "\n" (fx+ k 33))))
+         (e (if (fx< b 0) -1 (string-find od-out "\n\n" b)))
+         (body (if (fx< b 0) "" (sub od-out (fx+ b 1) (if (fx< e 0) (len od-out) e)))))
+    (cond
+      ((fx= (len body) 0) 0)
+      ((equal (sub body (fx- (len body) 1) (len body)) "\n") (p2b-count body "\n" 0 0))
+      (t (fx+ (p2b-count body "\n" 0 0) 1)))))
+
 ;; True when SKIP must fail the suite: --no-skip on the command line, ALIEN_NO_SKIP set (not "0"), or CI=1.
 (def p2b-no-skip-p () -> bool (!io !exec)
   (let ((env (sh/getenv "ALIEN_NO_SKIP"))
@@ -641,15 +670,16 @@
 (def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
          (comp "build/alien-compiler")
-         (nm (p2b-tool (list "llvm-nm" "llvm-nm-19" "llvm-nm-18" "llvm-nm-17")))
-         (od (p2b-tool (list "llvm-objdump" "llvm-objdump-19" "llvm-objdump-18" "llvm-objdump-17")))
+         (macos (p2b-macos-host-p))
+         (nm (p2b-llvm-tool (list "llvm-nm" "llvm-nm-19" "llvm-nm-18" "llvm-nm-17") (list "llvm-nm" "nm") macos))
+         (od (p2b-llvm-tool (list "llvm-objdump" "llvm-objdump-19" "llvm-objdump-18" "llvm-objdump-17")
+               (list "llvm-objdump" "objdump") macos))
          (clang (p2b-tool (list "clang" "clang-19" "clang-18" "clang-17")))
          (qemu (p2b-tool (list "qemu-aarch64")))
          (has-nm (p2b-file-p nm))
          (has-od (p2b-file-p od))
          (has-clang (p2b-file-p clang))
          (has-qemu (p2b-file-p qemu))
-         (macos (p2b-macos-host-p))
          (dar-aln (cat tmp "/darwin_pal.aln"))
          (dar-obj (cat tmp "/darwin_pal.o"))
          (acr-aln (cat tmp "/acr.aln"))
@@ -851,14 +881,19 @@
                (and b-jite (p2b-jit-tables-p (read-file jit-elf)))))
          (j3 (if (or (not has-nm) (not has-od))
                (p2b-skip j2 "darwin JIT host .o symbol/svc/relocation audit" "llvm-nm/llvm-objdump")
-               (let* ((ro-tool (p2b-tool (list "llvm-readobj" "llvm-readobj-19" "llvm-readobj-18" "llvm-readobj-17")))
+               (let* ((ro-tool (p2b-llvm-tool (list "llvm-readobj" "llvm-readobj-19" "llvm-readobj-18" "llvm-readobj-17")
+                                 (list "llvm-readobj") macos))
                       (ro (if (p2b-file-p ro-tool) (nth 1 (p2b-run (list ro-tool "--sections" jit-obj))) ""))
+                      (od-relocs (p2b-od-data-relocs (nth 1 (p2b-run (list od "-r" jit-obj)))))
                       (g-elf (nth 1 (p2b-run (list nm jit-elf))))
                       (d-jit (nth 1 (p2b-run (list od "-d" "--no-show-raw-insn" jit-obj)))))
                  (p2b-check j2 (cat "darwin JIT host .o: 0 undefined _rt_*/_xa_*, 0 svc, >= 2000 __data relocs "
-                                    "(rt_jit_symtab), ELF defines rt_jit_symtab + xa_exports_table")
+                                    "(rt_jit_symtab; objdump -r == llvm-readobj), ELF defines rt_jit_symtab + xa_exports_table")
                    (and b-jit b-jite (null (p2b-undef-bad nm (list jit-obj jit-elf) nil)) (not (p2b-svc-p d-jit))
-                        (p2b-data-relocs-ge-p ro 2000)
+                        (fx>= od-relocs 2000)
+                        ;; With llvm-readobj present its __data RelocationCount must equal the objdump -r count.
+                        (or (not (p2b-file-p ro-tool))
+                            (and (p2b-data-relocs-ge-p ro od-relocs) (not (p2b-data-relocs-ge-p ro (fx+ od-relocs 1)))))
                         (p2b-all-p g-elf (list " d rt_jit_symtab\n" " d xa_exports_table\n")))))))
          ;; R13 F1: the Mach-O emitter's .data relocation encoding must stay Stage-0 clean (proper lists only).
          (cc (p2b-tool (list "cc" "gcc" "clang")))
