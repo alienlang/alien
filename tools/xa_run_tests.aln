@@ -889,7 +889,7 @@
                              out1b))))
           (vec (if fail2 1 0) (bytes-concat (reverse out2)) ""))))))
 
-;; Scan one line of bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
+;; Scan one line of tools/bootstrap/stage0_vm.c for every `reg_builtin(vm, "<nonempty>"` registration.
 (def xrt-scan-vm-builtins-line (ln pos n have)
   (let ((hit (string-find ln "reg_builtin(vm," pos)))
     (if (fx< hit 0)
@@ -905,7 +905,7 @@
               (t (xrt-scan-vm-builtins-line ln (fx+ q2 1) n have))))
           (xrt-scan-vm-builtins-line ln (fx+ hit 15) n have))))))
 
-;; Scan bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set.
+;; Scan tools/bootstrap/stage0_vm.c line-by-line for every `reg_builtin(vm, "<name>"` registration and return a HAMT set.
 (def xrt-scan-vm-builtins-lines (lines have)
   (if (null lines)
     have
@@ -972,9 +972,9 @@
         (xrt-filter-have (cdr names) have want-present (cons nm acc))
         (xrt-filter-have (cdr names) have want-present acc)))))
 
-;; Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs bootstrap/stage0_vm.c builtins.
+;; Pure Alien port of stage0_map_check: verify xat-stage0-vm-names vs tools/bootstrap/stage0_vm.c builtins.
 (def xrt-stage0-map-check ((repo-root str)) -> xrt-cmd-res !fs-ro
-  (let ((vm-path (sh/path-join repo-root "bootstrap/stage0_vm.c"))
+  (let ((vm-path (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
         (st-path (sh/path-join repo-root "tools/xa_self_test.aln")))
     (cond
       ((not (sh/file-p vm-path)) (vec 1 "" (cat "missing " vm-path "\n")))
@@ -1006,7 +1006,7 @@
     ((s/contains bin "/") (if (and (sh/file-p bin) (sh/exec-p bin)) bin nil))
     (t (xrt-which-in-path bin search-path))))
 
-;; Compile bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
+;; Compile tools/bootstrap/stage0_vm.c with CC into a private temp dir and run --self-test ([SKIP] if CC absent).
 (def xrt-stage0-vm-selftest ((repo-root str) cc-cmd (aug-path str)) -> xrt-cmd-res (!fs !exec)
   (let* ((parts0 (s/split-ws (if (stringp cc-cmd) cc-cmd "")))
          (parts (if (null parts0) (list "cc") parts0))
@@ -1018,7 +1018,7 @@
         (if (null s0d)
           (vec 1 "" "stage0_vm_selftest: failed to create temp dir\n")
           (let* ((out-bin (sh/path-join s0d "stage0_vm"))
-                 (src-c (sh/path-join repo-root "bootstrap/stage0_vm.c"))
+                 (src-c (sh/path-join repo-root "tools/bootstrap/stage0_vm.c"))
                  (envp (list (cons "PATH" aug-path)))
                  (compile-argv (append (cons resolved (cdr parts))
                                        (list "-O2" "-std=c11" "-Wall" "-Wextra"
@@ -1675,7 +1675,8 @@
                          "bench/verify/opt_law_obligations.aln"
                          "bench/verify/audit_verif.aln"
                          "bench/verify/run_verify.aln"))
-         (script-fs (list "scripts/render-src.aln" "scripts/update-bench-docs.aln" "scripts/sync-doc-links.aln"))
+         (script-fs (list "tools/scripts/render-src.aln" "tools/scripts/update-bench-docs.aln" "tools/scripts/sync-doc-links.aln"
+                          "tools/scripts/alien-flamegraph.aln"))
          (test-fs (list "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -1806,7 +1807,7 @@
       (xrt-cmd-job "alien-fmt --check" ""
         (cons "build/alien-fmt" (cons "--check" fmt-files)) env-s wd nil)
       (xrt-cmd-job "sync-doc-links --check" ""
-        (xrt-aln-script repo "scripts/sync-doc-links.aln" (list "--check")) env-s wd nil))))
+        (xrt-aln-script repo "tools/scripts/sync-doc-links.aln" (list "--check")) env-s wd nil))))
 
 ;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
 (def xrt-wave2-jobs (cfg test-config test-jobs lean-jobs fuzz-jobs lean-log) !fs-ro
