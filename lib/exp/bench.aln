@@ -15,12 +15,13 @@
   ;; List of floating-point timing samples in milliseconds.
   (type F64List (list f64))
 
-  ;; List of exact-integer samples (fixnums or BigInts) for integer statistics helpers.
-  (type IntList (list i64))
+  ;; List of exact-integer samples; `int` admits fixnums and BigInts alike, and `i64 <: int` widens a
+  ;; `(list i64)` argument without a copy.
+  (type IntList (list int))
 
-  ;; Mixed list of exact-integer and floating-point samples; stays gradual because mixed literals like `(list 1 2.5)`
-  ;; infer as heterogeneous lists that only unify with `(list any)`.
-  (type NumList (list any))
+  ;; Mixed list of exact-integer and floating-point samples; `num` admits both, and `(list i64)` or
+  ;; `(list f64)` widens into it without a copy.
+  (type NumList (list num))
 
   ;; Timing result tuple carrying ok flag, median ms, min ms, last stdout, and error message.
   (type TimeRepsResult (tuple bool f64 f64 str str))
@@ -368,7 +369,7 @@
           (/ (+ (nth (- mid 1) s) (nth mid s)) 2)))))
 
   ;; Tail-recursive accumulator computing the minimum integer in xs.
-  (def- min-i64-loop ((xs IntList) cur)
+  (def- min-i64-loop ((xs IntList) (cur int)) -> int
     (if (null xs)
       cur
       (let ((x (car xs)))
@@ -379,7 +380,7 @@
     (if (null xs) nil (min-i64-loop (cdr xs) (car xs))))
 
   ;; Tail-recursive accumulator computing the maximum integer in xs.
-  (def- max-i64-loop ((xs IntList) cur)
+  (def- max-i64-loop ((xs IntList) (cur int)) -> int
     (if (null xs)
       cur
       (let ((x (car xs)))
