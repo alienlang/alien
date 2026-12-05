@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 17 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 18 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2324,6 +2324,50 @@ def xa_air_rt_pal_sync_net_routines():
                         [sym("ret")]
                     ]
                 ],
+                [
+                    sym("android"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("pkt")]],
+                            [sym("op"), sym("ptr"), [sym("i64->ptr"), sym("out_buf")]],
+                            [sym("entry_fn"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 0]],
+                            [sym("arg"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 8]],
+                            [sym("tc"), sym("i64"), [sym("load"), sym("i64"), sym("pp"), 16]]
+                        ],
+                        [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
+                        [sym("store"), sym("i64"), sym("op"), 0, sym("entry_fn")],
+                        [sym("store"), sym("i64"), sym("op"), 8, sym("arg")],
+                        [sym("store"), sym("i64"), sym("op"), 16, sym("tc")],
+                        [sym("store"), sym("i64"), sym("op"), 24, 0],
+                        [
+                            sym("let"),
+                            [[sym("slim"), sym("i64"), [sym("call"), "rt_pal_stack_limit_raw"]]],
+                            [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 504]], 0, sym("slim")]
+                        ],
+                        [
+                            sym("if"),
+                            [
+                                sym("=="),
+                                [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_init_state"]], 0],
+                                1
+                            ],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("key"),
+                                        sym("i64"),
+                                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0]
+                                    ]
+                                ],
+                                [sym("call-ext-raw-void"), "pthread_setspecific", 0, sym("key"), sym("tc")],
+                                [sym("store"), sym("i64"), sym("op"), 24, 1]
+                            ]
+                        ],
+                        [sym("ret")]
+                    ]
+                ],
                 [sym("portable"), [sym("ret")]]
             ]
         ],
@@ -2355,6 +2399,25 @@ def xa_air_rt_pal_sync_net_routines():
                     ],
                     [sym("ret")]
                 ],
+                [
+                    sym("android"),
+                    [
+                        sym("if"),
+                        [sym("!="), sym("tls_bound"), 0],
+                        [
+                            sym("let"),
+                            [
+                                [
+                                    sym("key"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_lib_tc_key"]], 0]
+                                ]
+                            ],
+                            [sym("call-ext-raw-void"), "pthread_setspecific", 0, sym("key"), 0]
+                        ]
+                    ],
+                    [sym("ret")]
+                ],
                 [sym("portable"), [sym("ret")]]
             ]
         ],
@@ -2368,6 +2431,7 @@ def xa_air_rt_pal_sync_net_routines():
             [
                 sym("impl"),
                 [sym("apple"), [sym("call-ext-raw-void"), "abort", 0], [sym("ret"), 0]],
+                [sym("android"), [sym("call-ext-raw-void"), "abort", 0], [sym("ret"), 0]],
                 [sym("portable"), [sym("ret"), 0]]
             ]
         ],
@@ -2424,6 +2488,97 @@ def xa_air_rt_pal_sync_net_routines():
                                 ]
                             ],
                             [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, sym("attr_i"), 2],
+                            [
+                                sym("let"),
+                                [
+                                    [
+                                        sym("rc2"),
+                                        sym("i64"),
+                                        [sym("call-ext-raw"), "pthread_attr_setstacksize", 0, sym("attr_i"), 8388608]
+                                    ]
+                                ],
+                                [
+                                    sym("if"),
+                                    [sym("!="), sym("rc2"), 0],
+                                    [
+                                        sym("progn"),
+                                        [sym("call-ext-raw-void"), "pthread_attr_destroy", 0, sym("attr_i")],
+                                        [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
+                                        [sym("ret"), [sym("-"), 0, [sym("call"), "rt_pal_map_os_errno", sym("rc2")]]]
+                                    ]
+                                ],
+                                [
+                                    sym("let"),
+                                    [
+                                        [
+                                            sym("rc3"),
+                                            sym("i64"),
+                                            [
+                                                sym("call-ext-raw"),
+                                                "pthread_create",
+                                                0,
+                                                sym("out_tid"),
+                                                sym("attr_i"),
+                                                [sym("sym-addr"), "rt_pal_pthread_trampoline"],
+                                                sym("pkt")
+                                            ]
+                                        ]
+                                    ],
+                                    [sym("call-ext-raw-void"), "pthread_attr_destroy", 0, sym("attr_i")],
+                                    [
+                                        sym("if"),
+                                        [sym("!="), sym("rc3"), 0],
+                                        [
+                                            sym("progn"),
+                                            [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
+                                            [sym("ret"), [sym("-"), 0, [sym("call"), "rt_pal_map_os_errno", sym("rc3")]]]
+                                        ]
+                                    ],
+                                    [sym("ret"), 0]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                [
+                    sym("android"),
+                    [
+                        sym("if"),
+                        [
+                            sym("or"),
+                            [sym("=="), sym("entry_fn"), [sym("sym-addr"), "rt_pal_pthread_trampoline_prep"]],
+                            [sym("=="), sym("entry_fn"), [sym("sym-addr"), "rt_pal_pthread_trampoline_fini"]]
+                        ],
+                        [sym("ret"), -22]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("pkt"), sym("i64"), [sym("call-ext-raw"), "malloc", 0, 32]]],
+                        [sym("if"), [sym("=="), sym("pkt"), 0], [sym("ret"), -12]],
+                        [
+                            sym("let"),
+                            [[sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("pkt")]]],
+                            [sym("store"), sym("i64"), sym("pp"), 0, sym("entry_fn")],
+                            [sym("store"), sym("i64"), sym("pp"), 8, sym("arg")],
+                            [sym("store"), sym("i64"), sym("pp"), 16, sym("tc")],
+                            [sym("store"), sym("i64"), sym("pp"), 24, 0]
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("attr_i"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 64]]],
+                                [sym("rc1"), sym("i64"), [sym("call-ext-raw"), "pthread_attr_init", 0, sym("attr_i")]]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("!="), sym("rc1"), 0],
+                                [
+                                    sym("progn"),
+                                    [sym("call-ext-raw-void"), "free", 0, sym("pkt")],
+                                    [sym("ret"), [sym("-"), 0, [sym("call"), "rt_pal_map_os_errno", sym("rc1")]]]
+                                ]
+                            ],
+                            [sym("call-ext-raw-void"), "pthread_attr_setdetachstate", 0, sym("attr_i"), 1],
                             [
                                 sym("let"),
                                 [
@@ -9427,7 +9582,8 @@ def xa_air_rt_pal_lib_routines():
 # packet) as AArch64 ASM IR: saves x19..x30, unpacks the packet through rt_pal_pthread_trampoline_prep, sets
 # x28 = tc, x27 = [tc+16] (hp), x26 = [tc+24] (hl), x19..x22 = nil and a hard-terminated counted frame
 # ([x29] = 0, [x29-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (store-release; the reaper may
-# free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple objects only.
+# free the TC only after this), clears the --lib TLS binding and returns NULL. Appended to Apple and Android objects
+# only (never writes TPIDR_EL0, so Bionic's thread pointer stays intact).
 def xa_air_rt_pal_a64_pthread_tramp_ir():
     return [
         [sym("lbl"), "rt_pal_pthread_trampoline"],
@@ -9472,8 +9628,56 @@ def xa_air_rt_pal_a64_pthread_tramp_ir():
         [sym("ret")]
     ]
 
+# Return the x86-64 Android (tc-r15) machine-level pthread start routine rt_pal_pthread_trampoline (SysV C ABI, rdi =
+# start packet) as x86-64 IR: saves rbx/rbp/r12..r15, unpacks the packet through rt_pal_pthread_trampoline_prep,
+# sets r15 = tc ([tc] = tc), r12 = [tc+16] (hp), r13 = [tc+24] (hl), rbx/r14 = nil and a terminated counted frame
+# ([rbp] = 0, [rbp-8] = 0 slots), calls entry(arg), publishes [tc+192] = 1 (a plain x86-64 store is a release
+# store; the reaper may free the TC only after this), clears the --lib TLS binding, restores the callee-saved
+# registers and returns NULL. Never touches %gs, FSGSBASE or arch_prctl (Bionic owns the thread's TLS).
+def xa_air_rt_pal_x64_pthread_tramp_ir():
+    return [
+        [0, "rt_pal_pthread_trampoline"],
+        [18, 3],
+        [18, 5],
+        [18, 12],
+        [18, 13],
+        [18, 14],
+        [18, 15],
+        [12, 4, 40],
+        [1, 6, 4],
+        [9, "rt_pal_pthread_trampoline_prep"],
+        [2, 15, 4, 16],
+        [3, 15, 0, 15],
+        [2, 12, 15, 16],
+        [2, 13, 15, 24],
+        [4, 3, 7],
+        [4, 14, 7],
+        [2, 0, 4, 0],
+        [2, 7, 4, 8],
+        [20, 0],
+        [1, 5, 4],
+        [20, 0],
+        [59, 0],
+        [11, 4, 16],
+        [2, 10, 4, 16],
+        [4, 11, 1],
+        [3, 10, 192, 11],
+        [2, 7, 4, 24],
+        [9, "rt_pal_pthread_trampoline_fini"],
+        [11, 4, 40],
+        [19, 15],
+        [19, 14],
+        [19, 13],
+        [19, 12],
+        [19, 5],
+        [19, 3],
+        [163, 0, 0],
+        [21]
+    ]
+
 # Drop the fail-closed AIR rt_pal_pthread_trampoline from a lowered runtime function list, for object writers
-# that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir) under the same label.
+# that append the machine-level trampoline (xa-air-rt-pal-a64-pthread-tramp-ir, xa-air-rt-pal-x64-pthread-tramp-ir)
+# under the same label.
 def xa_air_rt_pal_drop_fallback_tramp(fns, acc):
     if (fns is None):
         return reverse(acc)

@@ -4087,7 +4087,17 @@ func xaAirRtStepExpr(form any, kstk any, st any) any {
 				return xaAirRtApplyKVal(alCons(alTail(fr), "f64"), kstk, st)
 			}
 		} else if alEqual(hd, "arch-id") {
-			aid := func() any { if alEqual(xaAirRtStTarget(st), "aarch64") { return 1 }; return 0 }()
+			tg := xaAirRtStTarget(st)
+			ch := xaAirRtTargetChain(tg)
+			aid := func() any {
+				if alEqual(tg, "aarch64") {
+					return 1
+				} else if (alTruthy(xaAirRtInListP("android", ch)) && alTruthy(xaAirRtInListP("aarch64", ch))) {
+					return 1
+				} else {
+					return 0
+				}
+			}()
 			return xaAirRtApplyKVal(alCons([]any{alSym("imm-i"), aid}, "i64"), kstk, st)
 		} else if alEqual(hd, "alloca") {
 			sz := nth(1, form)

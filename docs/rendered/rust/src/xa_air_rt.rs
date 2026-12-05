@@ -3390,7 +3390,9 @@ pub fn xa_air_rt_step_expr(form: Val, kstk: Val, st: Val) -> Val {
                 xa_air_rt_apply_k_val(cons(tail(fr), "f64"), kstk, st)
             }
         } else if (hd == "arch-id") {
-            let aid = (if (xa_air_rt_st_target(st) == "aarch64") { 1 } else { 0 });
+            let tg = xa_air_rt_st_target(st);
+            let ch = xa_air_rt_target_chain(tg);
+            let aid = (if (tg == "aarch64") { 1 } else { (if (al_truthy(xa_air_rt_in_list_p("android", ch)) && al_truthy(xa_air_rt_in_list_p("aarch64", ch))) { 1 } else { 0 }) });
             xa_air_rt_apply_k_val(cons(vec![sym("imm-i"), aid], "i64"), kstk, st)
         } else if (hd == "alloca") {
             let sz = nth(1, form);
