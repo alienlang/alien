@@ -235,25 +235,37 @@
             (if (< fd 0) (call-ext-raw-void "CloseHandle" 0 h))
             (ret fd)))))
 
-    ;; Close a PAL fd: closesocket for sockets, CloseHandle for files and the console handles 0..2.
+    ;; Close a PAL fd atomically: claims table slots >= 3 with CAS before closing to prevent concurrent double-close,
+    ;; calling closesocket for sockets and CloseHandle for files and console handles 0..2.
     (routine "rt_pal_close" ((fd i64)) -> (i64)
       (attrs noguard)
-      (let ((k i64 (call "rt_win_fd_kind" fd)))
-        (if (== k 0) (ret -9))
+      (if (and (>= fd 0) (< fd 3))
         (let ((h i64 (call "rt_win_fd_to_handle" fd)))
-          (if (== k 2)
-            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "closesocket" 0 h)))))
-              (if (!= rc 0) (ret (call "rt_win_wsa_neg_errno")))
-              (call-void "rt_win_fd_release" fd)
-              (ret 0)))
           (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "CloseHandle" 0 h)))))
             (if (== ok 0) (ret (call "rt_pal_neg_errno")))
+            (ret 0))))
+      (if (or (< fd 3) (>= fd 4096)) (ret -9))
+      (let ((ft i64 (load-acq i64 (i64->ptr (+ (sym-addr "rt_pal_futex_table") 1568)) 0)))
+        (if (== ft 0) (ret -9))
+        (let* ((kp ptr (i64->ptr (+ ft (+ (shl fd 4) 8))))
+               (k i64 (load-acq i64 kp 0)))
+          (if (<= k 0) (ret -9))
+          (let-mv ((old i64) (ok_cas b1)) (cas i64 kp 0 k -1)
+            (if (not ok_cas) (ret -9)))
+          (let ((h i64 (load i64 (i64->ptr (+ ft (shl fd 4))) 0))
+                (res i64 0))
+            (if (== k 2)
+              (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "closesocket" 0 h)))))
+                (if (!= rc 0) (set! res (call "rt_win_wsa_neg_errno"))))
+              (let ((ok i64 (zext i64 (trunc i32 (call-ext-raw "CloseHandle" 0 h)))))
+                (if (== ok 0) (set! res (call "rt_pal_neg_errno")))))
             (call-void "rt_win_fd_release" fd)
-            (ret 0)))))
+            (ret res)))))
 
     ;; Read up to n bytes from a PAL fd (ReadFile for files/console, recv for sockets).
     (routine "rt_pal_read" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
+      (if (< n 0) (ret -22))
       (let ((k i64 (call "rt_win_fd_kind" fd)))
         (if (== k 0) (ret -9))
         (if (== k 2) (ret (call "rt_pal_recvfrom" fd buf n 0 0 0)))
@@ -273,6 +285,7 @@
     ;; move the file pointer to end-of-file).
     (routine "rt_pal_write" ((fd i64) (buf i64) (n i64)) -> (i64)
       (attrs noguard)
+      (if (< n 0) (ret -22))
       (let ((k i64 (call "rt_win_fd_kind" fd)))
         (if (== k 0) (ret -9))
         (if (== k 2) (ret (call "rt_pal_sendto" fd buf n 0 0 0)))
@@ -401,22 +414,31 @@
                  (rem i64 (srem cnt freq)))
             (ret (+ (* sec 1000000000) (sdiv (* rem 1000000000) freq)))))))
 
-    ;; Sleep for ns nanoseconds via kernel32 Sleep(ms).
+    ;; Sleep for ns nanoseconds via kernel32 Sleep(ms), chunking durations > INT32_MAX ms so DWORD never wraps to INFINITE.
     (routine "rt_pal_nanosleep" ((ns i64)) -> (i64)
       (attrs noguard)
-      (let ((ms i64 0))
-        (if (> ns 0)
-          (progn
-            (set! ms (sdiv ns 1000000))
-            (if (== ms 0) (set! ms 1))))
-        (call-ext-raw-void "Sleep" 0 ms)
+      (if (<= ns 0)
+        (progn (call-ext-raw-void "Sleep" 0 0) (ret 0)))
+      (let ((ms i64 (sdiv ns 1000000)))
+        (if (== ms 0) (set! ms 1))
+        (while (> ms 0)
+          (let ((chunk i64 (if (> ms 2147483647) 2147483647 ms)))
+            (call-ext-raw-void "Sleep" 0 chunk)
+            (set! ms (- ms chunk))))
         (ret 0)))
 
-    ;; Fill buf[0..n) with cryptographically secure random bytes via BCryptGenRandom (bcrypt.lib, NTSTATUS result).
+    ;; Fill buf[0..n) with cryptographically secure random bytes via BCryptGenRandom (chunked to <= INT32_MAX bytes).
     (routine "rt_pal_getrandom" ((buf i64) (n i64)) -> (i64)
       (attrs noguard)
-      (let ((st i64 (zext i64 (trunc i32 (call-ext-raw "BCryptGenRandom" 0 0 buf n 2)))))
-        (if (== st 0) (ret n) (ret -5))))
+      (if (< n 0) (ret -22))
+      (let ((off i64 0))
+        (while (< off n)
+          (let* ((rem i64 (- n off))
+                 (chunk i64 (if (> rem 2147483647) 2147483647 rem))
+                 (st i64 (zext i64 (trunc i32 (call-ext-raw "BCryptGenRandom" 0 0 (+ buf off) chunk 2)))))
+            (if (!= st 0) (ret -5))
+            (set! off (+ off chunk))))
+        (ret n)))
 
     ;; Terminate the current process via kernel32 ExitProcess.
     (routine "rt_pal_exit" ((code i64)) -> ()
@@ -541,13 +563,14 @@
     ;; Every Winsock int result (bind, listen, connect, send/recv, sockopts, getsockname, shutdown, WSAPoll,
     ;; closesocket, ioctlsocket, WSAStartup) is sign-extended from 32 bits before it is tested.
 
-    ;; Lazily initialize Winsock2 (WSAStartup 2.2) once per process; the state flag is only set on success.
+    ;; Lazily initialize Winsock2 (WSAStartup 2.2) once per process using a stack WSADATA to avoid shared-buffer races.
     (routine "rt_win_wsa_ensure" () -> ()
       (attrs noguard)
       (let* ((tbl i64 (sym-addr "rt_pal_futex_table"))
              (sp ptr (i64->ptr (+ tbl 1040))))
         (if (== (load-acq i64 sp 0) 0)
-          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "WSAStartup" 0 514 (+ tbl 1048))))))
+          (let* ((wsa ptr (alloca 408))
+                 (rc i64 (sext i64 (trunc i32 (call-ext-raw "WSAStartup" 0 514 (ptr->i64 wsa))))))
             (if (== rc 0) (store-rel i64 sp 0 1)))))
       (ret))
 
@@ -664,6 +687,7 @@
     ;; Send bytes on a Winsock2 socket via sendto (Linux MSG_* translated, MSG_DONTWAIT emulated with WSAPoll).
     (routine "rt_pal_sendto" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen i64)) -> (i64)
       (attrs noguard)
+      (if (< n 0) (ret -22))
       (let ((s i64 (call "rt_win_sock_of" fd))
             (tmp ptr (alloca 128))
             (cnt i64 n))
@@ -678,6 +702,7 @@
     ;; Receive bytes on a Winsock2 socket via recvfrom (Linux MSG_* translated, MSG_DONTWAIT emulated with WSAPoll).
     (routine "rt_pal_recvfrom" ((fd i64) (buf i64) (n i64) (flags i64) (addr i64) (addrlen_ptr i64)) -> (i64)
       (attrs noguard)
+      (if (< n 0) (ret -22))
       (let ((s i64 (call "rt_win_sock_of" fd))
             (cnt i64 n))
         (if (== s -1) (ret -88))
@@ -1000,8 +1025,8 @@
               (store-rel i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0 -1)
               (ret -1))))
         (call-void "rt_lib_tc_free" itc))
-      (let ((tidx i64 (call-ext-raw "TlsAlloc" 0)))
-        (if (== (and tidx 4294967295) 4294967295)
+      (let ((tidx i64 (zext i64 (trunc i32 (call-ext-raw "TlsAlloc" 0)))))
+        (if (== tidx 4294967295)
           (progn
             (let ((sb i64 (load i64 (i64->ptr (sym-addr "rt_sym_buckets")) 0)))
               (if (!= sb 0)

@@ -4864,6 +4864,18 @@
 (def xa-obj-x64-unw-push-op (r rel)
   (if (xa-obj-x64-win64-nonvol-p r) (list 'push-nonvol rel r) (list 'alloc rel 8)))
 
+;; Return t when a Win64 nonvolatile GPR push appears anywhere in the contiguous leading push run of insts.
+(def xa-obj-x64-unw-more-nonvol-push-p (insts)
+  (if (null insts)
+    nil
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (cond
+        ((fx= op 18)
+         (if (xa-obj-x64-win64-nonvol-p (nth 1 ins)) t (xa-obj-x64-unw-more-nonvol-push-p (cdr insts))))
+        ((fx= op 20) (xa-obj-x64-unw-more-nonvol-push-p (cdr insts)))
+        (t nil)))))
+
 ;; Collect per-function Win64 SEH unwind records from normalized .text IR (design 5.3).
 ;; Modes: pre (stack check / tests before the frame), fpwait (after push rbp), fppush (rbp frame established; pushes
 ;; follow), nofp (rsp-only prologue: pushes, sub rsp, xmm saves, optional SET_FPREG last), done.
@@ -4918,10 +4930,10 @@
                (xa-obj-x64-collect-unwind insts pos tc-r15-p fn start 'nofp pro ops nk acc)))
             ((eq mode 'fppush)
              (cond
-               ((fx= op 18)
+               ((and (fx= op 18) (xa-obj-x64-win64-nonvol-p (nth 1 ins)))
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
                   (cons (xa-obj-x64-unw-push-op (nth 1 ins) rel) ops) (fx+ nk 1) acc))
-               ((fx= op 20)
+               ((and (or (fx= op 18) (fx= op 20)) (xa-obj-x64-unw-more-nonvol-push-p (cdr insts)))
                 (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p fn start 'fppush rel
                   (cons (list 'alloc rel 8) ops) (fx+ nk 1) acc))
                (t

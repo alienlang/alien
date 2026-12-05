@@ -5818,19 +5818,39 @@
 
 ;; Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
 ;; constrained generic's name is never audited as a call to it.
+;; Adds a single `let`/`let*`/`par-let` binding entry's variable name to the shadow set.
+(def xae-xat-shadow-one-let (b sh)
+  (cond
+    ((not (pairp b)) sh)
+    ((and (symbolp (car b)) (not (null (car b)))) (put sh (string-downcase (str (car b))) t))
+    ((and (pairp (car b)) (symbolp (car (car b))) (not (null (car (car b)))))
+     (put sh (string-downcase (str (car (car b)))) t))
+    (t sh)))
+
+;; Adds the names a `let`/`let*`/`par-let` binding list introduces to the shadow set.
 (def xae-xat-shadow-let (bnds sh)
   (if (not (pairp bnds))
     sh
-    (let ((b (car bnds)))
-      (xae-xat-shadow-let (cdr bnds)
-        (cond
-          ((not (pairp b)) sh)
-          ((and (symbolp (car b)) (not (null (car b)))) (put sh (string-downcase (str (car b))) t))
-          ((and (pairp (car b)) (symbolp (car (car b))) (not (null (car (car b)))))
-           (put sh (string-downcase (str (car (car b)))) t))
-          (t sh))))))
+    (xae-xat-shadow-let (cdr bnds) (xae-xat-shadow-one-let (car bnds) sh))))
 
-;; Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
+;; Adds pattern-bound symbol names (skipping quoted literals and wildcards) to the shadow set.
+(def xae-xat-shadow-pat (pat sh)
+  (cond
+    ((null pat) sh)
+    ((symbolp pat)
+     (let ((s (string-downcase (str pat))))
+       (if (or (equal s "_") (equal s "t") (equal s "nil") (equal s ":when") (equal s ":after"))
+         sh
+         (put sh s t))))
+    ((pairp pat)
+     (if (and (symbolp (car pat)) (not (null (car pat)))
+              (let ((h (string-downcase (str (car pat)))))
+                (or (equal h "quote") (equal h "quasiquote"))))
+       sh
+       (xae-xat-shadow-pat (cdr pat) (xae-xat-shadow-pat (car pat) sh))))
+    (t sh)))
+
+;; Adds the names a lambda parameter list introduces to the shadow set, plain and typed alike.
 (def xae-xat-shadow-params (ps sh)
   (if (not (pairp ps))
     sh
@@ -5876,14 +5896,39 @@
           (xae-xat-audit-form s sh smap))
         (xae-xat-audit-thread (cdr steps) sh smap)))))
 
-;; Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
-;; alone, so literal data is never mistaken for a call.
+;; Audits the bodies of `case` clauses or `let` binding lists while leaving each clause head alone.
 (def xae-xat-audit-clauses (cls sh smap)
   (if (not (pairp cls))
     t
     (progn
       (if (pairp (car cls)) (xae-xat-audit-l (cdr (car cls)) sh smap) t)
       (xae-xat-audit-clauses (cdr cls) sh smap))))
+
+;; Audits `match` / `recv-match` clauses, shadowing each clause's pattern binders in its guard and body.
+(def xae-xat-audit-match-clauses (cls sh smap)
+  (if (not (pairp cls))
+    t
+    (let ((c (car cls)))
+      (progn
+        (if (pairp c)
+          (let ((pat (car c)))
+            (if (and (pairp pat) (symbolp (car pat)) (not (null (car pat)))
+                     (equal (string-downcase (str (car pat))) ":after"))
+              (progn
+                (xae-xat-audit-l (cdr pat) sh smap)
+                (xae-xat-audit-l (cdr c) sh smap))
+              (xae-xat-audit-l (cdr c) (xae-xat-shadow-pat pat sh) smap)))
+          t)
+        (xae-xat-audit-match-clauses (cdr cls) sh smap)))))
+
+;; Sequentially audits `let*` binding initializers under prior bindings and returns the final shadow set.
+(def xae-xat-audit-letstar (bnds sh smap)
+  (if (not (pairp bnds))
+    sh
+    (let ((b (car bnds)))
+      (progn
+        (if (pairp b) (xae-xat-audit-l (cdr b) sh smap) t)
+        (xae-xat-audit-letstar (cdr bnds) (xae-xat-shadow-one-let b sh) smap)))))
 
 ;; Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
 ;; expression positions, so they are skipped rather than audited as calls.
@@ -5897,26 +5942,37 @@
            (rest (cdr f)))
        (cond
          ((or (equal hn "quote") (equal hn "quasiquote")) t)
-         ((or (equal hn "match") (equal hn "recv-match"))
+         ((equal hn "match")
           (if (pairp rest)
             (progn
               (xae-xat-audit-form (car rest) sh smap)
-              (xae-xat-audit-clauses (cdr rest) sh smap))
+              (xae-xat-audit-match-clauses (cdr rest) sh smap))
             t))
+         ((equal hn "recv-match") (xae-xat-audit-match-clauses rest sh smap))
          ((equal hn "case")
           (if (pairp rest)
             (progn
               (xae-xat-audit-form (car rest) sh smap)
               (xae-xat-audit-clauses (cdr rest) sh smap))
             t))
-         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let"))
-          (let ((sh2 (xae-xat-shadow-let (if (pairp rest) (car rest) nil) sh)))
+         ((or (equal hn "let") (equal hn "par-let"))
+          (let* ((bnds (if (pairp rest) (car rest) nil))
+                 (sh2 (xae-xat-shadow-let bnds sh)))
             (progn
-              (xae-xat-audit-clauses (if (pairp rest) (car rest) nil) sh2 smap)
+              (xae-xat-audit-clauses bnds sh smap)
               (xae-xat-audit-l (cdr rest) sh2 smap))))
-         ((or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let"))
+         ((equal hn "let*")
+          (let ((sh2 (xae-xat-audit-letstar (if (pairp rest) (car rest) nil) sh smap)))
+            (xae-xat-audit-l (cdr rest) sh2 smap)))
+         ((equal hn "lambda")
           (xae-xat-audit-l (cdr rest)
             (xae-xat-shadow-params (if (pairp rest) (car rest) nil) sh) smap))
+         ((or (equal hn "bind") (equal hn "mv-let"))
+          (if (and (pairp rest) (pairp (cdr rest)))
+            (progn
+              (xae-xat-audit-form (car (cdr rest)) sh smap)
+              (xae-xat-audit-l (cdr (cdr rest)) (xae-xat-shadow-pat (car rest) sh) smap))
+            t))
          ((equal hn "->>")
           (if (pairp rest)
             (progn
@@ -16616,7 +16672,42 @@
        (data (BoxOf a) (BoxOf (v a)))
        (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))
        (unbox (BoxOf 7) 2)"
-      5 (xae-make-env))))
+      5 (xae-make-env))
+    (xae-assert-run "t9c-match-pattern-shadows-generic"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (data Box (Wrap (f (fn (i64) i64))))
+       (def go ((b Box)) -> i64 (match b ((Wrap max-of) (max-of 41))))
+       (go (Wrap (lambda ((n i64)) -> i64 (+ n 1))))"
+      42 (xae-make-env))
+    (xae-assert-run "t9c-bind-rhs-outer-scope"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (bind (max-of y) (values (max-of 1 9) 3) (+ max-of y))"
+      12 (xae-make-env))
+    (xae-assert-err-msg "t9c-let-init-not-shadowed-by-lhs"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (if nil (let ((max-of (max-of 1))) 0) 5))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t9c-letstar-earlier-init-not-shadowed"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (if nil (let* ((a (max-of 1)) (max-of 42)) max-of) 5))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))
+    (xae-assert-err-msg "t9c-bind-rhs-arity-checked"
+      "(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+       (def go () -> i64 (if nil (bind (max-of y) (max-of 1) 0) 5))
+       (go)"
+      "Type error: constrained generic max-of expects 2 arguments" (xae-make-env))))
 
 ;; Dispatches a single built-in self-test suite by short name across all 16 verification suites.
 (def xae-run-suite-by-name (nm) (!io !fs !net !exec !actors !jit !try)

@@ -36,21 +36,32 @@
        "  (print (/ 7.5 2.5)) (print (* 1.5 2.0))\n"
        "  (print '(a b (c d) \"e\" 1.5)) 0)\n"))
 
-;; Exercise host import marshaling, two boxed strings across GC, FFI error containment, and arena-trap unwind.
+;; Exercise host import marshaling, two boxed strings across GC, FFI error containment, arena-trap and c-str cleanup unwind.
 (def- w3-library () -> str
   (cat "(extern-c host-mix \"host_mix\" ((x f64) (y i32) (z i64)) -> i64)\n"
+       "(extern-c host-reenter \"host_reenter\" ((s c-str)) -> i64)\n"
+       "(extern-c host-two-cstr \"host_two_cstr\" ((a c-str) (b c-str)) -> i64)\n"
        "(def mix ((x f64) (y i64) (z int)) -> int !ffi (host-mix x y z))\n"
        "(def nbytes ((a str) (b str)) -> i64 (len (cat a b)))\n"
        "(def make-float ((a f64)) -> f64 (f64+ a 1.5))\n"
        "(def fail () -> i64 (error \"wasm-test-trap\"))\n"
        "(def trap-in-arena () -> i64 (with-arena (let ((x (cons 1 2))) (error \"boom-in-arena\") (car x))))\n"
        "(def alloc-after ((n i64)) -> i64 (car (cons (+ n 1) (cons n nil))))\n"
+       "(def reenter-cstr ((s str)) -> i64 !ffi (host-reenter s))\n"
+       "(def trap-big-cstr ((n i64)) -> i64 !ffi\n"
+       "  (let* ((a (cat \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\" \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\"))\n"
+       "         (a2 (cat a (cat a (cat a (cat a a)))))\n"
+       "         (big (cat a2 (cat a2 (cat a2 (cat a2 a2)))))\n"
+       "         (bad (cat \"ok\" (cat (bytes-byte 0) \"bad\"))))\n"
+       "    (host-two-cstr big bad)))\n"
        "(export-c \"mix\" mix ((x f64) (y i32) (z i64)) -> i64)\n"
        "(export-c \"nbytes\" nbytes ((a c-str) (b c-str)) -> i64)\n"
        "(export-c \"make_float\" make-float ((a f64)) -> f64)\n"
        "(export-c \"fails\" fail () -> i64)\n"
        "(export-c \"trap_in_arena\" trap-in-arena () -> i64)\n"
-       "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"))
+       "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"
+       "(export-c \"reenter_cstr\" reenter-cstr ((s c-str)) -> i64)\n"
+       "(export-c \"trap_big_cstr\" trap-big-cstr ((n i64)) -> i64)\n"))
 
 ;; Exercise coalescence in both orders and check first fit against the gaps between live allocations.
 (def- w3-allocator-js () -> str
@@ -143,7 +154,9 @@
        "const imports = {env: {host_mix: (x,y,z) => {\n"
        "  assert.equal(typeof z, 'bigint'); assert.equal(y, -7);\n"
        "  assert.equal(instance.exports.make_float(x), 4); return BigInt(y) + z;\n"
-       "}}};\n"
+       "}, host_reenter: (s) => {\n"
+       "  const r = instance.exports.trap_big_cstr(1n); return 1000n + r;\n"
+       "}, host_two_cstr: (a, b) => 42n}};\n"
        "if (wasiMode && !process.versions.bun) {\n"
        "  const {WASI} = await import('node:wasi');\n"
        "  wasi = new WASI({version:'preview1', returnOnExit:true});\n"
@@ -212,6 +225,14 @@
        "    const ae = e.alien_last_error(); const m = view();\n"
        "    assert(Buffer.from(m.subarray(ae, m.indexOf(0, ae))).toString().includes('boom-in-arena'));\n"
        "  }\n"
+       "  assert.equal(e.reenter_cstr(p), 1000n);\n"
+       "  assert.equal(dv().getBigInt64(65536 + 70064, true), 0n);\n"
+       "  assert.equal(dv().getBigInt64(65536 + 70080, true), 0n);\n"
+       "  const cstrPagesBefore = e.memory.buffer.byteLength;\n"
+       "  for (let i=0; i<50; i++) assert.equal(e.trap_big_cstr(1n), 0n);\n"
+       "  assert.equal(dv().getBigInt64(65536 + 70064, true), 0n);\n"
+       "  assert.equal(dv().getBigInt64(65536 + 70080, true), 0n);\n"
+       "  assert.equal(e.memory.buffer.byteLength, cstrPagesBefore);\n"
        "  const gcBefore = e.alien_wasm_gc_stress_count();\n"
        "  assert.equal(e.alloc_after(41n), 42n);\n"
        "  assert(e.alien_wasm_gc_stress_count() > gcBefore);\n"

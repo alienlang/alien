@@ -1788,12 +1788,16 @@
     ((not (pairp (cdr xs))) (car xs))
     (t (xar-list-last (cdr xs)))))
 
-;; Best-effort inference of a call argument's raw Alien type expression from tracked parameter/local
-;; types, container indexing, and simple conditionals.
+;; Best-effort inference of a call argument's raw Alien type expression from literals, tracked
+;; parameter/local types, container indexing, primitive ops, and simple conditionals.
 (def xar-infer-arg-ty (arg stbl)
   (cond
     ((null stbl) nil)
-    ((and (symbolp arg) (not (null arg)) (not (eq arg t)))
+    ((f64p arg) 'f64)
+    ((numberp arg) 'i64)
+    ((stringp arg) 'str)
+    ((eq arg t) 'bool)
+    ((and (symbolp arg) (not (null arg)))
      (let ((vt (get stbl "__cur_var_tys")))
        (if (null vt) nil (get vt (string-downcase (str arg))))))
     ((and (pairp arg) (symbolp (car arg)))
@@ -1819,6 +1823,22 @@
               (t nil))))
          ((and (equal hn "progn") (pairp args))
           (xar-infer-arg-ty (xar-list-last args) stbl))
+         ((or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fx/") (equal hn "fxmod")
+              (equal hn "fxand") (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr")
+              (equal hn "+") (equal hn "-") (equal hn "*") (equal hn "/") (equal hn "mod")
+              (equal hn "len") (equal hn "str-len") (equal hn "vec-len") (equal hn "pvec-len") (equal hn "int"))
+          'i64)
+         ((or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/")
+              (equal hn "f64-sqrt") (equal hn "f64"))
+          'f64)
+         ((or (equal hn "cat") (equal hn "str") (equal hn "sub")
+              (equal hn "string-append") (equal hn "substring"))
+          'str)
+         ((or (equal hn "not") (equal hn "=") (equal hn "<") (equal hn ">") (equal hn "<=") (equal hn ">=")
+              (equal hn "fx=") (equal hn "fx<") (equal hn "fx>") (equal hn "fx<=") (equal hn "fx>=")
+              (equal hn "f64=") (equal hn "f64<") (equal hn "f64>") (equal hn "equal") (equal hn "eq")
+              (equal hn "null"))
+          'bool)
          (t nil))))
     (t nil)))
 
@@ -1927,6 +1947,15 @@
             (or (null tpset) (not (has tpset nm)))))
          (t t))))))
 
+;; True when any trait-dispatch argument at indices `idxs` is concrete rather than a type parameter.
+(def xar-rust-any-idx-concrete-p (idxs args (nargs i64) tpset stbl) -> bool
+  (if (null idxs)
+    nil
+    (let ((idx (car idxs)))
+      (if (and (fx>= idx 0) (fx< idx nargs) (xar-rust-arg-is-concrete-p (nth idx args) tpset stbl))
+        t
+        (xar-rust-any-idx-concrete-p (cdr idxs) args nargs tpset stbl)))))
+
 ;; Pick the Rust type parameter (`A`, `B`, ...) that qualifies a trait-method call site from its
 ;; actual dispatch arguments, or `nil` when the call should stay unqualified.
 (def xar-rust-call-bound-tv ((raw str) args stbl)
@@ -1943,8 +1972,7 @@
         (cond
           ((not (null hit)) hit)
           ((null (cdr tvs))
-           (if (and (pairp idxs) (fx>= (car idxs) 0) (fx< (car idxs) nargs)
-                    (xar-rust-arg-is-concrete-p (nth (car idxs) args) tpset stbl))
+           (if (xar-rust-any-idx-concrete-p idxs args nargs tpset stbl)
              nil
              (car tvs)))
           (t (xar-rust-pick-tv-from-args args tpset tvs stbl)))))))
@@ -30384,10 +30412,12 @@
     "  (let ((x y)) (cmp x x)))\n"
     "(def (shadow-method (a Ord)) ((x a)) -> i64\n"
     "  (let ((cmp (lambda ((u i64)) -> i64 (fx+ u 1)))) (cmp 5)))\n"
+    "(def (concrete-let (a Ord)) ((x a)) -> i64\n"
+    "  (let ((k 5)) (fx+ (cmp x x) (fx+ (cmp k 2) (cmp (fx+ 1 2) 3)))))\n"
     "(def (three-eff (a Ord) (b Ord) (c Ord) !e) ((x a) (y b) (z c)) -> i64 !e\n"
     "  (fx+ (cmp x x) (fx+ (cmp y y) (cmp z z))))\n"
     "(def main () -> i64\n"
-    "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (three-eff 1 t 2))))))\n"))
+    "  (fx+ (both 10 t) (fx+ (both-tag 5 t) (fx+ (shadow-var 1 t) (fx+ (shadow-method 2) (fx+ (concrete-let 3) (three-eff 1 t 2)))))))\n"))
 
 ;; Alien fixture for W10-Render gap (b1): impl for an undeclared trait must never invent `impl Ghost`.
 (def xar-st-w10-b1-src ()
@@ -30513,6 +30543,8 @@
                                                   "B::tag_it(2, y.clone())"
                                                   "B::cmp(x_2.clone(), x_2.clone())"
                                                   "cmp(5)"
+                                                  "cmp(k, 2)"
+                                                  "cmp(al_wrap((1 + 2)), 3)"
                                                   "C::cmp(z.clone(), z.clone())"))
                                          (b1-txt (and (not (xar-str-contains-p rsb1 "impl Ghost"))
                                                       (not (xar-str-contains-p rsb1 "as Ghost"))

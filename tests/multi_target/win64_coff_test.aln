@@ -659,12 +659,31 @@
          (r2 (w4-compiler-call "xa-compile-air-obj"
                (cat "(((def sq (x) (* x x)) (def main () (!io) (print (at (pmap-vec sq (vec 1 2 3 4 5 6 7 8)) 7)) 0)) "
                     "\"x86-64-pc-windows-msvc\" \"" par-obj "\" nil \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
-         (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC and pmap-vec .obj files"
-                (and (fx= (nth 0 r) 0) (fx= (nth 0 r2) 0))))
+         (biggc-obj (cat dir "/win_biggc.obj"))
+         (r3 (w4-compiler-call "xa-compile-air-obj"
+               (cat "(((def idv (x) x) (def big-gc ((x i64)) -> i64 "
+                    "(let* ((a0 (cons x 0)) (a1 (cons x 1)) (a2 (cons x 2)) (a3 (cons x 3)) "
+                    "(a4 (cons x 4)) (a5 (cons x 5)) (a6 (cons x 6)) (a7 (cons x 7)) "
+                    "(a8 (cons x 8)) (a9 (cons x 9)) (a10 (cons x 10)) (a11 (cons x 11)) "
+                    "(a12 (cons x 12)) (a13 (cons x 13)) (a14 (cons x 14)) (a15 (cons x 15)) "
+                    "(a16 (cons x 16)) (a17 (cons x 17)) (a18 (cons x 18)) (a19 (cons x 19)) "
+                    "(a20 (cons x 20)) (a21 (cons x 21)) (a22 (cons x 22)) (a23 (cons x 23)) "
+                    "(a24 (cons x 24)) (a25 (cons x 25)) (a26 (cons x 26)) (a27 (cons x 27)) "
+                    "(a28 (cons x 28)) (a29 (cons x 29)) (a30 (cons x 30)) (a31 (cons x 31)) "
+                    "(a32 (cons x 32)) (a33 (cons x 33)) (a34 (cons x 34)) (a35 (cons x 35))) "
+                    "(idv (cons a0 (cons a1 (cons a2 (cons a3 (cons a4 (cons a5 (cons a6 (cons a7 "
+                    "(cons a8 (cons a9 (cons a10 (cons a11 (cons a12 (cons a13 (cons a14 (cons a15 "
+                    "(cons a16 (cons a17 (cons a18 (cons a19 (cons a20 (cons a21 (cons a22 (cons a23 "
+                    "(cons a24 (cons a25 (cons a26 (cons a27 (cons a28 (cons a29 (cons a30 (cons a31 "
+                    "(cons a32 (cons a33 (cons a34 a35)))))))))))))))))))))))))))))))))))) x)) "
+                    "(export-c \"big_gc\" big-gc ((x i64)) -> i64)) "
+                    "\"x86-64-pc-windows-msvc\" \"" biggc-obj "\" t \"\" \"\" 0 0 \"all\" t t nil \"auto\")")))
+         (st2 (w4-check st1 "win64 SEH: compile standalone xa-try/GC, pmap-vec, and >30-slot GC .obj files"
+                (and (fx= (nth 0 r) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 r3) 0))))
          (has-tools (and (w4-tool-exists-p "/opt/llvm/bin/llvm-readobj") (w4-tool-exists-p "/opt/llvm/bin/llvm-objdump"))))
     (if (not has-tools)
       (w4-skip st2 "win64 SEH: every call site covered by a verified unwind record" "/opt/llvm/bin/llvm-readobj+objdump")
-      (w4-seh-objs st2 (list src-obj lib-obj par-obj)))))
+      (w4-seh-objs st2 (list src-obj lib-obj par-obj biggc-obj)))))
 
 ;; Run the SEH checker over each object, one PASS/FAIL line per object with call-site and record counts.
 (def w4-seh-objs ((st (list i64)) (objs (list str))) -> (list i64) (!io !exec)
@@ -738,7 +757,7 @@
                            "shutdown" "WSAPoll" "closesocket" "ioctlsocket" "WSAStartup" "WSAGetLastError" "GetLastError"
                            "CloseHandle" "WriteFile" "ReadFile" "VirtualFree" "SetFilePointerEx" "CreateDirectoryA"
                            "DeleteFileA" "SleepConditionVariableSRW" "GetCurrentDirectoryA" "GetProcessTimes"
-                           "GetThreadTimes" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
+                           "GetThreadTimes" "TlsAlloc" "TlsSetValue" "BCryptGenRandom" "GetFileAttributesExA")
                      t 0 nil))
              (ptrs (w4-pal-ret-scan lines (list "VirtualAlloc" "socket" "accept" "CreateFileA" "GetStdHandle" "TlsGetValue")
                      nil 0 nil))
