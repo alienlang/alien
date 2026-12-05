@@ -74,8 +74,8 @@
          (cons 'err "dyn-emb-config: dtype must be 'f32 or 'bf16"))
         ((not (or (eq pol 'lru) (eq pol 'lfu)))
          (cons 'err "dyn-emb-config: evict-policy must be 'lru or 'lfu"))
-        ((or (not (num/f64-finite-p sc)) (f64< sc 0.0))
-         (cons 'err "dyn-emb-config: init-scale must be finite and non-negative"))
+        ((or (not (num/f64-finite-p sc)) (f64< sc 0.0) (f64> sc 3.4028234663852886e38))
+         (cons 'err "dyn-emb-config: init-scale must be finite and in [0, FLT_MAX]"))
         ((fx< sd 0)
          (cons 'err "dyn-emb-config: seed must be non-negative"))
         (t (cons 'ok cfg)))))
@@ -378,8 +378,16 @@
              (sq (num/f32-round (f64* ge ge))))
         (row-sum-sq-loop w g wdf (fx+ d 1) dim (num/f32-round (f64+ acc sq))))))
 
+  ;; Returns t iff any element of g[d..dim-1] is non-zero.
+  (def- any-nonzero-f32-p ((g f32-vec) (d i64) (dim i64)) -> bool
+    (cond
+      ((fx>= d dim) nil)
+      ((not (f64= (f32-vec-ref g d) 0.0)) t)
+      (t (any-nonzero-f32-p g (fx+ d 1) dim))))
+
   ;; Updates one active row's weights in f32 or bf16 using exact RowWiseAdagrad.
-  (def- update-row-weights-loop ((w f32-vec) (g f32-vec) (dst !f32-vec) (step f64)
+  (def- update-row-weights-loop ((w f32-vec) (g f32-vec) (dst !f32-vec) (lrf f64) (denom f64)
+                                 (step f64) (safe-div-p bool)
                                  (wdf f64) (dt sym) (d i64) (dim i64)) -> !f32-vec
     (if (fx>= d dim)
       dst
@@ -388,9 +396,12 @@
              (ge (if (f64= wdf 0.0)
                    gd
                    (num/f32-round (f64+ gd (num/f32-round (f64* wdf wd))))))
-             (nw (num/f32-round (f64- wd (num/f32-round (f64* ge step)))))
+             (delta (if safe-div-p
+                      (num/f32-round (f64* lrf (num/f32-round (f64/ ge denom))))
+                      (num/f32-round (f64* ge step))))
+             (nw (num/f32-round (f64- wd delta)))
              (qw (quant-weight-scalar nw dt)))
-        (update-row-weights-loop w g (put dst d qw) step wdf dt (fx+ d 1) dim))))
+        (update-row-weights-loop w g (put dst d qw) lrf denom step safe-div-p wdf dt (fx+ d 1) dim))))
 
   ;; Applies RowWiseAdagrad updates to every active key in order.
   (def- apply-adagrad-loop ((keys (list i64)) (gmap (map i64 f32-vec))
@@ -407,9 +418,15 @@
              (new-a (if (f64= ssq 0.0)
                       old-a
                       (num/f32-round (f64+ old-a (num/f32-round (f64* ssq inv-d))))))
-             (denom (num/f32-round (f64+ (num/f32-round (f64sqrt new-a)) epsf)))
-             (step (num/f32-round (f64/ lrf denom)))
-             (nw (update-row-weights-loop w g (f32-vec-make dim 0.0) step wdf dt 0 dim)))
+             (do-upd (or (not (f64= ssq 0.0)) (not (f64= wdf 0.0)) (any-nonzero-f32-p g 0 dim)))
+             (nw (if (not do-upd)
+                   w
+                   (let* ((denom (num/f32-round (f64+ (num/f32-round (f64sqrt new-a)) epsf)))
+                          (step (num/f32-round (f64/ lrf denom)))
+                          (safe-div-p (or (not (num/f64-finite-p step))
+                                          (and (f64= step 0.0) (not (f64= lrf 0.0))))))
+                     (update-row-weights-loop w g (f32-vec-make dim 0.0) lrf denom step safe-div-p
+                                              wdf dt 0 dim)))))
         (apply-adagrad-loop (cdr keys) gmap (put ws k nw) (put as k new-a)
                             dim dt lrf epsf wdf inv-d))))
 
