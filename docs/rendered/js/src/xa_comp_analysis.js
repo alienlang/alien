@@ -1129,6 +1129,10 @@ function xaBuiltinInfoFfi(name) {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
     return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
+  } else if (al_equal(name, "ffi-alloc-buf")) {
+    return [1n, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
+  } else if (al_equal(name, "ffi-free-buf")) {
+    return [2n, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
   } else {
     return null;
   }
@@ -1357,6 +1361,16 @@ function xaBuiltinInfoSy(name) {
     return [1n, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
   } else if (al_equal(name, "sys-exec")) {
     return [2n, "rt_b_sys_exec", "rt_clo_sys_exec"];
+  } else if (al_equal(name, "sys-fd-read-ptr")) {
+    return [3n, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
+  } else if (al_equal(name, "sys-fd-read-exact-ptr")) {
+    return [3n, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
+  } else if (al_equal(name, "sys-fd-write-ptr")) {
+    return [3n, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
+  } else if (al_equal(name, "sys-fd-read-bytes")) {
+    return [2n, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
+  } else if (al_equal(name, "sys-fd-write-bytes")) {
+    return [4n, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
   } else {
     return null;
   }
@@ -3461,7 +3475,7 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "ffi-alloc-buf"))) {
       return 1n;
     } else {
       return 0n;
@@ -3473,7 +3487,13 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr"))) {
+      return 1n;
+    } else {
+      return 0n;
+    }
+  } else if (al_equal(argc, 4n)) {
+    if (al_equal(hname, "sys-fd-write-bytes")) {
       return 1n;
     } else {
       return 0n;
@@ -3565,7 +3585,8 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
-        (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
+        (al_equal(argc, 2n) &&
+          al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
         (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
@@ -21044,7 +21065,9 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-read-i64") ||
           al_equal(nm, "ffi-write-i64") ||
           al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64"))) {
+          al_equal(nm, "ffi-write-f64") ||
+          al_equal(nm, "ffi-alloc-buf") ||
+          al_equal(nm, "ffi-free-buf"))) {
           return "ffi";
         } else {
           return null;
@@ -21099,8 +21122,15 @@ function xaOpRequiredCap(hname0) {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
+        if ((al_equal(nm, "sys-argv") ||
+          al_equal(nm, "sys-time-ns") ||
+          al_equal(nm, "sys-fd-read-bytes") ||
+          al_equal(nm, "sys-fd-write-bytes"))) {
           return "io";
+        } else if ((al_equal(nm, "sys-fd-read-ptr") ||
+          al_equal(nm, "sys-fd-read-exact-ptr") ||
+          al_equal(nm, "sys-fd-write-ptr"))) {
+          return "io+ffi";
         } else if ((al_equal(nm, "sys-stat") ||
           al_equal(nm, "sys-readdir") ||
           al_equal(nm, "sys-lstat") ||
@@ -21193,6 +21223,8 @@ function xaCapAllowedP(reqcap, allowedList) {
     return al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList));
   } else if (al_equal(reqcap, "fs-rw")) {
     return xaStrInListP("fs", allowedList);
+  } else if (al_equal(reqcap, "io+ffi")) {
+    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
   } else {
     return (
       al_equal(reqcap, "fs")
@@ -21503,17 +21535,11 @@ function xaCapsFromDenyMask(denyMask) {
 }
 
 /**
- * Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
- * not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
- * (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
+ * Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
+ * `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
  */
 function xaCapsEffDenyMask(mod) {
-  const denyMask = xaTgtCapsDeny(xaCmodTargetDesc(mod));
-  if (al_truthy(xaCmodOutObjP(mod))) {
-    return denyMask;
-  } else {
-    return (denyMask | 512n);
-  }
+  return xaTgtCapsDeny(xaCmodTargetDesc(mod));
 }
 
 /**
@@ -48479,7 +48505,7 @@ function xaO2FunctionSingleRetP(callee, funs, globs, retcnts) {
  * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
  */
 function xaCapOneMask(c) {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
