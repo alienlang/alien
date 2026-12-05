@@ -1,0 +1,2318 @@
+;;; lib/acr_quic.aln -- Pure-Alien RFC 9000 QUIC transport with RFC 9001 packet protection on ACR green actors
+;;; Zero external dependencies: X25519 key agreement, HKDF-SHA256 key schedule, ChaCha20-Poly1305 AEAD
+;;; payload protection and ChaCha20 header protection come from lib/acr_tls.aln; UDP comes from lib/acr_net.aln.
+;;; Implemented: RFC 9000 varints, long (Initial/Handshake) and short (1-RTT) headers, packet number
+;;; encoding, the core frame set, three packet number spaces with ACK ranges, RFC 9002 loss detection
+;;; (packet/time thresholds and PTO) with NewReno congestion control, connection and stream flow control,
+;;; and independent bidirectional/unidirectional streams without cross-stream head-of-line blocking.
+;;; The handshake carries a compact TLS 1.3 style exchange in CRYPTO frames (ClientHello/ServerHello with
+;;; X25519, EncryptedExtensions with ALPN and transport parameters, an Ed25519 raw public key Certificate,
+;;; CertificateVerify and HMAC Finished on both sides) using the TLS 1.3 key schedule and the RFC 9001
+;;; "quic key"/"quic iv"/"quic hp" labels. Every packet space, including Initial, uses
+;;; ChaCha20-Poly1305, so peers are wire-compatible with each other rather than with AES-GCM stacks.
+;;; Not implemented: Retry, version negotiation, 0-RTT, key updates, connection migration and new CIDs.
+;;; Usage:
+;;;   (import acr_quic :as q)
+;;;   Compile with: build/alien --acr --lib-dir lib --file app.aln ...
+
+(module acr_quic
+  (export
+    QuicConfig QuicIdentity QuicConn QuicListener QuicStats QKeys QHdr QPacket
+    QFrame FPadding FPing FAck FResetStream FStopSending FCrypto FNewToken FStream FMaxData
+    FMaxStreamData FMaxStreams FBlocked FPathChallenge FPathResponse FConnClose FHandshakeDone
+    QMsg QReply QRBool QRInt QRData QRConn QRInfo
+    make-quicconfig quicconfig-alpn quicconfig-drop-every quicconfig-pub
+    quicidentity-seed quicidentity-pub make-qkeys qkeys-key qkeys-iv qkeys-hp
+    qhdr-long qhdr-ptype qhdr-dcid qhdr-scid qhdr-token qhdr-pnoff qhdr-end
+    qpacket-pn qpacket-payload
+    make-quicconn quicconn-pid quicconn-client quiclistener-port
+    quicstats-state quicstats-cwnd quicstats-ssthresh quicstats-bif quicstats-sent quicstats-recv
+    quicstats-lost quicstats-retx quicstats-dropped quicstats-srtt-us quicstats-peer-code
+    quicstats-local-code quicstats-streams
+    quic-hex quic-unhex
+    quic-vlq-len quic-vlq-encode quic-vlq-decode quic-vlq-decode-min
+    quic-pn-encode-len quic-pn-decode
+    quic-encode-frame quic-encode-frames quic-decode-frames
+    quic-initial-secrets quic-derive-keys quic-protect-long quic-protect-short
+    quic-parse-header quic-unprotect
+    quic-new-identity quic-server-config quic-client-config quic-config-with-drop quic-config-with-windows
+    quic-listen quic-listener-port quic-listener-conns quic-accept quic-accept-async quic-listener-close
+    quic-pn-window-add quic-pn-window-dup quic-debug-frames
+    quic-connect quic-open-stream quic-stream-send quic-stream-recv quic-stream-reset
+    quic-accept-stream quic-accept-stream-async quic-close quic-stats)
+  (import acr_net)
+  (import acr_tls :as tls)
+  (import acr_supervisor :as sup)
+
+  ;; ==========================================================================
+  ;; 1. Byte helpers
+  ;; ==========================================================================
+
+  ;; Encode the low 8 bits of v as one byte.
+  (def- b1 ((v i64)) -> str (bytes-byte (fxand v 255)))
+
+  ;; Encode the low 16 bits of v big-endian.
+  (def- be16 ((v i64)) -> str (cat (b1 (fxshr v 8)) (b1 v)))
+
+  ;; Encode the low 24 bits of v big-endian (handshake message lengths).
+  (def- be24 ((v i64)) -> str (cat (b1 (fxshr v 16)) (b1 (fxshr v 8)) (b1 v)))
+
+  ;; Encode the low 32 bits of v big-endian.
+  (def- be32 ((v i64)) -> str (cat (be16 (fxshr v 16)) (be16 v)))
+
+  ;; Encode a non-negative fixnum as 8 big-endian bytes (AEAD nonce packet number).
+  (def- be64 ((v i64)) -> str (cat (be32 (fxshr v 32)) (be32 v)))
+
+  ;; Read a big-endian 24-bit integer at offset i.
+  (def- rd24 ((s str) (i i64)) -> i64
+    (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
+
+  ;; Read a big-endian 32-bit integer at offset i.
+  (def- rd32 ((s str) (i i64)) -> i64
+    (fxor (fxshl (rd24 s i) 8) (byte s (fx+ i 3))))
+
+  ;; Interpret a short big-endian byte string as an unsigned integer.
+  (def- be-int ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (be-int s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Accumulate n copies of byte b into chunk list acc.
+  (def- rep-loop ((n i64) (b str) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat acc) (rep-loop (fx- n 1) b (cons b acc))))
+
+  ;; Build n zero bytes for padding, nonces and HKDF inputs.
+  (def- zeros ((n i64)) -> str
+    (rep-loop (fxshr n 3) (bytes-u64 0) (list (sub (bytes-u64 0) 0 (fxand n 7)))))
+
+  ;; XOR two byte strings over the length of a, building the result back to front.
+  (def- xor-loop ((a str) (b str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (xor-loop a b (fx- i 1) (cons (b1 (fxxor (byte a i) (byte b i))) acc))))
+
+  ;; XOR equal-length byte strings (nonce construction and header protection masks).
+  (def- xor-bytes ((a str) (b str)) -> str (xor-loop a b (fx- (len a) 1) nil))
+
+  ;; Accumulate byte differences so the comparison time depends only on the length.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (d i64)) -> bool
+    (if (fx>= i (len a)) (fx= d 0) (ct-eq-loop a b (fx+ i 1) (fxor d (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time equality for Finished verification.
+  (def- ct-eq ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ct-eq-loop a b 0 0)))
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Lowercase hex digit for a nibble.
+  (def- hex-nib ((v i64)) -> str (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
+
+  ;; Hex-encode s from the end so the chunk list comes out in order.
+  (def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (hex-loop s (fx- i 1) (cons (hex-nib (fxshr (byte s i) 4)) (cons (hex-nib (fxand (byte s i) 15)) acc)))))
+
+  ;; Lowercase hex encoding of a byte string, used by tests and diagnostics.
+  (def quic-hex ((s str)) -> str (hex-loop s (fx- (len s) 1) nil))
+
+  ;; Decode one hex digit to 0..15, or -1 when invalid.
+  (def- unhex-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t -1)))
+
+  ;; Decode hex pairs from offset i, failing on any invalid digit.
+  (def- unhex-loop ((s str) (i i64) (acc (list str))) -> (? str)
+    (if (fx>= i (len s)) (bytes-concat (reverse acc))
+      (let ((h (unhex-val (byte s i)))
+            (l (unhex-val (byte s (fx+ i 1)))))
+        (if (or (fx< h 0) (fx< l 0)) nil (unhex-loop s (fx+ i 2) (cons (b1 (fxor (fxshl h 4) l)) acc))))))
+
+  ;; Decode a hex string to bytes, or nil for odd length or invalid digits.
+  (def quic-unhex ((s str)) -> (? str)
+    (if (fx= (fxand (len s) 1) 1) nil (unhex-loop s 0 nil)))
+
+  ;; Decode a trusted constant hex string, failing loudly on a typo.
+  (def- hexc ((s str)) -> str
+    (let ((r (quic-unhex s)))
+      (if (null r) (error "acr_quic: bad hex constant") r)))
+
+  ;; ==========================================================================
+  ;; 2. RFC 9000 Section 16 variable-length integers
+  ;; ==========================================================================
+
+  ;; Largest varint this implementation represents (fixnum ceiling 2^60-1, below the RFC's 2^62-1).
+  (def- vlq-ceiling () -> i64 1152921504606846975)
+
+  ;; Minimal encoded size of v in bytes (1, 2, 4 or 8).
+  (def quic-vlq-len ((v i64)) -> i64
+    (cond ((fx< v 64) 1) ((fx< v 16384) 2) ((fx< v 1073741824) 4) (t 8)))
+
+  ;; Minimal varint encoding of v, or nil when v is negative or above the fixnum ceiling.
+  (def quic-vlq-encode ((v i64)) -> (? str)
+    (cond
+      ((or (fx< v 0) (fx> v (vlq-ceiling))) nil)
+      ((fx< v 64) (b1 v))
+      ((fx< v 16384) (be16 (fxor v 16384)))
+      ((fx< v 1073741824) (be32 (fxor v 2147483648)))
+      (t (cat (be32 (fxor (fxshr v 32) 3221225472)) (be32 v)))))
+
+  ;; Encode a varint the implementation produced itself; an out-of-range value is a bug.
+  (def- vlq ((v i64)) -> str
+    (let ((e (quic-vlq-encode v)))
+      (if (null e) (error "acr_quic: varint out of range") e)))
+
+  ;; Encoded size announced by the two high bits of the first byte.
+  (def- vlq-size-at ((s str) (off i64)) -> i64 (fxshl 1 (fxshr (byte s off) 6)))
+
+  ;; True when a complete varint fits before end and its value stays within the fixnum ceiling.
+  (def- vlq-ok ((s str) (off i64) (end i64)) -> bool
+    (and (fx>= off 0) (fx< off end) (fx<= (fx+ off (vlq-size-at s off)) end)
+         (or (fx< (byte s off) 192) (fx< (fxand (byte s off) 63) 16))))
+
+  ;; Fold the continuation bytes of a varint into acc.
+  (def- vlq-acc ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (vlq-acc s (fx+ i 1) n (fxor (fxshl acc 8) (byte s i)))))
+
+  ;; Value of the varint at off (caller has checked vlq-ok).
+  (def- vlq-at ((s str) (off i64)) -> i64
+    (vlq-acc s (fx+ off 1) (fx+ off (vlq-size-at s off)) (fxand (byte s off) 63)))
+
+  ;; Decode a varint at off as (value . next-offset), or nil when truncated or overflowing.
+  (def quic-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
+    (if (vlq-ok s off (len s)) (cons (vlq-at s off) (fx+ off (vlq-size-at s off))) nil))
+
+  ;; Like quic-vlq-decode but also rejects non-minimal encodings (required for frame types).
+  (def quic-vlq-decode-min ((s str) (off i64)) -> (? (pair i64 i64))
+    (if (and (vlq-ok s off (len s)) (fx= (vlq-size-at s off) (quic-vlq-len (vlq-at s off))))
+      (cons (vlq-at s off) (fx+ off (vlq-size-at s off)))
+      nil))
+
+  ;; Read n consecutive varints before end as (values . next-offset), or nil when malformed.
+  (def- vlqs ((s str) (off i64) (end i64) (n i64) (acc (list i64))) -> (? (pair (list i64) i64))
+    (cond
+      ((fx<= n 0) (cons (reverse acc) off))
+      ((vlq-ok s off end) (vlqs s (fx+ off (vlq-size-at s off)) end (fx- n 1) (cons (vlq-at s off) acc)))
+      (t nil)))
+
+  ;; ==========================================================================
+  ;; 3. Packet numbers (RFC 9000 Section 17.1 and Appendix A)
+  ;; ==========================================================================
+
+  ;; Bytes needed to encode pn so the peer can recover it given our largest acknowledged packet.
+  (def quic-pn-encode-len ((pn i64) (largest-acked i64)) -> i64
+    (let ((num (if (fx< largest-acked 0) (fx+ pn 1) (fx- pn largest-acked))))
+      (cond ((fx< num 128) 1) ((fx< num 32768) 2) ((fx< num 8388608) 3) (t 4))))
+
+  ;; Recover a full packet number from its truncated nbits encoding (RFC 9000 Appendix A.3).
+  (def quic-pn-decode ((largest i64) (truncated i64) (nbits i64)) -> i64
+    (let* ((expected (fx+ largest 1))
+           (win (fxshl 1 nbits))
+           (hwin (fxshr win 1))
+           (mask (fx- win 1))
+           (cand (fxor (fx- expected (fxand expected mask)) truncated)))
+      (cond
+        ((and (fx<= cand (fx- expected hwin)) (fx< cand (fx- (vlq-ceiling) win))) (fx+ cand win))
+        ((and (fx> cand (fx+ expected hwin)) (fx>= cand win)) (fx- cand win))
+        (t cand))))
+
+  ;; Low n bytes of pn, big-endian.
+  (def- pn-bytes ((pn i64) (n i64)) -> str (sub (be32 pn) (fx- 4 n) 4))
+
+  ;; ==========================================================================
+  ;; 4. Frames (RFC 9000 Section 19)
+  ;; ==========================================================================
+
+  ;; QUIC frames; FAck ranges are descending (largest . smallest) pairs, FBlocked kind is the
+  ;; wire type 0x14..0x17 (DATA_BLOCKED, STREAM_DATA_BLOCKED, STREAMS_BLOCKED bidi/uni).
+  (data QFrame
+    (FPadding (n i64))
+    (FPing)
+    (FAck (delay i64) (ranges (list (pair i64 i64))))
+    (FResetStream (sid i64) (code i64) (final i64))
+    (FStopSending (sid i64) (code i64))
+    (FCrypto (off i64) (data str))
+    (FNewToken (token str))
+    (FStream (sid i64) (off i64) (data str) (fin bool))
+    (FMaxData (limit i64))
+    (FMaxStreamData (sid i64) (limit i64))
+    (FMaxStreams (bidi bool) (limit i64))
+    (FBlocked (kind i64) (sid i64) (limit i64))
+    (FPathChallenge (data str))
+    (FPathResponse (data str))
+    (FConnClose (app bool) (code i64) (ftype i64) (reason str))
+    (FHandshakeDone))
+
+  ;; Encode the additional ACK ranges as gap/length varint pairs after the first range.
+  (def- enc-ack-ranges ((prev-lo i64) (rs (list (pair i64 i64))) (acc (list str))) -> str
+    (if (null rs) (bytes-concat (reverse acc))
+      (let ((hi (car (car rs)))
+            (lo (cdr (car rs))))
+        (enc-ack-ranges lo (cdr rs) (cons (cat (vlq (fx- (fx- prev-lo hi) 2)) (vlq (fx- hi lo))) acc)))))
+
+  ;; Encode an ACK frame (type 0x02) from descending ranges.
+  (def- enc-ack ((delay i64) (rs (list (pair i64 i64)))) -> str
+    (let ((hi (car (car rs)))
+          (lo (cdr (car rs))))
+      (cat (b1 2) (vlq hi) (vlq delay) (vlq (fx- (len rs) 1)) (vlq (fx- hi lo))
+           (enc-ack-ranges lo (cdr rs) nil))))
+
+  ;; Wire encoding of one frame; STREAM frames always carry an explicit length.
+  (def quic-encode-frame ((f QFrame)) -> str
+    (match f
+      ((FPadding n) (zeros n))
+      ((FPing) (b1 1))
+      ((FAck delay rs) (enc-ack delay rs))
+      ((FResetStream sid code fin) (cat (b1 4) (vlq sid) (vlq code) (vlq fin)))
+      ((FStopSending sid code) (cat (b1 5) (vlq sid) (vlq code)))
+      ((FCrypto off d) (cat (b1 6) (vlq off) (vlq (len d)) d))
+      ((FNewToken tk) (cat (b1 7) (vlq (len tk)) tk))
+      ((FStream sid off d fin)
+       (cat (b1 (fxor 10 (fxor (if (fx> off 0) 4 0) (if fin 1 0))))
+            (vlq sid) (if (fx> off 0) (vlq off) "") (vlq (len d)) d))
+      ((FMaxData n) (cat (b1 16) (vlq n)))
+      ((FMaxStreamData sid n) (cat (b1 17) (vlq sid) (vlq n)))
+      ((FMaxStreams bidi n) (cat (b1 (if bidi 18 19)) (vlq n)))
+      ((FBlocked kind sid n) (if (fx= kind 21) (cat (b1 21) (vlq sid) (vlq n)) (cat (b1 kind) (vlq n))))
+      ((FPathChallenge d) (cat (b1 26) d))
+      ((FPathResponse d) (cat (b1 27) d))
+      ((FConnClose app code ft reason)
+       (if app
+         (cat (b1 29) (vlq code) (vlq (len reason)) reason)
+         (cat (b1 28) (vlq code) (vlq ft) (vlq (len reason)) reason)))
+      ((FHandshakeDone) (b1 30))))
+
+  ;; Encode frames into chunks, preserving order.
+  (def- enc-frames-loop ((fs (list QFrame)) (acc (list str))) -> str
+    (if (null fs) (bytes-concat (reverse acc)) (enc-frames-loop (cdr fs) (cons (quic-encode-frame (car fs)) acc))))
+
+  ;; Concatenated wire encoding of a frame list (a packet payload).
+  (def quic-encode-frames ((fs (list QFrame))) -> str (enc-frames-loop fs nil))
+
+  ;; Count a run of zero bytes (consecutive PADDING frames).
+  (def- zero-run ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx= (byte s i) 0)) (zero-run s (fx+ i 1) end) i))
+
+  ;; Decode additional ACK ranges, rejecting any that would go below packet number zero.
+  (def- dec-ack-ranges ((s str) (p i64) (end i64) (n i64) (prev-lo i64) (acc (list (pair i64 i64))))
+    -> (? (pair (list (pair i64 i64)) i64))
+    (if (fx<= n 0) (cons (reverse acc) p)
+      (let ((r (vlqs s p end 2 nil)))
+        (if (null r) nil
+          (let* ((gap (nth 0 (car r)))
+                 (rl (nth 1 (car r)))
+                 (hi (fx- (fx- prev-lo gap) 2))
+                 (lo (fx- hi rl)))
+            (if (or (fx< hi 0) (fx< lo 0)) nil
+              (dec-ack-ranges s (cdr r) end (fx- n 1) lo (cons (cons hi lo) acc))))))))
+
+  ;; Decode an ACK frame body (ECN counts are parsed and discarded for type 0x03).
+  (def- dec-ack ((s str) (p i64) (end i64) (ecn bool)) -> (? (pair QFrame i64))
+    (let ((r (vlqs s p end 4 nil)))
+      (if (null r) nil
+        (let* ((vs (car r))
+               (largest (nth 0 vs))
+               (delay (nth 1 vs))
+               (cnt (nth 2 vs))
+               (first (nth 3 vs)))
+          (if (or (fx> first largest) (fx> cnt 256)) nil
+            (let ((rr (dec-ack-ranges s (cdr r) end cnt (fx- largest first) nil)))
+              (if (null rr) nil
+                (let ((after (if ecn (vlqs s (cdr rr) end 3 nil) (cons nil (cdr rr)))))
+                  (if (null after) nil
+                    (cons (FAck delay (cons (cons largest (fx- largest first)) (car rr))) (cdr after)))))))))))
+
+  ;; Decode a varint length followed by that many bytes as (bytes . next), or nil.
+  (def- dec-lenbytes ((s str) (p i64) (end i64)) -> (? (pair str i64))
+    (if (not (vlq-ok s p end)) nil
+      (let* ((n (vlq-at s p))
+             (q (fx+ p (vlq-size-at s p))))
+        (if (fx> (fx+ q n) end) nil (cons (sub s q (fx+ q n)) (fx+ q n))))))
+
+  ;; Decode a STREAM frame body using the OFF/LEN/FIN bits of its type byte.
+  (def- dec-stream ((s str) (p i64) (end i64) (ft i64)) -> (? (pair QFrame i64))
+    (if (not (vlq-ok s p end)) nil
+      (let* ((sid (vlq-at s p))
+             (p1 (fx+ p (vlq-size-at s p)))
+             (has-off (fx= (fxand ft 4) 4))
+             (has-len (fx= (fxand ft 2) 2)))
+        (if (and has-off (not (vlq-ok s p1 end))) nil
+          (let* ((off (if has-off (vlq-at s p1) 0))
+                 (p2 (if has-off (fx+ p1 (vlq-size-at s p1)) p1)))
+            (if (and has-len (not (vlq-ok s p2 end))) nil
+              (let* ((n (if has-len (vlq-at s p2) (fx- end p2)))
+                     (p3 (if has-len (fx+ p2 (vlq-size-at s p2)) p2)))
+                (if (or (fx> (fx+ p3 n) end) (fx> (fx+ off n) (vlq-ceiling))) nil
+                  (cons (FStream sid off (sub s p3 (fx+ p3 n)) (fx= (fxand ft 1) 1)) (fx+ p3 n))))))))))
+
+  ;; Decode a CONNECTION_CLOSE body (transport 0x1c carries the offending frame type).
+  (def- dec-close ((s str) (p i64) (end i64) (app bool)) -> (? (pair QFrame i64))
+    (let ((r (vlqs s p end (if app 1 2) nil)))
+      (if (null r) nil
+        (let ((rs (dec-lenbytes s (cdr r) end)))
+          (if (null rs) nil
+            (cons (FConnClose app (nth 0 (car r)) (if app 0 (nth 1 (car r))) (car rs)) (cdr rs)))))))
+
+  ;; Decode a frame whose body is n varints, building it with mk.
+  (def- dec-ints ((s str) (p i64) (end i64) (n i64) (mk (fn ((list i64)) QFrame))) -> (? (pair QFrame i64))
+    (let ((r (vlqs s p end n nil)))
+      (if (null r) nil (cons (mk (car r)) (cdr r)))))
+
+  ;; Decode the body of a non-PADDING frame of wire type ft starting at p.
+  (def- dec-frame ((s str) (p i64) (end i64) (ft i64)) -> (? (pair QFrame i64))
+    (cond
+      ((fx= ft 1) (cons (FPing) p))
+      ((or (fx= ft 2) (fx= ft 3)) (dec-ack s p end (fx= ft 3)))
+      ((fx= ft 4) (dec-ints s p end 3 (lambda ((v (list i64))) -> QFrame (FResetStream (nth 0 v) (nth 1 v) (nth 2 v)))))
+      ((fx= ft 5) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FStopSending (nth 0 v) (nth 1 v)))))
+      ((fx= ft 6)
+       (if (not (vlq-ok s p end)) nil
+         (let ((rs (dec-lenbytes s (fx+ p (vlq-size-at s p)) end)))
+           (if (null rs) nil (cons (FCrypto (vlq-at s p) (car rs)) (cdr rs))))))
+      ((fx= ft 7)
+       (let ((rs (dec-lenbytes s p end)))
+         (if (or (null rs) (fx= (len (car rs)) 0)) nil (cons (FNewToken (car rs)) (cdr rs)))))
+      ((and (fx>= ft 8) (fx<= ft 15)) (dec-stream s p end ft))
+      ((fx= ft 16) (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FMaxData (nth 0 v)))))
+      ((fx= ft 17) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FMaxStreamData (nth 0 v) (nth 1 v)))))
+      ((or (fx= ft 18) (fx= ft 19))
+       (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FMaxStreams (fx= ft 18) (nth 0 v)))))
+      ((fx= ft 21) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FBlocked 21 (nth 0 v) (nth 1 v)))))
+      ((or (fx= ft 20) (fx= ft 22) (fx= ft 23))
+       (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FBlocked ft 0 (nth 0 v)))))
+      ((or (fx= ft 26) (fx= ft 27))
+       (if (fx> (fx+ p 8) end) nil
+         (cons (if (fx= ft 26) (FPathChallenge (sub s p (fx+ p 8))) (FPathResponse (sub s p (fx+ p 8)))) (fx+ p 8))))
+      ((or (fx= ft 28) (fx= ft 29)) (dec-close s p end (fx= ft 29)))
+      ((fx= ft 30) (cons (FHandshakeDone) p))
+      (t nil)))
+
+  ;; Decode frames until end; frame types must be minimally encoded and fully present.
+  (def- dec-frames-loop ((s str) (off i64) (end i64) (acc (list QFrame))) -> (? (list QFrame))
+    (cond
+      ((fx>= off end) (reverse acc))
+      ((not (vlq-ok s off end)) nil)
+      (t
+       (let* ((ft (vlq-at s off))
+              (sz (vlq-size-at s off)))
+         (cond
+           ((not (fx= sz (quic-vlq-len ft))) nil)
+           ((fx= ft 0)
+            (let ((stop (zero-run s off end)))
+              (dec-frames-loop s stop end (cons (FPadding (fx- stop off)) acc))))
+           (t
+            (let ((r (dec-frame s (fx+ off sz) end ft)))
+              (if (null r) nil (dec-frames-loop s (cdr r) end (cons (car r) acc))))))))))
+
+  ;; Decode a packet payload into frames, or nil when empty or malformed (FRAME_ENCODING_ERROR).
+  (def quic-decode-frames ((payload str)) -> (? (list QFrame))
+    (if (fx= (len payload) 0) nil (dec-frames-loop payload 0 (len payload) nil)))
+
+  ;; True when a frame obliges the peer to acknowledge its packet.
+  (def- frame-eliciting ((f QFrame)) -> bool
+    (match f
+      ((FPadding _) nil)
+      ((FAck _ _) nil)
+      ((FConnClose _ _ _ _) nil)
+      (_ t)))
+
+  ;; True when any frame in fs is ack-eliciting.
+  (def- frames-eliciting ((fs (list QFrame))) -> bool
+    (cond ((null fs) nil) ((frame-eliciting (car fs)) t) (t (frames-eliciting (cdr fs)))))
+
+  ;; ==========================================================================
+  ;; 5. Packet protection (RFC 9001 Section 5) with ChaCha20-Poly1305
+  ;; ==========================================================================
+
+  ;; Packet protection material for one direction of one packet number space ("" key = absent).
+  (struct QKeys (key str) (iv str) (hp str))
+
+  ;; Parsed but still protected packet header; pnoff and end are offsets into the packet bytes.
+  (struct QHdr (long bool) (ptype i64) (dcid str) (scid str) (token str) (pnoff i64) (end i64))
+
+  ;; Successfully authenticated packet: full packet number, plaintext payload, unmasked first byte.
+  (struct QPacket (pn i64) (payload str) (first i64))
+
+  ;; Absent key material for spaces whose keys are not yet derived or already discarded.
+  (def- no-keys () -> QKeys (make-qkeys "" "" ""))
+
+  ;; True when the keys can protect packets.
+  (def- keys-ok ((k QKeys)) -> bool (fx= (len (qkeys-key k)) 32))
+
+  ;; Derive ChaCha20-Poly1305 packet keys from a traffic secret with the RFC 9001 labels.
+  (def quic-derive-keys ((secret str)) -> QKeys
+    (make-qkeys (tls/hkdf-expand-label secret "quic key" "" 32)
+                (tls/hkdf-expand-label secret "quic iv" "" 12)
+                (tls/hkdf-expand-label secret "quic hp" "" 32)))
+
+  ;; RFC 9001 Section 5.2 Initial secrets (client . server) for the client's original DCID.
+  (def quic-initial-secrets ((odcid str)) -> (pair str str)
+    (let ((init (tls/hkdf-extract (hexc "38762cf7f55934b34d179ae6a4c80cadccbb7f0a") odcid)))
+      (cons (tls/hkdf-expand-label init "client in" "" 32) (tls/hkdf-expand-label init "server in" "" 32))))
+
+  ;; Per-packet AEAD nonce: the IV XORed with the left-padded packet number.
+  (def- pn-nonce ((iv str) (pn i64)) -> str (xor-bytes iv (cat (zeros 4) (be64 pn))))
+
+  ;; ChaCha20 header protection mask (RFC 9001 Section 5.4.4): counter and nonce come from the sample.
+  (def- hp-mask ((hp str) (sample str)) -> str
+    (sub (tls/chacha20-block hp (bytes-u32-at sample 0) (sub sample 4 16)) 0 5))
+
+  ;; Append zero bytes (PADDING frames) until payload has at least n bytes.
+  (def- pad-min ((payload str) (n i64)) -> str
+    (if (fx>= (len payload) n) payload (cat payload (zeros (fx- n (len payload))))))
+
+  ;; Encrypt payload under hdr (ending with the packet number) and apply header protection.
+  (def- protect ((hdr str) (pnoff i64) (pnlen i64) (pn i64) (payload str) (k QKeys) (long bool)) -> str
+    (let* ((ct (tls/aead-encrypt (qkeys-key k) (pn-nonce (qkeys-iv k) pn) hdr payload))
+           (soff (fx- 4 pnlen))
+           (mask (hp-mask (qkeys-hp k) (sub ct soff (fx+ soff 16))))
+           (b0 (fxxor (byte hdr 0) (fxand (byte mask 0) (if long 15 31))))
+           (pnm (xor-bytes (sub hdr pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen)))))
+      (cat (b1 b0) (sub hdr 1 pnoff) pnm ct)))
+
+  ;; Build a protected 1-RTT short header packet (spin and key phase bits zero).
+  (def quic-protect-short ((dcid str) (pn i64) (largest-acked i64) (payload str) (k QKeys)) -> str
+    (let* ((pnlen (quic-pn-encode-len pn largest-acked))
+           (hdr (cat (b1 (fxor 64 (fx- pnlen 1))) dcid (pn-bytes pn pnlen))))
+      (protect hdr (fx+ 1 (len dcid)) pnlen pn (pad-min payload (fx- 4 pnlen)) k nil)))
+
+  ;; Build a protected long header packet; ptype 0 is Initial (with token) and 2 is Handshake.
+  (def quic-protect-long ((ptype i64) (dcid str) (scid str) (token str) (pn i64) (largest-acked i64)
+                          (payload str) (k QKeys)) -> str
+    (let* ((pnlen (quic-pn-encode-len pn largest-acked))
+           (pl (pad-min payload (fx- 4 pnlen)))
+           (h0 (cat (b1 (fxor 192 (fxor (fxshl ptype 4) (fx- pnlen 1)))) (be32 1)
+                    (b1 (len dcid)) dcid (b1 (len scid)) scid
+                    (if (fx= ptype 0) (cat (vlq (len token)) token) "")))
+           (lenv (vlq (fx+ pnlen (fx+ (len pl) 16))))
+           (hdr (cat h0 lenv (pn-bytes pn pnlen))))
+      (protect hdr (fx+ (len h0) (len lenv)) pnlen pn pl k t)))
+
+  ;; Parse the invariant and version 1 header fields of the first packet in s; short headers use
+  ;; short-dcid-len. Returns nil for malformed, Retry, 0-RTT-less version mismatches and truncation.
+  (def quic-parse-header ((s str) (short-dcid-len i64)) -> (? QHdr)
+    (let ((n (len s)))
+      (cond
+        ((fx< n 1) nil)
+        ((fx= (fxand (byte s 0) 64) 0) nil)
+        ((fx= (fxand (byte s 0) 128) 0)
+         (if (fx< n (fx+ 1 short-dcid-len)) nil
+           (make-qhdr nil 3 (sub s 1 (fx+ 1 short-dcid-len)) "" "" (fx+ 1 short-dcid-len) n)))
+        ((or (fx< n 7) (not (fx= (rd32 s 1) 1))) nil)
+        (t
+         (let* ((ptype (fxand (fxshr (byte s 0) 4) 3))
+                (dl (byte s 5))
+                (p1 (fx+ 6 dl)))
+           (if (or (fx> dl 20) (fx>= p1 n) (fx= ptype 3)) nil
+             (let* ((sl (byte s p1))
+                    (p2 (fx+ (fx+ p1 1) sl)))
+               (if (or (fx> sl 20) (fx> p2 n)) nil
+                 (let ((tk (if (fx= ptype 0) (dec-lenbytes s p2 n) (cons "" p2))))
+                   (if (or (null tk) (not (vlq-ok s (cdr tk) n))) nil
+                     (let* ((plen (vlq-at s (cdr tk)))
+                            (pnoff (fx+ (cdr tk) (vlq-size-at s (cdr tk)))))
+                       (if (fx> (fx+ pnoff plen) n) nil
+                         (make-qhdr t ptype (sub s 6 p1) (sub s (fx+ p1 1) p2) (car tk) pnoff
+                                    (fx+ pnoff plen))))))))))))))
+
+  ;; Remove header protection and authenticate the packet; nil on any failure, including nonzero
+  ;; reserved bits after unmasking.
+  (def quic-unprotect ((pkt str) (h QHdr) (k QKeys) (largest i64)) -> (? QPacket)
+    (let* ((pnoff (qhdr-pnoff h))
+           (end (qhdr-end h))
+           (long (qhdr-long h)))
+      (if (or (not (keys-ok k)) (fx> (fx+ pnoff 20) end) (fx> end (len pkt))) nil
+        (let* ((mask (hp-mask (qkeys-hp k) (sub pkt (fx+ pnoff 4) (fx+ pnoff 20))))
+               (b0 (fxxor (byte pkt 0) (fxand (byte mask 0) (if long 15 31))))
+               (pnlen (fx+ (fxand b0 3) 1))
+               (pnraw (xor-bytes (sub pkt pnoff (fx+ pnoff pnlen)) (sub mask 1 (fx+ 1 pnlen))))
+               (pn (quic-pn-decode largest (be-int pnraw 0 0) (fx* 8 pnlen)))
+               (hdr (cat (b1 b0) (sub pkt 1 pnoff) pnraw))
+               (pt (tls/aead-decrypt (qkeys-key k) (pn-nonce (qkeys-iv k) pn) hdr (sub pkt (fx+ pnoff pnlen) end))))
+          (if (or (null pt) (not (fx= (fxand b0 (if long 12 24)) 0))) nil (make-qpacket pn pt b0))))))
+
+  ;; ==========================================================================
+  ;; 6. Configuration, identities and actor protocol
+  ;; ==========================================================================
+
+  ;; Endpoint configuration: Ed25519 seed (server), server public key (server) or pinned key (client,
+  ;; "" accepts any key that proves possession), ALPN, simulated loss (drop every Nth outbound 1-RTT
+  ;; ack-eliciting packet, 0 = off), idle timeout, flow control windows and the peer stream limit.
+  (struct QuicConfig
+    (seed str) (pub str) (alpn str) (drop-every i64) (idle-ms i64) (max-data i64) (max-stream-data i64)
+    (max-streams i64))
+
+  ;; Server Ed25519 identity: 32-byte private seed and raw public key.
+  (struct QuicIdentity (seed str) (pub str))
+
+  ;; Snapshot of connection state: state 0 handshake, 1 established, 2 closing, 3 draining/closed;
+  ;; close codes are -1 until a CONNECTION_CLOSE is received (peer) or sent (local).
+  (struct QuicStats
+    (state i64) (cwnd i64) (ssthresh i64) (bif i64) (sent i64) (recv i64) (lost i64) (retx i64)
+    (dropped i64) (srtt-us i64) (peer-code i64) (local-code i64) (streams i64))
+
+  ;; Mailbox protocol of the QUIC endpoint (listener) and connection actors.
+  (data QMsg
+    (QDgram (data str) (ip str) (port i64))
+    (QOpen (reply (pid QReply)) (tag i64) (bidi bool))
+    (QSend (reply (pid QReply)) (tag i64) (sid i64) (data str) (fin bool))
+    (QRecv (reply (pid QReply)) (tag i64) (sid i64) (tmo i64))
+    (QReset (reply (pid QReply)) (tag i64) (sid i64) (code i64))
+    (QAcceptStream (reply (pid QReply)) (tag i64) (tmo i64))
+    (QWaitReady (reply (pid QReply)) (tag i64) (tmo i64))
+    (QClose (reply (pid QReply)) (tag i64) (code i64) (reason str))
+    (QInfo (reply (pid QReply)) (tag i64))
+    (QConnUp (conn (pid QMsg)))
+    (QConnDown (cids (list str)))
+    (QAccept (reply (pid QReply)) (tag i64) (tmo i64))
+    (QStop (reply (pid QReply)) (tag i64)))
+
+  ;; Replies to API callers, correlated by the caller's tag. QRData: ok nil means error/reset/closed,
+  ;; ok t with empty data and fin nil means the receive timed out.
+  (data QReply
+    (QRBool (tag i64) (ok bool))
+    (QRInt (tag i64) (v i64))
+    (QRData (tag i64) (data str) (fin bool) (ok bool))
+    (QRConn (tag i64) (conn (? (pid QMsg))))
+    (QRInfo (tag i64) (info QuicStats)))
+
+  ;; Handle to a QUIC connection actor.
+  (struct QuicConn (pid (pid QMsg)) (client bool))
+
+  ;; Handle to a QUIC listener (endpoint actor, bound port and UDP socket handle).
+  (struct QuicListener (pid (pid QMsg)) (port i64) (fd i64))
+
+  ;; Create a fresh server identity from the kernel CSPRNG.
+  (def quic-new-identity () -> QuicIdentity !fs-ro
+    (let* ((cert (tls/acr-tls-self-signed-cert))
+           (pub (tls/acr-tls-cert-pubkey (car cert))))
+      (if (null pub) (error "acr_quic: identity generation failed") (make-quicidentity (cdr cert) pub))))
+
+  ;; Server configuration with defaults (30 s idle, 1 MiB connection / 256 KiB stream windows).
+  (def quic-server-config ((id QuicIdentity) (alpn str)) -> QuicConfig
+    (make-quicconfig (quicidentity-seed id) (quicidentity-pub id) alpn 0 30000 1048576 262144 100))
+
+  ;; Client configuration pinning the server Ed25519 key (pin "" accepts any authenticated key).
+  (def quic-client-config ((pin str) (alpn str)) -> QuicConfig
+    (make-quicconfig "" pin alpn 0 30000 1048576 262144 100))
+
+  ;; Enable deterministic simulated loss of every nth outbound 1-RTT ack-eliciting packet.
+  (def quic-config-with-drop ((c QuicConfig) (n i64)) -> QuicConfig (quicconfig-with-drop-every c n))
+
+  ;; Override the advertised connection and per-stream receive windows.
+  (def quic-config-with-windows ((c QuicConfig) (max-data i64) (max-stream-data i64)) -> QuicConfig
+    (quicconfig-with-max-stream-data (quicconfig-with-max-data c max-data) max-stream-data))
+
+  ;; ==========================================================================
+  ;; 7. Connection state
+  ;; ==========================================================================
+
+  ;; One sent ack-eliciting packet awaiting acknowledgement.
+  (struct QSent (pn i64) (time i64) (size i64) (frames (list QFrame)))
+
+  ;; One packet number space: numbering, received ranges and replay floor, sent packets, queued frames, CRYPTO
+  ;; stream state (reassembly chunks, contiguous offset, unparsed handshake bytes) and keys.
+  (struct QSpace
+    (next-pn i64) (largest-rx i64) (rx-ranges (list (pair i64 i64))) (rx-floor i64) (ack-pending bool)
+    (largest-acked i64) (sent (map i64 QSent)) (pending (list QFrame))
+    (crypto-tx i64) (crypto-rx (map i64 str)) (crypto-rx-off i64) (crypto-buf str)
+    (tx QKeys) (rx QKeys))
+
+  ;; One stream: send buffer/offset/FIN/peer limit/reset, and receive reassembly, readable queue
+  ;; (reversed), final size, highest offset, advertised limit, bytes read and reset code.
+  (struct QStream
+    (id i64) (tx-buf str) (tx-off i64) (tx-fin bool) (tx-fin-sent bool) (tx-max i64) (tx-reset bool)
+    (rx-chunks (map i64 str)) (rx-off i64) (rx-ready (list str)) (rx-ready-len i64) (rx-fin i64)
+    (rx-high i64) (rx-max i64) (rx-read i64) (rx-reset i64) (fin-delivered bool))
+
+  ;; RFC 9002 congestion and RTT state (nanoseconds).
+  (struct QCong
+    (cwnd i64) (ssthresh i64) (bif i64) (recovery i64) (srtt i64) (rttvar i64) (latest i64)
+    (pto-count i64) (probes i64))
+
+  ;; Connection flow control and stream accounting.
+  (struct QFlow
+    (peer-max-data i64) (tx-data i64) (rx-max-data i64) (rx-data i64) (rx-read i64)
+    (peer-sd-bl i64) (peer-sd-br i64) (peer-sd-uni i64) (peer-max-bidi i64) (peer-max-uni i64)
+    (next-bidi i64) (next-uni i64) (peer-bidi-count i64) (peer-uni-count i64)
+    (our-max-bidi i64) (our-max-uni i64) (peer-bidi-closed i64) (peer-uni-closed i64))
+
+  ;; Packet counters.
+  (struct QCnt (sent i64) (recv i64) (lost i64) (retx i64) (dropped i64) (app-elic i64))
+
+  ;; Handshake secrets and progress (client steps 0..5, server steps 10..12).
+  (struct QHs
+    (priv str) (pub str) (random str) (transcript str) (hs-secret str) (c-hs str) (s-hs str)
+    (peer-key str) (step i64))
+
+  ;; A blocked API call waiting for data, a peer stream or handshake completion.
+  (struct QPend (reply (pid QReply)) (tag i64) (sid i64) (deadline i64))
+
+  ;; Complete connection actor state; born, rx-bytes, tx-bytes and validated drive the server
+  ;; handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit.
+  (struct QConn
+    (client bool) (fd i64) (ip str) (port i64) (dcid str) (scid str) (odcid str) (cfg QuicConfig)
+    (state i64) (sp0 QSpace) (sp1 QSpace) (sp2 QSpace)
+    (streams (map i64 QStream)) (sendq (list i64)) (new-streams (list i64))
+    (flow QFlow) (cc QCong) (cnt QCnt) (hs QHs)
+    (reads (list QPend)) (accepts (list QPend)) (readys (list QPend))
+    (endpoint (? (pid QMsg))) (early (list str)) (last-rx i64)
+    (err-code i64) (err-reason str) (peer-code i64) (local-code i64)
+    (close-req (? QPend)) (close-code i64) (close-reason str) (close-dgram str) (close-resends i64)
+    (close-due bool) (linger i64) (discard i64) (announced bool)
+    (born i64) (rx-bytes i64) (tx-bytes i64) (validated bool))
+
+  ;; Fresh packet number space with the given keys.
+  (def- new-space ((tx QKeys) (rx QKeys)) -> QSpace
+    (make-qspace 0 -1 nil 0 nil -1 (map) nil 0 (map) 0 "" tx rx))
+
+  ;; Fresh stream with the given send and receive limits.
+  (def- new-stream ((sid i64) (tx-max i64) (rx-max i64)) -> QStream
+    (make-qstream sid "" 0 nil nil tx-max nil (map) 0 nil 0 -1 0 rx-max 0 -1 nil))
+
+  ;; Derive 32 independent bytes for purpose label from a connection seed.
+  (def- seed-bytes ((seed str) (label str)) -> str (hmac-sha256 seed label))
+
+  ;; 32-byte seed from three kernel CSPRNG UUIDs.
+  (def- random-seed () -> str !fs-ro
+    (sha256 (cat (read-file "/proc/sys/kernel/random/uuid") (read-file "/proc/sys/kernel/random/uuid")
+                 (read-file "/proc/sys/kernel/random/uuid"))))
+
+  ;; Build connection state; Initial keys come from the client's original DCID.
+  (def- new-conn ((client bool) (fd i64) (ip str) (port i64) (dcid str) (scid str) (odcid str)
+                  (cfg QuicConfig) (seed str) (now i64) (endpoint (? (pid QMsg)))) -> QConn
+    (let* ((secs (quic-initial-secrets odcid))
+           (ck (quic-derive-keys (car secs)))
+           (sk (quic-derive-keys (cdr secs)))
+           (priv (seed-bytes seed "x25519"))
+           (ms (quicconfig-max-streams cfg))
+           (flow (make-qflow 0 0 (quicconfig-max-data cfg) 0 0 0 0 0 0 0 0 0 0 0 ms ms 0 0))
+           (hs (make-qhs priv (tls/x25519-base priv) (seed-bytes seed "random") "" "" "" "" ""
+                         (if client 0 10))))
+      (make-qconn client fd ip port dcid scid odcid cfg 0
+                  (if client (new-space ck sk) (new-space sk ck)) (new-space (no-keys) (no-keys))
+                  (new-space (no-keys) (no-keys))
+                  (map) nil nil flow (make-qcong 12000 1000000000000 0 0 333000000 166000000 0 0 0)
+                  (make-qcnt 0 0 0 0 0 0) hs nil nil nil endpoint nil now -1 "" -1 -1 nil 0 "" "" 0 nil 0 0
+                  nil now 0 0 client)))
+
+  ;; Space i of the connection (0 Initial, 1 Handshake, 2 application).
+  (def- cspace ((c QConn) (i i64)) -> QSpace
+    (cond ((fx= i 0) (qconn-sp0 c)) ((fx= i 1) (qconn-sp1 c)) (t (qconn-sp2 c))))
+
+  ;; Replace space i.
+  (def- cset ((c QConn) (i i64) (sp QSpace)) -> QConn
+    (cond ((fx= i 0) (qconn-with-sp0 c sp)) ((fx= i 1) (qconn-with-sp1 c sp)) (t (qconn-with-sp2 c sp))))
+
+  ;; Record the first fatal error; the connection step closes with this transport error code.
+  (def- fail ((c QConn) (code i64) (reason str)) -> QConn
+    (if (fx>= (qconn-err-code c) 0) c (qconn-with-err-reason (qconn-with-err-code c code) reason)))
+
+  ;; True once the connection stopped processing packets.
+  (def- conn-done ((c QConn)) -> bool (or (fx>= (qconn-err-code c) 0) (fx>= (qconn-state c) 2)))
+
+  ;; True when n more bytes may be sent: a server whose client address is not yet validated may send
+  ;; at most three times the bytes it received (RFC 9000 Section 8.1).
+  (def- amp-ok ((c QConn) (n i64)) -> bool
+    (or (qconn-validated c) (fx<= (fx+ (qconn-tx-bytes c) n) (fx* 3 (qconn-rx-bytes c)))))
+
+  ;; Account n transmitted bytes against the anti-amplification budget.
+  (def- add-tx ((c QConn) (n i64)) -> QConn (qconn-with-tx-bytes c (fx+ (qconn-tx-bytes c) n)))
+
+  ;; Server handshake deadline: an unestablished server connection is dropped after 5 s (or the idle
+  ;; timeout when shorter) so unauthenticated Initials cannot pin connection slots.
+  (def- hs-timeout-ns ((c QConn)) -> i64 (fx* (imin 5000 (quicconfig-idle-ms (qconn-cfg c))) 1000000))
+
+  ;; Append a control frame to space i.
+  (def- queue-frame ((c QConn) (i i64) (f QFrame)) -> QConn
+    (let ((sp (cspace c i)))
+      (cset c i (qspace-with-pending sp (append (qspace-pending sp) (list f))))))
+
+  ;; Split handshake bytes into CRYPTO frames of at most 900 bytes.
+  (def- crypto-frames ((data str) (off i64) (pos i64) (acc (list QFrame))) -> (list QFrame)
+    (if (fx>= pos (len data)) (reverse acc)
+      (let ((n (imin 900 (fx- (len data) pos))))
+        (crypto-frames data off (fx+ pos n) (cons (FCrypto (fx+ off pos) (sub data pos (fx+ pos n))) acc)))))
+
+  ;; Queue handshake bytes on the CRYPTO stream of space i.
+  (def- queue-crypto ((c QConn) (i i64) (data str)) -> QConn
+    (let* ((sp (cspace c i))
+           (fs (crypto-frames data (qspace-crypto-tx sp) 0 nil)))
+      (cset c i (qspace-with-crypto-tx (qspace-with-pending sp (append (qspace-pending sp) fs))
+                  (fx+ (qspace-crypto-tx sp) (len data))))))
+
+  ;; Install traffic keys for space i.
+  (def- install-keys ((c QConn) (i i64) (tx QKeys) (rx QKeys)) -> QConn
+    (cset c i (qspace-with-rx (qspace-with-tx (cspace c i) tx) rx)))
+
+  ;; Sum the in-flight bytes of sent packets.
+  (def- sent-bytes ((ks (list i64)) (sent (map i64 QSent)) (acc i64)) -> i64
+    (if (null ks) acc (sent-bytes (cdr ks) sent (fx+ acc (qsent-size (get sent (car ks)))))))
+
+  ;; Discard space i (RFC 9001 Section 4.9): drop keys, queued frames and in-flight accounting.
+  (def- discard-space ((c QConn) (i i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (sent (qspace-sent sp))
+           (cc (qconn-cc c))
+           (freed (sent-bytes (map-keys sent) sent 0)))
+      (qconn-with-cc
+        (cset c i (qspace-with-ack-pending (qspace-with-pending (qspace-with-sent
+                    (qspace-with-rx (qspace-with-tx sp (no-keys)) (no-keys)) (map)) nil) nil))
+        (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) freed))))))
+
+  ;; ==========================================================================
+  ;; 8. Received packet number ranges and reassembly
+  ;; ==========================================================================
+
+  ;; Keep at most n leading ranges.
+  (def- take-ranges ((rs (list (pair i64 i64))) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null rs) (fx<= n 0)) (reverse acc) (take-ranges (cdr rs) (fx- n 1) (cons (car rs) acc))))
+
+  ;; Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+  (def- ranges-add-loop ((rs (list (pair i64 i64))) (pn i64) (prefix (list (pair i64 i64))))
+    -> (list (pair i64 i64))
+    (if (null rs) (append (reverse prefix) (list (cons pn pn)))
+      (let ((hi (car (car rs)))
+            (lo (cdr (car rs))))
+        (cond
+          ((fx> pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn pn) rs)))
+          ((fx= pn (fx+ hi 1)) (append (reverse prefix) (cons (cons pn lo) (cdr rs))))
+          ((fx>= pn lo) (append (reverse prefix) rs))
+          ((fx= pn (fx- lo 1))
+           (let ((rest (cdr rs)))
+             (if (and (not (null rest)) (fx= (car (car rest)) (fx- pn 1)))
+               (append (reverse prefix) (cons (cons hi (cdr (car rest))) (cdr rest)))
+               (append (reverse prefix) (cons (cons hi pn) rest)))))
+          (t (ranges-add-loop (cdr rs) pn (cons (car rs) prefix)))))))
+
+  ;; Ranges after the first n (the ones take-ranges drops).
+  (def- drop-ranges ((rs (list (pair i64 i64))) (n i64)) -> (list (pair i64 i64))
+    (if (or (null rs) (fx<= n 0)) rs (drop-ranges (cdr rs) (fx- n 1))))
+
+  ;; Record pn in the received ranges (keeping the 32 most recent) and raise the replay floor past every
+  ;; evicted range so an evicted packet can never be processed again; returns (ranges . floor).
+  (def quic-pn-window-add ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> (pair (list (pair i64 i64)) i64)
+    (let* ((all (ranges-add-loop rs pn nil))
+           (gone (drop-ranges all 32)))
+      (cons (take-ranges all 32 nil) (if (null gone) floor (imax floor (fx+ (car (car gone)) 1))))))
+
+  ;; True when pn must be ignored: already received or below the replay floor (RFC 9000 Section 12.3).
+  (def quic-pn-window-dup ((rs (list (pair i64 i64))) (floor i64) (pn i64)) -> bool
+    (or (fx< pn floor) (ranges-has rs pn)))
+
+  ;; True when pn was already received (duplicate suppression).
+  (def- ranges-has ((rs (list (pair i64 i64))) (pn i64)) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (fx<= pn (car (car rs))) (fx>= pn (cdr (car rs)))) t)
+      (t (ranges-has (cdr rs) pn))))
+
+  ;; True when pn lies in one of the acknowledged ranges.
+  (def- in-ranges ((rs (list (pair i64 i64))) (pn i64)) -> bool (ranges-has rs pn))
+
+  ;; Reassembly outcome: remaining out-of-order chunks (disjoint, all above off), new contiguous offset,
+  ;; newly contiguous data, and ok nil when the insert would exceed the chunk-count cap.
+  (struct RxIns (chunks (map i64 str)) (off i64) (data (list str)) (ok bool))
+
+  ;; Most out-of-order chunks buffered per stream (legitimate 1000-byte framing of a 256 KiB window
+  ;; needs about 262).
+  (def- stream-chunk-cap () -> i64 1024)
+
+  ;; Most out-of-order CRYPTO chunks buffered per packet number space (a 64 KiB window of 900-byte
+  ;; frames needs about 73).
+  (def- crypto-chunk-cap () -> i64 256)
+
+  ;; Cut the piece d at offset a by the buffered range [k, e), keeping only the parts outside it.
+  (def- cut-piece ((a i64) (d str) (k i64) (e i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (let ((b (fx+ a (len d))))
+      (if (or (fx<= b k) (fx>= a e)) (cons (cons a d) acc)
+        (let ((acc1 (if (fx< a k) (cons (cons a (sub d 0 (fx- k a))) acc) acc)))
+          (if (fx> b e) (cons (cons e (sub d (fx- e a) (len d))) acc1) acc1)))))
+
+  ;; Cut every pending piece by the buffered range [k, e).
+  (def- cut-all ((ps (list (pair i64 str))) (k i64) (e i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (null ps) acc (cut-all (cdr ps) k e (cut-piece (car (car ps)) (cdr (car ps)) k e acc))))
+
+  ;; Remove every already-buffered byte from the pieces so stored chunks never overlap.
+  (def- trim-pieces ((ks (list i64)) (chunks (map i64 str)) (ps (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (or (null ks) (null ps)) ps
+      (trim-pieces (cdr ks) chunks (cut-all ps (car ks) (fx+ (car ks) (len (get chunks (car ks)))) nil))))
+
+  ;; Store disjoint pieces in the chunk map.
+  (def- put-pieces ((chunks (map i64 str)) (ps (list (pair i64 str)))) -> (map i64 str)
+    (if (null ps) chunks (put-pieces (put chunks (car (car ps)) (cdr (car ps))) (cdr ps))))
+
+  ;; Drop buffered chunks that start below end (newly covered by contiguous data), returning
+  ;; (chunks . tail) where tail is the part of the one chunk that may straddle end.
+  (def- absorb ((ks (list i64)) (chunks (map i64 str)) (end i64) (tail str)) -> (pair (map i64 str) str)
+    (if (null ks) (cons chunks tail)
+      (let ((k (car ks)))
+        (if (fx>= k end) (absorb (cdr ks) chunks end tail)
+          (let* ((x (get chunks k))
+                 (e (fx+ k (len x))))
+            (absorb (cdr ks) (del chunks k) end (if (fx> e end) (sub x (fx- end k) (len x)) tail)))))))
+
+  ;; Pull buffered chunks that start exactly at the contiguous offset rxo (chunks are disjoint).
+  (def- reasm-drain ((chunks (map i64 str)) (rxo i64) (acc (list str))) -> RxIns
+    (if (not (has chunks rxo)) (make-rxins chunks rxo (reverse acc) t)
+      (let ((d (get chunks rxo)))
+        (reasm-drain (del chunks rxo) (fx+ rxo (len d)) (cons d acc)))))
+
+  ;; Insert data at off into a reassembly buffer whose contiguous prefix ends at rxo. Overlaps are
+  ;; trimmed on insert so buffered bytes never exceed the receive window, and at most cap chunks are
+  ;; held (ok nil when an insert would exceed it).
+  (def- reasm-insert ((chunks (map i64 str)) (rxo i64) (off i64) (d str) (cap i64)) -> RxIns
+    (let ((end (fx+ off (len d))))
+      (cond
+        ((fx<= end rxo) (make-rxins chunks rxo nil t))
+        ((fx<= off rxo)
+         (let* ((head (sub d (fx- rxo off) (len d)))
+                (ab (if (fx= (len chunks) 0) (cons chunks "") (absorb (map-keys chunks) chunks end "")))
+                (first (if (fx= (len (cdr ab)) 0) (list head) (list (cdr ab) head))))
+           (reasm-drain (car ab) (fx+ end (len (cdr ab))) first)))
+        (t
+         (let ((ps (trim-pieces (map-keys chunks) chunks (list (cons off d)))))
+           (cond
+             ((null ps) (make-rxins chunks rxo nil t))
+             ((fx> (fx+ (len chunks) (len ps)) cap) (make-rxins chunks rxo nil nil))
+             (t (make-rxins (put-pieces chunks ps) rxo nil t))))))))
+
+  ;; Total length of byte chunks.
+  (def- chunks-len ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Prepend xs onto acc in reverse (pushes in-order chunks onto a reversed queue).
+  (def- rev-onto ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; ==========================================================================
+  ;; 9. Transport parameters and handshake
+  ;; ==========================================================================
+
+  ;; Encode one integer transport parameter.
+  (def- tp-int ((id i64) (v i64)) -> str
+    (let ((e (vlq v))) (cat (vlq id) (vlq (len e)) e)))
+
+  ;; Encode one byte-string transport parameter.
+  (def- tp-bytes ((id i64) (b str)) -> str (cat (vlq id) (vlq (len b)) b))
+
+  ;; Our transport parameters (the server also echoes original_destination_connection_id).
+  (def- encode-tp ((c QConn)) -> str
+    (let* ((cfg (qconn-cfg c))
+           (msd (quicconfig-max-stream-data cfg))
+           (ms (quicconfig-max-streams cfg)))
+      (cat (if (qconn-client c) "" (tp-bytes 0 (qconn-odcid c)))
+           (tp-int 1 (quicconfig-idle-ms cfg)) (tp-int 3 1452)
+           (tp-int 4 (quicconfig-max-data cfg)) (tp-int 5 msd) (tp-int 6 msd) (tp-int 7 msd)
+           (tp-int 8 ms) (tp-int 9 ms) (tp-int 11 5) (tp-bytes 15 (qconn-scid c)))))
+
+  ;; Decode transport parameters into id -> raw value, rejecting duplicates and truncation.
+  (def- decode-tp ((s str) (off i64) (acc (map i64 str))) -> (? (map i64 str))
+    (cond
+      ((fx>= off (len s)) acc)
+      ((not (vlq-ok s off (len s))) nil)
+      (t
+       (let* ((id (vlq-at s off))
+              (rs (dec-lenbytes s (fx+ off (vlq-size-at s off)) (len s))))
+         (if (or (null rs) (has acc id)) nil (decode-tp s (cdr rs) (put acc id (car rs))))))))
+
+  ;; Integer transport parameter id, dflt when absent, or -1 when malformed.
+  (def- tp-get ((m (map i64 str)) (id i64) (dflt i64)) -> i64
+    (if (not (has m id)) dflt
+      (let* ((raw (get m id))
+             (r (quic-vlq-decode raw 0)))
+        (if (and (not (null r)) (fx= (cdr r) (len raw))) (car r) -1))))
+
+  ;; Apply and authenticate the peer's transport parameters (RFC 9000 Section 7.3).
+  (def- apply-peer-tp ((c QConn) (m (map i64 str))) -> QConn
+    (let* ((fl (qconn-flow c))
+           (md (tp-get m 4 0))
+           (bl (tp-get m 5 0))
+           (br (tp-get m 6 0))
+           (uni (tp-get m 7 0))
+           (mb (tp-get m 8 0))
+           (mu (tp-get m 9 0))
+           (cid-ok (and (has m 15) (equal (get m 15) (qconn-dcid c))))
+           (odcid-ok (or (not (qconn-client c)) (and (has m 0) (equal (get m 0) (qconn-odcid c)))))
+           (bad (or (fx< md 0) (fx< bl 0) (fx< br 0) (fx< uni 0) (fx< mb 0) (fx< mu 0))))
+      (if (or bad (not cid-ok) (not odcid-ok)) (fail c 8 "transport parameter error")
+        (qconn-with-flow c (qflow-with-peer-max-uni (qflow-with-peer-max-bidi (qflow-with-peer-sd-uni
+                             (qflow-with-peer-sd-br (qflow-with-peer-sd-bl (qflow-with-peer-max-data fl md) bl) br)
+                             uni) mb) mu)))))
+
+  ;; Frame one handshake message as type, 24-bit length and body.
+  (def- hs-wrap ((mt i64) (body str)) -> str (cat (b1 mt) (be24 (len body)) body))
+
+  ;; TLS 1.3 handshake secrets (hs-secret c-hs s-hs) from the X25519 secret and hello transcript hash.
+  (def- hs-secrets ((shared str) (th str)) -> (list str)
+    (let* ((z (zeros 32))
+           (early (tls/hkdf-extract z z))
+           (hs (tls/hkdf-extract (tls/derive-secret early "derived" "") shared)))
+      (list hs (tls/hkdf-expand-label hs "c hs traffic" th 32) (tls/hkdf-expand-label hs "s hs traffic" th 32))))
+
+  ;; TLS 1.3 application secrets (c-ap . s-ap) from the handshake secret and full transcript hash.
+  (def- ap-secrets ((hs str) (th str)) -> (pair str str)
+    (let ((master (tls/hkdf-extract (tls/derive-secret hs "derived" "") (zeros 32))))
+      (cons (tls/hkdf-expand-label master "c ap traffic" th 32) (tls/hkdf-expand-label master "s ap traffic" th 32))))
+
+  ;; Finished verify_data: HMAC of the transcript hash under the finished key of base.
+  (def- finished-mac ((base str) (th str)) -> str
+    (hmac-sha256 (tls/hkdf-expand-label base "finished" "" 32) th))
+
+  ;; TLS 1.3 CertificateVerify signed content for the server.
+  (def- cv-content ((th str)) -> str
+    (cat (rep-loop 64 " " nil) "TLS 1.3, server CertificateVerify" (b1 0) th))
+
+  ;; Encode ALPN as a one-byte length prefix and the protocol name.
+  (def- alpn-bytes ((alpn str)) -> str (cat (b1 (len alpn)) alpn))
+
+  ;; Start the client handshake by queueing the ClientHello in the Initial space.
+  (def- client-start ((c QConn)) -> QConn
+    (let* ((hs (qconn-hs c))
+           (ch (hs-wrap 1 (cat (qhs-random hs) (qhs-pub hs) (alpn-bytes (quicconfig-alpn (qconn-cfg c))) (encode-tp c)))))
+      (queue-crypto (qconn-with-hs c (qhs-with-transcript hs ch)) 0 ch)))
+
+  ;; Client: ServerHello -> X25519 secret, handshake keys.
+  (def- cli-on-sh ((c QConn) (body str) (raw str)) -> QConn
+    (if (not (fx= (len body) 64)) (fail c 306 "bad ServerHello")
+      (let* ((hs (qconn-hs c))
+             (shared (tls/x25519-scalarmult (qhs-priv hs) (sub body 32 64))))
+        (if (equal shared (zeros 32)) (fail c 303 "degenerate X25519 share")
+          (let* ((tr (cat (qhs-transcript hs) raw))
+                 (sec (hs-secrets shared (sha256 tr)))
+                 (hs2 (qhs-with-step (qhs-with-s-hs (qhs-with-c-hs (qhs-with-hs-secret (qhs-with-transcript hs tr)
+                                                                       (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 1)))
+            (install-keys (qconn-with-hs c hs2) 1 (quic-derive-keys (nth 1 sec)) (quic-derive-keys (nth 2 sec))))))))
+
+  ;; Client: EncryptedExtensions -> ALPN check and peer transport parameters.
+  (def- cli-on-ee ((c QConn) (body str) (raw str)) -> QConn
+    (if (or (fx< (len body) 1) (fx> (fx+ 1 (byte body 0)) (len body))) (fail c 306 "bad EncryptedExtensions")
+      (let* ((al (byte body 0))
+             (alpn (sub body 1 (fx+ 1 al)))
+             (tpm (decode-tp body (fx+ 1 al) (map)))
+             (hs (qconn-hs c)))
+        (cond
+          ((not (equal alpn (quicconfig-alpn (qconn-cfg c)))) (fail c 376 "ALPN mismatch"))
+          ((null tpm) (fail c 8 "malformed transport parameters"))
+          (t (qconn-with-hs (apply-peer-tp c tpm) (qhs-with-step (qhs-with-transcript hs (cat (qhs-transcript hs) raw)) 2)))))))
+
+  ;; Client: Certificate (raw Ed25519 key) -> pin check.
+  (def- cli-on-cert ((c QConn) (body str) (raw str)) -> QConn
+    (let ((pin (quicconfig-pub (qconn-cfg c)))
+          (hs (qconn-hs c)))
+      (cond
+        ((not (fx= (len body) 32)) (fail c 298 "bad certificate"))
+        ((and (fx> (len pin) 0) (not (equal pin body))) (fail c 298 "server key does not match pin"))
+        (t (qconn-with-hs c (qhs-with-step (qhs-with-peer-key (qhs-with-transcript hs (cat (qhs-transcript hs) raw)) body) 3))))))
+
+  ;; Client: CertificateVerify -> Ed25519 proof of possession over the transcript.
+  (def- cli-on-cv ((c QConn) (body str) (raw str)) -> QConn
+    (let* ((hs (qconn-hs c))
+           (th (sha256 (qhs-transcript hs))))
+      (if (or (not (fx= (len body) 64)) (not (tls/ed25519-verify (qhs-peer-key hs) (cv-content th) body)))
+        (fail c 307 "CertificateVerify failed")
+        (qconn-with-hs c (qhs-with-step (qhs-with-transcript hs (cat (qhs-transcript hs) raw)) 4)))))
+
+  ;; Client: server Finished -> 1-RTT keys, client Finished, Initial keys discarded after the flush.
+  (def- cli-on-fin ((c QConn) (body str) (raw str)) -> QConn
+    (let* ((hs (qconn-hs c))
+           (expect (finished-mac (qhs-s-hs hs) (sha256 (qhs-transcript hs)))))
+      (if (not (ct-eq body expect)) (fail c 307 "server Finished mismatch")
+        (let* ((tr (cat (qhs-transcript hs) raw))
+               (th (sha256 tr))
+               (aps (ap-secrets (qhs-hs-secret hs) th))
+               (cfin (hs-wrap 20 (finished-mac (qhs-c-hs hs) th)))
+               (c1 (queue-crypto (qconn-with-hs c (qhs-with-step (qhs-with-transcript hs tr) 5)) 1 cfin))
+               (c2 (install-keys c1 2 (quic-derive-keys (car aps)) (quic-derive-keys (cdr aps)))))
+          (qconn-with-discard (qconn-with-state c2 1) (fxor (qconn-discard c2) 1))))))
+
+  ;; Server: ClientHello -> ServerHello, full server flight, handshake and 1-RTT keys.
+  (def- srv-on-ch ((c QConn) (body str) (raw str)) -> QConn
+    (if (or (fx< (len body) 65) (fx> (fx+ 65 (byte body 64)) (len body))) (fail c 306 "bad ClientHello")
+      (let* ((al (byte body 64))
+             (alpn (sub body 65 (fx+ 65 al)))
+             (tpm (decode-tp body (fx+ 65 al) (map)))
+             (cfg (qconn-cfg c))
+             (hs (qconn-hs c))
+             (shared (tls/x25519-scalarmult (qhs-priv hs) (sub body 32 64))))
+        (cond
+          ((not (equal alpn (quicconfig-alpn cfg))) (fail c 376 "ALPN mismatch"))
+          ((null tpm) (fail c 8 "malformed transport parameters"))
+          ((equal shared (zeros 32)) (fail c 303 "degenerate X25519 share"))
+          (t (srv-flight (apply-peer-tp c tpm) hs shared alpn raw))))))
+
+  ;; Server flight after a valid ClientHello: ServerHello, EncryptedExtensions, Certificate,
+  ;; CertificateVerify and Finished with handshake and 1-RTT keys. A connection that already failed
+  ;; (rejected transport parameters) is returned untouched so its close goes out in the Initial space.
+  (def- srv-flight ((c0 QConn) (hs QHs) (shared str) (alpn str) (raw str)) -> QConn
+    (if (conn-done c0) c0
+      (let* ((cfg (qconn-cfg c0))
+             (sh (hs-wrap 2 (cat (qhs-random hs) (qhs-pub hs))))
+             (tr1 (cat raw sh))
+             (sec (hs-secrets shared (sha256 tr1)))
+             (ee (hs-wrap 8 (cat (alpn-bytes alpn) (encode-tp c0))))
+             (cert (hs-wrap 11 (quicconfig-pub cfg)))
+             (tr2 (cat tr1 ee cert))
+             (cv (hs-wrap 15 (tls/ed25519-sign (quicconfig-seed cfg) (cv-content (sha256 tr2)))))
+             (tr3 (cat tr2 cv))
+             (sfin (hs-wrap 20 (finished-mac (nth 2 sec) (sha256 tr3))))
+             (tr4 (cat tr3 sfin))
+             (aps (ap-secrets (nth 0 sec) (sha256 tr4)))
+             (hs2 (qhs-with-step (qhs-with-s-hs (qhs-with-c-hs (qhs-with-hs-secret (qhs-with-transcript hs tr4)
+                                                                   (nth 0 sec)) (nth 1 sec)) (nth 2 sec)) 11))
+             (c1 (queue-crypto (qconn-with-hs c0 hs2) 0 sh))
+             (c2 (install-keys c1 1 (quic-derive-keys (nth 2 sec)) (quic-derive-keys (nth 1 sec))))
+             (c3 (queue-crypto c2 1 (cat ee cert cv sfin))))
+        (install-keys c3 2 (quic-derive-keys (cdr aps)) (quic-derive-keys (car aps))))))
+
+  ;; Server: client Finished -> established; HANDSHAKE_DONE queued, Handshake keys discarded after the flush.
+  (def- srv-on-fin ((c QConn) (body str) (raw str)) -> QConn
+    (let* ((hs (qconn-hs c))
+           (expect (finished-mac (qhs-c-hs hs) (sha256 (qhs-transcript hs)))))
+      (if (not (ct-eq body expect)) (fail c 307 "client Finished mismatch")
+        (let ((c1 (queue-frame (qconn-with-hs c (qhs-with-step hs 12)) 2 (FHandshakeDone))))
+          (qconn-with-discard (qconn-with-state c1 1) (fxor (qconn-discard c1) 2))))))
+
+  ;; Dispatch one complete handshake message by role, space and expected step.
+  (def- hs-msg ((c QConn) (i i64) (mt i64) (body str) (raw str)) -> QConn
+    (let ((step (qhs-step (qconn-hs c)))
+          (cl (qconn-client c)))
+      (cond
+        ((and cl (fx= i 0) (fx= mt 2) (fx= step 0)) (cli-on-sh c body raw))
+        ((and cl (fx= i 1) (fx= mt 8) (fx= step 1)) (cli-on-ee c body raw))
+        ((and cl (fx= i 1) (fx= mt 11) (fx= step 2)) (cli-on-cert c body raw))
+        ((and cl (fx= i 1) (fx= mt 15) (fx= step 3)) (cli-on-cv c body raw))
+        ((and cl (fx= i 1) (fx= mt 20) (fx= step 4)) (cli-on-fin c body raw))
+        ((and (not cl) (fx= i 0) (fx= mt 1) (fx= step 10)) (srv-on-ch c body raw))
+        ((and (not cl) (fx= i 1) (fx= mt 20) (fx= step 11)) (srv-on-fin c body raw))
+        (t (fail c 266 "unexpected handshake message")))))
+
+  ;; Parse and dispatch every complete handshake message buffered in space i.
+  (def- hs-drive ((c QConn) (i i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (buf (qspace-crypto-buf sp)))
+      (if (or (fx< (len buf) 4) (conn-done c)) c
+        (let ((mlen (rd24 buf 1)))
+          (cond
+            ((fx> mlen 16384) (fail c 306 "handshake message too large"))
+            ((fx> (fx+ 4 mlen) (len buf)) c)
+            (t
+             (let* ((raw (sub buf 0 (fx+ 4 mlen)))
+                    (c1 (cset c i (qspace-with-crypto-buf sp (sub buf (fx+ 4 mlen) (len buf))))))
+               (hs-drive (hs-msg c1 i (byte raw 0) (sub raw 4 (len raw)) raw) i))))))))
+
+  ;; Reassemble CRYPTO data in space i and run the handshake on any newly contiguous bytes.
+  (def- on-crypto ((c QConn) (i i64) (off i64) (d str)) -> QConn
+    (let* ((sp (cspace c i))
+           (rxo (qspace-crypto-rx-off sp))
+           (end (fx+ off (len d))))
+      (cond
+        ((fx> end (fx+ rxo 65536)) (fail c 13 "CRYPTO buffer exceeded"))
+        ((fx<= end rxo) c)
+        (t
+         (let ((ins (reasm-insert (qspace-crypto-rx sp) rxo off d (crypto-chunk-cap))))
+           (if (not (rxins-ok ins)) (fail c 13 "too many CRYPTO fragments")
+             (let ((sp2 (qspace-with-crypto-buf (qspace-with-crypto-rx-off (qspace-with-crypto-rx sp (rxins-chunks ins))
+                                                  (rxins-off ins))
+                          (bytes-concat (cons (qspace-crypto-buf sp) (rxins-data ins))))))
+               (hs-drive (cset c i sp2) i))))))))
+
+  ;; ==========================================================================
+  ;; 10. Loss detection and congestion control (RFC 9002)
+  ;; ==========================================================================
+
+  ;; Time-threshold loss delay: 9/8 of the larger RTT estimate, at least 1 ms.
+  (def- loss-delay ((c QConn)) -> i64
+    (let ((cc (qconn-cc c)))
+      (imax 1000000 (fx/ (fx* 9 (imax (qcong-srtt cc) (qcong-latest cc))) 8))))
+
+  ;; Probe timeout period for space i, before exponential backoff.
+  (def- pto-period ((c QConn) (i i64)) -> i64
+    (let ((cc (qconn-cc c)))
+      (fx+ (qcong-srtt cc) (fx+ (imax (fx* 4 (qcong-rttvar cc)) 1000000) (if (fx= i 2) 5000000 0)))))
+
+  ;; Fold an RTT sample into the smoothed estimates (RFC 9002 Section 5.3).
+  (def- rtt-update ((c QConn) (sample i64)) -> QConn
+    (let* ((cc (qconn-cc c))
+           (s (imax sample 1000)))
+      (qconn-with-cc c
+        (if (fx= (qcong-latest cc) 0)
+          (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc s) (fx/ s 2)) s)
+          (let ((var (fx+ (fx/ (fx* 3 (qcong-rttvar cc)) 4) (fx/ (imax (fx- (qcong-srtt cc) s) (fx- s (qcong-srtt cc))) 4))))
+            (qcong-with-latest (qcong-with-rttvar (qcong-with-srtt cc (fx+ (fx/ (fx* 7 (qcong-srtt cc)) 8) (fx/ s 8))) var) s))))))
+
+  ;; NewReno growth for one acknowledged packet: slow start below ssthresh, else congestion avoidance.
+  (def- cc-on-ack ((cc QCong) (p QSent)) -> QCong
+    (let ((bif (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))))
+      (cond
+        ((fx<= (qsent-time p) (qcong-recovery cc)) bif)
+        ((fx< (qcong-cwnd cc) (qcong-ssthresh cc)) (qcong-with-cwnd bif (fx+ (qcong-cwnd cc) (qsent-size p))))
+        (t (qcong-with-cwnd bif (fx+ (qcong-cwnd cc) (imax 1 (fx/ (fx* 1200 (qsent-size p)) (qcong-cwnd cc)))))))))
+
+  ;; NewReno congestion event: halve the window once per recovery period.
+  (def- cc-on-loss ((cc QCong) (sent-time i64) (now i64)) -> QCong
+    (if (fx<= sent-time (qcong-recovery cc)) cc
+      (let ((half (imax 2400 (fx/ (qcong-cwnd cc) 2))))
+        (qcong-with-cwnd (qcong-with-ssthresh (qcong-with-recovery cc now) half) half))))
+
+  ;; Keep only frames worth retransmitting (ACK, PADDING, CLOSE and PATH_RESPONSE are regenerated).
+  (def- retx-frames ((fs (list QFrame)) (acc (list QFrame))) -> (list QFrame)
+    (if (null fs) (reverse acc)
+      (let ((f (car fs)))
+        (match f
+          ((FAck _ _) (retx-frames (cdr fs) acc))
+          ((FPadding _) (retx-frames (cdr fs) acc))
+          ((FConnClose _ _ _ _) (retx-frames (cdr fs) acc))
+          ((FPathResponse _) (retx-frames (cdr fs) acc))
+          (_ (retx-frames (cdr fs) (cons f acc)))))))
+
+  ;; Drop retransmissions of STREAM data for streams that were reset or garbage collected after FIN.
+  (def- live-frames ((c QConn) (fs (list QFrame)) (acc (list QFrame))) -> (list QFrame)
+    (if (null fs) (reverse acc)
+      (let ((f (car fs)))
+        (match f
+          ((FStream sid _ _ _)
+           (if (and (has (qconn-streams c) sid) (qstream-tx-reset (get (qconn-streams c) sid)))
+             (live-frames c (cdr fs) acc)
+             (live-frames c (cdr fs) (cons f acc))))
+          (_ (live-frames c (cdr fs) (cons f acc)))))))
+
+  ;; Requeue the retransmittable frames of a lost packet ahead of other queued frames in space i.
+  (def- requeue ((c QConn) (i i64) (p QSent)) -> QConn
+    (let* ((fs (live-frames c (retx-frames (qsent-frames p) nil) nil))
+           (sp (cspace c i))
+           (cnt (qconn-cnt c)))
+      (qconn-with-cnt (cset c i (qspace-with-pending sp (append fs (qspace-pending sp))))
+        (qcnt-with-retx cnt (fx+ (qcnt-retx cnt) (len fs))))))
+
+  ;; Process each newly acknowledged packet number of space i.
+  (def- ack-each ((c QConn) (i i64) (pns (list i64))) -> QConn
+    (if (null pns) c
+      (let* ((sp (cspace c i))
+             (p (get (qspace-sent sp) (car pns)))
+             (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car pns))))))
+        (ack-each (qconn-with-cc c1 (cc-on-ack (qconn-cc c1) p)) i (cdr pns)))))
+
+  ;; Sent packet numbers covered by the ACK ranges.
+  (def- acked-pns ((ks (list i64)) (rs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+    (if (null ks) acc (acked-pns (cdr ks) rs (if (in-ranges rs (car ks)) (cons (car ks) acc) acc))))
+
+  ;; Packets older than the largest acknowledged that cross the packet or time threshold.
+  (def- lost-pns ((ks (list i64)) (sent (map i64 QSent)) (la i64) (cutoff i64) (acc (list i64))) -> (list i64)
+    (if (null ks) acc
+      (let* ((pn (car ks))
+             (lost (and (fx< pn la) (or (fx>= (fx- la pn) 3) (fx<= (qsent-time (get sent pn)) cutoff)))))
+        (lost-pns (cdr ks) sent la cutoff (if lost (cons pn acc) acc)))))
+
+  ;; Declare packets lost: release in-flight bytes, requeue their frames and react once to congestion.
+  (def- declare-lost ((c QConn) (i i64) (pns (list i64)) (latest i64) (now i64)) -> QConn
+    (if (null pns) (qconn-with-cc c (cc-on-loss (qconn-cc c) latest now))
+      (let* ((sp (cspace c i))
+             (p (get (qspace-sent sp) (car pns)))
+             (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car pns)))))
+             (cc (qconn-cc c1))
+             (cnt (qconn-cnt c1))
+             (c2 (qconn-with-cnt (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p)))))
+                   (qcnt-with-lost cnt (fx+ (qcnt-lost cnt) 1)))))
+        (declare-lost (requeue c2 i p) i (cdr pns) (imax latest (qsent-time p)) now))))
+
+  ;; Run packet- and time-threshold loss detection on space i.
+  (def- detect-loss ((c QConn) (i i64) (now i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (la (qspace-largest-acked sp)))
+      (if (fx< la 0) c
+        (let ((lost (lost-pns (map-keys (qspace-sent sp)) (qspace-sent sp) la (fx- now (loss-delay c)) nil)))
+          (if (null lost) c (declare-lost c i lost 0 now))))))
+
+  ;; Handle an ACK frame for space i: release acked packets, sample RTT, then detect losses.
+  (def- on-ack ((c QConn) (i i64) (rs (list (pair i64 i64))) (now i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (largest (car (car rs))))
+      (if (fx>= largest (qspace-next-pn sp)) (fail c 10 "ACK of unsent packet")
+        (let* ((sent (qspace-sent sp))
+               (acked (acked-pns (map-keys sent) rs nil)))
+          (if (null acked) c
+            (let* ((c1 (ack-each c i acked))
+                   (c2 (if (has sent largest) (rtt-update c1 (fx- now (qsent-time (get sent largest)))) c1))
+                   (sp2 (cspace c2 i))
+                   (c3 (cset c2 i (qspace-with-largest-acked sp2 (imax largest (qspace-largest-acked sp2)))))
+                   (c4 (qconn-with-cc c3 (qcong-with-pto-count (qconn-cc c3) 0))))
+              (detect-loss c4 i now)))))))
+
+  ;; Earliest time-threshold loss deadline for space i, or -1.
+  (def- loss-deadline ((c QConn) (i i64) (ks (list i64)) (best i64)) -> i64
+    (if (null ks) best
+      (let* ((sp (cspace c i))
+             (p (get (qspace-sent sp) (car ks)))
+             (dl (fx+ (qsent-time p) (loss-delay c)))
+             (cand (if (fx< (car ks) (qspace-largest-acked sp)) dl -1)))
+        (loss-deadline c i (cdr ks) (if (and (fx>= cand 0) (or (fx< best 0) (fx< cand best))) cand best)))))
+
+  ;; Latest send time among in-flight packets of a space, or -1.
+  (def- last-sent-time ((ks (list i64)) (sent (map i64 QSent)) (best i64)) -> i64
+    (if (null ks) best (last-sent-time (cdr ks) sent (imax best (qsent-time (get sent (car ks)))))))
+
+  ;; PTO deadline for space i (backoff 2^pto-count), or -1 when nothing is in flight.
+  (def- pto-deadline ((c QConn) (i i64)) -> i64
+    (let* ((sp (cspace c i))
+           (ls (last-sent-time (map-keys (qspace-sent sp)) (qspace-sent sp) -1)))
+      (if (or (fx< ls 0) (not (keys-ok (qspace-tx sp)))) -1
+        (fx+ ls (fx* (pto-period c i) (fxshl 1 (imin 10 (qcong-pto-count (qconn-cc c)))))))))
+
+  ;; Minimum of two deadlines where -1 means none.
+  (def- dl-min ((a i64) (b i64)) -> i64
+    (cond ((fx< a 0) b) ((fx< b 0) a) ((fx< a b) a) (t b)))
+
+  ;; Earliest PTO deadline across spaces.
+  (def- pto-any ((c QConn)) -> i64
+    (dl-min (pto-deadline c 0) (dl-min (pto-deadline c 1) (pto-deadline c 2))))
+
+  ;; Requeue the oldest in-flight packet of space i as a probe (counted as lost, without a cwnd cut).
+  (def- probe-space ((c QConn) (i i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (ks (map-keys (qspace-sent sp))))
+      (if (or (null ks) (not (keys-ok (qspace-tx sp)))) c
+        (let* ((p (get (qspace-sent sp) (car ks)))
+               (c1 (cset c i (qspace-with-sent sp (del (qspace-sent sp) (car ks)))))
+               (cc (qconn-cc c1)))
+          (requeue (qconn-with-cc c1 (qcong-with-bif cc (imax 0 (fx- (qcong-bif cc) (qsent-size p))))) i p)))))
+
+  ;; PTO expiry: back off and send up to two probe packets that bypass the congestion window.
+  (def- on-pto ((c QConn)) -> QConn
+    (let* ((c1 (probe-space (probe-space (probe-space c 0) 1) 2))
+           (cc (qconn-cc c1)))
+      (qconn-with-cc c1 (qcong-with-probes (qcong-with-pto-count cc (fx+ (qcong-pto-count cc) 1)) 2))))
+
+  ;; ==========================================================================
+  ;; 11. Streams
+  ;; ==========================================================================
+
+  ;; True when sid was initiated by this endpoint.
+  (def- local-sid ((c QConn) (sid i64)) -> bool (fx= (fxand sid 1) (if (qconn-client c) 0 1)))
+
+  ;; True for unidirectional stream ids.
+  (def- uni-sid ((sid i64)) -> bool (fx= (fxand sid 2) 2))
+
+  ;; Replace stream sid.
+  (def- put-stream ((c QConn) (st QStream)) -> QConn
+    (qconn-with-streams c (put (qconn-streams c) (qstream-id st) st)))
+
+  ;; Append sid to the round-robin send queue unless already present.
+  (def- enqueue-send ((c QConn) (sid i64)) -> QConn
+    (if (member sid (qconn-sendq c)) c (qconn-with-sendq c (append (qconn-sendq c) (list sid)))))
+
+  ;; True when a stream has bytes or a FIN waiting to be sent.
+  (def- stream-sendable ((st QStream)) -> bool
+    (and (not (qstream-tx-reset st))
+         (or (fx> (len (qstream-tx-buf st)) 0) (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st))))))
+
+  ;; Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
+  (def- enqueue-all ((c QConn) (ks (list i64))) -> QConn
+    (if (null ks) c
+      (enqueue-all (if (stream-sendable (get (qconn-streams c) (car ks))) (enqueue-send c (car ks)) c) (cdr ks))))
+
+  ;; Implicitly open peer streams of one type with indices from..to (RFC 9000 Section 3.2).
+  (def- open-peer-streams ((c QConn) (uni bool) (from i64) (to i64)) -> QConn
+    (if (fx> from to)
+      (let ((fl (qconn-flow c)))
+        (qconn-with-flow c (if uni (qflow-with-peer-uni-count fl (fx+ to 1)) (qflow-with-peer-bidi-count fl (fx+ to 1)))))
+      (let* ((fl (qconn-flow c))
+             (sid (fx+ (fx* from 4) (fx+ (if (qconn-client c) 1 0) (if uni 2 0))))
+             (st (new-stream sid (if uni 0 (qflow-peer-sd-bl fl)) (quicconfig-max-stream-data (qconn-cfg c)))))
+        (open-peer-streams (qconn-with-new-streams (put-stream c st) (append (qconn-new-streams c) (list sid)))
+          uni (fx+ from 1) to))))
+
+  ;; Garbage collect a stream once both directions are finished; peer streams return MAX_STREAMS credit.
+  (def- maybe-gc ((c QConn) (sid i64)) -> QConn
+    (if (not (has (qconn-streams c) sid)) c
+      (let* ((st (get (qconn-streams c) sid))
+             (local (local-sid c sid))
+             (uni (uni-sid sid))
+             (rx-done (or (and uni local) (qstream-fin-delivered st) (fx>= (qstream-rx-reset st) 0)))
+             (tx-done (or (and uni (not local)) (qstream-tx-reset st)
+                          (and (qstream-tx-fin-sent st) (fx= (len (qstream-tx-buf st)) 0)))))
+        (if (not (and rx-done tx-done)) c
+          (let ((c1 (qconn-with-new-streams (qconn-with-streams c (del (qconn-streams c) sid))
+                      (drop-sid (qconn-new-streams c) sid nil))))
+            (if local c1 (credit-streams c1 uni)))))))
+
+  ;; Remove sid from a pending accept queue, so a collected stream never stays queued and the queue
+  ;; stays bounded by the live stream map (itself bounded by MAX_STREAMS).
+  (def- drop-sid ((xs (list i64)) (sid i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) sid) (drop-sid (cdr xs) sid acc))
+      (t (drop-sid (cdr xs) sid (cons (car xs) acc)))))
+
+  ;; Count a closed peer stream and raise MAX_STREAMS when half the window has been used.
+  (def- credit-streams ((c QConn) (uni bool)) -> QConn
+    (let* ((fl (qconn-flow c))
+           (w (quicconfig-max-streams (qconn-cfg c)))
+           (closed (fx+ 1 (if uni (qflow-peer-uni-closed fl) (qflow-peer-bidi-closed fl))))
+           (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl)))
+           (fl1 (if uni (qflow-with-peer-uni-closed fl closed) (qflow-with-peer-bidi-closed fl closed))))
+      (if (fx>= (fx- lim closed) (fx/ w 2)) (qconn-with-flow c fl1)
+        (let ((nl (fx+ closed w)))
+          (queue-frame (qconn-with-flow c (if uni (qflow-with-our-max-uni fl1 nl) (qflow-with-our-max-bidi fl1 nl)))
+            2 (FMaxStreams (not uni) nl))))))
+
+  ;; Accept STREAM data for an existing stream with flow control and final size checks.
+  (def- stream-rx ((c QConn) (sid i64) (off i64) (d str) (fin bool)) -> QConn
+    (let* ((st (get (qconn-streams c) sid))
+           (end (fx+ off (len d)))
+           (rxfin (qstream-rx-fin st))
+           (high (qstream-rx-high st))
+           (fl (qconn-flow c)))
+      (cond
+        ((fx>= (qstream-rx-reset st) 0) c)
+        ((fx> end (qstream-rx-max st)) (fail c 3 "stream flow control exceeded"))
+        ((and (fx>= rxfin 0) (fx> end rxfin)) (fail c 6 "data beyond final size"))
+        ((and fin (fx>= rxfin 0) (not (fx= end rxfin))) (fail c 6 "final size changed"))
+        ((and fin (fx< end high)) (fail c 6 "final size below received data"))
+        (t
+         (let ((rxd (fx+ (qflow-rx-data fl) (imax 0 (fx- end high)))))
+           (if (fx> rxd (qflow-rx-max-data fl)) (fail c 3 "connection flow control exceeded")
+             (let ((ins (reasm-insert (qstream-rx-chunks st) (qstream-rx-off st) off d (stream-chunk-cap))))
+               (if (not (rxins-ok ins)) (fail c 10 "too many out-of-order stream fragments")
+                 (let* ((new (rxins-data ins))
+                        (st2 (make-qstream sid (qstream-tx-buf st) (qstream-tx-off st) (qstream-tx-fin st)
+                                           (qstream-tx-fin-sent st) (qstream-tx-max st) (qstream-tx-reset st)
+                                           (rxins-chunks ins) (rxins-off ins) (rev-onto new (qstream-rx-ready st))
+                                           (fx+ (qstream-rx-ready-len st) (chunks-len new 0)) (if fin end rxfin)
+                                           (imax high end) (qstream-rx-max st) (qstream-rx-read st) -1
+                                           (qstream-fin-delivered st))))
+                   (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl rxd)))))))))))
+
+  ;; Route a STREAM frame, opening peer streams implicitly and enforcing direction and limits.
+  (def- on-stream ((c QConn) (sid i64) (off i64) (d str) (fin bool)) -> QConn
+    (let* ((local (local-sid c sid))
+           (uni (uni-sid sid))
+           (fl (qconn-flow c))
+           (idx (fxshr sid 2)))
+      (cond
+        ((and local uni) (fail c 5 "STREAM on local unidirectional stream"))
+        ((has (qconn-streams c) sid) (stream-rx c sid off d fin))
+        (local (if (fx< idx (if uni (qflow-next-uni fl) (qflow-next-bidi fl))) c (fail c 5 "STREAM on unopened stream")))
+        (t
+         (let ((cnt (if uni (qflow-peer-uni-count fl) (qflow-peer-bidi-count fl)))
+               (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl))))
+           (cond
+             ((fx< idx cnt) c)
+             ((fx>= idx lim) (fail c 4 "stream limit exceeded"))
+             (t (stream-rx (open-peer-streams c uni cnt idx) sid off d fin))))))))
+
+  ;; RESET_STREAM from the peer: validate the final size against the final-size rules and both flow
+  ;; control limits (RFC 9000 Sections 4.5, 19.4), drop buffered data, return the discarded bytes as
+  ;; connection credit, record the code and collect the stream once both directions are done.
+  (def- on-reset ((c QConn) (sid i64) (code i64) (final i64)) -> QConn
+    (cond
+      ((and (local-sid c sid) (uni-sid sid)) (fail c 5 "RESET_STREAM on local unidirectional stream"))
+      ((not (has (qconn-streams c) sid))
+       (let* ((uni (uni-sid sid))
+              (fl (qconn-flow c))
+              (idx (fxshr sid 2))
+              (cnt (if uni (qflow-peer-uni-count fl) (qflow-peer-bidi-count fl)))
+              (lim (if uni (qflow-our-max-uni fl) (qflow-our-max-bidi fl))))
+         (cond
+           ((local-sid c sid) (if (fx< idx (qflow-next-bidi fl)) c (fail c 5 "RESET_STREAM on unopened stream")))
+           ((fx< idx cnt) c)
+           ((fx>= idx lim) (fail c 4 "stream limit exceeded"))
+           (t (on-reset (open-peer-streams c uni cnt idx) sid code final)))))
+      (t
+       (let* ((st (get (qconn-streams c) sid))
+              (fl (qconn-flow c))
+              (rxd (fx+ (qflow-rx-data fl) (imax 0 (fx- final (qstream-rx-high st))))))
+         (cond
+           ((fx>= (qstream-rx-reset st) 0) c)
+           ((fx< final (qstream-rx-high st)) (fail c 6 "reset final size below received data"))
+           ((and (fx>= (qstream-rx-fin st) 0) (not (fx= final (qstream-rx-fin st)))) (fail c 6 "reset final size changed"))
+           ((fx> final (qstream-rx-max st)) (fail c 3 "reset final size exceeds stream flow control"))
+           ((fx> rxd (qflow-rx-max-data fl)) (fail c 3 "reset final size exceeds connection flow control"))
+           (t
+            (let* ((st2 (qstream-with-rx-chunks (qstream-with-rx-ready-len (qstream-with-rx-ready (qstream-with-rx-fin
+                                                                                                  (qstream-with-rx-reset st code) final) nil) 0)
+                          (map)))
+                   (c1 (qconn-with-flow (put-stream c st2) (qflow-with-rx-data fl rxd)))
+                   (c2 (consume-credit c1 st2 (imax 0 (fx- final (qstream-rx-read st))))))
+              (maybe-gc c2 sid))))))))
+
+  ;; Abandon sending on a stream with RESET_STREAM carrying the bytes already sent as final size.
+  (def- reset-local ((c QConn) (sid i64) (code i64)) -> QConn
+    (if (not (has (qconn-streams c) sid)) c
+      (let ((st (get (qconn-streams c) sid)))
+        (if (or (qstream-tx-reset st) (and (uni-sid sid) (not (local-sid c sid)))) c
+          (maybe-gc (queue-frame (put-stream c (qstream-with-tx-buf (qstream-with-tx-reset st t) "")) 2
+                      (FResetStream sid code (qstream-tx-off st))) sid)))))
+
+  ;; Apply a MAX_STREAM_DATA credit and wake the stream's sender.
+  (def- on-max-stream-data ((c QConn) (sid i64) (n i64)) -> QConn
+    (if (not (has (qconn-streams c) sid)) c
+      (let ((st (get (qconn-streams c) sid)))
+        (if (fx<= n (qstream-tx-max st)) c
+          (let ((c1 (put-stream c (qstream-with-tx-max st n))))
+            (if (stream-sendable st) (enqueue-send c1 sid) c1))))))
+
+  ;; Process an application-space-only frame.
+  (def- on-app-frame ((c QConn) (f QFrame)) -> QConn
+    (match f
+      ((FStream sid off d fin) (on-stream c sid off d fin))
+      ((FResetStream sid code final) (on-reset c sid code final))
+      ((FStopSending sid code) (reset-local c sid code))
+      ((FMaxData n)
+       (let ((fl (qconn-flow c)))
+         (if (fx<= n (qflow-peer-max-data fl)) c
+           (enqueue-all (qconn-with-flow c (qflow-with-peer-max-data fl n)) (map-keys (qconn-streams c))))))
+      ((FMaxStreamData sid n) (on-max-stream-data c sid n))
+      ((FMaxStreams bidi n)
+       (let ((fl (qconn-flow c)))
+         (qconn-with-flow c (if bidi (qflow-with-peer-max-bidi fl (imax n (qflow-peer-max-bidi fl)))
+                              (qflow-with-peer-max-uni fl (imax n (qflow-peer-max-uni fl)))))))
+      ((FPathChallenge d) (queue-frame c 2 (FPathResponse d)))
+      ((FNewToken _) (if (qconn-client c) c (fail c 10 "NEW_TOKEN from client")))
+      ((FHandshakeDone)
+       (if (qconn-client c) (qconn-with-discard c (fxor (qconn-discard c) 2)) (fail c 10 "HANDSHAKE_DONE from client")))
+      (_ c)))
+
+  ;; Process one frame from space i.
+  (def- on-frame ((c QConn) (i i64) (f QFrame) (now i64)) -> QConn
+    (match f
+      ((FPadding _) c)
+      ((FPing) c)
+      ((FAck _ rs) (on-ack c i rs now))
+      ((FCrypto off d) (on-crypto c i off d))
+      ((FConnClose app code _ _)
+       (if (and app (fx< i 2)) (fail c 10 "application CONNECTION_CLOSE in handshake space")
+         (qconn-with-peer-code (qconn-with-state c 3) code)))
+      (_ (if (fx< i 2) (fail c 10 "frame not permitted in handshake space") (on-app-frame c f)))))
+
+  ;; Process frames in order until an error or close.
+  (def- frames-loop ((c QConn) (i i64) (fs (list QFrame)) (now i64)) -> QConn
+    (if (or (null fs) (conn-done c)) c (frames-loop (on-frame c i (car fs) now) i (cdr fs) now)))
+
+  ;; ==========================================================================
+  ;; 12. Receive path
+  ;; ==========================================================================
+
+  ;; Record an authenticated packet and process its frames; a server treats an authenticated Handshake
+  ;; packet as client address validation (RFC 9000 Section 8.1).
+  (def- accept-packet ((c QConn) (i i64) (h QHdr) (up QPacket) (now i64)) -> QConn
+    (let* ((sp (cspace c i))
+           (pn (qpacket-pn up)))
+      (if (quic-pn-window-dup (qspace-rx-ranges sp) (qspace-rx-floor sp) pn) (cset c i (qspace-with-ack-pending sp t))
+        (let ((fs (quic-decode-frames (qpacket-payload up))))
+          (if (null fs) (fail c 7 "frame encoding error")
+            (let* ((win (quic-pn-window-add (qspace-rx-ranges sp) (qspace-rx-floor sp) pn))
+                   (sp2 (qspace-with-ack-pending (qspace-with-largest-rx (qspace-with-rx-floor (qspace-with-rx-ranges sp (car win))
+                                                                            (cdr win))
+                                                    (imax pn (qspace-largest-rx sp)))
+                          (or (qspace-ack-pending sp) (frames-eliciting fs))))
+                   (c1 (cset c i sp2))
+                   (c2 (if (and (qconn-client c1) (fx< i 2) (equal (qconn-dcid c1) (qconn-odcid c1)))
+                         (qconn-with-dcid c1 (qhdr-scid h))
+                         c1))
+                   (cnt (qconn-cnt c2))
+                   (c3 (qconn-with-last-rx (qconn-with-cnt c2 (qcnt-with-recv cnt (fx+ (qcnt-recv cnt) 1))) now))
+                   (c3v (if (fx= i 1) (qconn-with-validated c3 t) c3))
+                   (c4 (frames-loop c3v i fs now)))
+              (if (and (not (qconn-client c4)) (fx= i 1) (keys-ok (qspace-tx (qconn-sp0 c4)))) (discard-space c4 0) c4)))))))
+
+  ;; Decrypt and process one packet (pkt starts at the packet; h parsed from it).
+  (def- on-packet ((c QConn) (pkt str) (h QHdr) (now i64)) -> QConn
+    (let* ((i (cond ((not (qhdr-long h)) 2) ((fx= (qhdr-ptype h) 0) 0) ((fx= (qhdr-ptype h) 2) 1) (t -1)))
+           (dcid (qhdr-dcid h))
+           (dcid-ok (or (equal dcid (qconn-scid c)) (and (not (qconn-client c)) (fx< i 2) (equal dcid (qconn-odcid c))))))
+      (if (or (fx< i 0) (not dcid-ok)) c
+        (let ((sp (cspace c i)))
+          (cond
+            ((and (fx= i 2) (not (qconn-client c)) (fx= (qconn-state c) 0))
+             (if (fx< (len (qconn-early c)) 16) (qconn-with-early c (append (qconn-early c) (list pkt))) c))
+            ((keys-ok (qspace-rx sp))
+             (let ((up (quic-unprotect pkt h (qspace-rx sp) (qspace-largest-rx sp))))
+               (if (null up) c (accept-packet c i h up now))))
+            (t c))))))
+
+  ;; Server: 1-RTT packets that arrived before the handshake completed.
+  (def- replay-early ((c QConn) (xs (list str)) (now i64)) -> QConn
+    (if (or (null xs) (conn-done c)) c
+      (let ((h (quic-parse-header (car xs) 8)))
+        (replay-early (if (null h) c (on-packet c (car xs) h now)) (cdr xs) now))))
+
+  ;; Process every coalesced packet in a datagram.
+  (def- pkt-loop ((c QConn) (d str) (now i64)) -> QConn
+    (if (or (fx= (len d) 0) (conn-done c)) c
+      (let ((h (quic-parse-header d 8)))
+        (if (null h) c
+          (let ((end (qhdr-end h)))
+            (pkt-loop (on-packet c (sub d 0 end) h now) (sub d end (len d)) now))))))
+
+  ;; Entry point for a datagram from the network; closing connections answer with CONNECTION_CLOSE.
+  (def- on-dgram ((c QConn) (d str) (ip str) (port i64) (now i64)) -> QConn
+    (cond
+      ((not (and (equal ip (qconn-ip c)) (fx= port (qconn-port c)))) c)
+      ((fx= (qconn-state c) 2)
+       (let ((c1 (qconn-with-rx-bytes c (fx+ (qconn-rx-bytes c) (len d)))))
+         (if (fx< (qconn-close-resends c1) 3) (qconn-with-close-due c1 t) c1)))
+      ((fx= (qconn-state c) 3) c)
+      (t
+       (let ((c1 (pkt-loop (qconn-with-rx-bytes c (fx+ (qconn-rx-bytes c) (len d))) d now)))
+         (if (and (fx= (qconn-state c1) 1) (not (qconn-client c1)) (not (null (qconn-early c1))))
+           (replay-early (qconn-with-early c1 nil) (qconn-early c1) now)
+           c1)))))
+
+  ;; Total bytes buffered in a reassembly chunk map.
+  (def- map-bytes ((m (map i64 str)) (ks (list i64)) (acc i64)) -> i64
+    (if (null ks) acc (map-bytes m (cdr ks) (fx+ acc (len (get m (car ks)))))))
+
+  ;; Sum (buffered-bytes chunk-count contiguous-offset) over the streams in ks.
+  (def- stream-totals ((c QConn) (ks (list i64)) (b i64) (n i64) (off i64)) -> (list i64)
+    (if (null ks) (list b n off)
+      (let* ((st (get (qconn-streams c) (car ks)))
+             (ch (qstream-rx-chunks st)))
+        (stream-totals c (cdr ks) (fx+ b (map-bytes ch (map-keys ch) 0)) (fx+ n (len ch)) (fx+ off (qstream-rx-off st))))))
+
+  ;; Test hook: process frames as the payload of one packet in space i of a fresh connection (space 2
+  ;; starts established) and report (err-code close-space streams rx-data buffered-bytes chunks
+  ;; contiguous-offset accept-queue), the buffered/chunk/offset fields totalled over every stream plus
+  ;; the CRYPTO buffer of space i; accept-queue is the number of peer streams awaiting accept.
+  (def quic-debug-frames ((cfg QuicConfig) (client bool) (i i64) (fs (list QFrame))) -> (list i64)
+    (let* ((c0 (new-conn client -1 "" 0 "peerscid" "ourscid1" "origdcid" cfg (sha256 "acr_quic debug") 0 nil))
+           (c (frames-loop (if (fx= i 2) (qconn-with-state c0 1) c0) i fs 0))
+           (sp (cspace c i))
+           (cr (qspace-crypto-rx sp))
+           (tot (stream-totals c (map-keys (qconn-streams c)) 0 0 0)))
+      (list (qconn-err-code c) (close-space c) (len (qconn-streams c)) (qflow-rx-data (qconn-flow c))
+            (fx+ (nth 0 tot) (map-bytes cr (map-keys cr) 0)) (fx+ (nth 1 tot) (len cr))
+            (fx+ (nth 2 tot) (qspace-crypto-rx-off sp)) (len (qconn-new-streams c)))))
+
+  ;; ==========================================================================
+  ;; 13. Send path
+  ;; ==========================================================================
+
+  ;; ACK frame for the received ranges of a space.
+  (def- make-ack ((sp QSpace)) -> QFrame (FAck 0 (take-ranges (qspace-rx-ranges sp) 16 nil)))
+
+  ;; Take queued frames in order while they fit in room bytes; returns (taken-reversed . rest).
+  (def- take-pending ((fs (list QFrame)) (room i64) (acc (list QFrame))) -> (pair (list QFrame) (list QFrame))
+    (if (null fs) (cons acc nil)
+      (let ((n (len (quic-encode-frame (car fs)))))
+        (if (fx> n room) (cons acc fs) (take-pending (cdr fs) (fx- room n) (cons (car fs) acc))))))
+
+  ;; Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
+  ;; credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
+  (def- fill-streams ((c QConn) (room i64) (acc (list QFrame)) (tries i64)) -> (pair QConn (list QFrame))
+    (let ((q (qconn-sendq c)))
+      (if (or (null q) (fx< room 48) (fx> tries 64)) (cons c acc)
+        (let ((sid (car q))
+              (rest (cdr q)))
+          (if (not (has (qconn-streams c) sid)) (fill-streams (qconn-with-sendq c rest) room acc tries)
+            (let* ((st (get (qconn-streams c) sid))
+                   (fl (qconn-flow c))
+                   (buf (qstream-tx-buf st))
+                   (blen (len buf))
+                   (off (qstream-tx-off st))
+                   (hdr (fx+ 3 (fx+ (quic-vlq-len sid) (quic-vlq-len off))))
+                   (credit (imin (fx- (qstream-tx-max st) off) (fx- (qflow-peer-max-data fl) (qflow-tx-data fl))))
+                   (n (imax 0 (imin (imin blen credit) (imin 1000 (fx- room hdr)))))
+                   (fin-now (and (qstream-tx-fin st) (not (qstream-tx-fin-sent st)) (fx= n blen))))
+              (if (or (qstream-tx-reset st) (and (fx= n 0) (not fin-now)))
+                (fill-streams (qconn-with-sendq c rest) room acc (fx+ tries 1))
+                (let* ((st2 (qstream-with-tx-fin-sent (qstream-with-tx-off (qstream-with-tx-buf st (sub buf n blen)) (fx+ off n))
+                              (or (qstream-tx-fin-sent st) fin-now)))
+                       (more (stream-sendable st2))
+                       (c1 (qconn-with-flow (qconn-with-sendq (put-stream c st2) (if more (append rest (list sid)) rest))
+                             (qflow-with-tx-data fl (fx+ (qflow-tx-data fl) n))))
+                       (c2 (if fin-now (maybe-gc c1 sid) c1)))
+                  (fill-streams c2 (fx- room (fx+ hdr n)) (cons (FStream sid off (sub buf 0 n) fin-now) acc) tries)))))))))
+
+  ;; Choose the frames of the next packet in space i: ACK first, then queued frames, then stream data,
+  ;; with ack-eliciting content limited by the congestion window unless PTO probes are owed.
+  (def- next-packet ((c QConn) (i i64)) -> (pair QConn (list QFrame))
+    (let* ((sp (cspace c i))
+           (cc (qconn-cc c))
+           (ack (if (qspace-ack-pending sp) (list (make-ack sp)) nil))
+           (room (fx- (if (fx= i 2) 1140 1080) (if (null ack) 0 (len (quic-encode-frame (car ack))))))
+           (can (or (fx> (qcong-probes cc) 0) (fx<= (fx+ (qcong-bif cc) 1200) (qcong-cwnd cc))))
+           (sp1 (qspace-with-ack-pending sp nil)))
+      (if (not can) (cons (cset c i sp1) ack)
+        (let* ((tp (take-pending (qspace-pending sp1) room nil))
+               (taken (car tp))
+               (used (len (quic-encode-frames taken)))
+               (c1 (cset c i (qspace-with-pending sp1 (cdr tp)))))
+          (if (and (fx= i 2) (fx= (qconn-state c) 1))
+            (let ((fr (fill-streams c1 (fx- room used) nil 0)))
+              (cons (car fr) (append ack (reverse taken) (reverse (cdr fr)))))
+            (cons c1 (append ack (reverse taken))))))))
+
+  ;; Protect frames as the next packet of space i and transmit it (unless simulated loss drops it).
+  (def- send-packet ((c QConn) (i i64) (fs (list QFrame)) (now i64)) -> QConn !io
+    (let* ((sp (cspace c i))
+           (pn (qspace-next-pn sp))
+           (la (qspace-largest-acked sp))
+           (elic (frames-eliciting fs))
+           (raw (quic-encode-frames fs))
+           (payload (if (fx= i 0) (pad-min raw 1162) raw))
+           (pkt (if (fx= i 2)
+                  (quic-protect-short (qconn-dcid c) pn la payload (qspace-tx sp))
+                  (quic-protect-long (if (fx= i 0) 0 2) (qconn-dcid c) (qconn-scid c) "" pn la payload (qspace-tx sp))))
+           (cnt (qconn-cnt c))
+           (app (and (fx= i 2) elic))
+           (every (quicconfig-drop-every (qconn-cfg c)))
+           (drop (and app (fx> every 0) (fx= (fxmod (qcnt-app-elic cnt) every) (fx- every 1))))
+           (_s (if drop nil (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) pkt 0)))
+           (cc (qconn-cc c))
+           (sp2 (qspace-with-next-pn (if elic (qspace-with-sent sp (put (qspace-sent sp) pn (make-qsent pn now (len pkt) fs))) sp)
+                  (fx+ pn 1)))
+           (cc2 (if elic (qcong-with-probes (qcong-with-bif cc (fx+ (qcong-bif cc) (len pkt))) (imax 0 (fx- (qcong-probes cc) 1))) cc))
+           (cnt2 (qcnt-with-dropped (qcnt-with-app-elic (qcnt-with-sent cnt (fx+ (qcnt-sent cnt) 1))
+                                       (fx+ (qcnt-app-elic cnt) (if app 1 0)))
+                   (fx+ (qcnt-dropped cnt) (if drop 1 0)))))
+      (add-tx (qconn-with-cnt (qconn-with-cc (cset c i sp2) cc2) cnt2) (len pkt))))
+
+  ;; Largest protected packet the send path builds (padded Initial with a 20-byte DCID), used to keep
+  ;; the anti-amplification check conservative.
+  (def- max-pkt () -> i64 1300)
+
+  ;; Send packets in space i until nothing remains, the congestion window is full or the
+  ;; anti-amplification budget could be exceeded by one more packet.
+  (def- flush-space ((c QConn) (i i64) (now i64) (n i64)) -> QConn !io
+    (if (or (fx>= n 256) (not (keys-ok (qspace-tx (cspace c i)))) (not (amp-ok c (max-pkt)))) c
+      (let* ((r (next-packet c i))
+             (fs (cdr r)))
+        (if (null fs) (car r) (flush-space (send-packet (car r) i fs now) i now (fx+ n 1))))))
+
+  ;; Discard the spaces flagged by the handshake once their final ACKs went out.
+  (def- apply-discards ((c QConn)) -> QConn
+    (let* ((d (qconn-discard c))
+           (c1 (if (fx= (fxand d 1) 1) (discard-space c 0) c))
+           (c2 (if (fx= (fxand d 2) 2) (discard-space c1 1) c1)))
+      (qconn-with-discard c2 0)))
+
+  ;; Transmit everything that is ready in all spaces; closing connections only repeat their close.
+  (def- flush ((c QConn) (now i64)) -> QConn !io
+    (cond
+      ((fx= (qconn-state c) 3) c)
+      ((fx= (qconn-state c) 2)
+       (cond
+         ((not (qconn-close-due c)) c)
+         ((not (amp-ok c (len (qconn-close-dgram c)))) (qconn-with-close-due c nil))
+         (t
+          (progn
+            (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) (qconn-close-dgram c) 0)
+            (add-tx (qconn-with-close-resends (qconn-with-close-due c nil) (fx+ (qconn-close-resends c) 1))
+              (len (qconn-close-dgram c)))))))
+      (t (apply-discards (flush-space (flush-space (flush-space c 0 now 0) 1 now 0) 2 now 0)))))
+
+  ;; Highest space with send keys, preferring 1-RTT for application closes.
+  (def- close-space ((c QConn)) -> i64
+    (cond
+      ((keys-ok (qspace-tx (qconn-sp2 c)))
+       (cond
+         ((fx= (qconn-state c) 1) 2)
+         ((keys-ok (qspace-tx (qconn-sp1 c))) 1)
+         (t 2)))
+      ((keys-ok (qspace-tx (qconn-sp1 c))) 1)
+      ((keys-ok (qspace-tx (qconn-sp0 c))) 0)
+      (t -1)))
+
+  ;; Send CONNECTION_CLOSE immediately and enter the closing state; application errors are sent as
+  ;; APPLICATION_ERROR (0x0c) outside 1-RTT (RFC 9000 Section 10.2.3).
+  (def- local-close ((c QConn) (app bool) (code i64) (reason str) (now i64)) -> QConn !io
+    (let* ((i (close-space c))
+           (f (if (and app (fx= i 2)) (FConnClose t code 0 reason) (FConnClose nil (if app 12 code) 0 reason)))
+           (sp (if (fx< i 0) (cspace c 0) (cspace c i)))
+           (pn (qspace-next-pn sp))
+           (la (qspace-largest-acked sp))
+           (payload (if (fx= i 0) (pad-min (quic-encode-frame f) 1162) (quic-encode-frame f)))
+           (pkt (cond
+                  ((fx< i 0) "")
+                  ((fx= i 2) (quic-protect-short (qconn-dcid c) pn la payload (qspace-tx sp)))
+                  (t (quic-protect-long (if (fx= i 0) 0 2) (qconn-dcid c) (qconn-scid c) "" pn la payload (qspace-tx sp)))))
+           (sendable (and (fx> (len pkt) 0) (amp-ok c (len pkt))))
+           (_s (if sendable (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) pkt 0) nil)))
+      (add-tx (qconn-with-local-code (qconn-with-close-dgram (qconn-with-state c 2) pkt) code) (if sendable (len pkt) 0))))
+
+  ;; ==========================================================================
+  ;; 14. API servicing
+  ;; ==========================================================================
+
+  ;; Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
+  (struct RdRes (c QConn) (status i64) (data str) (fin bool))
+
+  ;; Raise the stream and connection receive windows after the application consumed n bytes.
+  (def- consume-credit ((c QConn) (st QStream) (n i64)) -> QConn
+    (let* ((w (quicconfig-max-stream-data (qconn-cfg c)))
+           (cw (quicconfig-max-data (qconn-cfg c)))
+           (read (fx+ (qstream-rx-read st) n))
+           (bump (and (fx< (qstream-rx-fin st) 0) (fx< (fx- (qstream-rx-max st) read) (fx/ w 2))))
+           (st2 (qstream-with-rx-max (qstream-with-rx-read st read) (if bump (fx+ read w) (qstream-rx-max st))))
+           (c1 (if bump (queue-frame (put-stream c st2) 2 (FMaxStreamData (qstream-id st) (fx+ read w))) (put-stream c st2)))
+           (fl (qconn-flow c1))
+           (tot (fx+ (qflow-rx-read fl) n))
+           (cbump (fx< (fx- (qflow-rx-max-data fl) tot) (fx/ cw 2)))
+           (fl2 (qflow-with-rx-max-data (qflow-with-rx-read fl tot) (if cbump (fx+ tot cw) (qflow-rx-max-data fl)))))
+      (if cbump (queue-frame (qconn-with-flow c1 fl2) 2 (FMaxData (fx+ tot cw))) (qconn-with-flow c1 fl2))))
+
+  ;; Deliver everything readable on stream sid.
+  (def- read-ready ((c QConn) (sid i64)) -> RdRes
+    (if (not (has (qconn-streams c) sid)) (make-rdres c 2 "" nil)
+      (let* ((st (get (qconn-streams c) sid))
+             (fin (and (fx>= (qstream-rx-fin st) 0) (fx= (qstream-rx-off st) (qstream-rx-fin st)))))
+        (cond
+          ((fx>= (qstream-rx-reset st) 0) (make-rdres c 2 "" nil))
+          ((fx> (qstream-rx-ready-len st) 0)
+           (let* ((n (qstream-rx-ready-len st))
+                  (data (bytes-concat (reverse (qstream-rx-ready st))))
+                  (st2 (qstream-with-fin-delivered (qstream-with-rx-ready-len (qstream-with-rx-ready st nil) 0) fin))
+                  (c1 (consume-credit c st2 n)))
+             (make-rdres (if fin (maybe-gc c1 sid) c1) 1 data fin)))
+          (fin (make-rdres (maybe-gc (put-stream c (qstream-with-fin-delivered st t)) sid) 1 "" t))
+          ((fx>= (qconn-state c) 2) (make-rdres c 2 "" nil))
+          ((and (local-sid c sid) (uni-sid sid)) (make-rdres c 2 "" nil))
+          (t (make-rdres c 0 "" nil))))))
+
+  ;; Answer or keep pending stream reads.
+  (def- service-reads ((c QConn) (ps (list QPend)) (keep (list QPend)) (now i64)) -> QConn !actors
+    (if (null ps) (qconn-with-reads c (reverse keep))
+      (let* ((p (car ps))
+             (r (read-ready c (qpend-sid p)))
+             (st (rdres-status r)))
+        (cond
+          ((fx= st 1)
+           (send (qpend-reply p) (QRData (qpend-tag p) (rdres-data r) (rdres-fin r) t))
+           (service-reads (rdres-c r) (cdr ps) keep now))
+          ((fx= st 2)
+           (send (qpend-reply p) (QRData (qpend-tag p) "" nil nil))
+           (service-reads (rdres-c r) (cdr ps) keep now))
+          ((fx<= (qpend-deadline p) now)
+           (send (qpend-reply p) (QRData (qpend-tag p) "" nil t))
+           (service-reads (rdres-c r) (cdr ps) keep now))
+          (t (service-reads (rdres-c r) (cdr ps) (cons p keep) now))))))
+
+  ;; Hand newly opened peer streams to waiting accept-stream calls.
+  (def- service-accepts ((c QConn) (ps (list QPend)) (keep (list QPend)) (now i64)) -> QConn !actors
+    (if (null ps) (qconn-with-accepts c (reverse keep))
+      (let ((p (car ps))
+            (ns (qconn-new-streams c)))
+        (cond
+          ((not (null ns))
+           (send (qpend-reply p) (QRInt (qpend-tag p) (car ns)))
+           (service-accepts (qconn-with-new-streams c (cdr ns)) (cdr ps) keep now))
+          ((or (fx>= (qconn-state c) 2) (fx<= (qpend-deadline p) now))
+           (send (qpend-reply p) (QRInt (qpend-tag p) -1))
+           (service-accepts c (cdr ps) keep now))
+          (t (service-accepts c (cdr ps) (cons p keep) now))))))
+
+  ;; Answer handshake completion waiters.
+  (def- service-readys ((c QConn) (ps (list QPend)) (keep (list QPend)) (now i64)) -> QConn !actors
+    (if (null ps) (qconn-with-readys c (reverse keep))
+      (let ((p (car ps)))
+        (cond
+          ((fx= (qconn-state c) 1)
+           (send (qpend-reply p) (QRBool (qpend-tag p) t))
+           (service-readys c (cdr ps) keep now))
+          ((or (fx>= (qconn-state c) 2) (fx<= (qpend-deadline p) now))
+           (send (qpend-reply p) (QRBool (qpend-tag p) nil))
+           (service-readys c (cdr ps) keep now))
+          (t (service-readys c (cdr ps) (cons p keep) now))))))
+
+  ;; Answer every kind of pending call.
+  (def- service ((c QConn) (now i64)) -> QConn !actors
+    (let* ((c1 (service-reads c (qconn-reads c) nil now))
+           (c2 (service-accepts c1 (qconn-accepts c1) nil now)))
+      (service-readys c2 (qconn-readys c2) nil now)))
+
+  ;; True when every byte queued on every stream was sent and acknowledged.
+  (def- all-acked ((c QConn)) -> bool
+    (and (null (qconn-sendq c)) (null (qspace-pending (qconn-sp2 c)))
+         (fx= (len (map-keys (qspace-sent (qconn-sp2 c)))) 0)))
+
+  ;; Number of open streams.
+  (def- stream-count ((c QConn)) -> i64 (len (map-keys (qconn-streams c))))
+
+  ;; Snapshot connection statistics.
+  (def- stats-of ((c QConn)) -> QuicStats
+    (let ((cc (qconn-cc c))
+          (cnt (qconn-cnt c)))
+      (make-quicstats (qconn-state c) (qcong-cwnd cc) (imin (qcong-ssthresh cc) 1000000000) (qcong-bif cc)
+                      (qcnt-sent cnt) (qcnt-recv cnt) (qcnt-lost cnt) (qcnt-retx cnt) (qcnt-dropped cnt)
+                      (fx/ (qcong-srtt cc) 1000) (qconn-peer-code c) (qconn-local-code c) (stream-count c))))
+
+  ;; Open a local stream if the peer's stream limit allows; returns (conn . sid or -1).
+  (def- api-open ((c QConn) (bidi bool)) -> (pair QConn i64)
+    (let* ((fl (qconn-flow c))
+           (n (if bidi (qflow-next-bidi fl) (qflow-next-uni fl)))
+           (lim (if bidi (qflow-peer-max-bidi fl) (qflow-peer-max-uni fl)))
+           (sid (fx+ (fx* n 4) (fx+ (if (qconn-client c) 0 1) (if bidi 0 2)))))
+      (if (or (not (fx= (qconn-state c) 1)) (fx>= n lim)) (cons c -1)
+        (let ((st (new-stream sid (if bidi (qflow-peer-sd-br fl) (qflow-peer-sd-uni fl))
+                    (if bidi (quicconfig-max-stream-data (qconn-cfg c)) 0))))
+          (cons (qconn-with-flow (put-stream c st) (if bidi (qflow-with-next-bidi fl (fx+ n 1)) (qflow-with-next-uni fl (fx+ n 1))))
+                sid)))))
+
+  ;; Buffer application data (and FIN) on a stream we may send on.
+  (def- api-send ((c QConn) (sid i64) (data str) (fin bool)) -> (pair QConn bool)
+    (if (or (not (has (qconn-streams c) sid)) (not (fx= (qconn-state c) 1))) (cons c nil)
+      (let ((st (get (qconn-streams c) sid)))
+        (if (or (qstream-tx-fin st) (qstream-tx-reset st) (and (uni-sid sid) (not (local-sid c sid)))) (cons c nil)
+          (cons (enqueue-send (put-stream c (qstream-with-tx-fin (qstream-with-tx-buf st (cat (qstream-tx-buf st) data)) fin)) sid)
+                t)))))
+
+  ;; Absolute deadline tmo milliseconds after now.
+  (def- deadline-after ((now i64) (tmo i64)) -> i64 (fx+ now (fx* (imax 0 tmo) 1000000)))
+
+  ;; ==========================================================================
+  ;; 15. Connection actor
+  ;; ==========================================================================
+
+  ;; Earliest pending-call deadline.
+  (def- pend-deadline ((ps (list QPend)) (best i64)) -> i64
+    (if (null ps) best (pend-deadline (cdr ps) (dl-min best (qpend-deadline (car ps))))))
+
+  ;; Next timer deadline: loss, PTO, call deadlines, idle and handshake timeouts, close drain and linger.
+  (def- next-deadline ((c QConn)) -> i64
+    (let* ((calls (pend-deadline (qconn-reads c) (pend-deadline (qconn-accepts c) (pend-deadline (qconn-readys c) -1))))
+           (cr (qconn-close-req c))
+           (crd (if (null cr) -1 (qpend-deadline cr))))
+      (if (fx>= (qconn-state c) 2) (dl-min calls (qconn-linger c))
+        (dl-min (dl-min calls crd)
+          (dl-min (if (or (qconn-client c) (not (fx= (qconn-state c) 0))) -1 (fx+ (qconn-born c) (hs-timeout-ns c)))
+            (dl-min (fx+ (qconn-last-rx c) (fx* (quicconfig-idle-ms (qconn-cfg c)) 1000000))
+              (dl-min (pto-any c)
+                (dl-min (loss-deadline c 0 (map-keys (qspace-sent (qconn-sp0 c))) -1)
+                  (dl-min (loss-deadline c 1 (map-keys (qspace-sent (qconn-sp1 c))) -1)
+                    (loss-deadline c 2 (map-keys (qspace-sent (qconn-sp2 c))) -1))))))))))
+
+  ;; Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout.
+  (def- on-timer ((c QConn) (now i64)) -> QConn
+    (if (fx>= (qconn-state c) 2) c
+      (let* ((c1 (detect-loss (detect-loss (detect-loss c 0 now) 1 now) 2 now))
+             (pto (pto-any c1))
+             (c2 (if (and (fx>= pto 0) (fx<= pto now)) (on-pto c1) c1)))
+        (if (or (fx>= (fx- now (qconn-last-rx c2)) (fx* (quicconfig-idle-ms (qconn-cfg c2)) 1000000))
+                (and (not (qconn-client c2)) (fx= (qconn-state c2) 0) (fx>= (fx- now (qconn-born c2)) (hs-timeout-ns c2))))
+          (qconn-with-state c2 3)
+          c2))))
+
+  ;; Fail pending reads that can no longer complete and close requests once the connection closed.
+  (def- finish-close-req ((c QConn)) -> QConn !actors
+    (let ((cr (qconn-close-req c)))
+      (if (null cr) c
+        (progn
+          (send (qpend-reply cr) (QRBool (qpend-tag cr) t))
+          (qconn-with-close-req c nil)))))
+
+  ;; Apply fatal errors and graceful close requests, notify the endpoint and set the linger deadline
+  ;; (1 s for server connections sharing the listener socket, 3 s for clients owning their socket).
+  (def- check-close ((c QConn) (now i64)) -> QConn (!io !actors)
+    (let* ((cr (qconn-close-req c))
+           (c1 (cond
+                 ((and (fx>= (qconn-err-code c) 0) (fx< (qconn-state c) 2))
+                  (local-close c nil (qconn-err-code c) (qconn-err-reason c) now))
+                 ((and (not (null cr)) (fx< (qconn-state c) 2)
+                       (or (fx= (qconn-state c) 0) (all-acked c) (fx<= (qpend-deadline cr) now)))
+                  (local-close c t (qconn-close-code c) (qconn-close-reason c) now))
+                 (t c)))
+           (done (fx>= (qconn-state c1) 2))
+           (c2 (if done (finish-close-req c1) c1))
+           (ep (qconn-endpoint c2)))
+      (if (and done (fx= (qconn-linger c2) 0))
+        (progn
+          (if (null ep) nil (send ep (QConnDown (list (qconn-scid c2) (qconn-odcid c2)))))
+          (qconn-with-linger c2 (fx+ now (if (qconn-client c2) 3000000000 1000000000))))
+        c2)))
+
+  ;; Tell the endpoint a server connection is ready to be accepted (once).
+  (def- announce ((c QConn)) -> QConn !actors
+    (let ((ep (qconn-endpoint c)))
+      (if (or (qconn-announced c) (not (fx= (qconn-state c) 1)) (null ep)) c
+        (progn
+          (send ep (QConnUp (self)))
+          (qconn-with-announced c t)))))
+
+  ;; Absorb further queued datagrams before flushing so one flush acknowledges a burst.
+  (def- drain-dgrams ((c QConn) (n i64)) -> QConn (!io !actors)
+    (if (fx>= n 32) c
+      (recv-match
+        ((QDgram d ip port) (drain-dgrams (on-dgram c d ip port (sys-time-ns)) (fx+ n 1)))
+        ((:after 0) c))))
+
+  ;; Answer every pending call before the connection actor exits (client sockets are closed by
+  ;; client-actor once its reader has stopped).
+  (def- conn-exit ((c QConn)) -> sym (!io !actors)
+    (progn
+      (service c (fx+ (sys-time-ns) 1000000000000000))
+      'closed))
+
+  ;; After any event: close handling, transmission, call servicing, then wait for the next event.
+  (def- conn-step ((c QConn)) -> sym (!io !actors)
+    (let* ((now (sys-time-ns))
+           (c1 (check-close c now))
+           (c2 (announce (flush c1 now)))
+           (c3 (service c2 now)))
+      (if (and (fx>= (qconn-state c3) 2) (fx> (qconn-linger c3) 0) (fx>= now (qconn-linger c3)))
+        (conn-exit c3)
+        (conn-loop c3))))
+
+  ;; Connection actor event loop (tail-recursive recv-match).
+  (def- conn-loop ((c QConn)) -> sym (!io !actors)
+    (let* ((now (sys-time-ns))
+           (dl (next-deadline c))
+           (ms (if (fx< dl 0) 60000 (imax 0 (imin 60000 (fx/ (fx+ (fx- dl now) 999999) 1000000))))))
+      (recv-match
+        ((QDgram d ip port) (conn-step (drain-dgrams (on-dgram c d ip port now) 0)))
+        ((QOpen reply tag bidi)
+         (let ((r (api-open c bidi)))
+           (send reply (QRInt tag (cdr r)))
+           (conn-step (car r))))
+        ((QSend reply tag sid data fin)
+         (let ((r (api-send c sid data fin)))
+           (send reply (QRBool tag (cdr r)))
+           (conn-step (car r))))
+        ((QRecv reply tag sid tmo)
+         (conn-step (qconn-with-reads c (append (qconn-reads c) (list (make-qpend reply tag sid (deadline-after now tmo)))))))
+        ((QReset reply tag sid code)
+         (let ((ok (and (fx= (qconn-state c) 1) (has (qconn-streams c) sid))))
+           (send reply (QRBool tag ok))
+           (conn-step (if ok (reset-local c sid code) c))))
+        ((QAcceptStream reply tag tmo)
+         (conn-step (qconn-with-accepts c (append (qconn-accepts c) (list (make-qpend reply tag -1 (deadline-after now tmo)))))))
+        ((QWaitReady reply tag tmo)
+         (conn-step (qconn-with-readys c (append (qconn-readys c) (list (make-qpend reply tag -1 (deadline-after now tmo)))))))
+        ((QClose reply tag code reason)
+         (if (or (fx>= (qconn-state c) 2) (not (null (qconn-close-req c))))
+           (progn
+             (send reply (QRBool tag t))
+             (conn-step c))
+           (conn-step (qconn-with-close-reason (qconn-with-close-code (qconn-with-close-req c (make-qpend reply tag -1 (deadline-after now 2000)))
+                                                 code) reason))))
+        ((QInfo reply tag)
+         (send reply (QRInfo tag (stats-of c)))
+         (conn-loop c))
+        (_ (conn-loop c))
+        ((:after ms) (conn-step (on-timer c (sys-time-ns)))))))
+
+  ;; Forward datagrams from the UDP socket to target until the owner exits or kills the reader.
+  (def- reader-loop ((fd i64) (target (pid QMsg))) -> sym (!io !actors)
+    (let ((r (acr_net/acr-udp-recv-from-opt fd 4096 100)))
+      (if (null r) nil (send target (QDgram (car r) (car (cdr r)) (car (cdr (cdr r))))))
+      (recv-match
+        ((list 'down _ _) 'owner-down)
+        ((:after 0) (reader-loop fd target)))))
+
+  ;; Reader actor entry: monitor the owner so the reader never outlives it.
+  (def- reader-start ((fd i64) (target (pid QMsg))) -> sym (!io !actors)
+    (progn
+      (monitor target)
+      (reader-loop fd target)))
+
+  ;; Kill a monitored socket reader and wait for its :DOWN notice, re-sending the kill up to tries
+  ;; times (2 s each); true only once the exit is confirmed, so callers close the socket only then.
+  (def- stop-reader ((rd (pid QMsg)) (tries i64)) -> bool (!io !actors)
+    (if (fx<= tries 0) nil
+      (progn
+        (sup/exit-actor rd 'kill)
+        (recv-match
+          ((list 'down p _) :when (equal p rd) t)
+          ((:after 2000) (stop-reader rd (fx- tries 1)))))))
+
+  ;; Close fd only after the reader's exit is confirmed; an unconfirmed reader leaks the socket
+  ;; rather than risk it reading a reused descriptor.
+  (def- close-after-reader ((rd (pid QMsg)) (fd i64)) -> bool (!io !actors)
+    (if (stop-reader rd 10) (progn (acr_net/acr-udp-close fd) t) nil))
+
+  ;; Client connection actor: own the UDP socket and reader, run the connection, then stop the reader
+  ;; before closing the socket.
+  (def- client-actor ((fd i64) (ip str) (port i64) (cfg QuicConfig) (seed str)) -> sym (!io !actors)
+    (let* ((me (self))
+           (rd (spawn (lambda () (reader-start fd me)) nil))
+           (_m (monitor rd))
+           (dcid (sub (seed-bytes seed "dcid") 0 8))
+           (scid (sub (seed-bytes seed "scid") 0 8))
+           (c (new-conn t fd ip port dcid scid dcid cfg seed (sys-time-ns) nil))
+           (r (conn-step (client-start c))))
+      (close-after-reader rd fd)
+      r))
+
+  ;; Server connection actor: created by the endpoint for a new client Initial.
+  (def- server-actor ((fd i64) (ip str) (port i64) (peer-scid str) (odcid str) (scid str) (cfg QuicConfig)
+                      (seed str) (ep (pid QMsg))) -> sym (!io !actors)
+    (conn-loop (new-conn nil fd ip port peer-scid scid odcid cfg seed (sys-time-ns) ep)))
+
+  ;; ==========================================================================
+  ;; 16. Endpoint (listener) actor
+  ;; ==========================================================================
+
+  ;; Listener state: socket, routing table DCID -> connection, monitored live server connection actors,
+  ;; accept queue and waiters.
+  (struct QEp
+    (fd i64) (port i64) (cfg QuicConfig) (conns (map str (pid QMsg))) (live (map (pid QMsg) i64))
+    (ready (list (pid QMsg))) (waiters (list QPend)) (stopping (? QPend)) (kills i64))
+
+  ;; Most concurrently live server connections per listener.
+  (def- max-server-conns () -> i64 512)
+
+  ;; True when any frame is a CRYPTO frame.
+  (def- has-crypto ((fs (list QFrame))) -> bool
+    (cond
+      ((null fs) nil)
+      (t (match (car fs) ((FCrypto _ _) t) (_ (has-crypto (cdr fs)))))))
+
+  ;; True when a new connection's first packet authenticates under the Initial keys of its DCID and
+  ;; carries CRYPTO data; checked before any actor or routing entry exists for the connection.
+  (def- initial-ok ((d str) (h QHdr)) -> bool
+    (let* ((k (quic-derive-keys (car (quic-initial-secrets (qhdr-dcid h)))))
+           (up (quic-unprotect d h k -1))
+           (fs (if (null up) nil (quic-decode-frames (qpacket-payload up)))))
+      (and (not (null fs)) (has-crypto fs))))
+
+  ;; Destination connection ID of a datagram's first packet, or "".
+  (def- dgram-dcid ((d str)) -> str
+    (cond
+      ((fx< (len d) 9) "")
+      ((fx= (fxand (byte d 0) 128) 0) (sub d 1 9))
+      ((fx> (fx+ 6 (byte d 5)) (len d)) "")
+      (t (sub d 6 (fx+ 6 (byte d 5))))))
+
+  ;; Route a datagram to its connection, or create a server connection for a new Initial only after
+  ;; the packet authenticated (junk never allocates an actor or a routing entry).
+  (def- ep-route ((ep QEp) (d str) (ip str) (port i64)) -> QEp (!io !actors !fs-ro)
+    (let* ((dcid (dgram-dcid d))
+           (conns (qep-conns ep)))
+      (cond
+        ((has conns dcid)
+         (send (get conns dcid) (QDgram d ip port))
+         ep)
+        ((or (not (null (qep-stopping ep))) (fx< (len d) 1200) (fx>= (len (qep-live ep)) (max-server-conns))) ep)
+        (t
+         (let ((h (quic-parse-header d 8)))
+           (if (or (null h) (not (qhdr-long h)) (not (fx= (qhdr-ptype h) 0)) (fx< (len (qhdr-dcid h)) 8)
+                   (not (initial-ok d h)))
+             ep
+             (let* ((seed (random-seed))
+                    (scid (sub (seed-bytes seed "scid") 0 8))
+                    (me (self))
+                    (fd (qep-fd ep))
+                    (cfg (qep-cfg ep))
+                    (pscid (qhdr-scid h))
+                    (pid (spawn (lambda () (server-actor fd ip port pscid dcid scid cfg seed me)) nil)))
+               (monitor pid)
+               (send pid (QDgram d ip port))
+               (qep-with-live (qep-with-conns ep (put (put conns dcid pid) scid pid)) (put (qep-live ep) pid 1)))))))))
+
+  ;; Routing keys of the table that point at pid.
+  (def- keys-of ((conns (map str (pid QMsg))) (ks (list str)) (p (pid QMsg)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((equal (get conns (car ks)) p) (keys-of conns (cdr ks) p (cons (car ks) acc)))
+      (t (keys-of conns (cdr ks) p acc))))
+
+  ;; A server connection actor exited: forget it and every routing entry still pointing at it.
+  (def- ep-down ((ep QEp) (p (pid QMsg))) -> QEp
+    (let ((conns (qep-conns ep))
+          (live (qep-live ep)))
+      (qep-with-live (qep-with-conns ep (ep-forget conns (keys-of conns (map-keys conns) p nil)))
+        (if (has live p) (del live p) live))))
+
+  ;; Remove routing entries of a closed connection.
+  (def- ep-forget ((conns (map str (pid QMsg))) (cids (list str))) -> (map str (pid QMsg))
+    (if (null cids) conns (ep-forget (if (has conns (car cids)) (del conns (car cids)) conns) (cdr cids))))
+
+  ;; Match ready connections with accept waiters and expire waiters.
+  (def- ep-service ((ep QEp) (ws (list QPend)) (keep (list QPend)) (now i64)) -> QEp !actors
+    (if (null ws) (qep-with-waiters ep (reverse keep))
+      (let ((w (car ws))
+            (rd (qep-ready ep)))
+        (cond
+          ((not (null rd))
+           (send (qpend-reply w) (QRConn (qpend-tag w) (car rd)))
+           (ep-service (qep-with-ready ep (cdr rd)) (cdr ws) keep now))
+          ((fx<= (qpend-deadline w) now)
+           (send (qpend-reply w) (QRConn (qpend-tag w) nil))
+           (ep-service ep (cdr ws) keep now))
+          (t (ep-service ep (cdr ws) (cons w keep) now))))))
+
+  ;; Force-kill every still-live server connection actor (their :DOWN notices drain qep-live).
+  (def- ep-kill-all ((ps (list (pid QMsg)))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (ep-kill-all (cdr ps)))))
+
+  ;; Close every connection still routed by the endpoint.
+  (def- ep-close-all ((ps (list (pid QMsg))) (seen (list (pid QMsg)))) -> bool !actors
+    (cond
+      ((null ps) t)
+      ((member (car ps) seen) (ep-close-all (cdr ps) seen))
+      (t
+       (send (car ps) (QClose (self) 0 0 "listener closed"))
+       (ep-close-all (cdr ps) (cons (car ps) seen)))))
+
+  ;; Endpoint event loop; after QStop it waits for every server connection actor to exit, force-killing
+  ;; lingering ones at each soft deadline (up to 10 rounds of 2 s), and closes the shared socket only
+  ;; once every connection actor and the reader confirmed their exit with :DOWN.
+  (def- ep-loop ((ep QEp) (rd (pid QMsg))) -> sym (!io !actors !fs-ro)
+    (let* ((now (sys-time-ns))
+           (st (qep-stopping ep))
+           (dl (dl-min (pend-deadline (qep-waiters ep) -1) (if (null st) -1 (qpend-deadline st))))
+           (ms (if (fx< dl 0) 60000 (imax 0 (imin 60000 (fx/ (fx+ (fx- dl now) 999999) 1000000))))))
+      (cond
+        ((and (not (null st)) (or (fx= (len (qep-live ep)) 0) (and (fx<= (qpend-deadline st) now) (fx>= (qep-kills ep) 10))))
+         (let ((clean (and (fx= (len (qep-live ep)) 0) (stop-reader rd 10))))
+           (if clean (acr_net/acr-udp-close (qep-fd ep)) nil)
+           (ep-service (qep-with-ready ep nil) (qep-waiters ep) nil (fx+ now 1000000000000000))
+           (send (qpend-reply st) (QRBool (qpend-tag st) clean))
+           'stopped))
+        ((and (not (null st)) (fx<= (qpend-deadline st) now))
+         (progn
+           (ep-kill-all (map-keys (qep-live ep)))
+           (ep-loop (qep-with-kills (qep-with-stopping ep (make-qpend (qpend-reply st) (qpend-tag st) -1 (deadline-after now 2000)))
+                      (fx+ (qep-kills ep) 1))
+             rd)))
+        (t
+         (recv-match
+          ((QDgram d ip port) (ep-loop (ep-route ep d ip port) rd))
+          ((QConnUp p) (ep-loop (ep-service (qep-with-ready ep (append (qep-ready ep) (list p))) (qep-waiters ep) nil now) rd))
+          ((QConnDown cids) (ep-loop (qep-with-conns ep (ep-forget (qep-conns ep) cids)) rd))
+          ((list 'down p _) (ep-loop (ep-down ep p) rd))
+          ((QInfo reply tag)
+           (send reply (QRInt tag (len (qep-live ep))))
+           (ep-loop ep rd))
+          ((QAccept reply tag tmo)
+           (ep-loop (ep-service ep (append (qep-waiters ep) (list (make-qpend reply tag -1 (deadline-after now tmo)))) nil now) rd))
+          ((QStop reply tag)
+           (ep-close-all (map-keys (qep-live ep)) nil)
+           (ep-loop (qep-with-stopping ep (make-qpend reply tag -1 (deadline-after now 3000))) rd))
+          (_ (ep-loop ep rd))
+          ((:after ms) (ep-loop (ep-service ep (qep-waiters ep) nil (sys-time-ns)) rd)))))))
+
+  ;; Endpoint actor entry: spawn the socket reader, then serve.
+  (def- ep-start ((fd i64) (port i64) (cfg QuicConfig)) -> sym (!io !actors !fs-ro)
+    (let* ((me (self))
+           (rd (spawn (lambda () (reader-start fd me)) nil)))
+      (monitor rd)
+      (ep-loop (make-qep fd port cfg (map) (map) nil nil nil 0) rd)))
+
+  ;; ==========================================================================
+  ;; 17. Public API
+  ;; ==========================================================================
+
+  ;; Unique tag for correlating one call with its reply.
+  (def- call-tag () -> i64 !io (sys-time-ns))
+
+  ;; Bind a UDP socket on host:port (port 0 picks an ephemeral port) and start a QUIC listener.
+  (def quic-listen ((host str) (port i64) (cfg QuicConfig)) -> (? QuicListener) (!io !actors !fs-ro)
+    (let ((b (acr_net/acr-udp-bind-opt host port)))
+      (if (null b) nil
+        (let* ((fd (car b))
+               (p (cdr b))
+               (pid (spawn (lambda () (ep-start fd p cfg)) nil)))
+          (make-quiclistener pid p fd)))))
+
+  ;; Bound UDP port of a listener.
+  (def quic-listener-port ((l QuicListener)) -> i64 (quiclistener-port l))
+
+  ;; Ask the listener for the next established connection; the reply is (QRConn tag conn-or-nil).
+  (def quic-accept-async ((l QuicListener) (tag i64) (tmo i64)) -> bool !actors
+    (send (quiclistener-pid l) (QAccept (self) tag tmo)))
+
+  ;; Wait up to tmo ms for the next established server connection.
+  (def quic-accept ((l QuicListener) (tmo i64)) -> (? QuicConn) (!io !actors)
+    (let ((tag (call-tag)))
+      (quic-accept-async l tag tmo)
+      (recv-match
+        ((QRConn tg p) :when (fx= tg tag) (if (pidp p) (make-quicconn p nil) nil))
+        ((:after (fx+ tmo 5000)) nil))))
+
+  ;; Number of live server connection actors of a listener (handshaking, established or lingering),
+  ;; or -1 when the listener does not answer.
+  (def quic-listener-conns ((l QuicListener)) -> i64 (!io !actors)
+    (let ((tag (call-tag)))
+      (send (quiclistener-pid l) (QInfo (self) tag))
+      (recv-match
+        ((QRInt tg v) :when (fx= tg tag) v)
+        ((:after 5000) -1))))
+
+  ;; Close every connection of the listener, stop it and release its socket; true only when every
+  ;; connection actor and the reader confirmed their exit before the socket was closed.
+  (def quic-listener-close ((l QuicListener)) -> bool (!io !actors)
+    (let ((tag (call-tag)))
+      (send (quiclistener-pid l) (QStop (self) tag))
+      (recv-match
+        ((QRBool tg ok) :when (fx= tg tag) ok)
+        ((:after 60000) nil))))
+
+  ;; Connect to host:port (IP literal or "localhost") and complete the authenticated handshake.
+  (def quic-connect ((host str) (port i64) (cfg QuicConfig) (tmo i64)) -> (? QuicConn) (!io !actors !fs-ro)
+    (let* ((ip (if (equal host "localhost") "127.0.0.1" host))
+           (v6 (fx>= (bytes-find-byte ip 0 58) 0))
+           (b (acr_net/acr-udp-bind-opt (if v6 "::" "0.0.0.0") 0)))
+      (if (null b) nil
+        (let* ((fd (car b))
+               (seed (random-seed))
+               (pid (spawn (lambda () (client-actor fd ip port cfg seed)) nil))
+               (tag (call-tag)))
+          (send pid (QWaitReady (self) tag tmo))
+          (let ((ok (recv-match
+                      ((QRBool tg ok) :when (fx= tg tag) ok)
+                      ((:after (fx+ tmo 5000)) nil))))
+            (if ok (make-quicconn pid t)
+              (let ((ctag (call-tag)))
+                (call-bool (make-quicconn pid t) (QClose (self) ctag 0 "connect failed") ctag 3000)
+                nil)))))))
+
+  ;; Send a request and wait for its QRInt reply.
+  (def- call-int ((c QuicConn) (msg QMsg) (tag i64) (wait i64)) -> i64 (!io !actors)
+    (progn
+      (send (quicconn-pid c) msg)
+      (recv-match
+        ((QRInt tg v) :when (fx= tg tag) v)
+        ((:after wait) -1))))
+
+  ;; Send a request and wait for its QRBool reply.
+  (def- call-bool ((c QuicConn) (msg QMsg) (tag i64) (wait i64)) -> bool (!io !actors)
+    (progn
+      (send (quicconn-pid c) msg)
+      (recv-match
+        ((QRBool tg v) :when (fx= tg tag) v)
+        ((:after wait) nil))))
+
+  ;; Open a bidirectional (bidi t) or unidirectional stream; returns its id or -1.
+  (def quic-open-stream ((c QuicConn) (bidi bool)) -> i64 (!io !actors)
+    (let ((tag (call-tag))) (call-int c (QOpen (self) tag bidi) tag 10000)))
+
+  ;; Queue data (and optionally FIN) on a stream; returns nil if the stream cannot send.
+  (def quic-stream-send ((c QuicConn) (sid i64) (data str) (fin bool)) -> bool (!io !actors)
+    (let ((tag (call-tag))) (call-bool c (QSend (self) tag sid data fin) tag 10000)))
+
+  ;; Receive available stream data: (data . fin), ("" . nil) on timeout, nil on reset/close/error.
+  (def quic-stream-recv ((c QuicConn) (sid i64) (tmo i64)) -> (? (pair str bool)) (!io !actors)
+    (let ((tag (call-tag)))
+      (send (quicconn-pid c) (QRecv (self) tag sid tmo))
+      (recv-match
+        ((QRData tg d fin ok) :when (fx= tg tag) (if ok (cons d fin) nil))
+        ((:after (fx+ tmo 5000)) nil))))
+
+  ;; Abort sending on a stream with RESET_STREAM and an application error code.
+  (def quic-stream-reset ((c QuicConn) (sid i64) (code i64)) -> bool (!io !actors)
+    (let ((tag (call-tag))) (call-bool c (QReset (self) tag sid code) tag 10000)))
+
+  ;; Ask for the next peer-initiated stream; the reply is (QRInt tag sid-or--1).
+  (def quic-accept-stream-async ((c QuicConn) (tag i64) (tmo i64)) -> bool !actors
+    (send (quicconn-pid c) (QAcceptStream (self) tag tmo)))
+
+  ;; Wait up to tmo ms for the next peer-initiated stream id, or -1.
+  (def quic-accept-stream ((c QuicConn) (tmo i64)) -> i64 (!io !actors)
+    (let ((tag (call-tag))) (call-int c (QAcceptStream (self) tag tmo) tag (fx+ tmo 5000))))
+
+  ;; Gracefully close: wait (up to 2 s) for queued stream data to be acknowledged, then send an
+  ;; application CONNECTION_CLOSE with code and reason.
+  (def quic-close ((c QuicConn) (code i64) (reason str)) -> bool (!io !actors)
+    (let ((tag (call-tag))) (call-bool c (QClose (self) tag code reason) tag 10000)))
+
+  ;; Snapshot of congestion, loss and close statistics, or nil if the connection actor is gone.
+  (def quic-stats ((c QuicConn)) -> (? QuicStats) (!io !actors)
+    (let ((tag (call-tag)))
+      (send (quicconn-pid c) (QInfo (self) tag))
+      (recv-match
+        ((QRInfo tg info) :when (fx= tg tag) info)
+        ((:after 5000) nil)))))
