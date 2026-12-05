@@ -139,8 +139,8 @@
           (ok (ir/e-lit 'f64 x))
           (let* ((bits (bc/f32-to-bits x))
                  (exp-bits (fxand bits 2139095040)))
-            (if (or (fx= exp-bits 2139095040)
-                    (not (num/f64-le (num/f64-abs x) 3.4028235e38)))
+            ;; A finite f64 beyond the largest f32 may still round to that finite value.
+            (if (fx= exp-bits 2139095040)
               (err (cat "f32 literal out of range: " (str x)))
               (ok (ir/e-lit 'f32 (bc/bits-to-f32 bits)))))))))
 
