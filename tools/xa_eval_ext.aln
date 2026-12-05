@@ -2776,32 +2776,16 @@
            ((and isb (not (eq allow-bang t)))
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
            ((and isb (equal s "vec"))
-            (cond
-              ((fx= n 1) (xae-validate-type-expr-list args nil))
-              ((xae-vec-len-form-p args n "!vec")
-               (xae-validate-type-expr-bangs-in (car args) nil nil))
-              (t (xae-raise "Type error: !vec expects 1 type argument"))))
+            (if (not (fx= n 1))
+              (xae-raise "Type error: !vec expects 1 type argument")
+              (xae-validate-type-expr-list args nil)))
            ((and isb (equal s "map"))
             (if (not (fx= n 2))
               (xae-raise "Type error: !map expects 2 type arguments")
               (xae-validate-type-expr-list args nil)))
-           ((and isb (xae-typed-vec-head-p s))
-            (if (xae-typed-vec-len-form-p args n (cat "!" s))
-              t
-              (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized"))))
            (isb
             (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized")))
-           ((equal s "vec")
-            (cond
-              ((fx= n 1) (xae-validate-type-expr-list args nil))
-              ((xae-vec-len-form-p args n "vec")
-               (xae-validate-type-expr-bangs-in (car args) nil nil))
-              (t (xae-raise "Type error: vec expects 1 type argument"))))
-           ((xae-typed-vec-head-p s)
-            (if (xae-typed-vec-len-form-p args n s)
-              t
-              (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n)))))
-           ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
+           ((or (equal s "vec") (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
             (if (not (fx= n 1))
               (xae-raise (cat "Type error: " s " expects 1 type argument"))
               (xae-validate-type-expr-list args nil)))
@@ -2843,7 +2827,7 @@
                   (xae-validate-fn-eff-shape (nth 2 args))
                   t))))
            (t
-            (xae-validate-targ-list-shape args))))
+            (xae-validate-type-expr-list args nil))))
        (xae-raise (cat "Type error: invalid type expression " (xae-format-sexp texpr)))))
     (t
      (if (eq allow-bang t)
@@ -2860,90 +2844,7 @@
       (equal s "values") (equal s "fn") (equal s "function") (equal s "struct")
       (equal s "?") (equal s "tuple") (equal s "future") (equal s "pid") (equal s "or")))
 
-;; Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
-(def xae-vec-len-max () -> i64 1048576)
-
-;; Classifies a length-index argument of (vec T N) / (f64-vec N): t for a usable index, nil when the argument is not
-;; an integer at all (so the caller reports its own arity error), and a range error for an out-of-bounds integer.
-(def xae-vec-len-index-p (x (disp str)) -> bool
-  (cond
-    ((or (not (numberp x)) (f64p x)) nil)
-    ((and (>= x 0) (<= x (xae-vec-len-max))) t)
-    (t (xae-raise (cat "Type error: " disp " length index " (str x)
-                       " is out of range 0.." (str (xae-vec-len-max)))))))
-
-;; Non-raising length-index predicate used by the shape-only type recognizers that must never abort a disambiguation.
-(def xae-vec-len-ok-p (x) -> bool
-  (and (numberp x) (not (f64p x)) (>= x 0) (<= x (xae-vec-len-max))))
-
-;; Recognizes the five unboxed typed-array heads that accept a length index, e.g. (f64-vec 4).
-(def xae-typed-vec-head-p ((s str)) -> bool
-  (or (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
-      (equal s "i32-vec") (equal s "u8-vec")))
-
-;; Runtime descriptor prefix of a length-indexed typed array, keyed by its unbanged head name.
-(def xae-typed-vec-pfx ((s str)) -> str
-  (cond
-    ((equal s "f64-vec") "f64vn:")
-    ((equal s "i64-vec") "i64vn:")
-    ((equal s "f32-vec") "f32vn:")
-    ((equal s "i32-vec") "i32vn:")
-    (t "u8vn:")))
-
-;; True for a (vec T N) / (!vec T N) argument list, raising on an out-of-range integer index.
-(def xae-vec-len-form-p (args (n i64) (disp str)) -> bool
-  (and (fx= n 2) (xae-vec-len-index-p (cadr args) disp)))
-
-;; True for a (f64-vec N) .. (u8-vec N) argument list, raising on an out-of-range integer index.
-(def xae-typed-vec-len-form-p (args (n i64) (disp str)) -> bool
-  (and (fx= n 1) (xae-vec-len-index-p (car args) disp)))
-
-;; Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-;; from `!vec`/`!map` container sigils wherever an effect argument is legal.
-(def xae-eff-arg-shape-p (x) -> bool
-  (and (xae-sym-bang-p x)
-       (let ((base (xae-unbang-type-str x)))
-         (and (fx> (len base) 0) (not (xae-type-fbip-base-p base))))))
-
-;; Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-;; `!pure`, or an effect parameter declared by the enclosing header.
-(def xae-eff-type-arg-p (x effset) -> bool
-  (and (xae-eff-arg-shape-p x)
-       (let* ((low (string-downcase (str x)))
-              (base (sub low 1 (len low))))
-         (or (equal base "pure") (xae-cap-name-valid-p base) (has effset low)))))
-
-;; Validates one argument of a user-declared parameterized type, allowing an effect argument where an
-;; effect-parameterized header binds one and rejecting an undeclared effect variable.
-(def xae-validate-targ (x smap tpset effset)
-  (if (xae-eff-arg-shape-p x)
-    (if (xae-eff-type-arg-p x effset)
-      t
-      (xae-raise (cat "Type error: unknown effect " (string-downcase (str x)))))
-    (xae-validate-type-expr x smap tpset effset t nil)))
-
-;; Validates every argument of a user-declared parameterized type against type and effect scopes.
-(def xae-validate-targ-list (xs smap tpset effset)
-  (cond
-    ((null xs) t)
-    ((pairp xs)
-     (progn
-       (xae-validate-targ (car xs) smap tpset effset)
-       (xae-validate-targ-list (cdr xs) smap tpset effset)))
-    (t (xae-raise "Type error: malformed type argument list"))))
-
-;; Shape-only mirror of xae-validate-targ-list for the !-annotation pass, where no effect scope is known yet.
-(def xae-validate-targ-list-shape (xs)
-  (cond
-    ((null xs) t)
-    ((pairp xs)
-     (progn
-       (if (xae-eff-arg-shape-p (car xs)) t (xae-validate-type-expr-bangs-in (car xs) nil nil))
-       (xae-validate-targ-list-shape (cdr xs))))
-    (t (xae-raise "Type error: malformed type argument list"))))
-
-;; Validates and lowercases generic type parameters and !-prefixed effect parameters for struct/data/type headers,
-;; rejecting reserved names, slashes, concrete capability binders, and duplicates.
+;; Validates and lowercases generic type parameters for struct/data/type headers, rejecting reserved names, slashes, !-prefixes, and duplicates.
 (def xae-parse-tparams-loop (ps nstr seen acc)
   (if (null ps)
     (reverse acc)
@@ -2953,21 +2854,10 @@
         (let* ((raw (str p))
                (low (string-downcase raw)))
           (cond
-            ((or (fx= (len raw) 0) (fx>= (string-find raw "/" 0) 0))
-             (xae-raise (cat "Type error: invalid type parameter " raw " in " nstr)))
-            ((fx= (at raw 0) 33)
-             (let ((base (if (fx> (len low) 1) (sub low 1 (len low)) "")))
-               (cond
-                 ((or (fx= (len base) 0)
-                      (equal base "pure")
-                      (xae-cap-name-valid-p base)
-                      (xae-type-fbip-base-p base))
-                  (xae-raise (cat "Type error: invalid effect parameter " raw " in " nstr)))
-                 ((has seen low)
-                  (xae-raise (cat "Type error: duplicate effect parameter " low " in " nstr)))
-                 (t
-                  (xae-parse-tparams-loop (cdr ps) nstr (put seen low t) (cons low acc))))))
-            ((xae-known-type-sym-p p)
+            ((or (fx= (len raw) 0)
+                 (fx= (at raw 0) 33)
+                 (fx>= (string-find raw "/" 0) 0)
+                 (xae-known-type-sym-p p))
              (xae-raise (cat "Type error: invalid type parameter " raw " in " nstr)))
             ((has seen low)
              (xae-raise (cat "Type error: duplicate type parameter " low " in " nstr)))
@@ -3225,32 +3115,16 @@
            ((and isb intarg)
             (xae-raise "Type error: uniqueness annotation ! is only allowed at top level"))
            ((and isb (equal s "vec"))
-            (cond
-              ((fx= n 1) (xae-validate-type-expr (car args) smap tpset effset t nil))
-              ((xae-vec-len-form-p args n "!vec")
-               (xae-validate-type-expr (car args) smap tpset effset t nil))
-              (t (xae-raise "Type error: !vec expects 1 type argument"))))
+            (if (not (fx= n 1))
+              (xae-raise "Type error: !vec expects 1 type argument")
+              (xae-validate-type-expr (car args) smap tpset effset t nil)))
            ((and isb (equal s "map"))
             (if (not (fx= n 2))
               (xae-raise "Type error: !map expects 2 type arguments")
               (xae-validate-type-list args smap tpset effset t)))
-           ((and isb (xae-typed-vec-head-p s))
-            (if (xae-typed-vec-len-form-p args n (cat "!" s))
-              t
-              (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized"))))
            (isb
             (xae-raise (cat "Type error: uniqueness annotation !" s " cannot be parameterized")))
-           ((equal s "vec")
-            (cond
-              ((fx= n 1) (xae-validate-type-expr (car args) smap tpset effset t nil))
-              ((xae-vec-len-form-p args n "vec")
-               (xae-validate-type-expr (car args) smap tpset effset t nil))
-              (t (xae-raise "Type error: vec expects 1 type argument"))))
-           ((xae-typed-vec-head-p s)
-            (if (xae-typed-vec-len-form-p args n s)
-              t
-              (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n)))))
-           ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
+           ((or (equal s "vec") (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
             (if (not (fx= n 1))
               (xae-raise (cat "Type error: " s " expects 1 type argument"))
               (xae-validate-type-expr (car args) smap tpset effset t nil)))
@@ -3298,7 +3172,7 @@
                  (if (not (fx= n ar))
                    (xae-raise (cat "Type error: type " s " expects " (str ar)
                                    (if (fx= ar 1) " type argument, got " " type arguments, got ") (str n)))
-                   (xae-validate-targ-list args smap tpset effset)))
+                   (xae-validate-type-list args smap tpset effset t)))
                 ((xae-known-type-sym-p hd)
                  (xae-raise (cat "Type error: type " s " expects 0 type arguments, got " (str n))))
                 (t
@@ -3320,16 +3194,6 @@
       (xae-expand-type-list-in (cdr xs) smap tpset submap visiting b1
         (cons et eacc) (cons sz szacc) (fx+ tot-sz sz)))))
 
-;; Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause, so an
-;; effect-parameterized alias such as `(type (Handler !e) (fn (i64) i64 !e))` expands to its caller's concrete effects.
-(def xae-subst-eff (eff submap)
-  (cond
-    ((and (symbolp eff) (not (null eff)) (xae-sym-bang-p eff))
-     (let ((s (string-downcase (str eff))))
-       (if (has submap s) (car (get submap s)) eff)))
-    ((pairp eff) (cons (xae-subst-eff (car eff) submap) (xae-subst-eff (cdr eff) submap)))
-    (t eff)))
-
 ;; Hygienically expands type aliases with simultaneous substitution, cycle detection, and a shared 4096-node budget.
 (def xae-expand-type-in (texpr smap tpset submap visiting budget)
   (if (fx<= budget 0)
@@ -3339,14 +3203,7 @@
         ((null texpr) (values nil 1 b0))
         ((symbolp texpr)
          (if (xae-sym-bang-p texpr)
-           (let ((bs (string-downcase (str texpr))))
-             (if (has submap bs)
-               (let* ((ent (get submap bs))
-                      (sz (cdr ent)))
-                 (if (fx< budget sz)
-                   (xae-raise "Type error: type alias expansion limit exceeded")
-                   (values (car ent) sz (fx- budget sz))))
-               (values texpr 1 b0)))
+           (values texpr 1 b0)
            (let ((s (string-downcase (str texpr))))
              (cond
                ((has submap s)
@@ -3385,7 +3242,7 @@
                 ((and (pairp args) (pairp (cdr args)) (pairp (cddr args)) (null (cdr (cddr args))))
                  (bind (eparams _pszs psz b1) (xae-expand-type-list-in (car args) smap tpset submap visiting b0 nil nil 0)
                    (bind (eret rsz b2) (xae-expand-type-in (cadr args) smap tpset submap visiting b1)
-                     (values (list hd eparams eret (xae-subst-eff (nth 2 args) submap)) (fx+ 2 (fx+ psz rsz)) b2))))
+                     (values (list hd eparams eret (nth 2 args)) (fx+ 2 (fx+ psz rsz)) b2))))
                 (t (values texpr 1 b0))))
              ((equal hs "?")
               (if (and (pairp args) (null (cdr args)))
@@ -3677,19 +3534,11 @@
             (n (xae-proper-list-len-loop args 0)))
        (cond
          ((and is-bang (equal s "vec"))
-          (and (or (fx= n 1) (and (fx= n 2) (xae-vec-len-ok-p (cadr args))))
-               (xae-type-expr-p (car args) smap tpset)))
+          (and (fx= n 1) (xae-type-expr-p (car args) smap tpset)))
          ((and is-bang (equal s "map"))
           (and (fx= n 2) (xae-type-expr-list-p args smap tpset)))
-         ((and is-bang (xae-typed-vec-head-p s))
-          (and (fx= n 1) (xae-vec-len-ok-p (car args))))
          (is-bang nil)
-         ((equal s "vec")
-          (and (or (fx= n 1) (and (fx= n 2) (xae-vec-len-ok-p (cadr args))))
-               (xae-type-expr-p (car args) smap tpset)))
-         ((xae-typed-vec-head-p s)
-          (and (fx= n 1) (xae-vec-len-ok-p (car args))))
-         ((or (equal s "list") (equal s "pvec") (equal s "?") (equal s "future"))
+         ((or (equal s "list") (equal s "vec") (equal s "pvec") (equal s "?") (equal s "future"))
           (and (fx= n 1) (xae-type-expr-p (car args) smap tpset)))
          ((or (equal s "map") (equal s "pair"))
           (and (fx= n 2) (xae-type-expr-list-p args smap tpset)))
@@ -3709,16 +3558,7 @@
          (t
           (let ((ar (xae-lookup-tdecl-arity raw-s smap)))
             (and (not (null ar)) (fx> ar 0) (fx= n ar)
-                 (xae-targ-list-p args smap tpset)))))))
-    (t nil)))
-
-;; Shape check for the arguments of a user-declared parameterized type, where an effect argument such as
-;; `!io`, `!pure`, or a header-bound `!e` stands in for an effect parameter.
-(def xae-targ-list-p (xs smap tpset) -> bool
-  (cond
-    ((null xs) t)
-    ((and (pairp xs) (or (xae-eff-arg-shape-p (car xs)) (xae-type-expr-p (car xs) smap tpset)))
-     (xae-targ-list-p (cdr xs) smap tpset))
+                 (xae-type-expr-list-p args smap tpset)))))))
     (t nil)))
 
 ;; Explicit-stack walk checking whether a return-annotation subform contains an unquoted reference to result.
@@ -3939,7 +3779,7 @@
          ((symbolp p) (xae-strip-param-types-loop (cdr xs) who smap tpset (cons p acc)))
          ((and (pairp p) (symbolp (car p)) (pairp (cdr p)) (null (cddr p)))
           (progn
-            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset tpset))
+            (xae-chk-not-values-type (xae-validate-and-expand-type (cadr p) smap tpset (map)))
             (xae-strip-param-types-loop (cdr xs) who smap tpset (cons (car p) acc))))
          (t
           (xae-raise (cat who " expects symbol or (name type), got " (xae-format-sexp p)))))))
@@ -4142,17 +3982,7 @@
       ((and (pairp typ) (symbolp (car typ)))
        (let ((hs (xae-unbang-type-str (car typ))))
          (cond
-           ((equal hs "vec")
-            (let ((as (cdr typ)))
-              (if (and (fx= (xae-proper-list-len-loop as 0) 2) (xae-vec-len-ok-p (cadr as)))
-                (cat "vecn:" (str (cadr as)))
-                "vec")))
-           ((xae-typed-vec-head-p hs)
-            (let ((as (cdr typ)))
-              (if (and (fx= (xae-proper-list-len-loop as 0) 1) (xae-vec-len-ok-p (car as)))
-                (cat (xae-typed-vec-pfx hs) (str (car as)))
-                hs)))
-           ((or (equal hs "pvec") (equal hs "list") (equal hs "map") (equal hs "pair") (equal hs "future")) hs)
+           ((or (equal hs "vec") (equal hs "pvec") (equal hs "list") (equal hs "map") (equal hs "pair") (equal hs "future")) hs)
            ((equal hs "pid") "pid")
            ((equal hs "or") (xae-norm-union-type (cdr typ) tpset smap))
            ((or (equal hs "fn") (equal hs "function")) "fn")
@@ -4269,12 +4099,6 @@
     ((xae-or-pt-p pt) (xae-union-name (cdr pt) ""))
     ((xae-opt-pt-p pt) (cat "(? (" (xae-type-expected-name (cdr pt)) "))"))
     ((pairp pt) (str (car pt)))
-    ((xae-str-pfx-p pt "vecn:") (cat "(vec _ " (sub pt 5 (len pt)) ")"))
-    ((xae-str-pfx-p pt "f64vn:") (cat "(f64-vec " (sub pt 6 (len pt)) ")"))
-    ((xae-str-pfx-p pt "i64vn:") (cat "(i64-vec " (sub pt 6 (len pt)) ")"))
-    ((xae-str-pfx-p pt "f32vn:") (cat "(f32-vec " (sub pt 6 (len pt)) ")"))
-    ((xae-str-pfx-p pt "i32vn:") (cat "(i32-vec " (sub pt 6 (len pt)) ")"))
-    ((xae-str-pfx-p pt "u8vn:") (cat "(u8-vec " (sub pt 5 (len pt)) ")"))
     ((xae-str-pfx-p pt "opt:") (cat "(? " (xae-type-expected-name (xae-opt-inner-pt pt)) ")"))
     ((xae-str-pfx-p pt "tup:") (cat "(tuple " (sub pt 4 (len pt)) ")"))
     ((stringp pt) pt)
@@ -4325,24 +4149,6 @@
     ((equal pt "u8-vec") (u8-vecp v))
     ((equal pt "f64-vec") (f64-vecp v))
     ((equal pt "i64raw") (xae-fix64p v))
-    ((xae-str-pfx-p pt "vecn:")
-     (let ((n (xae-parse-uint-loop pt 5 (len pt) 0)))
-       (and (fx>= n 0) (xae-plain-vec-p v) (fx= (len v) n))))
-    ((xae-str-pfx-p pt "f64vn:")
-     (let ((n (xae-parse-uint-loop pt 6 (len pt) 0)))
-       (and (fx>= n 0) (f64-vecp v) (fx= (f64-vec-len v) n))))
-    ((xae-str-pfx-p pt "i64vn:")
-     (let ((n (xae-parse-uint-loop pt 6 (len pt) 0)))
-       (and (fx>= n 0) (i64-vecp v) (fx= (i64-vec-len v) n))))
-    ((xae-str-pfx-p pt "f32vn:")
-     (let ((n (xae-parse-uint-loop pt 6 (len pt) 0)))
-       (and (fx>= n 0) (f32-vecp v) (fx= (f32-vec-len v) n))))
-    ((xae-str-pfx-p pt "i32vn:")
-     (let ((n (xae-parse-uint-loop pt 6 (len pt) 0)))
-       (and (fx>= n 0) (i32-vecp v) (fx= (i32-vec-len v) n))))
-    ((xae-str-pfx-p pt "u8vn:")
-     (let ((n (xae-parse-uint-loop pt 5 (len pt) 0)))
-       (and (fx>= n 0) (u8-vecp v) (fx= (u8-vec-len v) n))))
     ((and (stringp pt) (fx> (len pt) 4) (equal (sub pt 0 4) "tup:"))
      (let ((tn (xae-parse-uint-loop pt 4 (len pt) 0)))
        (and (fx>= tn 1) (xae-plain-vec-p v) (fx= (vec-len v) tn))))
@@ -4878,8 +4684,7 @@
          (let* ((smap1 (put (put smap (sym (cat "__typ_decl:" aname)) ntparams)
                             (sym (cat "__typ_alias:" aname)) (vec tparams rhs)))
                 (_cyc (xae-alias-check-dfs aname (map) (map) smap1))
-                (_val (xae-validate-and-expand-ret-type rhs smap1 (xae-tparam-set tparams (map))
-                        (xae-tparam-set tparams (map)))))
+                (_val (xae-validate-and-expand-ret-type rhs smap1 (xae-tparam-set tparams (map)) (map))))
            (values nil (xae-genv-with-structs genv smap1))))))))
 
 ;; Parses recv-match clauses and optional trailing ((:after ms) body...) timeout arm.
@@ -9406,8 +9211,7 @@
     t
     (let ((arec (xae-lookup-alias (car al-names) smap)))
       (if (not (null arec))
-        (xae-validate-and-expand-ret-type (at arec 1) smap (xae-tparam-set (at arec 0) (map))
-          (xae-tparam-set (at arec 0) (map)))
+        (xae-validate-and-expand-ret-type (at arec 1) smap (xae-tparam-set (at arec 0) (map)) (map))
         t)
       (xae-prescan-validate-aliases (cdr al-names) smap))))
 
@@ -16102,8 +15906,7 @@
       (list 23 15)
       (xae-make-env))))
 
-;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs,
-;; typed lambda/bind, plus the Wave-T9A and Wave-T9B surface types layered on top.
+;; Verifies T7 typing & effect parity: (? T), (tuple ...), (future T)/future, (values ...), (fn ... [eff]), effect-poly defs, typed lambda/bind.
 (def xae-parity-t7-types () (!io !fs !net !exec !actors !jit !try)
   (and
     ;; 1. Nullable (? T): runtime guards, collapsing, structs, ADTs, aliases, and rejections
@@ -16267,15 +16070,17 @@
       "(def (f !e !E) (x) x) 1"
       "Type error:"
       (xae-make-env))
-    ;; Wave-T9B supersedes the T7 ban: struct/data/type headers now bind `!e` effect parameters (concrete `!io`/`!dyn`/
-    ;; `!pure` and uniqueness sigils stay rejected, covered by the t9b-*-binder-rejected cases).
-    (xae-assert-run "t9b-eff-param-headers-accepted"
-      "(struct (S !e) (x i64))
-       (data (D !e) (Mk (x i64)))
-       (type (TA !e) i64)
-       (def f ((s (S !io)) (d (D !pure)) (n (TA !io))) -> i64 (+ (s-x s) (+ (mk-x d) n)))
-       (f (make-s 2) (Mk 1) 39)"
-      42
+    (xae-assert-err-msg "t7-eff-param-in-struct-rejected"
+      "(struct (S !e) (x i64)) 1"
+      "Type error:"
+      (xae-make-env))
+    (xae-assert-err-msg "t7-eff-param-in-data-rejected"
+      "(data (D !e) (Mk (x i64))) 1"
+      "Type error:"
+      (xae-make-env))
+    (xae-assert-err-msg "t7-eff-param-in-type-rejected"
+      "(type (T !e) i64) 1"
+      "Type error:"
       (xae-make-env))
     (xae-assert-err-msg "t7-fn-bad-eff-spec-rejected"
       "(def f ((g (fn (i64) i64 io))) g) 1"
@@ -17012,160 +16817,6 @@
     (xae-assert-err-msg "t9a-rest-arity-lam-err"
       "((lambda ((a i64) (b i64) &rest (xs (list i64))) a) 1)"
       "Arity mismatch: function expects at least 2 arguments, got 1"
-      (xae-make-env))
-    ;; 12. Wave-T9B typing: effect-parameterized struct/data/type headers and length-indexed vectors
-    (xae-assert-run "t9b-types"
-      "(struct (Router !e) (h (fn (i64) i64 !e)) (nm str))
-       (data (Box !e) (Mk (f (fn () i64 !e))) Empty)
-       (type (Handler !e) (fn (i64) i64 !e))
-       (type V4 (f64-vec 4))
-       (struct Lanes (v (f64-vec 4)) (b (u8-vec 2)))
-       (def run-io ((r (Router !io)) (x i64)) -> i64 (funcall (router-h r) x))
-       (def run-pure ((h (Handler !pure)) (x i64)) -> i64 (funcall h x))
-       (def (run-poly !e) ((r (Router !e)) (x i64)) -> i64 !e (funcall (router-h r) x))
-       (def boxed ((b (Box !io))) -> bool (box-p b))
-       (def f64-4 ((v (f64-vec 4))) -> (f64-vec 4) v)
-       (def f64-4u ((v (!f64-vec 4))) -> i64 (f64-vec-len v))
-       (def i64-2 ((v (i64-vec 2))) -> (i64-vec 2) v)
-       (def f32-2 ((v (f32-vec 2))) -> i64 (f32-vec-len v))
-       (def i32-2 ((v (i32-vec 2))) -> i64 (i32-vec-len v))
-       (def u8-3 ((v (u8-vec 3))) -> i64 (u8-vec-len v))
-       (def vec-3 ((v (vec i64 3))) -> (vec i64 3) v)
-       (def vec-3u ((v (!vec i64 3))) -> i64 (len v))
-       (def vec-0 ((v (vec i64 0))) -> i64 (len v))
-       (def alias-4 ((v V4)) -> V4 v)
-       (let ((fv (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
-             (lam (lambda ((x i64)) -> i64 (+ x 1))))
-         (list (run-io (make-router lam \"r\") 41)
-               (run-pure lam 1)
-               (run-poly (make-router lam \"p\") 7)
-               (boxed (Mk (lambda () -> i64 3)))
-               (f64-vec-len (f64-4 fv))
-               (f64-4u fv)
-               (i64-vec-len (i64-2 (i64-vec-make 2 5)))
-               (f32-2 (f32-vec-make 2 1.0))
-               (i32-2 (i32-vec-make 2 1))
-               (u8-3 (u8-vec-make 3 7))
-               (len (vec-3 (vec 1 2 3)))
-               (vec-3u (vec 1 2 3))
-               (vec-0 (vec))
-               (f64-vec-len (alias-4 fv))
-               (u8-vec-len (lanes-b (make-lanes fv (u8-vec-make 2 1))))))"
-      (list 42 2 8 t 4 4 2 2 2 3 3 3 0 4 2)
-      (xae-make-env))
-    ;; Length-indexed vectors and effect-parameterized types in a return position stay types, never (T pred) refinements
-    (xae-assert-run "t9b-ret-type-not-refinement"
-      "(struct (Router !e) (h (fn (i64) i64 !e)))
-       (def mk-f64 ((x i64)) -> (f64-vec 4) (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
-       (def mk-vec ((x i64)) -> (vec i64 4) (vec 1 2 3 4))
-       (def mk-router ((x i64)) -> (Router !io) (make-router (lambda ((n i64)) -> i64 n)))
-       (list (f64-vec-len (mk-f64 1)) (len (mk-vec 1)) (router-p (mk-router 1)))"
-      (list 4 4 t)
-      (xae-make-env-ct))
-    ;; Effect-parameterized headers: only effect variables bind, concrete capabilities and uniqueness sigils do not
-    (xae-assert-err-msg "t9b-struct-concrete-eff-binder-rejected"
-      "(struct (R !io) (x i64)) 1"
-      "Type error: invalid effect parameter !io in r"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-data-dyn-eff-binder-rejected"
-      "(data (D !dyn) (Mk (x i64))) 1"
-      "Type error: invalid effect parameter !dyn in d"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-alias-pure-eff-binder-rejected"
-      "(type (H !pure) i64) 1"
-      "Type error: invalid effect parameter !pure in h"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-struct-unique-binder-rejected"
-      "(struct (R !vec) (x i64)) 1"
-      "Type error: invalid effect parameter !vec in r"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-struct-dup-eff-binder-rejected"
-      "(struct (R !e !e) (x i64)) 1"
-      "Type error: duplicate effect parameter !e in r"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-struct-undeclared-eff-rejected"
-      "(struct (R !e) (h (fn (i64) i64 !q))) 1"
-      "Type error: unknown effect !q"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-alias-undeclared-eff-rejected"
-      "(type (H !e) (fn (i64) i64 !q)) 1"
-      "Type error: unknown effect !q"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-eff-type-arg-undeclared-rejected"
-      "(struct (R !e) (x i64)) (def f ((r (R !bogus))) r) 1"
-      "Type error: unknown effect !bogus"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-eff-type-arg-arity-rejected"
-      "(struct (R !e) (x i64)) (def f ((r (R !io !io))) r) 1"
-      "Type error: type r expects 1 type argument, got 2"
-      (xae-make-env))
-    ;; Length indices: negative, out-of-bound, non-integer, and wrong-arity annotations are all rejected
-    (xae-assert-err-msg "t9b-vecn-negative-rejected"
-      "(def f ((v (vec i64 -1))) v) 1"
-      "Type error: vec length index -1 is out of range 0..1048576"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-unique-vecn-negative-rejected"
-      "(def f ((v (!vec i64 -3))) v) 1"
-      "Type error: !vec length index -3 is out of range 0..1048576"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-f64vn-overflow-rejected"
-      "(def f ((v (f64-vec 1048577))) v) 1"
-      "Type error: f64-vec length index 1048577 is out of range 0..1048576"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-vecn-nonint-rejected"
-      "(def f ((v (vec i64 str))) v) 1"
-      "Type error: vec expects 1 type argument"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-typed-vecn-arity-rejected"
-      "(def f ((v (u8-vec 1 2))) v) 1"
-      "Type error: type u8-vec expects 0 type arguments, got 2"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-unique-typed-vecn-arity-rejected"
-      "(def f ((v (!u8-vec 1 2))) v) 1"
-      "Type error: uniqueness annotation !u8-vec cannot be parameterized"
-      (xae-make-env))
-    ;; Runtime guards: every length-indexed descriptor checks both the representation and the exact length
-    (xae-assert-err "t9b-f64vn-len-guard"
-      "(def f ((v (f64-vec 4))) v) (f (f64-vec-from-list (list 1.0 2.0 3.0)))"
-      (xae-make-env))
-    (xae-assert-err "t9b-f64vn-kind-guard"
-      "(def f ((v (f64-vec 4))) v) (f (i64-vec-make 4 0))"
-      (xae-make-env))
-    (xae-assert-err "t9b-i64vn-len-guard"
-      "(def f ((v (i64-vec 2))) v) (f (i64-vec-make 3 0))"
-      (xae-make-env))
-    (xae-assert-err "t9b-f32vn-len-guard"
-      "(def f ((v (f32-vec 2))) v) (f (f32-vec-make 3 1.0))"
-      (xae-make-env))
-    (xae-assert-err "t9b-i32vn-len-guard"
-      "(def f ((v (i32-vec 2))) v) (f (i32-vec-make 3 1))"
-      (xae-make-env))
-    (xae-assert-err "t9b-u8vn-len-guard"
-      "(def f ((v (u8-vec 3))) v) (f (u8-vec-make 2 0))"
-      (xae-make-env))
-    (xae-assert-err "t9b-vecn-len-guard"
-      "(def f ((v (vec i64 3))) v) (f (vec 1 2))"
-      (xae-make-env))
-    (xae-assert-err "t9b-vecn-ret-guard"
-      "(def f ((xs (list i64))) -> (vec i64 2) (vec 1 2 3)) (f nil)"
-      (xae-make-env))
-    (xae-assert-err "t9b-opt-vecn-guard"
-      "(def f ((v (? (f64-vec 4)))) v) (f (f64-vec-from-list (list 1.0)))"
-      (xae-make-env))
-    (xae-assert-err-msg "t9b-union-vecn-expected-name"
-      "(def f ((v (or (f64-vec 4) (i64-vec 2)))) -> bool t) (f (i64-vec-make 3 1))"
-      "Type error: expected (f64-vec 4) | (i64-vec 2), got i64-vec"
-      (xae-make-env))
-    ;; Raw-struct vs plain-vec parity on \"vecn:N\": an unboxed raw struct is never a length-indexed vec, while a
-    ;; boxed struct keeps the plain-vector representation the compiled guard also sees.
-    (xae-assert-err "t9b-vecn-raw-struct-rejected"
-      "(struct RawP (x i64) (y i64)) (def f ((v (vec i64 3))) v) (f (make-rawp 1 2))"
-      (xae-make-env))
-    (xae-assert-run "t9b-vecn-boxed-struct-parity"
-      "(struct BoxS (a str) (b str))
-       (def f ((v (vec any 3))) -> i64 (len v))
-       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))"
-      (list 3 3)
       (xae-make-env))))
 
 ;; Runs the list of self-test suite names, tallying passes and failures and printing the aggregate summary.

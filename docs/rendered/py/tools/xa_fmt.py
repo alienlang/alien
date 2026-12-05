@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 443 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 439 fns, 0 structs | 24 effectful]
 # effects: sys-exec=24, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1453,50 +1453,6 @@ def xaf_build_mod_type_maps(items, top_raw, raw_mtypes, mexports, acc):
         else:
             return xaf_build_mod_type_maps(tail(items), top_raw, raw_mtypes, mexports, acc)
 
-# Collect the `!`-prefixed effect-variable names of one parameterized header `(Name !e ...)`.
-def xaf_collect_hdr_evars(pitems, acc):
-    if (pitems is None):
-        return acc
-    else:
-        pn = xaf_item_node(head(pitems))
-        if (al_truthy(xaf_is_sym_node(pn)) and
-            al_truthy((lambda s: (al_bool((al_len(s) > 1)) and al_bool(al_num_eq(al_at(s, 0), 33))))(al_at(pn, 2)))):
-            return xaf_collect_hdr_evars(tail(pitems), map_put(acc, al_at(pn, 2), True))
-        else:
-            return xaf_collect_hdr_evars(tail(pitems), acc)
-
-# Scan a scope's `type`/`struct`/`data`/`def` headers (descending into inline modules) for declared
-# effect variables, so `!e` in a type argument is never mistaken for a unique `!Type` marker.
-def xaf_collect_evars_items(items, acc):
-    if (items is None):
-        return acc
-    else:
-        nd = xaf_item_node(head(items))
-        if (not (al_eq(al_at(nd, 0), sym("list")) and pairp(al_at(nd, 1)))):
-            return xaf_collect_evars_items(tail(items), acc)
-        else:
-            xs = al_at(nd, 1)
-            hn = xaf_sym_low(xaf_item_node(head(xs)))
-            if (al_equal(hn, "module") and pairp(tail(xs))):
-                return xaf_collect_evars_items(tail(items), xaf_collect_evars_items(tail(tail(xs)), acc))
-            elif ((al_equal(hn, "type") or
-                    al_equal(hn, "struct") or
-                    al_equal(hn, "defstruct") or
-                    al_equal(hn, "data") or
-                    al_equal(hn, "def") or
-                    al_equal(hn, "def-") or
-                    al_equal(hn, "defun") or
-                    al_equal(hn, "defun-local")) and
-                pairp(tail(xs))):
-                hdr = xaf_item_node(head(tail(xs)))
-                return xaf_collect_evars_items(tail(items), (
-                    xaf_collect_hdr_evars(tail(al_at(hdr, 1)), acc)
-                    if (al_eq(al_at(hdr, 0), sym("list")) and pairp(al_at(hdr, 1)))
-                    else acc
-                ))
-            else:
-                return xaf_collect_evars_items(tail(items), acc)
-
 # Attach top-level and per-module type-alias maps onto the scope map when any type declarations exist.
 def xaf_attach_type_maps(items, mexports, bmap):
     top_raw = xaf_collect_scope_types(items, "", {})
@@ -1512,9 +1468,7 @@ def xaf_attach_type_maps(items, mexports, bmap):
 def xaf_collect_macros_with_mods(items, acc):
     b1, mmods, mexports = xaf_collect_top_pass1(items, acc, {}, {})
     b2 = xaf_collect_imports_pass2(items, mmods, b1)
-    evars = xaf_collect_evars_items(items, {})
-    b2e = (b2 if al_num_eq(al_len(evars), 0) else map_put(b2, "__xaf_evars__", evars))
-    b3 = xaf_attach_type_maps(items, mexports, b2e)
+    b3 = xaf_attach_type_maps(items, mexports, b2)
     return (b3, mmods, mexports)
 
 # Convenience wrapper returning the collected macro map and per-module macro table.
@@ -2030,14 +1984,9 @@ def xaf_type_alias_arg_top_p(ebody, etps, ntmap):
     else:
         return None
 
-# True when a `!`-prefixed type argument names an effect variable declared by a header in this file
-# (`(struct (Router !e) ...)`) rather than a linear/unique `!Type` ownership marker.
-def xaf_evar_sym_p(s, evars) -> bool:
-    return (al_bool((not (evars is None))) and al_bool((s in evars)))
-
 # Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
 # with cycle/DAG memoization) for any linear/unique `!Type` ownership marker.
-def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, evars, seen):
+def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, seen):
     if (stk is None):
         return None
     else:
@@ -2051,47 +2000,44 @@ def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, evars, seen):
         if al_truthy(xaf_is_sym_node(nd)):
             s = al_at(nd, 2)
             if al_truthy(xaf_bang_type_sym_p(s)):
-                if al_truthy(xaf_evar_sym_p(s, evars)):
-                    return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
-                else:
-                    return True
+                return True
             elif ((not (tps is None)) and (s in tps)):
-                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
             elif ((not (tmap is None)) and (s in tmap)):
                 ent = tmap.get(s)
                 if (al_eq(ent, sym("nominal")) or (al_len(al_at(ent, 0)) > 0)):
-                    return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                    return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
                 else:
                     eowner = al_at(ent, 2)
                     ckey = (str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3))
                     if (ckey in seen):
-                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
                     else:
                         ntmap = (tmap if (all_tmaps is None) else al_map_get_or(all_tmaps, eowner, tmap))
-                        return xaf_node_has_bang_type_loop(cons([al_at(ent, 1), ntmap, al_at(ent, 0), top_p], rem), all_tmaps, has_ext_imp, evars, map_put(seen, ckey, True))
+                        return xaf_node_has_bang_type_loop(cons([al_at(ent, 1), ntmap, al_at(ent, 0), top_p], rem), all_tmaps, has_ext_imp, map_put(seen, ckey, True))
             elif (al_truthy(top_p) and al_truthy(has_ext_imp) and (not al_truthy(xaf_is_builtin_type_name_p(s)))):
                 return True
             else:
-                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
         elif al_eq(k, sym("list")):
             items = al_at(nd, 1)
             if (items is None):
-                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
             else:
                 hd_nd = xaf_item_node(head(items))
                 args = tail(items)
                 if (not al_truthy(xaf_is_sym_node(hd_nd))):
-                    return xaf_node_has_bang_type_loop(xaf_push_type_items(items, tmap, tps, None, rem), all_tmaps, has_ext_imp, evars, seen)
+                    return xaf_node_has_bang_type_loop(xaf_push_type_items(items, tmap, tps, None, rem), all_tmaps, has_ext_imp, seen)
                 else:
                     hs = al_at(hd_nd, 2)
                     if al_truthy(xaf_bang_type_sym_p(hs)):
                         return True
                     elif (al_equal(hs, "struct") or al_equal(hs, "fn") or al_equal(hs, "function")):
-                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+                        return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
                     elif ((not ((not (tps is None)) and (hs in tps))) and (not (tmap is None)) and (hs in tmap)):
                         ent = tmap.get(hs)
                         if al_eq(ent, sym("nominal")):
-                            return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, evars, seen)
+                            return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, None, rem), all_tmaps, has_ext_imp, seen)
                         else:
                             etps = al_at(ent, 0)
                             ebody = al_at(ent, 1)
@@ -2101,18 +2047,18 @@ def xaf_node_has_bang_type_loop(stk, all_tmaps, has_ext_imp, evars, seen):
                             rem1 = xaf_push_type_items(args, tmap, tps, arg_top, rem)
                             ckey = (str(al_len(eowner)) + ":" + eowner + ":" + al_at(ent, 3))
                             if (ckey in seen):
-                                return xaf_node_has_bang_type_loop(rem1, all_tmaps, has_ext_imp, evars, seen)
+                                return xaf_node_has_bang_type_loop(rem1, all_tmaps, has_ext_imp, seen)
                             else:
-                                return xaf_node_has_bang_type_loop(cons([ebody, ntmap, etps, top_p], rem1), all_tmaps, has_ext_imp, evars, map_put(seen, ckey, True))
+                                return xaf_node_has_bang_type_loop(cons([ebody, ntmap, etps, top_p], rem1), all_tmaps, has_ext_imp, map_put(seen, ckey, True))
                     elif (al_truthy(top_p) and
                         al_truthy(has_ext_imp) and
                         (not ((not (tps is None)) and (hs in tps))) and
                         (not al_truthy(xaf_is_builtin_type_name_p(hs)))):
                         return True
                     else:
-                        return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, (top_p if al_equal(hs, "or") else None), rem), all_tmaps, has_ext_imp, evars, seen)
+                        return xaf_node_has_bang_type_loop(xaf_push_type_items(args, tmap, tps, (top_p if al_equal(hs, "or") else None), rem), all_tmaps, has_ext_imp, seen)
         else:
-            return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, evars, seen)
+            return xaf_node_has_bang_type_loop(rem, all_tmaps, has_ext_imp, seen)
 
 # Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
 # local
@@ -2150,9 +2096,9 @@ def xaf_lhs_is_uniq_p(lhs_nd, bmap):
         (
             (
                 (
-                    lambda tmap, all_tmaps, fn_tps, evars, has_ext:
-                        xaf_node_has_bang_type_loop([[xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, True]], all_tmaps, has_ext, evars, {})
-                )((None if (bmap is None) else bmap.get("__xaf_types__")), (None if (bmap is None) else bmap.get("__xaf_mtypes__")), (None if (bmap is None) else bmap.get("__xaf_fn_tparams__")), (None if (bmap is None) else bmap.get("__xaf_evars__")), (al_bool((not (bmap is None))) and al_bool(("__xaf_ext_imp__" in bmap))))
+                    lambda tmap, all_tmaps, fn_tps, has_ext:
+                        xaf_node_has_bang_type_loop([[xaf_item_node(head(tail(al_at(lhs_nd, 1)))), tmap, fn_tps, True]], all_tmaps, has_ext, {})
+                )((None if (bmap is None) else bmap.get("__xaf_types__")), (None if (bmap is None) else bmap.get("__xaf_mtypes__")), (None if (bmap is None) else bmap.get("__xaf_fn_tparams__")), (al_bool((not (bmap is None))) and al_bool(("__xaf_ext_imp__" in bmap))))
                 if pairp(tail(al_at(lhs_nd, 1)))
                 else None
             )
@@ -9785,31 +9731,6 @@ def xaf_run_wave_t9a_self_tests():
             )(*(xaf_discover_sources([cons("t9a.aln", s_disc)], dcfg_low)))
     )(("(type U1 (or i64 (or str (pid (or bool i64)))))\n" + "(type U2 (or i64 (or str (pid (or bool i64)))))\n" + "(type U3 (or i64 (or str (pid (or bool i64)))))\n" + "(type U4 (or i64 (or str (pid (or bool i64)))))\n" + "(def f1 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f2 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f3 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def f4 ((x (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) x)\n" + "(def g (p)\n" + "  (list\n" + "    (lambda ((a (or i64 (or str (pid bool)))) &rest (xs (list (or i64 str)))) -> (or i64 (pid str)) a)\n" + "    (lambda ((b (or i64 (or str (pid bool)))) &rest (ys (list (or i64 str)))) -> (or i64 (pid str)) b)\n" + "    (lambda ((c (or i64 (or str (pid bool)))) &rest (zs (list (or i64 str)))) -> (or i64 (pid str)) c)\n" + "    (lambda ((d (or i64 (or str (pid bool)))) &rest (ws (list (or i64 str)))) -> (or i64 (pid str)) d)\n" + "    (let (((a (or i64 (or str (pid bool)))) 1)) a)\n" + "    (let (((b (or i64 (or str (pid bool)))) 2)) b)\n" + "    (let (((c (or i64 (or str (pid bool)))) 3)) c)\n" + "    (let (((d (or i64 (or str (pid bool)))) 4)) d)\n" + "    (par-let (((x (or i64 str)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 bool)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 f64)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (par-let (((x (or i64 sym)) 1) ((y (pid i64)) 2)) (+ x 10))\n" + "    (bind ((a (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 1 p) a)\n" + "    (bind ((b (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 2 p) b)\n" + "    (bind ((c (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 3 p) c)\n" + "    (bind ((d (or i64 (or str (pid bool)))) (q (pid (or i64 str)))) (values 4 p) d)))\n")), xaf_st_unchanged("t9a-t2-reject-unquoted-and-modlocal-types", ("(module m\n" + "  (export run)\n" + "  (type MyTy str)\n" + "  (defmacro m-unq-param (ty v) `(lambda ((x (or i64 ,ty))) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-unq-let (ty v) `(let (((x (or i64 ,ty)) ,v)) (+ (+ x 1) 2)))\n" + "  (defmacro m-unq-rest (ty v) `(lambda ((a i64) &rest (xs (list ,ty))) (+ (+ a (len xs)) (+ ,v 2))))\n" + "  (defmacro m-unq-ret-or (ty v) `(lambda (x) -> (or i64 ,ty) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-unq-ret-pid (ty v) `(lambda (x) -> (pid ,ty) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-mod-or (v) `(lambda ((x (or MyTy i64))) (+ (+ x 1) (+ ,v 2))))\n" + "  (defmacro m-mod-pid (v) `(lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-rest (v) `(lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ ,v 2))))\n" + "  (def (run MyTy) ((p MyTy)) -> i64\n" + "    (list\n" + "      (lambda ((x (or i64 MyTy))) (+ (+ x 1) (+ 9 2)))\n" + "      (let (((x (or i64 MyTy)) 10)) (+ (+ x 1) 2))\n" + "      (lambda ((a i64) &rest (xs (list MyTy))) (+ (+ a (len xs)) (+ 9 2)))\n" + "      (lambda (x) -> (or i64 MyTy) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda (x) -> (pid MyTy) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda ((x (or MyTy i64))) (+ (+ x 1) (+ 9 2)))\n" + "      (lambda ((p (pid MyTy))) (+ (+ (pidp p) 1) (+ 9 2))))))\n"), all_fold), xaf_st_unchanged("t9a-t2-reject-invalid-rest-positions", ("(defmacro m-bind-rest (v) `(bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro m-bad-rest-pos (v) `(lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro m-dangling-rest (v) `(lambda ((a i64) &rest) (+ (+ a 1) (+ ,v 2))))\n" + "(defmacro m-unq-match-rest (r v) `(lambda ((a i64) ,r) (+ (+ a 1) (+ ,v 2))))\n" + "(def f ()\n" + "  (list\n" + "    (bind ((a i64) &rest (xs (list i64))) (values 1 2) (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda (&rest (xs (list i64)) (a i64)) (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 9 2)))\n" + "    (lambda ((a i64) &rest) (+ (+ a 1) (+ 8 2)))))\n"), all_fold), xaf_st_case("t9a-t2-allow-valid-static-union-pid-rest", ("(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n" + "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(def f (or pid q)\n" + "  (list\n" + "    (lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ 9 2)))\n" + "    (lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p q))\n" + "    (lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ 9 2)))))\n"), ("(defmacro mk-or (v) `(lambda ((x (or i64 str))) -> (or i64 str) (+ (+ x 1) (+ ,v 2))))\n" + "(defmacro mk-pid (v) `(lambda ((p (pid i64))) -> (pid i64) (if (pidp p) p ,v)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list i64))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(def f (or pid q)\n" + "  (list (mk-or 9) (mk-pid q) (mk-rest 9)))\n"), all_fold), xaf_st_case("t9a-ext-import-union-pid-rest-thread", ("(import ext)\n" + "(type (OrStr a) (or a str))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-or ((x (or i64 str))) -> (or i64 str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n" + "  (let* ((a (step1 x)) (b (step2 a))) (step3 b)))\n" + "(def f-pid ((p (pid i64))) -> (pid i64)\n" + "  (let* ((a (step1 p)) (b (step2 a))) (step3 b)))\n" + "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n" + "  (let* ((p (step1 xs)) (q (step2 p))) (step3 q)))\n"), ("(import ext)\n" + "(type (OrStr a) (or a str))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-or ((x (or i64 str))) -> (or i64 str)\n" + "  (->> x\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-or-ext ((x (or ExtU str))) -> (or ExtU str)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-or-alias-ext ((x (OrStr ExtU))) -> (OrStr ExtU)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-or-uniq ((x (or (!vec i64) str))) -> (or (!vec i64) str)\n" + "  (->> (step1 x)\n" + "    step2\n" + "    step3))\n" + "(def f-pid ((p (pid i64))) -> (pid i64)\n" + "  (->> p\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-rest ((a i64) &rest (xs (list i64))) -> (list i64)\n" + "  (->> xs\n" + "    step1\n" + "    step2\n" + "    step3))\n"), all), xaf_st_unchanged("t9a-typed-rest-shadowing-safe", ("(def f-t ((a i64) &rest (t (list i64))) -> i64\n" + "  (if (= a 1) 10 (if (= a 2) 20 (len t))))\n" + "(def f-or ((a i64) &rest (or (list i64))) -> i64\n" + "  (or a (or 1 2)))\n" + "(def f-lam (a b)\n" + "  (lambda ((x i64) &rest (t (list i64))) -> i64\n" + "    (if a 1 (if b 2 (len t)))))\n"), all))
 
-# Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
-# headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and
-# `(f64-vec N)`..`(u8-vec N)`, across idempotent formatting, folding, discovery, and Tier-2 safety.
-# !caps: (!io !fs !exec)
-def xaf_run_wave_t9b_self_tests():
-    all = [True, True, True, True, None, None]
-    all_fold = [True, True, True, True, True, None]
-    fold_disc = [None, None, None, None, True, True]
-    dcfg_low = [True, "auto-mac-", 1, 15, None]
-    dcfg_ho = [True, "auto-mac-", 1, 15, True]
-    return xaf_all_pass(xaf_st_cmt_ok("t9b-idempotent-effect-params-sized-vecs", (";; Effect-parameterized router and its length-indexed buffers.\n" + "(struct (Router !e) (id i64)) ; eol on struct\n" + "(struct (Route v w !e) ; eol on generic header\n" + "  (k v)\n" + "  (val w))\n" + "(data (Res a !e) (Ok (v a)) (Err (m str)))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(type RouterIo (Router !io))\n" + "(type Cells (f64-vec 4)) ; four doubles\n" + ";; grid of pairs\n" + "(type Grid (vec (vec i64 2) 3))\n" + "(type Mask (u8-vec 8))\n" + "(type Counts (i64-vec 5))\n" + "(type Mixf (f32-vec 6))\n" + "(type Idx (i32-vec 7))\n" + "(struct Board\n" + "  ;; lead on field\n" + "  (cells (f64-vec 4))\n" + "  (tags (vec str 3))) ; eol on last field\n" + "(def t9b-sum\n" + "  ((b Board) ; the board\n" + "   (r (Router !io))\n" + "   &rest ; eol on rest\n" + "   (cs (list (f64-vec 4)))) ; eol on rest param\n" + "  ;; lead before arrow\n" + "  -> (vec str 3)\n" + "  (let (((xs (vec str 3)) (Board-tags b)))\n" + "    xs))\n" + "(defmacro with-cells (b &rest body)\n" + "  `(let (((cs (f64-vec 4)) (Board-cells ,b))) ,@body))\n"), all), xaf_st_case("t9b-sized-vec-types-preserved-vs-values-flattened", ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n" + "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n" + "  (let (((cs (f64-vec 4)) (Board-cells b)))\n" + "    (let (((n (i64-vec 5)) (make-counts cs)))\n" + "      (or (len n) (or (len g) 0)))))\n"), ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n" + "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n" + "  (let* (((cs (f64-vec 4)) (Board-cells b))\n" + "         ((n (i64-vec 5)) (make-counts cs)))\n" + "    (or (len n) (len g) 0)))\n"), all), xaf_st_case("t9b-no-false-fold-macros", ("(defmacro wrap-cells (x) `(vec ,x 3))\n" + "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(type Cells (f64-vec 4))\n" + "(type Tags (vec str 3))\n" + "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n" + "  (let (((a (f64-vec 4)) cs))\n" + "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n" + "      (funcall\n" + "        (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n" + "        b))))\n"), ("(defmacro wrap-cells (x) `(vec ,x 3))\n" + "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(type Cells (f64-vec 4))\n" + "(type Tags (vec str 3))\n" + "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n" + "  (let (((a (f64-vec 4)) cs))\n" + "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n" + "      (funcall (mk-sized 9) b))))\n"), all_fold), xaf_st_unchanged("t9b-no-false-fold-discovered", ("(defmacro wrap-cells (x) `(vec ,x 3))\n" + "(defmacro wrap-f64 (n) `(f64-vec ,n))\n" + "(defmacro wrap-eff (e) `(Router ,e))\n" + "(struct (Router !e) (id i64))\n" + "(type Cells (f64-vec 4))\n" + "(type Tags (vec str 3))\n" + "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n" + "  (let (((a (f64-vec 4)) cs))\n" + "    (+ (len a) (len ts))))\n"), fold_disc), (
-        lambda s_disc:
-            (
-                lambda ok1, out1, top1:
-                    (
-                        lambda ok2, out2, top2:
-                            (
-                                (print("  [PASS] t9b-no-false-discover-macros-and-ho"), True)[-1]
-                                if (al_truthy(ok1) and (top1 is None) and al_truthy(ok2) and (top2 is None))
-                                else (print(("[FAIL] t9b-no-false-discover-macros-and-ho:\n" + out1 + "\n" + out2)), None)[-1]
-                            )
-                    )(*(xaf_discover_sources([cons("t9b.aln", s_disc)], dcfg_ho)))
-            )(*(xaf_discover_sources([cons("t9b.aln", s_disc)], dcfg_low)))
-    )(("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(type U1 (vec (f64-vec 4) 3))\n" + "(type U2 (vec (f64-vec 4) 3))\n" + "(type U3 (vec (f64-vec 4) 3))\n" + "(type U4 (vec (f64-vec 4) 3))\n" + "(def f1 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f2 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f3 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def f4 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n" + "(def g (p)\n" + "  (list\n" + "    (lambda ((a (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at a 0))\n" + "    (lambda ((b (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at b 0))\n" + "    (lambda ((c (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at c 0))\n" + "    (lambda ((d (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at d 0))))\n")), xaf_st_case("t9b-t2-allow-valid-static-sized-vec-effect-arg", ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)))\n" + "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n" + "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n" + "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n" + "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n" + "(def f (b q)\n" + "  (list\n" + "    (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n" + "    (lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts q))\n" + "    (lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ 9 2)))\n" + "    (let (((cs (f64-vec 4)) (Board-cells b))) (len cs))\n" + "    (lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ 9 2)))\n" + "    (lambda ((r (Router !io))) -> (Router !io) (if q r r))\n" + "    (lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ 9 2)))))\n"), ("(struct (Router !e) (id i64))\n" + "(struct Board (cells (f64-vec 4)))\n" + "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n" + "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n" + "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n" + "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n" + "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n" + "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n" + "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n" + "(def f (b q)\n" + "  (list (mk-cells 9)\n" + "    (mk-tags q)\n" + "    (mk-grid 9)\n" + "    (mk-let b)\n" + "    (mk-rest 9)\n" + "    (mk-eff q)\n" + "    (mk-evar 9)))\n"), all_fold), xaf_st_unchanged("t9b-t2-reject-unquoted-length-and-modlocal", ("(module m\n" + "  (export run)\n" + "  (type MyTy str)\n" + "  (defmacro m-unq-len (n v) `(lambda ((xs (vec i64 ,n))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-unq-elem (ty v) `(lambda ((xs (vec ,ty 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-vec (v) `(lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n" + "  (defmacro m-mod-cells (v) `(let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ ,v 2))))\n" + "  (def (run MyTy) ((p MyTy)) -> i64\n" + "    (list\n" + "      (lambda ((xs (vec i64 3))) (+ (+ (len xs) 1) (+ 9 2)))\n" + "      (lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ 9 2)))\n" + "      (let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ 9 2))))))\n"), all_fold), xaf_st_case("t9b-effect-var-arg-not-unique-thread", ("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n" + "  (let* ((a (step1 c)) (b (step2 a))) (step3 b)))\n" + "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n" + "  (let* ((a (step1 g)) (b (step2 a))) (step3 b)))\n" + "(def f-router ((r (Router !io))) -> (Router !io)\n" + "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n" + "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n" + "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n" + "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n" + "  (let* ((a (step1 v)) (b (step2 a))) (step3 b)))\n"), ("(struct (Router !e) (id i64))\n" + "(type (RouteOf a !e) (Route a i64 !e))\n" + "(struct (Route v w !e) (k v) (val w))\n" + "(def step1 (x) x)\n" + "(def step2 (x) x)\n" + "(def step3 (x) x)\n" + "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n" + "  (->> c\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n" + "  (->> g\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-router ((r (Router !io))) -> (Router !io)\n" + "  (->> r\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n" + "  (->> r\n" + "    step1\n" + "    step2\n" + "    step3))\n" + "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n" + "  (->> (step1 v)\n" + "    step2\n" + "    step3))\n"), all))
-
 # Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 # !caps: (!io !fs !exec !try)
 def xaf_run_self_test():
@@ -9965,9 +9886,9 @@ def xaf_run_self_test():
         )
         if al_truthy(xaf_st_case("preserve-shebang-line-on-rewrite", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let ((a (+ x 1)))\n    (let ((b (* a 2)))\n      (+ a b))))\n", "#!/usr/bin/env alien-run\n;; doc\n(def f (x)\n  (let* ((a (+ x 1))\n         (b (* a 2)))\n    (+ a b)))\n", all))
         else None
-    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests(), xaf_run_wave_t9b_self_tests())
+    ), xaf_st_atomic_guards(), xaf_st_shebang_eof_stdout(), xaf_st_cli_discovery_modes(), xaf_run_fold_self_tests(), xaf_run_discover_self_tests(), xaf_run_audit_regression_tests(), xaf_run_wave2_typing_self_tests(), xaf_run_n08_n09_self_tests(), xaf_run_wave_t7_self_tests(), xaf_run_wave_t9a_self_tests())
     if al_truthy(ok):
-        print("[PASS] alien-fmt self-test: 199/199 cases passed")
+        print("[PASS] alien-fmt self-test: 191/191 cases passed")
         return 0
     else:
         print("[FAIL] alien-fmt self-test failed")

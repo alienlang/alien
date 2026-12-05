@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 521 fns, 0 structs | 199 effectful]
+// [Alien pure view (rust) | 517 fns, 0 structs | 199 effectful]
 // effects: sys-exec=62, io=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -7980,37 +7980,6 @@ pub fn xac_fn_eff_syntax_p(eff: Val) -> bool {
     }
 }
 
-/// Largest element count a length-indexed vector type may declare, matching the compiler's static bound.
-pub fn xac_vec_len_max() -> i64 {
-    1048576
-}
-
-/// Check whether an AST node is a usable length index of `(vec T N)` / `(f64-vec N)`: an integer in `0..1048576`.
-pub fn xac_vec_len_ok_p(x: Val) -> bool {
-    (numberp(x) && ((!f64p(x)) && ((x >= 0) && (x <= xac_vec_len_max()))))
-}
-
-/// Recognize the five unboxed typed-array heads that accept a length index, e.g. `(f64-vec 4)`.
-pub fn xac_typed_vec_head_p(s: String) -> bool {
-    (
-        (s == "f64-vec") ||
-        ((s == "i64-vec") || ((s == "f32-vec") || ((s == "i32-vec") || (s == "u8-vec"))))
-    )
-}
-
-/// Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
-/// (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
-pub fn xac_targ_list_p(xs: Val, tmap: XacStrIntMap) -> bool {
-    if xs.is_none() {
-        true
-    } else if (pairp(xs) &&
-        (al_truthy(xac_fn_eff_sym_p(head(xs), true)) || al_truthy(xac_type_expr_p(head(xs), tmap)))) {
-        xac_targ_list_p(tail(xs), tmap)
-    } else {
-        None
-    }
-}
-
 /// Validate whether an AST form is a recognized primitive, compound, or declared user type expression.
 pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
     if symbolp(expr) {
@@ -8026,19 +7995,7 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
         let hs = string_downcase(hd.to_string());
         let s = xac_unbang_str(hd);
         let n = xac_proper_list_len_loop(args, 0);
-        if (s == "vec") {
-            if al_truthy(if (n == 1) {
-                    true
-                } else {
-                    (if (n == 2) { xac_vec_len_ok_p(head(tail(args))) } else { None })
-                }) {
-                xac_type_expr_p(head(args), tmap)
-            } else {
-                None
-            }
-        } else if al_truthy(xac_typed_vec_head_p(s)) {
-            (if (n == 1) { xac_vec_len_ok_p(head(args)) } else { None })
-        } else if ((hs == "list") || (hs == "pvec") || (hs == "?") || (hs == "future")) {
+        if ((hs == "list") || (hs == "pvec") || (hs == "?") || (hs == "future") || (s == "vec")) {
             (if (n == 1) { xac_type_expr_p(head(args), tmap) } else { None })
         } else if ((hs == "pair") || (s == "map")) {
             (if (n == 2) { xac_type_expr_list_p(args, tmap) } else { None })
@@ -8072,7 +8029,11 @@ pub fn xac_type_expr_p(expr: Val, tmap: XacStrIntMap) -> bool {
             }
         } else {
             let nt = al_map_get_or(tmap, hs, 0);
-            (if (nt > 0) { (if (n == nt) { xac_targ_list_p(args, tmap) } else { None }) } else { None })
+            if (nt > 0) {
+                (if (n == nt) { xac_type_expr_list_p(args, tmap) } else { None })
+            } else {
+                None
+            }
         }
     } else {
         None
@@ -9185,34 +9146,29 @@ pub fn xac_lean_scan_loop(s: String, i: i64, n: i64, thm: i64, thm_names: XacStr
 
 /// Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
 pub fn xac_prelude_thm_p(tname: String) -> bool {
-    if (tname == "aTruth_aBool") {
-        true
-    } else {
-        if (tname == "aTruth_if_true_nil") {
-            true
-        } else {
-            al_or(
-                xac_str_starts_with_p(tname, "__xal_vlen_"),
-                || (
-                    (tname == "aMapGetList_remove_ne") ||
+    (
+        (tname == "aTruth_aBool") ||
+        (
+            (tname == "aTruth_if_true_nil") ||
+            (
+                (tname == "aMapGetList_remove_ne") ||
+                (
+                    (tname == "aMapGetOrList_remove_ne") ||
                     (
-                        (tname == "aMapGetOrList_remove_ne") ||
+                        (tname == "aMapHasList_put_eq") ||
                         (
-                            (tname == "aMapHasList_put_eq") ||
+                            (tname == "aMapHasList_put_ne") ||
                             (
-                                (tname == "aMapHasList_put_ne") ||
+                                (tname == "aMapHasList_remove_eq") ||
                                 (
-                                    (tname == "aMapHasList_remove_eq") ||
+                                    (tname == "aMapHasList_remove_ne") ||
                                     (
-                                        (tname == "aMapHasList_remove_ne") ||
+                                        (tname == "aI64VecLenTyped_set") ||
                                         (
-                                            (tname == "aI64VecLenTyped_set") ||
+                                            (tname == "aI32VecLenTyped_set") ||
                                             (
-                                                (tname == "aI32VecLenTyped_set") ||
-                                                (
-                                                    (tname == "aU8VecLenTyped_set") ||
-                                                    ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
-                                                )
+                                                (tname == "aU8VecLenTyped_set") ||
+                                                ((tname == "aF32VecLenTyped_set") || (tname == "aF32VecLenTyped_scale"))
                                             )
                                         )
                                     )
@@ -9222,8 +9178,8 @@ pub fn xac_prelude_thm_p(tname: String) -> bool {
                     )
                 )
             )
-        }
-    }
+        )
+    )
 }
 
 /// Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.

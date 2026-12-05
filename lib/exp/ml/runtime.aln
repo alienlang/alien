@@ -30,7 +30,7 @@
           rt-upload-i32 rt-download-i32
           rt-upload-i64 rt-download-i64
           rt-upload-bytes rt-download-bytes
-          rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-launch rt-batch-run
+          rt-kernel-load rt-kernel-load-arch rt-kernel-list rt-kernel-list-payload rt-kernel-launch rt-batch-run
           rt-plan-create rt-plan-run rt-plan-free rt-plan-info
           rt-fill rt-arange rt-ew-unary rt-ew-binary rt-ew-ternary
           rt-cast rt-copy-strided rt-gemm rt-bmm
@@ -1173,9 +1173,13 @@
               (parse-kernel-list-loop (cdr toks) m)
               (parse-kernel-list-loop (cdr toks) (put m kname kid))))))))
 
+  ;; Returns the validated KERNEL_LIST payload for callers that need full PTX signatures.
+  (def rt-kernel-list-payload ((sess RtSession)) -> (pair sym any) (!io !net !try)
+    (rt-rpc sess "KERNEL_LIST"))
+
   ;; Queries loaded PTX kernel names -> kid map via a single KERNEL_LIST RPC.
   (def rt-kernel-list ((sess RtSession)) -> (pair sym any) (!io !net !try)
-    (let ((r (rt-rpc sess "KERNEL_LIST")))
+    (let ((r (rt-kernel-list-payload sess)))
       (if (eq (car r) 'err)
         r
         (let ((payload (s/trim (cdr r))))
