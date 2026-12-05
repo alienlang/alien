@@ -1020,11 +1020,14 @@ static bool pq_fb_member(PqFb t, PqSpan v, size_t i, PqFb *out) {
     return i < v.n / 4 && pq_fb_target(t.mem, (size_t)(v.p - t.mem.p) + i * 4, &x) &&
            pq_fb_table(t.mem, (size_t)x, out);
 }
+static bool pq_arrow_name_ok(PqSpan s, bool leaf) {
+    return (leaf || s.n) && s.n <= PQ_NAME && (!s.n || !memchr(s.p, 0, s.n));
+}
 static PqStatus pq_arrow_field(PqFb f, PqColumn *col, bool leaf) {
     uint64_t id, dict, nullable;
     PqSpan name, kids;
     PqFb type;
-    if (!pq_fb_vec(f, 0, 1, &name) || !pq_name_ok(name) ||
+    if (!pq_fb_vec(f, 0, 1, &name) || !pq_arrow_name_ok(name, leaf) ||
         !pq_fb_num(f, 1, 1, &nullable) || nullable > 1 || !pq_fb_num(f, 2, 1, &id) ||
         !pq_fb_child(f, 3, &type) || !pq_fb_ref(f, 4, &dict) || !pq_fb_vec(f, 5, 4, &kids)) return PQ_INVALID;
     if (dict) return PQ_ARROW_LAYOUT;
@@ -1228,6 +1231,8 @@ static bool pq_arrow_valid(PqArrow *a, uint64_t n, uint64_t nulls, PqSpan *valid
     return pq_arrow_buf(a, valid) && ((!nulls && !valid->n) || valid->n >= (n + 7) / 8);
 }
 static bool pq_arrow_offsets(PqSpan data, uint64_t count, unsigned w, uint64_t max) {
+    /* Arrow permits a 0-byte offsets buffer for length-0 variable-size/list arrays. */
+    if (!count && !data.n) return true;
     if ((count + 1) * w > data.n) return false;
     uint64_t last = pq_word(data.p, w);
     if (last > max) return false;
@@ -1451,7 +1456,7 @@ static PqStatus pq_emit(PqOutputs *o, PqType t, PqView v, const PqProject *p,
     uint64_t first = pq_list_at(v, start), last = pq_list_at(v, start + n);
     if (first > last || last > v.count || last > SIZE_MAX) return PQ_INVALID;
     *count = (size_t)(last - first);
-    if (t == PQ_BYTES ? !pq_offset_range(v.str, v.sw, (size_t)first, *count) : last > v.data.n / w)
+    if (t == PQ_BYTES ? (*count && !pq_offset_range(v.str, v.sw, (size_t)first, *count)) : last > v.data.n / w)
         return PQ_INVALID;
     uint64_t *values = pq_tensor(o, DT_I64, *count, val);
     int64_t *offsets = pq_tensor(o, DT_I64, n + 1, off);
@@ -1474,14 +1479,16 @@ static PqStatus pq_emit(PqOutputs *o, PqType t, PqView v, const PqProject *p,
         for (size_t i = first; i < last; ++i) values[i - first] = pq_word(v.data.p + i * 8, 8);
 #endif
     } else if (t == PQ_BYTES) {
-        const uint8_t *base = v.data.p ? v.data.p : (const uint8_t *)"";
-        uint64_t lo = pq_word(v.str.p + first * v.sw, v.sw);
-        if (lo > v.data.n) return PQ_INVALID;
-        for (size_t i = first; i < last; ++i) {
-            uint64_t hi = pq_word(v.str.p + (i + 1) * v.sw, v.sw);
-            if (hi < lo || hi > v.data.n) return PQ_INVALID;
-            values[i - first] = fp_bucket(fp_hash_bytes(p->alg, base + lo, (size_t)(hi - lo), p->seed), p->buckets);
-            lo = hi;
+        if (*count) {
+            const uint8_t *base = v.data.p ? v.data.p : (const uint8_t *)"";
+            uint64_t lo = pq_word(v.str.p + first * v.sw, v.sw);
+            if (lo > v.data.n) return PQ_INVALID;
+            for (size_t i = first; i < last; ++i) {
+                uint64_t hi = pq_word(v.str.p + (i + 1) * v.sw, v.sw);
+                if (hi < lo || hi > v.data.n) return PQ_INVALID;
+                values[i - first] = fp_bucket(fp_hash_bytes(p->alg, base + lo, (size_t)(hi - lo), p->seed), p->buckets);
+                lo = hi;
+            }
         }
     } else for (size_t i = first; i < last; ++i) {
         int64_t id = pq_signed(pq_word(v.data.p + i * w, w), w);

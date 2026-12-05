@@ -38,11 +38,16 @@
 (def- repeat-i64-loop ((n i64) (val i64) (acc (list i64))) -> (list i64)
   (if (fx<= n 0) acc (repeat-i64-loop (fx- n 1) val (cons val acc))))
 
+;; Computes non-negative x mod m for positive m, avoiding negative remainders on negative seeds.
+(def- pos-mod ((x i64) (m i64)) -> i64
+  (let ((r (fxmod x m)))
+    (if (fx< r 0) (fx+ r m) r)))
+
 ;; Generates a deterministic dense feature list of length nd for sample index idx.
 (def- gen-dense-loop ((idx i64) (j i64) (nd i64) (acc (list f64))) -> (list f64)
   (if (fx>= j nd)
     (reverse acc)
-    (let* ((k (fxmod (fx+ (fx* idx 31) (fx* j 17)) 41))
+    (let* ((k (pos-mod (fx+ (fx* (pos-mod idx 41) 31) (fx* j 17)) 41))
            (v (f64* (f64 (fx- k 20)) 0.05)))
       (gen-dense-loop idx (fx+ j 1) nd (cons v acc)))))
 
@@ -51,7 +56,7 @@
                         (acc (list i64))) -> (list i64)
   (if (fx>= k bag-len)
     (reverse acc)
-    (let ((id (fxmod (fx+ (fx* idx 131) (fx+ (fx* tidx 37) (fx* k 19))) vocab)))
+    (let ((id (pos-mod (fx+ (fx* (pos-mod idx vocab) 131) (fx+ (fx* tidx 37) (fx* k 19))) vocab)))
       (gen-one-bag-loop idx tidx vocab (fx+ k 1) bag-len (cons id acc)))))
 
 ;; Generates all sparse feature bags for one item given per-table vocab sizes.
@@ -115,7 +120,9 @@
 (def- gen-query-loop ((idx i64) (j i64) (qd i64) (acc (list f64))) -> (list f64)
   (if (fx>= j qd)
     (reverse acc)
-    (let ((h (fxmod (fx+ (fx* (fx+ idx 11) 2654435761) (fx* (fx+ j 3) 40503)) 2000)))
+    (let* ((i-m (pos-mod (fx+ (pos-mod idx 2000) 11) 2000))
+           (j-m (pos-mod (fx+ (pos-mod j 2000) 3) 2000))
+           (h (pos-mod (fx+ (fx* i-m 1761) (fx* j-m 503)) 2000)))
       (gen-query-loop idx (fx+ j 1) qd (cons (f64- (f64/ (f64 h) 1000.0) 1.0) acc)))))
 
 ;; Encodes one /v1/recommend body: query vector, k, top_n, and the first item's context features.
@@ -133,7 +140,7 @@
                                (is-bin bool) (rec (? (list i64))) (acc (pvec str))) -> (pvec str)
   (if (fx>= i pool-sz)
     acc
-    (let* ((base (fx+ (fx* seed 997) (fx* i (fx+ batch-items 1))))
+    (let* ((base (fx+ (fx* (fxand seed 1073741823) 997) (fx* i (fx+ batch-items 1))))
            (items (gen-predict-items-loop base 0 batch-items nd tsizes bag-len nil))
            (req (rs/make-predictrequest items ""))
            (pay (if (null rec)
@@ -356,14 +363,17 @@
 ;; Formatting & CLI Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Formats a non-negative f64 with 2 decimal places.
+;; Formats a non-negative f64 with 2 decimal places, guarding non-finite and fixnum-overflowing values.
 (def- fmt-f64-2 ((x f64)) -> str
-  (let* ((ax (if (f64< x 0.0) 0.0 x))
-         (sc (f64->int (f64+ (f64* ax 100.0) 0.5)))
-         (whole (fx/ sc 100))
-         (frac (fxmod sc 100))
-         (fs (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
-    (cat (str whole) "." fs)))
+  (cond
+    ((or (not (f64= (f64- x x) 0.0)) (f64< x 0.0)) "0.00")
+    ((not (f64< x 1.0e15)) "999999999999999.99")
+    (t
+     (let* ((sc (f64->int (f64+ (f64* x 100.0) 0.5)))
+            (whole (fx/ sc 100))
+            (frac (fxmod sc 100))
+            (fs (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
+       (cat (str whole) "." fs)))))
 
 ;; Formats final benchmark statistics as a single-line JSON object.
 (def- format-result-json ((mode str) (fmt str) (conc i64) (target-qps i64) (batch-items i64)
@@ -463,6 +473,12 @@
                            (parse-csv-i64-loop (strx/split-char ts-str 44) nil)
                            (repeat-i64-loop ns vocab-sz nil))))
             (cond
+              ((fx= (len host) 0)
+               (print-err "loadgen_recsys: --host must be non-empty")
+               1)
+              ((fx> port 65535)
+               (print-err "loadgen_recsys: --port must be in [1, 65535]")
+               1)
               ((not (or (equal mode "closed") (equal mode "open")))
                (print-err "loadgen_recsys: --mode must be closed or open")
                1)
@@ -483,10 +499,11 @@
                1)
               (t
                (let* ((is-bin (equal fmt "binary"))
+                      (eff-batch (if (equal fmt "recommend") 1 batch-items))
                       (ct (if is-bin "application/x-alien-recsys" "application/json"))
                       (hdrs (map "content-type" ct "accept" ct))
                       (rec (if (equal fmt "recommend") (list (get opts "query-dim") (get opts "k") (get opts "top-n")) nil))
-                      (payloads (build-payload-pool-loop 0 pool-sz seed batch-items nd ns tsizes
+                      (payloads (build-payload-pool-loop 0 pool-sz seed eff-batch nd ns tsizes
                                                          bag-len is-bin rec (pvec-empty)))
                       (max-idle (let ((m (fx* conc 2))) (if (fx< m 64) 64 m)))
                       (pool (http/acr-http-pool-start max-idle 30000)))
@@ -511,5 +528,5 @@
                                                     total-reqs 0 seed t0 0 2048 (empty-stats))))
                         (elapsed-ns (- (sys-time-ns) t0)))
                    (http/acr-http-pool-stop pool)
-                   (print (format-result-json mode fmt conc target-qps batch-items elapsed-ns final-st))
+                   (print (format-result-json mode fmt conc target-qps eff-batch elapsed-ns final-st))
                    0))))))))))
