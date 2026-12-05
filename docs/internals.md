@@ -43,7 +43,7 @@ Compiled Alien binaries and the compiler itself require **only the Linux kernel*
 
 ### Compiler Source Layout (`src/`)
 
-The compiler source is organized into **57 modular `.aln` files** (45 core modules plus 12 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
+The compiler source is organized into **74 modular `.aln` files** (60 core modules plus 14 opt-in ACR modules) listed in `COMPILER_MODULES` in [`../Makefile`](../Makefile) and concatenated in dependency order (the order below) into [`src/xa_compiler_all.aln`](../src/xa_compiler_all.aln) via `make assemble` (or `build/alien --assemble src`). All compiler modules must remain **Stage-0 compliant** (`def`, `let`/`let*`, `->>`, `cond`, zero non-tail direct self-recursion, `xa-` namespace prefix, no sibling collisions) so they remain cold-bootstrappable through [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c).
 
 | Role | Module | Responsibility |
 |---|---|---|
@@ -76,7 +76,9 @@ The compiler source is organized into **57 modular `.aln` files** (45 core modul
 | | `src/xa_acr_x64_switch.aln` | x86-64 green-context switch (`rt_acr_ctx_switch`), saved-frame layout and fresh-context entry trampoline |
 | | `src/xa_acr_a64_switch.aln` | AArch64 green-context switch (`rt_acr_a64_ctx_switch`, TC pinned in `x28`) |
 | | `src/xa_acr_links.aln` | Links, exit trapping and exit signals for supervision trees |
-| | `src/xa_acr_runtime.aln` | M:N preemptive scheduler: per-actor heaps and guarded stacks, work-stealing, `(stack, TC)` pooling, mailboxes and builtin closures |
+| | `src/xa_acr_runtime.aln` | ACR runtime manifest, static data, handwritten x86-64 stubs, and actor ABI routines |
+| | `src/xa_acr_runtime_core.aln` | Actor storage, descriptor table, timers, runqueues, and work stealing |
+| | `src/xa_acr_runtime_sched.aln` | Worker startup and scheduling, message delivery, context handoff, and actor reaping |
 | | `src/xa_acr_dirty_io.aln` | Dirty I/O ABI wrappers, static state, and manifest |
 | | `src/xa_acr_dirty_io_pool.aln` | Dirty I/O worker pools and job handlers |
 | | `src/xa_acr_reactor.aln` | Single `epoll` + `eventfd2` reactor thread for non-blocking Unix-domain, IPv4/IPv6 TCP and UDP socket I/O |
