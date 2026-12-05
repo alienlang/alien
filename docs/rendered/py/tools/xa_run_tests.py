@@ -1393,6 +1393,7 @@ def xrt_stage0_vm_selftest(repo_root: str, cc_cmd, aug_path: str) -> XrtCmdRes:
 def xrt_compiler_modules():
     return [
         "src/xa_ir_asm.aln",
+        "src/xa_ir_asm_enc.aln",
         "src/xa_obj_elf.aln",
         "src/xa_obj_macho.aln",
         "src/xa_obj_coff.aln",
@@ -1400,6 +1401,9 @@ def xrt_compiler_modules():
         "src/xa_stdlib.aln",
         "src/xa_stdlib_embed.aln",
         "src/xa_air.aln",
+        "src/xa_air_fmt.aln",
+        "src/xa_air_verify.aln",
+        "src/xa_air_selftest.aln",
         "src/xa_air_lower.aln",
         "src/xa_ffi_abi.aln",
         "src/xa_air_rt.aln",
