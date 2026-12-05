@@ -22182,7 +22182,8 @@
             (cap (nth 1 data))
             (in-tail (nth 2 data))
             (want-mv (nth 3 data))
-            (attrs (if (null cap) nil (list (list "cap" cap))))
+            (xattrs (xa-air-l-nth-or-nil data 4))
+            (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
             (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
             (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")))
             (rcnt (xa-air-l-st-retcnt st1))
@@ -24472,8 +24473,23 @@
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) nil in-tail want-mv) kstk st))
+          ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
+          ((and (eq tag 'prim-call-rt)
+                (equal (nth 0 data) "rt_b_send")
+                (fx= argc 2)
+                (not (null (xa-air-l-send-move-kind (nth 1 args) env st))))
+           (xa-air-l-eval-args args env 'prim-call-rt
+             (list "rt_b_send" (nth 1 data) in-tail want-mv
+               (list (list "send-move" (xa-air-l-send-move-kind (nth 1 args) env st))))
+             kstk st))
           (t
            (xa-air-l-eval-args args env tag data kstk st)))))))))
+
+;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+(def xa-air-l-send-move-kind (e env st)
+  (let ((ub (xa-air-l-uniq-expr-base e env st)))
+    (if (or (equal ub "i64-vec") (equal ub "f64-vec")) ub nil)))
 
 ;; Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 ;; in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
@@ -155833,7 +155849,9 @@ KD U2 ^ !KD0 xA8w
             (if (>= tidx 0)
               (let ((tp (nth tidx pvals)))
                 (xa-cc-mut-cont tp (xa-cc-mut-mark tp mut) kstk state))
-              (xa-cc-mut-cont nil mut kstk state))))))))
+              (if (and (equal bhn "send") (equal (xa-list-len pvals) 2))
+                (xa-cc-mut-cont nil (xa-cc-mut-mark (nth 1 pvals) mut) kstk state)
+                (xa-cc-mut-cont nil mut kstk state)))))))))
 
 ;; Explicit-stack provenance evaluator tracking which `!T` parameters reach an FBIP updater or `!T` callee slot.
 (def xa-cc-mut-eval (expr env mut kstk state)
@@ -208808,12 +208826,17 @@ KD U2 ^ !KD0 xA8w
     (list 'lbl "rt_acr_poll.ok")
     (list 'ret)))
 
-;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
-;; Linux AArch64 SYS_madvise = 233.
+;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+;; Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
 (def xa-acr-a64-madvise-ir ()
   (list
     (list 'lbl "rt_acr_madvise")
     (list 'movz 8 233 0)
+    (list 'svc 0)
+    (list 'ret)
+    ;; rt_acr_sys_mremap(x0..x4) -> x0, SYS_mremap = 216: page-table moves of linear packed-vector sends.
+    (list 'lbl "rt_acr_sys_mremap")
+    (list 'movz 8 216 0)
     (list 'svc 0)
     (list 'ret)))
 
@@ -210090,6 +210113,9 @@ KD U2 ^ !KD0 xA8w
         (quad-data 0)
         (label "acr_sym_error")
         (quad-data 0)
+        ;; Page moves left that may split nursery or ring-region VMAs for good (rt_acr_mv_pin_ok).
+        (label "acr_mv_pin_budget")
+        (quad-data 4096)
         ;; Hot cross-worker atomic counters. Keep each on its own 64-byte cache line away from read-mostly flags.
         (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0) (quad-data 0)
         (label "acr_tc_attached")
@@ -210132,7 +210158,7 @@ KD U2 ^ !KD0 xA8w
     "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt"
     "acr_rwatch_fl_lock" "acr_rwatch_fl_head"
     "acr_conn_fl_lock" "acr_conn_fl_head"
-    "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error"
+    "acr_sym_ok" "acr_sym_down" "acr_sym_normal" "acr_sym_error" "acr_mv_pin_budget"
     "acr_apply_list_clo"
     "rt_acr_clo_self" "rt_acr_clo_spawn" "rt_acr_clo_send" "rt_acr_clo_recv"
     "rt_acr_clo_recv_timeout" "rt_acr_clo_recv_mbox_raw" "rt_acr_clo_monitor"))
@@ -210171,6 +210197,21 @@ KD U2 ^ !KD0 xA8w
       (lock-xadd-mr 7 208 0)
       (cmp-ri 0 1)
       (jcc "e" "rt_acr_desc_recycle")
+      (ret))))
+
+;; Raw Linux mremap (x86-64 syscall 25; the SysV 4th argument moves from rcx to r10) for the page-table moves of
+;; linear packed-vector sends (rt_acr_mv_detach / rt_acr_mv_adopt), and madvise (28) for their copy fallback.
+(def- xa-acr-x64-mremap-ir ()
+  (reverse
+    (xa-asm nil
+      (label "rt_acr_sys_mremap")
+      (mov-rr 10 1)
+      (mov-ri 0 25)
+      (syscall)
+      (ret)
+      (label "rt_acr_madvise")
+      (mov-ri 0 28)
+      (syscall)
       (ret))))
 
 ;; Clear a retired descriptor or the control/root regions of an off-stack TC before reuse.
@@ -210216,7 +210257,7 @@ KD U2 ^ !KD0 xA8w
   (xa-acr-rt-concat
     (list (xa-acr-x64-switch-ir) (xa-acr-x64-trampoline-ir)
       (xa-acr-x64-init-frame-ir) (xa-acr-x64-poll-ir)
-      (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir))))
+      (xa-acr-x64-desc-release-ir) (xa-acr-x64-clear-ir) (xa-acr-x64-mremap-ir))))
 
 ;; Declare handwritten ASM root signatures checked by xa-acr-check-asm-calls.
 (def xa-acr-rt-asm-roots ()
@@ -210226,7 +210267,9 @@ KD U2 ^ !KD0 xA8w
     (list "rt_acr_poll" nil nil)
     (list "rt_acr_desc_release" (list "i64") nil)
     (list "rt_acr_clear_tc" (list "i64") nil)
-    (list "rt_acr_clear_desc" (list "i64") nil)))
+    (list "rt_acr_clear_desc" (list "i64") nil)
+    (list "rt_acr_sys_mremap" (list "i64" "i64" "i64" "i64" "i64") (list "i64"))
+    (list "rt_acr_madvise" (list "i64" "i64" "i64") (list "i64"))))
 
 ;; Return any stock runtime routines referenced directly from handwritten ASM IR.
 (def xa-acr-rt-stock-asm-refs () nil)
@@ -210271,6 +210314,9 @@ KD U2 ^ !KD0 xA8w
     (data "acr_d_msg_not_actor" "string" "Actor operation called from non-actor native thread\n")
     (data "acr_d_msg_id_ovf" "string" "ACR local actor ID space exhausted\n")
     (data "acr_d_msg_mbox_full" "string" "ACR actor mailbox capacity exceeded\n")
+    (data "acr_d_msg_mv_timeout" "string" "recv-i64-vec/recv-f64-vec: timed out waiting for a packed vector\n")
+    (data "acr_d_msg_mv_kind" "string" "recv-i64-vec/recv-f64-vec: message is not the expected packed vector\n")
+    (data "acr_d_msg_mv_remap" "string" "ACR linear send: heap pages could not be restored after a failed remap\n")
     (data "acr_d_err_pfx" "string" "Error: ")
     (data "acr_d_nl" "string" "\n")))
 
@@ -211674,7 +211720,10 @@ KD U2 ^ !KD0 xA8w
         (let ((cur i64 mhead))
           (while (!= cur 0)
             (let ((nxt i64 (load i64 (i64->ptr cur) 0)))
-              (call-void "rt_w2p_msg_free" cur)
+              ;; An unread linear-send token (flag bit 57) also owns staged vector pages.
+              (if (!= (and (load i64 (i64->ptr cur) 16) (shl 1 57)) 0)
+                (call-void "rt_acr_mv_drop" cur)
+                (call-void "rt_w2p_msg_free" cur))
               (set! cur nxt))))
         ;; Once marked dead under the mailbox lock, this list can only shrink.
         (if (!= (load-acq i64 (i64->ptr act) 176) 0)
@@ -212670,6 +212719,10 @@ KD U2 ^ !KD0 xA8w
                               (store-rel i64 (i64->ptr act) 120 0)))))))
                   (continue)))
               (call-void "rt_spin_unlock" mlk)
+              ;; A linear-send token (flag bit 57) adopts its staged packed vector into this heap by moving its pages.
+              (if (!= (and (load i64 (i64->ptr m) 16) (shl 1 57)) 0)
+                (let ((av val (call "rt_acr_mv_adopt" m)))
+                  (ret av 1)))
               ;; The remaining node is detached and contains a wire payload.
               (let-mv ((mv val) (ok i64)) (call "rt_wire_decode" m)
                 (call-void "rt_w2p_msg_free" m)
@@ -212945,6 +212998,268 @@ KD U2 ^ !KD0 xA8w
                 (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
                 (ret msg)))))))
 
+    ;; Detach a uniquely owned packed i64-vec/f64-vec of >= 64 KiB from this actor's heap. On x86-64 its whole data
+    ;; pages move by mremap(MREMAP_MAYMOVE | MREMAP_DONTUNMAP) to a kernel-chosen range (a page-table transfer; the
+    ;; vacated heap range stays mapped as zero pages, and a failure, e.g. a source range across VMAs, changes nothing
+    ;; and falls back to one copy, as AArch64 always does). Only the partial head/tail pages are copied, into the token,
+    ;; and the sender's object shrinks to an empty vector plus a pointer-free filler. Returns the token message node
+    ;; (flag bit 57; [24] data pages, [32] their length, [40] head bytes h, [48] tail bytes, [56] object bytes, head
+    ;; then tail bytes from [64]), released only by rt_acr_mv_adopt or rt_acr_mv_drop, or 0 to keep the wire copy.
+    (routine "rt_acr_mv_detach" ((msg val)) -> (i64)
+      (attrs noguard)
+      (let ((mw i64 (val->i64 msg)))
+        (if (!= (and mw 7) 5) (ret 0))
+        (let* ((obj i64 (- mw 5))
+               (hdr i64 (load i64 (i64->ptr obj) 0))
+               (sub i64 (and hdr 255))
+               (totb i64 (shr hdr 8)))
+          (if (or (and (!= sub 136) (!= sub 56)) (u< totb 65536) (u> totb 268435472)
+                  (!= totb (+ 16 (shl (load i64 (i64->ptr obj) 8) 3))))
+            (ret 0))
+          ;; Only this heap's nursery or allocated old range is detachable, never static, perm or foreign memory.
+          (let ((ns i64 (tc-load nursery-start))
+                (ne i64 (tc-load nursery-end))
+                (os i64 (tc-load old-start))
+                (ob i64 (tc-load old-bump)))
+            (if (not (or (and (!= ns 0) (u>= obj ns) (u<= (+ obj totb) ne))
+                         (and (!= os 0) (u>= obj os) (u<= (+ obj totb) ob))))
+              (ret 0)))
+          (let* ((a i64 (and (+ obj 4111) -4096))
+                 (b i64 (and (+ obj totb) -4096))
+                 (len i64 (- b a))
+                 (h i64 (- a obj))
+                 (tl i64 (- (+ obj totb) b))
+                 (tok i64 (call "rt_w2p_msg_alloc" (+ 40 (+ h tl))))
+                 ;; A DONTUNMAP move splits the source VMA for good: only a range the next major GC unmaps (an old
+                 ;; generation that is not a retained ring region) moves freely; the nursery and ring regions draw on
+                 ;; the process-wide acr_mv_pin_budget, bounding the VMAs they can ever accumulate.
+                 (os i64 (tc-load old-start))
+                 (pinned i64 (if (and (!= os 0) (u>= obj os) (u<= (+ obj totb) (tc-load old-bump))
+                                      (== (and (tc-load old-alt-start) 1) 0))
+                               0 1)))
+            (if (== tok 0) (ret 0))
+            ;; MREMAP_MAYMOVE | MREMAP_DONTUNMAP without MREMAP_FIXED never discards an existing mapping. AArch64 copies
+            ;; instead: qemu-user marks a DONTUNMAP source range free (or re-reserves it), so a later guest mmap could
+            ;; land inside this heap. Adoption still moves the pages on both targets.
+            (let ((pg i64 -1))
+              (impl
+                (x86-64
+                  (if (!= (call "rt_acr_mv_pin_ok" pinned) 0)
+                    (set! pg (call "rt_acr_sys_mremap" a len len 5 0))))
+                (portable (set! pg -1)))
+              (if (or (<= pg 0) (u> pg -4096) (!= (and pg 4095) 0))
+                (progn
+                  (set! pg (sys mmap 0 len 3 34 -1 0))
+                  (if (or (<= pg 0) (u> pg -4096))
+                    (progn (call-void "rt_w2p_msg_free" tok) (ret 0)))
+                  (memcpy (i64->ptr pg) (i64->ptr a) len)
+                  ;; MADV_DONTNEED: the consumed lanes read as zero pages, as after a DONTUNMAP move, so RSS stays flat.
+                  (call "rt_acr_madvise" a len 4)))
+              (memcpy (i64->ptr (+ tok 64)) (i64->ptr obj) h)
+              (memcpy (i64->ptr (+ (+ tok 64) h)) (i64->ptr b) tl)
+              ;; The consumed sender object reads as an empty vector; the rest is a skippable pointer-free filler.
+              (store i64 (i64->ptr obj) 0 (or 4096 sub))
+              (store i64 (i64->ptr obj) 8 0)
+              (store i64 (i64->ptr obj) 16 (or (shl (- totb 16) 8) 16))
+              (store i64 (i64->ptr tok) 16 (shl 1 57))
+              (store i64 (i64->ptr tok) 24 pg)
+              (store i64 (i64->ptr tok) 32 len)
+              (store i64 (i64->ptr tok) 40 h)
+              (store i64 (i64->ptr tok) 48 tl)
+              (store i64 (i64->ptr tok) 56 totb)
+              (ret tok))))))
+
+    ;; Release an unadopted linear-send token (dead PID, full mailbox, or a receiver reaped with it unread): unmap
+    ;; its staged data pages, then recycle the node.
+    (routine "rt_acr_mv_drop" ((m i64)) -> ()
+      (attrs noguard)
+      (let ((pg i64 (load i64 (i64->ptr m) 24)))
+        (if (!= pg 0) (sys-void munmap pg (load i64 (i64->ptr m) 32))))
+      (tailcall "rt_w2p_msg_free" m))
+
+    ;; 1 when a page move may split VMAs here: always for a range the next major GC unmaps (pinned 0), else while
+    ;; the process-wide acr_mv_pin_budget of moves into or out of the nursery or a retained ring region lasts.
+    (routine "rt_acr_mv_pin_ok" ((pinned i64)) -> (i64)
+      (attrs noguard)
+      (if (== pinned 0) (ret 1))
+      (if (<= (load-acq i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0) 0) (ret 0))
+      (ret (if (> (xadd i64 (i64->ptr (sym-addr "acr_mv_pin_budget")) 0 -1) 0) 1 0)))
+
+    ;; Reserve sz bytes of this heap's old generation without the ring-region zero fill (the caller writes every
+    ;; word it exposes). A full old generation first takes the same sized major collection rt_old_alloc uses.
+    (routine "rt_acr_mv_old_bump" ((sz0 i64)) -> (i64)
+      (attrs noguard)
+      (if (u> sz0 536870912) (ret 0))
+      (let* ((sz i64 (if (<= sz0 0) 8 (and (+ sz0 7) -8)))
+             (os i64 (tc-load old-start)))
+        (if (== os 0)
+          (let* ((alt_s i64 (tc-load old-alt-start))
+                 (alt_e i64 (tc-load old-alt-end)))
+            (if (!= (and alt_s 1) 0)
+              (call-void "rt_w1s_ring_leave" 0 0)
+              (if (and (!= alt_s 0) (u> alt_e alt_s))
+                (progn
+                  (sys-void munmap alt_s (- alt_e alt_s))
+                  (tc-store old-alt-start 0)
+                  (tc-store old-alt-end 0))))
+            (let* ((nsz i64 (tc-load nursery-size))
+                   (base_sz i64 (if (u> nsz 1048576) nsz 1048576))
+                   (need_sz i64 (and (+ sz 4095) -4096))
+                   (isz i64 (if (u< base_sz need_sz) need_sz base_sz)))
+              (if (== (call "rt_w1s_old_try_init" isz) 0)
+                (ret 0)))))
+        (let ((ob i64 (tc-load old-bump))
+              (oe i64 (tc-load old-end)))
+          (if (u> (+ ob sz) oe)
+            (let ((tc i64 (tc-load base)))
+              (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
+                (let ((cur_hp i64 (hp-get))
+                      (sbhp i64 (load i64 (i64->ptr (+ tc 408)) 0)))
+                  (if (u> cur_hp sbhp)
+                    (let ((used i64 (- cur_hp sbhp))
+                          (mlft i64 (load i64 (i64->ptr (+ tc 336)) 0)))
+                      (if (u> used mlft)
+                        (progn
+                          (store i64 (i64->ptr (+ tc 336)) 0 0)
+                          (ret 0)))
+                      (store i64 (i64->ptr (+ tc 336)) 0 (- mlft used))
+                      (store i64 (i64->ptr (+ tc 408)) 0 cur_hp)))
+                  (let ((orig_hl i64 (load i64 (i64->ptr (+ tc 368)) 0)))
+                    (if (!= orig_hl 0) (hl-set orig_hl)))))
+              (tc-store is-major sz)
+              (call-void "rt_gc_entry")
+              (if (== (load i64 (i64->ptr (+ tc 320)) 0) 2)
+                (let* ((nhp i64 (hp-get))
+                       (nhl i64 (hl-get))
+                       (mlft2 i64 (load i64 (i64->ptr (+ tc 336)) 0))
+                       (avail2 i64 (if (u>= nhl nhp) (- nhl nhp) 0)))
+                  (store i64 (i64->ptr (+ tc 368)) 0 nhl)
+                  (store i64 (i64->ptr (+ tc 408)) 0 nhp)
+                  (store i64 (i64->ptr (+ tc 416)) 0 nhp)
+                  (if (u< mlft2 avail2)
+                    (hl-set (+ nhp mlft2)))))
+              (set! ob (tc-load old-bump))
+              (set! oe (tc-load old-end))
+              (if (or (== (tc-load old-start) 0) (u> (+ ob sz) oe))
+                (ret 0))))
+          (tc-store old-bump (+ ob sz))
+          (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
+          (ret ob))))
+
+    ;; Adopt a linear-send token into the receiving heap: reserve old-generation space whose data pages line up
+    ;; with the staged ones, move them in with mremap(MREMAP_MAYMOVE | MREMAP_FIXED) (one VMA we own, so only
+    ;; resource limits can fail it), copy the head/tail bytes from the token and free the token. A failed remap copies
+    ;; instead; when it may have discarded the heap pages under dst they are first restored in place with
+    ;; MAP_FIXED_NOREPLACE, and a range already taken by another mapping is fatal rather than reused. Returns the
+    ;; new vector, a normal GC-managed old object that this heap's GC frees when dropped and may update in place.
+    (routine "rt_acr_mv_adopt" ((m i64)) -> (val)
+      (attrs noguard)
+      (let* ((pg i64 (load i64 (i64->ptr m) 24))
+             (len i64 (load i64 (i64->ptr m) 32))
+             (h i64 (load i64 (i64->ptr m) 40))
+             (tl i64 (load i64 (i64->ptr m) 48))
+             (totb i64 (load i64 (i64->ptr m) 56))
+             (al i64 (if (u>= totb 4194304) 2097152 4096))
+             (sz i64 (+ totb al))
+             (p i64 (call "rt_acr_mv_old_bump" sz)))
+        (if (== p 0)
+          (progn
+            (call-void "rt_acr_mv_drop" m)
+            (call-void "rt_gc_oom")
+            (ret (nil))))
+        (let* ((q2 i64 (+ p (and (- (- pg h) p) (- al 1))))
+               (dst i64 (+ q2 h))
+               (gap i64 (- q2 p))
+               (tail i64 (- (+ p sz) (+ q2 totb))))
+          (if (!= gap 0) (store i64 (i64->ptr p) 0 (or (shl gap 8) 16)))
+          (if (!= tail 0) (store i64 (i64->ptr (+ q2 totb)) 0 (or (shl tail 8) 16)))
+          ;; A retained ring old generation (old-alt bit 0) keeps split VMAs for good, so it draws on the pin budget.
+          (let ((rc i64 (if (== (call "rt_acr_mv_pin_ok" (and (tc-load old-alt-start) 1)) 0)
+                          -22
+                          (call "rt_acr_sys_mremap" pg len len 3 dst))))
+            (if (== rc dst)
+              (store i64 (i64->ptr m) 24 0)
+              (progn
+                ;; EINVAL is reported before MREMAP_FIXED unmaps anything; other failures may leave a hole.
+                (if (!= rc -22)
+                  ;; MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE
+                  (let ((rr i64 (sys mmap dst len 3 1048610 -1 0)))
+                    (if (!= rr dst)
+                      (progn
+                        (if (and (> rr 0) (u<= rr -4096)) (sys-void munmap rr len))
+                        (call-void "rt_acr_mv_drop" m)
+                        (sys-void write 2 (+ (- (val->i64 (data "acr_d_msg_mv_remap")) 2) 16) 71)
+                        (sys-void exit_group 1)
+                        (ret (nil))))))
+                (memcpy (i64->ptr dst) (i64->ptr pg) len))))
+          (memcpy (i64->ptr q2) (i64->ptr (+ m 64)) h)
+          (memcpy (i64->ptr (+ dst len)) (i64->ptr (+ (+ m 64) h)) tl)
+          (call-void "rt_acr_mv_drop" m)
+          (ret (i64->val (or q2 5))))))
+
+    ;; (send pid msg) for a uniquely owned `!i64-vec` / `!f64-vec` message (lowering mark `send-move`): a local
+    ;; destination receives the detached vector as an O(1) ownership token; remote, small or non-heap messages and
+    ;; any staging failure take rt_acr_send's wire copy. A dead PID's token is freed at once. Returns msg, which
+    ;; after a move is the sender's emptied vector.
+    (routine "rt_acr_send_move" ((pid val) (msg val)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let ((wp i64 (val->i64 pid)))
+        (if (or (!= (and wp 7) 5) (!= (and (load i64 (i64->ptr (- wp 5)) 0) 248) 72))
+          (tailcall "rt_acr_send" pid msg))
+        (let* ((raw_pid i64 (load i64 (i64->ptr (- wp 5)) 8))
+               (dst_node i64 (shr raw_pid 32))
+               (my_node i64 (load-acq i64 (i64->ptr (sym-addr "rt_node_id")) 0)))
+          (if (and (!= dst_node my_node) (!= dst_node 0))
+            (tailcall "rt_acr_send" pid msg))
+          (if (== (load-acq i64 (i64->ptr (sym-addr "rt_multicore_active")) 0) 0)
+            (call-void "rt_w2p_enter_multicore"))
+          (if (== (load i64 (i64->ptr (tc-load base)) 122888) 0)
+            (call "rt_acr_current_actor"))
+          (let ((tok i64 (call "rt_acr_mv_detach" msg)))
+            (if (== tok 0)
+              (tailcall "rt_acr_send" pid msg))
+            (let* ((dst_local i64 (and raw_pid 4294967295))
+                   (is_main b1 (== dst_local 1))
+                   (act i64 (if is_main (load-acq i64 (i64->ptr (sym-addr "acr_main_act")) 0)
+                              (call "rt_acr_tbl_lookup" dst_local)))
+                   (dres i64 0))
+              (if (!= act 0)
+                (progn
+                  (set! dres (call "rt_acr_deliver_msg" act tok 0))
+                  (if (not is_main) (call-void "rt_acr_desc_release" act))))
+              ;; A dead or unknown PID (or a full mailbox) drops the token, unmapping the staged vector now.
+              (if (<= dres 0) (call-void "rt_acr_mv_drop" tok))
+              (if (== dres -2) (progn (call-void "rt_gc_oom") (ret (nil))))
+              (if (< dres 0) (progn (call-void "rt_fatal_str" (data "acr_d_msg_mbox_full")) (ret (nil))))
+              (ret msg))))))
+
+    ;; Receive the next message as a uniquely owned packed vector of subtag sub (136 i64-vec, 56 f64-vec): ms < 0
+    ;; waits forever, otherwise up to ms milliseconds. A timeout or a message of another kind raises an error.
+    (routine "rt_acr_recv_vec_kind" ((ms val) (sub i64)) -> (val)
+      (call-void "rt_w1s_chk_cap" 32)
+      (let ((wm i64 (val->i64 ms))
+            (v val (nil)))
+        (if (!= (and wm 7) 0)
+          (progn (call-void "rt_err_not_num") (ret (nil))))
+        (if (< wm 0)
+          (set! v (call "rt_acr_recv"))
+          (let ((r val (call "rt_acr_recv_timeout" ms)))
+            (if (== (val->i64 r) 7)
+              (progn (call-void "rt_fatal_str" (data "acr_d_msg_mv_timeout")) (ret (nil))))
+            (set! v (load val (i64->ptr (- (val->i64 r) 1)) 16))))
+        (let ((vw i64 (val->i64 v)))
+          (if (or (!= (and vw 7) 5) (!= (and (load i64 (i64->ptr (- vw 5)) 0) 255) sub))
+            (progn (call-void "rt_fatal_str" (data "acr_d_msg_mv_kind")) (ret (nil))))
+          (ret v))))
+
+    ;; (acr_linear/recv-i64-vec ms) hook: the next message as a fresh `!i64-vec`.
+    (routine "rt_acr_recv_i64_vec" ((ms val)) -> (val)
+      (tailcall "rt_acr_recv_vec_kind" ms 136))
+
+    ;; (acr_linear/recv-f64-vec ms) hook: the next message as a fresh `!f64-vec`.
+    (routine "rt_acr_recv_f64_vec" ((ms val)) -> (val)
+      (tailcall "rt_acr_recv_vec_kind" ms 56))
+
     ;; (recv) -> pop next message from root-stash (unwrapping its per-message envelope) or mailbox, parking cleanly.
     (routine "rt_acr_recv" () -> (val)
       (call-void "rt_w1s_chk_cap" 32)
@@ -213182,6 +213497,15 @@ KD U2 ^ !KD0 xA8w
       (list "rt_acr_self" nil (list "val"))
       (list "rt_acr_spawn" (list "val" "val") (list "val"))
       (list "rt_acr_send" (list "val" "val") (list "val"))
+      (list "rt_acr_mv_detach" (list "val") (list "i64"))
+      (list "rt_acr_mv_drop" (list "i64") nil)
+      (list "rt_acr_mv_pin_ok" (list "i64") (list "i64"))
+      (list "rt_acr_mv_old_bump" (list "i64") (list "i64"))
+      (list "rt_acr_mv_adopt" (list "i64") (list "val"))
+      (list "rt_acr_send_move" (list "val" "val") (list "val"))
+      (list "rt_acr_recv_vec_kind" (list "val" "i64") (list "val"))
+      (list "rt_acr_recv_i64_vec" (list "val") (list "val"))
+      (list "rt_acr_recv_f64_vec" (list "val") (list "val"))
       (list "rt_acr_recv" nil (list "val"))
       (list "rt_acr_recv_timeout" (list "val") (list "val"))
       (list "rt_acr_recv_mbox_raw" (list "val") (list "val"))
@@ -221365,6 +221689,8 @@ KD U2 ^ !KD0 xA8w
         ((equal b "__acr_rt_udp_send_to") (list "rt_acr_udp_send_to" "io" 5))
         ((equal b "__acr_rt_udp_recv_from") (list "rt_acr_udp_recv_from" "io" 3))
         ((equal b "__acr_rt_udp_close") (list "rt_acr_udp_close" "io" 1))
+        ((equal b "__acr_rt_recv_i64_vec") (list "rt_acr_recv_i64_vec" "actors" 1))
+        ((equal b "__acr_rt_recv_f64_vec") (list "rt_acr_recv_f64_vec" "actors" 1))
         (t nil)))))
 
 ;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
@@ -221844,6 +222170,16 @@ KD U2 ^ !KD0 xA8w
            (xa-acr-p-audit-ops-stk (if (pairp bref) (cons bref rest) rest) fn-name opstr)))
         (t (xa-acr-p-audit-ops-stk rest fn-name opstr))))))
 
+;; True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+;; message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+(def- xa-acr-p-send-move-attr-p (attrs)
+  (cond
+    ((not (pairp attrs)) nil)
+    ((and (pairp (car attrs)) (equal (str (car (car attrs))) "send-move") (pairp (cdr (car attrs)))
+          (or (equal (nth 1 (car attrs)) "i64-vec") (equal (nth 1 (car attrs)) "f64-vec")))
+     t)
+    (t (xa-acr-p-send-move-attr-p (cdr attrs)))))
+
 ;; Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
 ;; (cons new-inst delta-rewrites).
 (def- xa-acr-p-rw-inst (ins fn-name user-fns valtbl)
@@ -221855,7 +222191,9 @@ KD U2 ^ !KD0 xA8w
        (let ((tgt (xa-air-v-callee-name args)))
          (if (xa-acr-p-forbidden-sym-p tgt)
            (error (xa-cat4 "acr-pass: unsupported runtime call in " fn-name ": " tgt))
-           (let ((rw (xa-acr-p-rewrite-actor-rt tgt)))
+           (let ((rw (if (and (equal tgt "rt_b_send") (xa-acr-p-send-move-attr-p (xa-air-inst-attrs ins)))
+                       "rt_acr_send_move"
+                       (xa-acr-p-rewrite-actor-rt tgt))))
              (xa-acr-p-audit-ops-stk (if (pairp args) (cdr args) nil) fn-name opstr)
              (if (null rw)
                (cons ins 0)

@@ -3029,7 +3029,8 @@
             (cap (nth 1 data))
             (in-tail (nth 2 data))
             (want-mv (nth 3 data))
-            (attrs (if (null cap) nil (list (list "cap" cap))))
+            (xattrs (xa-air-l-nth-or-nil data 4))
+            (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
             (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
             (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")))
             (rcnt (xa-air-l-st-retcnt st1))
@@ -5319,8 +5320,23 @@
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) nil in-tail want-mv) kstk st))
+          ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
+          ((and (eq tag 'prim-call-rt)
+                (equal (nth 0 data) "rt_b_send")
+                (fx= argc 2)
+                (not (null (xa-air-l-send-move-kind (nth 1 args) env st))))
+           (xa-air-l-eval-args args env 'prim-call-rt
+             (list "rt_b_send" (nth 1 data) in-tail want-mv
+               (list (list "send-move" (xa-air-l-send-move-kind (nth 1 args) env st))))
+             kstk st))
           (t
            (xa-air-l-eval-args args env tag data kstk st)))))))))
+
+;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+(def xa-air-l-send-move-kind (e env st)
+  (let ((ub (xa-air-l-uniq-expr-base e env st)))
+    (if (or (equal ub "i64-vec") (equal ub "f64-vec")) ub nil)))
 
 ;; Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 ;; in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 898 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 899 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5466,7 +5466,8 @@ func xaAirLFinishArgs(tag any, data any, vnames any, env any, kstk any, st any) 
 		cap_2 := nth(1, data)
 		inTail := nth(2, data)
 		wantMv := nth(3, data)
-		attrs := func() any { if (cap_2 == nil) { return nil }; return []any{[]any{"cap", cap_2}} }()
+		xattrs := xaAirLNthOrNil(data, 4)
+		attrs := func() any { if (cap_2 == nil) { return xattrs }; return alCons([]any{"cap", cap_2}, xattrs) }()
 		st1 := func() any { if (cap_2 == nil) { return st }; return xaAirLStAddCap(st, xaAirCapBit(cap_2)) }()
 		mvRtP := (alEqual(rtName, "rt_b_apply") || alEqual(rtName, "rt_b_funcall"))
 		rcnt := xaAirLStRetcnt(st1)
@@ -9525,10 +9526,39 @@ func xaAirLEvalCallPlanned(hd any, hn any, argc any, args any, env any, fnSigs a
 					kstk,
 					st,
 				)
+			} else if (alEq(tag, alSym("prim-call-rt")) &&
+				alEqual(nth(0, data), "rt_b_send") &&
+				(argc == 2) &&
+				(!(xaAirLSendMoveKind(nth(1, args), env, st) == nil))) {
+				return xaAirLEvalArgs(
+					args,
+					env,
+					alSym("prim-call-rt"),
+					[]any{
+						"rt_b_send",
+						nth(1, data),
+						inTail,
+						wantMv,
+						[]any{[]any{"send-move", xaAirLSendMoveKind(nth(1, args), env, st)}},
+					},
+					kstk,
+					st,
+				)
 			} else {
 				return xaAirLEvalArgs(args, env, tag, data, kstk, st)
 			}
 		}
+	}
+}
+
+// Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+// metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+func xaAirLSendMoveKind(e any, env any, st any) any {
+	ub := xaAirLUniqExprBase(e, env, st)
+	if (alEqual(ub, "i64-vec") || alEqual(ub, "f64-vec")) {
+		return ub
+	} else {
+		return nil
 	}
 }
 

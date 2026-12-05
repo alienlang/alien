@@ -4686,7 +4686,11 @@ xa_cc_mut_finish_call(Hn, Pvals, Env, Mut, Kstk, State) ->
                         true ->
                             Tp = al_nth(Tidx, Pvals),
                             xa_cc_mut_cont(Tp, xa_cc_mut_mark(Tp, Mut), Kstk, State);
-                        false -> xa_cc_mut_cont(nil, Mut, Kstk, State)
+                        false ->
+                            case ((Bhn =:= "send") andalso (xa_list_len(Pvals) =:= 2)) of
+                                true -> xa_cc_mut_cont(nil, xa_cc_mut_mark(al_nth(1, Pvals), Mut), Kstk, State);
+                                false -> xa_cc_mut_cont(nil, Mut, Kstk, State)
+                            end
                     end
             end
     end.

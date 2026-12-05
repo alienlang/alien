@@ -347,12 +347,16 @@ pub fn xa_acr_a64_poll_ir() -> Val {
     ]
 }
 
-/// Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
-/// Linux AArch64 SYS_madvise = 233.
+/// Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+/// Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
 pub fn xa_acr_a64_madvise_ir() -> Val {
     vec![
         vec![sym("lbl"), "rt_acr_madvise"],
         vec![sym("movz"), 8, 233, 0],
+        vec![sym("svc"), 0],
+        vec![sym("ret")],
+        vec![sym("lbl"), "rt_acr_sys_mremap"],
+        vec![sym("movz"), 8, 216, 0],
         vec![sym("svc"), 0],
         vec![sym("ret")]
     ]
