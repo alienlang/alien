@@ -3312,7 +3312,7 @@
               (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (xa-obj-wasm-i64-const (- (xa-be-wasm-ffi-size) 16)) (xa-obj-wasm-mem 55 3 8)
               (xa-obj-wasm-i64-const (xa-be-wasm-shadow-hi)) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
               (xa-obj-wasm-i64-const 0) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
-              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0)
+              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 4194304)
               (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_main_tc" mc))
               (xa-obj-wasm-call (xa-be-wasm-fidx "xa_init_program" mc))
               (xa-obj-wasm-i32-const 2) (xa-obj-wasm-global-set (xa-be-wasm-g-inited))
@@ -3365,7 +3365,12 @@
       ((equal s "u64") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_u64_to_val" mc) acc))
       ((equal s "i32") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_i64_to_val" mc) (cons 172 acc)))
       ((or (equal s "u32") (equal s "c-ptr")) (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_u64_to_val" mc) (cons 173 acc)))
-      ((equal s "bool") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_bool_to_val" mc) (cons 173 acc)))
+      ((equal s "bool")
+       (->> acc
+         (xa-obj-wasm-i32-const 255)
+         (cons 113) ;; i32.and: only the C _Bool byte is defined.
+         (cons 173) ;; i64.extend_i32_u
+         (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_bool_to_val" mc))))
       ((equal s "f64") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_box_f64" mc) acc))
       ((equal s "f32") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_box_f64" mc) (cons 187 acc)))
       ((equal s "c-str") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_cstr_to_val" mc) (cons 173 acc)))

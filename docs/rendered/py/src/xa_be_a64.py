@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1105 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1106 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -31235,7 +31235,7 @@ def xa_be_a64_emit_pthread_start_tramp():
     return reverse(a1)
 
 # Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-def xa_be_a64_emit_darwin_main(entry_fn_lbl, tgt_desc):
+def xa_be_a64_emit_darwin_main_sized(entry_fn_lbl, tgt_desc, nursery_bytes):
     _chk = (
         True
         if ((not (tgt_desc is None)) and al_truthy(xa_tgt_darwin_p(tgt_desc)))
@@ -31359,18 +31359,21 @@ def xa_be_a64_emit_darwin_main(entry_fn_lbl, tgt_desc):
                                                                                                         lambda __th_13:
                                                                                                             (
                                                                                                                 lambda __th_14:
-                                                                                                                    cons([sym("bl"), "rt_freeze_const_globals"], __th_14)
-                                                                                                            )(cons([sym("bl"), "xa_init_program"], __th_13))
-                                                                                                    )(cons([sym("stur-x"), 31, 29, -8], __th_12))
-                                                                                            )(cons([sym("str-x"), 31, 29, 0], __th_11))
-                                                                                    )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_10))
-                                                                            )(cons([sym("movz"), 22, 7, 0], __th_9))
-                                                                    )(cons([sym("movz"), 21, 7, 0], __th_8))
-                                                            )(cons([sym("movz"), 20, 7, 0], __th_7))
-                                                    )(cons([sym("movz"), 19, 7, 0], __th_6))
-                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_5))
-                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_4))
-                            )(cons([sym("bl"), "rt_init_main_tc"], __th_3))
+                                                                                                                    (
+                                                                                                                        lambda __th_15:
+                                                                                                                            cons([sym("bl"), "rt_freeze_const_globals"], __th_15)
+                                                                                                                    )(cons([sym("bl"), "xa_init_program"], __th_14))
+                                                                                                            )(cons([sym("stur-x"), 31, 29, -8], __th_13))
+                                                                                                    )(cons([sym("str-x"), 31, 29, 0], __th_12))
+                                                                                            )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11))
+                                                                                    )(cons([sym("movz"), 22, 7, 0], __th_10))
+                                                                            )(cons([sym("movz"), 21, 7, 0], __th_9))
+                                                                    )(cons([sym("movz"), 20, 7, 0], __th_8))
+                                                            )(cons([sym("movz"), 19, 7, 0], __th_7))
+                                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_6))
+                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_5))
+                                    )(cons([sym("bl"), "rt_init_main_tc"], __th_4))
+                            )(xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_3))
                     )(cons([sym("mov-rr"), 1, 20], __th_2))
             )(cons([sym("mov-rr"), 0, 19], __th_1))
     )(a4)
@@ -31416,8 +31419,12 @@ def xa_be_a64_emit_darwin_main(entry_fn_lbl, tgt_desc):
     )(a5c)
     return reverse(a6)
 
+# Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+def xa_be_a64_emit_darwin_main(entry_fn_lbl, tgt_desc):
+    return xa_be_a64_emit_darwin_main_sized(entry_fn_lbl, tgt_desc, 4194304)
+
 # Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
-def xa_be_a64_emit_linux_c_main(entry_fn_lbl):
+def xa_be_a64_emit_linux_c_main(entry_fn_lbl, nursery_bytes):
     saved_regs = xa_append_fast([cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None))
     frame_sz = 128
     fail_lbl = ".La64_cmain_fail"
@@ -31475,18 +31482,21 @@ def xa_be_a64_emit_linux_c_main(entry_fn_lbl):
                                                                                                                                                                                                         lambda __th_25:
                                                                                                                                                                                                             (
                                                                                                                                                                                                                 lambda __th_26:
-                                                                                                                                                                                                                    cons([sym("bl"), "rt_freeze_const_globals"], __th_26)
-                                                                                                                                                                                                            )(cons([sym("bl"), "xa_init_program"], __th_25))
-                                                                                                                                                                                                    )(cons([sym("stur-x"), 31, 29, -8], __th_24))
-                                                                                                                                                                                            )(cons([sym("str-x"), 31, 29, 0], __th_23))
-                                                                                                                                                                                    )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_22))
-                                                                                                                                                                            )(cons([sym("movz"), 22, 7, 0], __th_21))
-                                                                                                                                                                    )(cons([sym("movz"), 21, 7, 0], __th_20))
-                                                                                                                                                            )(cons([sym("movz"), 20, 7, 0], __th_19))
-                                                                                                                                                    )(cons([sym("movz"), 19, 7, 0], __th_18))
-                                                                                                                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_17))
-                                                                                                                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_16))
-                                                                                                                            )(cons([sym("bl"), "rt_init_main_tc"], __th_15))
+                                                                                                                                                                                                                    (
+                                                                                                                                                                                                                        lambda __th_27:
+                                                                                                                                                                                                                            cons([sym("bl"), "rt_freeze_const_globals"], __th_27)
+                                                                                                                                                                                                                    )(cons([sym("bl"), "xa_init_program"], __th_26))
+                                                                                                                                                                                                            )(cons([sym("stur-x"), 31, 29, -8], __th_25))
+                                                                                                                                                                                                    )(cons([sym("str-x"), 31, 29, 0], __th_24))
+                                                                                                                                                                                            )(xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_23))
+                                                                                                                                                                                    )(cons([sym("movz"), 22, 7, 0], __th_22))
+                                                                                                                                                                            )(cons([sym("movz"), 21, 7, 0], __th_21))
+                                                                                                                                                                    )(cons([sym("movz"), 20, 7, 0], __th_20))
+                                                                                                                                                            )(cons([sym("movz"), 19, 7, 0], __th_19))
+                                                                                                                                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_18))
+                                                                                                                                            )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_17))
+                                                                                                                                    )(cons([sym("bl"), "rt_init_main_tc"], __th_16))
+                                                                                                                            )(xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_15))
                                                                                                                     )(cons([sym("mov-rr"), 1, 20], __th_14))
                                                                                                             )(cons([sym("mov-rr"), 0, 19], __th_13))
                                                                                                     )(xa_be_a64_emit_store_off_onto(sym("x"), 0, 28, 504, 17, __th_12))

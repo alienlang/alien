@@ -14431,7 +14431,7 @@
     (list (list 'adr-str-x 28 16 "rt_sa_main_tc") (list 'add-i 17 31 0) (list 'adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
+(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
          (win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
          (ra-tgt (xa-air-ra-target-for-x64-td tgt-desc))
@@ -14467,7 +14467,7 @@
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (sa-slots-p (and sa-p (or tc-r15-p win64-p)))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
-         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
          (entry-ir (cond
                      (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc))
                      (sa-slots-p (xa-obj-x64-sa-anchor-main main-ir0))
@@ -14510,7 +14510,7 @@
       (xa-obj-elf-emit bundle))))
 
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc)
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -14542,8 +14542,8 @@
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
                      (lib-p nil)
-                     (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
-                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+                     (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes))
+                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
          (entry-ir (cond
                      (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
                      (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
@@ -14692,7 +14692,7 @@
       (t "AlienModule"))))
 
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-(def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
+(def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -14730,9 +14730,9 @@
          (isa (xa-tgt-isa td))
          (obj-bytes (cond
                       ((equal isa "x86-64")
-                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
+                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td nursery-bytes))
                       ((equal isa "aarch64")
-                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td))
+                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td nursery-bytes))
                       ((equal isa "wasm32")
                        (xa-be-wasm-compile-mod cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
                       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
@@ -14741,7 +14741,7 @@
 
 ;; End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
 (def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
-  (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode))
+  (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode 4194304))
 
 ;; Skip argv tokens up to and including the first "--" delimiter.
 (def xa-obj-cli-after-dd (av)
@@ -14778,6 +14778,10 @@
       (cond
         ((equal a "--target") (xa-obj-cli-parse (cdr rest) (put opts "target" (car rest))))
         ((equal a "--out-obj") (xa-obj-cli-parse (cdr rest) (put opts "out-obj" (car rest))))
+        ((equal a "--gc-size")
+         (if (null rest)
+           (error "xa-compile-air-obj-cli: missing --gc-size value")
+           (xa-obj-cli-parse (cdr rest) (put opts "gc-size" (car rest)))))
         ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
         ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
         ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
@@ -14795,6 +14799,19 @@
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
         (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
+
+;; Validate the decimal size and apply the native startup minimum and page rounding.
+(def xa-obj-main-nursery-bytes (raw)
+  (if (null raw)
+    4194304
+    (let* ((n (len raw))
+           (s (if (fx<= n 18) (cat raw ":") ":"))
+           (v (xa-parse-uint-until s 0 (len s) 58 0 nil)))
+      (if (or (null v) (fx> v 4294967296)
+              (not (equal (string-find raw ":" 0) -1)))
+        (error "--gc-size expects a decimal integer from 0 to 4294967296")
+        (let ((bounded (cond ((fx< v 65536) 65536) ((fx> v 1073741824) 1073741824) (t v))))
+          (fxand (fx+ bounded 4095) -4096))))))
 
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 (def xa-compile-air-obj-cli () (!io !fs !try !jit)
@@ -14824,6 +14841,7 @@
          (shk (not (null (get opts "shake"))))
          (o2 (not (null (get opts "o2"))))
          (contracts (not (null (get opts "contracts"))))
-         (tc-mode (get opts "tc")))
-    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode)
+         (tc-mode (get opts "tc"))
+         (nursery-bytes (xa-obj-main-nursery-bytes (get opts "gc-size"))))
+    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode nursery-bytes)
     0))

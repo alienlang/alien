@@ -6025,26 +6025,30 @@ def xa_air_rt_pal_lib_routines():
         [
             sym("routine"),
             "rt_init_main_tc",
-            [[sym("argc"), sym("i64")], [sym("argv"), sym("i64")]],
+            [[sym("argc"), sym("i64")], [sym("argv"), sym("i64")], [sym("nursery_bytes"), sym("i64")]],
             sym("->"),
             None,
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", 4194304]]],
+                [[sym("nur"), sym("i64"), [sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
                 [
                     sym("if"),
                     [sym("or"), [sym("<="), sym("nur"), 0], [sym("u>"), sym("nur"), -4096]],
                     [sym("call-void"), "rt_pal_exit", 1]
                 ],
-                [sym("tc-store"), sym("nursery-start"), sym("nur")],
-                [sym("tc-store"), sym("nursery-end"), [sym("+"), sym("nur"), 4194304]],
-                [sym("tc-store"), sym("nursery-size"), 4194304],
-                [sym("tc-store"), sym("semi-size"), 4194304],
-                [sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
-                [sym("tc-store"), sym("ffi-saved-hl"), [sym("+"), sym("nur"), 4194304]],
-                [sym("hp-set"), sym("nur")],
-                [sym("hl-set"), [sym("+"), sym("nur"), 4194304]],
+                [
+                    sym("let"),
+                    [[sym("end"), sym("i64"), [sym("+"), sym("nur"), sym("nursery_bytes")]]],
+                    [sym("tc-store"), sym("nursery-start"), sym("nur")],
+                    [sym("tc-store"), sym("nursery-end"), sym("end")],
+                    [sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
+                    [sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
+                    [sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
+                    [sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
+                    [sym("hp-set"), sym("nur")],
+                    [sym("hl-set"), sym("end")]
+                ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argc"]], 0, sym("argc")],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_cli_argv"]], 0, sym("argv")],
                 [

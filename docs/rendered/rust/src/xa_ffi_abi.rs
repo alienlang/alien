@@ -2219,10 +2219,11 @@ pub fn xa_ffi_param_ty_of(p: Val) -> Val {
         p
     } else if pairp(p) {
         let d = tail(p);
-        if (pairp(d) && tail(d).is_none() && xa_ffi_c_fn_ty_p(d).is_none()) {
-            head(d)
+        let ty = (if (pairp(d) && tail(d).is_none() && xa_ffi_c_fn_ty_p(d).is_none()) { head(d) } else { d });
+        if symbolp(ty) {
+            ty.to_string()
         } else {
-            d
+            ty
         }
     } else {
         p.to_string()

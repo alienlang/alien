@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1003 fns, 0 structs | 111 effectful]
+// [Alien pure view (ts) | 1004 fns, 0 structs | 111 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -20193,7 +20193,7 @@ export function xaObjA64SaAnchorMain(mainIr: unknown): unknown {
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
-export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown): unknown {
+export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   const tcR15P = ((!(tgtDesc === null)) ? xaTgtTcR15P(tgtDesc) : null);
   const win64P = ((!(tgtDesc === null)) ? xaTgtWin64AbiP(tgtDesc) : null);
   const raTgt = xaAirRaTargetForX64Td(tgtDesc);
@@ -20229,7 +20229,11 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const saP = xaObjSaAnchorP(libP, exps, cbs);
   const saSlotsP = (al_truthy(saP) ? (al_truthy(tcR15P) ? tcR15P : win64P) : null);
   const cbEnterIr = (al_truthy(saP) ? xaObjX64StandaloneCbEnterIr((al_truthy(tcR15P) ? tcR15P : win64P)) : null);
-  const mainIr0 = (al_truthy(libP) ? null : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc));
+  const mainIr0 = (
+    al_truthy(libP)
+      ? null
+      : xaBeX64EmitX64CMainTd(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes)
+  );
   const entryIr = (al_truthy(libP) ? xaBeX64EmitLibLifecycleWrappersTd(libPfx, tgtDesc) : (al_truthy(saSlotsP) ? xaObjX64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
@@ -20282,7 +20286,7 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
 }
 
 /** Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options. */
-export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown): unknown {
+export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fnLblMap: unknown, dataMap: unknown, libP: unknown, libPfx: unknown, minos: unknown, sdk: unknown, exps: unknown, exts: unknown, tgtDesc: unknown, nurseryBytes: unknown): unknown {
   const appleP = xaTgtAppleP(tgtDesc);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0);
@@ -20312,7 +20316,7 @@ export function xaObjFinishA64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
   const expIr = xaObjA64EmitTrampsOpts(exps, libPfx, tgtDesc, fnLblMap, libP, null);
   const cbIr = xaBeA64EmitCallbackTramps(cbs, libP, tgtDesc, fnLblMap);
   const saP = xaObjSaAnchorP(libP, exps, cbs);
-  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMain(xaObjPickEntryLbl(fnLblMap), tgtDesc) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap))));
+  const mainIr0 = (al_truthy(libP) ? null : (al_truthy(appleP) ? xaBeA64EmitDarwinMainSized(xaObjPickEntryLbl(fnLblMap), tgtDesc, nurseryBytes) : xaBeA64EmitLinuxCMain(xaObjPickEntryLbl(fnLblMap), nurseryBytes)));
   const entryIr = (al_truthy(libP) ? xaBeA64EmitLibLifecycleWrappers(libPfx) : (al_truthy(saP) ? xaObjA64SaAnchorMain(mainIr0) : mainIr0));
   const codeAll = xaObjFlattenIrsRev([
     entryIr,
@@ -20527,7 +20531,7 @@ export function xaObjModmapName(libPfx: unknown, hdrPath: unknown): unknown {
 
 /** End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission. */
 /** @caps (!io !fs !try !jit) */
-export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown): unknown {
+export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, modmapPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown, nurseryBytes: unknown): unknown {
   const td = (stringp(tgtDesc) ? xaTgtLookup(tgtDesc) : tgtDesc);
   const _tchk = (
     (td === null)
@@ -20577,7 +20581,7 @@ export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
   const isa = xaTgtIsa(td);
-  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + String(isa))); })())));
+  const objBytes = (al_equal(isa, "x86-64") ? xaObjFinishX64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td, nurseryBytes) : (al_equal(isa, "aarch64") ? xaObjFinishA64(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, minos, sdk, exps, exts, td, nurseryBytes) : (al_equal(isa, "wasm32") ? xaBeWasmCompileMod(cmod0p, lmod, topFn, fnLblMap, dataMap, libP, pfx, exps, exts, td) : (() => { throw new Error(("xa-compile-air-obj: unsupported target ISA: " + String(isa))); })())));
   xaObjWriteFile(outObjPath, objBytes);
   return outObjPath;
 }
@@ -20585,7 +20589,7 @@ export function xaCompileAirObjOpts(forms: unknown, tgtDesc: unknown, outObjPath
 /** End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm. */
 /** @caps (!io !fs !try !jit) */
 export function xaCompileAirObj(forms: unknown, tgtDesc: unknown, outObjPath: unknown, libP: unknown, libPfx: unknown, hdrPath: unknown, minos: unknown, sdk: unknown, capsStr: unknown, shk: unknown, o2: unknown, contracts: unknown, tcMode: unknown): unknown {
-  return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode);
+  return xaCompileAirObjOpts(forms, tgtDesc, outObjPath, libP, libPfx, hdrPath, null, minos, sdk, capsStr, shk, o2, contracts, tcMode, 4194304n);
 }
 
 /** Skip argv tokens up to and including the first "--" delimiter. */
@@ -20636,6 +20640,12 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
       return xaObjCliParse(tail(rest), mapPut(opts, "target", head(rest)));
     } else if (al_equal(a, "--out-obj")) {
       return xaObjCliParse(tail(rest), mapPut(opts, "out-obj", head(rest)));
+    } else if (al_equal(a, "--gc-size")) {
+      if ((rest === null)) {
+        throw new Error("xa-compile-air-obj-cli: missing --gc-size value");
+      } else {
+        return xaObjCliParse(tail(rest), mapPut(opts, "gc-size", head(rest)));
+      }
     } else if (al_equal(a, "--lib")) {
       return xaObjCliParse(rest, mapPut(opts, "lib", true));
     } else if (al_equal(a, "--lib-prefix")) {
@@ -20674,6 +20684,23 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
   }
 }
 
+/** Validate the decimal size and apply the native startup minimum and page rounding. */
+export function xaObjMainNurseryBytes(raw: unknown): unknown {
+  if ((raw === null)) {
+    return 4194304n;
+  } else {
+    const n = al_len(raw);
+    const s = ((n <= 18n) ? (raw + ":") : ":");
+    const v = xaParseUintUntil(s, 0n, al_len(s), 58n, 0n, null);
+    if (((v === null) || (v > 4294967296n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))) {
+      throw new Error("--gc-size expects a decimal integer from 0 to 4294967296");
+    } else {
+      const bounded = ((v < 65536n) ? 65536n : ((v > 1073741824n) ? 1073741824n : v));
+      return (al_wrap((bounded + 4095n)) & -4096n);
+    }
+  }
+}
+
 /** 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`. */
 /** @caps (!io !fs !try !jit) */
 export function xaCompileAirObjCli(): unknown {
@@ -20702,7 +20729,8 @@ export function xaCompileAirObjCli(): unknown {
   const o2 = al_bool((!(opts.get("o2") === null)));
   const contracts = al_bool((!(opts.get("contracts") === null)));
   const tcMode = opts.get("tc");
-  xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode);
+  const nurseryBytes = xaObjMainNurseryBytes(opts.get("gc-size"));
+  xaCompileAirObjOpts(forms, td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes);
   return 0n;
 }
 

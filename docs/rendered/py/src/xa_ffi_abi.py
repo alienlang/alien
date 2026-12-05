@@ -1977,10 +1977,11 @@ def xa_ffi_param_ty_of(p):
         return p
     elif pairp(p):
         d = tail(p)
-        if (pairp(d) and (tail(d) is None) and (xa_ffi_c_fn_ty_p(d) is None)):
-            return head(d)
+        ty = (head(d) if (pairp(d) and (tail(d) is None) and (xa_ffi_c_fn_ty_p(d) is None)) else d)
+        if symbolp(ty):
+            return str(ty)
         else:
-            return d
+            return ty
     else:
         return str(p)
 

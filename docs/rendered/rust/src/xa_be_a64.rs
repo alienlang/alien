@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1105 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 1106 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -34084,7 +34084,7 @@ pub fn xa_be_a64_emit_pthread_start_tramp() -> Val {
 }
 
 /// Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-pub fn xa_be_a64_emit_darwin_main(entry_fn_lbl: Val, tgt_desc: Val) -> Val {
+pub fn xa_be_a64_emit_darwin_main_sized(entry_fn_lbl: Val, tgt_desc: Val, nursery_bytes: Val) -> Val {
     let _chk = if ((!tgt_desc.is_none()) && al_truthy(xa_tgt_darwin_p(tgt_desc))) {
         true
     } else {
@@ -34139,18 +34139,19 @@ pub fn xa_be_a64_emit_darwin_main(entry_fn_lbl: Val, tgt_desc: Val) -> Val {
         let __th_1 = a4;
         let __th_2 = cons(vec![sym("mov-rr"), 0, 19], __th_1);
         let __th_3 = cons(vec![sym("mov-rr"), 1, 20], __th_2);
-        let __th_4 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_3);
-        let __th_5 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_4);
-        let __th_6 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_5);
-        let __th_7 = cons(vec![sym("movz"), 19, 7, 0], __th_6);
-        let __th_8 = cons(vec![sym("movz"), 20, 7, 0], __th_7);
-        let __th_9 = cons(vec![sym("movz"), 21, 7, 0], __th_8);
-        let __th_10 = cons(vec![sym("movz"), 22, 7, 0], __th_9);
-        let __th_11 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_10);
-        let __th_12 = cons(vec![sym("str-x"), 31, 29, 0], __th_11);
-        let __th_13 = cons(vec![sym("stur-x"), 31, 29, -8], __th_12);
-        let __th_14 = cons(vec![sym("bl"), "xa_init_program"], __th_13);
-        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_14)
+        let __th_4 = xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_3);
+        let __th_5 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_4);
+        let __th_6 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_5);
+        let __th_7 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_6);
+        let __th_8 = cons(vec![sym("movz"), 19, 7, 0], __th_7);
+        let __th_9 = cons(vec![sym("movz"), 20, 7, 0], __th_8);
+        let __th_10 = cons(vec![sym("movz"), 21, 7, 0], __th_9);
+        let __th_11 = cons(vec![sym("movz"), 22, 7, 0], __th_10);
+        let __th_12 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_11);
+        let __th_13 = cons(vec![sym("str-x"), 31, 29, 0], __th_12);
+        let __th_14 = cons(vec![sym("stur-x"), 31, 29, -8], __th_13);
+        let __th_15 = cons(vec![sym("bl"), "xa_init_program"], __th_14);
+        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_15)
     };
     let a5b = if (stringp(entry_fn_lbl) && (entry_fn_lbl.len() > 0)) {
         cons(vec![sym("bl"), entry_fn_lbl], a5)
@@ -34177,8 +34178,13 @@ pub fn xa_be_a64_emit_darwin_main(entry_fn_lbl: Val, tgt_desc: Val) -> Val {
     reverse(a6)
 }
 
+/// Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+pub fn xa_be_a64_emit_darwin_main(entry_fn_lbl: Val, tgt_desc: Val) -> Val {
+    xa_be_a64_emit_darwin_main_sized(entry_fn_lbl, tgt_desc, 4194304)
+}
+
 /// Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
-pub fn xa_be_a64_emit_linux_c_main(entry_fn_lbl: Val) -> Val {
+pub fn xa_be_a64_emit_linux_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val {
     let saved_regs = xa_append_fast(vec![cons(29, 32), cons(30, 40)], xa_be_a64_tramp_reg_pairs(19, 28, 48, None));
     let frame_sz = 128;
     let fail_lbl = ".La64_cmain_fail";
@@ -34200,18 +34206,19 @@ pub fn xa_be_a64_emit_linux_c_main(entry_fn_lbl: Val) -> Val {
         let __th_13 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 28, 504, 17, __th_12);
         let __th_14 = cons(vec![sym("mov-rr"), 0, 19], __th_13);
         let __th_15 = cons(vec![sym("mov-rr"), 1, 20], __th_14);
-        let __th_16 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_15);
-        let __th_17 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_16);
-        let __th_18 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_17);
-        let __th_19 = cons(vec![sym("movz"), 19, 7, 0], __th_18);
-        let __th_20 = cons(vec![sym("movz"), 20, 7, 0], __th_19);
-        let __th_21 = cons(vec![sym("movz"), 21, 7, 0], __th_20);
-        let __th_22 = cons(vec![sym("movz"), 22, 7, 0], __th_21);
-        let __th_23 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_22);
-        let __th_24 = cons(vec![sym("str-x"), 31, 29, 0], __th_23);
-        let __th_25 = cons(vec![sym("stur-x"), 31, 29, -8], __th_24);
-        let __th_26 = cons(vec![sym("bl"), "xa_init_program"], __th_25);
-        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_26)
+        let __th_16 = xa_be_a64_emit_imm64_onto(2, nursery_bytes, __th_15);
+        let __th_17 = cons(vec![sym("bl"), "rt_init_main_tc"], __th_16);
+        let __th_18 = xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_17);
+        let __th_19 = xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_18);
+        let __th_20 = cons(vec![sym("movz"), 19, 7, 0], __th_19);
+        let __th_21 = cons(vec![sym("movz"), 20, 7, 0], __th_20);
+        let __th_22 = cons(vec![sym("movz"), 21, 7, 0], __th_21);
+        let __th_23 = cons(vec![sym("movz"), 22, 7, 0], __th_22);
+        let __th_24 = xa_be_a64_emit_add_off_onto(29, 31, 16, 17, __th_23);
+        let __th_25 = cons(vec![sym("str-x"), 31, 29, 0], __th_24);
+        let __th_26 = cons(vec![sym("stur-x"), 31, 29, -8], __th_25);
+        let __th_27 = cons(vec![sym("bl"), "xa_init_program"], __th_26);
+        cons(vec![sym("bl"), "rt_freeze_const_globals"], __th_27)
     };
     let a2 = if (stringp(entry_fn_lbl) && (entry_fn_lbl.len() > 0)) {
         cons(vec![sym("bl"), entry_fn_lbl], a1)

@@ -1472,10 +1472,9 @@
     ((xa-ffi-c-fn-ty-p p) p)
     ((stringp p) p)
     ((pairp p)
-     (let ((d (cdr p)))
-       (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d)))
-         (car d)
-         d)))
+     (let* ((d (cdr p))
+            (ty (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d))) (car d) d)))
+       (if (symbolp ty) (str ty) ty)))
     (t (str p))))
 
 ;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).

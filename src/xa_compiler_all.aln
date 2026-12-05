@@ -35427,10 +35427,9 @@
     ((xa-ffi-c-fn-ty-p p) p)
     ((stringp p) p)
     ((pairp p)
-     (let ((d (cdr p)))
-       (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d)))
-         (car d)
-         d)))
+     (let* ((d (cdr p))
+            (ty (if (and (pairp d) (null (cdr d)) (null (xa-ffi-c-fn-ty-p d))) (car d) d)))
+       (if (symbolp ty) (str ty) ty)))
     (t (str p))))
 
 ;; Return the natural C ABI scalar byte size for an FFI boundary type (`bool`=1, `i32`/`u32`/`f32`=4, 64-bit/ptr/`c-fn`=8).
@@ -45734,20 +45733,21 @@
             (store i64 (i64->ptr (+ tc 504)) 0 slim))
           (ret tc))))
 
-    ;; Initialize main-thread nursery, symbol table, static roots, and CLI args (called from Darwin _main and C main).
-    (routine "rt_init_main_tc" ((argc i64) (argv i64)) -> ()
+    ;; Initialize the main TC with the entrypoint's nursery size, then install static roots and CLI args.
+    (routine "rt_init_main_tc" ((argc i64) (argv i64) (nursery_bytes i64)) -> ()
       (attrs noguard)
-      (let ((nur i64 (call "rt_pal_mmap_anon_raw" 4194304)))
+      (let ((nur i64 (call "rt_pal_mmap_anon_raw" nursery_bytes)))
         (if (or (<= nur 0) (u> nur -4096))
           (call-void "rt_pal_exit" 1))
-        (tc-store nursery-start nur)
-        (tc-store nursery-end (+ nur 4194304))
-        (tc-store nursery-size 4194304)
-        (tc-store semi-size 4194304)
-        (tc-store ffi-saved-hp nur)
-        (tc-store ffi-saved-hl (+ nur 4194304))
-        (hp-set nur)
-        (hl-set (+ nur 4194304))
+        (let ((end i64 (+ nur nursery_bytes)))
+          (tc-store nursery-start nur)
+          (tc-store nursery-end end)
+          (tc-store nursery-size nursery_bytes)
+          (tc-store semi-size nursery_bytes)
+          (tc-store ffi-saved-hp nur)
+          (tc-store ffi-saved-hl end)
+          (hp-set nur)
+          (hl-set end))
         (store i64 (i64->ptr (sym-addr "rt_cli_argc")) 0 argc)
         (store i64 (i64->ptr (sym-addr "rt_cli_argv")) 0 argv)
         (store i64 (i64->ptr (sym-addr "rt_hash_seed")) 0 -7046029254386353131)
@@ -82842,7 +82842,7 @@ FD U2 ^ !FD0 #AA
 GD U34 ^IABDHDIDFDHC !GD0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @HC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @FD ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @ID ItYfw7bAAAAAoD @HD ItYRwj0i4iAEBAA6 @BD ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA #jA #AA
 JD U2 ^ !JD0 #AA
 KD U8 ^IAuAGA !KD0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjnCAAAgUg4DA8///DHqJAAAwvAAAQAgO @GA IVIwP4ocAAAAIFI+AA///fXaItYTojUiJgUiBBBSNCJAAAEAIlYUYg0xBBCAAAEAIdcQQBAAABATL2F8MlYmQEAAAg0xBCUAAAwAAAAAIlYgAGRAAgUgADAAABASJGIiREAAoD @uA ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
-LD U11 ^hAMDNDODPDGAQDRD2BSDTD $10:0B !LD0 VhUilrGAINI7YgUi9BPSJWH6/CAAABA6 @GA IlYRgjUhA7XCIFI+AA///bnC/GAAAAA6 @hA MtYXgXGTJyRJQAAAAkUjDCAAABQZIlIBlgBAAAQZIdMBlACAAAAAAAEAlh0xEUCUAAAAAAAQAUGTJyRJAGRAAUGSJSQJIGRAA0Uic3UjrCAAABASNWA @MD #kA @ND MtYXozUiYgUjFA @OD #lA @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @hA I1YB @PD #kA @QD I1YD @RD #mA @OC #nA @TD IlYB @2B lxUikUCgREAAlxUisUCiREAA4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM
+LD U11 ^hAMDNDODPDGAQDRD2BSDTD $10:0B !LD0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7XCIFI+AA///bnC/GAAAAA6 @hA ItYRYz0idBOTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @MD #kA @ND MtYXozUiYgUjFA @OD #lA @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @hA I1YB @PD #kA @QD I1YD @RD #mA @OC #nA @TD IlYB @2B lxUikUCgREAAlxUisUCiREAA4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM
 UD U6 ^VDWD2BSDTDQDRDBCPDGAOD $5:0B !UD0 VhUilrGAINI7IgUjFA @OD #lA @GA IVIw+JGSBiPAw///3lFSJWA @PD I1YB @QD I1YD @RD #mA @sB #nA @TD IlYB @2B oD @WD oD @VD #NA oD @BC #NA
 XD U2 ^ !XD0 #AA
 YD U2 ^ !YD0 #oA
@@ -122012,7 +122012,8 @@ oD U2 ^ !oD0 xA8w
            (xa-be-x64-tramp-leaf-tag-args (cdr params) (fx+ gi 1))))
         ((equal fty "bool")
          (->> acc
-           (cons (list 141 reg))
+           (cons (list 141 reg)) ;; movzx from the C _Bool byte
+
            (cons (list 28 reg reg))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -122076,6 +122077,7 @@ oD U2 ^ !oD0 xA8w
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 (fx* gi 8)))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -122740,7 +122742,7 @@ oD U2 ^ !oD0 xA8w
     (list 21)))
 
 ;; Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
-(def xa-be-x64-emit-x64-c-main (entry-fn-lbl)
+(def xa-be-x64-emit-x64-c-main (entry-fn-lbl nursery-bytes)
   (let* ((a0 (list
                (list 0 "main")
                (list 18 3) (list 18 5) (list 18 12) (list 18 13) (list 18 14) (list 18 15)
@@ -122777,6 +122779,7 @@ oD U2 ^ !oD0 xA8w
                (list 71 504 0)
                (list 2 7 4 0)
                (list 2 6 4 8)
+               (list 4 2 nursery-bytes)
                (list 9 "rt_init_main_tc")
                (list 70 12 70016)
                (list 70 13 70024)
@@ -122904,6 +122907,7 @@ oD U2 ^ !oD0 xA8w
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 src-off))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -123000,6 +123004,7 @@ oD U2 ^ !oD0 xA8w
         ((equal fty "bool")
          (->> a0
            (cons (list 38 0 10 src-off))
+           (cons (list 141 0))
            (cons (list 10 0 0))
            (cons (list 4 11 7))
            (cons (list 16 10 "rt_val_t"))
@@ -123544,7 +123549,7 @@ oD U2 ^ !oD0 xA8w
       (t (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)))))
 
 ;; Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td)
+(def xa-be-x64-emit-x64-c-main-td (entry-fn-lbl td nursery-bytes)
   (let* ((win64-p (and (not (null td)) (xa-tgt-win64-abi-p td)))
          (tc-r15-p (and (not (null td)) (xa-tgt-tc-r15-p td))))
     (cond
@@ -123570,6 +123575,7 @@ oD U2 ^ !oD0 xA8w
                       (list 71 504 0)
                       (list 2 7 4 192)
                       (list 2 6 4 200)
+                      (list 4 2 nursery-bytes)
                       (list 9 "rt_init_main_tc")
                       (list 70 12 70016)
                       (list 70 13 70024)
@@ -123630,6 +123636,7 @@ oD U2 ^ !oD0 xA8w
                     (list 71 504 0)
                     (list 2 7 4 0)
                     (list 2 6 4 8)
+                    (list 4 2 nursery-bytes)
                     (list 9 "rt_init_main_tc")
                     (list 70 12 70016)
                     (list 70 13 70024)
@@ -123660,7 +123667,7 @@ oD U2 ^ !oD0 xA8w
                     (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
                     (list 21))))
          (xa-append-fast a1 a2)))
-      (t (xa-be-x64-emit-x64-c-main entry-fn-lbl)))))
+      (t (xa-be-x64-emit-x64-c-main entry-fn-lbl nursery-bytes)))))
 
 ;; Resolve an Alien function name to its AIR label string using fn-lbl-map (with xfn_ fallback).
 (def xa-be-x64-resolve-cb-lbl (fn-name fn-lbl-map)
@@ -147304,6 +147311,7 @@ oD U2 ^ !oD0 xA8w
              base
              frame-sz)))
         ((equal fty "bool")
+         ;; The byte load narrows both spilled register args and incoming stack args.
          (->> acc
            (xa-be-a64-emit-load-off-onto 'b 0 31 src-off 17)
            (cons (list 'adr-ldr-x 16 "rt_val_t"))
@@ -147709,7 +147717,7 @@ oD U2 ^ !oD0 xA8w
     (reverse a1)))
 
 ;; Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-(def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
+(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes)
   (let* ((_chk (if (and (not (null tgt-desc)) (xa-tgt-darwin-p tgt-desc)) t
                  (error "xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target")))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -147758,6 +147766,7 @@ oD U2 ^ !oD0 xA8w
          (a5 (->> a4
                (cons (list 'mov-rr 0 19))
                (cons (list 'mov-rr 1 20))
+               (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons (list 'bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)
@@ -147791,8 +147800,12 @@ oD U2 ^ !oD0 xA8w
                (cons (list 'ret)))))
     (reverse a6)))
 
+;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+(def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
+  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304))
+
 ;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
-(def xa-be-a64-emit-linux-c-main (entry-fn-lbl)
+(def xa-be-a64-emit-linux-c-main (entry-fn-lbl nursery-bytes)
   (let* ((saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
                        (xa-be-a64-tramp-reg-pairs 19 28 48 nil)))
          (frame-sz 128)
@@ -147814,6 +147827,7 @@ oD U2 ^ !oD0 xA8w
                (xa-be-a64-emit-store-off-onto 'x 0 28 504 17)
                (cons (list 'mov-rr 0 19))
                (cons (list 'mov-rr 1 20))
+               (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons (list 'bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)
@@ -154069,7 +154083,7 @@ oD U2 ^ !oD0 xA8w
               (xa-be-wasm-addr32 "rt_wasm_ffi_base" 16) (xa-obj-wasm-i64-const (- (xa-be-wasm-ffi-size) 16)) (xa-obj-wasm-mem 55 3 8)
               (xa-obj-wasm-i64-const (xa-be-wasm-shadow-hi)) (xa-obj-wasm-global-set (xa-be-wasm-g-ssp))
               (xa-obj-wasm-i64-const 0) (xa-obj-wasm-global-set (xa-be-wasm-g-fp))
-              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0)
+              (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 0) (xa-obj-wasm-i64-const 4194304)
               (xa-obj-wasm-call (xa-be-wasm-fidx "rt_init_main_tc" mc))
               (xa-obj-wasm-call (xa-be-wasm-fidx "xa_init_program" mc))
               (xa-obj-wasm-i32-const 2) (xa-obj-wasm-global-set (xa-be-wasm-g-inited))
@@ -154122,7 +154136,12 @@ oD U2 ^ !oD0 xA8w
       ((equal s "u64") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_u64_to_val" mc) acc))
       ((equal s "i32") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_i64_to_val" mc) (cons 172 acc)))
       ((or (equal s "u32") (equal s "c-ptr")) (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_u64_to_val" mc) (cons 173 acc)))
-      ((equal s "bool") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_bool_to_val" mc) (cons 173 acc)))
+      ((equal s "bool")
+       (->> acc
+         (xa-obj-wasm-i32-const 255)
+         (cons 113) ;; i32.and: only the C _Bool byte is defined.
+         (cons 173) ;; i64.extend_i32_u
+         (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_bool_to_val" mc))))
       ((equal s "f64") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_box_f64" mc) acc))
       ((equal s "f32") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_box_f64" mc) (cons 187 acc)))
       ((equal s "c-str") (xa-obj-wasm-call (xa-be-wasm-fidx "rt_ffi_cstr_to_val" mc) (cons 173 acc)))
@@ -208751,7 +208770,7 @@ oD U2 ^ !oD0 xA8w
     (list (list 'adr-str-x 28 16 "rt_sa_main_tc") (list 'add-i 17 31 0) (list 'adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
+(def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc nursery-bytes)
   (let* ((tc-r15-p (and (not (null tgt-desc)) (xa-tgt-tc-r15-p tgt-desc)))
          (win64-p (and (not (null tgt-desc)) (xa-tgt-win64-abi-p tgt-desc)))
          (ra-tgt (xa-air-ra-target-for-x64-td tgt-desc))
@@ -208787,7 +208806,7 @@ oD U2 ^ !oD0 xA8w
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (sa-slots-p (and sa-p (or tc-r15-p win64-p)))
          (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
-         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes)))
          (entry-ir (cond
                      (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc))
                      (sa-slots-p (xa-obj-x64-sa-anchor-main main-ir0))
@@ -208830,7 +208849,7 @@ oD U2 ^ !oD0 xA8w
       (xa-obj-elf-emit bundle))))
 
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc)
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
@@ -208862,8 +208881,8 @@ oD U2 ^ !oD0 xA8w
          (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
          (main-ir0 (cond
                      (lib-p nil)
-                     (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
-                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+                     (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc nursery-bytes))
+                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
          (entry-ir (cond
                      (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
                      (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
@@ -209012,7 +209031,7 @@ oD U2 ^ !oD0 xA8w
       (t "AlienModule"))))
 
 ;; End-to-end multi-target object compiler with optional C99 header and Clang/Swift modulemap emission.
-(def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
+(def xa-compile-air-obj-opts (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path modmap-path minos sdk caps-str shk o2 contracts tc-mode nursery-bytes) (!io !fs !try !jit)
   (let* ((td (if (stringp tgt-desc) (xa-tgt-lookup tgt-desc) tgt-desc))
          (_tchk (if (null td) (error (cat "Target error: unknown target: " (str tgt-desc))) t))
          (_ichk (if (and (xa-tgt-ios-p td) (not lib-p))
@@ -209050,9 +209069,9 @@ oD U2 ^ !oD0 xA8w
          (isa (xa-tgt-isa td))
          (obj-bytes (cond
                       ((equal isa "x86-64")
-                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
+                       (xa-obj-finish-x64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td nursery-bytes))
                       ((equal isa "aarch64")
-                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td))
+                       (xa-obj-finish-a64 cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx minos sdk exps exts td nursery-bytes))
                       ((equal isa "wasm32")
                        (xa-be-wasm-compile-mod cmod0p lmod top-fn fn-lbl-map data-map lib-p pfx exps exts td))
                       (t (error (cat "xa-compile-air-obj: unsupported target ISA: " (str isa)))))))
@@ -209061,7 +209080,7 @@ oD U2 ^ !oD0 xA8w
 
 ;; End-to-end multi-target object compiler: frontend -> FFI validation -> optional C99 header -> AIR-L -> live RT -> .o/.obj/.wasm.
 (def xa-compile-air-obj (forms tgt-desc out-obj-path lib-p lib-pfx hdr-path minos sdk caps-str shk o2 contracts tc-mode) (!io !fs !try !jit)
-  (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode))
+  (xa-compile-air-obj-opts forms tgt-desc out-obj-path lib-p lib-pfx hdr-path nil minos sdk caps-str shk o2 contracts tc-mode 4194304))
 
 ;; Skip argv tokens up to and including the first "--" delimiter.
 (def xa-obj-cli-after-dd (av)
@@ -209098,6 +209117,10 @@ oD U2 ^ !oD0 xA8w
       (cond
         ((equal a "--target") (xa-obj-cli-parse (cdr rest) (put opts "target" (car rest))))
         ((equal a "--out-obj") (xa-obj-cli-parse (cdr rest) (put opts "out-obj" (car rest))))
+        ((equal a "--gc-size")
+         (if (null rest)
+           (error "xa-compile-air-obj-cli: missing --gc-size value")
+           (xa-obj-cli-parse (cdr rest) (put opts "gc-size" (car rest)))))
         ((equal a "--lib") (xa-obj-cli-parse rest (put opts "lib" t)))
         ((equal a "--lib-prefix") (xa-obj-cli-parse (cdr rest) (put opts "lib-prefix" (car rest))))
         ((equal a "--emit-header") (xa-obj-cli-parse (cdr rest) (put opts "emit-header" (car rest))))
@@ -209115,6 +209138,19 @@ oD U2 ^ !oD0 xA8w
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))
         ((equal a "--aln-manifest") (xa-obj-cli-parse (cdr rest) (put opts "manifest" (car rest))))
         (t (error (cat "xa-compile-air-obj-cli: unknown option: " (str a))))))))
+
+;; Validate the decimal size and apply the native startup minimum and page rounding.
+(def xa-obj-main-nursery-bytes (raw)
+  (if (null raw)
+    4194304
+    (let* ((n (len raw))
+           (s (if (fx<= n 18) (cat raw ":") ":"))
+           (v (xa-parse-uint-until s 0 (len s) 58 0 nil)))
+      (if (or (null v) (fx> v 4294967296)
+              (not (equal (string-find raw ":" 0) -1)))
+        (error "--gc-size expects a decimal integer from 0 to 4294967296")
+        (let ((bounded (cond ((fx< v 65536) 65536) ((fx> v 1073741824) 1073741824) (t v))))
+          (fxand (fx+ bounded 4095) -4096))))))
 
 ;; 0-arg CLI entrypoint invoked via `alien-compiler --call xa-compile-air-obj-cli -- ...`.
 (def xa-compile-air-obj-cli () (!io !fs !try !jit)
@@ -209144,8 +209180,9 @@ oD U2 ^ !oD0 xA8w
          (shk (not (null (get opts "shake"))))
          (o2 (not (null (get opts "o2"))))
          (contracts (not (null (get opts "contracts"))))
-         (tc-mode (get opts "tc")))
-    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode)
+         (tc-mode (get opts "tc"))
+         (nursery-bytes (xa-obj-main-nursery-bytes (get opts "gc-size"))))
+    (xa-compile-air-obj-opts forms td out-obj lib-p lib-pfx hdr modmap minos sdk caps shk o2 contracts tc-mode nursery-bytes)
     0))
 
 ;;; src/xa_acr_driver.aln -- Optional P0 native compiler bridge & static data relocation driver

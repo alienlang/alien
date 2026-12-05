@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 1105 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 1106 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -39795,7 +39795,7 @@ function xaBeA64EmitPthreadStartTramp() {
 }
 
 /** Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved). */
-function xaBeA64EmitDarwinMain(entryFnLbl, tgtDesc) {
+function xaBeA64EmitDarwinMainSized(entryFnLbl, tgtDesc, nurseryBytes) {
   const _chk = (
     ((!(tgtDesc === null)) && al_truthy(xaTgtDarwinP(tgtDesc)))
       ? true
@@ -39850,18 +39850,19 @@ function xaBeA64EmitDarwinMain(entryFnLbl, tgtDesc) {
     const __th_1 = a4;
     const __th_2 = cons([sym("mov-rr"), 0n, 19n], __th_1);
     const __th_3 = cons([sym("mov-rr"), 1n, 20n], __th_2);
-    const __th_4 = cons([sym("bl"), "rt_init_main_tc"], __th_3);
-    const __th_5 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_4);
-    const __th_6 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_5);
-    const __th_7 = cons([sym("movz"), 19n, 7n, 0n], __th_6);
-    const __th_8 = cons([sym("movz"), 20n, 7n, 0n], __th_7);
-    const __th_9 = cons([sym("movz"), 21n, 7n, 0n], __th_8);
-    const __th_10 = cons([sym("movz"), 22n, 7n, 0n], __th_9);
-    const __th_11 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_10);
-    const __th_12 = cons([sym("str-x"), 31n, 29n, 0n], __th_11);
-    const __th_13 = cons([sym("stur-x"), 31n, 29n, -8n], __th_12);
-    const __th_14 = cons([sym("bl"), "xa_init_program"], __th_13);
-    return cons([sym("bl"), "rt_freeze_const_globals"], __th_14);
+    const __th_4 = xaBeA64EmitImm64Onto(2n, nurseryBytes, __th_3);
+    const __th_5 = cons([sym("bl"), "rt_init_main_tc"], __th_4);
+    const __th_6 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_5);
+    const __th_7 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_6);
+    const __th_8 = cons([sym("movz"), 19n, 7n, 0n], __th_7);
+    const __th_9 = cons([sym("movz"), 20n, 7n, 0n], __th_8);
+    const __th_10 = cons([sym("movz"), 21n, 7n, 0n], __th_9);
+    const __th_11 = cons([sym("movz"), 22n, 7n, 0n], __th_10);
+    const __th_12 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_11);
+    const __th_13 = cons([sym("str-x"), 31n, 29n, 0n], __th_12);
+    const __th_14 = cons([sym("stur-x"), 31n, 29n, -8n], __th_13);
+    const __th_15 = cons([sym("bl"), "xa_init_program"], __th_14);
+    return cons([sym("bl"), "rt_freeze_const_globals"], __th_15);
   })();
   const a5b = (
     (stringp(entryFnLbl) && (al_len(entryFnLbl) > 0n))
@@ -39888,8 +39889,13 @@ function xaBeA64EmitDarwinMain(entryFnLbl, tgtDesc) {
   return reverse(a6);
 }
 
+/** Preserve the default nursery size for callers that emit a Darwin entrypoint directly. */
+function xaBeA64EmitDarwinMain(entryFnLbl, tgtDesc) {
+  return xaBeA64EmitDarwinMainSized(entryFnLbl, tgtDesc, 4194304n);
+}
+
 /** Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables. */
-function xaBeA64EmitLinuxCMain(entryFnLbl) {
+function xaBeA64EmitLinuxCMain(entryFnLbl, nurseryBytes) {
   const savedRegs = xaAppendFast([cons(29n, 32n), cons(30n, 40n)], xaBeA64TrampRegPairs(19n, 28n, 48n, null));
   const frameSz = 128n;
   const failLbl = ".La64_cmain_fail";
@@ -39911,18 +39917,19 @@ function xaBeA64EmitLinuxCMain(entryFnLbl) {
     const __th_13 = xaBeA64EmitStoreOffOnto(sym("x"), 0n, 28n, 504n, 17n, __th_12);
     const __th_14 = cons([sym("mov-rr"), 0n, 19n], __th_13);
     const __th_15 = cons([sym("mov-rr"), 1n, 20n], __th_14);
-    const __th_16 = cons([sym("bl"), "rt_init_main_tc"], __th_15);
-    const __th_17 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_16);
-    const __th_18 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_17);
-    const __th_19 = cons([sym("movz"), 19n, 7n, 0n], __th_18);
-    const __th_20 = cons([sym("movz"), 20n, 7n, 0n], __th_19);
-    const __th_21 = cons([sym("movz"), 21n, 7n, 0n], __th_20);
-    const __th_22 = cons([sym("movz"), 22n, 7n, 0n], __th_21);
-    const __th_23 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_22);
-    const __th_24 = cons([sym("str-x"), 31n, 29n, 0n], __th_23);
-    const __th_25 = cons([sym("stur-x"), 31n, 29n, -8n], __th_24);
-    const __th_26 = cons([sym("bl"), "xa_init_program"], __th_25);
-    return cons([sym("bl"), "rt_freeze_const_globals"], __th_26);
+    const __th_16 = xaBeA64EmitImm64Onto(2n, nurseryBytes, __th_15);
+    const __th_17 = cons([sym("bl"), "rt_init_main_tc"], __th_16);
+    const __th_18 = xaBeA64EmitLoadOffOnto(sym("x"), 27n, 28n, 70016n, 17n, __th_17);
+    const __th_19 = xaBeA64EmitLoadOffOnto(sym("x"), 26n, 28n, 70024n, 17n, __th_18);
+    const __th_20 = cons([sym("movz"), 19n, 7n, 0n], __th_19);
+    const __th_21 = cons([sym("movz"), 20n, 7n, 0n], __th_20);
+    const __th_22 = cons([sym("movz"), 21n, 7n, 0n], __th_21);
+    const __th_23 = cons([sym("movz"), 22n, 7n, 0n], __th_22);
+    const __th_24 = xaBeA64EmitAddOffOnto(29n, 31n, 16n, 17n, __th_23);
+    const __th_25 = cons([sym("str-x"), 31n, 29n, 0n], __th_24);
+    const __th_26 = cons([sym("stur-x"), 31n, 29n, -8n], __th_25);
+    const __th_27 = cons([sym("bl"), "xa_init_program"], __th_26);
+    return cons([sym("bl"), "rt_freeze_const_globals"], __th_27);
   })();
   const a2 = (
     (stringp(entryFnLbl) && (al_len(entryFnLbl) > 0n))

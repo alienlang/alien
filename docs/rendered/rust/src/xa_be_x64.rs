@@ -29813,12 +29813,13 @@ pub fn xa_be_x64_tramp_marshal_args(params: Val, idx: Val, gi: Val, fi: Val, out
         } else if (fty == "bool") {
             let __th_1 = a0;
             let __th_2 = cons(vec![38, 0, 10, al_wrap((gi * 8))], __th_1);
-            let __th_3 = cons(vec![10, 0, 0], __th_2);
-            let __th_4 = cons(vec![4, 11, 7], __th_3);
-            let __th_5 = cons(vec![16, 10, "rt_val_t"], __th_4);
-            let __th_6 = cons(vec![76, "ne", 11, 10], __th_5);
-            let __th_7 = cons(vec![3, 5, gc_off, 11], __th_6);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_7)
+            let __th_3 = cons(vec![141, 0], __th_2);
+            let __th_4 = cons(vec![10, 0, 0], __th_3);
+            let __th_5 = cons(vec![4, 11, 7], __th_4);
+            let __th_6 = cons(vec![16, 10, "rt_val_t"], __th_5);
+            let __th_7 = cons(vec![76, "ne", 11, 10], __th_6);
+            let __th_8 = cons(vec![3, 5, gc_off, 11], __th_7);
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_8)
         } else if (fty == "f64") {
             let __th_1 = a0;
             let __th_2 = cons(vec![95, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1);
@@ -30550,7 +30551,7 @@ pub fn xa_be_x64_emit_pthread_start_tramp() -> Val {
 }
 
 /// Emit C-ABI main(argc, argv) wrapper for x86-64-linux --out-obj standalone (non---lib) executables.
-pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val) -> Val {
+pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val, nursery_bytes: Val) -> Val {
     let a0 = vec![
         vec![0, "main"],
         vec![18, 3],
@@ -30592,6 +30593,7 @@ pub fn xa_be_x64_emit_x64_c_main(entry_fn_lbl: Val) -> Val {
         vec![71, 504, 0],
         vec![2, 7, 4, 0],
         vec![2, 6, 4, 8],
+        vec![4, 2, nursery_bytes],
         vec![9, "rt_init_main_tc"],
         vec![70, 12, 70016],
         vec![70, 13, 70024],
@@ -30718,12 +30720,13 @@ pub fn xa_be_x64_tramp_marshal_args_sysv(params: Val, idx: Val, gi: Val, fi: Val
         } else if (fty == "bool") {
             let __th_1 = a0;
             let __th_2 = cons(vec![38, 0, 10, src_off], __th_1);
-            let __th_3 = cons(vec![10, 0, 0], __th_2);
-            let __th_4 = cons(vec![4, 11, 7], __th_3);
-            let __th_5 = cons(vec![16, 10, "rt_val_t"], __th_4);
-            let __th_6 = cons(vec![76, "ne", 11, 10], __th_5);
-            let __th_7 = cons(vec![3, 5, gc_off, 11], __th_6);
-            xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_7)
+            let __th_3 = cons(vec![141, 0], __th_2);
+            let __th_4 = cons(vec![10, 0, 0], __th_3);
+            let __th_5 = cons(vec![4, 11, 7], __th_4);
+            let __th_6 = cons(vec![16, 10, "rt_val_t"], __th_5);
+            let __th_7 = cons(vec![76, "ne", 11, 10], __th_6);
+            let __th_8 = cons(vec![3, 5, gc_off, 11], __th_7);
+            xa_be_x64_tramp_marshal_args_sysv(tail(params), al_wrap((idx + 1)), ngi, nfi, nso, outer_off, __th_8)
         } else if (fty == "f64") {
             let __th_1 = a0;
             let __th_2 = cons(vec![95, 0, 10, src_off], __th_1);
@@ -30792,12 +30795,13 @@ pub fn xa_be_x64_tramp_marshal_args_win64(params: Val, idx: Val, outer_off: Val,
         } else if (fty == "bool") {
             let __th_1 = a0;
             let __th_2 = cons(vec![38, 0, 10, src_off], __th_1);
-            let __th_3 = cons(vec![10, 0, 0], __th_2);
-            let __th_4 = cons(vec![4, 11, 7], __th_3);
-            let __th_5 = cons(vec![16, 10, "rt_val_t"], __th_4);
-            let __th_6 = cons(vec![76, "ne", 11, 10], __th_5);
-            let __th_7 = cons(vec![3, 5, gc_off, 11], __th_6);
-            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_7)
+            let __th_3 = cons(vec![141, 0], __th_2);
+            let __th_4 = cons(vec![10, 0, 0], __th_3);
+            let __th_5 = cons(vec![4, 11, 7], __th_4);
+            let __th_6 = cons(vec![16, 10, "rt_val_t"], __th_5);
+            let __th_7 = cons(vec![76, "ne", 11, 10], __th_6);
+            let __th_8 = cons(vec![3, 5, gc_off, 11], __th_7);
+            xa_be_x64_tramp_marshal_args_win64(tail(params), al_wrap((idx + 1)), outer_off, __th_8)
         } else if (fty == "f64") {
             let __th_1 = a0;
             let __th_2 = cons(vec![95, 0, 10, src_off], __th_1);
@@ -31498,7 +31502,7 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
 }
 
 /// Emit x86-64 standalone C main wrapper for target descriptor td (SysV, Android-x64 tc-r15, Win64).
-pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
+pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val, nursery_bytes: Val) -> Val {
     let win64_p = (if (!td.is_none()) { xa_tgt_win64_abi_p(td) } else { None });
     let tc_r15_p = (if (!td.is_none()) { xa_tgt_tc_r15_p(td) } else { None });
     if al_truthy(win64_p) {
@@ -31530,6 +31534,7 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
                 vec![71, 504, 0],
                 vec![2, 7, 4, 192],
                 vec![2, 6, 4, 200],
+                vec![4, 2, nursery_bytes],
                 vec![9, "rt_init_main_tc"],
                 vec![70, 12, 70016],
                 vec![70, 13, 70024],
@@ -31621,6 +31626,7 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
             vec![71, 504, 0],
             vec![2, 7, 4, 0],
             vec![2, 6, 4, 8],
+            vec![4, 2, nursery_bytes],
             vec![9, "rt_init_main_tc"],
             vec![70, 12, 70016],
             vec![70, 13, 70024],
@@ -31667,7 +31673,7 @@ pub fn xa_be_x64_emit_x64_c_main_td(entry_fn_lbl: Val, td: Val) -> Val {
         ];
         xa_append_fast(a1, a2)
     } else {
-        xa_be_x64_emit_x64_c_main(entry_fn_lbl)
+        xa_be_x64_emit_x64_c_main(entry_fn_lbl, nursery_bytes)
     }
 }
 

@@ -2,17 +2,22 @@
 
 [Docs Index](README.md) · [Language Guide](language-guide.md) · [CLI & Tooling](cli-and-tooling.md) · [AIR Spec](AIR.md) · [Compiler Internals](internals.md) · [Multi-Target Design](MULTI-TARGET-DESIGN.md)
 
-Alien compiles pure S-expression modules directly to standalone static Linux ELF64 executables by default, and also emits standard relocatable object files (`.o`) for Linux (`ELF64 ET_REL`) and Apple Silicon (`Mach-O 64-bit MH_OBJECT`) with **zero external assembler**. From a `.o` file, standard host tools (`ar`, `libtool`, `cc`, `clang`, `ld64`) build static libraries (`.a`), shared libraries (`.so`/`.dylib`), and executables embedded in C, C++, Rust, Swift (`ExactKit`), or Xcode projects.
+Alien emits standalone, static Linux ELF64 executables by default. It also emits relocatable ELF64, Mach-O, and COFF objects, or final WebAssembly modules, without an external assembler. Use the target's linker or archiver to embed a native object in C, C++, Rust, or Swift. WebAssembly modules load directly in a compatible host.
 
 ## 1. Supported Targets & Default Static Invariant
 
 | Canonical `--target` | Accepted Aliases | Object Format | Symbol Prefix | Default Mode & Target Restrictions |
 |---|---|---|---|---|
-| `x86-64-linux` *(default)* | `x86_64-linux` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-linux` | `arm64-linux` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
-| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` (`--out-obj` required); rejects `--out-elf`, `--safe-jit`, `--acr` |
-| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied, `--out-obj` required); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
-| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied, `--out-obj` required); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+| `x86-64-linux` *(default)* | `x86_64-linux`, `x86-64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
+| `aarch64-linux` | `arm64-linux`, `aarch64` | `ELF64` | *(none)* | Static zero-libc ELF64 (`--out-elf`) or relocatable `.o` (`--out-obj`) |
+| `aarch64-apple-darwin` | `arm64-apple-darwin`, `arm64-macos` | `Mach-O 64` | `_` | Relocatable `.o` or host linking; rejects `--out-elf`, `--safe-jit`, `--acr` |
+| `aarch64-apple-ios` | `arm64-ios` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+| `aarch64-apple-ios-sim` | `arm64-ios-sim` | `Mach-O 64` | `_` | Library `.o` (`--lib` implied); rejects `--out-elf`, `!jit`, `!exec`, `--acr` |
+| `aarch64-linux-android` | `arm64-android`, `android-arm64` | `ELF64` | *(none)* | Object/NDK linking only; no `!exec`, `!actors`, or `!jit` |
+| `x86-64-linux-android` | `x86_64-linux-android`, `android-x64` | `ELF64` | *(none)* | Object/NDK linking only; no `!exec`, `!actors`, or `!jit` |
+| `x86-64-pc-windows-msvc` | `x86_64-pc-windows-msvc`, `x86-64-windows`, `win64` | `COFF64` | *(none)* | `.obj` for host linking with the Win64 ABI; no `--out-elf` |
+| `wasm32-unknown-unknown` | `wasm32`, `wasm32-web` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; no native link step |
+| `wasm32-wasi` | `wasm32-wasip1` | `WebAssembly` | *(none)* | Final `.wasm` via `--out-obj`; WASI Preview 1 for stdio and clocks |
 
 **What stays untouched by default:**
 - `alien --file app.aln --out-elf app` on `x86-64-linux` and `aarch64-linux` remains 100% static, zero-libc, and zero-`as`/`ld`/`cc` with unchanged runtime speed (`src/xa_air_rt_x64_tmpl.aln` serves this fast path).
@@ -23,10 +28,12 @@ Alien compiles pure S-expression modules directly to standalone static Linux ELF
 
 ### Relocatable Objects & Library Flags
 
-- `--out-obj <path>`: Emit a relocatable `.o` file (`ELF64` on Linux, `Mach-O 64` on Apple Silicon) with zero external tools.
+- `--out-obj <path>`: Emit a relocatable `.o` on Linux, Android, or Apple Silicon, a COFF `.obj` on Windows, or a final `.wasm` module on either wasm32 target.
+- `--gc-size <bytes>`: Set the initial main-thread nursery at compile time for native C-linked executables (`--out-obj` without `--lib`, or `--link-exe`). It defaults to 4 MiB. Overrides from `0` to `4294967296` are clamped to 64 KiB–1 GiB and rounded up to a 4 KiB boundary. This does not change library thread or WebAssembly heap sizing. Standalone Linux ELF executables take their heap override at runtime instead.
 - `--lib`: Library mode (valid with `--out-obj`; implied on `aarch64-apple-ios*`, `--link-shared`, and `--link-staticlib`). Omits `_start`/`_main`, keeps all internal symbols local, tree-shakes unused CLI/REPL code, forbids mutable `defvar` globals, and exports only user `(export-c ...)` symbols plus the 5 lifecycle functions.
 - `--lib-prefix <ident>`: Optional ASCII C identifier matching `^[A-Za-z_][A-Za-z0-9_]*$` (default `""`). Applies **only** to the 5 lifecycle exports (`<pfx>alien_*`), letting multiple Alien static libraries link into one host binary without symbol collisions. User `(export-c "c_name" ...)` and `(extern-c ...)` names are never prefixed.
-- `--emit-header <path>`: Emit a deterministic C99/C++-guarded header declaring the 5 prefixed lifecycle exports and every `(export-c ...)` function.
+- `--emit-header <path>`: Emit a deterministic C99/C++-guarded header with lifecycle declarations, callback typedefs, and user exports.
+- `--emit-modulemap <path>`: Emit a Clang/Swift modulemap for the generated header. Requires `--emit-header`.
 - `--minos <major.minor[.patch]>`: Override `LC_BUILD_VERSION.minos` on Apple targets (defaults: `14.0.0` macOS, `17.0.0` iOS and iOS Simulator).
 - `--sdk-version <major.minor[.patch]>`: Optional `LC_BUILD_VERSION.sdk` on Apple targets (default `0` / `n/a`, matching `clang`).
 
@@ -38,6 +45,8 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 - `--link-shared <path>`: Emit a temp `.o` in `--lib` mode and link a shared library (`.so` with `-shared -pthread` on Linux; `.dylib` with `-dynamiclib` on macOS).
 - `--link-staticlib <path>`: Emit a temp `.o` in `--lib` mode and archive a static library (`.a`) via `ar rcs`.
 - `--link-lib <name>` / `--link-dir <dir>`: Repeatable `-l<name>` and `-L<dir>` flags forwarded to `--link-exe` and `--link-shared`.
+
+For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_NDK_ROOT`) for CLI linking. `--android-api` defaults to 26. For COFF objects, use a Win64-compatible toolchain and link the required Windows import libraries. Neither WebAssembly target takes `--link-*` flags.
 
 **Linux host linking contract:** Linux `--out-obj --lib` objects and `.a` archives call standard POSIX `pthread_*` and `getauxval` symbols for thread-local GC contexts and stack-limit probing. Always link Linux host binaries with `-pthread` (and standard `libc`). On macOS and iOS, all required symbols live in `libSystem` (`-lSystem`, linked automatically by `clang`/`ld64`).
 
@@ -60,8 +69,10 @@ The `alien` CLI can emit a temporary `.o` and invoke host `cc` or `ar` directly 
 Static validation rules:
 - All C symbol names and `--lib-prefix` must match `^[A-Za-z_][A-Za-z0-9_]*$`, with zero collisions across `export-c`, `extern-c`, lifecycle exports, and `main`/`_start`.
 - Duplicate `extern-c` declarations for the same C symbol must have identical C signatures.
-- Register-only C ABI in v1: at most 6 GPR + 8 FPR parameters on x86-64, and 8 GPR + 8 FPR parameters on AArch64.
+- FFI v2 signatures accept **0 to 16 parameters total**. Native arguments that exceed the ABI's register budget are passed on the stack. SysV x86-64 uses 6 GPR and 8 FP registers, AArch64 uses 8 of each, and Win64 uses four positional register slots plus shadow space. Fixed stack arguments on Apple arm64 are packed at natural alignment.
 - `export-c` targets must be monomorphic, non-variadic, single-return top-level `def`/`def-` functions with no affine `!T` parameters.
+
+A native `extern-c` parameter can declare a callback pointer with `(c-fn ((arg i32)) -> i64)`. Pass it `(ffi-callback handler ((arg i32)) -> i64)`, where `handler` is a top-level Alien function of matching signature. This is a C-callable trampoline, not a capturing closure. `ffi-callback` is not supported on wasm32; the Wasm backend does not emit native callback trampolines.
 
 ### `!ffi` Capability & Security Boundaries
 
@@ -72,9 +83,9 @@ Static validation rules:
 - `--caps none` rejects `!ffi`. Sandboxes (`xa-jit-sandbox*`) unconditionally reject `"ffi"` (sandbox `"all"` stays `191`, never including `!ffi`).
 - Pure `def` functions targeted by `export-c` keep full Lean 4 (`--verify`) and native (`--verify-native`) proof extraction because `export-c` wraps them separately without tainting the pure target. Functions calling `extern-c` or `ffi-*` are treated as opaque `!ffi` effects.
 
-### Closed v1 FFI Type Subset
+### FFI Scalar Types
 
-Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), while `int` represents arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). The v1 FFI table maps them without silent truncation:
+Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), while `int` represents arbitrary-precision integers (61-bit fixnum fast path plus BigInt promotion). The scalar FFI types map them without silent truncation:
 
 | FFI Type | C99 Type (`--emit-header`) | Permitted Alien Type(s) | Positions | Marshaling Contract |
 |---|---|---|---|---|
@@ -84,9 +95,9 @@ Alien's source `i64` type is a **61-bit signed fixnum** (`[-2^60, 2^60 - 1]`), w
 | `u32` | `uint32_t` | `i64` or `int` | param, return | Inbound zero-extended; outbound checked in `[0, 2^32-1]`. |
 | `f64` | `double` | `f64` | param, return | Direct IEEE-754 double (`xmm0..7` / `d0..7`). |
 | `f32` | `float` | `f64` | param, return | Widened `f32 -> f64` on entry; narrowed `f64 -> f32` on exit. |
-| `bool` | `bool` | `bool` | param, return | `0` <-> `nil`, non-zero <-> `t` (returns `0`/`1`). |
+| `bool` | `bool` | `bool` | param, return | On ingress, only the low byte is defined: `0` maps to `nil`, nonzero maps to `t`. Alien returns canonical `0` or `1`. |
 | `c-ptr` | `void *` | `int` *(opaque 64-bit address)* | param, return | Bit-preserving unsigned 64-bit address (preserves ARM64 TBI/PAC top bits; never traced by GC). |
-| `c-str` | `const char *` | `str` | **param only** | `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Disallowed as return type in v1. |
+| `c-str` | `const char *` | `str` | **param only** | `export-c`: rejects `NULL`, bounded `strnlen` up to 16 MiB, copies into immutable Alien `str`. `extern-c`: rejects interior NUL bytes, copies to NUL-terminated temp buffer freed on return or unwind. Not supported as a return type. |
 | `void` | `void` | any | **return only** | Discards Alien return value. |
 
 ### Foreign Memory Builtins (`ffi-*`)
@@ -128,6 +139,8 @@ int32_t     <pfx>alien_lib_shutdown(void);      /* 0 = ok, -1 = active attached 
 const char *<pfx>alien_last_error(void);        /* Thread-local UTF-8 message or NULL */
 ```
 
+The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows TLS rather than `pthread_key_t`; explicitly detach calling threads before shutdown. WebAssembly uses per-instance state; its thread detach and shutdown exports do not perform native thread cleanup.
+
 - **Thread safety & reentrancy**: Calling `<pfx>alien_lib_init()` explicitly is recommended, though the first `export-c` call also initializes lazily. Each calling OS thread lazily attaches a private Alien Thread Context (TC) stored in a `pthread_key_t` (zero locks on hot-path calls) and automatically cleans it up on thread exit. Reentrant `C -> Alien -> C -> Alien` call chains and GC across arbitrary C frames are fully supported.
 - **Fault containment**: Alien runtime traps never unwind through foreign C/C++/Swift frames and never call `exit_group`/`_exit`. On trap, the trampoline cleans up arenas and temporary FFI buffers, records the UTF-8 message for `<pfx>alien_last_error()` (valid until the next Alien call or thread detach on that thread), and returns a zero sentinel (`0`, `0.0`, or `NULL`). Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
 - **Host quiescence & `dlclose` contract**: Before calling `<pfx>alien_lib_shutdown()` or `dlclose()`, the host **must quiesce** all concurrent calls into the library (including unattached callers, `alien_lib_init()`, `alien_last_error()`, and `export-c` functions) and either join all worker threads or call `<pfx>alien_lib_thread_detach()` on every thread that invoked the library. `<pfx>alien_lib_shutdown()` fails closed with `-1` (`EBUSY`) if any attached thread remains, and otherwise deletes the `pthread_key_t`, unmaps all permanent allocator slabs, and destroys Darwin futex table mutexes/condvars with zero leaks across `dlopen`/`dlclose` cycles.
@@ -166,6 +179,15 @@ xcodebuild -create-xcframework \
   -library build/libexact_macos.a -headers build/ \
   -output build/ExactCore.xcframework
 ```
+
+To automate the three slices, use [`tools/scripts/build-xcframework.aln`](../tools/scripts/build-xcframework.aln):
+
+```bash
+build/alien-run --lib-dir lib tools/scripts/build-xcframework.aln \
+  --file exact_core.aln --name ExactCore --lib-prefix exact_ --out build/exact-kit
+```
+
+The script archives each slice and emits its header, modulemap, and a deterministic `xcframework-plan.json`. It runs `xcodebuild` when available. Use `--plan-only` to build artifacts without requiring Xcode.
 
 **Apple platform invariants:**
 - **100% public `libSystem` ABI**: Every OS operation lowers through `src/xa_air_rt_pal.aln` to public `libSystem` C symbols (`_mmap`, `_pthread_*`, `_clock_gettime`, `_arc4random_buf`, `___error`, etc.). Zero raw `svc #0x80` syscalls and zero private SPIs (futex parking uses a 64-bucket `pthread_mutex_t`/`pthread_cond_t` table).
@@ -246,3 +268,11 @@ build/alien --file calc.aln --lib-prefix calc_ \
 cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 ./host_shared
 ```
+
+## 6. Exact Markdown and Multi-Target Checks
+
+The [Exact Markdown PoC](../tests/multi_target/exact_markdown_poc/exact_md.aln) builds the same Alien module as a native static library and a WebAssembly module. Its [PoC runner](../tests/multi_target/exact_markdown_poc/run_poc.aln) and [WebAssembly parity harness](../tests/multi_target/exact_markdown_poc/wasm_parity.mjs) compare style JSON against the Rust Exact Markdown reference, including UTF-16 selection offsets and malformed input.
+
+Run `make test-mt` for the opt-in smoke checks: the swarm selftest, the seeded multi-target differential oracle, and the C-linked nursery and inbound `bool` regressions. Optional host tools are reported as `[SKIP]` when absent. Set `AARCH64_CC` to a static AArch64 cross-C driver to run the live AArch64 regression under QEMU if `aarch64-linux-gnu-gcc` is not installed.
+
+[`mt-swarm.aln`](../tools/scripts/mt-swarm.aln) orchestrates repeatable fuzz and performance runs. Use `selftest` to check its own lifecycle and isolation, `run-once` for a single cycle, or `start`, `status`, `report`, and `stop` to manage recurring runs.
