@@ -1602,6 +1602,12 @@ xrt_compiler_modules() ->
         "src/xa_air_rt_w1_num.aln",
         "src/xa_air_rt_w1_num_big.aln",
         "src/xa_air_rt_w1_data.aln",
+        "src/xa_air_rt_w1_data_hamt_a.aln",
+        "src/xa_air_rt_w1_data_hamt_b.aln",
+        "src/xa_air_rt_w1_data_str.aln",
+        "src/xa_air_rt_w1_data_pvec.aln",
+        "src/xa_air_rt_w1_data_bytes.aln",
+        "src/xa_air_rt_w1_data_poly.aln",
         "src/xa_air_rt_w1_sys.aln",
         "src/xa_air_rt_w2_sb.aln",
         "src/xa_air_rt_w2_par.aln",
@@ -2722,9 +2728,7 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_asn1_test.aln",
         "tests/exp_asn1_scale_test.aln",
         "tests/exp_sketch_test.aln",
-        "tests/exp_sketch_scale_test.aln",
-        "tests/exp_mime_test.aln",
-        "tests/exp_mime_scale_test.aln"
+        "tests/exp_sketch_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (ToolShardFs ++ (LibFs ++ (ExpFs ++ (MlFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))))).
 
@@ -3203,14 +3207,6 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-sketch-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sketch"]),
-            EnvS,
-            Wd,
-            nil
-        ),
-        xrt_cmd_job(
-            "exp-mime-test",
-            "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["mime"]),
             EnvS,
             Wd,
             nil
