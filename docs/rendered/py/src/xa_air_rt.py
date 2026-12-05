@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 323 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 325 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3629,6 +3629,7 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_type_map", "string", "map"],
         [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
         [sym("data"), "rt_d_type_slice", "string", "slice"],
+        [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
         [sym("data"), "rt_d_type_f64", "string", "f64"],
         [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
         [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4100,6 +4101,7 @@ def xa_air_rt_core_io_err_routines():
                         [sym("if"), [sym("=="), sym("kind"), 168], [sym("ret"), [sym("data"), "rt_d_type_map"]]],
                         [sym("if"), [sym("=="), sym("kind"), 184], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 200], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
+                        [sym("if"), [sym("=="), sym("kind"), 208], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
                         [sym("if"), [sym("=="), sym("kind"), 216], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
                         [sym("if"), [sym("=="), sym("kind"), 248], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
                         [sym("if"), [sym("=="), sym("kind"), 56], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -13255,6 +13257,18 @@ def xa_air_rt_bclo_table():
         ["bytes_skip_ws", 2],
         ["bytes_scan_atom", 2],
         ["bytes_find_byte", 3],
+        ["bytes_find_byte_in", 4],
+        ["bytes_find_json_special", 3],
+        ["bytes_skip_json_ws", 3],
+        ["strbuf_new", 1],
+        ["strbufp", 1],
+        ["strbuf_len", 1],
+        ["strbuf_to_str", 1],
+        ["strbuf_clear", 1],
+        ["strbuf_push_byte", 2],
+        ["strbuf_push_str", 2],
+        ["strbuf_push_i64", 2],
+        ["strbuf_push_slice", 4],
         ["bytes_i64_at", 2],
         ["slice", 3],
         ["slicep", 1],
@@ -13338,7 +13352,34 @@ def xa_air_rt_bclo_table():
         ["hmac_sha256", 2],
         ["xa_jit_sandbox_isolated", -1]
     ], m0)
-    return m1
+    m2 = xa_air_rt_bclo_add_specs([
+        ["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+        ["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+        ["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+        ["ffi_read_str", 2, "rt_ffi_read_str"],
+        ["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+        ["ffi_read_i64", 2, "rt_ffi_read_i64"],
+        ["ffi_write_i64", 3, "rt_ffi_write_i64"],
+        ["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        ["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        ["ffi_read_u8", 2, "rt_ffi_read_u8"],
+        ["ffi_write_u8", 3, "rt_ffi_write_u8"],
+        ["ffi_memcpy", 3, "rt_ffi_memcpy"],
+        ["ffi_memset", 3, "rt_ffi_memset"],
+        ["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+        ["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+        ["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+        ["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+        ["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"],
+        ["ffi_alloc_buf", 1, "rt_ffi_alloc_buf"],
+        ["ffi_free_buf", 2, "rt_ffi_free_buf"],
+        ["sys_fd_read_ptr", 3],
+        ["sys_fd_read_exact_ptr", 3],
+        ["sys_fd_write_ptr", 3],
+        ["sys_fd_read_bytes", 2],
+        ["sys_fd_write_bytes", 4]
+    ], m1)
+    return m2
 
 # Records a referenced builtin closure label once if present in the builtin-closure table. Every table key
 # starts with "rt_clo_", so a non-allocating prefix test rejects all other strings before any hashing.
@@ -13850,21 +13891,33 @@ def xa_air_rt_pal_data_label_set(ds, m):
     else:
         return xa_air_rt_pal_data_label_set(tail(ds), xa_sb_put(nth(1, head(ds)), True, m))
 
-# Drops the PAL-only data forms (labels in pal-m: --lib lifecycle and library-thread state, FFI and library error
-# strings, the Darwin futex table) from a raw runtime form list. Static zero-libc builds reach no routine that
-# references them, so they never enter a static binary.
-def xa_air_rt_drop_pal_data(forms, pal_m, acc):
+# Returns true when a PAL data label is an FFI diagnostic string (`rt_d_ffi_*`) needed by zero-libc raw-buffer builtins.
+def xa_air_rt_pal_ffi_str_p(nm):
+    return (al_bool((al_len(nm) >= 9)) and al_equal(al_sub(nm, 0, 9), "rt_d_ffi_"))
+
+# Maps PAL data labels that static x86-64 ELFs drop unconditionally (excluding `rt_d_ffi_*`, gated by `rt_ffi_trap_msg`).
+def xa_air_rt_pal_nonffi_label_set(ds, m):
+    if (ds is None):
+        return m
+    else:
+        nm = nth(1, head(ds))
+        return xa_air_rt_pal_nonffi_label_set(tail(ds), (m if al_truthy(xa_air_rt_pal_ffi_str_p(nm)) else xa_sb_put(nm, True, m)))
+
+# Drops PAL-only data forms (--lib lifecycle, thread state, Darwin futex table, and unused FFI strings) on static
+# targets; retains `rt_d_ffi_*` error strings when `keep-ffi` is non-nil (static binary uses `ffi-*`/`sys-fd-*-ptr`).
+def xa_air_rt_drop_pal_data(forms, pal_m, keep_ffi, acc):
     if (forms is None):
         return reverse(acc)
     else:
         f = head(forms)
-        return xa_air_rt_drop_pal_data(tail(forms), pal_m, (
+        return xa_air_rt_drop_pal_data(tail(forms), pal_m, keep_ffi, (
             acc
             if (pairp(f) and
                 al_equal(xa_air_rt_kw_str(head(f)), "data") and
                 pairp(tail(f)) and
                 stringp(nth(1, f)) and
-                al_truthy(xa_sb_has_p(nth(1, f), pal_m)))
+                al_truthy(xa_sb_has_p(nth(1, f), pal_m)) and
+                (not (al_truthy(keep_ffi) and al_truthy(xa_air_rt_pal_ffi_str_p(nth(1, f))))))
             else cons(f, acc)
         ))
 
@@ -13923,7 +13976,7 @@ def xa_air_rt_shaken_raw_from_refs_opts(target, u_refs, extra_roots, trim_data, 
     )
     kept_forms0 = xa_air_rt_raw_filter_forms(forms, visited, None)
     kept_forms = (
-        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), None)
+        xa_air_rt_drop_pal_data(kept_forms0, xa_air_rt_pal_data_label_set(xa_air_rt_pal_data(), {}), al_bool((not (xa_sb_get("rt_ffi_trap_msg", visited) is None))), None)
         if al_truthy(xa_air_rt_static_target_p(target))
         else kept_forms0
     )
@@ -15244,6 +15297,8 @@ def xa_air_rt_raw_live_data(data, visited, acc):
 
 # Parse only the portable data a static ELF interns eagerly, straight from the flattened data forms: PAL-only labels
 # (pal-m) and labels the reachability walk never recorded are dropped before parsing, keeping the merged order.
+# Keep live data forms in `visited` while skipping unconditionally dropped PAL labels (`pal-m`) and
+# gating `rt_d_ffi_*` diagnostic strings on `rt_ffi_trap_msg` reachability (matching `xa-air-rt-drop-pal-data`).
 def xa_air_rt_live_data_forms(forms, pal_m, visited, acc):
     if (forms is None):
         return reverse(acc)
@@ -15251,13 +15306,18 @@ def xa_air_rt_live_data_forms(forms, pal_m, visited, acc):
         f = head(forms)
         lbl = (head(tail(f)) if (pairp(f) and pairp(tail(f))) else None)
         if (stringp(lbl) and
-            (al_truthy(xa_sb_has_p(lbl, pal_m)) or (not al_truthy(xa_sb_has_p(lbl, visited))))):
+            (al_truthy(xa_sb_has_p(lbl, pal_m)) or
+                (not al_truthy(xa_sb_has_p(lbl, visited))) or
+                (al_truthy(xa_air_rt_pal_ffi_str_p(lbl)) and
+                    (not al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))))):
             return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
         else:
             dr = xa_air_parse_data(f)
             if al_truthy(xa_air_err_p(dr)):
                 raise RuntimeError(tail(dr))
-            elif al_truthy(xa_sb_has_p(head(tail(dr)), visited)):
+            elif (al_truthy(xa_sb_has_p(head(tail(dr)), visited)) and
+                ((not al_truthy(xa_air_rt_pal_ffi_str_p(head(tail(dr))))) or
+                    al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))):
                 return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, cons(tail(dr), acc))
             else:
                 return xa_air_rt_live_data_forms(tail(forms), pal_m, visited, acc)
@@ -15280,14 +15340,17 @@ def xa_air_rt_static_data_items(forms, pal_m, tbl, acc):
             else:
                 return xa_air_rt_static_data_items(tail(forms), pal_m, tbl, cons(cons(tail(dr), reverse(tail(xa_air_rt_scan_sexp_bclos([tail(dr)], tbl, {}, None)))), acc))
 
-# Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded, in order. Returns
-# (records . per-record-closure-lists).
+# Keep the `xa-air-rt-static-data-items` records whose label the reachability walk recorded (gating `rt_d_ffi_*`
+# strings on `rt_ffi_trap_msg` reachability), in order. Returns (records . per-record-closure-lists).
 def xa_air_rt_live_data_items(items, visited, acc, bacc):
     if (items is None):
         return cons(reverse(acc), reverse(bacc))
     else:
         it = head(items)
-        if al_truthy(xa_sb_has_p(head(head(it)), visited)):
+        lbl = head(head(it))
+        if (al_truthy(xa_sb_has_p(lbl, visited)) and
+            ((not al_truthy(xa_air_rt_pal_ffi_str_p(lbl))) or
+                al_truthy(xa_sb_has_p("rt_ffi_trap_msg", visited)))):
             return xa_air_rt_live_data_items(tail(items), visited, cons(head(it), acc), cons(tail(it), bacc))
         else:
             return xa_air_rt_live_data_items(tail(items), visited, acc, bacc)
