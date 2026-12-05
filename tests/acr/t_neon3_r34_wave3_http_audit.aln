@@ -1,0 +1,137 @@
+;;; tests/acr/t_neon3_r34_wave3_http_audit.aln -- Adversarial audit regressions for Wave-T9B
+;;; acr_http routes (c74c9ec) and ACR Wave 3A+3B hot reload + QoS (3fb7c74):
+;;;   1. Pure acr-http-router-typed instantiation (no !io/!actors required) + missing-field 404.
+;;;   2. Legacy acr-http-router skips malformed entries (non-string prefix path never becomes
+;;;      a wildcard "" prefix; short entries and non-fn handlers never crash make-Route).
+;;;   3. acr_reload + acr_http composition in the same --strict-types binary (loopback HTTP
+;;;      server backed by a hot-reloading v1 -> v2 actor, via Wave-T9B VersionSpecEff).
+;;;   4. acr_qos dead/closed broker returns QosClosed / QosRecvClosed even on 0/1 ms timeouts,
+;;;      and huge timeout values clamp without wraparound.
+
+(import result :as res)
+(import acr_http :as http)
+(import acr_reload :as reload)
+(import acr_qos :as qos)
+
+;; Abort with label unless cond-ok is true.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok t (error (cat "t_neon3_r34_wave3_http_audit FAIL: " label))))
+
+;; Pure HTTP route handler returning the matched path.
+(def- (pure-echo w) ((req (map sym str))) -> (map sym w)
+  (http/acr-http-text 200 (cat "pure:" (get-or req ':path ""))))
+
+;; Pure HTTP route handler representing a protected endpoint that malformed routes must not trigger.
+(def- (secret-handler w) ((_req (map sym str))) -> (map sym w)
+  (http/acr-http-text 200 "LEAKED"))
+
+;; Exercise pure acr-http-router-typed dispatch without any !io or !actors capability.
+(def- test-pure-typed-router () -> bool
+  (let* ((routes (list (http/acr-http-route "GET" "/exact" pure-echo)
+                       (http/acr-http-route-prefix "*" "/pfx/" pure-echo)))
+         (router (http/acr-http-router-typed routes))
+         (r-ex (funcall router (put (put (map) ':method "GET") ':path "/exact")))
+         (r-pf (funcall router (put (put (map) ':method "POST") ':path "/pfx/item")))
+         (r-miss (funcall router (put (put (map) ':method "GET") ':path "/other")))
+         (r-bad (funcall router (map))))
+    (assert-ok "pure exact 200" (and (equal (get r-ex ':status) 200)
+                                     (equal (get r-ex ':body) "pure:/exact")))
+    (assert-ok "pure prefix 200" (and (equal (get r-pf ':status) 200)
+                                      (equal (get r-pf ':body) "pure:/pfx/item")))
+    (assert-ok "pure miss 404" (equal (get r-miss ':status) 404))
+    (assert-ok "missing method/path 404" (equal (get r-bad ':status) 404))
+    t))
+
+;; Verify legacy acr-http-router skips malformed entries without crashing or creating wildcard prefixes.
+(def- test-legacy-router-malformed () -> bool (!dyn !try)
+  (let* ((bad-pfx-num (list 'prefix "GET" 123 secret-handler))
+         (bad-pfx-nil (list 'prefix "GET" nil secret-handler))
+         (bad-short1 (list "GET"))
+         (bad-short2 (list 'prefix "GET"))
+         (bad-nonfn (list "GET" "/bad" 999))
+         (good-ok (list "GET" "/ok" pure-echo))
+         (good-star (list "GET" "/star/*" pure-echo))
+         (router (http/acr-http-router
+                   (list bad-pfx-num bad-pfx-nil bad-short1 bad-short2 bad-nonfn good-ok good-star)))
+         (r-sec (funcall router (put (put (map) ':method "GET") ':path "/secret/admin")))
+         (r-ok (funcall router (put (put (map) ':method "GET") ':path "/ok")))
+         (r-star (funcall router (put (put (map) ':method "GET") ':path "/star/42"))))
+    (assert-ok "malformed prefix must not wildcard-match" (equal (get r-sec ':status) 404))
+    (assert-ok "valid exact after malformed entries" (and (equal (get r-ok ':status) 200)
+                                                          (equal (get r-ok ':body) "pure:/ok")))
+    (assert-ok "valid trailing-star after malformed entries" (and (equal (get r-star ':status) 200)
+                                                                  (equal (get r-star ':body) "pure:/star/42")))
+    t))
+
+;; V1 hot-reloadable business handler for loopback HTTP integration.
+(def- reload-v1-call ((st i64) (req str)) -> (pair i64 str)
+  (cons (fx+ st 1) (cat "v1:" req ":" (str (fx+ st 1)))))
+
+;; V2 hot-reloadable business handler for loopback HTTP integration.
+(def- reload-v2-call ((st i64) (req str)) -> (pair i64 str)
+  (cons (fx+ st 10) (cat "v2:" req ":" (str (fx+ st 10)))))
+
+;; Pure cast handler shared across v1 and v2.
+(def- reload-cast-fn ((st i64) (_msg str)) -> i64
+  st)
+
+;; Pure state migration preserving integer state across v1 -> v2.
+(def- reload-cc-fn ((_old sym) (st i64) (_extra str)) -> (res/Result i64 str)
+  (res/Ok st))
+
+;; Verify acr_reload composes with acr_http in the same --strict-types binary over live loopback HTTP.
+(def- test-reload-plus-http () -> bool (!io !actors !dyn !try)
+  (let* (((reg (reload/ReloadRegPid i64 str str str str)) (reload/reload-registry-start))
+         ((meta (map sym str)) (map))
+         (s1 (reload/make-version-spec 'v1 reload-v1-call reload-cast-fn reload-cc-fn nil nil meta))
+         (s2 (reload/make-version-spec 'v2 reload-v2-call reload-cast-fn reload-cc-fn nil nil meta)))
+    (assert-ok "reg v1" (res/ok-p (reload/reload-register-version reg s1)))
+    (assert-ok "reg v2" (res/ok-p (reload/reload-register-version reg s2)))
+    (match (reload/reload-server-start reg 'v1 0)
+      ((res/Err e) (error (cat "reload-server-start failed: " e)))
+      ((res/Ok srv)
+       (let* ((handler (lambda ((req (map sym str))) -> (map sym str)
+                         (let ((ans (reload/reload-call srv (get-or req ':path "/") 2000)))
+                           (http/acr-http-text 200 (if (null ans) "err" ans)))))
+              (hsrv (http/acr-http-serve 0 handler))
+              (port (http/acr-http-port hsrv))
+              (resp1 (http/acr-http-get "127.0.0.1" port "/a"))
+              (up (reload/reload-upgrade srv 'v2 "" 3000 0))
+              (resp2 (http/acr-http-get "127.0.0.1" port "/b")))
+         (assert-ok "http before upgrade sees v1" (equal (get resp1 ':body) "v1:/a:1"))
+         (assert-ok "live upgrade under http server" (res/ok-p up))
+         (assert-ok "http after upgrade sees v2" (equal (get resp2 ':body) "v2:/b:11"))
+         (http/acr-http-stop hsrv))
+       (assert-ok "stop reload server" (reload/reload-server-stop srv 2000))))
+    (assert-ok "stop registry" (reload/reload-registry-stop reg))
+    t))
+
+;; Pure identity worker for QoS scheduler checks.
+(def- qos-id-work ((n i64)) -> i64
+  n)
+
+;; Verify QoS dead-broker settlement and extreme timeout clamping.
+(def- test-qos-dead-and-clamps () -> bool (!io !fs-ro !exec !actors !try)
+  (let* (((ch (pid (qos/QosChanCmd i64))) (qos/qos-chan-new 2 1)))
+    (qos/qos-try-send ch 1)
+    (qos/qos-chan-close ch)
+    (assert-ok "drain closed item" (equal (qos/qos-recv ch 0) (qos/QosGot 1)))
+    (recv-match ((:after 50) t))
+    (assert-ok "send-bp(0) on dead broker is QosClosed" (equal (qos/qos-send-backpressure ch 9 0) (qos/QosClosed)))
+    (assert-ok "send-bp(1) on dead broker is QosClosed" (equal (qos/qos-send-backpressure ch 9 1) (qos/QosClosed)))
+    (assert-ok "recv(1) on dead broker is QosRecvClosed" (equal (qos/qos-recv ch 1) (qos/QosRecvClosed))))
+  (let* (((s (pid (qos/QosCmd i64 i64)))
+          (qos/qos-sched-start-capped 1 0 1152921504606846975 1152921504606846975 1152921504606846975 qos-id-work))
+         (v (qos/qos-call s ':high 77 1152921504606846975)))
+    (assert-ok "huge timeout clamps cleanly" (equal v 77))
+    (assert-ok "stop qos sched" (qos/qos-sched-stop s)))
+  t)
+
+;; Run all Wave-T9B + Wave 3A/3B audit regression checks.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !dyn !try)
+  (assert-ok "pure typed router" (test-pure-typed-router))
+  (assert-ok "legacy router malformed" (test-legacy-router-malformed))
+  (assert-ok "reload + http composition" (test-reload-plus-http))
+  (assert-ok "qos dead broker + clamps" (test-qos-dead-and-clamps))
+  (print "PASS t_neon3_r34_wave3_http_audit")
+  0)

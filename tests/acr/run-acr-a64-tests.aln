@@ -466,10 +466,14 @@
                        (list "--strict-types")
                        (list (cons "T46_EXPECT" "env") (cons "ALIEN_ACR_RT_QOS" "1"))
                        " env")
-                     t74)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t75 0))
-                     " FAIL=" (str (at t75 1)) " SKIP=" (str (at t75 2)) " ==="))
-         (if (fx= (at t75 1) 0) 0 1))))))
+                     t74))
+              (t76 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t75 acr-comp alien-cli "t_neon3_r34_wave3_http_audit" "4" 180 verbose
+                       (list "--strict-types"))
+                     t75)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t76 0))
+                     " FAIL=" (str (at t76 1)) " SKIP=" (str (at t76 2)) " ==="))
+         (if (fx= (at t76 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)

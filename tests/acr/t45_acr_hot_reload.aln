@@ -595,6 +595,8 @@
           (assert-ok "missing status aborts" (not (reload/fleetupgradereport-committed report)))
           (assert-ok "missing status visible" (null (reload/fleetworkeroutcome-version (nth 1 rows))))
           (assert-ok "previous reservation released" (eq (reload/fleetworkeroutcome-resume (car rows)) 'resumed)))
+        (require-err "duplicate worker pid rejected"
+          (reload/reload-fleet-upgrade reg (list live live) 'v2 "" strategy 100 0 nil))
         (reload/reload-server-stop live 2000)))
     (reload/reload-registry-stop reg)))
 
@@ -610,10 +612,10 @@
          (elapsed (- (sys-time-ns) start))
          (ns (if (fx> elapsed 0) elapsed 1))
          (cycles (/ (* 50000000 450000000) ns))
-         ((change (fn (sym AppState str) (res/Result AppState str)))
+         ((change (fn (sym AppState str) (res/Result AppState str) !pure))
           (lambda ((v sym) (st AppState) (x str)) -> (res/Result AppState str)
             (if (fx> (calibrated-spin cycles) 1) (v2-code-change v st x) (res/Err "missing migration work"))))
-         ((health (fn (AppState) (res/Result bool str)))
+         ((health (fn (AppState) (res/Result bool str) !pure))
           (lambda ((st AppState)) -> (res/Result bool str)
             (if (fx> (calibrated-spin cycles) 1) (v2-health st) (res/Err "missing health work")))))
     (assert-ok "timing calibration" (fx> sample 1))
@@ -771,6 +773,9 @@
     (reject-xao1 "ARCH aarch64\nTEXT_LEN 8\nTEXT_HEX 1f2003d51f2003d5\nTEXT_REL_A64_CALL26 1 code\nEND\n")
     (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nBTBL @cdata+0 name\nEND\n")
     (reject-xao1 "TEXT_LEN 1\nTEXT_HEX c3\nCDATA_LEN 1\nCDATA_HEX ff\nCDATA_DEF clo 0\nEXPORT fn clo name 0\nEND\n")
+    (let ((bad-id "XAO1 bad\\q\nTEXT_LEN 1\nTEXT_HEX c3\nEND\n"))
+      (require-err "malformed XAO1 obj_id escape"
+        (reload/reload-validate-xao-bytes bad-id (reload/reload-sha256-hex bad-id) nil)))
     (require-err "reject unbounded device" (reload/reload-validate-xao-file "/dev/zero" sha nil))
     (let ((chunk (double-bytes "aa" 24)))
       (write-file path chunk)
@@ -830,17 +835,20 @@
                    (if (or (fx< (car r-ut) 0) (fx< (car r-st) 0))
                      -1
                      (fx+ (car r-ut) (car r-st))))))))))
-    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) -1)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) -1)))
 
 ;; Verify an idle reload server blocks at ~0% CPU instead of spinning on a negative timeout.
 (def- regression-idle-cpu ((reg AppReg)) -> bool (!io !fs-ro !actors !try)
   (let* ((srv (require-ok "idle-srv-start" (reload/reload-server-start reg 'v1 (StateV1 7 0))))
+         (has-proc (not (null (sys-stat "/proc/self/stat"))))
          (t0 (read-proc-cpu-ticks))
          (_ (recv-match ((:after 250) t)))
          (t1 (read-proc-cpu-ticks)))
     (assert-ok "idle-srv-stop" (reload/reload-server-stop srv 2000))
-    (if (and (fx>= t0 0) (fx>= t1 t0))
-      (assert-ok "idle server must not spin CPU" (fx< (fx- t1 t0) 15))
+    (if has-proc
+      (progn
+        (assert-ok "proc stat ticks parsed" (and (fx>= t0 0) (fx>= t1 t0)))
+        (assert-ok "idle server must not spin CPU" (fx< (fx- t1 t0) 15)))
       t)))
 
 ;; Run live reloading, regression probes, and artifact integrity checks.

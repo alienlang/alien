@@ -1269,7 +1269,7 @@
   ;; Dispatches exact and prefix routes in original declaration order, 404 when none matches.
   ;; Each handler call is statically effect-checked through the route table's !e parameter.
   (def- (route-dispatch-loop v w !e) ((routes (list (Route v w !e))) (req (map sym v))
-                                      (method str) (path str)) -> (map sym w) (!io !actors !e)
+                                      (method str) (path str)) -> (map sym w) !e
     (if (null routes)
       (acr-http-text 404 "Not Found")
       (let ((r0 (car routes)))
@@ -1282,34 +1282,45 @@
 
   ;; Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
   (def (acr-http-router-typed v w !e) ((routes (list (Route v w !e))))
-                                      -> (fn ((map sym v)) (map sym w) !e) (!io !actors !e)
+                                      -> (fn ((map sym v)) (map sym w) !e) !e
     (lambda ((req (map sym v))) -> (map sym w)
-      (let ((rq (if (fx= 0 1) 'req req)))
-        (route-dispatch-loop routes req (get rq ':method) (get rq ':path)))))
+      (let* ((rq (if (fx= 0 1) 'req req))
+             (method (get rq ':method))
+             (path (get rq ':path)))
+        (if (and (stringp method) (stringp path))
+          (route-dispatch-loop routes req method path)
+          (acr-http-text 404 "Not Found")))))
 
   ;; Route table built from a legacy untyped route list: its handlers publish no effects, so the
   ;; table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
   (type (LegacyRoute v w) (Route v w !dyn))
 
-  ;; Keeps a legacy route's method/path typed: a non-string field can never match a request.
-  (def- (route-field-str a) ((field0 a)) -> str
-    (let ((field (if (fx= 0 1) 'field field0)))
-      (if (stringp field) field "")))
-
   ;; Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
-  ;; normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+  ;; normalizing a trailing-star pattern to a prefix match; nil for any malformed entry.
   (def- (legacy-route r v w) ((route0 r)) -> (? (LegacyRoute v w)) !dyn
     (let ((route (if (fx= 0 1) 'route route0)))
       (cond
         ((not (pairp route)) nil)
         ((eq (car route) 'prefix)
-         (make-Route (route-field-str (nth 1 route)) (route-field-str (nth 2 route)) t (nth 3 route)))
-        (t
-         (let* ((pattern (route-field-str (nth 1 route)))
-                (n (len pattern)))
-           (if (and (fx> n 0) (fx= (char-code-at pattern (fx- n 1)) 42))
-             (make-Route (route-field-str (nth 0 route)) (sub pattern 0 (fx- n 1)) t (nth 2 route))
-             (make-Route (route-field-str (nth 0 route)) pattern nil (nth 2 route))))))))
+         (if (and (pairp (cdr route)) (pairp (cdr (cdr route))) (pairp (cdr (cdr (cdr route)))))
+           (let ((rm (nth 1 route))
+                 (rp (nth 2 route))
+                 (rh (nth 3 route)))
+             (if (and (stringp rm) (stringp rp) (functionp rh))
+               (make-Route rm rp t rh)
+               nil))
+           nil))
+        ((and (pairp (cdr route)) (pairp (cdr (cdr route))))
+         (let ((rm (nth 0 route))
+               (rp (nth 1 route))
+               (rh (nth 2 route)))
+           (if (and (stringp rm) (stringp rp) (functionp rh))
+             (let ((n (len rp)))
+               (if (and (fx> n 0) (fx= (char-code-at rp (fx- n 1)) 42))
+                 (make-Route rm (sub rp 0 (fx- n 1)) t rh)
+                 (make-Route rm rp nil rh)))
+             nil)))
+        (t nil))))
 
   ;; Builds the typed route table of a legacy route list, preserving declaration order and
   ;; skipping malformed entries exactly as the untyped dispatcher used to skip them.
@@ -1323,7 +1334,7 @@
   ;; Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
   ;; Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
   ;; takes the same tables statically.
-  (def (acr-http-router r v w) ((routes (list r))) -> (fn ((map sym v)) (map sym w)) (!io !actors !dyn)
+  (def (acr-http-router r v w) ((routes (list r))) -> (fn ((map sym v)) (map sym w)) !dyn
     (acr-http-router-typed (legacy-routes routes nil)))
 
   ;; ---------------------------------------------------------------------------

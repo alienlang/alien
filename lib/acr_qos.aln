@@ -397,8 +397,8 @@
               (let ((tool (qos-pin-tool)))
                 (if (null tool)
                   (res/Err ':pin_tool_missing)
-                  (let ((ex (sys-exec (list tool "-p" "-c" (qos-format-cpu-list cpus) (str tid)) "")))
-                    (if (not (fx= (nth 0 ex) 0))
+                  (let ((tr (xa-try (lambda () (sys-exec (list tool "-p" "-c" (qos-format-cpu-list cpus) (str tid)) "")))))
+                    (if (not (and (vecp tr) (eq (at tr 0) 'ok) (pairp (at tr 1)) (fx= (nth 0 (at tr 1)) 0)))
                       (if (res/err-p (qos-thread-affinity tid)) (res/Err ':no_such_thread) (res/Err ':pin_denied))
                       (match (qos-thread-affinity tid)
                         ((res/Ok now) (if (equal now cpus) (res/Ok now) (res/Err ':pin_unverified)))
@@ -659,10 +659,13 @@
   (def- (qos-idle-of a r) ((st (QosSt a r)) (cls sym)) -> (list (pid (QosWorkerCmd a r)))
     (get-or (qosst-idle st) cls nil))
 
-  ;; Wait of a normalized queue head at now, or -1 when the queue is empty.
+  ;; Wait of a normalized queue head at now (clamped >= 0 against clock skew), or -1 when empty.
   (def- (qos-head-wait a r) ((q (QosQueue a r)) (now i64)) -> i64
     (let ((h (qos-q-head q)))
-      (if (null h) -1 (fx- now (qostask-submit-ns h)))))
+      (if (null h)
+        -1
+        (let ((d (fx- now (qostask-submit-ns h))))
+          (if (fx< d 0) 0 d)))))
 
   ;; Choose the lane a general worker serves next (weighted round-robin with aging) from a state
   ;; whose queues are normalized. While :high work waits it wins, except that after `burst`
@@ -697,8 +700,9 @@
                             (now i64)) -> (QosSt a r) !actors
     (let* ((lane (qostask-lane task))
            (k (qos-lane-key lane))
+           (wns (fx- now (qostask-submit-ns task)))
            (ctr (qos-raise (qos-bump (qosst-ctr st) (cat "dispatched." k) 1)
-                  (cat "maxwait_us." k) (fx/ (fx- now (qostask-submit-ns task)) 1000))))
+                  (cat "maxwait_us." k) (fx/ (if (fx< wns 0) 0 wns) 1000))))
       (send w (QosRun task))
       (qos-st-set-workers (qos-st-set-ctr st ctr (qosst-streak st))
         (qosst-idle st) (put (qosst-busy st) w task) (qosst-classes st))))
@@ -763,8 +767,10 @@
         ((QosRun task)
          (let* ((t0 (sys-time-ns))
                 (v (funcall worker-fn (qostask-arg task)))
-                (t1 (sys-time-ns)))
-           (send sched (QosResult me (qostask-id task) v (fx- t0 (qostask-submit-ns task)) (fx- t1 t0)))
+                (t1 (sys-time-ns))
+                (wns (fx- t0 (qostask-submit-ns task)))
+                (rns (fx- t1 t0)))
+           (send sched (QosResult me (qostask-id task) v (if (fx< wns 0) 0 wns) (if (fx< rns 0) 0 rns)))
            (qos-worker-loop sched worker-fn)))
         (_ (qos-worker-loop sched worker-fn)))))
 
@@ -1836,14 +1842,15 @@
         (_ (QosRecvClosed)))))
 
   ;; Settle a canceled put: wait for the broker's cancel ack (and the decision, which the broker sends
-  ;; first when it already admitted or failed the put). Returns that decision, or QosTimedOut only
-  ;; when the broker confirmed the put was withdrawn (or died before deciding), so a timed-out value
-  ;; is never admitted behind the caller's back.
+  ;; first when it already admitted or failed the put). Returns that decision, QosClosed when the
+  ;; broker is dead before deciding, or QosTimedOut only once the broker confirmed withdrawal, so a
+  ;; timed-out value is never admitted behind the caller's back.
   (def- (qos-send-settle v) ((ch (pid (QosChanCmd v))) (ref i64) (got (? QosSendResult)) (acked bool)) -> QosSendResult (!io !actors)
     (let* ((w (qos-cw-wait ch ref 25 -1))
            (rep (cdr w)))
       (cond
-        ((or (not (eq (car w) ':ok)) (null rep)) (if (null got) (QosTimedOut) got))
+        ((or (not (eq (car w) ':ok)) (null rep))
+         (cond ((not (null got)) got) ((eq (car w) ':dead) (QosClosed)) (t (QosTimedOut))))
         (t
          (match rep
            ((QosRSent _ x) (if acked x (qos-send-settle ch ref x nil)))
@@ -1855,13 +1862,14 @@
            (_ (qos-send-settle ch ref got acked)))))))
 
   ;; Settle a canceled take, like qos-send-settle: an item the broker handed over before the cancel
-  ;; is returned, never silently consumed.
+  ;; is returned, never silently consumed; a dead broker yields QosRecvClosed.
   (def- (qos-recv-settle v) ((ch (pid (QosChanCmd v))) (ref i64) (got (? (QosRecvResult v))) (acked bool))
     -> (QosRecvResult v) (!io !actors)
     (let* ((w (qos-cw-wait ch ref 25 -1))
            (rep (cdr w)))
       (cond
-        ((or (not (eq (car w) ':ok)) (null rep)) (if (null got) (QosRecvTimedOut) got))
+        ((or (not (eq (car w) ':ok)) (null rep))
+         (cond ((not (null got)) got) ((eq (car w) ':dead) (QosRecvClosed)) (t (QosRecvTimedOut))))
         (t
          (match rep
            ((QosRItem _ x) (if acked x (qos-recv-settle ch ref x nil)))

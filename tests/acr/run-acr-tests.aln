@@ -637,6 +637,7 @@
                                     "t41_acr_wire_drivers"
                                     "t42_acr_sessions"
                                     "t45_acr_hot_reload"
+                                    "t_neon3_r34_wave3_http_audit"
                                     "t_hunt_acr_cluster"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))

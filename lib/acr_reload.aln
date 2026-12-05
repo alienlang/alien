@@ -438,7 +438,7 @@
     (let* ((nl (string-find raw "\n" 0))
            (header (if (fx< nl 0) nil (xao-tokens raw 0 nl 3 nil)))
            ((sizes (map str i64)) (map)))
-      (if (and (fx= (len header) 2) (equal (car header) "XAO1"))
+      (if (and (fx= (len header) 2) (equal (car header) "XAO1") (xao1-name-ok (nth 1 header) 0))
         (scan-xao1-lines raw (fx+ nl 1) (nth 1 header) nil sizes nil nil sha expected-arch)
         (res/Err "xao1: malformed header"))))
 
@@ -507,28 +507,44 @@
   ;; 2. Version Descriptors, Status Snapshots, Audit Entries & Fleet Reports
   ;; ==========================================================================
 
-  ;; Descriptor for one versioned actor behavior module supporting hot upgrade and rollback.
-  (struct (VersionSpec s q r k x)
+  ;; Effect-parameterized behavior descriptor so run-work's callback calls are statically
+  ;; effect-tracked via Wave-T9B, allowing acr_reload to compose cleanly with !dyn modules.
+  (struct (VersionSpecEff s q r k x !e)
     (version sym)
-    (handle-call (fn (s q) (pair s r)))
-    (handle-cast (fn (s k) s))
-    (code-change (fn (sym s x) (res/Result s str)))
-    (rollback-fn (? (fn (sym sym s) s)))
-    (health-check (? (fn (s) (res/Result bool str))))
+    (handle-call (fn (s q) (pair s r) !e))
+    (handle-cast (fn (s k) s !e))
+    (code-change (fn (sym s x) (res/Result s str) !e))
+    (rollback-fn (? (fn (sym sym s) s !e)))
+    (health-check (? (fn (s) (res/Result bool str) !e)))
     (metadata (map sym str))
     (xao-info (? XaoInfo)))
+
+  ;; Pure versioned actor behavior descriptor supporting hot upgrade and rollback.
+  (type (VersionSpec s q r k x) (VersionSpecEff s q r k x !pure))
+
+  ;; Return the version symbol identifying a VersionSpec.
+  (def (versionspec-version s q r k x !e) ((spec (VersionSpecEff s q r k x !e))) -> sym
+    (versionspeceff-version spec))
+
+  ;; Return the metadata map attached to a VersionSpec.
+  (def (versionspec-metadata s q r k x !e) ((spec (VersionSpecEff s q r k x !e))) -> (map sym str)
+    (versionspeceff-metadata spec))
+
+  ;; Return the optional XaoInfo manifest attached to a VersionSpec.
+  (def (versionspec-xao-info s q r k x !e) ((spec (VersionSpecEff s q r k x !e))) -> (? XaoInfo)
+    (versionspeceff-xao-info spec))
 
   ;; Convenience constructor for a VersionSpec without an attached XAO artifact.
   (def (make-version-spec s q r k x)
        ((version sym)
-        (handle-call (fn (s q) (pair s r)))
-        (handle-cast (fn (s k) s))
-        (code-change (fn (sym s x) (res/Result s str)))
-        (rollback-fn (? (fn (sym sym s) s)))
-        (health-check (? (fn (s) (res/Result bool str))))
+        (handle-call (fn (s q) (pair s r) !pure))
+        (handle-cast (fn (s k) s !pure))
+        (code-change (fn (sym s x) (res/Result s str) !pure))
+        (rollback-fn (? (fn (sym sym s) s !pure)))
+        (health-check (? (fn (s) (res/Result bool str) !pure)))
         (metadata (map sym str))) -> (VersionSpec s q r k x)
-    (make-VersionSpec version handle-call handle-cast code-change
-                      rollback-fn health-check metadata nil))
+    (make-VersionSpecEff version handle-call handle-cast code-change
+                         rollback-fn health-check metadata nil))
 
   ;; Structured audit record capturing every registry and lifecycle reload transition.
   (struct ReloadAuditEntry
@@ -659,42 +675,46 @@
   (def- acr-monotonic-ns () -> i64 !io
     (__acr_rt_monotonic_ns 0))
 
-  ;; Interpret an invocation inside the worker's exception boundary.
-  (def- (run-work s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x)))
-        -> (res/Result (WorkValue s r) str)
+  ;; Interpret an invocation inside the worker's exception boundary with static !e tracking.
+  (def- (run-work s q r k x !e) ((spec (VersionSpecEff s q r k x !e)) (op (WorkOp s q k x)))
+        -> (res/Result (WorkValue s r) str) !e
     (match op
       ((DoCall st req)
-       (let ((p (funcall (versionspec-handle-call spec) st req)))
+       (let ((p (funcall (versionspeceff-handle-call spec) st req)))
          (res/Ok (WorkCall (car p) (cdr p)))))
-      ((DoCast st msg) (res/Ok (WorkState (funcall (versionspec-handle-cast spec) st msg))))
+      ((DoCast st msg) (res/Ok (WorkState (funcall (versionspeceff-handle-cast spec) st msg))))
       ((DoChange vsn st extra)
-       (match (funcall (versionspec-code-change spec) vsn st extra)
+       (match (funcall (versionspeceff-code-change spec) vsn st extra)
          ((res/Ok migrated) (res/Ok (WorkState migrated)))
          ((res/Err e) (res/Err e))))
       ((DoHealth st)
-       (let ((check (versionspec-health-check spec)))
+       (let ((check (versionspeceff-health-check spec)))
          (if (null check)
            (res/Ok (WorkHealth))
            (match (funcall check st)
              ((res/Ok ok) (if ok (res/Ok (WorkHealth)) (res/Err "health-check returned false")))
              ((res/Err e) (res/Err e))))))
       ((DoRollback failed old live)
-       (let ((hook (versionspec-rollback-fn spec)))
+       (let ((hook (versionspeceff-rollback-fn spec)))
          (if (null hook) (res/Err "no rollback hook")
            (res/Ok (WorkState (funcall hook failed old live))))))))
 
-  ;; Park until the server has the pid and monitors it. Late workers never enter user code.
+  ;; Park until the server has the pid and monitors it. Link before waiting so a dead server
+  ;; terminates the parked worker immediately instead of leaking it until the deadline expires.
   (def- (work-loop s q r k x) ((spec (VersionSpec s q r k x)) (op (WorkOp s q k x))
                               (to (ReloadSrvPid s q r k x)) (ref i64) (deadline i64))
         -> sym (!io !actors !try)
+    (sup/trap-exit t)
+    (sup/link to)
     (recv-match
       ('run
-       (sup/link to)
+       (sup/trap-exit nil)
        (if (fx> (remaining-ms deadline) 0)
          (let ((tr (xa-try (lambda () (run-work spec op)))))
            (send to (SrvWorkDone ref (if (eq (at tr 0) 'ok) (at tr 1) (res/Err (try-err-str tr))))))
          nil)
        'done)
+      ((list 'exit p _) :when (equal p to) 'server-gone)
       ((:after (remaining-ms deadline)) 'expired)))
 
   ;; Dispatch without invoking user code or waiting for another server's worker.
@@ -703,7 +723,7 @@
       ((ModWork ref to deadline op)
        (if (fx> (remaining-ms deadline) 0)
          (let (((worker (pid sym)) (spawn (lambda () (work-loop spec op to ref deadline)) nil)))
-           (if (send to (SrvWorkStarted ref worker)) t (sup/exit-actor worker 'kill)))
+           (send to (SrvWorkStarted ref worker)))
          nil)
        (mod-actor-loop spec))
       ((ModStop) 'stopped)
@@ -1579,6 +1599,13 @@
                        (and clean (not (eq rb 'restore-failed)) (not (eq resume 'resume-failed))
                             (not (null (fleetworkeroutcome-version row))))))))
 
+  ;; True when any worker pid appears more than once in a fleet upgrade list.
+  (def- (fleet-has-dup-p s q r k x) ((ws (list (ReloadSrvPid s q r k x)))) -> bool
+    (cond
+      ((null ws) nil)
+      ((not (null (member (car ws) (cdr ws)))) t)
+      (t (fleet-has-dup-p (cdr ws)))))
+
   ;; Roll out atomically or canary-first. The fleet canary protects writes through the decision;
   ;; once committed, individual workers do not roll back independently. Invalid requests return Err.
   ;; Attempted rollouts return a report in input order. Committed and completed differ if registry
@@ -1590,6 +1617,7 @@
        -> (res/Result FleetUpgradeReport str) (!io !actors !try)
     (cond
       ((null workers) (res/Err "reload-fleet-upgrade: empty worker fleet"))
+      ((fleet-has-dup-p workers) (res/Err "reload-fleet-upgrade: duplicate worker pid"))
       ((not (or (eq strategy 'atomic) (eq strategy 'canary))) (res/Err "reload-fleet-upgrade: unknown strategy"))
       (t
        (let* (((owner (pid sym)) (spawn (lambda () 'fleet-token) nil))
