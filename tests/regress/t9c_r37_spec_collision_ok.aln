@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C (R37): two-parameter constrained generics with colliding sanitized names ((my-a, b) vs (my, a-b)) stay distinct.
+(struct my-a (v i64))
+
+(struct b (v i64))
+
+(struct my (s str))
+
+(struct a-b (s str))
+
+(trait (Tag a)
+  (tg ((x a)) -> i64))
+
+(impl (Tag my-a)
+  (def tg ((x my-a)) -> i64 (my-a-v x)))
+
+(impl (Tag b)
+  (def tg ((x b)) -> i64 (b-v x)))
+
+(impl (Tag my)
+  (def tg ((x my)) -> i64 (len (my-s x))))
+
+(impl (Tag a-b)
+  (def tg ((x a-b)) -> i64 (len (a-b-s x))))
+
+(def (pair-tg (a Tag) (b Tag)) ((x a) (y b)) -> i64
+  (+ (tg x) (tg y)))
+
+(def main () -> (list i64)
+  (list (pair-tg (make-my-a 10) (make-b 20)) (pair-tg (make-my "abc") (make-a-b "defg"))))

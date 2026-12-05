@@ -232,12 +232,24 @@
               (not (xao-str-has-slash low))
               (not (xao-reserved-type-alias-name-p low))))))
 
-;; Recognize a Wave-T9C constrained generic binder `(tyvar TraitName)` in a def header tail; a 1 or 3+ element list,
-;; a non-symbol member, or a builtin type name in trait position is rejected so the whole header stays invalid.
+;; Validate every trait name in a constrained generic binder `(tyvar Trait1 Trait2 ...)`, rejecting invalid or duplicate traits.
+(def xao-fn-hdr-ctraits-ok-p (ts seen) -> bool
+  (cond
+    ((null ts) t)
+    ((not (and (pairp ts) (xao-trait-name-p (car ts)))) nil)
+    (t
+     (let ((low (string-downcase (str (car ts)))))
+       (if (has seen low)
+         nil
+         (xao-fn-hdr-ctraits-ok-p (cdr ts) (put seen low t)))))))
+
+;; Recognize a Wave-T9C constrained generic binder `(tyvar Trait1 ...)` in a def header tail; an empty constraint
+;; list, a duplicate or builtin trait name, or a non-symbol member is rejected so the whole header stays invalid.
 (def xao-fn-hdr-constraint-p (x) -> bool
-  (and (xao-list-len-eq x 2)
+  (and (pairp x) (xao-proper-list-p x)
        (xao-non-nil-sym-p (car x))
-       (xao-trait-name-p (cadr x))))
+       (pairp (cdr x))
+       (xao-fn-hdr-ctraits-ok-p (cdr x) (map))))
 
 ;; Reduce a header-tail entry to the binder it introduces: the tyvar of a `(tyvar TraitName)` constraint, else itself.
 (def xao-fn-hdr-param-binder (p)
@@ -11814,19 +11826,22 @@
                 (has (xao-tparams-set (xao-fn-hdr-tparams '(max-of (a Ord) (b Show) !e)) (map)) "a")
                 (has (xao-tparams-set (xao-fn-hdr-tparams '(max-of (a Ord) (b Show) !e)) (map)) "b")
                 (xao-fn-hdr-valid-p '(mix a (b Ord) !e))
+                (xao-fn-hdr-valid-p '(both (a Ord Show) !e))
+                (equal (xao-fn-hdr-tparams '(both (a Ord Show) !e)) '(a))
                 (equal (xao-fn-hdr-tparams '(mix a (b Ord) !e)) '(a b))
                 (equal (xao-fn-hdr-eparams '(mix a (b Ord) !e)) '(!e))
                 ;; A builtin type name or type constructor in trait position is never a constraint
                 (null (xao-fn-hdr-valid-p '(f (a i64))))
+                (null (xao-fn-hdr-valid-p '(f (a Ord i64))))
                 (null (xao-fn-hdr-valid-p '(f (a str))))
                 (null (xao-fn-hdr-valid-p '(f (a bool))))
                 (null (xao-fn-hdr-valid-p '(f (a vec))))
                 (null (xao-fn-hdr-valid-p '(f (a map))))
                 (null (xao-fn-hdr-valid-p '(f (a fn))))
                 (null (xao-fn-hdr-valid-p '(f (a type))))
-                ;; Wrong arity, non-symbol members, and invalid binders all fail closed
+                ;; Wrong arity, duplicate traits, non-symbol members, and invalid binders all fail closed
                 (null (xao-fn-hdr-valid-p '(f (a))))
-                (null (xao-fn-hdr-valid-p '(f (a Ord Extra))))
+                (null (xao-fn-hdr-valid-p '(f (a Ord Ord))))
                 (null (xao-fn-hdr-valid-p '(f ())))
                 (null (xao-fn-hdr-valid-p (list 'f (list 'a "Ord"))))
                 (null (xao-fn-hdr-valid-p (list 'f (list 'a 7))))
@@ -11865,17 +11880,19 @@
                  (impl (i64 i64) (def c2 ((x i64)) -> i64 (fx+ x 0)))
                  (impl (ord i64 extra) (def c3 ((x i64)) -> i64 (fx+ x 0)))
                  (impl (ord i64) "doc" (def c4 ((x i64)) -> i64 x))) laws))
-         ;; 5. A constrained generic header is reprinted verbatim while its body is optimized
+         ;; 5. A constrained generic header (including multi-trait bounds) is reprinted verbatim while its body is optimized
          (r5 (xao-st-check-prog "t9c-constrained-generic-body-optimized"
-               "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n"
-               '((def (max-of (a ord) (b show) !e) ((x a) (y a) (n i64)) -> a (progn (fxshl n 3) x))) laws))
+               (cat "(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (n i64)) -> a (progn (fx* n 8) x))\n"
+                    "(def (both (a Ord Show)) ((x a) (n i64)) -> i64 (fx+ n 0))\n")
+               '((def (max-of (a ord) (b show) !e) ((x a) (y a) (n i64)) -> a (progn (fxshl n 3) x))
+                 (def (both (a ord show)) ((x a) (n i64)) -> i64 n)) laws))
          ;; 6. A malformed constraint keeps the whole def unoptimized and unmangled
          (r6 (xao-st-check-prog "t9c-malformed-constraint-kept"
                (cat "(def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))\n"
-                    "(def (bad-arity (a Ord Extra)) ((n i64)) -> i64 (fx+ n 0))\n"
+                    "(def (bad-dup-tr (a Ord Ord)) ((n i64)) -> i64 (fx+ n 0))\n"
                     "(def (bad-dup (a Ord) (a Show)) ((n i64)) -> i64 (fx+ n 0))\n")
                '((def (bad-ty (a i64)) ((n i64)) -> i64 (fx+ n 0))
-                 (def (bad-arity (a ord extra)) ((n i64)) -> i64 (fx+ n 0))
+                 (def (bad-dup-tr (a ord ord)) ((n i64)) -> i64 (fx+ n 0))
                  (def (bad-dup (a ord) (a show)) ((n i64)) -> i64 (fx+ n 0))) laws))
          ;; 7. Impl members count as defuns and a trait/impl file never falls back to strict macro-guard mode:
          ;; the member calling a known macro is restored verbatim, its siblings still optimize

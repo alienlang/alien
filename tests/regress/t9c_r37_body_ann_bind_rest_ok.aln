@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C (R37): body type annotations (let/lambda), &rest, bind/values, and vec/at inference in constrained generics.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(def (let-lam (a Ord)) ((x a) (y a)) -> a
+  (let (((z a) (if (> (cmp x y) 0) x y))
+        (id (lambda ((u a)) -> a u)))
+    (funcall id z)))
+
+(def (pick-rest (a Ord)) ((x a) &rest (xs (list a))) -> a
+  (cond
+    ((null xs) x)
+    ((> (cmp x (car xs)) 0) x)
+    (t (car xs))))
+
+(def (vec-cmp (a Ord)) ((v (vec a)) (y a)) -> i64
+  (cmp (at v 0) y))
+
+(def main () -> (list i64)
+  (list (let-lam 3 9)
+        (pick-rest 4 7 2)
+        (cmp (bind (a b) (values 10 3) (+ a b)) 5)
+        (vec-cmp (vec 12 1) 7)))

@@ -16702,7 +16702,7 @@
          (cf (xa-cflags-with-tc (list nil cspec t) (xa-cli-no-typecheck-direct-p) (xa-cli-strict-types-direct-p)))
          (mod0a (xa-cmod-new))
          (mod0 (xa-be-x64-cmod-set-pure-o2 mod0a (list nil nil nil cf)))
-         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop pforms mod0)))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod (xa-check-jit-export-uniq mod1) t)))
          (mod1s (xa-shake-mod mod1u nil))
          (mod1c (xa-check-caps-mod (xa-check-fn-caps-mod mod1s t)))

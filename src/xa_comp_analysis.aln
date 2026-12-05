@@ -3182,6 +3182,7 @@
              ((or (equal hn "defun") (equal hn "defun-local"))
               (let ((sig (xa-split-defun-sig (cdr (cdr (cdr f))))))
                 (if (or (pairp (nth 1 f))
+                      (xa-tr-reserved-name-p (xa-tr-def-name f))
                       (xa-mac-has-match-loop (nth 4 sig))
                       (nth 2 sig)
                       (xa-mac-params-need-p (nth 2 f))
@@ -11799,6 +11800,28 @@
            (ar (if ista (nth 0 v) v)))
       (xa-ta-put-decls (cdr ks) src ista (xa-avl-put (cat "__typ_decl:" k) (list t ar nil) stbl)))))
 
+;; Indirect wrapper keeping `xa-ta-rw-top-loop` free of non-tail direct self-recursion when rewriting `impl` methods.
+(def xa-ta-rw-impl-defs (ds sdmap declstbl tamap tlim)
+  (xa-ta-rw-top-loop ds sdmap declstbl tamap tlim nil))
+
+;; Expands type aliases inside the method parameter and return types of a `(trait ...)` declaration.
+(def xa-ta-rw-trait-methods (ms sub0 sdmap tamap tlim acc)
+  (cond
+    ((null ms) (reverse acc))
+    ((null (pairp ms)) (xa-rev-prepend acc ms))
+    (t
+     (let ((m (car ms)))
+       (if (and (pairp m) (xa-proper-list-p m) (symbolp (car m)) (pairp (cdr m)))
+         (let* ((nps (xa-ta-rw-params (nth 1 m) sub0 sdmap tamap tlim nil))
+                (rest (cdr (cdr m)))
+                (hasret (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest))))
+                (nrest (if hasret
+                         (cons (car rest)
+                           (cons (xa-ta-rw-ret (nth 1 rest) sub0 sdmap tamap tlim) (cdr (cdr rest))))
+                         rest)))
+           (xa-ta-rw-trait-methods (cdr ms) sub0 sdmap tamap tlim (cons (cons (car m) (cons nps nrest)) acc)))
+         (xa-ta-rw-trait-methods (cdr ms) sub0 sdmap tamap tlim (cons m acc)))))))
+
 ;; Top-level type-alias expansion driver: strips `(type ...)` forms and expands aliases in all type positions.
 (def xa-ta-rw-top-loop (forms sdmap declstbl tamap tlim acc)
   (if (null forms)
@@ -11812,6 +11835,22 @@
             ((or (equal hn "export") (equal hn "extern-c") (equal hn "export-c") (equal hn "__xa_mod_priv_meta")
                  (equal hn "__xa_struct_meta") (equal hn "__xa_data_meta"))
              (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc)))
+            ((equal hn "trait")
+             (if (and (xa-proper-list-p f) (pairp (cdr f)) (pairp (nth 1 f)) (xa-proper-list-p (nth 1 f))
+                   (pairp (cdr (nth 1 f))) (symbolp (nth 1 (nth 1 f))))
+               (let* ((hdr (nth 1 f))
+                      (sub0 (xa-ta-tpset-submap (list (string-downcase (str (nth 1 hdr)))) nil))
+                      (nms (xa-ta-rw-trait-methods (cdr (cdr f)) sub0 sdmap tamap tlim nil)))
+                 (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons (cons (car f) (cons hdr nms)) acc)))
+               (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc))))
+            ((equal hn "impl")
+             (if (and (xa-proper-list-p f) (pairp (cdr f)) (pairp (nth 1 f)) (xa-proper-list-p (nth 1 f))
+                   (pairp (cdr (nth 1 f))) (null (cdr (cdr (nth 1 f)))))
+               (let* ((hdr (nth 1 f))
+                      (nhdr (list (car hdr) (xa-ta-rw-type (nth 1 hdr) nil sdmap tamap tlim)))
+                      (nds (xa-ta-rw-impl-defs (cdr (cdr f)) sdmap declstbl tamap tlim)))
+                 (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons (cons (car f) (cons nhdr nds)) acc)))
+               (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons f acc))))
             ((equal hn "__xa_mod_top")
              (let ((ni (xa-ta-rw-expr-eval (nth 2 f) nil sdmap tamap tlim nil)))
                (xa-ta-rw-top-loop (cdr forms) sdmap declstbl tamap tlim (cons (list '__xa_mod_top (nth 1 f) ni) acc))))
@@ -11899,8 +11938,10 @@
 (def xa-expand-macros-body (forms0 nodelim)
   (let* ((_pre (xa-mod-chk-privs-pre forms0))
          (need (xa-tr-needs-p forms0))
-         (pa (if need (xa-tr-pass-a forms0 nil) nil))
-         (forms (xa-expand-type-aliases-lim (if need (car pa) forms0) nil nodelim))
+         (_rsv (if need (xa-tr-chk-reserved forms0) t))
+         (taforms (xa-expand-type-aliases-lim forms0 nil nodelim))
+         (pa (if need (xa-tr-pass-a taforms nil) nil))
+         (forms (if need (car pa) taforms))
          (stbl0 (xa-mac-collect-structs forms nil))
          (stbl (if (> nodelim 0) (xa-avl-put "__sbx_nodelim" nodelim stbl0) stbl0))
          (res0 (xa-mac-expand-top-loop forms stbl (cons 1 (xa-mac-used-names forms nil)) nil))
@@ -12046,19 +12087,53 @@
 
 ;;; ---- normalized effect clauses --------------------------------------------
 
-;; Flattens a `(!io !fs)` capability list into lowercase names for order-insensitive comparison.
-(def xa-tr-norm-effs-loop (xs acc)
+;; Validates a list of capability annotations for a trait or impl method, returning lowercase `!cap` names.
+(def xa-tr-parse-cap-list (xs acc)
   (cond
     ((null xs) (reverse acc))
-    ((pairp xs) (xa-tr-norm-effs-loop (cdr xs) (cons (string-downcase (str (car xs))) acc)))
-    (t (reverse acc))))
+    ((null (pairp xs))
+     (error "Unknown capability annotation: invalid capability list"))
+    (t
+     (let ((pr (xa-parse-one-cap-in (car xs) nil)))
+       (xa-tr-parse-cap-list (cdr xs) (cons (cat "!" (cdr pr)) acc))))))
 
-;; Normalizes the optional effect clause of a trait or impl method into a comparable name list.
-(def xa-tr-norm-effs (has raw)
+;; Strictly validates an effect clause (`!io` or `(!io !fs)`) for a trait or impl method.
+(def xa-tr-parse-method-effs (has raw)
   (cond
     ((null has) nil)
-    ((symbolp raw) (list (string-downcase (str raw))))
-    (t (xa-tr-norm-effs-loop raw nil))))
+    ((symbolp raw)
+     (let ((pr (xa-parse-one-cap-in raw nil)))
+       (list (cat "!" (cdr pr)))))
+    ((pairp raw)
+     (let ((res (xa-tr-parse-cap-list raw nil)))
+       (if (null res)
+         (error "Unknown capability annotation: empty capability list")
+         res)))
+    (t (error "Unknown capability annotation: invalid capability spec"))))
+
+;; Tests whether a form is a capability specification (`!cap` or `(!cap ...)`).
+(def xa-tr-cap-clause-p (x)
+  (or (xa-sym-bang-p x) (and (pairp x) (xa-sym-bang-p (car x)))))
+
+;; Validates that every remaining form in a trait method tail is a well-formed `(requires ...)` or `(ensures ...)` contract.
+(def xa-tr-chk-contracts (cs mdisp tdisp)
+  (cond
+    ((null cs) t)
+    ((and (pairp cs) (pairp (car cs)) (xa-proper-list-p (car cs)) (symbolp (car (car cs)))
+       (pairp (cdr (car cs)))
+       (xa-str-in (string-downcase (str (car (car cs)))) "requires" "ensures"))
+     (xa-tr-chk-contracts (cdr cs) mdisp tdisp))
+    (t
+     (error (cat "Trait error: method " (cat mdisp
+       (cat " of trait " (cat tdisp " has a malformed effect or contract clause"))))))))
+
+;; Splits a trait method tail after `-> R` into `(effs . contracts)`, validating both strictly.
+(def xa-tr-split-method-tail (tail mdisp tdisp)
+  (let* ((hascap (and (pairp tail) (xa-tr-cap-clause-p (car tail))))
+         (effs (if hascap (xa-tr-parse-method-effs t (car tail)) nil))
+         (ctail (if hascap (cdr tail) tail))
+         (_cok (xa-tr-chk-contracts ctail mdisp tdisp)))
+    (cons effs ctail)))
 
 ;; Tests membership of one effect name inside a normalized clause.
 (def xa-tr-eff-member-p (e xs)
@@ -12077,6 +12152,19 @@
 ;; Compares two effect clauses as sets so declaration order never changes acceptance.
 (def xa-tr-eff-same-p (as bs)
   (and (xa-tr-eff-subset-p as bs) (xa-tr-eff-subset-p bs as)))
+
+;; Tests whether a lowercased name is a builtin, core special form, declaration keyword, or reserved prefix
+;; that a trait method is forbidden from shadowing.
+(def xa-tr-reserved-method-p (mlow)
+  (or (not (null (xa-builtin-info mlow)))
+      (and (>= (len mlow) 2) (equal (sub mlow 0 2) "__"))
+      (xa-str-in mlow "if" "cond" "case" "match" "recv-match" "let" "let*" "par-let"
+        "mv-let" "bind" "lambda" "progn" "and" "or" "quote" "quasiquote" "unquote"
+        "unquote-splicing" "def" "def-" "defun" "defun-local" "defmacro" "struct"
+        "defstruct" "data" "type" "trait" "impl" "module" "import" "export"
+        "extern-c" "export-c" "setq" "defvar" "while" "with-arena" "catch-return"
+        "return-val" "values" "future" "law" "bidi-law" "verify-theorem"
+        "requires" "ensures" "decreases" "result" "t" "nil" "->>" "->" "&rest" "_")))
 
 ;;; ---- trait declarations ---------------------------------------------------
 
@@ -12109,13 +12197,17 @@
     ((equal (xa-tr-tyname (cdr (car ps))) tp) i)
     (t (xa-tr-disp-idx (cdr ps) tp (+ i 1)))))
 
-;; Validates one trait method form into `(mlow mdisp params ret effs dispatch-index)`.
+;; Validates one trait method form into `(mlow mdisp params ret effs dispatch-index contracts)`.
 (def xa-tr-parse-method (m tdisp tp)
   (let* ((_sh (if (and (pairp m) (xa-proper-list-p m) (symbolp (car m)) (pairp (cdr m)))
                 t
                 (error (cat "Trait error: malformed method in trait " tdisp))))
          (mdisp (str (car m)))
          (mlow (string-downcase mdisp))
+         (_rsv (if (xa-tr-reserved-method-p mlow)
+                 (error (cat "Trait error: method " (cat mdisp
+                   (cat " of trait " (cat tdisp " cannot shadow a builtin or special form")))))
+                 t))
          (ps (nth 1 m))
          (rest (cdr (cdr m)))
          (_ret (if (and (pairp rest) (symbolp (car rest)) (equal (str (car rest)) "->") (pairp (cdr rest)))
@@ -12124,12 +12216,9 @@
                    (cat " of trait " (cat tdisp " must declare a return type")))))))
          (ret (nth 1 rest))
          (effraw (cdr (cdr rest)))
-         (_eok (if (or (null effraw) (null (cdr effraw)))
-                 t
-                 (error (cat "Trait error: method " (cat mdisp
-                   (cat " of trait " (cat tdisp " has a malformed effect clause")))))))
-         (has (not (null effraw)))
-         (effs (xa-tr-norm-effs has (if has (car effraw) nil)))
+         (mt (xa-tr-split-method-tail effraw mdisp tdisp))
+         (effs (car mt))
+         (cts (cdr mt))
          (_bang (if (or (xa-tr-has-bang-p ps) (xa-tr-has-bang-p ret))
                   (error (cat "Trait error: uniqueness annotation ! is not supported in the signature of method "
                            (cat mdisp (cat " of trait " tdisp))))
@@ -12140,9 +12229,9 @@
                  (error (cat "Trait error: method " (cat mdisp
                    (cat " of trait " (cat tdisp (cat " must take a parameter of type " tp))))))
                  t)))
-    (list mlow mdisp params ret effs idx)))
+    (list mlow mdisp params ret effs idx cts)))
 
-;; Validates every method of one trait, rejecting duplicates and collisions with other traits in scope.
+;; Validates every method of one trait, rejecting duplicates, mangling collisions, and cross-trait collisions.
 (def xa-tr-parse-methods (ms tdisp tp ctx seen acc)
   (cond
     ((null ms) (reverse acc))
@@ -12150,15 +12239,22 @@
     (t
      (let* ((rec (xa-tr-parse-method (car ms) tdisp tp))
             (mlow (nth 0 rec))
+            (msan (cat "san:" (xa-tr-sanitize mlow)))
             (_dup (if (xa-sb-has-p mlow seen)
                     (error (cat "Trait error: duplicate method " (cat (nth 1 rec) (cat " in trait " tdisp))))
                     t))
+            (shit (xa-avl-get msan seen))
+            (_scol (if (null shit)
+                     t
+                     (error (cat "Trait error: method " (cat (nth 1 rec)
+                       (cat " of trait " (cat tdisp (cat " collides in mangled name with " (cdr shit)))))))))
             (hit (xa-avl-get (cat "m:" mlow) ctx))
             (_col (if (null hit)
                     t
                     (error (cat "Trait error: method " (cat (nth 1 rec)
-                      (cat " of trait " (cat tdisp (cat " collides with trait " (cdr hit))))))))))
-       (xa-tr-parse-methods (cdr ms) tdisp tp ctx (xa-avl-put mlow t seen) (cons rec acc))))))
+                      (cat " of trait " (cat tdisp (cat " collides with trait " (cdr hit)))))))))
+            (seen1 (xa-avl-put msan (nth 1 rec) (xa-avl-put mlow t seen))))
+       (xa-tr-parse-methods (cdr ms) tdisp tp ctx seen1 (cons rec acc))))))
 
 ;; Registers each method of a trait in the global method-to-trait index.
 (def xa-tr-add-methods (recs tlow ctx)
@@ -12192,6 +12288,9 @@
          (_dup (if (xa-sb-has-p (cat "t:" low) ctx)
                  (error (cat "Trait error: duplicate trait " disp))
                  t))
+         (_tcol (if (xa-sb-has-p (cat "ty:" low) ctx)
+                  (error (cat "Trait error: trait " (cat disp " conflicts with an existing type")))
+                  t))
          (ms (cdr (cdr f)))
          (_m0 (if (pairp ms) t (error (cat "Trait error: trait " (cat disp " declares no methods")))))
          (recs (xa-tr-parse-methods ms disp tp ctx nil nil))
@@ -12226,6 +12325,15 @@
            (ctx2 (if (and vlow (pairp v)) (xa-tr-add-fields vlow (cdr v) ctx1) ctx1)))
       (xa-tr-add-variants tlow (cdr vars) ctx2))))
 
+;; Records variant constructor names from a seeded `__xa_data_meta` variant-tag list under `tlow`.
+(def xa-tr-add-dmeta-vars (tlow vm ctx)
+  (if (null (pairp vm))
+    ctx
+    (let* ((ve (car vm))
+           (vlow (if (pairp ve) (xa-tr-name-low (nth 0 ve)) nil)))
+      (xa-tr-add-dmeta-vars tlow (cdr vm)
+        (if (null vlow) ctx (xa-avl-put (cat "var:" vlow) tlow ctx))))))
+
 ;; Display name of a user type header, or nil when the header is malformed.
 (def xa-tr-hdr-disp (hdr)
   (cond
@@ -12257,8 +12365,10 @@
                (xa-tr-collect-types (cdr forms)
                  (xa-avl-put (cat "mk:make-" low) low (xa-avl-put (cat "ty:" low) low ctx)))))
             ((and (equal hn "__xa_data_meta") (stringp (nth 1 f)))
-             (let ((low (string-downcase (nth 1 f))))
-               (xa-tr-collect-types (cdr forms) (xa-avl-put (cat "ty:" low) low ctx))))
+             (let* ((low (string-downcase (nth 1 f)))
+                    (c1 (xa-avl-put (cat "ty:" low) low ctx))
+                    (c2 (if (pairp (cdr (cdr (cdr f)))) (xa-tr-add-dmeta-vars low (nth 3 f) c1) c1)))
+               (xa-tr-collect-types (cdr forms) c2)))
             (t (xa-tr-collect-types (cdr forms) ctx))))
         (xa-tr-collect-types (cdr forms) ctx)))))
 
@@ -12306,6 +12416,83 @@
                        (cat " for " (cat tydisp (cat " must have type " (xa-tr-ty-show want))))))))))))))
        (xa-tr-chk-params (cdr ips) (cdr tps) tp tysym mdisp tdisp tydisp (+ i 1))))))
 
+;; Builds the positional parameter-rename map from trait method parameters to impl method parameters.
+(def xa-tr-ct-param-sub (tps ips sub)
+  (if (or (null (pairp tps)) (null (pairp ips)))
+    sub
+    (let ((tpn (car (car tps)))
+          (ipn (if (pairp (car ips)) (car (car ips)) (car ips))))
+      (xa-tr-ct-param-sub (cdr tps) (cdr ips) (xa-avl-put tpn ipn sub)))))
+
+;; Drops every name bound by a parameter or pattern list from a substitution map so inner binders are not captured.
+(def xa-tr-drop-sub-pat (stk sub)
+  (if (null stk)
+    sub
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null x) (xa-tr-drop-sub-pat rem sub))
+        ((symbolp x) (xa-tr-drop-sub-pat rem (xa-avl-put (string-downcase (str x)) nil sub)))
+        ((pairp x) (xa-tr-drop-sub-pat (cons (car x) (cons (cdr x) rem)) sub))
+        (t (xa-tr-drop-sub-pat rem sub))))))
+
+;; Drops bound variable names of a `let`/`let*`/`par-let` binding list from a substitution map while rewriting initializers.
+(def xa-tr-subst-ct-bnds (bnds isub csub seq acc)
+  (if (null (pairp bnds))
+    (cons (reverse acc) csub)
+    (let* ((b (car bnds))
+           (v (if (pairp b) (car b) b))
+           (init (if (and (pairp b) (pairp (cdr b))) (nth 1 b) nil))
+           (ni (xa-tr-subst-ct-expr init isub))
+           (nm (cond
+                 ((symbolp v) (string-downcase (str v)))
+                 ((and (pairp v) (symbolp (car v))) (string-downcase (str (car v))))
+                 (t nil)))
+           (csub2 (if (null nm) csub (xa-avl-put nm nil csub)))
+           (nb (if (pairp b) (cons v (cons ni (cdr (cdr b)))) b)))
+      (xa-tr-subst-ct-bnds (cdr bnds) (if seq csub2 isub) csub2 seq (cons nb acc)))))
+
+;; Rewrites each expression in a list under a binder-aware parameter rename map.
+(def xa-tr-subst-ct-list (xs sub acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (xa-tr-subst-ct-list (cdr xs) sub (cons (xa-tr-subst-ct-expr (car xs) sub) acc))))
+
+;; Indirect single-expression helper keeping `xa-tr-subst-ct-expr` free of direct non-tail self-recursion.
+(def xa-tr-subst-ct-one (e sub)
+  (xa-tr-subst-ct-expr e sub))
+
+;; Binder-aware substitution of trait parameter names inside a carried trait contract expression.
+(def xa-tr-subst-ct-expr (e sub)
+  (cond
+    ((null e) e)
+    ((symbolp e)
+     (let ((hit (xa-avl-get (string-downcase (str e)) sub)))
+       (if (or (null hit) (null (cdr hit))) e (cdr hit))))
+    ((null (pairp e)) e)
+    ((null (symbolp (car e))) (xa-tr-subst-ct-list e sub nil))
+    (t
+     (let ((hn (string-downcase (str (car e))))
+           (args (cdr e)))
+       (cond
+         ((xa-str-in hn "quote" "quasiquote" "__xa_vec_lit") e)
+         ((and (xa-str-in hn "let" "let*" "par-let") (pairp args))
+          (let ((rb (xa-tr-subst-ct-bnds (car args) sub sub (equal hn "let*") nil)))
+            (cons (car e) (cons (car rb) (xa-tr-subst-ct-list (cdr args) (cdr rb) nil)))))
+         ((and (equal hn "lambda") (pairp args))
+          (let* ((lh (xa-parse-lambda-hdr args))
+                 (sub2 (xa-tr-drop-sub-pat (list (nth 1 lh)) sub))
+                 (nb (xa-tr-subst-ct-list (nth 4 lh) sub2 nil))
+                 (pfx (if (nth 2 lh) (list (car e) (nth 0 lh) '-> (nth 3 lh)) (list (car e) (nth 0 lh)))))
+            (xa-append-fast pfx nb)))
+         ((and (xa-str-in hn "bind" "mv-let") (pairp args) (pairp (cdr args)))
+          (let ((sub2 (xa-tr-drop-sub-pat (list (car args)) sub)))
+            (cons (car e)
+              (cons (car args)
+                (cons (xa-tr-subst-ct-one (nth 1 args) sub)
+                  (xa-tr-subst-ct-list (cdr (cdr args)) sub2 nil))))))
+         (t (cons (car e) (xa-tr-subst-ct-list args sub nil))))))))
+
 ;; Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
 (def xa-tr-lower-method (d trec tlow tdisp tylow tydisp tysym seen)
   (let* ((_sh (if (and (pairp d) (symbolp (car d)) (xa-proper-list-p d)
@@ -12347,13 +12534,18 @@
                 (error (cat "Impl error: method " (cat mdisp
                   (cat " of trait " (cat tdisp (cat " for " (cat tydisp
                     (cat " must return " (xa-tr-ty-show want)))))))))))
-         (_ef (if (xa-tr-eff-same-p (xa-tr-norm-effs hascap rawcap) (nth 4 mrec))
+         (ieffs (xa-tr-parse-method-effs hascap rawcap))
+         (_ef (if (xa-tr-eff-same-p ieffs (nth 4 mrec))
                 t
                 (error (cat "Impl error: method " (cat mdisp
                   (cat " of trait " (cat tdisp (cat " for " (cat tydisp
                     " declares effects that differ from the trait")))))))))
+         (tcts (xa-nth-safe 6 mrec))
+         (cbody (if (null tcts)
+                  body
+                  (xa-append-fast (xa-tr-subst-ct-list tcts (xa-tr-ct-param-sub (nth 2 mrec) ips nil) nil) body)))
          (nm (sym (xa-tr-impl-name tlow tylow mlow)))
-         (tail (if hascap (cons rawcap body) body)))
+         (tail (if hascap (cons rawcap cbody) cbody)))
     (cons mlow (cons 'def (cons nm (cons ips (cons '-> (cons rawret tail))))))))
 
 ;; Lowers each method of one impl, returning `(lowered-defs . implemented-method-set)`.
@@ -12373,13 +12565,19 @@
      (error (cat "Impl error: impl of trait " (cat tdisp
        (cat " for " (cat tydisp (cat " is missing method " (nth 1 (car recs)))))))))))
 
-;; Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+;; Registers each lowered impl method under its `(trait, type, method)` dispatch key, rejecting mangled name collisions.
 (def xa-tr-reg-impl-methods (recs tlow tylow ctx)
   (if (null recs)
     ctx
-    (xa-tr-reg-impl-methods (cdr recs) tlow tylow
-      (xa-avl-put (cat "im:" (cat tlow (cat "|" (cat tylow (cat "|" (nth 0 (car recs)))))))
-        (xa-tr-impl-name tlow tylow (nth 0 (car recs))) ctx))))
+    (let* ((mlow (nth 0 (car recs)))
+           (id (cat tlow (cat "|" (cat tylow (cat "|" mlow)))))
+           (mng (xa-tr-impl-name tlow tylow mlow))
+           (mhit (xa-avl-get (cat "in:" mng) ctx))
+           (_col (if (or (null mhit) (equal (cdr mhit) id))
+                   t
+                   (error (cat "Impl error: mangled impl name collision " mng)))))
+      (xa-tr-reg-impl-methods (cdr recs) tlow tylow
+        (xa-avl-put (cat "in:" mng) id (xa-avl-put (cat "im:" id) mng ctx))))))
 
 ;; Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
 (def xa-tr-lower-impl (f ctx)
@@ -12461,24 +12659,24 @@
   (if (null forms)
     nil
     (let ((f (car forms)))
-      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
+      (if (and (pairp f) (symbolp (car f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
             ((or (equal hn "trait") (equal hn "impl")) t)
-            ((and (xa-str-in hn "def" "def-" "defun" "defun-local")
+            ((and (pairp (cdr f)) (xa-str-in hn "def" "def-" "defun" "defun-local")
                (or (xa-tr-cparam-hdr-p (nth 1 f)) (xa-tr-reserved-name-p (xa-tr-def-name f))))
              t)
             (t (xa-tr-needs-p (cdr forms)))))
         (xa-tr-needs-p (cdr forms))))))
 
 ;; Separate-compilation gate: a unit with no trait syntax of its own still needs both passes when a sibling's
-;; XIF1 preamble carries trait or impl metadata, which is the only way its trait-method calls resolve.
+;; XIF1 preamble carries trait, impl, or constrained-generic metadata.
 (def xa-tr-ifm-needs-p (ifm)
   (if (null ifm)
     nil
     (let ((f (car ifm)))
       (if (and (pairp f) (symbolp (car f))
-            (xa-str-in (string-downcase (str (car f))) "__xa_trait_meta" "__xa_impl_meta"))
+            (xa-str-in (string-downcase (str (car f))) "__xa_trait_meta" "__xa_impl_meta" "__xa_gen_meta"))
         t
         (xa-tr-ifm-needs-p (cdr ifm))))))
 
@@ -12553,9 +12751,16 @@
       (xa-tr-impl-meta-methods (cdr ds) tlow tylow
         (if (null nm) acc (cons (list nm (xa-tr-impl-name tlow tylow nm)) acc))))))
 
-;; Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
-;; or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
-;; is what lets the linker reject a duplicate across units.
+;; Tests whether a top-level form is a public constrained generic definition (`def`/`defun` with `(a Trait)`).
+(def xa-tr-pub-gen-p (f)
+  (and (pairp f) (symbolp (car f)) (xa-proper-list-p f)
+    (xa-str-in (string-downcase (str (car f))) "def" "defun")
+    (>= (xa-list-len f) 4)
+    (xa-tr-cparam-hdr-p (nth 1 f))
+    (not (null (xa-tr-def-name f)))))
+
+;; Walks the unit's own top level, emitting one metadata record per `trait`, `impl`, and public constrained
+;; generic it declares. Seeded records are never re-emitted so each unit owns its declarations uniquely.
 (def xa-tr-metas-loop (forms ctx acc)
   (if (null forms)
     (reverse acc)
@@ -12571,6 +12776,9 @@
             ((and (equal hn "impl") hok (pairp (cdr hdr)))
              (xa-tr-metas-loop (cdr forms) ctx
                (xa-tr-cons-meta (xa-tr-impl-meta f tlow (xa-tr-tyname (nth 1 hdr))) acc)))
+            ((xa-tr-pub-gen-p f)
+             (xa-tr-metas-loop (cdr forms) ctx
+               (cons (list '__xa_gen_meta (xa-tr-def-name f) f) acc)))
             (t (xa-tr-metas-loop (cdr forms) ctx acc))))
         (xa-tr-metas-loop (cdr forms) ctx acc)))))
 
@@ -12579,26 +12787,37 @@
 (def xa-tr-cons-meta (m acc)
   (if (null m) acc (cons m acc)))
 
-;; Exposes a unit's own trait and impl metadata for cross-unit seeding, nil for the common unit that declares
-;; neither. `xa-xao-iface` emits each record as an XIF1 `M` line.
+;; Exposes a unit's own trait, impl, and constrained-generic metadata for cross-unit seeding.
 (def xa-tr-metas (forms)
   (if (null (xa-tr-decl-p forms))
     nil
     (xa-tr-metas-loop forms (xa-tr-collect-traits forms nil) nil)))
 
-;; Cheap gate: does the unit declare any `trait` or `impl` of its own?
+;; Cheap gate: does the unit declare any `trait`, `impl`, or public constrained generic of its own?
 (def xa-tr-decl-p (forms)
   (cond
     ((null forms) nil)
     ((and (pairp (car forms)) (symbolp (car (car forms))) (pairp (cdr (car forms)))
-       (xa-str-in (string-downcase (str (car (car forms)))) "trait" "impl"))
+       (or (xa-str-in (string-downcase (str (car (car forms)))) "trait" "impl")
+         (xa-tr-pub-gen-p (car forms))))
      t)
     (t (xa-tr-decl-p (cdr forms)))))
+
+;; Checks seeded trait methods against already-registered traits to reject cross-unit method collisions.
+(def xa-tr-seed-chk-methods (recs tdisp ctx)
+  (if (null recs)
+    t
+    (let ((hit (xa-avl-get (cat "m:" (nth 0 (car recs))) ctx)))
+      (if (null hit)
+        (xa-tr-seed-chk-methods (cdr recs) tdisp ctx)
+        (error (cat "Trait error: method " (cat (nth 1 (car recs))
+          (cat " of trait " (cat tdisp (cat " collides with trait " (cdr hit)))))))))))
 
 ;; Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records.
 (def xa-tr-seed-trait (f ctx)
   (let* ((tlow (nth 1 f))
          (recs (xa-tr-seed-methods (nth 4 f) (nth 3 f) nil))
+         (_chk (xa-tr-seed-chk-methods recs (nth 2 f) ctx))
          (ctx1 (xa-avl-put (cat "t:" tlow) (list (nth 2 f) (nth 3 f) recs) ctx)))
     (xa-tr-add-methods recs tlow ctx1)))
 
@@ -12610,7 +12829,7 @@
            (ps (xa-tr-seed-params (nth 1 m) nil)))
       (xa-tr-seed-methods (cdr ms) tp
         (cons (list (string-downcase (nth 0 m)) (nth 0 m) ps (nth 2 m) (nth 3 m)
-                (xa-tr-disp-idx ps tp 0))
+                (xa-tr-disp-idx ps tp 0) nil)
           acc)))))
 
 ;; Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl.
@@ -12667,9 +12886,8 @@
      (xa-tr-valid-impl-methods-p (cdr ms)))
     (t nil)))
 
-;; Tests whether a sibling unit's interface record is a well-formed trait or impl record; `xa-xao-chk-ifitems`
-;; fails closed on anything else, so `xa-tr-seed-ctx` only ever walks shapes it can trust. The checks mirror
-;; `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
+;; Tests whether a sibling unit's interface record is a well-formed trait, impl, or constrained-generic record;
+;; `xa-xao-chk-ifitems` fails closed on anything else. Mirrors `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln`.
 (def xa-tr-valid-meta-p (m)
   (let ((h (string-downcase (str (car m)))))
     (cond
@@ -12681,20 +12899,56 @@
        (and (xa-proper-list-p m) (equal (xa-list-len m) 4)
          (xa-tr-meta-str-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
          (pairp (nth 3 m)) (xa-proper-list-p (nth 3 m)) (xa-tr-valid-impl-methods-p (nth 3 m))))
+      ((equal h "__xa_gen_meta")
+       (and (xa-proper-list-p m) (equal (xa-list-len m) 3)
+         (xa-tr-meta-str-p (nth 1 m))
+         (xa-tr-pub-gen-p (nth 2 m))
+         (equal (xa-tr-def-name (nth 2 m)) (nth 1 m))))
       (t nil))))
 
-;; Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit.
-(def xa-tr-seed-ctx (forms ctx)
+;; Phase 1 of cross-unit seeding: register all `__xa_trait_meta` records before any `__xa_impl_meta` is processed.
+(def xa-tr-seed-traits (forms ctx)
+  (if (null forms)
+    ctx
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (pairp (cdr f))
+            (equal (string-downcase (str (car f))) "__xa_trait_meta"))
+        (xa-tr-seed-traits (cdr forms) (xa-tr-seed-trait f ctx))
+        (xa-tr-seed-traits (cdr forms) ctx)))))
+
+;; Phase 2 of cross-unit seeding: register all `__xa_impl_meta` records after every trait is in scope, and
+;; mark every seeded `__xa_gen_meta` name so its specializations emit as unit-local `def-`.
+(def xa-tr-seed-impls (forms ctx)
   (if (null forms)
     ctx
     (let ((f (car forms)))
       (if (and (pairp f) (symbolp (car f)) (pairp (cdr f)))
         (let ((hn (string-downcase (str (car f)))))
           (cond
-            ((equal hn "__xa_trait_meta") (xa-tr-seed-ctx (cdr forms) (xa-tr-seed-trait f ctx)))
-            ((equal hn "__xa_impl_meta") (xa-tr-seed-ctx (cdr forms) (xa-tr-seed-impl f ctx)))
-            (t (xa-tr-seed-ctx (cdr forms) ctx))))
-        (xa-tr-seed-ctx (cdr forms) ctx)))))
+            ((equal hn "__xa_impl_meta") (xa-tr-seed-impls (cdr forms) (xa-tr-seed-impl f ctx)))
+            ((equal hn "__xa_gen_meta") (xa-tr-seed-impls (cdr forms) (xa-avl-put (cat "sgen:" (nth 1 f)) t ctx)))
+            (t (xa-tr-seed-impls (cdr forms) ctx))))
+        (xa-tr-seed-impls (cdr forms) ctx)))))
+
+;; Extracts sibling constrained-generic template `def` forms from `__xa_gen_meta` records so macro/alias
+;; expansion and Pass B monomorphize them identically to local templates.
+(def xa-tr-seed-gen-forms (ifm acc)
+  (if (null ifm)
+    (reverse acc)
+    (let ((f (car ifm)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "__xa_gen_meta")
+            (pairp (cdr f)) (pairp (cdr (cdr f))))
+        (xa-tr-seed-gen-forms (cdr ifm) (cons (nth 2 f) acc))
+        (xa-tr-seed-gen-forms (cdr ifm) acc)))))
+
+;; Seeds the trait table from sibling interface metadata (struct/data types, traits first, then impls),
+;; independent of manifest order.
+(def xa-tr-seed-ctx (forms ctx)
+  (->> ctx
+    (xa-tr-collect-types forms)
+    (xa-tr-collect-dmetas forms)
+    (xa-tr-seed-traits forms)
+    (xa-tr-seed-impls forms)))
 
 ;;; ---- Pass B: type inference, direct dispatch and monomorphization ---------
 
@@ -12707,7 +12961,7 @@
 (def xa-tr-env-has-p (nm env)
   (not (null (xa-avl-get nm env))))
 
-;; Binds every parameter of a definition or lambda to its declared type for call-site inference.
+;; Binds every parameter of a definition or lambda to its declared type for call-site inference, skipping `&rest`.
 (def xa-tr-params-env (ps env)
   (if (null (pairp ps))
     env
@@ -12717,7 +12971,8 @@
                  ((and (pairp p) (symbolp (car p))) (string-downcase (str (car p))))
                  (t nil)))
            (ty (if (and (pairp p) (pairp (cdr p))) (nth 1 p) nil)))
-      (xa-tr-params-env (cdr ps) (if (null nm) env (xa-avl-put nm ty env))))))
+      (xa-tr-params-env (cdr ps)
+        (if (or (null nm) (equal nm "&rest")) env (xa-avl-put nm ty env))))))
 
 ;; Binds every symbol of a `match` pattern as an unknown local so pattern binders shadow trait methods.
 (def xa-tr-pat-env (stk env)
@@ -12876,6 +13131,13 @@
       (let ((fty (xa-tr-common-field-ty (nth 1 (cdr h)) i nil t)))
         (if (null fty) nil (list owner (nth 0 (cdr h)) fty))))))
 
+;; Subset of `tps` (list of lowercase names) that have no binding in `bmap`.
+(def xa-tr-unbound-list (tps bmap acc)
+  (cond
+    ((null tps) acc)
+    ((not (null (xa-avl-get (car tps) bmap))) (xa-tr-unbound-list (cdr tps) bmap acc))
+    (t (xa-tr-unbound-list (cdr tps) bmap (xa-avl-put (car tps) t acc)))))
+
 ;; Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
 ;; variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
 ;; the instantiation is unknown, which leaves the binding untyped exactly as before.
@@ -12893,9 +13155,9 @@
         (if (null fr)
           nil
           (let* ((tps (nth 1 fr))
-                 (s (xa-tr-subst-env (nth 2 fr)
-                      (xa-tr-bind-ty-args tps (xa-tr-ty-args vty (nth 0 fr)) nil))))
-            (if (xa-tr-ty-open-p s (xa-str-list-to-avl tps nil)) nil s)))))))
+                 (bmap (xa-tr-bind-ty-args tps (xa-tr-ty-args vty (nth 0 fr)) nil))
+                 (ub (xa-tr-unbound-list tps bmap nil)))
+            (if (xa-tr-ty-open-p (nth 2 fr) ub) nil (xa-tr-subst-env (nth 2 fr) bmap))))))))
 
 ;; Joins the result types of two branches: identical types survive, anything else widens to unknown.
 (def xa-tr-join-ty (a b)
@@ -12971,17 +13233,38 @@
       ((not (null mk)) (sym (cdr mk)))
       ((not (null vr)) (sym (cdr vr)))
       ((not (null ac)) (cdr ac))
-      ((and (equal hn "car") (pairp tys)) (xa-tr-elem-ty (car tys)))
+      ((and (xa-str-in hn "car" "at" "vec-ref" "pvec-ref") (pairp tys)) (xa-tr-elem-ty (car tys)))
+      ((xa-str-in hn "i64-vec-ref" "i32-vec-ref" "u8-vec-ref") 'i64)
+      ((xa-str-in hn "f64-vec-ref" "f32-vec-ref") 'f64)
+      ((equal hn "values") (cons 'values tys))
       ((and (equal hn "cdr") (pairp tys)) (if (xa-tr-list-ty-p (car tys)) (car tys) nil))
       (t (xa-tr-builtin-ty hn tys)))))
+
+;; Tests whether `rawret` mentions any type parameter in `tpset` that `tyenv` left unbound.
+(def xa-tr-open-unbound-loop (stk tpset tyenv)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null x) (xa-tr-open-unbound-loop rem tpset tyenv))
+        ((symbolp x)
+         (let ((s (string-downcase (str x))))
+           (if (and (xa-sb-has-p s tpset) (null (xa-avl-get s tyenv)))
+             t
+             (xa-tr-open-unbound-loop rem tpset tyenv))))
+        ((pairp x) (xa-tr-open-unbound-loop (cons (car x) (cons (cdr x) rem)) tpset tyenv))
+        (t (xa-tr-open-unbound-loop rem tpset tyenv))))))
 
 ;; Instantiates a generic function's declared return type from one call site's argument types; nil when the
 ;; result still mentions an unbound type parameter, exactly as an unannotated return does.
 (def xa-tr-inst-ret (rawret ps tys tpset)
   (if (null rawret)
     nil
-    (let ((s (xa-tr-subst-env rawret (xa-tr-unify-params ps tys tpset nil))))
-      (if (xa-tr-ty-open-p s tpset) nil s))))
+    (let ((tyenv (xa-tr-unify-params ps tys tpset nil)))
+      (if (xa-tr-open-unbound-loop (list rawret) tpset tyenv)
+        nil
+        (xa-tr-subst-env rawret tyenv)))))
 
 ;;; ---- unification of declared parameter types with inferred argument types --
 
@@ -12996,7 +13279,11 @@
          (xa-avl-put s ty tyenv)
          tyenv)))
     ((and (pairp pat) (pairp ty))
-     (xa-tr-unify-l (cdr pat) (cdr ty) tpset (xa-tr-unify1 (car pat) (car ty) tpset tyenv)))
+     (if (and (symbolp (car pat)) (null (xa-sb-has-p (string-downcase (str (car pat))) tpset))
+           (or (null (symbolp (car ty)))
+             (null (equal (string-downcase (str (car pat))) (string-downcase (str (car ty)))))))
+       tyenv
+       (xa-tr-unify-l (cdr pat) (cdr ty) tpset (xa-tr-unify1 (car pat) (car ty) tpset tyenv))))
     (t tyenv)))
 
 ;; Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
@@ -13009,14 +13296,33 @@
     (xa-tr-unify-l (cdr ps) (cdr ts) tpset (xa-tr-unify1 (car ps) (car ts) tpset tyenv))
     tyenv))
 
-;; Unifies every declared parameter type of a constrained generic with its inferred argument type.
-(def xa-tr-unify-params (ps tys tpset tyenv)
-  (if (null (pairp ps))
+;; Index of a `&rest` marker inside a parameter list, or -1 for fixed-arity definitions.
+(def xa-tr-rest-idx (ps i)
+  (cond
+    ((null (pairp ps)) -1)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest")) i)
+    (t (xa-tr-rest-idx (cdr ps) (+ i 1)))))
+
+;; Unifies remaining variadic arguments against the element type of a `&rest` parameter's `(list T)` annotation.
+(def xa-tr-unify-rest-args (ety tys tpset tyenv)
+  (if (or (null ety) (null (pairp tys)))
     tyenv
-    (let ((pty (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (nth 1 (car ps)) nil))
-          (aty (if (pairp tys) (car tys) nil)))
-      (xa-tr-unify-params (cdr ps) (if (pairp tys) (cdr tys) nil) tpset
-        (xa-tr-unify pty aty tpset tyenv)))))
+    (xa-tr-unify-rest-args ety (cdr tys) tpset (xa-tr-unify ety (car tys) tpset tyenv))))
+
+;; Unifies every declared parameter type of a constrained generic with its inferred argument type, handling `&rest`.
+(def xa-tr-unify-params (ps tys tpset tyenv)
+  (cond
+    ((null (pairp ps)) tyenv)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (let* ((rp (if (pairp (cdr ps)) (nth 1 ps) nil))
+            (rty (if (and (pairp rp) (pairp (cdr rp))) (nth 1 rp) nil))
+            (ety (xa-tr-elem-ty rty)))
+       (xa-tr-unify-rest-args ety tys tpset tyenv)))
+    (t
+     (let ((pty (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (nth 1 (car ps)) nil))
+           (aty (if (pairp tys) (car tys) nil)))
+       (xa-tr-unify-params (cdr ps) (if (pairp tys) (cdr tys) nil) tpset
+         (xa-tr-unify pty aty tpset tyenv))))))
 
 ;;; ---- constrained generic instantiation ------------------------------------
 
@@ -13099,16 +13405,113 @@
                 p)
           acc)))))
 
-;; Queues one monomorphized instance, failing closed past the specialization depth cap.
-(def xa-tr-enqueue (fnlow spec tyargs st)
-  (if (xa-sb-has-p (cat "s:" spec) (nth 0 st))
-    st
-    (let ((d (+ (nth 2 st) 1)))
-      (if (> d (xa-tr-depth-cap))
-        (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
-        (list (xa-avl-put (cat "s:" spec) t (nth 0 st))
-          (cons (list fnlow spec tyargs d) (nth 1 st))
-          (nth 2 st))))))
+;; Joins concrete type names with `|` to form an unambiguous cache key that never collides across hyphen/underscore boundaries.
+(def xa-tr-tykey (fnlow names acc)
+  (if (null names)
+    (cat fnlow acc)
+    (xa-tr-tykey fnlow (cdr names) (cat acc (cat "|" (car names))))))
+
+;; Picks `base` when unclaimed in `seen`, else the first unused `base__<k>` suffix to prevent mangled collisions.
+(def xa-tr-fresh-spec (base seen k)
+  (let ((cand (if (equal k 1) base (cat base (cat "__" (str k))))))
+    (if (xa-sb-has-p (cat "s:" cand) seen)
+      (xa-tr-fresh-spec base seen (+ k 1))
+      cand)))
+
+;; Queues one monomorphized instance under an unambiguous type-tuple key, failing closed past the depth cap.
+(def xa-tr-enqueue (fnlow names tyargs st)
+  (let* ((seen (nth 0 st))
+         (tkey (cat "sk:" (xa-tr-tykey fnlow names "")))
+         (hit (xa-avl-get tkey seen)))
+    (if (not (null hit))
+      (cons (cdr hit) st)
+      (let ((d (+ (nth 2 st) 1)))
+        (if (> d (xa-tr-depth-cap))
+          (error (cat "Type error: trait specialization depth exceeded while instantiating " fnlow))
+          (let* ((spec (xa-tr-fresh-spec (xa-tr-spec-name fnlow names) seen 1))
+                 (seen2 (xa-avl-put tkey spec (xa-avl-put (cat "s:" spec) t seen))))
+            (cons spec (list seen2 (cons (list fnlow spec tyargs d) (nth 1 st)) (nth 2 st) (xa-nth-safe 3 st)))))))))
+
+;; Substitutes concrete type arguments inside the type annotations of `let`/`let*`/`par-let` bindings.
+(def xa-tr-subst-body-bnds (bnds tyenv acc)
+  (if (null (pairp bnds))
+    (reverse acc)
+    (let* ((b (car bnds))
+           (nb (if (and (pairp b) (pairp (cdr b)))
+                 (let* ((v (car b))
+                        (nv (cond
+                              ((null (pairp v)) v)
+                              ((pairp (cdr v))
+                               (cons (car v) (cons (xa-tr-subst-env (nth 1 v) tyenv) (cdr (cdr v)))))
+                              ((null (cdr v)) v)
+                              (t (cons (car v) (xa-tr-subst-env (cdr v) tyenv))))))
+                   (cons nv (cons (xa-tr-subst-body-expr (nth 1 b) tyenv) (cdr (cdr b)))))
+                 b)))
+      (xa-tr-subst-body-bnds (cdr bnds) tyenv (cons nb acc)))))
+
+;; Substitutes concrete type arguments inside type positions of a form list.
+(def xa-tr-subst-body-list (xs tyenv acc)
+  (if (null (pairp xs))
+    (reverse acc)
+    (xa-tr-subst-body-list (cdr xs) tyenv (cons (xa-tr-subst-body-expr (car xs) tyenv) acc))))
+
+;; Substitutes concrete type arguments inside `case`/`match` clause bodies while leaving keys/patterns intact.
+(def xa-tr-subst-body-cls (cls tyenv acc)
+  (if (null (pairp cls))
+    (reverse acc)
+    (let ((c (car cls)))
+      (xa-tr-subst-body-cls (cdr cls) tyenv
+        (cons (if (pairp c) (cons (car c) (xa-tr-subst-body-list (cdr c) tyenv nil)) c) acc)))))
+
+;; Indirect single-expression helper keeping `xa-tr-subst-body-expr` free of direct non-tail self-recursion.
+(def xa-tr-subst-body-one (e tyenv)
+  (xa-tr-subst-body-expr e tyenv))
+
+;; Substitutes concrete type arguments inside type annotations of one expression, leaving value symbols intact.
+(def xa-tr-subst-body-expr (e tyenv)
+  (cond
+    ((null (pairp e)) e)
+    ((null (symbolp (car e))) (xa-tr-subst-body-list e tyenv nil))
+    (t
+     (let ((hn (string-downcase (str (car e))))
+           (args (cdr e)))
+       (cond
+         ((xa-str-in hn "quote" "quasiquote" "__xa_vec_lit") e)
+         ((and (equal hn "__xa_uniq") (pairp args) (pairp (cdr args)))
+          (let* ((nrhs (xa-tr-subst-body-one (nth 1 args) tyenv))
+                 (rest (cdr (cdr args)))
+                 (nrest (if (and (pairp rest) (pairp (car rest)) (symbolp (car (car rest)))
+                              (equal (string-downcase (str (car (car rest)))) "quote")
+                              (pairp (cdr (car rest))))
+                          (cons (list 'quote (xa-tr-subst-env (nth 1 (car rest)) tyenv)) (cdr rest))
+                          rest)))
+            (cons (car e) (cons (car args) (cons nrhs nrest)))))
+         ((and (xa-str-in hn "let" "let*" "par-let") (pairp args))
+          (cons (car e)
+            (cons (xa-tr-subst-body-bnds (car args) tyenv nil)
+              (xa-tr-subst-body-list (cdr args) tyenv nil))))
+         ((and (equal hn "lambda") (pairp args))
+          (let* ((lh (xa-parse-lambda-hdr args))
+                 (nps (xa-tr-subst-params (nth 0 lh) tyenv nil))
+                 (nb (xa-tr-subst-body-list (nth 4 lh) tyenv nil))
+                 (pfx (if (nth 2 lh)
+                        (list (car e) nps '-> (xa-tr-subst-env (nth 3 lh) tyenv))
+                        (list (car e) nps))))
+            (xa-append-fast pfx nb)))
+         ((and (xa-str-in hn "bind" "mv-let") (pairp args) (pairp (cdr args)))
+          (cons (car e)
+            (cons (xa-tr-subst-params (car args) tyenv nil)
+              (cons (xa-tr-subst-body-one (nth 1 args) tyenv)
+                (xa-tr-subst-body-list (cdr (cdr args)) tyenv nil)))))
+         ((and (xa-str-in hn "case" "match") (pairp args))
+          (cons (car e)
+            (cons (xa-tr-subst-body-one (car args) tyenv)
+              (xa-tr-subst-body-cls (cdr args) tyenv nil))))
+         ((equal hn "recv-match")
+          (cons (car e) (xa-tr-subst-body-cls args tyenv nil)))
+         ((equal hn "cond")
+          (cons (car e) (xa-tr-subst-body-cls args tyenv nil)))
+         (t (cons (car e) (xa-tr-subst-body-list args tyenv nil))))))))
 
 ;;; ---- the rewriter ---------------------------------------------------------
 
@@ -13193,7 +13596,12 @@
           (cat " of trait method " (cat mdisp
             (cat " expects " (cat (xa-tr-ty-show want) (cat " but got " (xa-tr-ty-show got)))))))))))))
 
-;; Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch.
+;; Tests whether a constrained type parameter `dname` declares trait `tlow` in the active constraint map `cmap`.
+(def xa-tr-cmap-has-p (dname tlow cmap)
+  (let ((hit (xa-avl-get dname cmap)))
+    (and (not (null hit)) (xa-sb-has-p tlow (cdr hit)))))
+
+;; Resolves a concrete trait-method call directly to its impl helper, or checks parametric bounds in check mode.
 (def xa-tr-rw-method (hn args tys tps ctx st)
   (let* ((tlow (cdr (xa-avl-get (cat "m:" hn) ctx)))
          (trec (cdr (xa-avl-get (cat "t:" tlow) ctx)))
@@ -13208,43 +13616,111 @@
                   (cat " expects " (cat (str (xa-list-len ps)) " arguments")))))))
          (dty (nth (nth 5 mrec) tys))
          (dname (xa-tr-tyname dty))
-         (_u (if (null dty)
-               (error (cat "Type error: cannot infer the receiver type of trait method " mdisp))
-               t))
-         (_tv (if (and dname (xa-sb-has-p dname tps))
-                (error (cat "Type error: type parameter " (cat dname
-                  (cat " lacks required trait constraint " tdisp))))
-                t))
-         (impl (if (null dname)
-                 nil
-                 (xa-avl-get (cat "im:" (cat tlow (cat "|" (cat dname (cat "|" hn))))) ctx)))
-         (_im (if (null impl)
-                (error (cat "Type error: type " (cat (if (null dname) (xa-tr-ty-show dty) (xa-tr-type-disp dname ctx))
-                  (cat " does not implement trait " tdisp))))
-                t))
-         (_ck (xa-tr-chk-args ps tys tp dty mdisp 0)))
-    (list (cons (sym (cdr impl)) args) (xa-tr-subst-tp (nth 3 mrec) tp dty) st)))
+         (chk (xa-nth-safe 3 st)))
+    (if (not (null chk))
+      (let* ((cmap (nth 0 chk))
+             (geffs (nth 1 chk))
+             (gname (nth 2 chk))
+             (_ef (if (xa-tr-eff-subset-p (nth 4 mrec) geffs)
+                    t
+                    (error (cat "Capability error in " (cat gname
+                      (cat ": trait method " (cat mdisp " requires undeclared effects"))))))))
+        (cond
+          ((null dty) (list (cons (sym hn) args) nil st))
+          ((and dname (xa-sb-has-p dname tps))
+           (if (xa-tr-cmap-has-p dname tlow cmap)
+             (list (cons (sym hn) args) (xa-tr-subst-tp (nth 3 mrec) tp dty) st)
+             (error (cat "Type error: type parameter " (cat dname
+               (cat " lacks required trait constraint " tdisp))))))
+          (t
+           (let* ((impl (if (null dname)
+                          nil
+                          (xa-avl-get (cat "im:" (cat tlow (cat "|" (cat dname (cat "|" hn))))) ctx)))
+                  (_im (if (null impl)
+                         (error (cat "Type error: type " (cat (if (null dname) (xa-tr-ty-show dty) (xa-tr-type-disp dname ctx))
+                           (cat " does not implement trait " tdisp))))
+                         t)))
+             (list (cons (sym hn) args) (xa-tr-subst-tp (nth 3 mrec) tp dty) st)))))
+      (let* ((_u (if (null dty)
+                   (error (cat "Type error: cannot infer the receiver type of trait method " mdisp))
+                   t))
+             (_tv (if (and dname (xa-sb-has-p dname tps))
+                    (error (cat "Type error: type parameter " (cat dname
+                      (cat " lacks required trait constraint " tdisp))))
+                    t))
+             (impl (if (null dname)
+                     nil
+                     (xa-avl-get (cat "im:" (cat tlow (cat "|" (cat dname (cat "|" hn))))) ctx)))
+             (_im (if (null impl)
+                    (error (cat "Type error: type " (cat (if (null dname) (xa-tr-ty-show dty) (xa-tr-type-disp dname ctx))
+                      (cat " does not implement trait " tdisp))))
+                    t))
+             (_ck (xa-tr-chk-args ps tys tp dty mdisp 0)))
+        (list (cons (sym (cdr impl)) args) (xa-tr-subst-tp (nth 3 mrec) tp dty) st)))))
 
-;; Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance.
-(def xa-tr-rw-generic (hn args tys ctx st)
+;; Checks that a caller type parameter `tname` satisfies every trait required by a callee's constrained parameter.
+(def xa-tr-chk-tp-traits (traits tname cmap)
+  (cond
+    ((null traits) t)
+    ((xa-tr-cmap-has-p tname (string-downcase (car traits)) cmap)
+     (xa-tr-chk-tp-traits (cdr traits) tname cmap))
+    (t
+     (error (cat "Type error: type parameter " (cat tname
+       (cat " lacks required trait constraint " (car traits))))))))
+
+;; Validates every constrained parameter of a callee generic during pre-monomorphization checking.
+(def xa-tr-chk-gen-call-cps (cps tyenv tps cmap ctx)
+  (if (null cps)
+    t
+    (let* ((cp (car cps))
+           (hit (xa-avl-get (car cp) tyenv)))
+      (if (null hit)
+        (xa-tr-chk-gen-call-cps (cdr cps) tyenv tps cmap ctx)
+        (let* ((targ (cdr hit))
+               (tname (xa-tr-tyname targ))
+               (_ok (cond
+                      ((null tname) t)
+                      ((xa-sb-has-p tname tps) (xa-tr-chk-tp-traits (cdr cp) tname cmap))
+                      (t (xa-tr-chk-one-impl (cdr cp) tname ctx)))))
+          (xa-tr-chk-gen-call-cps (cdr cps) tyenv tps cmap ctx))))))
+
+;; Rewrites a call of a constrained generic to its monomorphized instance (or validates constraints in check mode).
+(def xa-tr-rw-generic (hn args tys tps ctx st)
   (let* ((g (cdr (xa-avl-get (cat "g:" hn) ctx)))
          (ps (nth 2 g))
          (cps (nth 8 g))
          (tpset (nth 9 g))
-         (_ar (if (equal (xa-list-len args) (xa-list-len ps))
+         (ridx (xa-tr-rest-idx ps 0))
+         (argc (xa-list-len args))
+         (_ar
+           (cond
+             ((>= ridx 0)
+              (if (>= argc ridx)
                 t
                 (error (cat "Type error: constrained generic " (cat hn
-                  (cat " expects " (cat (str (xa-list-len ps)) " arguments")))))))
+                  (cat " expects at least " (cat (str ridx) " arguments")))))))
+             ((equal argc (xa-list-len ps)) t)
+             (t
+              (error (cat "Type error: constrained generic " (cat hn
+                (cat " expects " (cat (str (xa-list-len ps)) " arguments"))))))))
          (tyenv (xa-tr-unify-params ps tys tpset nil))
-         (tyargs (xa-tr-cp-types cps tyenv hn nil))
-         (names (xa-tr-cp-names tyargs cps hn nil))
-         (_im (xa-tr-chk-impls cps names ctx))
-         (spec (xa-tr-spec-name hn names))
-         (st1 (xa-tr-enqueue hn spec tyargs st))
-         (rty (if (nth 3 g) (xa-tr-subst-env (nth 4 g) tyenv) nil)))
-    (list (cons (sym spec) args)
-      (if (xa-tr-ty-open-p rty tpset) nil rty)
-      st1)))
+         (chk (xa-nth-safe 3 st)))
+    (if (not (null chk))
+      (let* ((_c (xa-tr-chk-gen-call-cps cps tyenv tps (nth 0 chk) ctx))
+             (rty (if (and (nth 3 g) (null (xa-tr-open-unbound-loop (list (nth 4 g)) tpset tyenv)))
+                    (xa-tr-subst-env (nth 4 g) tyenv)
+                    nil)))
+        (list (cons (sym hn) args) rty st))
+      (let* ((tyargs (xa-tr-cp-types cps tyenv hn nil))
+             (names (xa-tr-cp-names tyargs cps hn nil))
+             (_im (xa-tr-chk-impls cps names ctx))
+             (eqr (xa-tr-enqueue hn names tyargs st))
+             (spec (car eqr))
+             (st1 (cdr eqr))
+             (rty (if (and (nth 3 g) (null (xa-tr-open-unbound-loop (list (nth 4 g)) tpset tyenv)))
+                    (xa-tr-subst-env (nth 4 g) tyenv)
+                    nil)))
+        (list (cons (sym spec) args) rty st1)))))
 
 ;; Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
 (def xa-tr-ty-open-p (ty tpset)
@@ -13270,7 +13746,7 @@
       ((xa-sb-has-p (cat "m:" hn) ctx)
        (xa-tr-rw-method hn (nth 0 r) (nth 1 r) tps ctx (nth 2 r)))
       ((xa-sb-has-p (cat "g:" hn) ctx)
-       (xa-tr-rw-generic hn (nth 0 r) (nth 1 r) ctx (nth 2 r)))
+       (xa-tr-rw-generic hn (nth 0 r) (nth 1 r) tps ctx (nth 2 r)))
       (t (list (cons (car e) (nth 0 r)) (xa-tr-call-ty hn (nth 1 r) ctx) (nth 2 r))))))
 
 ;; Rewrites a `lambda`, binding its parameters before walking the body.
@@ -13280,6 +13756,23 @@
          (r (xa-tr-rw-body (nth 4 lh) benv tps ctx st nil))
          (pfx (if (nth 2 lh) (list hd (nth 0 lh) '-> (nth 3 lh)) (list hd (nth 0 lh)))))
     (list (xa-append-fast pfx (nth 0 r)) nil (nth 2 r))))
+
+;; Extends `env` with `bind`/`mv-let` binders, taking explicit binder annotations first and otherwise unpacking
+;; element types from a producer's `(values T1 T2 ...)` return type.
+(def xa-tr-mv-bind-env (ps vts env)
+  (if (null (pairp ps))
+    env
+    (let* ((p (car ps))
+           (vt (if (pairp vts) (car vts) nil))
+           (nvts (if (pairp vts) (cdr vts) nil)))
+      (cond
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+         (xa-tr-mv-bind-env (cdr ps) nvts
+           (xa-avl-put (string-downcase (str (car p))) (nth 1 p) env)))
+        ((and (symbolp p) (not (null p)))
+         (xa-tr-mv-bind-env (cdr ps) nvts
+           (xa-avl-put (string-downcase (str p)) vt env)))
+        (t (xa-tr-mv-bind-env (cdr ps) nvts env))))))
 
 ;; Rewrites one compound form, dispatching the binding forms before ordinary calls.
 (def xa-tr-rw-form (hd hn args e env tps ctx st)
@@ -13292,9 +13785,16 @@
        (list (cons hd (cons (nth 0 rb) (nth 0 r))) (nth 1 r) (nth 2 r))))
     ((equal hn "lambda") (xa-tr-rw-lambda hd args env tps ctx st))
     ((xa-str-in hn "mv-let" "bind")
-     (let* ((benv (xa-tr-pat-env (list (car args)) env))
-            (r (xa-tr-rw-body (cdr args) benv tps ctx st nil)))
-       (list (cons hd (cons (car args) (nth 0 r))) nil (nth 2 r))))
+     (if (and (pairp args) (pairp (cdr args)))
+       (let* ((rp (xa-tr-rw-expr (nth 1 args) env tps ctx st))
+              (pty (nth 1 rp))
+              (vts (if (and (pairp pty) (symbolp (car pty)) (equal (string-downcase (str (car pty))) "values"))
+                     (cdr pty)
+                     nil))
+              (benv (xa-tr-mv-bind-env (car args) vts env))
+              (r (xa-tr-rw-body (cdr (cdr args)) benv tps ctx (nth 2 rp) nil)))
+         (list (cons hd (cons (car args) (cons (nth 0 rp) (nth 0 r)))) (nth 1 r) (nth 2 r)))
+       (list e nil st)))
     ((equal hn "if")
      (let ((r (xa-tr-rw-args args env tps ctx st nil nil)))
        (list (cons hd (nth 0 r))
@@ -13347,12 +13847,16 @@
 
 ;;; ---- top-level walk, specialization worklist and Pass B entry -------------
 
-;; Validates a `(a Trait ...)` constraint list and returns its trait names.
-(def xa-tr-cnames (xs fname nm acc)
+;; Validates a `(a Trait ...)` constraint list, rejecting duplicate trait names, and returns its trait names.
+(def xa-tr-cnames (xs fname nm seen acc)
   (cond
     ((null xs) (reverse acc))
     ((and (pairp xs) (symbolp (car xs)) (null (null (car xs))))
-     (xa-tr-cnames (cdr xs) fname nm (cons (str (car xs)) acc)))
+     (let ((tlow (string-downcase (str (car xs)))))
+       (if (xa-sb-has-p tlow seen)
+         (error (cat "Type error: duplicate trait constraint " (cat tlow
+           (cat " on type parameter " (cat nm (cat " of " fname))))))
+         (xa-tr-cnames (cdr xs) fname nm (xa-avl-put tlow t seen) (cons (str (car xs)) acc)))))
     (t (error (cat "Type error: invalid trait constraint on type parameter " (cat nm (cat " of " fname)))))))
 
 ;; Collects the trait-constrained type parameters of one `def` header in declaration order.
@@ -13362,7 +13866,7 @@
     ((pairp (car ps))
      (xa-tr-hdr-cparams (cdr ps) fname
        (cons (cons (string-downcase (str (car (car ps))))
-               (xa-tr-cnames (cdr (car ps)) fname (str (car (car ps))) nil))
+               (xa-tr-cnames (cdr (car ps)) fname (str (car (car ps))) nil nil))
          acc)))
     (t (xa-tr-hdr-cparams (cdr ps) fname acc))))
 
@@ -13383,13 +13887,35 @@
     (let ((_c (xa-tr-chk-traits (cdr (car cps)) (car (car cps)) fname ctx)))
       (xa-tr-chk-cparams (cdr cps) fname ctx))))
 
-;; Records one definition as either a constrained generic template or a plain callable signature. Slot 11 keeps
-;; the header's effect parameters, which `xa-parse-fn-hdr` reports apart from the type parameters of slot 10 and
-;; which every specialization must re-declare for its own `!e` capability spec to parse.
+;; Extracts concrete `!cap` names from a generic's optional capability clause, ignoring `!e` effect variables.
+(def xa-tr-def-conc-effs-loop (xs acc)
+  (cond
+    ((null (pairp xs)) (reverse acc))
+    ((symbolp (car xs))
+     (let ((s (string-downcase (str (car xs)))))
+       (if (and (>= (len s) 2) (equal (at s 0) 33) (xa-cap-name-valid-p (sub s 1 (len s))))
+         (xa-tr-def-conc-effs-loop (cdr xs) (cons s acc))
+         (xa-tr-def-conc-effs-loop (cdr xs) acc))))
+    (t (xa-tr-def-conc-effs-loop (cdr xs) acc))))
+
+;; Concrete `!cap` names declared on a function header, used to check trait-method effects inside generics.
+(def xa-tr-def-conc-effs (hascap rawcap)
+  (cond
+    ((null hascap) nil)
+    ((symbolp rawcap) (xa-tr-def-conc-effs-loop (list rawcap) nil))
+    (t (xa-tr-def-conc-effs-loop rawcap nil))))
+
+;; Records one definition as either a constrained generic template or a plain callable signature, rejecting
+;; top-level definitions that collide with a declared trait method name.
 (def xa-tr-add-sig (f ctx)
   (let* ((hdr (nth 1 f))
          (hi (xa-parse-fn-hdr hdr "Function error"))
          (fname (nth 0 hi))
+         (mhit (xa-avl-get (cat "m:" fname) ctx))
+         (_mcol (if (null mhit)
+                  t
+                  (error (cat "Trait error: definition " (cat fname
+                    (cat " collides with method of trait " (cdr mhit)))))))
          (alltp (nth 2 hi))
          (eps (nth 3 hi))
          (tpset (xa-str-list-to-avl alltp nil))
@@ -13399,11 +13925,14 @@
     (if (null cps)
       (xa-avl-put (cat "f:" fname)
         (list (nth 2 f) (if (xa-tr-ty-open-p ret tpset) nil ret) tpset ret) ctx)
-      (let ((_c (xa-tr-chk-cparams cps fname ctx)))
-        (xa-avl-put (cat "g:" fname)
-          (list (car f) hdr (nth 2 f) (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig)
-            cps tpset alltp eps)
-          ctx)))))
+      (let* ((_c (xa-tr-chk-cparams cps fname ctx))
+             (glh (xa-avl-get "__glist" ctx))
+             (gl (if (null glh) nil (cdr glh))))
+        (xa-avl-put "__glist" (cons fname gl)
+          (xa-avl-put (cat "g:" fname)
+            (list (car f) hdr (nth 2 f) (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig)
+              cps tpset alltp eps)
+            ctx))))))
 
 ;; Collects every definition signature of the expanded program before monomorphization runs.
 (def xa-tr-collect-sigs (forms ctx)
@@ -13415,19 +13944,61 @@
         (xa-tr-collect-sigs (cdr forms) (xa-tr-add-sig f ctx))
         (xa-tr-collect-sigs (cdr forms) ctx)))))
 
+;; Rewrites leading contract clauses (`requires`/`ensures`/`decreases`) binding `result` inside `ensures`,
+;; then rewrites the remaining executable body forms.
+(def xa-tr-rw-def-body (xs env retty tps ctx st acc)
+  (if (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs)))
+        (xa-str-in (string-downcase (str (car (car xs)))) "requires" "ensures" "decreases"))
+    (let* ((cl (car xs))
+           (chn (string-downcase (str (car cl))))
+           (cenv (if (and (equal chn "ensures") (not (null retty)))
+                   (xa-avl-put "result" retty env)
+                   env))
+           (rc (xa-tr-rw-body (cdr cl) cenv tps ctx st nil)))
+      (xa-tr-rw-def-body (cdr xs) env retty tps ctx (nth 2 rc) (cons (cons (car cl) (nth 0 rc)) acc)))
+    (let ((rb (xa-tr-rw-body xs env tps ctx st nil)))
+      (list (xa-append-fast (reverse acc) (nth 0 rb)) (nth 1 rb) (nth 2 rb)))))
+
+;; Builds an AVL set of lowercase trait names for one constrained type parameter.
+(def xa-tr-trait-set (ts acc)
+  (if (null ts)
+    acc
+    (xa-tr-trait-set (cdr ts) (xa-avl-put (string-downcase (car ts)) t acc))))
+
+;; Builds the `type-param -> trait-set` constraint map of a constrained generic for pre-monomorphization checking.
+(def xa-tr-cmap-build (cps acc)
+  (if (null cps)
+    acc
+    (xa-tr-cmap-build (cdr cps) (xa-avl-put (car (car cps)) (xa-tr-trait-set (cdr (car cps)) nil) acc))))
+
+;; Validates every constrained generic's body parametrically against its declared trait constraints and effects
+;; before monomorphization, rejecting duck-typed cross-trait calls even when uncalled.
+(def xa-tr-chk-all-generics (glist ctx)
+  (if (null glist)
+    t
+    (let* ((fnlow (car glist))
+           (g (cdr (xa-avl-get (cat "g:" fnlow) ctx)))
+           (cmap (xa-tr-cmap-build (nth 8 g) nil))
+           (geffs (xa-tr-def-conc-effs (nth 5 g) (nth 6 g)))
+           (retty (if (nth 3 g) (nth 4 g) nil))
+           (_ok (xa-tr-rw-def-body (nth 7 g) (xa-tr-params-env (nth 2 g) nil) retty (nth 9 g) ctx
+                  (list nil nil 0 (list cmap geffs fnlow)) nil)))
+      (xa-tr-chk-all-generics (cdr glist) ctx))))
+
 ;; Rewrites the body of one ordinary definition under its parameter environment.
 (def xa-tr-rw-def (f hi ctx st)
   (let* ((ps (nth 2 f))
          (sig (xa-split-defun-sig (cdr (cdr (cdr f)))))
-         (r (xa-tr-rw-body (nth 4 sig) (xa-tr-params-env ps nil)
+         (retty (if (nth 0 sig) (nth 1 sig) nil))
+         (r (xa-tr-rw-def-body (nth 4 sig) (xa-tr-params-env ps nil) retty
               (xa-str-list-to-avl (nth 2 hi) nil) ctx st nil))
          (tail (if (nth 2 sig) (cons (nth 3 sig) (nth 0 r)) (nth 0 r)))
          (full (if (nth 0 sig) (cons '-> (cons (nth 1 sig) tail)) tail)))
     (list (cons (car f) (cons (nth 1 f) (cons ps full))) (nth 2 r))))
 
-;; Builds one monomorphized instance of a constrained generic, rewriting its body at the bound types. The
-;; specialized header keeps the unconstrained type parameters and every effect parameter of the template, so a
-;; `!e` capability spec carried over from the template still names a declared effect variable.
+;; Builds one monomorphized instance of a constrained generic, substituting concrete type arguments across
+;; parameters, return type, and body type annotations before rewriting its body. Seeded cross-unit generics
+;; emit `def-` specializations so multiple caller units never collide on global linker symbols.
 (def xa-tr-make-spec (it ctx st)
   (let* ((fnlow (nth 0 it))
          (g (cdr (xa-avl-get (cat "g:" fnlow) ctx)))
@@ -13437,20 +14008,23 @@
          (hps (xa-append-fast (xa-tr-syms rest nil) (xa-tr-eff-syms (nth 11 g) nil)))
          (nps (xa-tr-subst-params (nth 2 g) tyenv nil))
          (nhdr (if (null hps) (sym (nth 1 it)) (cons (sym (nth 1 it)) hps)))
-         (r (xa-tr-rw-body (nth 7 g) (xa-tr-params-env nps nil) (xa-str-list-to-avl rest nil) ctx
-              (list (nth 0 st) (nth 1 st) (nth 3 it)) nil))
+         (sret (if (nth 3 g) (xa-tr-subst-env (nth 4 g) tyenv) nil))
+         (sbody (xa-tr-subst-body-list (nth 7 g) tyenv nil))
+         (r (xa-tr-rw-def-body sbody (xa-tr-params-env nps nil) sret (xa-str-list-to-avl rest nil) ctx
+              (list (nth 0 st) (nth 1 st) (nth 3 it) nil) nil))
          (tail (if (nth 5 g) (cons (nth 6 g) (nth 0 r)) (nth 0 r)))
-         (full (if (nth 3 g) (cons '-> (cons (xa-tr-subst-env (nth 4 g) tyenv) tail)) tail))
-         (st2 (nth 2 r)))
-    (cons (cons (nth 0 g) (cons nhdr (cons nps full)))
-      (list (nth 0 st2) (nth 1 st2) (nth 2 st)))))
+         (full (if (nth 3 g) (cons '-> (cons sret tail)) tail))
+         (st2 (nth 2 r))
+         (defkw (if (xa-sb-has-p (cat "sgen:" fnlow) ctx) 'defun-local (nth 0 g))))
+    (cons (cons defkw (cons nhdr (cons nps full)))
+      (list (nth 0 st2) (nth 1 st2) (nth 2 st) nil))))
 
 ;; Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
 (def xa-tr-drain (st ctx acc)
   (if (null (nth 1 st))
     (cons (reverse acc) st)
     (let* ((it (car (nth 1 st)))
-           (r (xa-tr-make-spec it ctx (list (nth 0 st) (cdr (nth 1 st)) (nth 2 st)))))
+           (r (xa-tr-make-spec it ctx (list (nth 0 st) (cdr (nth 1 st)) (nth 2 st) nil))))
       (xa-tr-drain (cdr r) ctx (cons (car r) acc)))))
 
 ;; Walks the top level, dropping constrained generic templates and rewriting every other definition.
@@ -13479,10 +14053,12 @@
                (xa-tr-rw-top (cdr forms) ctx (nth 2 r) (cons (nth 0 r) acc))))))
         (xa-tr-rw-top (cdr forms) ctx st (cons f acc))))))
 
-;; Pass B entry point: direct dispatch plus every reachable monomorphized instance, appended in order.
+;; Pass B entry point: parametric generic constraint check, direct dispatch, and reachable monomorphizations.
 (def xa-tr-pass-b (forms ctx0)
   (let* ((ctx (xa-tr-collect-sigs forms (xa-tr-collect-dmetas forms ctx0)))
-         (r (xa-tr-rw-top forms ctx (list nil nil 0) nil))
+         (glh (xa-avl-get "__glist" ctx))
+         (_chk (if (null glh) t (xa-tr-chk-all-generics (reverse (cdr glh)) ctx)))
+         (r (xa-tr-rw-top forms ctx (list nil nil 0 nil) nil))
          (d (xa-tr-drain (nth 1 r) ctx nil)))
     (xa-append-fast (nth 0 r) (car d))))
 
@@ -13612,8 +14188,12 @@
     (t
      (let* ((_pre (xa-mod-chk-privs-pre forms0))
             (need (or (xa-tr-needs-p forms0) (xa-tr-ifm-needs-p ifm)))
-            (pa (if need (xa-tr-pass-a forms0 (xa-tr-seed-ctx ifm nil)) nil))
-            (forms (xa-expand-type-aliases-if (if need (car pa) forms0) ifm))
+            (_rsv (if need (xa-tr-chk-reserved forms0) t))
+            (sgen (if need (xa-tr-seed-gen-forms ifm nil) nil))
+            (forms1 (if (null sgen) forms0 (xa-append-fast sgen forms0)))
+            (taforms (xa-expand-type-aliases-if forms1 ifm))
+            (pa (if need (xa-tr-pass-a taforms (xa-tr-seed-ctx ifm nil)) nil))
+            (forms (if need (car pa) taforms))
             (seed (xa-mac-seed-metas ifm nil nil))
             (alltp (let ((h (xa-avl-get "__all_tparams" seed))) (if (null h) nil (cdr h))))
             (st1 (xa-mac-collect-hdrs forms seed alltp))
@@ -14260,7 +14840,8 @@
 (def xa-fe-scan-defun (hn args rem flags)
   (let* ((isgen (and (pairp args) (pairp (car args))))
          (fn (if (pairp args) (xa-def-hdr-name (car args)) nil))
-         (f0 (xa-fe-flag-set flags 4 (or isgen (equal hn "def") (equal hn "def-")))))
+         (isrsv (and (not (null fn)) (symbolp fn) (xa-tr-reserved-name-p (string-downcase (str fn)))))
+         (f0 (xa-fe-flag-set flags 4 (or isgen isrsv (equal hn "def") (equal hn "def-")))))
     (if (and (not (null fn)) (pairp (cdr args)) (xa-chk-param-list-p (nth 1 args)))
       (let* ((_fnok (if (xa-chk-bad-bind-p (str fn) nil)
                       (error (cat "Forbidden internal compiler op in user code: " (str fn)))

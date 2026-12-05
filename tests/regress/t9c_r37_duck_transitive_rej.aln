@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T9C (R37): a constrained generic cannot transitively pass its type parameter to a stricter generic.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(trait (Show a)
+  (shw ((x a)) -> str))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(impl (Show i64)
+  (def shw ((x i64)) -> str (str x)))
+
+(def (needs-show (a Show)) ((x a)) -> str
+  (shw x))
+
+(def (only-ord (a Ord)) ((x a)) -> str
+  (needs-show x))
+
+(def main () -> str
+  (only-ord 42))

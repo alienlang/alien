@@ -6005,7 +6005,31 @@
          nil)))
     (t nil)))
 
-;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, or __xa_mod_meta form.
+;; Check that at least one entry in a generic header tail is a Wave-T9C `(a Trait ...)` constraint list.
+(def xal-xif-hdr-has-con-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((pairp (car xs)) t)
+    (t (xal-xif-hdr-has-con-p (cdr xs)))))
+
+;; Validate one `__xa_gen_meta` constrained-generic template record `(__xa_gen_meta "<name>" (def (name ...) ...))`.
+(def xal-xif-gen-meta-p (f) -> bool
+  (and (fx= (xal-list-len f) 3)
+       (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
+       (let ((d (nth 2 f)))
+         (and (pairp d) (xal-xif-proper-list-p d) (fx>= (xal-list-len d) 4)
+              (symbolp (car d)) (not (null (car d)))
+              (let ((dh (string-downcase (str (car d)))))
+                (or (equal dh "def") (equal dh "defun")))
+              (let ((hdr (nth 1 d)))
+                (and (pairp hdr) (xal-xif-proper-list-p hdr)
+                     (symbolp (car hdr)) (not (null (car hdr)))
+                     (equal (string-downcase (str (car hdr))) (nth 1 f))
+                     (pairp (cdr hdr))
+                     (xal-xif-hdr-tparam-list-p (cdr hdr))
+                     (xal-xif-hdr-has-con-p (cdr hdr))))))))
+
+;; Validate that an unescaped XIF1 'M' payload parses as one well-formed __xa_struct_meta, __xa_data_meta, __xa_data_base, __xa_type_meta, __xa_trait_meta, __xa_impl_meta, __xa_gen_meta, or __xa_mod_meta form.
 ;; A __xa_type_meta record must carry its type-parameter list (effect parameters included, as "!e") in slot
 ;; 3 with exactly `arity` entries, so a record with tparams and target swapped is rejected here rather than
 ;; reaching the compiler's own interface validation.
@@ -6056,6 +6080,8 @@
                               (xal-xif-proper-list-p (nth 3 f))
                               (pairp (nth 3 f))
                               (xal-xif-impl-methods-p (nth 3 f))))
+                        ((equal h "__xa_gen_meta")
+                         (xal-xif-gen-meta-p f))
                         ((equal h "__xa_mod_meta")
                          (and (fx= (xal-list-len f) 6)
                               (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)
@@ -6892,15 +6918,18 @@
                 (cons "impl" (cat (nth 1 f) " for " (nth 2 f)))
                 nil))))))
     (let ((nm (xal-xif-meta-name m)))
-      (if (null nm)
-        nil
-        (cons (if (string-eq-at m 0 "(__xa_mod_meta") "mod" "typ") nm)))))
+      (cond
+        ((null nm) nil)
+        ((string-eq-at m 0 "(__xa_mod_meta") (cons "mod" nm))
+        ((string-eq-at m 0 "(__xa_gen_meta") (cons "gen" nm))
+        (t (cons "typ" nm))))))
 
 ;; Message prefix naming what a cross-unit metadata collision duplicates.
 (def xal-xif-dup-kind-msg ((kind str)) -> str
   (cond
     ((equal kind "mod") "Link error: duplicate module ")
     ((equal kind "impl") "Link error: duplicate impl of trait ")
+    ((equal kind "gen") "Link error: duplicate constrained generic ")
     (t "Link error: duplicate struct/data type ")))
 
 ;; Check one unit's module, struct/data/trait type, and impl metadata entries against previously seen owners to
@@ -6981,6 +7010,119 @@
     gmap
     (let ((nm (car names)))
       (xal-xif-seed-gmap (cdr names) smap (if (has gmap nm) gmap (put gmap nm (at (get smap nm) 1)))))))
+
+;; Combine a list of normalized `!cap` strings into a single capability bitmask.
+(def xal-xif-effs-mask ((es any) (acc i64)) -> i64
+  (if (not (pairp es))
+    acc
+    (xal-xif-effs-mask (cdr es)
+      (if (stringp (car es)) (fxor acc (xal-cap-tok-mask (car es))) acc))))
+
+;; Record `<trait>|<method> -> cap-mask` for every method of one `__xa_trait_meta` record.
+(def xal-xif-trait-effs-loop ((tlow str) (ms any) (acc xal-IntMap)) -> xal-IntMap
+  (if (not (pairp ms))
+    acc
+    (let* ((m (car ms))
+           (mlow (if (and (pairp m) (stringp (nth 0 m))) (string-downcase (nth 0 m)) nil))
+           (cm (if (and (pairp m) (fx>= (xal-list-len m) 4)) (xal-xif-effs-mask (nth 3 m) 0) 0)))
+      (xal-xif-trait-effs-loop tlow (cdr ms)
+        (if (and mlow (fx> cm 0)) (put acc (cat tlow "|" mlow) cm) acc)))))
+
+;; Collect `<trait>|<method> -> cap-mask` across one unit's metadata list.
+(def xal-xif-unit-trait-effs ((ms xal-StrList) (acc xal-IntMap)) -> xal-IntMap
+  (if (null ms)
+    acc
+    (let ((txt (car ms)))
+      (if (not (string-eq-at txt 0 "(__xa_trait_meta"))
+        (xal-xif-unit-trait-effs (cdr ms) acc)
+        (let ((r (try-parse-lisp txt)))
+          (if (not (eq (at r 0) 'ok))
+            (xal-xif-unit-trait-effs (cdr ms) acc)
+            (let ((f (if (pairp (at r 1)) (car (at r 1)) nil)))
+              (xal-xif-unit-trait-effs (cdr ms)
+                (if (and (pairp f) (fx>= (xal-list-len f) 5) (stringp (nth 1 f)))
+                  (xal-xif-trait-effs-loop (nth 1 f) (nth 4 f) acc)
+                  acc)))))))))
+
+;; Collect declared trait-method capability masks across all manifest units `0..n-1`.
+(def xal-xif-all-trait-effs ((i i64) (n i64) (imap xal-IdxVecMap) (acc xal-IntMap)) -> xal-IntMap
+  (if (fx>= i n)
+    acc
+    (xal-xif-all-trait-effs (fx+ i 1) n imap (xal-xif-unit-trait-effs (at (get imap i) 1) acc))))
+
+;; Seed capability masks for one `__xa_impl_meta` record's lowered `__xat_impl_*` helpers into `cmap`.
+(def xal-xif-impl-cmap-loop ((tlow str) (ps any) (teffs xal-IntMap) (cmap xal-IntMap)) -> xal-IntMap
+  (if (not (pairp ps))
+    cmap
+    (let* ((p (car ps))
+           (mlow (if (and (pairp p) (stringp (nth 0 p))) (nth 0 p) nil))
+           (mng (if (and (pairp p) (pairp (cdr p)) (stringp (nth 1 p))) (nth 1 p) nil))
+           (cm (if mlow (map-get-or teffs (cat tlow "|" mlow) 0) 0)))
+      (xal-xif-impl-cmap-loop tlow (cdr ps) teffs
+        (if (and mng (fx> cm 0)) (put cmap mng cm) cmap)))))
+
+;; Seed impl-helper capability masks from one unit's metadata records.
+(def xal-xif-unit-impl-cmap ((ms xal-StrList) (teffs xal-IntMap) (cmap xal-IntMap)) -> xal-IntMap
+  (if (null ms)
+    cmap
+    (let ((txt (car ms)))
+      (if (not (string-eq-at txt 0 "(__xa_impl_meta"))
+        (xal-xif-unit-impl-cmap (cdr ms) teffs cmap)
+        (let ((r (try-parse-lisp txt)))
+          (if (not (eq (at r 0) 'ok))
+            (xal-xif-unit-impl-cmap (cdr ms) teffs cmap)
+            (let ((f (if (pairp (at r 1)) (car (at r 1)) nil)))
+              (xal-xif-unit-impl-cmap (cdr ms) teffs
+                (if (and (pairp f) (fx>= (xal-list-len f) 4) (stringp (nth 1 f)))
+                  (xal-xif-impl-cmap-loop (nth 1 f) (nth 3 f) teffs cmap)
+                  cmap)))))))))
+
+;; Seed `cmap` with declared capability bitmasks of every lowered Wave-T9C impl helper across `0..n-1`.
+(def xal-xif-seed-cmap-loop ((i i64) (n i64) (imap xal-IdxVecMap) (teffs xal-IntMap) (cmap xal-IntMap)) -> xal-IntMap
+  (if (fx>= i n)
+    cmap
+    (xal-xif-seed-cmap-loop (fx+ i 1) n imap teffs
+      (xal-xif-unit-impl-cmap (at (get imap i) 1) teffs cmap))))
+
+;; Propagate Wave-T9C trait-method capability bitmasks onto their lowered `__xat_impl_*` names in `cmap`.
+(def xal-xif-seed-cmap ((n i64) (imap xal-IdxVecMap) (cmap xal-IntMap)) -> xal-IntMap
+  (let ((teffs (xal-xif-all-trait-effs 0 n imap (map))))
+    (if (fx= (xal-list-len (map-keys teffs)) 0)
+      cmap
+      (xal-xif-seed-cmap-loop 0 n imap teffs cmap))))
+
+;; Check whether any method of a `__xa_trait_meta` collides with a top-level user definition in `ugmap`.
+(def xal-xif-chk-trait-methods-def ((ms any) (tdisp str) (path str) (ugmap xal-IntMap))
+  (if (not (pairp ms))
+    nil
+    (let* ((m (car ms))
+           (mlow (if (and (pairp m) (stringp (nth 0 m))) (string-downcase (nth 0 m)) nil)))
+      (if (and mlow (has ugmap mlow))
+        (cat "Link error: trait method " mlow " of trait " tdisp " in " path " collides with top-level definition " mlow)
+        (xal-xif-chk-trait-methods-def (cdr ms) tdisp path ugmap)))))
+
+;; Check one unit's `__xa_trait_meta` entries against top-level user definitions across the manifest.
+(def xal-xif-chk-unit-trait-defs ((ms xal-StrList) (path str) (ugmap xal-IntMap))
+  (if (null ms)
+    nil
+    (let ((txt (car ms)))
+      (if (not (string-eq-at txt 0 "(__xa_trait_meta"))
+        (xal-xif-chk-unit-trait-defs (cdr ms) path ugmap)
+        (let ((r (try-parse-lisp txt)))
+          (if (not (eq (at r 0) 'ok))
+            (xal-xif-chk-unit-trait-defs (cdr ms) path ugmap)
+            (let* ((f (if (pairp (at r 1)) (car (at r 1)) nil))
+                   (err (if (and (pairp f) (fx>= (xal-list-len f) 5) (stringp (nth 2 f)))
+                          (xal-xif-chk-trait-methods-def (nth 4 f) (nth 2 f) path ugmap)
+                          nil)))
+              (if err err (xal-xif-chk-unit-trait-defs (cdr ms) path ugmap)))))))))
+
+;; Reject any cross-unit collision between a declared trait method and a top-level user definition.
+(def xal-xif-trait-def-clash ((i i64) (n i64) (imap xal-IdxVecMap) (paths xal-StrList) (ugmap xal-IntMap))
+  (if (fx>= i n)
+    nil
+    (let ((err (xal-xif-chk-unit-trait-defs (at (get imap i) 1) (nth i paths) ugmap)))
+      (if err err (xal-xif-trait-def-clash (fx+ i 1) n imap paths ugmap)))))
 
 ;; Collect the set of signature names defined by the current unit so it never imports its own XIF stubs.
 (def xal-xif-self-names ((sigs xal-VecList) (acc xal-StrSet)) -> xal-StrSet
@@ -7196,11 +7338,36 @@
     (bytes-concat (reverse acc))
     (xal-xif-names-bin (cdr names) (cons (cat (bytes-u32 (len (car names))) (car names)) acc))))
 
+;; Collect symbol names referenced inside one pulled `__xa_gen_meta` template so sibling helper functions
+;; it calls resolve as externs and stubs when the caller unit monomorphizes the template.
+(def xal-xif-gen-syms-of ((m str) (acc xal-StrSet)) -> xal-StrSet
+  (let ((r (try-parse-lisp m)))
+    (if (not (eq (at r 0) 'ok))
+      acc
+      (xal-xif-add-str-set (xal-xif-syms-loop (list (at r 1)) nil) acc))))
+
+;; Insert a list of strings into a string set.
+(def xal-xif-add-str-set ((xs xal-StrList) (acc xal-StrSet)) -> xal-StrSet
+  (if (null xs) acc (xal-xif-add-str-set (cdr xs) (put acc (car xs) t))))
+
+;; Collect referenced symbols across all pulled `__xa_gen_meta` records.
+(def xal-xif-gen-ref-names ((metas xal-StrList) (acc xal-StrSet)) -> xal-StrSet
+  (if (null metas)
+    acc
+    (xal-xif-gen-ref-names (cdr metas)
+      (if (string-eq-at (car metas) 0 "(__xa_gen_meta")
+        (xal-xif-gen-syms-of (car metas) acc)
+        acc))))
+
+;; Keep only names from `names` that exist as sibling signatures owned by a unit other than `self`.
+(def xal-xif-filter-sib-sigs ((names xal-StrList) (self i64) (smap xal-VecMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null names)
+    acc
+    (xal-xif-filter-sib-sigs (cdr names) self smap (xal-xif-add-sig (car names) self smap acc))))
+
 ;; Sibling units whose metas module `self` pulls (direct triggers from external and locally-pruned tokens, imports, and
 ;; the transitive meta closure), the sorted sibling signature names it references, and the mangled Wave-T9C impl-helper
-;; names those units publish: `(vec mods snames impl-bin)`. A unit that calls a trait method never spells an impl
-;; helper, because Pass B rewrites the call to one only after the linker has fixed the unit's externs and stubs, so
-;; those names are added here or the direct dispatch would reach an undeclared symbol.
+;; names (plus symbols referenced by pulled constrained-generic templates) those units publish: `(vec mods snames impl-bin)`.
 (def xal-xif-mods-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> vec
   (let* ((r1 (xal-xif-scan-cands cbin 0 (len cbin) self ictx (map) (map)))
          (m1 (if (fx= (len pbin) 0) (at r1 0) (xal-xif-scan-meta-trigs pbin 0 (len pbin) self (at ictx 1) (at r1 0))))
@@ -7208,12 +7375,15 @@
          (snames (xal-sort-str-list (map-keys (at r2 1))))
          (seed (xal-xif-closure-seed snames (at ictx 2) (map-keys (at r2 0)) (at ictx 0) nil))
          (mods (xal-xif-meta-closure seed self ictx (at r2 0)))
-         (impls (xal-sort-str-list
-                  (map-keys (xal-xif-impl-names
-                              (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil)
-                              (at ictx 2) (map))))))
-    (vec mods (if (null impls) snames (xal-sort-str-list (append impls snames)))
-      (if (null impls) "" (xal-xif-names-bin impls nil)))))
+         (pmetas (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil))
+         (impl-set (xal-xif-impl-names pmetas (at ictx 2) (map)))
+         (gen-set (xal-xif-gen-ref-names pmetas (map)))
+         (gen-sigs (xal-xif-filter-sib-sigs (map-keys gen-set) self (at ictx 2) impl-set))
+         (extra-s (xal-sort-str-list (map-keys gen-sigs)))
+         (cands-set (xal-xif-add-str-set (map-keys gen-set) impl-set))
+         (extra-c (xal-sort-str-list (map-keys cands-set))))
+    (vec mods (if (null extra-s) snames (xal-sort-str-list (append extra-s snames)))
+      (if (null extra-c) "" (xal-xif-names-bin extra-c nil)))))
 
 ;; Only the `(xif-meta ...)` items module `self`'s compile receives (or "" when none), the input of interface phase 2.
 (def xal-xif-meta-text-for ((self i64) (cbin str) (pbin str) (ibin str) (ictx vec)) -> str
@@ -8683,7 +8853,11 @@
                                     (bind (imap0 lerr) (xal-xif-load-all xif-xps secret 0 (map))
                                       (if lerr
                                         (vec nil nil 0 0 lerr nil)
-                                        (let ((derr (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map))))
+                                        (let* ((derr0 (xal-xif-dup-check 0 (length xif-xps) imap0 user-paths (map)))
+                                               (derr (if derr0
+                                                       derr0
+                                                       (bind (ugmap _uu _uc) (xal-merge-all-sigs sums (map) (map) (map))
+                                                         (xal-xif-trait-def-clash 0 (length xif-xps) imap0 user-paths ugmap)))))
                                           (if derr
                                             (vec nil nil 0 0 derr nil)
                                             (bind (imap rerr) (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
@@ -8694,13 +8868,14 @@
                                             (let* ((ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map)))
                                                            (xal-dbase-pins imap0 n-user)))
                                                    (gmap (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1))
+                                                   (cmap1 (xal-xif-seed-cmap n-user imap cmap))
                                                    (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
                                                             (if std-raw (put m0 std-x2 std-raw) m0))))
                                               ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
                                               (bind (user-x2s comp-jobs uhits umisses raws-map)
                                                       (xal-plan-all-objs
                                                         user-paths eff-paths hashes sizes sums
-                                                        (vec compiler-bin comp-key cache-dir gmap umap cmap secret ictx (cons target tc-mode))
+                                                        (vec compiler-bin comp-key cache-dir gmap umap cmap1 secret ictx (cons target tc-mode))
                                                         raws0)
                                                 (let ((uerr (xal-run-compile-jobs comp-jobs nw)))
                                                   (if uerr
@@ -11575,7 +11750,39 @@
           "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 111))\n"
           "(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 999))\n"
           "(def main () -> i64 (cmp 1 2))\n")
-        "duplicate impl of trait" t))))
+        "duplicate impl of trait" t)
+      ;; R37: cross-unit constrained generic defined in its own unit (u2) and called from u3.
+      (xal-st-xif-build comp "cross-unit constrained generic in dedicated unit"
+        (list trait-u impl-i64
+          "(def (mx (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n"
+          "(def main () -> i64 (mx 3 9))\n")
+        "9" nil)
+      ;; R37: impl unit listed before its trait unit in manifest order resolves cleanly.
+      (xal-st-xif-build comp "impl unit ordered before trait unit"
+        (list impl-i64 trait-u "(def main () -> i64 (cmp 9 2))\n")
+        "7" nil)
+      ;; R37: cross-unit struct and ADT impl targets resolve cleanly.
+      (xal-st-xif-build comp "cross-unit struct and ADT impl targets"
+        (list "(struct Pt (x i64))\n(data Bx (Bx (v i64)))\n"
+          "(trait (Tag a) (tg ((x a)) -> i64))\n"
+          "(impl (Tag Pt) (def tg ((x Pt)) -> i64 (Pt-x x)))\n(impl (Tag Bx) (def tg ((x Bx)) -> i64 (match x ((Bx v) v))))\n"
+          "(def main () -> (list i64) (list (tg (make-Pt 7)) (tg (Bx 9))))\n")
+        "(7 9)" nil)
+      ;; R37: cross-unit !io trait method links when main declares !io and rejects pure main.
+      (xal-st-xif-build comp "cross-unit !io trait method allowed with !io main"
+        (list "(trait (Emit a) (emit ((x a)) -> i64 !io))\n"
+          "(impl (Emit i64) (def emit ((x i64)) -> i64 !io (progn (print \"OK_IO\") x)))\n"
+          "(def main () -> i64 !io (emit 42))\n")
+        "OK_IO\n42" nil)
+      (xal-st-xif-build comp "cross-unit !io trait method rejected in pure main"
+        (list "(trait (Emit a) (emit ((x a)) -> i64 !io))\n"
+          "(impl (Emit i64) (def emit ((x i64)) -> i64 !io (progn (print \"BAD_IO\") x)))\n"
+          "(def main () -> i64 (emit 42))\n")
+        "requires !io" t)
+      ;; R37: cross-unit collision between a trait method and a top-level user def is rejected.
+      (xal-st-xif-build comp "cross-unit trait method vs top-level def collision rejected"
+        (list trait-u impl-i64 "(def cmp ((x i64) (y i64)) -> i64 222)\n(def main () -> i64 (cmp 1 2))\n")
+        "collides with top-level definition" t))))
 
 ;; Whole-program ADT tag bases across units on x86-64 AIR and aarch64-linux (run under `qemu`, built only when ""):
 ;; taa/tguh share hash slot 23117, tab/tgui slot 23118 and tac slot 23119, so later units' isolated bases are pinned to

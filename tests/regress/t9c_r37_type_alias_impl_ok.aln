@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C (R37): type aliases inside trait/impl targets plus trait-level ensures contracts compile and run cleanly.
+(type Num i64)
+
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64 (ensures (>= result -1000))))
+
+(impl (Ord Num)
+  (def cmp ((x Num) (y Num)) -> Num (- x y)))
+
+(def (mx (a Ord)) ((x a) (y a)) -> a
+  (ensures (>= (cmp result x) 0))
+  (if (> (cmp x y) 0) x y))
+
+(def main () -> (list i64)
+  (list (cmp 8 3) (mx 4 9)))

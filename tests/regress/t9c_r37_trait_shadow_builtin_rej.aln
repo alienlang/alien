@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T9C (R37): a trait method cannot shadow a core builtin or special form.
+(trait (Fake a)
+  (len ((x a)) -> i64))
+
+(impl (Fake i64)
+  (def len ((x i64)) -> i64 999))
+
+(def main () -> i64
+  (len 1))

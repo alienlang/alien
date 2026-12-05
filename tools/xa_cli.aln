@@ -5795,6 +5795,55 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-defun-has-ensures-p ((f any)) -> bool
   (xac-defun-has-ensures-with f (map)))
 
+;; Test whether a top-level form is a Wave-T9C `(trait (Name a) (method ...) ...)` declaration.
+(def xac-is-trait-form-p ((f any)) -> bool
+  (and (pairp f) (symbolp (car f))
+       (equal (string-downcase (str (car f))) "trait")
+       (pairp (cdr f)) (pairp (car (cdr f))) (symbolp (car (car (cdr f))))))
+
+;; Test whether a trait method tail after `-> RetType` carries any `ensures` (or `requires` when `any-c` is true).
+(def xac-trait-tail-has-contract-p ((tail any) (any-c bool)) -> bool
+  (cond
+    ((not (pairp tail)) nil)
+    ((and (pairp (car tail)) (symbolp (car (car tail)))
+          (let ((k (string-downcase (str (car (car tail))))))
+            (or (equal k "ensures") (and any-c (equal k "requires")))))
+     t)
+    (t (xac-trait-tail-has-contract-p (cdr tail) any-c))))
+
+;; Collect `<trait>|<method>` keys for every method of one `(trait ...)` form carrying contracts.
+(def xac-collect-trait-cset-methods ((tlow str) (ms any) (any-c bool) (acc xac-StrIntMap)) -> xac-StrIntMap
+  (if (not (pairp ms))
+    acc
+    (let* ((m (car ms))
+           (has-c (and (pairp m) (symbolp (car m)) (pairp (cdr m)) (pairp (cddr m))
+                       (symbolp (nth 2 m)) (equal (str (nth 2 m)) "->")
+                       (pairp (cdr (cddr m)))
+                       (xac-trait-tail-has-contract-p (cddr (cddr m)) any-c))))
+      (xac-collect-trait-cset-methods tlow (cdr ms) any-c
+        (if has-c (put acc (cat tlow "|" (string-downcase (str (car m)))) 1) acc)))))
+
+;; Collect `<trait>|<method>` keys for all top-level trait methods declaring contracts.
+(def xac-collect-trait-cset ((forms (list any)) (any-c bool) (acc xac-StrIntMap)) -> xac-StrIntMap
+  (if (null forms)
+    acc
+    (let ((f (car forms)))
+      (xac-collect-trait-cset (cdr forms) any-c
+        (if (xac-is-trait-form-p f)
+          (xac-collect-trait-cset-methods (string-downcase (str (car (cadr f)))) (cddr f) any-c acc)
+          acc)))))
+
+;; Count contracted methods in one `(impl (Trait Type) (def m ...) ...)` block, counting each method once
+;; whether its contract is declared on the impl method itself or carried from the trait declaration.
+(def xac-count-impl-contracts ((tlow str) (cls any) (tmap xac-StrIntMap) (tcset xac-StrIntMap) (any-c bool) (acc i64)) -> i64
+  (if (not (pairp cls))
+    acc
+    (let* ((d (car cls))
+           (own (if any-c (xac-defun-has-any-contract-with d tmap) (xac-defun-has-ensures-with d tmap)))
+           (mlow (if (and (pairp d) (pairp (cdr d)) (symbolp (cadr d))) (string-downcase (str (cadr d))) ""))
+           (from-tr (and (fx> (len mlow) 0) (has tcset (cat tlow "|" mlow)))))
+      (xac-count-impl-contracts tlow (cdr cls) tmap tcset any-c (if (or own from-tr) (+ acc 1) acc)))))
+
 ;; Test whether a top-level form is a Wave-T9C `(impl (Trait Type) (def m ...) ...)` declaration whose method
 ;; clauses hold ordinary def bodies the contract and spec scanners must still see.
 (def xac-is-impl-form-p ((f any)) -> bool
@@ -5806,8 +5855,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-impl-clauses ((f any)) -> any
   (if (xac-is-impl-form-p f) (cddr f) nil))
 
-;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
-(def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> i64
+;; Count functions with ensures/refinement contracts across top-level, module, and trait/impl forms to guard against silent proof skipping.
+(def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap) (tcset xac-StrIntMap)) -> i64
   (if (null forms)
     acc
     (let* ((f (car forms))
@@ -5817,18 +5866,19 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
          (let* ((mname (string-downcase (str (cadr f))))
                 (mt (get mtyps mname))
                 (mod-t (if (null mt) base-tmap (xac-bind-imported-tkeys (map-keys mt) mname nil t base-tmap)))
-                (sub-cnt (xac-count-contracts-loop (cddr f) 0 mname mod-t mod-t mexps mtyps)))
-           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+                (sub-cnt (xac-count-contracts-loop (cddr f) 0 mname mod-t mod-t mexps mtyps tcset)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps tcset)))
         ((and (pairp f) (eq (car f) 'import))
          (let ((nt (xac-apply-imp-types f cur-mod tmap mexps mtyps)))
-           (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps)))
+           (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps tcset)))
         ((xac-is-impl-form-p f)
-         (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
+         (let* ((tlow (if (symbolp (car (cadr f))) (string-downcase (str (car (cadr f)))) ""))
+                (sub-cnt (xac-count-impl-contracts tlow (xac-impl-clauses f) tmap tcset nil 0)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps tcset)))
         (t
          (xac-count-contracts-loop rem
            (if (xac-defun-has-ensures-with f tmap) (+ acc 1) acc)
-           cur-mod base-tmap tmap mexps mtyps))))))
+           cur-mod base-tmap tmap mexps mtyps tcset))))))
 
 ;; Collect all declared struct/data/type-alias arities and per-module type sets across a parsed program.
 (def xac-collect-mod-tdecls-state ((forms (list any)) (cur-mod any) (tmap xac-StrIntMap) (mtyps xac-ModTypeMap)) -> (pair xac-StrIntMap xac-ModTypeMap)
@@ -5865,8 +5915,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     ((forms (xac-parse-lisp (read-file path))))
     (let* ((st (xac-collect-mod-tdecls-state forms nil (map) (map)))
            (base-t (car st))
-           (mtyps (cdr st)))
-      (cons t (xac-count-contracts-loop forms 0 nil base-t base-t (map) mtyps)))))
+           (mtyps (cdr st))
+           (tcset (xac-collect-trait-cset forms nil (map))))
+      (cons t (xac-count-contracts-loop forms 0 nil base-t base-t (map) mtyps tcset)))))
 
 ;; Check whether any parameter binding in a function signature carries a refinement predicate.
 (def xac-params-have-refinement-p ((params any)) -> bool
@@ -6169,7 +6220,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (cons nil "runtime source projection changed an executable form")))))))))
 
 ;; Count functions with any contract/refinement and top-level law declarations across a parsed program.
-(def xac-count-native-loop ((forms (list any)) (s-acc i64) (l-acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> (pair i64 i64)
+(def xac-count-native-loop ((forms (list any)) (s-acc i64) (l-acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap) (tcset xac-StrIntMap)) -> (pair i64 i64)
   (if (null forms)
     (cons s-acc l-acc)
     (let ((f (car forms))
@@ -6180,20 +6231,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                 (mt (get mtyps mname))
                 (mod-t0 (if (null mt) base-tmap (xac-bind-imported-tkeys (map-keys mt) mname nil t base-tmap)))
                 (mod-t (xac-resolve-imp-tmap-loop (cddr f) mname mod-t0 mexps mtyps))
-                (sub (xac-count-native-loop (cddr f) 0 0 mname mod-t mod-t mexps mtyps)))
-           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+                (sub (xac-count-native-loop (cddr f) 0 0 mname mod-t mod-t mexps mtyps tcset)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps tcset)))
         ((and (pairp f) (eq (car f) 'import))
          (let ((nt (xac-apply-imp-types f cur-mod tmap mexps mtyps)))
-           (xac-count-native-loop rem s-acc l-acc cur-mod base-tmap nt mexps mtyps)))
+           (xac-count-native-loop rem s-acc l-acc cur-mod base-tmap nt mexps mtyps tcset)))
         ((xac-is-law-form-p f)
-         (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps))
+         (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps tcset))
         ((xac-is-impl-form-p f)
-         (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
-           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
+         (let* ((tlow (if (symbolp (car (cadr f))) (string-downcase (str (car (cadr f)))) ""))
+                (sub-s (xac-count-impl-contracts tlow (xac-impl-clauses f) tmap tcset t 0)))
+           (xac-count-native-loop rem (+ s-acc sub-s) l-acc cur-mod base-tmap tmap mexps mtyps tcset)))
         (t
          (xac-count-native-loop rem
            (if (xac-defun-has-any-contract-with f tmap) (+ s-acc 1) s-acc)
-           l-acc cur-mod base-tmap tmap mexps mtyps))))))
+           l-acc cur-mod base-tmap tmap mexps mtyps tcset))))))
 
 ;; Parse a source file and count declared specs and laws for --verify-native completeness checks.
 (def xac-count-native-specs-and-laws-file ((path str)) -> (xac-Result any) !fs-ro
@@ -6202,8 +6254,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (let* ((st (xac-collect-mod-tdecls-state forms nil (map) (map)))
            (base-t (car st))
            (mtyps (cdr st))
-           (top-t (xac-resolve-imp-tmap-loop forms nil base-t (map) mtyps)))
-      (cons t (xac-count-native-loop forms 0 0 nil base-t top-t (map) mtyps)))))
+           (top-t (xac-resolve-imp-tmap-loop forms nil base-t (map) mtyps))
+           (tcset (xac-collect-trait-cset forms t (map))))
+      (cons t (xac-count-native-loop forms 0 0 nil base-t top-t (map) mtyps tcset)))))
 
 ;; Advance past consecutive ASCII decimal digits starting at index i.
 (def xac-scan-digits-end ((s str) (i i64) (n i64)) -> i64

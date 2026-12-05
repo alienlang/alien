@@ -2834,7 +2834,7 @@
                                      (xa-ta-valid-meta-p m))
                                 (and (equal mh "__xa_mod_meta")
                                      (xa-mod-valid-meta-p m))
-                                (and (xa-str-in mh "__xa_trait_meta" "__xa_impl_meta")
+                                (and (xa-str-in mh "__xa_trait_meta" "__xa_impl_meta" "__xa_gen_meta")
                                      (xa-tr-valid-meta-p m)))))))
             (xa-xao-chk-ifitems (cdr xs))
             (error "Malformed XAO interface meta item")))
@@ -3600,6 +3600,8 @@
         ((xa-trm-impl-form-p f)
          (let ((hd (xa-trm-impl-head f)))
            (xa-trm-form-triggers (cdr forms) (if (null hd) acc (cons (car hd) (cons (cdr hd) acc))))))
+        ((xa-tr-pub-gen-p f)
+         (xa-trm-form-triggers (cdr forms) (cons (xa-tr-def-name f) acc)))
         (t (xa-trm-form-triggers (cdr forms) acc))))))
 
 ;; Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
@@ -3850,6 +3852,7 @@
 (def xa-xif-sig-line (f stypes isgen)
   (let* ((hdr (nth 1 f))
          (isgenfn (pairp hdr))
+         (iscon (xa-tr-cparam-hdr-p hdr))
          (hdn (xa-def-hdr-name hdr))
          (sthdr (xa-trm-hdr-bare hdr))
          (fname (if (symbolp hdn) (string-downcase (str hdn)) (string-downcase (str hdr))))
@@ -3862,6 +3865,7 @@
          (rawcap (nth 3 sig))
          (mv-cnt (if hasret 1 (xa-xif-body-mv-count (nth 4 sig)))))
     (cond
+      (iscon nil)
       ((or isgen isgenfn hasret (xa-xif-params-typed-p params) (>= (xa-rest-marker-idx params 0) 0))
        (let* ((sp (xa-xif-strip-params params nil))
               (pts (xa-xif-param-raw-types sp nil))
@@ -3989,7 +3993,8 @@
     (let ((hn (string-downcase (str (car f)))))
       (cond
         ((or (equal hn "def") (equal hn "defun"))
-         (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f)))))
+         (if (and (pairp (cdr f)) (pairp (cdr (cdr f))) (pairp (cdr (cdr (cdr f))))
+                  (null (xa-tr-cparam-hdr-p (nth 1 f))))
            (let* ((tail (cdr (cdr (cdr f))))
                   (sig (xa-split-defun-sig tail)))
              (cond

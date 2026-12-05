@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9C (R37): a constrained generic cannot call a method of a trait its header does not constrain.
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64))
+
+(trait (Show a)
+  (shw ((x a)) -> str))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+
+(impl (Show i64)
+  (def shw ((x i64)) -> str (str x)))
+
+(def (bad (a Ord)) ((x a)) -> str
+  (shw x))
+
+(def main () -> str
+  (bad 42))
