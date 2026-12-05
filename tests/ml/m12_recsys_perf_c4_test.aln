@@ -26,6 +26,7 @@
 (import exp.ml.data :as mdata)
 (import exp.ml.recsys_serve :as rs)
 (import exp.ml.serve_quant :as sq)
+(import exp.ml.plan_opt_rt :as popt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & Helpers
@@ -138,13 +139,17 @@
 ;; Gate 1: lib/acr_http.aln Amortized Pool Sweep & Exact Expiry Semantics
 ;; ---------------------------------------------------------------------------
 
-;; Returns source of the ACR HTTP pool expiry & concurrency child probe compiled with --strict-types.
+;; Returns source of the ACR HTTP pool expiry, checkin-reclaim & concurrency probe (--strict-types).
 (def- pool-probe-source () -> str
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(def- (ok-handler v w) ((req (map sym v))) -> (map sym w)\n"
-      "  (http/acr-http-text 200 \"ok\"))\n"
+      "(def- open-fd-count () -> i64 !fs-ro (len (sys-readdir \"/proc/self/fd\")))\n"
+      "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
+      "  (let ((n (open-fd-count)))\n"
+      "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
+      "(def- (ok-handler v w) ((req (map sym v))) -> (map sym w) !actors\n"
+      "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 160) (http/acr-http-text 200 \"slow\")) (http/acr-http-text 200 \"ok\")))\n"
       "(def- burst-worker ((pool (pid http/HttpPoolCmd)) (port i64) (n i64) (me (pid i64)) (ok i64)) -> bool (!io !actors)\n"
       "  (if (fx<= n 0)\n"
       "    (progn (send me ok) t)\n"
@@ -152,14 +157,18 @@
       "      (burst-worker pool port (fx- n 1) me (if (and (not (null r)) (fx= (get r ':status) 200)) (fx+ ok 1) ok)))))\n"
       "(def- spawn-burst ((pool (pid http/HttpPoolCmd)) (port i64) (nw i64) (per i64) (me (pid i64))) -> bool (!io !actors)\n"
       "  (if (fx<= nw 0) t\n"
-      "    (progn\n"
-      "      (spawn (lambda () (burst-worker pool port per me 0)) nil)\n"
-      "      (spawn-burst pool port (fx- nw 1) per me))))\n"
+      "    (progn (spawn (lambda () (burst-worker pool port per me 0)) nil) (spawn-burst pool port (fx- nw 1) per me))))\n"
       "(def- collect-burst ((nw i64) (acc i64)) -> i64 !actors\n"
       "  (if (fx<= nw 0) acc (collect-burst (fx- nw 1) (fx+ acc (recv)))))\n"
-      "(def main () -> i64 (!io !actors !dyn)\n"
+      "(def main () -> i64 (!io !fs-ro !actors !dyn)\n"
       "  (let* ((srv (http/acr-http-serve 0 ok-handler))\n"
-      "         (port (http/acr-http-port srv)))\n"
+      "         (port (http/acr-http-port srv))\n"
+      "         ;; Warm up ACR reactor epoll/eventfd threads before sampling baseline fd count.\n"
+      "         (pw (http/acr-http-pool-start 1 5000))\n"
+      "         (_rw (http/acr-http-pool-request pw \"127.0.0.1\" port \"GET\" \"/warm\" nil \"\" 2000))\n"
+      "         (_sw (http/acr-http-pool-stop pw))\n"
+      "         (_tw (recv-timeout 40))\n"
+      "         (fd-base (open-fd-count)))\n"
       "    ;; 1a: Exact idle expiry on checkout & stats (idle-timeout-ms = 60, < 64 messages)\n"
       "    (let* ((p1 (http/acr-http-pool-start 2 60))\n"
       "           (r1 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/a\" nil \"\" 2000))\n"
@@ -168,9 +177,7 @@
       "        (error \"pool 1a initial checkin failed\") nil)\n"
       "      (recv-timeout 140)\n"
       "      (let ((st2 (http/acr-http-pool-stats p1)))\n"
-      "        (if (not (fx= (get st2 'idle) 0))\n"
-      "          (error (cat \"pool 1a stats stale idle=\" (str (get st2 'idle)))) nil))\n"
-      "      ;; Put another socket, let it expire without calling stats first, verify checkout never reuses it\n"
+      "        (if (not (fx= (get st2 'idle) 0)) (error (cat \"pool 1a stats stale idle=\" (str (get st2 'idle)))) nil))\n"
       "      (let ((r2 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/b\" nil \"\" 2000)))\n"
       "        (if (or (null r2) (not (fx= (get r2 ':status) 200))) (error \"pool 1a r2 failed\") nil))\n"
       "      (recv-timeout 140)\n"
@@ -179,30 +186,133 @@
       "        (if (or (null r3) (not (fx= (get st3 'hits) 0)) (not (fx= (get st3 'misses) 3)))\n"
       "          (error (cat \"pool 1a checkout reused expired socket: \" (format-sexp st3))) nil))\n"
       "      (http/acr-http-pool-stop p1))\n"
-      "    ;; 1b: Capacity reclaim on full-origin checkin when existing entry is expired (limit=1, idle=60ms)\n"
+      "    ;; 1b (LOW-4): Real full-origin checkin expiry reclaim via concurrent /slow + /fast (limit=1, idle=60ms)\n"
       "    (let* ((p2 (http/acr-http-pool-start 1 60))\n"
-      "           (r1 (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/1\" nil \"\" 2000)))\n"
-      "      (if (null r1) (error \"pool 1b r1 failed\") nil)\n"
-      "      (recv-timeout 140)\n"
-      "      (let* ((r2 (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/2\" nil \"\" 2000))\n"
-      "             (r3 (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/3\" nil \"\" 2000))\n"
-      "             (st (http/acr-http-pool-stats p2)))\n"
-      "        (if (or (null r2) (null r3) (fx< (get st 'hits) 1))\n"
-      "          (error (cat \"pool 1b failed to retain fresh socket after expiry: \" (format-sexp st))) nil))\n"
-      "      (http/acr-http-pool-stop p2))\n"
+      "           (me (self))\n"
+      "           (_sp (spawn (lambda ()\n"
+      "                         (let ((rs (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)))\n"
+      "                           (send me (if (and (not (null rs)) (fx= (get rs ':status) 200)) 1 0)))) nil))\n"
+      "           (_w (recv-timeout 25))\n"
+      "           (rf (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/fast\" nil \"\" 2000))\n"
+      "           (slow-ok (recv))\n"
+      "           (st-mid (http/acr-http-pool-stats p2))\n"
+      "           (r3 (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/fast2\" nil \"\" 2000))\n"
+      "           (st-end (http/acr-http-pool-stats p2)))\n"
+      "      (http/acr-http-pool-stop p2)\n"
+      "      (let ((fd-1b (wait-fds-settled fd-base 25)))\n"
+      "        (if (or (null rf) (not (fx= slow-ok 1)) (null r3)\n"
+      "                (not (fx= (get st-mid 'idle) 1)) (not (fx= (get st-end 'hits) 1)) (fx> fd-1b fd-base))\n"
+      "          (error (cat \"pool 1b checkin reclaim failed mid=\" (format-sexp st-mid) \" end=\" (format-sexp st-end)\n"
+      "                      \" fd=\" (str fd-1b) \" base=\" (str fd-base))) nil)))\n"
       "    ;; 1c: High-concurrency burst across > 200 requests (32 actors x 10 reqs = 320 reqs, ~960 pool msgs)\n"
       "    (let* ((p3 (http/acr-http-pool-start 32 5000))\n"
       "           (_sp (spawn-burst p3 port 32 10 (self)))\n"
       "           (ok (collect-burst 32 0))\n"
       "           (st (http/acr-http-pool-stats p3)))\n"
       "      (http/acr-http-pool-stop p3)\n"
-      "      (http/acr-http-stop srv)\n"
-      "      (if (or (not (fx= ok 320)) (fx< (get st 'hits) 200))\n"
-      "        (error (cat \"pool 1c burst failed ok=\" (str ok) \" stats=\" (format-sexp st)))\n"
-      "        (progn (print (cat \"POOL_PROBE_OK ok=\" (str ok) \" hits=\" (str (get st 'hits))\n"
-      "                           \" misses=\" (str (get st 'misses)))) 0)))))\n")))
+      "      (let ((fd-1c (wait-fds-settled fd-base 30)))\n"
+      "        (http/acr-http-stop srv)\n"
+      "        (if (or (not (fx= ok 320)) (fx< (get st 'hits) 200) (fx> fd-1c fd-base))\n"
+      "          (error (cat \"pool 1c burst failed ok=\" (str ok) \" fd=\" (str fd-1c) \" base=\" (str fd-base)\n"
+      "                      \" stats=\" (format-sexp st)))\n"
+      "          (progn (print (cat \"POOL_PROBE_OK ok=\" (str ok) \" hits=\" (str (get st 'hits))\n"
+      "                             \" misses=\" (str (get st 'misses)) \" fds=\" (str fd-1c) \"/\" (str fd-base))) 0))))))\n")))
 
-;; Runs Gate 1 by compiling and executing the ACR HTTP pool probe with --strict-types.
+;; Returns source of the MEDIUM-1 + LOW-1 abandoned-checkout, nonce-matched Claim & late-release fd-leak probe.
+(def- pool-leak-probe-source () -> str
+  (bytes-concat
+    (list
+      "(import acr_http :as http)\n"
+      "(import acr_net :as net)\n"
+      "(def- open-fd-count () -> i64 !fs-ro (len (sys-readdir \"/proc/self/fd\")))\n"
+      "(def- wait-fds-settled ((target i64) (tries i64)) -> i64 (!fs-ro !actors)\n"
+      "  (let ((n (open-fd-count)))\n"
+      "    (if (or (fx<= n target) (fx<= tries 0)) n (progn (recv-timeout 20) (wait-fds-settled target (fx- tries 1))))))\n"
+      "(def- (ok-handler v w) ((req (map sym v))) -> (map sym w) !actors\n"
+      "  (if (equal (get req ':path) \"/slow\") (progn (recv-timeout 60) (http/acr-http-text 200 \"s\")) (http/acr-http-text 200 \"ok\")))\n"
+      "(def- raw-checkout ((pool (pid http/HttpPoolCmd)) (key str) (ttl-ms i64)) -> (pair i64 (? i64)) (!io !actors)\n"
+      "  (let* ((nonce (net/acr-monotonic-ns))\n"
+      "         (dl (fx+ nonce (fx* ttl-ms 1000000))))\n"
+      "    (send pool (http/HttpPoolCheckout (self) nonce key dl))\n"
+      "    (recv-match\n"
+      "      ((http/HttpPoolSocket from tag cnonce fd) :when (and (equal from pool) (fx= tag nonce)) (cons cnonce fd))\n"
+      "      ((:after 2000) (error \"raw-checkout timed out\")))))\n"
+      "(def main () -> i64 (!io !fs-ro !actors !dyn)\n"
+      "  (let* ((srv (http/acr-http-serve 0 ok-handler))\n"
+      "         (port (http/acr-http-port srv))\n"
+      "         (key (cat \"127.0.0.1:\" (str port)))\n"
+      "         ;; Warm up ACR reactor epoll/eventfd threads before sampling baseline fd count.\n"
+      "         (pw (http/acr-http-pool-start 1 5000))\n"
+      "         (_rw (http/acr-http-pool-request pw \"127.0.0.1\" port \"GET\" \"/warm\" nil \"\" 2000))\n"
+      "         (_sw (http/acr-http-pool-stop pw))\n"
+      "         (_tw (recv-timeout 40))\n"
+      "         (fd-base (open-fd-count)))\n"
+      "    ;; 1d-i (MEDIUM-1): Abandoned checkout followed by a cache miss from the SAME actor must leak 0 fds.\n"
+      "    (let* ((p1 (http/acr-http-pool-start 2 5000))\n"
+      "           (r1 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/init\" nil \"\" 2000))\n"
+      "           (co (raw-checkout p1 key 40)))\n"
+      "      (if (or (null r1) (null (cdr co))) (error \"1d-i setup failed\") nil)\n"
+      "      ;; Abandon co (never send Claim), wait past 40ms deadline (< 1s sweep, < 64 msgs), then issue normal miss.\n"
+      "      (recv-timeout 120)\n"
+      "      (let ((r2 (http/acr-http-pool-request p1 \"127.0.0.1\" port \"GET\" \"/miss\" nil \"\" 2000)))\n"
+      "        (if (null r2) (error \"1d-i follow-up request failed\") nil))\n"
+      "      (http/acr-http-pool-stop p1)\n"
+      "      (let ((fd1 (wait-fds-settled fd-base 30)))\n"
+      "        (if (fx> fd1 fd-base)\n"
+      "          (error (cat \"1d-i MEDIUM-1 fd leak: fd=\" (str fd1) \" base=\" (str fd-base))) nil)))\n"
+      "    ;; 1d-ii: Nonce-matched Claim: stale Claim(c1) must NOT drop newer checkout c2 from pending.\n"
+      "    (let* ((p2 (http/acr-http-pool-start 4 5000))\n"
+      "           (me (self))\n"
+      "           (_s1 (spawn (lambda () (send me (if (null (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)) 0 1))) nil))\n"
+      "           (_s2 (spawn (lambda () (send me (if (null (http/acr-http-pool-request p2 \"127.0.0.1\" port \"GET\" \"/slow\" nil \"\" 2000)) 0 1))) nil))\n"
+      "           (ok2 (fx+ (recv) (recv)))\n"
+      "           (co1 (raw-checkout p2 key 500))\n"
+      "           (co2 (raw-checkout p2 key 60)))\n"
+      "      (if (or (not (fx= ok2 2)) (null (cdr co1)) (null (cdr co2)) (fx= (car co1) (car co2)))\n"
+      "        (error \"1d-ii setup failed\") nil)\n"
+      "      ;; Send stale Claim for co1; co2 must remain tracked and be closed by expiry sweep.\n"
+      "      (send p2 (http/HttpPoolClaim (self) (car co1)))\n"
+      "      (recv-timeout 120)\n"
+      "      (let ((_st (http/acr-http-pool-stats p2)))\n"
+      "        (http/acr-http-pool-stop p2))\n"
+      "      (let ((fd2 (wait-fds-settled fd-base 30)))\n"
+      "        (if (fx> fd2 fd-base)\n"
+      "          (error (cat \"1d-ii nonce-claim fd leak: fd=\" (str fd2) \" base=\" (str fd-base))) nil)))\n"
+      "    ;; 1d-iii (LOW-1): Late-receipt HttpPoolRelease closes fd once and duplicate release is a safe no-op.\n"
+      "    (let* ((p3 (http/acr-http-pool-start 2 5000))\n"
+      "           (r1 (http/acr-http-pool-request p3 \"127.0.0.1\" port \"GET\" \"/rel\" nil \"\" 2000))\n"
+      "           (co (raw-checkout p3 key 500)))\n"
+      "      (if (or (null r1) (null (cdr co))) (error \"1d-iii setup failed\") nil)\n"
+      "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
+      "      (send p3 (http/HttpPoolRelease (self) (car co)))\n"
+      "      (let ((_st (http/acr-http-pool-stats p3)))\n"
+      "        (http/acr-http-pool-stop p3))\n"
+      "      (let ((fd3 (wait-fds-settled fd-base 30)))\n"
+      "        (http/acr-http-stop srv)\n"
+      "        (if (fx> fd3 fd-base)\n"
+      "          (error (cat \"1d-iii release fd leak: fd=\" (str fd3) \" base=\" (str fd-base)))\n"
+      "          (progn (print (cat \"POOL_LEAK_PROBE_OK fds=\" (str fd3) \"/\" (str fd-base))) 0))))))\n")))
+
+;; Prepares a temp lib directory exporting internal HttpPool protocol constructors for Gate 1d without altering pool logic.
+(def- prepare-pool-leak-lib! ((tmpdir str)) -> str (!fs !fs-ro !exec !try)
+  (let* ((ldir (sh/path-join tmpdir "pool_lib"))
+         (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
+         (_cp (sh/exec-cmd (list "cp" "lib/acr_net.aln" "lib/acr_supervisor.aln" "lib/acr_tls.aln" ldir) ""))
+         (src (read-file "lib/acr_http.aln"))
+         (needle "          HttpPoolCmd\n")
+         (repl (cat "          HttpPoolCmd\n"
+                    "          HttpPoolCheckout\n"
+                    "          HttpPoolClaim\n"
+                    "          HttpPoolRelease\n"
+                    "          HttpPoolReply\n"
+                    "          HttpPoolSocket\n"))
+         (pos (string-find src needle 0)))
+    (assert-true "found HttpPoolCmd export in lib/acr_http.aln" (fx>= pos 0))
+    (write-file (sh/path-join ldir "acr_http.aln")
+                (cat (sub src 0 pos) repl (sub src (fx+ pos (len needle)) (len src))))
+    ldir))
+
+;; Runs Gate 1 by compiling and executing both the public pool probe and the MEDIUM-1/LOW-1 fd-leak probe.
 (def- gate1-acr-pool! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src-p (sh/path-join tmpdir "pool_probe.aln"))
          (bin-p (sh/path-join tmpdir "pool_probe"))
@@ -211,9 +321,20 @@
                                             "--file" src-p "--bin" bin-p) ""))
          (_bc (assert-eq (cat "compile pool_probe: " (at bc 2)) 0 (at bc 0)))
          (rr (sh/exec-timeout 60 nil (list bin-p "--call" "main") ""))
-         (_rr (assert-eq (cat "run pool_probe: " (at rr 2)) 0 (at rr 0))))
-    (assert-true "pool probe output ok" (strx/contains (at rr 1) "POOL_PROBE_OK"))
-    (print (cat "[PASS] Gate 1: ACR HTTP pool amortized sweep + exact expiry/capacity/stats (" (strx/trim (at rr 1)) ")"))
+         (_rr (assert-eq (cat "run pool_probe: " (at rr 2)) 0 (at rr 0)))
+         (_ok1 (assert-true "pool probe output ok" (strx/contains (at rr 1) "POOL_PROBE_OK")))
+         (ldir (prepare-pool-leak-lib! tmpdir))
+         (src-l (sh/path-join tmpdir "pool_leak_probe.aln"))
+         (bin-l (sh/path-join tmpdir "pool_leak_probe"))
+         (_wl (write-file src-l (pool-leak-probe-source)))
+         (bcl (sh/exec-timeout 120 nil (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" ldir
+                                             "--file" src-l "--bin" bin-l) ""))
+         (_bcl (assert-eq (cat "compile pool_leak_probe: " (at bcl 2)) 0 (at bcl 0)))
+         (rrl (sh/exec-timeout 60 nil (list bin-l "--call" "main") ""))
+         (_rrl (assert-eq (cat "run pool_leak_probe: " (at rrl 2)) 0 (at rrl 0))))
+    (assert-true "pool leak probe output ok" (strx/contains (at rrl 1) "POOL_LEAK_PROBE_OK"))
+    (print (cat "[PASS] Gate 1: ACR HTTP pool sweep + checkin reclaim + MEDIUM-1/LOW-1 0-fd-leak ("
+                (strx/trim (at rr 1)) "; " (strx/trim (at rrl 1)) ")"))
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -305,7 +426,46 @@
       (check-qgemm-shape! s-sc s-1t s-4t (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) (fx+ 100 (fx* idx 37)))
       (check-qgemm-shapes-loop! s-sc s-1t s-4t (cdr shapes) (fx+ idx 1)))))
 
-;; Runs Gate 2: QGEMM q8_vnni bit-exact parity + NaN activation rejection without leaks.
+;; Reads one string field from rt-info on sess.
+(def- rt-info-field! ((sess rt/RtSession) (field str)) -> str (!io !net !try)
+  (let ((info (assert-ok (cat "rt-info " field) (rt/rt-info sess))))
+    (get-or info field "")))
+
+;; Verifies fused mid-plan (m >= 8) QGEMM q8_vnni NON_FINITE rollback leaves active_handles=0 and session healthy.
+(def- check-fused-midplan-rollback! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((qops (list "EW_CHAIN p:0 1 adds:0.0"
+                     (popt/qgemm-plan-line 'q8_vnni "r:0" "p:1" "p:2" 64 5 7)))
+         (qpid (assert-ok "fused-plan create" (rt/rt-plan-create sess 3 '(1) qops)))
+         (a-ok-raw (gen-f32-mat-bytes 64 7 401 0))
+         (a-nan-raw (cat (sub a-ok-raw 0 900) (bytes-u32 2143289344) (sub a-ok-raw 904 (len a-ok-raw))))
+         (w-raw (gen-u8-w-bytes 5 7 409))
+         (s-raw (gen-neg-scales-bytes 5 419))
+         (ha-ok (assert-ok "fused-plan up a-ok" (rt/rt-upload-bytes sess "f32" (fx* 64 7) a-ok-raw)))
+         (ha-nan (assert-ok "fused-plan up a-nan" (rt/rt-upload-bytes sess "f32" (fx* 64 7) a-nan-raw)))
+         (hw (assert-ok "fused-plan up w" (rt/rt-upload-bytes sess "u8" (fx* 5 7) w-raw)))
+         (hs (assert-ok "fused-plan up s" (rt/rt-upload-bytes sess "f32" 5 s-raw)))
+         (r1 (assert-ok "fused-plan run1" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o1 (assert-ok "fused-plan dl1" (rt/rt-download-bytes sess (car r1))))
+         (_fr1 (rt/rt-free sess (car r1)))
+         (r2 (assert-ok "fused-plan run2" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o2 (assert-ok "fused-plan dl2" (rt/rt-download-bytes sess (car r2))))
+         (_fr2 (rt/rt-free sess (car r2)))
+         (_eq12 (assert-eq "fused-plan arena reuse parity" o1 o2))
+         (_e1 (assert-err-contains "fused-plan NaN 1" (rt/rt-plan-run sess qpid (list ha-nan hw hs) nil) "NON_FINITE"))
+         (_e2 (assert-err-contains "fused-plan NaN 2" (rt/rt-plan-run sess qpid (list ha-nan hw hs) nil) "NON_FINITE"))
+         (r3 (assert-ok "fused-plan run3 post-NaN" (rt/rt-plan-run sess qpid (list ha-ok hw hs) nil)))
+         (o3 (assert-ok "fused-plan dl3" (rt/rt-download-bytes sess (car r3))))
+         (_fr3 (rt/rt-free sess (car r3)))
+         (_eq13 (assert-eq "fused-plan post-NaN parity" o1 o3)))
+    (rt/rt-plan-free sess qpid)
+    (rt/rt-free sess hs)
+    (rt/rt-free sess hw)
+    (rt/rt-free sess ha-nan)
+    (rt/rt-free sess ha-ok)
+    (assert-eq "fused-plan active_handles=0" "0" (rt-info-field! sess "active_handles"))
+    t))
+
+;; Runs Gate 2: QGEMM q8_vnni bit-exact parity, parallel-quant & K>16384 paths, scratch STATS, and NON_FINITE rollback.
 (def- gate2-qgemm-parity! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((w-sc (make-rt-wrapper! tmpdir "q_sc" rt-bin "export ALIEN_ML_THREADS=1 ALIEN_ML_QGEMM_IMPL=scalar"))
          (w-1t (make-rt-wrapper! tmpdir "q_1t" rt-bin "export ALIEN_ML_THREADS=1"))
@@ -313,6 +473,7 @@
          (s-sc (assert-ok "start sc" (rt/rt-start w-sc "cpu")))
          (s-1t (assert-ok "start 1t" (rt/rt-start w-1t "cpu")))
          (s-4t (assert-ok "start 4t" (rt/rt-start w-4t "cpu")))
+         (_q0 (assert-eq "fresh s-4t qgemm_scratch_bytes=0" "0" (rt-info-field! s-4t "qgemm_scratch_bytes")))
          (shapes (list
                    (list 256 256 13 0)
                    (list 256 256 13 7)
@@ -325,8 +486,13 @@
                    (list 33 17 513 4)
                    (list 17 35 19 3)
                    (list 1 32 128 0)
-                   (list 3 19 65 0)))
+                   (list 3 19 65 0)
+                   (list 16 1024 512 0)
+                   (list 32 1024 512 0)
+                   (list 33 9 16385 0)))
          (_ok (check-qgemm-shapes-loop! s-sc s-1t s-4t shapes 0))
+         (qsb (strx/parse-int-strict (rt-info-field! s-4t "qgemm_scratch_bytes")))
+         (_q1 (assert-true "s-4t qgemm_scratch_bytes > 0 after QGEMM" (and (not (null qsb)) (fx> qsb 0))))
          ;; Verify NaN activation rejection on fused M-split path does not leak slots or poison session.
          (a-bad
            (let ((base (gen-f32-mat-bytes 256 13 77 0)))
@@ -340,12 +506,28 @@
          (_f1 (rt/rt-free s-4t hs))
          (_f2 (rt/rt-free s-4t hw))
          (_f3 (rt/rt-free s-4t ha))
+         ;; Verify NaN rejection on parallel activation-quant path (m=32, n=1024, k=512).
+         (a-pbad
+           (let ((base (gen-f32-mat-bytes 32 512 83 0)))
+             (cat (sub base 0 50000) (bytes-u32 2143289344) (sub base 50004 (len base)))))
+         (wp-raw (gen-u8-w-bytes 1024 512 89))
+         (sp-raw (gen-neg-scales-bytes 1024 93))
+         (hap (assert-ok "up a-pbad" (rt/rt-upload-bytes s-4t "f32" (fx* 32 512) a-pbad)))
+         (hwp (assert-ok "up w-pbad" (rt/rt-upload-bytes s-4t "u8" (fx* 1024 512) wp-raw)))
+         (hsp (assert-ok "up s-pbad" (rt/rt-upload-bytes s-4t "f32" 1024 sp-raw)))
+         (_pnan (assert-err-contains "q8_vnni parallel-quant NaN" (rt/rt-qgemm! s-4t 'q8_vnni hap hwp hsp 32 1024 512) "NON_FINITE"))
+         (_fp1 (rt/rt-free s-4t hsp))
+         (_fp2 (rt/rt-free s-4t hwp))
+         (_fp3 (rt/rt-free s-4t hap))
+         ;; Verify fused mid-plan (m >= 8) arena NON_FINITE rollback with active_handles=0.
+         (_mp (check-fused-midplan-rollback! s-4t))
          ;; Confirm session remains healthy after NON_FINITE.
          (_post (check-qgemm-shape! s-sc s-1t s-4t 32 32 13 0 555)))
     (rt/rt-stop s-sc)
     (rt/rt-stop s-1t)
     (rt/rt-stop s-4t)
-    (print "[PASS] Gate 2: QGEMM q8_vnni 0-ULP bit-exact (scalar 1T == AVX-512 1T == 4T, 12 shapes + zero rows + NON_FINITE)")
+    (print (cat "[PASS] Gate 2: QGEMM q8_vnni 0-ULP bit-exact (15 shapes incl. parallel-quant & K=16385, "
+                "qgemm_scratch_bytes=" (str qsb) ", fused mid-plan NON_FINITE rollback active_handles=0)"))
     t))
 
 ;; ---------------------------------------------------------------------------
