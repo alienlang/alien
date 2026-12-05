@@ -378,10 +378,11 @@
   ;; Full-sequence GPT-2 forward pass and cross-entropy loss
   ;; ---------------------------------------------------------------------------
 
-  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x . (k-cache . v-cache)).
+  ;; Runs one GPT-2 Transformer block on x (B, T, D), returning (next-x (k-cache . v-cache) . gelu-cache).
+  ;; gelu-cache comes from the previous layer (nil first) so stacked layers share the GELU constants.
   (def- gpt2-block-prefill ((cfg Gpt2Config) (params (map str ten/Tensor))
-                            (li i64) (x ten/Tensor))
-    -> (pair ten/Tensor (pair ten/Tensor ten/Tensor))
+                            (li i64) (x ten/Tensor) (gelu-cache any))
+    -> (pair ten/Tensor (pair (pair ten/Tensor ten/Tensor) any))
     (let* ((d (gpt2config-n-embd cfg))
            (nh (gpt2config-n-head cfg))
            (dh (fx/ d nh))
@@ -415,19 +416,20 @@
            (merged (ten/t-reshape (ten/t-contiguous (ten/t-transpose attn 1 2)) (list b tlen d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
-           (fc (ops/t-gelu-tanh (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
-           (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
-      (cons x2 (cons kh vh))))
+           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d) gelu-cache))
+           (x2 (ops/t-add x1 (proj-fwd (car gr) mlp-proj-w mlp-proj-b conv1d))))
+      (cons x2 (cons (cons kh vh) (cdr gr)))))
 
   ;; Sequentially applies all GPT-2 blocks for full/prefill sequence, collecting per-layer KV caches.
   (def- gpt2-blocks-prefill-loop ((cfg Gpt2Config) (params (map str ten/Tensor))
                                   (li i64) (n-layer i64) (x ten/Tensor)
-                                  (kv-rev (list (pair ten/Tensor ten/Tensor))))
+                                  (kv-rev (list (pair ten/Tensor ten/Tensor))) (gelu-cache any))
     -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
     (if (fx>= li n-layer)
       (cons x (reverse kv-rev))
-      (let* ((res (gpt2-block-prefill cfg params li x)))
-        (gpt2-blocks-prefill-loop cfg params (fx+ li 1) n-layer (car res) (cons (cdr res) kv-rev)))))
+      (let* ((res (gpt2-block-prefill cfg params li x gelu-cache)))
+        (gpt2-blocks-prefill-loop cfg params (fx+ li 1) n-layer (car res)
+                                  (cons (car (cdr res)) kv-rev) (cdr (cdr res))))))
 
   ;; Runs GPT-2 prefill on prompt-ids returning (logits . KvCache) with logits of shape (B, T, V).
   (def gpt2-prefill ((cfg Gpt2Config) (params (map str ten/Tensor)) (prompt-ids any))
@@ -449,7 +451,7 @@
                 (ln-f-b (param-get params "transformer.ln_f.bias"))
                 (pos-ids (ten/tensor-arange tlen (ten/tensor-dtype ids)))
                 (x0 (ops/t-add (ops/t-embedding wte ids) (ops/t-embedding wpe pos-ids)))
-                (bres (gpt2-blocks-prefill-loop cfg params 0 (gpt2config-n-layer cfg) x0 nil))
+                (bres (gpt2-blocks-prefill-loop cfg params 0 (gpt2config-n-layer cfg) x0 nil nil))
                 (h (ops/t-layer-norm (car bres) ln-f-w ln-f-b (gpt2config-eps cfg)))
                 (logits (ops/t-linear h wte nil))
                 (cache (make-kvcache (cdr bres) tlen b)))
@@ -484,10 +486,12 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Runs one GPT-2 Transformer block for 1 new token attending over cached (k-past . v-past).
+  ;; caches is (attention-scale-cache . gelu-cache) from the previous layer (nil first); returns
+  ;; (next-x (k-full . v-full) . caches) so stacked layers share their broadcast constants.
   (def- gpt2-block-decode-step ((cfg Gpt2Config) (params (map str ten/Tensor))
                                 (li i64) (x ten/Tensor)
-                                (layer-kv (pair ten/Tensor ten/Tensor)))
-    -> (pair ten/Tensor (pair ten/Tensor ten/Tensor))
+                                (layer-kv (pair ten/Tensor ten/Tensor)) (caches any))
+    -> (pair ten/Tensor (pair (pair ten/Tensor ten/Tensor) any))
     (let* ((d (gpt2config-n-embd cfg))
            (nh (gpt2config-n-head cfg))
            (dh (fx/ d nh))
@@ -520,25 +524,27 @@
            (v-new (ten/t-reshape v head-shape))
            (k-full (ops/t-concat (list (car layer-kv) k-new) 2))
            (v-full (ops/t-concat (list (cdr layer-kv) v-new) 2))
-           (attn (ops/t-decode-attention q-new k-full v-full (f64/ 1.0 (f64sqrt (f64 dh)))))
-           (merged (ten/t-reshape attn (list b 1 d)))
+           (ar (ops/t-decode-attention-cached q-new k-full v-full (f64/ 1.0 (f64sqrt (f64 dh)))
+                                              (if (pairp caches) (car caches) nil)))
+           (merged (ten/t-reshape (car ar) (list b 1 d)))
            (x1 (ops/t-add x (proj-fwd merged c-proj-w c-proj-b conv1d)))
            (h2 (ops/t-layer-norm x1 ln2-w ln2-b eps))
-           (fc (ops/t-gelu-tanh (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)))
-           (x2 (ops/t-add x1 (proj-fwd fc mlp-proj-w mlp-proj-b conv1d))))
-      (cons x2 (cons k-full v-full))))
+           (gr (ops/t-gelu-tanh-cached (proj-fwd h2 mlp-fc-w mlp-fc-b conv1d)
+                                       (if (pairp caches) (cdr caches) nil)))
+           (x2 (ops/t-add x1 (proj-fwd (car gr) mlp-proj-w mlp-proj-b conv1d))))
+      (cons x2 (cons (cons k-full v-full) (cons (cdr ar) (cdr gr))))))
 
   ;; Sequentially applies all GPT-2 blocks for one incremental decode step, updating KV caches.
   (def- gpt2-blocks-decode-loop ((cfg Gpt2Config) (params (map str ten/Tensor))
                                  (li i64) (n-layer i64) (x ten/Tensor)
                                  (past-layers (list (pair ten/Tensor ten/Tensor)))
-                                 (new-kv-rev (list (pair ten/Tensor ten/Tensor))))
+                                 (new-kv-rev (list (pair ten/Tensor ten/Tensor))) (caches any))
     -> (pair ten/Tensor (list (pair ten/Tensor ten/Tensor)))
     (if (fx>= li n-layer)
       (cons x (reverse new-kv-rev))
-      (let* ((res (gpt2-block-decode-step cfg params li x (car past-layers))))
+      (let* ((res (gpt2-block-decode-step cfg params li x (car past-layers) caches)))
         (gpt2-blocks-decode-loop cfg params (fx+ li 1) n-layer (car res)
-                                 (cdr past-layers) (cons (cdr res) new-kv-rev)))))
+                                 (cdr past-layers) (cons (car (cdr res)) new-kv-rev) (cdr (cdr res))))))
 
   ;; Rejects mismatched K/V shapes before cache metadata is used for a positional embedding.
   (def- validate-kvcache-layers ((layers (list (pair ten/Tensor ten/Tensor)))
@@ -579,7 +585,7 @@
                 (ln-f-b (param-get params "transformer.ln_f.bias"))
                 (pos-id (ten/tensor-full (list 1) (ten/tensor-dtype step-ids) past-len))
                 (x0 (ops/t-add (ops/t-embedding wte step-ids) (ops/t-embedding wpe pos-id)))
-                (bres (gpt2-blocks-decode-loop cfg params 0 n-layer x0 layers nil))
+                (bres (gpt2-blocks-decode-loop cfg params 0 n-layer x0 layers nil nil))
                 (h (ops/t-layer-norm (car bres) ln-f-w ln-f-b (gpt2config-eps cfg)))
                 (logits (ops/t-linear h wte nil))
                 (new-cache (make-kvcache (cdr bres) (fx+ past-len 1) batch-size)))
