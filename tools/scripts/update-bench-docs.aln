@@ -1807,7 +1807,7 @@
              (badge-text) "\">" (xesc text) "</text>"))
       acc)))
 
-;; Collects token rows, LOC rows, gzip notes, and lex notes across the 6 languages.
+;; Collects token rows, LOC rows, gzip notes, and lex notes across the 7 languages.
 (def- collect-token-metrics (specs results tok-rev loc-rev gz-rev lex-rev)
   (if (null specs)
     (vec (reverse tok-rev) (reverse loc-rev) (reverse gz-rev) (reverse lex-rev))
@@ -2295,7 +2295,7 @@
     (cat base " (" ver ")")
     base))
 
-;; Collects 5-language rows #(lkey label val color bold) for one concurrency benchmark panel.
+;; Collects 6-language rows #(lkey label val color bold) for one concurrency benchmark panel.
 (def- conc-collect-rows (conc wkey fkey specs acc)
   (if (null specs)
     (reverse acc)
@@ -4756,7 +4756,7 @@
       ((> ta tb) nil)
       (t (<= (if (equal (at a 1) "alien") 0 1) (if (equal (at b 1) "alien") 0 1))))))
 
-;; Collects sortable TOKEN_TABLE items #(tok lkey label is-bold) for all 6 languages.
+;; Collects sortable TOKEN_TABLE items #(tok lkey label is-bold) for all 7 languages.
 (def- collect-token-table-items (specs results acc)
   (if (null specs)
     (reverse acc)
