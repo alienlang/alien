@@ -1609,10 +1609,21 @@
 
   ;; Evaluates fused DLRM dot-interaction backward purely, returning packed f32 [d_dense | d_sparse].
   (def- eval-dot-interact-bwd-pv ((dopv any) (dpv any) (spv any) (bsz i64) (t-cnt i64) (d i64)) -> any
-    (let* ((p (fx/ (fx* t-cnt (fx+ t-cnt 1)) 2))
-           (out-dim (fx+ d p))
+    (let* ((fx-max 1152921504606846975)
+           (m (fx+ t-cnt 1))
+           (half-a (if (fx= (fxand t-cnt 1) 1) t-cnt (fx/ t-cnt 2)))
+           (half-b (if (fx= (fxand t-cnt 1) 1) (fx/ m 2) m))
+           (p (if (or (fx< t-cnt 0) (fx< d 0) (fx< bsz 0) (fx>= t-cnt fx-max)
+                      (and (fx> half-b 0) (fx> half-a (fx/ fx-max half-b))))
+                (error "ml-eval-pure: dot-interact-bwd dimensions overflow 61-bit fixnum")
+                (fx* half-a half-b)))
+           (out-dim (if (fx> d (fx- fx-max p))
+                      (error "ml-eval-pure: dot-interact-bwd out-dim overflows 61-bit fixnum")
+                      (fx+ d p)))
            (ndense (fx* bsz d))
-           (total (fx* (fx* bsz (fx+ t-cnt 1)) d))
+           (total (if (or (fx= bsz 0) (fx= d 0))
+                    0
+                    (fx* (fx* bsz m) d)))
            (init (fill-pvec-loop total 0.0 (pvec-empty))))
       (eval-di-bwd-batch dopv dpv spv 0 bsz t-cnt d out-dim ndense init)))
 
