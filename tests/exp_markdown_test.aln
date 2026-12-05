@@ -526,9 +526,56 @@
                   (html-well-formed-p h-lbm) (html-well-formed-p h-tbm))
         "all ReDoS outputs well-formed"))))
 
+;; An autolink closes any earlier link opener, but does not close image descriptions.
+(def test-autolink-nesting () -> bool
+  (and
+    (check-html "[see <https://example.org>](/doc)"
+      "<p>[see <a href=\"https://example.org\">https://example.org</a>](/doc)</p>\n" "URI autolink wins over outer link")
+    (check-html "[see <me@example.org>][doc]\n\n[doc]: /doc"
+      "<p>[see <a href=\"mailto:me@example.org\">me@example.org</a>]<a href=\"/doc\">doc</a></p>\n"
+      "email autolink wins over outer reference; following shortcut is independent")
+    (check-html "![see <https://example.org>](/img)"
+      "<p><img src=\"/img\" alt=\"see https://example.org\" /></p>\n" "autolink text is preserved inside an image description")))
+
+;; CommonMark email domains are DNS-style labels; dots are allowed in the local part.
+(def test-email-autolink-domain () -> bool
+  (and
+    (check-html "<me@-example.org> <me@example-.org> <me@example..org>"
+      "<p>&lt;me@-example.org&gt; &lt;me@example-.org&gt; &lt;me@example..org&gt;</p>\n" "invalid domain labels stay literal")
+    (check-html "<.me@example.org> <me@local>"
+      "<p><a href=\"mailto:.me@example.org\">.me@example.org</a> <a href=\"mailto:me@local\">me@local</a></p>\n" "valid CommonMark email autolinks")
+    (let* ((label (repeat-str "a" 63))
+           (addr (cat "me@" label ".org")))
+      (and (check-html (cat "<" addr ">") (cat "<p><a href=\"mailto:" addr "\">" addr "</a></p>\n") "63-byte domain label")
+           (check-html (cat "<me@x" label ".org>") (cat "<p>&lt;me@x" label ".org&gt;</p>\n") "64-byte domain label")))))
+
+;; In GFM tables, the backslash directly before a pipe escapes it regardless of preceding backslashes.
+(def test-table-pipe-parity () -> bool
+  (and (check-html "first | second\n--- | ---\na\\\\|b\nc\\|d | e\n| `a\\\\|b` | [x\\\\|z](y) |\nf | y\\\\|"
+         (cat "<table>\n<thead>\n<tr>\n<th>first</th>\n<th>second</th>\n</tr>\n</thead>\n<tbody>\n"
+              "<tr>\n<td>a|b</td>\n<td></td>\n</tr>\n<tr>\n<td>c|d</td>\n<td>e</td>\n</tr>\n"
+              "<tr>\n<td><code>a\\|b</code></td>\n<td><a href=\"y\">x|z</a></td>\n</tr>\n"
+              "<tr>\n<td>f</td>\n<td>y|</td>\n</tr>\n</tbody>\n</table>\n")
+         "GFM escaped pipes in text, code, links, and at end of row")
+       (check-html "a\\\\|b\n--|--" "<p>a\\|b\n--|--</p>\n" "escaped header pipe does not create a second cell")))
+
+;; GFM strikethrough pairs matching runs of one or two tildes, never longer or mismatched runs.
+(def test-single-tilde-strike () -> bool
+  (and (check-html "~one~ and ~~two~~" "<p><del>one</del> and <del>two</del></p>\n" "GFM single and double tilde pairs")
+       (check-html "~no~~\n\n~~no~" "<p>~no~~</p>\n<p>~~no~</p>\n" "mismatched runs stay literal")
+       (check-html "~a ~~b~" "<p>~a ~~b~</p>\n" "mismatched opener blocks an earlier opener")
+       (check-html "~a *b~~ c*" "<p>~a *b~~ c*</p>\n" "mismatched runs disable intervening delimiters")
+       (check-html "~1~ ~2~~ ~~3~ ~~4~~" "<p><del>1</del> ~2~~ ~~3~ <del>4</del></p>\n" "mismatches leave surrounding strike pairs intact")
+       (check-html "~~.~(~.~ a~~" "<p><del>.<del>(</del>.~ a</del></p>\n" "tilde search bound preserves the outer matching pair")
+       (check-html "text ~~~no~~~" "<p>text ~~~no~~~</p>\n" "long inline tilde runs stay literal")))
+
 ;; Runs every test group and returns "ALL_TESTS_PASSED" on complete success.
 (def main () -> str
-  (if (and (t-headings-and-breaks)
+  (if (and (test-autolink-nesting)
+           (test-email-autolink-domain)
+           (test-table-pipe-parity)
+           (test-single-tilde-strike)
+           (t-headings-and-breaks)
            (t-code-blocks)
            (t-blockquotes)
            (t-lists-and-tasks)

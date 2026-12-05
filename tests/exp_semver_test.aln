@@ -596,6 +596,31 @@
 (def- many-deps ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (fx= n 0) acc (many-deps (fx- n 1) (cons (cons (cat "d" (str n)) "*") acc))))
 
+;; Satisfiability must respect the same 256-byte version domain as the public parser.
+(def test-prerelease-length-limit () -> bool
+  (let* ((greatest (cat "1.0.0-" (rep 250 "z")))
+         (one-byte-left (cat "1.0.0-" (rep 249 "z")))
+         (digits (rep 249 "9"))
+         (numeric-prefix (cat "1.0.0-" digits))
+         (earlier-id (cat "1.0.0-3." (rep 248 "z"))))
+    (and (sv/semver-valid? greatest)
+         (equal (req-text (cat ">" greatest " <1.0.0")) "<0.0.0-0")
+         (not (sv/semver-req-satisfiable? (rq (cat ">" greatest " <1.0.0"))))
+         (equal (isect (cat ">" greatest) "<1.0.0 >=1.0.0-0") "<0.0.0-0")
+         (sv/semver-satisfies? (cat one-byte-left "-") (cat ">" one-byte-left " <1.0.0"))
+         (equal (req-text (cat ">" numeric-prefix "7 <" numeric-prefix "8")) "<0.0.0-0")
+         (sv/semver-satisfies? (cat numeric-prefix "8") (cat ">" numeric-prefix "7 <=" numeric-prefix "8"))
+         (equal (req-text (cat ">" numeric-prefix "- <" numeric-prefix "A")) "<0.0.0-0")
+         (equal (req-text (cat ">" earlier-id " <1.0.0-4")) "<0.0.0-0")
+         (sv/semver-satisfies? "1.0.0-4" (cat ">" earlier-id " <=1.0.0-4")))))
+
+;; A failed final candidate must still report any step-budget overrun.
+(def test-final-candidate-budget () -> bool
+  (let ((reg (list (pkg "a" (list (rel "1.0.0" (list (cons "missing" "*")))))))
+        (roots (list (cons "a" "*"))))
+    (and (equal (solve-opts reg roots (sv/make-depopts 4 10 10 nil)) "ERR: semver: resolver exceeded max-steps (4)")
+         (equal (solve-opts reg roots (sv/make-depopts 5 10 10 nil)) "ERR: semver: package \"missing\" not found (required by a 1.0.0)"))))
+
 ;; Filters out successful checks while retaining a precise failure list.
 (def- failures ((xs (list str)) (acc (list str))) -> (list str)
   (if (null xs) (reverse acc) (failures (cdr xs) (if (fx= (len (car xs)) 0) acc (cons (car xs) acc)))))
@@ -604,6 +629,8 @@
 (def main () -> str
   (let* ((checks (append (vector-tests) (order-tests) (desugar-tests) (reject-tests) (match-tests) (cargo-tests)
                          (algebra-tests) (resolver-tests) (budget-tests) (verify-tests) (huge-input-tests) (explanation-tests)
-                         (normalization-tests) (budget-ceiling-tests)))
+                         (normalization-tests) (budget-ceiling-tests)
+                         (list (test (test-prerelease-length-limit) "bounded prerelease successors")
+                               (test (test-final-candidate-budget) "final candidate respects step budget"))))
          (fail (failures checks nil)))
     (if (null fail) (cat "ALL_TESTS_PASSED " (str (length checks)) " checks") (cat "FAIL: " (format-sexp fail)))))
