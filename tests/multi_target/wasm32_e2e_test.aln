@@ -52,6 +52,71 @@
        "(export-c \"trap_in_arena\" trap-in-arena () -> i64)\n"
        "(export-c \"alloc_after\" alloc-after ((n i64)) -> i64)\n"))
 
+;; Exercise coalescence in both orders and check first fit against the gaps between live allocations.
+(def- w3-allocator-js () -> str
+  (cat "if (mode === 'allocator-lib') {\n"
+       "  const {alien_wasm_alloc: alloc, alien_wasm_free: free} = e;\n"
+       "  const a = alloc(1000000), b = alloc(2000000); assert(a && b);\n"
+       "  free(b, 2000000); free(a, 1000000);\n"
+       "  assert.equal(alloc(3000000), a, 'reuse two adjacent frees'); free(a, 3000000);\n"
+       "  const c = alloc(1000000), d = alloc(1000000), f = alloc(1000000);\n"
+       "  free(c, 1000000); free(f, 1000000); free(d, 1000000);\n"
+       "  assert.equal(alloc(4000000), a, 'merge both neighbors and unused tail'); free(a, 4000000);\n"
+       "  const extent = a - 16;\n"
+       "  const blockSize = n => Math.ceil(Math.max(1, n) / 16) * 16 + 16;\n"
+       "  const live = []; let state = 42;\n"
+       "  const next = () => { state ^= state << 13; state ^= state >>> 17; state ^= state << 5; return state >>> 0; };\n"
+       "  for (let i = 0; i < 12000; i++) {\n"
+       "    const mem = view();\n"
+       "    if (live.length && (live.length >= 40 || next() % 100 < 48)) {\n"
+       "      const [{p, n}] = live.splice(next() % live.length, 1); free(p, n);\n"
+       "      if (i % 9 === 0) free(p, n);\n"
+       "    } else {\n"
+       "      const n = 1 + next() % 49152, bytes = blockSize(n); let h = extent;\n"
+       "      for (const item of live) { if (h + bytes <= item.p - 16) break; h = item.p - 16 + blockSize(item.n); }\n"
+       "      const p = alloc(n); assert.equal(p, h + 16, `first-fit iteration ${i}`);\n"
+       "      const mark = 1 + next() % 255; mem[p] = mem[p + n - 1] = mark;\n"
+       "      live.push({p, n, mark}); live.sort((x,y) => x.p - y.p);\n"
+       "      if (i % 7 === 0) { free(p + 1, n); free(p, n + 16); }\n"
+       "    }\n"
+       "    for (const {p,n,mark} of live) { assert.equal(mem[p], mark); assert.equal(mem[p+n-1], mark); }\n"
+       "  }\n"
+       "  for (const {p,n} of live) free(p,n);\n"
+       "  assert.equal(alloc(4000000), a, 'reclaim initial range after churn');\n"
+       "  process.exit(0);\n"
+       "}\n"))
+
+;; Exercise page growth with the Exact Markdown sizes, preserving addresses and checking the memory ceiling.
+(def- w3-growth-js () -> str
+  (cat "if (mode === 'growth-lib') {\n"
+       "  const {alien_wasm_alloc: alloc, alien_wasm_free: free, memory} = e;\n"
+       "  const srcSize = 1049237, outSize = 3914687, MiB = 1 << 20, ceiling = 256 * MiB;\n"
+       "  const p = alloc(srcSize); assert(p); view().set([97, 0], p); view()[p + srcSize - 1] = 5;\n"
+       "  const before = memory.buffer.byteLength;\n"
+       "  const q = alloc(outSize); assert(q, 'allocate dense-inline output while input is live');\n"
+       "  assert(memory.buffer.byteLength > before); assert(q >= p + srcSize);\n"
+       "  view().set([98, 0], q + outSize - 2);\n"
+       "  memory.grow(160); const hostGrown = memory.buffer.byteLength;\n"
+       "  const r = alloc(8 * MiB); assert(r >= q + outSize);\n"
+       "  assert.equal(memory.buffer.byteLength, hostGrown);\n"
+       "  assert.deepEqual(Array.from(view().subarray(q + outSize - 2, q + outSize)), [98, 0]);\n"
+       "  free(q, outSize); free(r, 8 * MiB);\n"
+       "  const expanded = memory.buffer.byteLength;\n"
+       "  assert.equal(alloc(11 * MiB), q, 'reuse a merged block crossing growth boundaries');\n"
+       "  assert.equal(memory.buffer.byteLength, expanded); free(q, 11 * MiB);\n"
+       "  assert.equal(alloc(ceiling), 0); assert.equal(memory.buffer.byteLength, expanded);\n"
+       "  const toCeiling = ceiling - q; assert.equal(alloc(toCeiling), q);\n"
+       "  assert.equal(memory.buffer.byteLength, ceiling); assert.equal(alloc(4 * MiB), 0);\n"
+       "  free(0, 16); free(-1, 16); free(ceiling, 16); free(q, toCeiling + 16);\n"
+       "  assert.equal(alloc(4 * MiB), 0); view().set([98, 0], ceiling - 2);\n"
+       "  const count = e.alien_wasm_gc_stress_count();\n"
+       "  assert.equal(e.alloc_after(41n), 42n); assert(e.alien_wasm_gc_stress_count() > count);\n"
+       "  assert.equal(e.nbytes(p, ceiling - 2), 2n); assert.equal(view()[p + srcSize - 1], 5);\n"
+       "  free(q, toCeiling); free(p, srcSize);\n"
+       "  assert.equal(alloc(toCeiling), q, 'failed growth leaves the free list usable');\n"
+       "  process.exit(0);\n"
+       "}\n"))
+
 ;; Embed the host-side assertions as JavaScript to exercise both engines with the same fixtures.
 (def- w3-js () -> str
   (cat "import fs from 'node:fs';\n"
@@ -128,6 +193,8 @@
        "  assert.equal(e.get_value(),0n); assert.equal(e.alien_wasm_alloc(16),0); process.exit(0);\n"
        "}\n"
        "if (mode.includes('stress') || lib) e.alien_wasm_gc_stress(1);\n"
+       (w3-allocator-js)
+       (w3-growth-js)
        "if (lib) {\n"
        "  if (wasi) wasi.initialize(instance);\n"
        "  const p=e.alien_wasm_alloc(16), q=e.alien_wasm_alloc(16);\n"
@@ -201,6 +268,8 @@
          (w3-run-case engine js "wasi" (cat dir "/wasi-O1.wasm") want)
          (w3-run-case engine js "wasi-stress" (cat dir "/wasi-O2.wasm") want)
          (w3-run-case engine js "web-lib" (cat dir "/web-lib.wasm") nil)
+         (w3-run-case engine js "allocator-lib" (cat dir "/web-lib.wasm") nil)
+         (w3-run-case engine js "growth-lib" (cat dir "/web-lib.wasm") nil)
          (w3-run-case engine js "wasi-lib" (cat dir "/wasi-lib.wasm") nil)
          (w3-run-case engine js "wasi-io" (cat dir "/wasi-io.wasm") "wasi-in\nt\n")
          (w3-run-case engine js "wasi-clock-error" (cat dir "/wasi-io.wasm") "wasi-in\n")
@@ -238,6 +307,7 @@
          (pfx-hdr (cat dir "/wasm-lib-prefix.h"))
          (dup (cat dir "/wasm-duplicate.aln"))
          (unsupported-fs (cat dir "/wasm-unsupported-fs.aln"))
+         (unsupported-write (cat dir "/wasm-unsupported-write.aln"))
          (unsupported-try (cat dir "/wasm-unsupported-try.aln"))
          (rejected (cat dir "/rejected.wasm"))
          (js (cat dir "/wasm-host.mjs"))
@@ -251,6 +321,7 @@
     (write-file pfx-src "(def add1 ((x i64)) -> i64 (+ x 1)) (export-c \"add1\" add1 ((x i64)) -> i64)")
     (write-file dup "(def value () -> i64 42) (export-c \"memory\" value () -> i64)")
     (write-file unsupported-fs "(def xa-cli-main () (!io !fs-ro) (print (read-file \"example.txt\")) 0)")
+    (write-file unsupported-write "(def xa-cli-main () !fs-rw (write-file \"example.txt\" \"foo\") 0)")
     (write-file unsupported-try "(def xa-cli-main () !try (xa-try (lambda () (error \"no wasm try\"))) 0)")
     (write-file js (w3-js))
     (w3-ok "encoder build" (sys-exec (list "./build/alien-compiler" "--call" "xa-obj-wasm-selftest-cli" "--" (cat dir "/encoder.wasm")) ""))
@@ -284,12 +355,16 @@
                                 (w3-compile dup rejected web "-O1" t)))
              (cap-ok (w3-reject "web file capability rejected" "capability not supported on target: fs-ro"
                                 (w3-compile unsupported-fs rejected web "-O1" nil)))
-             (fs-ok (w3-reject "unsupported WASI file syscall rejected" "unsupported on wasm32-wasi: filesystem access ("
+             (fs-ok (w3-reject "WASI read capability rejected" "capability not supported on target: fs-ro"
                                (w3-compile unsupported-fs rejected wasi "-O1" nil)))
-             (try-ok (w3-reject "native xa-try rejected" "unsupported on wasm32: xa-try"
-                                (w3-compile unsupported-try rejected web "-O1" nil)))
-             (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok try-ok
+             (write-ok (w3-reject "WASI write capability rejected" "capability not supported on target: fs-rw"
+                                  (w3-compile unsupported-write rejected wasi "-O1" nil)))
+             (try-web-ok (w3-reject "web try capability rejected" "capability not supported on target: try"
+                                    (w3-compile unsupported-try rejected web "-O1" nil)))
+             (try-wasi-ok (w3-reject "WASI try capability rejected" "capability not supported on target: try"
+                                     (w3-compile unsupported-try rejected wasi "-O1" nil)))
+             (checks (+ 1 pfx-hdr-ok dup-ok cap-ok fs-ok write-ok try-web-ok try-wasi-ok
                         (w3-run-engine "node" js dir want) (w3-run-engine "bun" js dir want))))
         (if own-dir (sys-exec (list "rm" "-rf" dir) "") nil)
-        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 30 checks)))))
+        (print (cat "wasm32 e2e: PASS=" (str checks) " FAIL=0 SKIP=" (str (- 36 checks)))))
       0)))

@@ -13045,7 +13045,8 @@
       (xa-obj-cb-fn-names (cdr cbs) (cons afn acc)))))
 
 ;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
-;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved.
+;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
+;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
 (def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
   (let* ((cspec (xa-parse-caps-spec caps-str))
          (cflags0 (if (or contracts (not (null cspec))) (list contracts cspec nil nil) nil))
@@ -13056,13 +13057,15 @@
          (uforms (xa-expand-user-macros-opts forms nil))
          (has-user-std (not (null (xa-prep-user-std-defs uforms nil))))
          (hmask (xa-air-needed-hook-mask uforms t has-user-std))
-         (need-embed (or has-user-std (not (fx= (fxand hmask 96) 0))))
+         (needs-plp (xa-air-rest-apply-plp-p uforms))
+         (need-embed (or has-user-std needs-plp (not (fx= (fxand hmask 96) 0))))
          (pforms (xa-prep-forms-opts uforms need-embed nil))
-         (std-roots0 (xa-air-std-roots t hmask nil))
+         (std-roots0a (xa-air-std-roots t hmask nil))
+         (std-roots0 (if needs-plp (cons "xa-std-proper-list-p" std-roots0a) std-roots0a))
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
          (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
+         (mod1 (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)))
          (ffi (xa-cmod-ffi mod1))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (cbs (xa-ffi-collect-callbacks mod1))
@@ -13108,6 +13111,11 @@
                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
                        (list "rt_init_main_tc"))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
+
+;; Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
+;; (standalone or inside quoted constants), matching the `--out-elf` root rule.
+(def xa-obj-init-rt-roots (cmod)
+  (if (and (null (xa-cmod-xcmbigord cmod)) (null (xa-cmod-xcmquos cmod))) nil (list "rt_cstr_to_num")))
 
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
@@ -13294,11 +13302,58 @@
       (xa-obj-norm-cbs-for-x64-loop (cdr cbs)
         (cons (list (nth 0 cb) (nth 1 cb) (xa-obj-norm-cb-params-loop (nth 2 cb) nil) (nth 3 cb)) acc)))))
 
-;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define `ffi-callback` thunks.
+;; Return t when a standalone (non --lib) object defines export-c or ffi-callback entries needing the main-TC anchor.
+(def xa-obj-sa-anchor-p (lib-p exps cbs)
+  (and (not lib-p) (or (pairp exps) (pairp cbs))))
+
+;; Return ir with the instruction list ins spliced right after the first instruction equal to pat (error if absent).
+(def xa-obj-ir-insert-after (ir pat ins acc)
+  (cond
+    ((null ir) (error "xa-obj-ir-insert-after: anchor instruction not found"))
+    ((equal (car ir) pat) (xa-rev-prepend (cons (car ir) acc) (xa-append-fast ins (cdr ir))))
+    (t (xa-obj-ir-insert-after (cdr ir) pat ins (cons (car ir) acc)))))
+
+;; Emit minimal standalone `rt_lib_enter` stub for x86-64 non-`--lib` objects that define export-c or callback entries.
+;; SysV reads the runtime-owned gs:[0]; tc-r15/Win64 return rt_sa_main_tc only when rsp lies inside the registered
+;; main-thread stack [TC[504] - 64 KiB, rt_sa_main_sp_hi) and 0 otherwise (never trusts the caller's callee-saved r15).
 (def xa-obj-x64-standalone-cb-enter-ir (tc-r15-p)
   (if tc-r15-p
-    (list (list 0 "rt_lib_enter") (list 1 0 15) (list 21))
+    (list (list 0 "rt_lib_enter")
+          (list 16 0 "rt_sa_main_tc")
+          (list 10 0 0)
+          (list 5 "e" ".Lrt_sa_enter_fail")
+          (list 16 1 "rt_sa_main_sp_hi")
+          (list 22 4 1)
+          (list 5 "ae" ".Lrt_sa_enter_fail")
+          (list 2 1 0 504)
+          (list 12 1 65536)
+          (list 5 "b" ".Lrt_sa_enter_ok")
+          (list 22 4 1)
+          (list 5 "b" ".Lrt_sa_enter_fail")
+          (list 0 ".Lrt_sa_enter_ok")
+          (list 21)
+          (list 0 ".Lrt_sa_enter_fail")
+          (list 4 0 0)
+          (list 21))
     (list (list 0 "rt_lib_enter") (list 70 0 0) (list 1 2 0) (list 21))))
+
+;; Zero-initialized 8-byte-aligned standalone main-TC anchor slots (x86-64 IR data forms).
+(def xa-obj-x64-sa-anchor-data ()
+  (list (list 50) (list 0 "rt_sa_main_tc") (list 46 0) (list 0 "rt_sa_main_sp_hi") (list 46 0)))
+
+;; Zero-initialized 8-byte-aligned standalone main-TC anchor slots (AArch64 data forms).
+(def xa-obj-a64-sa-anchor-data ()
+  (list (list 'align8) (list 'lbl "rt_sa_main_tc") (list 'u64 0) (list 'lbl "rt_sa_main_sp_hi") (list 'u64 0)))
+
+;; Register the main TC (r15) and the C main frame rsp as the standalone anchor right after rt_init_main_tc (tc-r15/Win64).
+(def xa-obj-x64-sa-anchor-main (main-ir)
+  (xa-obj-ir-insert-after main-ir (list 9 "rt_init_main_tc")
+    (list (list 17 "rt_sa_main_tc" 15) (list 17 "rt_sa_main_sp_hi" 4)) nil))
+
+;; Register the main TC (x28) and the C main frame sp as the standalone anchor right after rt_init_main_tc (AArch64).
+(def xa-obj-a64-sa-anchor-main (main-ir)
+  (xa-obj-ir-insert-after main-ir (list 'bl "rt_init_main_tc")
+    (list (list 'adr-str-x 28 16 "rt_sa_main_tc") (list 'add-i 17 31 0) (list 'adr-str-x 17 16 "rt_sa_main_sp_hi")) nil))
 
 ;; Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
@@ -13310,7 +13365,7 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-append-fast (xa-obj-init-rt-roots cmod0) (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls)))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13334,17 +13389,22 @@
          (tramp-ir (reverse (xa-air-m4b-tramp-shani-ir t2)))
          (exp-ir (xa-obj-x64-emit-tramps-td exps lib-pfx tgt-desc fn-lbl-map nil))
          (cb-ir (xa-be-x64-emit-callback-tramps (xa-obj-norm-cbs-for-x64-loop cbs nil) tgt-desc fn-lbl-map))
-         (cb-enter-ir (if (and (not lib-p) (pairp cbs)) (xa-obj-x64-standalone-cb-enter-ir tc-r15-p) nil))
-         (entry-ir (if lib-p
-                     (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc)
-                     (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+         (sa-slots-p (and sa-p (or tc-r15-p win64-p)))
+         (cb-enter-ir (if sa-p (xa-obj-x64-standalone-cb-enter-ir (or tc-r15-p win64-p)) nil))
+         (main-ir0 (if lib-p nil (xa-be-x64-emit-x64-c-main-td (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc)))
+         (entry-ir (cond
+                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers-td lib-pfx tgt-desc))
+                     (sa-slots-p (xa-obj-x64-sa-anchor-main main-ir0))
+                     (t main-ir0)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir cb-enter-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
          (rt-split (xa-rt-bss-split (xa-air-m4b-rt-data-opts bclo-refs nil) 0 49))
          (rt-bss-labels (cddr rt-split))
-         (udata (xa-build-user-data modf))
+         (udata0 (xa-build-user-data modf))
+         (udata (if sa-slots-p (xa-append-fast udata0 (xa-obj-x64-sa-anchor-data)) udata0))
          (ncode (xa-norm-insts code-all))
          (ndata (xa-norm-insts (xa-append-fast (car rt-split) udata)))
          (def-m (->> (put (map) "xa_bss_base" t)
@@ -13375,7 +13435,7 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (extra-roots (xa-append-fast (xa-obj-init-rt-roots cmod0) (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls)))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13397,15 +13457,21 @@
          (tramp-ir (xa-obj-a64-rt-tramps apple-p))
          (exp-ir (xa-obj-a64-emit-tramps-opts exps lib-pfx tgt-desc fn-lbl-map lib-p nil))
          (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p tgt-desc fn-lbl-map))
-         (entry-ir (cond
-                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+         (sa-p (xa-obj-sa-anchor-p lib-p exps cbs))
+         (main-ir0 (cond
+                     (lib-p nil)
                      (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
                      (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+         (entry-ir (cond
+                     (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
+                     (sa-p (xa-obj-a64-sa-anchor-main main-ir0))
+                     (t main-ir0)))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir cb-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
                      nil))
-         (udata (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
+         (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
          (rt-split (xa-rt-bss-split (xa-be-a64-rt-data-for-opts bclo-refs nil) 'lbl 'zeros))
          (data-all (xa-append-fast (car rt-split) udata))
          (exp-csyms (xa-obj-export-c-syms exps nil))
@@ -13486,22 +13552,40 @@
 (def xa-obj-abs-path-p (s)
   (and (fx> (len s) 0) (fx= (char-code-at s 0) 47)))
 
-;; Path of the header as written inside module.modulemap: relative to the modulemap's directory when both
-;; paths share an anchor (both absolute or both relative, no ".." below the common prefix), else hdr-path verbatim.
-(def xa-obj-modmap-hdr-ref (modmap-path hdr-path)
-  (let* ((mm-dir (xa-obj-path-comps-loop modmap-path 0 0 nil))
-         (mm-dir1 (if (pairp mm-dir) (reverse (cdr (reverse mm-dir))) nil))
-         (hc (xa-obj-path-comps-loop hdr-path 0 0 nil))
-         (same-anchor (eq (xa-obj-abs-path-p modmap-path) (xa-obj-abs-path-p hdr-path)))
-         (pr (xa-obj-drop-common mm-dir1 hc))
-         (up (car pr)))
-    (if (and same-anchor (not (xa-sb-has-p ".." (xa-obj-list-to-set up (map)))) (pairp (cdr pr)))
-      (xa-obj-dotdot-loop (xa-list-len up) (xa-obj-join-comps (cdr pr) ""))
-      hdr-path)))
+;; Resolve "." and ".." components lexically (".." above the root stays at the root); returns the normalized list.
+(def xa-obj-norm-dots-loop (cs acc)
+  (cond
+    ((null cs) (reverse acc))
+    ((equal (car cs) "..") (xa-obj-norm-dots-loop (cdr cs) (if (pairp acc) (cdr acc) acc)))
+    (t (xa-obj-norm-dots-loop (cdr cs) (cons (car cs) acc)))))
 
-;; Build a membership set from a string list.
-(def xa-obj-list-to-set (xs acc)
-  (if (null xs) acc (xa-obj-list-to-set (cdr xs) (xa-sb-put (car xs) t acc))))
+;; Absolute normalized component list of path p, joining a relative p onto the absolute cwd first.
+(def xa-obj-abs-comps (p cwd)
+  (xa-obj-norm-dots-loop
+    (if (xa-obj-abs-path-p p)
+      (xa-obj-path-comps-loop p 0 0 nil)
+      (xa-append-fast (xa-obj-path-comps-loop cwd 0 0 nil) (xa-obj-path-comps-loop p 0 0 nil)))
+    nil))
+
+;; Path of the header as written inside module.modulemap (clang resolves it against the modulemap's directory):
+;; both paths are made absolute against cwd and normalized, then the header is referenced relative to the
+;; modulemap directory, or by its absolute path when cwd is unknown for a relative input.
+(def xa-obj-modmap-hdr-ref (modmap-path hdr-path cwd)
+  (let ((cwd-ok (and (stringp cwd) (xa-obj-abs-path-p cwd))))
+    (if (and (not cwd-ok) (not (and (xa-obj-abs-path-p modmap-path) (xa-obj-abs-path-p hdr-path))))
+      hdr-path
+      (let* ((mm (xa-obj-abs-comps modmap-path cwd))
+             (mm-dir (if (pairp mm) (reverse (cdr (reverse mm))) nil))
+             (hc (xa-obj-abs-comps hdr-path cwd))
+             (pr (xa-obj-drop-common mm-dir hc)))
+        (if (pairp (cdr pr))
+          (xa-obj-dotdot-loop (xa-list-len (car pr)) (xa-obj-join-comps (cdr pr) ""))
+          (cat "/" (xa-obj-join-comps hc "")))))))
+
+;; Current working directory for modulemap header references, or nil when getcwd fails (or under the Stage-0 VM).
+(def xa-obj-safe-cwd () (!fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-getcwd)))))
+    (if (and (eq (vec-ref r 0) 'ok) (stringp (vec-ref r 1))) (vec-ref r 1) nil)))
 
 ;; Return t when s is a non-empty identifier not starting with a digit (valid Clang/Swift module name).
 (def xa-obj-modname-ok-p (s)
@@ -13539,7 +13623,7 @@
                  (write-file hdr-path (xa-ffi-emit-header-ext exps exts pfx))
                  nil))
          (_mm (if has-mm
-                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path)))
+                (write-file modmap-path (xa-ffi-emit-modulemap (xa-obj-modmap-name pfx hdr-path) (xa-obj-modmap-hdr-ref modmap-path hdr-path (xa-obj-safe-cwd))))
                 nil))
          (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
