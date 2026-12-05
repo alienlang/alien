@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A fn return type whose parameter slot is not a list reports the fn specifier error in every mode, alien-eval included.
+(def f () -> (fn i64 i64) nil)
+(def main () (f))

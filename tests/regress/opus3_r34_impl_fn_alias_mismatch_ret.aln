@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Both impl signature sides compare after alias expansion: (fn (str) str) is not the trait's F = (fn (i64) str).
+(type F (fn (i64) str))
+(trait (Show a) (show ((x a)) -> F))
+(impl (Show i64) (def show ((x i64)) -> (fn (str) str) (lambda ((n str)) -> str n)))
+(def main () (funcall (show 1) "a"))
