@@ -14623,9 +14623,30 @@
          ((and (symbolp v) (not (null v)) (not (eq v t)))
           (xal-t9c-data-ops (cdr vs) (put acc (string-downcase (str v)) t)))
          ((and (pairp v) (symbolp (car v)) (not (null (car v))))
-          (xal-t9c-data-ops (cdr vs) (put acc (string-downcase (str (car v))) t)))
+          (let ((vlow (string-downcase (str (car v)))))
+            (xal-let-ok ((a (xal-t9c-var-field-ops vlow (cdr v)
+                              (put (put acc vlow t) (cat vlow "-p") t))))
+              (xal-t9c-data-ops (cdr vs) a))))
          (t
           (cons nil "Trait error: unreadable data variant; a trait method could capture its constructors")))))))
+
+;; Registers the accessor names one data variant's fields generate, so no trait method can capture one.
+(def- xal-t9c-var-field-ops ((vlow str) (fs any) (acc (map str bool))) -> xal-ResPair
+  (cond
+    ((null fs) (cons t acc))
+    ((not (pairp fs))
+     (cons nil "Trait error: unreadable data variant field list; a trait method could capture its accessors"))
+    ((and (pairp (car fs)) (pairp (car (car fs))))
+     (xal-let-ok ((inner (xal-t9c-var-field-ops vlow (car fs) acc)))
+       (xal-t9c-var-field-ops vlow (cdr fs) inner)))
+    ((and (pairp (car fs)) (symbolp (car (car fs))) (not (null (car (car fs)))))
+     (xal-t9c-var-field-ops vlow (cdr fs)
+       (put acc (cat vlow "-" (string-downcase (str (car (car fs))))) t)))
+    ((and (symbolp (car fs)) (not (null (car fs))) (not (eq (car fs) t)))
+     (xal-t9c-var-field-ops vlow (cdr fs)
+       (put acc (cat vlow "-" (string-downcase (str (car fs)))) t)))
+    (t
+     (cons nil "Trait error: unreadable data variant field; a trait method could capture its accessors"))))
 
 ;; Collects every call head a program's declarations introduce, generated struct and data operators, FFI
 ;; bindings, export lists and module bodies included (an unqualified import lands those at top level), so no
@@ -15035,7 +15056,8 @@
            (put got (car lr) t) (cons (cdr lr) acc)))))))
 
 ;; Validates an `(impl (Trait Ty) def ...)` block and returns its key together with the generated defuns.
-(def- xal-t9c-lower-impl ((f any) (traits (map str any)) (impls (map str bool))) -> xal-ResPair
+(def- xal-t9c-lower-impl ((f any) (traits (map str any)) (impls (map str bool))
+                          (mts (map str bool))) -> xal-ResPair
   (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
     (cond
       ((not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 2)))
@@ -15052,9 +15074,10 @@
          (cond
            ((not (has traits tlow))
             (cons nil (cat "Trait error: impl of undeclared trait " tlow)))
-           ((not (or (equal ctys "i64") (equal ctys "bool") (equal ctys "str")))
+           ((not (xal-t9c-concrete-ty-p ctys mts))
             (cons nil (cat "Trait error: unmodeled trait type " ctys
-                           "; only i64, bool and str may carry an impl")))
+                           "; only i64, bool, str and declared pure struct or data types whose fields are"
+                           " themselves modelled may carry an impl")))
            ((has impls key)
             (cons nil (cat "Trait error: duplicate impl of trait " tlow " for " ctys)))
            (t
@@ -15109,6 +15132,31 @@
             (xal-t9c-parse-hdr (cdr xs) fname traits (put seen (string-downcase (str tv)) t)
               (cons (cons tv bnds) cacc) eacc))))))))
 
+;; True for a type expression built only from proper lists: a dotted one is refused rather than carried into
+;; substitution, where it would crash the pass instead of failing closed.
+(def- xal-t9c-ty-proper-p ((ty any)) -> bool
+  (cond
+    ((not (pairp ty)) t)
+    ((not (xal-proper-list-p ty)) nil)
+    (t (xal-t9c-ty-proper-list-p ty))))
+
+;; Component check of `xal-t9c-ty-proper-p`.
+(def- xal-t9c-ty-proper-list-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((not (xal-t9c-ty-proper-p (car xs))) nil)
+    (t (xal-t9c-ty-proper-list-p (cdr xs)))))
+
+;; Refuses a constrained generic whose parameter list carries a type expression this pass cannot substitute.
+(def- xal-t9c-params-proper-p ((ps any) (fname sym)) -> xal-ResPair
+  (cond
+    ((not (pairp ps)) (cons t t))
+    ((and (pairp (car ps)) (xal-proper-list-p (car ps)) (fx>= (xal-proper-list-len (car ps)) 2)
+          (not (xal-t9c-ty-proper-p (nth 1 (car ps)))))
+     (cons nil (cat "Trait error: malformed parameter type in constrained generic " (str fname))))
+    (t (xal-t9c-params-proper-p (cdr ps) fname))))
+
 ;; Parses a constrained generic def into `(vec keyword name constraints effects params signature tail)`.
 (def- xal-t9c-parse-generic ((f any) (traits (map str any)) (decls (map str bool))) -> xal-ResPair
   (let ((hdr (if (and (xal-proper-list-p f) (pairp (cdr f))) (cadr f) nil)))
@@ -15123,7 +15171,8 @@
            (cons nil (cat "Trait error: reserved name: constrained generic " (str fname)
                           " shadows a builtin, special form, declaration keyword, type name"
                           " or another declaration of this program"))
-           (xal-let-ok ((hr (xal-t9c-parse-hdr (cdr hdr) fname traits (map) nil nil)))
+           (xal-let-ok ((_pp (xal-t9c-params-proper-p (nth 2 f) fname))
+                        (hr (xal-t9c-parse-hdr (cdr hdr) fname traits (map) nil nil)))
              (let* ((rest (cdr (cdr (cdr f))))
                     (n1 (if (and (pairp rest) (eq (car rest) '->) (pairp (cdr rest))) 2 0))
                     (sp1 (xal-t9c-split-at rest n1 nil))
@@ -15261,14 +15310,15 @@
     (t (xal-t9c-impl-types tr-list impls (cdr cands) acc))))
 
 ;; Per-constraint candidate type lists in header order; a constraint set with no common impl fails closed.
-(def- xal-t9c-cand-lists ((cs (list any)) (impls (map str bool)) (acc (list any))) -> xal-ResPair
+(def- xal-t9c-cand-lists ((cs (list any)) (impls (map str bool)) (cands (list str))
+                          (acc (list any))) -> xal-ResPair
   (if (null cs)
     (cons t (reverse acc))
     (let* ((tr-list (cdr (car cs)))
-           (tys (xal-t9c-impl-types tr-list impls (list "i64" "bool" "str") nil)))
+           (tys (xal-t9c-impl-types tr-list impls cands nil)))
       (if (null tys)
         (cons nil (cat "Trait error: missing impl: trait " (car tr-list) " has no matching impl"))
-        (xal-t9c-cand-lists (cdr cs) impls (cons tys acc))))))
+        (xal-t9c-cand-lists (cdr cs) impls cands (cons tys acc))))))
 
 ;; Prefixes one concrete type onto every tail combination of the cartesian product.
 (def- xal-t9c-prod-cons ((h str) (tails (list any)) (acc (list any))) -> (list any)
@@ -15297,14 +15347,26 @@
       (xal-t9c-make-instances g (cdr combos) (cons inst acc)))))
 
 ;; Expands one constrained generic into its instances while enforcing the 64-instance per-program cap.
-(def- xal-t9c-expand-generic ((g (vec any)) (impls (map str bool)) (budget i64)) -> xal-ResPair
-  (xal-let-ok ((lists (xal-t9c-cand-lists (at g 2) impls nil)))
-    (let* ((combos (xal-t9c-prod lists))
-           (n (xal-proper-list-len combos)))
-      (if (fx> n budget)
-        (cons nil "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
-        (xal-let-ok ((insts (xal-t9c-make-instances g combos nil)))
-          (cons t (cons insts (fx- budget n))))))))
+(def- xal-t9c-expand-generic ((g (vec any)) (impls (map str bool)) (cands (list str))
+                              (budget i64)) -> xal-ResPair
+  (xal-let-ok ((lists (xal-t9c-cand-lists (at g 2) impls cands nil)))
+    ;; The product is counted before it is built: with declared types carrying impls the combination count
+    ;; grows as types^parameters, so materializing it first would exhaust memory before the cap is seen.
+    (if (fx> (xal-t9c-prod-count lists 1 budget) budget)
+      (cons nil "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
+      (let* ((combos (xal-t9c-prod lists))
+             (n (xal-proper-list-len combos)))
+        (if (fx> n budget)
+          (cons nil "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
+          (xal-let-ok ((insts (xal-t9c-make-instances g combos nil)))
+            (cons t (cons insts (fx- budget n)))))))))
+
+;; Size of the cartesian product, saturating at `cap` so a huge count is reported without being built.
+(def- xal-t9c-prod-count ((lists (list any)) (acc i64) (cap i64)) -> i64
+  (cond
+    ((null lists) acc)
+    ((fx> acc cap) acc)
+    (t (xal-t9c-prod-count (cdr lists) (fx* acc (xal-proper-list-len (car lists))) cap))))
 
 ;; Membership check for a trait name inside one type variable's list of required trait bounds.
 (def- xal-t9c-str-mem-p ((s str) (xs any)) -> bool
@@ -15320,26 +15382,259 @@
     ((not (xal-t9c-str-mem-p (car req) have)) nil)
     (t (xal-t9c-bounds-subset-p (cdr req) have))))
 
-;; Static type of a declared annotation for T9C dispatch: `i64`, `bool`, `str`, a header type variable while
-;; checking a generic pre-substitution, or nil (unknown), which fails closed at a trait call.
-(def- xal-t9c-ty-of ((ty any) (tvmap (map str any))) -> (? str)
-  (let ((base (if (and (pairp ty) (xal-proper-list-p ty) (fx= (xal-proper-list-len ty) 2)
-                       (symbolp (car ty)) (pairp (cadr ty)))
-                (car ty)
-                ty)))
-    (if (or (null base) (not (symbolp base)))
-      nil
-      (let ((s (string-downcase (str base))))
-        (cond
-          ((equal s "i64") s)
-          ((equal s "bool") s)
-          ((equal s "str") s)
-          ((has tvmap s) s)
-          (t nil))))))
-
-;; True for the three concrete types a trait may be implemented at.
-(def- xal-t9c-concrete-ty-p ((s any)) -> bool
+;; The scalars this extractor models exactly, the base case of every modelled type.
+(def- xal-t9c-scalar-ty-p ((s any)) -> bool
   (and (stringp s) (or (equal s "i64") (equal s "bool") (equal s "str"))))
+
+;; Canonical name of a declared type, type variable or scalar, or nil when the extractor does not model it.
+(def- xal-t9c-named-ty ((ty any) (tvmap (map str any)) (mts (map str bool))) -> (? str)
+  (if (not (and (symbolp ty) (not (null ty)) (not (eq ty t))))
+    nil
+    (let ((s (string-downcase (str ty))))
+      (cond
+        ((xal-t9c-scalar-ty-p s) s)
+        ((has tvmap s) s)
+        ((has mts s) s)
+        (t nil)))))
+
+;; Static type of a declared annotation for T9C dispatch: a scalar, a declared pure struct or data type, a
+;; header type variable while checking a generic pre-substitution, one of the container shapes an element is
+;; read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), or nil (unknown), which fails closed.
+(def- xal-t9c-ty-of ((ty any) (tvmap (map str any)) (mts (map str bool))) -> any
+  (cond
+    ((symbolp ty) (xal-t9c-named-ty ty tvmap mts))
+    ((not (and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)) (not (null (car ty))))) nil)
+    (t
+     (let ((h (string-downcase (str (car ty))))
+           (n (xal-proper-list-len ty)))
+       (cond
+         ((and (fx= n 2) (equal h "list"))
+          (let ((e (xal-t9c-ty-of (nth 1 ty) tvmap mts))) (if (null e) nil (list "list" e))))
+         ((and (fx= n 2) (equal h "pvec"))
+          (let ((e (xal-t9c-ty-of (nth 1 ty) tvmap mts))) (if (null e) nil (list "pvec" e))))
+         ((and (fx= n 2) (equal h "vec"))
+          (let ((e (xal-t9c-ty-of (nth 1 ty) tvmap mts))) (if (null e) nil (list "vec" e))))
+         ((and (fx= n 3) (equal h "vec") (numberp (nth 2 ty)))
+          (let ((e (xal-t9c-ty-of (nth 1 ty) tvmap mts))) (if (null e) nil (list "vec" e))))
+         ((and (fx= n 3) (equal h "pair"))
+          (let ((a (xal-t9c-ty-of (nth 1 ty) tvmap mts))
+                (b (xal-t9c-ty-of (nth 2 ty) tvmap mts)))
+            (if (or (null a) (null b)) nil (list "pair" a b))))
+         ((and (fx= n 2) (pairp (cadr ty))) (xal-t9c-named-ty (car ty) tvmap mts))
+         (t nil))))))
+
+;; Head of a container type value produced by `xal-t9c-ty-of`, or the empty string for a named type.
+(def- xal-t9c-cty-head ((ty any)) -> str
+  (if (and (pairp ty) (xal-proper-list-p ty) (stringp (car ty))) (car ty) ""))
+
+;; Type `car` reads: the element of a list, or the left component of a pair.
+(def- xal-t9c-car-ty ((ty any)) -> any
+  (let ((h (xal-t9c-cty-head ty)))
+    (cond
+      ((or (equal h "list") (equal h "pvec")) (nth 1 ty))
+      ((equal h "pair") (nth 1 ty))
+      (t nil))))
+
+;; Type `cdr` returns: a list spine keeps its own type, a pair yields its right component.
+(def- xal-t9c-cdr-ty ((ty any)) -> any
+  (let ((h (xal-t9c-cty-head ty)))
+    (cond
+      ((equal h "list") ty)
+      ((equal h "pair") (nth 2 ty))
+      (t nil))))
+
+;; Element type `at` and `vec-ref` read out of a vector.
+(def- xal-t9c-vec-elem-ty ((ty any)) -> any
+  (let ((h (xal-t9c-cty-head ty)))
+    (if (or (equal h "vec") (equal h "pvec")) (nth 1 ty) nil)))
+
+;; True for a concrete type a trait may be implemented at: a modelled scalar or a declared pure struct or
+;; data type, never a container and never a type variable.
+(def- xal-t9c-concrete-ty-p ((s any) (mts (map str bool))) -> bool
+  (and (stringp s) (or (xal-t9c-scalar-ty-p s) (has mts s))))
+
+;; Field types one struct declaration declares, with a readability flag: an unreadable field spec leaves the
+;; whole declaration unmodelled rather than modelled with a guessed field.
+(def- xal-t9c-mts-sfields ((fs any) (acc (list any))) -> (pair bool any)
+  (cond
+    ((null fs) (cons t (reverse acc)))
+    ;; A grouped field list `((f ty) (g ty))` is the same declaration as the flat spelling the compiler
+    ;; normalizes to, so it is read the same way instead of leaving the type unmodelled.
+    ((and (pairp fs) (pairp (car fs)) (pairp (car (car fs))))
+     (let ((inner (xal-t9c-mts-sfields (car fs) nil)))
+       (if (null (car inner))
+         (cons nil nil)
+         (let ((rest (xal-t9c-mts-sfields (cdr fs) nil)))
+           (if (null (car rest))
+             (cons nil nil)
+             (cons t (xal-append-fast (reverse acc) (xal-append-fast (cdr inner) (cdr rest)))))))))
+    ((not (and (pairp fs) (pairp (car fs)) (xal-proper-list-p (car fs))
+               (fx>= (xal-proper-list-len (car fs)) 2) (symbolp (car (car fs)))
+               (not (null (car (car fs))))))
+     (cons nil nil))
+    (t (xal-t9c-mts-sfields (cdr fs) (cons (nth 1 (car fs)) acc)))))
+
+;; Flattens a grouped field list into the flat `(name type ...)` specs the operation tables index.
+(def- xal-t9c-flat-fields ((fs any) (acc (list any))) -> (list any)
+  (cond
+    ((not (pairp fs)) (reverse acc))
+    ((and (pairp (car fs)) (pairp (car (car fs))))
+     (xal-t9c-flat-fields (cdr fs) (xal-rev-append (xal-t9c-flat-fields (car fs) nil) acc)))
+    (t (xal-t9c-flat-fields (cdr fs) (cons (car fs) acc)))))
+
+;; Field types of every variant of one data declaration, with the same readability flag.
+(def- xal-t9c-mts-dfields ((vars any) (acc (list any))) -> (pair bool any)
+  (cond
+    ((null vars) (cons t acc))
+    ((and (symbolp (car vars)) (not (null (car vars))) (not (eq (car vars) t)))
+     (xal-t9c-mts-dfields (cdr vars) acc))
+    ((and (pairp (car vars)) (xal-proper-list-p (car vars)) (symbolp (car (car vars)))
+          (not (null (car (car vars)))))
+     (let ((r (xal-t9c-mts-sfields (cdr (car vars)) nil)))
+       (if (null (car r))
+         (cons nil nil)
+         (xal-t9c-mts-dfields (cdr vars) (xal-append-fast acc (cdr r))))))
+    (t (cons nil nil))))
+
+;; Candidate declared types with their field types, in declaration order. A parameterized header or an
+;; unreadable field shape is left out, so such a type is never modelled and every impl on it fails closed.
+(def- xal-t9c-mts-cands ((forms any) (acc (map str any)) (order (list str))) -> (pair any any)
+  (if (not (pairp forms))
+    (cons acc (reverse order))
+    (let* ((f (car forms))
+           (hn (xal-t9c-head f))
+           (nm (if (and (pairp f) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+                        (not (eq (cadr f) t)))
+                 (cadr f)
+                 nil))
+           (r (cond
+                ((null nm) (cons nil nil))
+                ((or (equal hn "struct") (equal hn "defstruct")) (xal-t9c-mts-sfields (cddr f) nil))
+                ((equal hn "data") (xal-t9c-mts-dfields (cddr f) nil))
+                (t (cons nil nil)))))
+      (if (null (car r))
+        (xal-t9c-mts-cands (cdr forms) acc order)
+        (xal-t9c-mts-cands (cdr forms) (put acc (string-downcase (str nm)) (cdr r))
+          (cons (string-downcase (str nm)) order))))))
+
+;; True when every field type of one candidate is a modelled scalar or a type still in the candidate set.
+(def- xal-t9c-mts-fields-ok-p ((tys any) (cur (map str bool))) -> bool
+  (cond
+    ((null tys) t)
+    ((not (and (symbolp (car tys)) (not (null (car tys))) (not (eq (car tys) t))
+               (let ((s (string-downcase (str (car tys)))))
+                 (or (xal-t9c-scalar-ty-p s) (has cur s)))))
+     nil)
+    (t (xal-t9c-mts-fields-ok-p (cdr tys) cur))))
+
+;; One removal round over the surviving set, dropping every type that declares an unmodelled field type.
+(def- xal-t9c-mts-round ((keys (list str)) (cands (map str any)) (cur (map str bool))
+                         (acc (map str bool))) -> (map str bool)
+  (if (null keys)
+    acc
+    (xal-t9c-mts-round (cdr keys) cands cur
+      (if (xal-t9c-mts-fields-ok-p (get-or cands (car keys) nil) cur)
+        (put acc (car keys) t)
+        acc))))
+
+;; Greatest fixpoint of the removal round: one unmodelled field (a float, a container, an unknown name)
+;; removes its owner and every type that reaches it, while recursive declarations of modelled fields survive.
+(def- xal-t9c-mts-fix ((cands (map str any)) (cur (map str bool)) (fuel i64)) -> (map str bool)
+  (let ((nxt (xal-t9c-mts-round (map-keys cur) cands cur (map))))
+    (if (or (fx= (len nxt) (len cur)) (fx<= fuel 0))
+      nxt
+      (xal-t9c-mts-fix cands nxt (fx- fuel 1)))))
+
+;; Seeds the fixpoint with every candidate name.
+(def- xal-t9c-mts-seed ((keys (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null keys) acc (xal-t9c-mts-seed (cdr keys) (put acc (car keys) t))))
+
+;; Keeps the declaration order of the modelled types, so monomorphization order stays deterministic.
+(def- xal-t9c-mts-keep ((order (list str)) (mts (map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null order) (reverse acc))
+    ((has mts (car order)) (xal-t9c-mts-keep (cdr order) mts (cons (car order) acc)))
+    (t (xal-t9c-mts-keep (cdr order) mts acc))))
+
+;; Declared struct and data types this extractor models exactly, as a set and in declaration order.
+(def- xal-t9c-mts ((forms any)) -> (pair any any)
+  (let* ((cr (xal-t9c-mts-cands forms (map) nil))
+         (mts (xal-t9c-mts-fix (car cr) (xal-t9c-mts-seed (cdr cr) (map))
+                (xal-proper-list-len (cdr cr)))))
+    (cons mts (xal-t9c-mts-keep (cdr cr) mts nil))))
+
+;; Result types of the accessors and functional updaters one struct declaration generates.
+(def- xal-t9c-sop-fields ((nstr str) (nm any) (fs any) (tvmap (map str any)) (mts (map str bool))
+                          (acc (map str any))) -> (map str any)
+  (if (null fs)
+    acc
+    (let* ((fnm (string-downcase (str (car (car fs)))))
+           (fty (xal-t9c-ty-of (nth 1 (car fs)) tvmap mts)))
+      (xal-t9c-sop-fields nstr nm (cdr fs) tvmap mts
+        (put (if (null fty) acc (put acc (cat nstr "-" fnm) fty))
+             (cat nstr "-with-" fnm) nstr)))))
+
+;; Result types of the operations one data variant generates: its constructor, predicate and accessors.
+(def- xal-t9c-sop-var ((nstr str) (v any) (tvmap (map str any)) (mts (map str bool))
+                       (acc (map str any))) -> (map str any)
+  (if (and (symbolp v) (not (null v)) (not (eq v t)))
+    (put (put acc (string-downcase (str v)) nstr) (cat (string-downcase (str v)) "-p") "bool")
+    (let ((vstr (string-downcase (str (car v)))))
+      (xal-t9c-sop-vfields vstr (xal-t9c-flat-fields (cdr v) nil) tvmap mts
+        (put (put acc vstr nstr) (cat vstr "-p") "bool")))))
+
+;; Accessor result types of one data variant's fields.
+(def- xal-t9c-sop-vfields ((vstr str) (fs any) (tvmap (map str any)) (mts (map str bool))
+                           (acc (map str any))) -> (map str any)
+  (if (null fs)
+    acc
+    (let* ((fnm (string-downcase (str (car (car fs)))))
+           (fty (xal-t9c-ty-of (nth 1 (car fs)) tvmap mts)))
+      (xal-t9c-sop-vfields vstr (cdr fs) tvmap mts
+        (if (null fty) acc (put acc (cat vstr "-" fnm) fty))))))
+
+;; Result types of every operation the readable struct and data declarations generate, so a trait call on a
+;; field read or on a freshly constructed record resolves at the type the compiler gives it.
+(def- xal-t9c-sops ((forms any) (mts (map str bool)) (acc (map str any))) -> (map str any)
+  (if (not (pairp forms))
+    acc
+    (let* ((f (car forms))
+           (hn (xal-t9c-head f))
+           (nm (if (and (pairp f) (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+                        (not (eq (cadr f) t)))
+                 (cadr f)
+                 nil))
+           (nstr (if (null nm) "" (string-downcase (str nm)))))
+      (cond
+        ((null nm) (xal-t9c-sops (cdr forms) mts acc))
+        ((or (equal hn "struct") (equal hn "defstruct"))
+         (let ((r (xal-t9c-mts-sfields (cddr f) nil)))
+           (if (null (car r))
+             (xal-t9c-sops (cdr forms) mts acc)
+             (xal-t9c-sops (cdr forms) mts
+               (xal-t9c-sop-fields nstr nm (xal-t9c-flat-fields (cddr f) nil) (map) mts
+                 (put (put acc (cat "make-" nstr) nstr) (cat nstr "-p") "bool"))))))
+        ((equal hn "data")
+         (let ((r (xal-t9c-mts-dfields (cddr f) nil)))
+           (if (null (car r))
+             (xal-t9c-sops (cdr forms) mts acc)
+             (xal-t9c-sops (cdr forms) mts
+               (xal-t9c-sop-vars nstr (cddr f) mts (put acc (cat nstr "-p") "bool"))))))
+        (t (xal-t9c-sops (cdr forms) mts acc))))))
+
+;; Walks every variant of one data declaration.
+(def- xal-t9c-sop-vars ((nstr str) (vars any) (mts (map str bool)) (acc (map str any))) -> (map str any)
+  (if (null vars)
+    acc
+    (xal-t9c-sop-vars nstr (cdr vars) mts (xal-t9c-sop-var nstr (car vars) (map) mts acc))))
+
+;; Carries the declaration-generated operation types into the return-type table, never over a type a
+;; definition of the same name already supplied.
+(def- xal-t9c-defret-sops ((keys (list str)) (sops (map str any)) (acc (map str any))) -> (map str any)
+  (if (null keys)
+    acc
+    (xal-t9c-defret-sops (cdr keys) sops
+      (if (null (get-or acc (car keys) nil)) (put acc (car keys) (get sops (car keys))) acc))))
 
 ;; Collects all binder names from a parameter or `bind` list so shadowing checks can reject colliding locals.
 (def- xal-t9c-binder-names ((ps any) (acc (list any))) -> (list any)
@@ -15390,7 +15685,8 @@
     (t (xal-t9c-clear-pat (cdr stk) env))))
 
 ;; Seeds a def body's static type environment from its typed or refined parameters; untyped ones stay unknown.
-(def- xal-t9c-param-env ((ps any) (tvmap (map str any)) (env (map str any))) -> (map str any)
+(def- xal-t9c-param-env ((ps any) (tvmap (map str any)) (mts (map str bool))
+                         (env (map str any))) -> (map str any)
   (if (not (pairp ps))
     env
     (let ((p (car ps)))
@@ -15398,11 +15694,11 @@
         ((and (pairp p) (xal-proper-list-p p)
               (let ((n (xal-proper-list-len p))) (or (fx= n 2) (fx= n 3)))
               (symbolp (car p)) (not (null (car p))))
-         (xal-t9c-param-env (cdr ps) tvmap
-           (put env (string-downcase (str (car p))) (xal-t9c-ty-of (nth 1 p) tvmap))))
+         (xal-t9c-param-env (cdr ps) tvmap mts
+           (put env (string-downcase (str (car p))) (xal-t9c-ty-of (nth 1 p) tvmap mts))))
         ((and (symbolp p) (not (null p)))
-         (xal-t9c-param-env (cdr ps) tvmap (put env (string-downcase (str p)) nil)))
-        (t (xal-t9c-param-env (cdr ps) tvmap env))))))
+         (xal-t9c-param-env (cdr ps) tvmap mts (put env (string-downcase (str p)) nil)))
+        (t (xal-t9c-param-env (cdr ps) tvmap mts env))))))
 
 ;; Rewrites a call's arguments, returning the rewritten list together with their inferred static types.
 (def- xal-t9c-rw-args ((xs any) (env (map str any)) (ctx (vec any))
@@ -15429,10 +15725,16 @@
     (t (xal-t9c-all-i64-tys-p (cdr tys)))))
 
 ;; Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
-(def- xal-t9c-plain-ret-ty ((hn str) (atys (list any)) (ctx (vec any))) -> (? str)
+(def- xal-t9c-plain-ret-ty ((hn str) (atys (list any)) (ctx (vec any))) -> any
   (let ((dr (get-or (at ctx 4) hn nil)))
     (cond
       ((not (null dr)) dr)
+      ;; Element reads see through a container exactly as the compiler's own resolver does, so a trait call
+      ;; on `(car xs)` of a `(list T)` dispatches at `T` while the container itself is never a receiver.
+      ((and (equal hn "car") (fx= (xal-proper-list-len atys) 1)) (xal-t9c-car-ty (car atys)))
+      ((and (equal hn "cdr") (fx= (xal-proper-list-len atys) 1)) (xal-t9c-cdr-ty (car atys)))
+      ((and (or (equal hn "at") (equal hn "vec-ref")) (fx= (xal-proper-list-len atys) 2))
+       (xal-t9c-vec-elem-ty (car atys)))
       ((or (equal hn "fx+") (equal hn "fx-") (equal hn "fx*") (equal hn "fxand")
            (equal hn "fxor") (equal hn "fxxor") (equal hn "fxshl") (equal hn "fxshr")
            (equal hn "len") (equal hn "string-length") (equal hn "char-code"))
@@ -15476,7 +15778,7 @@
                       ((and (symbolp bv) (not (null bv))) bv)
                       (t nil))))
            (xal-let-ok ((_sh (if (null nm) (cons t t) (xal-t9c-check-shadow (list nm) ctx))))
-             (let* ((ty (if typed (xal-t9c-ty-of (nth 1 bv) (at ctx 5)) (at ir 1)))
+             (let* ((ty (if typed (xal-t9c-ty-of (nth 1 bv) (at ctx 5) (at ctx 7)) (at ir 1)))
                     (ncur (if (null nm) cur (put cur (string-downcase (str nm)) ty))))
                (xal-t9c-rw-binds (cdr bs) (if seq ncur ienv) ncur seq ctx
                  (cons (list bv (at ir 0)) acc))))))))))
@@ -15588,7 +15890,8 @@
          (xal-t9c-find-receiver-ty (cdr tps) (cdr atys) tvlow cur hn)
          (let ((aty (car atys)))
            (cond
-             ((null aty)
+             ;; A container type is never a receiver: only a named type can select an impl.
+             ((or (null aty) (not (stringp aty)))
               (cons nil (cat "Trait error: unconstrained trait method call " hn
                              ": the receiver type cannot be inferred")))
              ((and (not (null cur)) (not (equal cur aty)))
@@ -15614,14 +15917,14 @@
                     (rty (xal-t9c-find-receiver-ty (at tm 1) (at ar 1)
                            (string-downcase (str (at trec 1))) nil hn)))
          (let* ((rsub (put (map) (string-downcase (str (at trec 1))) (sym rty)))
-                (rt (xal-t9c-ty-of (xal-t9c-subst (at tm 2) rsub) (at ctx 5))))
+                (rt (xal-t9c-ty-of (xal-t9c-subst (at tm 2) rsub) (at ctx 5) (at ctx 7))))
            (cond
              ((has (at ctx 5) rty)
               (if (not (xal-t9c-str-mem-p tlow (get (at ctx 5) rty)))
                 (cons nil (cat "Trait error: unconstrained trait method call " hn
                                ": type variable " rty " is not constrained by trait " tlow))
                 (cons t (vec (cons (car e) (at ar 0)) rt))))
-             ((not (xal-t9c-concrete-ty-p rty))
+             ((not (xal-t9c-concrete-ty-p rty (at ctx 7)))
               (cons nil (cat "Trait error: unconstrained trait method call " hn)))
              ((not (has (at ctx 2) (cat tlow "/" rty)))
               (cons nil (cat "Trait error: missing impl of trait " tlow " for " rty)))
@@ -15632,7 +15935,7 @@
 ;; Solves a constrained generic's type variables by matching declared parameter types against argument types,
 ;; accepting caller type variables in `caller-tvs` when pre-checking a generic body.
 (def- xal-t9c-solve ((ps any) (tys (list any)) (tvset (map str any)) (caller-tvs (map str any))
-                     (sol (map str str))) -> xal-ResPair
+                     (mts (map str bool)) (sol (map str str))) -> xal-ResPair
   (if (or (not (pairp ps)) (null tys))
     (cons t sol)
     (let* ((p (car ps))
@@ -15640,17 +15943,56 @@
                          (let ((n (xal-proper-list-len p))) (or (fx= n 2) (fx= n 3))))
                   (nth 1 p) nil))
            (low (if (and (symbolp pty) (not (null pty))) (string-downcase (str pty)) "")))
-      (if (not (has tvset low))
-        (xal-t9c-solve (cdr ps) (cdr tys) tvset caller-tvs sol)
-        (let ((aty (car tys)))
-          (cond
-            ((not (and (stringp aty) (or (xal-t9c-concrete-ty-p aty) (has caller-tvs aty))))
-             (cons nil (cat "Trait error: cannot infer a concrete type for type variable " low
-                            " at a constrained generic call")))
-            ((and (has sol low) (not (equal (get sol low) aty)))
-             (cons nil (cat "Trait error: inconsistent bindings for type variable " low
-                            " at a constrained generic call")))
-            (t (xal-t9c-solve (cdr ps) (cdr tys) tvset caller-tvs (put sol low aty)))))))))
+      (cond
+        ((has tvset low)
+         (let ((aty (car tys)))
+           (cond
+             ((not (and (stringp aty) (or (xal-t9c-concrete-ty-p aty mts) (has caller-tvs aty))))
+              (cons nil (cat "Trait error: cannot infer a concrete type for type variable " low
+                             " at a constrained generic call")))
+             ((and (has sol low) (not (equal (get sol low) aty)))
+              (cons nil (cat "Trait error: inconsistent bindings for type variable " low
+                             " at a constrained generic call")))
+             (t (xal-t9c-solve (cdr ps) (cdr tys) tvset caller-tvs mts (put sol low aty))))))
+        ;; A parameter declared at a container of type variables is unified structurally, so `(xs (list a))`
+        ;; solves `a` from a list argument and a shape the resolver cannot see through solves nothing.
+        (t
+         (xal-let-ok ((nsol (xal-t9c-unify-ty pty (car tys) tvset sol)))
+           (xal-t9c-solve (cdr ps) (cdr tys) tvset caller-tvs mts nsol)))))))
+
+;; Binds a callee type variable by matching one declared parameter type against one inferred argument type.
+;; An unknown component or a shape the resolver cannot see through binds nothing, and a second argument that
+;; disagrees with a binding already made fails the call closed rather than keeping the first one.
+(def- xal-t9c-unify-ty ((pty any) (aty any) (tvset (map str any)) (sol (map str str))) -> xal-ResPair
+  (cond
+    ((null aty) (cons t sol))
+    ((and (symbolp pty) (not (null pty)) (has tvset (string-downcase (str pty))))
+     (let ((low (string-downcase (str pty))))
+       (cond
+         ((not (stringp aty)) (cons t sol))
+         ((and (has sol low) (not (equal (get sol low) aty)))
+          (cons nil (cat "Trait error: inconsistent bindings for type variable " low
+                         " at a constrained generic call")))
+         ((has sol low) (cons t sol))
+         (t (cons t (put sol low aty))))))
+    ((symbolp pty) (cons t sol))
+    ((not (and (pairp pty) (xal-proper-list-p pty) (symbolp (car pty)) (not (null (car pty)))))
+     (cons t sol))
+    (t
+     (let ((h (string-downcase (str (car pty))))
+           (n (xal-proper-list-len pty))
+           (ah (xal-t9c-cty-head aty)))
+       (cond
+         ((and (fx>= n 2) (equal h "list") (equal ah "list"))
+          (xal-t9c-unify-ty (nth 1 pty) (nth 1 aty) tvset sol))
+         ((and (fx>= n 2) (equal h "pvec") (equal ah "pvec"))
+          (xal-t9c-unify-ty (nth 1 pty) (nth 1 aty) tvset sol))
+         ((and (fx>= n 2) (equal h "vec") (equal ah "vec"))
+          (xal-t9c-unify-ty (nth 1 pty) (nth 1 aty) tvset sol))
+         ((and (fx= n 3) (equal h "pair") (equal ah "pair"))
+          (xal-let-ok ((s1 (xal-t9c-unify-ty (nth 1 pty) (nth 1 aty) tvset sol)))
+            (xal-t9c-unify-ty (nth 2 pty) (nth 2 aty) tvset s1)))
+         (t (cons t sol)))))))
 
 ;; Checks every constrained type variable was solved to a type implementing all its traits, building the name suffix.
 (def- xal-t9c-inst-suffix ((cs (list any)) (sol (map str str)) (impls (map str bool)) (acc str)) -> xal-ResPair
@@ -15697,7 +16039,7 @@
                      (str want) " arguments but got " (str nargs)))
       (xal-let-ok ((ar (xal-t9c-rw-args (cdr e) env ctx nil nil)))
         (let ((tvset (xal-t9c-tvset (at g 2) (map))))
-          (xal-let-ok ((sol (xal-t9c-solve (at g 4) (at ar 1) tvset (at ctx 5) (map)))
+          (xal-let-ok ((sol (xal-t9c-solve (at g 4) (at ar 1) tvset (at ctx 5) (at ctx 7) (map)))
                        (_ck (xal-t9c-check-sol (at g 2) sol (at ctx 5) (at ctx 2) hn)))
             (let* ((sig (at g 5))
                    (raw-rt (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig))) (cadr sig) nil))
@@ -15705,11 +16047,24 @@
                                      (symbolp (car raw-rt)) (pairp (cadr raw-rt)))
                               (car raw-rt)
                               raw-rt))
+                   ;; The callee writes its return type over its own type variables: they are substituted
+                   ;; by the solved types before the type is read, so a callee variable is never captured by
+                   ;; a caller variable that happens to share its name.
                    (rt (cond
                          ((and (symbolp rt-base) (not (null rt-base)) (has sol (string-downcase (str rt-base))))
                           (get sol (string-downcase (str rt-base))))
-                         (t (xal-t9c-ty-of rt-base (at ctx 5))))))
+                         (t
+                          (xal-t9c-ty-of (xal-t9c-subst rt-base (xal-t9c-sol-sub (at g 2) sol (map)))
+                            (at ctx 5) (at ctx 7))))))
               (cons t (vec (cons (car e) (at ar 0)) rt)))))))))
+
+;; Substitution carrying each solved callee type variable to the concrete or caller type it was solved at.
+(def- xal-t9c-sol-sub ((cs (list any)) (sol (map str str)) (acc (map str any))) -> (map str any)
+  (if (null cs)
+    acc
+    (let ((tv (string-downcase (str (car (car cs))))))
+      (xal-t9c-sol-sub (cdr cs) sol
+        (if (has sol tv) (put acc tv (sym (get sol tv))) acc)))))
 
 ;; Resolves a constrained generic call to its monomorphic instance after solving every type variable.
 (def- xal-t9c-rw-gen-call ((e any) (hn str) (env (map str any)) (ctx (vec any))) -> xal-ResPair
@@ -15721,7 +16076,7 @@
                      (str want) " arguments but got " (str nargs)))
       (xal-let-ok ((ar (xal-t9c-rw-args (cdr e) env ctx nil nil)))
         (let ((tvset (xal-t9c-tvset (at g 2) (map))))
-          (xal-let-ok ((sol (xal-t9c-solve (at g 4) (at ar 1) tvset (map) (map))))
+          (xal-let-ok ((sol (xal-t9c-solve (at g 4) (at ar 1) tvset (map) (at ctx 7) (map))))
             (xal-let-ok ((sfx (xal-t9c-inst-suffix (at g 2) sol (at ctx 2) "")))
               (let* ((nm (sym (cat (str (at g 1)) "__xat" sfx)))
                      (rt (get-or (at ctx 4) (string-downcase (cat (str (at g 1)) "__xat" sfx)) nil)))
@@ -15758,24 +16113,27 @@
     (t (xal-t9c-rw-form e env ctx))))
 
 ;; Records each top-level def's concrete return type so calls to it can be typed during call resolution.
-(def- xal-t9c-defret ((forms any) (acc (map str any))) -> (map str any)
+(def- xal-t9c-defret ((forms any) (mts (map str bool)) (acc (map str any))) -> (map str any)
   (if (not (pairp forms))
     acc
     (let* ((f (car forms))
            (hn (xal-t9c-head f)))
       (if (not (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local")))
-        (xal-t9c-defret (cdr forms) acc)
+        (xal-t9c-defret (cdr forms) mts acc)
         (let* ((hdr (if (pairp (cdr f)) (cadr f) nil))
                (nm (cond
                      ((and (symbolp hdr) (not (null hdr))) hdr)
                      ((and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))) (car hdr))
                      (t nil)))
-               (ret (if (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 5) (eq (nth 3 f) '->))
-                      (xal-t9c-ty-of (nth 4 f) (map))
+               ;; A parameterized def's return type is written over its own type variables, which are not
+               ;; the declared types of the same name: such a def is left untyped, so its calls fail closed.
+               (ret (if (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 5) (eq (nth 3 f) '->)
+                             (symbolp hdr))
+                      (xal-t9c-ty-of (nth 4 f) (map) mts)
                       nil)))
           (if (or (null nm) (null ret))
-            (xal-t9c-defret (cdr forms) acc)
-            (xal-t9c-defret (cdr forms) (put acc (string-downcase (str nm)) ret))))))))
+            (xal-t9c-defret (cdr forms) mts acc)
+            (xal-t9c-defret (cdr forms) mts (put acc (string-downcase (str nm)) ret))))))))
 
 ;; Rewrites contract and body forms of one def, binding `result` to `ret-ty` inside `ensures` clauses only.
 (def- xal-t9c-rw-def-body ((xs any) (env (map str any)) (ctx (vec any)) (ret-ty any) (acc (list any))) -> xal-ResPair
@@ -15800,6 +16158,24 @@
           (xal-t9c-rw-params (cdr ps) env ctx (cons (list (car p) (nth 1 p) (at r 0)) acc)))
         (xal-t9c-rw-params (cdr ps) env ctx (cons p acc))))))
 
+;; Removes one name from the modelled-type set, used to mask a definition's own type parameters.
+(def- xal-t9c-mask-mts ((names any) (mts (map str bool))) -> (map str bool)
+  (cond
+    ((not (pairp names)) mts)
+    ((and (symbolp (car names)) (not (null (car names))) (not (eq (car names) t)))
+     (xal-t9c-mask-mts (cdr names) (del mts (string-downcase (str (car names))))))
+    ((and (pairp (car names)) (symbolp (car (car names))) (not (null (car (car names)))))
+     (xal-t9c-mask-mts (cdr names) (del mts (string-downcase (str (car (car names)))))))
+    (t (xal-t9c-mask-mts (cdr names) mts))))
+
+;; Context of one definition: its own header type parameters shadow the declared types of the same name, so
+;; a type variable is never read as a struct or data type the program happens to declare.
+(def- xal-t9c-mask-ctx ((ctx (vec any)) (hdr any)) -> (vec any)
+  (if (not (and (pairp hdr) (xal-proper-list-p hdr) (pairp (cdr hdr))))
+    ctx
+    (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) (at ctx 6)
+         (xal-t9c-mask-mts (cdr hdr) (at ctx 7)))))
+
 ;; Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 (def- xal-t9c-resolve-def ((f any) (ctx (vec any))) -> xal-ResPair
   (if (not (and (xal-proper-list-p f) (fx>= (xal-proper-list-len f) 4)))
@@ -15810,17 +16186,20 @@
            (sp2 (xal-t9c-split-at (cdr sp1)
                   (if (and (pairp (cdr sp1)) (xal-t9c-eff-spec-p (car (cdr sp1)))) 1 0) nil))
            (raw-rt (if hasr (cadr rest) nil))
-           (ret-ty (if hasr (xal-t9c-ty-of raw-rt (at ctx 5)) nil))
+           ;; Inside a parameterized def its own type variables shadow any declared type of the same name,
+           ;; so they are masked out of the modelled-type set and stay unknown instead of selecting an impl.
+           (dctx (xal-t9c-mask-ctx ctx (cadr f)))
+           (ret-ty (if hasr (xal-t9c-ty-of raw-rt (at dctx 5) (at dctx 7)) nil))
            (is-ref (and hasr (pairp raw-rt) (xal-proper-list-p raw-rt) (fx= (xal-proper-list-len raw-rt) 2)
                         (symbolp (car raw-rt)) (pairp (cadr raw-rt)) (not (null ret-ty))))
-           (env (xal-t9c-param-env (nth 2 f) (at ctx 5) (map))))
-      (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (nth 2 f) nil) ctx))
-                   (ps2 (xal-t9c-rw-params (nth 2 f) env ctx nil))
+           (env (xal-t9c-param-env (nth 2 f) (at dctx 5) (at dctx 7) (map))))
+      (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (nth 2 f) nil) dctx))
+                   (ps2 (xal-t9c-rw-params (nth 2 f) env dctx nil))
                    (sp1b (if is-ref
-                           (xal-let-ok ((pr (xal-t9c-rw (cadr raw-rt) (put env "result" ret-ty) ctx)))
+                           (xal-let-ok ((pr (xal-t9c-rw (cadr raw-rt) (put env "result" ret-ty) dctx)))
                              (cons t (list '-> (list (car raw-rt) (at pr 0)))))
                            (cons t (car sp1))))
-                   (body (xal-t9c-rw-def-body (cdr sp2) env ctx ret-ty nil)))
+                   (body (xal-t9c-rw-def-body (cdr sp2) env dctx ret-ty nil)))
         (cons t (cons (car f) (cons (cadr f) (cons ps2
                   (xal-append-fast sp1b (xal-append-fast (car sp2) body))))))))))
 
@@ -15854,11 +16233,11 @@
 ;; type variable is checked against that variable's declared trait bounds, and parameter shadowing is refused.
 (def- xal-t9c-check-generic ((g (vec any)) (ctx (vec any))) -> xal-ResPair
   (let* ((tvmap (xal-t9c-tvset (at g 2) (map)))
-         (cctx (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) tvmap 'check))
-         (env (xal-t9c-param-env (at g 4) tvmap (map)))
+         (cctx (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) tvmap 'check (at ctx 7)))
+         (env (xal-t9c-param-env (at g 4) tvmap (at ctx 7) (map)))
          (sig (at g 5))
          (ret-ty (if (and (pairp sig) (eq (car sig) '->) (pairp (cdr sig)))
-                   (xal-t9c-ty-of (cadr sig) tvmap)
+                   (xal-t9c-ty-of (cadr sig) tvmap (at ctx 7))
                    nil)))
     (xal-let-ok ((_sh (xal-t9c-check-shadow (xal-t9c-binder-names (at g 4) nil) cctx))
                  (_rp (xal-t9c-rw-params (at g 4) env cctx nil))
@@ -15875,15 +16254,16 @@
 ;; Second T9C pass: lowers every impl and parses every constrained generic, in source order.
 (def- xal-t9c-collect-defs ((forms any) (traits (map str any)) (impls (map str bool))
                             (owners (map str str)) (decls (map str bool))
-                            (ilow (list any)) (gens (map str any)) (glist (list any))) -> xal-ResPair
+                            (ilow (list any)) (gens (map str any)) (glist (list any))
+                            (mts (map str bool))) -> xal-ResPair
   (if (not (pairp forms))
     (cons t (vec impls (reverse ilow) gens (reverse glist)))
     (let ((k (xal-t9c-kind (car forms))))
       (cond
         ((eq k 'impl)
-         (xal-let-ok ((lr (xal-t9c-lower-impl (car forms) traits impls)))
+         (xal-let-ok ((lr (xal-t9c-lower-impl (car forms) traits impls mts)))
            (xal-t9c-collect-defs (cdr forms) traits (put impls (car lr) t) owners decls
-             (cons (cdr lr) ilow) gens glist)))
+             (cons (cdr lr) ilow) gens glist mts)))
         ((eq k 'generic)
          (xal-let-ok ((g (xal-t9c-parse-generic (car forms) traits decls)))
            (let ((low (string-downcase (str (at g 1)))))
@@ -15894,15 +16274,16 @@
                 (cons nil (cat "Trait error: reserved name: constrained generic " low
                                " collides with trait method " low)))
                (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow
-                    (put gens low g) (cons g glist)))))))
-        (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow gens glist))))))
+                    (put gens low g) (cons g glist) mts))))))
+        (t (xal-t9c-collect-defs (cdr forms) traits impls owners decls ilow gens glist mts))))))
 
 ;; Expands every constrained generic in order, sharing one 64-instance per-program budget.
-(def- xal-t9c-expand-all ((gs (list any)) (impls (map str bool)) (budget i64) (acc (list any))) -> xal-ResPair
+(def- xal-t9c-expand-all ((gs (list any)) (impls (map str bool)) (cands (list str)) (budget i64)
+                          (acc (list any))) -> xal-ResPair
   (if (null gs)
     (cons t (reverse acc))
-    (xal-let-ok ((r (xal-t9c-expand-generic (car gs) impls budget)))
-      (xal-t9c-expand-all (cdr gs) impls (cdr r) (cons (car r) acc)))))
+    (xal-let-ok ((r (xal-t9c-expand-generic (car gs) impls cands budget)))
+      (xal-t9c-expand-all (cdr gs) impls cands (cdr r) (cons (car r) acc)))))
 
 ;; Rebuilds the program: traits disappear, each impl becomes its lowered defuns and each constrained generic
 ;; becomes its instances in place, and every other form is carried through unchanged.
@@ -15924,12 +16305,18 @@
    (xal-let-ok ((tr (xal-t9c-collect-traits forms (map) (map) decls)))
     (let ((traits (car tr))
           (owners (cdr tr)))
-      (xal-let-ok ((cr (xal-t9c-collect-defs forms traits (map) owners decls nil (map) nil)))
-        (xal-let-ok ((ginst (xal-t9c-expand-all (at cr 3) (at cr 0) 64 nil)))
+      (let* ((mr (xal-t9c-mts forms))
+             (mts (car mr))
+             (cands (xal-append-fast (list "i64" "bool" "str") (cdr mr)))
+             (sops (xal-t9c-sops forms mts (map))))
+      (xal-let-ok ((cr (xal-t9c-collect-defs forms traits (map) owners decls nil (map) nil mts)))
+        (xal-let-ok ((ginst (xal-t9c-expand-all (at cr 3) (at cr 0) cands 64 nil)))
           (let* ((out (xal-t9c-rebuild forms (at cr 1) ginst nil))
-                 (ctx (vec owners traits (at cr 0) (at cr 2) (xal-t9c-defret out (map)) (map) 'rw)))
+                 (ctx (vec owners traits (at cr 0) (at cr 2)
+                           (xal-t9c-defret-sops (map-keys sops) sops (xal-t9c-defret out mts (map)))
+                           (map) 'rw mts)))
             (xal-let-ok ((_c (xal-t9c-check-generics (at cr 3) ctx)))
-              (xal-t9c-resolve-forms out ctx nil)))))))))
+              (xal-t9c-resolve-forms out ctx nil))))))))))
 
 ;; True when the program declares a module, where thread pre-expansion must not run before flattening.
 (def- xal-t9c-has-module-p ((forms any)) -> bool
@@ -20318,6 +20705,26 @@
     "(law law-t9c-let () (use-let9 9) 1)\n"
     "(law law-t9c-cond () (use-cond9 5 \"ab\") 1)\n"
     "(law law-t9c-thread () (use-thread9 9) 1)\n"
+    ;; T9C-Ver follow-up: trait impls at declared pure struct and data types, receivers read back out of a
+    ;; field, a constructor and a list element, and generics instantiated at those types.
+    "(struct Score9 (tag str) (pts i64))\n"
+    "(data Lvl9 (Low9) (High9 (n i64)))\n"
+    "(impl (Ord9 Score9)\n"
+    "  (def cmp9 ((p Score9) (q Score9)) -> i64\n"
+    "    (cond ((< (Score9-pts p) (Score9-pts q)) -1) ((> (Score9-pts p) (Score9-pts q)) 1) (t 0))))\n"
+    "(def- lvl-rank9 ((l Lvl9)) -> i64 (match l ((Low9) 0) ((High9 n) 1)))\n"
+    "(impl (Ord9 Lvl9)\n"
+    "  (def cmp9 ((p Lvl9) (q Lvl9)) -> i64\n"
+    "    (cond ((< (lvl-rank9 p) (lvl-rank9 q)) -1) ((> (lvl-rank9 p) (lvl-rank9 q)) 1) (t 0))))\n"
+    "(def use-field-recv9 ((p Score9)) -> i64\n"
+    "  (ensures (and (>= result -1) (<= result 1))) (cmp9 (Score9-pts p) 7))\n"
+    "(def use-ctor-recv9 ((s str) (n i64)) -> i64\n"
+    "  (ensures (and (>= result -1) (<= result 1))) (cmp9 (make-Score9 s n) (make-Score9 s n)))\n"
+    "(def (bigger9 (a Ord9)) ((x a) (y a)) -> a (if (>= (cmp9 x y) 0) x y))\n"
+    "(def use-bigger9 ((p Score9) (q Score9)) -> Score9 (bigger9 p q))\n"
+    "(def (head-cmp9 (a Ord9)) ((xs (list a)) (ys (list a))) -> i64\n"
+    "  (if (or (null xs) (null ys)) 0 (cmp9 (car xs) (car ys))))\n"
+    "(def use-head-cmp9 ((xs (list Score9)) (ys (list Score9))) -> i64 (head-cmp9 xs ys))\n"
     "(law law-t9c-case-key () (case-key9) 1)\n"))
 
 ;; Extraction-time rejections for Wave-T9C: missing and duplicate impls, impure trait methods, unconstrained
@@ -20358,7 +20765,33 @@
     ;; Unmodeled trait types
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))"
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (vec i64)) (def cmp ((x (vec i64)) (y (vec i64))) -> i64 0))"
-    "(struct Pt (x i64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))"
+    "(struct Pt (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))"
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Nope) (def cmp ((x Nope) (y Nope)) -> i64 0))"
+    "(struct Box (tag str) (v (list i64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 0))"
+    "(struct (G a) (tag str) (v a)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord G) (def cmp ((x G) (y G)) -> i64 0))"
+    "(data Bad (A) (B (v f64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Bad) (def cmp ((x Bad) (y Bad)) -> i64 0))"
+    "(struct A1 (tag str) (v B1)) (struct B1 (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord A1) (def cmp ((x A1) (y A1)) -> i64 0))"
+    ;; Adversarial-review regressions (red team on this widening): a parametric def's own type variable is
+    ;; never read as a declared type of the same name, a data variant's accessors and predicates may not be
+    ;; captured by a trait method, inconsistent type arguments across container positions fail closed, a
+    ;; `pvec` is not a `list`, `cons` is not a receiver source (the compiler has no rule for it), a callee's
+    ;; container return type is substituted before it is read, and a dotted parameter type is refused
+    "(struct A (tag str) (v i64)) (trait (T1 x) (m1 ((p x)) -> i64)) (trait (T2 x) (m2 ((p x)) -> i64)) (impl (T1 i64) (def m1 ((p i64)) -> i64 1)) (impl (T1 A) (def m1 ((p A)) -> i64 7)) (impl (T2 i64) (def m2 ((p i64)) -> i64 99)) (impl (T2 A) (def m2 ((p A)) -> i64 7)) (def (id a) ((x a)) -> a x) (def f1 () -> i64 (m1 (id 42))) (def f2 () -> i64 (m2 (id 42))) (law bogus-eq () (f1) (f2))"
+    "(struct A (tag str) (v i64)) (trait (Tag x) (tag ((p x)) -> i64)) (impl (Tag A) (def tag ((p A)) -> i64 2)) (def (foo a) ((x a)) -> i64 (tag x))"
+    "(struct A (tag str) (v i64)) (trait (Tag x) (tag ((p x)) -> i64)) (impl (Tag A) (def tag ((p A)) -> i64 2)) (def (foo a) ((xs (list a))) -> i64 (if (null xs) 0 (tag (car xs))))"
+    "(data Box (Wrap (v i64))) (trait (Tag a) (wrap-v ((x a)) -> i64)) (impl (Tag Box) (def wrap-v ((x Box)) -> i64 99)) (def f () -> i64 (ensures (= result 99)) (wrap-v (Wrap 5)))"
+    "(data Box (Wrap (v i64))) (trait (Tag a) (wrap-p ((x a)) -> i64)) (impl (Tag i64) (def wrap-p ((x i64)) -> i64 9))"
+    "(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (impl (Tag str) (def tg ((x str)) -> i64 2)) (def (pick (a Tag)) ((xs (list a)) (ys (list a))) -> i64 (if (null ys) 0 (tg (car ys)))) (def f ((xs (list i64)) (ys (list str))) -> i64 (pick xs ys))"
+    "(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (def (g (a Tag)) ((xs (list a))) -> i64 (if (null xs) 0 (tg (car xs)))) (def f ((xs (pvec i64))) -> i64 (g xs))"
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def f ((xs (list i64))) -> i64 (cmp (car (cons 5 xs)) 3))"
+    "(trait (Ord x) (cmp ((u x) (v x)) -> i64)) (trait (Sh x) (shw ((u x)) -> i64)) (impl (Ord i64) (def cmp ((u i64) (v i64)) -> i64 0)) (impl (Sh i64) (def shw ((u i64)) -> i64 1)) (def (inner (b Sh)) ((xs (list b))) -> (list b) xs) (def (outer (a Sh) (b Ord)) ((xs (list a)) (y b)) -> i64 (cmp (car (inner xs)) (car (inner xs)))) (def f ((xs (list i64))) -> i64 (outer xs 0))"
+    "(trait (Tag a) (tg ((p a)) -> i64)) (impl (Tag i64) (def tg ((p i64)) -> i64 1)) (def (g (a Tag)) ((xs (list . a))) -> i64 1)"
+    "(struct S1 (tag str) (v i64)) (struct S2 (tag str) (v i64)) (struct S3 (tag str) (v i64)) (struct S4 (tag str) (v i64)) (trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (impl (Tag S1) (def tg ((x S1)) -> i64 1)) (impl (Tag S2) (def tg ((x S2)) -> i64 1)) (impl (Tag S3) (def tg ((x S3)) -> i64 1)) (impl (Tag S4) (def tg ((x S4)) -> i64 1)) (def (big (p Tag) (q Tag) (r Tag)) ((a p) (b q) (c r)) -> i64 (tg a))"
+    ;; A container is never itself a receiver, an element never launders a missing constraint, and a
+    ;; contract over an element read stays unextractable
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def h ((xs (list i64))) -> i64 (cmp xs xs))"
+    "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) (def (g (b Sh)) ((xs (list b))) -> i64 (cmp (car xs) (car xs)))"
+    "(struct Score (tag str) (pts i64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Score) (def cmp ((x Score) (y Score)) -> i64 0)) (def (g (a Ord)) ((xs (list a))) -> i64 (ensures (= result 5)) (if (null xs) 0 (cmp (car xs) (car xs))))"
     ;; Impl member set and member shape
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Shw i64) (def cmp ((x i64) (y i64)) -> i64 0))"
     "(trait (Ord a) (cmp ((x a) (y a)) -> i64) (shw ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))"
@@ -20459,6 +20892,10 @@
     "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 x)) (def u ((x i64)) -> i64 (c9 x)) (law bogus-t9c-call () (u 1) 99)"
     "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 x)) (def (g (a T9)) ((x a)) -> i64 (c9 x)) (law bogus-t9c-inst () (g 3) 99)"
     "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 1)) (def f9 () -> i64 (case 'c9 (c9 1) (else 2))) (law bogus-t9c-case () (f9) 2)"
+    ;; T9C-Ver follow-up: a false contract carried by an impl at a declared struct type, and a false
+    ;; contract on a caller that reads the struct's field back through the resolved impl
+    "(struct Score9 (tag str) (pts i64)) (trait (T9 a) (c9 ((x a)) -> i64 (ensures (>= result 0)))) (impl (T9 Score9) (def c9 ((x Score9)) -> i64 -1))"
+    "(struct Score9 (tag str) (pts i64)) (trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 Score9) (def c9 ((x Score9)) -> i64 (Score9-pts x))) (def u9 ((p Score9)) -> i64 (ensures (= result 5)) (c9 p))"
     ;; H5 negatives: a false contract carried by an impl method, and a false contract on a constrained generic
     ;; returning its type variable over an `fx` comparison of a trait call.
     "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 1)) 0)) (def (mx9 (a Eqv9)) ((x a) (y a)) -> a (if (fx> (same9 x y) 0) x y))"
@@ -20506,6 +20943,13 @@
                                   (xal-str-contains-p lean-code "theorem mx9__xat_i64_spec")
                                   (xal-str-contains-p lean-code "theorem __xat_impl_eqv9_i64_same9_spec")
                                   (xal-str-contains-p lean-code "theorem plain_mx9_spec")
+                                  (xal-str-contains-p lean-code "def __xat_impl_ord9_score9_cmp9")
+                                  (xal-str-contains-p lean-code "theorem __xat_impl_ord9_score9_cmp9_spec")
+                                  (xal-str-contains-p lean-code "def __xat_impl_ord9_lvl9_cmp9")
+                                  (xal-str-contains-p lean-code "theorem use_field_recv9_spec")
+                                  (xal-str-contains-p lean-code "theorem use_ctor_recv9_spec")
+                                  (xal-str-contains-p lean-code "def bigger9__xat_score9")
+                                  (xal-str-contains-p lean-code "def head_cmp9__xat_score9")
                                   (xal-str-contains-p lean-code "AVal.sym \"cmp9\"")))
                   (no-poly (and (not (xal-str-contains-p lean-code "def cmp9 "))
                                 (not (xal-str-contains-p lean-code "def width9 "))
