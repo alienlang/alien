@@ -11,8 +11,6 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
-func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
-func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -675,7 +673,7 @@ func vcLeq(a map[string]int64, b map[string]int64) bool {
 // Return t iff vector clock a is strictly dominated by b (a <= b and not b <= a).
 // local
 func vcLt(a map[string]int64, b map[string]int64) bool {
-	return alAnd(vcLeq(a, b), func() any { return (!(alTruthy(vcLeq(b, a)))) })
+	return (alTruthy(vcLeq(a, b)) && (!(alTruthy(vcLeq(b, a)))))
 }
 
 // Compute the pointwise maximum vector clock across all entries in xs.
@@ -969,7 +967,7 @@ func decStr(s string, pos int64) *struct{ Head string; Tail int64 } {
 // Return t iff key k may follow prev in a canonical strictly ascending (duplicate-free) key sequence.
 // local
 func keyFollows(prev *string, k string) bool {
-	return alOr((prev == nil), func() any { return strLt(prev, k) })
+	return ((prev == nil) || alTruthy(strLt(prev, k)))
 }
 
 // Encode sorted keys of a (map str i64) into chunks.
@@ -1259,7 +1257,7 @@ func allKeysIn(ks []string, m map[string]bool) bool {
 // local
 func orsetWireValid(adds map[string]map[string]bool, tombs map[string]bool, clocks map[string]int64) bool {
 	seen := checkElemDots(mapKeys(adds), adds, clocks, map[any]any{})
-	return alAnd((!(seen == nil)), func() any { return allKeysIn(mapKeys(tombs), seen) })
+	return ((!(seen == nil)) && alTruthy(allKeysIn(mapKeys(tombs), seen)))
 }
 
 // Decode an ORSet from a wire string, returning nil on malformed input or a clock-invariant violation.

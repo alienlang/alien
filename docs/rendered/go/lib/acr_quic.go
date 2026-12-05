@@ -264,7 +264,7 @@ func ctEqLoop(a string, b string, i int64, d int64) bool {
 // Constant-time equality for Finished verification.
 // local
 func ctEq(a string, b string) bool {
-	return alAnd((alLen(a) == alLen(b)), func() any { return ctEqLoop(a, b, 0, 0) })
+	return ((alLen(a) == alLen(b)) && alTruthy(ctEqLoop(a, b, 0, 0)))
 }
 
 // Smaller of two fixnums.
@@ -1973,12 +1973,8 @@ func connDone(c QConn) bool {
 // at most three times the bytes it received (RFC 9000 Section 8.1).
 // local
 func ampOk(c QConn, n int64) bool {
-	return alOr(
-		qconnValidated(c),
-		func() any {
-			return (alWrap((qconnTxBytes(c) + n)) <= alWrap((3 * qconnRxBytes(c))))
-		},
-	)
+	return (alTruthy(qconnValidated(c)) ||
+		(alWrap((qconnTxBytes(c) + n)) <= alWrap((3 * qconnRxBytes(c)))))
 }
 
 // Account n transmitted bytes against the anti-amplification budget.
@@ -2128,7 +2124,7 @@ func quicPnWindowAdd(rs []struct{ Head int64; Tail int64 }, floor int64, pn int6
 
 // True when pn must be ignored: already received or below the replay floor (RFC 9000 Section 12.3).
 func quicPnWindowDup(rs []struct{ Head int64; Tail int64 }, floor int64, pn int64) bool {
-	return alOr((pn < floor), func() any { return rangesHas(rs, pn) })
+	return ((pn < floor) || alTruthy(rangesHas(rs, pn)))
 }
 
 // True when pn was already received (duplicate suppression).
@@ -3597,17 +3593,9 @@ func enqueueSend(c QConn, sid int64) QConn {
 // True when a stream has bytes or a FIN waiting to be sent.
 // local
 func streamSendable(st QStream) bool {
-	return alAnd(
-		(!alTruthy(qstreamTxReset(st))),
-		func() any {
-			return alOr(
-				(alLen(qstreamTxBuf(st)) > 0),
-				func() any {
-					return alAnd(qstreamTxFin(st), func() any { return (!alTruthy(qstreamTxFinSent(st))) })
-				},
-			)
-		},
-	)
+	return ((!alTruthy(qstreamTxReset(st))) &&
+		((alLen(qstreamTxBuf(st)) > 0) ||
+			(alTruthy(qstreamTxFin(st)) && (!alTruthy(qstreamTxFinSent(st))))))
 }
 
 // Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
@@ -5499,7 +5487,7 @@ func initialOk(d string, h QHdr) bool {
 	k := quicDeriveKeys(alHead(quicInitialSecrets(qhdrDcid(h))))
 	up := quicUnprotect(d, h, k, -1)
 	fs := func() any { if (up == nil) { return nil }; return quicDecodeFrames(qpacketPayload(up)) }()
-	return alAnd((!(fs == nil)), func() any { return hasCrypto(fs) })
+	return ((!(fs == nil)) && alTruthy(hasCrypto(fs)))
 }
 
 // Destination connection ID of a datagram's first packet, or "".

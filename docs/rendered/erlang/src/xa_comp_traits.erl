@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 453 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 540 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name/3, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_add_trait/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_chk_params/9, xa_tr_lower_method/9, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/10, xa_tr_chk_complete/4, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/4, xa_tr_lower_impl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_note_owners/3, xa_tr_lower_loop/3, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/3, xa_tr_impl_meta_methods/4, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2, xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_builtin_ty/2, xa_tr_call_ty/3, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_names/4, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/5, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_rw_method/6, xa_tr_chk_tv_traits/3, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_form/8, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/2, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2, xa_vecn_packed_head_p/1, xa_raw_type_has_param_loop/1, xa_raw_type_has_param_p/1, xa_raw_data_vars_has_param_p/1, xa_scan_pre_params_has_param_p/1, xa_scan_pre_defun_has_param_p/2, xa_scan_pre_mark_gen/1, xa_scan_pre_struct_meta/2, xa_data_vars_raw_types/2, xa_scan_pre_data_meta/2, xa_scan_pre_mark_user_std/2, xa_scan_pre_has_typed_p/1, xa_scan_pre_ho_loop/2, xa_scan_pre_add_syms/2, xa_scan_pre_push_lex/3, xa_scan_pre_push_case/3, xa_scan_pre_push_cond/3, xa_scan_pre_ho_let/7, xa_scan_pre_defun_ho/1, xa_scan_pre_mark_ho/1, xa_scan_pre_mark_ho_strong/1, xa_scan_pre_mark_let_ann/1, xa_scan_pre_st_put/3, xa_scan_pre_st_cons/3, xa_data_genfn_count/2, xa_scan_pre_metas_loop/5, xa_scan_pre_metas/2, xa_cflags_drop_strict/1, xa_scan_top_loop_if/3, xa_scan_top_loop/2, xa_scan_top_loop_pre/2, xa_scan_top_raw/2, xa_scan_ffi_cb_spine/2, xa_scan_has_ffi_cb_p/1, xa_scan_cb_rewrite_top/1, xa_scan_cb_note/2, xa_scan_ffi_param_norms/2, xa_scan_extern_c/3, xa_scan_export_c/3, xa_scan_data_put_tags/3, xa_scan_export/3, xa_parse_typed_params_tp/8, xa_scan_record_fntype/5, xa_scan_record_rest/3, xa_rest_any_p/1, xa_scan_record_raw_fntype/5, xa_scan_record_fntparams/3, xa_parse_param_uniques/3, xa_scan_record_fnmeta/5, xa_cmod_declared_retcnt/2, xa_validate_fn_type_effs/2, xa_validate_tdecl_effs/2, xa_scan_record_fneff/4, xa_scan_record_ffi_raw_fntype/5, xa_scan_record_declared_retcnt/4, xa_scan_record_pending_contract/3, xa_contract_retcnt_defs/4, xa_wrap_pending_contracts_loop/6, xa_scan_finish_pending_contracts/1, xa_scan_record_raw_i64_fn/4, xa_list_has_nonnil_p/1, xa_scan_defun/4, xa_scan_defun_locflag/3, xa_scan_defun_update/7, xa_scan_defvar/3, xa_sym_set_add_list/2, xa_let_bind_names/2, xa_push_exprs_with/3, xa_push_let_rhss/3, xa_push_letstar/3, xa_push_cond_clauses/3, xa_free_vars_loop/4, xa_free_var_sym/6, xa_push_case_clauses/3, xa_free_var_form/7, xa_free_var_mvlet/6, xa_free_var_case/6, xa_free_var_let/6, xa_free_var_letstar/6, xa_free_var_lambda/6, xa_free_var_setq/6, xa_scan_mutcap_loop/3, xa_scan_mc_case/5, xa_scan_mc_case_cls/5, xa_scan_mc_setq/5, xa_scan_mc_lam/5, xa_add_names_to_set/2, xa_scan_mc_let/5, xa_scan_mc_letstar/5, xa_push_mc_rhss/2, xa_push_mc_rhss_safe/2, xa_scan_mc_cond/5, xa_intersect_sets/3, xa_avl_keys_stk/2, xa_analyze_fn_body_with/2, xa_param_names_list/2, xa_str_in_list_p/2, xa_op_required_cap/1, xa_op_stdio_fd_lit_p/1, xa_op_stdio_fd_call_p/2, xa_op_call_required_cap/2, xa_caps_drop_jit/2, xa_cap_allowed_p/2, xa_split_comma_loop/5, xa_split_comma/1, xa_caps_to_strs/2, xa_parse_caps_spec/1, xa_sandbox_caps_spec/1, xa_macro_scratch_caps/0, xa_macro_scratch_caps_p/1, xa_cap_let_names/2, xa_cap_push_letstar/3, xa_cap_check_let/6, xa_cap_check_letstar/6, xa_cap_check_mvlet/6, xa_cap_check_lambda/6, xa_cap_check_form/8, xa_cap_check_loop/4, xa_cap_check_funs/4, xa_caps_from_deny_mask/1, xa_caps_eff_deny_mask/1, xa_check_caps_mod/1, xa_leaf_cond_push/2, xa_inline_compound_quote_p/1, xa_ref_scan_push_case/2, xa_ref_scan_loop/4, xa_ref_scan_let/5, xa_ref_scan_sym/5, xa_shake_bfs_loop/3, xa_shake_seed_names/4, xa_shake_collect_pub/3, xa_shake_filter_ord/3, xa_shake_mod_opts/3, xa_shake_mod/2, xa_shake_mod_pub/2, xa_shake_mod_finish/3, xa_static_fix_expr_p/3, xa_fp_std_hook_p/1, xa_fp_build_exp_set/2, xa_fp_can_seed_p/4, xa_fp_seed_locals/5, xa_fp_init_flags/3, xa_fp_pfix_has_p/2, xa_fp_arg_fix_p/3, xa_fp_merge_args/7, xa_fp_mark_escape/2, xa_fp_record_call/6, xa_fp_shadow_syms/2, xa_fp_seed_pfix/3, xa_fp_let_body_pfix/5, xa_fp_push_letstar/5, xa_fp_push_exprs_tbl/4, xa_fp_scan_loop/5, xa_fp_scan_let/7, xa_fp_scan_letstar/7, xa_fp_scan_mvlet/7, xa_fp_scan_lam/7, xa_fp_prepare_defuns_with/5, xa_fp_scan_defuns/4, xa_fp_finalize/3, xa_fp_run_pass/6, xa_infer_fixparams_with/2, xa_infer_fixparams/1]).
+-export([xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_hex_digit/1, xa_tr_zenc_loop/4, xa_tr_zenc/1, xa_tr_hex_val/1, xa_tr_zdec_loop/4, xa_tr_helper_trait/1, xa_tr_base_name/1, xa_tr_name_mod/1, xa_tr_qual_name_ok_p/1, xa_tr_impl_name_c/3, xa_tr_impl_name/3, xa_tr_bimpl_name/3, xa_tr_bimpl_name_p/1, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_chk_name/1, xa_tr_prim_type_p/1, xa_tr_struct_ref_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_unstruct/2, xa_tr_unstruct_list/3, xa_tr_ty_ident/1, xa_tr_ty_comp/1, xa_tr_ty_comp_args/2, xa_tr_ty_comp_join/2, xa_tr_ctor_arity/1, xa_tr_ctor_arity_err/4, xa_tr_chk_ctor/5, xa_tr_alias_env/2, xa_tr_exp_seeded/2, xa_tr_exp_ty/3, xa_tr_exp_params/4, xa_tr_exp_recs/4, xa_tr_hdr_tvs/2, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_params_bind_result_p/1, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_builtin_name_p/1, xa_tr_cap_spec_p/1, xa_tr_chk_contracts/3, xa_tr_parse_method/3, xa_tr_dmethod_p/1, xa_tr_split_ctrs/2, xa_tr_parse_dmethod/3, xa_tr_trait_def_head_p/1, xa_tr_chk_trait_entry/2, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_chk_method_mods/3, xa_tr_super_cap/0, xa_tr_super_kw_p/1, xa_tr_split_super/2, xa_tr_super_name/5, xa_tr_super_names/6, xa_tr_supers_of/2, xa_tr_super_close/5, xa_tr_all_supers/2, xa_tr_trait_disp/2, xa_tr_add_trait/2, xa_tr_add_fields/4, xa_tr_add_variants/4, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_chk_params/9, xa_tr_method_sym/4, xa_tr_method_hdr/2, xa_tr_lower_method/10, xa_tr_ctr_binds/3, xa_tr_rev_onto/2, xa_tr_wrap_preds/3, xa_tr_carry_ctrs/3, xa_tr_lower_methods/11, xa_tr_default_params/4, xa_tr_dm_subst/3, xa_tr_dm_list/4, xa_tr_dm_expr/3, xa_tr_dm_bnds/4, xa_tr_dm_bnd/3, xa_tr_dm_binder/3, xa_tr_dm_binders/4, xa_tr_dm_lambda/3, xa_tr_dm_lam_rest/3, xa_tr_default_caps/1, xa_tr_default_def/7, xa_tr_inherit_methods/11, xa_tr_chk_impl_name_uniq/3, xa_tr_reg_impl_methods/5, xa_tr_note_impl/6, xa_tr_impl_notes/1, xa_tr_lower_impl/2, xa_tr_pimpl_form_p/1, xa_tr_pimpl_tps/4, xa_tr_pimpl_hps/2, xa_tr_targ_names/4, xa_tr_chk_pimpl_tps/3, xa_tr_lower_pimpl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_field_names/2, xa_tr_variant_names/2, xa_tr_method_names/2, xa_tr_cons_method_name/2, xa_tr_binder_names/1, xa_tr_first_reserved/1, xa_tr_chk_reserved/1, xa_tr_prepared_p/1, xa_tr_needs_loop/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_impl_owner/1, xa_tr_impl_owner_loop/1, xa_tr_note_owners/3, xa_tr_note_inherited/3, xa_tr_lower_loop/3, xa_tr_has_any_impl_p/3, xa_tr_chk_super_list/3, xa_tr_super_ok_p/3, xa_tr_psuper_ok_p/4, xa_tr_entail_args/4, xa_tr_entail_one/4, xa_tr_cp_assoc/2, xa_tr_traits_cover_p/2, xa_tr_chk_supers/2, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/3, xa_tr_impl_meta_methods/4, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_supers/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_ctrs_p/1, xa_tr_valid_supers_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_seed_variants/3, xa_tr_seed_loop/2, xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_chk_local/1, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_unbound_loop/3, xa_tr_inst_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_slot_tys/1, xa_tr_pair_tys/1, xa_tr_lit_idx/1, xa_tr_elem_read_head_p/1, xa_tr_elem_read_ty/2, xa_tr_car_ty/1, xa_tr_cdr_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_uniform_ty/2, xa_tr_builtin_ty/2, xa_tr_call_ty/4, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_idents/4, xa_tr_cp_comps/4, xa_tr_zip_env/3, xa_tr_env_tys/3, xa_tr_has_impl_p/4, xa_tr_has_pimpl_p/4, xa_tr_has_cps_p/4, xa_tr_has_traits_p/4, xa_tr_ty_disp_of/2, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_spec_owner_loop/2, xa_tr_enqueue/7, xa_tr_sub_of/1, xa_tr_abs_p/1, xa_tr_tv_bound_p/3, xa_tr_subst_binder/2, xa_tr_subst_plist/2, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_stub_ptys/4, xa_tr_stub_params/3, xa_tr_stub_tmps/3, xa_tr_stub_caps/1, xa_tr_stub_call/4, xa_tr_binder_syms/2, xa_tr_impl_hit/4, xa_tr_rw_method/6, xa_tr_rw_bmethod/11, xa_tr_chk_conc_supers/4, xa_tr_chk_tv_traits/3, xa_tr_chk_abs_traits/3, xa_tr_chk_abs_loop/4, xa_tr_chk_entail/5, xa_tr_rw_generic/6, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_bind/7, xa_tr_rw_uniq/6, xa_tr_rw_form/8, xa_tr_lit_ty/1, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_close_bounds/2, xa_tr_close_bounds_loop/3, xa_tr_push_supers/3, xa_tr_cps_with_supers/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_macro_names/2, xa_tr_macro_hit/2, xa_tr_macro_hit_ms/4, xa_tr_chk_macro_set/3, xa_tr_chk_macro_collide/2, xa_tr_chk_unqual_imports/3, xa_tr_chk_collisions/2, xa_tr_split_ret/1, xa_tr_rw_prefs/6, xa_tr_rw_ctrs/7, xa_tr_rw_sig_body/8, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_bounds_of/2, xa_tr_low_list/2, xa_tr_abs_tps/3, xa_tr_make_chk/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_rw_top1/3, xa_tr_last_xat/3, xa_tr_gen_qual_names/2, xa_tr_auth_counts/2, xa_tr_auth_priv/2, xa_tr_own_privs/2, xa_tr_auth_mod_loop/5, xa_tr_auth_mod/3, xa_tr_spec_owner_ks/3, xa_tr_own_ks/3, xa_tr_pass_b/2, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_fe_scan_rev_forms/4, xa_nvl_apply_tagged/2, xa_prep_forms_opts/3, xa_prep_forms_with/2, xa_vecn_packed_head_p/1, xa_raw_type_has_param_loop/1, xa_raw_type_has_param_p/1, xa_raw_data_vars_has_param_p/1, xa_scan_pre_params_has_param_p/1, xa_scan_pre_defun_has_param_p/2, xa_scan_pre_mark_gen/1, xa_scan_pre_struct_meta/2, xa_data_vars_raw_types/2, xa_scan_pre_data_meta/2, xa_scan_pre_mark_user_std/2, xa_scan_pre_has_typed_p/1, xa_scan_pre_ho_loop/2, xa_scan_pre_add_syms/2, xa_scan_pre_push_lex/3, xa_scan_pre_push_case/3, xa_scan_pre_push_cond/3, xa_scan_pre_ho_let/7, xa_scan_pre_defun_ho/1, xa_scan_pre_mark_ho/1, xa_scan_pre_mark_ho_strong/1, xa_scan_pre_mark_let_ann/1, xa_scan_pre_st_put/3, xa_scan_pre_st_cons/3, xa_data_genfn_count/2, xa_scan_pre_metas_loop/5, xa_scan_pre_metas/2, xa_cflags_drop_strict/1, xa_scan_top_loop_if/3, xa_scan_top_loop/2, xa_scan_top_loop_pre/2, xa_scan_top_raw/2, xa_scan_ffi_cb_spine/2, xa_scan_has_ffi_cb_p/1, xa_scan_cb_rewrite_top/1, xa_scan_cb_note/2, xa_scan_ffi_param_norms/2, xa_scan_extern_c/3, xa_scan_export_c/3, xa_scan_data_put_tags/3, xa_scan_export/3, xa_parse_typed_params_tp/8, xa_scan_record_fntype/5, xa_scan_record_rest/3, xa_rest_any_p/1, xa_scan_record_raw_fntype/5, xa_scan_record_fntparams/3, xa_parse_param_uniques/3, xa_scan_record_fnmeta/5, xa_cmod_declared_retcnt/2, xa_validate_fn_type_effs/2, xa_validate_tdecl_effs/2, xa_scan_record_fneff/4, xa_scan_record_ffi_raw_fntype/5, xa_scan_record_declared_retcnt/4, xa_scan_record_pending_contract/3, xa_contract_retcnt_defs/4, xa_wrap_pending_contracts_loop/6, xa_scan_finish_pending_contracts/1, xa_scan_record_raw_i64_fn/4, xa_list_has_nonnil_p/1, xa_scan_defun/4, xa_scan_defun_locflag/3, xa_scan_defun_update/7, xa_scan_defvar/3, xa_sym_set_add_list/2, xa_let_bind_names/2, xa_push_exprs_with/3, xa_push_let_rhss/3, xa_push_letstar/3, xa_push_cond_clauses/3, xa_free_vars_loop/4, xa_free_var_sym/6, xa_push_case_clauses/3, xa_free_var_form/7, xa_free_var_mvlet/6, xa_free_var_case/6, xa_free_var_let/6, xa_free_var_letstar/6, xa_free_var_lambda/6, xa_free_var_setq/6, xa_scan_mutcap_loop/3, xa_scan_mc_case/5, xa_scan_mc_case_cls/5, xa_scan_mc_setq/5, xa_scan_mc_lam/5, xa_add_names_to_set/2, xa_scan_mc_let/5, xa_scan_mc_letstar/5, xa_push_mc_rhss/2, xa_push_mc_rhss_safe/2, xa_scan_mc_cond/5, xa_intersect_sets/3, xa_avl_keys_stk/2, xa_analyze_fn_body_with/2, xa_param_names_list/2, xa_str_in_list_p/2, xa_op_required_cap/1, xa_op_stdio_fd_lit_p/1, xa_op_stdio_fd_call_p/2, xa_op_call_required_cap/2, xa_caps_drop_jit/2, xa_cap_allowed_p/2, xa_split_comma_loop/5, xa_split_comma/1, xa_caps_to_strs/2, xa_parse_caps_spec/1, xa_sandbox_caps_spec/1, xa_macro_scratch_caps/0, xa_macro_scratch_caps_p/1, xa_cap_let_names/2, xa_cap_push_letstar/3, xa_cap_check_let/6, xa_cap_check_letstar/6, xa_cap_check_mvlet/6, xa_cap_check_lambda/6, xa_cap_check_form/8, xa_cap_check_loop/4, xa_cap_check_funs/4, xa_caps_from_deny_mask/1, xa_caps_eff_deny_mask/1, xa_check_caps_mod/1, xa_leaf_cond_push/2, xa_inline_compound_quote_p/1, xa_ref_scan_push_case/2, xa_ref_scan_loop/4, xa_ref_scan_let/5, xa_ref_scan_sym/5, xa_shake_bfs_loop/3, xa_shake_seed_names/4, xa_shake_collect_pub/3, xa_shake_filter_ord/3, xa_shake_mod_opts/3, xa_shake_mod/2, xa_shake_mod_pub/2, xa_shake_mod_finish/3, xa_static_fix_expr_p/3, xa_fp_std_hook_p/1, xa_fp_build_exp_set/2, xa_fp_can_seed_p/4, xa_fp_seed_locals/5, xa_fp_init_flags/3, xa_fp_pfix_has_p/2, xa_fp_arg_fix_p/3, xa_fp_merge_args/7, xa_fp_mark_escape/2, xa_fp_record_call/6, xa_fp_shadow_syms/2, xa_fp_seed_pfix/3, xa_fp_let_body_pfix/5, xa_fp_push_letstar/5, xa_fp_push_exprs_tbl/4, xa_fp_scan_loop/5, xa_fp_scan_let/7, xa_fp_scan_letstar/7, xa_fp_scan_mvlet/7, xa_fp_scan_lam/7, xa_fp_prepare_defuns_with/5, xa_fp_scan_defuns/4, xa_fp_finalize/3, xa_fp_run_pass/6, xa_infer_fixparams_with/2, xa_infer_fixparams/1]).
 
 %% Caps the monomorphization chain so mutually instantiating constrained generics fail closed instead of
 %% specializing forever.
@@ -129,33 +129,56 @@ xa_tr_qual_name_ok_p(Nm) ->
         end
     end.
 
+%% Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract from an
+%% already-mangled type component, which is one z-encoded name for a named target and the `_`-joined components
+%% of the constructor and its arguments for a structured one (`list_i64`).
+xa_tr_impl_name_c(Tr, Comp, M) ->
+    ("__xat_impl_" ++ (xa_tr_zenc(Tr) ++ ("_" ++ (Comp ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M))))))).
+
 %% Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract. The method
 %% component is the trait's own base name: a trait declared inside `(module m ...)` names its methods `m/cmp`
 %% and an impl written inside another module defines them under its own prefix, while both describe the one
 %% method `cmp` of the one trait `m/Ord`, whose qualified name already keeps the helper apart from every other
 %% trait's.
 xa_tr_impl_name(Tr, Ty, M) ->
-    ("__xat_impl_" ++ (xa_tr_zenc(Tr) ++ ("_" ++ (xa_tr_zenc(Ty) ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M))))))).
+    xa_tr_impl_name_c(Tr, xa_tr_zenc(Ty), M).
 
-%% Appends one `_<type>` component per concrete type argument of a monomorphized instance.
-xa_tr_spec_sfx(Tys, Acc) ->
-    case (Tys =:= nil orelse Tys =:= []) of
+%% Name of the template definition one method of a parameterized impl lowers to. The template is an ordinary
+%% constrained generic over the impl's own type parameters, from which Pass B monomorphizes the
+%% `__xat_impl_<trait>_<target>_<method>` helper of each concrete target type it is asked for.
+xa_tr_bimpl_name(Tr, Hcomp, M) ->
+    ("__xat_bimpl_" ++ (xa_tr_zenc(Tr) ++ ("_" ++ (Hcomp ++ ("_" ++ xa_tr_zenc(xa_tr_base_name(M))))))).
+
+%% Tests whether a lowered name is a parameterized impl's method template. Pass B registers one as a
+%% constrained generic even when the impl constrains none of its type parameters, so an unconstrained blanket
+%% impl is monomorphized through the same worklist as a constrained one.
+xa_tr_bimpl_name_p(Nm) ->
+    ((not (Nm =:= nil orelse Nm =:= [])) andalso
+        (al_len(Nm) > 12) andalso
+        (al_sub(Nm, 0, 12) =:= "__xat_bimpl_")).
+
+%% Appends one `_<component>` per concrete type argument of a monomorphized instance.
+xa_tr_spec_sfx(Comps, Acc) ->
+    case (Comps =:= nil orelse Comps =:= []) of
         true -> Acc;
-        false -> xa_tr_spec_sfx(al_cdr(Tys), (Acc ++ ("_" ++ xa_tr_zenc(al_car(Tys)))))
+        false -> xa_tr_spec_sfx(al_cdr(Comps), (Acc ++ ("_" ++ al_car(Comps))))
     end.
 
-%% Builds the specialization name `<fn>__xat_<type>...` of the shared naming contract.
-xa_tr_spec_name(Fn, Tys) ->
-    (string:lowercase(Fn) ++ ("__xat" ++ xa_tr_spec_sfx(Tys, ""))).
+%% Builds the specialization name `<fn>__xat_<type>...` of the shared naming contract from the mangled
+%% components of its concrete type arguments.
+xa_tr_spec_name(Fn, Comps) ->
+    (string:lowercase(Fn) ++ ("__xat" ++ xa_tr_spec_sfx(Comps, ""))).
 
 %% Builds the name `<fn>__xat__chk` of a template's abstract check copy. Its empty first type component sets it
 %% apart from every specialization, whose components are never empty.
 xa_tr_chk_name(Fn) ->
     (string:lowercase(Fn) ++ "__xat__chk").
 
-%% Primitive types a trait may be implemented for, alongside named struct and ADT types.
+%% Primitive types a trait may be implemented for, alongside named struct and ADT types. `int` and `num` are the
+%% long-form spellings of the numeric builtins: an impl may target either, and a trait method signature or a
+%% specialization may name either. Each keys as itself, so `int` and `i64` never share one impl.
 xa_tr_prim_type_p(S) ->
-    xa_str_in(S, "i64", "f64", "str", "sym", "bool").
+    xa_str_in(S, "i64", "f64", "str", "sym", "bool", "int", "num").
 
 %% Tests whether a type expression is a `(struct X)` reference, the spelling the alias expander gives a bare struct
 %% or ADT name inside an alias body.
@@ -222,6 +245,91 @@ xa_tr_unstruct_list(Xs, Tvs, Acc) ->
         false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
             true -> xa_tr_rev_onto(Acc, Xs);
             false -> xa_tr_unstruct_list(al_cdr(Xs), Tvs, al_cons(xa_tr_unstruct(al_car(Xs), Tvs), Acc))
+        end
+    end.
+
+%% Canonical identity of an impl target type: the lowercase name of a named type, or the structural key of a
+%% constructor application such as `(list i64)`. It keys the `i:` impl table and the `im:` method table, so a
+%% concrete impl and the call site that dispatches to it always agree on one spelling for one type.
+xa_tr_ty_ident(Ty) ->
+    Nm = xa_tr_tyname(Ty),
+    case (not (Nm =:= nil orelse Nm =:= [])) of
+        true -> Nm;
+        false -> case (is_list(Ty) andalso Ty =/= []) of
+            true -> xa_tr_ty_key(Ty);
+            false -> nil
+        end
+    end.
+
+%% Mangled name component of a type expression: a named type gives its own z-encoding, and a constructor
+%% application joins the z-encoded head and arguments with `_`, so `(list i64)` reads `list_i64` and
+%% `(pair i64 str)` reads `pair_i64_str`. A `_` separator is the one byte a component may contain that a
+%% z-encoded name may not, so two types of different nesting could in principle share a component;
+%% `xa-tr-chk-impl-name-uniq` and `xa-tr-enqueue` compare the canonical owner key and reject that fail-closed,
+%% which keeps one generated helper from silently answering two targets. nil for a non-type shape.
+xa_tr_ty_comp(Ty) ->
+    Nm = xa_tr_tyname(Ty),
+    case (not (Nm =:= nil orelse Nm =:= [])) of
+        true -> xa_tr_zenc(Nm);
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+            al_truthy(xa_proper_list_p(Ty)) andalso
+            is_atom(al_car(Ty)) andalso
+            (not al_null(al_car(Ty))) andalso
+            al_pairp(al_cdr(Ty))) of
+            true -> xa_tr_ty_comp_args(al_cdr(Ty), xa_tr_zenc(al_str(al_car(Ty))));
+            false -> nil
+        end
+    end.
+
+%% Appends one `_<component>` per type argument of a constructor application, nil when any argument has none.
+xa_tr_ty_comp_args(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Acc;
+        false -> case (al_null((is_list(Xs) andalso Xs =/= [])) orelse (Acc =:= nil orelse Acc =:= [])) of
+            true -> nil;
+            false -> xa_tr_ty_comp_args(al_cdr(Xs), xa_tr_ty_comp_join(Acc, xa_tr_ty_comp(al_car(Xs))))
+        end
+    end.
+
+%% Joins one more mangled component onto a constructor's, propagating the nil of an unmangleable argument.
+xa_tr_ty_comp_join(Acc, C) ->
+    case (C =:= nil orelse C =:= []) of
+        true -> nil;
+        false -> (Acc ++ ("_" ++ C))
+    end.
+
+%% Arity of a built-in impl target constructor, or -1 when the head names no built-in container. These are the
+%% container types a parameterized or structured impl may target besides the program's own generic types.
+xa_tr_ctor_arity(H) ->
+    case al_truthy(xa_str_in(H, "list", "vec", "pvec", "?")) of
+        true -> 1;
+        false -> case (H =:= "pair") of
+            true -> 2;
+            false -> -1
+        end
+    end.
+
+%% Diagnostic for a structured impl target whose constructor is applied to the wrong number of arguments.
+xa_tr_ctor_arity_err(H, N, Tdisp, Tydisp) ->
+    error(("Impl error: target " ++ (Tydisp ++ (" of trait " ++ (Tdisp ++ (" applies " ++ (H ++ (" to " ++ (al_str(N) ++ " type arguments"))))))))).
+
+%% Validates the constructor of a structured impl target: one of the built-in containers at its own arity, or a
+%% declared generic struct or ADT at its declared arity. A type seeded from a sibling interface publishes no
+%% arity, so any non-empty one is accepted there and the typechecker reports a wrong one.
+xa_tr_chk_ctor(H, N, Tdisp, Tydisp, Ctx) ->
+    A = xa_tr_ctor_arity(H),
+    Hit = xa_avl_get(("tyn:" ++ H), Ctx),
+    case (A >= 0) of
+        true -> case (A =:= N) of
+            true -> true;
+            false -> xa_tr_ctor_arity_err(H, N, Tdisp, Tydisp)
+        end;
+        false -> case al_null(xa_sb_has_p(("ty:" ++ H), Ctx)) of
+            true -> error(("Impl error: unknown target constructor " ++ (H ++ (" in " ++ (Tydisp ++ (" for trait " ++ Tdisp))))));
+            false -> case ((Hit =:= nil orelse Hit =:= []) orelse (al_cdr(Hit) =:= N)) of
+                true -> true;
+                false -> xa_tr_ctor_arity_err(H, N, Tdisp, Tydisp)
+            end
         end
     end.
 
@@ -305,7 +413,8 @@ xa_tr_exp_params(Ps, Tvs, Ctx, Acc) ->
 
 %% Re-reads a trait's method signatures after alias expansion (the trait parameter shadowing any alias of the same
 %% name), so call sites, impl checks and interface metadata all see the types the alias pass gives the program: a
-%% `(k Num)` parameter under `(type Num i64)` then accepts an `i64` argument as an ordinary function does.
+%% `(k Num)` parameter under `(type Num i64)` then accepts an `i64` argument as an ordinary function does. A
+%% defaulted method keeps its body in the eighth slot untouched: only its signature is expanded.
 xa_tr_exp_recs(Recs, Tp, Ctx, Acc) ->
     case al_null(xa_avl_get(" ?ta", Ctx)) of
         true -> Recs;
@@ -323,7 +432,8 @@ xa_tr_exp_recs(Recs, Tp, Ctx, Acc) ->
                     xa_tr_exp_ty(al_nth(3, R), [Tp], Ctx),
                     al_nth(4, R),
                     al_nth(5, R),
-                    xa_nth_safe(6, R)
+                    xa_nth_safe(6, R),
+                    xa_nth_safe(7, R)
                 ], Acc)
             )
         end
@@ -644,13 +754,107 @@ xa_tr_parse_method(M, Tdisp, Tp) ->
     end,
     [Mlow, Mdisp, Params, Ret, Effs, Idx, Ctrs].
 
-%% Validates every method of one trait, rejecting duplicates and collisions with other traits in scope.
+%% Tests whether a trait body entry is a default method definition rather than a body-less method header. The
+%% head is matched by base name: module flattening qualifies the method name (`m/le`) and leaves the `def`
+%% keyword bare, but a lowered form carrying an older qualified head (`m/def`) still reads as a default.
+xa_tr_dmethod_p(M) ->
+    case (is_list(M) andalso M =/= []) of
+        true ->
+            case al_truthy(xa_proper_list_p(M)) of
+                true ->
+                    case is_atom(al_car(M)) of
+                        true ->
+                            case (not al_null(al_car(M))) of
+                                true ->
+                                    case al_truthy(xa_str_in(xa_tr_base_name(string:lowercase(al_str(al_car(M)))), "def", "defun")) of
+                                        true ->
+                                            (al_pairp(al_cdr(M)) andalso
+                                                is_atom(al_nth(1, M)) andalso
+                                                (not al_null(al_nth(1, M))) andalso
+                                                al_pairp(al_cdr(al_cdr(M))));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Splits the leading `requires` / `ensures` / `decreases` clauses off a default method body, returning
+%% `(contract-clauses . remaining-body)`.
+xa_tr_split_ctrs(Body, Acc) ->
+    case ((is_list(Body) andalso Body =/= []) andalso
+        al_pairp(al_car(Body)) andalso
+        is_atom(al_car(al_car(Body))) andalso
+        (not al_null(al_car(al_car(Body)))) andalso
+        al_truthy(xa_str_in(string:lowercase(al_str(al_car(al_car(Body)))), "requires", "ensures", "decreases"))) of
+        true -> xa_tr_split_ctrs(al_cdr(Body), al_cons(al_car(Body), Acc));
+        false -> al_cons(lists:reverse(Acc), Body)
+    end.
+
+%% Validates one default method `(def m ((x a) ...) -> R [!eff] [contracts] body ...)` written inside a trait.
+%% Its signature is rebuilt into the body-less header shape and validated by `xa-tr-parse-method`, so a default
+%% is held to the same rules as a required method (declared return type, typed parameters, no `!unique`, a
+%% parameter at the trait's own type parameter). The record's eighth slot keeps the body, which an impl that
+%% omits the method inherits at its own target type.
+xa_tr_parse_dmethod(M, Tdisp, Tp) ->
+    Mdisp = al_str(al_nth(1, M)),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(M)))),
+    _R = case al_truthy(al_nth(0, Sig)) of
+        true -> true;
+        false -> error(("Trait error: default method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " must declare a return type")))))
+    end,
+    Sp = xa_tr_split_ctrs(al_nth(4, Sig), nil),
+    Body = al_cdr(Sp),
+    _B = case (is_list(Body) andalso Body =/= []) of
+        true -> true;
+        false -> error(("Trait error: default method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " has no body")))))
+    end,
+    Hdr = xa_append_fast(
+        [al_nth(1, M), al_nth(2, M), '->', al_nth(1, Sig)],
+        xa_append_fast(
+            case al_truthy(al_nth(2, Sig)) of
+                true -> [al_nth(3, Sig)];
+                false -> nil
+            end,
+            al_car(Sp)
+        )
+    ),
+    xa_append_fast(xa_tr_parse_method(Hdr, Tdisp, Tp), [Body]).
+
+%% Validates every method of one trait, rejecting duplicates and collisions with other traits in scope. A
+%% `(def m ...)` entry declares a default method, a bare `(m ((x a) ...) -> R)` entry a required one.
+%% True for the two definition heads a `(trait ...)` body may use to introduce a default method. A trait method
+%% is always a member of the trait, so the private `def-` and `defun-local` heads are not among them. Module
+%% flattening, the interface scanner, the CLI scanners, the self-test audit and Stage-0 all answer this same
+%% question, so none of them ever reads an entry as a default method that Pass A then rejects.
+xa_tr_trait_def_head_p(Hn) ->
+    xa_str_in(xa_tr_base_name(Hn), "def", "defun").
+
+%% Rejects a `def-` or `defun-local` entry in a trait body by name, instead of letting it fall through to the
+%% bare-signature parser and be reported as a method called `def-`.
+xa_tr_chk_trait_entry(M, Tdisp) ->
+    case ((is_list(M) andalso M =/= []) andalso
+        is_atom(al_car(M)) andalso
+        (not al_null(al_car(M))) andalso
+        al_truthy(xa_str_in(xa_tr_base_name(string:lowercase(al_str(al_car(M)))), "def-", "defun-local"))) of
+        true -> error(("Trait error: trait " ++ (Tdisp ++ (" may not declare a private " ++ (al_str(al_car(M)) ++ " method; every method of a trait is a member of it, so a default method is written (def ...)")))));
+        false -> true
+    end.
+
 xa_tr_parse_methods(Ms, Tdisp, Tp, Ctx, Seen, Acc) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> lists:reverse(Acc);
         false -> case al_null((is_list(Ms) andalso Ms =/= [])) of
             true -> error(("Trait error: malformed trait " ++ Tdisp));
-            false -> Rec = xa_tr_parse_method(al_car(Ms), Tdisp, Tp),
+            false -> _Pv = xa_tr_chk_trait_entry(al_car(Ms), Tdisp),
+            Rec = case al_truthy(xa_tr_dmethod_p(al_car(Ms))) of
+                true -> xa_tr_parse_dmethod(al_car(Ms), Tdisp, Tp);
+                false -> xa_tr_parse_method(al_car(Ms), Tdisp, Tp)
+            end,
             Mlow = al_nth(0, Rec),
             _Dup = case al_truthy(xa_sb_has_p(Mlow, Seen)) of
                 true -> error(("Trait error: duplicate method " ++ (al_nth(1, Rec) ++ (" in trait " ++ Tdisp))));
@@ -674,17 +878,148 @@ xa_tr_add_methods(Recs, Tlow, Ctx) ->
 
 %% Fails closed when a trait method is not owned by the trait's own module: module flattening qualifies every
 %% method of a trait declared inside `(module m ...)` with that module, so a record naming another module (or a
-%% qualified method on an unqualified trait) could only come from a forged lowered form.
+%% qualified method on an unqualified trait) could only come from a forged lowered form. A default method is
+%% the one exception: module flattening puts the module prefix on the `def` keyword that heads its entry
+%% rather than on the method name, so its name arrives unqualified and stays a plain global call name.
 xa_tr_chk_method_mods(Recs, Tmod, Tdisp) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> true;
         false -> case (xa_tr_name_mod(al_nth(0, al_car(Recs))) =:= Tmod) of
             true -> xa_tr_chk_method_mods(al_cdr(Recs), Tmod, Tdisp);
-            false -> error(("Trait error: method " ++ (al_nth(1, al_car(Recs)) ++ (" of trait " ++ (Tdisp ++ " is not owned by the module declaring the trait")))))
+            false -> case ((not al_null(xa_nth_safe(7, al_car(Recs)))) andalso
+                al_null(xa_tr_name_mod(al_nth(0, al_car(Recs))))) of
+                true -> xa_tr_chk_method_mods(al_cdr(Recs), Tmod, Tdisp);
+                false -> error(("Trait error: method " ++ (al_nth(1, al_car(Recs)) ++ (" of trait " ++ (Tdisp ++ " is not owned by the module declaring the trait")))))
+            end
         end
     end.
 
-%% Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
+%% Bound on the supertrait closure walk, so a forged or future cyclic trait table stops instead of looping.
+xa_tr_super_cap() ->
+    256.
+
+%% Tests whether a trait body entry is the `:super` keyword introducing the supertrait clause.
+xa_tr_super_kw_p(X) ->
+    (is_atom(X) andalso
+        (not (X =:= nil orelse X =:= [])) andalso
+        (string:lowercase(al_str(X)) =:= ":super")).
+
+%% Splits an optional `:super <spec>` clause off a trait body, returning `(spec-entries . remaining-methods)`.
+%% A single supertrait may be written `(Eq a)` and several `((Eq a) (Show a))`; the two are told apart by
+%% whether the first element of the spec is the trait name or a nested clause.
+xa_tr_split_super(Xs, Disp) ->
+    case al_null(case (is_list(Xs) andalso Xs =/= []) of true -> xa_tr_super_kw_p(al_car(Xs)); false -> nil end) of
+        true -> al_cons(nil, Xs);
+        false ->
+            _P = case al_pairp(al_cdr(Xs)) of
+                true -> true;
+                false -> error(("Trait error: trait " ++ (Disp ++ " declares :super with no supertrait")))
+            end,
+            Spec = al_nth(1, Xs),
+            _S = case ((is_list(Spec) andalso Spec =/= []) andalso al_truthy(xa_proper_list_p(Spec))) of
+                true -> true;
+                false -> error(("Trait error: trait " ++ (Disp ++ " has a malformed :super clause")))
+            end,
+            Entries = case is_atom(al_car(Spec)) of
+                true -> [Spec];
+                false -> Spec
+            end,
+            al_cons(Entries, al_cdr(al_cdr(Xs)))
+    end.
+
+%% Validates one `(Super a)` entry of a `:super` clause into the supertrait's lowercase name: the name must be
+%% a trait already declared (a module-qualified `m/Eq` included) and must be applied to the declaring trait's
+%% own type parameter, so a supertrait can never constrain an unrelated type.
+xa_tr_super_name(E, Disp, Tp, Low, Ctx) ->
+    _Sh = case ((is_list(E) andalso E =/= []) andalso
+        al_truthy(xa_proper_list_p(E)) andalso
+        is_atom(al_car(E)) andalso
+        (not al_null(al_car(E))) andalso
+        al_pairp(al_cdr(E)) andalso
+        al_null(al_cdr(al_cdr(E))) andalso
+        is_atom(al_nth(1, E)) andalso
+        (not al_null(al_nth(1, E)))) of
+        true -> true;
+        false -> error(("Trait error: trait " ++ (Disp ++ " has a malformed :super clause")))
+    end,
+    Sdisp = al_str(al_car(E)),
+    Slow = string:lowercase(Sdisp),
+    _Tv = case (string:lowercase(al_str(al_nth(1, E))) =:= Tp) of
+        true -> true;
+        false -> error(("Trait error: supertrait " ++ (Sdisp ++ (" of trait " ++ (Disp ++ (" must be applied to the type parameter " ++ Tp))))))
+    end,
+    _Self = case (Slow =:= Low) of
+        true -> error(("Trait error: trait " ++ (Disp ++ " is its own supertrait")));
+        false -> true
+    end,
+    _K = case al_truthy(xa_sb_has_p(("t:" ++ Slow), Ctx)) of
+        true -> true;
+        false -> error(("Trait error: unknown supertrait " ++ (Sdisp ++ (" of trait " ++ Disp))))
+    end,
+    _Cy = case al_truthy(xa_tr_eff_member_p(Low, xa_tr_all_supers(Slow, Ctx))) of
+        true -> error(("Trait error: supertrait cycle between " ++ (Disp ++ (" and " ++ Sdisp))));
+        false -> true
+    end,
+    Slow.
+
+%% Validates every entry of a `:super` clause, dropping a repeated supertrait.
+xa_tr_super_names(Es, Disp, Tp, Low, Ctx, Acc) ->
+    case al_null((is_list(Es) andalso Es =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            S = xa_tr_super_name(al_car(Es), Disp, Tp, Low, Ctx),
+            xa_tr_super_names(
+                al_cdr(Es),
+                Disp,
+                Tp,
+                Low,
+                Ctx,
+                case al_truthy(xa_tr_eff_member_p(S, Acc)) of
+                    true -> Acc;
+                    false -> al_cons(S, Acc)
+                end
+            )
+    end.
+
+%% Direct supertraits recorded for one trait, nil for a trait with none and for one seeded from a sibling
+%% interface (the XIF1 metadata carries no supertrait slot, so a seeded trait is read as having none).
+xa_tr_supers_of(Tlow, Ctx) ->
+    H = xa_avl_get(("t:" ++ Tlow), Ctx),
+    case (H =:= nil orelse H =:= []) of
+        true -> nil;
+        false -> xa_nth_safe(3, al_cdr(H))
+    end.
+
+%% Breadth-first supertrait closure of a work list, each trait visited once and the walk bounded.
+xa_tr_super_close(Work, Ctx, Seen, Acc, N) ->
+    case (al_null((is_list(Work) andalso Work =/= [])) orelse (N > xa_tr_super_cap())) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_sb_has_p(al_car(Work), Seen)) of
+            true -> xa_tr_super_close(al_cdr(Work), Ctx, Seen, Acc, (N + 1));
+            false -> xa_tr_super_close(
+                xa_append_fast(al_cdr(Work), xa_tr_supers_of(al_car(Work), Ctx)),
+                Ctx,
+                xa_avl_put(al_car(Work), true, Seen),
+                al_cons(al_car(Work), Acc),
+                (N + 1)
+            )
+        end
+    end.
+
+%% Every supertrait of one trait, transitively and without the trait itself: the constraints a `(a Ord)` bound
+%% implies and the impls an `(impl (Ord T) ...)` must find for `T`.
+xa_tr_all_supers(Tlow, Ctx) ->
+    xa_tr_super_close(xa_tr_supers_of(Tlow, Ctx), Ctx, xa_avl_put(Tlow, true, nil), nil, 0).
+
+%% Display name of a declared trait, falling back to its lowercase name for one seeded without a record.
+xa_tr_trait_disp(Tlow, Ctx) ->
+    H = xa_avl_get(("t:" ++ Tlow), Ctx),
+    case (H =:= nil orelse H =:= []) of
+        true -> Tlow;
+        false -> al_nth(0, al_cdr(H))
+    end.
+
+%% Validates one `(trait (Name a) [:super ...] (method ...) ...)` declaration into the shared trait table.
 xa_tr_add_trait(F, Ctx) ->
     Hdr = case al_pairp(al_cdr(F)) of
         true -> al_nth(1, F);
@@ -710,7 +1045,7 @@ xa_tr_add_trait(F, Ctx) ->
     end,
     Tpraw = al_str(al_car(Tps)),
     Tp = string:lowercase(Tpraw),
-    _Tpok = case (al_truthy(xa_builtin_type_name_p(Tp)) orelse (string_find(Tpraw, "/", 0) >= 0)) of
+    _Tpok = case (al_truthy(xa_prim_type_name_p(Tp)) orelse (string_find(Tpraw, "/", 0) >= 0)) of
         true -> error(("Trait error: invalid type parameter " ++ (Tpraw ++ (" in trait " ++ Disp))));
         false -> true
     end,
@@ -723,14 +1058,16 @@ xa_tr_add_trait(F, Ctx) ->
         true -> error(("Trait error: duplicate trait " ++ Disp));
         false -> true
     end,
-    Ms = al_cdr(al_cdr(F)),
+    Sp = xa_tr_split_super(al_cdr(al_cdr(F)), Disp),
+    Supers = xa_tr_super_names(al_car(Sp), Disp, Tp, Low, Ctx, nil),
+    Ms = al_cdr(Sp),
     _M0 = case (is_list(Ms) andalso Ms =/= []) of
         true -> true;
         false -> error(("Trait error: trait " ++ (Disp ++ " declares no methods")))
     end,
     Recs = xa_tr_exp_recs(xa_tr_parse_methods(Ms, Disp, Tp, Ctx, nil, nil), Tp, Ctx, nil),
     _Mm = xa_tr_chk_method_mods(Recs, xa_tr_name_mod(Low), Disp),
-    Ctx1 = xa_avl_put(("t:" ++ Low), [Disp, Tp, Recs], Ctx),
+    Ctx1 = xa_avl_put(("t:" ++ Low), [Disp, Tp, Recs, Supers], Ctx),
     xa_tr_add_methods(Recs, Low, Ctx1).
 
 %% Records a struct or variant field accessor so monomorphization can infer the type it reads back (after alias
@@ -807,41 +1144,27 @@ xa_tr_collect_types(Forms, Ctx) ->
                     Disp = xa_tr_hdr_disp(al_nth(1, F)),
                     case (al_truthy(Disp) andalso ((Hn =:= "struct") orelse (Hn =:= "defstruct"))) of
                         true -> Low = string:lowercase(Disp),
+                        Tvs = xa_tr_hdr_tvs(
+                            case al_pairp(al_nth(1, F)) of
+                                true -> al_cdr(al_nth(1, F));
+                                false -> nil
+                            end,
+                            nil
+                        ),
                         C1 = xa_avl_put(("ty:" ++ Low), Disp, Ctx),
-                        C2 = xa_avl_put(("mk:make-" ++ Low), Low, C1),
-                        xa_tr_collect_types(
-                            al_cdr(Forms),
-                            xa_tr_add_fields(
-                                Low,
-                                al_cdr(al_cdr(F)),
-                                xa_tr_hdr_tvs(
-                                    case al_pairp(al_nth(1, F)) of
-                                        true -> al_cdr(al_nth(1, F));
-                                        false -> nil
-                                    end,
-                                    nil
-                                ),
-                                C2
-                            )
-                        );
+                        C2 = xa_avl_put(("tyn:" ++ Low), xa_list_len(Tvs), xa_avl_put(("mk:make-" ++ Low), Low, C1)),
+                        xa_tr_collect_types(al_cdr(Forms), xa_tr_add_fields(Low, al_cdr(al_cdr(F)), Tvs, C2));
                         false -> case (al_truthy(Disp) andalso (Hn =:= "data")) of
                             true -> Low_1 = string:lowercase(Disp),
-                            C1_1 = xa_avl_put(("ty:" ++ Low_1), Disp, Ctx),
-                            xa_tr_collect_types(
-                                al_cdr(Forms),
-                                xa_tr_add_variants(
-                                    Low_1,
-                                    al_cdr(al_cdr(F)),
-                                    xa_tr_hdr_tvs(
-                                        case al_pairp(al_nth(1, F)) of
-                                            true -> al_cdr(al_nth(1, F));
-                                            false -> nil
-                                        end,
-                                        nil
-                                    ),
-                                    C1_1
-                                )
-                            );
+                            Tvs_1 = xa_tr_hdr_tvs(
+                                case al_pairp(al_nth(1, F)) of
+                                    true -> al_cdr(al_nth(1, F));
+                                    false -> nil
+                                end,
+                                nil
+                            ),
+                            C1_1 = xa_avl_put(("tyn:" ++ Low_1), xa_list_len(Tvs_1), xa_avl_put(("ty:" ++ Low_1), Disp, Ctx)),
+                            xa_tr_collect_types(al_cdr(Forms), xa_tr_add_variants(Low_1, al_cdr(al_cdr(F)), Tvs_1, C1_1));
                             false -> case ((Hn =:= "__xa_struct_meta") andalso is_list(al_nth(1, F))) of
                                 true -> Low_2 = string:lowercase(al_nth(1, F)),
                                 xa_tr_collect_types(
@@ -926,8 +1249,24 @@ xa_tr_chk_params(Ips, Tps, Tp, Tysym, Mdisp, Tdisp, Tydisp, I, Ctx) ->
         end
     end.
 
+%% Generated name of one lowered impl method: the shared `__xat_impl_` contract for a concrete target, or the
+%% `__xat_bimpl_` template name when `hps` names the type parameters of a parameterized impl.
+xa_tr_method_sym(Tlow, Tycomp, Mlow, Hps) ->
+    al_sym(case (Hps =:= nil orelse Hps =:= []) of
+    true -> xa_tr_impl_name_c(Tlow, Tycomp, Mlow);
+    false -> xa_tr_bimpl_name(Tlow, Tycomp, Mlow)
+end).
+
+%% Header of one lowered impl method: the bare helper name, or a constrained generic header over the type
+%% parameters of a parameterized impl.
+xa_tr_method_hdr(Nm, Hps) ->
+    case (Hps =:= nil orelse Hps =:= []) of
+        true -> Nm;
+        false -> al_cons(Nm, Hps)
+    end.
+
 %% Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
-xa_tr_lower_method(D, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen, Ctx) ->
+xa_tr_lower_method(D, Trec, Tlow, Tdisp, Tycomp, Tydisp, Tysym, Hps, Seen, Ctx) ->
     _Sh = case ((is_list(D) andalso D =/= []) andalso
         is_atom(al_car(D)) andalso
         al_truthy(xa_proper_list_p(D)) andalso
@@ -983,14 +1322,14 @@ xa_tr_lower_method(D, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen, Ctx) ->
         true -> true;
         false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " declares effects that differ from the trait")))))))
     end,
-    Nm = al_sym(xa_tr_impl_name(Tlow, Tylow, Mlow)),
+    Nm = xa_tr_method_sym(Tlow, Tycomp, Mlow, Hps),
     Tctr = xa_tr_carry_ctrs(xa_nth_safe(6, Mrec), xa_tr_ctr_binds(al_nth(2, Mrec), Ips, nil), nil),
     Body2 = xa_append_fast(Tctr, Body),
     Tail = case al_truthy(Hascap) of
         true -> al_cons(Rawcap, Body2);
         false -> Body2
     end,
-    [Mlow | [def | [Nm | [Ips | ['->' | al_cons(Rawret, Tail)]]]]].
+    [Mlow | [def | [xa_tr_method_hdr(Nm, Hps) | [Ips | ['->' | al_cons(Rawret, Tail)]]]]].
 
 %% Positional `let` bindings carrying a trait method's parameters onto one impl's: `(x n)` binds the trait's name
 %% `x` to the impl parameter `n` in the same slot. Slots whose names agree, and `result`, need no binding.
@@ -1053,32 +1392,195 @@ xa_tr_carry_ctrs(Cs, Binds, Acc) ->
     end.
 
 %% Lowers each method of one impl, returning `(lowered-defs . implemented-method-set)`.
-xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen, Acc, Ctx) ->
+xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tycomp, Tydisp, Tysym, Hps, Seen, Acc, Ctx) ->
     case (Ds =:= nil orelse Ds =:= []) of
         true -> al_cons(lists:reverse(Acc), Seen);
         false ->
-            R = xa_tr_lower_method(al_car(Ds), Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen, Ctx),
+            R = xa_tr_lower_method(al_car(Ds), Trec, Tlow, Tdisp, Tycomp, Tydisp, Tysym, Hps, Seen, Ctx),
             xa_tr_lower_methods(
                 al_cdr(Ds),
                 Trec,
                 Tlow,
                 Tdisp,
-                Tylow,
+                Tycomp,
                 Tydisp,
                 Tysym,
+                Hps,
                 xa_avl_put(al_car(R), true, Seen),
                 al_cons(al_cdr(R), Acc),
                 Ctx
             )
     end.
 
-%% Fails closed when an impl leaves any declared trait method unimplemented.
-xa_tr_chk_complete(Recs, Seen, Tdisp, Tydisp) ->
+%% Typed parameters of an inherited default method at one impl's target type: the trait's own parameter names
+%% keep their spelling, so the default body binds exactly the names it was written against.
+xa_tr_default_params(Ps, Tp, Tysym, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tr_default_params(
+                al_cdr(Ps),
+                Tp,
+                Tysym,
+                al_cons([al_sym(al_car(al_car(Ps))), xa_tr_subst_tp(al_cdr(al_car(Ps)), Tp, Tysym)], Acc)
+            )
+    end.
+
+%% Substitutes the trait's type parameter `tp` with one impl's target type inside every type annotation of an
+%% inherited default method body. Module flattening already qualified the body's member references when the
+%% trait was declared inside `(module m ...)` (`xa-mod-rw-trait-method` rewrites a default entry exactly as an
+%% impl method), so nothing here touches a call head, a binder name or quoted data: re-qualifying them here
+%% renamed the `cmp` of `(let ((cmp ...)) ...)` into a module member and unbound the body's own local.
+xa_tr_dm_subst(Xs, Tp, Tysym) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Xs;
+        false -> xa_tr_dm_list(Xs, Tp, Tysym, nil)
+    end.
+
+%% Rewrites each element of a form's spine, preserving a dotted tail.
+xa_tr_dm_list(Xs, Tp, Tysym, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> xa_tr_rev_onto(Acc, Xs);
+            false -> xa_tr_dm_list(al_cdr(Xs), Tp, Tysym, al_cons(xa_tr_dm_expr(al_car(Xs), Tp, Tysym), Acc))
+        end
+    end.
+
+%% Rewrites one expression, descending into the binding forms that carry type annotations and stopping at
+%% quoted data.
+xa_tr_dm_expr(X, Tp, Tysym) ->
+    case al_null((is_list(X) andalso X =/= [])) of
+        true -> X;
+        false ->
+            Hn = case is_atom(al_car(X)) of
+                true -> string:lowercase(al_str(al_car(X)));
+                false -> nil
+            end,
+            case (Hn =:= nil orelse Hn =:= []) of
+                true -> xa_tr_dm_list(X, Tp, Tysym, nil);
+                false -> case al_truthy(xa_str_in(Hn, "quote", "quasiquote", "__xa_vec_lit")) of
+                    true -> X;
+                    false -> case (al_truthy(xa_str_in(Hn, "let", "let*", "par-let")) andalso
+                        al_pairp(al_cdr(X)) andalso
+                        al_pairp(al_nth(1, X))) of
+                        true -> [al_car(X) | al_cons(xa_tr_dm_bnds(al_nth(1, X), Tp, Tysym, nil), xa_tr_dm_list(al_cdr(al_cdr(X)), Tp, Tysym, nil))];
+                        false -> case ((Hn =:= "lambda") andalso al_pairp(al_cdr(X))) of
+                            true -> xa_tr_dm_lambda(X, Tp, Tysym);
+                            false -> case (al_truthy(xa_str_in(Hn, "bind", "mv-let")) andalso
+                                al_pairp(al_cdr(X)) andalso
+                                al_pairp(al_cdr(al_cdr(X)))) of
+                                true -> [al_car(X) | al_cons(xa_tr_dm_binders(al_nth(1, X), Tp, Tysym, nil), xa_tr_dm_list(al_cdr(al_cdr(X)), Tp, Tysym, nil))];
+                                false -> xa_tr_dm_list(X, Tp, Tysym, nil)
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Rewrites one `let`/`let*`/`par-let` binding list: a typed `((x T) init)` binder substitutes `T` and every
+%% initializer is rewritten, while the binder's own name is left exactly as written.
+xa_tr_dm_bnds(Bs, Tp, Tysym, Acc) ->
+    case al_null((is_list(Bs) andalso Bs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_dm_bnds(al_cdr(Bs), Tp, Tysym, al_cons(xa_tr_dm_bnd(al_car(Bs), Tp, Tysym), Acc))
+    end.
+
+%% Rewrites one binding entry's binder and initializer.
+xa_tr_dm_bnd(B, Tp, Tysym) ->
+    case al_null((is_list(B) andalso B =/= [])) of
+        true -> B;
+        false -> al_cons(xa_tr_dm_binder(al_car(B), Tp, Tysym), xa_tr_dm_list(al_cdr(B), Tp, Tysym, nil))
+    end.
+
+%% Rewrites one binder: `(x T)` and `(x T pred)` substitute `T` (and rewrite the refinement predicate); a bare
+%% `x` is a value name and is never substituted, so a local spelled like the type parameter keeps its name.
+xa_tr_dm_binder(V, Tp, Tysym) ->
+    case ((is_list(V) andalso V =/= []) andalso al_pairp(al_cdr(V))) of
+        true -> [al_car(V) | al_cons(xa_tr_subst_tp(al_nth(1, V), Tp, Tysym), xa_tr_dm_list(al_cdr(al_cdr(V)), Tp, Tysym, nil))];
+        false -> V
+    end.
+
+%% Rewrites a typed binder list (`lambda` parameters, `bind` and `mv-let` binders).
+xa_tr_dm_binders(Ps, Tp, Tysym, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> xa_tr_rev_onto(Acc, Ps);
+            false -> xa_tr_dm_binders(al_cdr(Ps), Tp, Tysym, al_cons(xa_tr_dm_binder(al_car(Ps), Tp, Tysym), Acc))
+        end
+    end.
+
+%% Rewrites a nested `lambda`: its typed parameters, then its optional `-> R` return annotation and body.
+xa_tr_dm_lambda(X, Tp, Tysym) ->
+    [al_car(X) | al_cons(xa_tr_dm_binders(al_nth(1, X), Tp, Tysym, nil), xa_tr_dm_lam_rest(al_cdr(al_cdr(X)), Tp, Tysym))].
+
+%% Rewrites a lambda's optional `-> R` return annotation and then everything after it.
+xa_tr_dm_lam_rest(Rest, Tp, Tysym) ->
+    case ((is_list(Rest) andalso Rest =/= []) andalso
+        is_atom(al_car(Rest)) andalso
+        (al_str(al_car(Rest)) =:= "->") andalso
+        al_pairp(al_cdr(Rest))) of
+        true -> [al_car(Rest) | al_cons(xa_tr_subst_tp(al_nth(1, Rest), Tp, Tysym), xa_tr_dm_list(al_cdr(al_cdr(Rest)), Tp, Tysym, nil))];
+        false -> xa_tr_dm_list(Rest, Tp, Tysym, nil)
+    end.
+
+%% Capability clause of an inherited default method, or nil when the trait declares it pure: the clause a `def`
+%% takes, which names no capability at all for a pure method.
+xa_tr_default_caps(Effs) ->
+    case (Effs =:= nil orelse Effs =:= []) of
+        true -> nil;
+        false -> case al_null(al_cdr(Effs)) of
+            true -> al_sym(al_car(Effs));
+            false -> xa_tr_syms(Effs, nil)
+        end
+    end.
+
+%% Builds the lowered definition one impl inherits for a defaulted trait method it omits: the trait's own
+%% parameter names, signature, contracts and body at the impl's target type, under the impl helper name of the
+%% shared naming contract. Every parameter is concrete there, so Pass B resolves the sibling and supertrait
+%% method calls of the body to the target's own impls and the inherited method dispatches no more than a
+%% written one. The trait's `requires`/`ensures`/`decreases` clauses travel with the body, exactly as
+%% `xa-tr-lower-method` carries them onto a written impl method, and the trait's type parameter is substituted
+%% through every type annotation the body declares.
+xa_tr_default_def(Mrec, Tlow, Tp, Tycomp, Tysym, Hps, Ctx) ->
+    Nm = xa_tr_method_sym(Tlow, Tycomp, al_nth(0, Mrec), Hps),
+    Ps = xa_tr_default_params(al_nth(2, Mrec), Tp, Tysym, nil),
+    Ret = xa_tr_subst_tp(al_nth(3, Mrec), Tp, Tysym),
+    Cap = xa_tr_default_caps(al_nth(4, Mrec)),
+    Ctrs = xa_tr_dm_subst(xa_tr_carry_ctrs(xa_nth_safe(6, Mrec), nil, nil), Tp, Tysym),
+    Body = xa_tr_dm_subst(al_nth(7, Mrec), Tp, Tysym),
+    Body2 = xa_append_fast(Ctrs, Body),
+    Tail = case (Cap =:= nil orelse Cap =:= []) of
+        true -> Body2;
+        false -> al_cons(Cap, Body2)
+    end,
+    [def | [xa_tr_method_hdr(Nm, Hps) | [Ps | ['->' | al_cons(Ret, Tail)]]]].
+
+%% Fails closed when an impl leaves a required trait method unimplemented, and generates the inherited
+%% definition of every defaulted method it omits.
+xa_tr_inherit_methods(Recs, Seen, Tlow, Tp, Tdisp, Tycomp, Tydisp, Tysym, Hps, Ctx, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
-        true -> true;
+        true -> lists:reverse(Acc);
         false -> case al_truthy(xa_sb_has_p(al_nth(0, al_car(Recs)), Seen)) of
-            true -> xa_tr_chk_complete(al_cdr(Recs), Seen, Tdisp, Tydisp);
-            false -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" is missing method " ++ al_nth(1, al_car(Recs))))))))
+            true -> xa_tr_inherit_methods(al_cdr(Recs), Seen, Tlow, Tp, Tdisp, Tycomp, Tydisp, Tysym, Hps, Ctx, Acc);
+            false -> case al_null(xa_nth_safe(7, al_car(Recs))) of
+                true -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" is missing method " ++ al_nth(1, al_car(Recs))))))));
+                false -> xa_tr_inherit_methods(
+                    al_cdr(Recs),
+                    Seen,
+                    Tlow,
+                    Tp,
+                    Tdisp,
+                    Tycomp,
+                    Tydisp,
+                    Tysym,
+                    Hps,
+                    Ctx,
+                    al_cons(xa_tr_default_def(al_car(Recs), Tlow, Tp, Tycomp, Tysym, Hps, Ctx), Acc)
+                )
+            end
         end
     end.
 
@@ -1095,18 +1597,39 @@ xa_tr_chk_impl_name_uniq(Mangled, Owner, Ctx) ->
 
 %% Binds each of a trait's methods for one impl target to its generated helper name, checking first that no
 %% other impl method already claims that name.
-xa_tr_reg_impl_methods(Recs, Tlow, Tylow, Ctx) ->
+xa_tr_reg_impl_methods(Recs, Tlow, Tyident, Tycomp, Ctx) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> Ctx;
         false ->
             M = al_nth(0, al_car(Recs)),
-            Owner = (Tlow ++ ("|" ++ (Tylow ++ ("|" ++ M)))),
-            Mangled = xa_tr_impl_name(Tlow, Tylow, M),
+            Owner = (Tlow ++ ("|" ++ (Tyident ++ ("|" ++ M)))),
+            Mangled = xa_tr_impl_name_c(Tlow, Tycomp, M),
             Ctx1 = xa_tr_chk_impl_name_uniq(Mangled, Owner, Ctx),
-            xa_tr_reg_impl_methods(al_cdr(Recs), Tlow, Tylow, xa_avl_put(("im:" ++ Owner), Mangled, Ctx1))
+            xa_tr_reg_impl_methods(
+                al_cdr(Recs),
+                Tlow,
+                Tyident,
+                Tycomp,
+                xa_avl_put(("im:" ++ Owner), Mangled, Ctx1)
+            )
     end.
 
-%% Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
+%% Records one impl of the program for the supertrait check that runs once the whole top level is lowered.
+xa_tr_note_impl(Tlow, Tdisp, Tysym, Tydisp, Pat, Ctx) ->
+    xa_avl_put(" ?impls", al_cons([Tlow, Tdisp, Tysym, Tydisp, Pat], xa_tr_impl_notes(Ctx)), Ctx).
+
+%% The impl records noted so far, in reverse declaration order.
+xa_tr_impl_notes(Ctx) ->
+    H = xa_avl_get(" ?impls", Ctx),
+    case (H =:= nil orelse H =:= []) of
+        true -> nil;
+        false -> al_cdr(H)
+    end.
+
+%% Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`. The target is a
+%% named type: a structured one such as `(list i64)` is implemented through a parameterized impl of its
+%% constructor (`xa-tr-lower-pimpl`), which keeps one impl per trait and constructor and so keeps coherence
+%% decidable without an overlap search.
 xa_tr_lower_impl(F, Ctx) ->
     Hdr = case al_pairp(al_cdr(F)) of
         true -> al_nth(1, F);
@@ -1139,8 +1662,9 @@ xa_tr_lower_impl(F, Ctx) ->
     _Tyk = case ((al_truthy(Tylow) andalso al_truthy(xa_tr_prim_type_p(Tylow))) orelse
         (not (Tyhit =:= nil orelse Tyhit =:= []))) of
         true -> true;
-        false -> error(("Impl error: invalid target type " ++ (Tydisp ++ (" for trait " ++ Tdisp))))
+        false -> error(("Impl error: invalid target type " ++ (Tydisp ++ (" for trait " ++ (Tdisp ++ "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")))))
     end,
+    Tycomp = xa_tr_zenc(Tylow),
     Ikey = ("i:" ++ (Tlow ++ ("|" ++ Tylow))),
     _Dup = case al_truthy(xa_sb_has_p(Ikey, Ctx)) of
         true -> error(("Impl error: duplicate impl of trait " ++ (Tdisp ++ (" for " ++ Tydisp))));
@@ -1151,10 +1675,199 @@ xa_tr_lower_impl(F, Ctx) ->
         true -> true;
         false -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " has no methods")))))
     end,
-    Lr = xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, nil, nil, Ctx),
-    _Cc = xa_tr_chk_complete(al_nth(2, Trec), al_cdr(Lr), Tdisp, Tydisp),
+    Lr = xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tycomp, Tydisp, Tysym, nil, nil, nil, Ctx),
+    Inh = xa_tr_inherit_methods(
+        al_nth(2, Trec),
+        al_cdr(Lr),
+        Tlow,
+        al_nth(1, Trec),
+        Tdisp,
+        Tycomp,
+        Tydisp,
+        Tysym,
+        nil,
+        Ctx,
+        nil
+    ),
     Ctx1 = xa_avl_put(Ikey, Tydisp, Ctx),
-    al_cons(al_car(Lr), xa_tr_reg_impl_methods(al_nth(2, Trec), Tlow, Tylow, Ctx1)).
+    al_cons(xa_append_fast(al_car(Lr), Inh), xa_tr_reg_impl_methods(
+    al_nth(2, Trec),
+    Tlow,
+    Tylow,
+    Tycomp,
+    xa_tr_note_impl(
+        Tlow,
+        Tdisp,
+        Tysym,
+        Tydisp,
+        nil,
+        xa_tr_note_inherited(Inh, xa_tr_name_mod(Tlow), Ctx1)
+    )
+)).
+
+%% Tests whether an `(impl ...)` form is parameterized: its second element is the trait application and its
+%% first the type-parameter list, where a concrete impl already holds a method definition.
+xa_tr_pimpl_form_p(F) ->
+    (al_pairp(al_cdr(F)) andalso
+        al_pairp(al_cdr(al_cdr(F))) andalso
+        al_pairp(al_nth(1, F)) andalso
+        al_pairp(al_nth(2, F)) andalso
+        is_atom(al_car(al_nth(2, F))) andalso
+        (not al_null(al_car(al_nth(2, F)))) andalso
+        al_null(xa_str_in(string:lowercase(al_str(al_car(al_nth(2, F)))), "def", "defun"))).
+
+%% Parses the type-parameter list of a parameterized impl into `((name Trait ...) ...)` in declaration order,
+%% accepting a bare `a` for an unconstrained parameter and `(a Ord ...)` for a constrained one.
+xa_tr_pimpl_tps(Xs, Disp, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> error(("Impl error: malformed type parameter list of impl of trait " ++ Disp));
+            false -> P = al_car(Xs),
+            S = case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
+                true -> P;
+                false -> case ((is_list(P) andalso P =/= []) andalso
+                    al_truthy(xa_proper_list_p(P)) andalso
+                    is_atom(al_car(P)) andalso
+                    (not al_null(al_car(P)))) of
+                    true -> al_car(P);
+                    false -> error(("Impl error: malformed type parameter list of impl of trait " ++ Disp))
+                end
+            end,
+            Nm = string:lowercase(al_str(S)),
+            _V = case (al_truthy(xa_prim_type_name_p(Nm)) orelse
+                al_truthy(xa_sym_bang_p(S)) orelse
+                (string_find(al_str(S), "/", 0) >= 0) orelse
+                al_truthy(xa_sb_has_p(Nm, Seen))) of
+                true -> error(("Impl error: invalid type parameter " ++ (al_str(S) ++ (" of impl of trait " ++ Disp))));
+                false -> true
+            end,
+            Ts = case (is_list(P) andalso P =/= []) of
+                true -> xa_tr_cnames(al_cdr(P), ("impl of trait " ++ Disp), al_str(S), nil);
+                false -> nil
+            end,
+            xa_tr_pimpl_tps(al_cdr(Xs), Disp, xa_avl_put(Nm, true, Seen), al_cons(al_cons(Nm, Ts), Acc))
+        end
+    end.
+
+%% Header type parameters of the templates one parameterized impl lowers to, mirroring its own declaration.
+xa_tr_pimpl_hps(Tps, Acc) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Tps),
+            xa_tr_pimpl_hps(
+                al_cdr(Tps),
+                al_cons(case al_null(al_cdr(P)) of
+                    true -> al_sym(al_car(P));
+                    false -> al_cons(al_sym(al_car(P)), xa_tr_syms(al_cdr(P), nil))
+                end, Acc)
+            )
+    end.
+
+%% Lowercase names of the target arguments of a parameterized impl `(C a b)`, or nil when any argument is not a
+%% distinct type parameter the impl declares: a blanket impl abstracts over its whole target, never over part.
+xa_tr_targ_names(Xs, Tps, Seen, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case al_null((is_atom(al_car(Xs)) andalso (not al_null(al_car(Xs))))) of
+                true -> nil;
+                false -> Nm = string:lowercase(al_str(al_car(Xs))),
+                case (al_null(xa_tr_cp_member_p(Nm, Tps)) orelse al_truthy(xa_sb_has_p(Nm, Seen))) of
+                    true -> nil;
+                    false -> xa_tr_targ_names(al_cdr(Xs), Tps, xa_avl_put(Nm, true, Seen), al_cons(Nm, Acc))
+                end
+            end
+        end
+    end.
+
+%% Validates every constraint of a parameterized impl's type parameters against the declared traits.
+xa_tr_chk_pimpl_tps(Tps, Disp, Ctx) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> true;
+        false ->
+            _C = xa_tr_chk_traits(al_cdr(al_car(Tps)), al_car(al_car(Tps)), ("impl of trait " ++ Disp), Ctx),
+            xa_tr_chk_pimpl_tps(al_cdr(Tps), Disp, Ctx)
+    end.
+
+%% Validates one `(impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)` and returns
+%% `(method-templates . ctx)`. Coherence is enforced here: one parameterized impl per trait and constructor,
+%% and never alongside a concrete impl of the same trait for a target of that constructor.
+xa_tr_lower_pimpl(F, Ctx) ->
+    Tpsraw = al_nth(1, F),
+    Hdr = al_nth(2, F),
+    _Sh = case (al_truthy(xa_proper_list_p(F)) andalso
+        al_truthy(xa_proper_list_p(Hdr)) andalso
+        is_atom(al_car(Hdr)) andalso
+        al_pairp(al_cdr(Hdr)) andalso
+        al_null(al_cdr(al_cdr(Hdr)))) of
+        true -> true;
+        false -> error("Impl error: expected (impl ((a Trait) ...) (Trait (C a ...)) (def method ...) ...)")
+    end,
+    Tdisp = al_str(al_car(Hdr)),
+    Tlow = string:lowercase(Tdisp),
+    Trhit = xa_avl_get(("t:" ++ Tlow), Ctx),
+    _Tk = case (Trhit =:= nil orelse Trhit =:= []) of
+        true -> error(("Impl error: unknown trait " ++ Tdisp));
+        false -> true
+    end,
+    Trec = al_cdr(Trhit),
+    Tps = xa_tr_pimpl_tps(Tpsraw, Tdisp, nil, nil),
+    _Ct = xa_tr_chk_pimpl_tps(Tps, Tdisp, Ctx),
+    Tysym = al_nth(1, Hdr),
+    Tydisp = xa_tr_ty_show(Tysym),
+    _Tc = case ((is_list(Tysym) andalso Tysym =/= []) andalso
+        al_truthy(xa_proper_list_p(Tysym)) andalso
+        is_atom(al_car(Tysym)) andalso
+        (not al_null(al_car(Tysym))) andalso
+        al_pairp(al_cdr(Tysym))) of
+        true -> true;
+        false -> error(("Impl error: invalid target type " ++ (Tydisp ++ (" for trait " ++ Tdisp))))
+    end,
+    Chead = string:lowercase(al_str(al_car(Tysym))),
+    Targs = xa_tr_targ_names(al_cdr(Tysym), Tps, nil, nil),
+    _Ta = case (al_truthy(Targs) andalso (xa_list_len(Targs) =:= xa_list_len(Tps))) of
+        true -> true;
+        false -> error(("Impl error: target " ++ (Tydisp ++ (" of trait " ++ (Tdisp ++ " must apply its constructor to each declared type parameter exactly once")))))
+    end,
+    _Ca = xa_tr_chk_ctor(Chead, xa_list_len(Targs), Tdisp, Tydisp, Ctx),
+    Pkey = ("p:" ++ (Tlow ++ ("|" ++ Chead))),
+    _Dup = case al_truthy(xa_sb_has_p(Pkey, Ctx)) of
+        true -> error(("Impl error: overlapping impls of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " and for an earlier target of the same constructor")))));
+        false -> true
+    end,
+    Hps = xa_tr_pimpl_hps(Tps, nil),
+    Hcomp = xa_tr_zenc(Chead),
+    Ds = al_cdr(al_cdr(al_cdr(F))),
+    _D0 = case (is_list(Ds) andalso Ds =/= []) of
+        true -> true;
+        false -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " has no methods")))))
+    end,
+    Lr = xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Hcomp, Tydisp, Tysym, Hps, nil, nil, Ctx),
+    Inh = xa_tr_inherit_methods(
+        al_nth(2, Trec),
+        al_cdr(Lr),
+        Tlow,
+        al_nth(1, Trec),
+        Tdisp,
+        Hcomp,
+        Tydisp,
+        Tysym,
+        Hps,
+        Ctx,
+        nil
+    ),
+    Ctx1 = xa_avl_put(Pkey, [Tps, Targs, Tysym, Tydisp], Ctx),
+    al_cons(xa_append_fast(al_car(Lr), Inh), xa_tr_note_impl(
+    Tlow,
+    Tdisp,
+    Tysym,
+    Tydisp,
+    Tps,
+    xa_tr_note_inherited(Inh, xa_tr_name_mod(Tlow), Ctx1)
+)).
 
 %% Tests whether any header parameter carries a `(a Trait ...)` constraint list.
 xa_tr_cparam_list_p(Ps) ->
@@ -1234,20 +1947,23 @@ xa_tr_variant_names(Vars, Acc) ->
             )
     end.
 
-%% Lowercase names of the methods a trait declaration introduces as global call names.
+%% Lowercase names of the methods a trait declaration introduces as global call names, a default method's own
+%% name included (its entry is headed by the `def` keyword, not by the method name).
 xa_tr_method_names(Ms, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> Acc;
-        false ->
-            xa_tr_method_names(
-                al_cdr(Ms),
-                case (al_pairp(al_car(Ms)) andalso
-                    is_atom(al_car(al_car(Ms))) andalso
-                    (not al_null(al_car(al_car(Ms))))) of
-                    true -> al_cons(string:lowercase(al_str(al_car(al_car(Ms)))), Acc);
-                    false -> Acc
-                end
-            )
+        false -> xa_tr_method_names(al_cdr(Ms), xa_tr_cons_method_name(al_car(Ms), Acc))
+    end.
+
+%% Name one trait body entry binds as a global call name, or the accumulator unchanged for an entry that binds
+%% none (the `:super` keyword and the supertrait clauses that follow it).
+xa_tr_cons_method_name(M, Acc) ->
+    case al_truthy(xa_tr_dmethod_p(M)) of
+        true -> al_cons(string:lowercase(al_str(al_nth(1, M))), Acc);
+        false -> case ((is_list(M) andalso M =/= []) andalso is_atom(al_car(M)) andalso (not al_null(al_car(M)))) of
+            true -> al_cons(string:lowercase(al_str(al_car(M))), Acc);
+            false -> Acc
+        end
     end.
 
 %% Lowercase names one top-level form binds: a definition, macro, FFI import or `defvar` name, a struct or ADT
@@ -1388,18 +2104,23 @@ xa_tr_ifm_needs_p(Ifm) ->
 %% or nil for an impl written at the top level. The lowered helpers of a module's impl keep that module's
 %% privacy, so its methods may call the module's own private helpers exactly as its functions do.
 xa_tr_impl_owner(F) ->
-    case al_null(((is_list(F) andalso F =/= []) andalso al_pairp(al_cdr(F)) andalso al_pairp(al_cdr(al_cdr(F))))) of
+    xa_tr_impl_owner_loop(al_cdr(F)).
+
+%% First module prefix a method definition inside an impl block carries, skipping the header forms that
+%% precede it (a parameterized impl writes its type parameters and target before the first `def`).
+xa_tr_impl_owner_loop(Xs) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
         true -> nil;
-        false ->
-            D = al_nth(2, F),
-            Nm = case ((is_list(D) andalso D =/= []) andalso al_pairp(al_cdr(D)) andalso is_atom(al_nth(1, D))) of
-                true -> string:lowercase(al_str(al_nth(1, D)));
-                false -> nil
-            end,
-            case (Nm =:= nil orelse Nm =:= []) of
-                true -> nil;
-                false -> xa_tr_name_mod(Nm)
-            end
+        false -> case (al_pairp(al_car(Xs)) andalso
+            is_atom(al_car(al_car(Xs))) andalso
+            (not al_null(al_car(al_car(Xs)))) andalso
+            al_truthy(xa_str_in(string:lowercase(al_str(al_car(al_car(Xs)))), "def", "defun")) andalso
+            al_pairp(al_cdr(al_car(Xs))) andalso
+            is_atom(al_nth(1, al_car(Xs))) andalso
+            (not al_null(al_nth(1, al_car(Xs))))) of
+            true -> xa_tr_name_mod(string:lowercase(al_str(al_nth(1, al_car(Xs)))));
+            false -> xa_tr_impl_owner_loop(al_cdr(Xs))
+        end
     end.
 
 %% Records the module that wrote one impl against each helper its methods lowered to, under the `io:` keys
@@ -1413,11 +2134,22 @@ xa_tr_note_owners(Ds, Owner, Ctx) ->
             xa_tr_note_owners(
                 al_cdr(Ds),
                 Owner,
-                case (Nm =:= nil orelse Nm =:= []) of
+                case ((Nm =:= nil orelse Nm =:= []) orelse al_truthy(xa_sb_has_p(("io:" ++ Nm), Ctx))) of
                     true -> Ctx;
                     false -> xa_avl_put(("io:" ++ Nm), Owner, Ctx)
                 end
             )
+    end.
+
+%% Records the trait's own module as the owner of every default method body an impl inherits. That body is the
+%% trait declaration's code, copied verbatim from inside `(module m ...)`, so it keeps the privacy of the
+%% module that wrote it and may call that module's `def-` helpers even when the impl itself is written outside
+%% `m`. A written impl method records the module that wrote the impl instead, which `xa-tr-lower-loop` does
+%% afterwards and which never overwrites an owner recorded here.
+xa_tr_note_inherited(Ds, Tmod, Ctx) ->
+    case (Tmod =:= nil orelse Tmod =:= []) of
+        true -> Ctx;
+        false -> xa_tr_note_owners(Ds, Tmod, Ctx)
     end.
 
 %% Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
@@ -1432,7 +2164,10 @@ xa_tr_lower_loop(Forms, Ctx, Acc) ->
                     case (Hn =:= "trait") of
                         true -> xa_tr_lower_loop(al_cdr(Forms), Ctx, Acc);
                         false -> case (Hn =:= "impl") of
-                            true -> R = xa_tr_lower_impl(F, Ctx),
+                            true -> R = case al_truthy(xa_tr_pimpl_form_p(F)) of
+                                true -> xa_tr_lower_pimpl(F, Ctx);
+                                false -> xa_tr_lower_impl(F, Ctx)
+                            end,
                             Own = xa_tr_impl_owner(F),
                             Ctx1 = case (Own =:= nil orelse Own =:= []) of
                                 true -> al_cdr(R);
@@ -1446,11 +2181,142 @@ xa_tr_lower_loop(Forms, Ctx, Acc) ->
             end
     end.
 
+%% Tests whether a type implements a trait through a registered impl of its exact shape, or through the
+%% parameterized impl of its constructor: the structural coherence question a supertrait obligation asks.
+xa_tr_has_any_impl_p(Tlow, Ty, Ctx) ->
+    Ident = xa_tr_ty_ident(Ty),
+    Head = xa_tr_ty_head(Ty),
+    case case al_truthy(Ident) of
+        true ->
+            xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx);
+        false -> nil
+    end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (is_list(Ty) andalso Ty =/= []) of
+                true ->
+                    case al_truthy(Head) of
+                        true ->
+                            xa_sb_has_p(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx);
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Fails closed when one impl's target type implements the trait but not every supertrait the trait requires.
+xa_tr_chk_super_list(Ss, Rec, Ctx) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_super_ok_p(al_car(Ss), Rec, Ctx)) of
+            true -> xa_tr_chk_super_list(al_cdr(Ss), Rec, Ctx);
+            false -> error(("Impl error: type " ++ (al_nth(3, Rec) ++ (" must implement supertrait " ++ (xa_tr_trait_disp(al_car(Ss), Ctx) ++ (" required by " ++ al_nth(1, Rec)))))))
+        end
+    end.
+
+%% Tests one supertrait obligation of one impl. A concrete impl asks only whether its target implements the
+%% supertrait; a parameterized impl is held to the same obligation structurally, over its whole constructor.
+xa_tr_super_ok_p(Slow, Rec, Ctx) ->
+    Ty = al_nth(2, Rec),
+    Cps = xa_nth_safe(4, Rec),
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> xa_tr_has_any_impl_p(Slow, Ty, Ctx);
+        false -> xa_tr_psuper_ok_p(Slow, Ty, Cps, Ctx)
+    end.
+
+%% Tests the supertrait obligation of a parameterized impl `(impl ((a Bounds) ...) (Trait (C a ...)) ...)`.
+%% A concrete impl of the exact target satisfies it; otherwise the supertrait needs a parameterized impl of
+%% the same constructor whose own element constraints this impl's bounds already entail. That is what rejects
+%% `(impl (a) (Ord (list a)) ...)` beside `(impl ((a Eq)) (Eq (list a)) ...)`: the unconstrained `a` cannot
+%% promise the `Eq a` the supertrait's impl demands, so no `Eq (list a)` exists for every `a`.
+xa_tr_psuper_ok_p(Slow, Ty, Cps, Ctx) ->
+    Ident = xa_tr_ty_ident(Ty),
+    Head = case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xa_proper_list_p(Ty))) of
+        true -> xa_tr_ty_head(Ty);
+        false -> nil
+    end,
+    Hit = case (Head =:= nil orelse Head =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("p:" ++ (Slow ++ ("|" ++ Head))), Ctx)
+    end,
+    case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Slow ++ ("|" ++ Ident))), Ctx))) of
+        true -> true;
+        false -> case (Hit =:= nil orelse Hit =:= []) of
+            true -> nil;
+            false -> xa_tr_entail_args(al_nth(0, al_cdr(Hit)), al_cdr(Ty), Cps, Ctx)
+        end
+    end.
+
+%% Tests that every element constraint the supertrait's parameterized impl places on its type argument in one
+%% position is already carried by the bound this impl declares on the parameter in that position.
+xa_tr_entail_args(Stps, Targs, Cps, Ctx) ->
+    case (Stps =:= nil orelse Stps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Targs) andalso Targs =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_tr_entail_one(al_cdr(al_car(Stps)), al_car(Targs), Cps, Ctx)) of
+                true -> xa_tr_entail_args(al_cdr(Stps), al_cdr(Targs), Cps, Ctx);
+                false -> nil
+            end
+        end
+    end.
+
+%% Tests that the bounds this impl declares on one of its type parameters cover every trait `need` lists, the
+%% supertrait closure of those bounds included.
+xa_tr_entail_one(Need, A, Cps, Ctx) ->
+    Nm = case (is_atom(A) andalso (not (A =:= nil orelse A =:= []))) of
+        true -> string:lowercase(al_str(A));
+        false -> nil
+    end,
+    Hit = case (Nm =:= nil orelse Nm =:= []) of
+        true -> nil;
+        false -> xa_tr_cp_assoc(Nm, Cps)
+    end,
+    Have = case (Hit =:= nil orelse Hit =:= []) of
+        true -> nil;
+        false -> xa_tr_low_list(xa_tr_close_bounds(al_cdr(Hit), Ctx), nil)
+    end,
+    xa_tr_traits_cover_p(xa_tr_low_list(Need, nil), Have).
+
+%% The `(name . bounds)` entry one type parameter has in a constraint list, or nil when it is not there.
+xa_tr_cp_assoc(Nm, Cps) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> nil;
+        false -> case (Nm =:= al_car(al_car(Cps))) of
+            true -> al_car(Cps);
+            false -> xa_tr_cp_assoc(Nm, al_cdr(Cps))
+        end
+    end.
+
+%% Tests that every lowercase trait name of `need` occurs in `have`.
+xa_tr_traits_cover_p(Need, Have) ->
+    case (Need =:= nil orelse Need =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_eff_member_p(al_car(Need), Have)) of
+            true -> xa_tr_traits_cover_p(al_cdr(Need), Have);
+            false -> nil
+        end
+    end.
+
+%% Checks the supertrait obligation of every impl the unit lowered, concrete and parameterized alike. It runs
+%% once the whole top level is lowered, so an `(impl (Eq T) ...)` may be written after the `(impl (Ord T) ...)`
+%% whose supertrait it satisfies, and a parameterized target is satisfied by a parameterized supertrait impl of
+%% the same constructor.
+xa_tr_chk_supers(Notes, Ctx) ->
+    case (Notes =:= nil orelse Notes =:= []) of
+        true -> true;
+        false ->
+            _C = xa_tr_chk_super_list(xa_tr_all_supers(al_nth(0, al_car(Notes)), Ctx), al_car(Notes), Ctx),
+            xa_tr_chk_supers(al_cdr(Notes), Ctx)
+    end.
+
 %% Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
 xa_tr_pass_a(Forms, Seedctx) ->
     _Rsv = xa_tr_chk_reserved(Forms),
     Ctx0 = xa_tr_alias_env(Forms, Seedctx),
-    xa_tr_lower_loop(Forms, xa_tr_collect_traits(Forms, xa_tr_collect_types(Forms, Ctx0)), nil).
+    R = xa_tr_lower_loop(Forms, xa_tr_collect_traits(Forms, xa_tr_collect_types(Forms, Ctx0)), nil),
+    _Sup = xa_tr_chk_supers(xa_tr_impl_notes(al_cdr(R)), al_cdr(R)),
+    R.
 
 %% Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`, with a
 %% fifth `((requires ...) (ensures ...) ...)` slot when the method declares contracts, so an impl in a sibling
@@ -1487,14 +2353,21 @@ xa_tr_seed_params(Ps, Acc) ->
         false -> xa_tr_seed_params(al_cdr(Ps), al_cons(al_cons(al_nth(0, al_car(Ps)), al_nth(1, al_car(Ps))), Acc))
     end.
 
-%% Metadata record of one trait the unit declares itself, read back from the validated trait table.
+%% Metadata record of one trait the unit declares itself, read back from the validated trait table. A trait
+%% with supertraits carries them in a sixth slot, so a sibling unit's `(impl (Ord T) ...)` is held to the same
+%% supertrait obligation as one written beside the declaration; a trait with none keeps the five-slot record.
 xa_tr_trait_meta(Tlow, Ctx) ->
     Hit = xa_avl_get(("t:" ++ Tlow), Ctx),
     case (Hit =:= nil orelse Hit =:= []) of
         true -> nil;
         false ->
             V = al_cdr(Hit),
-            ['__xa_trait_meta', Tlow, al_nth(0, V), al_nth(1, V), xa_tr_meta_methods(al_nth(2, V), nil)]
+            Sup = xa_nth_safe(3, V),
+            Base = ['__xa_trait_meta', Tlow, al_nth(0, V), al_nth(1, V), xa_tr_meta_methods(al_nth(2, V), nil)],
+            case (Sup =:= nil orelse Sup =:= []) of
+                true -> Base;
+                false -> xa_append_fast(Base, [Sup])
+            end
     end.
 
 %% Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
@@ -1596,12 +2469,25 @@ xa_tr_decl_p(Forms) ->
         end
     end.
 
-%% Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records.
+%% Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records, the supertraits of its
+%% optional sixth slot included, so a supertrait obligation a sibling unit declared is enforced on an impl
+%% written here exactly as on one written beside the declaration.
 xa_tr_seed_trait(F, Ctx) ->
     Tlow = al_nth(1, F),
     Recs = xa_tr_seed_methods(al_nth(4, F), al_nth(3, F), nil),
-    Ctx1 = xa_avl_put(("t:" ++ Tlow), [al_nth(2, F), al_nth(3, F), Recs], Ctx),
+    Sup = xa_tr_seed_supers(xa_nth_safe(5, F), nil),
+    Ctx1 = xa_avl_put(("t:" ++ Tlow), [al_nth(2, F), al_nth(3, F), Recs, Sup], Ctx),
     xa_tr_add_methods(Recs, Tlow, Ctx1).
+
+%% Lowercases the supertrait names of a seeded trait record; the trait table holds every trait name lowercased.
+xa_tr_seed_supers(Ss, Acc) ->
+    case al_null((is_list(Ss) andalso Ss =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case is_list(al_car(Ss)) of
+            true -> xa_tr_seed_supers(al_cdr(Ss), al_cons(string:lowercase(al_car(Ss)), Acc));
+            false -> xa_tr_seed_supers(al_cdr(Ss), Acc)
+        end
+    end.
 
 %% Rebuilds the method records of a seeded trait, recomputing each dispatch index and keeping the contracts its
 %% optional fifth slot carries.
@@ -1626,7 +2512,8 @@ xa_tr_seed_methods(Ms, Tp, Acc) ->
             )
     end.
 
-%% Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl.
+%% Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl. Seeded impls always
+%% name a plain type, so the mangled component is that name's own z-encoding.
 xa_tr_seed_impl(F, Ctx) ->
     Trhit = xa_avl_get(("t:" ++ al_nth(1, F)), Ctx),
     case (Trhit =:= nil orelse Trhit =:= []) of
@@ -1636,6 +2523,7 @@ xa_tr_seed_impl(F, Ctx) ->
                 al_nth(2, al_cdr(Trhit)),
                 al_nth(1, F),
                 al_nth(2, F),
+                xa_tr_zenc(al_nth(2, F)),
                 xa_avl_put(("i:" ++ (al_nth(1, F) ++ ("|" ++ al_nth(2, F)))), al_nth(2, F), Ctx)
             )
     end.
@@ -1692,6 +2580,21 @@ xa_tr_valid_ctrs_p(Cs) ->
         end
     end.
 
+%% Validates the optional supertrait slot of a seeded `__xa_trait_meta` record: a proper list of non-empty
+%% trait names. It mirrors `xal-xif-trait-supers-p` in `tools/xa_xao_linker.aln` exactly, so both ends of the
+%% XIF1 interface accept the same records.
+xa_tr_valid_supers_p(Ss) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ss) andalso Ss =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_tr_meta_str_p(al_car(Ss))) of
+                true -> xa_tr_valid_supers_p(al_cdr(Ss));
+                false -> nil
+            end
+        end
+    end.
+
 %% Validates the method list of a seeded `__xa_trait_meta` record (four slots, or five with contracts).
 xa_tr_valid_methods_p(Ms) ->
     case (Ms =:= nil orelse Ms =:= []) of
@@ -1739,19 +2642,35 @@ xa_tr_valid_meta_p(M) ->
     case (H =:= "__xa_trait_meta") of
         true -> case al_truthy(xa_proper_list_p(M)) of
             true ->
-                case (xa_list_len(M) =:= 5) of
+                case (xa_list_len(M) >= 5) of
                     true ->
-                        case al_truthy(xa_tr_meta_str_p(al_nth(1, M))) of
+                        case (xa_list_len(M) =< 6) of
                             true ->
-                                case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
+                                case al_truthy(xa_tr_meta_str_p(al_nth(1, M))) of
                                     true ->
-                                        case al_truthy(xa_tr_meta_str_p(al_nth(3, M))) of
+                                        case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
                                             true ->
-                                                case al_pairp(al_nth(4, M)) of
+                                                case al_truthy(xa_tr_meta_str_p(al_nth(3, M))) of
                                                     true ->
-                                                        case al_truthy(xa_proper_list_p(al_nth(4, M))) of
+                                                        case al_pairp(al_nth(4, M)) of
                                                             true ->
-                                                                xa_tr_valid_methods_p(al_nth(4, M));
+                                                                case al_truthy(xa_proper_list_p(al_nth(4, M))) of
+                                                                    true ->
+                                                                        case al_truthy(xa_tr_valid_methods_p(al_nth(4, M))) of
+                                                                            true ->
+                                                                                case (xa_list_len(M) =:= 5) of
+                                                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                    _ ->
+                                                                                        case al_truthy(xa_proper_list_p(al_nth(5, M))) of
+                                                                                            true ->
+                                                                                                xa_tr_valid_supers_p(al_nth(5, M));
+                                                                                            false -> nil
+                                                                                        end
+                                                                                end;
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
                                                             false -> nil
                                                         end;
                                                     false -> nil
@@ -2261,15 +3180,99 @@ xa_tr_quote_ty(Args) ->
             end
     end.
 
-%% Element type of a `(list T)` / `(vec T)` container, used to see through `car`.
+%% Element type of a `(list T)`, `(vec T)`, `(vec T N)` or `(pvec T)` container, used to see through `car` and
+%% every constant-index element read. A fixed-size `(vec T N)` carries the same element type as `(vec T)`.
 xa_tr_elem_ty(Ty) ->
     case ((is_list(Ty) andalso Ty =/= []) andalso
         al_truthy(xa_proper_list_p(Ty)) andalso
         is_atom(al_car(Ty)) andalso
         al_truthy(xa_str_in(string:lowercase(al_str(al_car(Ty))), "list", "vec", "pvec")) andalso
-        (xa_list_len(Ty) =:= 2)) of
+        ((xa_list_len(Ty) =:= 2) orelse
+            ((xa_list_len(Ty) =:= 3) andalso (string:lowercase(al_str(al_car(Ty))) =:= "vec")))) of
         true -> al_nth(1, Ty);
         false -> nil
+    end.
+
+%% Component types of a positionally typed container: the two sides of a `(pair A B)` or the slots of a
+%% `(tuple T0 T1 ...)`. nil for every other type expression, element containers included.
+xa_tr_slot_tys(Ty) ->
+    case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xa_proper_list_p(Ty)) andalso
+        is_atom(al_car(Ty)) andalso
+        (not al_null(al_car(Ty))) andalso
+        al_truthy(xa_str_in(string:lowercase(al_str(al_car(Ty))), "pair", "tuple")) andalso
+        al_pairp(al_cdr(Ty))) of
+        true -> al_cdr(Ty);
+        false -> nil
+    end.
+
+%% The two component types of a `(pair A B)`, nil for anything else: the shape `car` and `cdr` take apart.
+xa_tr_pair_tys(Ty) ->
+    case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xa_proper_list_p(Ty)) andalso
+        is_atom(al_car(Ty)) andalso
+        (not al_null(al_car(Ty))) andalso
+        (string:lowercase(al_str(al_car(Ty))) =:= "pair") andalso
+        (xa_list_len(Ty) =:= 3)) of
+        true -> al_cdr(Ty);
+        false -> nil
+    end.
+
+%% Literal index of a constant-index element read `(at v 0)`, or -1 when the second argument is not a
+%% non-negative fixnum literal; only a literal index can name a slot of a `pair` or `tuple`.
+xa_tr_lit_idx(Args) ->
+    I = xa_nth_safe(1, Args),
+    case (is_number(I) andalso al_null(is_float(I)) andalso (I >= 0)) of
+        true -> I;
+        false -> -1
+    end.
+
+%% Call heads that read one element of a typed container: the slot readers `alien-verify` sees through, so a
+%% receiver inferred here matches the one the verifier infers for the same call. `pvec-ref` is the persistent
+%% vector's own reader, which `at` is statically rejected on.
+xa_tr_elem_read_head_p(Hn) ->
+    xa_str_in(Hn, "vec-ref", "at", "vec-get-or", "pvec-ref", "pvec-get", "pvec-get-or", "list-head-or").
+
+%% Type one element read yields: the element type of a `(list T)` / `(vec T)` / `(vec T N)` / `(pvec T)`, or the
+%% component a literal index selects inside a `(pair A B)` or `(tuple T0 ...)`. nil when the container type, or
+%% the index into a positional one, is unknown, which leaves the call untyped exactly as before.
+xa_tr_elem_read_ty(Cty, Args) ->
+    E = xa_tr_elem_ty(Cty),
+    case (not (E =:= nil orelse E =:= [])) of
+        true -> E;
+        false ->
+            Slots = xa_tr_slot_tys(Cty),
+            I = xa_tr_lit_idx(Args),
+            case ((Slots =:= nil orelse Slots =:= []) orelse (I < 0)) of
+                true -> nil;
+                false -> xa_nth_safe(I, Slots)
+            end
+    end.
+
+%% Type `car` reads: the element type of a container, or the left side of a `(pair A B)`.
+xa_tr_car_ty(Cty) ->
+    E = xa_tr_elem_ty(Cty),
+    case (not (E =:= nil orelse E =:= [])) of
+        true -> E;
+        false ->
+            P = xa_tr_pair_tys(Cty),
+            case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false -> al_nth(0, P)
+            end
+    end.
+
+%% Type `cdr` reads: a `(list T)` spine keeps its own type and a `(pair A B)` yields `B`. A vector or tuple tail
+%% has no type expression of its own, so it stays unknown.
+xa_tr_cdr_ty(Cty) ->
+    case al_truthy(xa_tr_list_ty_p(Cty)) of
+        true -> Cty;
+        false ->
+            P = xa_tr_pair_tys(Cty),
+            case (P =:= nil orelse P =:= []) of
+                true -> nil;
+                false -> al_nth(1, P)
+            end
     end.
 
 %% Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
@@ -2285,6 +3288,22 @@ xa_tr_all_ty_p(Tys, Want) ->
         false -> case (al_truthy(al_car(Tys)) andalso (xa_tr_ty_key(al_car(Tys)) =:= Want)) of
             true -> xa_tr_all_ty_p(al_cdr(Tys), Want);
             false -> nil
+        end
+    end.
+
+%% The one type every element of an argument list shares, or nil when any is unknown or two disagree.
+xa_tr_uniform_ty(Tys, First) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> First;
+        false -> case al_null(al_car(Tys)) of
+            true -> nil;
+            false -> case (First =:= nil orelse First =:= []) of
+                true -> xa_tr_uniform_ty(al_cdr(Tys), al_car(Tys));
+                false -> case (xa_tr_ty_key(al_car(Tys)) =:= xa_tr_ty_key(First)) of
+                    true -> xa_tr_uniform_ty(al_cdr(Tys), First);
+                    false -> nil
+                end
+            end
         end
     end.
 
@@ -2326,15 +3345,22 @@ xa_tr_builtin_ty(Hn, Tys) ->
                     true -> bool;
                     false -> case al_truthy(xa_str_in(Hn, "f64+", "f64-", "f64*", "f64/", "float")) of
                         true -> f64;
-                        false -> case al_truthy(xa_str_in(Hn, "+", "-", "*")) of
-                            true -> case al_truthy(xa_tr_all_ty_p(Tys, "i64")) of
-                                true -> i64;
-                                false -> case al_truthy(xa_tr_all_ty_p(Tys, "f64")) of
-                                    true -> f64;
-                                    false -> nil
-                                end
+                        false -> case (Hn =:= "list") of
+                            true -> U = xa_tr_uniform_ty(Tys, nil),
+                            case (U =:= nil orelse U =:= []) of
+                                true -> nil;
+                                false -> [list, U]
                             end;
-                            false -> nil
+                            false -> case al_truthy(xa_str_in(Hn, "+", "-", "*")) of
+                                true -> case al_truthy(xa_tr_all_ty_p(Tys, "i64")) of
+                                    true -> i64;
+                                    false -> case al_truthy(xa_tr_all_ty_p(Tys, "f64")) of
+                                        true -> f64;
+                                        false -> nil
+                                    end
+                                end;
+                                false -> nil
+                            end
                         end
                     end
                 end
@@ -2342,14 +3368,16 @@ xa_tr_builtin_ty(Hn, Tys) ->
         end
     end.
 
-%% Result type of an ordinary call: a declared return type, a constructor, an accessor or a builtin. A plain
-%% generic's open return type (an ADT accessor's `a`) is instantiated from the argument types at this call
-%% site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on it.
-xa_tr_call_ty(Hn, Tys, Ctx) ->
-    Fh = xa_avl_get(("f:" ++ Hn), Ctx),
-    Mk = xa_avl_get(("mk:" ++ Hn), Ctx),
-    Vr = xa_avl_get(("var:" ++ Hn), Ctx),
-    Ac = xa_avl_get(("acc:" ++ Hn), Ctx),
+%% Result type of an ordinary call: a declared return type, a constructor, an accessor, a container element read
+%% or a builtin. A plain generic's open return type (an ADT accessor's `a`) is instantiated from the argument
+%% types at this call site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on
+%% it. `args` carries the call's own arguments, the only place a literal slot index can be read from.
+xa_tr_call_ty(Hn0, Tys, Args, Ctx) ->
+    Hn = xa_bi_name(Hn0),
+    Fh = xa_avl_get(("f:" ++ Hn0), Ctx),
+    Mk = xa_avl_get(("mk:" ++ Hn0), Ctx),
+    Vr = xa_avl_get(("var:" ++ Hn0), Ctx),
+    Ac = xa_avl_get(("acc:" ++ Hn0), Ctx),
     case (not (Fh =:= nil orelse Fh =:= [])) of
         true -> Rec = al_cdr(Fh),
         case al_null(al_nth(2, Rec)) of
@@ -2363,13 +3391,13 @@ xa_tr_call_ty(Hn, Tys, Ctx) ->
                 false -> case (not (Ac =:= nil orelse Ac =:= [])) of
                     true -> al_cdr(Ac);
                     false -> case ((Hn =:= "car") andalso (is_list(Tys) andalso Tys =/= [])) of
-                        true -> xa_tr_elem_ty(al_car(Tys));
+                        true -> xa_tr_car_ty(al_car(Tys));
                         false -> case ((Hn =:= "cdr") andalso (is_list(Tys) andalso Tys =/= [])) of
-                            true -> case al_truthy(xa_tr_list_ty_p(al_car(Tys))) of
-                                true -> al_car(Tys);
-                                false -> nil
-                            end;
-                            false -> xa_tr_builtin_ty(Hn, Tys)
+                            true -> xa_tr_cdr_ty(al_car(Tys));
+                            false -> case (al_truthy(xa_tr_elem_read_head_p(Hn)) andalso (is_list(Tys) andalso Tys =/= [])) of
+                                true -> xa_tr_elem_read_ty(al_car(Tys), Args);
+                                false -> xa_tr_builtin_ty(Hn, Tys)
+                            end
                         end
                     end
                 end
@@ -2453,37 +3481,145 @@ xa_tr_cp_types(Cps, Tyenv, Fname, Acc) ->
             end
     end.
 
-%% Rejects a type argument that is not a named type, the only shape a trait may be implemented for.
-xa_tr_cp_names(Tys, Cps, Fname, Acc) ->
+%% Rejects a type argument that cannot key one generated specialization, and returns the canonical identity of
+%% each: a named type's own name, or the structural key of a constructor application such as `(list i64)`.
+xa_tr_cp_idents(Tys, Cps, Fname, Acc) ->
     case (Tys =:= nil orelse Tys =:= []) of
         true -> lists:reverse(Acc);
         false ->
-            Nm = xa_tr_tyname(al_car(Tys)),
+            Nm = xa_tr_ty_ident(al_car(Tys)),
             case (Nm =:= nil orelse Nm =:= []) of
                 true -> error(("Type error: type " ++ (xa_tr_ty_show(al_car(Tys)) ++ (" cannot instantiate type parameter " ++ (al_car(al_car(Cps)) ++ (" of " ++ Fname))))));
-                false -> xa_tr_cp_names(al_cdr(Tys), al_cdr(Cps), Fname, al_cons(Nm, Acc))
+                false -> xa_tr_cp_idents(al_cdr(Tys), al_cdr(Cps), Fname, al_cons(Nm, Acc))
             end
     end.
 
-%% Enforces every trait constraint of one type parameter against the registered impls.
-xa_tr_chk_one_impl(Traits, Tylow, Ctx) ->
+%% The mangled name component of each type argument of one instantiation, in declaration order.
+xa_tr_cp_comps(Tys, Cps, Fname, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = xa_tr_ty_comp(al_car(Tys)),
+            case (C =:= nil orelse C =:= []) of
+                true -> error(("Type error: type " ++ (xa_tr_ty_show(al_car(Tys)) ++ (" cannot instantiate type parameter " ++ (al_car(al_car(Cps)) ++ (" of " ++ Fname))))));
+                false -> xa_tr_cp_comps(al_cdr(Tys), al_cdr(Cps), Fname, al_cons(C, Acc))
+            end
+    end.
+
+%% Binds the type parameters of a parameterized impl to the type arguments of one concrete target.
+xa_tr_zip_env(Ns, Tys, Acc) ->
+    case ((Ns =:= nil orelse Ns =:= []) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
+        true -> Acc;
+        false -> xa_tr_zip_env(al_cdr(Ns), al_cdr(Tys), xa_avl_put(al_car(Ns), al_car(Tys), Acc))
+    end.
+
+%% The concrete type bound to each type parameter of a parameterized impl, in declaration order.
+xa_tr_env_tys(Tps, Tyenv, Acc) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            H = xa_avl_get(al_car(al_car(Tps)), Tyenv),
+            xa_tr_env_tys(
+                al_cdr(Tps),
+                Tyenv,
+                al_cons(case (H =:= nil orelse H =:= []) of
+                    true -> nil;
+                    false -> al_cdr(H)
+                end, Acc)
+            )
+    end.
+
+%% Tests whether `ty` implements trait `tlow`: directly, through a registered impl of its own shape, or through
+%% the parameterized impl of its constructor once every element constraint that impl declares holds in turn.
+%% The recursion is bounded by the monomorphization depth cap, so a constraint chain that never bottoms out
+%% fails closed here exactly as the instantiation it would have driven does.
+xa_tr_has_impl_p(Tlow, Ty, Ctx, D) ->
+    Ident = xa_tr_ty_ident(Ty),
+    case (D > xa_tr_depth_cap()) of
+        true -> nil;
+        false -> case (al_truthy(Ident) andalso al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Ident))), Ctx))) of
+            true -> true;
+            false -> xa_tr_has_pimpl_p(Tlow, Ty, Ctx, D)
+        end
+    end.
+
+%% Resolution of one trait obligation through the parameterized impl of the type's own constructor.
+xa_tr_has_pimpl_p(Tlow, Ty, Ctx, D) ->
+    Head = case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xa_proper_list_p(Ty))) of
+        true -> xa_tr_ty_head(Ty);
+        false -> nil
+    end,
+    Pr = case (Head =:= nil orelse Head =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
+    end,
+    case (Pr =:= nil orelse Pr =:= []) of
+        true -> nil;
+        false ->
+            Rec = al_cdr(Pr),
+            Args = al_cdr(Ty),
+            case al_null((xa_list_len(al_nth(1, Rec)) =:= xa_list_len(Args))) of
+                true -> nil;
+                false ->
+                    xa_tr_has_cps_p(
+                        al_nth(0, Rec),
+                        xa_tr_env_tys(al_nth(0, Rec), xa_tr_zip_env(al_nth(1, Rec), Args, nil), nil),
+                        Ctx,
+                        (D + 1)
+                    )
+            end
+    end.
+
+%% Tests every element constraint of a parameterized impl against the types one target binds to it.
+xa_tr_has_cps_p(Tps, Tys, Ctx, D) ->
+    case (Tps =:= nil orelse Tps =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_has_traits_p(al_cdr(al_car(Tps)), al_car(Tys), Ctx, D)) of
+            true -> xa_tr_has_cps_p(al_cdr(Tps), al_cdr(Tys), Ctx, D);
+            false -> nil
+        end
+    end.
+
+%% Tests every trait of one bound against a concrete element type; an element whose type stayed unknown
+%% satisfies nothing.
+xa_tr_has_traits_p(Traits, Ty, Ctx, D) ->
     case (Traits =:= nil orelse Traits =:= []) of
         true -> true;
-        false ->
-            Tlow = string:lowercase(al_car(Traits)),
-            case al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Tylow))), Ctx)) of
-                true -> xa_tr_chk_one_impl(al_cdr(Traits), Tylow, Ctx);
-                false -> error(("Type error: type " ++ (xa_tr_type_disp(Tylow, Ctx) ++ (" does not implement trait " ++ al_car(Traits)))))
+        false -> case (Ty =:= nil orelse Ty =:= []) of
+            true -> nil;
+            false -> case al_truthy(xa_tr_has_impl_p(string:lowercase(al_car(Traits)), Ty, Ctx, D)) of
+                true -> xa_tr_has_traits_p(al_cdr(Traits), Ty, Ctx, D);
+                false -> nil
             end
+        end
+    end.
+
+%% Display name of a type in a diagnostic: a declared type's own spelling, or the type expression itself.
+xa_tr_ty_disp_of(Ty, Ctx) ->
+    Nm = xa_tr_tyname(Ty),
+    case (Nm =:= nil orelse Nm =:= []) of
+        true -> xa_tr_ty_show(Ty);
+        false -> xa_tr_type_disp(Nm, Ctx)
+    end.
+
+%% Enforces every trait constraint of one type parameter against the registered impls, resolving a structured
+%% type argument through the parameterized impl of its constructor.
+xa_tr_chk_one_impl(Traits, Ty, Ctx) ->
+    case (Traits =:= nil orelse Traits =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_has_impl_p(string:lowercase(al_car(Traits)), Ty, Ctx, 0)) of
+            true -> xa_tr_chk_one_impl(al_cdr(Traits), Ty, Ctx);
+            false -> error(("Type error: type " ++ (xa_tr_ty_disp_of(Ty, Ctx) ++ (" does not implement trait " ++ al_car(Traits)))))
+        end
     end.
 
 %% Enforces the trait constraints of every type parameter of one instantiation.
-xa_tr_chk_impls(Cps, Names, Ctx) ->
+xa_tr_chk_impls(Cps, Tys, Ctx) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> true;
         false ->
-            _C = xa_tr_chk_one_impl(al_cdr(al_car(Cps)), al_car(Names), Ctx),
-            xa_tr_chk_impls(al_cdr(Cps), al_cdr(Names), Ctx)
+            _C = xa_tr_chk_one_impl(al_cdr(al_car(Cps)), al_car(Tys), Ctx),
+            xa_tr_chk_impls(al_cdr(Cps), al_cdr(Tys), Ctx)
     end.
 
 %% Binds the constrained type parameters of a specialization to their concrete type arguments.
@@ -2552,21 +3688,31 @@ xa_tr_spec_owner_loop(Names, Acc) ->
         false -> xa_tr_spec_owner_loop(al_cdr(Names), (Acc ++ ("|" ++ al_car(Names))))
     end.
 
-%% Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap overflow.
-xa_tr_enqueue(Fnlow, Spec, Names, Tyargs, St) ->
-    Owner = xa_tr_spec_owner_loop(Names, Fnlow),
+%% Queues one monomorphized instance, rejecting z-encoded specialization name collisions and depth cap
+%% overflow. `benv` carries the complete type substitution of a parameterized impl's instance, which binds
+%% every type parameter of its template rather than only the constrained ones; `owner` names the module that
+%% wrote such an impl, so the generated helper keeps that module's privacy.
+xa_tr_enqueue(Fnlow, Spec, Names, Tyargs, Benv, Owner, St) ->
+    Okey = xa_tr_spec_owner_loop(Names, Fnlow),
     Prev = xa_avl_get(("s:" ++ Spec), al_nth(0, St)),
-    case ((not (Prev =:= nil orelse Prev =:= [])) andalso (al_cdr(Prev) =:= Owner)) of
+    case ((not (Prev =:= nil orelse Prev =:= [])) andalso (al_cdr(Prev) =:= Okey)) of
         true -> St;
         false -> case (not (Prev =:= nil orelse Prev =:= [])) of
-            true -> error(("Impl error: trait specializations " ++ (al_cdr(Prev) ++ (" and " ++ (Owner ++ (" both generate " ++ (Spec ++ "; rename one so the generated names stay distinct")))))));
+            true -> error(("Impl error: trait specializations " ++ (al_cdr(Prev) ++ (" and " ++ (Okey ++ (" both generate " ++ (Spec ++ "; rename one so the generated names stay distinct")))))));
             false -> D = (al_nth(2, St) + 1),
             case (D > xa_tr_depth_cap()) of
                 true -> error(("Type error: trait specialization depth exceeded while instantiating " ++ Fnlow));
                 false ->
                     [
-                        xa_avl_put(("s:" ++ Spec), Owner, al_nth(0, St)),
-                        al_cons([Fnlow, Spec, Tyargs, D], al_nth(1, St)),
+                        xa_avl_put(
+                            ("s:" ++ Spec),
+                            Okey,
+                            case (Owner =:= nil orelse Owner =:= []) of
+                                true -> al_nth(0, St);
+                                false -> xa_avl_put(("so:" ++ Spec), Owner, al_nth(0, St))
+                            end
+                        ),
+                        al_cons([Fnlow, Spec, Tyargs, D, Benv], al_nth(1, St)),
                         al_nth(2, St)
                     ]
             end
@@ -2919,9 +4065,18 @@ xa_tr_binder_syms(Bnds, Acc) ->
         false -> xa_tr_binder_syms(al_cdr(Bnds), al_cons(al_car(al_car(Bnds)), Acc))
     end.
 
-%% Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver typed
-%% by a type parameter is only legal inside a template's abstract check copy, and only when the trait is among
-%% that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`).
+%% Looks up the generated helper of one trait method at a concrete receiver type, named or structured.
+xa_tr_impl_hit(Tlow, Dty, Hn, Ctx) ->
+    Ident = xa_tr_ty_ident(Dty),
+    case (Ident =:= nil orelse Ident =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("im:" ++ (Tlow ++ ("|" ++ (Ident ++ ("|" ++ Hn))))), Ctx)
+    end.
+
+%% Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch. A receiver
+%% typed by a type parameter is only legal inside a template's abstract check copy, and only when the trait is
+%% among that variable's declared bounds; it becomes a typed stub there (`xa-tr-stub-call`). A structured
+%% receiver with no impl of its own shape goes to the parameterized impl of its constructor.
 xa_tr_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
     Tlow = al_cdr(xa_avl_get(("m:" ++ Hn), Ctx)),
     Trec = al_cdr(xa_avl_get(("t:" ++ Tlow), Ctx)),
@@ -2946,25 +4101,90 @@ xa_tr_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
         false -> true
     end,
     Rty = xa_tr_subst_tp(al_nth(3, Mrec), Tp, Dty),
+    _Ck = xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, 0),
+    Impl = case al_truthy(Tvar) of
+        true -> nil;
+        false -> xa_tr_impl_hit(Tlow, Dty, Hn, Ctx)
+    end,
     case al_truthy(Tvar) of
+        true -> [xa_tr_stub_call(Mrec, Tp, Dty, Args), Rty, St];
+        false -> case (not (Impl =:= nil orelse Impl =:= [])) of
+            true -> [al_cons(al_sym(al_cdr(Impl)), Args), Rty, St];
+            false -> xa_tr_rw_bmethod(Hn, Args, Tps, Ctx, St, Tlow, Tdisp, Tp, Mrec, Dty, Rty)
+        end
+    end.
+
+%% Resolves a trait-method call whose receiver is a structured type through the parameterized impl of its
+%% constructor: the impl's type parameters are bound from the receiver, every element constraint is enforced,
+%% and the method template is monomorphized once per receiver type under the impl helper name of the shared
+%% naming contract (`(Ord (list i64))` reaches `__xat_impl_ord_list_i64_cmp`). A recursive call on the same
+%% receiver type finds that instance already queued, so the specialized body keeps its own tail recursion.
+%% Inside a template's abstract check copy the call becomes a typed stub instead, once the bounds of the
+%% template's own type variables are shown to cover the impl's element constraints.
+xa_tr_rw_bmethod(Hn, Args, Tps, Ctx, St, Tlow, Tdisp, Tp, Mrec, Dty, Rty) ->
+    Head = case ((is_list(Dty) andalso Dty =/= []) andalso al_truthy(xa_proper_list_p(Dty))) of
+        true -> xa_tr_ty_head(Dty);
+        false -> nil
+    end,
+    Pr = case (Head =:= nil orelse Head =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("p:" ++ (Tlow ++ ("|" ++ Head))), Ctx)
+    end,
+    _Im = case (Pr =:= nil orelse Pr =:= []) of
+        true -> error(("Type error: type " ++ (xa_tr_ty_disp_of(Dty, Ctx) ++ (" does not implement trait " ++ Tdisp))));
+        false -> true
+    end,
+    Rec = al_cdr(Pr),
+    Targs = al_nth(1, Rec),
+    Tas = al_cdr(Dty),
+    _Ar = case (xa_list_len(Targs) =:= xa_list_len(Tas)) of
+        true -> true;
+        false -> error(("Type error: type " ++ (xa_tr_ty_show(Dty) ++ (" does not implement trait " ++ Tdisp))))
+    end,
+    Tyenv = xa_tr_zip_env(Targs, Tas, nil),
+    Itps = al_nth(0, Rec),
+    Itys = xa_tr_env_tys(Itps, Tyenv, nil),
+    case al_truthy(xa_tr_abs_p(Tps)) of
         true ->
-            _Ck = xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, 0),
+            _En = xa_tr_chk_entail(Itps, Itys, Tps, Ctx, Tdisp),
             [xa_tr_stub_call(Mrec, Tp, Dty, Args), Rty, St];
         false ->
-            Impl = case (Dname =:= nil orelse Dname =:= []) of
-                true -> nil;
-                false -> xa_avl_get(("im:" ++ (Tlow ++ ("|" ++ (Dname ++ ("|" ++ Hn))))), Ctx)
-            end,
-            _Im = case (Impl =:= nil orelse Impl =:= []) of
-                true ->
-                    error(("Type error: type " ++ (case (Dname =:= nil orelse Dname =:= []) of
-    true -> xa_tr_ty_show(Dty);
-    false -> xa_tr_type_disp(Dname, Ctx)
-end ++ (" does not implement trait " ++ Tdisp))));
+            _El = xa_tr_chk_impls(Itps, Itys, Ctx),
+            _Sp = xa_tr_chk_conc_supers(xa_tr_all_supers(Tlow, Ctx), Dty, Tdisp, Ctx),
+            Comp = xa_tr_ty_comp(Dty),
+            _C = case (Comp =:= nil orelse Comp =:= []) of
+                true -> error(("Type error: type " ++ (xa_tr_ty_show(Dty) ++ (" cannot instantiate trait " ++ Tdisp))));
                 false -> true
             end,
-            _Ck_1 = xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, 0),
-            [al_cons(al_sym(al_cdr(Impl)), Args), Rty, St]
+            Tmpl = xa_tr_bimpl_name(Tlow, xa_tr_zenc(Head), Hn),
+            Own = xa_avl_get(("io:" ++ Tmpl), Ctx),
+            Spec = xa_tr_impl_name_c(Tlow, Comp, Hn),
+            St1 = xa_tr_enqueue(
+                Tmpl,
+                Spec,
+                [xa_tr_ty_ident(Dty)],
+                Itys,
+                Tyenv,
+                case (Own =:= nil orelse Own =:= []) of
+                    true -> nil;
+                    false -> al_cdr(Own)
+                end,
+                St
+            ),
+            [al_cons(al_sym(Spec), Args), Rty, St1]
+    end.
+
+%% Re-checks every supertrait obligation at the concrete type one parameterized impl is instantiated for. Pass
+%% A proves the obligation structurally over the whole constructor; this proves it again for the exact element
+%% types the call supplies, so `(cmp (list (make-NoEq 1)) ...)` is rejected when `NoEq` has no `Eq` impl even
+%% though `(list a)` does have one for every `a` that is `Eq`.
+xa_tr_chk_conc_supers(Ss, Dty, Tdisp, Ctx) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_has_impl_p(al_car(Ss), Dty, Ctx, 0)) of
+            true -> xa_tr_chk_conc_supers(al_cdr(Ss), Dty, Tdisp, Ctx);
+            false -> error(("Type error: type " ++ (xa_tr_ty_show(Dty) ++ (" must implement supertrait " ++ (xa_tr_trait_disp(al_car(Ss), Ctx) ++ (" required by " ++ Tdisp))))))
+        end
     end.
 
 %% Requires every trait of a callee constraint among the bounds of the template type variable bound to it.
@@ -2977,20 +4197,47 @@ xa_tr_chk_tv_traits(Traits, Nm, Tps) ->
         end
     end.
 
+%% Entailment of one constraint by an open type argument inside a template's abstract check copy: the type's
+%% constructor must carry a parameterized impl of the trait. The impl's own element constraints are enforced
+%% when an instance is built, at the concrete types the caller supplies there.
+xa_tr_chk_abs_traits(Traits, Ty, Ctx) ->
+    H = case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xa_proper_list_p(Ty))) of
+        true -> xa_tr_ty_head(Ty);
+        false -> nil
+    end,
+    case (H =:= nil orelse H =:= []) of
+        true -> error(("Type error: type " ++ (xa_tr_ty_show(Ty) ++ " cannot instantiate a trait-constrained type parameter")));
+        false -> xa_tr_chk_abs_loop(Traits, Ty, H, Ctx)
+    end.
+
+%% Checks one open type argument against each trait of a bound, by the parameterized impls of its constructor.
+xa_tr_chk_abs_loop(Traits, Ty, H, Ctx) ->
+    case (Traits =:= nil orelse Traits =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sb_has_p(("p:" ++ (string:lowercase(al_car(Traits)) ++ ("|" ++ H))), Ctx)) of
+            true -> xa_tr_chk_abs_loop(al_cdr(Traits), Ty, H, Ctx);
+            false -> error(("Type error: type " ++ (xa_tr_ty_show(Ty) ++ (" does not implement trait " ++ al_car(Traits)))))
+        end
+    end.
+
 %% Checks the trait constraints of one constrained generic call made inside a template's abstract check copy: a
 %% type argument that is one of the template's own type variables must carry every trait the callee requires
-%% (bounded polymorphism), and a concrete one must be a named type implementing each of them.
+%% (bounded polymorphism), a concrete one must be a named type implementing each of them, and a structured one
+%% must have a parameterized impl of each.
 xa_tr_chk_entail(Cps, Tys, Tps, Ctx, Fname) ->
     case (Cps =:= nil orelse Cps =:= []) of
         true -> true;
         false ->
             Ty = al_car(Tys),
             Nm = xa_tr_tyname(Ty),
-            _C = case (Nm =:= nil orelse Nm =:= []) of
-                true -> error(("Type error: type " ++ (xa_tr_ty_show(Ty) ++ (" cannot instantiate type parameter " ++ (al_car(al_car(Cps)) ++ (" of " ++ Fname))))));
-                false -> case al_truthy(xa_sb_has_p(Nm, Tps)) of
-                    true -> xa_tr_chk_tv_traits(al_cdr(al_car(Cps)), Nm, Tps);
-                    false -> xa_tr_chk_one_impl(al_cdr(al_car(Cps)), Nm, Ctx)
+            _C = case (al_truthy(Nm) andalso al_truthy(xa_sb_has_p(Nm, Tps))) of
+                true -> xa_tr_chk_tv_traits(al_cdr(al_car(Cps)), Nm, Tps);
+                false -> case (not (Nm =:= nil orelse Nm =:= [])) of
+                    true -> xa_tr_chk_one_impl(al_cdr(al_car(Cps)), Ty, Ctx);
+                    false -> case (is_list(Ty) andalso Ty =/= []) of
+                        true -> xa_tr_chk_abs_traits(al_cdr(al_car(Cps)), Ty, Ctx);
+                        false -> error(("Type error: type " ++ (xa_tr_ty_show(Ty) ++ (" cannot instantiate type parameter " ++ (al_car(al_car(Cps)) ++ (" of " ++ Fname))))))
+                    end
                 end
             end,
             xa_tr_chk_entail(al_cdr(Cps), al_cdr(Tys), Tps, Ctx, Fname)
@@ -3019,10 +4266,10 @@ xa_tr_rw_generic(Hn, Args, Tys, Tps, Ctx, St) ->
             _En = xa_tr_chk_entail(Cps, Tyargs, Tps, Ctx, Hn),
             [al_cons(al_sym(xa_tr_chk_name(Hn)), Args), Rty, St];
         false ->
-            Names = xa_tr_cp_names(Tyargs, Cps, Hn, nil),
-            _Im = xa_tr_chk_impls(Cps, Names, Ctx),
-            Spec = xa_tr_spec_name(Hn, Names),
-            St1 = xa_tr_enqueue(Hn, Spec, Names, Tyargs, St),
+            Idents = xa_tr_cp_idents(Tyargs, Cps, Hn, nil),
+            _Im = xa_tr_chk_impls(Cps, Tyargs, Ctx),
+            Spec = xa_tr_spec_name(Hn, xa_tr_cp_comps(Tyargs, Cps, Hn, nil)),
+            St1 = xa_tr_enqueue(Hn, Spec, Idents, Tyargs, nil, nil, St),
             [al_cons(al_sym(Spec), Args), Rty, St1]
     end.
 
@@ -3058,14 +4305,14 @@ xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St) ->
     case al_truthy(xa_tr_env_has_p(Hn, Env)) of
         true -> [al_cons(al_car(E), al_nth(0, R)), nil, al_nth(2, R)];
         false -> case al_truthy(xa_sb_has_p(("f:" ++ Hn), Ctx)) of
-            true -> [al_cons(al_car(E), al_nth(0, R)), xa_tr_call_ty(Hn, al_nth(1, R), Ctx), al_nth(2, R)];
+            true -> [al_cons(al_car(E), al_nth(0, R)), xa_tr_call_ty(Hn, al_nth(1, R), al_nth(0, R), Ctx), al_nth(2, R)];
             false -> case al_truthy(xa_sb_has_p(("m:" ++ Hn), Ctx)) of
                 true -> xa_tr_rw_method(Hn, al_nth(0, R), al_nth(1, R), Tps, Ctx, al_nth(2, R));
                 false -> case al_truthy(xa_sb_has_p(("g:" ++ Hn), Ctx)) of
                     true -> xa_tr_rw_generic(Hn, al_nth(0, R), al_nth(1, R), Tps, Ctx, al_nth(2, R));
                     false -> case (string_find(Hn, "__xat__chk", 0) >= 0) of
                         true -> error(("Trait error: forbidden internal compiler name " ++ (Hn ++ ": a template check copy is never callable")));
-                        false -> [al_cons(al_car(E), al_nth(0, R)), xa_tr_call_ty(Hn, al_nth(1, R), Ctx), al_nth(2, R)]
+                        false -> [al_cons(al_car(E), al_nth(0, R)), xa_tr_call_ty(Hn, al_nth(1, R), al_nth(0, R), Ctx), al_nth(2, R)]
                     end
                 end
             end
@@ -3195,7 +4442,21 @@ xa_tr_rw_form(Hd, Hn, Args, E, Env, Tps, Ctx, St) ->
         end
     end.
 
-%% Rewrites one expression, returning `(expression inferred-type state)`.
+%% Receiver type of an integer literal during trait dispatch, matching `xa-typ-int-lit-type` exactly: a 61-bit
+%% fixnum is `i64`; a BigInt literal still inside the signed 64-bit window stays unknown, because the
+%% `allowbig` codegen path legitimately takes one where an `i64` is declared; anything wider is the exact
+%% `int`, so `(sq 1000000000000000000000000)` dispatches to `(impl (Dbl int) ...)` instead of failing to infer
+%% a receiver at all.
+xa_tr_lit_ty(E) ->
+    case al_truthy(xa_fixnum_fits(E)) of
+        true -> i64;
+        false -> case ((E >= -9223372036854775808) andalso (E =< 9223372036854775807)) of
+            true -> nil;
+            false -> int
+        end
+    end.
+
+%% Rewrites one expression, returning `(rewritten-form inferred-type state)`.
 xa_tr_rw_expr(E, Env, Tps, Ctx, St) ->
     case (E =:= nil orelse E =:= []) of
         true -> [E, nil, St];
@@ -3204,14 +4465,7 @@ xa_tr_rw_expr(E, Env, Tps, Ctx, St) ->
             false -> case is_float(E) of
                 true -> [E, f64, St];
                 false -> case is_number(E) of
-                    true -> [
-                        E,
-                        case al_truthy(xa_fixnum_fits(E)) of
-                            true -> i64;
-                            false -> nil
-                        end,
-                        St
-                    ];
+                    true -> [E, xa_tr_lit_ty(E), St];
                     false -> case is_atom(E) of
                         true -> S = string:lowercase(al_str(E)),
                         case (al_truthy(xa_sb_has_p(("m:" ++ S), Ctx)) andalso al_null(xa_tr_env_has_p(S, Env))) of
@@ -3285,9 +4539,56 @@ xa_tr_chk_cparams(Cps, Fname, Ctx) ->
             xa_tr_chk_cparams(al_cdr(Cps), Fname, Ctx)
     end.
 
+%% Bounds of one constrained type parameter with the transitive supertraits of each declared bound appended, so
+%% a `(a Ord)` parameter of a generic whose trait declares `:super (Eq a)` also carries `Eq`: its body may call
+%% a supertrait method on `a` directly and pass `a` on to a generic constrained by the supertrait alone.
+xa_tr_close_bounds(Traits, Ctx) ->
+    xa_tr_close_bounds_loop(Traits, Ctx, lists:reverse(Traits)).
+
+%% Appends the supertrait closure of each declared bound onto the reversed bound list.
+xa_tr_close_bounds_loop(Todo, Ctx, Acc) ->
+    case (Todo =:= nil orelse Todo =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tr_close_bounds_loop(
+                al_cdr(Todo),
+                Ctx,
+                xa_tr_push_supers(xa_tr_all_supers(string:lowercase(al_car(Todo)), Ctx), Ctx, Acc)
+            )
+    end.
+
+%% Pushes one supertrait closure onto a reversed bound list, skipping the traits it already names.
+xa_tr_push_supers(Ss, Ctx, Acc) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Acc;
+        false ->
+            xa_tr_push_supers(
+                al_cdr(Ss),
+                Ctx,
+                case al_truthy(xa_tr_eff_member_p(al_car(Ss), xa_tr_low_list(Acc, nil))) of
+                    true -> Acc;
+                    false -> al_cons(xa_tr_trait_disp(al_car(Ss), Ctx), Acc)
+                end
+            )
+    end.
+
+%% Closes the bounds of every constrained type parameter of one generic header under supertraits.
+xa_tr_cps_with_supers(Cps, Ctx, Acc) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tr_cps_with_supers(
+                al_cdr(Cps),
+                Ctx,
+                al_cons(al_cons(al_car(al_car(Cps)), xa_tr_close_bounds(al_cdr(al_car(Cps)), Ctx)), Acc)
+            )
+    end.
+
 %% Records one definition as either a constrained generic template or a plain callable signature. Slot 11 keeps
 %% the header's effect parameters, which `xa-parse-fn-hdr` reports apart from the type parameters of slot 10 and
-%% which every specialization must re-declare for its own `!e` capability spec to parse.
+%% which every specialization must re-declare for its own `!e` capability spec to parse. A method template of a
+%% parameterized impl is always recorded as a template, even when the impl constrains none of its type
+%% parameters, so one worklist monomorphizes constrained and unconstrained blanket impls alike.
 xa_tr_add_sig(F, Ctx) ->
     Hdr = al_nth(1, F),
     Hi = xa_parse_fn_hdr(Hdr, "Function error"),
@@ -3295,7 +4596,7 @@ xa_tr_add_sig(F, Ctx) ->
     Alltp = al_nth(2, Hi),
     Eps = al_nth(3, Hi),
     Tpset = xa_str_list_to_avl(Alltp, nil),
-    Cps = case (is_list(Hdr) andalso Hdr =/= []) of
+    Cps0 = case (is_list(Hdr) andalso Hdr =/= []) of
         true -> xa_tr_hdr_cparams(al_cdr(Hdr), Fname, nil);
         false -> nil
     end,
@@ -3304,7 +4605,7 @@ xa_tr_add_sig(F, Ctx) ->
         true -> al_nth(1, Sig);
         false -> nil
     end,
-    case (Cps =:= nil orelse Cps =:= []) of
+    case ((Cps0 =:= nil orelse Cps0 =:= []) andalso al_null(xa_tr_bimpl_name_p(Fname))) of
         true ->
             xa_avl_put(
                 ("f:" ++ Fname),
@@ -3320,7 +4621,7 @@ xa_tr_add_sig(F, Ctx) ->
                 Ctx
             );
         false ->
-            _C = xa_tr_chk_cparams(Cps, Fname, Ctx),
+            _C = xa_tr_chk_cparams(Cps0, Fname, Ctx),
             xa_avl_put(
                 ("g:" ++ Fname),
                 [
@@ -3332,7 +4633,7 @@ xa_tr_add_sig(F, Ctx) ->
                     al_nth(2, Sig),
                     al_nth(3, Sig),
                     al_nth(4, Sig),
-                    Cps,
+                    xa_tr_cps_with_supers(Cps0, Ctx, nil),
                     Tpset,
                     Alltp,
                     Eps
@@ -3643,15 +4944,24 @@ xa_tr_rw_def(F, Hi, Ctx, St) ->
 
 %% Builds one monomorphized instance of a constrained generic, rewriting its body at the bound types. The
 %% specialized header keeps the unconstrained type parameters and every effect parameter of the template, so a
-%% `!e` capability spec carried over from the template still names a declared effect variable. The body is walked
-%% with the concrete substitution in `tps`, so its local `let`, `lambda`, `bind` and `__xa_uniq` annotations are
-%% instantiated as well as its header.
+%% `!e` capability spec carried over from the template still names a declared effect variable. The body is
+%% walked with the concrete substitution in `tps`, so its local `let`, `lambda`, `bind` and `__xa_uniq`
+%% annotations are instantiated as well as its header. An instance of a parameterized impl's method template
+%% carries its own complete substitution, which binds every type parameter of the template and leaves none
+%% abstract in the generated helper.
 xa_tr_make_spec(It, Ctx, St) ->
     Fnlow = al_nth(0, It),
     G = al_cdr(xa_avl_get(("g:" ++ Fnlow), Ctx)),
     Cps = al_nth(8, G),
-    Tyenv = xa_tr_bind_cps(Cps, al_nth(2, It), nil),
-    Rest = xa_tr_free_tps(al_nth(10, G), Cps, nil),
+    Benv = xa_nth_safe(4, It),
+    Tyenv = case (Benv =:= nil orelse Benv =:= []) of
+        true -> xa_tr_bind_cps(Cps, al_nth(2, It), nil);
+        false -> Benv
+    end,
+    Rest = case (Benv =:= nil orelse Benv =:= []) of
+        true -> xa_tr_free_tps(al_nth(10, G), Cps, nil);
+        false -> nil
+    end,
     Hps = xa_append_fast(xa_tr_syms(Rest, nil), xa_tr_eff_syms(al_nth(11, G), nil)),
     Nps = xa_tr_subst_params(al_nth(2, G), Tyenv, nil),
     Nhdr = case (Hps =:= nil orelse Hps =:= []) of
@@ -3920,13 +5230,32 @@ xa_tr_auth_mod_loop(Forms, Names, Owners, Done, Acc) ->
 %% Module flattening authorizes every `mod/name` definition it emits, and the enforcement pass rejects any other
 %% one as forged. A constrained generic declared inside a `(module ...)` is specialized under its qualified
 %% name, so the generated names are authorized here, keeping each owned by its module for privacy; the impl
-%% helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner.
-xa_tr_auth_mod(Forms, Ctx) ->
+%% helpers of a module's `(impl ...)` keep that module's privacy through their recorded owner, and `extra`
+%% carries the same record for the helpers a module's parameterized impl was monomorphized into.
+xa_tr_auth_mod(Forms, Ctx, Extra) ->
     Names = xa_tr_gen_qual_names(Forms, nil),
-    Owners = xa_tr_own_ks(xa_avl_keys_stk([Ctx], nil), Ctx, nil),
+    Owners = xa_append_fast(xa_tr_own_ks(xa_avl_keys_stk([Ctx], nil), Ctx, nil), Extra),
     case ((Names =:= nil orelse Names =:= []) andalso (Owners =:= nil orelse Owners =:= [])) of
         true -> Forms;
         false -> xa_tr_auth_mod_loop(Forms, Names, Owners, nil, nil)
+    end.
+
+%% The owning module of every specialization Pass B built from a module's parameterized impl, read back from
+%% the `so:` keys of the worklist state. Such a helper is named only when its instance is queued, so its owner
+%% is carried through the worklist rather than through the trait table.
+xa_tr_spec_owner_ks(Ks, Seen, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            K = al_car(Ks),
+            xa_tr_spec_owner_ks(
+                al_cdr(Ks),
+                Seen,
+                case ((al_len(K) > 3) andalso (al_sub(K, 0, 3) =:= "so:")) of
+                    true -> al_cons(al_cons(al_sub(K, 3, al_len(K)), al_cdr(xa_avl_get(K, Seen))), Acc);
+                    false -> Acc
+                end
+            )
     end.
 
 %% The impl helpers a module's impl lowered to, each paired with the module that wrote it, read back from the
@@ -3953,7 +5282,12 @@ xa_tr_pass_b(Forms, Ctx0) ->
     _Col = xa_tr_chk_collisions(xa_avl_keys_stk([Ctx], nil), Ctx),
     R = xa_tr_rw_top(Forms, Ctx, [nil, nil, 0], nil),
     D = xa_tr_drain(al_nth(1, R), Ctx, nil),
-    xa_tr_auth_mod(xa_append_fast(al_nth(0, R), al_car(D)), Ctx).
+    Seen = al_nth(0, al_cdr(D)),
+    xa_tr_auth_mod(
+        xa_append_fast(al_nth(0, R), al_car(D)),
+        Ctx,
+        xa_tr_spec_owner_ks(xa_avl_keys_stk([Seen], nil), Seen, nil)
+    ).
 
 %% Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
 xa_mac_seed_struct_meta(F, Stbl) ->

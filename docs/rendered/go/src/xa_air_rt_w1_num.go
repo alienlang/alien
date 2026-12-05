@@ -16,7 +16,7 @@ func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { ret
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
-func alBigInt(s string) any { return s } // arbitrary-precision Alien integer
+func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 
 // Stage-0 tail-recursive helper extracting fixed-width little-endian bytes from an integer.
 func xaAirRtW1nU64Bytes(v any, k any, acc any) any {
