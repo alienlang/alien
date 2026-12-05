@@ -120,12 +120,14 @@
     (TInt (make-tomlint n)))
 
   ;; Builds a TomlInt from unsigned 32-bit two's-complement halves hi (bits 63..32) and lo (bits 31..0).
+  ;; The negative half subtracts 2^64 as `(h - 2^32) * 2^32 + l`, the exact same signed 64-bit value without
+  ;; ever naming a 2^64 literal, which Wave-T11 types `int` (BigInt) rather than `i64`.
   (def- tomlint-from-u64 ((hi i64) (lo i64)) -> TomlInt
     (let* ((h (fxand hi 4294967295))
            (l (fxand lo 4294967295))
            (u (+ (* h 4294967296) l)))
       (if (fx>= h 2147483648)
-        (make-tomlint (- u 18446744073709551616))
+        (make-tomlint (+ (* (- h 4294967296) 4294967296) l))
         (make-tomlint u))))
 
   ;; Wraps a signed 64-bit integer from unsigned 32-bit two's-complement halves hi and lo into a TInt TomlVal.

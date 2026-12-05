@@ -1,1 +1,1 @@
-COMPILE-ERROR: Type error: branches disagree on the invariant effect argument !io vs ()
+COMPILE-ERROR: argument to use-tup expected (tuple (opt (router ())) i64), got vec (heterogeneous)

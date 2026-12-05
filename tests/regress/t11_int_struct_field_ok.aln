@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: `int` and `num` are ordinary concrete field types, and a fixnum argument widens into
+;; an `int` field while an f64 widens into a `num` field.
+(struct Acc (total int) (rate num))
+
+(def mk ((t i64) (r f64)) -> Acc (make-Acc t r))
+
+(def main () -> i64 !io
+  (print (Acc-total (mk 41 0.5)))
+  0)

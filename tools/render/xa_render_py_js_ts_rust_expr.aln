@@ -66,15 +66,18 @@
   (if (equal lang "py") "False" "false"))
 
 ;; Integer literal: exact in every target.  In JS/TS every Alien integer is a BigInt (`123n`) so arithmetic
-;; never silently loses precision; beyond i64 (Rust) it is rendered as a bigint(...) call.
+;; never silently loses precision; in Rust a literal beyond i64 is an `i128` literal and one beyond i128 is a
+;; `compile_error!`, so a too-wide literal never compiles to a wrong value.
 (def xar-render-int-lit (q lang)
   (cond
     ((xar-str-eq2 lang "js" "ts")
      (cat (str q) "n"))
     ((equal lang "rust")
-     (if (or (> q 9223372036854775807) (< q -9223372036854775808))
-       (cat "bigint(\"" (str q) "\")")
-       (str q)))
+     (cond
+       ((or (> q 170141183460469231731687303715884105727) (< q -170141183460469231731687303715884105728))
+        (cat "compile_error!(\"Alien integer literal " (str q) " exceeds the Rust view's i128 range\")"))
+       ((or (> q 9223372036854775807) (< q -9223372036854775808)) (cat (str q) "i128"))
+       (t (str q))))
     (t (str q))))
 
 ;;; ---------------------------------------------------------------------------
@@ -111,9 +114,11 @@
          (t (xar-bool-head-p hn)))))))
 
 ;; Wrap a rendered expression in `al_truthy(...)` to enforce Alien truthiness (only `nil` is false;
-;; `0`, `""`, `[]` are truthy).
+;; `0`, `""`, `[]` are truthy). Rust takes it by reference so the operand stays usable afterwards.
 (def xar-truthy-call (s lang)
-  (cat "al_truthy(" s ")"))
+  (if (equal lang "rust")
+    (cat "al_truthy(&(" s "))")
+    (cat "al_truthy(" s ")")))
 
 ;; Negate a rendered boolean condition using Python `not` or JS/TS/Rust `!`.
 (def xar-not-str (s lang)
@@ -522,8 +527,8 @@
       (if (has used "al_wrap")
         (cat "const al_wrap = (x" a ")" r " => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)\n") ""))))
 
-;; Emit Rust semantics comments and `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present
-;; in the view.
+;; Emit Rust semantics comments, the `AlienTruthy` truthiness rule behind `al_truthy`/`al_or`, and the
+;; `al_div`/`al_mod`/`al_wrap` helpers for any `al_*` calls present in the view.
 (def xar-prelude-rust (used)
   (cat
     (if (or (has used "al_truthy") (has used "al_or") (has used "al_eq")
@@ -533,6 +538,17 @@
            "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n"
            "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n"
            "// al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n") "")
+    (if (has used "al_truthy")
+      (cat "pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n"
+           "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n"
+           "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n"
+           "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n"
+           "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n"
+           "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n"
+           "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n"
+           "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n") "")
+    (if (has used "al_or")
+      (cat "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n") "")
     (if (has used "al_div")
       (cat "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n") "")
     (if (has used "al_mod")

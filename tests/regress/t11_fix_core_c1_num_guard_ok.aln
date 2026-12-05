@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T11 Core-C1: `__xa_b_numberp` lowers to a `tag == 0 || tag == 6` test (fixnum or BigInt) and excludes
+;; `f64`, so a `(? num)` or `(or num str)` entry guard has to add the `f64` tag itself. Before the fix every
+;; one of these calls trapped with a runtime type error on a float.
+(def pick-opt ((x (? num))) -> num (if (null x) 0.0 x))
+(def pick-or ((x (or num str))) -> str (if (stringp x) x "n"))
+(def pick-opt-str ((x (or nil num str))) -> str (if (stringp x) x "n"))
+
+(def main () -> (list any)
+  (list (pick-opt 1.5) (pick-opt 3) (pick-opt nil)
+        (pick-or 1.5) (pick-or 3) (pick-or "s")
+        (pick-opt-str 2.5) (pick-opt-str nil)))
