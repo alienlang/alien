@@ -218,6 +218,17 @@
 (def info-field! (sess key) (!io !net !try)
   (map-get-or (assert-ok "rt-info" (rt/rt-info sess)) key ""))
 
+;; Checks lifetime accounting while the daemon is still live; shutdown alone hides leaks.
+(def- assert-no-handles! ((sess rt/RtSession) (label str)) -> bool (!io !net !try)
+  (assert-eq (cat label " active_handles") "0" (info-field! sess "active_handles")))
+
+;; Releases owned handles and checks the FREE replies immediately.
+(def- free-handles! ((sess rt/RtSession) (handles (list i64))) -> bool (!io !net !try)
+  (if (null handles) t
+    (progn
+      (assert-ok "free owned handle" (rt/rt-free sess (car handles)))
+      (free-handles! sess (cdr handles)))))
+
 ;; Gate 1: Tests parallel deterministic TBE_BWD_ADAGRAD across 1/2/4/8 threads (Path A & Path B) + lazy pool init + D>256 + arena reuse.
 (def test-gate1-parallel-det-bwd! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 1] Parallel deterministic TBE_BWD_ADAGRAD (1/2/4/8T Path A & Path B, lazy pool init, D=64 & D=272)...")
@@ -323,7 +334,10 @@
                    (rt/rt-free s4 (ten/tensor-rt-handle rro))
                    (rt/rt-free s4 (ten/tensor-rt-handle ri))
                    (rt/rt-free s4 (ten/tensor-rt-handle rbo)))
-                 t))))
+                 (assert-no-handles! s1 "Gate 1, 1T")
+                 (assert-no-handles! s2 "Gate 1, 2T")
+                 (assert-no-handles! s4 "Gate 1, 4T")
+                 (assert-no-handles! s8 "Gate 1, 8T")))))
     (rt/rt-stop s1)
     (rt/rt-stop s2)
     (rt/rt-stop s4)
@@ -434,7 +448,8 @@
                  (check-prefetch-dim! s-nopf s-pf 16)
                  (check-prefetch-dim! s-nopf s-pf 77)
                  (check-prefetch-dim! s-nopf s-pf 128)
-                 t))))
+                 (assert-no-handles! s-nopf "Gate 2, prefetch off")
+                 (assert-no-handles! s-pf "Gate 2, prefetch on")))))
     (rt/rt-stop s-nopf)
     (rt/rt-stop s-pf)
     (if (eq (at tr 0) 'ok)
@@ -489,6 +504,28 @@
                                                    batch n-tables d lr eps wd 0 t 1 sr-seed 0))))
       (run-frozen-step0-loop! sess (fx+ step 1) n-steps w-h acc-h dout-h ro-h idx-h bo-h
                               batch n-tables d lr eps wd sr-seed))))
+
+;; Rejects unsafe f64-to-f32 optimizer parameters without changing state or leaking slots.
+(def- check-narrowed-params! ((sess rt/RtSession) (w i64) (acc i64) (dout i64)
+                             (ro i64) (idx i64) (bo i64) (b i64) (tables i64) (d i64))
+  -> bool (!io !fs-ro !net !try)
+  (let ((w-before (assert-ok "weights before rejected update" (rt/rt-download-bytes sess w)))
+        (a-before (assert-ok "accumulator before rejected update" (rt/rt-download-bytes sess acc)))
+        (handles (info-field! sess "active_handles")))
+    (assert-err-contains "lr overflows f32"
+      (tbrt/tbe-bwd-adagrad-sr! sess w acc dout ro idx bo nil b tables d 1e39 1e-6 0.0 0 t 0 0 0)
+      "ERR_INVALID_ARG")
+    (assert-err-contains "positive eps rounds to zero in f32"
+      (tbrt/tbe-bwd-adagrad-sr! sess w acc dout ro idx bo nil b tables d 0.002 1e-46 0.0 0 t 0 0 0)
+      "ERR_INVALID_ARG")
+    (assert-err-contains "weight decay overflows f32"
+      (tbrt/tbe-bwd-adagrad-sr! sess w acc dout ro idx bo nil b tables d 0.002 1e-6 1e39 0 nil 0 0 0)
+      "ERR_INVALID_ARG")
+    (assert-eq "rejection leaves weights unchanged" w-before
+      (assert-ok "weights after rejected update" (rt/rt-download-bytes sess w)))
+    (assert-eq "rejection leaves accumulator unchanged" a-before
+      (assert-ok "accumulator after rejected update" (rt/rt-download-bytes sess acc)))
+    (assert-eq "rejection leaks no handles" handles (info-field! sess "active_handles"))))
 
 ;; Gate 3: Verifies BF16/FP16 TBE_FWD, RNE, reproducible Philox SR, plan-mode SR step advancement, and 50-step parity.
 (def test-gate3-bf16-f16-sr! (rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
@@ -628,6 +665,9 @@
                    (assert-true (cat "bf16-RNE 50-step drift bounded: " (str drift-bf-rne)) (f64< drift-bf-rne 0.15))
                    (assert-true (cat "bf16-SR 50-step drift bounded: " (str drift-bf-sr)) (f64< drift-bf-sr 0.08))
                    (assert-true (cat "f16-SR 50-step drift bounded: " (str drift-f16-sr)) (f64< drift-f16-sr 0.02))
+                   (check-narrowed-params! s4 (ten/tensor-rt-handle wf32) (ten/tensor-rt-handle af32)
+                     (ten/tensor-rt-handle rd4) (ten/tensor-rt-handle rro4) (ten/tensor-rt-handle ri4)
+                     (ten/tensor-rt-handle rbo4) batch n-tables d)
                    ;; Fail-closed error checks on TBE_BWD_ADAGRAD_SR
                    (assert-err-contains "bad sr_mode"
                                         (tbrt/tbe-bwd-adagrad-sr! s4 w-bf-sr4 (ten/tensor-rt-handle a-bf-sr4)
@@ -701,10 +741,23 @@
                      (rt/rt-free s4 w-ref) (rt/rt-free s4 (ten/tensor-rt-handle a-ref))
                      (rt/rt-free s4 w-d7) (rt/rt-free s4 (ten/tensor-rt-handle a-d7))
                      (rt/rt-free s4 (ten/tensor-rt-handle step7)))
+                   (free-handles! s4
+                     (list (ten/tensor-rt-handle rro4) (ten/tensor-rt-handle ri4)
+                           (ten/tensor-rt-handle rbo4) (ten/tensor-rt-handle rd4)
+                           (ten/tensor-rt-handle wf32) (ten/tensor-rt-handle af32)
+                           (ten/tensor-rt-handle w0-src) w-bf-rne (ten/tensor-rt-handle a-bf-rne)
+                           w-bf-sr4 (ten/tensor-rt-handle a-bf-sr4) w-bf-sr4b (ten/tensor-rt-handle a-bf-sr4b)
+                           w-f16-sr4 (ten/tensor-rt-handle a-f16-sr4)))
+                   (free-handles! s1
+                     (list (ten/tensor-rt-handle rro1) (ten/tensor-rt-handle ri1)
+                           (ten/tensor-rt-handle rbo1) (ten/tensor-rt-handle rd1)
+                           (ten/tensor-rt-handle w1-src) w-bf-sr1 (ten/tensor-rt-handle a-bf-sr1)
+                           w-f16-sr1 (ten/tensor-rt-handle a-f16-sr1)))
                    (print (cat "  [OK] 50-step max drift vs f32: bf16-RNE=" (str drift-bf-rne)
                                ", bf16-SR=" (str drift-bf-sr) ", f16-SR=" (str drift-f16-sr)
                                " (1T==4T bit-identical, plan SR step advances)")))
-                 t))))
+                 (assert-no-handles! s1 "Gate 3, 1T")
+                 (assert-no-handles! s4 "Gate 3, 4T")))))
     (rt/rt-stop s1)
     (rt/rt-stop s4)
     (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
@@ -780,6 +833,8 @@
   (check-interact-shape! sess 4 5 17)
   (check-interact-shape! sess 2 17 31)
   (check-interact-shape! sess 4 70 70)
+  ;; An odd K tail beyond the 128-wide tile forces reload of partial dots.
+  (check-interact-shape! sess 3 19 129)
 
   ;; F1 regression: fresh ALIEN_ML_THREADS=4 daemons initialize pool_threads from 0 to 4 on first INTERACT_DOT_FWD and INTERACT_DOT_BWD.
   (let* ((s-ifwd (start-daemon-with-env! rt-bin tmpdir "ifwd4" "ALIEN_ML_THREADS=4"))
@@ -802,7 +857,8 @@
                      (assert-eq "ibwd4 pool_threads=4 after INTERACT_DOT_BWD" "4" (info-field! s-ibwd "pool_threads"))
                      (rt/rt-free s-ifwd hf) (rt/rt-free s-ifwd (ten/tensor-rt-handle dn-f)) (rt/rt-free s-ifwd (ten/tensor-rt-handle sp-f))
                      (rt/rt-free s-ibwd hb) (rt/rt-free s-ibwd (ten/tensor-rt-handle dn-b)) (rt/rt-free s-ibwd (ten/tensor-rt-handle sp-b)) (rt/rt-free s-ibwd (ten/tensor-rt-handle go-b)))
-                   t))))
+                   (assert-no-handles! s-ifwd "Gate 4, forward")
+                   (assert-no-handles! s-ibwd "Gate 4, backward")))))
     (rt/rt-stop s-ifwd)
     (rt/rt-stop s-ibwd)
     (if (eq (at tr-i 0) 'ok) t (error (str (at tr-i 1)))))
@@ -1100,7 +1156,7 @@
                                  (lambda ()
                                    (test-gate4-interact-dot! sess rt-bin tmpdir)
                                    (test-gate5-dlrm-tbe! sess)
-                                   t)))
+                                   (assert-no-handles! sess "Gates 4 and 5"))))
                         (_st (rt/rt-stop sess)))
                    (if (eq (at inner 0) 'ok)
                      t
