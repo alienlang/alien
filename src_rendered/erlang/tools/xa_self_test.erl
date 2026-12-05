@@ -856,7 +856,7 @@ xat_first_err(Errs) ->
         end
     end.
 
-%% Return the canonical 33-module concatenation order for assembling `src/xa_compiler_all.aln`.
+%% Return the canonical 40-module concatenation order for assembling `src/xa_compiler_all.aln`.
 xat_compiler_modules() ->
     [
         "xa_ir_asm",
@@ -875,6 +875,13 @@ xat_compiler_modules() ->
         "xa_air_rt_w2_sb",
         "xa_air_rt_w2_par",
         "xa_air_rt_x64_tmpl",
+        "xa_air_rt_x64_tmpl_core",
+        "xa_air_rt_x64_tmpl_num",
+        "xa_air_rt_x64_tmpl_data",
+        "xa_air_rt_x64_tmpl_sys",
+        "xa_air_rt_x64_tmpl_sb",
+        "xa_air_rt_x64_tmpl_par",
+        "xa_air_rt_x64_tmpl_pal",
         "xa_air_opt",
         "xa_air_ra",
         "xa_be_x64",
@@ -2964,7 +2971,7 @@ xat_run_phase0(Cfg) ->
                                                                         true -> EmbedErr;
                                                                         false -> case (Fcnt < 8) of
                                                                             true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                            false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "29-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
+                                                                            false -> print(("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ "40-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln files)")),
                                                                             nil
                                                                         end
                                                                     end

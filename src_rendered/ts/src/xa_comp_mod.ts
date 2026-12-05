@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 873 fns, 0 structs | 107 effectful]
+// [Alien pure view (ts) | 875 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -12902,12 +12902,11 @@ export function xaCompTmplPieces(lut: unknown, s: unknown, i: unknown, end: unkn
   }
 }
 
-/** Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector. */
-export function xaCompTmplIndex(text: unknown): unknown {
+/** Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index. */
+export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown): unknown {
   const n = al_len(text);
-  const lut = xaAirM4bTmplLut(255n, null);
   if ((n === 0n)) {
-    return [text, [], [], new Map(), lut, new Map()];
+    return [[text, [], []], o1, o2];
   } else {
     const e1 = stringFind(text, "\n", 0n);
     const e2 = ((e1 < 0n) ? -1n : stringFind(text, "\n", al_wrap((e1 + 1n))));
@@ -12915,11 +12914,27 @@ export function xaCompTmplIndex(text: unknown): unknown {
       return xaAirM4bTmplCorrupt();
     } else {
       const dict_2 = xaCompTmplWords(text, 0n, e1, null);
-      const pieces = xaCompTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null);
-      const recs = xaAirM4bTmplRecords(lut, text, al_wrap((e2 + 1n)), n, dict_2, new Map(), new Map());
-      return [text, dict_2, pieces, head(recs), lut, tail(recs)];
+      const recs = xaAirM4bTmplRecords(lut, text, al_wrap((e2 + 1n)), n, dict_2, shard, o1, o2);
+      return [[text, dict_2, xaCompTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null)], head(recs), tail(recs)];
     }
   }
+}
+
+/** Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them. */
+export function xaCompTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown): unknown {
+  if ((texts === null)) {
+    return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2];
+  } else if ((shard >= xaAirM4bTmplMaxShards())) {
+    return xaAirM4bTmplCorrupt();
+  } else {
+    const r = xaCompTmplShard(lut, head(texts), shard, o1, o2);
+    return xaCompTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r));
+  }
+}
+
+/** Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector. */
+export function xaCompTmplIndex(texts: unknown): unknown {
+  return xaCompTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map());
 }
 
 /** Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`). */
@@ -12992,12 +13007,14 @@ export function xaCompTmplCode(lut: unknown, s: unknown, i: unknown, end: unknow
 
 /** Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates. */
 export function xaCompTmplLinkFast(index: unknown, start: unknown, curId: unknown, mod: unknown, pos: unknown, acc: unknown, sdefs: unknown): unknown {
-  const s = al_at(index, 0n);
-  const dict_2 = al_at(index, 1n);
-  const pieces = al_at(index, 2n);
+  const sub = al_at(al_at(index, 0n), (start & 15n));
+  const s = al_at(sub, 0n);
+  const dict_2 = al_at(sub, 1n);
+  const pieces = al_at(sub, 2n);
   const lut = al_at(index, 4n);
-  const end = stringFind(s, "\n", start);
-  const h = al_wrap((start + 3n));
+  const off = (start >> 4n);
+  const end = stringFind(s, "\n", off);
+  const h = al_wrap((off + 3n));
   const hend = xaCompTmplSkipToSp(s, h, end);
   const kind = al_at(s, h);
   const i0 = al_wrap((hend + 1n));
@@ -13191,7 +13208,7 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
     const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
     const nworkers = 8n;
     const id0 = xaCmodXcmid(cmodp);
-    const tmpl = xaCompTmplIndex(xaAirM4bTmplText());
+    const tmpl = xaCompTmplIndex(xaAirM4bTmplTexts());
     const starts = xaCompRtTmplStarts(rforms, tmpl, cmodp, null);
     const resVec = (
       (!(starts === null))
@@ -16772,7 +16789,7 @@ export function xaAirM4bUnpackFusedLoop(rawVec: unknown, idx: unknown, n: unknow
  */
 export function xaAirM4bSelectRtRaw(uRefs: unknown, cmod0b: unknown, usesJitP: unknown, bcloRefs0: unknown, hasQuosP: unknown, bcloTbl: unknown): unknown {
   if (al_truthy(usesJitP)) {
-    if ((al_len(xaAirM4bTmplText()) > 0n)) {
+    if (al_truthy(xaAirM4bTmplHaveP())) {
       return xaCompRtFullFast();
     } else {
       return xaAirRtFullRawAndLblMap();
@@ -17360,7 +17377,7 @@ export function xaCompRtParFullWorker(task: unknown): unknown {
     null
   );
   const m0 = xaAirPreinternDataLoop(rtData, m0a);
-  const tmpl = xaCompTmplIndex(xaAirM4bTmplText());
+  const tmpl = xaCompTmplIndex(xaAirM4bTmplTexts());
   const starts = xaCompRtTmplStarts(rtRforms, tmpl, m0, null);
   const res = (
     (!(starts === null))

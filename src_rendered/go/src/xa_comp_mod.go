@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 873 fns, 0 structs | 107 effectful]
+// [Alien pure view (go) | 875 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 package alien
 
@@ -13390,12 +13390,11 @@ func xaCompTmplPieces(lut any, s any, i any, end any, acc any) any {
 	}
 }
 
-// Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
-func xaCompTmplIndex(text any) any {
+// Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+func xaCompTmplShard(lut any, text any, shard any, o1 any, o2 any) any {
 	n := alLen(text)
-	lut := xaAirM4bTmplLut(255, nil)
 	if (n == 0) {
-		return []any{text, []any{}, []any{}, map[any]any{}, lut, map[any]any{}}
+		return []any{[]any{text, []any{}, []any{}}, o1, o2}
 	} else {
 		e1 := stringFind(text, "\n", 0)
 		e2 := func() any { if (e1 < 0) { return -1 }; return stringFind(text, "\n", alWrap((e1 + 1))) }()
@@ -13403,11 +13402,38 @@ func xaCompTmplIndex(text any) any {
 			return xaAirM4bTmplCorrupt()
 		} else {
 			dict := xaCompTmplWords(text, 0, e1, nil)
-			pieces := xaCompTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil)
-			recs := xaAirM4bTmplRecords(lut, text, alWrap((e2 + 1)), n, dict, map[any]any{}, map[any]any{})
-			return []any{text, dict, pieces, alHead(recs), lut, alTail(recs)}
+			recs := xaAirM4bTmplRecords(lut, text, alWrap((e2 + 1)), n, dict, shard, o1, o2)
+			return []any{
+				[]any{text, dict, xaCompTmplPieces(lut, text, alWrap((e1 + 1)), e2, nil)},
+				alHead(recs),
+				alTail(recs),
+			}
 		}
 	}
+}
+
+// Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+func xaCompTmplIndexLoop(lut any, texts any, shard any, subs any, o1 any, o2 any) any {
+	if (texts == nil) {
+		return []any{xaAirListToVec(reverse(subs)), nil, nil, o1, lut, o2}
+	} else if (shard >= xaAirM4bTmplMaxShards()) {
+		return xaAirM4bTmplCorrupt()
+	} else {
+		r := xaCompTmplShard(lut, alHead(texts), shard, o1, o2)
+		return xaCompTmplIndexLoop(
+			lut,
+			alTail(texts),
+			alWrap((shard + 1)),
+			alCons(alHead(r), subs),
+			nth(1, r),
+			nth(2, r),
+		)
+	}
+}
+
+// Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
+func xaCompTmplIndex(texts any) any {
+	return xaCompTmplIndexLoop(xaAirM4bTmplLut(255, nil), texts, 0, nil, map[any]any{}, map[any]any{})
 }
 
 // Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
@@ -13509,12 +13535,14 @@ func xaCompTmplCode(lut any, s any, i any, end any, sdict any, pieces any, pos a
 
 // Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates.
 func xaCompTmplLinkFast(index any, start any, curId any, mod any, pos any, acc any, sdefs any) any {
-	s := alAt(index, 0)
-	dict := alAt(index, 1)
-	pieces := alAt(index, 2)
+	sub := alAt(alAt(index, 0), (start & 15))
+	s := alAt(sub, 0)
+	dict := alAt(sub, 1)
+	pieces := alAt(sub, 2)
 	lut := alAt(index, 4)
-	end := stringFind(s, "\n", start)
-	h := alWrap((start + 3))
+	off := alShr(start, 4)
+	end := stringFind(s, "\n", off)
+	h := alWrap((off + 3))
 	hend := xaCompTmplSkipToSp(s, h, end)
 	kind := alAt(s, h)
 	i0 := alWrap((hend + 1))
@@ -13730,7 +13758,7 @@ func xaAirParLowerCompileRt(rforms any, targetS any, sigs any, bcloTbl any, modD
 		cmodw := xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp))
 		nworkers := 8
 		id0 := xaCmodXcmid(cmodp)
-		tmpl := xaCompTmplIndex(xaAirM4bTmplText())
+		tmpl := xaCompTmplIndex(xaAirM4bTmplTexts())
 		starts := xaCompRtTmplStarts(rforms, tmpl, cmodp, nil)
 		resVec := func() any {
 			if (!(starts == nil)) {
@@ -17522,7 +17550,7 @@ func xaAirM4bUnpackFusedLoop(rawVec any, idx any, n any, chunksRev any, jitP any
 // runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 func xaAirM4bSelectRtRaw(uRefs any, cmod0b any, usesJitP any, bcloRefs0 any, hasQuosP any, bcloTbl any) any {
 	if alTruthy(usesJitP) {
-		if (alLen(xaAirM4bTmplText()) > 0) {
+		if alTruthy(xaAirM4bTmplHaveP()) {
 			return xaCompRtFullFast()
 		} else {
 			return xaAirRtFullRawAndLblMap()
@@ -18131,7 +18159,7 @@ func xaCompRtParFullWorker(task any) any {
 		nil,
 	)
 	m0 := xaAirPreinternDataLoop(rtData, m0a)
-	tmpl := xaCompTmplIndex(xaAirM4bTmplText())
+	tmpl := xaCompTmplIndex(xaAirM4bTmplTexts())
 	starts := xaCompRtTmplStarts(rtRforms, tmpl, m0, nil)
 	res := func() any {
 		if (!(starts == nil)) {

@@ -8726,20 +8726,31 @@
     (let ((r (xa-comp-tmpl-run-direct lut s i end 0 nil)))
       (xa-comp-tmpl-pieces lut s (nth 0 r) end (cons (cons (nth 1 r) (reverse (nth 2 r))) acc)))))
 
-;; Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
-(def xa-comp-tmpl-index (text)
-  (let ((n (len text))
-        (lut (xa-air-m4b-tmpl-lut 255 nil)))
+;; Fast drop-in replacement for `xa-air-m4b-tmpl-shard` returning the identical 3-element shard sub-index.
+(def xa-comp-tmpl-shard (lut text shard o1 o2)
+  (let ((n (len text)))
     (if (fx= n 0)
-      (vec text (vec) (vec) (map) lut (map))
+      (list (vec text (vec) (vec)) o1 o2)
       (let* ((e1 (string-find text "\n" 0))
              (e2 (if (fx< e1 0) -1 (string-find text "\n" (fx+ e1 1)))))
         (if (or (fx< e2 0) (not (fx= (char-code-at text (fx- n 1)) 10)))
           (xa-air-m4b-tmpl-corrupt)
           (let* ((dict (xa-comp-tmpl-words text 0 e1 nil))
-                 (pieces (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil))
-                 (recs (xa-air-m4b-tmpl-records lut text (fx+ e2 1) n dict (map) (map))))
-            (vec text dict pieces (car recs) lut (cdr recs))))))))
+                 (recs (xa-air-m4b-tmpl-records lut text (fx+ e2 1) n dict shard o1 o2)))
+            (list (vec text dict (xa-comp-tmpl-pieces lut text (fx+ e1 1) e2 nil)) (car recs) (cdr recs))))))))
+
+;; Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them.
+(def xa-comp-tmpl-index-loop (lut texts shard subs o1 o2)
+  (cond
+    ((null texts) (vec (xa-air-list-to-vec (reverse subs)) nil nil o1 lut o2))
+    ((fx>= shard (xa-air-m4b-tmpl-max-shards)) (xa-air-m4b-tmpl-corrupt))
+    (t
+     (let ((r (xa-comp-tmpl-shard lut (car texts) shard o1 o2)))
+       (xa-comp-tmpl-index-loop lut (cdr texts) (fx+ shard 1) (cons (car r) subs) (nth 1 r) (nth 2 r))))))
+
+;; Fast drop-in replacement for `xa-air-m4b-tmpl-index` returning the identical 6-element template index vector.
+(def xa-comp-tmpl-index (texts)
+  (xa-comp-tmpl-index-loop (xa-air-m4b-tmpl-lut 255 nil) texts 0 nil (map) (map)))
 
 ;; Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`).
 (def xa-comp-tmpl-defs (lut s i end dict labels pos sdefs)
@@ -8780,12 +8791,14 @@
 
 ;; Fast bit-identical template linker for RT chunks, threading `cur-id`, `pos`, and `acc` directly without dead `gtbl` updates.
 (def xa-comp-tmpl-link-fast (index start cur-id mod pos acc sdefs)
-  (let* ((s (at index 0))
-         (dict (at index 1))
-         (pieces (at index 2))
+  (let* ((sub (at (at index 0) (fxand start 15)))
+         (s (at sub 0))
+         (dict (at sub 1))
+         (pieces (at sub 2))
          (lut (at index 4))
-         (end (string-find s "\n" start))
-         (h (fx+ start 3))
+         (off (fxshr start 4))
+         (end (string-find s "\n" off))
+         (h (fx+ off 3))
          (hend (xa-comp-tmpl-skip-to-sp s h end))
          (kind (char-code-at s h))
          (i0 (fx+ hend 1))
@@ -8922,7 +8935,7 @@
              (cmodw (xa-air-strip-cmod-worker cmodp (xa-cmod-xcmprof cmodp)))
              (nworkers 8)
              (id0 (xa-cmod-xcmid cmodp))
-             (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-text)))
+             (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
              (starts (xa-comp-rt-tmpl-starts rforms tmpl cmodp nil))
              (res-vec
                (if (not (null starts))
@@ -12043,7 +12056,7 @@
 ;; runtime when the program can JIT (using single-pass fast loading when templates exist), else shaken routines plus kept-name set.
 (def xa-air-m4b-select-rt-raw (u-refs cmod0b uses-jit-p bclo-refs0 has-quos-p bclo-tbl)
   (if uses-jit-p
-    (if (fx> (len (xa-air-m4b-tmpl-text)) 0)
+    (if (xa-air-m4b-tmpl-have-p)
       (xa-comp-rt-full-fast)
       (xa-air-rt-full-raw-and-lbl-map))
     (let* ((er0 (xa-air-m4b-extra-roots-opts cmod0b bclo-refs0 bclo-tbl nil))
@@ -12433,7 +12446,7 @@
          (m0a (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                 :symord nil :strord nil :bigord nil :quos nil :data nil))
          (m0 (xa-air-preintern-data-loop rt-data m0a))
-         (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-text)))
+         (tmpl (xa-comp-tmpl-index (xa-air-m4b-tmpl-texts)))
          (starts (xa-comp-rt-tmpl-starts rt-rforms tmpl m0 nil))
          (res (if (not (null starts))
                 (xa-comp-rt-tmpl-chunk-loop starts (xa-cmod-xcmid m0) m0 0 nil nil nil nil tmpl)

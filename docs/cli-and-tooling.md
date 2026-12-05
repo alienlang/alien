@@ -66,7 +66,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make bootstrap` | **One-time cold Stage-0 bootstrap** on a fresh Linux x86-64 host with no prebuilt `build/alien-compiler`. Uses `$(CC)` (C11) + `libm` once to compile [`bootstrap/stage0_vm.c`](../bootstrap/stage0_vm.c), bootstraps Stage-1 -> Stage-2 == Stage-3, then builds `tools`. |
 | `make setup-deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) to install optional dev/test/verify/bench host dependencies (supports rootless `~/.local`). |
 | `make check-deps` / `make deps` | Runs [`./scripts/setup-deps.sh`](../scripts/setup-deps.sh) `--check` or `build/alien-runner deps` dependency preflight. |
-| `make templates` / `make templates-check` | Regenerate (or check the freshness of) the generated x86-64 runtime template table in [`src/xa_air_rt_x64_tmpl.aln`](../src/xa_air_rt_x64_tmpl.aln) from the live backend; `make templates` then runs `make assemble`. Run after changing the runtime, the AIR pipeline, or the x86-64 backend kit. |
+| `make templates` / `make templates-check` | Regenerate (or check the freshness of) the generated x86-64 runtime template shards `src/xa_air_rt_x64_tmpl_*.aln` from the live backend, rewriting only the shards whose bytes changed; `make templates` then runs `make assemble`. Run after changing the runtime, the AIR pipeline, or the x86-64 backend kit. |
 | `make clean` / `make clean-cache` | Removes `build` and `.xao_cache`; `clean-cache` removes `BUILD_CACHE_DIR` and `XAO_CACHE_DIR` only if they carry `.alien-cache-marker`. |
 
 ```bash
@@ -187,7 +187,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 |---|---|
 | `--file <path>` | Input `.aln` source file to compile, execute, verify, render, format, or extract. |
 | `--aln-manifest <path>` | Manifest file listing `.aln` sources to compile, instead of `--file`. |
-| `--assemble [dir]` | Writes all 29 compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. |
+| `--assemble [dir]` | Writes all 40 compiler modules to `<dir>/xa_compiler_all.aln` (`dir` defaults to `.`), in the same order and byte format as `make assemble`. Run `build/alien --assemble src` from the repository root. |
 | `--jit-aln <path>` | Run in-process W^X JIT directly via the native compiler (no temp ELF). Cannot be combined with `--file` or `--aln-manifest`. The compiler binary must carry the JIT capability ELF `PT_NOTE`; with `--target aarch64-linux`, pass an AArch64 compiler binary (`--compiler`), run natively or via `qemu-aarch64` (`--safe-jit` on AArch64 requires a native AArch64 host). |
 | `--sandbox` | Run `--jit-aln` in the Tier 1 hardened in-process sandbox. |
 | `--safe-jit` | Run `--jit-aln` in the Tier 2 OS-isolated `seccomp-bpf` sandbox (`--caps none`). |
@@ -382,7 +382,7 @@ Across all CLI modes, `--json` emits a single-line JSON object containing:
 
 ## 4. Runtime Flags & Telemetry of Compiled Binaries
 
-Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9245)) accept the following runtime flags directly:
+Standalone ELF64 executables produced by Alien (for programs that do not define their own [`xa_cli_main`](../src/xa_comp_mod.aln#L9258)) accept the following runtime flags directly:
 
 | Runtime Flag | Value / Range | Description |
 |---|---|---|
