@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1204 fns, 0 structs | 148 effectful]
+# [Alien pure view (python) | 1213 fns, 0 structs | 148 effectful]
 # effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -526,6 +526,16 @@ def xae_lenv_find[K, V](sym_2: K, lenv: list[tuple[K, V]]) -> Any:
 # Private missing-binding marker keeps bound nil distinct from an absent global.
 def xae_unbound_sentinel():
     return None
+
+# Rejects a trait method named outside call-head position. Wave-T9C resolves every trait call statically to its
+# impl helper, so the compiler has no dispatcher object to pass around and rejects the bare name; the evaluator's
+# internal dispatcher binding must not make a first-class trait method work here but not when compiled.
+# local
+def xae_chk_not_trait_value(sym_2: str, v):
+    if al_eq(al_at(v(), 0), sym("xae-trait-disp")):
+        return xae_raise(("Unbound variable: " + str(sym_2)))
+    else:
+        return v
 
 # Resolves lexical and global bindings before falling back to the unbound t/nil constants and to the
 # `<fn>__xat_<type>` specialization names the monomorphizer's naming contract publishes.
@@ -2184,7 +2194,8 @@ def xae_eval_nt_raw(expr, lenv, genv):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_nt_d(expr, lenv, genv, d: int):
     if symbolp(expr):
-        return (xae_env_lookup(expr, lenv, genv), genv)
+        v = xae_env_lookup(expr, lenv, genv)
+        return ((xae_chk_not_trait_value(expr, v) if al_truthy(functionp(v)) else v), genv)
     elif pairp(expr):
         if al_truthy(xae_depth_limit_p(d, genv)):
             return xae_raise("Maximum recursion depth exceeded")
@@ -2843,13 +2854,13 @@ def xae_apply_desc_d(desc, arg_vals, genv, d: int):
         ar = al_at(desc, 4)
         n = xae_proper_list_len_loop(arg_vals, 0)
         if (not al_num_eq(n, ar)):
-            return xae_raise_arity(m, ar, n)
+            return xae_raise(("Type error: trait method " + m + " expects " + str(ar) + " arguments"))
         else:
             smap = xae_genv_structs(genv)
             ty = xae_trait_val_tyname(nth(self, arg_vals), smap)
             impl = xae_lookup_impl(tr, ty, smap)
             if (impl is None):
-                return xae_raise(("Type error: no impl of trait " + tr + " for type " + ty + " (calling trait method " + m + ")"))
+                return xae_raise(("Type error: type " + ty + " does not implement trait " + tr + " (calling trait method " + m + ")"))
             else:
                 fn = (
                     None
@@ -2859,6 +2870,7 @@ def xae_apply_desc_d(desc, arg_vals, genv, d: int):
                 if (not al_truthy(functionp(fn))):
                     return xae_raise(("Type error: impl of trait " + tr + " for type " + ty + " defines no method " + m))
                 else:
+                    _at = xae_trait_chk_arg_tys(tr, m, ty, arg_vals, smap)
                     return xae_apply_tail_d(fn, arg_vals, genv, d)
     else:
         return xae_raise("Not callable")
@@ -6742,6 +6754,51 @@ def xae_trait_val_tyname(v, smap) -> str:
     else:
         return xae_type_name(v)
 
+# Concrete type one trait method parameter demands at a dispatched call, or "" when the evaluator cannot compare
+# it against a runtime value: the trait's own type parameter resolves to the impl target, a bare primitive or
+# declared struct/data name stands for itself, and anything else (container, fn type, alias) is left to the
+# ordinary parameter guard.
+def xae_trait_param_want(pty, tp: str, ty: str, smap) -> str:
+    if ((not symbolp(pty)) or (pty is None)):
+        return ""
+    else:
+        nm = string_downcase(str(pty))
+        if al_equal(nm, tp):
+            return ty
+        elif (not (xae_lookup_alias(nm, smap) is None)):
+            return ""
+        elif al_truthy(xae_impl_target_ok_p(nm, smap)):
+            return nm
+        else:
+            return ""
+
+# Rejects an argument whose runtime type differs from the one the trait signature demands at a dispatched call:
+# one argument picks the impl, and every comparable parameter must then agree with the instantiated signature.
+def xae_trait_chk_arg_loop(ps, args, tp: str, ty: str, m: str, i: int, smap) -> bool:
+    if ((not pairp(ps)) or (not pairp(args))):
+        return True
+    else:
+        p = head(ps)
+        want = (xae_trait_param_want(head(tail(p)), tp, ty, smap) if (pairp(p) and pairp(tail(p))) else "")
+        got = ("" if al_equal(want, "") else xae_trait_val_tyname(head(args), smap))
+        if ((not al_equal(want, "")) and (not al_equal(want, got))):
+            return xae_raise(("Type error: argument " + str(i) + " of trait method " + m + " expects " + want + " but got " + got))
+        else:
+            return xae_trait_chk_arg_loop(tail(ps), tail(args), tp, ty, m, al_wrap((i + 1)), smap)
+
+# Gives a dispatched trait-method call the typechecker's argument-type diagnostic instead of the generic
+# parameter guard, so `alien-eval` rejects a mixed-type call with the same message the compiler emits.
+def xae_trait_chk_arg_tys(tr: str, m: str, ty: str, arg_vals, smap) -> bool:
+    trec = xae_lookup_trait(tr, smap)
+    if (trec is None):
+        return True
+    else:
+        rec = xae_trait_method_rec(al_at(trec, 2), m)
+        if (rec is None):
+            return True
+        else:
+            return xae_trait_chk_arg_loop(al_at(rec, 1), arg_vals, al_at(trec, 1), ty, m, 1, smap)
+
 # Wraps a trait method in a dispatcher descriptor closure so an ordinary call resolves the impl at run time while
 # still honouring lexical shadowing (a let/param binding of the name is found before this global).
 def xae_make_trait_disp(tr: str, m: str, self: int, ar: int) -> XaeCallable:
@@ -6751,22 +6808,28 @@ def xae_make_trait_disp(tr: str, m: str, self: int, ar: int) -> XaeCallable:
 # Validates the `(Name a)` header of a trait declaration, returning (values lowercase-name tparam).
 def xae_parse_trait_hdr(hdr, smap):
     if ((not pairp(hdr)) or
-        (not al_num_eq(xae_proper_list_len_loop(hdr, 0), 2)) or
+        (not al_truthy(xae_proper_list_p(hdr))) or
         (not symbolp(head(hdr))) or
-        (head(hdr) is None) or
-        (not symbolp(head(tail(hdr)))) or
-        (head(tail(hdr)) is None)):
+        (head(hdr) is None)):
         return xae_raise("Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)")
     else:
         raw = str(head(hdr))
         low = string_downcase(raw)
-        tplow = string_downcase(str(head(tail(hdr))))
-        if (al_truthy(xae_sym_bang_p(head(hdr))) or
+        one = (
+            al_bool(al_num_eq(xae_proper_list_len_loop(hdr, 0), 2)) and
+            (symbolp(head(tail(hdr))) and al_bool((not (head(tail(hdr)) is None))))
+        )
+        tplow = (string_downcase(str(head(tail(hdr)))) if al_truthy(one) else "")
+        if (not al_truthy(one)):
+            return xae_raise(("Trait error: trait " + low + " expects exactly 1 type parameter"))
+        elif al_truthy(xae_sym_bang_p(head(tail(hdr)))):
+            return xae_raise(("Trait error: effect parameters are not supported in the header of trait " + low))
+        elif al_truthy(xae_known_type_sym_p(head(tail(hdr)))):
+            return xae_raise(("Trait error: invalid type parameter " + tplow + " in trait " + low))
+        elif (al_truthy(xae_sym_bang_p(head(hdr))) or
             al_truthy(xae_known_type_sym_p(head(hdr))) or
             (string_find(raw, "/", 0) >= 0)):
             return xae_raise(("Trait error: invalid trait name " + low))
-        elif (al_truthy(xae_sym_bang_p(head(tail(hdr)))) or al_truthy(xae_known_type_sym_p(head(tail(hdr))))):
-            return xae_raise(("Trait error: invalid type parameter " + tplow + " in trait " + low))
         elif (not (xae_lookup_trait(low, smap) is None)):
             return xae_raise(("Trait error: duplicate trait " + low))
         elif ((not (smap.get(string_to_symbol(("__stype:" + low))) is None)) or
@@ -6801,7 +6864,7 @@ def xae_trait_chk_params(ps, mlow: str, tname: str, smap, tpset):
             (not al_num_eq(xae_proper_list_len_loop(p, 0), 2)) or
             (not symbolp(head(p))) or
             (head(p) is None)):
-            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " requires typed (name type) parameters"))
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " requires typed parameters ((x a) ...)"))
         else:
             xae_validate_and_expand_ret_type(head(tail(p)), smap, tpset, {})
             return xae_trait_chk_params(tail(ps), mlow, tname, smap, tpset)
@@ -6810,14 +6873,14 @@ def xae_trait_chk_params(ps, mlow: str, tname: str, smap, tpset):
 # rejecting duplicates, names another trait already owns, and signatures with no dispatchable parameter.
 def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
     n = xae_proper_list_len_loop(msig, 0)
-    if ((n < 4) or (n > 5) or (not pairp(msig)) or (not symbolp(head(msig))) or (head(msig) is None)):
+    if ((n > 5) or (not pairp(msig)) or (not symbolp(head(msig))) or (head(msig) is None)):
         return xae_raise(("Trait error: malformed method signature in trait " + tname))
     else:
         mraw = str(head(msig))
         mlow = string_downcase(mraw)
-        params = head(tail(msig))
-        arrow = nth(2, msig)
-        ret = nth(3, msig)
+        params = (head(tail(msig)) if (n >= 2) else None)
+        arrow = (nth(2, msig) if (n >= 3) else None)
+        ret = (nth(3, msig) if (n >= 4) else None)
         eff = (nth(4, msig) if al_num_eq(n, 5) else None)
         tpset = xae_tparam_set([tp], {})
         owner = xae_trait_of_method(mlow, smap)
@@ -6828,9 +6891,9 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
         elif (mlow in seen):
             return xae_raise(("Trait error: duplicate method " + mlow + " in trait " + tname))
         elif (not (owner is None)):
-            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " is already declared by trait " + owner))
-        elif ((not symbolp(arrow)) or (not al_equal(string_downcase(str(arrow)), "->"))):
-            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " requires a -> return type"))
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " collides with trait " + owner))
+        elif ((n < 4) or (not symbolp(arrow)) or (not al_equal(string_downcase(str(arrow)), "->"))):
+            return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " must declare a return type"))
         elif (xae_proper_list_len_loop(params, 0) < 1):
             return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " requires at least 1 parameter"))
         else:
@@ -6841,7 +6904,7 @@ def xae_parse_trait_method(msig, tname: str, tp: str, seen, smap):
             _rt = xae_validate_and_expand_ret_type(ret, smap, tpset, {})
             self = xae_trait_self_idx(params, tp, 0)
             if (self < 0):
-                return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " has no parameter of type " + tp))
+                return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " must take a parameter of type " + tp))
             else:
                 return [mlow, params, ret, eff, self, xae_proper_list_len_loop(params, 0)]
 
@@ -6979,16 +7042,17 @@ def xae_impl_chk_arity(params, rec, mlow: str, tname: str, ty: str):
     if al_num_eq(n, al_at(rec, 5)):
         return True
     else:
-        return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " takes " + str(n) + " parameters, trait declares " + str(al_at(rec, 5))))
+        return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " has the wrong parameter count (takes " + str(n) + ", trait declares " + str(al_at(rec, 5)) + ")"))
 
 # Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
-# to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree).
-def xae_impl_chk_type(actual, expected, what: str, tname: str, ty: str, tp: str, tysym, smap):
+# to the impl's concrete type (normalised comparison, so aliases and struct/data spellings agree). `pre` names
+# the offending position and `verb` carries the compiler's wording for it.
+def xae_impl_chk_type(actual, expected, pre: str, verb: str, tname: str, ty: str, tp: str, tysym, smap):
     want = xae_subst_tparam(expected, tp, tysym)
     if al_equal(xae_norm_type(want, {}, smap), xae_norm_type(actual, {}, smap)):
         return True
     else:
-        return xae_raise(("Impl error: " + what + " of trait " + tname + " for " + ty + " must be " + xae_format_sexp(want) + ", got " + xae_format_sexp(actual)))
+        return xae_raise(("Impl error: " + pre + " of trait " + tname + " for " + ty + " " + verb + " " + xae_format_sexp(want) + ", got " + xae_format_sexp(actual)))
 
 # Checks each parameter type of an impl method against the substituted trait signature in declaration order.
 def xae_impl_chk_param_types(ps, sigs, mlow: str, tname: str, ty: str, tp: str, tysym, smap):
@@ -6998,9 +7062,9 @@ def xae_impl_chk_param_types(ps, sigs, mlow: str, tname: str, ty: str, tp: str, 
         (not al_num_eq(xae_proper_list_len_loop(head(ps), 0), 2)) or
         (not symbolp(head(head(ps)))) or
         (head(head(ps)) is None)):
-        return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " requires typed (name type) parameters"))
+        return xae_raise(("Impl error: method " + mlow + " of trait " + tname + " for " + ty + " requires typed parameters"))
     else:
-        xae_impl_chk_type(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + string_downcase(str(head(head(ps)))) + " of method " + mlow), tname, ty, tp, tysym, smap)
+        xae_impl_chk_type(head(tail(head(ps))), head(tail(head(sigs))), ("parameter " + string_downcase(str(head(head(ps)))) + " of method " + mlow), "must have type", tname, ty, tp, tysym, smap)
         return xae_impl_chk_param_types(tail(ps), tail(sigs), mlow, tname, ty, tp, tysym, smap)
 
 # Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
@@ -7027,10 +7091,12 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
         else:
             smap = xae_genv_structs(genv)
             ret = head(tail(after))
-            body = xae_split_defun_cap(tail(tail(after)), {})
+            rem = xae_split_defun_cap(tail(tail(after)), {})
+            cinfo = xae_split_contracts_loop(rem, None, None, None)
+            body = al_at(cinfo, 3)
             _ar = xae_impl_chk_arity(params, rec, mlow, tname, ty)
             _pt = xae_impl_chk_param_types(params, al_at(rec, 1), mlow, tname, ty, tp, tysym, smap)
-            _rt = xae_impl_chk_type(ret, al_at(rec, 2), ("return type of method " + mlow), tname, ty, tp, tysym, smap)
+            _rt = xae_impl_chk_type(ret, al_at(rec, 2), ("method " + mlow), "must return", tname, ty, tp, tysym, smap)
             _ec = (
                 True
                 if al_truthy(xae_eff_same_p(xae_defun_cap_spec(tail(tail(after))), al_at(rec, 3)))
@@ -7042,8 +7108,14 @@ def xae_impl_build_method(dform, rec, tname: str, ty: str, tysym, tp: str, genv)
                 if (al_at(pinfo, 2) >= 0)
                 else True
             )
+            reqs = append(al_at(pinfo, 1), al_at(cinfo, 0))
+            ens = al_at(cinfo, 1)
+            decs = al_at(cinfo, 2)
             _bv = xae_validate_exprs_types(body, smap, {}, {})
-            return xae_make_clo_tr(al_at(pinfo, 0), body, None, genv, mlow, al_at(pinfo, 1), None, None, xae_opt_pts(xae_params_ptypes(params, {}, smap)), xae_ret_marker(ret, {}, smap), -1)
+            _qv = xae_validate_exprs_types(reqs, smap, {}, {})
+            _ev = xae_validate_exprs_types(ens, smap, {}, {})
+            _dv = xae_validate_exprs_types(decs, smap, {}, {})
+            return xae_make_clo_tr(al_at(pinfo, 0), body, None, genv, mlow, reqs, ens, decs, xae_opt_pts(xae_params_ptypes(params, {}, smap)), xae_ret_marker(ret, {}, smap), -1)
 
 # Builds the method-name set of an impl and defines each method closure in the global binding map, rejecting
 # unknown method names and duplicate definitions.
@@ -7066,7 +7138,7 @@ def xae_impl_methods_loop(dfs, trec, tname: str, ty: str, tysym, tp: str, genv, 
         if al_equal(mnm, ""):
             return xae_raise(("Impl error: malformed method clause in impl of trait " + tname + " for " + ty))
         elif (rec is None):
-            return xae_raise(("Impl error: " + mnm + " is not a method of trait " + tname))
+            return xae_raise(("Impl error: trait " + tname + " has no method " + mnm))
         elif (string_to_symbol(mnm) in acc):
             return xae_raise(("Impl error: duplicate method " + mnm + " in impl of trait " + tname + " for " + ty))
         else:
@@ -7090,20 +7162,21 @@ def xae_eval_impl(args, genv):
         (not pairp(head(args))) or
         (not al_num_eq(xae_proper_list_len_loop(head(args), 0), 2)) or
         (not symbolp(head(head(args)))) or
-        (head(head(args)) is None) or
-        (not symbolp(head(tail(head(args))))) or
-        (head(tail(head(args))) is None)):
+        (head(head(args)) is None)):
         return xae_raise("Impl error: expected (impl (Trait Type) (def method ((x Type) ...) -> R body ...) ...)")
     else:
         smap = xae_genv_structs(genv)
         tname = string_downcase(str(head(head(args))))
         tysym = head(tail(head(args)))
-        ty = string_downcase(str(tysym))
+        tyok = (symbolp(tysym) and al_bool((not (tysym is None))))
+        ty = (string_downcase(str(tysym)) if al_truthy(tyok) else "")
         trec = xae_lookup_trait(tname, smap)
         if (trec is None):
             return xae_raise(("Impl error: unknown trait " + tname))
+        elif (not al_truthy(tyok)):
+            return xae_raise(("Impl error: invalid target type " + xae_format_sexp(tysym) + " for trait " + tname))
         elif (not al_truthy(xae_impl_target_ok_p(ty, smap))):
-            return xae_raise(("Impl error: " + ty + " is not a primitive, struct, or data type"))
+            return xae_raise(("Impl error: invalid target type " + ty + " for trait " + tname))
         elif (not (xae_lookup_impl(tname, ty, smap) is None)):
             return xae_raise(("Impl error: duplicate impl of trait " + tname + " for " + ty))
         elif (not pairp(tail(args))):
@@ -7142,28 +7215,28 @@ def xae_tcon_spec(cs, params, acc):
         return xae_tcon_spec(tail(cs), params, (acc if (names is None) else cons([head(c), tail(c), names], acc)))
 
 # Rejects a constrained generic header naming a trait that is not declared.
-def xae_validate_constraint_traits(traits, tp: str, smap):
+def xae_validate_constraint_traits(traits, tp: str, fname: str, smap):
     if (not pairp(traits)):
         return True
     elif (xae_lookup_trait(head(traits), smap) is None):
-        return xae_raise(("Type error: unknown trait " + head(traits) + " constraining type parameter " + tp))
+        return xae_raise(("Type error: unknown trait " + head(traits) + " in constraint on type parameter " + tp + " of " + fname))
     else:
-        return xae_validate_constraint_traits(tail(traits), tp, smap)
+        return xae_validate_constraint_traits(tail(traits), tp, fname, smap)
 
 # Validates every trait constraint of a def/defun header against the declared traits.
-def xae_validate_constraints(cs, smap):
+def xae_validate_constraints(cs, fname: str, smap):
     if (not pairp(cs)):
         return True
     else:
-        xae_validate_constraint_traits(tail(head(cs)), head(head(cs)), smap)
-        return xae_validate_constraints(tail(cs), smap)
+        xae_validate_constraint_traits(tail(head(cs)), head(head(cs)), fname, smap)
+        return xae_validate_constraints(tail(cs), fname, smap)
 
 # Rejects a constrained generic call whose concrete type implements none of the required traits.
 def xae_tcon_chk_traits(traits, tp: str, ty: str, smap):
     if (not pairp(traits)):
         return True
     elif (xae_lookup_impl(head(traits), ty, smap) is None):
-        return xae_raise(("Type error: " + ty + " does not implement trait " + head(traits) + " required by type parameter " + tp))
+        return xae_raise(("Type error: type " + ty + " does not implement trait " + head(traits) + " (required by type parameter " + tp + ")"))
     else:
         return xae_tcon_chk_traits(tail(traits), tp, ty, smap)
 
@@ -7265,7 +7338,7 @@ def xae_tcall_chk_args(args, hn: str, tr: str, pmap):
         a = head(args)
         ent = (pmap.get(string_downcase(str(a))) if (symbolp(a) and (not (a is None))) else None)
         if ((not (ent is None)) and (xae_tcon_has_trait_p(tr, tail(ent)) is None)):
-            return xae_raise(("Type error: unconstrained trait call " + hn + ": type parameter " + head(ent) + " is not constrained by trait " + tr))
+            return xae_raise(("Type error: type parameter " + head(ent) + " lacks required trait constraint " + tr))
         else:
             return xae_tcall_chk_args(tail(args), hn, tr, pmap)
 
@@ -7476,43 +7549,121 @@ def xae_xat_chk_cons(cns, ps, args, hn: str, smap):
         else:
             return xae_raise(("Type error: cannot infer type argument " + tp + " of constrained generic " + hn))
 
-# Audits one call head: only a registered constrained generic constrains its arguments, and only a call written
-# with exactly its declared arity is a direct call site (a macro such as ->> supplies arguments later, and the
-# compiler audits the expansion, so a shorter or longer form is left to the ordinary arity check).
-def xae_xat_audit_call(hn: str, args, smap):
-    cns = smap.get(string_to_symbol(("__xat_gcons:" + hn)))
-    if (cns is None):
+# Adds the names a let/let*/par-let binding list introduces to the shadow set, so a lexical rebinding of a
+# constrained generic's name is never audited as a call to it.
+def xae_xat_shadow_let(bnds, sh):
+    if (not pairp(bnds)):
+        return sh
+    else:
+        b = head(bnds)
+        return xae_xat_shadow_let(tail(bnds), (sh if (not pairp(b)) else (map_put(sh, string_downcase(str(head(b))), True) if (symbolp(head(b)) and (not (head(b) is None))) else (map_put(sh, string_downcase(str(head(head(b)))), True) if (pairp(head(b)) and symbolp(head(head(b))) and (not (head(head(b)) is None))) else sh))))
+
+# Adds the names a lambda/bind/mv-let parameter list introduces to the shadow set, plain and typed alike.
+def xae_xat_shadow_params(ps, sh):
+    if (not pairp(ps)):
+        return sh
+    else:
+        p = head(ps)
+        return xae_xat_shadow_params(tail(ps), (map_put(sh, string_downcase(str(p)), True) if (symbolp(p) and (not (p is None))) else (map_put(sh, string_downcase(str(head(p))), True) if (pairp(p) and symbolp(head(p)) and (not (head(p) is None))) else sh)))
+
+# Audits one call head: only a registered, unshadowed constrained generic constrains its arguments. `adj` is the
+# count a surrounding `->>` supplies later, so a threaded step is measured against its remaining arity.
+def xae_xat_audit_call(hn: str, args, adj: int, sh, smap):
+    if (hn in sh):
         return True
     else:
-        ps = smap.get(string_to_symbol(("__xat_gparams:" + hn)))
-        if al_num_eq(xae_proper_list_len_loop(ps, 0), xae_proper_list_len_loop(args, 0)):
-            return xae_xat_chk_cons(cns, ps, args, hn, smap)
-        else:
+        cns = smap.get(string_to_symbol(("__xat_gcons:" + hn)))
+        if (cns is None):
             return True
+        else:
+            ps = smap.get(string_to_symbol(("__xat_gparams:" + hn)))
+            declared = xae_proper_list_len_loop(ps, 0)
+            got = xae_proper_list_len_loop(args, 0)
+            if (not al_num_eq(al_wrap((declared - adj)), got)):
+                return xae_raise(("Type error: constrained generic " + hn + " expects " + str(declared) + " arguments"))
+            elif al_num_eq(adj, 0):
+                return xae_xat_chk_cons(cns, ps, args, hn, smap)
+            else:
+                return True
 
-# Walks one body form for calls to constrained generics, leaving quoted data alone.
-def xae_xat_audit_form(f, smap):
+# Audits the steps of a `->>` pipeline, each of which receives the threaded value as one extra trailing argument.
+def xae_xat_audit_thread(steps, sh, smap):
+    if (not pairp(steps)):
+        return True
+    else:
+        s = head(steps)
+        if (pairp(s) and al_truthy(xae_proper_list_p(s)) and symbolp(head(s)) and (not (head(s) is None))):
+            hn = string_downcase(str(head(s)))
+            if (al_equal(hn, "quote") or al_equal(hn, "quasiquote")):
+                True
+            else:
+                xae_xat_audit_call(hn, tail(s), 1, sh, smap)
+                xae_xat_audit_l(tail(s), sh, smap)
+        else:
+            xae_xat_audit_form(s, sh, smap)
+        return xae_xat_audit_thread(tail(steps), sh, smap)
+
+# Audits the bodies of `case`/`match` style clauses while leaving each clause head (a datum list or a pattern)
+# alone, so literal data is never mistaken for a call.
+def xae_xat_audit_clauses(cls, sh, smap):
+    if (not pairp(cls)):
+        return True
+    else:
+        if pairp(head(cls)):
+            xae_xat_audit_l(tail(head(cls)), sh, smap)
+        else:
+            True
+        return xae_xat_audit_clauses(tail(cls), sh, smap)
+
+# Walks one body form for calls to constrained generics. Binder lists, clause heads and quoted data are not
+# expression positions, so they are skipped rather than audited as calls.
+def xae_xat_audit_form(f, sh, smap):
     if (not pairp(f)):
         return True
     elif (not al_truthy(xae_proper_list_p(f))):
         return True
     elif (not (symbolp(head(f)) and (not (head(f) is None)))):
-        return xae_xat_audit_l(f, smap)
+        return xae_xat_audit_l(f, sh, smap)
     else:
         hn = string_downcase(str(head(f)))
+        rest = tail(f)
         if (al_equal(hn, "quote") or al_equal(hn, "quasiquote")):
             return True
+        elif (al_equal(hn, "match") or al_equal(hn, "recv-match")):
+            if pairp(rest):
+                xae_xat_audit_form(head(rest), sh, smap)
+                return xae_xat_audit_clauses(tail(rest), sh, smap)
+            else:
+                return True
+        elif al_equal(hn, "case"):
+            if pairp(rest):
+                xae_xat_audit_form(head(rest), sh, smap)
+                return xae_xat_audit_clauses(tail(rest), sh, smap)
+            else:
+                return True
+        elif (al_equal(hn, "let") or al_equal(hn, "let*") or al_equal(hn, "par-let")):
+            sh2 = xae_xat_shadow_let((head(rest) if pairp(rest) else None), sh)
+            xae_xat_audit_clauses((head(rest) if pairp(rest) else None), sh2, smap)
+            return xae_xat_audit_l(tail(rest), sh2, smap)
+        elif (al_equal(hn, "lambda") or al_equal(hn, "bind") or al_equal(hn, "mv-let")):
+            return xae_xat_audit_l(tail(rest), xae_xat_shadow_params((head(rest) if pairp(rest) else None), sh), smap)
+        elif al_equal(hn, "->>"):
+            if pairp(rest):
+                xae_xat_audit_form(head(rest), sh, smap)
+                return xae_xat_audit_thread(tail(rest), sh, smap)
+            else:
+                return True
         else:
-            xae_xat_audit_call(hn, tail(f), smap)
-            return xae_xat_audit_l(tail(f), smap)
+            xae_xat_audit_call(hn, rest, 0, sh, smap)
+            return xae_xat_audit_l(rest, sh, smap)
 
-# Walks a list of forms for constrained generic calls.
-def xae_xat_audit_l(fs, smap):
+# Walks a list of expression forms for constrained generic calls.
+def xae_xat_audit_l(fs, sh, smap):
     if (not pairp(fs)):
         return True
     else:
-        xae_xat_audit_form(head(fs), smap)
-        return xae_xat_audit_l(tail(fs), smap)
+        xae_xat_audit_form(head(fs), sh, smap)
+        return xae_xat_audit_l(tail(fs), sh, smap)
 
 # The monomorphization chain cap, shared with xa-tr-depth-cap in src/xa_comp_analysis.aln.
 def xae_xat_depth_cap():
@@ -7572,7 +7723,11 @@ def xae_xat_register_def(fname: str, cns, params, has_ret: bool, body, genv):
     gen = al_bool((not (cns is None)))
     need = (gen if al_truthy(gen) else al_bool((not (smap.get(sym("__xat_any_gen")) is None))))
     heads = (xae_xat_heads_all(body) if al_truthy(need) else None)
-    _au = (True if (smap.get(sym("__xat_any_gen")) is None) else xae_xat_audit_l(body, smap))
+    _au = (
+        True
+        if (smap.get(sym("__xat_any_gen")) is None)
+        else xae_xat_audit_l(body, xae_xat_shadow_params(params, {}), smap)
+    )
     _dc = (xae_xat_roots(heads, {}, smap, None) if al_truthy(need) else True)
     s1 = (smap if al_truthy(has_ret) else xae_xat_put(smap, ("__xat_noret:" + low), True))
     s2 = (
@@ -8290,6 +8445,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             return (head(args), genv)
         else:
             return xae_raise("quote expects 1 arg")
+    elif al_equal(__xar_case_k, sym("ffi-callback")):
+        return xae_raise(("FFI error: cannot execute ffi-callback '" + (str(head(args)) if (pairp(args) and symbolp(head(args))) else "?") + "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)"))
     elif al_equal(__xar_case_k, sym("let")):
         if ((not pairp(args)) or (not pairp(tail(args)))):
             return xae_raise("Malformed let")
@@ -8464,7 +8621,7 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
             smap = xae_genv_structs(genv)
             _trm = xae_chk_not_trait_method(fname, smap)
             cns = al_at(hinfo, 5)
-            _cns = xae_validate_constraints(cns, smap)
+            _cns = xae_validate_constraints(cns, str(fname), smap)
             tpset = (al_at(hinfo, 2) if pairp(head(args)) else al_map_get_or(smap, sym("__all_tparams"), {}))
             effset = al_at(hinfo, 4)
             pinfo = xae_parse_params_with_reqs(head(tail(args)), "defun", smap, tpset, effset)
@@ -8944,7 +9101,8 @@ def xae_eval_thread_steps(steps, val, lenv, genv):
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_eval_raw_d(expr, lenv, genv, d: int):
     if symbolp(expr):
-        return (xae_env_lookup(expr, lenv, genv), genv)
+        v = xae_env_lookup(expr, lenv, genv)
+        return ((xae_chk_not_trait_value(expr, v) if al_truthy(functionp(v)) else v), genv)
     elif (not pairp(expr)):
         return (expr, genv)
     else:
@@ -10857,7 +11015,7 @@ def xae_mod_scan_body(field_types, mod_exptyps, body, mname, exps, defmap, typma
             elif al_equal(hn, "defvar"):
                 return xae_raise("Pure error: Alien is strictly pure; defvar is not supported")
             elif (al_equal(hn, "trait") or al_equal(hn, "impl")):
-                return xae_raise(("Module error: " + hn + " must be declared at top level, not inside module " + mname))
+                return xae_raise("Trait error: trait and impl declarations must appear outside (module ...)")
             elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
                 if (not pairp(tail(f))):
                     return xae_raise(("Module error: invalid struct in module " + mname))
@@ -14217,10 +14375,20 @@ def xae_pv_param_list_p(ps):
         else:
             return None
 
+# Fails closed when user source defines a name inside the `__xat_` namespace the trait lowering owns: such a
+# definition would silently take the place of a generated impl helper or specialization. Calls stay legal.
+def xae_pv_chk_xat_name(s: str) -> bool:
+    low = string_downcase(s)
+    if (string_find(low, "__xat_", 0) >= 0):
+        return xae_raise(("Trait error: forbidden internal compiler name " + low + ": the __xat_ prefix is reserved for trait lowering"))
+    else:
+        return True
+
 # Validates a top-level def/defun name (or generic header), parameter list, optional -> return type, and body expressions;
 # a dotted parameter entry such as `(x i64 . 3)` gets the compiler frontend scan's improper-list diagnostic.
 def xae_pv_def_form(args):
     fn = (xae_def_hdr_name(head(args)) if pairp(args) else None)
+    _x = (True if (fn is None) else xae_pv_chk_xat_name(str(fn)))
     if ((not (fn is None)) and pairp(tail(args)) and al_truthy(xae_pv_param_list_p(nth(1, args)))):
         _f = (xae_pv_forbid(str(fn)) if al_truthy(xae_pv_bad_bind_p(str(fn), None)) else True)
         _tp = (xae_pv_decl_list(tail(head(args))) if pairp(head(args)) else True)
@@ -21100,23 +21268,83 @@ def xae_test_t9c_xat():
                                                                 (
                                                                     (
                                                                         (
-                                                                            xae_assert_run("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5, xae_make_env())
-                                                                            if al_truthy(xae_assert_run("t9c-effect-polymorphic-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))", [9, 9], xae_make_env()))
+                                                                            (
+                                                                                (
+                                                                                    (
+                                                                                        (
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        (
+                                                                                                                            (
+                                                                                                                                (
+                                                                                                                                    (
+                                                                                                                                        xae_assert_run("t9c-adt-match-inside-a-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (data (BoxOf a) (BoxOf (v a)))\n       (def (unbox (a Ord)) ((b (BoxOf a)) (y a)) -> i64 (match b ((BoxOf v) (cmp v y))))\n       (unbox (BoxOf 7) 2)", 5, xae_make_env())
+                                                                                                                                        if al_truthy(xae_assert_run("t9c-effect-polymorphic-constrained-generic", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (mx (a Ord) !e) ((x a) (y a)) -> a !e (if (> (cmp x y) 0) x y))\n       (list (mx 3 9) (mx 9 3))", [9, 9], xae_make_env()))
+                                                                                                                                        else None
+                                                                                                                                    )
+                                                                                                                                    if al_truthy(xae_assert_err("t9c-specialization-name-without-an-impl-is-unbound", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (max-of__xat_f64 1.0 2.0)", xae_make_env()))
+                                                                                                                                    else None
+                                                                                                                                )
+                                                                                                                                if al_truthy(xae_assert_run("t9c-impl-helper-and-specialization-names", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (__xat_impl_ord_i64_cmp 7 2) (__xat_impl_ord_str_cmp \"abc\" \"d\")\n             (max-of__xat_i64 9 4) (len (max-of__xat_str \"ab\" \"cde\")))", [5, 2, 9, 3], xae_make_env()))
+                                                                                                                                else None
+                                                                                                                            )
+                                                                                                                            if al_truthy(xae_assert_err_msg("t9c-dispatch-concrete-arg-type-mismatch", "(trait (Mk a) (mk ((n i64) (x a)) -> i64))\n       (impl (Mk str) (def mk ((n i64) (x str)) -> i64 (+ n (len x))))\n       (mk \"oops\" \"s\")", "Type error: argument 1 of trait method mk expects i64 but got str", xae_make_env()))
+                                                                                                                            else None
+                                                                                                                        )
+                                                                                                                        if al_truthy(xae_assert_err_msg("t9c-generic-call-short-threaded-step", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (if nil (->> 7 (max-of)) 5))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(xae_assert_run("t9c-generic-call-threaded-arity", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (->> (max-of 1 9) (+ 1)))\n       (go)", 10, xae_make_env()))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xae_assert_run("t9c-generic-name-shadowed-by-let", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (let ((max-of 42)) max-of))\n       (go)", 42, xae_make_env()))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(xae_assert_err_msg("t9c-impl-method-requires-violation-caught", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (- x y)))\n       (cmp -5 2)", "Contract violation (requires) in cmp", xae_make_env_ct()))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_truthy(xae_assert_err_msg("t9c-impl-method-ensures-violation-caught", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 2 9)", "Contract violation (ensures) in cmp", xae_make_env_ct()))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(xae_assert_run("t9c-impl-method-contracts-checked", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 9 2)", 7, xae_make_env_ct()))
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(xae_assert_run("t9c-impl-method-accepts-contracts", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64)\n         (def cmp ((x i64) (y i64)) -> i64\n           (requires (>= x 0))\n           (ensures (>= result 0))\n           (- x y)))\n       (cmp 9 2)", 7, xae_make_env()))
+                                                                                                else None
+                                                                                            )
+                                                                                            if al_truthy(xae_assert_run("t9c-trait-method-name-stays-shadowable", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (let ((cmp (lambda (a b) 42))) (funcall cmp 1 2))", 42, xae_make_env()))
+                                                                                            else None
+                                                                                        )
+                                                                                        if al_truthy(xae_assert_err_msg("t9c-trait-method-not-first-class", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (funcall cmp 9 2)", "Unbound variable: cmp", xae_make_env()))
+                                                                                        else None
+                                                                                    )
+                                                                                    if al_truthy(xae_assert_err_msg("t9c-container-impl-target-rejected", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord (list i64)) (def cmp ((x (list i64)) (y (list i64))) -> i64 0))", "Impl error: invalid target type", xae_make_env()))
+                                                                                    else None
+                                                                                )
+                                                                                if al_truthy(xae_assert_err_msg("t9c-generic-call-arity-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (def go () -> i64 (max-of 1))\n       (go)", "Type error: constrained generic max-of expects 2 arguments", xae_make_env()))
+                                                                                else None
+                                                                            )
+                                                                            if al_truthy(xae_assert_err_msg("t9c-dispatch-arity-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (cmp 1)", "Type error: trait method cmp expects 2 arguments", xae_make_env()))
                                                                             else None
                                                                         )
-                                                                        if al_truthy(xae_assert_err("t9c-specialization-name-without-an-impl-is-unbound", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (max-of__xat_f64 1.0 2.0)", xae_make_env()))
+                                                                        if al_truthy(xae_assert_err_msg("t9c-dispatch-arg-type-mismatch", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 0))\n       (cmp 1 \"a\")", "Type error: argument 2 of trait method cmp expects i64 but got str", xae_make_env()))
                                                                         else None
                                                                     )
-                                                                    if al_truthy(xae_assert_run("t9c-impl-helper-and-specialization-names", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (impl (Ord str) (def cmp ((x str) (y str)) -> i64 (- (len x) (len y))))\n       (def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))\n       (list (__xat_impl_ord_i64_cmp 7 2) (__xat_impl_ord_str_cmp \"abc\" \"d\")\n             (max-of__xat_i64 9 4) (len (max-of__xat_str \"ab\" \"cde\")))", [5, 2, 9, 3], xae_make_env()))
+                                                                    if al_truthy(xae_assert_err_msg("t9c-xat-infix-spec-name-def-rejected", "(def max-of__xat_i64 ((x i64) (y i64)) -> i64 777)", "forbidden internal compiler name max-of__xat_i64", xae_make_env()))
                                                                     else None
                                                                 )
-                                                                if al_truthy(xae_assert_err_msg("t9c-xat-prefix-private-def-rejected", "(def- __xat_max_of__xat_i64 (x) x)", "Reserved internal name", xae_make_env()))
+                                                                if al_truthy(xae_assert_err_msg("t9c-xat-prefix-private-def-rejected", "(def- __xat_max_of__xat_i64 (x) x)", "forbidden internal compiler name __xat_max_of__xat_i64", xae_make_env()))
                                                                 else None
                                                             )
-                                                            if al_truthy(xae_assert_err_msg("t9c-xat-prefix-defun-local-rejected", "(defun-local __xat_helper (x) x)", "Reserved internal name", xae_make_env()))
+                                                            if al_truthy(xae_assert_err_msg("t9c-xat-prefix-defun-local-rejected", "(defun-local __xat_helper (x) x)", "forbidden internal compiler name __xat_helper", xae_make_env()))
                                                             else None
                                                         )
-                                                        if al_truthy(xae_assert_err_msg("t9c-xat-prefix-def-rejected", "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)", "Reserved internal name", xae_make_env()))
+                                                        if al_truthy(xae_assert_err_msg("t9c-xat-prefix-def-rejected", "(def __xat_impl_ord_i64_cmp ((x i64)) -> i64 x)", "forbidden internal compiler name __xat_impl_ord_i64_cmp", xae_make_env()))
                                                         else None
                                                     )
                                                     if al_truthy(xae_assert_run("t9c-recursive-generic-never-deepens-the-chain", "(trait (Ord a) (cmp ((x a) (y a)) -> i64))\n       (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))\n       (def (min-of (a Ord)) ((x a) (y a)) -> a (if (<= (cmp x y) 0) x y))\n       (def (min-list (a Ord)) ((xs (list a)) (acc a)) -> a\n         (if (null xs) acc (min-list (cdr xs) (min-of acc (car xs)))))\n       (def go () -> i64 (min-list (list 5 2 9) 100))\n       (go)", 2, xae_make_env()))
