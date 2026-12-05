@@ -41,6 +41,7 @@ extern const AmAotVTable stack_vtable;      /* deep non-tail -> AM_ERR_STACK */
 extern const AmAotVTable trap_abs_vtable;   /* mob-abs MIN -> AM_ERR_OVERFLOW */
 extern const AmAotVTable trap_clamp_vtable; /* clamp lo>hi -> AM_ERR_INVALID */
 extern const AmAotVTable shadow_vtable;     /* let* shadow parity (Opus M-3) */
+extern const AmAotVTable r15scope_vtable;   /* R15 H-3/H-4 scoping parity */
 
 #ifndef ALIEN_MOBILE_RELEASE
 extern const AmAotVTable reload_v2_vtable; /* hot-reload migration target */
@@ -429,6 +430,34 @@ static int check_shadow_aot(const char *label, const AmAotVTable *vt, int64_t wa
     return 0;
 }
 
+/* VM value check: loading the AMBC runs init(); its fixnum result must equal
+ * want, so the same fixture can be compared against check_shadow_aot (R15). */
+static int check_value_vm(const char *label, const char *ambc, const char *dir,
+                          int64_t want) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, ambc);
+    size_t n = 0;
+    uint8_t *b = slurp(path, &n);
+    if (!b) {
+        fail(label, "cannot read fixture");
+        return 1;
+    }
+    AmApp *app = am_app_create(0U);
+    int rc = am_app_load_bytecode(app, b, n);
+    free(b);
+    int64_t got = 0;
+    bool ok = rc == AM_OK && am_val_get_i64(app->committed_state, &got);
+    am_app_destroy(app);
+    if (!ok || got != want) {
+        char buf[128];
+        snprintf(buf, sizeof(buf), "rc=%d state got %lld want %lld", rc,
+                 (long long)got, (long long)want);
+        fail(label, buf);
+        return 1;
+    }
+    return 0;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Hot-reload HMAC authentication                                         */
 /* ---------------------------------------------------------------------- */
@@ -652,6 +681,11 @@ int main(int argc, char **argv) {
      * M-2 + M-3). */
     check_trap_ambc("shadow_vm_boot", "app_shadow.ambc", dir, AM_OK);
     check_shadow_aot("shadow_aot_parity", &shadow_vtable, 15);
+
+    /* R15 H-3/H-4: later match arms see the outer binding, parallel lets bind
+     * against the outer scope (nested temporaries included); VM == AOT. */
+    check_value_vm("r15scope_vm_value", "app_r15scope.ambc", dir, 1083);
+    check_shadow_aot("r15scope_aot_value", &r15scope_vtable, 1083);
 
 #ifndef ALIEN_MOBILE_RELEASE
     check_hot_reload(dir);

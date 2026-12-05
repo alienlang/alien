@@ -374,6 +374,22 @@ static inline int32_t am_clamp_i32(int32_t x, int32_t lo, int32_t hi) {
     return x;
 }
 
+/* Saturating int64 add/sub: identical to plain arithmetic whenever the exact
+ * result is representable, and pinned to INT64_MIN/INT64_MAX instead of
+ * signed-overflow UB otherwise. Used by geometry helpers that may see
+ * unvalidated wire values (R15 H-2). */
+static inline int64_t am_sat_add_i64(int64_t a, int64_t b) {
+    if (b > 0 && a > INT64_MAX - b) return INT64_MAX;
+    if (b < 0 && a < INT64_MIN - b) return INT64_MIN;
+    return a + b;
+}
+
+static inline int64_t am_sat_sub_i64(int64_t a, int64_t b) {
+    if (b < 0 && a > INT64_MAX + b) return INT64_MAX;
+    if (b > 0 && a < INT64_MIN + b) return INT64_MIN;
+    return a - b;
+}
+
 /* ========================================================================= */
 /* Freestanding SHA-256 and HMAC-SHA256 (FIPS 180-4 / RFC 2104)              */
 /* ========================================================================= */

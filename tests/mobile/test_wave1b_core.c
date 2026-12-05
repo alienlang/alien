@@ -3558,6 +3558,309 @@ static void test_in_buffer(void) {
 /* main                                                                      */
 /* ========================================================================= */
 
+/* ========================================================================= */
+/* 15. R15 audit regressions (H-1, H-6, H-8, M-6)                            */
+/* ========================================================================= */
+
+/* ECHO: State = I59. update(s, ev) = ev.arg1 + ev.arg4 (the raw u32 slots as
+ * update() sees them); view = VSTACK(key 0, TAP->1). */
+static uint8_t *app_echo(size_t *len) {
+    Bc *b = bc_new();
+    bc_desc(b, DESC_I59, sizeof(DESC_I59));
+    uint16_t fi, fu, fv;
+    BFn *f = bc_fn(b, 0, 1, &fi);
+    ld(b, f, 0, 0);
+    ret(f, 0);
+    BFn *u = bc_fn(b, 2, 8, &fu);
+    sget(u, 2, 1, 3);                 /* arg1 */
+    sget(u, 3, 1, 6);                 /* arg4 */
+    op3(u, AM_OP_ADD, 4, 2, 3);
+    nil(u, 5);
+    cons(u, 6, 4);
+    ret(u, 6);
+    BFn *v = bc_fn(b, 1, 32, &fv);
+    ld(b, v, 10, AM_VIEW_VSTACK);
+    ld(b, v, 11, 0);
+    nil(v, 12);
+    pair_ii(b, v, 22, 20, AM_EV_TAP, 1);
+    mkvec(v, 13, 22, 1);
+    nil(v, 14);
+    vnode(v, 15, 10, 5);
+    ret(v, 15);
+    b->e_init = fi;
+    b->e_update = fu;
+    b->e_view = fv;
+    uint8_t *o = bc_build(b, len);
+    bc_free(b);
+    return o;
+}
+
+/* adt Opt = None | Some(I59); root LIST(REF 0). */
+static const uint8_t DESC_LIST_OPT[] = {
+    1, 0, 7, 3, 0, 'O', 'p', 't', 2, 0, 4, 0, 'N', 'o', 'n', 'e', 0, 0,
+    4, 0, 'S', 'o', 'm', 'e', 1, 0, 2, 4, 8, 0, 0
+};
+
+static void test_r15_core(void) {
+    /* H-1: VIEWPORT insets share the q4 size envelope at decode... */
+    {
+        uint8_t buf[AM_AMEV_HDR_SIZE + AM_AMEV_REC_HDR_SIZE];
+        AmEvHdr hdr;
+        AmEvRec recs[1];
+        AmEvRec r;
+        const int32_t tops[4] = { AM_Q4_COORD_MAX + 1, 0, INT32_MAX, AM_Q4_COORD_MAX };
+        const int32_t bots[4] = { 0, AM_Q4_COORD_MAX + 1, INT32_MAX, AM_Q4_COORD_MAX };
+        const int want[4] = { AM_ERR_INVALID, AM_ERR_INVALID, AM_ERR_INVALID, AM_OK };
+        for (int i = 0; i < 4; ++i) {
+            memset(&r, 0, sizeof(r));
+            r.kind = AM_EV_VIEWPORT;
+            r.arg0 = 16;
+            r.arg1 = 320 * 16;
+            r.arg2 = 640 * 16;
+            r.arg3 = tops[i];
+            r.arg4 = bots[i];
+            r.aux_seq = 1;
+            int n = am_amev_write_header(buf, sizeof(buf), 0, 0, 0, 1);
+            REQUIRE(am_amev_write_record(buf + n, sizeof(buf) - (size_t)n, &r) > 0);
+            CHECK_EQ(am_amev_decode(buf, sizeof(buf), &hdr, recs, 1), want[i]);
+        }
+        /* ...and at direct admission. */
+        size_t len;
+        uint8_t *bc = app_echo(&len);
+        AmApp *app = mk_app(0, bc, len);
+        am_turn_begin(app, AM_TK_STEP);
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_VIEWPORT;
+        r.arg0 = 16;
+        r.arg3 = INT32_MAX;
+        r.aux_seq = 2;
+        CHECK_EQ(am_viewport_admit(app, &r), AM_ERR_INVALID);
+        am_turn_rollback(app);
+        /* Layout fails closed (no int32 overflow, no out-of-range root frame)
+         * when a viewport outside the envelope was planted behind admission. */
+        bootstrap(app, 16, 320 * 16, 640 * 16, 1);
+        AmViewport saved = app->committed_vp;
+        app->committed_vp.h = 0;
+        app->committed_vp.safe_top = INT32_MAX;
+        app->committed_vp.safe_bot = INT32_MAX;
+        Ev e;
+        AmPatchEnvelope pe;
+        ev_sync(&e, app, 0);
+        CHECK_EQ(step(app, &e, &pe), AM_ERR_INVALID);
+        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+        app->committed_vp = saved;
+        ev_sync(&e, app, 0);
+        CHECK_EQ(step_commit(app, &e), AM_OK);
+        /* M-6: update() sees arg1/arg4 as raw u32 bits (0xFFFFFFFE + 0xFFFFFFFD). */
+        uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
+        memset(&r, 0, sizeof(r));
+        r.kind = AM_EV_TAP;
+        r.target_node_id = root;
+        r.handler_id = 1;
+        r.arg1 = -2;
+        r.arg3 = am_u32_to_i32(am_app_committed_view_epoch(app));
+        r.arg4 = -3;
+        ev_sync(&e, app, 0);
+        ev_add(&e, &r);
+        CHECK_EQ(step_commit(app, &e), AM_OK);
+        int64_t got = 0;
+        CHECK(am_val_get_i64(app->committed_state, &got));
+        CHECK_EQ(got, INT64_C(4294967294) + INT64_C(4294967293));
+        am_app_destroy(app);
+        free(bc);
+    }
+    /* H-6: 2,100 small ADTs decode within the 4 MiB frame arena (the old
+     * fixed 255-slot field scratch needed ~4.3 MB), both directly and as
+     * generic AmstVal; an element count beyond the remaining input is
+     * rejected before any scratch is sized from it. */
+    {
+        size_t len;
+        uint8_t *bc = app_echo(&len);
+        AmApp *app = mk_app(0, bc, len);
+        am_turn_begin(app, AM_TK_STEP);
+        AmExecCtx *ctx = &app->ctx;
+        int err = 0;
+        AmVal lst = AM_NIL;
+        for (uint32_t i = 0; i < 2100U; ++i) {
+            AmVal fv[1] = { am_val_from_i59((int64_t)i) };
+            AmVal o = (i % 3U == 0U) ? am_rt_mk_struct(ctx, am_struct_tag(1, 0), NULL, 0, &err)
+                                     : am_rt_mk_struct(ctx, am_struct_tag(1, 1), fv, 1, &err);
+            REQUIRE(err == 0);
+            lst = am_rt_mk_pair(ctx, o, lst, &err);
+            REQUIRE(err == 0);
+        }
+        static uint8_t amst[1 << 17];
+        uint32_t al = 0;
+        ctx->work = AM_MAX_WORK_UNITS;
+        CHECK_EQ(am_amst_encode(ctx, lst, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), amst, sizeof(amst), &al),
+                 AM_OK);
+        size_t mark = app->frame.used;
+        AmVal back = AM_NIL;
+        ctx->work = AM_MAX_WORK_UNITS;
+        CHECK_EQ(am_amst_decode_direct(ctx, amst, al, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back), AM_OK);
+        CHECK(am_rt_val_eq(ctx, back, lst, &err) && err == 0);
+        CHECK(app->frame.used - mark < (size_t)(512U * 1024U));
+        AmVal gen = AM_NIL;
+        ctx->work = AM_MAX_WORK_UNITS;
+        CHECK_EQ(am_amst_decode_amstval(ctx, amst, al, &gen), AM_OK);
+        /* LIST header claiming 50 elements with no element bytes left. */
+        uint32_t vo = 20U + (uint32_t)sizeof(DESC_LIST_OPT);
+        static uint8_t shortbuf[256];
+        memcpy(shortbuf, amst, vo);
+        shortbuf[vo] = 4; /* AMST_TAG_LIST */
+        am_wr_u32(shortbuf + vo + 1, 50);
+        CHECK_EQ(am_amst_decode_direct(ctx, shortbuf, vo + 5U, DESC_LIST_OPT, sizeof(DESC_LIST_OPT), &back),
+                 AM_ERR_INVALID);
+        CHECK_EQ(am_amst_decode_amstval(ctx, shortbuf, vo + 5U, &gen), AM_ERR_INVALID);
+        am_turn_rollback(app);
+        am_app_destroy(app);
+        free(bc);
+    }
+    /* H-8: only issued, still-pending completions run update(). */
+    {
+        size_t len;
+        uint8_t *bc = app_keys(&len, AM_CAP_LOG | AM_CAP_TIMER);
+        AmApp *app = mk_app(AM_CAP_LOG | AM_CAP_TIMER, bc, len);
+        bootstrap(app, 16, 1600, 1600, 1);
+        uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
+        Ev e;
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        ev_sync(&e, app, 0);
+        ev_ui(&e, AM_EV_TOGGLE, root, 3, 0, 1, am_app_committed_view_epoch(app));
+        REQUIRE(step_commit(app, &e) == AM_OK);
+        REQUIRE(app->pending_async_count == 1U);
+        uint32_t tid = app->pending_async[0].id;
+        CHECK_EQ(am_app_ack_effects(app), AM_OK);
+        uint32_t ce = am_app_committed_code_epoch(app);
+        /* never-issued timer id and a wrong-kind completion: no receipt */
+        ev_sync(&e, app, 0);
+        ev_async(&e, AM_EV_TIMER, tid + 77U, ce);
+        ev_async(&e, AM_EV_EFFECT_RESULT, tid, ce);
+        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(pe.consumed_count, 0);
+        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+        CHECK_EQ(app->pending_async_count, 1);
+        /* the issued completion is consumed once; its replay in the same batch is dropped */
+        ev_sync(&e, app, 0);
+        ev_async(&e, AM_EV_TIMER, tid, ce);
+        ev_async(&e, AM_EV_TIMER, tid, ce);
+        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(pe.consumed_count, 1);
+        CHECK(pe.consumed_async[0].kind == AM_EV_TIMER && pe.consumed_async[0].id == tid);
+        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+        CHECK_EQ(app->pending_async_count, 0);
+        /* a later replay is dropped too */
+        ev_sync(&e, app, 0);
+        ev_async(&e, AM_EV_TIMER, tid, ce);
+        REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(pe.consumed_count, 0);
+        REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+        /* quarantine has nothing to retire for consumed or unissued ids */
+        ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0);
+        ev_async(&e, AM_EV_TIMER, tid, ce);
+        CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID);
+        ev_begin(&e, AM_EV_FLAG_QUARANTINE_ASYNC, 0, 0);
+        ev_async(&e, AM_EV_EFFECT_RESULT, 999U, ce);
+        CHECK_EQ(am_app_step(app, e.buf, e.len, &pe, &me), AM_ERR_INVALID);
+        CHECK_EQ(app->turn_state, AM_TURN_IDLE);
+        am_app_destroy(app);
+        free(bc);
+    }
+}
+
+/* TICK: State = I59. TAP(handler 1): state + 1 and a TIMER effect; any other
+ * event (a TIMER completion has handler 0): state + 100. view = VSTACK(key 0,
+ * TAP->1). */
+static uint8_t *app_tick(size_t *len) {
+    Bc *b = bc_new();
+    bc_desc(b, DESC_I59, sizeof(DESC_I59));
+    b->cap_mask = AM_CAP_TIMER;
+    uint16_t fi, fu, fv;
+    BFn *f = bc_fn(b, 0, 1, &fi);
+    ld(b, f, 0, 0);
+    ret(f, 0);
+    BFn *u = bc_fn(b, 2, 16, &fu);
+    sget(u, 2, 1, 1);
+    ld(b, u, 3, 1);
+    op3(u, AM_OP_CMP_EQ, 4, 2, 3);
+    uint32_t j1 = jif(u, 4);
+    ld(b, u, 5, 1);
+    op3(u, AM_OP_ADD, 10, 0, 5);
+    ld(b, u, 5, AM_EFF_TIMER);
+    lds(b, u, 6, "100");
+    prim(u, 7, 5, AM_PRIM_MAKE_EFFECT);
+    mkvec(u, 8, 7, 1);
+    mov(u, 11, 8);
+    cons(u, 12, 10);
+    ret(u, 12);
+    here(u, j1);
+    ld(b, u, 5, 100);
+    op3(u, AM_OP_ADD, 10, 0, 5);
+    nil(u, 11);
+    cons(u, 12, 10);
+    ret(u, 12);
+    BFn *v = bc_fn(b, 1, 32, &fv);
+    ld(b, v, 10, AM_VIEW_VSTACK);
+    ld(b, v, 11, 0);
+    nil(v, 12);
+    pair_ii(b, v, 22, 20, AM_EV_TAP, 1);
+    mkvec(v, 13, 22, 1);
+    nil(v, 14);
+    vnode(v, 15, 10, 5);
+    ret(v, 15);
+    b->e_init = fi;
+    b->e_update = fu;
+    b->e_view = fv;
+    uint8_t *o = bc_build(b, len);
+    bc_free(b);
+    return o;
+}
+
+/* Neon HIGH-1: a completion in the same batch as the event that emitted its
+ * effect names an effect the host has not even received yet; it must be
+ * dropped, not consume the staged pending slot. */
+static void test_r15_same_batch_async(void) {
+    size_t len;
+    uint8_t *bc = app_tick(&len);
+    AmApp *app = mk_app(AM_CAP_TIMER, bc, len);
+    bootstrap(app, 16, 1600, 1600, 1);
+    uint32_t root = find_node(app, AM_VIEW_VSTACK, 0)->node_id;
+    uint32_t ce = am_app_committed_code_epoch(app);
+    uint32_t tid = app->next_effect_id;
+    Ev e;
+    AmPatchEnvelope pe;
+    ev_sync(&e, app, 0);
+    ev_ui(&e, AM_EV_TAP, root, 1, 0, 0, am_app_committed_view_epoch(app));
+    ev_async(&e, AM_EV_TIMER, tid, ce);
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pe.consumed_count, 0);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    int64_t st = -1;
+    CHECK(am_val_get_i64(app->committed_state, &st));
+    CHECK_EQ(st, 1);
+    CHECK_EQ(app->pending_async_count, 1);
+    CHECK(app->pending_async[0].kind == AM_EV_TIMER && app->pending_async[0].id == tid);
+    const uint8_t *eb;
+    uint32_t el, ece = 0, cnt = 0;
+    CHECK_EQ(am_app_read_effects(app, &eb, &el), AM_OK);
+    CHECK(eb != NULL && am_amef_parse_header(eb, el, &ece, &cnt) == AM_OK);
+    CHECK_EQ(cnt, 1);
+    CHECK(am_rd_u32(eb + 16) == tid && eb[20] == AM_EFF_TIMER);
+    CHECK_EQ(am_app_ack_effects(app), AM_OK);
+    /* Once delivered (committed), the same completion is accepted exactly once. */
+    ev_sync(&e, app, 0);
+    ev_async(&e, AM_EV_TIMER, tid, ce);
+    REQUIRE(step(app, &e, &pe) == AM_STATUS_PATCH_PENDING);
+    CHECK_EQ(pe.consumed_count, 1);
+    REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+    CHECK(am_val_get_i64(app->committed_state, &st));
+    CHECK_EQ(st, 101);
+    CHECK_EQ(app->pending_async_count, 0);
+    am_app_destroy(app);
+    free(bc);
+}
+
 int main(void) {
     printf("am_app_required_bytes = %zu\n", am_app_required_bytes());
     test_lis_kernel();
@@ -3593,6 +3896,10 @@ int main(void) {
     printf("[ok] amev/amef/ammr codecs\n");
     test_in_buffer();
     printf("[ok] caller-owned slab determinism\n");
+    test_r15_core();
+    printf("[ok] R15 regressions: viewport envelope, AMST scratch, async admission, u32 event slots\n");
+    test_r15_same_batch_async();
+    printf("[ok] R15 Neon HIGH-1: same-batch completions cannot consume undelivered effects\n");
     printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
