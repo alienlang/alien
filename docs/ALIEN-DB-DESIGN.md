@@ -338,7 +338,7 @@ Every durable database directory uses **immutable epoch-named files selected by 
 | **Tier 1 (`:wal-buffered`)** | `append-file` WAL + atomic manifest `sys-rename` (no kernel `fdatasync` / `dir-fsync`; post-torn-tail rollover `E -> E+1`) | **Process-crash safe** (OS page cache preserves written frames after app crash); **NOT power-loss safe** | Linux x64/A64, macOS, iOS, Android (stock & ACR dirty-I/O); **Prototype** |
 | **Tier 2 (`:wal-sync`)** | Kernel `fd-pwrite` + `fd-fdatasync` + `fd-fsync-dir` + `fd-ftruncate` + `fd-flock` (per-WAL-file group commit) | **Full power-loss & crash safe** (only acknowledges commit after WAL range synced) | **Phase 1 Runtime Extension**: Linux (`io_uring` `READ`/`WRITE`/`FSYNC` + dirty-pool fallback), Apple (`fcntl(F_FULLFSYNC)`), Android (`fdatasync`) |
 
-**Phase 1 Runtime Syscall Contract (`src/xa_air_rt_w1_sys.aln` + `src/xa_acr_dirty_io.aln` + `src/xa_acr_reactor.aln`)**:
+**Phase 1 Runtime Syscall Contract (`src/xa_air_rt_w1_sys.aln` + `src/xa_acr_dirty_io_pool.aln` + `src/xa_acr_reactor.aln`)**:
 - Adds generation-pinned file descriptor handles (`fd-open`, `fd-pread`, `fd-pwrite`, `fd-fdatasync`, `fd-fsync-dir`, `fd-ftruncate`, `fd-fallocate`, `fd-flock`, `fd-close`) with explicit in-flight borrow refcounting pinning both the fd and caller buffer across async `io_uring` completion/cancellation (modeled after the proven `Handle` and `IO` protocols in `bench/verify/acr/AcrProtocols.lean`).
 - **Group commit is per WAL file** (multiple concurrent transactions targeting the same shard/file coalesce their WAL append + one `fdatasync` before acknowledging all waiters; independent shards sync independently).
 
