@@ -189,6 +189,36 @@
                (or (equal (jget scaling "rope_type" nil) "default")
                    (equal (jget scaling "type" nil) "default"))))))
 
+  ;; HF v5 groups theta and the RoPE type in one object. Unknown keys may affect scaling.
+  (def- unscaled-rope-parameters-p ((params any)) -> bool
+    (or (null params) (sjson/json-null-p params)
+        (and (mapp params)
+             (equal (jget params "rope_type" "default") "default")
+             (equal (jget params "type" "default") "default")
+             (fx= (len params) (fx+ (if (has params "rope_theta") 1 0)
+                                    (fx+ (if (has params "rope_type") 1 0) (if (has params "type") 1 0)))))))
+
+  ;; Resolves legacy and nested theta without silently replacing invalid or conflicting values.
+  (def- parse-rope-theta ((cfg (map str any))) -> (pair sym any)
+    (let ((params (jget cfg "rope_parameters" nil)))
+      (cond
+        ((not (unscaled-rope-p cfg))
+         (err "infer-parse-hf-config: unsupported rope_scaling; only unscaled RoPE is implemented"))
+        ((not (unscaled-rope-parameters-p params))
+         (err "infer-parse-hf-config: unsupported rope_parameters; only unscaled RoPE is implemented"))
+        (t
+         (let* ((nested-p (and (mapp params) (has params "rope_theta")))
+                (top-p (has cfg "rope_theta"))
+                (top (json-f64 (jget cfg "rope_theta" 10000.0)))
+                (nested (if nested-p (json-f64 (get params "rope_theta")) top)))
+           (cond
+             ((or (null top) (not (num/f64-finite-p top)) (not (f64> top 0.0))
+                  (null nested) (not (num/f64-finite-p nested)) (not (f64> nested 0.0)))
+              (err "infer-parse-hf-config: rope_theta must be finite and positive"))
+             ((and top-p nested-p (not (f64= top nested)))
+              (err "infer-parse-hf-config: top-level and nested rope_theta disagree"))
+             (t (ok nested))))))))
+
   ;; Parses Llama/Qwen fields from a decoded JSON config map.
   (def- parse-llama-config ((m (map str any)) (mt str)) -> (pair sym any)
     (let* ((nh-raw (json-int (jget m "num_attention_heads" nil)))
@@ -200,7 +230,7 @@
            (max-pos-raw (json-int (jget m "max_position_embeddings" nil)))
            (hd-explicit (json-int (jget m "head_dim" nil)))
            (eps-raw (json-f64 (jget m "rms_norm_eps" 1e-5)))
-           (theta-raw (json-f64 (jget m "rope_theta" 10000.0)))
+           (rope (parse-rope-theta m))
            (bos-raw (json-int (jget m "bos_token_id" 1)))
            (eos-raw (jget m "eos_token_id" nil))
            (tie-raw (json-bool (jget m "tie_word_embeddings" nil))))
@@ -210,7 +240,7 @@
         ((null nl-raw) (err "infer-parse-hf-config: missing num_hidden_layers"))
         ((null inter-raw) (err "infer-parse-hf-config: missing intermediate_size"))
         ((null vocab-raw) (err "infer-parse-hf-config: missing vocab_size"))
-        ((not (unscaled-rope-p m)) (err "infer-parse-hf-config: unsupported rope_scaling; only unscaled RoPE is implemented"))
+        ((not (ok-p rope)) rope)
         ((fx<= nh-raw 0) (err "infer-parse-hf-config: num_attention_heads must be positive"))
         ((fx<= d-raw 0) (err "infer-parse-hf-config: hidden_size must be positive"))
         ((not (fx= (fxmod d-raw nh-raw) 0))
@@ -220,7 +250,6 @@
                 (hd (if (null hd-explicit) (fx/ d-raw nh-raw) hd-explicit))
                 (max-pos (if (null max-pos-raw) 2048 max-pos-raw))
                 (eps (if (null eps-raw) 1e-5 eps-raw))
-                (theta (if (null theta-raw) 10000.0 theta-raw))
                 (bos (if (null bos-raw) 1 bos-raw))
                 (eos-ids (let ((eids (normalize-eos-ids eos-raw)))
                            (if (null eids) (list 2) eids))))
@@ -234,13 +263,11 @@
              ;; Compare by division so a huge explicit head_dim cannot wrap the product back to hidden_size.
              ((not (fx= hd (fx/ d-raw nh-raw)))
               (err "infer-parse-hf-config: head_dim must equal hidden_size / num_attention_heads"))
-             ((or (not (num/f64-finite-p theta)) (not (f64> theta 0.0)))
-              (err "infer-parse-hf-config: rope_theta must be finite and positive"))
              (t
               (ok (cons 'llama
                         (make-infermodelconfig
                           'llama nl-raw nh-raw nkv d-raw hd inter-raw vocab-raw
-                          max-pos eps theta bos eos-ids tie-raw))))))))))
+                          max-pos eps (cdr rope) bos eos-ids tie-raw))))))))))
 
   ;; Parses GPT-2 fields from a decoded JSON config map.
   (def- parse-gpt2-config ((m (map str any))) -> (pair sym any)

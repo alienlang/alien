@@ -484,38 +484,34 @@
         (resident-param-handles params (cdr ks)
           (if (ten/tensor-is-rt-p tv) (put acc (ten/tensor-rt-handle tv) t) acc)))))
 
-  ;; A shared binding is unsafe if either snapshot could free the shared handle on retirement.
-  (def- binding-conflict-p ((incoming (map i64 bool)) (handles (map str i64)) (ks (list str))
-                            (incoming-or-existing-owner bool) (uploads (map i64 bool))) -> bool
+  ;; Finds overlap with named bindings when a publish would take ownership from existing borrowers.
+  (def- bound-handle-in-set-p ((handles (map str i64)) (ks (list str)) (ids (map i64 bool))) -> bool
     (and (not (null ks))
-         (let ((h (get handles (car ks))))
-           (or (and (has incoming h) (or incoming-or-existing-owner (has uploads h)))
-               (binding-conflict-p incoming handles (cdr ks) incoming-or-existing-owner uploads)))))
+         (or (has ids (get handles (car ks))) (bound-handle-in-set-p handles (cdr ks) ids))))
 
-  ;; Checks both the current and retired-but-pinned weight snapshots for ownership conflicts.
-  (def- weight-binding-conflict-p ((snaps (list WeightSnapshot)) (incoming (map i64 bool)) (owns bool)) -> bool
+  ;; Checks bindings in current and retired-but-pinned weight snapshots.
+  (def- weight-binding-conflict-p ((snaps (list WeightSnapshot)) (incoming (map i64 bool))) -> bool
     (and (not (null snaps))
-         (let* ((w (weightsnapshot-weights (car snaps)))
-                (hs (mdl/modelweights-fp-handles w)))
-           (or (binding-conflict-p incoming hs (map-keys hs) (or owns (mdl/modelweights-owns-handles w))
-                 (mdl/modelweights-uploaded w))
-               (weight-binding-conflict-p (cdr snaps) incoming owns)))))
+         (let ((hs (mdl/modelweights-fp-handles (weightsnapshot-weights (car snaps)))))
+           (or (bound-handle-in-set-p hs (map-keys hs) incoming)
+               (weight-binding-conflict-p (cdr snaps) incoming)))))
 
   ;; Checks every adapter ID and revision, since handle ownership is independent of the namespace.
-  (def- adapter-binding-conflict-p ((snaps (list AdapterSnapshot)) (incoming (map i64 bool)) (owns bool)) -> bool
+  (def- adapter-binding-conflict-p ((snaps (list AdapterSnapshot)) (incoming (map i64 bool))) -> bool
     (and (not (null snaps))
-         (let* ((w (adaptersnapshot-weights (car snaps)))
-                (hs (mdl/loraadapterweights-handles w)))
-           (or (binding-conflict-p incoming hs (map-keys hs) (or owns (mdl/loraadapterweights-owns-handles w))
-                 (mdl/loraadapterweights-uploaded w))
-               (adapter-binding-conflict-p (cdr snaps) incoming owns)))))
+         (let ((hs (mdl/loraadapterweights-handles (adaptersnapshot-weights (car snaps)))))
+           (or (bound-handle-in-set-p hs (map-keys hs) incoming)
+               (adapter-binding-conflict-p (cdr snaps) incoming)))))
 
-  ;; Allows shared caller-owned borrows, but not an alias a live engine snapshot could free.
+  ;; Allows shared caller-owned borrows, but rejects every engine-owned resource and any attempt to
+  ;; take ownership of a handle a live snapshot borrows.
   (def- snapshot-binding-conflict-p ((eng InferEngine) (params (map str ten/Tensor)) (owns bool)) -> bool
     (let ((hs (resident-param-handles params (map-keys params) (map))))
       (and (fx> (len hs) 0)
-           (or (weight-binding-conflict-p (inferengine-weight-snaps eng) hs owns)
-               (adapter-binding-conflict-p (inferengine-adapter-snaps eng) hs owns)))))
+           (or (any-handle-in-set-p (map-keys hs) (engine-owned-handle-set eng))
+               (and owns
+                    (or (weight-binding-conflict-p (inferengine-weight-snaps eng) hs)
+                        (adapter-binding-conflict-p (inferengine-adapter-snaps eng) hs)))))))
 
   ;; Publishes new base weights, retiring the current snapshot after its requests drain. A handle
   ;; may be shared only when both bindings borrow it; rejects conflicts before changing either snapshot.
@@ -529,7 +525,7 @@
            (old-snap (find-weight-snap (inferengine-weight-snaps eng) old-ver))
            (qm (if (null old-snap) 'none (mdl/modelweights-quant-mode (weightsnapshot-weights old-snap))))
            (rbind (if (snapshot-binding-conflict-p eng new-params owns-handles)
-                    (err "infer-publish-weights!: resident handle overlaps a snapshot that owns or borrows it")
+                    (err "infer-publish-weights!: resident handle conflicts with an engine resource or borrowed snapshot binding")
                     (mdl/infer-bind-weights! sess cfg new-params qm owns-handles))))
       (if (not (ok-p rbind)) rbind
         (let* ((mw (cdr rbind))
@@ -628,7 +624,7 @@
            (old-ver (latest-adapter-ver (inferengine-adapter-snaps eng) adapter-id))
            (new-ver (fx+ old-ver 1))
            (rbind (if (snapshot-binding-conflict-p eng adapter-params owns-handles)
-                    (err "infer-publish-lora!: resident handle overlaps a snapshot that owns or borrows it")
+                    (err "infer-publish-lora!: resident handle conflicts with an engine resource or borrowed snapshot binding")
                     (mdl/infer-bind-lora! sess lora-cfg adapter-params owns-handles))))
       (if (not (ok-p rbind)) rbind
         (let* ((lw (cdr rbind))
