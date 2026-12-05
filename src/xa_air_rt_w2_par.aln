@@ -1079,7 +1079,7 @@
                    (enc i64 (load-acq i64 (i64->ptr (+ cur 40)) 0)))
               (if (and (!= (and enc 7) 0) (!= enc 7))
                 (call-void "rt_w2p_msg_free" (and enc -8)))
-              (store i64 (i64->ptr cur) 8 4096)
+              (store i64 (i64->ptr cur) 8 (if (== (arch-id) 1) 16384 4096))
               (store i64 (i64->ptr cur) 16 0)
               (call-void "rt_w2p_msg_free" cur)
               (set! cur nxt))))))
@@ -2835,6 +2835,11 @@
                 (set! k (+ k 1))))
             (if (!= (xchg i64 slkp 0 1) 0)
               (call-void "rt_spin_lock" slk))
+            (let ((ci i64 (load i64 (i64->ptr (+ sc 2152)) 0)))
+              (if (< ci 64)
+                (progn
+                  (store i64 (i64->ptr (+ (+ sc 2160) (shl ci 3))) 0 bm)
+                  (store i64 (i64->ptr (+ sc 2152)) 0 (+ ci 1)))))
             (store i64 (i64->ptr (+ bm 16128)) 0 (load i64 shd_a 0))
             (store i64 shd_a 0 (+ bm 256))
             (store-rel i64 slkp 0 0)
@@ -4210,10 +4215,11 @@
         (ret wsz 34)))
 
     ;; Scratch heap allocation & reset for pool workers and stealing caller.
-    ;; Extra 32 bytes at [sc+2128..2159] host the 256-byte small-message slab (lock, head, total, pad).
+    ;; Extra 32 bytes at [sc+2128..2159] host the 256-byte small-message slab (lock, head, total, chunk count),
+    ;; followed by [sc+2160..2671] holding up to 64 base pointers of its 16 KiB chunks for rt_lib_free_scratch.
     (routine "rt_w2p_pool_alloc_scratch" () -> (i64)
       (attrs noguard)
-      (let ((sc i64 (call "rt_perm_alloc" 2160)))
+      (let ((sc i64 (call "rt_perm_alloc" 2672)))
         (if (== sc 0) (ret 0))
         (let-mv ((ssz0 i64) (mfl0 i64)) (call "rt_w2p_pool_nursery_sz")
           (let* ((ssz i64 ssz0)
@@ -4703,7 +4709,7 @@
           (let ((enc i64 (load-acq i64 (i64->ptr (+ blk 40)) 0)))
             (if (and (!= (and enc 7) 0) (!= enc 7))
               (call-void "rt_w2p_msg_free" (and enc -8)))
-            (store i64 (i64->ptr blk) 8 4096)
+            (store i64 (i64->ptr blk) 8 (if (== (arch-id) 1) 16384 4096))
             (store i64 (i64->ptr blk) 16 0)
             (call-void "rt_w2p_msg_free" blk)))))
 
@@ -5751,7 +5757,7 @@
                 (progn
                   ;; Ring full or weak-reg failed: fall back to lazy future
                   (if (!= wreg 0) (call-void "rt_w1s_fut_weak_unreg" blk))
-                  (store i64 (i64->ptr blk) 8 4096)
+                  (store i64 (i64->ptr blk) 8 (if (== (arch-id) 1) 16384 4096))
                   (store i64 (i64->ptr blk) 16 0)
                   (call-void "rt_w2p_msg_free" blk)
                   (if (!= env_msg 0) (call-void "rt_w2p_msg_free" env_msg))
@@ -6109,8 +6115,12 @@
           (ret clo 0 0 0))
         (let* ((n_used i64 (if (and (!= ns 0) (u> hp ns)) (and (+ (- hp ns) 7) -8) 0))
                (o_used i64 (if (and (!= os 0) (u> ob os)) (and (+ (- ob os) 7) -8) 0))
-               (cap_sz0 i64 (and (+ (+ n_used o_used) 4095) -4096))
-               (cap_sz i64 (if (u< cap_sz0 4096) 4096 cap_sz0))
+               ;; Align to 16 KiB on AArch64 so the tail munmap below never rounds down into the copied closure on 16 KiB kernels.
+               (pgz i64 (if (== (arch-id) 1) 16384 4096))
+               (cap_sz0 i64 (if (== (arch-id) 1)
+                              (and (+ (+ n_used o_used) 16383) -16384)
+                              (and (+ (+ n_used o_used) 4095) -4096)))
+               (cap_sz i64 (if (u< cap_sz0 pgz) pgz cap_sz0))
                (tot_map i64 (shl cap_sz 1))
                (m i64 (sys mmap 0 tot_map 3 34 -1 0)))
           (if (or (<= m 0) (u> m -4096))
@@ -6148,7 +6158,9 @@
                         (set! p (+ p 8))))
                     (set! scan (+ scan totb)))))
               (let* ((final_bump i64 (load i64 (i64->ptr bump_slot) 0))
-                     (keep_end i64 (and (+ final_bump 4095) -4096))
+                     (keep_end i64 (+ m (if (== (arch-id) 1)
+                                          (and (+ (- final_bump m) 16383) -16384)
+                                          (and (+ (- final_bump m) 4095) -4096))))
                      (unmap_beg i64 keep_end)
                      (unmap_sz i64 (- (+ m tot_map) unmap_beg)))
                 (if (> unmap_sz 0) (sys-void munmap unmap_beg unmap_sz))
@@ -7953,6 +7965,12 @@
                                           (if (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0)
                                             0
                                             (or (load i64 (i64->ptr hout) 0) (shl 1 63)))))))
+                          (android
+                            ;; Android: real Bionic pthread stack via rt_pal_thread_spawn_tc (as in rt_pool_ensure_init),
+                            ;; joinable so rt_lib_stop_pool joins the grown worker cleanly on alien_lib_shutdown.
+                            (let* ((hout i64 (ptr->i64 (alloca 8)))
+                                   (rc i64 (call "rt_pal_thread_spawn_tc" (sym-addr "rt_pool_worker_entry") 0 tc hout)))
+                              (set! tid (if (< rc 0) rc (load i64 (i64->ptr hout) 0)))))
                           (portable
                             (set! tid (call "rt_pal_spawn_thread" (sym-addr "rt_pool_worker_entry") 0 blk 2097152 tc 0))))
                         (if (u> tid -4096)
@@ -7966,6 +7984,10 @@
                         (impl
                           (static (progn))
                           (linux
+                            (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl nw 4)))))
+                              (store i64 ep 0 tid)
+                              (store i64 ep 8 tc)))
+                          (android
                             (let ((ep ptr (i64->ptr (+ (sym-addr "rt_lib_pool_thr") (shl nw 4)))))
                               (store i64 ep 0 tid)
                               (store i64 ep 8 tc)))

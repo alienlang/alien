@@ -2766,7 +2766,13 @@ function xaAirRtW2pLockCodecRoutines() {
                 [sym("and"), [sym("!="), [sym("and"), sym("enc"), 7n], 0n], [sym("!="), sym("enc"), 7n]],
                 [sym("call-void"), "rt_w2p_msg_free", [sym("and"), sym("enc"), -8n]]
               ],
-              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n, 4096n],
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("cur")],
+                8n,
+                [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]
+              ],
               [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16n, 0n],
               [sym("call-void"), "rt_w2p_msg_free", sym("cur")],
               [sym("set!"), sym("cur"), sym("nxt")]
@@ -7808,6 +7814,37 @@ function xaAirRtW2pLockCodecRoutines() {
               [sym("call-void"), "rt_spin_lock", sym("slk")]
             ],
             [
+              sym("let"),
+              [
+                [
+                  sym("ci"),
+                  sym("i64"),
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("sc"), 2152n]], 0n]
+                ]
+              ],
+              [
+                sym("if"),
+                [sym("<"), sym("ci"), 64n],
+                [
+                  sym("progn"),
+                  [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), [sym("+"), sym("sc"), 2160n], [sym("shl"), sym("ci"), 3n]]],
+                    0n,
+                    sym("bm")
+                  ],
+                  [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), [sym("+"), sym("sc"), 2152n]],
+                    0n,
+                    [sym("+"), sym("ci"), 1n]
+                  ]
+                ]
+              ]
+            ],
+            [
               sym("store"),
               sym("i64"),
               [sym("i64->ptr"), [sym("+"), sym("bm"), 16128n]],
@@ -11982,7 +12019,7 @@ function xaAirRtW2pPoolRoutines() {
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("sc"), sym("i64"), [sym("call"), "rt_perm_alloc", 2160n]]],
+        [[sym("sc"), sym("i64"), [sym("call"), "rt_perm_alloc", 2672n]]],
         [sym("if"), [sym("=="), sym("sc"), 0n], [sym("ret"), 0n]],
         [
           sym("let-mv"),
@@ -13252,7 +13289,13 @@ function xaAirRtW2pPoolRoutines() {
               [sym("and"), [sym("!="), [sym("and"), sym("enc"), 7n], 0n], [sym("!="), sym("enc"), 7n]],
               [sym("call-void"), "rt_w2p_msg_free", [sym("and"), sym("enc"), -8n]]
             ],
-            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 8n, 4096n],
+            [
+              sym("store"),
+              sym("i64"),
+              [sym("i64->ptr"), sym("blk")],
+              8n,
+              [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]
+            ],
             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16n, 0n],
             [sym("call-void"), "rt_w2p_msg_free", sym("blk")]
           ]
@@ -16484,7 +16527,13 @@ function xaAirRtW2pPoolRoutines() {
                 [
                   sym("progn"),
                   [sym("if"), [sym("!="), sym("wreg"), 0n], [sym("call-void"), "rt_w1s_fut_weak_unreg", sym("blk")]],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 8n, 4096n],
+                  [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("blk")],
+                    8n,
+                    [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]
+                  ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16n, 0n],
                   [sym("call-void"), "rt_w2p_msg_free", sym("blk")],
                   [sym("if"), [sym("!="), sym("env_msg"), 0n], [sym("call-void"), "rt_w2p_msg_free", sym("env_msg")]],
@@ -17561,12 +17610,22 @@ function xaAirRtW2pActorRoutines() {
                 0n
               ]
             ],
+            [sym("pgz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]],
             [
               sym("cap_sz0"),
               sym("i64"),
-              [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 4095n], -4096n]
+              [
+                sym("if"),
+                [sym("=="), [sym("arch-id")], 1n],
+                [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 16383n], -16384n],
+                [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 4095n], -4096n]
+              ]
             ],
-            [sym("cap_sz"), sym("i64"), [sym("if"), [sym("u<"), sym("cap_sz0"), 4096n], 4096n, sym("cap_sz0")]],
+            [
+              sym("cap_sz"),
+              sym("i64"),
+              [sym("if"), [sym("u<"), sym("cap_sz0"), sym("pgz")], sym("pgz"), sym("cap_sz0")]
+            ],
             [sym("tot_map"), sym("i64"), [sym("shl"), sym("cap_sz"), 1n]],
             [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("tot_map"), 3n, 34n, -1n, 0n]]
           ],
@@ -17729,7 +17788,20 @@ function xaAirRtW2pActorRoutines() {
                 sym("let*"),
                 [
                   [sym("final_bump"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bump_slot")], 0n]],
-                  [sym("keep_end"), sym("i64"), [sym("and"), [sym("+"), sym("final_bump"), 4095n], -4096n]],
+                  [
+                    sym("keep_end"),
+                    sym("i64"),
+                    [
+                      sym("+"),
+                      sym("m"),
+                      [
+                        sym("if"),
+                        [sym("=="), [sym("arch-id")], 1n],
+                        [sym("and"), [sym("+"), [sym("-"), sym("final_bump"), sym("m")], 16383n], -16384n],
+                        [sym("and"), [sym("+"), [sym("-"), sym("final_bump"), sym("m")], 4095n], -4096n]
+                      ]
+                    ]
+                  ],
                   [sym("unmap_beg"), sym("i64"), sym("keep_end")],
                   [sym("unmap_sz"), sym("i64"), [sym("-"), [sym("+"), sym("m"), sym("tot_map")], sym("unmap_beg")]]
                 ],
@@ -22918,6 +22990,37 @@ function xaAirRtW2pPoolGrowRoutines() {
                             ]
                           ],
                           [
+                            sym("android"),
+                            [
+                              sym("let*"),
+                              [
+                                [sym("hout"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8n]]],
+                                [
+                                  sym("rc"),
+                                  sym("i64"),
+                                  [
+                                    sym("call"),
+                                    "rt_pal_thread_spawn_tc",
+                                    [sym("sym-addr"), "rt_pool_worker_entry"],
+                                    0n,
+                                    sym("tc"),
+                                    sym("hout")
+                                  ]
+                                ]
+                              ],
+                              [
+                                sym("set!"),
+                                sym("tid"),
+                                [
+                                  sym("if"),
+                                  [sym("<"), sym("rc"), 0n],
+                                  sym("rc"),
+                                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hout")], 0n]
+                                ]
+                              ]
+                            ]
+                          ],
+                          [
                             sym("portable"),
                             [
                               sym("set!"),
@@ -22963,6 +23066,21 @@ function xaAirRtW2pPoolGrowRoutines() {
                           [sym("static"), [sym("progn")]],
                           [
                             sym("linux"),
+                            [
+                              sym("let"),
+                              [
+                                [
+                                  sym("ep"),
+                                  sym("ptr"),
+                                  [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("nw"), 4n]]]
+                                ]
+                              ],
+                              [sym("store"), sym("i64"), sym("ep"), 0n, sym("tid")],
+                              [sym("store"), sym("i64"), sym("ep"), 8n, sym("tc")]
+                            ]
+                          ],
+                          [
+                            sym("android"),
                             [
                               sym("let"),
                               [

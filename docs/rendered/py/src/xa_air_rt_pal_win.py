@@ -1465,9 +1465,10 @@ def xa_air_rt_pal_win_routines():
                         sym("if"),
                         [sym(">"), sym("timeout_ns"), 0],
                         [
-                            sym("progn"),
-                            [sym("set!"), sym("tms"), [sym("sdiv"), [sym("+"), sym("timeout_ns"), 999999], 1000000]],
-                            [sym("if"), [sym(">"), sym("tms"), 4294967294], [sym("set!"), sym("tms"), 4294967294]]
+                            sym("if"),
+                            [sym(">"), sym("timeout_ns"), 4294967294000000],
+                            [sym("set!"), sym("tms"), 4294967294],
+                            [sym("set!"), sym("tms"), [sym("sdiv"), [sym("+"), sym("timeout_ns"), 999999], 1000000]]
                         ]
                     ],
                     [sym("store"), sym("i64"), sym("wc"), 0, [sym("+"), [sym("load"), sym("i64"), sym("wc"), 0], 1]],
@@ -2829,7 +2830,20 @@ def xa_air_rt_pal_win_routines():
                                     ],
                                     [sym("ret"), -22]
                                 ],
-                                [sym("set!"), sym("tns"), [sym("+"), [sym("*"), sym("sec"), 1000000000], sym("nsec")]]
+                                [
+                                    sym("set!"),
+                                    sym("tns"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("or"),
+                                            [sym(">"), sym("sec"), 9223372036],
+                                            [sym("and"), [sym("=="), sym("sec"), 9223372036], [sym(">"), sym("nsec"), 854775807]]
+                                        ],
+                                        9223372036854775807,
+                                        [sym("+"), [sym("*"), sym("sec"), 1000000000], sym("nsec")]
+                                    ]
+                                ]
                             ]
                         ],
                         [sym("ret"), [sym("call"), "rt_pal_futex_wait", sym("addr"), sym("val"), sym("tns")]]

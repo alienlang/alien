@@ -2712,7 +2712,13 @@ def xa_air_rt_w2p_lock_codec_routines():
                                 [sym("and"), [sym("!="), [sym("and"), sym("enc"), 7], 0], [sym("!="), sym("enc"), 7]],
                                 [sym("call-void"), "rt_w2p_msg_free", [sym("and"), sym("enc"), -8]]
                             ],
-                            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8, 4096],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("cur")],
+                                8,
+                                [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]
+                            ],
                             [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 16, 0],
                             [sym("call-void"), "rt_w2p_msg_free", sym("cur")],
                             [sym("set!"), sym("cur"), sym("nxt")]
@@ -7651,6 +7657,37 @@ def xa_air_rt_w2p_lock_codec_routines():
                             [sym("call-void"), "rt_spin_lock", sym("slk")]
                         ],
                         [
+                            sym("let"),
+                            [
+                                [
+                                    sym("ci"),
+                                    sym("i64"),
+                                    [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("sc"), 2152]], 0]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("<"), sym("ci"), 64],
+                                [
+                                    sym("progn"),
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("+"), [sym("+"), sym("sc"), 2160], [sym("shl"), sym("ci"), 3]]],
+                                        0,
+                                        sym("bm")
+                                    ],
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), [sym("+"), sym("sc"), 2152]],
+                                        0,
+                                        [sym("+"), sym("ci"), 1]
+                                    ]
+                                ]
+                            ]
+                        ],
+                        [
                             sym("store"),
                             sym("i64"),
                             [sym("i64->ptr"), [sym("+"), sym("bm"), 16128]],
@@ -11704,7 +11741,7 @@ def xa_air_rt_w2p_pool_routines():
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
-                [[sym("sc"), sym("i64"), [sym("call"), "rt_perm_alloc", 2160]]],
+                [[sym("sc"), sym("i64"), [sym("call"), "rt_perm_alloc", 2672]]],
                 [sym("if"), [sym("=="), sym("sc"), 0], [sym("ret"), 0]],
                 [
                     sym("let-mv"),
@@ -12966,7 +13003,13 @@ def xa_air_rt_w2p_pool_routines():
                             [sym("and"), [sym("!="), [sym("and"), sym("enc"), 7], 0], [sym("!="), sym("enc"), 7]],
                             [sym("call-void"), "rt_w2p_msg_free", [sym("and"), sym("enc"), -8]]
                         ],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 8, 4096],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            [sym("i64->ptr"), sym("blk")],
+                            8,
+                            [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]
+                        ],
                         [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16, 0],
                         [sym("call-void"), "rt_w2p_msg_free", sym("blk")]
                     ]
@@ -16166,7 +16209,13 @@ def xa_air_rt_w2p_pool_routines():
                                 [
                                     sym("progn"),
                                     [sym("if"), [sym("!="), sym("wreg"), 0], [sym("call-void"), "rt_w1s_fut_weak_unreg", sym("blk")]],
-                                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 8, 4096],
+                                    [
+                                        sym("store"),
+                                        sym("i64"),
+                                        [sym("i64->ptr"), sym("blk")],
+                                        8,
+                                        [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]
+                                    ],
                                     [sym("store"), sym("i64"), [sym("i64->ptr"), sym("blk")], 16, 0],
                                     [sym("call-void"), "rt_w2p_msg_free", sym("blk")],
                                     [sym("if"), [sym("!="), sym("env_msg"), 0], [sym("call-void"), "rt_w2p_msg_free", sym("env_msg")]],
@@ -17199,12 +17248,22 @@ def xa_air_rt_w2p_actor_routines():
                                 0
                             ]
                         ],
+                        [sym("pgz"), sym("i64"), [sym("if"), [sym("=="), [sym("arch-id")], 1], 16384, 4096]],
                         [
                             sym("cap_sz0"),
                             sym("i64"),
-                            [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 4095], -4096]
+                            [
+                                sym("if"),
+                                [sym("=="), [sym("arch-id")], 1],
+                                [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 16383], -16384],
+                                [sym("and"), [sym("+"), [sym("+"), sym("n_used"), sym("o_used")], 4095], -4096]
+                            ]
                         ],
-                        [sym("cap_sz"), sym("i64"), [sym("if"), [sym("u<"), sym("cap_sz0"), 4096], 4096, sym("cap_sz0")]],
+                        [
+                            sym("cap_sz"),
+                            sym("i64"),
+                            [sym("if"), [sym("u<"), sym("cap_sz0"), sym("pgz")], sym("pgz"), sym("cap_sz0")]
+                        ],
                         [sym("tot_map"), sym("i64"), [sym("shl"), sym("cap_sz"), 1]],
                         [sym("m"), sym("i64"), [sym("sys"), sym("mmap"), 0, sym("tot_map"), 3, 34, -1, 0]]
                     ],
@@ -17367,7 +17426,20 @@ def xa_air_rt_w2p_actor_routines():
                                 sym("let*"),
                                 [
                                     [sym("final_bump"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("bump_slot")], 0]],
-                                    [sym("keep_end"), sym("i64"), [sym("and"), [sym("+"), sym("final_bump"), 4095], -4096]],
+                                    [
+                                        sym("keep_end"),
+                                        sym("i64"),
+                                        [
+                                            sym("+"),
+                                            sym("m"),
+                                            [
+                                                sym("if"),
+                                                [sym("=="), [sym("arch-id")], 1],
+                                                [sym("and"), [sym("+"), [sym("-"), sym("final_bump"), sym("m")], 16383], -16384],
+                                                [sym("and"), [sym("+"), [sym("-"), sym("final_bump"), sym("m")], 4095], -4096]
+                                            ]
+                                        ]
+                                    ],
                                     [sym("unmap_beg"), sym("i64"), sym("keep_end")],
                                     [sym("unmap_sz"), sym("i64"), [sym("-"), [sym("+"), sym("m"), sym("tot_map")], sym("unmap_beg")]]
                                 ],
@@ -22442,6 +22514,37 @@ def xa_air_rt_w2p_pool_grow_routines():
                                                         ]
                                                     ],
                                                     [
+                                                        sym("android"),
+                                                        [
+                                                            sym("let*"),
+                                                            [
+                                                                [sym("hout"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 8]]],
+                                                                [
+                                                                    sym("rc"),
+                                                                    sym("i64"),
+                                                                    [
+                                                                        sym("call"),
+                                                                        "rt_pal_thread_spawn_tc",
+                                                                        [sym("sym-addr"), "rt_pool_worker_entry"],
+                                                                        0,
+                                                                        sym("tc"),
+                                                                        sym("hout")
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                sym("set!"),
+                                                                sym("tid"),
+                                                                [
+                                                                    sym("if"),
+                                                                    [sym("<"), sym("rc"), 0],
+                                                                    sym("rc"),
+                                                                    [sym("load"), sym("i64"), [sym("i64->ptr"), sym("hout")], 0]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    [
                                                         sym("portable"),
                                                         [
                                                             sym("set!"),
@@ -22487,6 +22590,21 @@ def xa_air_rt_w2p_pool_grow_routines():
                                                     [sym("static"), [sym("progn")]],
                                                     [
                                                         sym("linux"),
+                                                        [
+                                                            sym("let"),
+                                                            [
+                                                                [
+                                                                    sym("ep"),
+                                                                    sym("ptr"),
+                                                                    [sym("i64->ptr"), [sym("+"), [sym("sym-addr"), "rt_lib_pool_thr"], [sym("shl"), sym("nw"), 4]]]
+                                                                ]
+                                                            ],
+                                                            [sym("store"), sym("i64"), sym("ep"), 0, sym("tid")],
+                                                            [sym("store"), sym("i64"), sym("ep"), 8, sym("tc")]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        sym("android"),
                                                         [
                                                             sym("let"),
                                                             [

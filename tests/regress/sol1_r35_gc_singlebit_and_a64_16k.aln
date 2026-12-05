@@ -1,0 +1,115 @@
+;; regress: modes=o1,o2,gc64k
+;; Sol-1 R35/R37 (#270/#268): cross-mode stress test for single-bit GC scanning across every tagged heap object kind
+;; under GC64K, async future recycling, par-let small-message packing, and actor closure capture (structural 16 KiB
+;; AArch64 and THP/leak regressions live in android_ndk_test, phase2b_apple_test, and t44_acr_linear_send).
+
+(struct s35-box (a (list i64)) (b str))
+(struct s35-rf (x f64) (y f64))
+(struct s35-ri (p i64) (q i64))
+(data s35-tree (s35-leaf (v i64)) (s35-node (l s35-tree) (r s35-tree)))
+
+;; Allocate a fresh graph containing every heap object kind that GC must scan or skip.
+(def- s35-mk-obj (i)
+  (let* ((fl (+ (f64 i) 0.5))
+         (bn (* 1000000000000000000000000000000 (+ i 1)))
+         (v (vec i (cat "v" (str i)) fl bn))
+         (pv (pvec-push (pvec-push (pvec-empty) i) (cat "p" (str i))))
+         (fv (f64-vec-from-list (list fl (+ fl 1.0))))
+         (iv (i64-vec-from-list (list i (+ i 1))))
+         (uv (u8-vec-make 16 (fxand i 255)))
+         (sb (strbuf-push-str! (strbuf-new 8) (cat "sb" (str i))))
+         (sl (slice (cat "0123456789" (str i)) 2 8))
+         (cl (lambda (x) (+ x i)))
+         (st (make-s35-box (list i (+ i 1)) (cat "s" (str i))))
+         (rf (make-s35-rf fl (+ fl 2.0)))
+         (ri (make-s35-ri i (* i 3)))
+         (tr (s35-node (s35-leaf i) (s35-leaf (+ i 1))))
+         (mp (put (put (map) (cat "k" (str i)) (list i fl)) 'tag tr)))
+    (list v pv fv iv uv sb sl cl st rf ri tr mp)))
+
+;; Verify every field of an object created by s35-mk-obj survived minor and major GC intact.
+(def- s35-chk-obj (o i)
+  (let* ((v (nth 0 o))
+         (pv (nth 1 o))
+         (fv (nth 2 o))
+         (iv (nth 3 o))
+         (uv (nth 4 o))
+         (sb (nth 5 o))
+         (sl (nth 6 o))
+         (cl (nth 7 o))
+         (st (nth 8 o))
+         (rf (nth 9 o))
+         (ri (nth 10 o))
+         (tr (nth 11 o))
+         (mp (nth 12 o))
+         (trv (match tr
+                ((s35-node (s35-leaf a) (s35-leaf b)) (+ a b))
+                (_ -1))))
+    (and (fx= (at v 0) i)
+         (equal (at v 1) (cat "v" (str i)))
+         (equal (at v 3) (* 1000000000000000000000000000000 (+ i 1)))
+         (equal (pvec-ref pv 1) (cat "p" (str i)))
+         (= (f64-vec-ref fv 0) (+ (f64 i) 0.5))
+         (fx= (i64-vec-ref iv 1) (+ i 1))
+         (fx= (u8-vec-ref uv 15) (fxand i 255))
+         (equal (strbuf-to-str sb) (cat "sb" (str i)))
+         (equal (slice-to-string sl) "234567")
+         (fx= (cl 10) (+ i 10))
+         (equal (s35-box-b st) (cat "s" (str i)))
+         (= (s35-rf-y rf) (+ (f64 i) 2.5))
+         (fx= (s35-ri-q ri) (* i 3))
+         (fx= trv (+ (* 2 i) 1))
+         (fx= (car (get mp (cat "k" (str i)))) i))))
+
+;; Allocate n objects while churning temporary garbage to force repeated minor and major collections.
+(def- s35-gc-loop (i n acc)
+  (if (>= i n)
+    acc
+    (let ((_junk (vec (cat "tmp" (str i)) (list i (+ i 1) (+ i 2)))))
+      (s35-gc-loop (+ i 1) n (cons (cons i (s35-mk-obj i)) acc)))))
+
+;; Count how many surviving objects in xs pass s35-chk-obj.
+(def- s35-chk-all (xs ok)
+  (if (null xs)
+    ok
+    (s35-chk-all (cdr xs) (if (s35-chk-obj (cdar xs) (caar xs)) (+ ok 1) ok))))
+
+;; Spawn and force n async futures to exercise future-node slab recycling and GC weak-table sweeping.
+(def- s35-fut-loop (i n acc)
+  (if (>= i n)
+    acc
+    (let* ((f1 (future (cons i (cat "f" (str i)))))
+           (f2 (future (+ (* i 2) 1)))
+           (v1 (force f1))
+           (v2 (force f2))
+           (ok (and (fx= (car v1) i) (equal (cdr v1) (cat "f" (str i))) (fx= v2 (+ (* i 2) 1)))))
+      (s35-fut-loop (+ i 1) n (if ok (+ acc 1) acc)))))
+
+;; Run 8-way par-let returning small heap pairs to exercise rt_w2p_smsg_alloc chunk recording.
+(def- s35-par-small (k)
+  (par-let
+    ((a (cons k (cat "a" (str k))))
+     (b (cons (+ k 1) (cat "b" (str k))))
+     (c (cons (+ k 2) (cat "c" (str k))))
+     (d (cons (+ k 3) (cat "d" (str k))))
+     (e (cons (+ k 4) (cat "e" (str k))))
+     (f (cons (+ k 5) (cat "f" (str k))))
+     (g (cons (+ k 6) (cat "g" (str k))))
+     (h (cons (+ k 7) (cat "h" (str k)))))
+    (+ (car a) (car b) (car c) (car d) (car e) (car f) (car g) (car h))))
+
+;; Spawn an actor capturing heap values to exercise rt_w2p_copy_capture trimming across modes.
+(def- s35-actor-cap () !actors
+  (let* ((me (self))
+         (cap (list "hello" (vec 10 20 30) 99))
+         (_p (spawn (lambda () (send me (list (car cap) (at (cadr cap) 2) (nth 2 cap)))) nil)))
+    (recv)))
+
+;; Run GC all-kind stress, future recycle stress, par-let small-msg stress, and actor capture check.
+(def main () !actors
+  (let* ((objs (s35-gc-loop 0 80 nil))
+         (gc-ok (s35-chk-all objs 0))
+         (fut-ok (s35-fut-loop 0 40 0))
+         (par-sum (+ (s35-par-small 1) (s35-par-small 10)))
+         (act-res (s35-actor-cap)))
+    (list gc-ok fut-ok par-sum act-res)))

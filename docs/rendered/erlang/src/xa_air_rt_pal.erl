@@ -3123,7 +3123,18 @@ xa_air_rt_pal_compat_routines() ->
                             ['if', ['or', ['<', sec, 0], ['<', nsec, 0], ['>=', nsec, 1000000000]], [ret, -22]],
                             [
                                 'let',
-                                [[ns, i64, ['+', ['*', sec, 1000000000], nsec]]],
+                                [
+                                    [
+                                        ns,
+                                        i64,
+                                        [
+                                            'if',
+                                            ['or', ['>', sec, 9223372036], ['and', ['==', sec, 9223372036], ['>', nsec, 854775807]]],
+                                            9223372036854775807,
+                                            ['+', ['*', sec, 1000000000], nsec]
+                                        ]
+                                    ]
+                                ],
                                 [
                                     'if',
                                     ['==', cmd, 9],
@@ -6594,35 +6605,54 @@ xa_air_rt_pal_lib_routines() ->
             ['if', ['==', sc, 0], [ret]],
             [
                 'let',
-                [[sp, ptr, ['i64->ptr', sc]]],
+                [
+                    [ns, i64, [load, i64, ['i64->ptr', sc], 0]],
+                    [nsz, i64, [load, i64, ['i64->ptr', sc], 16]],
+                    [os, i64, [load, i64, ['i64->ptr', sc], 24]],
+                    [oe, i64, [load, i64, ['i64->ptr', sc], 32]],
+                    [rb, i64, [load, i64, ['i64->ptr', sc], 48]],
+                    [rcap, i64, [load, i64, ['i64->ptr', sc], 56]],
+                    [nc, i64, [load, i64, ['i64->ptr', ['+', sc, 2152]], 0]]
+                ],
+                ['if', ['and', ['!=', ns, 0], ['>', nsz, 0]], ['call-void', "rt_pal_munmap_raw", ns, nsz]],
+                [
+                    'if',
+                    ['and', ['!=', os, 0], ['u>', oe, os]],
+                    ['call-void', "rt_pal_munmap_raw", os, ['-', oe, os]]
+                ],
+                [
+                    'if',
+                    ['and', ['!=', rb, 0], ['>', rcap, 0]],
+                    ['call-void', "rt_pal_munmap_raw", rb, [shl, rcap, 3]]
+                ],
+                ['if', ['u>', nc, 64], ['set!', nc, 64]],
                 [
                     'let',
+                    [[ci, i64, 0]],
                     [
-                        [ns, i64, [load, i64, sp, 0]],
-                        [nsz, i64, [load, i64, sp, 16]],
-                        [os, i64, [load, i64, sp, 24]],
-                        [oe, i64, [load, i64, sp, 32]],
-                        [rb, i64, [load, i64, sp, 48]],
-                        [rcap, i64, [load, i64, sp, 56]]
-                    ],
-                    ['if', ['and', ['!=', ns, 0], ['>', nsz, 0]], ['call-void', "rt_pal_munmap_raw", ns, nsz]],
-                    [
-                        'if',
-                        ['and', ['!=', os, 0], ['u>', oe, os]],
-                        ['call-void', "rt_pal_munmap_raw", os, ['-', oe, os]]
-                    ],
-                    [
-                        'if',
-                        ['and', ['!=', rb, 0], ['>', rcap, 0]],
-                        ['call-void', "rt_pal_munmap_raw", rb, [shl, rcap, 3]]
-                    ],
-                    [store, i64, sp, 0, 0],
-                    [store, i64, sp, 8, 0],
-                    [store, i64, sp, 24, 0],
-                    [store, i64, sp, 32, 0],
-                    [store, i64, sp, 48, 0],
-                    [store, i64, sp, 56, 0]
-                ]
+                        while,
+                        ['<', ci, nc],
+                        [
+                            'let*',
+                            [[slot, i64, ['+', ['+', sc, 2160], [shl, ci, 3]]], [ch, i64, [load, i64, ['i64->ptr', slot], 0]]],
+                            [
+                                'if',
+                                ['!=', ch, 0],
+                                [progn, [store, i64, ['i64->ptr', slot], 0, 0], ['call-void', "rt_pal_munmap_raw", ch, 16384]]
+                            ]
+                        ],
+                        ['set!', ci, ['+', ci, 1]]
+                    ]
+                ],
+                [store, i64, ['i64->ptr', sc], 0, 0],
+                [store, i64, ['i64->ptr', sc], 8, 0],
+                [store, i64, ['i64->ptr', sc], 24, 0],
+                [store, i64, ['i64->ptr', sc], 32, 0],
+                [store, i64, ['i64->ptr', sc], 48, 0],
+                [store, i64, ['i64->ptr', sc], 56, 0],
+                [store, i64, ['i64->ptr', ['+', sc, 2136]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', sc, 2144]], 0, 0],
+                [store, i64, ['i64->ptr', ['+', sc, 2152]], 0, 0]
             ]
         ],
         [

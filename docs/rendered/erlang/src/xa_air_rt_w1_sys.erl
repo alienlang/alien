@@ -1209,9 +1209,20 @@ xa_air_rt_w1s_gc_arena_routines() ->
                 [
                     'linux-kernel',
                     [
-                        'if',
-                        ['and', ['u>', sz, skip], ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]],
-                        ['sys-void', madvise, ['+', base, skip], ['-', sz, skip], 14]
+                        'let',
+                        [[tcb, i64, ['tc-load', base]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['u>', sz, skip],
+                                ['!=', ['tc-load', sandbox], 2],
+                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 122888]], 0], 0],
+                                ['==', [load, i64, ['i64->ptr', ['+', tcb, 123000]], 0], 0],
+                                ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
+                            ],
+                            ['sys-void', madvise, ['+', base, skip], ['-', sz, skip], 14]
+                        ]
                     ]
                 ],
                 [portable, [ret]]
@@ -2618,9 +2629,13 @@ xa_air_rt_w1s_gc_arena_routines() ->
                             ]
                         ],
                         [
-                            impl,
-                            [apple, ['call-void', "rt_pal_munmap_raw", blk, 4096]],
-                            [portable, ['sys-void', munmap, blk, 4096]]
+                            'let',
+                            [[bsz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]]],
+                            [
+                                impl,
+                                [apple, ['call-void', "rt_pal_munmap_raw", blk, bsz]],
+                                [portable, ['sys-void', munmap, blk, bsz]]
+                            ]
                         ]
                     ]
                 ]
@@ -5448,7 +5463,18 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                 ['or', ['<=', new_old, 0], ['u>', new_old, -4096]],
                                 [
                                     'let',
-                                    [[min_sz, i64, ['and', ['+', need0, 4095], -4096]]],
+                                    [
+                                        [
+                                            min_sz,
+                                            i64,
+                                            [
+                                                'if',
+                                                ['==', ['arch-id'], 1],
+                                                ['and', ['+', need0, 16383], -16384],
+                                                ['and', ['+', need0, 4095], -4096]
+                                            ]
+                                        ]
+                                    ],
                                     [
                                         'if',
                                         ['u<', min_sz, new_sz],
@@ -5591,9 +5617,29 @@ xa_air_rt_w1s_gc_arena_routines() ->
                                                             ['tc-store', 'old-alt-end', ['+', rm2, 1073741824]]
                                                         ],
                                                         [
-                                                            'let',
-                                                            [[te, i64, ['and', ['+', ['tc-load', 'old-end'], 4095], -4096]]],
-                                                            ['sys-void', munmap, te, ['-', ['+', new_old, 1073741824], te]]
+                                                            'let*',
+                                                            [
+                                                                [oe0, i64, ['tc-load', 'old-end']],
+                                                                [
+                                                                    te,
+                                                                    i64,
+                                                                    [
+                                                                        '+',
+                                                                        new_old,
+                                                                        [
+                                                                            'if',
+                                                                            ['==', ['arch-id'], 1],
+                                                                            ['and', ['+', ['-', oe0, new_old], 16383], -16384],
+                                                                            ['and', ['+', ['-', oe0, new_old], 4095], -4096]
+                                                                        ]
+                                                                    ]
+                                                                ]
+                                                            ],
+                                                            [
+                                                                'if',
+                                                                ['u<', te, ['+', new_old, 1073741824]],
+                                                                ['sys-void', munmap, te, ['-', ['+', new_old, 1073741824], te]]
+                                                            ]
                                                         ]
                                                     ]
                                                 ]
@@ -5646,7 +5692,11 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [k0, i64, ['+', ['+', live_k, [call, "rt_w1s_req_room", req]], 4096]],
                     [semi, i64, ['tc-load', 'semi-size']],
                     [k1, i64, ['+', ['if', ['u>', semi, k0], semi, k0], yz]],
-                    [keep, i64, ['and', ['+', k1, 4095], -4096]]
+                    [
+                        keep,
+                        i64,
+                        ['if', ['==', ['arch-id'], 1], ['and', ['+', k1, 16383], -16384], ['and', ['+', k1, 4095], -4096]]
+                    ]
                 ],
                 [ret, ['if', ['u<', keep, new_sz], keep, new_sz]]
             ]
@@ -5709,7 +5759,22 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     ['!=', os, 0],
                     [
                         'let',
-                        [[te, i64, ['and', ['+', oe, 4095], -4096]]],
+                        [
+                            [
+                                te,
+                                i64,
+                                [
+                                    '+',
+                                    os,
+                                    [
+                                        'if',
+                                        ['==', ['arch-id'], 1],
+                                        ['and', ['+', ['-', oe, os], 16383], -16384],
+                                        ['and', ['+', ['-', oe, os], 4095], -4096]
+                                    ]
+                                ]
+                            ]
+                        ],
                         ['if', ['u<', te, ['+', os, rr]], ['sys-void', munmap, te, ['-', ['+', os, rr], te]]]
                     ]
                 ]
@@ -6550,7 +6615,25 @@ xa_air_rt_w1s_gc_arena_routines() ->
                     [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
                     [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]],
                     [cur, i64, ['hp-get']],
-                    [nb, i64, ['and', ['+', cur, 4095], -4096]]
+                    [
+                        nb,
+                        i64,
+                        [
+                            '+',
+                            ns,
+                            [
+                                'if',
+                                ['u<', cur, ns],
+                                0,
+                                [
+                                    'if',
+                                    ['==', ['arch-id'], 1],
+                                    ['and', ['+', ['-', cur, ns], 16383], -16384],
+                                    ['and', ['+', ['-', cur, ns], 4095], -4096]
+                                ]
+                            ]
+                        ]
+                    ]
                 ],
                 [
                     'if',
@@ -8477,61 +8560,101 @@ xa_air_rt_w1s_os_io_routines() ->
                     ],
                     [
                         'let*',
-                        [[msz, i64, ['+', tsz, 4096]], [buf, i64, [call, "rt_w1s_mmap_anon", msz, 0]]],
-                        ['if', ['<=', buf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                        [[msz, i64, ['+', tsz, 4096]], [tc, i64, ['tc-load', base]]],
                         [
                             'if',
-                            ['!=', [call, "rt_w1s_unpack_chunks", buf, tail, ['+', buf, tsz]], 0],
-                            [progn, ['sys-void', munmap, buf, msz], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
+                            ['==', ['tc-load', sandbox], 2],
+                            [
+                                'let*',
+                                [
+                                    [used_sb, i64, ['-', ['hp-get'], [load, i64, ['i64->ptr', ['+', tc, 408]], 0]]],
+                                    [mlft, i64, [load, i64, ['i64->ptr', ['+', tc, 336]], 0]]
+                                ],
+                                [
+                                    'if',
+                                    ['or', ['u>', used_sb, mlft], ['u>', msz, ['-', mlft, used_sb]]],
+                                    [progn, ['call-void', "rt_sandbox_mem_err"], [ret, [nil]]]
+                                ]
+                            ]
                         ],
                         [
-                            'let*',
-                            [
-                                [sb, i64, ['tc-load', sandbox]],
-                                [oflags, i64, [call, "rt_w1s_out_oflags", sb]],
-                                [fd, i64, [sys, openat, -100, ['+', ['-', ['val->i64', path], 2], 16], oflags, 493]]
-                            ],
-                            [
-                                'if',
-                                ['<', fd, 0],
-                                [progn, ['sys-void', munmap, buf, msz], ['call-void', "rt_w1s_io_err"], [ret, [nil]]]
-                            ],
+                            'let',
+                            [[buf, i64, [call, "rt_w1s_mmap_anon", msz, 0]]],
+                            ['if', ['<=', buf, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                            [store, i64, ['i64->ptr', ['+', tc, 88]], 0, buf],
+                            [store, i64, ['i64->ptr', ['+', tc, 312]], 0, msz],
                             [
                                 'if',
-                                ['==', sb, 2],
+                                ['!=', [call, "rt_w1s_unpack_chunks", buf, tail, ['+', buf, tsz]], 0],
                                 [
-                                    'let*',
-                                    [
-                                        [st, ptr, [alloca, 48]],
-                                        [src, i64, [call, "rt_w1s_stat_fd", fd, st]],
-                                        [mode, i64, ['if', ['<', src, 0], 0, [load, i64, st, 0]]]
-                                    ],
-                                    [
-                                        'if',
-                                        ['or', ['<', src, 0], ['!=', ['and', mode, 61440], 32768]],
-                                        [
-                                            progn,
-                                            ['sys-void', close, fd],
-                                            ['sys-void', munmap, buf, msz],
-                                            ['call-void', "rt_w1s_io_err"],
-                                            [ret, [nil]]
-                                        ]
-                                    ]
+                                    progn,
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    ['sys-void', munmap, buf, msz],
+                                    ['call-void', "rt_w1s_io_err"],
+                                    [ret, [nil]]
                                 ]
                             ],
                             [
-                                'let',
-                                [[wrc, i64, [call, "rt_w1s_write_all_chk", fd, buf, tsz]]],
+                                'let*',
+                                [
+                                    [sb, i64, ['tc-load', sandbox]],
+                                    [oflags, i64, [call, "rt_w1s_out_oflags", sb]],
+                                    [fd, i64, [sys, openat, -100, ['+', ['-', ['val->i64', path], 2], 16], oflags, 493]]
+                                ],
                                 [
                                     'if',
-                                    ['==', ['and', oflags, 512], 0],
-                                    ['set!', wrc, [call, "rt_w1s_trunc_tail", fd, ['if', ['==', wrc, 0], tsz, 0], wrc]]
+                                    ['<', fd, 0],
+                                    [
+                                        progn,
+                                        [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                        [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                        ['sys-void', munmap, buf, msz],
+                                        ['call-void', "rt_w1s_io_err"],
+                                        [ret, [nil]]
+                                    ]
                                 ],
-                                ['if', ['==', wrc, 0], ['sys-void', fchmod, fd, 493]],
-                                ['sys-void', close, fd],
-                                ['sys-void', munmap, buf, msz],
-                                ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                [ret, [true]]
+                                [
+                                    'if',
+                                    ['==', sb, 2],
+                                    [
+                                        'let*',
+                                        [
+                                            [st, ptr, [alloca, 48]],
+                                            [src, i64, [call, "rt_w1s_stat_fd", fd, st]],
+                                            [mode, i64, ['if', ['<', src, 0], 0, [load, i64, st, 0]]]
+                                        ],
+                                        [
+                                            'if',
+                                            ['or', ['<', src, 0], ['!=', ['and', mode, 61440], 32768]],
+                                            [
+                                                progn,
+                                                ['sys-void', close, fd],
+                                                [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                                [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                                ['sys-void', munmap, buf, msz],
+                                                ['call-void', "rt_w1s_io_err"],
+                                                [ret, [nil]]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                [
+                                    'let',
+                                    [[wrc, i64, [call, "rt_w1s_write_all_chk", fd, buf, tsz]]],
+                                    [
+                                        'if',
+                                        ['==', ['and', oflags, 512], 0],
+                                        ['set!', wrc, [call, "rt_w1s_trunc_tail", fd, ['if', ['==', wrc, 0], tsz, 0], wrc]]
+                                    ],
+                                    ['if', ['==', wrc, 0], ['sys-void', fchmod, fd, 493]],
+                                    ['sys-void', close, fd],
+                                    [store, i64, ['i64->ptr', ['+', tc, 88]], 0, 0],
+                                    [store, i64, ['i64->ptr', ['+', tc, 312]], 0, 0],
+                                    ['sys-void', munmap, buf, msz],
+                                    ['if', ['<', wrc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
+                                    [ret, [true]]
+                                ]
                             ]
                         ]
                     ]

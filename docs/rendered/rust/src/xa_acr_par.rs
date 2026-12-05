@@ -1028,7 +1028,13 @@ fn xa_acr_par_abi_routines() -> Val {
                                         ]
                                     ],
                                     vec![sym("call-void"), "rt_w1s_fut_weak_unreg", sym("cell")],
-                                    vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cell")], 8, 4096],
+                                    vec![
+                                        sym("store"),
+                                        sym("i64"),
+                                        vec![sym("i64->ptr"), sym("cell")],
+                                        8,
+                                        vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]
+                                    ],
                                     vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cell")], 16, 0],
                                     vec![sym("call-void"), "rt_w2p_msg_free", sym("cell")],
                                     vec![
@@ -1044,7 +1050,13 @@ fn xa_acr_par_abi_routines() -> Val {
                             ],
                             vec![
                                 sym("progn"),
-                                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cell")], 8, 4096],
+                                vec![
+                                    sym("store"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), sym("cell")],
+                                    8,
+                                    vec![sym("if"), vec![sym("=="), vec![sym("arch-id")], 1], 16384, 4096]
+                                ],
                                 vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("cell")], 16, 0],
                                 vec![sym("call-void"), "rt_w2p_msg_free", sym("cell")]
                             ]

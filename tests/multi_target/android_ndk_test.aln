@@ -812,8 +812,9 @@
     "(export-c \"c1_count\" c1-count ((p c-str)) -> i64)\n"
     "(export-c \"c1_append\" c1-append ((p c-str) (txt c-str)) -> i64)\n"))
 
-;; H3/F2 leak library: the parallel exports plus a compound par-let that ships a 2000-element list to a pool worker and
-;; a 2000-element result list back (transfer images through the rt_xf_blk_head block cache and the message slab).
+;; H3/F2/R35 leak library: the parallel exports plus a compound par-let that ships a 2000-element list to a pool worker
+;; and back (transfer images through rt_xf_blk_head and message slab) AND an 8-way par-let returning small heap pairs
+;; (<= 208 B, carving 16 KiB chunks in rt_w2p_smsg_alloc that rt_lib_free_scratch must unmap on shutdown).
 (def and-leak-src () -> str
   (cat
     (and-par-src)
@@ -825,10 +826,18 @@
     "  (let ((xs (and-mk 0 n nil)))\n"
     "    (par-let ((a (and-mk 0 n nil)) (b (and-sum xs 0)))\n"
     "      (fx+ (fx+ (len a) b) (and-sum a 0)))))\n"
-    "(export-c \"and_xfer\" and-xfer ((n i64)) -> i64)\n"))
+    "(def and-small ((k i64)) -> i64\n"
+    "  (par-let ((a (cons k (str k))) (b (cons (fx+ k 1) (str (fx+ k 1))))\n"
+    "            (c (cons (fx+ k 2) (str (fx+ k 2)))) (d (cons (fx+ k 3) (str (fx+ k 3))))\n"
+    "            (e (cons (fx+ k 4) (str (fx+ k 4)))) (f (cons (fx+ k 5) (str (fx+ k 5))))\n"
+    "            (g (cons (fx+ k 6) (str (fx+ k 6)))) (h (cons (fx+ k 7) (str (fx+ k 7)))))\n"
+    "    (fx+ (fx+ (fx+ (car a) (car b)) (fx+ (car c) (car d)))\n"
+    "         (fx+ (fx+ (car e) (car f)) (fx+ (car g) (car h))))))\n"
+    "(export-c \"and_xfer\" and-xfer ((n i64)) -> i64)\n"
+    "(export-c \"and_small\" and-small ((k i64)) -> i64)\n"))
 
 ;; C99 host for the H3 leak check: write(2) markers bracket init, the parallel exports (on Bionic pool workers), the
-;; 2000-element list transfer, detach and shutdown so the strace log isolates the library's own mappings.
+;; 2000-element list transfer, small-message par-let calls, detach and shutdown so strace isolates library mappings.
 (def and-leak-host-c () -> str
   (cat
     "#include <stdio.h>\n#include <stdint.h>\n#include <unistd.h>\n#include <pthread.h>\n#include \"and_leak.h\"\n"
@@ -837,10 +846,11 @@
     "  (void)!write(1, \"AND_LEAK_BEGIN\\n\", 15);\n"
     "  if (alien_lib_init() != 0) return 2;\n"
     "  int64_t a = and_par(10), b = and_fold(5), c = and_fut(7), x = and_xfer(2000);\n"
+    "  int64_t sm = and_small(1) + and_small(10);\n"
     "  int d = alien_lib_thread_detach();\n  int s = alien_lib_shutdown();\n"
     "  (void)!write(1, \"AND_LEAK_END\\n\", 13);\n"
-    "  printf(\"AND_LEAK:%lld:%lld:%lld:%lld:%d:%d\\n\", (long long)a, (long long)b, (long long)c, (long long)x, d, s);\n"
-    "  return (a == 95 && b == 45 && c == 70 && x == 4000000 && d == 0 && s == 0) ? 0 : 1;\n}\n"))
+    "  printf(\"AND_LEAK:%lld:%lld:%lld:%lld:%lld:%d:%d\\n\", (long long)a, (long long)b, (long long)c, (long long)x, (long long)sm, d, s);\n"
+    "  return (a == 95 && b == 45 && c == 70 && x == 4000000 && sm == 144 && d == 0 && s == 0) ? 0 : 1;\n}\n"))
 
 ;; H4: x86-64 Linux program with par-let pool workers and an OS-thread actor, built with --gc-size 65536.
 (def and-gc-par-src () -> str
@@ -998,17 +1008,34 @@
     ((and-has-p (car ls) needle) (and-count-lines (cdr ls) needle (fx+ acc 1)))
     (t (and-count-lines (cdr ls) needle acc))))
 
-;; F1: every message slab node is whole pages even on 16 KiB-page kernels: on AArch64 rt_w2p_msg_alloc carves 16 KiB
-;; nodes (shift 14, never a 4 KiB node constant) and rt_lib_free_msg_slabs / rt_lib_free_orphans_raw unmap 16 KiB.
+;; F1 + Sol-1 R35/R39: every message slab node and future block is 16 KiB on AArch64, rt_w2p_pool_grow spawns Bionic
+;; pthreads via rt_pal_thread_spawn_tc (never -ENOSYS rt_pal_spawn_thread), GC trim boundaries align to 16 KiB
+;; (#0xffffffffffffc000 in rt_w1s_old_keep and rt_w1s_ring_leave), and rt_w1s_thp_hint gates strictly on sandbox==2
+;; ([x28, #0x140]) and ACR TC slots (TC+122888 / TC+123000 via #0x1e, lsl #12 + #0x8 / #0x78), never thread-kind or non-main.
 (def and-a64-slab-ok-p ((dis str)) -> bool
   (let* ((ch (and-chunks (s/split-lines dis) "" nil nil))
          (ma (and-chunk-named ch "rt_w2p_msg_alloc"))
          (mf (and-chunk-named ch "rt_w2p_msg_free"))
          (fs (and-chunk-named ch "rt_lib_free_msg_slabs"))
-         (fo (and-chunk-named ch "rt_lib_free_orphans_raw")))
+         (fo (and-chunk-named ch "rt_lib_free_orphans_raw"))
+         (fr (and-chunk-named ch "rt_w2p_fut_release_blk"))
+         (fd (and-chunk-named ch "rt_w2p_fut_drain_dead"))
+         (f1 (and-chunk-named ch "rt_w1s_fut_release_blk"))
+         (pg (and-chunk-named ch "rt_w2p_pool_grow"))
+         (ok (and-chunk-named ch "rt_w1s_old_keep"))
+         (rl (and-chunk-named ch "rt_w1s_ring_leave"))
+         (th (and-chunk-named ch "rt_w1s_thp_hint")))
     (and (and-has-p ma "// =16384") (not (and-has-p ma "// =4096"))
          (and-has-p mf "// =16384") (and-has-p fs "// =16384") (not (and-has-p fs "// =4096"))
-         (and-has-p fo "// =16384"))))
+         (and-has-p fo "// =16384")
+         (and-has-p fr "// =16384") (not (and-has-p fr "// =4096"))
+         (and-has-p fd "// =16384") (not (and-has-p fd "// =4096"))
+         (and-has-p f1 "// =16384") (not (and-has-p f1 "// =4096"))
+         (and-has-p pg "<rt_pal_thread_spawn_tc>") (not (and-has-p pg "<rt_pal_spawn_thread>"))
+         (and-has-p ok "#0xffffffffffffc000") (and-has-p rl "#0xffffffffffffc000")
+         (and-has-p th "[x28, #0x140]") (and-has-p th "#0x1e, lsl #12")
+         (and-has-p th ", #0x8]") (and-has-p th ", #0x78]")
+         (not (and-has-p th "[x28, #0x8]")) (not (and-has-p th "[x28, #0x110]")))))
 
 ;; mt2 audit 45871a80 checks (C1 H2 H3 H4 M3, re-review F1 F2) on Android / AArch64 Linux --lib objects and an x86-64
 ;; Linux object.
@@ -1083,9 +1110,9 @@
                          (lines (if (null mid) nil (cdr mid)))
                          (live (and-st-live lines nil))
                          (maps (and-count-lines lines "mmap(NULL, " 0)))
-                    (and-check s1b (cat "audit H3/F2: x86-64-linux-android --lib init + pool par calls + 2000-element par-let "
-                                        "list transfer + shutdown leaves 0 mapped bytes (strace)")
-                      (and b-lk (fx= (at rr 0) 0) (and-has-p (at rr 1) "AND_LEAK:95:45:70:4000000:0:0") (not (null mid))
+                    (and-check s1b (cat "audit H3/F2/R35: x86-64-linux-android --lib init + pool par + 2000-element list + "
+                                        "small-msg par-let + shutdown leaves 0 mapped bytes (strace)")
+                      (and b-lk (fx= (at rr 0) 0) (and-has-p (at rr 1) "AND_LEAK:95:45:70:4000000:144:0:0") (not (null mid))
                            (fx> maps 0) (fx= (and-live-bytes live 0) 0) (fx= (and-count-lines lines "mremap(" 0) 0)))))))
          ;; H4: --gc-size reaches the pool worker and actor nurseries through rt_semi_size.
          (gc-aln (cat tmp "/gc_par.aln"))

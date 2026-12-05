@@ -1687,9 +1687,10 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                         sym("if"),
                         vec![sym(">"), sym("timeout_ns"), 0],
                         vec![
-                            sym("progn"),
-                            vec![sym("set!"), sym("tms"), vec![sym("sdiv"), vec![sym("+"), sym("timeout_ns"), 999999], 1000000]],
-                            vec![sym("if"), vec![sym(">"), sym("tms"), 4294967294], vec![sym("set!"), sym("tms"), 4294967294]]
+                            sym("if"),
+                            vec![sym(">"), sym("timeout_ns"), 4294967294000000],
+                            vec![sym("set!"), sym("tms"), 4294967294],
+                            vec![sym("set!"), sym("tms"), vec![sym("sdiv"), vec![sym("+"), sym("timeout_ns"), 999999], 1000000]]
                         ]
                     ],
                     vec![
@@ -3222,7 +3223,20 @@ pub fn xa_air_rt_pal_win_routines() -> Val {
                                     ],
                                     vec![sym("ret"), -22]
                                 ],
-                                vec![sym("set!"), sym("tns"), vec![sym("+"), vec![sym("*"), sym("sec"), 1000000000], sym("nsec")]]
+                                vec![
+                                    sym("set!"),
+                                    sym("tns"),
+                                    vec![
+                                        sym("if"),
+                                        vec![
+                                            sym("or"),
+                                            vec![sym(">"), sym("sec"), 9223372036],
+                                            vec![sym("and"), vec![sym("=="), sym("sec"), 9223372036], vec![sym(">"), sym("nsec"), 854775807]]
+                                        ],
+                                        9223372036854775807,
+                                        vec![sym("+"), vec![sym("*"), sym("sec"), 1000000000], sym("nsec")]
+                                    ]
+                                ]
                             ]
                         ],
                         vec![sym("ret"), vec![sym("call"), "rt_pal_futex_wait", sym("addr"), sym("val"), sym("tns")]]

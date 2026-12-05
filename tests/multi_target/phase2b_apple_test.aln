@@ -828,9 +828,15 @@
                          (not (null (member (list 0 69632 16384) dcalls)))
                          (not (null (member (list 73728 122880 16384) dcalls))))))
       (if drop-ok nil (print-err (cat "  [HIGH-1] page helpers " (str pages) "; tc drop (lo hi pg) calls: " (str dcalls))))
-      (p2b-check s17 (cat "audit R28 HIGH-1: Apple pooled-TC cold-page drop madvises only whole 16 KiB pages inside "
-                          "[TC..TC+0x1e000) at every 132 KiB-stride base alignment")
-        drop-ok))))
+      (let* ((s18 (p2b-check s17 (cat "audit R28 HIGH-1: Apple pooled-TC cold-page drop madvises only whole 16 KiB pages inside "
+                                      "[TC..TC+0x1e000) at every 132 KiB-stride base alignment")
+                    drop-ok))
+             ;; Sol-1 R35/R39: Darwin ACR slab/legacy slot pads align to 16 KiB (>= 4 sites), and Darwin futex bridge
+             ;; clamps sec > 9223372036 before * 1e9.
+             (s19 (p2b-check s18 "audit R35: Darwin ACR slab and legacy slot pads align to 16 KiB"
+                    (and b-racr (fx>= (p2b-count d-racr "; =16384\n" 0 0) 4)))))
+        (p2b-check s19 "audit R35: Darwin futex timespec bridge clamps sec > 9223372036 before * 1e9"
+          (and b-dlib (p2b-has-p d-dlib "#0x7d04") (p2b-has-p d-dlib "#0x25c1, lsl #16")))))))
 
 ;; Build the Apple objects and run every structural, layout and live check in tmp.
 (def p2b-suite ((tmp str)) -> i64 (!io !fs !exec)

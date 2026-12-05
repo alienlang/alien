@@ -909,7 +909,13 @@ function xaAcrParAbiRoutines() {
                     ]
                   ],
                   [sym("call-void"), "rt_w1s_fut_weak_unreg", sym("cell")],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 8n, 4096n],
+                  [
+                    sym("store"),
+                    sym("i64"),
+                    [sym("i64->ptr"), sym("cell")],
+                    8n,
+                    [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]
+                  ],
                   [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 16n, 0n],
                   [sym("call-void"), "rt_w2p_msg_free", sym("cell")],
                   [
@@ -925,7 +931,13 @@ function xaAcrParAbiRoutines() {
               ],
               [
                 sym("progn"),
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 8n, 4096n],
+                [
+                  sym("store"),
+                  sym("i64"),
+                  [sym("i64->ptr"), sym("cell")],
+                  8n,
+                  [sym("if"), [sym("=="), [sym("arch-id")], 1n], 16384n, 4096n]
+                ],
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cell")], 16n, 0n],
                 [sym("call-void"), "rt_w2p_msg_free", sym("cell")]
               ]
