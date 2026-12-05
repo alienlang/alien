@@ -649,6 +649,7 @@ def xa_air_rt_pal_core_routines():
             [
                 sym("impl"),
                 [sym("apple"), [sym("ret"), 0]],
+                [sym("windows"), [sym("ret"), 0]],
                 [sym("portable"), [sym("ret"), [sym("sys"), sym("madvise"), sym("addr"), sym("sz"), sym("advice")]]]
             ]
         ],
