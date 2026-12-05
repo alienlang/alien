@@ -244,19 +244,22 @@
          (s8 (start-daemon-with-env! rt-bin tmpdir "t8" "ALIEN_ML_THREADS=8"))
          (tr (xa-try
                (lambda ()
-                 ;; F1 regression: fresh daemons start with pool_threads=0 before any parallel op.
+                 ;; F1 & R2-6 regressions: fresh daemons start with pool_threads=0 and tbe_scratch_bytes=0.
                  (assert-eq "fresh s2 pool_threads=0" "0" (info-field! s2 "pool_threads"))
                  (assert-eq "fresh s4 pool_threads=0" "0" (info-field! s4 "pool_threads"))
                  (assert-eq "fresh s8 pool_threads=0" "0" (info-field! s8 "pool_threads"))
+                 (assert-eq "fresh s4 tbe_scratch_bytes=0" "0" (info-field! s4 "tbe_scratch_bytes"))
                  ;; Unweighted SUM + wd=0.01 across 1, 2, 4, 8 threads (Path A) -> bit-identical!
                  (let* ((r1 (run-bwd-once! s1 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r2 (run-bwd-once! s2 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r4 (run-bwd-once! s4 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t))
                         (r8 (run-bwd-once! s8 flat-w row-offs idxs boffs nil acc-init dout batch n-tables d 0.1 1e-6 0.01 0 t)))
-                   ;; F1 regression: prove TBE_BWD_ADAGRAD actually initialized & used >1 threads!
+                   ;; F1 & R2-6 regressions: prove TBE_BWD_ADAGRAD initialized workers and accounts for arena bytes.
                    (assert-eq "s2 pool_threads=2 after TBE_BWD" "2" (info-field! s2 "pool_threads"))
                    (assert-eq "s4 pool_threads=4 after TBE_BWD" "4" (info-field! s4 "pool_threads"))
                    (assert-eq "s8 pool_threads=8 after TBE_BWD" "8" (info-field! s8 "pool_threads"))
+                   (let ((sb (strx/parse-int-strict (info-field! s4 "tbe_scratch_bytes"))))
+                     (assert-true "s4 tbe_scratch_bytes>0 after TBE_BWD" (and (not (null sb)) (fx> sb 0))))
                    (assert-exact-list "bwd sum w 1 vs 2" (car r1) (car r2))
                    (assert-exact-list "bwd sum a 1 vs 2" (cdr r1) (cdr r2))
                    (assert-exact-list "bwd sum w 1 vs 4" (car r1) (car r4))
@@ -754,13 +757,25 @@
     (rt/rt-free sess (ten/tensor-rt-handle (nth 3 g-outs)))
     t))
 
+;; Asserts that an invalid t-tbe-fwd graph fails closed in BOTH pure eval and the daemon runtime.
+(def assert-tbe-pure-and-rt-err! (sess name node pure-needle rt-needle) (!io !fs !net !try)
+  (let* ((p-res (xa-try (lambda () (ten/tensor-to-list node))))
+         (p-ok (and (eq (at p-res 0) 'err) (strx/contains (str (at p-res 1)) pure-needle)))
+         (r-res (xrt/ml-run! sess (list node) nil)))
+    (if (not p-ok)
+      (error (cat "EXPECTED pure err (" pure-needle ") in " name ", got: " (format-sexp p-res)))
+      t)
+    (assert-err-contains (cat name " (daemon)") r-res rt-needle)))
+
 ;; Gate 4: Tests INTERACT_DOT_FWD/BWD shapes, tile boundaries (>64), lazy pool init, pure eval, edge cases, errors, and ml-compile-fast.
 (def test-gate4-interact-dot! (sess rt-bin tmpdir) (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 4] Fused INTERACT_DOT_FWD/BWD (bit-exact f32, VJP, >64 tile boundary, lazy pool init, pure eval, ml-compile-fast)...")
   (check-interact-shape! sess 1 4 16)
   (check-interact-shape! sess 8 5 37)
   (check-interact-shape! sess 16 26 64)
-  ;; Exercises both c0 > 64 and k0 > 64 tiling boundaries!
+  ;; Odd tail shapes (rem in 1..15) and >64 tile boundaries (R2-5 masked AVX-512 tail check)
+  (check-interact-shape! sess 4 5 17)
+  (check-interact-shape! sess 2 17 31)
   (check-interact-shape! sess 4 70 70)
 
   ;; F1 regression: fresh ALIEN_ML_THREADS=4 daemons initialize pool_threads from 0 to 4 on first INTERACT_DOT_FWD and INTERACT_DOT_BWD.
@@ -815,6 +830,53 @@
     (rt/rt-free sess (ten/tensor-rt-handle (nth 0 rt-p)))
     (rt/rt-free sess (ten/tensor-rt-handle (nth 1 rt-p)))
     (rt/rt-free sess (ten/tensor-rt-handle (car rt-t))))
+
+  ;; R2-1 regression: pure t-tbe-fwd validates CSR and local table bounds identically to the daemon.
+  (let* ((w5 (ten/tensor-from-f32-list '(5 2) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0)))
+         (ro-ok (ten/tensor-from-i64-list '(3) '(0 2 5)))
+         (bo-ok (ten/tensor-from-i64-list '(3) '(0 1 2)))
+         (ix-ok (ten/tensor-from-i64-list '(2) '(1 2)))
+         ;; Valid nonzero bag_offsets[0]: unused prefix index 99 before bo[0]=1 must be allowed in both paths
+         (ix-nz (ten/tensor-from-i64-list '(3) '(99 1 2)))
+         (bo-nz (ten/tensor-from-i64-list '(3) '(1 2 3)))
+         (tbe-nz (ops/t-tbe-fwd w5 ro-ok ix-nz bo-nz nil 1 2 2 'sum))
+         (pure-nz (ten/tensor-to-list tbe-nz))
+         (rt-nz-res (assert-ok "rt tbe nz" (xrt/ml-run! sess (list tbe-nz) nil)))
+         (rt-nz (assert-ok "dl tbe nz" (xrt/ml-to-host-list! sess (car rt-nz-res)))))
+    (assert-exact-list "pure t-tbe-fwd nonzero bo[0] matches daemon" rt-nz pure-nz)
+    (rt/rt-free sess (ten/tensor-rt-handle (car rt-nz-res)))
+    ;; (a) Local index >= V_t (table 0 has V0=2, index 2 would cross into table 1)
+    (assert-tbe-pure-and-rt-err! sess "tbe local oob"
+                                 (ops/t-tbe-fwd w5 ro-ok (ten/tensor-from-i64-list '(2) '(2 0)) bo-ok nil 1 2 2 'sum)
+                                 "index out of table bounds" "ERR_RANGE")
+    ;; (b) Negative index (-1)
+    (assert-tbe-pure-and-rt-err! sess "tbe neg idx"
+                                 (ops/t-tbe-fwd w5 ro-ok (ten/tensor-from-i64-list '(2) '(-1 0)) bo-ok nil 1 2 2 'sum)
+                                 "index out of table bounds" "ERR_RANGE")
+    ;; (c) Non-monotonic bag_offsets
+    (assert-tbe-pure-and-rt-err! sess "tbe non-mono bo"
+                                 (ops/t-tbe-fwd w5 ro-ok ix-ok (ten/tensor-from-i64-list '(3) '(0 2 1)) nil 1 2 2 'sum)
+                                 "bag_offsets non-monotonic" "ERR_RANGE")
+    ;; (d) Non-zero table_row_offsets[0]
+    (assert-tbe-pure-and-rt-err! sess "tbe nonzero ro[0]"
+                                 (ops/t-tbe-fwd w5 (ten/tensor-from-i64-list '(3) '(1 2 5)) ix-ok bo-ok nil 1 2 2 'sum)
+                                 "table_row_offsets[0] must be 0" "ERR_RANGE")
+    ;; (e) Non-monotonic table_row_offsets
+    (assert-tbe-pure-and-rt-err! sess "tbe non-mono ro"
+                                 (ops/t-tbe-fwd w5 (ten/tensor-from-i64-list '(3) '(0 3 2)) ix-ok bo-ok nil 1 2 2 'sum)
+                                 "table_row_offsets not monotonic" "ERR_RANGE")
+    ;; (f) Weights shorter than total_rows * D
+    (assert-tbe-pure-and-rt-err! sess "tbe short weights"
+                                 (ops/t-tbe-fwd w5 (ten/tensor-from-i64-list '(3) '(0 2 6)) ix-ok bo-ok nil 1 2 2 'sum)
+                                 "weights shorter" "ERR_RANGE")
+    ;; (g) bag_offsets shorter than T*B+1
+    (assert-tbe-pure-and-rt-err! sess "tbe short bo"
+                                 (ops/t-tbe-fwd w5 ro-ok ix-ok (ten/tensor-from-i64-list '(2) '(0 1)) nil 1 2 2 'sum)
+                                 "bag_offsets shorter" "ERR_RANGE")
+    ;; (h) bag_offsets exceeding indices length
+    (assert-tbe-pure-and-rt-err! sess "tbe bo past ix"
+                                 (ops/t-tbe-fwd w5 ro-ok ix-ok (ten/tensor-from-i64-list '(3) '(0 1 3)) nil 1 2 2 'sum)
+                                 "bag_offsets non-monotonic or out of range" "ERR_RANGE"))
 
   ;; Edge cases via direct RPC: T=0, D=0, B=0, and fail-closed errors
   (let* ((d4 (assert-ok "d4" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2 4) '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)))))

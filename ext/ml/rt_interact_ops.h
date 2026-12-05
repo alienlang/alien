@@ -95,7 +95,7 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
 #if defined(__AVX512F__)
     /* Fixed 16 KiB + padding L1-resident transposed column tile vt[kb][64]. */
     _Alignas(64) float vt[64 * 64 + 16];
-    memset(vt + 64 * 64, 0, 16 * sizeof(float));
+    memset(vt, 0, sizeof(vt));
 #endif
 
     for (int64_t b = b_start; b < b_end; ++b) {
@@ -156,22 +156,15 @@ static void rt_interact_dot_fwd_worker(void *vctx, int tid, int nthreads) {
                     }
                     if (j < cnt) {
                         int64_t rem = cnt - j;
-                        _Alignas(64) float tmp[16];
-                        if (k0 == 0) {
-                            memset(tmp, 0, sizeof(tmp));
-                        } else {
-                            memset(tmp, 0, sizeof(tmp));
-                            for (int64_t l = 0; l < rem; ++l) tmp[l] = op[j + l];
-                        }
-                        __m512 acc = _mm512_load_ps(tmp);
+                        __mmask16 mask = (__mmask16)((1u << (unsigned)rem) - 1u);
+                        __m512 acc = (k0 == 0) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(mask, op + j);
                         const float *vt_col = vt + (cc_start + j);
                         for (int64_t kk = 0; kk < kb; ++kk) {
                             __m512 v_r = _mm512_set1_ps(vr[kk]);
-                            __m512 v_c = _mm512_loadu_ps(vt_col + kk * 64);
+                            __m512 v_c = _mm512_maskz_loadu_ps(mask, vt_col + kk * 64);
                             acc = _mm512_add_ps(acc, _mm512_mul_ps(v_r, v_c));
                         }
-                        _mm512_store_ps(tmp, acc);
-                        for (int64_t l = 0; l < rem; ++l) op[j + l] = tmp[l];
+                        _mm512_mask_storeu_ps(op + j, mask, acc);
                     }
                 }
             }
