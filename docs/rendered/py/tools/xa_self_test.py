@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 668 fns, 0 structs | 321 effectful]
+# [Alien pure view (python) | 670 fns, 0 structs | 323 effectful]
 # effects: sys-exec=117, spawn=13, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2788,7 +2788,44 @@ def xat_phase0_t9c_selfcheck():
     else:
         return None
 
-# Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions (tools/render included).
+# Phase 0 lint of the Phase 23 corpus: a missing or malformed `;; regress:` header or NAME.expected fails here, in the
+# cheap static gate, instead of only in a full corpus run. Returns nil, or the first problem found.
+# !caps: !fs-ro
+def xat_phase0_regress_lint(rdir):
+    st = sys_stat(rdir)
+    if ((st is None) or (not al_num_eq((nth(2, st) & 61440), 16384))):
+        return None
+    else:
+        return xat_phase0_regress_lint_loop(rdir, xat_rg_collect_files(sys_readdir(rdir), None))
+
+# Applies Phase 23's case checks (header prefix, strict mode list, NAME.expected) to each corpus file in turn.
+# !caps: !fs-ro
+def xat_phase0_regress_lint_loop(rdir, files):
+    if (files is None):
+        return None
+    else:
+        f = head(files)
+        name = al_sub(f, 0, al_wrap((al_len(f) - 4)))
+        hdr = xat_first_line(read_file(xat_path_join(rdir, f)))
+        hdr_ok = xat_startswith(hdr, ";; regress:")
+        mpos = string_find(hdr, "modes=", 0)
+        mres = (
+            xat_rg_modes_loop(("o1,o2,gc64k,eval" if (mpos < 0) else al_sub(hdr, al_wrap((mpos + 6)), al_len(hdr))), None)
+            if al_truthy(hdr_ok)
+            else cons(None, None)
+        )
+        if (not al_truthy(hdr_ok)):
+            return (f + ": first line must be ';; regress: modes=o1,o2,gc64k,eval' (got '" + xat_trunc(hdr, 80) + "')")
+        elif (not (head(mres) is None)):
+            return (f + ": bad header modes: " + head(mres))
+        elif (tail(mres) is None):
+            return (f + ": no modes would execute")
+        elif (not al_truthy(xat_stat_exists(xat_path_join(rdir, (name + ".expected"))))):
+            return (f + ": missing " + name + ".expected")
+        else:
+            return xat_phase0_regress_lint_loop(rdir, tail(files))
+
+# Phase 0: verify 48-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, 0 src/tools collisions (tools/render included), and well-formed tests/regress case headers.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
     t0 = sys_time_ns()
@@ -2883,6 +2920,18 @@ def xat_run_phase0(cfg):
                             al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
                     )
+                    rg_err = (
+                        None
+                        if (al_truthy(dups) or
+                            al_truthy(w12_sc) or
+                            al_truthy(t7_sc) or
+                            al_truthy(t9a_sc) or
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
+                            al_truthy(obj_err) or
+                            al_truthy(embed_err))
+                        else xat_phase0_regress_lint(cfg.get("regress-dir"))
+                    )
                     ms = xat_ms_since(t0)
                     if (not (dups is None)):
                         return ("Phase 0 tools/src name collision: " + head(dups))
@@ -2900,10 +2949,12 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 objdump sanity self-check: " + obj_err)
                     elif al_truthy(embed_err):
                         return embed_err
+                    elif al_truthy(rg_err):
+                        return ("Phase 0 regress corpus lint: " + rg_err)
                     elif (fcnt < 8):
                         return ("Phase 0 tools scan found only " + str(fcnt) + " tools/*.aln files (expected >= 8) in " + tools_dir)
                     else:
-                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/render/*.aln files)"))
+                        print(("  [PASS] Phase 0 (" + str(ms) + " ms): " + str(ndefs) + " defuns (" + str(al_len(assembled)) + " B), " + "48-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " + str(al_len(sib_map)) + " tool defuns (" + str(fcnt) + " tools/*.aln + tools/render/*.aln files), tests/regress headers OK"))
                         return None
 
 # Build the serialized IR/data/BSS program exercising x86-64 IR opcodes 0..75 (RIP-rel, SIB, rep-movsq, popcnt, lock atomics, pause).
