@@ -417,7 +417,7 @@ fn xa_acr_a64_clear_ir() -> Val {
     let __th_13 = xa_acr_a64_clear_pairs(0, 32, __th_12);
     let __th_14 = cons(vec![sym("lbl"), "rt_acr_clear_tc"], __th_13);
     let __th_15 = cons(vec![sym("ret")], __th_14);
-    let __th_16 = xa_acr_a64_clear_pairs(0, 14, __th_15);
+    let __th_16 = xa_acr_a64_clear_pairs(0, 16, __th_15);
     cons(vec![sym("lbl"), "rt_acr_clear_desc"], __th_16)
 }
 
