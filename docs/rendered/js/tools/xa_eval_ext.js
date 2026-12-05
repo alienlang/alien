@@ -23572,8 +23572,18 @@ function xaeDispatchPure2(bname, argVals, genv) {
     case sym("ffi-write-f64-vec"):
     case sym("ffi-read-i64-vec"):
     case sym("ffi-write-i64-vec"):
+    case sym("ffi-alloc-buf"):
+    case sym("ffi-free-buf"):
     {
       return xaeRaise(("FFI error: cannot execute foreign memory builtin '" + String(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
+    }
+    case sym("sys-fd-read-ptr"):
+    case sym("sys-fd-read-exact-ptr"):
+    case sym("sys-fd-write-ptr"):
+    case sym("sys-fd-read-bytes"):
+    case sym("sys-fd-write-bytes"):
+    {
+      return xaeRaise(("IO error: cannot execute raw-fd I/O builtin '" + String(bname) + "' in alien-eval interpreter (compile with --out-obj)"));
     }
     default:
     {
@@ -24530,7 +24540,14 @@ function xaeMakeEnvEx(isChild) {
     sym("ffi-read-f64-vec-into!"),
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
-    sym("ffi-write-i64-vec")
+    sym("ffi-write-i64-vec"),
+    sym("ffi-alloc-buf"),
+    sym("ffi-free-buf"),
+    sym("sys-fd-read-ptr"),
+    sym("sys-fd-read-exact-ptr"),
+    sym("sys-fd-write-ptr"),
+    sym("sys-fd-read-bytes"),
+    sym("sys-fd-write-bytes")
   ]);
   return [
     m2,
@@ -24622,7 +24639,14 @@ function xaeMakePureEnv() {
     sym("ffi-read-f64-vec-into!"),
     sym("ffi-write-f64-vec"),
     sym("ffi-read-i64-vec"),
-    sym("ffi-write-i64-vec")
+    sym("ffi-write-i64-vec"),
+    sym("ffi-alloc-buf"),
+    sym("ffi-free-buf"),
+    sym("sys-fd-read-ptr"),
+    sym("sys-fd-read-exact-ptr"),
+    sym("sys-fd-write-ptr"),
+    sym("sys-fd-read-bytes"),
+    sym("sys-fd-write-bytes")
   ]);
   return mapPut(xaeGenvWithBindings(env, bm), 7n, cons(sym("pure-env"), null));
 }

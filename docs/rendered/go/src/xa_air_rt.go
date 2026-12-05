@@ -18401,6 +18401,13 @@ func xaAirRtBcloTable() any {
 			[]any{"ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"},
 			[]any{"ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"},
 			[]any{"ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"},
+			[]any{"ffi_alloc_buf", 1, "rt_ffi_alloc_buf"},
+			[]any{"ffi_free_buf", 2, "rt_ffi_free_buf"},
+			[]any{"sys_fd_read_ptr", 3},
+			[]any{"sys_fd_read_exact_ptr", 3},
+			[]any{"sys_fd_write_ptr", 3},
+			[]any{"sys_fd_read_bytes", 2},
+			[]any{"sys_fd_write_bytes", 4},
 		},
 		m1,
 	)
