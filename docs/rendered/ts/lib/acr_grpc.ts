@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 240 fns, 28 structs | 96 effectful]
+// [Alien pure view (ts) | 246 fns, 28 structs | 99 effectful]
 // effects: spawn=12
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1765,40 +1765,39 @@ export namespace acr_grpc {
   }
 
   /**
-   * If a mailbox cannot take the terminal message, close independently: even a monitor notice may
-   * be dropped on a full mailbox. The manager still watches the coordinator for fallback cleanup.
+   * If a mailbox cannot take the terminal message, kill the coordinator so the manager's monitor closes
+   * the transport exactly once (avoiding double-close on raw TCP fds).
    */
   // local
-  /** @caps (!io !actors !try) */
-  function gsReaderAbort(tr: h2.H2transport, coord: Pid<GsMsg>): string {
-    trClose(tr);
+  /** @caps (!actors !try) */
+  function gsReaderAbort(coord: Pid<GsMsg>): string {
     sup.exitActor(coord, sym("kill"));
     return sym("coord-unavailable");
   }
 
   /** Forward EOF or a protocol error, with an out-of-band teardown on mailbox failure. */
   // local
-  /** @caps (!io !actors !try) */
-  function gsReaderEnd(tr: h2.H2transport, coord: Pid<GsMsg>, code: bigint, detail: string): string {
+  /** @caps (!actors !try) */
+  function gsReaderEnd(coord: Pid<GsMsg>, code: bigint, detail: string): string {
     if (al_truthy(grpcSend(coord, GsInEnd(code, detail)))) {
       return sym("input-ended");
     } else {
-      return gsReaderAbort(tr, coord);
+      return gsReaderAbort(coord);
     }
   }
 
-  /** Deliver one frame at a time, explicitly closing when the coordinator cannot keep up. */
+  /** Deliver one frame at a time, aborting when the coordinator cannot keep up. */
   // local
   /** @caps (!io !actors !try) */
   function gsReaderLoop(tr: h2.H2transport, buf: string, coord: Pid<GsMsg>): string {
     const __xar_m = gsDecodeFrame(buf);
     if (false) {
       if ((!(al_truthy(grpcSend(coord, GsInFrame(frame, net.acrMonotonicNs())))))) {
-        return gsReaderAbort(tr, coord);
+        return gsReaderAbort(coord);
       } else {
         const __xar_msg = recvTimeout(20000n); // recv-match
         if (__xar_msg === null) {
-          return gsReaderAbort(tr, coord);
+          return gsReaderAbort(coord);
         } else {
           const __xar_m_2 = __xar_msg[1];
           if ((__xar_m_2 !== null && typeof __xar_m_2 === "object" && __xar_m_2.tag === "GsReadNext")) {
@@ -1807,7 +1806,6 @@ export namespace acr_grpc {
           if ((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null))))) {
             const p = head(tail(__xar_m_2));
             if (al_equal(p, coord)) {
-              trClose(tr);
               return sym("coord-down");
             }
           }
@@ -1816,12 +1814,12 @@ export namespace acr_grpc {
       }
     }
     if (false) {
-      return gsReaderEnd(tr, coord, code, detail);
+      return gsReaderEnd(coord, code, detail);
     }
     if (false) {
       const chunk = trRead(tr, 65536n);
       if (((chunk === null) || (al_len(chunk) === 0n))) {
-        return gsReaderEnd(tr, coord, 0n, "eof");
+        return gsReaderEnd(coord, 0n, "eof");
       } else {
         return gsReaderLoop(tr, (buf + chunk), coord);
       }
@@ -1836,13 +1834,13 @@ export namespace acr_grpc {
     const pre = h2.acrH2Preface();
     const n = imin(al_len(buf), 24n);
     if ((!(al_equal(al_sub(buf, 0n, n), al_sub(pre, 0n, n))))) {
-      return gsReaderEnd(tr, coord, 1n, "invalid connection preface");
+      return gsReaderEnd(coord, 1n, "invalid connection preface");
     } else if ((al_len(buf) >= 24n)) {
       return gsReaderLoop(tr, al_sub(buf, 24n, al_len(buf)), coord);
     } else {
       const chunk = trRead(tr, 65536n);
       if (((chunk === null) || (al_len(chunk) === 0n))) {
-        return gsReaderEnd(tr, coord, 0n, "eof");
+        return gsReaderEnd(coord, 0n, "eof");
       } else {
         return gsReaderPreface(tr, (buf + chunk), coord);
       }
@@ -2638,7 +2636,7 @@ export namespace acr_grpc {
     }
   }
 
-  /** Check required request pseudo-headers after parsing. */
+  /** Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1). */
   // local
   function gsReqHdrs(pairs: readonly [string, string][]): GsReqHdrs {
     const r = gsParseHdrs(pairs, null, null, makeGsreqhdrs("", new Map(), new Map()), new Map());
@@ -2647,8 +2645,10 @@ export namespace acr_grpc {
       return r;
     } else if ((!(ps.has(":method") && ps.has(":scheme") && ps.has(":path")))) {
       return gsreqhdrsWithErr(r, "missing required pseudo-header");
-    } else if ((al_len(ps.get(":path")) === 0n)) {
-      return gsreqhdrsWithErr(r, "empty :path");
+    } else if (((al_len(ps.get(":method")) === 0n) ||
+      (al_len(ps.get(":scheme")) === 0n) ||
+      (al_len(ps.get(":path")) === 0n))) {
+      return gsreqhdrsWithErr(r, "empty required pseudo-header");
     } else {
       return r;
     }
@@ -2753,11 +2753,11 @@ export namespace acr_grpc {
   }
 
   /**
-   * Decode one representation at a time, charging RFC 7541 field sizes before retaining any pair.
-   * On overflow close the connection rather than trying to reuse a partial dynamic table.
+   * Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
+   * table size updates before retaining any pair. On overflow close the connection.
    */
   // local
-  function gsHpackDecode(ctx: h2.Hpackctx, block: string, pos: bigint, size: bigint, count: bigint, acc: readonly [string, string][]): h2.Hpackdecoderes {
+  function gsHpackDecode(ctx: h2.Hpackctx, block: string, pos: bigint, size: bigint, count: bigint, upds: bigint, acc: readonly [string, string][]): h2.Hpackdecoderes {
     if ((pos === al_len(block))) {
       return h2.hpackok(reverse(acc), ctx);
     } else {
@@ -2768,6 +2768,8 @@ export namespace acr_grpc {
         return h2.hpackerr("truncated HPACK representation");
       } else if (((prefix === 5n) && (count > 0n))) {
         return h2.hpackerr("HPACK size update after header field");
+      } else if (((prefix === 5n) && (upds >= 32n))) {
+        return h2.hpackerr("too many HPACK dynamic table size updates");
       } else if (((!(prefix === 5n)) && (count >= 128n))) {
         return h2.hpackerr("too many decoded header fields");
       } else {
@@ -2777,14 +2779,14 @@ export namespace acr_grpc {
         }
         if (false) {
           if ((fields === null)) {
-            return gsHpackDecode(ctx1, block, next, size, count, acc);
+            return gsHpackDecode(ctx1, block, next, size, count, al_wrap((upds + 1n)), acc);
           } else {
             const p = head(fields);
             const total = al_wrap((size + al_wrap((32n + al_wrap((al_len(head(p)) + al_len(tail(p))))))));
             if ((total > 65536n)) {
               return h2.hpackerr("decoded header list exceeds 64 KiB");
             } else {
-              return gsHpackDecode(ctx1, block, next, total, al_wrap((count + 1n)), cons(p, acc));
+              return gsHpackDecode(ctx1, block, next, total, al_wrap((count + 1n)), upds, cons(p, acc));
             }
           }
         }
@@ -2797,7 +2799,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors !dyn !try) */
   function gsFinishHeaders(st: GsConn, sid: bigint, block: string, es: boolean, atNs: bigint): GsConn | null {
-    const __xar_m = gsHpackDecode(gsconnDec(st), block, 0n, 0n, 0n, null);
+    const __xar_m = gsHpackDecode(gsconnDec(st), block, 0n, 0n, 0n, 0n, null);
     if (false) {
       return gsFatal(st, 9n, detail);
     }
@@ -3332,27 +3334,34 @@ export namespace acr_grpc {
    * Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is
    * the activity count at the last progress mark. A connection with no running handler whose
    * progress-at is older than the idle budget is closed cleanly with GOAWAY(NO_ERROR), whatever
-   * half-open streams, PINGs or other control frames it carries.
+   * half-open streams, PINGs or other control frames it carries. A header block left unfinished
+   * (CONTINUATION pending) for 2 s is a connection error, GOAWAY(PROTOCOL_ERROR), busy or not.
    */
   // local
   /** @caps (!io !actors !dyn !try) */
   function gsLoop(st: GsConn, reader: Pid<GsReadAck>, seen: bigint): string {
     const now = net.acrMonotonicNs();
     const init = al_bool((!al_truthy(gsconnGotSettings(st))));
+    const inCont = al_bool((!(gsconnContSid(st) === 0n)));
+    const contUntil = (al_truthy(inCont) ? al_wrap((gsconnContAt(st) + 2000000000n)) : 0n);
     const s0 = gsDrain(gsExpireDue(st, mapKeys(gsconnStreams(st)), now));
     const busy = gsBusyP(gsconnStreams(s0), mapKeys(gsconnStreams(s0)));
     const s = ((al_truthy(busy) || (!(gsconnActivity(s0) === seen))) ? gsconnWithProgressAt(s0, now) : s0);
     const ss = gsconnStreams(s);
     const idleNs = gsIdleNs(s);
     const idleAt = al_wrap((gsconnProgressAt(s) + idleNs));
+    const baseUntil = (al_truthy(init) ? gsconnPrefaceUntil(s) : idleAt);
     const until = (
       al_truthy(gsSendableP(s, mapKeys(ss)))
         ? now
-        : gsNextDeadline(ss, mapKeys(ss), (al_truthy(init) ? gsconnPrefaceUntil(s) : idleAt), idleNs)
+        : gsNextDeadline(ss, mapKeys(ss), (al_truthy(inCont) ? imin(baseUntil, contUntil) : baseUntil), idleNs)
     );
     if ((al_truthy(init) && (now >= gsconnPrefaceUntil(s)))) {
       gsShutdown(s);
       return sym("preface-timeout");
+    } else if ((al_truthy(inCont) && (now >= contUntil))) {
+      gsFatal(s, 1n, "header block timeout");
+      return sym("header-timeout");
     } else if (((!al_truthy(init)) && (!al_truthy(busy)) && (now >= idleAt))) {
       gsFatal(s, 0n, "idle timeout");
       return sym("idle-timeout");
@@ -3591,9 +3600,7 @@ export namespace acr_grpc {
   // local
   /** @caps (!io !actors !dyn !try) */
   function gsMgrAdmit(m: GsMgr, tr: h2.H2transport, pc: string, acceptor: Pid<GsAcceptAck>, deadline: bigint): GsMgr {
-    if ((!(net.acrMonotonicNs() < deadline))) {
-      return m;
-    } else if ((al_len(gsmgrConns(m)) >= gsConnCap())) {
+    if (((!(net.acrMonotonicNs() < deadline)) || (al_len(gsmgrConns(m)) >= gsConnCap()))) {
       grpcSend(acceptor, GsAcceptAcked(deadline, null));
       return m;
     } else {
@@ -3788,33 +3795,32 @@ export namespace acr_grpc {
     }
   }
 
-  /** Transfer a transport only after acknowledged admission; a dead or stalled manager cannot orphan it. */
+  /**
+   * Transfer a transport only after acknowledged admission. The manager answers every offer (a stale one, past
+   * deadline, with owned nil), so waiting for that answer or its down notice with no racing timeout keeps a single
+   * owner: either a coordinator owns tr, or this acceptor closes it.
+   */
   // local
   /** @caps (!io !actors !try) */
   function gsHandoff(mgr: Pid<GsMgrMsg>, tr: h2.H2transport, pc: string): boolean {
     const deadline = al_wrap((net.acrMonotonicNs() + 1000000000n));
     if ((al_truthy(grpcSend(mgr, GsMgrAccept(tr, pc, self(), deadline))) &&
       al_truthy((() => {
-        const __xar_msg = recvTimeout(msUntil(deadline, net.acrMonotonicNs())); // recv-match
-        if (__xar_msg === null) {
-          return null;
-        } else {
-          const __xar_m = __xar_msg[1];
-          if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GsAcceptAcked")) {
-            const d = __xar_m.deadline;
-            const owned = __xar_m.owned;
-            if ((d === deadline)) {
-              return owned;
-            }
+        const __xar_msg = recv(); // recv-match
+        if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "GsAcceptAcked")) {
+          const d = __xar_msg.deadline;
+          const owned = __xar_msg.owned;
+          if ((d === deadline)) {
+            return owned;
           }
-          if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
-            const p = head(tail(__xar_m));
-            if (al_equal(p, mgr)) {
-              return null;
-            }
-          }
-          return null;
         }
+        if ((isPair(__xar_msg) && (head(__xar_msg) === sym("down")) && (isPair(tail(__xar_msg)) && true && (isPair(tail(tail(__xar_msg))) && true && (tail(tail(tail(__xar_msg))) === null))))) {
+          const p = head(tail(__xar_msg));
+          if (al_equal(p, mgr)) {
+            return null;
+          }
+        }
+        return null;
       })()))) {
       return true;
     } else {
@@ -3922,7 +3928,7 @@ export namespace acr_grpc {
    * 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
    * mTLS, 'timeout-ms); ALPN is always "h2". The options are parsed once; one accept loop hands every
    * socket to its own handshake actor, so silent sockets cannot block new clients. nil when the options
-   * are invalid or the port cannot be bound.
+   * are invalid (an unreadable 'client-ca-pem path included) or the port cannot be bound.
    */
   /** @caps (!io !fs-ro !actors !dyn !try) */
   export function grpcServerStartTlsOpts(port: bigint, routes: GrpcRoutes, certDer: string, key: string, topts: ReadonlyMap<string, string>, opts: GrpcServerOpts): GrpcServer | null {
@@ -3930,7 +3936,18 @@ export namespace acr_grpc {
     const tmo = gsHsMs(topts, grpcserveroptsHandshakeMs(o));
     const cfg = (
       (al_truthy(tlsOptsOk(key, certDer, topts)) && (tmo > 0n))
-        ? tls.acrTlsServerCfgOpts(certDer, key, mapPut(topts, sym("alpn"), "h2"))
+        ? (() => {
+          const r = xaTry(
+            ((): tls.Tlsservercfg | null => {
+              return tls.acrTlsServerCfgOpts(certDer, key, mapPut(topts, sym("alpn"), "h2"));
+            })
+          );
+          if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")))) {
+            return al_at(r, 1n);
+          } else {
+            return null;
+          }
+        })()
         : null
     );
     if ((cfg === null)) {
@@ -3967,7 +3984,8 @@ export namespace acr_grpc {
 
   /**
    * Stop a server: close the listener (waking every acceptor), GOAWAY and close every connection, and
-   * wait until acceptors and connections are gone; t when shutdown completed in time.
+   * wait until acceptors and connections are gone; t when shutdown completed in time. The manager exits right
+   * after replying and its down notice is consumed, so the caller's mailbox is left as it was.
    */
   /** @caps (!io !actors) */
   export function grpcServerStop(srv: GrpcServer): boolean {
@@ -3983,6 +4001,19 @@ export namespace acr_grpc {
       const __xar_m = __xar_msg[1];
       if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GsMgrStopped")) {
         const ok = __xar_m.ok;
+        {
+          const __xar_msg_2 = recvTimeout(5000n); // recv-match
+          if (__xar_msg_2 === null) {
+            null;
+          } else {
+            const __xar_m_2 = __xar_msg_2[1];
+            if (((isPair(__xar_m_2) && (head(__xar_m_2) === sym("down")) && (isPair(tail(__xar_m_2)) && true && (isPair(tail(tail(__xar_m_2))) && true && (tail(tail(tail(__xar_m_2))) === null)))) &&
+              ((p) => al_equal(p, mgr))(head(tail(__xar_m_2))))) {
+              const p = head(tail(__xar_m_2));
+              true;
+            }
+          }
+        }
         return ok;
       }
       if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
@@ -4091,7 +4122,7 @@ export namespace acr_grpc {
       const src = (((al_len(trl) === 0n) && (al_len(body) === 0n)) ? hdrs : trl);
       const code = parseStatus(al_map_get_or(src, "grpc-status", ""));
       const msg = grpcPctDecode(al_map_get_or(src, "grpc-message", ""));
-      if (((code < 0n) && (!(status === 200n)))) {
+      if (((!(status === 200n)) && ((code < 0n) || (code === 0n)))) {
         return makeGrpcstreamresponse(
           grpcHttpStatusToCode(status),
           ("HTTP status " + al_str(status)),
@@ -4173,7 +4204,11 @@ export namespace acr_grpc {
   export type GrpcCallReply = { tag: "GrpcCallDone"; from: Pid<GrpcCallReply>; res: h2.H2result };
   export function GrpcCallDone(from: Pid<GrpcCallReply>, res: h2.H2result): GrpcCallReply { return { tag: "GrpcCallDone", from, res }; }
 
-  /** Use only the time left after H2 admission. Cancel a timed-out request as soon as its ID is known. */
+  /**
+   * Use only the time left after H2 admission. Every wait here (admission, response) ends by the deadline and a
+   * timed-out request is cancelled without waiting for an answer, so the proxy running this exits right after the
+   * deadline and grpc-call-raw can always collect its exit.
+   */
   // local
   /** @caps (!io !actors) */
   function callH2(client: h2.H2client, path: string, body: string, md: ReadonlyMap<string, string>, timeoutP: boolean, until: bigint): h2.H2result {
@@ -4181,7 +4216,14 @@ export namespace acr_grpc {
     if ((left === 0n)) {
       return h2.h2err("request timeout");
     } else {
-      const handle = h2.acrH2RequestAsync(client, "POST", path, callHeaders(md, (al_truthy(timeoutP) ? left : 0n)), body);
+      const handle = h2.acrH2RequestAsyncWithin(
+        client,
+        "POST",
+        path,
+        callHeaders(md, (al_truthy(timeoutP) ? left : 0n)),
+        body,
+        left
+      );
       const remaining = msUntil(until, net.acrMonotonicNs());
       const r = ((remaining === 0n) ? h2.h2err("request timeout") : h2.acrH2Await(handle, remaining));
       const sid = h2.h2streamhandleStreamId(handle);
@@ -4189,7 +4231,7 @@ export namespace acr_grpc {
         const __xar_m = r;
         if (false) {
           if ((al_equal(detail, "request timeout") && (sid >= 0n))) {
-            h2.acrH2ResetStream(client, sid, 8n);
+            h2.acrH2CancelStream(client, sid);
           }
         } else {
           null;
@@ -4199,41 +4241,153 @@ export namespace acr_grpc {
     }
   }
 
+  /** Check every byte of a request :path from i (visible non-space ASCII only, preventing header injection). */
+  // local
+  function pathOkLoop(s: string, i: bigint, n: bigint): boolean {
+    if ((i >= n)) {
+      return true;
+    } else if (al_truthy((() => {
+      const c = al_at(s, i);
+      return (al_bool((c >= 33n)) && al_bool((c <= 126n)));
+    })())) {
+      return pathOkLoop(s, al_wrap((i + 1n)), n);
+    } else {
+      return null;
+    }
+  }
+
+  /** True for a non-empty HTTP/2 :path beginning with '/' and holding only visible ASCII bytes. */
+  // local
+  function grpcPathOk(path: string): boolean {
+    return (
+      (al_len(path) > 0n)
+        ? ((al_at(path, 0n) === 47n) ? pathOkLoop(path, 0n, al_len(path)) : null)
+        : null
+    );
+  }
+
   /**
-   * Count admission and response time against one deadline. The proxy can cancel after a late ID.
-   * H2 owns uploads; it must discard queued outbound DATA if trailers-only finishes a call early.
+   * Upper bound on how long a call waits for its proxy's down notice once the proxy has replied or the deadline
+   * passed. The proxy exits right after replying and every wait it makes ends by the deadline, so this is only
+   * reached when the scheduler cannot run it for that long.
+   */
+  // local
+  function callReapMs(): bigint {
+    return 2000n;
+  }
+
+  /** Consume the down notice of a proxy that is exiting, so no monitor message outlives the call. */
+  // local
+  /** @caps !actors */
+  function callReap(proxy: Pid<GrpcCallReply>): boolean {
+    const __xar_msg = recvTimeout(callReapMs()); // recv-match
+    if (__xar_msg === null) {
+      return null;
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, proxy)) {
+          return true;
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * After the caller's deadline: the proxy's own waits share it, so it now replies (a response that made the deadline
+   * by the proxy's clock is still returned) or exits without replying. Either way its down notice is consumed.
+   */
+  // local
+  /** @caps !actors */
+  function callWindDown(proxy: Pid<GrpcCallReply>): h2.H2result {
+    const __xar_msg = recvTimeout(callReapMs()); // recv-match
+    if (__xar_msg === null) {
+      return h2.h2err("request timeout");
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GrpcCallDone")) {
+        const from = __xar_m.from;
+        const r = __xar_m.res;
+        if (al_equal(from, proxy)) {
+          callReap(proxy);
+          return r;
+        }
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        if (al_equal(p, proxy)) {
+          return h2.h2err("request timeout");
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Wait for the proxy's reply until the deadline, consuming its down notice on every path (reply, crash, deadline).
+   * A normal exit without a reply means the proxy saw the deadline pass first, so it is DEADLINE_EXCEEDED rather than
+   * a failure, whichever of that notice and this actor's own timer arrives first.
+   */
+  // local
+  /** @caps (!io !actors) */
+  function callAwait(proxy: Pid<GrpcCallReply>, until: bigint): h2.H2result {
+    const __xar_msg = recvTimeout(msUntil(until, net.acrMonotonicNs())); // recv-match
+    if (__xar_msg === null) {
+      return callWindDown(proxy);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GrpcCallDone")) {
+        const from = __xar_m.from;
+        const r = __xar_m.res;
+        if (al_equal(from, proxy)) {
+          callReap(proxy);
+          return r;
+        }
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        const p = head(tail(__xar_m));
+        const reason = head(tail(tail(__xar_m)));
+        if (al_equal(p, proxy)) {
+          if (al_eq(reason, sym("normal"))) {
+            return h2.h2err("request timeout");
+          } else {
+            return h2.h2err("request proxy failed");
+          }
+        }
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
+   * reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
+   * reply and down notice are both consumed. H2 owns uploads; it must discard queued outbound DATA if trailers-only
+   * finishes a call early.
    */
   /** @caps (!io !actors) */
   export function grpcCallRaw(c: GrpcClient, path: string, body: string, md: ReadonlyMap<string, string>, timeoutMs: bigint): GrpcStreamResponse {
-    const wait = ((timeoutMs > 0n) ? imin(timeoutMs, 86400000n) : 3600000n);
-    const until = al_wrap((net.acrMonotonicNs() + al_wrap((wait * 1000000n))));
-    const me: Pid<GrpcCallReply> = self();
-    const proxy: Pid<GrpcCallReply> = spawn(
-      (() => {
-        const r = callH2(grpcclientH2(c), path, body, md, al_bool((timeoutMs > 0n)), until);
-        if ((msUntil(until, net.acrMonotonicNs()) > 0n)) {
-          send(me, GrpcCallDone(self(), r));
-        }
-        return sym("done");
-      }),
-      null
-    );
-    return interpret((() => {
-      const __xar_msg = recvTimeout(msUntil(until, net.acrMonotonicNs())); // recv-match
-      if (__xar_msg === null) {
-        return h2.h2err("request timeout");
-      } else {
-        const __xar_m = __xar_msg[1];
-        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "GrpcCallDone")) {
-          const from = __xar_m.from;
-          const r = __xar_m.res;
-          if (al_equal(from, proxy)) {
-            return r;
+    if ((!al_truthy(grpcPathOk(path)))) {
+      return makeGrpcstreamresponse(3n, "invalid grpc request path", null, new Map(), new Map());
+    } else {
+      const wait = ((timeoutMs > 0n) ? imin(timeoutMs, 86400000n) : 3600000n);
+      const until = al_wrap((net.acrMonotonicNs() + al_wrap((wait * 1000000n))));
+      const me: Pid<GrpcCallReply> = self();
+      const proxy: Pid<GrpcCallReply> = spawn(
+        (() => {
+          const r = callH2(grpcclientH2(c), path, body, md, al_bool((timeoutMs > 0n)), until);
+          if ((msUntil(until, net.acrMonotonicNs()) > 0n)) {
+            send(me, GrpcCallDone(self(), r));
           }
-        }
-        return null;
-      }
-    })());
+          return sym("done");
+        }),
+        null
+      );
+      monitor(proxy);
+      return interpret(callAwait(proxy, until));
+    }
   }
 
   /** Perform a server-streaming call returning every response message. */
@@ -4287,8 +4441,7 @@ export namespace acr_grpc {
   export function grpcClose(c: GrpcClient): boolean {
     const __xar_m = grpcclientTransport(c);
     if (false) {
-      const ok = h2.acrH2Close(grpcclientH2(c));
-      return (al_truthy(ok) ? ((net.acrTcpReadOpt(fd, 0n, 0n) === null) ? true : net.acrTcpClose(fd)) : null);
+      return h2.acrH2Close(grpcclientH2(c));
     }
     if (false) {
       const until = tlsUntil(5000n);

@@ -1054,6 +1054,8 @@
                 (err_used i64 0)
                 (err_cap i64 65536)
                 (grow_rc i64 0)
+                (blocked i64 0)
+                (scnt i64 (sym-addr "acr_dio_slow"))
                 (pfd i64 (ptr->i64 (alloca 24)))
                 (ts i64 (ptr->i64 (alloca 16)))
                 (wst i64 (ptr->i64 (alloca 8))))
@@ -1081,6 +1083,14 @@
                 (let ((prc i64 (sys ppoll pfd 3 ts 0 8)))
                   (if (== prc -4) (continue))
                   (if (< prc 0) (break))
+                  (if (== prc 0)
+                    (progn
+                      (if (== blocked 0)
+                        (progn
+                          (set! blocked 1)
+                          (xadd i64 (i64->ptr scnt) 0 1)))
+                      (call-void "rt_acr_dio_maybe_grow")
+                      (continue)))
                   (if (and (!= in_open 0) (!= (and (zext i64 (load i16 (i64->ptr pfd) 22)) 65535) 0))
                     (let ((rem_in i64 (- sin_len sin_off)))
                       (if (<= rem_in 0)
@@ -1119,6 +1129,7 @@
                           (if (<= rrc 0)
                             (progn (sys-void close err_rd) (set! err_open 0))
                             (set! err_used (+ err_used rrc))))))))))
+            (if (!= blocked 0) (xadd i64 (i64->ptr scnt) 0 -1))
             (if (!= in_open 0) (sys-void close in_wr))
             (if (!= out_open 0) (sys-void close out_rd))
             (if (!= err_open 0) (sys-void close err_rd))
@@ -1179,17 +1190,34 @@
 
     ;; Wait until child pid exits (WNOWAIT keeps pid pinned as a non-reusable zombie), unpublish own job+120,
     ;; wait for any concurrent proc-read-line/proc-write jobs on slot (if slot >= 0) to unpublish and drop
-    ;; their slot reference, then reap pid via wait4 with zero PID-reuse kill hazard.
+    ;; their slot reference, then reap pid via wait4 with zero PID-reuse kill hazard. Accounts any blocking
+    ;; waitid in acr_dio_slow + maybe_grow so children that close stdout/stderr early never deadlock the slow lane.
     (routine "rt_acr_dio_reap_child" ((job i64) (pid i64) (wst i64) (slot i64)) -> (i64)
       (attrs noguard)
       (let ((si i64 (ptr->i64 (alloca 128)))
             (wrc i64 0))
         (impl
-          ;; Apple: waitid(P_PID, pid, &si, WEXITED | WNOWAIT) through libSystem (rt_pal_waitid_exited_nowait).
+          ;; Apple: probe waitid(P_PID, pid, &si, WEXITED | WNOWAIT | WNOHANG = 0x25) first so already-exited
+          ;; children do not bump acr_dio_slow or spawn extra dirty workers; fall back to counted blocking waitid.
           (apple
-            (while (== (call "rt_pal_waitid_exited_nowait" pid si) -4) (set! pid pid)))
+            (store i32 (i64->ptr si) 0 (trunc i32 0))
+            (store i32 (i64->ptr si) 12 (trunc i32 0))
+            (let ((nh i64 (call "rt_pal_waitid_exited_nowait_nohang" pid si)))
+              (if (or (== nh -4) (and (== nh 0) (== (load i32 (i64->ptr si) 12) (trunc i32 0))))
+                (let ((scnt i64 (sym-addr "acr_dio_slow")))
+                  (xadd i64 (i64->ptr scnt) 0 1)
+                  (call-void "rt_acr_dio_maybe_grow")
+                  (while (== (call "rt_pal_waitid_exited_nowait" pid si) -4) (set! pid pid))
+                  (xadd i64 (i64->ptr scnt) 0 -1)))))
           (portable
-            (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))))
+            (store i32 (i64->ptr si) 0 (trunc i32 0))
+            (let ((nh i64 (sys waitid 1 pid si 16777221 0)))
+              (if (or (== nh -4) (and (== nh 0) (== (load i32 (i64->ptr si) 0) (trunc i32 0))))
+                (let ((scnt i64 (sym-addr "acr_dio_slow")))
+                  (xadd i64 (i64->ptr scnt) 0 1)
+                  (call-void "rt_acr_dio_maybe_grow")
+                  (while (== (sys waitid 1 pid si 16777220 0) -4) (set! pid pid))
+                  (xadd i64 (i64->ptr scnt) 0 -1))))))
         (call-void "rt_acr_dio_unpublish_child" job)
         (if (>= slot 0)
           (let ((ref_addr i64 (+ (sym-addr "acr_dio_proc_refs") (shl slot 3)))
