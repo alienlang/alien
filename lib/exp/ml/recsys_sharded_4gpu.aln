@@ -660,6 +660,35 @@
         (let ((_fg (free-gids-best-effort! sess prev-gids)))
           (error (str (at tr 1)))))))
 
+  ;; Rejects a non-positive, out-of-range or non-divisible sharded DLRM geometry before any device allocation by
+  ;; raising the matching sharded-dlrm-init! error; returns nil when the geometry is valid.
+  (def- check-sharded-init-args ((cfg ShardedDlrmCfg) (rank i64) (world-size i64)) -> any
+    (let ((b-global (shardeddlrmcfg-b-global cfg))
+          (t-global (length (shardeddlrmcfg-table-sizes cfg)))
+          (emb-dim (shardeddlrmcfg-emb-dim cfg))
+          (num-dense (shardeddlrmcfg-num-dense cfg))
+          (pool (shardeddlrmcfg-pool cfg)))
+      (cond
+        ((fx<= world-size 0)
+         (error "sharded-dlrm-init!: world-size must be positive"))
+        ((or (fx< rank 0) (fx>= rank world-size))
+         (error "sharded-dlrm-init!: rank must be in [0, world-size)"))
+        ((or (fx<= b-global 0) (fx<= t-global 0) (fx<= emb-dim 0) (fx<= num-dense 0) (fx<= pool 0))
+         (error "sharded-dlrm-init!: b-global, t-global, emb-dim, num-dense, and pool must be positive"))
+        ((or (null (shardeddlrmcfg-dense-dims cfg)) (null (shardeddlrmcfg-over-dims cfg)))
+         (error "sharded-dlrm-init!: dense-dims and over-dims must be non-empty"))
+        ((or (not (fx= (fxmod b-global world-size) 0))
+             (not (fx= (fxmod t-global world-size) 0)))
+         (error "sharded-dlrm-init!: b-global and t-global must be divisible by world-size"))
+        (t nil))))
+
+  ;; Uploads the 4-slot AdamW step buffer [0.1, 0.001, 1.0, 1.0] that the dense_adam graph advances in place.
+  (def- upload-step-buf! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+    (let* (((sb !f32-vec) (f32-vec-make 4 1.0))
+           ((sb1 !f32-vec) (put sb 0 0.1))
+           ((sb2 !f32-vec) (put sb1 1 0.001)))
+      (must (rt/rt-upload-f32 sess sb2) "up step_buf")))
+
   ;; Allocates fixed graph buffers for the selected pooled-embedding collective.
   (def sharded-dlrm-init-comm! ((sess rt/RtSession) (pg-id i64) (rank i64) (world-size i64)
                                 (cfg ShardedDlrmCfg) (alltoall bool)) -> ShardedDlrm (!io !fs !net !try)
@@ -676,19 +705,7 @@
            (lr-dense (shardeddlrmcfg-lr-dense cfg))
            (wd-dense (shardeddlrmcfg-wd-dense cfg))
            (fast-fill (shardeddlrmcfg-fast-fill cfg)))
-      (cond
-        ((fx<= world-size 0)
-         (error "sharded-dlrm-init!: world-size must be positive"))
-        ((or (fx< rank 0) (fx>= rank world-size))
-         (error "sharded-dlrm-init!: rank must be in [0, world-size)"))
-        ((or (fx<= b-global 0) (fx<= t-global 0) (fx<= emb-dim 0) (fx<= num-dense 0) (fx<= pool 0))
-         (error "sharded-dlrm-init!: b-global, t-global, emb-dim, num-dense, and pool must be positive"))
-        ((or (null dense-dims) (null over-dims))
-         (error "sharded-dlrm-init!: dense-dims and over-dims must be non-empty"))
-        ((or (not (fx= (fxmod b-global world-size) 0))
-             (not (fx= (fxmod t-global world-size) 0)))
-         (error "sharded-dlrm-init!: b-global and t-global must be divisible by world-size"))
-        (t nil))
+      (check-sharded-init-args cfg rank world-size)
       (must (rt/rt-epoch-push sess) "epoch push")
       (let ((tr (xa-try
                   (lambda ()
@@ -737,11 +754,7 @@
                            (inter-h (must (cg/cg-alloc! sess "f32" (fx* b-local over-in)) "inter"))
                            (dlogits-h (must (cg/cg-alloc! sess "f32" b-local) "dlogits"))
                            (loss-h (must (cg/cg-alloc! sess "f32" 1) "loss"))
-                           (step-buf-h
-                             (let* (((sb !f32-vec) (f32-vec-make 4 1.0))
-                                    ((sb1 !f32-vec) (put sb 0 0.1))
-                                    ((sb2 !f32-vec) (put sb1 1 0.001)))
-                               (must (rt/rt-upload-f32 sess sb2) "up step_buf")))
+                           (step-buf-h (upload-step-buf! sess))
                            (dense-ls (alloc-mlp! sess b-local dense-dims num-dense t 200003 nil))
                            (over-ls (alloc-mlp! sess b-local over-dims over-in nil 900001 nil))
                            (all-dense-over (append dense-ls over-ls))

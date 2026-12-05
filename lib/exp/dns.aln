@@ -689,54 +689,70 @@
   ;; True when every byte of tag s[i..n) is ASCII alphanumeric (RFC 8659 Section 4.1.1).
   (def- caa-tag-valid? ((s str) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) t) ((alnum? (byte s i)) (caa-tag-valid? s (fx+ i 1) n)) (t nil)))
-  ;; True when x is a structurally valid DnsRData ADT matching rtype (or any rtype when want-rt < 0).
+  ;; True when x is a structurally valid DnsRData ADT matching rtype (or any rtype when want-rt < 0); arms are grouped
+  ;; by vector length so a forged right-tag, wrong-arity vector reaches a wildcard instead of match's arity raise.
   (def- (valid-dnsrdata-core? a) ((x a) (want-rt i64)) -> bool
     (if (not (dnsrdata-p x)) nil
-      (let (((v (vec a)) (cast x)) ((rd DnsRData) (cast x)))
-        (match rd
-          ((DnsA _) (and (or (fx< want-rt 0) (fx= want-rt 1)) (let ((s (vec-ref v 1))) (and (stringp s) (fx= (len (as-str s)) 4)))))
-          ((DnsAAAA _) (and (or (fx< want-rt 0) (fx= want-rt 28)) (let ((s (vec-ref v 1))) (and (stringp s) (fx= (len (as-str s)) 16)))))
-          ((DnsNS _) (and (or (fx< want-rt 0) (fx= want-rt 2)) (valid-dnsname? (vec-ref v 1))))
-          ((DnsCNAME _) (and (or (fx< want-rt 0) (fx= want-rt 5)) (valid-dnsname? (vec-ref v 1))))
-          ((DnsPTR _) (and (or (fx< want-rt 0) (fx= want-rt 12)) (valid-dnsname? (vec-ref v 1))))
-          ((DnsMX _ _) (and (or (fx< want-rt 0) (fx= want-rt 15)) (in-u? (vec-ref v 1) 0 65535) (valid-dnsname? (vec-ref v 2))))
-          ((DnsTXT _) (and (or (fx< want-rt 0) (fx= want-rt 16)) (valid-raw-txt-list? (vec-ref v 1) 0 nil)))
-          ((DnsSOA _ _ _ _ _ _ _)
-           (and (or (fx< want-rt 0) (fx= want-rt 6)) (valid-dnsname? (vec-ref v 1)) (valid-dnsname? (vec-ref v 2))
-                (in-u? (vec-ref v 3) 0 4294967295) (in-u? (vec-ref v 4) 0 4294967295)
-                (in-u? (vec-ref v 5) 0 4294967295) (in-u? (vec-ref v 6) 0 4294967295) (in-u? (vec-ref v 7) 0 4294967295)))
-          ((DnsSRV _ _ _ _)
-           (and (or (fx< want-rt 0) (fx= want-rt 33)) (in-u? (vec-ref v 1) 0 65535)
-                (in-u? (vec-ref v 2) 0 65535) (in-u? (vec-ref v 3) 0 65535) (valid-dnsname? (vec-ref v 4))))
-          ((DnsOPT _ _ _ _ _ _)
-           (and (or (fx< want-rt 0) (fx= want-rt 41)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
-                (in-u? (vec-ref v 3) 0 255) (bool-val? (vec-ref v 4)) (in-u? (vec-ref v 5) 0 32767)
-                (valid-raw-opt-list? (vec-ref v 6) 0)))
-          ((DnsDS _ _ _ _)
-           (let ((dg (vec-ref v 4)))
-             (and (or (fx< want-rt 0) (fx= want-rt 43)) (in-u? (vec-ref v 1) 0 65535)
-                  (in-u? (vec-ref v 2) 0 255) (in-u? (vec-ref v 3) 0 255) (stringp dg)
-                  (fx>= (len (as-str dg)) 1) (fx<= (len (as-str dg)) 65531))))
-          ((DnsRRSIG _ _ _ _ _ _ _ _ _)
-           (let ((sg (vec-ref v 8)) (sig (vec-ref v 9)))
-             (and (or (fx< want-rt 0) (fx= want-rt 46)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
-                  (in-u? (vec-ref v 3) 0 255) (in-u? (vec-ref v 4) 0 4294967295) (in-u? (vec-ref v 5) 0 4294967295)
-                  (in-u? (vec-ref v 6) 0 4294967295) (in-u? (vec-ref v 7) 0 65535) (valid-dnsname? sg) (stringp sig)
-                  (fx<= (fx+ 18 (fx+ (len (as-str (raw-slot sg 1))) (len (as-str sig)))) 65535))))
-          ((DnsDNSKEY _ _ _ _)
-           (let ((pk (vec-ref v 4)))
-             (and (or (fx< want-rt 0) (fx= want-rt 48)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
-                  (in-u? (vec-ref v 3) 0 255) (stringp pk) (fx<= (len (as-str pk)) 65531))))
-          ((DnsCAA _ _ _)
-           (let ((t-raw (vec-ref v 2)) (v-raw (vec-ref v 3)))
-             (and (or (fx< want-rt 0) (fx= want-rt 257)) (in-u? (vec-ref v 1) 0 255) (stringp t-raw) (stringp v-raw)
-                  (let ((ts (as-str t-raw)) (vs (as-str v-raw)))
-                    (and (fx>= (len ts) 1) (fx<= (len ts) 255) (caa-tag-valid? ts 0 (len ts))
-                         (fx<= (fx+ 2 (fx+ (len ts) (len vs))) 65535))))))
-          ((DnsRaw _ _)
-           (let ((rt (check-u (vec-ref v 1) 0 65535)) (d (vec-ref v 2)))
-             (and (fx>= rt 0) (not (modeled-rtype? rt)) (or (fx< want-rt 0) (fx= rt want-rt))
-                  (stringp d) (fx<= (len (as-str d)) 65535))))))))
+      (let* (((v (vec a)) (cast x)) ((rd DnsRData) (cast x)) (n (vec-len v)))
+        (cond
+          ((fx= n 2)
+           (match rd
+             ((DnsA _) (and (or (fx< want-rt 0) (fx= want-rt 1)) (let ((s (vec-ref v 1))) (and (stringp s) (fx= (len (as-str s)) 4)))))
+             ((DnsAAAA _) (and (or (fx< want-rt 0) (fx= want-rt 28)) (let ((s (vec-ref v 1))) (and (stringp s) (fx= (len (as-str s)) 16)))))
+             ((DnsNS _) (and (or (fx< want-rt 0) (fx= want-rt 2)) (valid-dnsname? (vec-ref v 1))))
+             ((DnsCNAME _) (and (or (fx< want-rt 0) (fx= want-rt 5)) (valid-dnsname? (vec-ref v 1))))
+             ((DnsPTR _) (and (or (fx< want-rt 0) (fx= want-rt 12)) (valid-dnsname? (vec-ref v 1))))
+             ((DnsTXT _) (and (or (fx< want-rt 0) (fx= want-rt 16)) (valid-raw-txt-list? (vec-ref v 1) 0 nil))) (_ nil)))
+          ((fx= n 3)
+           (match rd
+             ((DnsMX _ _) (and (or (fx< want-rt 0) (fx= want-rt 15)) (in-u? (vec-ref v 1) 0 65535) (valid-dnsname? (vec-ref v 2))))
+             ((DnsRaw _ _)
+              (let ((rt (check-u (vec-ref v 1) 0 65535)) (d (vec-ref v 2)))
+                (and (fx>= rt 0) (not (modeled-rtype? rt)) (or (fx< want-rt 0) (fx= rt want-rt))
+                     (stringp d) (fx<= (len (as-str d)) 65535)))) (_ nil)))
+          ((fx= n 4)
+           (match rd
+             ((DnsCAA _ _ _)
+              (let ((t-raw (vec-ref v 2)) (v-raw (vec-ref v 3)))
+                (and (or (fx< want-rt 0) (fx= want-rt 257)) (in-u? (vec-ref v 1) 0 255) (stringp t-raw) (stringp v-raw)
+                     (let ((ts (as-str t-raw)) (vs (as-str v-raw)))
+                       (and (fx>= (len ts) 1) (fx<= (len ts) 255) (caa-tag-valid? ts 0 (len ts))
+                            (fx<= (fx+ 2 (fx+ (len ts) (len vs))) 65535)))))) (_ nil)))
+          ((fx= n 5)
+           (match rd
+             ((DnsSRV _ _ _ _)
+              (and (or (fx< want-rt 0) (fx= want-rt 33)) (in-u? (vec-ref v 1) 0 65535)
+                   (in-u? (vec-ref v 2) 0 65535) (in-u? (vec-ref v 3) 0 65535) (valid-dnsname? (vec-ref v 4))))
+             ((DnsDS _ _ _ _)
+              (let ((dg (vec-ref v 4)))
+                (and (or (fx< want-rt 0) (fx= want-rt 43)) (in-u? (vec-ref v 1) 0 65535)
+                     (in-u? (vec-ref v 2) 0 255) (in-u? (vec-ref v 3) 0 255) (stringp dg)
+                     (fx>= (len (as-str dg)) 1) (fx<= (len (as-str dg)) 65531))))
+             ((DnsDNSKEY _ _ _ _)
+              (let ((pk (vec-ref v 4)))
+                (and (or (fx< want-rt 0) (fx= want-rt 48)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
+                     (in-u? (vec-ref v 3) 0 255) (stringp pk) (fx<= (len (as-str pk)) 65531)))) (_ nil)))
+          ((fx= n 7)
+           (match rd
+             ((DnsOPT _ _ _ _ _ _)
+              (and (or (fx< want-rt 0) (fx= want-rt 41)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
+                   (in-u? (vec-ref v 3) 0 255) (bool-val? (vec-ref v 4)) (in-u? (vec-ref v 5) 0 32767)
+                   (valid-raw-opt-list? (vec-ref v 6) 0))) (_ nil)))
+          ((fx= n 8)
+           (match rd
+             ((DnsSOA _ _ _ _ _ _ _)
+              (and (or (fx< want-rt 0) (fx= want-rt 6)) (valid-dnsname? (vec-ref v 1)) (valid-dnsname? (vec-ref v 2))
+                   (in-u? (vec-ref v 3) 0 4294967295) (in-u? (vec-ref v 4) 0 4294967295)
+                   (in-u? (vec-ref v 5) 0 4294967295) (in-u? (vec-ref v 6) 0 4294967295) (in-u? (vec-ref v 7) 0 4294967295))) (_ nil)))
+          ((fx= n 10)
+           (match rd
+             ((DnsRRSIG _ _ _ _ _ _ _ _ _)
+              (let ((sg (vec-ref v 8)) (sig (vec-ref v 9)))
+                (and (or (fx< want-rt 0) (fx= want-rt 46)) (in-u? (vec-ref v 1) 0 65535) (in-u? (vec-ref v 2) 0 255)
+                     (in-u? (vec-ref v 3) 0 255) (in-u? (vec-ref v 4) 0 4294967295) (in-u? (vec-ref v 5) 0 4294967295)
+                     (in-u? (vec-ref v 6) 0 4294967295) (in-u? (vec-ref v 7) 0 65535) (valid-dnsname? sg) (stringp sig)
+                     (fx<= (fx+ 18 (fx+ (len (as-str (raw-slot sg 1))) (len (as-str sig)))) 65535)))) (_ nil)))
+          (t nil)))))
   ;; True when x is a structurally valid DnsRData ADT (zero-alloc tag dispatch; inspects raw slots safely).
   (def- (valid-dnsrdata? a) ((x a)) -> bool (valid-dnsrdata-core? x -1))
   ;; Checks rtype/OPT-header consistency on an already structurally valid DnsRData, returning "" or error.
@@ -1635,10 +1651,12 @@
             (res/Ok (strbuf-to-str s5)))))))
 
   ;; === RFC 1035 Section 4.1.4 + RFC 3597 Section 4 suffix-compressed encoder ===
-  ;; Recorded suffix occurrence; key holds O(1) (len<<8|first) in flat mode or 56-bit hash in HAMT mode.
-  (struct CompEntry (key i64) (wire str) (off i64) (pkt-off i64))
-  ;; Hybrid suffix dictionary: zero-map flat list for <= 16 entries, HAMT map by 56-bit suffix hash beyond 16.
-  (struct CompTab (count i64) (flat (list CompEntry)) (buckets (? (map i64 (list CompEntry)))))
+  ;; Recorded suffix occurrence; key holds O(1) (len<<8|first) in flat mode or 56-bit hash in HAMT mode, and hops
+  ;; counts the compression pointers a decoder follows from pkt-off to the end of the name.
+  (struct CompEntry (key i64) (wire str) (off i64) (pkt-off i64) (hops i64))
+  ;; Hybrid suffix dictionary: zero-map flat list for <= 16 entries, HAMT map by 56-bit suffix hash beyond 16;
+  ;; lim is the max-pointer-hops budget that every emitted name stays within.
+  (struct CompTab (count i64) (flat (list CompEntry)) (buckets (? (map i64 (list CompEntry)))) (lim i64))
   ;; Computes O(1) fingerprint (slen<<8 | ascii-lower(first-char)) for a non-root wire suffix w[off..wlen).
   (def- suffix-fp ((w str) (off i64) (wlen i64)) -> i64 (fxor (fxshl (fx- wlen off) 8) (ascii-lower (byte w (fx+ off 1)))))
   ;; Computes 56-bit case-insensitive FNV-1a hash of wire suffix w[i..n).
@@ -1649,102 +1667,106 @@
   (def- suffix-ci-eq-loop? ((wa str) (oa i64) (na i64) (wb str) (ob i64)) -> bool
     (cond ((fx>= oa na) t) ((fx= (ascii-lower (byte wa oa)) (ascii-lower (byte wb ob)))
                             (suffix-ci-eq-loop? wa (fx+ oa 1) na wb (fx+ ob 1))) (t nil)))
-  ;; Searches a flat list using O(1) fingerprint key before comparing bytes, returning packet offset or -1.
-  (def- comp-find-flat ((es (list CompEntry)) (fp i64) (w str) (off i64) (wlen i64)) -> i64
-    (if (null es) -1
+  ;; Searches a flat list by O(1) fingerprint key before comparing bytes, returning pkt-off<<8 | hops of the newest
+  ;; match a pointer reaches within lim hops, else miss (-2 once a match was found that needs lim hops already).
+  (def- comp-find-flat ((es (list CompEntry)) (fp i64) (w str) (off i64) (wlen i64) (lim i64) (miss i64)) -> i64
+    (if (null es) miss
       (let ((e (car es)))
-        (if (and (fx= (compentry-key e) fp)
-                 (or (and (fx= off 0) (fx= (compentry-off e) 0) (equal w (compentry-wire e)))
+        (cond
+          ((not (and (fx= (compentry-key e) fp)
+                     (or (and (fx= off 0) (fx= (compentry-off e) 0) (equal w (compentry-wire e)))
+                         (suffix-ci-eq-loop? w off wlen (compentry-wire e) (compentry-off e)))))
+           (comp-find-flat (cdr es) fp w off wlen lim miss))
+          ((fx< (compentry-hops e) lim) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
+          (t (comp-find-flat (cdr es) fp w off wlen lim -2))))))
+  ;; Searches a HAMT bucket list by 56-bit hash key before comparing bytes, with comp-find-flat's result contract.
+  (def- comp-find-hash ((es (list CompEntry)) (h i64) (w str) (off i64) (wlen i64) (lim i64) (miss i64)) -> i64
+    (if (null es) miss
+      (let ((e (car es)))
+        (cond
+          ((not (and (fx= (compentry-key e) h) (fx= (fx- wlen off) (fx- (len (compentry-wire e)) (compentry-off e)))
                      (suffix-ci-eq-loop? w off wlen (compentry-wire e) (compentry-off e))))
-          (compentry-pkt-off e)
-          (comp-find-flat (cdr es) fp w off wlen)))))
-  ;; Searches a HAMT bucket list using 56-bit hash key before comparing bytes, returning packet offset or -1.
-  (def- comp-find-hash ((es (list CompEntry)) (h i64) (w str) (off i64) (wlen i64)) -> i64
-    (if (null es) -1
-      (let ((e (car es)))
-        (if (and (fx= (compentry-key e) h)
-                 (fx= (fx- wlen off) (fx- (len (compentry-wire e)) (compentry-off e)))
-                 (suffix-ci-eq-loop? w off wlen (compentry-wire e) (compentry-off e)))
-          (compentry-pkt-off e)
-          (comp-find-hash (cdr es) h w off wlen)))))
-  ;; Looks up suffix w[off..wlen) in ct, avoiding full hashing while count <= 16.
+           (comp-find-hash (cdr es) h w off wlen lim miss))
+          ((fx< (compentry-hops e) lim) (fxor (fxshl (compentry-pkt-off e) 8) (compentry-hops e)))
+          (t (comp-find-hash (cdr es) h w off wlen lim -2))))))
+  ;; Looks up suffix w[off..wlen) in ct within its hop budget, avoiding full hashing while count <= 16.
   (def- comp-lookup ((ct CompTab) (w str) (off i64) (wlen i64)) -> i64
-    (let ((c (comptab-count ct)))
+    (let ((c (comptab-count ct)) (lim (comptab-lim ct)))
       (cond
         ((fx= c 0) -1)
-        ((fx<= c 16) (comp-find-flat (comptab-flat ct) (suffix-fp w off wlen) w off wlen))
+        ((fx<= c 16) (comp-find-flat (comptab-flat ct) (suffix-fp w off wlen) w off wlen lim -1))
         (t (let ((b (comptab-buckets ct)))
              (if (null b) -1
                (let ((h (hash-suffix-ci w off wlen 2166136261)))
-                 (comp-find-hash (get-or b h nil) h w off wlen))))))))
+                 (comp-find-hash (get-or b h nil) h w off wlen lim -1))))))))
   ;; Re-hashes all flat entries into a HAMT bucket map during promotion past 16 entries.
   (def- comp-promote ((es (list CompEntry)) (m (map i64 (list CompEntry)))) -> (map i64 (list CompEntry))
     (if (null es) m
       (let* ((e (car es)) (ew (compentry-wire e)) (eo (compentry-off e))
              (h (hash-suffix-ci ew eo (len ew) 2166136261))
-             (he (make-compentry h ew eo (compentry-pkt-off e))))
+             (he (make-compentry h ew eo (compentry-pkt-off e) (compentry-hops e))))
         (comp-promote (cdr es) (put m h (cons he (get-or m h nil)))))))
-  ;; Records suffix (w, off) at pkt-off in ct when pkt-off fits in a 14-bit RFC 1035 pointer (12..16383).
-  (def- comp-insert ((ct CompTab) (w str) (off i64) (wlen i64) (pkt-off i64)) -> CompTab
-    (if (or (fx< pkt-off 12) (fx> pkt-off 16383)) ct
-      (let ((c (comptab-count ct)))
-        (cond
-          ((fx< c 16) (make-comptab (fx+ c 1) (cons (make-compentry (suffix-fp w off wlen) w off pkt-off) (comptab-flat ct)) nil))
-          ((fx= c 16) (make-comptab 17 nil (comp-promote (cons (make-compentry 0 w off pkt-off) (comptab-flat ct)) (map))))
-          (t (let* ((b (comptab-buckets ct)) (m (if (null b) (map) b))
-                    (h (hash-suffix-ci w off wlen 2166136261)) (e (make-compentry h w off pkt-off)))
-               (make-comptab (fx+ c 1) nil (put m h (cons e (get-or m h nil))))))))))
-  ;; Finds the longest suffix of wire name w matching ct, returning (values prefix-len target-pkt-off).
-  (def- comp-plan ((ct CompTab) (w str) (pos i64) (wlen i64)) -> (values i64 i64)
+  ;; Records suffix (w, off) needing hops pointer hops at pkt-off (12..16383) into a HAMT-mode ct (count > 16).
+  (def- comp-insert ((ct CompTab) (w str) (off i64) (wlen i64) (pkt-off i64) (hops i64)) -> CompTab
+    (let* ((b (comptab-buckets ct)) (m (if (null b) (map) b))
+           (h (hash-suffix-ci w off wlen 2166136261)) (e (make-compentry h w off pkt-off hops)))
+      (make-comptab (fx+ (comptab-count ct) 1) nil (put m h (cons e (get-or m h nil))) (comptab-lim ct))))
+  ;; Finds the longest suffix of wire name w present in ct, returning (values prefix-len target-pkt-off name-hops);
+  ;; target -1 and 0 hops mean w is emitted literally, which also restarts a chain whose suffix needs lim hops.
+  (def- comp-plan ((ct CompTab) (w str) (pos i64) (wlen i64)) -> (values i64 i64 i64)
     (let ((ll (byte w pos)))
-      (cond
-        ((or (fx= ll 0) (fx= (comptab-count ct) 0)) (values wlen -1))
-        (t (let ((hit (comp-lookup ct w pos wlen)))
-             (if (fx>= hit 0) (values pos hit) (comp-plan ct w (fx+ (fx+ pos 1) ll) wlen)))))))
-  ;; Records suffixes directly into a flat list while count < 16, avoiding intermediate CompTab allocations.
-  (def- comp-record-flat ((c i64) (fl (list CompEntry)) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64)) -> CompTab
-    (if (fx>= pos stop-pos) (make-comptab c fl nil)
+      (if (or (fx= ll 0) (fx= (comptab-count ct) 0)) (values wlen -1 0)
+        (let ((hit (comp-lookup ct w pos wlen)))
+          (cond
+            ((fx>= hit 0) (values pos (fxshr hit 8) (fx+ (fxand hit 255) 1)))
+            ((fx= hit -2) (values wlen -1 0))
+            (t (comp-plan ct w (fx+ (fx+ pos 1) ll) wlen)))))))
+  ;; Records suffixes needing hops pointer hops directly into a flat list while count < 16 (no CompTab churn).
+  (def- comp-record-flat ((c i64) (fl (list CompEntry)) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64)
+                          (hops i64) (lim i64)) -> CompTab
+    (if (fx>= pos stop-pos) (make-comptab c fl nil lim)
       (let ((ll (byte w pos)))
-        (if (fx= ll 0) (make-comptab c fl nil)
+        (if (fx= ll 0) (make-comptab c fl nil lim)
           (let ((poff (fx+ base-off pos)) (npos (fx+ (fx+ pos 1) ll)))
             (cond
-              ((or (fx< poff 12) (fx> poff 16383)) (comp-record-flat c fl w npos stop-pos base-off wlen))
+              ((or (fx< poff 12) (fx> poff 16383)) (comp-record-flat c fl w npos stop-pos base-off wlen hops lim))
               ((fx< c 16)
-               (comp-record-flat (fx+ c 1) (cons (make-compentry (suffix-fp w pos wlen) w pos poff) fl)
-                                 w npos stop-pos base-off wlen))
-              (t (let ((m (comp-promote (cons (make-compentry 0 w pos poff) fl) (map))))
-                   (comp-record (make-comptab 17 nil m) w npos stop-pos base-off wlen)))))))))
-  ;; Records every suffix of w with label offset pos < stop-pos at base-off + pos into ct.
-  (def- comp-record ((ct CompTab) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64)) -> CompTab
+               (comp-record-flat (fx+ c 1) (cons (make-compentry (suffix-fp w pos wlen) w pos poff hops) fl)
+                                 w npos stop-pos base-off wlen hops lim))
+              (t (let ((m (comp-promote (cons (make-compentry 0 w pos poff hops) fl) (map))))
+                   (comp-record (make-comptab 17 nil m lim) w npos stop-pos base-off wlen hops)))))))))
+  ;; Records every suffix of w with label offset pos < stop-pos at base-off + pos (needing hops hops) into ct.
+  (def- comp-record ((ct CompTab) (w str) (pos i64) (stop-pos i64) (base-off i64) (wlen i64) (hops i64)) -> CompTab
     (cond
       ((fx>= pos stop-pos) ct)
-      ((fx<= (comptab-count ct) 16) (comp-record-flat (comptab-count ct) (comptab-flat ct) w pos stop-pos base-off wlen))
+      ((fx<= (comptab-count ct) 16)
+       (comp-record-flat (comptab-count ct) (comptab-flat ct) w pos stop-pos base-off wlen hops (comptab-lim ct)))
       (t (let ((ll (byte w pos)))
            (if (fx= ll 0) ct
              (let* ((poff (fx+ base-off pos))
-                    (ct1 (if (and (fx>= poff 12) (fx<= poff 16383)) (comp-insert ct w pos wlen poff) ct)))
-               (comp-record ct1 w (fx+ (fx+ pos 1) ll) stop-pos base-off wlen)))))))
+                    (ct1 (if (and (fx>= poff 12) (fx<= poff 16383)) (comp-insert ct w pos wlen poff hops) ct)))
+               (comp-record ct1 w (fx+ (fx+ pos 1) ll) stop-pos base-off wlen hops)))))))
   ;; Emits a previously planned name (prefix pre + pointer hit, or full wire w when hit < 0) into sb.
   (def- emit-planned-name ((sb !strbuf) (w str) (pre i64) (hit i64)) -> !strbuf
     (if (fx>= hit 0)
       (let (((s1 !strbuf) (if (fx> pre 0) (strbuf-push-slice! sb w 0 pre) sb))) (put-be16 s1 (fxor 49152 hit)))
       (strbuf-push-str! sb w)))
-  ;; Plans name compression against ct (root '.' never compresses), returning (values prefix-len hit-off).
-  (def- comp-plan-wire ((ct CompTab) (w str) (wlen i64)) -> (values i64 i64)
-    (if (fx= wlen 1) (values 1 -1) (comp-plan ct w 0 wlen)))
-  ;; Records newly emitted uncompressed label prefixes of w at base-off into ct.
-  (def- comp-record-wire ((ct CompTab) (w str) (wlen i64) (pre i64) (hit i64) (base-off i64)) -> CompTab
-    (if (fx= wlen 1) ct (comp-record ct w 0 (if (fx>= hit 0) pre (fx- wlen 1)) base-off wlen)))
+  ;; Plans name compression against ct (root '.' never compresses), returning (values prefix-len hit-off hops).
+  (def- comp-plan-wire ((ct CompTab) (w str) (wlen i64)) -> (values i64 i64 i64)
+    (if (fx= wlen 1) (values 1 -1 0) (comp-plan ct w 0 wlen)))
+  ;; Records newly emitted uncompressed label prefixes of w at base-off into ct, each needing hops pointer hops.
+  (def- comp-record-wire ((ct CompTab) (w str) (wlen i64) (pre i64) (hit i64) (hops i64) (base-off i64)) -> CompTab
+    (if (fx= wlen 1) ct (comp-record ct w 0 (if (fx>= hit 0) pre (fx- wlen 1)) base-off wlen hops)))
   ;; Shared emitter for single-domain compressible RRs (NS, CNAME, PTR) tail-calling emit-rrs-stage.
   (def- emit-comp-domain-rd ((sb !strbuf) (ct CompTab) (nm DnsName) (stage i64)
                              (cur (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> !strbuf
     (let* ((w (dnsname-wire nm)) (wlen (len w)) (base (fx+ (strbuf-len sb) 2)))
-      (bind ((pre i64) (hit i64)) (comp-plan-wire ct w wlen)
+      (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
         (let* ((rdlen (if (fx>= hit 0) (fx+ pre 2) wlen))
                ((r !strbuf) (room sb (fx+ 2 rdlen) cap))
                ((s1 !strbuf) (put-be16 r rdlen))
                ((s2 !strbuf) (emit-planned-name s1 w pre hit))
-               (ct1 (comp-record-wire ct w wlen pre hit base)))
+               (ct1 (comp-record-wire ct w wlen pre hit nh base)))
           (emit-rrs-stage s2 ct1 stage cur auths adds cap)))))
   ;; Emits one resource record's RDATA with RFC 3597 compression rules and tail-calls emit-rrs-stage.
   (def- emit-rr-rdata-and-next ((sb !strbuf) (ct CompTab) (rd DnsRData) (stage i64)
@@ -1755,25 +1777,25 @@
       ((DnsPTR nm) (emit-comp-domain-rd sb ct nm stage cur auths adds cap))
       ((DnsMX pref nm)
        (let* ((w (dnsname-wire nm)) (wlen (len w)) (base (fx+ (strbuf-len sb) 4)))
-         (bind ((pre i64) (hit i64)) (comp-plan-wire ct w wlen)
+         (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
            (let* ((rdlen (fx+ 2 (if (fx>= hit 0) (fx+ pre 2) wlen)))
                   ((r !strbuf) (room sb (fx+ 2 rdlen) cap))
                   ((s1 !strbuf) (put-be16 r rdlen)) ((s2 !strbuf) (put-be16 s1 pref))
                   ((s3 !strbuf) (emit-planned-name s2 w pre hit))
-                  (ct1 (comp-record-wire ct w wlen pre hit base)))
+                  (ct1 (comp-record-wire ct w wlen pre hit nh base)))
              (emit-rrs-stage s3 ct1 stage cur auths adds cap)))))
       ((DnsSOA mn rn sv rf rt ex mi)
        (let* ((w1 (dnsname-wire mn)) (l1 (len w1)) (w2 (dnsname-wire rn)) (l2 (len w2)) (base1 (fx+ (strbuf-len sb) 2)))
-         (bind ((pre1 i64) (hit1 i64)) (comp-plan-wire ct w1 l1)
-           (let* ((n1 (if (fx>= hit1 0) (fx+ pre1 2) l1)) (ct1 (comp-record-wire ct w1 l1 pre1 hit1 base1))
+         (bind ((pre1 i64) (hit1 i64) (nh1 i64)) (comp-plan-wire ct w1 l1)
+           (let* ((n1 (if (fx>= hit1 0) (fx+ pre1 2) l1)) (ct1 (comp-record-wire ct w1 l1 pre1 hit1 nh1 base1))
                   (base2 (fx+ base1 n1)))
-             (bind ((pre2 i64) (hit2 i64)) (comp-plan-wire ct1 w2 l2)
+             (bind ((pre2 i64) (hit2 i64) (nh2 i64)) (comp-plan-wire ct1 w2 l2)
                (let* ((n2 (if (fx>= hit2 0) (fx+ pre2 2) l2)) (rdlen (fx+ n1 (fx+ n2 20)))
                       ((r !strbuf) (room sb (fx+ 2 rdlen) cap)) ((s1 !strbuf) (put-be16 r rdlen))
                       ((s2 !strbuf) (emit-planned-name s1 w1 pre1 hit1)) ((s3 !strbuf) (emit-planned-name s2 w2 pre2 hit2))
                       ((s4 !strbuf) (put-be32 s3 sv)) ((s5 !strbuf) (put-be32 s4 rf)) ((s6 !strbuf) (put-be32 s5 rt))
                       ((s7 !strbuf) (put-be32 s6 ex)) ((s8 !strbuf) (put-be32 s7 mi))
-                      (ct2 (comp-record-wire ct1 w2 l2 pre2 hit2 base2)))
+                      (ct2 (comp-record-wire ct1 w2 l2 pre2 hit2 nh2 base2)))
                  (emit-rrs-stage s8 ct2 stage cur auths adds cap)))))))
       (_ (bind ((rdlen i64) (_mrd i64)) (rdata-sizes rd)
            (let* (((r !strbuf) (room sb (fx+ 2 rdlen) cap)) ((s1 !strbuf) (emit-rdata-plain r rd)))
@@ -1785,25 +1807,26 @@
       (cond ((fx= stage 0) (emit-rrs-stage sb ct 1 auths nil adds cap))
             ((fx= stage 1) (emit-rrs-stage sb ct 2 adds nil nil cap)) (t sb))
       (let* ((rr (car cur)) (w (dnsname-wire (dnsrr-name rr))) (wlen (len w)) (base (strbuf-len sb)))
-        (bind ((pre i64) (hit i64)) (comp-plan-wire ct w wlen)
+        (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
           (let* ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)) ((r !strbuf) (room sb (fx+ nlen 8) cap))
                  ((s1 !strbuf) (emit-planned-name r w pre hit)) ((s2 !strbuf) (put-be16 s1 (dnsrr-rtype rr)))
                  ((s3 !strbuf) (put-be16 s2 (dnsrr-rclass rr))) ((s4 !strbuf) (put-be32 s3 (dnsrr-ttl rr)))
-                 (ct1 (comp-record-wire ct w wlen pre hit base)))
+                 (ct1 (comp-record-wire ct w wlen pre hit nh base)))
             (emit-rr-rdata-and-next s4 ct1 (dnsrr-rdata rr) stage (cdr cur) auths adds cap))))))
   ;; Tail-recursively emits compressed questions and hands off directly to RR section emission.
   (def- emit-qs-comp ((sb !strbuf) (ct CompTab) (qs (list DnsQuestion))
                       (ans (list DnsRR)) (auths (list DnsRR)) (adds (list DnsRR)) (cap i64)) -> !strbuf
     (if (null qs) (emit-rrs-stage sb ct 0 ans auths adds cap)
       (let* ((q (car qs)) (w (dnsname-wire (dnsquestion-name q))) (wlen (len w)) (base (strbuf-len sb)))
-        (bind ((pre i64) (hit i64)) (comp-plan-wire ct w wlen)
+        (bind ((pre i64) (hit i64) (nh i64)) (comp-plan-wire ct w wlen)
           (let* ((nlen (if (fx>= hit 0) (fx+ pre 2) wlen)) ((r !strbuf) (room sb (fx+ nlen 4) cap))
                  ((s1 !strbuf) (emit-planned-name r w pre hit)) ((s2 !strbuf) (put-be16 s1 (dnsquestion-qtype q)))
                  ((s3 !strbuf) (put-be16 s2 (dnsquestion-qclass q)))
-                 (ct1 (comp-record-wire ct w wlen pre hit base)))
+                 (ct1 (comp-record-wire ct w wlen pre hit nh base)))
             (emit-qs-comp s3 ct1 (cdr qs) ans auths adds cap))))))
-  ;; Encodes msg with RFC 1035 suffix compression using scalar byte cap (single-pass validate+size).
-  (def- (enc-comp-raw a) ((msg a) (cap i64) (strict-z bool)) -> (res/Result str str)
+  ;; Encodes msg with RFC 1035 suffix compression under a byte cap and a per-name pointer-hop budget (single-pass
+  ;; validate+size).
+  (def- (enc-comp-raw a) ((msg a) (cap i64) (strict-z bool) (hops i64)) -> (res/Result str str)
     (if (not (dnsmessage-p msg)) (res/Err "dns: message must be a valid DnsMessage value")
       (catch-return
         (bind ((hdr DnsHeader) (qd i64) (an i64) (ns i64) (ar i64) (u4 i64))
@@ -1812,29 +1835,33 @@
                  (init-cap (if (fx< u4 cap) u4 cap))
                  ((sb !strbuf) (strbuf-new (if (fx< init-cap 12) 12 init-cap)))
                  ((s1 !strbuf) (emit-header sb hdr qd an ns ar))
-                 ((s2 !strbuf) (emit-qs-comp s1 (make-comptab 0 nil nil) (dnsmessage-questions m)
+                 ((s2 !strbuf) (emit-qs-comp s1 (make-comptab 0 nil nil hops) (dnsmessage-questions m)
                                              (dnsmessage-answers m) (dnsmessage-authorities m)
                                              (dnsmessage-additionals m) cap)))
             (res/Ok (strbuf-to-str s2)))))))
-  ;; Encodes msg with RFC 1035 suffix compression (RFC 3597 non-compression rules) under opts.
+  ;; Encodes msg with RFC 1035 suffix compression (RFC 3597 non-compression rules) under opts; no name needs more
+  ;; than max-pointer-hops pointer hops, so dns-decode-opts under the same opts accepts every pointer chain.
   (def (dns-encode-compressed-opts a) ((msg a) (opts DnsOpts)) -> (res/Result str str)
     (if (not (valid-dnsopts? opts)) (res/Err "dns: invalid DnsOpts")
-      (enc-comp-raw msg (dnsopts-lim-bytes opts) (dnsopts-flag-strict-z opts))))
-  ;; Encodes msg with RFC 1035 suffix compression and RFC 3597 non-compression rules (<= 65535 B).
+      (enc-comp-raw msg (dnsopts-lim-bytes opts) (dnsopts-flag-strict-z opts) (dnsopts-lim-hops opts))))
+  ;; Encodes msg with RFC 1035 suffix compression and RFC 3597 non-compression rules (<= 65535 B, <= 16 pointer
+  ;; hops per name, the default decoder budget).
   (def (dns-encode-compressed a) ((msg a)) -> (res/Result str str)
-    (enc-comp-raw msg 65535 nil))
+    (enc-comp-raw msg 65535 nil 16))
 
   ;; === RFC 1035 Section 4.2.2 TCP 2-byte length-prefix framing (O(1)/O(N) streaming) ===
-  ;; Wraps a DNS wire payload (0..65535 B) in a 2-byte big-endian RFC 1035 TCP length prefix.
+  ;; Wraps a 12..65535 B DNS wire payload (a message always holds its 12-byte header) in a 2-byte RFC 1035 TCP prefix.
   (def (dns-frame-tcp a) ((wire a)) -> (res/Result str str)
     (if (not (stringp wire)) (res/Err "dns: TCP frame payload must be a byte string")
       (let* ((s (str wire)) (n (len s)))
-        (if (fx> n 65535) (res/Err "dns: TCP frame payload exceeds 65535 bytes")
-          (let* (((sb !strbuf) (strbuf-new (fx+ 2 n))) ((s1 !strbuf) (put-be16 sb n))
-                 ((s2 !strbuf) (strbuf-push-str! s1 s)))
-            (res/Ok (strbuf-to-str s2)))))))
-  ;; Extracts one TCP length-prefixed frame starting at byte offset off in buf without copying the tail;
-  ;; returns (Ok (cons payload next-off)) in O(|frame|) time.
+        (cond
+          ((fx> n 65535) (res/Err "dns: TCP frame payload exceeds 65535 bytes"))
+          ((fx< n 12) (res/Err "dns: TCP frame payload shorter than 12-byte DNS header"))
+          (t (let* (((sb !strbuf) (strbuf-new (fx+ 2 n))) ((s1 !strbuf) (put-be16 sb n))
+                    ((s2 !strbuf) (strbuf-push-str! s1 s)))
+               (res/Ok (strbuf-to-str s2))))))))
+  ;; Extracts one TCP length-prefixed frame starting at byte offset off in buf without copying the tail; returns
+  ;; (Ok (cons payload next-off)) in O(|frame|) time and rejects runt frames shorter than the 12-byte DNS header.
   (def (dns-unframe-tcp-at a b) ((buf a) (off b)) -> (res/Result (pair str i64) str)
     (if (not (stringp buf)) (res/Err "dns: TCP buffer must be a byte string")
       (let* ((s (str buf)) (n (len s)))
@@ -1844,21 +1871,27 @@
               ((fx< o 0) (res/Err "dns: TCP offset out of range"))
               ((fx> (fx+ o 2) n) (res/Err "dns: truncated TCP length prefix"))
               (t (let* ((flen (be16 s o)) (end (fx+ (fx+ o 2) flen)))
-                   (if (fx> end n) (res/Err "dns: truncated TCP frame body")
-                     (res/Ok (cons (sub s (fx+ o 2) end) end)))))))))))
-  ;; Tail-recursive O(N) scan extracting all complete TCP frames from s[off..n).
+                   (cond
+                     ((fx< flen 12) (res/Err "dns: TCP frame shorter than 12-byte DNS header"))
+                     ((fx> end n) (res/Err "dns: truncated TCP frame body"))
+                     (t (res/Ok (cons (sub s (fx+ o 2) end) end))))))))))))
+  ;; Tail-recursive O(N) scan extracting all complete TCP frames from s[off..n); rest-offset -1 flags a runt frame.
   (def- unframe-tcp-loop ((s str) (off i64) (n i64) (acc (list str))) -> (pair (list str) i64)
     (if (fx> (fx+ off 2) n) (cons (reverse acc) off)
       (let* ((flen (be16 s off)) (end (fx+ (fx+ off 2) flen)))
-        (if (fx> end n) (cons (reverse acc) off)
-          (unframe-tcp-loop s end n (cons (sub s (fx+ off 2) end) acc))))))
-  ;; Extracts all complete TCP length-prefixed frames from buf (<= 64 MiB) in one O(N) pass;
-  ;; returns (Ok (cons frames rest-offset)) where rest-offset points to any incomplete trailing bytes.
+        (cond
+          ((fx< flen 12) (cons nil -1))
+          ((fx> end n) (cons (reverse acc) off))
+          (t (unframe-tcp-loop s end n (cons (sub s (fx+ off 2) end) acc)))))))
+  ;; Extracts all complete TCP length-prefixed frames from buf (<= 64 MiB) in one O(N) pass; returns
+  ;; (Ok (cons frames rest-offset)) where rest-offset points to any incomplete trailing bytes, and fails closed on a
+  ;; length prefix below the 12-byte DNS header (a stream of empty frames would otherwise amplify memory 24x).
   (def (dns-unframe-tcp-all a) ((buf a)) -> (res/Result (pair (list str) i64) str)
     (if (not (stringp buf)) (res/Err "dns: TCP buffer must be a byte string")
       (let* ((s (str buf)) (n (len s)))
         (if (fx> n 67108864) (res/Err "dns: TCP buffer exceeds 64 MiB hard cap")
-          (res/Ok (unframe-tcp-loop s 0 n nil))))))
+          (let ((r (unframe-tcp-loop s 0 n nil)))
+            (if (fx< (cdr r) 0) (res/Err "dns: TCP frame shorter than 12-byte DNS header") (res/Ok r)))))))
   ;; Extracts one TCP length-prefixed frame from buf (<= 64 MiB), returning (Ok (cons payload remainder));
   ;; for multi-frame TCP streams prefer O(1)-step dns-unframe-tcp-at or O(N) dns-unframe-tcp-all.
   (def (dns-unframe-tcp a) ((buf a)) -> (res/Result (pair str str) str)
