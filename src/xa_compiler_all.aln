@@ -20252,6 +20252,7 @@
          (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
       ((not (null rc)) rc)
+      ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
       ((or (null name) lexical-p (equal name "funcall") (equal name "apply")) -1)
       (t 1))))
 
@@ -20263,6 +20264,7 @@
          (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
       ((not (null rc)) rc)
+      ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
       ((and (not lexical-p) (or (equal name "funcall") (equal name "apply")))
        (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
          (let* ((tnm (symbol-to-string (car args)))
@@ -20273,6 +20275,7 @@
              ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
              ((and (not t-alias) (xa-air-l-retcnt-has-p t-base fn-ret-map))
               (xa-air-l-retcnt-get t-base fn-ret-map))
+             ((equal t-base "ffi-f64-dot-norm-ptr") 2)
              ((xa-air-l-builtin-sym-p t-base) 1)
              (t -1)))
          -1))
@@ -21060,6 +21063,8 @@
     ((equal hn "ffi-write-f64-vec")      (list 3 3  "rt_ffi_write_f64_vec" "ffi"))
     ((equal hn "ffi-read-i64-vec")       (list 2 2  "rt_ffi_read_i64_vec" "ffi"))
     ((equal hn "ffi-write-i64-vec")      (list 3 3  "rt_ffi_write_i64_vec" "ffi"))
+    ((equal hn "ffi-f64-dot-ptr")        (list 3 3  "rt_ffi_f64_dot_ptr" "ffi"))
+    ((equal hn "ffi-f64-dot-norm-ptr")   (list 3 3  "rt_ffi_f64_dot_norm_ptr" "ffi"))
     ((equal hn "cli-args")         (list 0 0  "rt_b_cli_args" "io"))
     ((equal hn "append-file")      (list 2 2  "rt_b_append_file" "fs-rw"))
     ((equal hn "__xa_b_f64")       (list 1 1  "rt_b_f64" nil))
@@ -22319,11 +22324,13 @@
             (xattrs (xa-air-l-nth-or-nil data 4))
             (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
             (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
-            (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")))
+            (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")
+                         (equal rt-name "rt_ffi_f64_dot_norm_ptr")))
             (rcnt (xa-air-l-st-retcnt st1))
-            (eff-mv (if (and in-tail (fx> (xa-air-l-retcnt-capacity rcnt) want-mv))
-                      (xa-air-l-retcnt-capacity rcnt)
-                      want-mv))
+            (eff-mv0 (if (and in-tail (fx> (xa-air-l-retcnt-capacity rcnt) want-mv))
+                       (xa-air-l-retcnt-capacity rcnt)
+                       want-mv))
+            (eff-mv (if (and (equal rt-name "rt_ffi_f64_dot_norm_ptr") (fx< eff-mv0 2)) 2 eff-mv0))
             (call-args (cons (list 'imm-sym rt-name) (xa-air-l-map-vars vnames nil)))
             (tg (xa-air-l-tail-retguard-kind st1))
             (tg-ok (or (null tg) (stringp tg))))
@@ -42385,6 +42392,8 @@
                  ("ffi_write_f64_vec" 3 "rt_ffi_write_f64_vec")
                  ("ffi_read_i64_vec" 2 "rt_ffi_read_i64_vec")
                  ("ffi_write_i64_vec" 3 "rt_ffi_write_i64_vec")
+                 ("ffi_f64_dot_ptr" 3 "rt_ffi_f64_dot_ptr")
+                 ("ffi_f64_dot_norm_ptr" 3 "rt_ffi_f64_dot_norm_ptr")
                  ("ffi_alloc_buf" 1 "rt_ffi_alloc_buf")
                  ("ffi_free_buf" 2 "rt_ffi_free_buf")
                  ("sys_fd_read_ptr" 3)
@@ -46619,6 +46628,446 @@
               (if (> n 0)
                 (memcpy (i64->ptr p) (i64->ptr (+ ov 16)) (shl n 3)))
               (tailcall "rt_ffi_i64_to_val" n))))))
+
+    ;; AVX2+FMA3 (x86-64) / NEON (AArch64) 4-accumulator f64 dot product over raw C pointers (m >= 4).
+    (routine "rt_pal_f64_dot_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let ((y0 (vec f64 4) (vzero (vec f64 4)))
+                (y1 (vec f64 4) (vzero (vec f64 4)))
+                (y2 (vec f64 4) (vzero (vec f64 4)))
+                (y3 (vec f64 4) (vzero (vec f64 4)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (lim32 i64 (and m -32))
+                (res f64 (f 0.0)))
+            (while (< k lim32)
+              (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
+              (set! y1 (vfma (vload (vec f64 4) ca 32) (vload (vec f64 4) cb 32) y1))
+              (set! y2 (vfma (vload (vec f64 4) ca 64) (vload (vec f64 4) cb 64) y2))
+              (set! y3 (vfma (vload (vec f64 4) ca 96) (vload (vec f64 4) cb 96) y3))
+              (set! y0 (vfma (vload (vec f64 4) ca 128) (vload (vec f64 4) cb 128) y0))
+              (set! y1 (vfma (vload (vec f64 4) ca 160) (vload (vec f64 4) cb 160) y1))
+              (set! y2 (vfma (vload (vec f64 4) ca 192) (vload (vec f64 4) cb 192) y2))
+              (set! y3 (vfma (vload (vec f64 4) ca 224) (vload (vec f64 4) cb 224) y3))
+              (set! ca (ptr+ ca 256))
+              (set! cb (ptr+ cb 256))
+              (set! k (+ k 32)))
+            (if (< k lim16)
+              (progn
+                (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
+                (set! y1 (vfma (vload (vec f64 4) ca 32) (vload (vec f64 4) cb 32) y1))
+                (set! y2 (vfma (vload (vec f64 4) ca 64) (vload (vec f64 4) cb 64) y2))
+                (set! y3 (vfma (vload (vec f64 4) ca 96) (vload (vec f64 4) cb 96) y3))
+                (set! ca (ptr+ ca 128))
+                (set! cb (ptr+ cb 128))
+                (set! k (+ k 16))))
+            (set! y0 (vadd y0 y1))
+            (set! y2 (vadd y2 y3))
+            (set! y0 (vadd y0 y2))
+            (while (<= (+ k 4) m)
+              (set! y0 (vfma (vload (vec f64 4) ca 0) (vload (vec f64 4) cb 0) y0))
+              (set! ca (ptr+ ca 32))
+              (set! cb (ptr+ cb 32))
+              (set! k (+ k 4)))
+            (let* ((hi (vec f64 2) (vget (vec f64 2) y0 1))
+                   (lo (vec f64 2) (vget (vec f64 2) y0 0)))
+              (vzeroupper)
+              (let ((x (vec f64 2) (vadd lo hi)))
+                (if (<= (+ k 2) m)
+                  (progn
+                    (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
+                    (set! ca (ptr+ ca 16))
+                    (set! cb (ptr+ cb 16))
+                    (set! k (+ k 2))))
+                (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
+                (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0)))))))
+            (ret res)))
+        (aarch64
+          (let ((a0 (vec f64 2) (vzero (vec f64 2)))
+                (b0 (vec f64 2) (vzero (vec f64 2)))
+                (a1 (vec f64 2) (vzero (vec f64 2)))
+                (b1 (vec f64 2) (vzero (vec f64 2)))
+                (a2 (vec f64 2) (vzero (vec f64 2)))
+                (b2 (vec f64 2) (vzero (vec f64 2)))
+                (a3 (vec f64 2) (vzero (vec f64 2)))
+                (b3 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (res f64 (f 0.0)))
+            (while (< k lim16)
+              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
+              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
+              (set! a1 (vfma (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32) a1))
+              (set! b1 (vfma (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48) b1))
+              (set! a2 (vfma (vload (vec f64 2) ca 64) (vload (vec f64 2) cb 64) a2))
+              (set! b2 (vfma (vload (vec f64 2) ca 80) (vload (vec f64 2) cb 80) b2))
+              (set! a3 (vfma (vload (vec f64 2) ca 96) (vload (vec f64 2) cb 96) a3))
+              (set! b3 (vfma (vload (vec f64 2) ca 112) (vload (vec f64 2) cb 112) b3))
+              (set! ca (ptr+ ca 128))
+              (set! cb (ptr+ cb 128))
+              (set! k (+ k 16)))
+            (set! a0 (vadd a0 a1))
+            (set! b0 (vadd b0 b1))
+            (set! a2 (vadd a2 a3))
+            (set! b2 (vadd b2 b3))
+            (set! a0 (vadd a0 a2))
+            (set! b0 (vadd b0 b2))
+            (while (<= (+ k 4) m)
+              (set! a0 (vfma (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0) a0))
+              (set! b0 (vfma (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16) b0))
+              (set! ca (ptr+ ca 32))
+              (set! cb (ptr+ cb 32))
+              (set! k (+ k 4)))
+            (let ((x (vec f64 2) (vadd a0 b0)))
+              (if (<= (+ k 2) m)
+                (progn
+                  (set! x (vadd x (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
+                  (set! ca (ptr+ ca 16))
+                  (set! cb (ptr+ cb 16))
+                  (set! k (+ k 2))))
+              (set! res (fadd (vget f64 x 0) (vget f64 x 1)))
+              (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))))
+            (ret res)))
+        (portable
+          (let ((ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (res f64 (f 0.0)))
+            (while (< k m)
+              (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))
+              (set! ca (ptr+ ca 8))
+              (set! cb (ptr+ cb 8))
+              (set! k (+ k 1)))
+            (ret res)))))
+
+    ;; SSE2 (x86-64) / scalar fallback f64 dot product over raw C pointers.
+    (routine "rt_pal_f64_dot_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let ((x0 (vec f64 2) (vzero (vec f64 2)))
+                (x1 (vec f64 2) (vzero (vec f64 2)))
+                (x2 (vec f64 2) (vzero (vec f64 2)))
+                (x3 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim8 i64 (and m -8))
+                (res f64 (f 0.0)))
+            (while (< k lim8)
+              (set! x0 (vadd x0 (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
+              (set! x1 (vadd x1 (vmul (vload (vec f64 2) ca 16) (vload (vec f64 2) cb 16))))
+              (set! x2 (vadd x2 (vmul (vload (vec f64 2) ca 32) (vload (vec f64 2) cb 32))))
+              (set! x3 (vadd x3 (vmul (vload (vec f64 2) ca 48) (vload (vec f64 2) cb 48))))
+              (set! ca (ptr+ ca 64))
+              (set! cb (ptr+ cb 64))
+              (set! k (+ k 8)))
+            (set! x0 (vadd x0 x1))
+            (set! x2 (vadd x2 x3))
+            (set! x0 (vadd x0 x2))
+            (while (<= (+ k 2) m)
+              (set! x0 (vadd x0 (vmul (vload (vec f64 2) ca 0) (vload (vec f64 2) cb 0))))
+              (set! ca (ptr+ ca 16))
+              (set! cb (ptr+ cb 16))
+              (set! k (+ k 2)))
+            (set! res (fadd (vget f64 x0 0) (vget f64 x0 1)))
+            (if (< k m) (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0)))))
+            (ret res)))
+        (portable
+          (let ((ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (res f64 (f 0.0)))
+            (while (< k m)
+              (set! res (fadd res (fmul (load f64 ca 0) (load f64 cb 0))))
+              (set! ca (ptr+ ca 8))
+              (set! cb (ptr+ cb 8))
+              (set! k (+ k 1)))
+            (ret res)))))
+
+    ;; Single-pass AVX2+FMA3 (x86-64) / NEON (AArch64) fused dot(a,b) and norm2(b) kernel (m >= 4).
+    ;; Loads b[i] once into vector registers and drives 4 independent FMA chains for dot and 4 for norm2.
+    (routine "rt_pal_f64_dot_norm_avx" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let ((d0 (vec f64 4) (vzero (vec f64 4)))
+                (d1 (vec f64 4) (vzero (vec f64 4)))
+                (d2 (vec f64 4) (vzero (vec f64 4)))
+                (d3 (vec f64 4) (vzero (vec f64 4)))
+                (n0 (vec f64 4) (vzero (vec f64 4)))
+                (n1 (vec f64 4) (vzero (vec f64 4)))
+                (n2 (vec f64 4) (vzero (vec f64 4)))
+                (n3 (vec f64 4) (vzero (vec f64 4)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim16 i64 (and m -16))
+                (dres f64 (f 0.0))
+                (nres f64 (f 0.0)))
+            (while (< k lim16)
+              (let ((vb0 (vec f64 4) (vload (vec f64 4) cb 0)))
+                (set! d0 (vfma (vload (vec f64 4) ca 0) vb0 d0))
+                (set! n0 (vfma vb0 vb0 n0)))
+              (let ((vb1 (vec f64 4) (vload (vec f64 4) cb 32)))
+                (set! d1 (vfma (vload (vec f64 4) ca 32) vb1 d1))
+                (set! n1 (vfma vb1 vb1 n1)))
+              (let ((vb2 (vec f64 4) (vload (vec f64 4) cb 64)))
+                (set! d2 (vfma (vload (vec f64 4) ca 64) vb2 d2))
+                (set! n2 (vfma vb2 vb2 n2)))
+              (let ((vb3 (vec f64 4) (vload (vec f64 4) cb 96)))
+                (set! d3 (vfma (vload (vec f64 4) ca 96) vb3 d3))
+                (set! n3 (vfma vb3 vb3 n3)))
+              (set! ca (ptr+ ca 128))
+              (set! cb (ptr+ cb 128))
+              (set! k (+ k 16)))
+            (set! d0 (vadd d0 d1))
+            (set! d2 (vadd d2 d3))
+            (set! d0 (vadd d0 d2))
+            (set! n0 (vadd n0 n1))
+            (set! n2 (vadd n2 n3))
+            (set! n0 (vadd n0 n2))
+            (while (<= (+ k 4) m)
+              (let ((vb (vec f64 4) (vload (vec f64 4) cb 0)))
+                (set! d0 (vfma (vload (vec f64 4) ca 0) vb d0))
+                (set! n0 (vfma vb vb n0)))
+              (set! ca (ptr+ ca 32))
+              (set! cb (ptr+ cb 32))
+              (set! k (+ k 4)))
+            (let* ((dhi (vec f64 2) (vget (vec f64 2) d0 1))
+                   (dlo (vec f64 2) (vget (vec f64 2) d0 0))
+                   (nhi (vec f64 2) (vget (vec f64 2) n0 1))
+                   (nlo (vec f64 2) (vget (vec f64 2) n0 0)))
+              (vzeroupper)
+              (let ((dx (vec f64 2) (vadd dlo dhi))
+                    (nx (vec f64 2) (vadd nlo nhi)))
+                (if (<= (+ k 2) m)
+                  (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
+                    (set! dx (vadd dx (vmul (vload (vec f64 2) ca 0) vb)))
+                    (set! nx (vadd nx (vmul vb vb)))
+                    (set! ca (ptr+ ca 16))
+                    (set! cb (ptr+ cb 16))
+                    (set! k (+ k 2))))
+                (set! dres (fadd (vget f64 dx 0) (vget f64 dx 1)))
+                (set! nres (fadd (vget f64 nx 0) (vget f64 nx 1)))
+                (if (< k m)
+                  (let ((sb f64 (load f64 cb 0)))
+                    (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
+                    (set! nres (fadd nres (fmul sb sb)))))))
+            (ret dres nres)))
+        (aarch64
+          (let ((d0 (vec f64 2) (vzero (vec f64 2)))
+                (d1 (vec f64 2) (vzero (vec f64 2)))
+                (d2 (vec f64 2) (vzero (vec f64 2)))
+                (d3 (vec f64 2) (vzero (vec f64 2)))
+                (n0 (vec f64 2) (vzero (vec f64 2)))
+                (n1 (vec f64 2) (vzero (vec f64 2)))
+                (n2 (vec f64 2) (vzero (vec f64 2)))
+                (n3 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim8 i64 (and m -8))
+                (dres f64 (f 0.0))
+                (nres f64 (f 0.0)))
+            (while (< k lim8)
+              (let ((vb0 (vec f64 2) (vload (vec f64 2) cb 0)))
+                (set! d0 (vfma (vload (vec f64 2) ca 0) vb0 d0))
+                (set! n0 (vfma vb0 vb0 n0)))
+              (let ((vb1 (vec f64 2) (vload (vec f64 2) cb 16)))
+                (set! d1 (vfma (vload (vec f64 2) ca 16) vb1 d1))
+                (set! n1 (vfma vb1 vb1 n1)))
+              (let ((vb2 (vec f64 2) (vload (vec f64 2) cb 32)))
+                (set! d2 (vfma (vload (vec f64 2) ca 32) vb2 d2))
+                (set! n2 (vfma vb2 vb2 n2)))
+              (let ((vb3 (vec f64 2) (vload (vec f64 2) cb 48)))
+                (set! d3 (vfma (vload (vec f64 2) ca 48) vb3 d3))
+                (set! n3 (vfma vb3 vb3 n3)))
+              (set! ca (ptr+ ca 64))
+              (set! cb (ptr+ cb 64))
+              (set! k (+ k 8)))
+            (set! d0 (vadd d0 d1))
+            (set! d2 (vadd d2 d3))
+            (set! d0 (vadd d0 d2))
+            (set! n0 (vadd n0 n1))
+            (set! n2 (vadd n2 n3))
+            (set! n0 (vadd n0 n2))
+            (while (<= (+ k 2) m)
+              (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
+                (set! d0 (vfma (vload (vec f64 2) ca 0) vb d0))
+                (set! n0 (vfma vb vb n0)))
+              (set! ca (ptr+ ca 16))
+              (set! cb (ptr+ cb 16))
+              (set! k (+ k 2)))
+            (set! dres (fadd (vget f64 d0 0) (vget f64 d0 1)))
+            (set! nres (fadd (vget f64 n0 0) (vget f64 n0 1)))
+            (if (< k m)
+              (let ((sb f64 (load f64 cb 0)))
+                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
+                (set! nres (fadd nres (fmul sb sb)))))
+            (ret dres nres)))
+        (portable
+          (let ((ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (dres f64 (f 0.0))
+                (nres f64 (f 0.0)))
+            (while (< k m)
+              (let ((sb f64 (load f64 cb 0)))
+                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
+                (set! nres (fadd nres (fmul sb sb))))
+              (set! ca (ptr+ ca 8))
+              (set! cb (ptr+ cb 8))
+              (set! k (+ k 1)))
+            (ret dres nres)))))
+
+    ;; Single-pass SSE2 (x86-64) / scalar fallback fused dot(a,b) and norm2(b) kernel.
+    (routine "rt_pal_f64_dot_norm_sse" ((pa ptr) (pb ptr) (m i64)) -> (f64 f64)
+      (attrs noguard)
+      (impl
+        (x86-64
+          (let ((d0 (vec f64 2) (vzero (vec f64 2)))
+                (d1 (vec f64 2) (vzero (vec f64 2)))
+                (n0 (vec f64 2) (vzero (vec f64 2)))
+                (n1 (vec f64 2) (vzero (vec f64 2)))
+                (ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (lim4 i64 (and m -4))
+                (dres f64 (f 0.0))
+                (nres f64 (f 0.0)))
+            (while (< k lim4)
+              (let ((vb0 (vec f64 2) (vload (vec f64 2) cb 0)))
+                (set! d0 (vadd d0 (vmul (vload (vec f64 2) ca 0) vb0)))
+                (set! n0 (vadd n0 (vmul vb0 vb0))))
+              (let ((vb1 (vec f64 2) (vload (vec f64 2) cb 16)))
+                (set! d1 (vadd d1 (vmul (vload (vec f64 2) ca 16) vb1)))
+                (set! n1 (vadd n1 (vmul vb1 vb1))))
+              (set! ca (ptr+ ca 32))
+              (set! cb (ptr+ cb 32))
+              (set! k (+ k 4)))
+            (set! d0 (vadd d0 d1))
+            (set! n0 (vadd n0 n1))
+            (if (<= (+ k 2) m)
+              (let ((vb (vec f64 2) (vload (vec f64 2) cb 0)))
+                (set! d0 (vadd d0 (vmul (vload (vec f64 2) ca 0) vb)))
+                (set! n0 (vadd n0 (vmul vb vb)))
+                (set! ca (ptr+ ca 16))
+                (set! cb (ptr+ cb 16))
+                (set! k (+ k 2))))
+            (set! dres (fadd (vget f64 d0 0) (vget f64 d0 1)))
+            (set! nres (fadd (vget f64 n0 0) (vget f64 n0 1)))
+            (if (< k m)
+              (let ((sb f64 (load f64 cb 0)))
+                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
+                (set! nres (fadd nres (fmul sb sb)))))
+            (ret dres nres)))
+        (portable
+          (let ((ca ptr pa)
+                (cb ptr pb)
+                (k i64 0)
+                (dres f64 (f 0.0))
+                (nres f64 (f 0.0)))
+            (while (< k m)
+              (let ((sb f64 (load f64 cb 0)))
+                (set! dres (fadd dres (fmul (load f64 ca 0) sb)))
+                (set! nres (fadd nres (fmul sb sb))))
+              (set! ca (ptr+ ca 8))
+              (set! cb (ptr+ cb 8))
+              (set! k (+ k 1)))
+            (ret dres nres)))))
+
+    ;; Box two f64 results in a single 32-byte nursery bump when space permits, falling back to rt_f64_box_slow.
+    (routine "rt_pal_f64_box2" ((x f64) (y f64)) -> (val val)
+      (attrs noguard)
+      (let* ((cur i64 (hp-get))
+             (nxt i64 (+ cur 32)))
+        (if (u<= nxt (hl-get))
+          (progn
+            (hp-set nxt)
+            (let ((pp ptr (i64->ptr cur)))
+              (store i64 pp 0 4312)
+              (store f64 pp 8 x)
+              (store i64 pp 16 4312)
+              (store f64 pp 24 y)
+              (ret (i64->val (or cur 5)) (i64->val (or (+ cur 16) 5)))))
+          (let* ((bx val (call "rt_f64_box_slow" x))
+                 (by val (call "rt_f64_box_slow" y)))
+            (ret bx by)))))
+
+    ;; Builtin (ffi-f64-dot-ptr a-ptr b-ptr n): zero-copy SIMD dot product of two raw double* buffers.
+    ;; Validates n in [0, 2^28] and non-null pointers when n > 0; n == 0 returns 0.0 without dereferencing.
+    (routine "rt_ffi_f64_dot_ptr" ((ap val) (bp val) (nv val)) -> (val)
+      (attrs noguard)
+      (if (!= (tc-load sandbox) 0) (call-void "rt_w1s_chk_cap" 512))
+      (let ((wa i64 (val->i64 ap))
+            (wb i64 (val->i64 bp))
+            (wn i64 (val->i64 nv)))
+        (if (and (== (and (or wa (or wb wn)) 7) 0) (>= (or wa wb) 0))
+          (let ((n i64 (sar wn 3)))
+            (if (or (< n 0) (u> n 268435456))
+              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+            (if (== n 0) (tailcall "rt_f64_box" (f 0.0)))
+            (let ((a i64 (sar wa 3))
+                  (b i64 (sar wb 3)))
+              (if (or (== a 0) (== b 0))
+                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+              (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                (tailcall "rt_f64_box" (call "rt_pal_f64_dot_avx" (i64->ptr a) (i64->ptr b) n))
+                (tailcall "rt_f64_box" (call "rt_pal_f64_dot_sse" (i64->ptr a) (i64->ptr b) n)))))))
+      (let* ((a i64 (call "rt_ffi_val_to_u64" ap))
+             (b i64 (call "rt_ffi_val_to_u64" bp))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (or (< n 0) (u> n 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil))))
+        (if (== n 0) (tailcall "rt_f64_box" (f 0.0)))
+        (if (or (== a 0) (== b 0))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
+        (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+          (tailcall "rt_f64_box" (call "rt_pal_f64_dot_avx" (i64->ptr a) (i64->ptr b) n))
+          (tailcall "rt_f64_box" (call "rt_pal_f64_dot_sse" (i64->ptr a) (i64->ptr b) n)))))
+
+    ;; Builtin (ffi-f64-dot-norm-ptr a-ptr b-ptr n): single-pass SIMD dot(a,b) and norm2(b) returning (values f64 f64).
+    ;; Validates n in [0, 2^28] and non-null pointers when n > 0; n == 0 returns (values 0.0 0.0) without dereferencing.
+    (routine "rt_ffi_f64_dot_norm_ptr" ((ap val) (bp val) (nv val)) -> (val val)
+      (attrs noguard)
+      (if (!= (tc-load sandbox) 0) (call-void "rt_w1s_chk_cap" 512))
+      (let ((wa i64 (val->i64 ap))
+            (wb i64 (val->i64 bp))
+            (wn i64 (val->i64 nv)))
+        (if (and (== (and (or wa (or wb wn)) 7) 0) (>= (or wa wb) 0))
+          (let ((n i64 (sar wn 3)))
+            (if (or (< n 0) (u> n 268435456))
+              (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil) (nil))))
+            (if (== n 0) (tailcall "rt_pal_f64_box2" (f 0.0) (f 0.0)))
+            (let ((a i64 (sar wa 3))
+                  (b i64 (sar wb 3)))
+              (if (or (== a 0) (== b 0))
+                (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil) (nil))))
+              (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+                (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_avx" (i64->ptr a) (i64->ptr b) n)
+                  (tailcall "rt_pal_f64_box2" d n2))
+                (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_sse" (i64->ptr a) (i64->ptr b) n)
+                  (tailcall "rt_pal_f64_box2" d n2)))))))
+      (let* ((a i64 (call "rt_ffi_val_to_u64" ap))
+             (b i64 (call "rt_ffi_val_to_u64" bp))
+             (n i64 (call "rt_ffi_val_to_i64" nv)))
+        (if (or (< n 0) (u> n 268435456))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_oob")) (ret (nil) (nil))))
+        (if (== n 0) (tailcall "rt_pal_f64_box2" (f 0.0) (f 0.0)))
+        (if (or (== a 0) (== b 0))
+          (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil) (nil))))
+        (if (and (>= n 4) (!= (load i64 (i64->ptr (sym-addr "rt_has_avx2_fma")) 0) 0))
+          (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_avx" (i64->ptr a) (i64->ptr b) n)
+            (tailcall "rt_pal_f64_box2" d n2))
+          (let-mv ((d f64) (n2 f64)) (call "rt_pal_f64_dot_norm_sse" (i64->ptr a) (i64->ptr b) n)
+            (tailcall "rt_pal_f64_box2" d n2)))))
 
     ;; Builtin (ffi-alloc-buf n): PAL anonymous page-aligned buffer allocation (0 < n <= 256 MiB); returns raw ptr int.
     (routine "rt_ffi_alloc_buf" ((nv val)) -> (val)
@@ -85496,12 +85945,12 @@ HE U8 ^5D !HE0 ItYB @5D IFM6Ig0g4/wfZg0g4HQfFgbAAAAAlh0xEUC4AAAAAAAAAMMuPAAAAUGS
 
 ;; BEGIN GENERATED AIR-M4B RUNTIME pal
 ;; Regenerate with make templates (tests/run_air_m4b_gen_templates.aln); never edit or merge by hand.
-;; Templates for 193 of 193 pal portable runtime routines (0 with an -O2 variant).
+;; Templates for 200 of 200 pal portable runtime routines (0 with an -O2 variant).
 ;; Returns the x86-64 template table for the pal portable runtime routines (format in src/xa_air_rt_x64_tmpl.aln).
 (def xa-air-m4b-tmpl-text-pal ()
-  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_20 xstr_21 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_31 xstr_42 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_15 xstr_16 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_27 xstr_28 xstr_34 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_26 rt_ffi_read_i64 rt_ffi_write_i64 xstr_14 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 xstr_19 rt_ffi_memcpy rt_ffi_memset xstr_18 rt_ffi_read_f64_vec rt_w1s_chk_cap rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val xstr_9 rt_fbip_ffi_read_f64_vec_into xstr_32 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_w1d_sb_charge rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_ffi_alloc_buf xstr_8 rt_ffi_free_buf xstr_7 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_23 xstr_24 rt_b_sys_fd_write_ptr xstr_22 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
-4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1RFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlh0xEUC4AAAAAAAAAgUis31w lh0xEUC4AAAAAAAAAgUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD IN4xCgO VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7IgUiznUiWjO IlYRgjUifjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7YgUiznUiWjO IlYRYzUi3jO VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM Ml49Mlo/ItYXwz0i1hOTL2H4IlI7dlO ItYXwz0i1hOTL2H4IlI7dlO Il43ItYXwz0i1hOTL2H4IlI7dlO ItYXwz0i1hOSJyeXpD INI7ggUi7nUi2nUiX/bACAAAoD IlYRQzUi/jO x8PSL2F8MtYdoz0i9BOSJyeXpD Id8x3////j0idBPTLWH6MtYfgjUis3V6 4eAAAAASJyeXDD MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
-=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B3B5B7B9BBCDCFCHCICJCLCNCTCaCbCcCdCeCfCgCiCmCnCrCwCxC0C1C3C4C5C6C8C9C/CBDEDGDHDJDLDNDPDQDTDVDWDXDYDZDaDbDcDdDeDfDiDjDkDuDxDyDzD0D1D2D3D4D5D6D7D8D9D+D/DCEFEGEHEIE
+  "rt_pal_init_fsgsbase rt_pal_map_open_flags rt_pal_map_os_errno rt_pal_neg_errno rt_pal_neg_errno_raw rt_pal_mmap_anon rt_pal_mmap_anon_raw rt_pal_munmap rt_pal_munmap_raw rt_pal_mprotect rt_pal_madvise rt_pal_mmap_file_ro rt_pal_jit_wx rt_pal_jit_alloc rt_pal_jit_write_protect rt_pal_jit_icache_invalidate rt_pal_open rt_pal_close rt_pal_read rt_pal_write rt_pal_stat rt_w1s_stat_path rt_pal_fstat rt_w1s_stat_fd rt_pal_mkdir rt_pal_unlink rt_pal_rename rt_pal_readlink rt_pal_getcwd rt_pal_chmod rt_pal_fcntl_nonblock rt_pal_fcntl_cloexec rt_pal_clock_ns rt_pal_nanosleep rt_div_zero rt_pal_getrandom rt_pal_exit rt_pal_pipe rt_pal_self_exe rt_pal_dir_list rt_pal_posix_spawn rt_pal_spawn_exec rt_pal_spawn_exec_search rt_pal_thread_spawn rt_clone_thread rt_pal_spawn_thread rt_pal_thread_handle rt_pal_thread_tryjoin rt_pal_thread_join rt_pal_pthread_trampoline_prep rt_pal_pthread_trampoline_fini rt_pal_pthread_trampoline rt_pal_thread_spawn_tc_opts rt_pal_thread_spawn_tc rt_pal_thread_spawn_tc_lib rt_pal_tid rt_pal_stack_limit rt_main_stk_limit rt_pal_stack_limit_raw rt_pal_sched_yield rt_pal_futex_table_init rt_pal_futex_table_destroy rt_pal_futex_wait rt_pal_futex_wake rt_pal_sockaddr_to_darwin rt_pal_sun_path_too_long rt_pal_sockaddr_len_darwin rt_pal_sockaddr_from_darwin rt_pal_socket rt_pal_bind rt_pal_listen rt_pal_accept rt_pal_connect rt_pal_sendto rt_pal_sendmsg rt_pal_recvfrom rt_pal_darwin_so_opt rt_pal_setsockopt rt_pal_getsockopt rt_pal_getsockname rt_pal_shutdown rt_pal_poll rt_pal_sys_mmap rt_pal_sys_openat rt_pal_sys_getrandom rt_pal_sys_clock_gettime rt_pal_sys_nanosleep rt_pal_sys_futex rt_pal_sys_fcntl rt_pal_sys_accept4 rt_pal_sys_ppoll rt_pal_sys_pipe2 rt_pal_sys_mkdirat rt_pal_sys_unlinkat rt_pal_sys_renameat rt_pal_sys_readlinkat rt_pal_sys_fchmod rt_pal_sys_fchmodat rt_pal_sys_wait4 rt_pal_waitid_exited_nowait rt_pal_sys_kill rt_pal_sys_dup3 rt_pal_sys_ioctl rt_pal_sys_enosys0 rt_pal_sys_enosys2 rt_pal_sys_enosys3 rt_pal_sys_enosys4 rt_pal_sys_enosys5 rt_pal_map_rlimit_res rt_pal_map_sig rt_pal_unmap_sig rt_pal_xlate_sigmask rt_pal_sys_sigaction rt_pal_sys_getrlimit rt_pal_sys_prlimit64 rt_pal_sys_fstatat rt_pal_sys_statx rt_ffi_trap_msg rt_fatal_str rt_ffi_i64_to_val rt_i64_to_val rt_ffi_u64_to_val rt_u64_to_val rt_ffi_val_to_i64 rt_val_to_raw_i64 rt_ffi_val_to_u64 rt_d_ffi_int_ovf rt_err_not_num xstr_17 rt_ffi_val_to_i32 xstr_5 rt_ffi_val_to_u32 xstr_4 rt_ffi_val_to_f64 rt_f64_unbox rt_ffi_val_to_f32 rt_ffi_val_to_bool rt_ffi_box_f64 rt_f64_box rt_ffi_bool_to_val rt_val_t rt_ffi_cstr_to_val rt_d_ffi_cstr_term rt_str_alloc rt_d_ffi_null_ptr xstr_20 xstr_21 rt_ffi_val_to_cstr_buf rt_err_not_str rt_d_ffi_oob rt_d_ffi_cstr_nul rt_gc_oom xstr_31 xstr_42 rt_ffi_cleanup_free_node rt_ffi_cleanup_pop_one rt_ffi_cleanup_unwind rt_lib_err_active_add rt_ffi_set_last_err rt_ffi_clear_last_err rt_ffi_set_last_err_val rt_d_ffi_generic_err rt_ffi_ptr_add_raw rt_d_ffi_ptr_ovf xstr_10 xstr_11 rt_ffi_ptr_add rt_ffi_read_bytes rt_alloc xstr_15 xstr_16 rt_ffi_write_bytes rt_d_ffi_not_u8v_or_str xstr_27 xstr_28 xstr_34 rt_ffi_read_str rt_ffi_read_cstr xstr_25 xstr_26 rt_ffi_read_i64 rt_ffi_write_i64 xstr_14 rt_ffi_read_f64 rt_ffi_write_f64 rt_ffi_read_u8 rt_ffi_write_u8 xstr_19 rt_ffi_memcpy rt_ffi_memset xstr_18 rt_ffi_read_f64_vec rt_w1s_chk_cap rt_ffi_read_f64_vec_into rt_w1d_err_not_f64v_val xstr_9 rt_fbip_ffi_read_f64_vec_into xstr_32 rt_ffi_write_f64_vec rt_ffi_read_i64_vec rt_w1d_sb_charge rt_ffi_write_i64_vec rt_w1d_err_not_i64v_val rt_pal_f64_dot_avx rt_pal_f64_dot_sse rt_pal_f64_dot_norm_avx rt_pal_f64_dot_norm_sse rt_pal_f64_box2 rt_f64_box_slow rt_ffi_f64_dot_ptr rt_has_avx2_fma xstr_30 xq_32 xq_33 rt_ffi_f64_dot_norm_ptr xq_34 xq_35 rt_ffi_alloc_buf xstr_8 rt_ffi_free_buf xstr_7 rt_b_sys_fd_read_ptr rt_b_sys_fd_read_exact_ptr xstr_23 xstr_24 rt_b_sys_fd_write_ptr xstr_22 rt_lib_abi_version rt_lib_lock_acquire rt_lib_lock_release rt_lib_set_init_err rt_lib_free_perm_slabs rt_lib_free_scratch rt_lib_release_msgs rt_lib_drain_orphans rt_lib_free_orphans_raw rt_lib_actor_detach rt_lib_tc_free rt_w1s_fut_weak_release_all rt_w2p_sbin_release_all_tc rt_lib_tc_destroy rt_lib_alloc_tc_raw rt_init_main_tc rt_semi_size rt_cli_argc rt_cli_argv rt_hash_seed rt_sym_buckets rt_val_empty_str rt_str_empty rt_d_sym_t rt_intern_buf rt_lib_init_globals_on_tc rt_freeze_const_globals xa_init_program rt_lib_release_globals rt_lib_init_rollback rt_lib_do_init rt_lib_ensure_init rt_lib_init rt_lib_attach_tc rt_lib_thread_detach rt_pal_sched_yield_raw rt_lib_thr_key_set rt_lib_thr_key_clear rt_lib_stop_check rt_lib_wake_actors rt_lib_evict_handshakes rt_lib_reap_all rt_lib_free_msg_slabs rt_msg_slab_cnt rt_msg_slab_head rt_lib_free_xf_blks rt_xf_blk_cnt rt_xf_blk_head rt_lib_stop_pool rt_lib_stop_threads rt_lib_shutdown rt_lib_last_error
+4eAAAAww 4eAAAAQZIdMBlAOAAAAAAAAADD IVIw1RFSLWE8MtYXon0iLg0YJD JiEBJt4SIgUiIhQSLuEEIlISQg0xAhBAAAAAJt4SYgUiIBSSLuEIIlISoEDwlh0xEUC4AAAAAAAAAgUis31w lh0xEUC4AAAAAAAAAgUis31w xAcZIdMBlAOAAAAAAAAAIlI7dNM IdMwa////XGSHTQJgDAAAAAAAAww 4qLAAAwDFUGSHTQJgDAAAAAAAAww xAcZIdMBlAOAAAAAAAAADD lh0xEUC4AAAAAAAAAMM IdMwq////XGSHTQJgDAAAAAAAAASJyeXDD IlI8Ilo1Il4xpD 4WAAAAQZIdMBlAOAAAAAAAAADD 4yAAAAQZIdMBlAOAAAAAAAAADD IdMw/////XGSHTQJgDAAAAAAAAww 4eBAAAQZIdMBlAOAAAAAAAAADD 4KBAAAQZIdMBlAOAAAAAAAAADD 4GBAAAQZIdMBlAOAAAAAAAAADD 4OBAAAQZIdMBlAOAAAAAAAAADD 4SBAAAQZIdMBlAOAAAAAAAAADD 4+BAAAQZIdMBlAOAAAAAAAAADD 4qAAAAQZIdMBlAOAAAAAAAAADD IN4xCgO VhUilrGAINI7IgO 4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM IlYRojUifjO ItYfojUiGjO VhUilrWATh0gsDCSJOP6 4eAAAAQZIdMBlAOAAAAAAAAAItYXwjUis31w VhUilrmATFkV INI7IgUiznUiWjO IlYRgjUifjO 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOSJyeXDD VhUilrWATh0gsDBSJOP6 I1ISOw0idBeTFu9DOGGAAAA Il4zItYdozUiajUhS7nUIlY0INo+AN3NIFc6DQHFMtoHMl4HINoxIg0gHjASDmeA1xOSDK+B0lCTPYrHEh4HINoxBg0gHHASDqeA1t+6SgUwpPw8IVKSDK+B0VASJG98kWGSHTQJgDAAAAAAAAASL2F8IlI7dNM INI7YgUiznUiWjO IlYRYzUi3jO VhUilr2ATFkV 4eAAAAQZIdMBlAOAAAAAAAAAItYXwz0i1hOTL2H4IlI7dNM Ml49Mlo/ItYXwz0i1hOTL2H4IlI7dlO ItYXwz0i1hOTL2H4IlI7dlO Il43ItYXwz0i1hOTL2H4IlI7dlO ItYXwz0i1hOSJyeXpD y/AEHI/DQYh8Pklwy/AWIb2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD INI7QgUi7nUi2nUiXXGSLSQJAFAAAgUhATnC/CgAAAA6 IlYRQzUi/jO Nt4WDYWSP42wItYXwz0i1hOTL2H4IlI7dlO 4eAAAAguHAAAAE0uCAAAAUGTJyRJYDAAAwUjdBRZMlIHlAOAAAASL2F8MtYdoz0i9BOSJyeXDD Nt4WDYWSP42wMtYH Nt4WDYWSP42yItYXwz0i1hOTL2H4IlI7dlO INI7ggUi7nUi2nUiX/bACAAAoD x8PSL2F8MtYdoz0i9BOSJyeXpD Id8x3////j0idBPTLWH6MtYfgjUis3V6 4eAAAAASJyeXDD MtYXwzUiYgUjFA JtbF8p0f5m3NeyUiY8LAAIAAoD INYwCgUiIgUjFA I1IeQ4bAAAAAoD IdMw/////PM
+=AABACADAEAFAGAHAIAJAKALAMANAOAPAQARASATAUAWAYAZAaAbAcAdAeAfAgAhAjAkAlAmAnAoApAqArAtAuAvAwAxAyAzA0A1A2A3A4A6A7A8A9A+A/AABBBCBDBEBFBGBHBIBJBKBLBMBNBOBPBQBRBSBTBUBVBWBXBYBZBaBbBcBdBeBfBgBhBiBjBkBlBmBnBoBpBqBrBsBtBuBvBwBxByBzB0B1B3B5B7B9BBCDCFCHCICJCLCNCTCaCbCcCdCeCfCgCiCmCnCrCwCxC0C1C3C4C5C6C8C9C/CBDEDGDHDJDLDMDNDODPDRDWDZDbDdDeDhDjDkDlDmDnDoDpDqDrDsDtDwDxDyD8D/DAEBECEDEEEFEGEHEIEJEKELEMENEQETEUEVEWE
 AA U2 ^ !AA0 #AA
 BA U26 ^ !BA0 IlI+INI4DAk9HTAdEg0gIDEQ2fMC0dASBiMACAAAAZ/xQQ3BIFIyAQAAAAk9HDCdHgUgIDACAAAQ2fMQ0dASBiMAAgAAId/xACAAAQ3BIFIyAAgAAg09HDQAAAAdHgUgIDAABAAS3fMACAAA0dASBiMgAAAAlh0xEUC4AAAAAAAAAMM
 CA U5 ^ !CA0 IV4/+RASJi/w4aBAAAww
@@ -85655,46 +86104,53 @@ ED U33 ^CDVC1B7B/CQC9BAD $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA
 GD U21 ^QC1BCDVC3B9B7B $19:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $20:GZUS6Aib1xGbgA3bp5GdlJnC !GD0 #dA #eA @9B #fA @7B MtYXg3Uhb/AhOEAAAwUi3nUjOtv9BfwDF2OAAAASLGBSBKO+AAAAINo+48QhIDAAAw0iBhASFC8DIyIAAAQS5A8DHOIAAAQTFC8DOaGAAAASL2H4I1YcQwUiCjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKTJeMSL2F8MtYdojUis3V6 @3B I1YP @7C #WA @1B #gA #rA @CD #rA @CD I1YP @RC #WA @1B #gA
 HD U20 ^QC1BVCIDoC9B7B $18:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $19:GZUS6Aib1xGbgA3bp5GdlJnC !HD0 #bA @9B #ZA @7B IlYRgz0idheTFu9DE2RAAAASFC8DImOAAAASBiPAAAgAPcI3AAAAlh0iEUCQBAAAINI+CUXEItYRgjUwobASNiXAoD @ID ItYRgjUwgPATNiFEMlYXYzUifjO @oC ItYTYjUwhjASBmMiAAAAIlICMtYXgzUiYhQTFu9DOeGAAAASNiHEItYdoj0iVBOSBL+AIVo0+JFSJGNSDqPQzdDSBn+A0RBTL6BTJ+BSDaMCIN4xIg0gpHQdsj0gifAdpw0D26BRI+BSDacAIN4xBg0gqHQdrvuEIFc6DMPSli0gifAdFgUiRPPpINIyFUGSHTQJgDAAAAAAAAASL2F8IlI7dNMSN2D @+C #WA @1B #cA I1YP @7C #WA @1B #cA
 JD U21 ^QC1BKDVC3B9B7B $19:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $20:GZUS6Aib1xGbgA3bp5GdlJnC !JD0 #dA #eA @9B #fA @7B MtYXg3Uhb/AhREAAAwUi3nUjOtv9BfwDFCPAAAASLGBSBKO+AAAAIFo+ICAAA8QhIDAAAw0iBhASFC8DIyIAAAQS5A8DHOIAAAQTFC8DOaGAAAASL2H4I1YcQwUiCjUwiPASFKtfShUiRj0g6D0c3gUwpPAdUw0iewUifg0gGjASDeMCINY6BUH7INo4HQXKM9gteQEifg0gGHASDecAINo6BU36rLBSBn+AzjUpINo4HQXBIlY0zTKTJeMSL2F8MtYdojUis3V6 @3B I1YP @7C #WA @1B #gA #rA @KD #rA @KD I1YP @RC #WA @1B #gA
-LD U9 ^VC1BXC5BFA7B $8:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !LD0 #XA @7B IVIw+ZDSBiPAAAAE31CSNi7/PAAAIF45AA///jO @FA IVIw+xDSBiPAw///3NDSJeMSJyeXpD @5B I1YP @MD #WA @1B #YA oD @XC #YA
-ND U9 ^QC1BVCHA9B7B $7:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $8:GZUS6Aib1xGbgA3bp5GdlJnC !ND0 #hA @9B #ZA @7B MtYXo3UhbTnaIVIw+pDSBiPAAAAE3FDSNC7/PAAAIFo5AA///zUifjO @HA #cA I1YP @OD #WA @1B #cA I1YP @MD #WA @1B #cA
-PD A16 ^QC1BVC3BiCSA7B9BAD $14:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $15:GZUS6Aib1xGbgA3bp5GdlJnC !PD0 #mA BdF #sA @AD Il43oD @7B #lA @9B #tA @7B IlYRIz0idBdTFu9DE+KAAAASFC8DIOHAAAASBiPAAAAEPcoZAAAAMtYXY3Uhb/AiWDAAAgUhA/Ah2CAAAg0i9BNSJaM6 @iC IdMw8////veHP8BgAAAAA8wHEBAAItYfYj0i1BNSLWFyoD @SA INI+8TX6Il4xItYXwz0i1hOTL2H4IlI7dlO @3B I1YP @2C #WA @1B #nA I1YP @pC #WA @1B #nA #uA @3B #vA @3B
-QD U25 ^QC1BVC3BiCSA7B9BAD $23:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $24:GZUS6Aib1xGbgA3bp5GdlJnC !QD0 #mA BdF #sA @AD Il43oD @7B #lA @9B #tA @7B IlYRIz0idBdTFu9DEqRAAAASFC8DI6NAAAASBiPAAAAEPcY0AAAAMtYXY3Uhb/Ai0FAAAgUhA/AhUFAAAg0i9BNSJaM6 @iC IdcRADAAAAASLWEwMtYXIzUOY/QjiFAAAg0i1BNTL2FwMFg3ItYVIzUKaj0i9hN6 @SA INI+8TnSIVIw41CdZw0idBMTBgNSJWEwMtYXIzUOYzHxpHSAAAATL2FwNV42PQoyAAAApnKAAAASJeMSL2F8MtYdoz0i9BOSJyeXpD @3B ItYRAz0idhMT5g9DMS4///f6hDAAAg0idBPTLWH6MtYfgjUis3V6 @3B I1YP @RD #WA @1B #nA I1YP @SD #WA @1B #nA Id8x/////j0idBPTLWH6MtYfgjUis3V6 @3B #uA @3B #uA @3B #vA @3B ItYfAnuF////
-TD U23 ^QC1BVC3BiCTA7B9BAD $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !TD0 #mA BdF #sA @AD Il43oD @7B #lA @9B #tA @7B IlYRIz0idBdTFu9DEiQAAAASFC8DIyMAAAASBiPAAAAEPc4vAAAAMtYXY3Uhb/AiLFAAAgUhA/AhrEAAAg0i9BNSJaM6 @iC IdcRADAAAAASLWEwMtYXIzUOY/Qj5EAAAg0i1BNTL2FwMFg3ItYVIzUKaj0i9hN6 @TA INI+8THPIVIw49xDE6LAAAATL2FwMFA2IlYRAz0idhMT5gNfAnO9AAAAIl4xItYXwz0i1hOTL2H4IlI7dlO @3B ItYRAz0idhMT5gNfWmuyAAAAItYXwz0i1hOTL2H4IlI7dlO @3B I1YP @SC #WA @1B #nA I1YP @UD #WA @1B #nA Id8x7////j0idBPTLWH6MtYfgjUis3V6 @3B #uA @3B #vA @3B ItYfAneL////
-VD U2 ^ !VD0 4GAAAAww
-WD U2 ^ !WD0 #AA
-XD U2 ^ !XD0 #AA
-YD U2 ^ !YD0 #AA
-ZD U2 ^ !ZD0 #AA
-aD U16 ^IA !aD0 VhUilrGAINI7ohUh//AhUDAAAgUi9BPSL+DTL2F8Jt4cQgUiFBcTLuFGMlYXoj0iFBPTLiFIMlYXgz0iYBDTJ2F2MtIW4wUidBNSLWEwIV4/0xASFa/fCseBoD @IA MtYXo3UhbTnHIlYRAj0iFBOT5g9dCs+DItYdgzUKezUifjO @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXwn0xDAAAAAQSHPECAAAAAk0xDhBAAAAAJd8QgAAAAAQSHPEMAAAAAk0xDhDAAAAA4eAAAAASJyeXDD #wA
-bD U2 ^ !bD0 #AA
-cD U2 ^ !cD0 #BA
-dD U2 ^ !dD0 #AA
-eD U2 ^ !eD0 #AA
-fD U34 ^IAaDgDhDeDdC !fD0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @dC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @eD ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @hD ItYfw7bAAAAAoD @gD ItYRwj0i4iAEBAA6 @aD ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA #wA #AA
-iD U2 ^ !iD0 #AA
-jD U8 ^IA6AGA !jD0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjnCAAAgUg4DA8///DHqJAAAwvAAAQAgO @GA IVIwP4ocAAAAIFI+AA///fXaItYTojUiJgUiBBBSNCJAAAEAIlYUYg0xBBCAAAEAIdcQQBAAABATL2F8MlYmQEAAAg0xBCUAAAwAAAAAIlYgAGRAAgUgADAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
-kD U11 ^kAlDmDnDoDpDGAqDrDMCsDtD $10:0B !kD0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @lD MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @mD #xA @nD MtYXozUiYgUjFA @oD #yA @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @pD #xA @qD I1YD @rD #zA @kC #0A @tD IlYB @MC lxUikUCgREAAlxUisUCiREAA4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM
-uD U6 ^vDwDMCsDtDqDrDXCpDGAoD $5:0B !uD0 VhUilrGAINI7IgUjFA @oD #yA @GA IVIw+JGSBiPAw///3lFSJWA @pD I1YB @qD I1YD @rD #zA @CC #0A @tD IlYB @MC oD @wD oD @vD #YA oD @XC #YA
-xD U2 ^ !xD0 #AA
-yD U2 ^ !yD0 #1A
-zD U2 ^ !zD0 #1A
-0D U2 ^ !0D0 #1A
-1D U2 ^0D !1D0 pD @0D
-2D U2 ^ !2D0 xA8w
-3D U2 ^ !3D0 xA8w
-4D U2 ^ !4D0 4iBAAAwDFg7BAAAADD
-5D U2 ^ !5D0 #AA
-6D U2 ^ !6D0 #AA
-7D U2 ^ !7D0 #BA
-8D U2 ^ !8D0 #AA
-9D U2 ^ !9D0 #AA
-+D U2 ^ !+D0 #AA
-/D A8 ^AEIABE !/D0 VhUilrGAINI7YgUjFA @BE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @AE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
-CE A9 ^DEIAEE !CE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @EE MlY2IFc4DgUAIzUiZjUwhHQQ7CAABAQSTPOTJ2F6ItICIdMAAAAAAgUjFA @DE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86f8wHACAAAAwDfAEAMt4HMlYXgj0i1hO6 @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
-FE U2 ^ !FE0 #AA
-GE U2 ^ !GE0 xA8w
-HE U2 ^ !HE0 xA8w
-IE U2 ^ !IE0 xA8w
+LD A17 ^ !LD0 VhUilrGAINI7IRc499OwEHedvnMxh327STc4l9+2IlI0INI4wjUiRj0ghDeRxAc68CAAA8wHACAAAAwDfQEAAQc49BxJEHefQ4Cxi3NuFTc49BxZgQc49BhbgQs4djbzEHefQcGQEHefQ4GQELe34WNxh3HEnBGxh3HEuBGxi3NudTc49BxpACAAAQc49BhrACAAAQs4djbxEHefQcKoAAAAEHefQ4KoAAAAELe342Mxh3HEnCMAAAAxh3HEuCMAAAAxi3NuVTc49BxpgDAAAQc49BhrgDAAAQs4djb3IF4xAEAAAgUgGDQAAAQSDCMIJlDyPw4R////JlDw9RFxh3HEnQc49BhLELe34WMxh3HEnBCxh3HEuBCxi3NuNTc49BxZARc49BhbARs4djb1EHefQcGYEHefQ4GYELe342NSBeMgAAAAIFoxACAAAk0gADBxh3HWBTc4th1yEHefYF86o8wHACAAAAgZP8BRAAAxh3HEPQc49BhFELe94KMSDeMIINoxgk0gATQSNCEBIlD0+xNxj3XGBHQx4fnZPgVwJ1IQCgUOQ/HHm9AEPY2DQYhZPklym9AWBj0gHDBSDaMEJNIwCY2DvhsZPUBwy/AWInUOQzXIm9QENBrZPARRwi7BAAAAlh0xEUC4AAAAAAAAAgUis31w #sA
+MD A11 ^ !MD0 VhUilrGAINI7IZ2DvDsZP8eym9w7Sb2DvvNSJCNSDCO+xk86d9wHACAAAAwDfAEAm9AEnY2DQ4iZPkV5m9AWEb2DQcGEm9AEuBhZPkV5m9AWMb2DQcGIm9AEuBiZPkV5m9AWUb2DQcGMm9AEuBjZPkV5m9AWcj0gHDESDaMQINYwIgUOBzXqm9AWBb2DYNtZPglwrfyDfAIAAAAAP8BQAY2DQ8gZPAhFm9QWKb2DYFMSDeMEINoxQg0gBLASNGkAIlD0+ttZP8Gym9QFAL/DYhMS5ENfhY2DR0Esm9AEFBLuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD #sA
+ND A14 ^ !ND0 VhUilrGAINI7IRc499OwEHedvnMxh327STc4l9+2EHeXvTOxhX17tTc4N9u9EHeRv/PSJCNSDCO8xkc6oBAAAQcY9BhBEHWfQ8AxCXLuATsw9iL4EHWfQYEIEHWfQ8EIELct4iMxC3LuoTcY9BhRARcY9BxTARsw1iL0ELcv4CPxh1HEGBGxh1HEPBGxCXLuYTsw9iL+IF4xACAAAgUgGDIAAAASDGMEIlTw8NJxh3HWBTc4th1yEHefYFMxh3FWNTc4Nh11EHedYp86j8wHAQc49BhFEHefQ8BxiXOuCTs4tjryIN4xgg0gGDCSDGMBI1YQEgUOQ731EPefZIcAEPefZscAFj/dm9AWCb2DYtMSNGkAIlD0/RiZPAhFm9AEfY2DZptZPg1wm9QWSb2DYpMSDeMEINoxQg0gBLgZP8G0m9QFAL/DYBtZP8Wwm9QFJL/DYFMS5ENfrY2DRUEsm9AENBrZPERVwa2DQUEs4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNs8PAhDy/AEfI/DZlt8Pg10y/QWJL/DYFsZPERRwa2DQ0Esm9QEVBrZPARRwi7BAAAAlh0xEUC4AAAAAAAAAgUis31w
+OD A11 ^ !OD0 VhUilrGAINI7IZ2DvDsZP8eym9w7Sb2DvvNSJCNSDCO/xk86J9wHACAAAAwDfAEAm9AEmY2DQ8iZPkF7m9AWFb2DZRuZPgF1m9AEmBhZPAxbQY2DZxuZPgVzm9QWkb2DYxNSDeMIINoxgg0gBTAS5EMf9a2DYFsZPg10I1YQCgUOQ/HJm9AEOY2DQ8hZPkV2m9AWDb2DZlsZPgV0IN4xQg0gGDBSDGsAm9wbIb2DVAs8PgFym9wbCb2DVIt8PglwIlT08tiZPERTgb2DRUEsm9AENBrZPARRgj7BAAAAlh0xEUC4AAAAAAAAAgUis31wy/AEWI/DQ8h8Pkl2y/AWLL/DZJt8Pglwm9QENBuZPERRwa2DQ0Esm9AEFBOuHAAAAUGSHTQJgDAAAAAAAAASJyeXDD
+PD U4 ^QD !PD0 VhUilrWATh0gsDl8PERTozUignUjMRCIMlT621D6 @QD Il4wy/AEFhO6 @QD IlowIlI2BtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDnUiMj0xAgNEAAg8PEBQIg0xABB2QAAAyT0DR0HwyT0DQ0H6yT0DRgHGyT0DQ0HwIlYwINYyFg0gADBSDicBIlowIlIyBtrAAAAAlxUicUC2AAAAM1YXQUGTJyRJgDAAAg0idBPSJyeXDD
+RD U34 ^VC1BKCQCSDLDMD9B7BAD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 !RD0 #mA BdF #tA @AD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9PkYEBAAAIl43oD @9B #lA @9B #uA @7B IVIwPgYtAAAAIFI+AAAAQ8whoCAAAgUhA/Ah/GAAAw0idhdTFuNdjx0idBdTFuNdah0g4TAfwg0iNA @SD IVYy0RCSL2H2Mlo3IlowoD @LD #pA @KC ItYfYzUiejUiCjO @MD #pA @KC I1YP @TD #WA @1B #nA I1YP @YC #WA @1B #nA IFs+DgUhS/AitCAAAgUg6DAAAAxDHCKAAAASFK9DE+OAAAASBj/AIFc+DgUhAT3VIVYy0JFSDqPB8xCSLWD @SD IVo90BCSJeMSJ6M6 @LD #pA @KC Il4xIlozoD @MD #pA @KC I1YP @TD #WA @1B #nA I1YP @YC #WA @1B #nA MtYH @UD #vA @KC MtYH @VD #vA @KC
+WD U36 ^VC1BPDQCSDNDOD9B7BAD $30:GZUS6Aib1xGbgA3bp5GdlJnC $31:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA '32:0.0 '33:0.0 '34:0.0 '35:0.0 !WD0 #mA BdF #tA @AD IlI2MlY8Mlo+Mlo9Mlg/Ilg3AZvxHUHDIlo3Mlg9Pk4WBAAAIl43oD @9B #lA @9B #uA @7B IVIwPg46AAAAIFI+AAAAQ8wheDAAAgUhA/AhPJAAAw0idhdTFu9DEGIAAAATL2F0NV42PQIdAAAAINI+EwXPItYD @SD IVYy0FDSL2H2Mlo3lh0xEUC4AAAAAAAAAgUiCjO @ND #pA @PD ItYfYzUieXGSHTQJgDAAAAAAAAASJKM6 @OD #pA @PD I1YP @TD #WA @1B #wA I1YP @YC #WA @1B #wA IFs+DgUhS/AifDAAAgUg6DAAAAxDHKNAAAASFK9DEWUAAAASBj/AIFc+DgUhA/AhxBAAAgUhJTHbINo+EwXOItYN @SD IVo901CSJeMSJ6cZIdMBlAOAAAAAAAAAoD @ND #pA @PD Il4xIlozlh0xEUC4AAAAAAAAAgO @OD #pA @PD I1YP @TD #WA @1B #wA I1YP @YC #WA @1B #wA MtYH @UD #xA @VD #yA @PD MtYH @XD #xA @YD #yA @PD
+ZD U9 ^VC1BXC5BFA7B $8:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA !ZD0 #XA @7B IVIw+ZDSBiPAAAAE31CSNi7/PAAAIF45AA///jO @FA IVIw+xDSBiPAw///3NDSJeMSJyeXpD @5B I1YP @aD #WA @1B #YA oD @XC #YA
+bD U9 ^QC1BVCHA9B7B $7:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $8:GZUS6Aib1xGbgA3bp5GdlJnC !bD0 #hA @9B #ZA @7B MtYXo3UhbTnaIVIw+pDSBiPAAAAE3FDSNC7/PAAAIFo5AA///zUifjO @HA #cA I1YP @cD #WA @1B #cA I1YP @aD #WA @1B #cA
+dD A16 ^QC1BVC3BiCSA7B9BAD $14:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $15:GZUS6Aib1xGbgA3bp5GdlJnC !dD0 #mA BdF #zA @AD Il43oD @7B #lA @9B #uA @7B IlYRIz0idBdTFu9DE+KAAAASFC8DIOHAAAASBiPAAAAEPcoZAAAAMtYXY3Uhb/AiWDAAAgUhA/Ah2CAAAg0i9BNSJaM6 @iC IdMw8////veHP8BgAAAAA8wHEBAAItYfYj0i1BNSLWFyoD @SA INI+8TX6Il4xItYXwz0i1hOTL2H4IlI7dlO @3B I1YP @2C #WA @1B #nA I1YP @pC #WA @1B #nA #0A @3B #1A @3B
+eD U25 ^QC1BVC3BiCSA7B9BAD $23:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $24:GZUS6Aib1xGbgA3bp5GdlJnC !eD0 #mA BdF #zA @AD Il43oD @7B #lA @9B #uA @7B IlYRIz0idBdTFu9DEqRAAAASFC8DI6NAAAASBiPAAAAEPcY0AAAAMtYXY3Uhb/Ai0FAAAgUhA/AhUFAAAg0i9BNSJaM6 @iC IdcRADAAAAASLWEwMtYXIzUOY/QjiFAAAg0i1BNTL2FwMFg3ItYVIzUKaj0i9hN6 @SA INI+8TnSIVIw41CdZw0idBMTBgNSJWEwMtYXIzUOYzHxpHSAAAATL2FwNV42PQoyAAAApnKAAAASJeMSL2F8MtYdoz0i9BOSJyeXpD @3B ItYRAz0idhMT5g9DMS4///f6hDAAAg0idBPTLWH6MtYfgjUis3V6 @3B I1YP @fD #WA @1B #nA I1YP @gD #WA @1B #nA Id8x/////j0idBPTLWH6MtYfgjUis3V6 @3B #0A @3B #0A @3B #1A @3B ItYfAnuF////
+hD U23 ^QC1BVC3BiCTA7B9BAD $21:GZUS6ACbl52Z0hGIvJHIjFGchNWa0lHIvVHdg8mZgI2b15GZzpA $22:GZUS6Aib1xGbgA3bp5GdlJnC !hD0 #mA BdF #zA @AD Il43oD @7B #lA @9B #uA @7B IlYRIz0idBdTFu9DEiQAAAASFC8DIyMAAAASBiPAAAAEPc4vAAAAMtYXY3Uhb/AiLFAAAgUhA/AhrEAAAg0i9BNSJaM6 @iC IdcRADAAAAASLWEwMtYXIzUOY/Qj5EAAAg0i1BNTL2FwMFg3ItYVIzUKaj0i9hN6 @TA INI+8THPIVIw49xDE6LAAAATL2FwMFA2IlYRAz0idhMT5gNfAnO9AAAAIl4xItYXwz0i1hOTL2H4IlI7dlO @3B ItYRAz0idhMT5gNfWmuyAAAAItYXwz0i1hOTL2H4IlI7dlO @3B I1YP @SC #WA @1B #nA I1YP @iD #WA @1B #nA Id8x7////j0idBPTLWH6MtYfgjUis3V6 @3B #0A @3B #1A @3B ItYfAneL////
+jD U2 ^ !jD0 4GAAAAww
+kD U2 ^ !kD0 #AA
+lD U2 ^ !lD0 #AA
+mD U2 ^ !mD0 #AA
+nD U2 ^ !nD0 #AA
+oD U16 ^IA !oD0 VhUilrGAINI7ohUh//AhUDAAAgUi9BPSL+DTL2F8Jt4cQgUiFBcTLuFGMlYXoj0iFBPTLiFIMlYXgz0iYBDTJ2F2MtIW4wUidBNSLWEwIV4/0xASFa/fCseBoD @IA MtYXo3UhbTnHIlYRAj0iFBOT5g9dCs+DItYdgzUKezUifjO @IA MtYXY3UhbT3GMtYXQ3Uhb/nArDBTJ6NSBb+AItYfYjO @IA MtYXwn0xDAAAAAQSHPECAAAAAk0xDhBAAAAAJd8QgAAAAAQSHPEMAAAAAk0xDhDAAAAA4eAAAAASJyeXDD #2A
+pD U2 ^ !pD0 #AA
+qD U2 ^ !qD0 #BA
+rD U2 ^ !rD0 #AA
+sD U2 ^ !sD0 #AA
+tD U34 ^IAoDuDvDsDdC !tD0 IV4/PQ4cBAAAVhUilrGAINI7YgUi9BPSLeIoREAAIVIw0pBSJiPSHDIoREAAAAAAAg0xH/////P6 @dC ItYRwj0i4iQAAAASF+PdQg0iHhCSFCcdCseBoD @sD ItYRwj0xAiQAAAAAAAAAItIgwGRAAg0iNBPSHHIsREAAAAAAAgUiHjUh/TnHMt4HMlYXoj0i3hASFaPdFgO @IA ItYfojUh/Xn4ItYfw7bAAAAAoD @vD ItYfw7bAAAAAoD @uD ItYRwj0i4iAEBAA6 @oD ItYRwj0i4hHSLCIiAAAAIV4/0NBSFC8fCsODIloxIFs5DgO @IA ItYRwj0i4hCSLCEMIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BESLCESIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYRwj0i4BBSLCEGIV4/0JBS5g/dCs+CIloxIli/oD @IA ItYfw7LAAIAAoD @IA #2A #AA
+wD U2 ^ !wD0 #AA
+xD U8 ^IA6AGA !xD0 VhUilrGAINI7YgUi9B/vAAgAAgO @GA IlYRojUhA/gjnCAAAgUg4DA8///DHqJAAAwvAAAQAgO @GA IVIwP4ocAAAAIFI+AA///fXaItYTojUiJgUiBBBSNCJAAAEAIlYUYg0xBBCAAAEAIdcQQBAAABATL2F8MlYmQEAAAg0xBCUAAAwAAAAAIlYgAGRAAgUgADAAABASJGIiREAAoD @6A ItYTojUiBifAAAASJiMSJyeXDj0i9huvAAgAAgO @IA xAMSJyeXDHDwIlI7dNM
+yD U11 ^kAzD0D1D2D3DGA4D5DMC6D7D $10:0B !yD0 VhUilrGAINI7ogUi9BPSJWH6IlYVgjUiXjO @GA IlYRYjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @zD MtYXgzUiYg0iFhNTBgNTL2F2lxUicUCEAAAAlhUiEUCGAAAAMtYXgXGTJyRJgAAAAUGTJyRJQBAAAw0idhdZMlIHlAYEBAQZIlIBlgYEBAQTJydSJWMSNWA @0D #3A @1D MtYXozUiYgUjFA @2D #4A @GA IlYRwjUhA7XCIFI+AA///bnC/GAAAAA6 @kA I1YB @3D #3A @4D I1YD @5D #5A @kC #6A @7D IlYB @MC lxUikUCgREAAlxUisUCiREAA4eAAAAQZIdMBlAOAAAAAAAAAIlI7dNM
+8D U6 ^9D+DMC6D7D4D5DXC3DGA2D $5:0B !8D0 VhUilrGAINI7IgUjFA @2D #4A @GA IVIw+JGSBiPAw///3lFSJWA @3D I1YB @4D I1YD @5D #5A @CC #6A @7D IlYB @MC oD @+D oD @9D #YA oD @XC #YA
+/D U2 ^ !/D0 #AA
+AE U2 ^ !AE0 #7A
+BE U2 ^ !BE0 #7A
+CE U2 ^ !CE0 #7A
+DE U2 ^CE !DE0 pD @CE
+EE U2 ^ !EE0 xA8w
+FE U2 ^ !FE0 xA8w
+GE U2 ^ !GE0 4iBAAAwDFg7BAAAADD
+HE U2 ^ !HE0 #AA
+IE U2 ^ !IE0 #AA
+JE U2 ^ !JE0 #BA
+KE U2 ^ !KE0 #AA
+LE U2 ^ !LE0 #AA
+ME U2 ^ !ME0 #AA
+NE A8 ^OEIAPE !NE0 VhUilrGAINI7YgUjFA @PE FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA @OE IdMAAAAAAgUiPv+FP8BAMt4HMlYXoj0i1BP6 @IA ItYfojUh/X354eAAAAASJyeXDD
+QE A9 ^REIASE !QE0 VhUilrGAINI7Yh0xFBPAAAAAMtYXwn0g7XwDNKJAAAASNWA @SE MlY2IFc4DgUAIzUiZjUwhHQQ7CAABAQSTPOTJ2F6ItICIdMAAAAAAgUjFA @RE IlYTAj0iNBPSBH+AIFAyItYTAj0xAAAAAAASJ+86f8wHACAAAAwDfAEAMt4HMlYXgj0i1hO6 @IA ItYfgjUh/X35ItYRwj0gAHASJWE8Jl4wJN4+F8Aju9///j7BAAAAIlI7dNM
+TE U2 ^ !TE0 #AA
+UE U2 ^ !UE0 xA8w
+VE U2 ^ !VE0 xA8w
+WE U2 ^ !WE0 xA8w
 ")
 ;; END GENERATED AIR-M4B RUNTIME pal
 
@@ -161464,6 +161920,8 @@ IE U2 ^ !IE0 xA8w
     ((equal name "ffi-write-f64-vec")      (list 3 "rt_ffi_write_f64_vec" "rt_clo_ffi_write_f64_vec"))
     ((equal name "ffi-read-i64-vec")       (list 2 "rt_ffi_read_i64_vec" "rt_clo_ffi_read_i64_vec"))
     ((equal name "ffi-write-i64-vec")      (list 3 "rt_ffi_write_i64_vec" "rt_clo_ffi_write_i64_vec"))
+    ((equal name "ffi-f64-dot-ptr")        (list 3 "rt_ffi_f64_dot_ptr" "rt_clo_ffi_f64_dot_ptr"))
+    ((equal name "ffi-f64-dot-norm-ptr")   (list 3 "rt_ffi_f64_dot_norm_ptr" "rt_clo_ffi_f64_dot_norm_ptr"))
     (t nil)))
 
 ;; Second-char dispatcher for `f*` builtins (`fx*`, `f64*`, `f32*`, `ffi-*`, function/future/format/force).
@@ -163074,7 +163532,8 @@ IE U2 ^ !IE0 xA8w
               ((or (and (equal argc 1) (xa-str-in hname "f64" "f64sqrt" "f64-vec-sum" "f32-vec-sum"))
                    (and (equal argc 2)
                         (xa-str-in hname "f64+" "f64-" "f64*" "f64/"
-                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64")))
+                          "f64-vec-ref" "f64-vec-dot" "f32-vec-ref" "f32-vec-dot" "ffi-read-f64"))
+                   (and (equal argc 3) (equal hname "ffi-f64-dot-ptr")))
                "f64")
               ((or (and (equal argc 1) (equal hname "f64-vec-from-list"))
                    (and (equal argc 2) (xa-str-in hname "f64-vec-add" "f64-vec-mul" "f64-vec-scale"))
@@ -177444,7 +177903,8 @@ IE U2 ^ !IE0 xA8w
                  (equal nm "ffi-write-u8") (equal nm "ffi-memcpy")
                  (equal nm "ffi-memset") (equal nm "ffi-read-f64-vec")
                  (equal nm "ffi-read-f64-vec-into!") (equal nm "ffi-write-f64-vec")
-                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec"))
+                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec")
+                 (equal nm "ffi-f64-dot-ptr") (equal nm "ffi-f64-dot-norm-ptr"))
            "ffi"
            nil))
         (109

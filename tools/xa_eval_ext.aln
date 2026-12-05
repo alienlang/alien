@@ -15878,6 +15878,7 @@
       ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
       ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
       ffi-read-i64-vec ffi-write-i64-vec
+      ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
       ffi-alloc-buf ffi-free-buf)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
@@ -16133,6 +16134,7 @@
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
@@ -16159,6 +16161,7 @@
                  ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
                  ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
                  ffi-read-i64-vec ffi-write-i64-vec
+                 ffi-f64-dot-ptr ffi-f64-dot-norm-ptr
                  ffi-alloc-buf ffi-free-buf
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))
