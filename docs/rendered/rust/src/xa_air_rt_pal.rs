@@ -12557,7 +12557,6 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
             vec![
                 sym("impl"),
                 vec![sym("static"), vec![sym("ret"), -1]],
-                vec![sym("acr-lib"), vec![sym("tailcall"), "rt_acr_lib_init_rollback", sym("itc")]],
                 vec![
                     sym("portable"),
                     vec![
