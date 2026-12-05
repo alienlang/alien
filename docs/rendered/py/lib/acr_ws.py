@@ -2,6 +2,7 @@
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
+from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -361,10 +362,9 @@ def acr_ws__sha1_pad(msg: str) -> str:
     lo_bits = al_int((ml_bits % 4294967296))
     return (msg + bytes_byte(128) + acr_ws__zero_bytes(zeros_needed) + acr_ws__bytes_u32_be(hi_bits) + acr_ws__bytes_u32_be(lo_bits))
 
-# Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+# Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
 # local
-# !unique: w: !i64-vec
-def acr_ws__sha1_schedule(msg: str, off: int, t_idx: int, w: list[int]) -> list[int]:
+def acr_ws__sha1_schedule(msg: str, off: int, t_idx: int, w: Annotated[list[int], 80]) -> Annotated[list[int], 80]:
     if (t_idx >= 80):
         return w
     else:
@@ -373,12 +373,12 @@ def acr_ws__sha1_schedule(msg: str, off: int, t_idx: int, w: list[int]) -> list[
             if (t_idx < 16)
             else acr_ws__u32_rotl(((al_vec_ref(w, al_wrap((t_idx - 3))) ^ al_vec_ref(w, al_wrap((t_idx - 8)))) ^ (al_vec_ref(w, al_wrap((t_idx - 14))) ^ al_vec_ref(w, al_wrap((t_idx - 16))))), 1)
         )
-        w1: list[int] = i64_vec_set(w, t_idx, word)  # !unique
+        w1: Annotated[list[int], 80] = i64_vec_set(w, t_idx, word)
         return acr_ws__sha1_schedule(msg, off, al_wrap((t_idx + 1)), w1)
 
 # Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
 # local
-def acr_ws__sha1_rounds(w: list[int], t_idx: int, a: int, b: int, c: int, d: int, e: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> tuple[int, int, int, int, int]:
+def acr_ws__sha1_rounds(w: Annotated[list[int], 80], t_idx: int, a: int, b: int, c: int, d: int, e: int, h0: int, h1: int, h2: int, h3: int, h4: int) -> tuple[int, int, int, int, int]:
     if (t_idx >= 80):
         return [
             acr_ws__u32_plus_(h0, a),

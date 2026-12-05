@@ -841,39 +841,36 @@ func zeroBytes(n int64) string {
 }
 
 // Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p.
-type Field = []int64
+type Field = []int64 /* len=15 */
 
 // Carry base-2^17 digits toward the high limb, wrapping the final carry at coefficient 19.
 // local
-// !unique: v: !i64-vec, -> !i64-vec
-func fpCarry(v []int64, i int64, c int64) []int64 {
+func fpCarry(v []int64 /* len=15 */, i int64, c int64) []int64 /* len=15 */ {
 	if (i == 15) {
 		return alPut(v, 0, alWrap((alVecRef(v, 0) + alWrap((c * 19)))))
 	} else {
 		x := alWrap((alVecRef(v, i) + c))
-		var v_2 []int64 = alPut(v, i, (x & 131071)) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, (x & 131071))
 		return fpCarry(v_2, alWrap((i + 1)), alShr(x, 17))
 	}
 }
 
 // Normalize a convolution without any secret-dependent carry termination.
 // local
-// !unique: v: !i64-vec
-func fpNormalize(v []int64) []int64 {
-	var v_2 []int64 = fpCarry(v, 0, 0) // !unique
-	var v_3 []int64 = fpCarry(v_2, 0, 0) // !unique
+func fpNormalize(v []int64 /* len=15 */) Field {
+	var v_2 []int64 /* len=15 */ = fpCarry(v, 0, 0)
+	var v_3 []int64 /* len=15 */ = fpCarry(v_2, 0, 0)
 	return fpCarry(v_3, 0, 0)
 }
 
 // Add or subtract limbs, keeping the intermediate within the fixed carry-pass bounds.
 // local
-// !unique: v: !i64-vec
-func fpAddsub(a Field, b Field, sign int64, v []int64, i int64) Field {
+func fpAddsub(a Field, b Field, sign int64, v []int64 /* len=15 */, i int64) Field {
 	if (i == 15) {
 		return fpNormalize(v)
 	} else {
 		x := alWrap((alVecRef(a, i) + alWrap((sign * alVecRef(b, i)))))
-		var v_2 []int64 = alPut(v, i, x) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, x)
 		return fpAddsub(a, b, sign, v_2, alWrap((i + 1)))
 	}
 }
@@ -924,7 +921,7 @@ func fpMul(a Field, b Field) Field {
 	b12 := alVecRef(b, 12)
 	b13 := alVecRef(b, 13)
 	b14 := alVecRef(b, 14)
-	var v []int64 = alVecFromList([]any{
+	var v []int64 /* len=15 */ = alVecFromList([]any{
 		alWrap((alWrap((a0 * b0)) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a1 * b14)) + alWrap((alWrap((a2 * b13)) + alWrap((a3 * b12)))))) + alWrap((alWrap((alWrap((a4 * b11)) + alWrap((a5 * b10)))) + alWrap((alWrap((a6 * b9)) + alWrap((a7 * b8)))))))) + alWrap((alWrap((alWrap((a8 * b7)) + alWrap((alWrap((a9 * b6)) + alWrap((a10 * b5)))))) + alWrap((alWrap((alWrap((a11 * b4)) + alWrap((a12 * b3)))) + alWrap((alWrap((a13 * b2)) + alWrap((a14 * b1)))))))))))))),
 		alWrap((alWrap((alWrap((a0 * b1)) + alWrap((a1 * b0)))) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a2 * b14)) + alWrap((alWrap((a3 * b13)) + alWrap((a4 * b12)))))) + alWrap((alWrap((a5 * b11)) + alWrap((alWrap((a6 * b10)) + alWrap((a7 * b9)))))))) + alWrap((alWrap((alWrap((a8 * b8)) + alWrap((alWrap((a9 * b7)) + alWrap((a10 * b6)))))) + alWrap((alWrap((alWrap((a11 * b5)) + alWrap((a12 * b4)))) + alWrap((alWrap((a13 * b3)) + alWrap((a14 * b2)))))))))))))),
 		alWrap((alWrap((alWrap((a0 * b2)) + alWrap((alWrap((a1 * b1)) + alWrap((a2 * b0)))))) + alWrap((19 * alWrap((alWrap((alWrap((alWrap((a3 * b14)) + alWrap((alWrap((a4 * b13)) + alWrap((a5 * b12)))))) + alWrap((alWrap((a6 * b11)) + alWrap((alWrap((a7 * b10)) + alWrap((a8 * b9)))))))) + alWrap((alWrap((alWrap((a9 * b8)) + alWrap((alWrap((a10 * b7)) + alWrap((a11 * b6)))))) + alWrap((alWrap((a12 * b5)) + alWrap((alWrap((a13 * b4)) + alWrap((a14 * b3)))))))))))))),
@@ -940,18 +937,17 @@ func fpMul(a Field, b Field) Field {
 		alWrap((alWrap((alWrap((alWrap((alWrap((a0 * b12)) + alWrap((alWrap((a1 * b11)) + alWrap((a2 * b10)))))) + alWrap((alWrap((a3 * b9)) + alWrap((alWrap((a4 * b8)) + alWrap((a5 * b7)))))))) + alWrap((alWrap((alWrap((a6 * b6)) + alWrap((alWrap((a7 * b5)) + alWrap((a8 * b4)))))) + alWrap((alWrap((alWrap((a9 * b3)) + alWrap((a10 * b2)))) + alWrap((alWrap((a11 * b1)) + alWrap((a12 * b0)))))))))) + alWrap((19 * alWrap((alWrap((a13 * b14)) + alWrap((a14 * b13)))))))),
 		alWrap((alWrap((alWrap((alWrap((alWrap((a0 * b13)) + alWrap((alWrap((a1 * b12)) + alWrap((a2 * b11)))))) + alWrap((alWrap((alWrap((a3 * b10)) + alWrap((a4 * b9)))) + alWrap((alWrap((a5 * b8)) + alWrap((a6 * b7)))))))) + alWrap((alWrap((alWrap((a7 * b6)) + alWrap((alWrap((a8 * b5)) + alWrap((a9 * b4)))))) + alWrap((alWrap((alWrap((a10 * b3)) + alWrap((a11 * b2)))) + alWrap((alWrap((a12 * b1)) + alWrap((a13 * b0)))))))))) + alWrap((19 * alWrap((a14 * b14)))))),
 		alWrap((alWrap((alWrap((alWrap((a0 * b14)) + alWrap((alWrap((a1 * b13)) + alWrap((a2 * b12)))))) + alWrap((alWrap((alWrap((a3 * b11)) + alWrap((a4 * b10)))) + alWrap((alWrap((a5 * b9)) + alWrap((a6 * b8)))))))) + alWrap((alWrap((alWrap((alWrap((a7 * b7)) + alWrap((a8 * b6)))) + alWrap((alWrap((a9 * b5)) + alWrap((a10 * b4)))))) + alWrap((alWrap((alWrap((a11 * b3)) + alWrap((a12 * b2)))) + alWrap((alWrap((a13 * b1)) + alWrap((a14 * b0)))))))))),
-	}) // !unique
+	})
 	return fpNormalize(v)
 }
 
 // Multiply by the public Montgomery coefficient without a full convolution.
 // local
-// !unique: v: !i64-vec
-func fpScaleLoop(a Field, k int64, v []int64, i int64) Field {
+func fpScaleLoop(a Field, k int64, v []int64 /* len=15 */, i int64) Field {
 	if (i == 15) {
 		return fpNormalize(v)
 	} else {
-		var v_2 []int64 = alPut(v, i, alWrap((k * alVecRef(a, i)))) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, alWrap((k * alVecRef(a, i))))
 		return fpScaleLoop(a, k, v_2, alWrap((i + 1)))
 	}
 }
@@ -964,15 +960,14 @@ func fpSmall(x int64) Field {
 
 // Load successive 17-bit little-endian digits, ignoring bit 255.
 // local
-// !unique: v: !i64-vec
-func fpLoad(s string, i int64, v []int64) Field {
+func fpLoad(s string, i int64, v []int64 /* len=15 */) Field {
 	if (i == 15) {
 		return v
 	} else {
 		bit := alWrap((i * 17))
 		off := alShr(bit, 3)
 		x := (alAt(s, off) | (alWrap(alShl(alAt(s, alWrap((off + 1))), 8)) | alWrap(alShl(alAt(s, alWrap((off + 2))), 16))))
-		var v_2 []int64 = alPut(v, i, (alShr(x, (bit & 7)) & 131071)) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, (alShr(x, (bit & 7)) & 131071))
 		return fpLoad(s, alWrap((i + 1)), v_2)
 	}
 }
@@ -1020,14 +1015,13 @@ func fpEq(a Field, b Field) bool {
 
 // Select complete field coordinates with a mask, not a branch on an X25519 scalar bit.
 // local
-// !unique: v: !i64-vec
-func fpSelectLoop(a Field, b Field, mask int64, v []int64, i int64) Field {
+func fpSelectLoop(a Field, b Field, mask int64, v []int64 /* len=15 */, i int64) Field {
 	if (i == 15) {
 		return v
 	} else {
 		x := alVecRef(a, i)
 		y := alVecRef(b, i)
-		var v_2 []int64 = alPut(v, i, (x ^ (mask & (x ^ y)))) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, (x ^ (mask & (x ^ y))))
 		return fpSelectLoop(a, b, mask, v_2, alWrap((i + 1)))
 	}
 }
@@ -1057,7 +1051,7 @@ func fpSquare(a Field) Field {
 	a12 := alVecRef(a, 12)
 	a13 := alVecRef(a, 13)
 	a14 := alVecRef(a, 14)
-	var v []int64 = alVecFromList([]any{
+	var v []int64 /* len=15 */ = alVecFromList([]any{
 		alWrap((alWrap((a0 * a0)) + alWrap((38 * alWrap((alWrap((alWrap((a1 * a14)) + alWrap((alWrap((a2 * a13)) + alWrap((a3 * a12)))))) + alWrap((alWrap((alWrap((a4 * a11)) + alWrap((a5 * a10)))) + alWrap((alWrap((a6 * a9)) + alWrap((a7 * a8)))))))))))),
 		alWrap((alWrap((2 * alWrap((a0 * a1)))) + alWrap((alWrap((19 * alWrap((a8 * a8)))) + alWrap((38 * alWrap((alWrap((alWrap((a2 * a14)) + alWrap((alWrap((a3 * a13)) + alWrap((a4 * a12)))))) + alWrap((alWrap((a5 * a11)) + alWrap((alWrap((a6 * a10)) + alWrap((a7 * a9)))))))))))))),
 		alWrap((alWrap((a1 * a1)) + alWrap((alWrap((2 * alWrap((a0 * a2)))) + alWrap((38 * alWrap((alWrap((alWrap((a3 * a14)) + alWrap((alWrap((a4 * a13)) + alWrap((a5 * a12)))))) + alWrap((alWrap((a6 * a11)) + alWrap((alWrap((a7 * a10)) + alWrap((a8 * a9)))))))))))))),
@@ -1073,7 +1067,7 @@ func fpSquare(a Field) Field {
 		alWrap((alWrap((a6 * a6)) + alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a12)) + alWrap((alWrap((a1 * a11)) + alWrap((a2 * a10)))))) + alWrap((alWrap((a3 * a9)) + alWrap((alWrap((a4 * a8)) + alWrap((a5 * a7)))))))))) + alWrap((38 * alWrap((a13 * a14)))))))),
 		alWrap((alWrap((2 * alWrap((alWrap((alWrap((a0 * a13)) + alWrap((alWrap((a1 * a12)) + alWrap((a2 * a11)))))) + alWrap((alWrap((alWrap((a3 * a10)) + alWrap((a4 * a9)))) + alWrap((alWrap((a5 * a8)) + alWrap((a6 * a7)))))))))) + alWrap((19 * alWrap((a14 * a14)))))),
 		alWrap((alWrap((a7 * a7)) + alWrap((2 * alWrap((alWrap((alWrap((a0 * a14)) + alWrap((alWrap((a1 * a13)) + alWrap((a2 * a12)))))) + alWrap((alWrap((alWrap((a3 * a11)) + alWrap((a4 * a10)))) + alWrap((alWrap((a5 * a9)) + alWrap((a6 * a8)))))))))))),
-	}) // !unique
+	})
 	return fpNormalize(v)
 }
 
@@ -1181,8 +1175,7 @@ func x25519Base(k string) string {
 
 // Update one ChaCha20 quarter-round in a uniquely owned, packed state.
 // local
-// !unique: s: !i64-vec, -> !i64-vec
-func qrState(s []int64, a int64, b int64, c int64, d int64) []int64 {
+func qrState(s []int64 /* len=16 */, a int64, b int64, c int64, d int64) []int64 /* len=16 */ {
 	x := alVecRef(s, a)
 	y := alVecRef(s, b)
 	z := alVecRef(s, c)
@@ -1200,8 +1193,7 @@ func qrState(s []int64, a int64, b int64, c int64, d int64) []int64 {
 
 // Pack constants, key, counter and nonce into the RFC 8439 layout.
 // local
-// !unique: -> !i64-vec
-func chacha20InitState(key string, counter int64, nonce string) []int64 {
+func chacha20InitState(key string, counter int64, nonce string) []int64 /* len=16 */ {
 	return alVecFromList([]any{
 		1634760805,
 		857760878,
@@ -1224,26 +1216,25 @@ func chacha20InitState(key string, counter int64, nonce string) []int64 {
 
 // Apply ten column/diagonal double rounds without allocating intermediate states.
 // local
-// !unique: s: !i64-vec, -> !i64-vec
-func chacha20Rounds(r int64, s []int64) []int64 {
+func chacha20Rounds(r int64, s []int64 /* len=16 */) []int64 /* len=16 */ {
 	if (r == 10) {
 		return s
 	} else {
-		var s_2 []int64 = qrState(s, 0, 4, 8, 12) // !unique
-		var s_3 []int64 = qrState(s_2, 1, 5, 9, 13) // !unique
-		var s_4 []int64 = qrState(s_3, 2, 6, 10, 14) // !unique
-		var s_5 []int64 = qrState(s_4, 3, 7, 11, 15) // !unique
-		var s_6 []int64 = qrState(s_5, 0, 5, 10, 15) // !unique
-		var s_7 []int64 = qrState(s_6, 1, 6, 11, 12) // !unique
-		var s_8 []int64 = qrState(s_7, 2, 7, 8, 13) // !unique
-		var s_9 []int64 = qrState(s_8, 3, 4, 9, 14) // !unique
+		var s_2 []int64 /* len=16 */ = qrState(s, 0, 4, 8, 12)
+		var s_3 []int64 /* len=16 */ = qrState(s_2, 1, 5, 9, 13)
+		var s_4 []int64 /* len=16 */ = qrState(s_3, 2, 6, 10, 14)
+		var s_5 []int64 /* len=16 */ = qrState(s_4, 3, 7, 11, 15)
+		var s_6 []int64 /* len=16 */ = qrState(s_5, 0, 5, 10, 15)
+		var s_7 []int64 /* len=16 */ = qrState(s_6, 1, 6, 11, 12)
+		var s_8 []int64 /* len=16 */ = qrState(s_7, 2, 7, 8, 13)
+		var s_9 []int64 /* len=16 */ = qrState(s_8, 3, 4, 9, 14)
 		return chacha20Rounds(alWrap((r + 1)), s_9)
 	}
 }
 
 // Add the initial state back into the mixed state and serialize little-endian.
 // local
-func chacha20Serialize(init []int64, mixed []int64, i int64, acc []string) string {
+func chacha20Serialize(init []int64 /* len=16 */, mixed []int64 /* len=16 */, i int64, acc []string) string {
 	if (i == 16) {
 		return bytesConcat(reverse(acc))
 	} else {
@@ -2032,7 +2023,7 @@ func getU64Be(s string, i int64) Word64 {
 
 // SHA-512 round constants.
 // local
-func sha512K() []Word64 {
+func sha512K() []Word64 /* len=80 */ {
 	return []any{
 		makeWord64(1116352408, 3609767458),
 		makeWord64(1899447441, 602891725),
@@ -2119,7 +2110,7 @@ func sha512K() []Word64 {
 
 // SHA-512 initial hash values.
 // local
-func sha512H0() []Word64 {
+func sha512H0() []Word64 /* len=8 */ {
 	return []any{
 		makeWord64(1779033703, 4089235720),
 		makeWord64(3144134277, 2227873595),
@@ -2148,7 +2139,7 @@ func sha512Pad(msg string) string {
 
 // Fill the 80-word message schedule, with the first 16 words loaded from the block.
 // local
-func sha512Schedule(msg string, off int64, i int64, w []Word64) []Word64 {
+func sha512Schedule(msg string, off int64, i int64, w []Word64 /* len=80 */) []Word64 /* len=80 */ {
 	if (i == 80) {
 		return w
 	} else {
@@ -2168,7 +2159,7 @@ func sha512Schedule(msg string, off int64, i int64, w []Word64) []Word64 {
 
 // Compress 80 rounds, then add the chaining state modulo 2^64.
 // local
-func sha512Rounds(k []Word64, w []Word64, h []Word64, i int64, a Word64, b Word64, c Word64, d Word64, e Word64, f Word64, g Word64, hh Word64) []Word64 {
+func sha512Rounds(k []Word64 /* len=80 */, w []Word64 /* len=80 */, h []Word64 /* len=8 */, i int64, a Word64, b Word64, c Word64, d Word64, e Word64, f Word64, g Word64, hh Word64) []Word64 /* len=8 */ {
 	if (i == 80) {
 		return []any{
 			word64Add(alAt(h, 0), a),
@@ -2192,7 +2183,7 @@ func sha512Rounds(k []Word64, w []Word64, h []Word64, i int64, a Word64, b Word6
 
 // Walk SHA-512 blocks without copying a block or rebuilding round constants.
 // local
-func sha512Loop(msg string, off int64, k []Word64, h []Word64) string {
+func sha512Loop(msg string, off int64, k []Word64 /* len=80 */, h []Word64 /* len=8 */) string {
 	if (off >= alLen(msg)) {
 		return alCat(word64Be(alAt(h, 0)), word64Be(alAt(h, 1)), word64Be(alAt(h, 2)), word64Be(alAt(h, 3)), word64Be(alAt(h, 4)), word64Be(alAt(h, 5)), word64Be(alAt(h, 6)), word64Be(alAt(h, 7)))
 	} else {
@@ -2492,52 +2483,49 @@ func edPointDouble(p []Field) []Field {
 
 // Copy the four 15-limb coordinates of one point into its 60-limb slot of a flat table.
 // local
-// !unique: tbl: !i64-vec, -> !i64-vec
-func edTableStore(tbl []int64, pt []Field, base int64, i int64) []int64 {
+func edTableStore(tbl []int64 /* len=960 */, pt []Field, base int64, i int64) []int64 /* len=960 */ {
 	if (i == 60) {
 		return tbl
 	} else {
-		var tbl_2 []int64 = alPut(tbl, alWrap((base + i)), alVecRef(nth(alWrap(alDiv(i, 15)), pt), alMod(i, 15))) // !unique
+		var tbl_2 []int64 /* len=960 */ = alPut(tbl, alWrap((base + i)), alVecRef(nth(alWrap(alDiv(i, 15)), pt), alMod(i, 15)))
 		return edTableStore(tbl_2, pt, base, alWrap((i + 1)))
 	}
 }
 
 // Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
 // local
-// !unique: tbl: !i64-vec
-func edTableFill(tbl []int64, p []Field, prev []Field, j int64) []int64 {
+func edTableFill(tbl []int64 /* len=960 */, p []Field, prev []Field, j int64) []int64 /* len=960 */ {
 	if (j == 16) {
 		return tbl
 	} else {
 		cur := func() any { if (j == 2) { return edPointDouble(p) }; return edPointAdd(prev, p) }()
-		var tbl_2 []int64 = edTableStore(tbl, cur, alWrap((j * 60)), 0) // !unique
+		var tbl_2 []int64 /* len=960 */ = edTableStore(tbl, cur, alWrap((j * 60)), 0)
 		return edTableFill(tbl_2, p, cur, alWrap((j + 1)))
 	}
 }
 
 // Precompute [0]P..[15]P as one 960-limb table for the radix-16 fixed-window multiplication.
 // local
-func edTable(p []Field) []int64 {
-	var tbl []int64 = edTableStore(i64VecMake(960, 0), edIdentity(), 0, 0) // !unique
-	var tbl_2 []int64 = edTableStore(tbl, p, 60, 0) // !unique
+func edTable(p []Field) []int64 /* len=960 */ {
+	var tbl []int64 /* len=960 */ = edTableStore(i64VecMake(960, 0), edIdentity(), 0, 0)
+	var tbl_2 []int64 /* len=960 */ = edTableStore(tbl, p, 60, 0)
 	return edTableFill(tbl_2, p, p, 2)
 }
 
 // Build all-ones/all-zero masks for a secret digit with arithmetic only, so no entry choice branches.
 // local
-// !unique: m: !i64-vec
-func edDigitMasks(digit int64, m []int64, j int64) []int64 {
+func edDigitMasks(digit int64, m []int64 /* len=16 */, j int64) []int64 /* len=16 */ {
 	if (j == 16) {
 		return m
 	} else {
-		var m_2 []int64 = alPut(m, j, alWrap((0 - (alShr(alWrap(((j ^ digit) - 1)), 8) & 1)))) // !unique
+		var m_2 []int64 /* len=16 */ = alPut(m, j, alWrap((0 - (alShr(alWrap(((j ^ digit) - 1)), 8) & 1))))
 		return edDigitMasks(digit, m_2, alWrap((j + 1)))
 	}
 }
 
 // OR one limb of every table entry under its mask; all sixteen entries are read for every digit.
 // local
-func edTableLimb(tbl []int64, masks []int64, off int64, j int64, acc int64) int64 {
+func edTableLimb(tbl []int64 /* len=960 */, masks []int64 /* len=16 */, off int64, j int64, acc int64) int64 {
 	if (j == 16) {
 		return acc
 	} else {
@@ -2553,21 +2541,20 @@ func edTableLimb(tbl []int64, masks []int64, off int64, j int64, acc int64) int6
 
 // Materialize coordinate c of the selected entry, either under masks or (masks nil) by direct index.
 // local
-// !unique: v: !i64-vec
-func edTableCoord(tbl []int64, masks *[]int64, digit int64, c int64, v []int64, i int64) Field {
+func edTableCoord(tbl []int64 /* len=960 */, masks *[]int64 /* len=16 */, digit int64, c int64, v []int64 /* len=15 */, i int64) Field {
 	if (i == 15) {
 		return v
 	} else {
 		off := alWrap((alWrap((c * 15)) + i))
 		x := func() any { if (masks == nil) { return alVecRef(tbl, alWrap((alWrap((digit * 60)) + off))) }; return edTableLimb(tbl, masks, off, 0, 0) }()
-		var v_2 []int64 = alPut(v, i, x) // !unique
+		var v_2 []int64 /* len=15 */ = alPut(v, i, x)
 		return edTableCoord(tbl, masks, digit, c, v_2, alWrap((i + 1)))
 	}
 }
 
 // Read [digit]P; secret digits use the constant-time masked scan, public ones a direct index.
 // local
-func edTableEntry(tbl []int64, digit int64, secret bool) []Field {
+func edTableEntry(tbl []int64 /* len=960 */, digit int64, secret bool) []Field {
 	masks := func() any { if alTruthy(secret) { return edDigitMasks(digit, i64VecMake(16, 0), 0) }; return nil }()
 	return []any{
 		edTableCoord(tbl, masks, digit, 0, i64VecMake(15, 0), 0),
@@ -2579,7 +2566,7 @@ func edTableEntry(tbl []int64, digit int64, secret bool) []Field {
 
 // Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
 // local
-func edWindowLoop(scalar string, tbl []int64, secret bool, w int64, acc []Field) []Field {
+func edWindowLoop(scalar string, tbl []int64 /* len=960 */, secret bool, w int64, acc []Field) []Field {
 	if (w < 0) {
 		return acc
 	} else {
@@ -2597,7 +2584,7 @@ func edWindowLoop(scalar string, tbl []int64, secret bool, w int64, acc []Field)
 
 // Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
 // local
-func edScalarmult(scalar string, tbl []int64, secret bool) []Field {
+func edScalarmult(scalar string, tbl []int64 /* len=960 */, secret bool) []Field {
 	return edWindowLoop(scalar, tbl, secret, 63, edIdentity())
 }
 
@@ -7376,7 +7363,7 @@ type TlsHttpsReaperMsg = any /* AlSym | []any */
 
 // Serve one accepted socket, then tell the reaper it finished normally; a crash leaves that to the reaper.
 // local
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !e)
 func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, reaper AlPid[TlsHttpsReaperMsg]) bool {
 	acrHttpsHandleConn(fd, certDer, privSeed, handler)
 	{
@@ -7390,7 +7377,7 @@ func httpsConnActor[R any](fd int64, certDer string, privSeed string, handler fu
 // killed (a stale handle close is a no-op), so handler failures never leak descriptors or hang clients.
 // After 'stop it exits once every worker has finished.
 // local
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !e)
 func httpsReaper[R any](certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R, active map[AlPid[HttpsWorkerMsg]]int64, stopping bool) bool {
 	if (alTruthy(stopping) && (alLen(active) == 0)) {
 		return true
@@ -7449,7 +7436,7 @@ func acrHttpsAcceptLoop(lfd int64, reaper AlPid[TlsHttpsReaperMsg]) bool {
 
 // Start HTTPS with a handler receiving :method, :path, :query and :body strings.
 // The returned listener handle supplies the bound port and supports stop.
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !e)
 func acrHttpsStart[R any](port int64, handler func(map[AlSym]string) map[AlSym]R, certDer string, privSeed string) map[AlSym]int64 {
 	lr := acrTcpListen(port)
 	if (lr == nil) {
@@ -7634,7 +7621,7 @@ func acrHttpsReadReqLoop(conn TLSConnection, deadline int64, acc HttpAcc, maxLen
 
 // Handle one HTTPS connection: a 10 s handshake and 30 s request budget, then one response.
 // local
-// !caps: (!io !fs-ro !actors !dyn)
+// !caps: (!io !fs-ro !actors !e)
 func acrHttpsHandleConn[R any](fd int64, certDer string, privSeed string, handler func(map[AlSym]string) map[AlSym]R) bool {
 	conn := tlsServerHs(fd, tlsServerCfg(certDer, privSeed), tlsDeadline(10000))
 	if (conn == nil) {
@@ -7658,7 +7645,7 @@ func acrHttpsHandleConn[R any](fd int64, certDer string, privSeed string, handle
 
 // Dispatch a simple HTTP/1.1 request as a string-valued map; headers are not exposed by this profile.
 // local
-// !caps: !dyn
+// !caps: !e
 func callHttpHandler[R any](handler func(map[AlSym]string) map[AlSym]R, data string) map[AlSym]R {
 	nl := stringFind(data, "\r\n", 0)
 	line := func() any { if (nl < 0) { return "" }; return alSub(data, 0, nl) }()

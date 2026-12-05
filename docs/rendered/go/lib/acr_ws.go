@@ -557,10 +557,9 @@ func sha1Pad(msg string) string {
 	return alCat(msg, bytesByte(128), zeroBytes(zerosNeeded), bytesU32Be(hiBits), bytesU32Be(loBits))
 }
 
-// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
 // local
-// !unique: w: !i64-vec
-func sha1Schedule(msg string, off int64, tIdx int64, w []int64) []int64 {
+func sha1Schedule(msg string, off int64, tIdx int64, w []int64 /* len=80 */) []int64 /* len=80 */ {
 	if (tIdx >= 80) {
 		return w
 	} else {
@@ -574,14 +573,14 @@ func sha1Schedule(msg string, off int64, tIdx int64, w []int64) []int64 {
 				)
 			}
 		}()
-		var w1 []int64 = i64VecSet(w, tIdx, word) // !unique
+		var w1 []int64 /* len=80 */ = i64VecSet(w, tIdx, word)
 		return sha1Schedule(msg, off, alWrap((tIdx + 1)), w1)
 	}
 }
 
 // Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
 // local
-func sha1Rounds(w []int64, tIdx int64, a int64, b int64, c int64, d int64, e int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) []any {
+func sha1Rounds(w []int64 /* len=80 */, tIdx int64, a int64, b int64, c int64, d int64, e int64, h0 int64, h1 int64, h2 int64, h3 int64, h4 int64) []any {
 	if (tIdx >= 80) {
 		return []any{u32Plus(h0, a), u32Plus(h1, b), u32Plus(h2, c), u32Plus(h3, d), u32Plus(h4, e)}
 	} else {

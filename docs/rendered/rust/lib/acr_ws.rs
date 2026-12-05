@@ -262,10 +262,9 @@ pub mod acr_ws {
         concat(msg, bytes_byte(128), zero_bytes(zeros_needed), bytes_u32_be(hi_bits), bytes_u32_be(lo_bits))
     }
 
-    /// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned !i64-vec.
+    /// Fill the 80-word SHA-1 message schedule in-place on a uniquely owned 80-limb !i64-vec.
     // local
-    // !unique: w: !i64-vec
-    fn sha1_schedule(msg: String, off: i64, t_idx: i64, w: Vec<i64>) -> Vec<i64> {
+    fn sha1_schedule(msg: String, off: i64, t_idx: i64, w: [i64; 80]) -> [i64; 80] {
         if (t_idx >= 80) {
             w
         } else {
@@ -274,14 +273,14 @@ pub mod acr_ws {
             } else {
                 u32_rotl(((al_vec_ref(w, al_wrap((t_idx - 3))) ^ al_vec_ref(w, al_wrap((t_idx - 8)))) ^ (al_vec_ref(w, al_wrap((t_idx - 14))) ^ al_vec_ref(w, al_wrap((t_idx - 16))))), 1)
             };
-            let w1: Vec<i64> = i64_vec_set(w, t_idx, word); // !unique
+            let w1: [i64; 80] = i64_vec_set(w, t_idx, word);
             sha1_schedule(msg, off, al_wrap((t_idx + 1)), w1)
         }
     }
 
     /// Run the 80 SHA-1 compression rounds on one 64-byte block and return updated (tuple h0..h4).
     // local
-    fn sha1_rounds(w: Vec<i64>, t_idx: i64, a: i64, b: i64, c: i64, d: i64, e: i64, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> (i64, i64, i64, i64, i64) {
+    fn sha1_rounds(w: [i64; 80], t_idx: i64, a: i64, b: i64, c: i64, d: i64, e: i64, h0: i64, h1: i64, h2: i64, h3: i64, h4: i64) -> (i64, i64, i64, i64, i64) {
         if (t_idx >= 80) {
             vec![u32_plus_(h0, a), u32_plus_(h1, b), u32_plus_(h2, c), u32_plus_(h3, d), u32_plus_(h4, e)]
         } else {
