@@ -434,6 +434,8 @@ typedef struct {
     /* CR1-W3 begin */
     bool arena_owned;
     /* CR1-W3 end */
+    bool is_mmap;
+    bool mmap_writable;
     KvPoolMeta kv_meta;
     void *host_ptr;
     CUdeviceptr dev_ptr;
