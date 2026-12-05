@@ -1526,9 +1526,17 @@
     (xa-push-u64-raw memsz)
     (xa-push-u64-raw align)))
 
+;; File offset and virtual address of the RW data segment behind `code-end` code bytes, as (offset . vaddr). The
+;; offset is only 16-byte aligned, so no zero padding fills the file up to a 64 KiB boundary; the address keeps
+;; it congruent modulo the 64 KiB maximum page size and starts past the code segment's last 64 KiB page, so
+;; 4/16/64 KiB page kernels and qemu-aarch64 map the two segments without overlap.
+(def xa-be-a64-data-seg-layout ((code-end i64) (vbase i64))
+  (let ((off (xa-be-a64-align-up code-end 16)))
+    (cons off (+ (+ vbase (xa-be-a64-align-up code-end 65536)) (fxand off 65535)))))
+
 ;; Two-segment static Linux AArch64 ELF64 writer:
 ;; Segment 0 (RX): ELF header + 2 Phdrs (176B) + code-forms
-;; Segment 1 (RW): 64KiB-aligned data-forms + bss
+;; Segment 1 (RW): data-forms + bss, unpadded in the file and 64 KiB page-congruent in memory
 (def xa-be-a64-emit-elf (code-forms data-forms bss-size)
   (let* ((vbase 4194304)
          (code-off 176)
@@ -1536,8 +1544,9 @@
          (code-end (nth 0 cinfo))
          (tbl1 (nth 1 cinfo))
          (wcode (nth 2 cinfo))
-         (data-off (xa-be-a64-align-up code-end 65536))
-         (data-vaddr (+ vbase data-off))
+         (dseg (xa-be-a64-data-seg-layout code-end vbase))
+         (data-off (car dseg))
+         (data-vaddr (cdr dseg))
          (dlay (xa-be-a64-layout-loop data-forms 0 data-vaddr nil tbl1))
          (data-sz (car dlay))
          (tbl2 (cdr dlay))
@@ -7361,8 +7370,9 @@
          (code-end (nth 0 sh))
          (tbl1 (nth 1 sh))
          (placed (nth 2 sh))
-         (data-off (xa-be-a64-align-up code-end 65536))
-         (data-vaddr (+ vbase data-off))
+         (dseg (xa-be-a64-data-seg-layout code-end vbase))
+         (data-off (car dseg))
+         (data-vaddr (cdr dseg))
          (dlay (xa-be-a64-layout-loop data-forms 0 data-vaddr nil tbl1))
          (data-sz (car dlay))
          (tbl2 (cdr dlay))
@@ -27273,7 +27283,12 @@
                            (list 'svc 0))
                      (list (list 'lbl "msg") (list 'bytes "ok") (list 'zeros 6))
                      0))
-         (_e2 (if (and (> (car raw-elf) 120) (> (car seg2-elf) 65536)) nil (error "elf size check failed")))
+         (_e2 (if (and (> (car raw-elf) 120) (> (car seg2-elf) 176) (< (car seg2-elf) 65536)
+                       ;; Unpadded data offset, 64 KiB congruent address past the code segment's last 64 KiB page.
+                       (equal (xa-be-a64-data-seg-layout 290001 4194304) (cons 290016 4549856))
+                       (equal (xa-be-a64-data-seg-layout 65536 4194304) (cons 65536 4259840)))
+                nil
+                (error "elf size check failed")))
          ;; 3. Full AIR-L -> AArch64 compilation check (normal RA & fast RA)
          (pr (xa-air-parse-str (xa-be-a64-selftest-src)))
          (hmod (if (car pr) (cdr pr) (error (cat "selftest parse error: " (cdr pr)))))
@@ -27490,7 +27505,7 @@
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_b_xa_try")
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_try_catch")
                 (xa-be-a64-ir-has-lbl-def-p tr-ir "rt_unwind_return")
-                (> (car tr-elf) 65536)
+                (> (car tr-elf) 176)
                 (nth 3 (xa-be-a64-rt-abi "rt_b_i64_vec_ref"))
                 (equal (nth 1 (xa-be-a64-rt-abi "rt_call_clo_vec")) 2)
                 (equal (nth 1 (xa-be-a64-rt-abi "rt_clone_thread")) 4)
@@ -27963,7 +27978,9 @@
                 (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_any")))
                 (not (null (xa-air-rt-find-fn (xa-air-mod-funcs shk-f64) "rt_bt_scan_tbl")))
                 (equal (nth 2 btbl-a64) (list 'u64 1112817986))
-                (> (car pk-elf) 65536)
+                ;; The packed writer leaves no zero padding between the code and data segments.
+                (> (car pk-elf) 176)
+                (< (car pk-elf) 65536)
                 r1-ok))
          ;; 11. Adversarial audit regressions (bjoin live-edge fusion, cmp-i 0 flag lookahead)
          (bj-pr (xa-air-parse-str
