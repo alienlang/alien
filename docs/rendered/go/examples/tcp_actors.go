@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 10 fns, 1 structs | 7 effectful]
+// [Alien pure view (go) | 9 fns, 1 structs | 7 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -13,7 +13,6 @@ type AlPair struct {
 }
 
 func alSym(s string) AlSym { return AlSym(s) }
-func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -101,24 +100,59 @@ func alIsPair(x any) bool { _, ok := x.(AlPair); return ok }
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
+// Alien `int` is an exact integer; this Go view spells it as 64-bit AlInt: int arithmetic is checked and
+// panics past the int64 range, and an integer literal beyond it is a compile error.
+type AlInt = int64
+
+func alIntAdd(a, b AlInt) AlInt {
+	r := a + b
+	if (b > 0 && r < a) || (b < 0 && r > a) {
+		panic("Alien int overflow: exceeds the Go view's 64-bit range")
+	}
+	return r
+}
+
+func alIntSub(a, b AlInt) AlInt {
+	r := a - b
+	if (b < 0 && r < a) || (b > 0 && r > a) {
+		panic("Alien int overflow: exceeds the Go view's 64-bit range")
+	}
+	return r
+}
+
+func alIntMul(a, b AlInt) AlInt {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	r := a * b
+	if r/b != a || (a == -1 && b == -1<<63) || (b == -1 && a == -1<<63) {
+		panic("Alien int overflow: exceeds the Go view's 64-bit range")
+	}
+	return r
+}
+
 // TCP port number used for local loopback actor node communication.
 type Port = int64
 
 // Integer vector payload transmitted inside TCP actor request messages.
 type PayloadVec = []int64
 
-// Reply fields keep the doubled arbitrary-precision integer unconstrained by an i64 guard.
+// Reply fields carry the doubled value as an exact `int`, which no 61-bit `i64` guard would admit.
 type TcpReplyTuple = []any
 
+// Demo result list of the TcpOk fields. `(or sym int)` closes the union only because `int` is exact at
+// every width: the same union over `i64` would reject the BigInt this exchange carries.
+type TcpReplyList = []any /* AlSym | AlInt */
+
 // Message protocol ADT exchanged between the TCP server and client actor nodes.
-// The n/doubled payloads stay gradual any: the wire carries arbitrary-precision integers that an
+// The n/doubled payloads are exact `int`: the wire carries arbitrary-precision integers that an
 // i64 guard, and therefore any closed union over i64, would reject.
 type TcpMsg interface {
 	isTcpMsg()
 }
 
 type TcpReq struct {
-	N any
+	N AlInt
 	Values PayloadVec
 }
 
@@ -126,7 +160,7 @@ func (TcpReq) isTcpMsg() {}
 
 type TcpOk struct {
 	Tag AlSym
-	Doubled any
+	Doubled AlInt
 	Count int64
 }
 
@@ -142,16 +176,10 @@ type ExecResult = []any /* int64 | string */
 type ExecPid = AlPid[ExecResult]
 
 // Pure 0-tag helpers
-// Guards server handling by accepting only exact integers (rejecting f64) paired with a vector payload.
-// local
-func validTcpReqP(n any, vals any) bool {
-	return (numberp(n) && (!f64p(n)) && vecp(vals))
-}
-
 // Builds the TcpOk reply carrying twice the received integer and the vector's element count.
 // local
-func buildTcpReply(n any, vals PayloadVec) TcpMsg {
-	return TcpOk{Tag: alSym("tcp-actors-ok"), Doubled: (n * 2), Count: alLen(vals)}
+func buildTcpReply(n AlInt, vals PayloadVec) TcpMsg {
+	return TcpOk{Tag: alSym("tcp-actors-ok"), Doubled: alIntMul(n, 2), Count: alLen(vals)}
 }
 
 // Derives an adjacent (server-port, client-port) pair from a monotonic nanosecond timestamp.
@@ -163,8 +191,10 @@ func choosePorts(now int64) (Port, Port) {
 
 // TCP / Actor shell functions
 // Listens as node 1, validates one TcpReq within 2 seconds, connects to node 2, and replies with TcpOk.
+// The shape test is inline rather than a typed helper: a peer can put any value on the wire (field guards
+// run at construction, not on receive), so a helper's `int` parameter guard would trap where this drops.
 // !caps: (!actors !net)
-func runServer(serverPort Port, clientPort Port) any {
+func runServer(serverPort Port, clientPort Port) bool {
 	nodeListen(1, serverPort)
 	__xar_msg := alRecvTimeout(2000) // recv-match
 	if __xar_msg == nil {
@@ -176,10 +206,11 @@ func runServer(serverPort Port, clientPort Port) any {
 			_ = n
 			vals := __xar_v.Values
 			_ = vals
-			if alTruthy(validTcpReqP(n, vals)) {
+			if (numberp(n) && (!f64p(n)) && vecp(vals)) {
 				nodeConnect(2, "127.0.0.1", clientPort)
 				var peer TcpPid = makePid(2, 1)
-				return send(peer, buildTcpReply(n, vals))
+				send(peer, buildTcpReply(n, vals))
+				return true
 			}
 		}
 		panic("Invalid actor request")
@@ -250,8 +281,8 @@ func callClient(f func(Port) TcpReplyTuple, serverPort Port) TcpReplyTuple {
 
 // Background actor that launches a server command and forwards its exit tuple.
 // !caps: (!actors !exec)
-func spawnServer(parent ExecPid, argv []string, serverPort Port, clientPort Port) any {
-	return send(
+func spawnServer(parent ExecPid, argv []string, serverPort Port, clientPort Port) bool {
+	send(
 		parent,
 		sysExec(
 			append(
@@ -266,11 +297,12 @@ func spawnServer(parent ExecPid, argv []string, serverPort Port, clientPort Port
 			"",
 		),
 	)
+	return true
 }
 
 // Runs the loopback exchange with either a compiled server or an evaluator command prefix.
 // !caps: (!io !net !exec !actors)
-func demoWithServer(argv []string) []any {
+func demoWithServer(argv []string) TcpReplyList {
 	serverPort, clientPort := choosePorts(sysTimeNs())
 	_ = nodeListen(2, clientPort)
 	var parent ExecPid = self()
@@ -296,7 +328,7 @@ func demoWithServer(argv []string) []any {
 
 // Re-executes the current native program as the server, preserving the default demo entry point.
 // !caps: (!io !net !exec !actors)
-func demo() []any {
+func demo() TcpReplyList {
 	return demoWithServer([]any{alListHeadOr(sysArgv(), "")})
 }
 

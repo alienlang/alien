@@ -4225,9 +4225,9 @@
             (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
        (xa-fe-scan-loop rem f2)))
     ((and istop (equal hn "trait"))
-     (let* ((_dok (xa-chk-decl-loop (xa-chk-push-list args nil)))
-            (f1 (xa-fe-flag-set flags 4 t)))
-       (xa-fe-scan-loop rem f1)))
+     (let* ((f1 (xa-fe-flag-set flags 4 t))
+            (f2 (xa-fe-flag-set f1 1 (and (equal (fxand f1 1) 0) (xa-nvl-has-vec args)))))
+       (xa-fe-scan-loop (xa-chk-trait-args args rem) f2)))
     ((and istop (equal hn "impl"))
      (if (pairp args)
        (let* ((_dok (xa-chk-decl-loop (list (car args))))
@@ -5833,19 +5833,21 @@
         (98 (if (equal nm "bytes-write-file") "fs-rw" nil))
         (99 (if (equal nm "cli-args") "io" nil))
         (102
-         (if (or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes")
-                 (equal nm "ffi-write-bytes") (equal nm "ffi-read-str")
-                 (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
-                 (equal nm "ffi-write-i64") (equal nm "ffi-read-f64")
-                 (equal nm "ffi-write-f64") (equal nm "ffi-alloc-buf")
-                 (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
-                 (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at")
-                 (equal nm "ffi-memset") (equal nm "ffi-read-f64-vec") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq")
-                 (equal nm "ffi-read-f64-vec-into!") (equal nm "ffi-write-f64-vec")
-                 (equal nm "ffi-read-i64-vec") (equal nm "ffi-write-i64-vec")
-                 (equal nm "ffi-f64-dot-ptr") (equal nm "ffi-f64-dot-norm-ptr"))
-           "ffi"
-           nil))
+         (cond
+           ((or (equal nm "ffi-ptr-add") (equal nm "ffi-read-bytes") (equal nm "ffi-write-bytes")
+                (equal nm "ffi-read-str") (equal nm "ffi-read-cstr") (equal nm "ffi-read-i64")
+                (equal nm "ffi-write-i64") (equal nm "ffi-read-f64") (equal nm "ffi-write-f64")
+                (equal nm "ffi-alloc-buf") (equal nm "ffi-free-buf") (equal nm "ffi-read-u8")
+                (equal nm "ffi-write-u8") (equal nm "ffi-memcpy") (equal nm "ffi-copy-at") (equal nm "ffi-memset") (equal nm "ffi-find-json-special") (equal nm "ffi-skip-json-ws") (equal nm "ffi-span-eq")
+                (equal nm "ffi-read-f64-vec") (equal nm "ffi-read-f64-vec-into!")
+                (equal nm "ffi-write-f64-vec") (equal nm "ffi-read-i64-vec")
+                (equal nm "ffi-write-i64-vec") (equal nm "ffi-f64-dot-ptr")
+                (equal nm "ffi-f64-dot-norm-ptr")) "ffi")
+           ((or (equal nm "fd-pread") (equal nm "fd-pread-u8") (equal nm "fd-size")) "fs-ro")
+           ((or (equal nm "fd-open") (equal nm "fd-close") (equal nm "fd-pwrite") (equal nm "fd-write-append")
+                (equal nm "fd-pwrite-u8") (equal nm "fd-fdatasync") (equal nm "fd-ftruncate")
+                (equal nm "fd-fsync-dir") (equal nm "fd-flock")) "fs-rw")
+           (t nil)))
         (109
          (cond
            ((equal nm "mmap-file") "fs-ro")
@@ -5858,9 +5860,7 @@
          (cond
            ((or (equal nm "print") (equal nm "print-err")) "io")
            ((equal nm "pmap") "actors")
-           ((or (equal nm "proc-spawn") (equal nm "proc-write")
-                (equal nm "proc-read-line") (equal nm "proc-wait"))
-            "exec")
+           ((or (equal nm "proc-spawn") (equal nm "proc-write") (equal nm "proc-read-line") (equal nm "proc-wait")) "exec")
            (t nil)))
         (114
          (cond

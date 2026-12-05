@@ -905,8 +905,8 @@
                              exp-ty
                              (push-rev-onto (nth 0 (cdr sr)) acc-pre-rev)))))))
 
-  ;; Lowers a single DSL expression into (ok (list pre-stmts gir-expr next-id)).
-  (def- lower-expr ((ctx any) (env any) (nid i64) (form any) (exp-ty any)) -> (pair sym any)
+  ;; Lowers an atomic DSL expression (bool literal, variable reference, float/int literal).
+  (def- lower-expr-atom ((ctx any) (env any) (nid i64) (form any) (exp-ty any)) -> (pair sym any)
     (cond
       ((or (null form) (eq form 'false))
        (ok (list nil (ir/e-lit 'bool 0) nid)))
@@ -928,8 +928,75 @@
       ((numberp form)
        (let ((r (parse-int-lit form exp-ty)))
          (if (not (ok-p r)) r (ok (list nil (cdr r) nid)))))
-      ((not (pairp form))
+      (t (err (cat "malformed expression: " (format-sexp form))))))
+
+  ;; Lowers (at slice idx) global slice load expression.
+  (def- lower-expr-at ((ctx any) (env any) (nid i64) (form any) (args any)) -> (pair sym any)
+    (if (not (len2-p args))
+      (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+        (err "at requires 2 arguments: (at slice idx)"))
+      (let ((pr (lookup-global-slice ctx (car args) "at")))
+        (if (not (ok-p pr))
+          pr
+          (let* ((p (cdr pr))
+                 (ri (lower-expr ctx env nid (cadr args) 'i64)))
+            (if (not (ok-p ri))
+              ri
+              (let* ((i-pre (nth 0 (cdr ri)))
+                     (i-e (nth 1 (cdr ri)))
+                     (nid1 (nth 2 (cdr ri))))
+                (if (not (eq (ir/expr-ty i-e) 'i64))
+                  (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e))))
+                  (ok (list i-pre
+                            (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
+                            nid1))))))))))
+
+  ;; Lowers (shared-at smem idx) shared memory load expression.
+  (def- lower-expr-shared-at ((ctx any) (env any) (nid i64) (form any) (args any)) -> (pair sym any)
+    (if (not (len2-p args))
+      (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
+        (err "shared-at requires 2 arguments: (shared-at smem idx)"))
+      (let ((sr (lookup-smem ctx (car args) "shared-at")))
+        (if (not (ok-p sr))
+          sr
+          (let* ((s (cdr sr))
+                 (ri (lower-expr ctx env nid (cadr args) 'i32)))
+            (if (not (ok-p ri))
+              ri
+              (let* ((i-pre (nth 0 (cdr ri)))
+                     (i-e (nth 1 (cdr ri)))
+                     (nid1 (nth 2 (cdr ri))))
+                (if (not (eq (ir/expr-ty i-e) 'i32))
+                  (err (cat "shared-at index must be i32, got " (str (ir/expr-ty i-e))))
+                  (ok (list i-pre
+                            (ir/e-load-shared (ir/girsmem-elem-ty s) (ir/girsmem-name s) i-e)
+                            nid1))))))))))
+
+  ;; Lowers (let ...) or (let* ...) in expression position.
+  (def- lower-expr-let ((ctx any) (env any) (nid i64) (form any) (args any) (exp-ty any) (seq-p bool)) -> (pair sym any)
+    (cond
+      ((not (proper-list-p args))
        (err (cat "malformed expression: " (format-sexp form))))
+      ((or (null args) (null (cdr args)))
+       (err (if seq-p "expression let* requires bindings and body" "expression let requires bindings and body")))
+      (t
+       (let ((br (if seq-p
+                   (lower-let-seq-binds ctx env nid (car args) (map) nil)
+                   (lower-let-parallel-binds ctx env nid (car args) (map) nil nil))))
+         (if (not (ok-p br))
+           br
+           (lower-expr-body ctx
+                            (nth 1 (cdr br))
+                            (nth 2 (cdr br))
+                            (cdr args)
+                            exp-ty
+                            (reverse (nth 0 (cdr br)))))))))
+
+  ;; Lowers a single DSL expression into (ok (list pre-stmts gir-expr next-id)).
+  (def- lower-expr ((ctx any) (env any) (nid i64) (form any) (exp-ty any)) -> (pair sym any)
+    (cond
+      ((not (pairp form))
+       (lower-expr-atom ctx env nid form exp-ty))
       ((not (symbolp (car form)))
        (err (cat "expression head must be a symbol: " (format-sexp form))))
       (t
@@ -949,60 +1016,12 @@
               ((not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form))))
               (t (err "- requires 1 or 2 arguments"))))
            ((eq hd '/) (lower-num-binop ctx env nid 'div args exp-ty))
-           ((eq hd 'at)
-            (if (not (len2-p args))
-              (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
-                (err "at requires 2 arguments: (at slice idx)"))
-              (let ((pr (lookup-global-slice ctx (car args) "at")))
-                (if (not (ok-p pr))
-                  pr
-                  (let* ((p (cdr pr))
-                         (ri (lower-expr ctx env nid (cadr args) 'i64)))
-                    (if (not (ok-p ri))
-                      ri
-                      (let* ((i-pre (nth 0 (cdr ri)))
-                             (i-e (nth 1 (cdr ri)))
-                             (nid1 (nth 2 (cdr ri))))
-                        (if (not (eq (ir/expr-ty i-e) 'i64))
-                          (err (cat "global slice index must be i64, got " (str (ir/expr-ty i-e))))
-                          (ok (list i-pre
-                                    (ir/e-load-global (ir/girparam-elem-ty p) (ir/girparam-name p) i-e)
-                                    nid1))))))))))
+           ((eq hd 'at) (lower-expr-at ctx env nid form args))
            ((eq hd 'cast) (lower-cast ctx env nid args))
            ((eq hd '<) (lower-cmp-binop ctx env nid 'lt nil args))
            ((eq hd 'if) (lower-value-if ctx env nid args exp-ty))
-           ((eq hd 'let*)
-            (cond
-              ((not (proper-list-p args))
-               (err (cat "malformed expression: " (format-sexp form))))
-              ((or (null args) (null (cdr args)))
-               (err "expression let* requires bindings and body"))
-              (t
-               (let ((br (lower-let-seq-binds ctx env nid (car args) (map) nil)))
-                 (if (not (ok-p br))
-                   br
-                   (lower-expr-body ctx
-                                    (nth 1 (cdr br))
-                                    (nth 2 (cdr br))
-                                    (cdr args)
-                                    exp-ty
-                                    (reverse (nth 0 (cdr br)))))))))
-           ((eq hd 'let)
-            (cond
-              ((not (proper-list-p args))
-               (err (cat "malformed expression: " (format-sexp form))))
-              ((or (null args) (null (cdr args)))
-               (err "expression let requires bindings and body"))
-              (t
-               (let ((br (lower-let-parallel-binds ctx env nid (car args) (map) nil nil)))
-                 (if (not (ok-p br))
-                   br
-                   (lower-expr-body ctx
-                                    (nth 1 (cdr br))
-                                    (nth 2 (cdr br))
-                                    (cdr args)
-                                    exp-ty
-                                    (reverse (nth 0 (cdr br)))))))))
+           ((eq hd 'let*) (lower-expr-let ctx env nid form args exp-ty t))
+           ((eq hd 'let) (lower-expr-let ctx env nid form args exp-ty nil))
            ((eq hd 'max) (lower-num-binop ctx env nid 'max args exp-ty))
            ((eq hd 'min) (lower-num-binop ctx env nid 'min args exp-ty))
            ((eq hd 'exp2-approx) (lower-unop ctx env nid 'exp2-approx 'f32 args exp-ty))
@@ -1016,25 +1035,7 @@
            ((eq hd '!=) (lower-cmp-binop ctx env nid 'ne t args))
            ((eq hd 'warp-shfl-down) (lower-shfl ctx env nid t args exp-ty))
            ((eq hd 'warp-shfl-xor) (lower-shfl ctx env nid nil args exp-ty))
-           ((eq hd 'shared-at)
-            (if (not (len2-p args))
-              (if (not (proper-list-p args)) (err (cat "malformed expression: " (format-sexp form)))
-                (err "shared-at requires 2 arguments: (shared-at smem idx)"))
-              (let ((sr (lookup-smem ctx (car args) "shared-at")))
-                (if (not (ok-p sr))
-                  sr
-                  (let* ((s (cdr sr))
-                         (ri (lower-expr ctx env nid (cadr args) 'i32)))
-                    (if (not (ok-p ri))
-                      ri
-                      (let* ((i-pre (nth 0 (cdr ri)))
-                             (i-e (nth 1 (cdr ri)))
-                             (nid1 (nth 2 (cdr ri))))
-                        (if (not (eq (ir/expr-ty i-e) 'i32))
-                          (err (cat "shared-at index must be i32, got " (str (ir/expr-ty i-e))))
-                          (ok (list i-pre
-                                    (ir/e-load-shared (ir/girsmem-elem-ty s) (ir/girsmem-name s) i-e)
-                                    nid1))))))))))
+           ((eq hd 'shared-at) (lower-expr-shared-at ctx env nid form args))
            ((eq hd '%) (lower-int-binop ctx env nid 'rem args exp-ty))
            ((eq hd 'fma) (lower-fma ctx env nid args exp-ty))
            ((ir/coord-valid-p hd)

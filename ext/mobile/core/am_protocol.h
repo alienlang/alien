@@ -69,6 +69,7 @@ typedef enum {
 #define AM_FLEX_WEIGHT_MAX      4096
 #define AM_MAX_CHILDREN         65536U
 #define AM_MAX_TREE_DEPTH       256U
+#define AM_MAX_PRESENT_DEPTH    8U
 #define AM_MAX_CALL_DEPTH       256U
 #define AM_MAX_LAZY_TOTAL       16777216U    /* 2^24 */
 #define AM_LAZY_ITEM_H_MIN      16

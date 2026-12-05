@@ -519,6 +519,19 @@ public final class AndroidPulseFeedSmoke {
         byte[] mutateFieldId = new AmbpBuilder().setPropI32(2, AmProtocol.PROP_FIELD_ID, 88).build(0, 1, 6);
         expectPatchReject(rec, backend, mutateFieldId, 16, "immutable PROP_FIELD_ID");
 
+        check("text-first-rev5".equals(rec.getCommittedNode(2).text)
+            && rec.getCommittedNode(2).textRev == 5L, "stale pair did not overwrite shadow");
+        byte[] duplicatePair = new AmbpBuilder()
+            .setPropStr(2, AmProtocol.PROP_TEXT, "first")
+            .setPropI32(2, AmProtocol.PROP_TEXT_REV, 11)
+            .setPropI32(2, AmProtocol.PROP_TEXT_REV, 7)
+            .setPropStr(2, AmProtocol.PROP_TEXT, "final")
+            .build(0, 1, 6);
+        rec.applyValidated(rec.validatePatch(duplicatePair, 16), backend);
+        check("final".equals(backend.getNode(2).getText()) && backend.getNode(2).maxSeenTextRev == 7L
+            && "final".equals(rec.getCommittedNode(2).text) && rec.getCommittedNode(2).textRev == 7L,
+            "only the final TEXT/REV pair reached the widget and shadow");
+
         /* Live host encoding smoke for sendTextChange / sendTextSubmit / sendToggle / sendDismissModal */
         HeadlessAndroidBackend hb = new HeadlessAndroidBackend();
         try (AlienMobileHost host = new AlienMobileHost(0, hb)) {

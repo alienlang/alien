@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 314 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 315 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -8184,6 +8184,29 @@ func xaRstlLowerCmod(cmod any) any {
 			return cmod
 		} else {
 			return xaCmodSetTyptbl(cmod, []any{ft, xaSbPut(" ?rest_none", true, st0)})
+		}
+	}
+}
+
+// Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
+// and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`
+// members onto `rem` as top-level forms so quoted literals (`'ok`) and expressions in their bodies are checked
+// as code rather than rejected as declaration binders.
+func xaChkTraitArgs(args any, rem any) any {
+	if (pairp(args) == nil) {
+		return rem
+	} else {
+		it := alHead(args)
+		if (pairp(it) &&
+			symbolp(alHead(it)) &&
+			alTruthy(func() any {
+				h := stringDowncase(alStr(alHead(it)))
+				return (alEqual(h, "def") || alEqual(h, "defun"))
+			}())) {
+			return xaChkTraitArgs(alTail(args), alCons(alCons(it, true), rem))
+		} else {
+			_dok := xaChkDeclLoop([]any{it})
+			return xaChkTraitArgs(alTail(args), rem)
 		}
 	}
 }

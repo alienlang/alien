@@ -128,8 +128,8 @@
 ;; Finds a working NVIDIA ptxas binary (CUDA 13, CUDA 12, or PATH).
 (def find-ptxas () (!fs-ro !exec)
   (let ((override (sh/getenv-or "ALIEN_ML_PTXAS" ""))
-        (c13 "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
-        (c12 "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+        (c13 "/usr/local/cuda/bin/ptxas")
+        (c12 (sh/getenv-or "ALIEN_ML_PTXAS12" "/usr/local/cuda-12.8/bin/ptxas"))
         (u13 "/usr/local/cuda-13.3/bin/ptxas")
         (u12 "/usr/local/cuda-12.0/bin/ptxas"))
     (cond

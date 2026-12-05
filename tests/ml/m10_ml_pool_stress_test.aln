@@ -38,10 +38,10 @@
     (error (cat "M10_ML_POOL_STRESS FAILED (" label "): expected "
                 (format-sexp expected) " got " (format-sexp actual)))))
 
-;; Picks a C compiler for sanitizer builds: fbcode clang.par first, then system clang.
+;; Picks a C compiler for sanitizer builds: ALIEN_ML_SAN_CC first, then system clang.
 (def- find-san-cc () -> (? str) (!fs-ro !exec)
-  (let ((p "/usr/local/fbcode/platform010/bin/clang.par"))
-    (if (sh/file-p p) p (sh/which "clang"))))
+  (let ((p (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+    (if (and (fx> (len p) 0) (sh/file-p p)) p (sh/which "clang"))))
 
 ;; Runs argv with env-pairs, asserting exit code 0 and presence of marker on stdout.
 (def- run-checked! ((label str) (argv (list str)) (env-pairs (list (pair str str)))

@@ -950,12 +950,14 @@ int am_bc_verify(const uint8_t *buf, size_t len, uint32_t host_policy_mask,
 int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len) {
     /* feat-compact-slab: runtime-sized bc / consts / strs / verify_scratch
      * guard the underlying slab buffers before any memcpy or arena allocation. */
-    if (len > app->cfg.bc_max_bytes || buf == NULL) return AM_ERR_VERIFY;
+    if (buf == NULL || len < AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES ||
+        len > app->cfg.bc_max_bytes) return AM_ERR_VERIFY;
     am_memcpy(slot->bc, buf, len);
     AmBcView v;
     int rc = am_bc_verify_sized(slot->bc, len, app->host_policy_mask,
                                 app->verify_scratch, app->cfg.bc_verify_scratch_bytes, &v);
     if (rc != AM_OK) return rc;
+    /* Only tier-admitted counts can size the slab writes below. */
     if (v.hdr.const_count > app->cfg.bc_max_consts ||
         v.hdr.str_count > app->cfg.bc_max_strs) return AM_ERR_VERIFY;
     am_arena_reset(&slot->str_arena);

@@ -1830,9 +1830,8 @@
     ((xa-acr-p-actor-stock-clo-p (car refs)) nil)
     (t (xa-acr-st-no-stock-actor-bclos (cdr refs)))))
 
-;; Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-;; poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
-(def xa-acr-selftest-pass () (!jit !io !try)
+;; Check feature gating, hook rewrites and forbidden runtime references in audit order.
+(def- xa-acr-st-audit-cases () (!jit !io !try)
   ;; 1. Unsupported feature rejections through real Stage 1 lowering
   (xa-acr-st-expect-audit-err "mmap-file" '((def f () (!fs-ro) (mmap-file "/tmp/x"))))
   (xa-acr-st-expect-audit-err "xa-jit-call" '((def f () (!jit !io !try) (xa-jit-call '((def g () 1)) 'g nil))))
@@ -1942,7 +1941,10 @@
          (r-data (xa-try (lambda ()
                            (xa-acr-audit-and-rewrite-mod bad-lmod (nth 2 s-ok) nil t)))))
     (xa-acr-st-assert (eq (at r-bclo 0) 'err) "bclo-refs0 rt_clo_mmap_file not rejected")
-    (xa-acr-st-assert (eq (at r-data 0) 'err) "lmod-data rt_b_mmap_file not rejected"))
+    (xa-acr-st-assert (eq (at r-data 0) 'err) "lmod-data rt_b_mmap_file not rejected")))
+
+;; Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+(def- xa-acr-st-rewrite-program () (!jit !io !try)
   ;; 3. Real Alien program exercising actor calls, h.clo.new, loops, dense switch jtbl, closures, mutual tailcall
   (let* ((forms
            '((def spin-sum (n acc)
@@ -2055,107 +2057,119 @@
                     (xa-acr-st-add-acr-bclos (nth 1 dt-s1)) (nth 3 dt-s1) (nth 2 dt-s1) t 0 0)))
       (xa-acr-st-assert (fx> (car cv-o2) 0) "-O2 compile-and-verify returned 0 funcs")
       (xa-acr-st-assert (fx> (car dt-cv) 0) "-O2 dead-trampoline program returned 0 funcs")
-      ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
-      (let* ((ptr-fn
-               (xa-air-opt-rebuild-fn
-                 (xa-air-mk-fn "ptr_hdr_bad" (list (list "p" "ptr" nil)) (list "val") 0 0 nil nil nil nil nil)
-                 (xa-air-list-to-vec
-                   (list
-                     (xa-air-mk-blk 0 "entry" (list (list "p" "ptr" nil)) (vec)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "p")))) nil nil) nil)
-                     (xa-air-mk-blk 1 "hdr" (list (list "q" "ptr" nil)) (vec)
-                       (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "q")))) nil nil) nil)))))
-             (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
-             (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
-        (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
-      ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
-      (xa-acr-st-assert
-        (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
-               (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
-        "longest post-RA path did not include the longer arm and shared join")
-      ;; 6. Post-RA CFG verifier mutant rejections!
-      (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
-        (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
-              (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
-              (list 19 5) (list 21)))
-      (xa-acr-st-expect-cfg-err "poll-free-entry-loop" "mut_entry_loop"
-        (list (list 0 "xfn_mut_el") (list 12 7 8) (list 5 "ne" "xfn_mut_el") (list 21)))
-      (xa-acr-st-expect-cfg-err "unpolled-ext-tail-jmp" "mut_tail"
-        (list (list 0 "xfn_mut_tail") (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "unpolled-indirect-jmp-r" "mut_ind"
-        (list (list 0 "xfn_mut_ind") (list 2 11 10 4) (list 60 11)))
-      (xa-acr-st-expect-cfg-err "spoofed-jtbl-clobbered-reg" "mut_spoof"
-        (list (list 0 "xfn_mut_spoof") (list 15 11 "xjtbl_0") (list 2 11 10 4) (list 60 11)
-              (list 0 "xjta_0") (list 21)))
-      (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
-        (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
-              (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
-      ;; An address-taken landing pad (catch-frame handler lea) is an entry root with 0 indegree...
-      (xa-acr-st-expect-cfg-err "address-taken-pad-ext-tail-jmp" "mut_pad"
-        (list (list 0 "xfn_mut_pad") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
-              (list 0 90000002) (list 7 "xfn_other")))
-      ;; ...when a dead unreferenced block jumps into it (rev-1 R26 MED-1 `shield_bypass`)...
-      (xa-acr-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "shield_bypass"
-        (list (list 0 "xfn_shield") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
-              (list 0 90000001) (list 7 90000002) (list 0 90000002) (list 7 "xfn_other")))
-      ;; ...and when a polled path reaches it, since runtime unwind enters it without crossing that poll.
-      (xa-acr-st-expect-cfg-err "polled-edge-into-pad" "mut_polled_pad"
-        (list (list 0 "xfn_mut_pp") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 7 90000002)
-              (list 0 90000002) (list 7 "xfn_other")))
-      ;; A RIP-relative load or a direct call naming a local code label also takes it as an entry, and a global
-      ;; label is enterable from outside the function even after a poll.
-      (xa-acr-st-expect-cfg-err "rip-load-addr-taken-pad" "mut_rip_pad"
-        (list (list 0 "xfn_mut_rp") (list 16 1 90000002) (list 9 "rt_acr_poll")
-              (list 0 90000002) (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "local-call-target-entry" "mut_lcall"
-        (list (list 0 "xfn_mut_lc") (list 9 "rt_acr_poll") (list 9 90000002) (list 21)
-              (list 0 90000002) (list 7 "xfn_other")))
-      (xa-acr-st-expect-cfg-err "global-entry-after-poll" "mut_global"
-        (list (list 0 "xfn_mut_ge") (list 9 "rt_acr_poll") (list 0 "xfn_mut_ge_alt") (list 7 "xfn_other")))
-      ;; -O2 jump threading leaves an unreferenced local trampoline label behind (`dead_tramp`). That dead block is
-      ;; not a root, so the polled tail call it would reach still verifies, also when a numeric immediate or
-      ;; register coincides with a label (the encoder resolves labels only in label-taking operand positions).
-      (let ((dead-r (xa-acr-verify-post-ra-cfg "dead_tramp"
-                      (list (list 0 "xfn_dead_tramp") (list 9 "rt_acr_poll") (list 10 1 7) (list 5 "ne" 90000040)
-                            (list 7 90000042)
-                            (list 0 90000039) (list 7 90000040)
-                            (list 0 90000042) (list 7 "xfn_other")
-                            (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042))))
-            (imm-r (xa-acr-verify-post-ra-cfg "dead_tramp_imm"
-                     (list (list 0 "xfn_dead_imm") (list 9 "rt_acr_poll") (list 4 1 90000042) (list 10 1 90000039)
-                           (list 5 "ne" 90000040) (list 7 90000042)
-                           (list 0 90000039) (list 7 90000040)
-                           (list 0 90000042) (list 7 "xfn_other")
-                           (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042)))))
-        (xa-acr-st-assert (eq (car dead-r) t) "dead -O2 trampoline label wrongly treated as an entry root")
-        (xa-acr-st-assert (eq (car imm-r) t) "numeric immediate wrongly treated as a label reference"))
-      ;; A jump-table dispatch is wired to exactly the targets its emitted table lists: a copy-free target laid out
-      ;; away from the dispatch that loops back to it poll-free is rejected even when another edge also reaches it,
-      ;; and a non-local table target or a dispatch without emitted table entries fails closed.
-      (let* ((jt-ir (list (list 0 "xfn_jt") (list 9 "rt_acr_poll")
-                          (list 10 0 0) (list 5 "e" "xjta_b_1")
-                          (list 0 ".Ldisp") (list 15 11 "xjtbl_7") (list 44 11 11 0) (list 60 11)
-                          (list 0 "xjta_b_2") (list 21)
-                          (list 4 0 1) (list 21)
-                          (list 0 "xjta_b_1") (list 7 ".Ldisp")))
-             (jt-ok-ir (list (list 0 "xfn_jt_ok") (list 9 "rt_acr_poll")
-                             (list 15 11 "xjtbl_8") (list 44 11 11 0) (list 60 11)
-                             (list 0 "xjta_b_3") (list 21)
-                             (list 4 0 1) (list 21)
-                             (list 0 "xjta_b_4") (list 4 0 2) (list 21)))
-             (jt-ok (xa-acr-verify-post-ra-cfg-opts "jt_ok" jt-ok-ir
-                      (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xjta_b_4") (map)))))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-exact-target-poll-free-cycle" "jt_cycle" jt-ir
-          (xa-sb-put "xjtbl_7" (list "xjta_b_2" "xjta_b_1") (map)))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-nonlocal-target" "jt_ext" jt-ok-ir
-          (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xfn_other") (map)))
-        (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
-          (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
-        (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch"))
-      ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
-      ;; malformed hook stub there with the canonical message.
-      (xa-acr-st-front-fast-path)
-      (cat "acr-pass-selftest ok: funcs=" (str (car cv))
-        " rewrites=" (str (nth 1 stats))
-        " polls=" (str (nth 2 stats))
-        " max_nonpoll=" (str (cdr cv))))))
+      (cons cv stats))))
+
+;; Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+(def- xa-acr-st-cfg-cases () !try
+  ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
+  (let* ((ptr-fn
+           (xa-air-opt-rebuild-fn
+             (xa-air-mk-fn "ptr_hdr_bad" (list (list "p" "ptr" nil)) (list "val") 0 0 nil nil nil nil nil)
+             (xa-air-list-to-vec
+               (list
+                 (xa-air-mk-blk 0 "entry" (list (list "p" "ptr" nil)) (vec)
+                   (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "p")))) nil nil) nil)
+                 (xa-air-mk-blk 1 "hdr" (list (list "q" "ptr" nil)) (vec)
+                   (xa-air-mk-term "jump" (list (list 'blk-ref "hdr" (list (list 'var "q")))) nil nil) nil)))))
+         (ptr-mod (xa-air-mk-mod "ptr_bad" nil (list ptr-fn) nil))
+         (ptr-r (xa-try (lambda () (xa-acr-audit-and-rewrite-mod ptr-mod nil nil t)))))
+    (xa-acr-st-assert (eq (at ptr-r 0) 'err) "cycle header with raw ptr param was not rejected"))
+  ;; 5. Check exact path accounting on a shared join and an independent post-poll segment.
+  (xa-acr-st-assert
+    (fx= (xa-acr-cfg-all-paths 0 5 nil 0 (vec 1 2 4 3 7)
+           (vec '(1 2) '(3) '(3) nil nil) "decimal_diamond" "acr-cfg: poll-free cycle detected in ") 8)
+    "longest post-RA path did not include the longer arm and shared join")
+  ;; 6. Post-RA CFG verifier mutant rejections!
+  (xa-acr-st-expect-cfg-err "poll-free-loop-after-entry" "mut_loop"
+    (list (list 0 "xfn_mut_loop") (list 18 5) (list 9 "rt_acr_poll")
+          (list 0 ".Lhdr") (list 12 7 8) (list 10 7 0) (list 5 "ne" ".Lhdr")
+          (list 19 5) (list 21)))
+  (xa-acr-st-expect-cfg-err "poll-free-entry-loop" "mut_entry_loop"
+    (list (list 0 "xfn_mut_el") (list 12 7 8) (list 5 "ne" "xfn_mut_el") (list 21)))
+  (xa-acr-st-expect-cfg-err "unpolled-ext-tail-jmp" "mut_tail"
+    (list (list 0 "xfn_mut_tail") (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "unpolled-indirect-jmp-r" "mut_ind"
+    (list (list 0 "xfn_mut_ind") (list 2 11 10 4) (list 60 11)))
+  (xa-acr-st-expect-cfg-err "spoofed-jtbl-clobbered-reg" "mut_spoof"
+    (list (list 0 "xfn_mut_spoof") (list 15 11 "xjtbl_0") (list 2 11 10 4) (list 60 11)
+          (list 0 "xjta_0") (list 21)))
+  (xa-acr-st-expect-cfg-err "backedge-lands-after-poll" "mut_after_poll"
+    (list (list 0 "xfn_mut_ap") (list 9 "rt_acr_poll")
+          (list 0 ".Lafter") (list 11 7 8) (list 7 ".Lafter")))
+  ;; An address-taken landing pad (catch-frame handler lea) is an entry root with 0 indegree...
+  (xa-acr-st-expect-cfg-err "address-taken-pad-ext-tail-jmp" "mut_pad"
+    (list (list 0 "xfn_mut_pad") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+          (list 0 90000002) (list 7 "xfn_other")))
+  ;; ...when a dead unreferenced block jumps into it (rev-1 R26 MED-1 `shield_bypass`)...
+  (xa-acr-st-expect-cfg-err "shield-bypass-dead-edge-into-pad" "shield_bypass"
+    (list (list 0 "xfn_shield") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 21)
+          (list 0 90000001) (list 7 90000002) (list 0 90000002) (list 7 "xfn_other")))
+  ;; ...and when a polled path reaches it, since runtime unwind enters it without crossing that poll.
+  (xa-acr-st-expect-cfg-err "polled-edge-into-pad" "mut_polled_pad"
+    (list (list 0 "xfn_mut_pp") (list 15 0 90000002) (list 9 "rt_acr_poll") (list 7 90000002)
+          (list 0 90000002) (list 7 "xfn_other")))
+  ;; A RIP-relative load or a direct call naming a local code label also takes it as an entry, and a global
+  ;; label is enterable from outside the function even after a poll.
+  (xa-acr-st-expect-cfg-err "rip-load-addr-taken-pad" "mut_rip_pad"
+    (list (list 0 "xfn_mut_rp") (list 16 1 90000002) (list 9 "rt_acr_poll")
+          (list 0 90000002) (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "local-call-target-entry" "mut_lcall"
+    (list (list 0 "xfn_mut_lc") (list 9 "rt_acr_poll") (list 9 90000002) (list 21)
+          (list 0 90000002) (list 7 "xfn_other")))
+  (xa-acr-st-expect-cfg-err "global-entry-after-poll" "mut_global"
+    (list (list 0 "xfn_mut_ge") (list 9 "rt_acr_poll") (list 0 "xfn_mut_ge_alt") (list 7 "xfn_other")))
+  ;; -O2 jump threading leaves an unreferenced local trampoline label behind (`dead_tramp`). That dead block is
+  ;; not a root, so the polled tail call it would reach still verifies, also when a numeric immediate or
+  ;; register coincides with a label (the encoder resolves labels only in label-taking operand positions).
+  (let ((dead-r (xa-acr-verify-post-ra-cfg "dead_tramp"
+                  (list (list 0 "xfn_dead_tramp") (list 9 "rt_acr_poll") (list 10 1 7) (list 5 "ne" 90000040)
+                        (list 7 90000042)
+                        (list 0 90000039) (list 7 90000040)
+                        (list 0 90000042) (list 7 "xfn_other")
+                        (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042))))
+        (imm-r (xa-acr-verify-post-ra-cfg "dead_tramp_imm"
+                 (list (list 0 "xfn_dead_imm") (list 9 "rt_acr_poll") (list 4 1 90000042) (list 10 1 90000039)
+                       (list 5 "ne" 90000040) (list 7 90000042)
+                       (list 0 90000039) (list 7 90000040)
+                       (list 0 90000042) (list 7 "xfn_other")
+                       (list 0 90000040) (list 9 "rt_b_map_get_raw") (list 7 90000042)))))
+    (xa-acr-st-assert (eq (car dead-r) t) "dead -O2 trampoline label wrongly treated as an entry root")
+    (xa-acr-st-assert (eq (car imm-r) t) "numeric immediate wrongly treated as a label reference"))
+  ;; A jump-table dispatch is wired to exactly the targets its emitted table lists: a copy-free target laid out
+  ;; away from the dispatch that loops back to it poll-free is rejected even when another edge also reaches it,
+  ;; and a non-local table target or a dispatch without emitted table entries fails closed.
+  (let* ((jt-ir (list (list 0 "xfn_jt") (list 9 "rt_acr_poll")
+                      (list 10 0 0) (list 5 "e" "xjta_b_1")
+                      (list 0 ".Ldisp") (list 15 11 "xjtbl_7") (list 44 11 11 0) (list 60 11)
+                      (list 0 "xjta_b_2") (list 21)
+                      (list 4 0 1) (list 21)
+                      (list 0 "xjta_b_1") (list 7 ".Ldisp")))
+         (jt-ok-ir (list (list 0 "xfn_jt_ok") (list 9 "rt_acr_poll")
+                         (list 15 11 "xjtbl_8") (list 44 11 11 0) (list 60 11)
+                         (list 0 "xjta_b_3") (list 21)
+                         (list 4 0 1) (list 21)
+                         (list 0 "xjta_b_4") (list 4 0 2) (list 21)))
+         (jt-ok (xa-acr-verify-post-ra-cfg-opts "jt_ok" jt-ok-ir
+                  (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xjta_b_4") (map)))))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-exact-target-poll-free-cycle" "jt_cycle" jt-ir
+      (xa-sb-put "xjtbl_7" (list "xjta_b_2" "xjta_b_1") (map)))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-nonlocal-target" "jt_ext" jt-ok-ir
+      (xa-sb-put "xjtbl_8" (list "xjta_b_3" "xfn_other") (map)))
+    (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
+      (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
+    (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch")))
+
+;; Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+(def xa-acr-selftest-pass () (!jit !io !try)
+  (xa-acr-st-audit-cases)
+  (let* ((r (xa-acr-st-rewrite-program))
+         (cv (car r))
+         (stats (cdr r)))
+    (xa-acr-st-cfg-cases)
+    ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
+    ;; malformed hook stub there with the canonical message.
+    (xa-acr-st-front-fast-path)
+    (cat "acr-pass-selftest ok: funcs=" (str (car cv))
+      " rewrites=" (str (nth 1 stats))
+      " polls=" (str (nth 2 stats))
+      " max_nonpoll=" (str (cdr cv)))))

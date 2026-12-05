@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 55 fns, 0 structs | 8 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 10 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -866,9 +866,50 @@ def xav_run_check_sizes_only_quiet(comp: str, td: str):
         else:
             return (True, ("sizes=" + s_sz + " elf_vs_gas=SKIPPED(objdump not found)"), skip_msg)
 
-# Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+# Compare exact bytes at a fixed ELF offset without depending on a host disassembler.
+# local
+def xav_enc_hex_at_p(raw: str, off: int, hex: str, i: int) -> bool:
+    return (
+        True
+        if al_num_eq(i, al_len(hex))
+        else (
+            lambda want:
+                (
+                    xav_enc_hex_at_p(raw, al_wrap((off + 1)), hex, al_wrap((i + 2)))
+                    if al_num_eq(al_at(raw, off), want)
+                    else None
+                )
+        )(al_wrap((al_wrap((xav_hex_val(al_at(hex, i)) << 4)) + xav_hex_val(al_at(hex, al_wrap((i + 1)))))))
+    )
+
+# Pin the compact encodings, including the rel8 cutoffs and the label that blocks TC-store reuse.
+# local
 # !caps: (!fs !exec)
-def xav_run_check_encoder_quiet(comp: str, td: str):
+def xav_check_compact_encoding(comp: str, td: str) -> tuple[bool, str]:
+    path = xav_path_join(td, "enc_compact.elf")
+    args = ("(((0 \"_start\") (10 0 127) (10 0 128) (34 13 1) (163 0 0) (150 224 0) (0 42) (150 224 0) " + "(7 1) (49 127) (0 1) (5 \"e\" 2) (49 128) (0 2) (49 126) (7 2) " + "(0 3) (49 127) (5 \"ne\" 3) (21)) ((46 1)) 0)")
+    ok, msg = xav_run_cmd(
+    [comp, "--call", "xa-emit-elf-packed", "--args", args, "--out-elf", path],
+    "compact x86 encoder fixture"
+)
+    if (ok is None):
+        return (None, msg)
+    else:
+        raw = read_file(path)
+        if ((al_len(raw) >= 738) and
+            al_num_eq(bytes_u64_at(raw, 96), 738) and
+            al_truthy(xav_enc_hex_at_p(raw, 176, ("4883f87f483d8000000049d1e531c0" + "6548890425e0000000" + "6548c70425e000000000000000eb7f"), 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 342, "0f8480000000", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 602, "eb80", 0)) and
+            al_truthy(xav_enc_hex_at_p(raw, 731, "0f857bffffffc3", 0))):
+            return (True, "compact_bytes=OK")
+        else:
+            return (None, "compact x86 encoding fixture: text bytes or rel8 cutoffs differ")
+
+# Part B encoder cross-checker returning (values ok msg skip-line) for race-free worker execution.
+# local
+# !caps: (!fs !exec)
+def xav_run_check_enc_vs_gas_quiet(comp: str, td: str):
     objdump = xav_resolve_tool("objdump")
     gas = xav_resolve_tool("as")
     if (objdump is None):
@@ -932,6 +973,19 @@ def xav_run_check_encoder_quiet(comp: str, td: str):
                                                 return (None, cerr, None)
                                             else:
                                                 return (True, ("sizes=" + s_sz + " elf_vs_gas=" + str(cnt) + "/" + str(cnt) + " exact_match=100%"), None)
+
+# Check code size before the disassembly comparison, even on hosts without assembler tools.
+# !caps: (!fs !exec)
+def xav_run_check_encoder_quiet(comp: str, td: str):
+    ok, msg = xav_check_compact_encoding(comp, td)
+    if (ok is None):
+        return (None, msg, None)
+    else:
+        ok_g, gas_msg, skip_msg = xav_run_check_enc_vs_gas_quiet(comp, td)
+        if al_truthy(ok_g):
+            return (True, (msg + " " + gas_msg), skip_msg)
+        else:
+            return (None, gas_msg, skip_msg)
 
 # Part B driver: verify opcode size predictions, direct ELF64 disassembly, and 1-to-1 ELF64 vs GNU-as parity.
 # !caps: (!io !fs !exec)

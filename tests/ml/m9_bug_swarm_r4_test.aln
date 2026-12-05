@@ -558,7 +558,7 @@
 
 ;; Verify ptxas -v compiles ptx-src with 0 errors and 0 spills when ptxas is present, else print [SKIP].
 (def- check-ptxas-optional! ((tmpdir str) (label str) (ptx-src str) (arch sym)) -> bool (!io !fs !fs-ro !exec)
-  (let ((ptxas-bin "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas"))
+  (let ((ptxas-bin (let ((e (sh/getenv-or "ALIEN_ML_PTXAS" ""))) (if (fx> (len e) 0) e (let ((w (sh/which "ptxas"))) (if (stringp w) w "/usr/local/cuda/bin/ptxas"))))))
     (if (not (sh/file-p ptxas-bin))
       (progn
         (print (cat "  [SKIP] ptxas " label " " (symbol-to-string arch) ": ptxas not found"))

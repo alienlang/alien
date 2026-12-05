@@ -496,6 +496,14 @@
                      (run-a64-lib-case-flags t80 acr-comp alien-cli "t_r23_wss_ping_flood" "4" 180 verbose
                        (list "--strict-types"))
                      t80))
+              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_r72_ws_fragment_flood" "4" 180 verbose
+                       (list "--strict-types"))
+                     t81))
+              (t81 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t81 acr-comp alien-cli "t_r72_ws_handshake_deadline" "4" 180 verbose
+                       (list "--strict-types"))
+                     t81))
               (t82 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case-flags t81 acr-comp alien-cli "t_r23_pubsub_monitor_churn" "4" 180 verbose
                        (list "--strict-types"))

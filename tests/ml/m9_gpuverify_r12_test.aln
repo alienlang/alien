@@ -839,13 +839,13 @@
 ;; Section 6: Real NVIDIA ptxas (CUDA 12.0 & 13.3, sm_80 & sm_90) Gate
 ;; ---------------------------------------------------------------------------
 
-;; Return path to CUDA 12.0 ptxas binary.
-(def- cuda12-ptxas-path () -> str
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_12.0.0/x64-linux/bin/ptxas")
+;; Return path to CUDA 12 ptxas binary.
+(def- cuda12-ptxas-path () -> str !exec
+  (sh/getenv-or "ALIEN_ML_PTXAS12" "/usr/local/cuda-12.0/bin/ptxas"))
 
-;; Return path to CUDA 13.3 ptxas binary.
-(def- cuda13-ptxas-path () -> str
-  "/data/users/yariv/fbsource/third-party/cuda/cuda_13.3.0/x64-linux/bin/ptxas")
+;; Return path to CUDA 13 ptxas binary.
+(def- cuda13-ptxas-path () -> str !exec
+  (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda/bin/ptxas"))
 
 ;; Return t iff bin is a non-nil path to an executable file.
 (def- exe-path-p ((bin any)) -> bool !fs-ro

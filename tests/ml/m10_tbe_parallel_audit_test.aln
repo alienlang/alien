@@ -630,11 +630,11 @@
       (print (cat "  [PASS] " label))
       t)))
 
-;; Picks the sanitizer compiler: fbcode clang.par, then clang, then cc.
+;; Picks the sanitizer compiler: ALIEN_ML_SAN_CC, then clang, then cc.
 (def- sanitizer-cc ((cc str)) -> str (!fs-ro !exec)
-  (let ((fb "/usr/local/fbcode/platform010/bin/clang.par")
+  (let ((san-env (sh/getenv-or "ALIEN_ML_SAN_CC" ""))
         (cl (sh/which "clang")))
-    (cond ((sh/file-p fb) fb) ((stringp cl) cl) (t cc))))
+    (cond ((and (fx> (len san-env) 0) (sh/file-p san-env)) san-env) ((stringp cl) cl) (t cc))))
 
 ;; Builds the five harness variants in parallel, runs them, and compares the ISA hashes.
 (def- audit! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)

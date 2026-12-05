@@ -446,11 +446,11 @@
 ;; Gate M7-2b: GPU driver / cuBLAS / NCCL ABI under ASan + UBSan (-fsanitize=function)
 ;; ---------------------------------------------------------------------------
 
-;; Returns the clang used for the sanitizer ABI gate (fbcode clang.par, else clang on PATH), or "".
+;; Returns the clang used for the sanitizer ABI gate (ALIEN_ML_SAN_CC, else clang on PATH), or "".
 (def find-ubsan-clang () -> str (!fs-ro !exec)
-  (let ((fbcl "/usr/local/fbcode/platform010/bin/clang.par"))
-    (if (sh/file-p fbcl)
-      fbcl
+  (let ((san-cc (sh/getenv-or "ALIEN_ML_SAN_CC" "")))
+    (if (and (fx> (len san-cc) 0) (sh/file-p san-cc))
+      san-cc
       (let ((cl (sh/which "clang")))
         (if (null cl) "" cl)))))
 

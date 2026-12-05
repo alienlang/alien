@@ -89,9 +89,8 @@
     (data "acr_d_par_msg_xfer_cell" "string" "Task value holds a mutable cell and cannot be transferred between threads\n")
    ))
 
-;; Return Alien-S v2 internal helpers: capability-free green spawn, future worker,
-;; caching/cleanup helpers, and chunked par-run worker closure entry.
-(def- xa-acr-par-helper-routines ()
+;; Provide green-worker startup without requiring the public actor capability.
+(def- xa-acr-par-spawn-routines ()
   '(
     ;; Spawn a 0-arg green actor on the ACR scheduler without requiring !actors capability.
     ;; Returns 1 on success, 0 on soft capacity/OOM failure (caller falls back to lazy),
@@ -214,7 +213,11 @@
                       (if (or (!= wake_peer 0) (== need_wake 0))
                         (call-void "rt_acr_wake_sleeping_peer" w)))
                     (ret 1)))))))))
+   ))
 
+;; Collect future completion, ownership and result-caching helpers.
+(def- xa-acr-par-worker-routines ()
+  '(
     ;; Green-actor worker entry for a future: env[0]=thunk, env[1]=lo32(cell), env[2]=hi32(cell).
     ;; Runs thunk under rt_b_xa_try, encodes result/error, publishes to cell, wakes all parked
     ;; waiters via rt_acr_wake_from_io, and releases the worker's refcount on cell.
@@ -301,7 +304,11 @@
               (call-void "rt_w1s_fut_weak_unreg" cell)
               (call-void "rt_w2p_fut_release_blk" cell)))
           (ret res))))
+   ))
 
+;; Collect the chunk entry and vector slicing helpers for parallel thunk execution.
+(def- xa-acr-par-chunk-routines ()
+  '(
     ;; Chunk worker entry for large par-run: env[0]=sub_thunks vector, executes each 0-arg thunk.
     (routine "rt_acr_par_run_chunk_entry" () -> (val)
       (let* ((self val (clo-self))
@@ -328,8 +335,14 @@
         (ret out)))
    ))
 
-;; Return Alien-S v2 public ACR ABI routines: future, force, pmap, pmap-vec, pfold, par-run.
-(def- xa-acr-par-abi-routines ()
+;; Return the internal parallel worker and future support routines in manifest order.
+(def- xa-acr-par-helper-routines ()
+  (xa-append-fast (xa-acr-par-spawn-routines)
+    (xa-append-fast (xa-acr-par-worker-routines)
+      (xa-acr-par-chunk-routines))))
+
+;; Collect the public future creation and force routines.
+(def- xa-acr-par-future-abi ()
   '(
     ;; (future expr) -> (__xa_future thunk): spawn an ACR green actor computing thunk into AcrFutCell.
     (routine "rt_acr_future" ((thunk val)) -> (val)
@@ -462,7 +475,11 @@
                 (call "rt_acr_par_cache_and_free" fut emsg cell 1)
                 (call-void "rt_fatal_str" emsg)
                 (ret (nil))))))))
+   ))
 
+;; Collect the vector and list parallel mapping entry points.
+(def- xa-acr-par-map-abi ()
+  '(
     ;; (pmap-vec fn v) -> map fn over vector v across chunked ACR green actors.
     (routine "rt_acr_pmap_vec" ((fn val) (v val)) -> (val)
       (if (!= (and (val->i64 fn) 7) 4)
@@ -572,7 +589,11 @@
                 (set! acc (call "rt_b_cons" el acc)))
               (set! k (- k 1)))
             (ret acc)))))
+   ))
 
+;; Provide the parallel map-reduce entry point.
+(def- xa-acr-par-fold-abi ()
+  '(
     ;; (pfold map-fn combine init xs) -> parallel map-reduce across chunked ACR green actors.
     (routine "rt_acr_pfold" ((map_fn val) (combine val) (init val) (xs val)) -> (val)
       (if (or (!= (and (val->i64 map_fn) 7) 4) (!= (and (val->i64 combine) 7) 4))
@@ -699,7 +720,11 @@
                     (set! acc (call "rt_call_clo_task_vec" combine av2)))
                   (set! ci (+ ci 1))))
               (ret acc))))))
+   ))
 
+;; Provide the parallel thunk-vector entry point.
+(def- xa-acr-par-run-abi ()
+  '(
     ;; (par-run thunks-vec) / par-let -> execute 0-arg thunk vector in parallel on ACR green actors.
     (routine "rt_acr_par_run" ((thunks val)) -> (val)
       (let ((wt i64 (val->i64 thunks)))
@@ -782,6 +807,13 @@
                     (set! ci (+ ci 1))))
                 (ret out)))))))
    ))
+
+;; Return the public structured-parallelism ABI routines in manifest order.
+(def- xa-acr-par-abi-routines ()
+  (xa-append-fast (xa-acr-par-future-abi)
+    (xa-append-fast (xa-acr-par-map-abi)
+      (xa-append-fast (xa-acr-par-fold-abi)
+        (xa-acr-par-run-abi)))))
 
 ;; Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
 (def xa-acr-par-forms ()

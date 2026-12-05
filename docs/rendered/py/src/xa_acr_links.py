@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 12 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -16,9 +16,9 @@ def xa_acr_links_data_forms():
         [sym("data"), "acr_d_msg_killed", "string", "actor exited by signal\n"]
     ]
 
-# Return Alien-S v2 runtime routines implementing actor links, trap-exit, exit signals,
-# and reap-time link propagation.
-def xa_acr_links_routines():
+# Collect the locked link-list operations that manage peer pins and in-flight nodes.
+# local
+def xa_acr_links_link_nodes():
     return [
         [
             sym("routine"),
@@ -209,7 +209,13 @@ def xa_acr_links_routines():
                 ],
                 [sym("ret"), 0]
             ]
-        ],
+        ]
+    ]
+
+# Collect helpers to force a local exit or deliver a detached exit message.
+# local
+def xa_acr_links_exit_delivery():
+    return [
         [
             sym("routine"),
             "rt_acr_otp_force_exit",
@@ -428,7 +434,13 @@ def xa_acr_links_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect local link, unlink, liveness and trap-exit entry points.
+# local
+def xa_acr_links_link_api():
+    return [
         [
             sym("routine"),
             "rt_acr_link",
@@ -805,7 +817,13 @@ def xa_acr_links_routines():
                 [sym("call-void"), "rt_spin_unlock", sym("mlk")],
                 [sym("ret"), [sym("if"), [sym("!="), sym("prev"), 0], [sym("true")], [None]]]
             ]
-        ],
+        ]
+    ]
+
+# Collect the explicit exit-signal entry point and the reaper propagation hook.
+# local
+def xa_acr_links_exit_propagation():
+    return [
         [
             sym("routine"),
             "rt_acr_exit_signal",
@@ -1133,7 +1151,13 @@ def xa_acr_links_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect connection lifecycle and outgoing remote-monitor bookkeeping routines.
+# local
+def xa_acr_links_remote_monitor_nodes():
+    return [
         [
             sym("routine"),
             "rt_acr_conn_alloc",
@@ -1401,7 +1425,13 @@ def xa_acr_links_routines():
                 [sym("call-void"), "rt_spin_unlock", sym("lk")],
                 [sym("ret"), sym("node")]
             ]
-        ],
+        ]
+    ]
+
+# Collect the encoding and authenticated delivery routines for remote DOWN messages.
+# local
+def xa_acr_links_remote_monitor_delivery():
+    return [
         [
             sym("routine"),
             "rt_acr_deliver_rmon_down",
@@ -1619,7 +1649,13 @@ def xa_acr_links_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect generation-scoped remote-monitor cleanup and incoming watcher allocation.
+# local
+def xa_acr_links_remote_monitor_cleanup():
+    return [
         [
             sym("routine"),
             "rt_acr_rmon_flush_node_gen",
@@ -1858,7 +1894,13 @@ def xa_acr_links_routines():
                 [sym("store"), sym("i64"), [sym("i64->ptr"), sym("fl")], 0, sym("n")],
                 [sym("call-void"), "rt_spin_unlock", sym("lk")]
             ]
-        ],
+        ]
+    ]
+
+# Collect the operations that attach, remove and purge incoming watchers.
+# local
+def xa_acr_links_remote_watcher_registry():
+    return [
         [
             sym("routine"),
             "rt_acr_rwatch_attach",
@@ -2174,7 +2216,13 @@ def xa_acr_links_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect the reaper notification and outgoing demonitor routines.
+# local
+def xa_acr_links_remote_watch_exit():
+    return [
         [
             sym("routine"),
             "rt_acr_rwatch_on_exit",
@@ -2340,6 +2388,31 @@ def xa_acr_links_routines():
             ]
         ]
     ]
+
+# Return the ACR supervision and remote-monitor runtime routines in manifest order.
+def xa_acr_links_routines():
+    return xa_append_fast(
+        xa_acr_links_link_nodes(),
+        xa_append_fast(
+            xa_acr_links_exit_delivery(),
+            xa_append_fast(
+                xa_acr_links_link_api(),
+                xa_append_fast(
+                    xa_acr_links_exit_propagation(),
+                    xa_append_fast(
+                        xa_acr_links_remote_monitor_nodes(),
+                        xa_append_fast(
+                            xa_acr_links_remote_monitor_delivery(),
+                            xa_append_fast(
+                                xa_acr_links_remote_monitor_cleanup(),
+                                xa_append_fast(xa_acr_links_remote_watcher_registry(), xa_acr_links_remote_watch_exit())
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
 # Return the exact signature allowlist matching every (routine ...) in xa-acr-links-routines.
 def xa_acr_links_expected_sigs():
