@@ -5576,7 +5576,7 @@ export function xarCppRenderDefstructEnv(form: unknown, env: unknown, stbl: unkn
   const tdecl = xarCppFmtTparamsDeclOpts(tvars, al_bool((!al_truthy(wasFwd))), null);
   const tdeclCtor = xarCppFmtTparamsDecl(tvars, null);
   const tuse = xarCppFmtTparamsUse(tvars);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const fields = xarStructFieldsCtx(form, stblTp, ((tpset === null) ? new Map() : tpset), xarEnvToModCtx(env));
   const bset = mapPut(((boxSet === null) ? new Map() : boxSet), slow, true);
   const [fnames, pnames, ftypes] = xarCppPrepStructFields(fields, env, stblTp, kw, tpset, bset, null, null, null, new Map());
@@ -5791,7 +5791,7 @@ export function xarCppRenderDataEnv(form: unknown, env: unknown, stbl: unknown, 
   const declNames = xarCppDataDeclNames(vs, tname, cm, stbl, kw, singleSame, null);
   const wasFwd = (al_bool((!(fwdTypes === null))) && al_bool(fwdTypes.has(tlow)));
   const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env, stbl, declNames);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const tdeclDef = xarCppFmtTparamsDeclOpts(tvars, true, null);
   const isRec = ((!al_truthy(singleSame)) ? ((!(vs === null)) ? xarCppDataIsSelfRecP(vs, tlow) : null) : null);
   const vtypes = xarCppDataVariantTypes(vs, tname, tvars, cm, stbl, kw, singleSame, null);
@@ -5813,7 +5813,7 @@ export function xarCppRenderTypeAliasEnv(form: unknown, env: unknown, stbl: unkn
   const cname = xarCppDeclPascal(tnameRaw, xarEnvCurmod(env), stbl, kw);
   const [tvars, tpset] = xarCppDisambigTparams(tparams, kw, env, stbl, [cname]);
   const tdecl = xarCppFmtTparamsDeclOpts(tvars, true, null);
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams);
   const rhs = xarCppRenderTypeTp(head(tail(tail(form))), kw, env, stblTp, tpset);
   return (tdecl + "using " + cname + " = " + rhs + ";\n\n");
 }

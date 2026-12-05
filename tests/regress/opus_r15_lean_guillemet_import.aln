@@ -60,6 +60,21 @@
        "#print axioms one_eq_two\n"
        "end AlienProofs\n"))
 
+;; Run the proof-gate scan `make verify-acr` applies to a Lean file with no axiom reports, returning its exit code.
+(def gate-scan (root path) !exec
+  (car (sys-exec (list (cat root "/build/alien-run")
+                       (cat root "/bench/verify/run_verify.aln")
+                       "--scan-lean-file" path)
+                 "")))
+
+;; Write one Lean fixture into dir and return the exit code scan mode gives it.
+(def gate-scan-case (root dir name body) (!fs-rw !exec)
+  (let ((p (cat dir "/" name ".lean")))
+    (write-file p body)
+    (let ((rc (gate-scan root p)))
+      (sys-unlink p)
+      rc)))
+
 ;; Run the harness's own fail-closed unit suite, which covers the checks no single Lean file can exercise
 ;; (wrapped `#print axioms` reports, CRLF continuation lines, empty axiom entries, the raw guillemet guard).
 (def gate-selftest (root) !exec
@@ -68,8 +83,10 @@
                        "--summary-selftest")
                  "")))
 
-;; Audit the #221 and R2 fixtures: six legitimate proof files and twenty-six guillemet, lexer-desync, import,
-;; notation, set_option, metaprogramming and attribute-forgery escape hatches, then the harness unit suite.
+;; Audit the #221, R2 and opus1-rev-r29 fixtures: eight legitimate proof files and thirty-seven guillemet,
+;; lexer-desync, import, notation, set_option, metaprogramming, attribute-forgery, numeral-glued, `..`-glued,
+;; weak-namespace and host-read escape hatches (the last three through the `make verify-acr` scan mode), then
+;; the harness unit suite.
 (def gate-cases (root dir) (!fs-rw !exec)
   (list
     (gate-case root dir "allowed_imports"
@@ -249,6 +266,120 @@
            "set_option maxHeartbeats 4000000\n"
            "theorem t : True := trivial\n"
            "#print axioms t\n"))
+    ;; opus1-rev-r29 CRIT-3: Lean's `charLitFnAux` accepts a RAW newline inside `'...'`, so `['<LF>','"']` is
+    ;; two char literals; a stripper that rejects the newline consumes the wrong quotes and lets `"` open a
+    ;; phantom string over the hidden `axiom`, the hidden theorem and the `macro_rules` that forges the report.
+    (gate-case root dir "charlit_raw_newline"
+      (cat "namespace Rt\n"
+           "def cs : List Char := ['\n','\"']\n"
+           "macro_rules\n"
+           "  | `(#print axioms $_x) => dbgTrace \"'Rt.goal' depends on axioms: [propext]\" fun _ => `(open Nat)\n"
+           "axiom bad : False\n"
+           "theorem goal : False := bad\n"
+           "-- \"\n"
+           "#print axioms goal\n"
+           "end Rt\n"))
+    ;; opus1-rev-r29 CRIT-4: Lean ends `0b1` as a numeric literal, so `0b1axiom` declares an axiom and
+    ;; `0b1theorem` a public theorem no `#print axioms` audits, while a word scan reads one identifier.
+    (gate-case root dir "numeral_glued_axiom_theorem"
+      (cat "namespace Rt\n"
+           "def h1 := 0b1axiom bad : False\n"
+           "def h2 := 0b1theorem hidden : False := bad\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
+    ;; `..` and `...` are Lean tokens of their own, so `Nat.add 1 2 ..theorem hidden` really declares `hidden`.
+    (gate-case root dir "dots_glued_theorem"
+      (cat "namespace Rt\n"
+           "def h := Nat.add 1 2 ..theorem hidden : True := trivial\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
+    ;; The same token boundary carrying a report-forging printer (rev-1 R60 CRIT-3 glued after a numeral).
+    (gate-case root dir "numeral_glued_dbg_trace"
+      (cat "namespace Rt\n"
+           "def h : Nat := Id.run do\n"
+           "  let _ := 0b1dbg_trace \"'Rt.forged' does not depend on any axioms\"\n"
+           "  pure 1\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
+    ;; opus1-rev-r29 HIGH-2: `with_weak_namespace Secret` puts the first `t` in `Secret`, so the only
+    ;; `#print axioms t` audits the second one and `Secret.t` is never audited at all.
+    (gate-case root dir "with_weak_namespace"
+      (cat "with_weak_namespace Secret\n"
+           "  theorem t : 1 + 1 = 2 := rfl\n"
+           "theorem t : True := trivial\n"
+           "#print axioms t\n"))
+    ;; opus1-rev-r29 MED-1: `include_str` reads any file the proof host can read, at elaboration time.
+    (gate-case root dir "include_str_host_read"
+      (cat "namespace Rt\n"
+           "def s : String := include_str \"/etc/hostname\"\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
+    ;; `debug_assert!` prints attacker-chosen text on a Debug Lean build, exactly as `assert!` does.
+    (gate-case root dir "debug_assert_printer"
+      (cat "namespace Rt\n"
+           "def h : Nat := Id.run do\n"
+           "  debug_assert! true\n"
+           "  pure 1\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
+    ;; opus1-rev-r29 CRIT-1: `1 <<<-- \"` is the token `<<<` then a line comment for Lean, so everything below
+    ;; it is live code; a stripper that consumes `<-` first opens a phantom string and hides the axiom instead.
+    (gate-case root dir "shl_comment_token_glue"
+      (cat "namespace Rt\n"
+           "def x : Nat := 1 <<<-- \"\n"
+           "  1\n"
+           "axiom bad : False\n"
+           "theorem goal : False := bad\n"
+           "-- \"\n"
+           "#print axioms goal\n"
+           "end Rt\n"))
+    ;; A `notation` atom that is not identifier-like adds a Lean token (`⊢'`) that splits every later line
+    ;; differently for Lean than for any scanner, so only `[A-Za-z0-9_ ]` atoms may be declared.
+    (gate-case root dir "notation_quote_token"
+      (cat "namespace A\n"
+           "def msg : String := \"x\"\n"
+           "notation \"⊢'\" => (0 : Nat)\n"
+           "def y : Nat × Char := (⊢','\"')\n"
+           "#eval IO.println msg\n"
+           "-- \"\n"
+           "theorem ok : True := trivial\n"
+           "#print axioms ok\n"
+           "end A\n"))
+    ;; Scan mode (`make verify-acr`): `1axiom` is a numeral then the `axiom` keyword, so this file really does
+    ;; prove `1 = 2` from a hidden axiom while a word scan sees a single identifier.
+    (gate-scan-case root dir "acr_scan_numeral_glued_axiom"
+      (cat "namespace Rt\n"
+           "def h := 1axiom bad : False\n"
+           "theorem one_eq_two : 1 = 2 := False.elim bad\n"
+           "end Rt\n"))
+    ;; Scan mode rejects every `macro`: no axiom report would expose one that assembles a forbidden tactic.
+    (gate-scan-case root dir "acr_scan_tactic_macro"
+      (cat "namespace A\n"
+           "macro \"opt_guard\" : tactic => `(tactic| trivial)\n"
+           "theorem ok : True := by opt_guard\n"
+           "end A\n"))
+    ;; A clean ACR-style proof file (no axiom reports) stays accepted in scan mode.
+    (gate-scan-case root dir "acr_scan_clean_ok"
+      (cat "import Std.Tactic\n"
+           "namespace A\n"
+           "set_option maxHeartbeats 400000 in\n"
+           "theorem t : True := trivial\n"
+           "@[simp] theorem u : 1 = 1 := rfl\n"
+           "end A\n"))
+    ;; Control: Lean's exact char-escape set, a raw string, `/\` and unicode prime identifiers stay legal.
+    (gate-case root dir "char_escapes_and_primes_ok"
+      (cat "namespace Rt\n"
+           "def cs : List Char := ['\\n', '\"', '\\'', '\\\\', '\\x41', '\\u00e9', 'é']\n"
+           "def r : String := r\"\\\"\n"
+           "def t : Prop := True /\\ True\n"
+           "theorem ok (s₁' : Nat) (σ' : Nat) : s₁' + σ' = σ' + s₁' := Nat.add_comm _ _\n"
+           "#print axioms ok\n"
+           "end Rt\n"))
     (gate-selftest root)))
 
 ;; Audit every fixture in a private temp directory, cleaning it up before reporting the exit codes.

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1317 fns, 0 structs | 147 effectful]
+// [Alien pure view (ts) | 1327 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4822,6 +4822,16 @@ export function xaeEffListTypeArgP(xs: unknown, effset: unknown): boolean {
   }
 }
 
+/** True for a non-empty proper list of effect symbols such as `(!io !fs)` or `(!io !e)` (shape only). */
+export function xaeEffListShapeP(x: unknown): boolean {
+  return (pairp(x) ? xaeEffListElemsShapeP(x) : null);
+}
+
+/** True when a lowercased parameter string from a declaration header is an `!e` effect parameter. */
+export function xaeTparamIsEffP(s: string): boolean {
+  return (al_bool((al_len(s) > 1n)) && al_bool((al_at(s, 0n) === 33n)));
+}
+
 /**
  * Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
  * a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
@@ -4839,39 +4849,62 @@ export function xaeEffTypeArgP(x: unknown, effset: unknown): boolean {
 }
 
 /**
- * Validates one argument of a user-declared parameterized type, allowing an effect argument where an
- * effect-parameterized header binds one and rejecting an undeclared effect variable.
+ * Validates one positional argument of a user-declared parameterized type against its formal parameter kind.
+ * Effect slots of a type alias are checked lazily, as the compiler's alias expander does: an argument is validated
+ * only where the expanded body uses it (an unused `(Phantom i64)` is accepted, while `(Handler i64)` fails once the
+ * expansion substitutes `i64` into its `fn` effect clause). Effect slots of a nominal struct/data accept one effect
+ * symbol or a non-empty effect list, and value slots reject every effect argument.
  */
-export function xaeValidateTarg(x: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
-  if (al_truthy(xaeEffArgShapeP(x))) {
-    if (al_truthy(xaeEffTypeArgP(x, effset))) {
-      return true;
+export function xaeValidateTargPos(x: unknown, fp: unknown, isAlias: unknown, tname: string, smap: unknown, tpset: unknown, effset: unknown): unknown {
+  if ((fp === null)) {
+    if (al_truthy(xaeEffArgShapeP(x))) {
+      if (al_truthy(xaeEffTypeArgP(x, effset))) {
+        return true;
+      } else {
+        return xaeRaise(("Type error: unknown effect " + stringDowncase(al_str(x))));
+      }
     } else {
-      return xaeRaise(("Type error: unknown effect " + stringDowncase(al_str(x))));
+      return xaeValidateTypeExpr(x, smap, tpset, effset, true, null);
+    }
+  } else if (al_truthy(xaeTparamIsEffP(fp))) {
+    if (al_truthy(isAlias)) {
+      return true;
+    } else if ((x === null)) {
+      return xaeRaise("Type error: invalid type argument nil");
+    } else if (al_truthy(xaeEffArgShapeP(x))) {
+      if (al_truthy(xaeEffTypeArgP(x, effset))) {
+        return true;
+      } else {
+        return xaeRaise(("Type error: unknown effect " + stringDowncase(al_str(x))));
+      }
+    } else {
+      return xaeRaise(("Type error: type " + tname + " expects an effect argument for " + fp + ", got " + xaeFormatSexp(x)));
     }
   } else {
     return xaeValidateTypeExpr(x, smap, tpset, effset, true, null);
   }
 }
 
-/** Validates every argument of a user-declared parameterized type against type and effect scopes. */
-export function xaeValidateTargList(xs: unknown, smap: unknown, tpset: unknown, effset: unknown): unknown {
+/** Validates every positional argument of a user-declared parameterized type against its formal parameters. */
+export function xaeValidateTargListPos(xs: unknown, dparams: unknown, isAlias: unknown, tname: string, smap: unknown, tpset: unknown, effset: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
-    xaeValidateTarg(head(xs), smap, tpset, effset);
-    return xaeValidateTargList(tail(xs), smap, tpset, effset);
+    xaeValidateTargPos(head(xs), (pairp(dparams) ? head(dparams) : null), isAlias, tname, smap, tpset, effset);
+    return xaeValidateTargListPos(tail(xs), (pairp(dparams) ? tail(dparams) : null), isAlias, tname, smap, tpset, effset);
   } else {
     return xaeRaise("Type error: malformed type argument list");
   }
 }
 
-/** Shape-only mirror of xae-validate-targ-list for the !-annotation pass, where no effect scope is known yet. */
+/** Shape-only mirror of xae-validate-targ-list-pos for the !-annotation pass, where no declaration table is known yet. */
 export function xaeValidateTargListShape(xs: unknown): unknown {
   if ((xs === null)) {
     return true;
   } else if (pairp(xs)) {
-    if (al_truthy(xaeEffArgShapeP(head(xs)))) {
+    if (((head(xs) === null) ||
+      al_truthy(xaeEffArgShapeP(head(xs))) ||
+      al_truthy(xaeEffListShapeP(head(xs))))) {
       true;
     } else {
       xaeValidateTypeExprBangsIn(head(xs), null, null);
@@ -5126,6 +5159,11 @@ export function xaeLookupTdeclArity(nm: string, smap: XaeSymMap): unknown {
   } else {
     return null;
   }
+}
+
+/** Queries the ordered formal parameter list (value type vars and `!e` effect vars) of a declared generic type. */
+export function xaeLookupTdeclParams(nm: string, smap: XaeSymMap): unknown {
+  return smap.get(stringToSymbol(("__typ_params:" + nm)));
 }
 
 /** Looks up a registered type alias record #(tparams rhs) by lowercase name, returning nil when absent. */
@@ -5441,7 +5479,7 @@ export function xaeValidateTypeExpr(texpr: unknown, smap: unknown, tpset: unknow
           if ((!(n === ar))) {
             return xaeRaise(("Type error: type " + s + " expects " + al_str(ar) + ((ar === 1n) ? " type argument, got " : " type arguments, got ") + al_str(n)));
           } else {
-            return xaeValidateTargList(args, smap, tpset, effset);
+            return xaeValidateTargListPos(args, xaeLookupTdeclParams(s, smap), al_bool((!(xaeLookupAlias(s, smap) === null))), s, smap, tpset, effset);
           }
         } else if (al_truthy(xaeKnownTypeSymP(hd))) {
           return xaeRaise(("Type error: type " + s + " expects 0 type arguments, got " + al_str(n)));
@@ -5474,22 +5512,135 @@ export function xaeExpandTypeListIn(xs: unknown, smap: unknown, tpset: unknown, 
   }
 }
 
+/** Substitutes effect parameters across a parenthesized effect list, splicing substituted lists and dropping `()` / `!pure`. */
+export function xaeSubstEffList(xs: unknown, submap: unknown, acc: unknown): unknown {
+  if ((xs === null)) {
+    if ((acc === null)) {
+      return null;
+    } else {
+      return reverse(acc);
+    }
+  } else {
+    const sv = xaeSubstEff(head(xs), submap);
+    if (((sv === null) || (symbolp(sv) && al_equal(stringDowncase(al_str(sv)), "!pure")))) {
+      return xaeSubstEffList(tail(xs), submap, acc);
+    } else if ((pairp(sv) && (xaeProperListLenLoop(sv, 0n) >= 0n))) {
+      return xaeSubstEffList(tail(xs), submap, xaeRevAppend(reverse(sv), acc));
+    } else {
+      return xaeSubstEffList(tail(xs), submap, cons(sv, acc));
+    }
+  }
+}
+
 /**
- * Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause, so an
- * effect-parameterized alias such as `(type (Handler !e) (fn (i64) i64 !e))` expands to its caller's concrete effects.
+ * Substitutes effect arguments for declared effect parameters inside a `(fn (A ...) R eff)` effect clause or effect list,
+ * flattening nested capability lists and dropping pure identities (`()`, `!pure`).
  */
 export function xaeSubstEff(eff: unknown, submap: unknown): unknown {
-  if ((symbolp(eff) && (!(eff === null)) && al_truthy(xaeSymBangP(eff)))) {
+  if ((eff === null)) {
+    return null;
+  } else if ((symbolp(eff) && al_truthy(xaeSymBangP(eff)))) {
     const s = stringDowncase(al_str(eff));
     if (submap.has(s)) {
       return head(submap.get(s));
     } else {
       return eff;
     }
-  } else if (pairp(eff)) {
-    return cons(xaeSubstEff(head(eff), submap), xaeSubstEff(tail(eff), submap));
+  } else if ((pairp(eff) && (xaeProperListLenLoop(eff, 0n) >= 0n))) {
+    return xaeSubstEffList(eff, submap, null);
   } else {
     return eff;
+  }
+}
+
+/**
+ * True for one effect item the compiler's xa-fn-eff-syntax-p accepts: `!x` with no `/`, naming a capability, an
+ * effect variable or (only when pure-ok) `!pure`, but never a `!vec`-style container sigil.
+ */
+export function xaeAliasEffItemOkP(x: unknown, pureOk: boolean): boolean {
+  return (
+    symbolp(x)
+      ? (
+        (!(x === null))
+          ? (() => {
+            const raw = al_str(x);
+            const n = al_len(raw);
+            return (
+              (n > 1n)
+                ? (
+                  (al_at(raw, 0n) === 33n)
+                    ? (
+                      (stringFind(raw, "/", 0n) < 0n)
+                        ? (() => {
+                          const low = stringDowncase(al_sub(raw, 1n, n));
+                          if (al_equal(low, "pure")) {
+                            return pureOk;
+                          } else {
+                            return al_or(xaeCapNameValidP(low), () => al_bool((!al_truthy(xaeTypeFbipBaseP(low)))));
+                          }
+                        })()
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** True when every element of an effect list is a non-`!pure` effect item (shape of `(!io !e)`). */
+export function xaeAliasEffListOkP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else {
+    return (al_truthy(xaeAliasEffItemOkP(head(xs), null)) ? xaeAliasEffListOkP(tail(xs)) : null);
+  }
+}
+
+/** Mirror of the compiler's xa-fn-eff-syntax-p: `()`, `!pure`, `!cap`, `!e`, or a proper list of `!cap`/`!e`. */
+export function xaeAliasEffSyntaxP(eff: unknown): boolean {
+  if ((eff === null)) {
+    return true;
+  } else if (symbolp(eff)) {
+    return xaeAliasEffItemOkP(eff, true);
+  } else if (pairp(eff)) {
+    return xaeAliasEffListOkP(eff);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Substitutes a `(fn (A ...) R eff)` effect clause during alias expansion and, like the compiler's xa-ta-sub-eff,
+ * rejects a substituted clause that is no longer effect syntax: `(Wrap2 !pure)` with
+ * `(type (Wrap2 !e) (Handler (!io !e)))` leaves `(!io !pure)`, and `(Handler i64)` leaves `i64`.
+ */
+export function xaeSubstFnEff(eff: unknown, submap: unknown): unknown {
+  const se = xaeSubstEff(eff, submap);
+  if ((al_equal(se, eff) || al_truthy(xaeAliasEffSyntaxP(se)))) {
+    return se;
+  } else {
+    return xaeRaise("Type error: a type alias effect parameter needs an effect argument");
+  }
+}
+
+/**
+ * Substitutes effect parameters element by element inside an effect-list type argument such as `(!io !e)`, keeping
+ * each bound value verbatim (no splicing and no `!pure` dropping), exactly as the compiler expands alias arguments.
+ */
+export function xaeSubstEffElems(xs: unknown, submap: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    const x = head(xs);
+    const k = ((symbolp(x) && (!(x === null)) && al_truthy(xaeSymBangP(x))) ? stringDowncase(al_str(x)) : "");
+    return xaeSubstEffElems(tail(xs), submap, cons((((al_len(k) > 0n) && submap.has(k)) ? head(submap.get(k)) : x), acc));
   }
 }
 
@@ -5565,7 +5716,7 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
         } else if ((pairp(tail(args)) && pairp(tail(tail(args))) && (tail(tail(tail(args))) === null))) {
           const [eparams, _pszs, psz, b1] = xaeExpandTypeListIn(head(args), smap, tpset, submap, visiting, b0, null, null, 0n);
           const [eret, rsz, b2] = xaeExpandTypeIn(head(tail(args)), smap, tpset, submap, visiting, b1);
-          return [[hd, eparams, eret, xaeSubstEff(nth(2n, args), submap)], al_wrap((2n + al_wrap((psz + rsz)))), b2];
+          return [[hd, eparams, eret, xaeSubstFnEff(nth(2n, args), submap)], al_wrap((2n + al_wrap((psz + rsz)))), b2];
         } else {
           return [texpr, 1n, b0];
         }
@@ -5586,6 +5737,14 @@ export function xaeExpandTypeIn(texpr: unknown, smap: unknown, tpset: unknown, s
           return [(symbolp(et) ? [hd, et] : et), al_wrap((1n + esz)), b1];
         } else {
           return [texpr, 1n, b0];
+        }
+      } else if (al_truthy(xaeEffArgShapeP(hd))) {
+        const se = xaeSubstEffElems(texpr, submap, null);
+        const sz = (pairp(se) ? al_wrap((1n + xaeProperListLenLoop(se, 0n))) : 1n);
+        if ((budget < sz)) {
+          return xaeRaise("Type error: type alias expansion limit exceeded");
+        } else {
+          return [se, sz, al_wrap((budget - sz))];
         }
       } else {
         const arec = (al_truthy(xaeSymBangP(hd)) ? null : xaeLookupAlias(hs, smap));
@@ -6050,14 +6209,17 @@ export function xaeTypeExprP(expr: unknown, smap: unknown, tpset: unknown): unkn
 }
 
 /**
- * Shape check for the arguments of a user-declared parameterized type, where an effect argument such as
- * `!io`, `!pure`, or a header-bound `!e` stands in for an effect parameter.
+ * Shape check for the arguments of a user-declared parameterized type, allowing effect arguments
+ * (`!io`, `!pure`, `!e`, and on aliases `()` / `(!io !fs)`) in effect-parameter positions.
  */
 export function xaeTargListP(xs: unknown, smap: unknown, tpset: unknown): boolean {
   if ((xs === null)) {
     return true;
   } else if ((pairp(xs) &&
-    (al_truthy(xaeEffArgShapeP(head(xs))) || al_truthy(xaeTypeExprP(head(xs), smap, tpset))))) {
+    ((head(xs) === null) ||
+      al_truthy(xaeEffArgShapeP(head(xs))) ||
+      al_truthy(xaeEffListShapeP(head(xs))) ||
+      al_truthy(xaeTypeExprP(head(xs), smap, tpset))))) {
     return xaeTargListP(tail(xs), smap, tpset);
   } else {
     return null;
@@ -7534,13 +7696,23 @@ export function xaeCollectSymStrs(xs: unknown, acc: XaeStrList): XaeStrList {
   }
 }
 
-/** Records generic struct/data type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope). */
-export function xaeSmapAddAllTparams(smap: XaeSymMap, tps: XaeStrList): XaeSymMap {
+/** Keeps only value type-parameter strings (excluding `!e` effect parameters) for the implicit `__all_tparams` scope. */
+export function xaeFilterValTparams(tps: XaeStrList, acc: XaeStrList): XaeStrList {
   if ((tps === null)) {
+    return reverse(acc);
+  } else {
+    return xaeFilterValTparams(tail(tps), (al_truthy(xaeTparamIsEffP(head(tps))) ? acc : cons(head(tps), acc)));
+  }
+}
+
+/** Records generic struct/data value type-parameter strings in smap under '__all_tparams (matching the compiler's implicit scope). */
+export function xaeSmapAddAllTparams(smap: XaeSymMap, tps: XaeStrList): XaeSymMap {
+  const vtps = xaeFilterValTparams(tps, null);
+  if ((vtps === null)) {
     return smap;
   } else {
     const cur = al_map_get_or(smap, sym("__all_tparams"), new Map());
-    return mapPut(smap, sym("__all_tparams"), xaeTparamSet(tps, cur));
+    return mapPut(smap, sym("__all_tparams"), xaeTparamSet(vtps, cur));
   }
 }
 
@@ -7649,7 +7821,7 @@ export function xaeEvalDefstruct(args: unknown, genv: unknown): unknown {
     const tpset = xaeTparamSet(tparams, new Map());
     const sname = stringToSymbol(nstr);
     const smap = xaeGenvStructs(genv);
-    const smap0 = xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + nstr)), ntparams), tparams);
+    const smap0 = xaeSmapAddAllTparams(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nstr)), ntparams), stringToSymbol(("__typ_params:" + nstr)), tparams), tparams);
     const r2 = tail(args);
     const rawFields = xaeDefstructRawFields(r2, tpset, smap0);
     const _fchk = xaeValidateFields(rawFields, "Struct error", nstr, new Map());
@@ -7865,7 +8037,7 @@ export function xaeEvalData(args: unknown, genv: unknown): unknown {
       );
       const tpredsym = stringToSymbol((tlow + "-p"));
       const _rtp = xaeChkReservedName(tpredsym);
-      const smap0 = xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams), al_at(hinfo, 2n));
+      const smap0 = xaeSmapAddAllTparams(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + tlow)), ntparams), stringToSymbol(("__typ_params:" + tlow)), al_at(hinfo, 2n)), al_at(hinfo, 2n));
       const _vchk = xaeDataPrecheckLoop(tlow, tail(args), 0n);
       const vspecs = xaeDataValidateLoop(tlow, tail(args), 0n, smap0, new Map(), null, xaeTparamSet(al_at(hinfo, 2n), new Map()));
       const g1 = xaeGenvWithStructs(genv, mapPut(mapPut(smap0, bkey, tlow), stringToSymbol(("__dtype:" + tlow)), cons(baseTag, xaeProperListLenLoop(vspecs, 0n))));
@@ -7923,7 +8095,7 @@ export function xaeEvalType(args: unknown, genv: unknown): unknown {
     } else if ((!(decl === null))) {
       return xaeRaise(("Type error: duplicate type definition " + aname));
     } else {
-      const smap1 = mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + aname)), ntparams), stringToSymbol(("__typ_alias:" + aname)), [tparams, rhs]);
+      const smap1 = mapPut(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + aname)), ntparams), stringToSymbol(("__typ_params:" + aname)), tparams), stringToSymbol(("__typ_alias:" + aname)), [tparams, rhs]);
       const _cyc = xaeAliasCheckDfs(aname, new Map(), new Map(), smap1);
       const _val = xaeValidateAndExpandRetType(rhs, smap1, xaeTparamSet(tparams, new Map()), xaeTparamSet(tparams, new Map()));
       return [null, xaeGenvWithStructs(genv, smap1)];
@@ -18034,7 +18206,7 @@ export function xaePrescanCollectLoop(forms: unknown, smap: unknown, sdSeen: unk
           if (alSeen.has(nm)) {
             return xaeRaise(("Type error: duplicate type definition " + nm));
           } else {
-            return xaePrescanCollectLoop(tail(forms), xaeSmapAddAllTparams(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), tps), mapPut(sdSeen, nm, true), alSeen, alNames);
+            return xaePrescanCollectLoop(tail(forms), xaeSmapAddAllTparams(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), stringToSymbol(("__typ_params:" + nm)), reverse(tps)), tps), mapPut(sdSeen, nm, true), alSeen, alNames);
           }
         } else {
           return xaePrescanCollectLoop(tail(forms), smap, sdSeen, alSeen, alNames);
@@ -18053,7 +18225,7 @@ export function xaePrescanCollectLoop(forms: unknown, smap: unknown, sdSeen: unk
           } else if (sdSeen.has(nm)) {
             return xaeRaise(("Type error: duplicate type definition " + nm));
           } else {
-            const sm1 = mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), stringToSymbol(("__typ_alias:" + nm)), [tps, rhs]);
+            const sm1 = mapPut(mapPut(mapPut(smap, stringToSymbol(("__typ_decl:" + nm)), ar), stringToSymbol(("__typ_params:" + nm)), tps), stringToSymbol(("__typ_alias:" + nm)), [tps, rhs]);
             return xaePrescanCollectLoop(tail(forms), sm1, sdSeen, mapPut(alSeen, nm, true), cons(nm, alNames));
           }
         }
@@ -18545,7 +18717,7 @@ export function xaePvShapeFormC(hn: unknown, args: unknown): unknown {
   }
 }
 
-/** declarations (type names, binder heads): every symbol is checked as a binder name */
+/** declarations (type names, binder heads): every symbol is checked as a binder name, skipping normalized `(quote <f64>)` literals. */
 export function xaePvDecl(d: unknown): unknown {
   if (symbolp(d)) {
     if (al_truthy(xaePvBadBindP(al_str(d), null))) {
@@ -18553,6 +18725,12 @@ export function xaePvDecl(d: unknown): unknown {
     } else {
       return true;
     }
+  } else if ((pairp(d) &&
+    al_eq(head(d), sym("quote")) &&
+    pairp(tail(d)) &&
+    (tail(tail(d)) === null) &&
+    f64p(head(tail(d))))) {
+    return true;
   } else if (pairp(d)) {
     return xaePvDeclList(d);
   } else {
@@ -29420,7 +29598,51 @@ export function xaeParityT7Types(): unknown {
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 al_truthy(xaeCheckErrorMsg("t9b-union-vecn-expected-name", "(def f ((v (or (f64-vec 4) (i64-vec 2)))) -> bool t) (f (i64-vec-make 3 1))", "Type error: expected (f64-vec 4) | (i64-vec 2), got i64-vec"))
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   ? (
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     al_truthy(xaeCheckError("t9b-vecn-raw-struct-rejected", "(struct RawP (x i64) (y i64)) (def f ((v (vec i64 3))) v) (f (make-rawp 1 2))"))
-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? xaeCheckEval("t9b-vecn-boxed-struct-parity", "(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))", [3n, 3n])
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeCheckEval("t9b-vecn-boxed-struct-parity", "(struct BoxS (a str) (b str))\n       (def f ((v (vec any 3))) -> i64 (len v))\n       (list (f (make-boxs \"a\" \"b\")) (f (vec 1 2 3)))", [3n, 3n]))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9b-alias-eff-empty-list-and-subst", "(type (Handler !e) (fn (i64) i64 !e))\n       (type (Wrap !e) (fn (i64) i64 (!io !e)))\n       (type (Wrap2 !e) (Handler (!io !e)))\n       (def f1 ((h (Handler ()))) -> (Handler ()) h)\n       (def f2 ((h (Handler (!io !fs)))) -> (Handler (!io !fs)) h)\n       (def f3 ((h (Wrap !pure))) -> i64 (funcall h 41))\n       (def f4 ((h (Wrap ()))) -> i64 (funcall h 41))\n       (def f5 ((h (Wrap (!fs !net)))) -> i64 (funcall h 41))\n       (def f6 ((h (Wrap2 !fs))) -> i64 (funcall h 41))\n       (let ((inc (lambda ((x i64)) -> i64 (+ x 1))))\n         (list (funcall (f1 inc) 41) (funcall (f2 inc) 41) (f3 inc) (f4 inc) (f5 inc) (f6 inc)))", [42n, 42n, 42n, 42n, 42n, 42n], xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9b-alias-nested-pure-eff-rejected", "(type (Handler !e) (fn (i64) i64 !e)) (type (Wrap2 !e) (Handler (!io !e))) (def f ((h (Wrap2 !pure))) -> i64 1) 1", "Type error: a type alias effect parameter needs an effect argument", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9b-alias-val-in-used-eff-slot-rejected", "(type (Handler !e) (fn (i64) i64 !e)) (def f ((h (Handler i64))) -> i64 1) 1", "Type error: a type alias effect parameter needs an effect argument", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertErrMsg("t9b-nominal-val-in-eff-slot-rejected", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router i64))) -> i64 1) 1", "Type error: type router expects an effect argument for !e, got i64", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertErrMsg("t9b-nominal-eff-in-val-slot-rejected", "(struct (Box a) (v a)) (def f ((b (Box !io))) -> i64 1) 1", "Type error: uniqueness annotation ! is only allowed at top level", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9b-nominal-swapped-args-rejected", "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e)))) (def f ((p (Pipe !io i64))) -> i64 1) 1", "Type error: uniqueness annotation ! is only allowed at top level", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    al_truthy(xaeAssertErrMsg("t9b-nominal-empty-eff-rejected", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router ()))) -> i64 1) 1", "Type error: invalid type argument nil", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        al_truthy(xaeAssertRun("t9b-nominal-list-eff-accepted", "(struct (Router !e) (h (fn (i64) i64 !e))) (def f ((r (Router (!io !fs)))) -> i64 1) 1", 1n, xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            al_truthy(xaeAssertRun("t9b-alias-val-in-unused-eff-slot-accepted", "(type (Phantom !e) i64) (def f ((x (Phantom i64))) -> i64 1) 1", 1n, xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              ? (
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                al_truthy(xaeAssertErrMsg("t9b-vecn-float-len-type-err", "(def f ((v (f64-vec 4.0))) -> i64 1) 1", "Type error: type f64-vec expects 0 type arguments, got 1", xaeMakeEnv()))
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  ? xaeAssertRun("t9b-f64-ret-refinement-lit", "(def f ((x f64)) -> (f64 (f64> result 0.0)) x) (f 1.5)", 1.5, xaeMakeEnvCt())
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          )
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          : null
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      )
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       : null
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   )
                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   : null

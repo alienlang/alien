@@ -4918,14 +4918,14 @@ def xan_subst_type_list(xs, subst, acc):
         return xan_subst_type_list(tail(xs), subst, cons(xan_subst_type(head(xs), subst), acc))
 
 # Substitute effect parameters inside a (fn ... eff) annotation, splicing a capability list and dropping a pure
-# argument, so instantiating an effect-parameterized alias rewrites !e to the effect actually supplied.
+# argument (`()` or `!pure`), so instantiating an effect-parameterized alias rewrites !e to its actual effects.
 def xan_subst_eff_list(xs, subst, acc):
     if (xs is None):
         return reverse(acc)
     else:
         e = head(xs)
         r = (al_map_get_or(subst, e, e) if symbolp(e) else e)
-        if (r is None):
+        if ((r is None) or (symbolp(r) and al_equal(string_downcase(str(r)), "!pure"))):
             return xan_subst_eff_list(tail(xs), subst, acc)
         elif (pairp(r) and al_truthy(xan_proper_list_p(r))):
             return xan_subst_eff_list(tail(xs), subst, xan_rev_append(r, acc))
@@ -4953,6 +4953,11 @@ def xan_subst_type(ty, subst):
         n = xan_proper_list_len(ty)
         if (al_eq(hd, sym("__xan_nom")) or al_equal(hs, "struct")):
             return ty
+        elif (al_truthy(xan_sym_bang_p(hd)) and
+            (not al_equal(hs, "!vec")) and
+            (not al_equal(hs, "!map")) and
+            (not al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(hd))))):
+            return xan_subst_eff(ty, subst)
         elif (al_equal(hs, "?") and al_num_eq(n, 2)):
             return xan_collapse_opt_type(xan_subst_type(head(tail(ty)), subst))
         elif (al_equal(hs, "or") and (n >= 3)):
@@ -21318,7 +21323,7 @@ def xan_st_t9a_unions_pid_rest():
 # obligations discharge from the injected length invariant alone and that every unmodelled form fails closed.
 # !caps: (!io !try)
 def xan_st_t9b_eff_data_and_len_vecs():
-    ok_src = ("(type (Handler !e) (fn (i64) i64 !e))\n" + "(type Vec4 (i64-vec 4))\n" + "(struct (Router !e) (handler (fn (i64) i64 !e)) (tag i64))\n" + "(struct (Slot a !e) (h (fn (a) a !e)) (n i64))\n" + "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" + "(def (r-tag !e) ((r (Router !e))) -> i64 (ensures (= result (Router-tag r))) (Router-tag r))\n" + "(def r-tag-io ((r (Router !io))) -> i64 (Router-tag r))\n" + "(def r-tag-pure ((r (Router ()))) -> i64 (Router-tag r))\n" + "(def (r-mk !e) ((h (Handler !e))) -> (Router !e) (make-Router h 7))\n" + "(def (p-mk !e) () -> (Pipe i64 !e) (PNone))\n" + "(def h-io ((h (Handler !io))) -> i64 1)\n" + "(def (read-slot-n !e) ((p (Slot i64 !e))) -> i64 (Slot-n p))\n" + "(def (pipe-tag !e) ((p (Pipe i64 !e))) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match p ((PNone) 0) ((PStep f) 1)))\n" + "(def len-i64 ((v (i64-vec 4))) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" + "(def get-u8 ((v (u8-vec 4))) -> i64\n" + "  (ensures (and (>= result 0) (<= result 255)))\n" + "  (u8-vec-ref v 3))\n" + "(def sum-i32 ((v (i32-vec 2))) -> i64 (+ (i32-vec-ref v 0) (i32-vec-ref v 1)))\n" + "(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))\n" + "(def uniq-len ((v (!i64-vec 8))) -> i64 (ensures (= result 8)) (i64-vec-len v))\n" + "(def uniq-vec ((v (!vec i64 3))) -> i64 (ensures (= result 3)) (vec-len v))\n" + "(def zero-len ((v (i64-vec 0))) -> i64 (ensures (= result 0)) (i64-vec-len v))\n" + "(def big-ok ((v (u8-vec 1048576))) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n" + "(def alias-len ((v Vec4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" + "(def eff-len ((v (i64-vec 4))) -> i64 !io (i64-vec-len v))\n" + "(def mk4 () -> (i64-vec 4) (i64-vec-make 4 0))\n" + "(def chain () -> i64 (ensures (= result 4)) (len-i64 (mk4)))\n" + "(module t9bm\n" + "  (export Gate Gate-tag gate-sum)\n" + "  (struct (Gate !e) (h (fn (i64) i64 !e)) (tag i64))\n" + "  (def gate-sum ((v (u8-vec 2))) -> i64\n" + "    (ensures (>= result 0))\n" + "    (+ (u8-vec-ref v 0) (u8-vec-ref v 1))))\n" + "(import t9bm :as g9)\n" + "(def use-g9 ((v (u8-vec 2))) -> i64 (ensures (>= result 0)) (g9/gate-sum v))\n" + "(def use-gate ((r (g9/Gate !io))) -> i64 (g9/Gate-tag r))\n" + "(struct (Two !a !b) (f (fn (i64) i64 !a)) (g (fn (i64) i64 !b)))\n" + "(def (two-same !a !b) ((x (Two !a !b))) -> (fn (i64) i64 !a) (Two-f x))\n" + "(def two-mk-io ((h (fn (i64) i64 !io))) -> (Router !io) (make-Router h 1))\n" + "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n")
+    ok_src = ("(type (Handler !e) (fn (i64) i64 !e))\n" + "(type Vec4 (i64-vec 4))\n" + "(struct (Router !e) (handler (fn (i64) i64 !e)) (tag i64))\n" + "(struct (Slot a !e) (h (fn (a) a !e)) (n i64))\n" + "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" + "(def (r-tag !e) ((r (Router !e))) -> i64 (ensures (= result (Router-tag r))) (Router-tag r))\n" + "(def r-tag-io ((r (Router !io))) -> i64 (Router-tag r))\n" + "(def r-tag-pure ((r (Router ()))) -> i64 (Router-tag r))\n" + "(def (r-mk !e) ((h (Handler !e))) -> (Router !e) (make-Router h 7))\n" + "(def (p-mk !e) () -> (Pipe i64 !e) (PNone))\n" + "(def h-io ((h (Handler !io))) -> i64 1)\n" + "(def (read-slot-n !e) ((p (Slot i64 !e))) -> i64 (Slot-n p))\n" + "(def (pipe-tag !e) ((p (Pipe i64 !e))) -> i64\n" + "  (ensures (>= result 0))\n" + "  (match p ((PNone) 0) ((PStep f) 1)))\n" + "(def len-i64 ((v (i64-vec 4))) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" + "(def get-u8 ((v (u8-vec 4))) -> i64\n" + "  (ensures (and (>= result 0) (<= result 255)))\n" + "  (u8-vec-ref v 3))\n" + "(def sum-i32 ((v (i32-vec 2))) -> i64 (+ (i32-vec-ref v 0) (i32-vec-ref v 1)))\n" + "(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))\n" + "(def uniq-len ((v (!i64-vec 8))) -> i64 (ensures (= result 8)) (i64-vec-len v))\n" + "(def uniq-vec ((v (!vec i64 3))) -> i64 (ensures (= result 3)) (vec-len v))\n" + "(def zero-len ((v (i64-vec 0))) -> i64 (ensures (= result 0)) (i64-vec-len v))\n" + "(def big-ok ((v (u8-vec 1048576))) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n" + "(def alias-len ((v Vec4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" + "(def eff-len ((v (i64-vec 4))) -> i64 !io (i64-vec-len v))\n" + "(def mk4 () -> (i64-vec 4) (i64-vec-make 4 0))\n" + "(def chain () -> i64 (ensures (= result 4)) (len-i64 (mk4)))\n" + "(module t9bm\n" + "  (export Gate Gate-tag gate-sum)\n" + "  (struct (Gate !e) (h (fn (i64) i64 !e)) (tag i64))\n" + "  (def gate-sum ((v (u8-vec 2))) -> i64\n" + "    (ensures (>= result 0))\n" + "    (+ (u8-vec-ref v 0) (u8-vec-ref v 1))))\n" + "(import t9bm :as g9)\n" + "(def use-g9 ((v (u8-vec 2))) -> i64 (ensures (>= result 0)) (g9/gate-sum v))\n" + "(def use-gate ((r (g9/Gate !io))) -> i64 (g9/Gate-tag r))\n" + "(struct (Two !a !b) (f (fn (i64) i64 !a)) (g (fn (i64) i64 !b)))\n" + "(def (two-same !a !b) ((x (Two !a !b))) -> (fn (i64) i64 !a) (Two-f x))\n" + "(def two-mk-io ((h (fn (i64) i64 !io))) -> (Router !io) (make-Router h 1))\n" + "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n" + "(type (WrapEff !e) (fn (i64) i64 (!io !e)))\n" + "(type (WrapEff2 !e) (Handler (!io !e)))\n" + "(def wrap-eff-pure ((h (WrapEff !pure))) -> (fn (i64) i64 !io) h)\n" + "(def wrap-eff-empty ((h (WrapEff ()))) -> (fn (i64) i64 !io) h)\n" + "(def wrap-eff-list ((h (WrapEff (!fs !net)))) -> (fn (i64) i64 (!io !fs !net)) h)\n" + "(def wrap-eff2-pure ((h (WrapEff2 !pure))) -> (fn (i64) i64 !io) h)\n")
     ok_r = xan_verify_source(ok_src)
     bad_srcs = [
         "(struct (S !io) (x i64))",

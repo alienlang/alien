@@ -1734,7 +1734,7 @@ pub fn xar_render_defstruct_env(form: Val, env: Val, stbl: Val, lang: Val) -> Va
     let kw = xar_env_kw(env);
     let cname = xar_lookup_pascal_in(sname_raw, env, stbl, kw, lang);
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, None);
-    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_tpset(stbl, tpset), lang);
+    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(stbl, tpset, tparams), lang);
     let tgen_py = (if tvars.is_none() { "" } else { concat("(Generic[", string_join(tvars, ", "), "])") });
     let tgen_br = (if tvars.is_none() { "" } else { concat("<", string_join(tvars, ", "), ">") });
     let fields = xar_struct_fields_ctx(
@@ -3232,7 +3232,7 @@ pub fn xar_render_data_env(form: Val, env: Val, stbl: Val, lang: Val) -> Val {
     let kw = xar_env_kw(env);
     let tname = xar_lookup_pascal_in(tname_raw, env, stbl, kw, lang);
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, None);
-    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_tpset(stbl, tpset), lang);
+    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(stbl, tpset, tparams), lang);
     let variants = tail(tail(form));
     let cm = xar_env_curmod(env);
     let dkey = (if cm.is_none() { tlow } else { concat(cm, "/", tlow) });
@@ -3257,7 +3257,7 @@ pub fn xar_render_type_alias_env(form: Val, env: Val, stbl: Val, lang: Val) -> V
     let kw = xar_env_kw(env);
     let cname = xar_lookup_pascal_in(tname_raw, env, stbl, kw, lang);
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, None);
-    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_tpset(stbl, tpset), lang);
+    let stbl_tp = xar_stbl_rust_dyn(xar_stbl_with_hdr_params(stbl, tpset, tparams), lang);
     let rhs = xar_render_type_in(target_ty, lang, kw, env, stbl_tp);
     if (lang == "py") {
         let tgen = (if tvars.is_none() { "" } else { concat("[", string_join(tvars, ", "), "]") });

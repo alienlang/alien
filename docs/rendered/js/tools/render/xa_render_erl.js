@@ -3453,7 +3453,9 @@ function xarErlRenderStruct(form, env, stbl, doc, annotate) {
   const cm = xarErlEnvCurmod(env);
   const rname = xarErlFlatFnName(snameRaw, cm, kw, stbl);
   const modCtx = xarEnvToModCtx(xarEnvWithMod(xarEnvEmpty("py"), cm, xarErlEnvAliases(env), xarErlEnvUnqual(env)));
-  const fields = xarStructFieldsCtx(form, stbl, xarTparamStrsToSet(tparams, new Map()), modCtx);
+  const tpset = xarTparamStrsToSet(tparams, new Map());
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams0);
+  const fields = xarStructFieldsCtx(form, stblTp, tpset, modCtx);
   const fentries = xarErlStructFieldPairs(fields, kw, null);
   const fatoms = xarErlPairCdrs(fentries, null);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");
@@ -3533,8 +3535,9 @@ function xarErlRenderData(form, env, stbl, doc, annotate) {
   const cm = xarErlEnvCurmod(env);
   const tatom = xarErlFlatFnName(tnameRaw, cm, kw, stbl);
   const tpset = xarTparamStrsToSet(tparams, new Map());
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams0);
   const tvars = xarErlTparamsVars(tparams, null);
-  const vstrs = xarErlDataVariantsTypes(tail(tail(form)), env, stbl, tpset, null);
+  const vstrs = xarErlDataVariantsTypes(tail(tail(form)), env, stblTp, tpset, null);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");
   const rhs = ((vstrs === null) ? "none()" : stringJoin(vstrs, " | "));
   return (ann + doc + "%% -type " + tatom + "(" + stringJoin(tvars, ", ") + ") :: " + rhs + ".\n\n");
@@ -3901,7 +3904,7 @@ function xarErlCollectTypeAliasesLoop(forms, env, stbl, posPfx, idx, builtins, s
         if ((al_truthy(dupTp) || seen.has(taKey) || builtins.has(taKey))) {
           return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc);
         } else {
-          return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, mapPut(seen, taKey, true), cons([taKey, posKey, tparams, head(tail(tail(f))), env], acc));
+          return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, mapPut(seen, taKey, true), cons([taKey, posKey, tparams, head(tail(tail(f))), env, tparams0], acc));
         }
       } else {
         return xarErlCollectTypeAliasesLoop(rem, env, stbl, posPfx, nidx, builtins, seen, acc);
@@ -3920,11 +3923,13 @@ function xarErlFilterSafeOnce(entries, stbl, safeSet, nextSet, dropped) {
     const tparams = al_at(e, 2n);
     const target = al_at(e, 3n);
     const eenv = al_at(e, 4n);
+    const tparams0 = ((al_len(e) > 5n) ? al_at(e, 5n) : tparams);
     if ((!safeSet.has(taKey))) {
       return xarErlFilterSafeOnce(tail(entries), stbl, safeSet, nextSet, dropped);
     } else {
       const tpset = ((tparams === null) ? null : xarTparamStrsToSet(tparams, new Map()));
-      if (al_truthy(xarErlTypeSafeP(target, eenv, stbl, tpset, safeSet))) {
+      const stblTp = xarStblWithHdrParams(stbl, tpset, tparams0);
+      if (al_truthy(xarErlTypeSafeP(target, eenv, stblTp, tpset, safeSet))) {
         return xarErlFilterSafeOnce(tail(entries), stbl, safeSet, mapPut(nextSet, taKey, true), dropped);
       } else {
         return xarErlFilterSafeOnce(tail(entries), stbl, safeSet, nextSet, true);
@@ -3968,7 +3973,7 @@ function xarErlRenderTypeAlias(form, env, stbl, doc, annotate, posKey) {
   const cm = xarErlEnvCurmod(env);
   const tatom = xarErlFlatFnName(tnameRaw, cm, kw, stbl);
   const tpset = ((tparams === null) ? null : xarTparamStrsToSet(tparams, new Map()));
-  const stblTp = xarStblWithTpset(stbl, tpset);
+  const stblTp = xarStblWithHdrParams(stbl, tpset, tparams0);
   const tvars = xarErlAliasTparamsVars(tparams, targetTy, null);
   const rhs = xarErlRenderType(targetTy, env, stblTp, tpset);
   const ann = (al_truthy(annotate) ? xarErlAnnotateLine(form) : "");

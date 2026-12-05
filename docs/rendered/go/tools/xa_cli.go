@@ -11379,13 +11379,13 @@ func xacTypedVecHeadP(s string) bool {
 		alEqual(s, "u8-vec"))
 }
 
-// Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
-// (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
+// Check whether every argument of a user-declared parameterized type parses, allowing effect arguments
+// (`(Router !io)`, `(Router !pure)`, `(Router !e)`, `(Handler ())`, `(Handler (!io !fs))`) where bound.
 func xacTargListP(xs any, tmap XacStrIntMap) bool {
 	if (xs == nil) {
 		return true
 	} else if (pairp(xs) &&
-		(alTruthy(xacFnEffSymP(alHead(xs), true)) || alTruthy(xacTypeExprP(alHead(xs), tmap)))) {
+		(alTruthy(xacFnEffSyntaxP(alHead(xs))) || alTruthy(xacTypeExprP(alHead(xs), tmap)))) {
 		return xacTargListP(alTail(xs), tmap)
 	} else {
 		return nil

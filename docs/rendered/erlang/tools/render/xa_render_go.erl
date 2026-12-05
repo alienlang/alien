@@ -3830,7 +3830,7 @@ xar_go_render_defstruct_env(Form, Env, Stbl) ->
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
     Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
     Tuse = xar_go_fmt_tparams_use(Tvars),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     Fields = xar_struct_fields_ctx(
         Form,
         StblTp,
@@ -3910,7 +3910,7 @@ xar_go_render_data_env(Form, Env, Stbl) ->
     Kw = xar_env_kw(Env),
     Tname = xar_go_lookup_pascal(TnameRaw, Env, Stbl, Kw),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
     Vs = al_cdr(al_cdr(Form)),
     SingleSame = case (is_list(Vs) andalso Vs =/= []) of
@@ -3943,7 +3943,7 @@ xar_go_render_type_alias_env(Form, Env, Stbl) ->
     Cname = xar_go_lookup_pascal(TnameRaw, Env, Stbl, Kw),
     {values, Tvars, Tpset} = xar_disambig_tparams(Tparams, Kw, true),
     Tdecl = xar_go_fmt_tparams_decl(Tvars, nil),
-    StblTp = xar_stbl_with_tpset(Stbl, Tpset),
+    StblTp = xar_stbl_with_hdr_params(Stbl, Tpset, Tparams),
     Rhs = xar_go_render_type_tp(al_car(al_cdr(al_cdr(Form))), Kw, Env, StblTp, Tpset),
     ("type " ++ Cname ++ Tdecl ++ " = " ++ Rhs ++ "\n\n").
 

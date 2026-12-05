@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 418 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 423 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2834,6 +2834,12 @@ def xar_stbl_with_evset(stbl, evset):
     else:
         return map_put(({} if (stbl is None) else stbl), "__cur_evset", evset)
 
+# Attach the enclosing declaration's value type-parameter set and `!e` effect-variable set to `stbl`.
+def xar_stbl_with_hdr_params(stbl, tpset, tparams):
+    _vtps, evars = xar_partition_tparams(tparams)
+    evset = (None if (evars is None) else xar_tparam_strs_to_set(evars, {}))
+    return xar_stbl_with_evset(xar_stbl_with_tpset(stbl, tpset), evset)
+
 # Resolve the enclosing function's effect-variable set from the symbol table's scoped slot.
 def xar_cur_evset(stbl):
     if (stbl is None):
@@ -3312,9 +3318,65 @@ def xar_evset_eff_arg_p(a, tp, evset) -> bool:
         else None
     )
 
+# Recognize built-in Alien type constructors whose arguments must never be stripped as user effect arguments.
+def xar_builtin_type_ctor_p(hn: str) -> bool:
+    return (
+        True
+        if al_equal(hn, "?")
+        else (
+            True
+            if al_equal(hn, "or")
+            else (
+                True
+                if al_equal(hn, "tuple")
+                else (
+                    True
+                    if al_equal(hn, "values")
+                    else (
+                        True
+                        if al_equal(hn, "future")
+                        else (
+                            True
+                            if al_equal(hn, "pid")
+                            else (
+                                True
+                                if al_equal(hn, "list")
+                                else (
+                                    True
+                                    if al_equal(hn, "vec")
+                                    else (
+                                        True
+                                        if al_equal(hn, "pvec")
+                                        else (
+                                            True
+                                            if al_equal(hn, "map")
+                                            else (
+                                                True
+                                                if al_equal(hn, "pair")
+                                                else (
+                                                    True
+                                                    if al_equal(hn, "fn")
+                                                    else (
+                                                        True
+                                                        if al_equal(hn, "function")
+                                                        else (True if al_equal(hn, "struct") else xar_prim_vec_head_p(hn))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Recognize one erased effect argument of a type application: a capability (`!io`), a capability set
-# (`(!io !fs)`), the pure spec `()`, any `!`-symbol filling a declared `!e` slot of the applied header,
-# or a declared effect variable applied to an unresolved (imported or external) constructor.
+# (`(!io !fs)`), the pure spec `()` (on declared effect slots or unresolved constructors), any `!`-symbol
+# filling a declared `!e` slot of the applied header, or a declared effect variable applied to an unresolved constructor.
 def xar_eff_type_arg_p(a, tp, evset) -> bool:
     tp_eff = (xar_eff_var_str_p(tp) if stringp(tp) else None)
     if al_truthy(xar_bang_sym_p(a)):
@@ -3323,7 +3385,7 @@ def xar_eff_type_arg_p(a, tp, evset) -> bool:
             lambda: (tp_eff if al_truthy(tp_eff) else xar_evset_eff_arg_p(a, tp, evset))
         )
     elif (a is None):
-        return tp_eff
+        return (tp_eff if al_truthy(tp_eff) else al_equal(tp, ""))
     elif (pairp(a) and al_truthy(xar_proper_list_p(a)) and al_truthy(xar_all_p(a, xar_eff_sym_valid_p))):
         return True
     else:
@@ -3358,10 +3420,10 @@ def xar_any_eff_shaped_arg_p(args) -> bool:
         return xar_any_eff_shaped_arg_p(tail(args))
 
 # Erase effect arguments from `(Router !io)` / `(Route str i64 !io)` / `(Router ())` so every target's
-# type parameter list carries value types only; uniqueness sigils (`!vec`, `!Node`) and the `compact`
-# view are untouched.
+# type parameter list carries value types only; built-in constructors, uniqueness sigils (`!vec`, `!Node`),
+# and the `compact` view are untouched.
 def xar_strip_eff_type_args(args, hn, stbl, mod_ctx):
-    if (not al_truthy(xar_any_eff_shaped_arg_p(args))):
+    if (al_truthy(xar_builtin_type_ctor_p(hn)) or (not al_truthy(xar_any_eff_shaped_arg_p(args)))):
         return args
     else:
         return xar_strip_eff_args_loop(args, xar_resolve_type_tparams(hn, stbl, mod_ctx), xar_cur_evset(stbl), None)
@@ -4202,9 +4264,68 @@ def xar_tparam_strs_to_set(tps: XarStrList, m: XarStrSet) -> XarStrSet:
     else:
         return xar_tparam_strs_to_set(tail(tps), map_put(m, head(tps), True))
 
+# Check whether a compound type application carries a module-qualified constructor or an effect-shaped argument
+# (e.g. `(ExtRouter !e)`, `(ExtRouter !io)`, `(ExtRouter ())`, `(m/ExtBox i64)`) so single-field structs using
+# imported/external parameterized types are never split into two untyped fields.
+def xar_ext_type_app_p(ty, evset) -> bool:
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                lambda hs:
+                                    (True if (string_find(hs, "/", 0) >= 0) else xar_any_eff_arg_for_evset_p(tail(ty), evset))
+                            )(str(head(ty)))
+                            if pairp(tail(ty))
+                            else None
+                        )
+                        if al_truthy(xar_proper_list_p(ty))
+                        else None
+                    )
+                    if (not al_eq(head(ty), True))
+                    else None
+                )
+                if (not (head(ty) is None))
+                else None
+            )
+            if symbolp(head(ty))
+            else None
+        )
+        if pairp(ty)
+        else None
+    )
+
+# True when any argument of a type application is a concrete capability, `()`, capability list, or active `!e`.
+def xar_any_eff_arg_for_evset_p(args, evset) -> bool:
+    if (not pairp(args)):
+        return None
+    elif al_truthy((
+        lambda a:
+            (
+                True
+                if (a is None)
+                else al_or(
+                    xar_cap_type_arg_p(a),
+                    lambda: al_or(
+                        xar_evset_eff_arg_p(a, "", evset),
+                        lambda: (
+                            (xar_all_p(a, xar_eff_sym_valid_p) if al_truthy(xar_proper_list_p(a)) else None)
+                            if pairp(a)
+                            else None
+                        )
+                    )
+                )
+            )
+    )(head(args))):
+        return True
+    else:
+        return xar_any_eff_arg_for_evset_p(tail(args), evset)
+
 # Stats vec: (vec defuns structs eff-fns sys-exec jit spawn pmap stbl io)
 # Normalize both `(struct S f1 f2)` and `(struct S (f1 f2))` field syntax, distinguishing a single
-# typed field `(x i64)` from a field list.
+# typed field `(x i64)` (including imported effect-parameterized types) from a field list.
 def xar_struct_fields_ctx(form, stbl, tpset, mod_ctx):
     r2 = tail(tail(form))
     if (r2 is None):
@@ -4221,7 +4342,8 @@ def xar_struct_fields_ctx(form, stbl, tpset, mod_ctx):
             if (symbolp(head(f0)) and
                 pairp(tail(f0)) and
                 (tail(tail(f0)) is None) and
-                al_truthy(xar_is_type_expr_ctx_p(head(tail(f0)), stbl, tpset, mod_ctx))):
+                (al_truthy(xar_is_type_expr_ctx_p(head(tail(f0)), stbl, tpset, mod_ctx)) or
+                    al_truthy(xar_ext_type_app_p(head(tail(f0)), xar_cur_evset(stbl))))):
                 return r2
             else:
                 return f0
@@ -4232,11 +4354,12 @@ def xar_struct_fields_ctx(form, stbl, tpset, mod_ctx):
 def xar_struct_fields_with(form, stbl, tpset):
     return xar_struct_fields_ctx(form, stbl, tpset, None)
 
-# Extract normalized struct field specs by deriving the type-parameter set directly from the struct
-# header.
+# Extract normalized struct field specs by deriving the type- and effect-parameter sets from the struct header.
 def xar_struct_fields(form, stbl):
     _sym, _raw, tps = xar_split_type_hdr(head(tail(form)))
-    return xar_struct_fields_with(form, stbl, xar_tparam_strs_to_set(tps, {}))
+    tpset = xar_tparam_strs_to_set(xar_value_tparams(tps), {})
+    stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tps)
+    return xar_struct_fields_with(form, stbl_tp, tpset)
 
 # Strip optional type annotations from struct/variant field specs, returning bare field name symbols.
 def xar_field_names_loop(fields, acc):
@@ -5517,8 +5640,9 @@ def xar_prescan_type_fields_loop(forms, stbl, mod_ctx, mod_pfx):
                 al_truthy(xar_core_m_type_hdr_p(head(tail(f))))):
                 _ssym, sname, tps = xar_split_type_hdr(head(tail(f)))
                 slow = string_downcase(sname)
-                tpset = xar_tparam_strs_to_set(tps, {})
-                fields = xar_struct_fields_ctx(f, stbl, tpset, mod_ctx)
+                tpset = xar_tparam_strs_to_set(xar_value_tparams(tps), {})
+                stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tps)
+                fields = xar_struct_fields_ctx(f, stbl_tp, tpset, mod_ctx)
                 fnames = xar_field_names_loop(fields, None)
                 ftys = xar_field_tys_loop(fields, tpset, None)
                 st0 = (
@@ -5764,16 +5888,53 @@ def xar_lamvar_call_k(callee, stbl):
         else:
             return hit
 
-# Push every element of a form onto the length-indexed-vector scan worklist (improper tails included).
-def xar_sized_vec_push(f, stk):
+# Push every element of a form onto the length-indexed-vector scan worklist paired with its active type-param set.
+def xar_sized_vec_push(f, tpset, stk):
     if (not pairp(f)):
         return stk
     else:
-        return xar_sized_vec_push(tail(f), cons(head(f), stk))
+        return xar_sized_vec_push(tail(f), tpset, cons(cons(head(f), tpset), stk))
+
+# Extract the enclosing declaration's value type-parameter set when a form introduces a generic header,
+# so `(vec a 4)` inside `(def (f a) ...)` / `(struct (S a) ...)` / `(data (D a) ...)` / `(type (T a) ...)`
+# is recognized as a length-indexed vector and emits Python's `from typing import Annotated`.
+def xar_sized_vec_child_tpset(f, cur_tpset):
+    if (pairp(f) and symbolp(head(f)) and pairp(tail(f))):
+        hn = string_downcase(str(head(f)))
+        if (al_equal(hn, "def") or
+            al_equal(hn, "def-") or
+            al_equal(hn, "defun") or
+            al_equal(hn, "defun-local")):
+            if al_truthy(xar_fn_hdr_p(head(tail(f)))):
+                _fs, _fr, tps = xar_split_fn_hdr(head(tail(f)))
+                vtps = xar_value_tparams(tps)
+                if (vtps is None):
+                    return cur_tpset
+                else:
+                    return xar_tparam_strs_to_set(vtps, ({} if (cur_tpset is None) else cur_tpset))
+            else:
+                return cur_tpset
+        elif (al_equal(hn, "struct") or
+            al_equal(hn, "defstruct") or
+            al_equal(hn, "data") or
+            al_equal(hn, "type")):
+            if pairp(head(tail(f))):
+                _ts, _tr, tps = xar_split_type_hdr(head(tail(f)))
+                vtps = xar_value_tparams(tps)
+                if (vtps is None):
+                    return cur_tpset
+                else:
+                    return xar_tparam_strs_to_set(vtps, ({} if (cur_tpset is None) else cur_tpset))
+            else:
+                return cur_tpset
+        else:
+            return cur_tpset
+    else:
+        return cur_tpset
 
 # Recognize a length-indexed vector annotation (`(vec T N)`, `(pvec T N)`, `(f64-vec N)`, ...), using
-# the element type to reject value forms such as the `(vec 1 2)` vector literal.
-def xar_sized_vec_form_p(f, stbl):
+# the element type (under the active generic `tpset`) to reject value forms such as `(vec 1 2)`.
+def xar_sized_vec_form_p(f, stbl, tpset):
     return (
         (
             (
@@ -5783,7 +5944,11 @@ def xar_sized_vec_form_p(f, stbl):
                             lambda _isb, hn:
                                 (
                                     lambda args:
-                                        (al_bool((xar_prim_vec_len(args) >= 0)) if al_truthy(xar_prim_vec_head_p(hn)) else ((xar_is_type_expr_p(head(args), stbl) if (xar_vec_tail_len(args) >= 0) else None) if (al_equal(hn, "vec") or al_equal(hn, "pvec")) else None))
+                                        (al_bool((xar_prim_vec_len(args) >= 0)) if al_truthy(xar_prim_vec_head_p(hn)) else ((
+                                            xar_is_type_expr_ctx_p(head(args), stbl, ({} if (tpset is None) else tpset), None)
+                                            if (xar_vec_tail_len(args) >= 0)
+                                            else None
+                                        ) if (al_equal(hn, "vec") or al_equal(hn, "pvec")) else None))
                                 )(tail(f))
                         )(*(xar_strip_bang(string_downcase(str(head(f))))))
                         if al_truthy(xar_proper_list_p(f))
@@ -5807,12 +5972,17 @@ def xar_sized_vec_form_p(f, stbl):
 def xar_prescan_sized_vec_loop(stk, stbl):
     if (not pairp(stk)):
         return stbl
-    elif (not pairp(head(stk))):
-        return xar_prescan_sized_vec_loop(tail(stk), stbl)
-    elif al_truthy(xar_sized_vec_form_p(head(stk), stbl)):
-        return map_put(stbl, "__has_sized_vec", True)
     else:
-        return xar_prescan_sized_vec_loop(xar_sized_vec_push(head(stk), tail(stk)), stbl)
+        it = head(stk)
+        f = head(it)
+        tpset = tail(it)
+        rem = tail(stk)
+        if (not pairp(f)):
+            return xar_prescan_sized_vec_loop(rem, stbl)
+        elif al_truthy(xar_sized_vec_form_p(f, stbl, tpset)):
+            return map_put(stbl, "__has_sized_vec", True)
+        else:
+            return xar_prescan_sized_vec_loop(xar_sized_vec_push(f, xar_sized_vec_child_tpset(f, tpset), rem), stbl)
 
 # Run the four-phase pre-scan (type headers, struct fields, variadic functions, effect/def counts)
 # and return the summary stats vector.
@@ -5822,7 +5992,7 @@ def xar_prescan_top_loop(forms, df, st, ef, sx, jt, sp, pm, io, stbl, cases):
     s2 = xar_prescan_type_fields_loop(forms, s1b, {}, None)
     s3 = xar_prescan_varfns_loop(forms, s2, None)
     s4 = xar_prescan_lamvars_loop(forms, s3)
-    s5 = xar_prescan_sized_vec_loop([forms], s4)
+    s5 = xar_prescan_sized_vec_loop([cons(forms, None)], s4)
     return xar_prescan_top_loop_mod(forms, df, st, ef, sx, jt, sp, pm, io, s5, cases, {}, None)
 
 # Pre-scan parsed forms using a pre-extracted raw-source declaration casing table.

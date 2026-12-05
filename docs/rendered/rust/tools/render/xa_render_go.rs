@@ -3255,7 +3255,7 @@ pub fn xar_go_render_defstruct_env(form: Val, env: Val, stbl: Val) -> Val {
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
     let tdecl = xar_go_fmt_tparams_decl(tvars, None);
     let tuse = xar_go_fmt_tparams_use(tvars);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let fields = xar_struct_fields_ctx(
         form,
         stbl_tp,
@@ -3324,7 +3324,7 @@ pub fn xar_go_render_data_env(form: Val, env: Val, stbl: Val) -> Val {
     let kw = xar_env_kw(env);
     let tname = xar_go_lookup_pascal(tname_raw, env, stbl, kw);
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let tdecl = xar_go_fmt_tparams_decl(tvars, None);
     let vs = tail(tail(form));
     let single_same = if pairp(vs) {
@@ -3356,7 +3356,7 @@ pub fn xar_go_render_type_alias_env(form: Val, env: Val, stbl: Val) -> Val {
     let cname = xar_go_lookup_pascal(tname_raw, env, stbl, kw);
     let (tvars, tpset) = xar_disambig_tparams(tparams, kw, true);
     let tdecl = xar_go_fmt_tparams_decl(tvars, None);
-    let stbl_tp = xar_stbl_with_tpset(stbl, tpset);
+    let stbl_tp = xar_stbl_with_hdr_params(stbl, tpset, tparams);
     let rhs = xar_go_render_type_tp(head(tail(tail(form))), kw, env, stbl_tp, tpset);
     concat("type ", cname, tdecl, " = ", rhs, "\n\n")
 }

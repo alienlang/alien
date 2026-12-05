@@ -5470,7 +5470,7 @@ xan_subst_type_list(Xs, Subst, Acc) ->
     end.
 
 %% Substitute effect parameters inside a (fn ... eff) annotation, splicing a capability list and dropping a pure
-%% argument, so instantiating an effect-parameterized alias rewrites !e to the effect actually supplied.
+%% argument (`()` or `!pure`), so instantiating an effect-parameterized alias rewrites !e to its actual effects.
 xan_subst_eff_list(Xs, Subst, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> lists:reverse(Acc);
@@ -5480,7 +5480,8 @@ xan_subst_eff_list(Xs, Subst, Acc) ->
                 true -> al_map_get_or(Subst, E, E);
                 false -> E
             end,
-            case (R =:= nil orelse R =:= []) of
+            case ((R =:= nil orelse R =:= []) orelse
+                (is_atom(R) andalso (string:lowercase(al_str(R)) =:= "!pure"))) of
                 true -> xan_subst_eff_list(al_cdr(Xs), Subst, Acc);
                 false -> case ((is_list(R) andalso R =/= []) andalso al_truthy(xan_proper_list_p(R))) of
                     true -> xan_subst_eff_list(al_cdr(Xs), Subst, xan_rev_append(R, Acc));
@@ -5514,25 +5515,31 @@ xan_subst_type(Ty, Subst) ->
             N = xan_proper_list_len(Ty),
             case ((Hd =:= '__xan_nom') orelse (Hs =:= "struct")) of
                 true -> Ty;
-                false -> case ((Hs =:= "?") andalso (N =:= 2)) of
-                    true -> xan_collapse_opt_type(xan_subst_type(al_car(al_cdr(Ty)), Subst));
-                    false -> case ((Hs =:= "or") andalso (N >= 3)) of
-                        true -> Sargs = xan_subst_type_list(al_cdr(Ty), Subst, nil),
-                        Nr = xan_normalize_or_type(Sargs),
-                        case al_truthy(al_car(Nr)) of
-                            true -> al_cdr(Nr);
-                            false -> al_cons('or', Sargs)
-                        end;
-                        false -> case ((Hs =:= "fn") andalso
-                            ((N =:= 3) orelse (N =:= 4)) andalso
-                            al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
-                            true -> Ps = xan_subst_type_list(al_car(al_cdr(Ty)), Subst, nil),
-                            Rt = xan_subst_type(al_nth(2, Ty), Subst),
-                            case (N =:= 4) of
-                                true -> [fn, Ps, Rt, xan_subst_eff(al_nth(3, Ty), Subst)];
-                                false -> [fn, Ps, Rt]
+                false -> case (al_truthy(xan_sym_bang_p(Hd)) andalso
+                    (not (Hs =:= "!vec")) andalso
+                    (not (Hs =:= "!map")) andalso
+                    (not al_truthy(xan_packed_vec_base_p(xan_unbang_type_str(Hd))))) of
+                    true -> xan_subst_eff(Ty, Subst);
+                    false -> case ((Hs =:= "?") andalso (N =:= 2)) of
+                        true -> xan_collapse_opt_type(xan_subst_type(al_car(al_cdr(Ty)), Subst));
+                        false -> case ((Hs =:= "or") andalso (N >= 3)) of
+                            true -> Sargs = xan_subst_type_list(al_cdr(Ty), Subst, nil),
+                            Nr = xan_normalize_or_type(Sargs),
+                            case al_truthy(al_car(Nr)) of
+                                true -> al_cdr(Nr);
+                                false -> al_cons('or', Sargs)
                             end;
-                            false -> al_cons(Hd, xan_subst_type_list(al_cdr(Ty), Subst, nil))
+                            false -> case ((Hs =:= "fn") andalso
+                                ((N =:= 3) orelse (N =:= 4)) andalso
+                                al_truthy(xan_proper_list_p(al_car(al_cdr(Ty))))) of
+                                true -> Ps = xan_subst_type_list(al_car(al_cdr(Ty)), Subst, nil),
+                                Rt = xan_subst_type(al_nth(2, Ty), Subst),
+                                case (N =:= 4) of
+                                    true -> [fn, Ps, Rt, xan_subst_eff(al_nth(3, Ty), Subst)];
+                                    false -> [fn, Ps, Rt]
+                                end;
+                                false -> al_cons(Hd, xan_subst_type_list(al_cdr(Ty), Subst, nil))
+                            end
                         end
                     end
                 end
@@ -27524,7 +27531,7 @@ xan_st_t9a_unions_pid_rest() ->
 %% obligations discharge from the injected length invariant alone and that every unmodelled form fails closed.
 % !caps: (!io !try)
 xan_st_t9b_eff_data_and_len_vecs() ->
-    OkSrc = ("(type (Handler !e) (fn (i64) i64 !e))\n" ++ "(type Vec4 (i64-vec 4))\n" ++ "(struct (Router !e) (handler (fn (i64) i64 !e)) (tag i64))\n" ++ "(struct (Slot a !e) (h (fn (a) a !e)) (n i64))\n" ++ "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" ++ "(def (r-tag !e) ((r (Router !e))) -> i64 (ensures (= result (Router-tag r))) (Router-tag r))\n" ++ "(def r-tag-io ((r (Router !io))) -> i64 (Router-tag r))\n" ++ "(def r-tag-pure ((r (Router ()))) -> i64 (Router-tag r))\n" ++ "(def (r-mk !e) ((h (Handler !e))) -> (Router !e) (make-Router h 7))\n" ++ "(def (p-mk !e) () -> (Pipe i64 !e) (PNone))\n" ++ "(def h-io ((h (Handler !io))) -> i64 1)\n" ++ "(def (read-slot-n !e) ((p (Slot i64 !e))) -> i64 (Slot-n p))\n" ++ "(def (pipe-tag !e) ((p (Pipe i64 !e))) -> i64\n" ++ "  (ensures (>= result 0))\n" ++ "  (match p ((PNone) 0) ((PStep f) 1)))\n" ++ "(def len-i64 ((v (i64-vec 4))) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" ++ "(def get-u8 ((v (u8-vec 4))) -> i64\n" ++ "  (ensures (and (>= result 0) (<= result 255)))\n" ++ "  (u8-vec-ref v 3))\n" ++ "(def sum-i32 ((v (i32-vec 2))) -> i64 (+ (i32-vec-ref v 0) (i32-vec-ref v 1)))\n" ++ "(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))\n" ++ "(def uniq-len ((v (!i64-vec 8))) -> i64 (ensures (= result 8)) (i64-vec-len v))\n" ++ "(def uniq-vec ((v (!vec i64 3))) -> i64 (ensures (= result 3)) (vec-len v))\n" ++ "(def zero-len ((v (i64-vec 0))) -> i64 (ensures (= result 0)) (i64-vec-len v))\n" ++ "(def big-ok ((v (u8-vec 1048576))) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n" ++ "(def alias-len ((v Vec4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" ++ "(def eff-len ((v (i64-vec 4))) -> i64 !io (i64-vec-len v))\n" ++ "(def mk4 () -> (i64-vec 4) (i64-vec-make 4 0))\n" ++ "(def chain () -> i64 (ensures (= result 4)) (len-i64 (mk4)))\n" ++ "(module t9bm\n" ++ "  (export Gate Gate-tag gate-sum)\n" ++ "  (struct (Gate !e) (h (fn (i64) i64 !e)) (tag i64))\n" ++ "  (def gate-sum ((v (u8-vec 2))) -> i64\n" ++ "    (ensures (>= result 0))\n" ++ "    (+ (u8-vec-ref v 0) (u8-vec-ref v 1))))\n" ++ "(import t9bm :as g9)\n" ++ "(def use-g9 ((v (u8-vec 2))) -> i64 (ensures (>= result 0)) (g9/gate-sum v))\n" ++ "(def use-gate ((r (g9/Gate !io))) -> i64 (g9/Gate-tag r))\n" ++ "(struct (Two !a !b) (f (fn (i64) i64 !a)) (g (fn (i64) i64 !b)))\n" ++ "(def (two-same !a !b) ((x (Two !a !b))) -> (fn (i64) i64 !a) (Two-f x))\n" ++ "(def two-mk-io ((h (fn (i64) i64 !io))) -> (Router !io) (make-Router h 1))\n" ++ "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n"),
+    OkSrc = ("(type (Handler !e) (fn (i64) i64 !e))\n" ++ "(type Vec4 (i64-vec 4))\n" ++ "(struct (Router !e) (handler (fn (i64) i64 !e)) (tag i64))\n" ++ "(struct (Slot a !e) (h (fn (a) a !e)) (n i64))\n" ++ "(data (Pipe a !e) (PNone) (PStep (f (fn (a) a !e))))\n" ++ "(def (r-tag !e) ((r (Router !e))) -> i64 (ensures (= result (Router-tag r))) (Router-tag r))\n" ++ "(def r-tag-io ((r (Router !io))) -> i64 (Router-tag r))\n" ++ "(def r-tag-pure ((r (Router ()))) -> i64 (Router-tag r))\n" ++ "(def (r-mk !e) ((h (Handler !e))) -> (Router !e) (make-Router h 7))\n" ++ "(def (p-mk !e) () -> (Pipe i64 !e) (PNone))\n" ++ "(def h-io ((h (Handler !io))) -> i64 1)\n" ++ "(def (read-slot-n !e) ((p (Slot i64 !e))) -> i64 (Slot-n p))\n" ++ "(def (pipe-tag !e) ((p (Pipe i64 !e))) -> i64\n" ++ "  (ensures (>= result 0))\n" ++ "  (match p ((PNone) 0) ((PStep f) 1)))\n" ++ "(def len-i64 ((v (i64-vec 4))) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" ++ "(def get-u8 ((v (u8-vec 4))) -> i64\n" ++ "  (ensures (and (>= result 0) (<= result 255)))\n" ++ "  (u8-vec-ref v 3))\n" ++ "(def sum-i32 ((v (i32-vec 2))) -> i64 (+ (i32-vec-ref v 0) (i32-vec-ref v 1)))\n" ++ "(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))\n" ++ "(def uniq-len ((v (!i64-vec 8))) -> i64 (ensures (= result 8)) (i64-vec-len v))\n" ++ "(def uniq-vec ((v (!vec i64 3))) -> i64 (ensures (= result 3)) (vec-len v))\n" ++ "(def zero-len ((v (i64-vec 0))) -> i64 (ensures (= result 0)) (i64-vec-len v))\n" ++ "(def big-ok ((v (u8-vec 1048576))) -> i64 (ensures (= result 1048576)) (u8-vec-len v))\n" ++ "(def alias-len ((v Vec4)) -> i64 (ensures (= result 4)) (i64-vec-len v))\n" ++ "(def eff-len ((v (i64-vec 4))) -> i64 !io (i64-vec-len v))\n" ++ "(def mk4 () -> (i64-vec 4) (i64-vec-make 4 0))\n" ++ "(def chain () -> i64 (ensures (= result 4)) (len-i64 (mk4)))\n" ++ "(module t9bm\n" ++ "  (export Gate Gate-tag gate-sum)\n" ++ "  (struct (Gate !e) (h (fn (i64) i64 !e)) (tag i64))\n" ++ "  (def gate-sum ((v (u8-vec 2))) -> i64\n" ++ "    (ensures (>= result 0))\n" ++ "    (+ (u8-vec-ref v 0) (u8-vec-ref v 1))))\n" ++ "(import t9bm :as g9)\n" ++ "(def use-g9 ((v (u8-vec 2))) -> i64 (ensures (>= result 0)) (g9/gate-sum v))\n" ++ "(def use-gate ((r (g9/Gate !io))) -> i64 (g9/Gate-tag r))\n" ++ "(struct (Two !a !b) (f (fn (i64) i64 !a)) (g (fn (i64) i64 !b)))\n" ++ "(def (two-same !a !b) ((x (Two !a !b))) -> (fn (i64) i64 !a) (Two-f x))\n" ++ "(def two-mk-io ((h (fn (i64) i64 !io))) -> (Router !io) (make-Router h 1))\n" ++ "(def two-pure ((r (Router ()))) -> (fn (i64) i64) (Router-handler r))\n" ++ "(type (WrapEff !e) (fn (i64) i64 (!io !e)))\n" ++ "(type (WrapEff2 !e) (Handler (!io !e)))\n" ++ "(def wrap-eff-pure ((h (WrapEff !pure))) -> (fn (i64) i64 !io) h)\n" ++ "(def wrap-eff-empty ((h (WrapEff ()))) -> (fn (i64) i64 !io) h)\n" ++ "(def wrap-eff-list ((h (WrapEff (!fs !net)))) -> (fn (i64) i64 (!io !fs !net)) h)\n" ++ "(def wrap-eff2-pure ((h (WrapEff2 !pure))) -> (fn (i64) i64 !io) h)\n"),
     OkR = xan_verify_source(OkSrc),
     BadSrcs = [
         "(struct (S !io) (x i64))",
