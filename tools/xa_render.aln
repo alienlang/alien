@@ -8455,7 +8455,7 @@
 ;; Map an Alien FFI boundary type name to its Rust C-ABI type string.
 (def xar-ffi-rust-ty ((tname str)) -> str
   (cond
-    ((equal tname "i64") "i64")
+    ((or (equal tname "i64") (equal tname "int")) "i64")
     ((equal tname "u64") "u64")
     ((equal tname "i32") "i32")
     ((equal tname "u32") "u32")
@@ -8509,16 +8509,59 @@
 (def xar-ffi-cb-sig-text (ps rty) -> str
   (cat (string-join (xar-ffi-cfn-member-tys ps "alien" nil) ",") "->" (string-downcase (str rty))))
 
-;; Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
-;; letting every target-language renderer print it as an ordinary call taking a function reference.
+;; Rewrite executable callbacks for target-language emitters, keeping syntax and data positions intact.
 (def xar-ffi-cb-norm-expr (e)
-  (cond
-    ((not (pairp e)) e)
-    ((and (symbolp (car e)) (equal (str (car e)) "quote")) e)
-    ((and (symbolp (car e)) (equal (str (car e)) "ffi-callback") (fx= (xar-proper-list-len e) 5)
-          (symbolp (cadr e)) (symbolp (nth 3 e)) (equal (str (nth 3 e)) "->"))
-     (list (car e) (cadr e) (xar-ffi-cb-sig-text (nth 2 e) (nth 4 e))))
-    (t (xar-ffi-cb-norm-list e nil))))
+  (if (not (pairp e))
+    e
+    (let* ((hd (car e))
+           (args (cdr e))
+           (hn (if (symbolp hd) (string-downcase (str hd)) "")))
+      (cond
+        ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "extern-c") (equal hn "export-c")) e)
+        ((and (equal hn "quasiquote") (pairp args) (null (cdr args)))
+         (list hd (xar-ffi-cb-norm-qq (car args) 1)))
+        ((and (equal hn "ffi-callback") (fx= (xar-proper-list-len e) 5)
+              (symbolp (cadr e)) (symbolp (nth 3 e)) (equal (str (nth 3 e)) "->"))
+         (list hd (cadr e) (xar-ffi-cb-sig-text (nth 2 e) (nth 4 e))))
+        ((and (or (equal hn "case") (equal hn "match")) (pairp args))
+         (cons hd (cons (xar-ffi-cb-norm-expr (car args)) (xar-ffi-cb-norm-items (cdr args) nil))))
+        ((equal hn "recv-match") (cons hd (xar-ffi-cb-norm-items args nil)))
+        ((equal hn "cond") (cons hd (xar-ffi-cb-norm-clauses args nil)))
+        ((and (or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (pairp args))
+         (cons hd (cons (xar-ffi-cb-norm-items (car args) nil) (xar-ffi-cb-norm-list (cdr args) nil))))
+        ((and (or (equal hn "lambda") (equal hn "bind") (equal hn "mv-let")) (pairp args))
+         (cons hd (cons (car args) (xar-ffi-cb-norm-list (cdr args) nil))))
+        ((and (or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local") (equal hn "defmacro"))
+              (pairp args) (pairp (cdr args)))
+         (cons hd (cons (car args) (cons (cadr args) (xar-ffi-cb-norm-list (cddr args) nil)))))
+        (t (xar-ffi-cb-norm-list e nil))))))
+
+;; Walk quasiquoted data without rewriting it; only depth-one unquotes return to executable code.
+(def- xar-ffi-cb-norm-qq (e (depth i64))
+  (if (not (pairp e))
+    e
+    (let* ((hd (car e))
+           (args (cdr e))
+           (hn (if (and (symbolp hd) (pairp args) (null (cdr args))) (string-downcase (str hd)) "")))
+      (cond
+        ((equal hn "quasiquote") (list hd (xar-ffi-cb-norm-qq (car args) (fx+ depth 1))))
+        ((or (equal hn "unquote") (equal hn "unquote-splicing"))
+         (list hd (if (fx= depth 1) (xar-ffi-cb-norm-expr (car args)) (xar-ffi-cb-norm-qq (car args) (fx- depth 1)))))
+        (t (cons (xar-ffi-cb-norm-qq hd depth) (xar-ffi-cb-norm-qq args depth)))))))
+
+;; Keep case keys, match patterns, and let binders opaque while normalizing each executable tail.
+(def- xar-ffi-cb-norm-items (xs acc)
+  (if (not (pairp xs))
+    (xar-ffi-cb-rev-onto acc xs)
+    (let* ((it (car xs))
+           (item (if (pairp it) (cons (car it) (xar-ffi-cb-norm-list (cdr it) nil)) it)))
+      (xar-ffi-cb-norm-items (cdr xs) (cons item acc)))))
+
+;; Normalize each executable test and body in a cond clause, not the clause spine itself.
+(def- xar-ffi-cb-norm-clauses (xs acc)
+  (if (not (pairp xs))
+    (xar-ffi-cb-rev-onto acc xs)
+    (xar-ffi-cb-norm-clauses (cdr xs) (cons (xar-ffi-cb-norm-list (car xs) nil) acc))))
 
 ;; Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail.
 (def xar-ffi-cb-norm-list (xs acc)
@@ -8538,7 +8581,7 @@
     (let ((e (car stk)))
       (cond
         ((not (pairp e)) (xar-ffi-cb-any-p (cdr stk)))
-        ((and (symbolp (car e)) (equal (str (car e)) "ffi-callback")) t)
+        ((and (symbolp (car e)) (equal (string-downcase (str (car e))) "ffi-callback")) t)
         (t (xar-ffi-cb-any-p (cons (car e) (cons (cdr e) (cdr stk)))))))))
 
 ;; Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none).
