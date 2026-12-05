@@ -895,40 +895,6 @@
             (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports acc)))
         (xaf-build-mod-type-maps (cdr items) top-raw raw-mtypes mexports acc)))))
 
-;; Collect the `!`-prefixed effect-variable names of one parameterized header `(Name !e ...)`.
-(def xaf-collect-hdr-evars (pitems acc)
-  (if (null pitems)
-    acc
-    (let ((pn (xaf-item-node (car pitems))))
-      (if (and (xaf-is-sym-node pn)
-               (let ((s (at pn 2)))
-                 (and (fx> (len s) 1) (fx= (at s 0) 33))))
-        (xaf-collect-hdr-evars (cdr pitems) (put acc (at pn 2) t))
-        (xaf-collect-hdr-evars (cdr pitems) acc)))))
-
-;; Scan a scope's `type`/`struct`/`data`/`def` headers (descending into inline modules) for declared
-;; effect variables, so `!e` in a type argument is never mistaken for a unique `!Type` marker.
-(def xaf-collect-evars-items (items acc)
-  (if (null items)
-    acc
-    (let ((nd (xaf-item-node (car items))))
-      (if (not (and (eq (at nd 0) 'list) (pairp (at nd 1))))
-        (xaf-collect-evars-items (cdr items) acc)
-        (let* ((xs (at nd 1))
-               (hn (xaf-sym-low (xaf-item-node (car xs)))))
-          (cond
-            ((and (equal hn "module") (pairp (cdr xs)))
-             (xaf-collect-evars-items (cdr items) (xaf-collect-evars-items (cddr xs) acc)))
-            ((and (or (equal hn "type") (equal hn "struct") (equal hn "defstruct") (equal hn "data")
-                      (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
-                  (pairp (cdr xs)))
-             (let ((hdr (xaf-item-node (cadr xs))))
-               (xaf-collect-evars-items (cdr items)
-                 (if (and (eq (at hdr 0) 'list) (pairp (at hdr 1)))
-                   (xaf-collect-hdr-evars (cdr (at hdr 1)) acc)
-                   acc))))
-            (t (xaf-collect-evars-items (cdr items) acc))))))))
-
 ;; Attach top-level and per-module type-alias maps onto the scope map when any type declarations exist.
 (def xaf-attach-type-maps (items mexports bmap)
   (let ((top-raw (xaf-collect-scope-types items "" (map)))
@@ -943,9 +909,7 @@
 (def xaf-collect-macros-with-mods (items acc)
   (bind (b1 mmods mexports) (xaf-collect-top-pass1 items acc (map) (map))
     (let* ((b2 (xaf-collect-imports-pass2 items mmods b1))
-           (evars (xaf-collect-evars-items items (map)))
-           (b2e (if (fx= (map-len evars) 0) b2 (put b2 "__xaf_evars__" evars)))
-           (b3 (xaf-attach-type-maps items mexports b2e)))
+           (b3 (xaf-attach-type-maps items mexports b2)))
       (values b3 mmods mexports))))
 
 ;; Convenience wrapper returning the collected macro map and per-module macro table.
@@ -1263,14 +1227,9 @@
                     (not (and (not (null ntmap)) (eq (get ntmap hs) 'nominal)))))))))
     (t nil)))
 
-;; True when a `!`-prefixed type argument names an effect variable declared by a header in this file
-;; (`(struct (Router !e) ...)`) rather than a linear/unique `!Type` ownership marker.
-(def xaf-evar-sym-p (s evars) -> bool
-  (and (not (null evars)) (has evars s)))
-
 ;; Search a type annotation AST (resolving local and module-scoped `(type ...)` aliases safely
 ;; with cycle/DAG memoization) for any linear/unique `!Type` ownership marker.
-(def xaf-node-has-bang-type-loop (stk all-tmaps has-ext-imp evars seen)
+(def xaf-node-has-bang-type-loop (stk all-tmaps has-ext-imp seen)
   (if (null stk)
     nil
     (let* ((fr (car stk))
@@ -1284,48 +1243,45 @@
         ((xaf-is-sym-node nd)
          (let ((s (at nd 2)))
            (cond
-             ((xaf-bang-type-sym-p s)
-              (if (xaf-evar-sym-p s evars)
-                (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
-                t))
+             ((xaf-bang-type-sym-p s) t)
              ((and (not (null tps)) (has tps s))
-              (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
+              (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen))
              ((and (not (null tmap)) (has tmap s))
               (let ((ent (get tmap s)))
                 (if (or (eq ent 'nominal) (fx> (map-len (at ent 0)) 0))
-                  (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+                  (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen)
                   (let* ((eowner (at ent 2))
                          (ckey (cat (str (len eowner)) ":" eowner ":" (at ent 3))))
                     (if (has seen ckey)
-                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen)
                       (let ((ntmap (if (null all-tmaps) tmap (get-or all-tmaps eowner tmap))))
                         (xaf-node-has-bang-type-loop
                           (cons (vec (at ent 1) ntmap (at ent 0) top-p) rem)
-                          all-tmaps has-ext-imp evars (put seen ckey t))))))))
+                          all-tmaps has-ext-imp (put seen ckey t))))))))
              ((and top-p has-ext-imp (not (xaf-is-builtin-type-name-p s))) t)
-             (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)))))
+             (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen)))))
         ((eq k 'list)
          (let ((items (at nd 1)))
            (if (null items)
-             (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen)
+             (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen)
              (let ((hd-nd (xaf-item-node (car items)))
                    (args (cdr items)))
                (if (not (xaf-is-sym-node hd-nd))
                  (xaf-node-has-bang-type-loop
                    (xaf-push-type-items items tmap tps nil rem)
-                   all-tmaps has-ext-imp evars seen)
+                   all-tmaps has-ext-imp seen)
                  (let ((hs (at hd-nd 2)))
                    (cond
                      ((xaf-bang-type-sym-p hs) t)
                      ((or (equal hs "struct") (equal hs "fn") (equal hs "function"))
-                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))
+                      (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen))
                      ((and (not (and (not (null tps)) (has tps hs)))
                            (not (null tmap)) (has tmap hs))
                       (let ((ent (get tmap hs)))
                         (if (eq ent 'nominal)
                           (xaf-node-has-bang-type-loop
                             (xaf-push-type-items args tmap tps nil rem)
-                            all-tmaps has-ext-imp evars seen)
+                            all-tmaps has-ext-imp seen)
                           (let* ((etps (at ent 0))
                                  (ebody (at ent 1))
                                  (eowner (at ent 2))
@@ -1334,10 +1290,10 @@
                                  (rem1 (xaf-push-type-items args tmap tps arg-top rem))
                                  (ckey (cat (str (len eowner)) ":" eowner ":" (at ent 3))))
                             (if (has seen ckey)
-                              (xaf-node-has-bang-type-loop rem1 all-tmaps has-ext-imp evars seen)
+                              (xaf-node-has-bang-type-loop rem1 all-tmaps has-ext-imp seen)
                               (xaf-node-has-bang-type-loop
                                 (cons (vec ebody ntmap etps top-p) rem1)
-                                all-tmaps has-ext-imp evars (put seen ckey t)))))))
+                                all-tmaps has-ext-imp (put seen ckey t)))))))
                      ((and top-p has-ext-imp
                            (not (and (not (null tps)) (has tps hs)))
                            (not (xaf-is-builtin-type-name-p hs)))
@@ -1345,8 +1301,8 @@
                      (t
                       (xaf-node-has-bang-type-loop
                         (xaf-push-type-items args tmap tps (if (equal hs "or") top-p nil) rem)
-                        all-tmaps has-ext-imp evars seen)))))))))
-        (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp evars seen))))))
+                        all-tmaps has-ext-imp seen)))))))))
+        (t (xaf-node-has-bang-type-loop rem all-tmaps has-ext-imp seen))))))
 
 ;; Walk the CST list spines to find uniqueness annotations or imports without a work cell per token.
 (def- xaf-items-have-uq-or-imp-loop ((items (list vec)) (stack (list (list vec)))) -> bool
@@ -1376,11 +1332,10 @@
        (let ((tmap (if (null bmap) nil (get bmap "__xaf_types__")))
              (all-tmaps (if (null bmap) nil (get bmap "__xaf_mtypes__")))
              (fn-tps (if (null bmap) nil (get bmap "__xaf_fn_tparams__")))
-             (evars (if (null bmap) nil (get bmap "__xaf_evars__")))
              (has-ext (and (not (null bmap)) (has bmap "__xaf_ext_imp__"))))
          (xaf-node-has-bang-type-loop
            (list (vec (xaf-item-node (cadr (at lhs-nd 1))) tmap fn-tps t))
-           all-tmaps has-ext evars (map)))))
+           all-tmaps has-ext (map)))))
 
 ;; Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
 (def xaf-bind-params-map (pitems bmap)
@@ -7951,227 +7906,6 @@
           "    (if a 1 (if b 2 (len t)))))\n")
         all))))
 
-;; Self-test suite covering Wave-T9B typing features: effect-parameterized `struct`/`data`/`type`
-;; headers and their `!io` applications, plus length-indexed vectors `(vec T N)` and
-;; `(f64-vec N)`..`(u8-vec N)`, across idempotent formatting, folding, discovery, and Tier-2 safety.
-(def xaf-run-wave-t9b-self-tests () (!io !fs !exec)
-  (let ((all (vec t t t t nil nil))
-        (all-fold (vec t t t t t nil))
-        (fold-disc (vec nil nil nil nil t t))
-        (dcfg-low (vec t "auto-mac-" 1 15 nil))
-        (dcfg-ho (vec t "auto-mac-" 1 15 t)))
-    (xaf-all-pass
-      (xaf-st-cmt-ok "t9b-idempotent-effect-params-sized-vecs"
-        (cat
-          ";; Effect-parameterized router and its length-indexed buffers.\n"
-          "(struct (Router !e) (id i64)) ; eol on struct\n"
-          "(struct (Route v w !e) ; eol on generic header\n"
-          "  (k v)\n"
-          "  (val w))\n"
-          "(data (Res a !e) (Ok (v a)) (Err (m str)))\n"
-          "(type (RouteOf a !e) (Route a i64 !e))\n"
-          "(type RouterIo (Router !io))\n"
-          "(type Cells (f64-vec 4)) ; four doubles\n"
-          ";; grid of pairs\n"
-          "(type Grid (vec (vec i64 2) 3))\n"
-          "(type Mask (u8-vec 8))\n"
-          "(type Counts (i64-vec 5))\n"
-          "(type Mixf (f32-vec 6))\n"
-          "(type Idx (i32-vec 7))\n"
-          "(struct Board\n"
-          "  ;; lead on field\n"
-          "  (cells (f64-vec 4))\n"
-          "  (tags (vec str 3))) ; eol on last field\n"
-          "(def t9b-sum\n"
-          "  ((b Board) ; the board\n"
-          "   (r (Router !io))\n"
-          "   &rest ; eol on rest\n"
-          "   (cs (list (f64-vec 4)))) ; eol on rest param\n"
-          "  ;; lead before arrow\n"
-          "  -> (vec str 3)\n"
-          "  (let (((xs (vec str 3)) (Board-tags b)))\n"
-          "    xs))\n"
-          "(defmacro with-cells (b &rest body)\n"
-          "  `(let (((cs (f64-vec 4)) (Board-cells ,b))) ,@body))\n")
-        all)
-      (xaf-st-case "t9b-sized-vec-types-preserved-vs-values-flattened"
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n"
-          "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n"
-          "  (let (((cs (f64-vec 4)) (Board-cells b)))\n"
-          "    (let (((n (i64-vec 5)) (make-counts cs)))\n"
-          "      (or (len n) (or (len g) 0)))))\n")
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(struct Board (cells (f64-vec 4)) (tags (vec str 3)))\n"
-          "(def f ((b Board) (r (Router !io)) (g (vec (vec i64 2) 3))) -> i64\n"
-          "  (let* (((cs (f64-vec 4)) (Board-cells b))\n"
-          "         ((n (i64-vec 5)) (make-counts cs)))\n"
-          "    (or (len n) (len g) 0)))\n")
-        all)
-      (xaf-st-case "t9b-no-false-fold-macros"
-        (cat
-          "(defmacro wrap-cells (x) `(vec ,x 3))\n"
-          "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n"
-          "(type Cells (f64-vec 4))\n"
-          "(type Tags (vec str 3))\n"
-          "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n"
-          "  (let (((a (f64-vec 4)) cs))\n"
-          "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n"
-          "      (funcall\n"
-          "        (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n"
-          "        b))))\n")
-        (cat
-          "(defmacro wrap-cells (x) `(vec ,x 3))\n"
-          "(defmacro mk-sized (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n"
-          "(type Cells (f64-vec 4))\n"
-          "(type Tags (vec str 3))\n"
-          "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n"
-          "  (let (((a (f64-vec 4)) cs))\n"
-          "    (bind ((b (f64-vec 4)) (q (vec str 3))) (values a ts)\n"
-          "      (funcall (mk-sized 9) b))))\n")
-        all-fold)
-      (xaf-st-unchanged "t9b-no-false-fold-discovered"
-        (cat
-          "(defmacro wrap-cells (x) `(vec ,x 3))\n"
-          "(defmacro wrap-f64 (n) `(f64-vec ,n))\n"
-          "(defmacro wrap-eff (e) `(Router ,e))\n"
-          "(struct (Router !e) (id i64))\n"
-          "(type Cells (f64-vec 4))\n"
-          "(type Tags (vec str 3))\n"
-          "(def f ((cs (f64-vec 4)) (ts (vec str 3)) (r (Router !io))) -> i64\n"
-          "  (let (((a (f64-vec 4)) cs))\n"
-          "    (+ (len a) (len ts))))\n")
-        fold-disc)
-      (let ((s-disc
-              (cat
-                "(struct (Router !e) (id i64))\n"
-                "(type (RouteOf a !e) (Route a i64 !e))\n"
-                "(type U1 (vec (f64-vec 4) 3))\n"
-                "(type U2 (vec (f64-vec 4) 3))\n"
-                "(type U3 (vec (f64-vec 4) 3))\n"
-                "(type U4 (vec (f64-vec 4) 3))\n"
-                "(def f1 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n"
-                "(def f2 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n"
-                "(def f3 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n"
-                "(def f4 ((x (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at x 0))\n"
-                "(def g (p)\n"
-                "  (list\n"
-                "    (lambda ((a (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at a 0))\n"
-                "    (lambda ((b (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at b 0))\n"
-                "    (lambda ((c (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at c 0))\n"
-                "    (lambda ((d (vec (f64-vec 4) 3)) (r (Router !io))) -> (f64-vec 4) (at d 0))))\n")))
-        (bind (ok1 out1 top1) (xaf-discover-sources (list (cons "t9b.aln" s-disc)) dcfg-low)
-          (bind (ok2 out2 top2) (xaf-discover-sources (list (cons "t9b.aln" s-disc)) dcfg-ho)
-            (if (and ok1 (null top1) ok2 (null top2))
-              (progn (print "  [PASS] t9b-no-false-discover-macros-and-ho") t)
-              (progn (print (cat "[FAIL] t9b-no-false-discover-macros-and-ho:\n" out1 "\n" out2)) nil)))))
-      (xaf-st-case "t9b-t2-allow-valid-static-sized-vec-effect-arg"
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(struct Board (cells (f64-vec 4)))\n"
-          "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n"
-          "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n"
-          "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n"
-          "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n"
-          "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n"
-          "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n"
-          "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n"
-          "(def f (b q)\n"
-          "  (list\n"
-          "    (lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ 9 2)))\n"
-          "    (lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts q))\n"
-          "    (lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ 9 2)))\n"
-          "    (let (((cs (f64-vec 4)) (Board-cells b))) (len cs))\n"
-          "    (lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ 9 2)))\n"
-          "    (lambda ((r (Router !io))) -> (Router !io) (if q r r))\n"
-          "    (lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ 9 2)))))\n")
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(struct Board (cells (f64-vec 4)))\n"
-          "(defmacro mk-cells (v) `(lambda ((cs (f64-vec 4))) -> i64 (+ (len cs) (+ ,v 2))))\n"
-          "(defmacro mk-tags (v) `(lambda ((ts (vec str 3))) -> (vec str 3) (if (len ts) ts ,v)))\n"
-          "(defmacro mk-grid (v) `(lambda ((g (vec (vec i64 2) 3))) -> i64 (+ (len g) (+ ,v 2))))\n"
-          "(defmacro mk-let (v) `(let (((cs (f64-vec 4)) (Board-cells ,v))) (len cs)))\n"
-          "(defmacro mk-rest (v) `(lambda ((a i64) &rest (xs (list (u8-vec 8)))) -> i64 (+ (+ a (len xs)) (+ ,v 2))))\n"
-          "(defmacro mk-eff (v) `(lambda ((r (Router !io))) -> (Router !io) (if ,v r r)))\n"
-          "(defmacro mk-evar (v) `(lambda ((r (Router !e))) -> i64 (+ (Router-id r) (+ ,v 2))))\n"
-          "(def f (b q)\n"
-          "  (list (mk-cells 9)\n"
-          "    (mk-tags q)\n"
-          "    (mk-grid 9)\n"
-          "    (mk-let b)\n"
-          "    (mk-rest 9)\n"
-          "    (mk-eff q)\n"
-          "    (mk-evar 9)))\n")
-        all-fold)
-      (xaf-st-unchanged "t9b-t2-reject-unquoted-length-and-modlocal"
-        (cat
-          "(module m\n"
-          "  (export run)\n"
-          "  (type MyTy str)\n"
-          "  (defmacro m-unq-len (n v) `(lambda ((xs (vec i64 ,n))) (+ (+ (len xs) 1) (+ ,v 2))))\n"
-          "  (defmacro m-unq-elem (ty v) `(lambda ((xs (vec ,ty 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n"
-          "  (defmacro m-mod-vec (v) `(lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ ,v 2))))\n"
-          "  (defmacro m-mod-cells (v) `(let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ ,v 2))))\n"
-          "  (def (run MyTy) ((p MyTy)) -> i64\n"
-          "    (list\n"
-          "      (lambda ((xs (vec i64 3))) (+ (+ (len xs) 1) (+ 9 2)))\n"
-          "      (lambda ((xs (vec MyTy 3))) (+ (+ (len xs) 1) (+ 9 2)))\n"
-          "      (let (((cs (f64-vec 4)) (make-cells MyTy))) (+ (len cs) (+ 9 2))))))\n")
-        all-fold)
-      (xaf-st-case "t9b-effect-var-arg-not-unique-thread"
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(type (RouteOf a !e) (Route a i64 !e))\n"
-          "(struct (Route v w !e) (k v) (val w))\n"
-          "(def step1 (x) x)\n"
-          "(def step2 (x) x)\n"
-          "(def step3 (x) x)\n"
-          "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n"
-          "  (let* ((a (step1 c)) (b (step2 a))) (step3 b)))\n"
-          "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n"
-          "  (let* ((a (step1 g)) (b (step2 a))) (step3 b)))\n"
-          "(def f-router ((r (Router !io))) -> (Router !io)\n"
-          "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n"
-          "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n"
-          "  (let* ((a (step1 r)) (b (step2 a))) (step3 b)))\n"
-          "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n"
-          "  (let* ((a (step1 v)) (b (step2 a))) (step3 b)))\n")
-        (cat
-          "(struct (Router !e) (id i64))\n"
-          "(type (RouteOf a !e) (Route a i64 !e))\n"
-          "(struct (Route v w !e) (k v) (val w))\n"
-          "(def step1 (x) x)\n"
-          "(def step2 (x) x)\n"
-          "(def step3 (x) x)\n"
-          "(def f-cells ((c (f64-vec 4))) -> (f64-vec 4)\n"
-          "  (->> c\n"
-          "    step1\n"
-          "    step2\n"
-          "    step3))\n"
-          "(def f-grid ((g (vec (vec i64 2) 3))) -> (vec (vec i64 2) 3)\n"
-          "  (->> g\n"
-          "    step1\n"
-          "    step2\n"
-          "    step3))\n"
-          "(def f-router ((r (Router !io))) -> (Router !io)\n"
-          "  (->> r\n"
-          "    step1\n"
-          "    step2\n"
-          "    step3))\n"
-          "(def f-alias ((r (RouteOf str !io))) -> (RouteOf str !io)\n"
-          "  (->> r\n"
-          "    step1\n"
-          "    step2\n"
-          "    step3))\n"
-          "(def f-uniq ((v (!vec i64))) -> (!vec i64)\n"
-          "  (->> (step1 v)\n"
-          "    step2\n"
-          "    step3))\n")
-        all))))
-
 ;; Master `--self-test` suite exercising flattening, comment preservation, reader parity, atomic writes, folding, and discovery.
 (def xaf-run-self-test () (!io !fs !exec !try)
   (let* ((all (vec t t t t nil nil))
@@ -8403,10 +8137,9 @@
              (xaf-run-wave2-typing-self-tests)
              (xaf-run-n08-n09-self-tests)
              (xaf-run-wave-t7-self-tests)
-             (xaf-run-wave-t9a-self-tests)
-             (xaf-run-wave-t9b-self-tests))))
+             (xaf-run-wave-t9a-self-tests))))
     (if ok
-      (progn (print "[PASS] alien-fmt self-test: 199/199 cases passed") 0)
+      (progn (print "[PASS] alien-fmt self-test: 191/191 cases passed") 0)
       (progn (print "[FAIL] alien-fmt self-test failed") (error "alien-fmt self-test failed")))))
 
 ;;; ============================================================================

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 2: `(vec T N)` widens to an N-slot tuple, never narrows into one.
-(def bad ((v (vec (or i64 str) 2))) -> (tuple i64 i64) v)
-
-(def main () -> i64 0)

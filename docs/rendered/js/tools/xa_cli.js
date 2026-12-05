@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 521 fns, 0 structs | 199 effectful]
+// [Alien pure view (js) | 517 fns, 0 structs | 199 effectful]
 // effects: sys-exec=62, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8185,46 +8185,6 @@ function xacFnEffSyntaxP(eff) {
   }
 }
 
-/** Largest element count a length-indexed vector type may declare, matching the compiler's static bound. */
-/** @returns {bigint} */
-function xacVecLenMax() {
-  return 1048576n;
-}
-
-/** Check whether an AST node is a usable length index of `(vec T N)` / `(f64-vec N)`: an integer in `0..1048576`. */
-/** @param {unknown} x @returns {boolean} */
-function xacVecLenOkP(x) {
-  return (numberp(x) && (al_bool((!f64p(x))) && (al_bool((x >= 0n)) && al_bool((x <= xacVecLenMax())))));
-}
-
-/** Recognize the five unboxed typed-array heads that accept a length index, e.g. `(f64-vec 4)`. */
-/** @param {string} s @returns {boolean} */
-function xacTypedVecHeadP(s) {
-  return (
-    al_equal(s, "f64-vec") ||
-    (
-      al_equal(s, "i64-vec") ||
-      (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
-    )
-  );
-}
-
-/**
- * Check whether every argument of a user-declared parameterized type parses, allowing an effect argument
- * (`(Router !io)`, `(Router !pure)`, `(Router !e)`) wherever the declaration binds an effect parameter.
- */
-/** @param {unknown} xs @param {XacStrIntMap} tmap @returns {boolean} */
-function xacTargListP(xs, tmap) {
-  if ((xs === null)) {
-    return true;
-  } else if ((pairp(xs) &&
-    (al_truthy(xacFnEffSymP(head(xs), true)) || al_truthy(xacTypeExprP(head(xs), tmap))))) {
-    return xacTargListP(tail(xs), tmap);
-  } else {
-    return null;
-  }
-}
-
 /** Validate whether an AST form is a recognized primitive, compound, or declared user type expression. */
 /** @param {unknown} expr @param {XacStrIntMap} tmap @returns {boolean} */
 function xacTypeExprP(expr, tmap) {
@@ -8241,15 +8201,11 @@ function xacTypeExprP(expr, tmap) {
     const hs = stringDowncase(String(hd));
     const s = xacUnbangStr(hd);
     const n = xacProperListLenLoop(args, 0n);
-    if (al_equal(s, "vec")) {
-      return (
-        al_truthy(((n === 1n) ? true : ((n === 2n) ? xacVecLenOkP(head(tail(args))) : null)))
-          ? xacTypeExprP(head(args), tmap)
-          : null
-      );
-    } else if (al_truthy(xacTypedVecHeadP(s))) {
-      return ((n === 1n) ? xacVecLenOkP(head(args)) : null);
-    } else if ((al_equal(hs, "list") || al_equal(hs, "pvec") || al_equal(hs, "?") || al_equal(hs, "future"))) {
+    if ((al_equal(hs, "list") ||
+      al_equal(hs, "pvec") ||
+      al_equal(hs, "?") ||
+      al_equal(hs, "future") ||
+      al_equal(s, "vec"))) {
       return ((n === 1n) ? xacTypeExprP(head(args), tmap) : null);
     } else if ((al_equal(hs, "pair") || al_equal(s, "map"))) {
       return ((n === 2n) ? xacTypeExprListP(args, tmap) : null);
@@ -8275,7 +8231,7 @@ function xacTypeExprP(expr, tmap) {
       );
     } else {
       const nt = al_map_get_or(tmap, hs, 0n);
-      return ((nt > 0n) ? ((n === nt) ? xacTargListP(args, tmap) : null) : null);
+      return ((nt > 0n) ? ((n === nt) ? xacTypeExprListP(args, tmap) : null) : null);
     }
   } else {
     return null;
@@ -9428,35 +9384,28 @@ function xacLeanScanLoop(s, i, n, thm, thmNames, forb, modName, expect, istk) {
 /** @param {string} tname @returns {boolean} */
 function xacPreludeThmP(tname) {
   return (
-    al_equal(tname, "aTruth_aBool")
-      ? true
-      : (
-        al_equal(tname, "aTruth_if_true_nil")
-          ? true
-          : al_or(
-            xacStrStartsWithP(tname, "__xal_vlen_"),
-            () => (
-              al_equal(tname, "aMapGetList_remove_ne") ||
+    al_equal(tname, "aTruth_aBool") ||
+    (
+      al_equal(tname, "aTruth_if_true_nil") ||
+      (
+        al_equal(tname, "aMapGetList_remove_ne") ||
+        (
+          al_equal(tname, "aMapGetOrList_remove_ne") ||
+          (
+            al_equal(tname, "aMapHasList_put_eq") ||
+            (
+              al_equal(tname, "aMapHasList_put_ne") ||
               (
-                al_equal(tname, "aMapGetOrList_remove_ne") ||
+                al_equal(tname, "aMapHasList_remove_eq") ||
                 (
-                  al_equal(tname, "aMapHasList_put_eq") ||
+                  al_equal(tname, "aMapHasList_remove_ne") ||
                   (
-                    al_equal(tname, "aMapHasList_put_ne") ||
+                    al_equal(tname, "aI64VecLenTyped_set") ||
                     (
-                      al_equal(tname, "aMapHasList_remove_eq") ||
+                      al_equal(tname, "aI32VecLenTyped_set") ||
                       (
-                        al_equal(tname, "aMapHasList_remove_ne") ||
-                        (
-                          al_equal(tname, "aI64VecLenTyped_set") ||
-                          (
-                            al_equal(tname, "aI32VecLenTyped_set") ||
-                            (
-                              al_equal(tname, "aU8VecLenTyped_set") ||
-                              (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
-                            )
-                          )
-                        )
+                        al_equal(tname, "aU8VecLenTyped_set") ||
+                        (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
                       )
                     )
                   )
@@ -9464,7 +9413,9 @@ function xacPreludeThmP(tname) {
               )
             )
           )
+        )
       )
+    )
   );
 }
 

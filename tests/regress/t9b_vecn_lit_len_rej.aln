@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 2: a vector literal of the wrong length does not inhabit `(vec T N)`.
-(def bad () -> (vec i64 4) (vec 1 2 3))
-
-(def main () -> i64 0)

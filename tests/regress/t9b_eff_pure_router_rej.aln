@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B Feature 1: an !io handler may not be built into a pure router.
-(struct (Router !e) (routes (list (fn (map) map !e))))
-
-(def io-handler ((m map)) -> map !io (print 1) m)
-
-(def bad () -> (Router !pure) (make-Router (list io-handler)))
-
-(def main () -> i64 0)

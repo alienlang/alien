@@ -1135,16 +1135,19 @@
         (kvpagerstate-pending-writes st1)
         (kvpagerstate-hash-override-key st1))))
 
+  ;; Gather only the requested prefix and build its padding without recounting or appending a copy.
+  (def- block-table-loop ((xs (list i64)) (left i64) (rev (list i64))) -> (list i64)
+    (cond
+      ((fx= left 0) (rev-ints rev))
+      ((null xs) (rev-ints-into rev (repeat-int-loop left -1 nil)))
+      (t (block-table-loop (cdr xs) (fx- left 1) (cons (car xs) rev)))))
+
   ;; Return seq-id's physical block table padded with -1 to exact length max-blocks.
   (def pager-seq-block-table ((st KvPagerState) (seq-id i64) (max-blocks i64)) -> (list i64)
     (if (fx<= max-blocks 0)
-      '()
+      nil
       (let ((seq (get-or (kvpagerstate-seq-tables st) seq-id nil)))
-        (if (null seq)
-          (repeat-int-loop max-blocks -1 '())
-          (let* ((blks (take-ints-loop (seqkventry-blocks seq) max-blocks '()))
-                 (pad-n (fx- max-blocks (length blks))))
-            (append-ints blks (repeat-int-loop pad-n -1 '())))))))
+        (block-table-loop (if (null seq) nil (seqkventry-blocks seq)) max-blocks nil))))
 
   ;; Return seq-id's committed KV written length, or -1 if seq-id is not active.
   (def pager-seq-len ((st KvPagerState) (seq-id i64)) -> i64

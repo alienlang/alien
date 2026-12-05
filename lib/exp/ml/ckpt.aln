@@ -53,15 +53,11 @@
   ;; Strict custom recursive-descent JSON parser (rejects duplicate keys everywhere)
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns t iff byte b is JSON whitespace (space, tab, LF, CR).
-  (def- json-ws-p ((b i64)) -> bool
-    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
-
-  ;; Advances pos past any JSON whitespace bytes in raw[pos..n).
+  ;; Advances pos past any JSON whitespace bytes in raw[pos..n) via native bytes-skip-ws.
   (def- json-skip-ws ((raw str) (pos i64) (n i64)) -> i64
-    (if (and (fx< pos n) (json-ws-p (byte raw pos)))
-      (json-skip-ws raw (fx+ pos 1) n)
-      pos))
+    (if (fx>= pos n)
+      pos
+      (bytes-skip-ws raw pos)))
 
   ;; Converts an ASCII hex digit byte to 0..15, or -1 if invalid.
   (def- hex-val ((b i64)) -> i64
@@ -74,6 +70,12 @@
   ;; Returns t iff v is an exact integer (not f64).
   (def- exact-int-p ((v any)) -> bool
     (and (numberp v) (not (f64p v))))
+
+  ;; Returns t iff v is an exact integer fitting in 61-bit signed fixnum range.
+  (def- fixnum-int-p ((v any)) -> bool
+    (and (exact-int-p v)
+         (>= v -1152921504606846976)
+         (<= v 1152921504606846975)))
 
   ;; Encodes a Unicode codepoint cp in [0, 0x10FFFF] as a UTF-8 byte string.
   (def- utf8-encode-cp ((cp i64)) -> str
@@ -383,23 +385,35 @@
   (def- hex-char ((v i64)) -> str
     (bytes-byte (if (fx< v 10) (fx+ 48 v) (fx+ 87 v))))
 
+  ;; Scans a run of bytes in raw[i..n) requiring no JSON escaping.
+  (def- json-escape-plain-end ((raw str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte raw i)))
+        (if (or (fx< b 32) (fx= b 34) (fx= b 92))
+          i
+          (json-escape-plain-end raw (fx+ i 1) n)))))
+
   ;; Escapes string bytes [i, n) into reversed JSON-escaped string chunks.
   (def- json-escape-loop ((raw str) (i i64) (n i64) (acc (list str))) -> str
     (if (fx>= i n)
       (bytes-concat (reverse acc))
-      (let ((b (byte raw i)))
-        (cond
-          ((fx= b 34) (json-escape-loop raw (fx+ i 1) n (cons "\\\"" acc)))
-          ((fx= b 92) (json-escape-loop raw (fx+ i 1) n (cons "\\\\" acc)))
-          ((fx= b 8) (json-escape-loop raw (fx+ i 1) n (cons "\\b" acc)))
-          ((fx= b 12) (json-escape-loop raw (fx+ i 1) n (cons "\\f" acc)))
-          ((fx= b 10) (json-escape-loop raw (fx+ i 1) n (cons "\\n" acc)))
-          ((fx= b 13) (json-escape-loop raw (fx+ i 1) n (cons "\\r" acc)))
-          ((fx= b 9) (json-escape-loop raw (fx+ i 1) n (cons "\\t" acc)))
-          ((fx< b 32)
-           (let ((esc (cat "\\u00" (cat (hex-char (fxshr b 4)) (hex-char (fxand b 15))))))
-             (json-escape-loop raw (fx+ i 1) n (cons esc acc))))
-          (t (json-escape-loop raw (fx+ i 1) n (cons (bytes-byte b) acc)))))))
+      (let ((end (json-escape-plain-end raw i n)))
+        (if (fx> end i)
+          (if (and (fx= i 0) (fx= end n) (null acc))
+            raw
+            (json-escape-loop raw end n (cons (sub raw i end) acc)))
+          (let* ((b (byte raw i))
+                 (esc (cond
+                        ((fx= b 34) "\\\"")
+                        ((fx= b 92) "\\\\")
+                        ((fx= b 8) "\\b")
+                        ((fx= b 12) "\\f")
+                        ((fx= b 10) "\\n")
+                        ((fx= b 13) "\\r")
+                        ((fx= b 9) "\\t")
+                        (t (cat "\\u00" (cat (hex-char (fxshr b 4)) (hex-char (fxand b 15))))))))
+            (json-escape-loop raw (fx+ i 1) n (cons esc acc)))))))
 
   ;; Encodes an Alien string as a quoted, escaped JSON string literal.
   (def- json-quote ((raw str)) -> str
@@ -489,6 +503,10 @@
       ((eq v t) 1)
       (t 0)))
 
+  ;; Returns 0 for falsy scalar values (nil, 0, 0.0) or 1 otherwise, safe on BigInts.
+  (def- val-to-bool-byte ((v any)) -> i64
+    (if (or (null v) (and (numberp v) (= v 0)) (and (f64p v) (f64= v 0.0))) 0 1))
+
   ;; Packs a flat list of tensor elements according to dtype into a little-endian byte string.
   (def- pack-elems-loop ((dt sym) (xs (list any)) (acc (list str))) -> str
     (if (null xs)
@@ -502,13 +520,108 @@
                       ((eq dt 'f16) (pack-u16-le (bc/f16-to-bits (val-to-f64 v))))
                       ((eq dt 'bf16) (pack-u16-le (bc/bf16-to-bits (val-to-f64 v))))
                       ((eq dt 'i32) (bytes-u32 (num/i32-to-u32 (val-to-i64 v))))
-                      ((eq dt 'i64)
-                       (let ((iv (val-to-i64 v)))
-                         (cat (bytes-u32 (fxand iv 4294967295))
-                              (bytes-u32 (fxand (fxshr iv 32) 4294967295)))))
+                      ((eq dt 'i64) (bytes-u64 (val-to-i64 v)))
                       ((eq dt 'u8) (bytes-byte (fxand (val-to-i64 v) 255)))
-                      (t (bytes-byte (if (or (null v) (and (numberp v) (fx= v 0))) 0 1))))))
+                      (t (bytes-byte (val-to-bool-byte v))))))
         (pack-elems-loop dt (cdr xs) (cons chunk acc)))))
+
+  ;; Packs contiguous pure f32 pvec backwards into ordered 4-byte LE chunks.
+  (def- pack-f32-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (pack-f32-pvec pv (fx- i 1)
+                     (cons (bytes-u32 (bc/f32-rounded-to-bits (val-to-f64 (pvec-ref pv i)))) acc))))
+
+  ;; Packs contiguous pure f64 pvec backwards into ordered 4-byte LE limb chunks (zero intermediate cat).
+  (def- pack-f64-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (let ((b (bc/f64-to-bits (val-to-f64 (pvec-ref pv i)))))
+        (pack-f64-pvec pv (fx- i 1) (cons (bytes-u32 (car b)) (cons (bytes-u32 (cdr b)) acc))))))
+
+  ;; Packs contiguous pure f16 pvec backwards 2 elements per 4-byte LE word.
+  (def- pack-f16-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx< i 0) (bytes-concat acc))
+      ((fx= i 0)
+       (bytes-concat (cons (pack-u16-le (bc/f16-to-bits (val-to-f64 (pvec-ref pv 0)))) acc)))
+      (t
+       (let* ((u1 (bc/f16-to-bits (val-to-f64 (pvec-ref pv i))))
+              (u0 (bc/f16-to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
+         (pack-f16-pvec pv (fx- i 2) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+
+  ;; Packs contiguous pure bf16 pvec backwards 2 elements per 4-byte LE word.
+  (def- pack-bf16-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx< i 0) (bytes-concat acc))
+      ((fx= i 0)
+       (bytes-concat (cons (pack-u16-le (bc/bf16-to-bits (val-to-f64 (pvec-ref pv 0)))) acc)))
+      (t
+       (let* ((u1 (bc/bf16-to-bits (val-to-f64 (pvec-ref pv i))))
+              (u0 (bc/bf16-to-bits (val-to-f64 (pvec-ref pv (fx- i 1))))))
+         (pack-bf16-pvec pv (fx- i 2) (cons (bytes-u32 (fxor u0 (fxshl u1 16))) acc))))))
+
+  ;; Packs contiguous pure i32 pvec backwards into ordered 4-byte LE chunks.
+  (def- pack-i32-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (pack-i32-pvec pv (fx- i 1)
+                     (cons (bytes-u32 (num/i32-to-u32 (val-to-i64 (pvec-ref pv i)))) acc))))
+
+  ;; Packs contiguous pure i64 pvec backwards into ordered 8-byte LE chunks via bytes-u64.
+  (def- pack-i64-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (if (fx< i 0)
+      (bytes-concat acc)
+      (pack-i64-pvec pv (fx- i 1) (cons (bytes-u64 (val-to-i64 (pvec-ref pv i))) acc))))
+
+  ;; Packs contiguous pure u8 pvec backwards 4 bytes per 4-byte LE word.
+  (def- pack-u8-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx< i 0) (bytes-concat acc))
+      ((fx< i 3)
+       (pack-u8-pvec pv (fx- i 1) (cons (bytes-byte (fxand (val-to-i64 (pvec-ref pv i)) 255)) acc)))
+      (t
+       (let* ((b3 (fxand (val-to-i64 (pvec-ref pv i)) 255))
+              (b2 (fxand (val-to-i64 (pvec-ref pv (fx- i 1))) 255))
+              (b1 (fxand (val-to-i64 (pvec-ref pv (fx- i 2))) 255))
+              (b0 (fxand (val-to-i64 (pvec-ref pv (fx- i 3))) 255))
+              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+         (pack-u8-pvec pv (fx- i 4) (cons (bytes-u32 w) acc))))))
+
+  ;; Packs contiguous pure bool pvec backwards 4 booleans per 4-byte LE word.
+  (def- pack-bool-pvec ((pv any) (i i64) (acc (list str))) -> str
+    (cond
+      ((fx< i 0) (bytes-concat acc))
+      ((fx< i 3)
+       (pack-bool-pvec pv (fx- i 1) (cons (bytes-byte (val-to-bool-byte (pvec-ref pv i))) acc)))
+      (t
+       (let* ((b3 (val-to-bool-byte (pvec-ref pv i)))
+              (b2 (val-to-bool-byte (pvec-ref pv (fx- i 1))))
+              (b1 (val-to-bool-byte (pvec-ref pv (fx- i 2))))
+              (b0 (val-to-bool-byte (pvec-ref pv (fx- i 3))))
+              (w (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl b3 24))))))
+         (pack-bool-pvec pv (fx- i 4) (cons (bytes-u32 w) acc))))))
+
+  ;; Encodes a realized or lazy Tensor's data directly from its contiguous pvec when available.
+  (def- pack-tensor-bytes ((dt sym) (tval ten/Tensor)) -> str
+    (let ((real (if (ten/tensor-is-pure-p tval) tval (ten/ml-eval-pure tval))))
+      (if (and (ten/tensor-is-pure-p real)
+               (ten/tensor-contiguous-p real)
+               (fx= (ten/tensor-offset real) 0))
+        (let* ((pv (car (cdr (ten/tensor-storage real))))
+               (n (ten/tensor-numel real))
+               (last (fx- n 1)))
+          (cond
+            ((fx<= n 0) "")
+            ((eq dt 'f32) (pack-f32-pvec pv last nil))
+            ((eq dt 'f64) (pack-f64-pvec pv last nil))
+            ((eq dt 'f16) (pack-f16-pvec pv last nil))
+            ((eq dt 'bf16) (pack-bf16-pvec pv last nil))
+            ((eq dt 'i32) (pack-i32-pvec pv last nil))
+            ((eq dt 'i64) (pack-i64-pvec pv last nil))
+            ((eq dt 'u8) (pack-u8-pvec pv last nil))
+            (t (pack-bool-pvec pv last nil))))
+        (pack-elems-loop dt (ten/tensor-to-list real) nil))))
 
   ;; ---------------------------------------------------------------------------
   ;; safetensors-encode
@@ -562,8 +675,7 @@
              (if (equal dstr "")
                (err (cat "safetensors-encode: unsupported dtype for key " k))
                (let* ((shape (ten/tensor-shape tval))
-                      (vals (ten/tensor-to-list tval))
-                      (bstr (pack-elems-loop dt vals nil))
+                      (bstr (pack-tensor-bytes dt tval))
                       (blen (len bstr))
                       (end (fx+ off blen))
                       (entry (cat (json-quote k)
@@ -756,20 +868,38 @@
           ((fx> s0 cursor) (err "safetensors: gap in data_offsets"))
           (t (check-intervals-loop (cdr xs) e0 data-len))))))
 
-  ;; Unpacks n little-endian f32 values from raw starting at off into a list of f64.
-  (def- unpack-f32-list ((raw str) (off i64) (n i64) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx>= i n)
-      (reverse acc)
-      (let ((v (bc/bits-to-f32 (bytes-u32-at raw (fx+ off (fx* i 4))))))
-        (unpack-f32-list raw off n (fx+ i 1) (cons v acc)))))
+  ;; Mixes a tensor shape list using tensor.aln's exact hash-any encoding for bit-identical content IDs.
+  (def- hash-shape-any ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
+    (if (null shape)
+      (num/hash120-mix-int h 0)
+      (let* ((h1 (num/hash120-mix-int h 7))
+             (h2 (num/hash120-mix-int (num/hash120-mix-int h1 1) (car shape))))
+        (hash-shape-any h2 (cdr shape)))))
 
-  ;; Unpacks n little-endian f64 values from raw starting at off into a list of f64.
-  (def- unpack-f64-list ((raw str) (off i64) (n i64) (i i64) (acc (list f64))) -> (list f64)
+  ;; Unpacks n little-endian f32 values directly into a pvec and bit-identical 120-bit content hash.
+  (def- unpack-f32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
     (if (fx>= i n)
-      (reverse acc)
-      (let* ((p (fx+ off (fx* i 8)))
-             (v (bc/bits-to-f64 (cons (bytes-u32-at raw p) (bytes-u32-at raw (fx+ p 4))))))
-        (unpack-f64-list raw off n (fx+ i 1) (cons v acc)))))
+      (cons pv h)
+      (let* ((bits (bytes-u32-at raw (fx+ off (fxshl i 2))))
+             (v (bc/bits-to-f32 bits))
+             (cbits (if (fx> (fxand bits 2147483647) 2139095040) 2143289344 bits))
+             (h1 (num/hash120-mix-int h cbits)))
+        (unpack-f32-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
+
+  ;; Unpacks n little-endian f64 values directly into a pvec and bit-identical 120-bit content hash.
+  (def- unpack-f64-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
+    (if (fx>= i n)
+      (cons pv h)
+      (let* ((p (fx+ off (fxshl i 3)))
+             (lo (bytes-u32-at raw p))
+             (hi (bytes-u32-at raw (fx+ p 4)))
+             (v (bc/bits-to-f64 (cons lo hi)))
+             (is-nan (and (fx= (fxand hi 2146435072) 2146435072)
+                          (or (not (fx= lo 0)) (not (fx= (fxand hi 1048575) 0)))))
+             (clo (if is-nan 0 lo))
+             (chi (if is-nan 2146959360 hi))
+             (h1 (num/hash120-mix-int (num/hash120-mix-int h clo) chi)))
+        (unpack-f64-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
 
   ;; Mixes a tensor shape (rank and each dimension) into a 120-bit content hash.
   (def- hash-shape-loop ((h (pair i64 i64)) (shape (list i64))) -> (pair i64 i64)
@@ -784,7 +914,7 @@
   (def- unpack-f16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
     (if (fx>= i n)
       (cons pv h)
-      (let* ((bits (unpack-u16-le raw (fx+ off (fx* i 2))))
+      (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
              (v (bc/bits-to-f16 bits))
              (h1 (num/hash120-mix-int h bits)))
         (unpack-f16-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
@@ -793,29 +923,27 @@
   (def- unpack-bf16-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
     (if (fx>= i n)
       (cons pv h)
-      (let* ((bits (unpack-u16-le raw (fx+ off (fx* i 2))))
+      (let* ((bits (unpack-u16-le raw (fx+ off (fxshl i 1))))
              (v (bc/bits-to-bf16 bits))
              (h1 (num/hash120-mix-int h bits)))
         (unpack-bf16-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
 
-  ;; Unpacks n little-endian i32 values from raw starting at off into a list of i64.
-  (def- unpack-i32-list ((raw str) (off i64) (n i64) (i i64) (acc (list i64))) -> (list i64)
+  ;; Unpacks n little-endian i32 values directly into a pvec and bit-identical 120-bit content hash.
+  (def- unpack-i32-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
     (if (fx>= i n)
-      (reverse acc)
-      (let ((v (num/u32-to-i32 (bytes-u32-at raw (fx+ off (fx* i 4))))))
-        (unpack-i32-list raw off n (fx+ i 1) (cons v acc)))))
+      (cons pv h)
+      (let* ((v (num/u32-to-i32 (bytes-u32-at raw (fx+ off (fxshl i 2)))))
+             (h1 (num/hash120-mix-int h v)))
+        (unpack-i32-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
 
-  ;; Unpacks n little-endian i64 values from raw starting at off, rejecting values outside 61-bit fixnum range.
-  (def- unpack-i64-list ((raw str) (off i64) (n i64) (i i64) (acc (list i64))) -> (pair sym any)
+  ;; Unpacks n little-endian i64 values directly into a pvec and hash, rejecting values outside 61-bit fixnum range.
+  (def- unpack-i64-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair sym any)
     (if (fx>= i n)
-      (ok (reverse acc))
-      (let* ((p (fx+ off (fx* i 8)))
-             (lo (bytes-u32-at raw p))
-             (hi (bytes-u32-at raw (fx+ p 4)))
-             (opt (num/u64-to-fixnum-opt (cons lo hi))))
-        (if (null opt)
+      (ok (cons pv h))
+      (let ((v (bytes-i64-at raw (fx+ off (fxshl i 3)))))
+        (if (or (< v -1152921504606846976) (> v 1152921504606846975))
           (err "ckpt: I64 value overflows 61-bit fixnum")
-          (unpack-i64-list raw off n (fx+ i 1) (cons (cdr opt) acc))))))
+          (unpack-i64-pvec raw off n (fx+ i 1) (pvec-push pv v) (num/hash120-mix-int h v))))))
 
   ;; Unpacks n u8 bytes from raw starting at off into a pvec and 120-bit content hash.
   (def- unpack-u8-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
@@ -825,12 +953,13 @@
              (h1 (num/hash120-mix-int h b)))
         (unpack-u8-pvec raw off n (fx+ i 1) (pvec-push pv b) h1))))
 
-  ;; Unpacks n bool bytes from raw starting at off into a list of booleans.
-  (def- unpack-bool-list ((raw str) (off i64) (n i64) (i i64) (acc (list bool))) -> (list bool)
+  ;; Unpacks n bool bytes directly into a 0/1 pvec and bit-identical 120-bit content hash.
+  (def- unpack-bool-pvec ((raw str) (off i64) (n i64) (i i64) (pv any) (h (pair i64 i64))) -> (pair any (pair i64 i64))
     (if (fx>= i n)
-      (reverse acc)
-      (let ((v (not (fx= (byte raw (fx+ off i)) 0))))
-        (unpack-bool-list raw off n (fx+ i 1) (cons v acc)))))
+      (cons pv h)
+      (let* ((v (if (fx= (byte raw (fx+ off i)) 0) 0 1))
+             (h1 (num/hash120-mix-int h v)))
+        (unpack-bool-pvec raw off n (fx+ i 1) (pvec-push pv v) h1))))
 
   ;; Decodes a single validated tensor descriptor from raw starting at data-start.
   (def- decode-one-tensor ((raw str) (data-start i64) (it (list any))) -> (pair sym any)
@@ -838,38 +967,60 @@
            (dstr (car (cdr (cdr (cdr it)))))
            (shape (car (cdr (cdr (cdr (cdr it))))))
            (numel (sh_m/shape-numel shape))
+           (strides (sh_m/shape-contiguous-strides shape))
            (off (fx+ data-start s0)))
       (cond
-        ((equal dstr "F32") (ok (ten/tensor-from-f32-list shape (unpack-f32-list raw off numel 0 nil))))
-        ((equal dstr "F64") (ok (ten/tensor-from-f64-list shape (unpack-f64-list raw off numel 0 nil))))
+        ((equal dstr "F32")
+         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-f32") shape))
+                (res (unpack-f32-pvec raw off numel 0 (pvec-empty) h0))
+                (id (cdr res)))
+           (ok (ten/make-tensor (car id) (cdr id) 'f32 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
+        ((equal dstr "F64")
+         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-f64") shape))
+                (res (unpack-f64-pvec raw off numel 0 (pvec-empty) h0))
+                (id (cdr res)))
+           (ok (ten/make-tensor (car id) (cdr id) 'f64 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
         ((equal dstr "F16")
          (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-f16") shape))
                 (res (unpack-f16-pvec raw off numel 0 (pvec-empty) h0))
-                (pv (car res))
                 (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'f16 shape (sh_m/shape-contiguous-strides shape) 0
-                                (list 'pure-buf pv) (list 'const)))))
+           (ok (ten/make-tensor (car id) (cdr id) 'f16 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
         ((equal dstr "BF16")
          (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-bf16") shape))
                 (res (unpack-bf16-pvec raw off numel 0 (pvec-empty) h0))
-                (pv (car res))
                 (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'bf16 shape (sh_m/shape-contiguous-strides shape) 0
-                                (list 'pure-buf pv) (list 'const)))))
-        ((equal dstr "I32") (ok (ten/tensor-from-i32-list shape (unpack-i32-list raw off numel 0 nil))))
+           (ok (ten/make-tensor (car id) (cdr id) 'bf16 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
+        ((equal dstr "I32")
+         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-i32") shape))
+                (res (unpack-i32-pvec raw off numel 0 (pvec-empty) h0))
+                (id (cdr res)))
+           (ok (ten/make-tensor (car id) (cdr id) 'i32 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
         ((equal dstr "I64")
-         (let ((ires (unpack-i64-list raw off numel 0 nil)))
+         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-i64") shape))
+                (ires (unpack-i64-pvec raw off numel 0 (pvec-empty) h0)))
            (if (not (ok-p ires))
              ires
-             (ok (ten/tensor-from-i64-list shape (cdr ires))))))
+             (let* ((res (cdr ires))
+                    (id (cdr res)))
+               (ok (ten/make-tensor (car id) (cdr id) 'i64 shape strides 0
+                                    (list 'pure-buf (car res)) (list 'const)))))))
         ((equal dstr "U8")
          (let* ((h0 (hash-shape (num/hash120-mix-str (num/hash120-init) "const-u8") shape))
                 (res (unpack-u8-pvec raw off numel 0 (pvec-empty) h0))
-                (pv (car res))
                 (id (cdr res)))
-           (ok (ten/make-tensor (car id) (cdr id) 'u8 shape (sh_m/shape-contiguous-strides shape) 0
-                                (list 'pure-buf pv) (list 'const)))))
-        (t (ok (ten/tensor-from-bool-list shape (unpack-bool-list raw off numel 0 nil)))))))
+           (ok (ten/make-tensor (car id) (cdr id) 'u8 shape strides 0
+                                (list 'pure-buf (car res)) (list 'const)))))
+        (t
+         (let* ((h0 (hash-shape-any (num/hash120-mix-str (num/hash120-init) "const-bool") shape))
+                (res (unpack-bool-pvec raw off numel 0 (pvec-empty) h0))
+                (id (cdr res)))
+           (ok (ten/make-tensor (car id) (cdr id) 'bool shape strides 0
+                                (list 'pure-buf (car res)) (list 'const))))))))
 
   ;; Decodes all validated tensor descriptors into a string-keyed map of Tensors.
   (def- decode-all-tensors ((raw str) (data-start i64) (items (list any)) (m (map str any))) -> (pair sym any)
@@ -1015,33 +1166,39 @@
        (let ((os-res (unpack-opt-state opt-state)))
          (if (not (ok-p os-res))
            os-res
-           (let* ((gen-name (cat "ckpt-" (str step)))
-                  (gen-dir (sh/path-join dir gen-name)))
-             (cond
-               ((not (sh/mkdir-p dir))
-                (err (cat "ckpt-save-resumable: failed to create directory " dir)))
-               ((or (sh/exists-p gen-dir) (sh/symlink-p gen-dir))
-                (err (cat "ckpt-save-resumable: generation directory already exists: " gen-dir)))
-               (t
-                (let* ((tmp-name (cat ".tmp-ckpt-" (cat (str step) (cat "-" (sh/rand-hex 8)))))
-                       (tmp-dir (sh/path-join dir tmp-name)))
-                  (if (or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
-                    (err (cat "ckpt-save-resumable: failed to create temp directory " tmp-dir))
-                    (let ((wres (safetensors-save (sh/path-join tmp-dir "weights.safetensors") params (map))))
-                      (if (not (ok-p wres))
-                        wres
-                        (let* ((os (cdr os-res))
-                               (opt-step (car os))
-                               (m-map (car (cdr os)))
-                               (v-map (car (cdr (cdr os))))
-                               (opt-tensors (prefix-map-loop (map-keys v-map)
-                                                             v-map
-                                                             "v."
-                                                             (prefix-map-loop (map-keys m-map) m-map "m." (map))))
-                               (ores (safetensors-save (sh/path-join tmp-dir "optim.safetensors") opt-tensors (map))))
-                          (if (not (ok-p ores))
-                            ores
-                            (let* ((rk0 (car rng-key))
+           (let* ((os (cdr os-res))
+                  (opt-step (car os))
+                  (m-map (car (cdr os)))
+                  (v-map (car (cdr (cdr os))))
+                  (m-keys (map-keys m-map))
+                  (v-keys (map-keys v-map)))
+             (if (or (not (json-key-list-p m-keys)) (not (json-key-list-p v-keys)))
+               (err "ckpt-save-resumable: optimizer state keys must be UTF-8 strings")
+               (let ((wenc (safetensors-encode params (map))))
+                 (if (not (ok-p wenc))
+                   wenc
+                   (let* ((opt-tensors (prefix-map-loop v-keys
+                                                        v-map
+                                                        "v."
+                                                        (prefix-map-loop m-keys m-map "m." (map))))
+                          (oenc (safetensors-encode opt-tensors (map))))
+                     (if (not (ok-p oenc))
+                       oenc
+                       (let* ((gen-name (cat "ckpt-" (str step)))
+                              (gen-dir (sh/path-join dir gen-name)))
+                         (cond
+                           ((not (sh/mkdir-p dir))
+                            (err (cat "ckpt-save-resumable: failed to create directory " dir)))
+                           ((or (sh/exists-p gen-dir) (sh/symlink-p gen-dir))
+                            (err (cat "ckpt-save-resumable: generation directory already exists: " gen-dir)))
+                           (t
+                            (let* ((tmp-name (cat ".tmp-ckpt-" (cat (str step) (cat "-" (sh/rand-hex 8)))))
+                                   (tmp-dir (sh/path-join dir tmp-name))
+                                   (wpath (sh/path-join tmp-dir "weights.safetensors"))
+                                   (opath (sh/path-join tmp-dir "optim.safetensors"))
+                                   (meta-path (sh/path-join tmp-dir "meta.json"))
+                                   (manifest-path (sh/path-join dir "latest.manifest"))
+                                   (rk0 (car rng-key))
                                    (rk1 (cdr rng-key))
                                    (meta-json (cat "{\"data_offset\":"
                                                    (cat (str data-offset)
@@ -1052,10 +1209,14 @@
                                                                             (cat ",\"rng_k1\":"
                                                                                  (cat (str rk1)
                                                                                       (cat ",\"schema_version\":1,\"step\":"
-                                                                                           (cat (str step) "}")))))))))))
-                                   (meta-path (sh/path-join tmp-dir "meta.json"))
-                                   (manifest-path (sh/path-join dir "latest.manifest")))
+                                                                                           (cat (str step) "}"))))))))))))
                               (cond
+                                ((or (sh/exists-p tmp-dir) (sh/symlink-p tmp-dir) (not (sh/mkdir-p tmp-dir)))
+                                 (err (cat "ckpt-save-resumable: failed to create temp directory " tmp-dir)))
+                                ((not (sh/write-atomic wpath (cdr wenc) nil))
+                                 (err (cat "ckpt-save-resumable: failed to write " wpath)))
+                                ((not (sh/write-atomic opath (cdr oenc) nil))
+                                 (err (cat "ckpt-save-resumable: failed to write " opath)))
                                 ((not (sh/write-atomic meta-path meta-json nil))
                                  (err (cat "ckpt-save-resumable: failed to write " meta-path)))
                                 ((not (sys-rename tmp-dir gen-dir))
@@ -1128,14 +1289,16 @@
                                            (rk1 (map-get meta "rng_k1"))
                                            (doff (map-get meta "data_offset")))
                                        (cond
-                                         ((or (not (exact-int-p sv)) (not (fx= sv 1)))
+                                         ((or (not (exact-int-p sv)) (not (= sv 1)))
                                           (err "ckpt-load-resumable: unsupported schema_version in meta.json"))
-                                         ((or (not (exact-int-p st))
-                                              (not (exact-int-p ost))
-                                              (not (exact-int-p rk0))
-                                              (not (exact-int-p rk1))
-                                              (not (exact-int-p doff)))
-                                          (err "ckpt-load-resumable: meta.json numeric fields must be exact integers"))
+                                         ((or (not (fixnum-int-p st))
+                                              (not (fixnum-int-p ost))
+                                              (not (fixnum-int-p rk0))
+                                              (not (fixnum-int-p rk1))
+                                              (not (fixnum-int-p doff)))
+                                          (err "ckpt-load-resumable: meta.json numeric fields must be exact 61-bit integers"))
+                                         ((or (fx< st 0) (fx< ost 0))
+                                          (err "ckpt-load-resumable: step and opt_step must be non-negative"))
                                          (t
                                           (let* ((params (car (cdr wres)))
                                                  (opt-all (car (cdr ores)))
