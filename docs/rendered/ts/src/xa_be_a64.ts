@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 1038 fns, 0 structs | 6 effectful]
+// [Alien pure view (ts) | 1039 fns, 0 structs | 6 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -37439,8 +37439,31 @@ export function xaBeA64TrampZeroRet(retTy: unknown, acc: unknown): unknown {
 }
 
 /**
+ * Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+ * [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+ */
+export function xaBeA64TrampSaTcOnto(cSym: unknown, failLbl: unknown, acc: unknown): unknown {
+  const okLbl = (".Ltramp_saok_" + cSym);
+  const __th_1 = acc;
+  const __th_2 = cons([sym("adr-ldr-x"), 0n, "rt_sa_main_tc"], __th_1);
+  const __th_3 = cons([sym("cbz"), 0n, failLbl], __th_2);
+  const __th_4 = cons([sym("adr-ldr-x"), 17n, "rt_sa_main_sp_hi"], __th_3);
+  const __th_5 = cons([sym("add-i"), 16n, 31n, 0n], __th_4);
+  const __th_6 = cons([sym("cmp-r"), 16n, 17n], __th_5);
+  const __th_7 = cons([sym("bcond"), "hs", failLbl], __th_6);
+  const __th_8 = cons([sym("ldr-x"), 17n, 0n, 504n], __th_7);
+  const __th_9 = cons([sym("movz"), 9n, 1n, 1n], __th_8);
+  const __th_10 = cons([sym("cmp-r"), 17n, 9n], __th_9);
+  const __th_11 = cons([sym("bcond"), "lo", okLbl], __th_10);
+  const __th_12 = cons([sym("sub-r"), 17n, 17n, 9n], __th_11);
+  const __th_13 = cons([sym("cmp-r"), 16n, 17n], __th_12);
+  const __th_14 = cons([sym("bcond"), "lo", failLbl], __th_13);
+  return cons([sym("lbl"), okLbl], __th_14);
+}
+
+/**
  * Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
- * Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+ * Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
  */
 export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: unknown, retTy: unknown, libP: unknown, tgtDesc: unknown): unknown {
   const m = xaListLen(params);
@@ -37470,7 +37493,7 @@ export function xaBeA64EmitCTrampCore(cSym: unknown, alienFn: unknown, params: u
   const a5b = (
     al_truthy(libP)
       ? cons([sym("bl"), "rt_lib_attach_tc"], a5)
-      : cons([sym("mov-rr"), 0n, 28n], a5)
+      : xaBeA64TrampSaTcOnto(cSym, failLbl, a5)
   );
   const a6 = (() => {
     const __th_1 = a5b;

@@ -93,7 +93,7 @@ function xaBeWasmDataBase() {
   return 2240512n;
 }
 
-/** Size of the non-moving host FFI exchange arena placed right after static data. */
+/** Initial extent of the non-moving host FFI exchange arena, placed right after static data. */
 function xaBeWasmFfiSize() {
   return 4194304n;
 }
@@ -4534,11 +4534,18 @@ function xaBeWasmStubBody(nm, mc) {
     return [null, xaObjWasmI64Const(-38n, null)];
   } else if (al_equal(nm, "rt_wasm_memory_size")) {
     return [
-      null,
+      [126n],
       (() => {
         const __th_1 = null;
         const __th_2 = xaObjWasmMemorySize(__th_1);
-        return xaObjWasmOp(173n, __th_2);
+        const __th_3 = xaObjWasmOp(173n, __th_2);
+        const __th_4 = xaObjWasmLocalTee(0n, __th_3);
+        const __th_5 = xaObjWasmI64Const(16n, __th_4);
+        const __th_6 = xaObjWasmOp(134n, __th_5);
+        const __th_7 = xaObjWasmI64Const(4096n, __th_6);
+        const __th_8 = xaObjWasmOp(125n, __th_7);
+        const __th_9 = xaObjWasmGlobalSet(xaBeWasmGMemlim(), __th_8);
+        return xaObjWasmLocalGet(0n, __th_9);
       })()
     ];
   } else if (al_equal(nm, "rt_wasm_memory_grow")) {
@@ -4852,9 +4859,127 @@ function xaBeWasmThunkRet(rvt, acc) {
   }
 }
 
-/** FFI exchange arena allocator (first-fit free list, 16-byte granular) backing alien_wasm_alloc/free. */
+/**
+ * The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
+ * instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+ * Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
+ */
 function xaBeWasmRtFfiRoutines() {
   return [
+    [
+      sym("routine"),
+      "rt_wasm_ffi_take",
+      [
+        [sym("h"), sym("i64")],
+        [sym("sz"), sym("i64")],
+        [sym("avail"), sym("i64")],
+        [sym("link"), sym("i64")],
+        [sym("next"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("if"),
+        [sym("u>"), sym("avail"), sym("sz")],
+        [
+          sym("let"),
+          [[sym("rem"), sym("i64"), [sym("+"), sym("h"), sym("sz")]]],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 0n, sym("next")],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 8n, [sym("-"), sym("avail"), sym("sz")]],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("link")], 0n, sym("rem")]
+        ],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("link")], 0n, sym("next")]
+      ],
+      [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n, [sym("or"), sym("sz"), 1n]],
+      [sym("ret"), [sym("+"), sym("h"), 16n]]
+    ],
+    [
+      sym("routine"),
+      "rt_wasm_ffi_grow",
+      [[sym("sz"), sym("i64")], [sym("last"), sym("i64")], [sym("last-link"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+          [sym("extent-cell"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_extent"]],
+          [sym("extent"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent-cell")], 0n]],
+          [sym("end"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8n]],
+          [sym("mm"), sym("i64"), [sym("sym-addr"), "rt_wasm_mm_brk"]],
+          [sym("brk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("mm")], 0n]],
+          [sym("h"), sym("i64"), [sym("+"), sym("brk"), 16n]],
+          [sym("link"), sym("i64"), sym("last")]
+        ],
+        [
+          sym("if"),
+          [sym("=="), sym("brk"), sym("end")],
+          [
+            sym("progn"),
+            [sym("set!"), sym("h"), sym("brk")],
+            [
+              sym("if"),
+              [sym("!="), sym("last"), sym("head")],
+              [
+                sym("if"),
+                [
+                  sym("=="),
+                  [sym("+"), sym("last"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("last")], 8n]],
+                  sym("brk")
+                ],
+                [sym("progn"), [sym("set!"), sym("h"), sym("last")], [sym("set!"), sym("link"), sym("last-link")]]
+              ]
+            ]
+          ]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("need"), sym("i64"), [sym("and"), [sym("+"), sym("h"), sym("sz"), 65535n], -65536n]],
+            [sym("top"), sym("i64"), [sym("shl"), [sym("call"), "rt_wasm_memory_size"], 16n]]
+          ],
+          [
+            sym("if"),
+            [sym("u>"), sym("need"), sym("top")],
+            [
+              sym("if"),
+              [
+                sym("<"),
+                [sym("call"), "rt_wasm_memory_grow", [sym("shr"), [sym("-"), sym("need"), sym("top")], 16n]],
+                0n
+              ],
+              [sym("ret"), 0n]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("brk"), sym("end")],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("brk")], 0n, sym("extent")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("extent-cell")], 0n, sym("brk")],
+              [sym("set!"), sym("extent"), sym("brk")]
+            ]
+          ],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8n, sym("need")],
+          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("mm")], 0n, sym("need")],
+          [
+            sym("ret"),
+            [
+              sym("call"),
+              "rt_wasm_ffi_take",
+              sym("h"),
+              sym("sz"),
+              [sym("-"), sym("need"), sym("h")],
+              sym("link"),
+              0n
+            ]
+          ]
+        ]
+      ]
+    ],
     [
       sym("routine"),
       "rt_wasm_ffi_alloc",
@@ -4868,6 +4993,7 @@ function xaBeWasmRtFfiRoutines() {
         [
           [sym("sz"), sym("i64"), [sym("+"), [sym("and"), [sym("+"), sym("n"), 15n], -16n], 16n]],
           [sym("prev"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+          [sym("prev-link"), sym("i64"), sym("prev")],
           [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n]]
         ],
         [
@@ -4883,52 +5009,16 @@ function xaBeWasmRtFfiRoutines() {
               sym("if"),
               [sym("u>="), sym("csz"), sym("sz")],
               [
-                sym("progn"),
-                [
-                  sym("if"),
-                  [sym("u>="), [sym("-"), sym("csz"), sym("sz")], 16n],
-                  [
-                    sym("let"),
-                    [[sym("rem"), sym("i64"), [sym("+"), sym("cur"), sym("sz")]]],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 0n, sym("nxt")],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("rem")], 8n, [sym("-"), sym("csz"), sym("sz")]],
-                    [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("rem")]
-                  ],
-                  [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("nxt")]
-                ],
-                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n, [sym("or"), sym("sz"), 1n]],
-                [sym("ret"), [sym("+"), sym("cur"), 16n]]
+                sym("ret"),
+                [sym("call"), "rt_wasm_ffi_take", sym("cur"), sym("sz"), sym("csz"), sym("prev"), sym("nxt")]
               ]
             ],
+            [sym("set!"), sym("prev-link"), sym("prev")],
             [sym("set!"), sym("prev"), sym("cur")],
             [sym("set!"), sym("cur"), sym("nxt")]
           ]
         ],
-        [
-          sym("let*"),
-          [
-            [
-              sym("brk"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]], 0n]
-            ],
-            [
-              sym("lim"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_end"]], 0n]
-            ]
-          ],
-          [sym("if"), [sym("u>"), [sym("+"), sym("brk"), sym("sz")], sym("lim")], [sym("ret"), 0n]],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]],
-            0n,
-            [sym("+"), sym("brk"), sym("sz")]
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("brk")], 8n, [sym("or"), sym("sz"), 1n]],
-          [sym("ret"), [sym("+"), sym("brk"), 16n]]
-        ]
+        [sym("ret"), [sym("call"), "rt_wasm_ffi_grow", sym("sz"), sym("prev"), sym("prev-link")]]
       ]
     ],
     [
@@ -4939,21 +5029,13 @@ function xaBeWasmRtFfiRoutines() {
       null,
       [sym("attrs"), sym("noguard")],
       [
-        sym("let*"),
-        [
-          [sym("base"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_base"]],
-          [
-            sym("brk"),
-            sym("i64"),
-            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_brk"]], 0n]
-          ]
-        ],
+        sym("let"),
+        [[sym("base"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_base"]]],
         [
           sym("if"),
           [
             sym("or"),
-            [sym("u<"), sym("p"), [sym("+"), sym("base"), 16n]],
-            [sym("u>="), sym("p"), sym("brk")],
+            [sym("u<"), sym("p"), [sym("+"), sym("base"), 32n]],
             [sym("!="), [sym("and"), sym("p"), 15n], 0n]
           ],
           [sym("ret")]
@@ -4964,26 +5046,92 @@ function xaBeWasmRtFfiRoutines() {
           [
             [sym("h"), sym("i64"), [sym("-"), sym("p"), 16n]],
             [sym("sz"), sym("i64"), [sym("+"), [sym("and"), [sym("+"), sym("n"), 15n], -16n], 16n]],
-            [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]]
+            [sym("end"), sym("i64"), [sym("+"), sym("h"), sym("sz")]],
+            [
+              sym("extent"),
+              sym("i64"),
+              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_wasm_ffi_extent"]], 0n]
+            ],
+            [sym("head"), sym("i64"), [sym("sym-addr"), "rt_wasm_ffi_free_head"]],
+            [sym("prev"), sym("i64"), sym("head")],
+            [sym("cur"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("head")], 0n]],
+            [sym("left-sz"), sym("i64"), 0n]
+          ],
+          [
+            sym("while"),
+            [sym("and"), [sym("!="), sym("extent"), 0n], [sym("u<"), sym("h"), [sym("+"), sym("extent"), 16n]]],
+            [sym("set!"), sym("extent"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 0n]]
+          ],
+          [sym("if"), [sym("=="), sym("extent"), 0n], [sym("ret")]],
+          [
+            sym("if"),
+            [sym("u>"), sym("end"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("extent")], 8n]],
+            [sym("ret")]
+          ],
+          [
+            sym("if"),
+            [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n], [sym("or"), sym("sz"), 1n]],
+            [sym("ret")]
+          ],
+          [
+            sym("while"),
+            [sym("and"), [sym("!="), sym("cur"), 0n], [sym("u<"), sym("cur"), sym("h")]],
+            [sym("set!"), sym("prev"), sym("cur")],
+            [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]]
+          ],
+          [
+            sym("if"),
+            [sym("and"), [sym("!="), sym("cur"), 0n], [sym("u>"), sym("end"), sym("cur")]],
+            [sym("ret")]
+          ],
+          [
+            sym("if"),
+            [sym("!="), sym("prev"), sym("head")],
+            [
+              sym("progn"),
+              [sym("set!"), sym("left-sz"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("prev")], 8n]],
+              [sym("if"), [sym("u>"), [sym("+"), sym("prev"), sym("left-sz")], sym("h")], [sym("ret")]]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("=="), sym("end"), sym("cur")],
+            [
+              sym("progn"),
+              [
+                sym("set!"),
+                sym("sz"),
+                [sym("+"), sym("sz"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 8n]]
+              ],
+              [sym("set!"), sym("cur"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cur")], 0n]]
+            ]
           ],
           [
             sym("if"),
             [
-              sym("or"),
-              [sym("u>"), [sym("+"), sym("h"), sym("sz")], sym("brk")],
-              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n], [sym("or"), sym("sz"), 1n]]
+              sym("and"),
+              [sym("!="), sym("prev"), sym("head")],
+              [sym("=="), [sym("+"), sym("prev"), sym("left-sz")], sym("h")]
             ],
-            [sym("ret")]
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n, 0n],
+              [
+                sym("store"),
+                sym("i64"),
+                [sym("i64->ptr"), sym("prev")],
+                8n,
+                [sym("+"), sym("left-sz"), sym("sz")]
+              ],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("cur")]
+            ],
+            [
+              sym("progn"),
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n, sym("sz")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 0n, sym("cur")],
+              [sym("store"), sym("i64"), [sym("i64->ptr"), sym("prev")], 0n, sym("h")]
+            ]
           ],
-          [
-            sym("store"),
-            sym("i64"),
-            [sym("i64->ptr"), sym("h")],
-            0n,
-            [sym("load"), sym("i64"), [sym("i64->ptr"), sym("head")], 0n]
-          ],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("h")], 8n, sym("sz")],
-          [sym("store"), sym("i64"), [sym("i64->ptr"), sym("head")], 0n, sym("h")],
           [sym("ret")]
         ]
       ]
@@ -5288,27 +5436,33 @@ function xaBeWasmGenRtInit(mc) {
     const __th_21 = xaBeWasmAddr32("rt_wasm_mm_brk", 0n, __th_20);
     const __th_22 = xaBeWasmAddr64("rt_wasm_mmap_base", 0n, __th_21);
     const __th_23 = xaObjWasmMem(55n, 3n, 0n, __th_22);
-    const __th_24 = xaBeWasmAddr32("rt_wasm_ffi_brk", 0n, __th_23);
+    const __th_24 = xaBeWasmAddr32("rt_wasm_ffi_extent", 0n, __th_23);
     const __th_25 = xaBeWasmAddr64("rt_wasm_ffi_base", 0n, __th_24);
     const __th_26 = xaObjWasmMem(55n, 3n, 0n, __th_25);
-    const __th_27 = xaBeWasmAddr32("rt_wasm_ffi_end", 0n, __th_26);
+    const __th_27 = xaBeWasmAddr32("rt_wasm_ffi_base", 0n, __th_26);
     const __th_28 = xaBeWasmAddr64("rt_wasm_ffi_limit", 0n, __th_27);
-    const __th_29 = xaObjWasmMem(55n, 3n, 0n, __th_28);
-    const __th_30 = xaObjWasmI64Const(xaBeWasmShadowHi(), __th_29);
-    const __th_31 = xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_30);
-    const __th_32 = xaObjWasmI64Const(0n, __th_31);
-    const __th_33 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_32);
-    const __th_34 = xaObjWasmI64Const(0n, __th_33);
-    const __th_35 = xaObjWasmI64Const(0n, __th_34);
-    const __th_36 = xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_35);
-    const __th_37 = xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_36);
-    const __th_38 = xaObjWasmI32Const(2n, __th_37);
-    const __th_39 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_38);
-    const __th_40 = xaObjWasmCatchAll(__th_39);
-    const __th_41 = xaObjWasmI32Const(-1n, __th_40);
-    const __th_42 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_41);
-    const __th_43 = xaObjWasmRethrow(0n, __th_42);
-    return xaObjWasmEnd(__th_43);
+    const __th_29 = xaObjWasmMem(55n, 3n, 8n, __th_28);
+    const __th_30 = xaBeWasmAddr32("rt_wasm_ffi_free_head", 0n, __th_29);
+    const __th_31 = xaBeWasmAddr64("rt_wasm_ffi_base", 16n, __th_30);
+    const __th_32 = xaObjWasmMem(55n, 3n, 0n, __th_31);
+    const __th_33 = xaBeWasmAddr32("rt_wasm_ffi_base", 16n, __th_32);
+    const __th_34 = xaObjWasmI64Const((xaBeWasmFfiSize() - 16n), __th_33);
+    const __th_35 = xaObjWasmMem(55n, 3n, 8n, __th_34);
+    const __th_36 = xaObjWasmI64Const(xaBeWasmShadowHi(), __th_35);
+    const __th_37 = xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_36);
+    const __th_38 = xaObjWasmI64Const(0n, __th_37);
+    const __th_39 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38);
+    const __th_40 = xaObjWasmI64Const(0n, __th_39);
+    const __th_41 = xaObjWasmI64Const(0n, __th_40);
+    const __th_42 = xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_41);
+    const __th_43 = xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_42);
+    const __th_44 = xaObjWasmI32Const(2n, __th_43);
+    const __th_45 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_44);
+    const __th_46 = xaObjWasmCatchAll(__th_45);
+    const __th_47 = xaObjWasmI32Const(-1n, __th_46);
+    const __th_48 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_47);
+    const __th_49 = xaObjWasmRethrow(0n, __th_48);
+    return xaObjWasmEnd(__th_49);
   })();
   return ["__wasm_rt_init", null, null, null, a];
 }
@@ -5745,11 +5899,9 @@ function xaBeWasmOwnData() {
     [46n, 0n],
     [0n, "rt_wasm_mm_brk"],
     [46n, 0n],
+    [0n, "rt_wasm_ffi_extent"],
+    [46n, 0n],
     [0n, "rt_wasm_ffi_free_head"],
-    [46n, 0n],
-    [0n, "rt_wasm_ffi_brk"],
-    [46n, 0n],
-    [0n, "rt_wasm_ffi_end"],
     [46n, 0n],
     [0n, "rt_wasm_tail_argv"],
     [49n, 8192n],

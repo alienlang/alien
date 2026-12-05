@@ -9785,7 +9785,10 @@ export function xaAirLExtEmitCleanups(cnt: unknown, st: unknown): unknown {
   }
 }
 
-/** Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`. */
+/**
+ * Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+ * ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
+ */
 export function xaAirLExtUnmarshalRet(rty: unknown, rawV: unknown, st: unknown): unknown {
   if (al_equal(rty, "void")) {
     return xaAirLEmitNil(st);
@@ -9806,7 +9809,8 @@ export function xaAirLExtUnmarshalRet(rty: unknown, rawV: unknown, st: unknown):
     const r1 = xaAirLEmit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), rawV]], st);
     return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1));
   } else if (al_equal(rty, "bool")) {
-    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), rawV]], st);
+    const r1 = xaAirLEmit1("b1", "i64", "l.and", [[sym("var"), rawV], [sym("imm-i"), 255n]], st);
+    return xaAirLEmit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), head(r1)]], tail(r1));
   } else {
     return xaAirLEmitNil(st);
   }

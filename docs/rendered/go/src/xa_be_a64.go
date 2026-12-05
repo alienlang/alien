@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 1038 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 1039 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -36811,8 +36811,29 @@ func xaBeA64TrampZeroRet(retTy any, acc any) any {
 	}
 }
 
+// Standalone TC acquisition onto acc: x0 = rt_sa_main_tc only when sp lies inside the registered main-thread stack
+// [TC[504] - 64 KiB, rt_sa_main_sp_hi), else branch to fail-lbl (never trusts the caller's callee-saved x28).
+func xaBeA64TrampSaTcOnto(cSym any, failLbl any, acc any) any {
+	okLbl := alCat(".Ltramp_saok_", cSym)
+	__th_1 := acc
+	__th_2 := alCons([]any{alSym("adr-ldr-x"), 0, "rt_sa_main_tc"}, __th_1)
+	__th_3 := alCons([]any{alSym("cbz"), 0, failLbl}, __th_2)
+	__th_4 := alCons([]any{alSym("adr-ldr-x"), 17, "rt_sa_main_sp_hi"}, __th_3)
+	__th_5 := alCons([]any{alSym("add-i"), 16, 31, 0}, __th_4)
+	__th_6 := alCons([]any{alSym("cmp-r"), 16, 17}, __th_5)
+	__th_7 := alCons([]any{alSym("bcond"), "hs", failLbl}, __th_6)
+	__th_8 := alCons([]any{alSym("ldr-x"), 17, 0, 504}, __th_7)
+	__th_9 := alCons([]any{alSym("movz"), 9, 1, 1}, __th_8)
+	__th_10 := alCons([]any{alSym("cmp-r"), 17, 9}, __th_9)
+	__th_11 := alCons([]any{alSym("bcond"), "lo", okLbl}, __th_10)
+	__th_12 := alCons([]any{alSym("sub-r"), 17, 17, 9}, __th_11)
+	__th_13 := alCons([]any{alSym("cmp-r"), 16, 17}, __th_12)
+	__th_14 := alCons([]any{alSym("bcond"), "lo", failLbl}, __th_13)
+	return alCons([]any{alSym("lbl"), okLbl}, __th_14)
+}
+
 // Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
-// Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+// Preserves x18; uses rt_lib_attach_tc (pthread_getspecific) in --lib mode or the main-thread stack anchor standalone.
 func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP any, tgtDesc any) any {
 	m := xaListLen(params)
 	clsList := xaBeA64ClassifyArgs(params, tgtDesc, 0)
@@ -36838,7 +36859,7 @@ func xaBeA64EmitCTrampCore(cSym any, alienFn any, params any, retTy any, libP an
 	a3 := xaBeA64TrampSaveRegs(alSym("d"), cFprs, a2)
 	a4 := xaBeA64TrampSaveRegs(alSym("x"), inGprs, a3)
 	a5 := xaBeA64TrampSaveRegs(alSym("d"), inFprs, a4)
-	a5b := func() any { if alTruthy(libP) { return alCons([]any{alSym("bl"), "rt_lib_attach_tc"}, a5) }; return alCons([]any{alSym("mov-rr"), 0, 28}, a5) }()
+	a5b := func() any { if alTruthy(libP) { return alCons([]any{alSym("bl"), "rt_lib_attach_tc"}, a5) }; return xaBeA64TrampSaTcOnto(cSym, failLbl, a5) }()
 	a6 := func() any {
 		__th_1 := a5b
 		__th_2 := alCons([]any{alSym("cbz"), 0, failLbl}, __th_1)

@@ -8760,7 +8760,8 @@ def xa_air_l_ext_emit_cleanups(cnt, st):
     else:
         return xa_air_l_ext_emit_cleanups(al_wrap((cnt - 1)), xa_air_l_emit_0("call.rt", [[sym("imm-sym"), "rt_ffi_cleanup_pop_one"]], st))
 
-# Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val`.
+# Unmarshal the raw C-ABI return value of `call.ext` back into a tagged Alien `val` (a C `bool` keeps only its
+# ABI-defined low byte, so garbage above bit 7 in x0/rax never reads as true).
 def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
     if al_equal(rty, "void"):
         return xa_air_l_emit_nil(st)
@@ -8781,7 +8782,8 @@ def xa_air_l_ext_unmarshal_ret(rty, raw_v, st):
         r1 = xa_air_l_emit1("fd", "f64", "l.cvt.f64.f32", [[sym("var"), raw_v]], st)
         return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_box_f64"], [sym("var"), head(r1)]], tail(r1))
     elif al_equal(rty, "bool"):
-        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), raw_v]], st)
+        r1 = xa_air_l_emit1("b1", "i64", "l.and", [[sym("var"), raw_v], [sym("imm-i"), 255]], st)
+        return xa_air_l_emit1("rv", "val", "call.rt", [[sym("imm-sym"), "rt_ffi_bool_to_val"], [sym("var"), head(r1)]], tail(r1))
     else:
         return xa_air_l_emit_nil(st)
 
