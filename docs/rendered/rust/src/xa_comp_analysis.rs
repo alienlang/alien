@@ -50958,7 +50958,7 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
     if (hn == "i64-vec-set") {
         "i64-vec"
-    } else if ((hn == "f64-vec-set") || (hn == "f64-vec-axpy")) {
+    } else if ((hn == "f64-vec-set") || (hn == "f64-vec-axpy") || (hn == "ffi-read-f64-vec-into!")) {
         "f64-vec"
     } else if (hn == "f32-vec-set") {
         "f32-vec"
@@ -50988,7 +50988,8 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "f32-vec-set") ||
                 (hn == "i32-vec-set") ||
                 (hn == "u8-vec-set") ||
-                (hn == "map-put"))) ||
+                (hn == "map-put") ||
+                (hn == "ffi-read-f64-vec-into!"))) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
         0
     } else {

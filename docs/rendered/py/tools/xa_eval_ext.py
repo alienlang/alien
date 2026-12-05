@@ -18018,7 +18018,7 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
     elif al_equal(__xar_case_k, sym("ffi-ptr-null?")):
         p = xae_expect_int(xae_arity1(arg_vals, "ffi-ptr-null?"), "ffi-ptr-null?")
         return al_bool(al_num_eq(p, 0))
-    elif al_equal(__xar_case_k, sym("ffi-ptr-add")) or al_equal(__xar_case_k, sym("ffi-read-bytes")) or al_equal(__xar_case_k, sym("ffi-write-bytes")) or al_equal(__xar_case_k, sym("ffi-read-str")) or al_equal(__xar_case_k, sym("ffi-read-cstr")) or al_equal(__xar_case_k, sym("ffi-read-i64")) or al_equal(__xar_case_k, sym("ffi-write-i64")) or al_equal(__xar_case_k, sym("ffi-read-f64")) or al_equal(__xar_case_k, sym("ffi-write-f64")):
+    elif al_equal(__xar_case_k, sym("ffi-ptr-add")) or al_equal(__xar_case_k, sym("ffi-read-bytes")) or al_equal(__xar_case_k, sym("ffi-write-bytes")) or al_equal(__xar_case_k, sym("ffi-read-str")) or al_equal(__xar_case_k, sym("ffi-read-cstr")) or al_equal(__xar_case_k, sym("ffi-read-i64")) or al_equal(__xar_case_k, sym("ffi-write-i64")) or al_equal(__xar_case_k, sym("ffi-read-f64")) or al_equal(__xar_case_k, sym("ffi-write-f64")) or al_equal(__xar_case_k, sym("ffi-read-u8")) or al_equal(__xar_case_k, sym("ffi-write-u8")) or al_equal(__xar_case_k, sym("ffi-memcpy")) or al_equal(__xar_case_k, sym("ffi-memset")) or al_equal(__xar_case_k, sym("ffi-read-f64-vec")) or al_equal(__xar_case_k, sym("ffi-read-f64-vec-into!")) or al_equal(__xar_case_k, sym("ffi-write-f64-vec")) or al_equal(__xar_case_k, sym("ffi-read-i64-vec")) or al_equal(__xar_case_k, sym("ffi-write-i64-vec")):
         return xae_raise(("FFI error: cannot execute foreign memory builtin '" + str(bname) + "' in alien-eval interpreter (compile with --out-obj)"))
     else:
         return xae_raise(("Unknown builtin: " + str(bname)))
@@ -18583,7 +18583,16 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec")
     ])
     return [
         m2,
@@ -18661,7 +18670,16 @@ def xae_make_pure_env() -> list[Any]:
         sym("ffi-read-i64"),
         sym("ffi-write-i64"),
         sym("ffi-read-f64"),
-        sym("ffi-write-f64")
+        sym("ffi-write-f64"),
+        sym("ffi-read-u8"),
+        sym("ffi-write-u8"),
+        sym("ffi-memcpy"),
+        sym("ffi-memset"),
+        sym("ffi-read-f64-vec"),
+        sym("ffi-read-f64-vec-into!"),
+        sym("ffi-write-f64-vec"),
+        sym("ffi-read-i64-vec"),
+        sym("ffi-write-i64-vec")
     ])
     return map_put(xae_genv_with_bindings(env, bm), 7, cons(sym("pure-env"), None))
 

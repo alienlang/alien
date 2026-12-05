@@ -15119,7 +15119,27 @@ pub fn xa_air_rt_bclo_table() -> Val {
         vec!["hmac_sha256", 2],
         vec!["xa_jit_sandbox_isolated", -1]
     ], m0);
-    m1
+    let m2 = xa_air_rt_bclo_add_specs(vec![
+        vec!["ffi_ptr_add", 2, "rt_ffi_ptr_add"],
+        vec!["ffi_read_bytes", 2, "rt_ffi_read_bytes"],
+        vec!["ffi_write_bytes", 3, "rt_ffi_write_bytes"],
+        vec!["ffi_read_str", 2, "rt_ffi_read_str"],
+        vec!["ffi_read_cstr", 2, "rt_ffi_read_cstr"],
+        vec!["ffi_read_i64", 2, "rt_ffi_read_i64"],
+        vec!["ffi_write_i64", 3, "rt_ffi_write_i64"],
+        vec!["ffi_read_f64", 2, "rt_ffi_read_f64"],
+        vec!["ffi_write_f64", 3, "rt_ffi_write_f64"],
+        vec!["ffi_read_u8", 2, "rt_ffi_read_u8"],
+        vec!["ffi_write_u8", 3, "rt_ffi_write_u8"],
+        vec!["ffi_memcpy", 3, "rt_ffi_memcpy"],
+        vec!["ffi_memset", 3, "rt_ffi_memset"],
+        vec!["ffi_read_f64_vec", 2, "rt_ffi_read_f64_vec"],
+        vec!["ffi_read_f64_vec_into", 3, "rt_ffi_read_f64_vec_into"],
+        vec!["ffi_write_f64_vec", 3, "rt_ffi_write_f64_vec"],
+        vec!["ffi_read_i64_vec", 2, "rt_ffi_read_i64_vec"],
+        vec!["ffi_write_i64_vec", 3, "rt_ffi_write_i64_vec"]
+    ], m1);
+    m2
 }
 
 /// Records a referenced builtin closure label once if present in the builtin-closure table. Every table key

@@ -990,7 +990,16 @@ xan_impure_op_p(Sym) ->
                 (S =:= "ffi-read-i64") orelse
                 (S =:= "ffi-write-i64") orelse
                 (S =:= "ffi-read-f64") orelse
-                (S =:= "ffi-write-f64"))
+                (S =:= "ffi-write-f64") orelse
+                (S =:= "ffi-read-u8") orelse
+                (S =:= "ffi-write-u8") orelse
+                (S =:= "ffi-memcpy") orelse
+                (S =:= "ffi-memset") orelse
+                (S =:= "ffi-read-f64-vec") orelse
+                (S =:= "ffi-read-f64-vec-into!") orelse
+                (S =:= "ffi-write-f64-vec") orelse
+                (S =:= "ffi-read-i64-vec") orelse
+                (S =:= "ffi-write-i64-vec"))
     end.
 
 %% Allowlist of pure built-in functions permitted during the static purity audit.

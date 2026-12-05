@@ -60452,7 +60452,7 @@ xa_uq_fresh_ro_p(Hn, Argc) ->
 xa_uq_upd_result_base(Hn, Vbase) ->
     case (Hn =:= "i64-vec-set") of
         true -> "i64-vec";
-        false -> case ((Hn =:= "f64-vec-set") orelse (Hn =:= "f64-vec-axpy")) of
+        false -> case ((Hn =:= "f64-vec-set") orelse (Hn =:= "f64-vec-axpy") orelse (Hn =:= "ffi-read-f64-vec-into!")) of
             true -> "f64-vec";
             false -> case (Hn =:= "f32-vec-set") of
                 true -> "f32-vec";
@@ -60486,7 +60486,8 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                     (Hn =:= "f32-vec-set") orelse
                     (Hn =:= "i32-vec-set") orelse
                     (Hn =:= "u8-vec-set") orelse
-                    (Hn =:= "map-put"))) orelse
+                    (Hn =:= "map-put") orelse
+                    (Hn =:= "ffi-read-f64-vec-into!"))) orelse
             ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of
             true -> 0;
             false -> -1
