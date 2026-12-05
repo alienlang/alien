@@ -1104,7 +1104,11 @@
 ;; `proofAsSorry`, `byAsSorry`, `terminalTacticsAsSorry` and `allowUnsafeReducibility` name the options that
 ;; switch the kernel or its warnings off (also outside a `set_option` line, e.g. through `Lean.Option.set`).
 ;; `with_weak_namespace` opens a namespace this scanner does not track, so a theorem declared under it would
-;; be recorded (and audited) under the wrong name. `trace_state`, `show_term` and `show_term_elab` print the goal or
+;; be recorded (and audited) under the wrong name. `include` injects arbitrary section variables (such as
+;; `variable (h : _root_.False)`) into every theorem in scope even when the statement never mentions them,
+;; `renaming` lets `open M renaming Fake -> Decidable` bypass class-name allowlists via overload disambiguation,
+;; and `export` re-exports namespace or class members into outer scopes (`export C (False)`).
+;; `trace_state`, `show_term` and `show_term_elab` print the goal or
 ;; the elaborated proof as info lines a forged report could hide among (like `trace "msg"`, `by?` and the `?`
 ;; suggestion printers, which the stripper marks), and so do the grind-mode state printers `show_state`,
 ;; `show_asserted`, `show_true`, `show_false`, `show_eqcs`, `show_cases`, `show_local_thms` and `show_goals`
@@ -1119,6 +1123,9 @@
       (equal tok "partial")
       (equal tok "unsafe")
       (equal tok "prelude")
+      (equal tok "include")
+      (equal tok "renaming")
+      (equal tok "export")
       (equal tok "native")
       (equal tok "native_decide")
       (equal tok "bv_decide")
@@ -1500,21 +1507,677 @@
           (rv-scan-decls-loop code ed n (cdr cl) nil ind pub prv aud dcl))))))
 
 ;; Record one theorem under its exact fully-qualified name, keeping private theorems out of the audited set but
-;; still resolvable by a later `#print axioms`.
-(def rv-scan-theorem (code i n st priv ind pub prv aud dcl)
+;; still resolvable by a later `#print axioms`. Rejects any name shadowing a Lean core symbol or namespace.
+(def rv-scan-theorem (code i n st priv ind pub prv aud dmaps)
   (let* ((p (rv-skip-ws code i n))
          (ed (rv-lean-name-end code p n))
-         (nm (if (fx> ed p) (sub code p ed) "")))
+         (nm (if (fx> ed p) (sub code p ed) ""))
+         (comps (rv-ns-components-loop st nil))
+         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps "theorem") nil)))
     (cond
       ((fx<= ed p) (cons 'err "'theorem' without a name"))
       ((rv-lean-kw-p nm) (cons 'err (cat "'theorem' followed by reserved word '" nm "'")))
+      ((not (null why)) (cons 'err why))
       (t
-       (let ((full (rv-qualify-name (rv-ns-components-loop st nil) nm)))
+       (let ((full (rv-qualify-name comps nm)))
          (rv-scan-decls-loop code ed n st nil ind
            (if priv pub (cons full pub))
            (if priv (cons full prv) prv)
            aud
-           (put dcl full t)))))))
+           (rv-dmaps-add-val (rv-dmaps-add-dcl dmaps full) (rv-last-dot-comp nm))))))))
+
+;; Scan backwards for the last '.' byte in s[0..i), returning its index or -1 when absent.
+(def rv-last-dot-idx (s i)
+  (cond
+    ((fx< i 0) -1)
+    ((fx= (byte s i) 46) i)
+    (t (rv-last-dot-idx s (fx- i 1)))))
+
+;; Return the final dot-separated component of a Lean name (`Evil.False` -> `False`, `Nat.private` -> `private`).
+(def rv-last-dot-comp (nm)
+  (let* ((n (len nm))
+         (dot (rv-last-dot-idx nm (fx- n 1))))
+    (if (fx< dot 0) nm (sub nm (fx+ dot 1) n))))
+
+;; True when base names a Lean 4 Prelude logic/equality/type/typeclass symbol or namespace that a proof file must
+;; never shadow (`def False : Prop := True`, `abbrev Nat := Unit`, `def Nat.succ`, `abbrev Decidable := LT`).
+(def rv-core-shadow-name-p (base)
+  (or (equal base "False") (equal base "True") (equal base "Eq") (equal base "HEq")
+      (equal base "Ne") (equal base "Not") (equal base "And") (equal base "Or")
+      (equal base "Iff") (equal base "Exists") (equal base "Nonempty") (equal base "Empty")
+      (equal base "PEmpty") (equal base "Unit") (equal base "PUnit") (equal base "Prop")
+      (equal base "Type") (equal base "Sort") (equal base "Subtype") (equal base "Sigma")
+      (equal base "PSigma") (equal base "Prod") (equal base "PProd") (equal base "Sum")
+      (equal base "PSum") (equal base "PLift") (equal base "ULift") (equal base "Function")
+      (equal base "Nat") (equal base "Int") (equal base "Bool") (equal base "List")
+      (equal base "Option") (equal base "Array") (equal base "String") (equal base "Char")
+      (equal base "Float") (equal base "Float32") (equal base "Fin") (equal base "BitVec")
+      (equal base "UInt8") (equal base "UInt16") (equal base "UInt32") (equal base "UInt64")
+      (equal base "USize") (equal base "Int8") (equal base "Int16") (equal base "Int32")
+      (equal base "Int64") (equal base "ISize") (equal base "Except") (equal base "IO")
+      (equal base "Decidable") (equal base "DecidablePred") (equal base "DecidableRel")
+      (equal base "DecidableEq") (equal base "Inhabited") (equal base "BEq") (equal base "LawfulBEq")
+      (equal base "OfNat") (equal base "LT") (equal base "LE") (equal base "Add")
+      (equal base "Sub") (equal base "Mul") (equal base "Div") (equal base "Mod")
+      (equal base "HAdd") (equal base "HSub") (equal base "HMul") (equal base "HDiv")
+      (equal base "HMod") (equal base "HPow") (equal base "Neg") (equal base "ShiftLeft")
+      (equal base "ShiftRight") (equal base "AndOp") (equal base "OrOp") (equal base "XorOp")
+      (equal base "Complement") (equal base "Coe") (equal base "CoeOut") (equal base "CoeSort")
+      (equal base "CoeFun") (equal base "GetElem") (equal base "Membership") (equal base "Append")
+      (equal base "HAppend") (equal base "ToString") (equal base "Repr") (equal base "Ord")
+      (equal base "Hashable") (equal base "Monad") (equal base "Functor") (equal base "Applicative")
+      (equal base "Pure") (equal base "Bind") (equal base "Seq")))
+
+;; True when base is a core lowercase Lean 4 value or tactic helper that a declaration must never shadow.
+(def rv-core-value-shadow-p (base)
+  (or (equal base "true") (equal base "false") (equal base "decide")
+      (equal base "trivial") (equal base "rfl") (equal base "default")))
+
+;; Return the first dot-component in parts that matches rv-core-shadow-name-p, or nil when none does.
+(def rv-first-core-part (parts)
+  (cond
+    ((null parts) nil)
+    ((rv-core-shadow-name-p (car parts)) (car parts))
+    (t (rv-first-core-part (cdr parts)))))
+
+;; Return the rejection message when declaring `kw nm` inside open namespace components comps would shadow a core
+;; Lean type/logic/typeclass symbol, core namespace (`Nat.succ`, `Bool.true`), or core value (`true`, `false`,
+;; `decide`, `id`), or nil when the name is clean. Keeps root `String.private` (r33 projection control) and
+;; qualified user methods like `GCReloc.id` allowed.
+(def rv-decl-shadow-reason (nm comps kw)
+  (let* ((clean (if (s/starts-with nm "_root_.") (sub nm 7 (len nm)) nm))
+         (parts (rv-split-dots clean))
+         (base (rv-last-dot-comp clean))
+         (core-hit (rv-first-core-part parts)))
+    (cond
+      ((and (not (null core-hit)) (not (and (null comps) (equal clean "String.private"))))
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core name '" core-hit "'"))
+      ((rv-core-value-shadow-p base)
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol '" base "'"))
+      ((and (equal base "id") (fx= (length parts) 1))
+       (cat "forbidden declaration '" kw " " nm "' shadowing Lean core symbol 'id'"))
+      (t nil))))
+
+;; Bundle declaration tracking maps: #(declared-theorems file-classes file-nominal-types value-basenames).
+(def rv-dmaps-empty ()
+  (vec (map) (map) (map) (map)))
+
+;; Record a declared theorem's full name in dmaps slot 0.
+(def rv-dmaps-add-dcl (dmaps full)
+  (vec (put (at dmaps 0) full t) (at dmaps 1) (at dmaps 2) (at dmaps 3)))
+
+;; Record a file-local class's full name in dmaps slot 1.
+(def rv-dmaps-add-cls (dmaps full)
+  (vec (at dmaps 0) (put (at dmaps 1) full t) (at dmaps 2) (at dmaps 3)))
+
+;; Record a file-local nominal type (`inductive`/`coinductive`/`structure`) in dmaps slot 2.
+(def rv-dmaps-add-ty (dmaps full)
+  (vec (at dmaps 0) (at dmaps 1) (put (at dmaps 2) full t) (at dmaps 3)))
+
+;; Record a `def`/`abbrev`/`theorem`/`instance` unqualified basename in dmaps slot 3 to detect alias shadowing.
+(def rv-dmaps-add-val (dmaps base)
+  (if (fx= (len base) 0)
+    dmaps
+    (vec (at dmaps 0) (at dmaps 1) (at dmaps 2) (put (at dmaps 3) base t))))
+
+;; True when UTF-8 left white curly bracket `⦃` (U+2983) starts at code[p..n).
+(def rv-utf8-brace-open-p (code p n)
+  (and (fx< (fx+ p 2) n)
+       (fx= (byte code p) 226)
+       (fx= (byte code (fx+ p 1)) 166)
+       (fx= (byte code (fx+ p 2)) 131)))
+
+;; True when UTF-8 right white curly bracket `⦄` (U+2984) starts at code[p..n).
+(def rv-utf8-brace-close-p (code p n)
+  (and (fx< (fx+ p 2) n)
+       (fx= (byte code p) 226)
+       (fx= (byte code (fx+ p 1)) 166)
+       (fx= (byte code (fx+ p 2)) 132)))
+
+;; True when a Lean function arrow (`->` or UTF-8 `→`, U+2192) starts at code[p..n).
+(def rv-arrow-at-p (code p n)
+  (or (and (fx< (fx+ p 1) n) (fx= (byte code p) 45) (fx= (byte code (fx+ p 1)) 62))
+      (and (fx< (fx+ p 2) n)
+           (fx= (byte code p) 226)
+           (fx= (byte code (fx+ p 1)) 134)
+           (fx= (byte code (fx+ p 2)) 146))))
+
+;; True when `(` at code[p] opens a `(priority := ...)` instance option.
+(def rv-priority-paren-p (code p n)
+  (let* ((q1 (rv-skip-ws code (fx+ p 1) n))
+         (qe (rv-lean-name-end code q1 n)))
+    (and (fx= (fx- qe q1) 8)
+         (string-eq-at code q1 "priority")
+         (let ((q2 (rv-skip-ws code qe n)))
+           (and (fx< (fx+ q2 1) n)
+                (fx= (byte code q2) 58)
+                (fx= (byte code (fx+ q2 1)) 61))))))
+
+;; Scan a `class` header from p to its body (`where`, `:=`, `|`) or next command at bracket depth 0, returning t
+;; if `extends` appears. Rejecting `class ... extends` closes parent-coercion instances (`class MyLT extends LT Nat`).
+(def rv-class-header-has-extends-p (code p n depth)
+  (if (fx>= p n)
+    nil
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-class-header-has-extends-p code (fx+ p 1) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0) nil (rv-class-header-has-extends-p code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-class-header-has-extends-p code (fx+ p 3) n (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) nil (rv-class-header-has-extends-p code (fx+ p 3) n (fx- depth 1))))
+        ((and (fx= depth 0) (fx= c 58) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61)) nil)
+        ((and (fx= depth 0) (fx= c 124)) nil)
+        ((rv-digit-p c)
+         (rv-class-header-has-extends-p code (rv-scan-lean-numeral code p n) n depth))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-class-header-has-extends-p code (rv-lean-ident-end code de n) n depth)
+             (rv-class-header-has-extends-p code de n depth))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((fx> depth 0) (rv-class-header-has-extends-p code ed n depth))
+             ((equal tok "extends") t)
+             ((equal tok "where") nil)
+             ((rv-lean-command-kw-p tok) nil)
+             (t (rv-class-header-has-extends-p code ed n depth)))))
+        (t (rv-class-header-has-extends-p code (fx+ p 1) n depth))))))
+
+;; Scan an `instance` header from p to its top-level `:` (depth 0, not `:=`), rejecting `(priority := ...)`,
+;; missing explicit type signatures, and instance names that shadow core Lean symbols.
+;; Returns ('ok . (after-colon-idx . opt-name)) or ('err . msg).
+(def rv-inst-find-colon (code p n depth saw-name opt-name comps)
+  (if (fx>= p n)
+    (cons 'err "unterminated 'instance' header (missing ': <Class>')")
+    (let ((c (byte code p)))
+      (cond
+        ((and (fx= depth 0) (fx= c 40) (rv-priority-paren-p code p n))
+         (cons 'err "forbidden '(priority := ...)' on 'instance' declaration"))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-inst-find-colon code (fx+ p 1) n (fx+ depth 1) saw-name opt-name comps))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0)
+           (cons 'err "unbalanced closing bracket in 'instance' header")
+           (rv-inst-find-colon code (fx+ p 1) n (fx- depth 1) saw-name opt-name comps)))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-inst-find-colon code (fx+ p 3) n (fx+ depth 1) saw-name opt-name comps))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0)
+           (cons 'err "unbalanced closing bracket in 'instance' header")
+           (rv-inst-find-colon code (fx+ p 3) n (fx- depth 1) saw-name opt-name comps)))
+        ((and (fx= depth 0) (fx= c 58))
+         (if (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))
+           (cons 'err "forbidden 'instance' without an explicit ': <Class>' type signature")
+           (cons 'ok (cons (fx+ p 1) opt-name))))
+        ((rv-digit-p c)
+         (rv-inst-find-colon code (rv-scan-lean-numeral code p n) n depth saw-name opt-name comps))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-inst-find-colon code (rv-lean-ident-end code de n) n depth saw-name opt-name comps)
+             (rv-inst-find-colon code de n depth saw-name opt-name comps))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((fx> depth 0) (rv-inst-find-colon code ed n depth saw-name opt-name comps))
+             ((equal tok "where")
+              (cons 'err "forbidden 'instance' without an explicit ': <Class>' type signature"))
+             ((rv-lean-command-kw-p tok)
+              (cons 'err (cat "unterminated 'instance' header before '" tok "'")))
+             ((not saw-name)
+              (let ((why (rv-decl-shadow-reason tok comps "instance")))
+                (if (not (null why))
+                  (cons 'err why)
+                  (rv-inst-find-colon code ed n depth t tok comps))))
+             (t (rv-inst-find-colon code ed n depth saw-name opt-name comps)))))
+        (t (rv-inst-find-colon code (fx+ p 1) n depth saw-name opt-name comps))))))
+
+;; Verify the tail of an `instance` target type from p up to `:=`, `where`, or `|` at bracket depth 0 contains no
+;; top-level arrow (`->`/`→`) or nested `:` that would turn the head class into a premise returning another class.
+(def rv-inst-target-no-arrow-p (code p n depth)
+  (if (fx>= p n)
+    (cons 'err "unterminated 'instance' target type (missing ':=' or 'where')")
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-inst-target-no-arrow-p code (fx+ p 1) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0)
+           (cons 'err "unbalanced closing bracket in 'instance' target type")
+           (rv-inst-target-no-arrow-p code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-inst-target-no-arrow-p code (fx+ p 3) n (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0)
+           (cons 'err "unbalanced closing bracket in 'instance' target type")
+           (rv-inst-target-no-arrow-p code (fx+ p 3) n (fx- depth 1))))
+        ((and (fx= depth 0) (fx= c 58))
+         (if (and (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 61))
+           (cons 'ok t)
+           (cons 'err "unexpected ':' at top level of 'instance' target type")))
+        ((and (fx= depth 0) (fx= c 124))
+         (cons 'ok t))
+        ((and (fx= depth 0) (rv-arrow-at-p code p n))
+         (cons 'err "forbidden arrow '->'/'→' at top level of 'instance' target type"))
+        ((rv-digit-p c)
+         (rv-inst-target-no-arrow-p code (rv-scan-lean-numeral code p n) n depth))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-inst-target-no-arrow-p code (rv-lean-ident-end code de n) n depth)
+             (rv-inst-target-no-arrow-p code de n depth))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (cond
+             ((fx> depth 0) (rv-inst-target-no-arrow-p code ed n depth))
+             ((equal tok "where") (cons 'ok t))
+             ((rv-lean-command-kw-p tok)
+              (cons 'err (cat "unterminated 'instance' target type before '" tok "'")))
+             (t (rv-inst-target-no-arrow-p code ed n depth)))))
+        (t (rv-inst-target-no-arrow-p code (fx+ p 1) n depth))))))
+
+;; Extract the head type identifier of a `DecidableEq T` / `Inhabited T` (or `(T ...)`) target starting at p.
+(def rv-inst-extract-arg-type (code p n)
+  (let* ((p0 (rv-skip-ws code p n))
+         (p1 (if (and (fx< p0 n) (fx= (byte code p0) 40)) (rv-skip-ws code (fx+ p0 1) n) p0))
+         (ed (rv-lean-name-end code p1 n)))
+    (if (fx> ed p1) (sub code p1 ed) "")))
+
+;; True when the outermost open namespace is `Std` or `Init`, where an unqualified name resolves to Lean's
+;; Prelude/Std hierarchy rather than a root-level declaration in this file.
+(def rv-std-root-ns-p (comps)
+  (and (not (null comps))
+       (or (equal (car comps) "Std") (equal (car comps) "Init"))))
+
+;; Candidate file-local resolutions of nm inside open namespace components comps without falling back to a bare
+;; root declaration when inside a namespace (blocking `class ToFormat` at root + `namespace Std; instance : ToFormat Nat`).
+(def rv-inst-local-candidates (comps nm)
+  (cond
+    ((s/starts-with nm "_root_.") (list (sub nm 7 (len nm))))
+    ((null comps) (list nm))
+    (t (rv-join-prefixes (rv-ns-prefixes-loop comps "" nil) nm nil))))
+
+;; Enforce the strict instance-target allowlist right after the top-level `:` of an `instance` declaration:
+;; only `Decidable` / `DecidableRel`, `DecidableEq` / `Inhabited` on nominal types declared in this file, and
+;; non-extending classes declared in this file (matched within the active namespace scope) are accepted.
+(def rv-inst-check-target (code p n comps dmaps)
+  (let ((c0 (rv-skip-ws code p n)))
+    (if (not (fx> (rv-lean-id-first-len code c0 n) 0))
+      (cons 'err "forbidden 'instance' target type: must start directly with an allowlisted class name")
+      (let* ((ce (rv-lean-ident-end code c0 n))
+             (cls-nm (sub code c0 ce))
+             (cls-base (rv-last-dot-comp cls-nm))
+             (tail-ok (rv-inst-target-no-arrow-p code ce n 0))
+             (cls-map (at dmaps 1))
+             (tys-map (at dmaps 2))
+             (val-bases (at dmaps 3)))
+        (cond
+          ((not (eq (car tail-ok) 'ok)) tail-ok)
+          ((has val-bases cls-base)
+           (cons 'err (cat "forbidden 'instance' target '" cls-nm
+                           "': name collides with a non-class declaration in this file")))
+          ((or (equal cls-nm "Decidable") (equal cls-nm "DecidableRel")
+               (equal cls-nm "_root_.Decidable") (equal cls-nm "_root_.DecidableRel"))
+           (cons 'ok t))
+          ((or (equal cls-nm "DecidableEq") (equal cls-nm "Inhabited")
+               (equal cls-nm "_root_.DecidableEq") (equal cls-nm "_root_.Inhabited"))
+           (let* ((ty-nm (rv-inst-extract-arg-type code ce n))
+                  (ty-base (rv-last-dot-comp ty-nm))
+                  (ty-hit (if (and (fx> (len ty-nm) 0)
+                                   (not (and (rv-std-root-ns-p comps) (not (s/starts-with ty-nm "_root_.")))))
+                            (rv-resolve-audit-name (rv-inst-local-candidates comps ty-nm) tys-map)
+                            "")))
+             (cond
+               ((or (fx= (len ty-nm) 0) (rv-core-shadow-name-p ty-base))
+                (cons 'err (cat "forbidden '" cls-nm "' instance for core or non-nominal type '" ty-nm "'")))
+               ((has val-bases ty-base)
+                (cons 'err (cat "forbidden '" cls-nm "' instance for '" ty-nm
+                                "': name collides with a non-type declaration in this file")))
+               ((fx= (len ty-hit) 0)
+                (cons 'err (cat "forbidden '" cls-nm "' instance for external type '" ty-nm
+                                "' (only nominal types declared in this file are allowed)")))
+               (t (cons 'ok t)))))
+          ((and (not (and (rv-std-root-ns-p comps) (not (s/starts-with cls-nm "_root_."))))
+                (fx> (len (rv-resolve-audit-name (rv-inst-local-candidates comps cls-nm) cls-map)) 0))
+           (cons 'ok t))
+          (t
+           (cons 'err (cat "forbidden 'instance' for class '" cls-nm
+                           "' (only file-local classes, Decidable/DecidableRel, and DecidableEq/Inhabited"
+                           " on file-local types are allowed)"))))))))
+
+;; Validate an `instance` declaration with pure lookahead, then resume scanning right after `instance` so every
+;; binder, target expression and body token still runs through the full declaration scanner.
+(def rv-scan-instance (code i n st ind pub prv aud dmaps)
+  (let* ((comps (rv-ns-components-loop st nil))
+         (hdr (rv-inst-find-colon code i n 0 nil "" comps)))
+    (if (not (eq (car hdr) 'ok))
+      hdr
+      (let* ((colon-pos (car (cdr hdr)))
+             (opt-name (cdr (cdr hdr)))
+             (tgt (rv-inst-check-target code colon-pos n comps dmaps)))
+        (if (not (eq (car tgt) 'ok))
+          tgt
+          (rv-scan-decls-loop code i n st nil ind pub prv aud
+            (if (fx> (len opt-name) 0)
+              (rv-dmaps-add-val dmaps (rv-last-dot-comp opt-name))
+              dmaps)))))))
+
+;; Validate a `def` or `abbrev` declaration name against core-name shadowing and record its basename.
+(def rv-scan-value-decl (code i n st ind pub prv aud dmaps kw)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-lean-name-end code p n))
+         (nm (if (fx> ed p) (sub code p ed) ""))
+         (comps (rv-ns-components-loop st nil))
+         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil)))
+    (if (not (null why))
+      (cons 'err why)
+      (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud
+        (if (fx> ed p) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm)) dmaps)))))
+
+;; Validate a `structure`, `inductive`, or `coinductive` name against core-name shadowing and record it as nominal.
+(def rv-scan-type-decl (code i n st ind pub prv aud dmaps kw)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-lean-name-end code p n))
+         (nm (if (fx> ed p) (sub code p ed) ""))
+         (comps (rv-ns-components-loop st nil))
+         (why (if (fx> ed p) (rv-decl-shadow-reason nm comps kw) nil)))
+    (if (not (null why))
+      (cons 'err why)
+      (let ((dmaps2 (if (fx> ed p)
+                      (rv-dmaps-add-ty dmaps (rv-qualify-name comps nm))
+                      dmaps)))
+        (rv-scan-decls-loop code (if (fx> ed p) ed i) n st nil ind pub prv aud dmaps2)))))
+
+;; Validate a `class` declaration: reject `class abbrev`, core-name shadowing, and `extends` clauses (which
+;; auto-register parent typeclass coercions), and record the file-local class in dmaps.
+(def rv-scan-class (code i n st ind pub prv aud dmaps)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-lean-name-end code p n))
+         (nm (if (fx> ed p) (sub code p ed) ""))
+         (comps (rv-ns-components-loop st nil)))
+    (cond
+      ((equal nm "abbrev")
+       (cons 'err "forbidden 'class abbrev' declaration: class aliases may not be declared in a proof file"))
+      ((equal nm "inductive")
+       (let* ((p2 (rv-skip-ws code ed n))
+              (ed2 (rv-lean-name-end code p2 n))
+              (nm2 (if (fx> ed2 p2) (sub code p2 ed2) ""))
+              (why2 (if (fx> ed2 p2) (rv-decl-shadow-reason nm2 comps "class inductive") nil)))
+         (cond
+           ((or (fx<= ed2 p2) (rv-lean-kw-p nm2)) (cons 'err "'class inductive' without a name"))
+           ((not (null why2)) (cons 'err why2))
+           (t
+            (let* ((full (rv-qualify-name comps nm2))
+                   (dm2 (rv-dmaps-add-ty (rv-dmaps-add-cls dmaps full) full)))
+              (rv-scan-decls-loop code ed2 n st nil 'ctor pub prv aud dm2))))))
+      ((or (fx<= ed p) (rv-lean-kw-p nm)) (cons 'err "'class' without a name"))
+      ((not (null (rv-decl-shadow-reason nm comps "class")))
+       (cons 'err (rv-decl-shadow-reason nm comps "class")))
+      ((rv-class-header-has-extends-p code ed n 0)
+       (cons 'err (cat "forbidden 'class " nm " ... extends ...': proof-file classes may not extend other classes")))
+      (t
+       (let ((full (rv-qualify-name comps nm)))
+         (rv-scan-decls-loop code ed n st nil ind pub prv aud (rv-dmaps-add-cls dmaps full)))))))
+
+;; Reject standalone `deriving instance ... for ...` while keeping attached `deriving DecidableEq, Repr, BEq`.
+(def rv-scan-deriving (code i n st ind pub prv aud dmaps)
+  (let* ((p (rv-skip-ws code i n))
+         (ed (rv-lean-name-end code p n))
+         (nm (if (fx> ed p) (sub code p ed) "")))
+    (if (equal nm "instance")
+      (cons 'err "forbidden standalone 'deriving instance' declaration")
+      (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps))))
+
+;; Locate the matching ']' for a '[' opened at bracket depth, or -1 if unterminated.
+(def rv-find-rbrack-end (code p n depth)
+  (if (fx>= p n)
+    -1
+    (let ((c (byte code p)))
+      (cond
+        ((fx= c 91) (rv-find-rbrack-end code (fx+ p 1) n (fx+ depth 1)))
+        ((fx= c 93) (if (fx= depth 1) p (rv-find-rbrack-end code (fx+ p 1) n (fx- depth 1))))
+        (t (rv-find-rbrack-end code (fx+ p 1) n depth))))))
+
+;; True when body (trimmed contents of a `variable [...]` instance-implicit binder) matches the strict proof-suite
+;; allowlist (`AValModel` or `JoinSemilattice <ident>`). Lean 4 auto-includes `[...]` binders without `include`, so
+;; arbitrary instance binders (`[inst : Inhabited False]`, `[Bad]`) would silently add absurd hypotheses.
+(def rv-allowed-var-inst-p (body)
+  (cond
+    ((equal body "AValModel") t)
+    ((and (s/starts-with body "JoinSemilattice")
+          (fx> (len body) 15)
+          (rv-ws-p (byte body 15)))
+     (let* ((bn (len body))
+            (p1 (rv-skip-ws body 15 bn))
+            (ed1 (rv-lean-name-end body p1 bn))
+            (arg (if (fx> ed1 p1) (sub body p1 ed1) "")))
+       (and (fx= ed1 bn) (fx> (len arg) 0) (not (rv-lean-kw-p arg))
+            (null (rv-decl-shadow-reason arg nil "variable")))))
+    (t nil)))
+
+;; Scan `variable` binders from p up to the next command at depth 0, rejecting any `[...]` instance-implicit binder
+;; outside `rv-allowed-var-inst-p`.
+(def rv-var-check-binders (code p n depth)
+  (if (fx>= p n)
+    (cons 'ok t)
+    (let ((c (byte code p)))
+      (cond
+        ((and (fx= depth 0) (fx= c 91))
+         (let ((rb (rv-find-rbrack-end code (fx+ p 1) n 1)))
+           (if (fx< rb 0)
+             (cons 'err "unterminated '[...]' binder in 'variable' command")
+             (let ((body (s/trim (sub code (fx+ p 1) rb))))
+               (if (rv-allowed-var-inst-p body)
+                 (rv-var-check-binders code (fx+ rb 1) n 0)
+                 (cons 'err (cat "forbidden instance-implicit binder '[" body
+                                 "]' in 'variable' command (only [AValModel] and [JoinSemilattice <ident>] are allowed)")))))))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-var-check-binders code (fx+ p 1) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0)
+           (cons 'ok t)
+           (rv-var-check-binders code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n) (rv-var-check-binders code (fx+ p 3) n (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) (cons 'ok t) (rv-var-check-binders code (fx+ p 3) n (fx- depth 1))))
+        ((and (fx= depth 0) (fx= c 64) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 91)) (cons 'ok t))
+        ((and (fx= depth 0) (fx= c 35) (fx< (fx+ p 1) n)
+              (fx>= (byte code (fx+ p 1)) 97) (fx<= (byte code (fx+ p 1)) 122))
+         (cons 'ok t))
+        ((rv-digit-p c) (rv-var-check-binders code (rv-scan-lean-numeral code p n) n depth))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-var-check-binders code (rv-lean-ident-end code de n) n depth)
+             (rv-var-check-binders code de n depth))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (if (and (fx= depth 0) (or (rv-lean-command-kw-p tok) (equal tok "where")))
+             (cons 'ok t)
+             (rv-var-check-binders code ed n depth))))
+        (t (rv-var-check-binders code (fx+ p 1) n depth))))))
+
+;; Validate a `variable` declaration's instance-implicit `[...]` binders, then resume right after `variable`.
+(def rv-scan-variable (code i n st ind pub prv aud dmaps)
+  (let ((chk (rv-var-check-binders code i n 0)))
+    (if (not (eq (car chk) 'ok))
+      chk
+      (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps))))
+
+;; True when code[p..n) starts a top-level Lean command that terminates a `where` or `let rec` block.
+(def rv-where-stop-at-p (code p n)
+  (cond
+    ((fx>= p n) t)
+    ((and (fx= (byte code p) 35) (fx< (fx+ p 1) n)
+          (fx>= (byte code (fx+ p 1)) 97) (fx<= (byte code (fx+ p 1)) 122))
+     t)
+    ((fx> (rv-lean-id-first-len code p n) 0)
+     (let ((tok (sub code p (rv-lean-ident-end code p n))))
+       (and (rv-lean-command-kw-p tok)
+            (not (equal tok "private"))
+            (not (equal tok "protected"))
+            (not (equal tok "noncomputable")))))
+    (t nil)))
+
+;; Skip leading visibility/attribute modifiers before a `where` or `let rec` entry name.
+(def rv-where-skip-mods (code p n)
+  (let ((q (rv-skip-htab code p n)))
+    (cond
+      ((fx>= q n) q)
+      ((and (fx= (byte code q) 64) (fx< (fx+ q 1) n) (fx= (byte code (fx+ q 1)) 91))
+       (let ((rb (bytes-find-byte code (fx+ q 2) 93)))
+         (if (fx< rb 0) q (rv-where-skip-mods code (fx+ rb 1) n))))
+      ((fx> (rv-lean-id-first-len code q n) 0)
+       (let* ((ed (rv-lean-ident-end code q n))
+              (tok (sub code q ed)))
+         (if (or (equal tok "private") (rv-decl-modifier-p tok))
+           (rv-where-skip-mods code ed n)
+           q)))
+      (t q))))
+
+;; True when a `where` or `let rec` candidate name ending at p is followed (after optional `.{...}`, bracketed
+;; binders, or same-line bare parameters) by `:` or `:=` (across whitespace) or same-line `|`, identifying a field
+;; or local helper declaration rather than an ordinary expression.
+(def rv-where-entry-head-p (code p n depth)
+  (if (fx>= p n)
+    nil
+    (let ((c (byte code p)))
+      (cond
+        ((rv-htab-sp-p c) (rv-where-entry-head-p code (fx+ p 1) n depth))
+        ((fx= c 13) (rv-where-entry-head-p code (fx+ p 1) n depth))
+        ((and (fx= depth 0) (fx= c 10))
+         (let ((q (rv-skip-ws code (fx+ p 1) n)))
+           (and (fx< q n) (fx= (byte code q) 58))))
+        ((and (fx> depth 0) (fx= c 10)) (rv-where-entry-head-p code (fx+ p 1) n depth))
+        ((or (fx= c 40) (fx= c 91) (fx= c 123)) (rv-where-entry-head-p code (fx+ p 1) n (fx+ depth 1)))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0) nil (rv-where-entry-head-p code (fx+ p 1) n (fx- depth 1))))
+        ((rv-utf8-brace-open-p code p n) (rv-where-entry-head-p code (fx+ p 3) n (fx+ depth 1)))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0) nil (rv-where-entry-head-p code (fx+ p 3) n (fx- depth 1))))
+        ((fx> depth 0) (rv-where-entry-head-p code (fx+ p 1) n depth))
+        ((fx= c 58) t)
+        ((fx= c 124) t)
+        ((and (fx= c 46) (fx< (fx+ p 1) n) (fx= (byte code (fx+ p 1)) 123))
+         (rv-where-entry-head-p code (fx+ p 2) n 1))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let* ((ed (rv-lean-ident-end code p n))
+                (tok (sub code p ed)))
+           (if (rv-lean-kw-p tok) nil (rv-where-entry-head-p code ed n 0))))
+        (t nil)))))
+
+;; Check one candidate declaration/field entry at p inside a `where` or `let rec` block against core-name shadowing.
+(def rv-check-one-where-entry (code p n comps kw)
+  (let* ((q (rv-where-skip-mods code p n))
+         (ed (rv-lean-name-end code q n))
+         (nm (if (fx> ed q) (sub code q ed) "")))
+    (cond
+      ((or (fx<= ed q) (rv-lean-kw-p nm)) (cons 'ok t))
+      (t
+       (let ((q2 (rv-skip-ws code ed n)))
+         (cond
+           ((and (fx< (fx+ q2 1) n) (fx= (byte code q2) 58) (fx= (byte code (fx+ q2 1)) 58))
+            (let ((why (rv-decl-shadow-reason nm comps kw)))
+              (if (not (null why))
+                (cons 'err why)
+                (rv-check-one-where-entry code (rv-skip-ws code (fx+ q2 2) n) n comps kw))))
+           ((rv-where-entry-head-p code ed n 0)
+            (let ((why (rv-decl-shadow-reason nm comps kw)))
+              (if (not (null why)) (cons 'err why) (cons 'ok t))))
+           (t (cons 'ok t))))))))
+
+;; Scan subsequent entries of a `where` (or comma-separated mutual `let rec`) block at bracket depth 0 up to the
+;; next top-level command, rejecting any field or helper shadowing a core Lean symbol.
+(def rv-scan-where-rest (code p n comps depth kw sep-comma)
+  (if (fx>= p n)
+    (cons 'ok t)
+    (let ((c (byte code p)))
+      (cond
+        ((or (fx= c 40) (fx= c 91) (fx= c 123))
+         (rv-scan-where-rest code (fx+ p 1) n comps (fx+ depth 1) kw sep-comma))
+        ((or (fx= c 41) (fx= c 93) (fx= c 125))
+         (if (fx<= depth 0)
+           (cons 'ok t)
+           (rv-scan-where-rest code (fx+ p 1) n comps (fx- depth 1) kw sep-comma)))
+        ((rv-utf8-brace-open-p code p n)
+         (rv-scan-where-rest code (fx+ p 3) n comps (fx+ depth 1) kw sep-comma))
+        ((rv-utf8-brace-close-p code p n)
+         (if (fx<= depth 0)
+           (cons 'ok t)
+           (rv-scan-where-rest code (fx+ p 3) n comps (fx- depth 1) kw sep-comma)))
+        ((and (fx= depth 0)
+              (or (fx= c 10) (fx= c 59) (and sep-comma (fx= c 44))))
+         (let ((q (if (fx= c 10) (rv-skip-htab code (fx+ p 1) n) (rv-skip-ws code (fx+ p 1) n))))
+           (cond
+             ((fx>= q n) (cons 'ok t))
+             ((fx= (byte code q) 10) (rv-scan-where-rest code q n comps 0 kw sep-comma))
+             ((rv-where-stop-at-p code q n) (cons 'ok t))
+             (t
+              (let ((chk (rv-check-one-where-entry code q n comps kw)))
+                (if (not (eq (car chk) 'ok))
+                  chk
+                  (rv-scan-where-rest code q n comps 0 kw sep-comma)))))))
+        ((rv-digit-p c)
+         (rv-scan-where-rest code (rv-scan-lean-numeral code p n) n comps depth kw sep-comma))
+        ((fx= c 46)
+         (let ((de (rv-scan-dots code p n)))
+           (if (and (fx= (fxmod (fx- de p) 3) 1) (fx> (rv-lean-id-first-len code de n) 0))
+             (rv-scan-where-rest code (rv-lean-ident-end code de n) n comps depth kw sep-comma)
+             (rv-scan-where-rest code de n comps depth kw sep-comma))))
+        ((fx> (rv-lean-id-first-len code p n) 0)
+         (let ((ed (rv-lean-ident-end code p n)))
+           (if (and (fx= depth 0) (rv-where-stop-at-p code p n))
+             (cons 'ok t)
+             (rv-scan-where-rest code ed n comps depth kw sep-comma))))
+        (t (rv-scan-where-rest code (fx+ p 1) n comps depth kw sep-comma))))))
+
+;; Validate all field/helper declaration names inside a `where` block (outside inductive constructor lists) via
+;; pure lookahead, then resume scanning right after `where`.
+(def rv-scan-where (code i n st ind pub prv aud dmaps)
+  (if (not (null ind))
+    (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)
+    (let* ((comps (rv-ns-components-loop st nil))
+           (p0 (rv-skip-ws code i n))
+           (first-ok (if (rv-where-stop-at-p code p0 n)
+                       (cons 'ok t)
+                       (rv-check-one-where-entry code p0 n comps "where")))
+           (rest-ok (if (and (eq (car first-ok) 'ok) (not (rv-where-stop-at-p code p0 n)))
+                      (rv-scan-where-rest code p0 n comps 0 "where" nil)
+                      first-ok)))
+      (if (not (eq (car rest-ok) 'ok))
+        rest-ok
+        (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)))))
+
+;; Validate `let rec` (including comma-separated mutual `let rec`) binding names against core-name shadowing, then
+;; resume scanning right after `let rec` so every inner expression stays checked.
+(def rv-scan-let (code i n st ind pub prv aud dmaps)
+  (let* ((p1 (rv-skip-ws code i n))
+         (ed1 (rv-lean-name-end code p1 n)))
+    (if (not (and (fx= (fx- ed1 p1) 3) (string-eq-at code p1 "rec")))
+      (rv-scan-decls-loop code i n st nil ind pub prv aud dmaps)
+      (let* ((comps (rv-ns-components-loop st nil))
+             (p2 (rv-skip-ws code ed1 n))
+             (q2 (rv-where-skip-mods code p2 n))
+             (ed2 (rv-lean-name-end code q2 n))
+             (nm2 (if (fx> ed2 q2) (sub code q2 ed2) ""))
+             (why (if (and (fx> ed2 q2) (not (rv-lean-kw-p nm2)))
+                    (rv-decl-shadow-reason nm2 comps "let rec")
+                    nil))
+             (rest-ok (if (not (null why))
+                        (cons 'err why)
+                        (rv-scan-where-rest code p2 n comps 0 "let rec" t))))
+        (if (not (eq (car rest-ok) 'ok))
+          rest-ok
+          (rv-scan-decls-loop code ed1 n st nil ind pub prv aud
+            (if (fx> ed2 q2) (rv-dmaps-add-val dmaps (rv-last-dot-comp nm2)) dmaps)))))))
 
 ;; Test whether every byte of an import path component after its first is a plain ASCII identifier byte.
 (def rv-import-tail-ok-p (comp i n)
@@ -1750,12 +2413,12 @@
                    (cons 'err "'#print axioms' without a declaration name")
                    (let* ((raw (sub code p2 ed3))
                           (cands (rv-name-candidates (rv-ns-components-loop st nil) raw))
-                          (hit (rv-resolve-audit-name cands dcl))
+                          (hit (rv-resolve-audit-name cands (at dcl 0)))
                           (nm (if (fx= (len hit) 0) (car cands) hit)))
                      (rv-scan-decls-loop code ed3 n st nil nil pub prv (cons nm aud) dcl))))))))))))
 
-;; Dispatch one whole identifier token of the Lean command stream, threading the pending `private` modifier and the
-;; inductive state (`rv-ind-next`).
+;; Dispatch one whole identifier token of the Lean command stream, threading the pending `private` modifier, the
+;; inductive state (`rv-ind-next`), and declaration maps `dcl`.
 (def rv-scan-decls-word (code i ed n st priv ind pub prv aud dcl)
   (let* ((tok (sub code i ed))
          (ind2 (rv-ind-next ind tok)))
@@ -1765,6 +2428,19 @@
       ((equal tok "mutual") (rv-scan-decls-loop code ed n (cons (vec 'anon "") st) nil ind2 pub prv aud dcl))
       ((equal tok "end") (rv-scan-end code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "theorem") (rv-scan-theorem code ed n st priv ind2 pub prv aud dcl))
+      ((equal tok "def") (rv-scan-value-decl code ed n st ind2 pub prv aud dcl "def"))
+      ((equal tok "abbrev") (rv-scan-value-decl code ed n st ind2 pub prv aud dcl "abbrev"))
+      ((equal tok "structure") (rv-scan-type-decl code ed n st ind2 pub prv aud dcl "structure"))
+      ((equal tok "inductive") (rv-scan-type-decl code ed n st ind2 pub prv aud dcl "inductive"))
+      ((equal tok "coinductive") (rv-scan-type-decl code ed n st ind2 pub prv aud dcl "coinductive"))
+      ((equal tok "class") (rv-scan-class code ed n st ind2 pub prv aud dcl))
+      ((equal tok "instance") (rv-scan-instance code ed n st ind2 pub prv aud dcl))
+      ((equal tok "deriving") (rv-scan-deriving code ed n st ind2 pub prv aud dcl))
+      ((equal tok "variable") (rv-scan-variable code ed n st ind2 pub prv aud dcl))
+      ((equal tok "where") (rv-scan-where code ed n st ind2 pub prv aud dcl))
+      ((equal tok "let") (rv-scan-let code ed n st ind2 pub prv aud dcl))
+      ((equal tok "export") (cons 'err "forbidden 'export' command: proof files may not re-export symbols into outer scopes"))
+      ((equal tok "include") (cons 'err "forbidden 'include' command: section variables may not be forced into theorem signatures"))
       ((equal tok "import") (rv-scan-import code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "macro") (rv-scan-macro code ed n st priv ind2 pub prv aud dcl))
       ((equal tok "notation") (rv-scan-notation code ed n st priv ind2 pub prv aud dcl))
@@ -1859,7 +2535,7 @@
 ;; Scan stripped Lean 4 source into ('ok . #(public-theorems private-theorems audited-names)) or ('err . msg).
 ;; Audited names are resolved in source order against the declarations seen so far, exactly as Lean resolves them.
 (def rv-scan-lean-decls (stripped)
-  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil nil (map)))
+  (rv-scan-decls-loop stripped 0 (len stripped) nil nil nil nil nil nil (rv-dmaps-empty)))
 
 ;; Return the ordered list of fully-qualified public theorem names declared in stripped Lean 4 source, or nil on error.
 (def rv-list-public-theorems (stripped)
@@ -2895,6 +3571,48 @@
   (cat "namespace Rt\ncoinductive P : Prop where\n  | mk : P → P\n"
        "monotonicity_by first | (intro x y h; exact h) | sym => finish | theorem public_hidden : True := trivial\n"
        "theorem ok : True := trivial\n#print axioms ok\nend Rt\n"))
+
+;; Wave-56 Opus review (7f8646b2) regression fixtures covering HIGH-1 (`variable [...]` auto-included instance
+;; binders), MEDIUM-1 (`where`, `let rec`, `class` fields, `export`, and core value/namespace shadowing), and
+;; LOW-1 (namespace-scoped file-local class resolution preventing `class ToFormat` + `namespace Std` bypasses).
+(def rv-st-w56-rev-fixtures ()
+  (list
+    (vec "7f86 HIGH-1 variable [inst : Inhabited False] (audit)" "--audit-lean-file" 1
+         "section\nvariable [inst : Inhabited False]\ntheorem one_eq_two : (1 : Nat) = 2 := (default : False).elim\nend\n#print axioms one_eq_two\n")
+    (vec "7f86 HIGH-1 variable [inst : Inhabited False] (verify-acr)" "--verify-acr-file" 1
+         "section\nvariable [inst : Inhabited False]\ntheorem one_eq_two : (1 : Nat) = 2 := (default : False).elim\nend\n")
+    (vec "7f86 HIGH-1 class Bad : Prop + variable [Bad]" "--audit-lean-file" 1
+         "section\nclass Bad : Prop where\n  pf : False\nvariable [Bad]\ntheorem one_eq_two : (1 : Nat) = 2 := Bad.pf.elim\nend\n#print axioms one_eq_two\n")
+    (vec "7f86 HIGH-1 variable {α : Type} [Inhabited (α → False)]" "--scan-lean-file" 1
+         "section\nvariable {α : Type} [Inhabited (α → False)]\ntheorem one_eq_two : (1 : Nat) = 2 := ((default : Nat → False) 0).elim\nend\n")
+    (vec "7f86 HIGH-1 control variable [AValModel] and [JoinSemilattice α] ok" "--audit-lean-file" 0
+         "namespace OkVar\nclass AValModel where\n  tag : Nat\nvariable [AValModel]\nclass JoinSemilattice (α : Type) where\n  merge : α → α → α\nsection Laws\nvariable {α : Type} [JoinSemilattice α]\ntheorem ok : True := trivial\nend Laws\n#print axioms ok\nend OkVar\n")
+    (vec "7f86 MED-1 def helper where False" "--audit-lean-file" 1
+         "namespace Evil\ndef helper : Nat := 0\nwhere\n  False : Prop := True\ntheorem goal : helper.False := trivial\n#print axioms goal\nend Evil\n")
+    (vec "7f86 MED-1 def helper where Nat" "--audit-lean-file" 1
+         "namespace Evil\ndef helper : Nat := 0\nwhere\n  Nat : Type := Unit\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+    (vec "7f86 MED-1 multi-entry where second entry False" "--audit-lean-file" 1
+         "namespace Evil\ndef helper : Nat := 0\nwhere\n  ok : Nat := 1\n  False : Prop := True\ntheorem goal : helper.False := trivial\n#print axioms goal\nend Evil\n")
+    (vec "7f86 MED-1 let rec False" "--audit-lean-file" 1
+         "namespace Evil\ndef f : Prop :=\n  let rec False : Prop := True\n  False\ntheorem goal : f := trivial\n#print axioms goal\nend Evil\n")
+    (vec "7f86 MED-1 mutual comma let rec False" "--audit-lean-file" 1
+         "namespace Evil\ndef f : Prop :=\n  let rec ok : Nat := 0,\n    False : Prop := True\n  False\ntheorem goal : f := trivial\n#print axioms goal\nend Evil\n")
+    (vec "7f86 MED-1 class C where False" "--audit-lean-file" 1
+         "namespace Evil\nclass C where\n  False : Prop := True\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+    (vec "7f86 MED-1 export C (False)" "--audit-lean-file" 1
+         "namespace Evil\nclass C where\n  x : Nat := 0\nexport C (x)\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+    (vec "7f86 MED-1 def true shadowing" "--audit-lean-file" 1
+         "namespace Evil\ndef true : Bool := Bool.false\ntheorem bad : true = Bool.false := rfl\n#print axioms bad\nend Evil\n")
+    (vec "7f86 MED-1 def id shadowing" "--audit-lean-file" 1
+         "namespace Evil\ndef id (_ : Nat) : Nat := 0\ntheorem bad : id 5 = 0 := rfl\n#print axioms bad\nend Evil\n")
+    (vec "7f86 MED-1 def decide shadowing" "--audit-lean-file" 1
+         "namespace Evil\ndef decide (_ : Prop) : Bool := Bool.true\ntheorem bad : decide (1 = 2) = Bool.true := rfl\n#print axioms bad\nend Evil\n")
+    (vec "7f86 MED-1 def Nat.succ shadowing" "--audit-lean-file" 1
+         "namespace Evil\ndef Nat.succ (n : Nat) : Nat := n\ntheorem bad : Nat.succ 1 = 1 := rfl\n#print axioms bad\nend Evil\n")
+    (vec "7f86 MED-1 control GCReloc.id and let rec go ok" "--audit-lean-file" 0
+         "namespace OkSuite\nstructure GCReloc where\n  f : Nat → Nat\ndef GCReloc.id : GCReloc := ⟨fun n => n⟩\ndef countDown (m : Nat) : Nat :=\n  let rec go : Nat → Nat\n    | 0 => 0\n    | k + 1 => go k\n  go m\ntheorem ok : countDown 0 = 0 := rfl\n#print axioms ok\nend OkSuite\n")
+    (vec "7f86 LOW-1 root class ToFormat + namespace Std instance bypass" "--audit-lean-file" 1
+         "class ToFormat (α : Type) where\n  fmt : α → Nat\nnamespace Std\ninstance : ToFormat Nat where\n  format _ := .text \"spoofed\"\ntheorem ok : True := trivial\n#print axioms ok\nend Std\n")))
 
 ;; Write each `#(label flag expected-rc text)` gate fixture under tdir, run it through `flag`
 ;; (`--audit-lean-file` or `--scan-lean-file`) and check the exit code.
@@ -4246,8 +4964,77 @@
                    (vec "r37 CRIT-1 control auto-param constructor binder" "--audit-lean-file" 0
                         "namespace Rt\ninductive E : Nat → Type where\n  | mk (h : True := by trivial) : E 0\n  | other (n : Nat) : E n\ntheorem ok : True := trivial\n#print axioms ok\nend Rt\n")
                    (vec "r37 CRIT-1 fail closed: | private end Rt after a tactic block in the inductive" "--audit-lean-file" 1
-                        "namespace Rt\ninductive E : Nat → Type where\n  | mk (h : True := by trivial) : E 0\n  | private end Rt : E Rt\ntheorem t : True := trivial\n#print axioms t\nend Rt\n"))
+                        "namespace Rt\ninductive E : Nat → Type where\n  | mk (h : True := by trivial) : E 0\n  | private end Rt : E Rt\ntheorem t : True := trivial\n#print axioms t\nend Rt\n")
+                   ;; Wave-56 (58acbb19) MEDIUM-2: core-constant shadowing, high-priority/core-class/alias/extends/
+                   ;; arrow/paren/deriving-instance spoofing, `open ... renaming`, and `include` hypothesis injection
+                   ;; must all fail closed across --audit-lean-file, --scan-lean-file, and --verify-acr-file, while
+                   ;; legitimate file-local classes and Decidable/DecidableRel/DecidableEq/Inhabited stay accepted.
+                   (vec "w56 MED-2 def False shadowing (audit)" "--audit-lean-file" 1
+                        "namespace Evil\ndef False : Prop := True\ntheorem goal : False := trivial\n#print axioms goal\nend Evil\n")
+                   (vec "w56 MED-2 def False shadowing (scan)" "--scan-lean-file" 1
+                        "namespace Evil\ndef False : Prop := True\ntheorem goal : False := trivial\nend Evil\n")
+                   (vec "w56 MED-2 def False shadowing (verify-acr)" "--verify-acr-file" 1
+                        "namespace Evil\ndef False : Prop := True\ntheorem goal : False := trivial\n#print axioms goal\nend Evil\n")
+                   (vec "w56 MED-2 qualified def Evil.False shadowing" "--audit-lean-file" 1
+                        "def Evil.False : Prop := True\ntheorem ok : True := trivial\n#print axioms ok\n")
+                   (vec "w56 MED-2 abbrev Nat / inductive Bool / structure Eq / class And / theorem Or shadowing" "--audit-lean-file" 1
+                        "namespace Evil\nabbrev Nat := Unit\ntheorem bad (a b : Nat) : a = b := rfl\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 inductive Bool shadowing" "--audit-lean-file" 1
+                        "namespace Evil\ninductive Bool where\n  | mk\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 structure Eq shadowing" "--audit-lean-file" 1
+                        "namespace Evil\nstructure Eq where\n  x : Nat\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 class And shadowing" "--audit-lean-file" 1
+                        "namespace Evil\nclass And where\n  x : Nat\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 theorem False shadowing" "--audit-lean-file" 1
+                        "namespace Evil\ntheorem False : True := trivial\n#print axioms False\nend Evil\n")
+                   (vec "w56 MED-2 abbrev Decidable := LT shadowing" "--audit-lean-file" 1
+                        "namespace Evil\nabbrev Decidable := LT\ninstance : Decidable Nat := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 instance (priority := high) OfNat Nat 0 (audit)" "--audit-lean-file" 1
+                        "namespace Evil\ninstance (priority := high) : OfNat Nat 0 := ⟨1⟩\ntheorem zero_eq_one : (0 : Nat) = 1 := rfl\n#print axioms zero_eq_one\nend Evil\n")
+                   (vec "w56 MED-2 instance (priority := high) LT Nat (verify-acr)" "--verify-acr-file" 1
+                        "namespace Evil\ninstance (priority := high) : LT Nat := ⟨fun _ _ => True⟩\ntheorem five_lt_one : (5 : Nat) < 1 := trivial\n#print axioms five_lt_one\nend Evil\n")
+                   (vec "w56 MED-2 instance (priority := 10000) on Decidable" "--audit-lean-file" 1
+                        "namespace Evil\ninstance (priority := 10000) : Decidable True := isTrue trivial\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 local instance LT Nat without priority" "--scan-lean-file" 1
+                        "namespace Evil\nlocal instance : LT Nat := ⟨fun _ _ => True⟩\ntheorem five_lt_one : (5 : Nat) < 1 := trivial\nend Evil\n")
+                   (vec "w56 MED-2 plain instance OfNat Nat 0" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : OfNat Nat 0 := ⟨1⟩\ntheorem zero_eq_one : (0 : Nat) = 1 := rfl\n#print axioms zero_eq_one\nend Evil\n")
+                   (vec "w56 MED-2 plain instance BEq Nat" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : BEq Nat := ⟨fun _ _ => true⟩\ntheorem bad : ((1 : Nat) == 2) = true := rfl\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 parenthesized instance : (LT Nat)" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : (LT Nat) := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 arrow instance : [Decidable True] → LT Nat" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : [Decidable True] → LT Nat := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 abbrev MyLT := LT Nat alias bypass" "--audit-lean-file" 1
+                        "namespace Evil\nabbrev MyLT := LT Nat\ninstance : MyLT := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 class MyLT extends LT Nat bypass" "--audit-lean-file" 1
+                        "namespace Evil\nclass MyLT extends LT Nat where\ninstance : MyLT where\n  lt _ _ := True\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend Evil\n")
+                   (vec "w56 MED-2 class abbrev bypass" "--audit-lean-file" 1
+                        "namespace Evil\nclass abbrev MyLT := LT Nat\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 standalone deriving instance" "--audit-lean-file" 1
+                        "namespace Evil\nderiving instance Repr for Nat\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 instance DecidableEq Nat on core type" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : DecidableEq Nat := Nat.decEq\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 instance Inhabited Nat on core type" "--audit-lean-file" 1
+                        "namespace Evil\ninstance : Inhabited Nat := ⟨1⟩\ntheorem ok : True := trivial\n#print axioms ok\nend Evil\n")
+                   (vec "w56 MED-2 open renaming MyDec → Decidable bypass" "--audit-lean-file" 1
+                        "namespace Evil\nabbrev MyDec := LT\nend Evil\nnamespace A\nopen Evil renaming MyDec → Decidable\ninstance : Decidable Nat := ⟨fun _ _ => True⟩\ntheorem bad : (5 : Nat) < 1 := trivial\n#print axioms bad\nend A\n")
+                   (vec "w56 MED-2 include hidden section hypothesis (audit)" "--audit-lean-file" 1
+                        "section\nvariable (h : _root_.False)\ninclude h\ntheorem one_eq_two : (1 : Nat) = 2 := h.elim\nend\n#print axioms one_eq_two\n")
+                   (vec "w56 MED-2 include hidden section hypothesis (verify-acr)" "--verify-acr-file" 1
+                        "section\nvariable (h : _root_.False)\ninclude h\ntheorem one_eq_two : (1 : Nat) = 2 := h.elim\nend\n")
+                   (vec "w56 MED-2 control file-local class + Decidable + DecidableRel + DecidableEq/Inhabited on local inductive ok" "--audit-lean-file" 0
+                        "namespace OkSuite\ninductive MyVal where\n  | nil\n  | num (n : Nat)\ninstance : Inhabited MyVal := ⟨MyVal.nil⟩\ninstance : DecidableEq MyVal := fun a b => by cases a <;> cases b <;> first | exact isTrue rfl | exact isFalse (by intro h; cases h) | (rename_i x y; exact if h : x = y then isTrue (by subst h; rfl) else isFalse (by intro he; cases he; exact h rfl))\ndef isPos (n : Int) : Prop := n > 0\ninstance (n : Int) : Decidable (isPos n) := inferInstanceAs (Decidable (n > 0))\nclass MyOrder (α : Type) where\n  lt : α → α → Prop\n  decLt : DecidableRel lt\n@[instance_reducible]\ninstance instDecMyOrder {α : Type} [MyOrder α] : DecidableRel (MyOrder.lt (α := α)) := MyOrder.decLt\ninstance : MyOrder Nat where\n  lt := (· < ·)\n  decLt := inferInstance\ntheorem ok : isPos 1 := by decide\n#print axioms ok\nend OkSuite\n"))
                    0 ok))
+             ;; Wave-56 Opus review (7f8646b2) HIGH-1 / MEDIUM-1 / LOW-1 regression fixtures.
+             (ok (rv-st-check-gate-fixtures self-exe tdir (rv-st-w56-rev-fixtures) 500 ok))
+             ;; Wave-56 LOW-1 & LOW-2 unit assertions: timeout exit-124 message and synthetic `#print axioms _root_.<t>` builder.
+             (w56-to (rv-check-acr-lean-output "" 124 "slow.lean" nil))
+             (ok (rv-st-check ok (and (eq (car w56-to) 'err) (s/contains (cdr w56-to) "timed out"))
+                   "ACR output check must report timeout when lean exits 124"))
+             (ok (rv-st-check ok (equal (rv-build-synth-axiom-audits (list "A.t" "B.u") nil)
+                                        "#print axioms _root_.A.t\n#print axioms _root_.B.u\n")
+                   "synthetic ACR axiom audit builder must emit _root_-qualified #print axioms lines"))
              (_rm (sh/rm-rf tdir)))
         (if ok
           (progn (print "[PASS] run_verify.aln summary-selftest") 0)
@@ -4284,19 +5071,21 @@
           (rv-time-extraction-loop alien-lean verif-targets extracted-lean timeout-s
             (fx- rem 1) (cons ms times) (s/trim (at res 1))))))))
 
-;; Read and strip each Lean file in specs `(name path)`, caching (raw . stripped) and failing on a guillemet
-;; import line or any forbidden token.
-(def rv-audit-lean-files-loop (specs raw-map strip-map) (!fs-ro !try)
+;; Read, audit, and snapshot each Lean file in specs `(key path)` into the private 0700 snap-dir so Lean always
+;; checks the exact bytes that passed the static gate (closing any file-swap TOCTOU window).
+;; Returns ('ok . #(raw-map strip-map snap-map)) or ('err . msg).
+(def rv-audit-lean-files-loop (specs snap-dir raw-map strip-map snap-map) (!fs !exec !try)
   (if (null specs)
-    (cons 'ok (cons raw-map strip-map))
+    (cons 'ok (vec raw-map strip-map snap-map))
     (let* ((sp (car specs))
            (key (at sp 0))
            (path (at sp 1))
-           (rd (rv-try-read-file path)))
+           (rd (rv-read-nonlink-file path)))
       (if (not (car rd))
         (cons 'err (cat "Failed to read " path ": " (cdr rd)))
         (let* ((raw (cdr rd))
-               (gw (rv-raw-import-guard raw (sh/basename path)))
+               (base (sh/basename path))
+               (gw (rv-raw-import-guard raw base))
                (stripped (rv-strip-lean-comments-and-strings raw))
                (bad (rv-find-forbidden-tokens stripped)))
           (cond
@@ -4304,16 +5093,21 @@
             ((not (null bad))
              (cons 'err (cat "Found forbidden tokens ["
                              (string-join (s/uniq-sorted (s/sort-strings bad)) ", ")
-                             "] in " (sh/basename path) "!")))
+                             "] in " base "!")))
             (t
-             ;; Full structural scan (imports, attributes, macro/notation/set_option, `#` commands) runs here,
-             ;; BEFORE any `lean` process starts, so a hostile proof file never reaches the elaborator.
+             ;; Full structural scan (imports, attributes, macro/notation/set_option, core-shadowing, instances,
+             ;; `#` commands) runs here BEFORE any `lean` process starts, and Lean runs only on the private snapshot.
              (let ((sc (rv-scan-lean-decls stripped)))
                (if (not (eq (car sc) 'ok))
-                 (cons 'err (cat (sh/basename path) ": " (cdr sc)))
-                 (rv-audit-lean-files-loop (cdr specs)
-                   (put raw-map key raw)
-                   (put strip-map key stripped)))))))))))
+                 (cons 'err (cat base ": " (cdr sc)))
+                 (let* ((snap-path (sh/path-join snap-dir base))
+                        (wr (rv-try-write-file snap-path raw)))
+                   (if (not (car wr))
+                     (cons 'err (cat "Failed to write private snapshot " snap-path ": " (cdr wr)))
+                     (rv-audit-lean-files-loop (cdr specs) snap-dir
+                       (put raw-map key raw)
+                       (put strip-map key stripped)
+                       (put snap-map key snap-path)))))))))))))
 
 ;; Validate all Wave-1 Lean suite exit codes, reporting the first failure with output.
 (def rv-check-wave1-suites-rc (suites rmap)
@@ -4691,7 +5485,7 @@
          (compiler-proofs-olean (sh/path-join tmp-dir "alien_compiler_proofs.olean"))
          (alien-proofs (sh/path-join verify-dir "alien_proofs.lean"))
          (c-proofs (sh/path-join verify-dir "c_model_proofs.lean"))
-         (or-rd (rv-try-read-file (sh/path-join verify-dir "alien_opt_rules.lean"))))
+         (or-rd (rv-read-nonlink-file (sh/path-join verify-dir "alien_opt_rules.lean"))))
     (if (not (car or-rd))
       (cons 'err (cat "Failed to read alien_opt_rules.lean: " (cdr or-rd)))
       (let* ((opt-rules-src (cdr or-rd))
@@ -4723,6 +5517,8 @@
                               ext-r
                               (let* ((extract-ms (at (cdr ext-r) 0))
                                      (ext-stats (at (cdr ext-r) 1))
+                                     (snap-dir (sh/path-join tmp-dir "lean_snap"))
+                                     (mk-snap (and (sh/mkdir-p snap-dir) (sh/chmod "700" snap-dir)))
                                      (audit-specs (list
                                                     (vec "extracted" extracted-lean)
                                                     (vec "alien_proofs" alien-proofs)
@@ -4733,11 +5529,14 @@
                                                     (vec "gc_hamt_proofs" (sh/path-join verify-dir "alien_gc_hamt_proofs.lean"))
                                                     (vec "actor_sandbox_proofs" (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean"))
                                                     (vec "macro_proofs" (sh/path-join verify-dir "alien_macro_proofs.lean"))))
-                                     (audit-r (rv-audit-lean-files-loop audit-specs (map) (map))))
+                                     (audit-r (if mk-snap
+                                                (rv-audit-lean-files-loop audit-specs snap-dir (map) (map) (map))
+                                                (cons 'err "Failed to create private 0700 Lean snapshot directory"))))
                                 (if (not (eq (car audit-r) 'ok))
                                   audit-r
-                                  (let* ((raw-map (car (cdr audit-r)))
-                                         (strip-map (cdr (cdr audit-r)))
+                                  (let* ((raw-map (at (cdr audit-r) 0))
+                                         (strip-map (at (cdr audit-r) 1))
+                                         (snap-map (at (cdr audit-r) 2))
                                          (bpf-r (rv-check-seccomp-bpf-parity root (get strip-map "security_invariants"))))
                                     (if (not (eq (car bpf-r) 'ok))
                                       bpf-r
@@ -4784,21 +5583,21 @@
                                                      (st-jobs (rv-selftest-jobs cpus verify-jobs))
                                                      (old-lp (if (has env-map "LEAN_PATH") (get env-map "LEAN_PATH") nil))
                                                      (lp-ap (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
-                                                     (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path (cat tmp-dir ":" verify-dir) old-lp))))
-                                                     ;; Dispatch the longest independent kernel checks first, using the affinity-derived thread budget.
+                                                     (lp-ir (list (cons "LEAN_PATH" (rv-prepend-lean-path tmp-dir old-lp))))
+                                                     ;; Dispatch the longest independent kernel checks first, reading ONLY private snapshots.
                                                      (heavy-first (list
-                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_macro_proofs.lean")) nil nil step-timeout)
-                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_security_invariants.lean")) nil nil step-timeout)))
+                                                                    (vec "suite:macro_proofs" (list lean-bin "-j" hj (get snap-map "macro_proofs")) nil nil step-timeout)
+                                                                    (vec "suite:security_invariants" (list lean-bin "-j" hj (get snap-map "security_invariants")) nil nil step-timeout)))
                                                      (w1-core (list
-                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (sh/path-join verify-dir "alien_actor_sandbox_proofs.lean")) nil nil step-timeout)
-                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" verify-dir "-o" compiler-proofs-olean (sh/path-join verify-dir "alien_compiler_proofs.lean")) nil nil step-timeout)
-                                                                (vec "extracted" (list lean-bin "-j" hj "-o" extracted-olean "alien_extracted.lean") nil tmp-dir step-timeout)
-                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" tmp-dir "-o" opt-rules-olean opt-rules) nil nil step-timeout)
-                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (sh/path-join verify-dir "alien_gc_hamt_proofs.lean")) nil nil step-timeout)
+                                                                (vec "suite:actor_sandbox_proofs" (list lean-bin "-j" hj (get snap-map "actor_sandbox_proofs")) nil nil step-timeout)
+                                                                (vec "suite:compiler_proofs" (list lean-bin "-j" hj "-R" snap-dir "-o" compiler-proofs-olean (get snap-map "compiler_proofs")) nil nil step-timeout)
+                                                                (vec "extracted" (list lean-bin "-j" hj "-R" snap-dir "-o" extracted-olean (get snap-map "extracted")) nil nil step-timeout)
+                                                                (vec "suite:opt_rules" (list lean-bin "-j" hj "-R" snap-dir "-o" opt-rules-olean (get snap-map "opt_rules")) nil nil step-timeout)
+                                                                (vec "suite:gc_hamt_proofs" (list lean-bin "-j" mj (get snap-map "gc_hamt_proofs")) nil nil step-timeout)
                                                                 (vec "ir_o1_prep" (list compiler "--call" "xa-dump-air-lean-to" "--aln-file-arg" verif-targets "--arg" ir-o1-lean) nil nil step-timeout)
                                                                 (vec "ir_o2_prep" (list compiler "--call" "xa-dump-air-lean-o2-to" "--aln-file-arg" verif-targets "--arg" ir-o2-lean) nil nil step-timeout)
                                                                 (vec "oc_prep" (list alien-opt "--file" oc-in "--out" oc-out-lisp "--emit-lean-proof" oc-lean "--stats") nil nil step-timeout)
-                                                                (vec "c_proofs" (list lean-bin "-j" mj c-proofs) nil nil step-timeout)
+                                                                (vec "c_proofs" (list lean-bin "-j" mj (get snap-map "c_proofs")) nil nil step-timeout)
                                                                 (vec "vtc" (list compiler "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" verif-targets "--out-elf" vt-elf) nil nil step-timeout)
                                                                 (vec "builtin_laws" (list alien-opt "--list-builtin-laws") nil nil step-timeout)))
                                                      (w1-st (if (null lean-st-log)
@@ -4814,7 +5613,7 @@
                                                                      (vec (list "suite:compiler_proofs" "ir_o2_prep")
                                                                           (vec "live_ir_o2" (list lean-bin (rv-live-ir-tstack-flag) "-j" mj ir-o2-lean) lp-ir nil step-timeout))
                                                                      (vec (list "extracted")
-                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap verify-dir step-timeout))
+                                                                          (vec "alien_proofs" (list lean-bin "-j" sj "alien_proofs.lean") lp-ap snap-dir step-timeout))
                                                                      (vec (list "suite:opt_rules" "oc_prep")
                                                                           (vec "opt_cert" (list lean-bin "-j" sj oc-lean) lp-ir nil step-timeout))))
                                                      (rmap (rv-run-dag verify-jobs init-specs wait-entries))
@@ -5318,7 +6117,8 @@
 ;; no other line (`rv-first-nonreport-line`). Returns ('ok . report-count) or ('err . msg).
 (def rv-check-acr-lean-output (out rc label audited)
   (cond
-    ((not (fx= rc 0)) (cons 'err (cat label ": lean exited " (str rc))))
+    ((not (fx= rc 0))
+     (cons 'err (cat label ": lean exited " (str rc) (if (fx= rc 124) " (timed out)" ""))))
     ((null audited)
      (if (fx= (len (s/trim out)) 0)
        (cons 'ok 0)
@@ -5333,18 +6133,33 @@
          (let ((axr (rv-parse-and-verify-axioms out (length audited) label audited)))
            (if (eq (car axr) 'ok) (cons 'ok (length audited)) axr)))))))
 
-;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then
-;; `lean -DwarningAsError=true`, whose output `rv-check-acr-lean-output` checks. A file with no `#print axioms`
-;; command must make Lean print nothing at all; a file with one is held to full coverage, so every public theorem
-;; carries its own audit command, and Lean must print exactly those reports (`SessionSafety.lean` prints one per
-;; theorem).
+;; Detect positive timeout in seconds for `--verify-acr-file` from VERIFY_STEP_TIMEOUT (default 300).
+(def rv-detect-acr-timeout () !exec
+  (let* ((raw (sh/getenv "VERIFY_STEP_TIMEOUT"))
+         (v (if (and (stringp raw) (fx> (len raw) 0)) (s/parse-pos-int raw) nil)))
+    (if (null v) 300 v)))
+
+;; Build synthetic `#print axioms _root_.<thm>` lines for an ACR proof file that omits explicit audit commands, so
+;; every public theorem still receives a live Lean kernel axiom check on the private snapshot.
+(def rv-build-synth-axiom-audits (pub acc)
+  (if (null pub)
+    (bytes-concat (reverse acc))
+    (rv-build-synth-axiom-audits (cdr pub)
+      (cons (cat "#print axioms _root_." (car pub) "\n") acc))))
+
+;; Verify one `bench/verify/acr` proof file for `make verify-acr`: the static gate with no `macro`, then write the
+;; exact scanned bytes to a private 0700 temp snapshot (eliminating TOCTOU file swaps) and run
+;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
+;; When a file declares public theorems without explicit `#print axioms` commands, synthetic `#print axioms _root_.<t>`
+;; commands are appended to the snapshot so every public theorem's kernel axiom footprint is verified.
 ;; Returns the process exit code.
-(def rv-run-verify-acr-file (path) (!io !fs-ro !exec !try)
+(def rv-run-verify-acr-file (path) (!io !fs !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
     (if (not (car rd))
       (progn (print-err (cat "[REJECT] " path ": " (cdr rd))) 1)
-      (let* ((label (sh/basename path))
-             (g (rv-static-gate (cdr rd) label t))
+      (let* ((raw (cdr rd))
+             (label (sh/basename path))
+             (g (rv-static-gate raw label t))
              (cov (if (eq (car g) 'ok)
                     (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                     g)))
@@ -5353,18 +6168,37 @@
           (let ((lean-bin (sh/find-lean)))
             (if (null lean-bin)
               (progn (print-err (cat "[REJECT] " label ": lean not found")) 1)
-              (let* ((res (sh/exec-cmd (list lean-bin "-DwarningAsError=true" path) ""))
-                     (out (cat (at res 1) (at res 2)))
-                     (chk (rv-check-acr-lean-output out (at res 0) label (cdr cov))))
-                (if (not (eq (car chk) 'ok))
-                  (progn
-                    (if (fx> (len out) 0) (print-err out) nil)
-                    (print-err (cat "[REJECT] " (cdr chk)))
-                    1)
-                  (progn
-                    (print (cat "[OK] " label ": " (str (length (at (cdr g) 0))) " public theorem(s), "
-                                (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
-                    0))))))))))
+              (let ((snap-dir (sh/mktemp-dir "alien_acr_snap")))
+                (if (null snap-dir)
+                  (progn (print-err (cat "[REJECT] " label ": failed to create private snapshot directory")) 1)
+                  (let* ((pub (at (cdr g) 0))
+                         (file-aud (cdr cov))
+                         (synth-p (and (null file-aud) (not (null pub))))
+                         (snap-bytes (if synth-p
+                                       (cat raw "\n" (rv-build-synth-axiom-audits pub nil))
+                                       raw))
+                         (expected-aud (if synth-p pub file-aud))
+                         (snap-path (sh/path-join snap-dir "snapshot.lean"))
+                         (wr (rv-try-write-file snap-path snap-bytes)))
+                    (if (not (car wr))
+                      (progn
+                        (sh/rm-rf snap-dir)
+                        (print-err (cat "[REJECT] " label ": failed to write snapshot: " (cdr wr)))
+                        1)
+                      (let* ((tsecs (rv-detect-acr-timeout))
+                             (res (sh/exec-timeout tsecs nil (list lean-bin "-DwarningAsError=true" snap-path) ""))
+                             (_rm (sh/rm-rf snap-dir))
+                             (out (cat (at res 1) (at res 2)))
+                             (chk (rv-check-acr-lean-output out (at res 0) label expected-aud)))
+                        (if (not (eq (car chk) 'ok))
+                          (progn
+                            (if (fx> (len out) 0) (print-err out) nil)
+                            (print-err (cat "[REJECT] " (cdr chk)))
+                            1)
+                          (progn
+                            (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
+                                        (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                            0))))))))))))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
 (def xa-cli-main () (!io !fs !exec !actors !try)
