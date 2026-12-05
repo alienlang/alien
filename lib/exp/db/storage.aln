@@ -80,9 +80,31 @@
   (def- try-unlink ((path str)) -> bool (!fs !try)
     (let ((_ (xa-try (lambda () (sys-unlink path))))) t))
 
-  ;; Ensure directory exists (idempotent).
-  (def- ensure-dir ((dir str)) -> bool (!fs !try)
-    (let ((_ (xa-try (lambda () (sys-mkdir dir))))) t))
+  ;; Create one path component, ignoring an already-present component or a concurrent creator.
+  (def- mkdir-one ((path str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () (sys-mkdir path))))) t))
+
+  ;; Create dir and every missing ancestor (mkdir -p), so a nested database path works on a fresh host
+  ;; where only an outer directory exists; an uncreatable component is reported by ensure-dir.
+  (def- mkdir-parents ((dir str) (i i64)) -> bool (!fs !try)
+    (cond
+      ((fx>= i (len dir)) (mkdir-one dir))
+      ((and (fx= (at dir i) 47) (fx> i 0))
+       (let ((_ (mkdir-one (sub dir 0 i)))) (mkdir-parents dir (fx+ i 1))))
+      (t (mkdir-parents dir (fx+ i 1)))))
+
+  ;; Ensure dir exists as a directory, creating missing ancestors, and fail closed with the real reason
+  ;; instead of letting the first checkpoint write report an opaque I/O error.
+  (def- ensure-dir ((dir str)) -> (res/Result bool dbt/DbErr) (!fs !fs-ro !try)
+    (if (fx= (len dir) 0)
+      (res/Err (dbt/DbErrIo "empty database directory path"))
+      (let* ((_ (mkdir-parents dir 0))
+             (st (xa-try (lambda () (sys-stat dir))))
+             (info (if (and (vecp st) (eq (vec-ref st 0) 'ok)) (vec-ref st 1) nil)))
+        (cond
+          ((null info) (res/Err (dbt/DbErrIo (cat "cannot create database directory: " dir))))
+          ((null (nth 3 info)) (res/Err (dbt/DbErrIo (cat "database path is not a directory: " dir))))
+          (t (res/Ok t))))))
 
   ;; Fence the engine writer after an uncertain I/O error until explicit recovery resolves state.
   (def- fence-engine ((eng st/DbEngine)) -> st/DbEngine
@@ -100,32 +122,34 @@
          (let ((exists (xa-try (lambda () (sys-stat (pjoin dir "MANIFEST"))))))
            (if (and (vecp exists) (eq (vec-ref exists 0) 'ok) (not (null (vec-ref exists 1))))
              (res/Err (dbt/DbErrConflict (cat "database already exists at: " dir)))
-             (let ((_ (ensure-dir dir))
-                   (snap0 (st/dbengine-snap eng0))
+             (let ((snap0 (st/dbengine-snap eng0))
                    (m1 (wal/make-manifest db-uuid 1 0 0)))
-               (match (wal/ckpt-encode snap0 1)
+               (match (ensure-dir dir)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok ck-bs)
-                  (match (wal/wal-header-encode db-uuid 1)
+                 ((res/Ok _)
+                  (match (wal/ckpt-encode snap0 1)
                     ((res/Err e) (res/Err e))
-                    ((res/Ok wh-bs)
-                     (match (wal/manifest-encode m1)
+                    ((res/Ok ck-bs)
+                     (match (wal/wal-header-encode db-uuid 1)
                        ((res/Err e) (res/Err e))
-                       ((res/Ok m-bs)
-                        (match (safe-write (ckpt-path dir 1) ck-bs)
+                       ((res/Ok wh-bs)
+                        (match (wal/manifest-encode m1)
                           ((res/Err e) (res/Err e))
-                          ((res/Ok _)
-                           (match (safe-write (wal-path dir 1) wh-bs)
+                          ((res/Ok m-bs)
+                           (match (safe-write (ckpt-path dir 1) ck-bs)
                              ((res/Err e) (res/Err e))
                              ((res/Ok _)
-                              (match (safe-write (pjoin dir "MANIFEST.tmp") m-bs)
+                              (match (safe-write (wal-path dir 1) wh-bs)
                                 ((res/Err e) (res/Err e))
                                 ((res/Ok _)
-                                 (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+                                 (match (safe-write (pjoin dir "MANIFEST.tmp") m-bs)
                                    ((res/Err e) (res/Err e))
                                    ((res/Ok _)
-                                    (let ((_lk (safe-write (pjoin dir "LOCK") db-uuid)))
-                                      (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl))))))))))))))))))))))))
+                                    (match (safe-rename (pjoin dir "MANIFEST.tmp") (pjoin dir "MANIFEST"))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok _)
+                                       (let ((_lk (safe-write (pjoin dir "LOCK") db-uuid)))
+                                         (res/Ok (make-diskdb dir mode 1 36 ckpt-thresh eng0 ctbl))))))))))))))))))))))))))
 
   ;; Execute crash-safe checkpoint + epoch handover E -> E+1 on host filesystem.
   (def disk-db-checkpoint ((ddb DiskDb)) -> (res/Result DiskDb dbt/DbErr) (!fs !try)
@@ -244,5 +268,4 @@
   (def disk-db-close ((ddb DiskDb)) -> bool (!fs !try)
     (match (diskdb-mode ddb)
       (DurableMemory t)
-      (DurableWalBuffered (try-unlink (pjoin (diskdb-dir ddb) "LOCK")))))
-)
+      (DurableWalBuffered (try-unlink (pjoin (diskdb-dir ddb) "LOCK"))))))

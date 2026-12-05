@@ -1,0 +1,99 @@
+;; regress: modes=o1,noa64
+;;; Opus-2 round 51 regression for lib/exp/db/storage.aln disk-db-create: a database directory whose parent
+;;; directories do not exist yet must be created (mkdir -p), not fail with an opaque "write failed" I/O error
+;;; from the first checkpoint write, and a path that already exists as a regular file must fail closed with a
+;;; directory diagnostic. Before the fix, ensure-dir called sys-mkdir once and swallowed its error, so every
+;;; nested path failed on a fresh host and tests/db/run_db_tests.aln reported [FAIL] disk-create.
+
+;; Raises a labelled failure unless ok-p holds.
+(def- r51-assert ((ok-p bool) (label str) (detail str)) -> bool
+  (if ok-p t (error (cat "opus_r51_db_mkdirp FAIL [" label "]: " detail))))
+
+;; True when needle occurs in hay.
+(def- r51-has ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; At most 300 bytes of s for failure messages.
+(def- r51-cut ((s str)) -> str
+  (if (fx> (len s) 300) (sub s 0 300) s))
+
+;; Probe program source: creates a Tier 1 database under root and prints one result line per case.
+(def- r51-probe-src ((root str)) -> str
+  (cat "(import result :as res)\n"
+       "(import exp.db.types :as dbt)\n"
+       "(import exp.db.storage :as stor)\n"
+       "(def- r51-line ((label str) (r (res/Result stor/DiskDb dbt/DbErr))) -> i64 !io\n"
+       "  (match r\n"
+       "    ((res/Ok _) (print (cat label \" OK\")))\n"
+       "    ((res/Err e) (print (cat label \" ERR \" (dbt/db-err-msg e)))))\n"
+       "  0)\n"
+       "(def- r51-make ((dir str)) -> (res/Result stor/DiskDb dbt/DbErr) (!fs !fs-ro !try)\n"
+       "  (stor/disk-db-create dir \"0123456789abcdef\" (stor/DurableWalBuffered) 10000 4096))\n"
+       "(def main () -> str (!io !fs !fs-ro !try)\n"
+       "  (let ((root \"" root "\"))\n"
+       "    (r51-line \"deep\" (r51-make (cat root \"/a/b/c\")))\n"
+       "    (r51-line \"again\" (r51-make (cat root \"/a/b/c\")))\n"
+       "    (r51-line \"onfile\" (r51-make (cat root \"/plain\")))\n"
+       "    (r51-line \"empty\" (r51-make \"\"))\n"
+       "    \"PROBE_DONE\"))\n"))
+
+;; Runs the probe under the repository build/alien with the experimental library path.
+(def- r51-run ((root str) (work str)) -> (list any) !exec
+  (sys-exec (list "/usr/bin/timeout" "-k" "5" "600" (cat root "/build/alien") "-O1"
+                  "--caps" "io,fs,fs-ro,try" "--lib-dir" (cat root "/lib")
+                  "--file" (cat work "/probe.aln") "--run" "main") ""))
+
+;; Checks that every created-database artifact of epoch 1 is present under dir.
+(def- r51-files-ok? ((dir str)) -> bool !fs-ro
+  (and (not (null (sys-stat (cat dir "/MANIFEST"))))
+       (not (null (sys-stat (cat dir "/ckpt.1.adbc"))))
+       (not (null (sys-stat (cat dir "/wal.1.adbw"))))))
+
+;; Asserts the four probe outcomes: nested create, existing-database conflict, file path, and empty path.
+(def- r51-check ((out str) (work str)) -> bool (!fs-ro)
+  (r51-assert (r51-has out "deep OK") "nested create"
+    (cat "disk-db-create must create missing parent directories: " (r51-cut out)))
+  (r51-assert (r51-files-ok? (cat work "/a/b/c")) "epoch 1 files"
+    "MANIFEST, ckpt.1.adbc and wal.1.adbw must exist after a successful create")
+  (r51-assert (r51-has out "again ERR conflict:") "recreate conflict"
+    (cat "a second create must fail closed on the existing MANIFEST: " (r51-cut out)))
+  (r51-assert (r51-has out "onfile ERR io: database path is not a directory") "file path"
+    (cat "a database path that is a regular file must report a directory error: " (r51-cut out)))
+  (r51-assert (r51-has out "empty ERR io: empty database directory path") "empty path"
+    (cat "an empty database path must fail closed: " (r51-cut out))))
+
+;; The Tier 1 suite must build its durable database under a per-run scratch directory: a fixed path keeps its
+;; MANIFEST, so the next run of tests/db/run_db_tests.aln failed closed with [FAIL] disk-create forever.
+(def- r51-suite-lint ((root str)) -> bool !fs-ro
+  (let ((src (read-file (cat root "/tests/db/run_db_tests.aln"))))
+    (r51-assert (r51-has src "(sys-exec (list \"mktemp\" \"-d\"") "scratch dir"
+      "tests/db/run_db_tests.aln must create its Tier 1 database directory with mktemp -d")
+    (r51-assert (r51-has src "(sys-exec (list \"rm\" \"-rf\"") "scratch cleanup"
+      "tests/db/run_db_tests.aln must remove its Tier 1 scratch directory after the cases")
+    (r51-assert (fx< (string-find src "\"/tmp/aliendb-67cdb48a/test_stor_db\"" 0) 0) "no fixed path"
+      "tests/db/run_db_tests.aln must not hardcode a durable database path under /tmp")))
+
+;; Writes the probe and the colliding regular file, then validates the probe output.
+(def- r51-scenario ((root str) (work str)) -> str (!io !fs !fs-ro !exec)
+  (write-file (cat work "/probe.aln") (r51-probe-src work))
+  (write-file (cat work "/plain") "not a directory")
+  (let* ((res (r51-run root work))
+         (out (cat (nth 1 res) (nth 2 res))))
+    (r51-assert (fx= (nth 0 res) 0) "probe exit" (cat "rc=" (str (nth 0 res)) " " (r51-cut out)))
+    (r51-assert (r51-has out "PROBE_DONE") "probe completed" (r51-cut out))
+    (r51-check out work)
+    (r51-suite-lint root)
+    "OPUS_R51_DB_MKDIRP_OK"))
+
+;; Runs the scenario inside a private scratch directory that is always removed.
+(def main () -> str (!io !fs !fs-ro !exec !try)
+  (let* ((root (sys-getcwd))
+         (mk (sys-exec (list "mktemp" "-d" "/tmp/opus_r51_db_mkdirp.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (work (if (and (fx> (len raw) 0) (fx= (byte raw (fx- (len raw) 1)) 10)) (sub raw 0 (fx- (len raw) 1)) raw))
+         (tr (xa-try
+               (lambda ()
+                 (r51-assert (fx= (nth 0 mk) 0) "mktemp" (nth 2 mk))
+                 (r51-scenario root work))))
+         (_rm (sys-exec (list "rm" "-rf" "--" work) "")))
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

@@ -418,9 +418,8 @@
          (chk "native-vs-sql-parity" (and (= nat-sum 1100) (= sql-sum 1100))))))
 
 ;; 6. Test real host-disk Tier 1 persistence, auto-checkpointing, and torn-tail reopen rollover.
-(def- test-host-storage () -> bool (!io !fs !fs-ro !try)
-  (let* ((dir "/tmp/aliendb-67cdb48a/test_stor_db")
-         (uuid "9988776655443322")
+(def- host-storage-cases ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((uuid "9988776655443322")
          (sc (account-schema))
          (r0 (stor/disk-db-create dir uuid (stor/DurableWalBuffered) 10000 200)))
     (match r0
@@ -455,6 +454,26 @@
                         (chk "disk-torn-reopen-rollover" ep3)
                         (chk "disk-data-preserved" row-ok)))))))))))))
 
+;; Private scratch directory for the Tier 1 storage test, or "" when mktemp is unavailable; a fixed path would
+;; collide with other users on a shared host and would make a second run fail on its own leftover MANIFEST.
+(def- storage-scratch-dir () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_m0_stor.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw))
+         (trimmed (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 10)) (sub raw 0 (fx- n 1)) raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> (len trimmed) 0)) trimmed "")))
+
+;; Run the Tier 1 storage cases in a fresh scratch directory that is always removed, so repeat runs pass.
+(def- test-host-storage () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((work (storage-scratch-dir)))
+    (if (fx= (len work) 0)
+      (chk "disk-scratch-dir" nil)
+      (let* ((tr (xa-try (lambda () (host-storage-cases (cat work "/test_stor_db")))))
+             (_rm (sys-exec (list "rm" "-rf" "--" work) "")))
+        (if (eq (at tr 0) 'ok)
+          (at tr 1)
+          (chk (cat "disk-cases raised: " (str (at tr 1))) nil))))))
+
 ;; 7. Test CRDT LWW merge helper with synchronous secondary index update.
 (def- test-crdt-merge () -> bool !io
   (let* ((sc (dbt/make-tableschema 2 "notes" 1 "id"
@@ -471,7 +490,7 @@
          (chk "crdt-lww-ts" (= (crdt/lww-ts m) 25)))))
 
 ;; Run full AlienDB M0 test suite, printing summary and returning 0 on pass or 1 on failure.
-(def main () -> i64 (!io !fs !fs-ro !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((t1 (test-types-and-codecs))
          (t2 (test-btree))
          (t2b (test-iord-btree-stress))
