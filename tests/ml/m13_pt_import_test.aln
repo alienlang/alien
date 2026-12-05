@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Real PyTorch checkpoint -> native import -> live CPU plan parity. No safetensors pip dependency.
-;;; Run from the repository root with ALIEN_PYTHON_BIN set to a torch-enabled interpreter.
+;;; Run from the repository root; ALIEN_SERVE_BENCH_PYTHON can select a torch-enabled venv.
 (import exp.ml.pt_import :as pt)
 (import exp.ml.num :as num)
 (import exp.sjson :as json)
@@ -23,6 +23,22 @@
 (def- rejects ((label str) (raw str)) -> bool
   (check label (eq (car (pt/parse-safetensors raw)) 'err)))
 
+;; Requires the targeted diagnostic, so unrelated validation errors cannot satisfy a fixture.
+(def- rejects-with ((label str) (r (pair sym any)) (message str)) -> bool
+  (check (cat label ": expected " message ", got " (str r))
+         (and (eq (car r) 'err) (sx/contains (cdr r) message))))
+
+;; Writes a complete oversized header in bounded chunks, then lets the reader mmap it.
+(def- oversized-header-test! ((path str)) -> bool (!fs !fs-ro !try)
+  (let ((pad (sx/repeat " " 25000000)))
+    (write-file path (cat (bytes-u64 100000001) "{}"))
+    (append-file path pad)
+    (append-file path pad)
+    (append-file path pad)
+    (append-file path (sub pad 0 24999999))
+    (check "oversized fixture contains the entire header" (fx= (nth 0 (sys-lstat path)) 100000009))
+    (rejects-with "header beyond 100 MB" (pt/read-checkpoint! path) "header length out of bounds")))
+
 ;; Covers every supported dtype, empty tensors, scalars, bounds and strict JSON handling.
 (def- parser-tests () -> bool
   (let* ((raw (st (cat "{\"f\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[0,4]},"
@@ -34,7 +50,8 @@
                       "\"e\":{\"dtype\":\"F32\",\"shape\":[10,0,20],\"data_offsets\":[4,4]}}   ")
                  (cat (bytes-u32 1065353216) (bytes-u32 1006649216) (bytes-byte 255)
                       (bytes-u64 28) (bytes-u32 7))))
-         (ck (checked "all supported dtypes" (pt/parse-safetensors raw))) (ts (pt/ptcheckpoint-tensors ck)))
+         (ck (checked "all supported dtypes" (pt/parse-safetensors raw))) (ts (pt/ptcheckpoint-tensors ck))
+         (valid "{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}"))
     (check "seven parsed tensors" (fx= (len (map-keys ts)) 7))
     (check "unaligned raw slice" (fx= (slice-ref (pt/pttensor-data (get ts "l")) 0) 28))
     (check "zero-copy view for U8" (fx= (slice-ref (pt/pttensor-data (get ts "u")) 0) 255))
@@ -47,9 +64,15 @@
     (rejects "truncated header" (cat (bytes-u64 200) "{}"))
     (rejects "trailing payload" (st "{}" "x"))
     (rejects "invalid header padding" (st "{}\t" ""))
-    (rejects "duplicate key" (st "{\"x\":{},\"x\":{}}" ""))
+    (rejects-with "duplicate key with valid descriptors"
+      (pt/parse-safetensors (st (cat "{\"x\":" valid ",\"x\":" valid "}") "a")) "duplicate object key")
     (rejects "invalid metadata" (st "{\"__metadata__\":{\"x\":1}}" ""))
-    (rejects "invalid UTF-8" (st (cat "{\"" (bytes-byte 255) "\":{}}") ""))
+    (rejects-with "invalid UTF-8 in name of a valid tensor"
+      (pt/parse-safetensors (st (cat "{\"" (bytes-byte 255) "\":" valid "}") "a")) "invalid UTF-8")
+    (rejects-with "empty offset inside a tensor"
+      (pt/parse-safetensors (st (cat "{\"x\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},"
+                                    "\"e\":{\"dtype\":\"U8\",\"shape\":[0],\"data_offsets\":[1,1]}}") "ab"))
+      "invalid empty tensor offset")
     (rejects "overlap" (st (cat "{\"x\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[0,2]},"
                                 "\"y\":{\"dtype\":\"U8\",\"shape\":[2],\"data_offsets\":[1,3]}}") "abc"))
     (rejects "hole" (st "{\"x\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}" "ab"))
@@ -59,6 +82,98 @@
     (rejects "overflow offset" (st "{\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,18446744073709551616]}}" "abcd"))
     (rejects "float dimension" (st "{\"x\":{\"dtype\":\"U8\",\"shape\":[1.0],\"data_offsets\":[0,1]}}" "a"))
     (rejects "unsupported dtype" (st "{\"x\":{\"dtype\":\"F64\",\"shape\":[0],\"data_offsets\":[0,0]}}" ""))))
+
+;; Encodes an unsharded five-tensor DLRM, with interchangeable two-element embedding payloads.
+(def- native-dlrm ((dtype str) (embedding str)) -> str
+  (let* ((n (len embedding)) (f (bytes-u32 1065353216)))
+    (st (json/encode (map
+      "embeddings.0.weight" (map "dtype" dtype "shape" (vec 1 2) "data_offsets" (vec 0 n))
+      "bottom_mlp.0.weight" (map "dtype" "F32" "shape" (vec 2 1) "data_offsets" (vec n (fx+ n 8)))
+      "bottom_mlp.0.bias" (map "dtype" "F32" "shape" (vec 2) "data_offsets" (vec (fx+ n 8) (fx+ n 16)))
+      "top_mlp.0.weight" (map "dtype" "F32" "shape" (vec 1 3) "data_offsets" (vec (fx+ n 16) (fx+ n 28)))
+      "top_mlp.0.bias" (map "dtype" "F32" "shape" (vec 1) "data_offsets" (vec (fx+ n 28) (fx+ n 32)))))
+      (cat embedding (sx/repeat f 8)))))
+
+;; Uses parseable weights with NaN and Inf encodings, not unsupported dtypes or shapes.
+(def- nonfinite-imports! ((out str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((cases (list (list "F32" (cat (bytes-u32 1065353216) (bytes-u32 2143289344)))
+                     (list "F32" (cat (bytes-u32 2139095040) (bytes-u32 1065353216)))
+                     (list "BF16" (bytes-u32 2143305600)) (list "BF16" (bytes-u32 4286594944))
+                     (list "F16" (bytes-u32 2113944576)) (list "F16" (bytes-u32 4227873792)))))
+    (nonfinite-cases! cases out)))
+
+;; Expects each correctly shaped checkpoint to fail before emitting any files.
+(def- nonfinite-cases! ((cases (list (list str))) (out str)) -> bool (!fs !fs-ro !exec !try)
+  (if (null cases) (check "non-finite weights never publish" (null (sys-lstat out)))
+    (let* ((c (car cases)) (ck (checked "parse non-finite fixture" (pt/parse-safetensors (native-dlrm (car c) (nth 1 c))))))
+      (rejects-with (cat "non-finite " (car c)) (pt/import-bundle! ck 'dlrm "fp32" out nil)
+                    "non-finite model weight: embeddings.0.weight")
+      (nonfinite-cases! (cdr cases) out))))
+
+;; Writes a native index fixture and immediately runs its reader.
+(def- read-index! ((path str) (tensor str) (shard str)) -> (pair sym any) (!fs !fs-ro !try)
+  (write-file path (json/encode (map "weight_map" (map tensor shard))))
+  (pt/read-checkpoint! path))
+
+;; Uses existing, valid shard targets so path checks cannot pass due to a missing file.
+(def- invalid-indexes! ((dir str) (shard str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((subdir (sh/path-join dir "index-subdir")) (root-index (sh/path-join dir "bad.index.json"))
+         (sub-index (sh/path-join subdir "bad.index.json")) (key "embeddings.0.weight")
+         (ln (sh/sys-which "ln")))
+    (check "index subdirectory created" (sys-mkdir subdir))
+    (rejects-with "path traversal to an existing shard" (read-index! sub-index key "../good.safetensors") "local .safetensors basenames")
+    (rejects-with "absolute path to an existing shard" (read-index! root-index key shard) "local .safetensors basenames")
+    (rejects-with "missing tensor" (read-index! root-index "missing" "good.safetensors") "missing tensor")
+    (rejects-with "undeclared tensor" (read-index! root-index key "good.safetensors") "unindexed tensors")
+    (if (null ln) (progn (print "[SKIP] symlinked safetensors shard: ln not found") t)
+      (let ((res (sys-exec (list ln "-s" "--" shard (sh/path-join dir "linked.safetensors")) "")))
+        (check "create shard symlink" (fx= (at res 0) 0))
+        (rejects-with "symlinked shard" (read-index! root-index key "linked.safetensors") "expected a bounded regular file")))))
+
+;; Looks only for private importer-owned staging directory names in the dedicated fixture parent.
+(def- stage-present-p ((entries (list str))) -> bool
+  (and entries (or (sx/starts-with (car entries) ".alien-import-") (stage-present-p (cdr entries)))))
+
+;; Asserts staging visibility and ownership before simulating a verifier error or exception.
+(def- reject-stage! ((tmp str) (out str) (throw bool)) -> (pair sym any) !fs-ro
+  (check "staged manifest exists before output is published"
+         (and (sh/file-p (sh/path-join tmp "manifest.json")) (null (sys-lstat out))))
+  (check "staged bundle is private" (fx= (fxand (nth 2 (sys-lstat tmp)) 511) 448))
+  (if throw (error "verifier exception") (cons 'err "verifier returned error")))
+
+;; Forces the final receipt write to fail after verification, exercising I/O cleanup without a daemon.
+(def- block-receipt! ((tmp str)) -> (pair sym any) !fs
+  (check "block the staged receipt with a directory" (sys-mkdir (sh/path-join tmp "import-receipt.json")))
+  (cons 'ok (map)))
+
+;; Failed verification or writes never leave a destination or an owned staging sibling.
+(def- stage-failure-tests! ((ck pt/PtCheckpoint) (dir str) (out str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((r (pt/import-bundle-checked! ck 'dlrm "fp32" out nil
+             (lambda ((tmp str)) -> (pair sym any) (reject-stage! tmp out nil)))))
+    (rejects-with "staged verification error" r "verifier returned error")
+    (check "verifier rejection leaves no bundle or temp" (and (null (sys-lstat out)) (not (stage-present-p (sys-readdir dir))))))
+  (let ((r (pt/import-bundle-checked! ck 'dlrm "fp32" out nil
+             (lambda ((tmp str)) -> (pair sym any) (reject-stage! tmp out t)))))
+    (rejects-with "staged verification exception" r "verifier exception")
+    (check "verifier exception leaves no bundle or temp" (and (null (sys-lstat out)) (not (stage-present-p (sys-readdir dir))))))
+  (rejects-with "final receipt write failure" (pt/import-bundle-checked! ck 'dlrm "fp32" out nil block-receipt!)
+    "cannot write import-receipt.json")
+  (check "failed receipt leaves no bundle or temp" (and (null (sys-lstat out)) (not (stage-present-p (sys-readdir dir))))))
+
+;; Exercises read/import failures independently of Python, torch, the CLI build, and the daemon.
+(def- native-in-temp! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((root (sh/abs-path dir)) (out (sh/path-join root "bundle")) (shard (sh/path-join root "good.safetensors"))
+         (raw (native-dlrm "F32" (sx/repeat (bytes-u32 1065353216) 2)))
+         (_ (write-file shard raw)) (ck (checked "native checkpoint" (pt/read-checkpoint! shard)))
+         (table (map "name" "one" "num_embeddings" 2 "embedding_dim" 2
+                     "shards" (vec (map "tensor" "embeddings.0.weight" "row_start" 0))))
+         (hints (map "embedding_bag_collection" (map "tables" (vec table)))))
+    (oversized-header-test! (sh/path-join root "oversized.safetensors"))
+    (invalid-indexes! root shard)
+    (nonfinite-imports! out)
+    (rejects-with "EBC rejects a missing final row" (pt/import-bundle! ck 'dlrm "fp32" out hints) "do not cover")
+    (rejects-with "non-DLRM quantization fails explicitly" (pt/import-bundle! ck 'mmoe "int4" out nil) "only for DLRM")
+    (stage-failure-tests! ck root out)))
 
 ;; Minimal standard-library wire writer with real PyTorch module parameters and real reference inference.
 (def- fixture-common-python () -> str
@@ -141,29 +256,38 @@ def dlrm():
     # Nonalphabetical feature order, empty bag, and a row split crossing file boundaries.
     nd, d = 4, 32
     dense = torch.randn(3, nd)
-    bags = [[[0, 13, 14], [2]], [[11, 25], []], [[14], [0, 7, 8]]]
-    tables = nn.ModuleList([nn.EmbeddingBag(40, d, mode='mean'), nn.EmbeddingBag(16, d, mode='mean')])
+    bags = [[[0, 13, 14], [2], [1, 3]], [[11, 25], [], [5]], [[14], [0, 7, 8], [2, 4]]]
+    tables = nn.ModuleList(nn.EmbeddingBag(n, d, mode='mean') for n in [40, 16, 8])
     for tab in tables:
         tab.weight.data.mul_(0.15)
-    bot, top = mlp(nd, 12, d), mlp(d + 3, 9, 1)
+    features = len(tables)
+    bot, top = mlp(nd, 12, d), mlp(d + features * (features + 1) // 2, 9, 1)
+    # Small logits put the permutation inside the INT8 absolute budget; relative drift remains.
+    top[-1].weight.mul_(0.15)
+    top[-1].bias.mul_(0.15).sub_(0.02)
     w = {'ebc.embedding_bags.wide.weight.rows.13': tables[0].weight[13:],
          'ebc.embedding_bags.wide.weight.rows.0': tables[0].weight[:13],
-         'custom.narrow.weight': tables[1].weight}
+         'custom.narrow.weight': tables[1].weight,
+         'ebc.embedding_bags.aux.weight': tables[2].weight}
     w.update(linear_state('bottom_mlp', bot))
     w.update(linear_state('top_mlp', top))
-    def forward():
+    def forward(permuted=False):
         pooled = pool(tables, bags)
         x = apply_mlp(bot, dense, True)
         e = torch.stack([x, *pooled], 1)
-        a, b = torch.tril_indices(3, 3, offset=-1)
+        n = features + 1
+        a, b = torch.tril_indices(n, n, offset=-1) if permuted else torch.triu_indices(n, n, offset=1)
         return apply_mlp(top, torch.cat([x, (e @ e.transpose(1, 2))[:, a, b]], 1))
     ebc = dict(pooling_mode='mean', tables=[
         dict(name='wide', num_embeddings=40, embedding_dim=d,
              shards=[dict(tensor='ebc.embedding_bags.wide.weight.rows.13', row_start=13),
                      dict(tensor='ebc.embedding_bags.wide.weight.rows.0', row_start=0)]),
-        dict(name='narrow', num_embeddings=16, embedding_dim=d, tensor='custom.narrow.weight')])
+        dict(name='narrow', num_embeddings=16, embedding_dim=d, tensor='custom.narrow.weight'),
+        dict(name='aux', num_embeddings=8, embedding_dim=d, tensor='ebc.embedding_bags.aux.weight')])
     cfg = dict(embedding_bag_collection=ebc)
     checkpoint('dlrm', w, forward, dense, bags, cfg, shard=True)
+    req = dict(items=[dict(dense=x, sparse=s) for x, s in zip(dense.tolist(), bags)])
+    write('permuted.ref.safetensors', dict(logits=forward(permuted=True)), dict(request_json=json.dumps(req)))
 
 
 def pool(tables, bags):
@@ -263,8 +387,11 @@ with torch.inference_mode():
 
 ;; Resolves optional tools before exec; the configured venv takes precedence.
 (def- python-bin () -> (? str) (!fs-ro !exec)
-  (let ((p (sh/getenv "ALIEN_PYTHON_BIN")))
-    (if p (if (sh/exec-p p) p nil) (sh/which "python3"))))
+  (let ((p (sh/getenv-or "ALIEN_SERVE_BENCH_PYTHON" (sh/getenv-or "ALIEN_PYTHON_BIN" ""))))
+    (cond
+      ((equal p "") (sh/which "python3"))
+      ((sh/exec-p p) p)
+      (t nil))))
 
 ;; Reads the final JSON report from the mixed human/machine stdout stream.
 (def- result-json ((stdout str)) -> (map str any)
@@ -285,41 +412,41 @@ with torch.inference_mode():
     (check "warm daemon latency" (and (equal (get lat "samples") 31) (f64> (get lat "daemon_p50_us") 0.0)
                                       (num/f64-ge (get lat "daemon_p95_us") (get lat "daemon_p50_us"))
                                       (f64> (get lat "speedup") 0.0)))
-    (check "receipt persisted" (equal (get m "mapping")
-                                  (get (checked "read receipt" (pt/read-json! (sh/path-join out "import-receipt.json"))) "mapping")))
+    (check "published receipt includes the same verification outcome as stdout"
+           (equal m (checked "read receipt" (pt/read-json! (sh/path-join out "import-receipt.json")))))
     (print (cat "[PASS] " arch "/" quant "  " (json/encode p)))
     m))
 
-;; Checks index/shard reconciliation, including path escape and a reused shard with undeclared data.
-(def- invalid-indexes! ((dir str)) -> bool (!fs !fs-ro !try)
-  (let ((path (sh/path-join dir "broken.index.json")))
-    (write-file path "{\"weight_map\":{\"bogus\":\"../part-0.safetensors\"}}")
-    (check "index rejects path traversal" (eq (car (pt/read-checkpoint! path)) 'err))
-    (write-file path "{\"weight_map\":{\"bogus\":\"part-0.safetensors\"}}")
-    (check "index rejects missing tensor" (eq (car (pt/read-checkpoint! path)) 'err))
-    (write-file path "{\"weight_map\":{\"ebc.embedding_bags.wide.weight.rows.13\":\"part-0.safetensors\"}}")
-    (check "index rejects omitted entries" (eq (car (pt/read-checkpoint! path)) 'err))))
+;; Requires a nonzero CLI exit, preserves any existing output, and rejects stray staging directories.
+(def- verify-failure! ((bin str) (dir str) (out str) (gold str) (quant str) (message str)) -> str (!fs-ro !exec)
+  (let* ((path (sh/path-join dir out)) (before (sys-lstat path))
+         (r (sys-exec (list bin "--checkpoint" (sh/path-join dir "model.safetensors.index.json") "--arch" "dlrm"
+                           "--out" path "--quant" quant "--verify-ref" (sh/path-join dir gold)) ""))
+         (stderr (at r 2)))
+    (check (cat "expected diagnostic: " message " got: " stderr)
+           (and (not (fx= (at r 0) 0)) (sx/contains stderr message)))
+    (check "failure leaves output unchanged" (equal (sys-lstat path) before))
+    (check "failure removes staged bundle" (not (stage-present-p (sys-readdir dir))))
+    stderr))
 
-;; Expects the CLI to return nonzero and include a precise diagnostic on bad input or parity.
-(def- verify-failure! ((bin str) (dir str) (out str) (gold str) (message str)) -> bool !exec
-  (let ((r (sys-exec (list bin "--checkpoint" (sh/path-join dir "model.safetensors.index.json") "--arch" "dlrm"
-                          "--out" (sh/path-join dir out) "--verify-ref" (sh/path-join dir gold)) "")))
-    (check (cat "expected diagnostic: " message " got: " (str (at r 2)))
-           (and (not (fx= (at r 0) 0)) (sx/contains (at r 2) message)))))
+;; Locates the machine-readable parity diagnostic without depending on the CLI backtrace format.
+(def- rejected-parity ((lines (list str))) -> (map str any)
+  (cond
+    ((null lines) (error "missing rejected parity diagnostic"))
+    ((sx/starts-with (car lines) "parity: ")
+     (checked "rejected parity JSON" (json/decode (sub (car lines) 8 (len (car lines))))))
+    (t (rejected-parity (cdr lines)))))
 
-;; Confirms bad EBC geometry and unsupported engines fail without creating a serving directory.
-(def- invalid-imports! ((dir str)) -> bool (!fs !fs-ro !try)
-  (let* ((ck (checked "read sharded checkpoint" (pt/read-checkpoint! (sh/path-join dir "model.safetensors.index.json"))))
-         (bad (sh/path-join dir "should-not-exist"))
-         (params (checked "fixture metadata" (json/decode (get (pt/ptcheckpoint-metadata ck) "alien_import"))))
-         (ebc (get params "embedding_bag_collection"))
-         (tables (get ebc "tables"))
-         (large (put (at tables 0) "num_embeddings" 41))
-         (hints (put params "embedding_bag_collection" (put ebc "tables" (vec large (at tables 1)))))
-         (r (pt/import-bundle! ck 'dlrm "fp32" bad hints)))
-    (check "EBC rejects a missing final row" (and (eq (car r) 'err) (sx/contains (cdr r) "do not cover")))
-    (check "non-DLRM quantization fails explicitly" (eq (car (pt/import-bundle! ck 'mmoe "int4" bad nil)) 'err))
-    (check "invalid imports do not create output directories" (null (sys-lstat bad)))))
+;; Proves the INT8 interaction permutation is rejected even though absolute error and cosine pass.
+(def- permutation-failure! ((bin str) (dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((stderr (verify-failure! bin dir "bad-permutation" "permuted.ref.safetensors" "int8" "parity tolerance exceeded"))
+         (p (rejected-parity (sx/split-lines stderr))))
+    (check "permutation is inside the INT8 absolute budget" (num/f64-le (get p "max_abs_diff") (get p "abs_tolerance")))
+    (check "permutation is inside the INT8 cosine budget" (num/f64-ge (get p "cosine_sim") (get p "min_cosine")))
+    (check "normalized RMS catches the INT8 permutation" (f64> (get p "normalized_rms_diff") (get p "normalized_rms_tolerance")))
+    (check "INT8 permutation did not pass" (json/json-false-p (get p "passed")))
+    (print (cat "[PASS] INT8 interaction permutation rejected: " (json/encode p)))
+    t))
 
 ;; Verifies that benchmark-only mode uses a live synthetic request and leaves speedup unknown.
 (def- benchmark-only! ((bin str) (dir str)) -> bool !exec
@@ -346,12 +473,11 @@ with torch.inference_mode():
     (verify-cli! bin dir "dcnv2.safetensors" "dcnv2" "fp32" 0.00001)
     (verify-cli! bin dir "mmoe.safetensors" "mmoe" "fp32" 0.00001)
     (verify-cli! bin dir "hstu.safetensors" "hstu" "fp32" 0.00001)
-    (verify-failure! bin dir "dlrm-fp32" "dlrm.ref.safetensors" "output must be a new directory")
-    (verify-failure! bin dir "bad-parity" "bad.ref.safetensors" "parity tolerance exceeded")
-    (verify-failure! bin dir "bad-shape" "badshape.ref.safetensors" "golden logits shape")
-    (benchmark-only! bin dir)
-    (invalid-imports! dir)
-    (invalid-indexes! dir)))
+    (verify-failure! bin dir "dlrm-fp32" "dlrm.ref.safetensors" "fp32" "output must be a new directory")
+    (verify-failure! bin dir "bad-parity" "bad.ref.safetensors" "fp32" "parity tolerance exceeded")
+    (verify-failure! bin dir "bad-shape" "badshape.ref.safetensors" "fp32" "golden logits shape")
+    (permutation-failure! bin dir)
+    (benchmark-only! bin dir)))
 
 ;; Generates the fixtures and builds the CLI once, then runs the assertions with cleanup on failure.
 (def- run-in-temp! ((py str) (runner str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
@@ -368,24 +494,30 @@ with torch.inference_mode():
   (let* ((py (python-bin)) (root (sh/cwd)) (runner (sh/path-join root "build/alien-run"))
          (daemon (sh/getenv-or "ALIEN_ML_RT_BIN" (sh/path-join root "build/alien-ml-rt"))))
     (cond
-      ((null py) (progn (print "[SKIP] PyTorch import parity: Python not found (set ALIEN_PYTHON_BIN)") t))
+      ((null py) (progn (print "[SKIP] PyTorch import parity: Python not found (set ALIEN_SERVE_BENCH_PYTHON)") t))
       ((not (sh/exec-p runner)) (progn (print "[SKIP] PyTorch import parity: build/alien-run not found") t))
       ((not (if (sx/starts-with daemon "/") (sh/exec-p daemon) (sh/which daemon)))
        (progn (print "[SKIP] PyTorch import parity: alien-ml-rt not found") t))
       ((null (sh/sys-which "mktemp")) (progn (print "[SKIP] PyTorch import parity: mktemp not found") t))
+      ((null (sh/sys-which "chmod")) (progn (print "[SKIP] PyTorch import parity: chmod not found") t))
       ((null (sh/sys-which "rm")) (progn (print "[SKIP] PyTorch import parity: rm not found") t))
       (t (let ((probe (sys-exec (list py "-c" "import importlib.util,sys; sys.exit(0 if importlib.util.find_spec('torch') else 4)") "")))
            (if (fx= (at probe 0) 4) (progn (print "[SKIP] PyTorch import parity: torch not found") t)
              (let* ((_ (check (cat "Python preflight failed: " (str (at probe 2))) (fx= (at probe 0) 0)))
                     (dir (sh/mktemp-dir "alien-pt-import"))
                     (r (xa-try (lambda () (run-in-temp! py runner dir)))))
-               (sh/rm-rf dir)
+               (check "remove PyTorch fixtures" (sh/rm-rf dir))
                (check (str (at r 1)) (eq (at r 0) 'ok)))))))))
 
 ;; Runs native validation before attempting optional PyTorch integration.
 (def main () -> bool (!io !fs !fs-ro !exec !try !dyn)
   (parser-tests)
-  (print "[PASS] native safetensors parser")
+  (cond
+    ((null (sh/sys-which "mktemp")) (print "[SKIP] native safetensors filesystem checks: mktemp not found"))
+    ((null (sh/sys-which "chmod")) (print "[SKIP] native safetensors filesystem checks: chmod not found"))
+    ((null (sh/sys-which "rm")) (print "[SKIP] native safetensors filesystem checks: rm not found"))
+    (t (sh/with-temp-dir "alien-pt-import-native" (lambda ((dir str)) -> bool (native-in-temp! dir)))))
+  (print "M13_PT_IMPORT_NATIVE_OK")
   (torch-tests!))
 
 ;; Exposes the same suite to alien-run as well as the native ML test runner.
