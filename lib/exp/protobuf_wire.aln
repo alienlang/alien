@@ -3,7 +3,8 @@
 (module exp.protobuf_wire
   (export vsize32 vsize64 put-varint put-u32 rd-varint rd-len rd-tag code-msg skip-wire skip-group utf8-ok?
           clip perr kind-wire kind-width packable? scalar-kind kind-name sat+ len-c be32 unlen tag-size put-tag
-          quoted hex-pad esc-len)
+          quoted hex-pad esc-len cesc-loop put-len-str map-list stamp-nums push-all pvec-to-list pvec-rev kind64?
+          small-nth small-set tx-fail tx-room tx-line tx-open tx-close tx-quoted)
   (import result :as res)
 
   ;; Varint length of a 32-bit unsigned value (1..5).
@@ -263,9 +264,11 @@
                                          (fx+ 48 (fxand b 7))))
                      (t (strbuf-push-byte! sb b)))))))
 
-  ;; Double-quoted C-escaped text of bytes.
+  ;; Double-quoted C-escaped text of bytes (the escaped buffer is bound to a `!strbuf` variable so the closing quote
+  ;; is pushed in place instead of copying the buffer).
   (def- quoted ((s str)) -> str
-    (strbuf-to-str (strbuf-push-byte! (cesc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34)) 34)))
+    (let (((r !strbuf) (cesc-loop s 0 (len s) (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) 34))))
+      (strbuf-to-str (strbuf-push-byte! r 34))))
 
   ;; Lowercase hex of the low 4*n bits of v, zero-padded to n digits.
   (def- hex-pad ((v i64) (n i64) (acc str)) -> str
@@ -282,4 +285,81 @@
                  (fx+ acc (cond
                             ((or (fx= b 10) (fx= b 13) (fx= b 9) (fx= b 34) (fx= b 39) (fx= b 92)) 2)
                             ((or (fx< b 32) (fx>= b 127)) 4)
-                            (t 1))))))))
+                            (t 1)))))))
+
+  ;; Appends the varint length of x and then its bytes. The prefixed buffer is bound to a `!strbuf` variable first:
+  ;; a call result passed straight into strbuf-push-str! copied the whole buffer, so encoding k strings cost O(k * n).
+  (def- put-len-str ((sb !strbuf) (x str)) -> !strbuf
+    (let (((r !strbuf) (put-varint sb 0 (len x))))
+      (strbuf-push-str! r x)))
+
+  ;; Applies f to every element of xs, in order.
+  (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Field numbers of the given insertion stamps, in order.
+  (def- stamp-nums ((order (map i64 i64)) (seqs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null seqs) (reverse acc) (stamp-nums order (cdr seqs) (cons (map-get-or order (car seqs) 0) acc))))
+
+  ;; Pushes xs onto acc in order.
+  (def- (push-all a) ((xs (list a)) (acc (pvec a))) -> (pvec a)
+    (if (null xs) acc (push-all (cdr xs) (pvec-push acc (car xs)))))
+
+  ;; Elements of a pvec as a list (call with i = length - 1).
+  (def- (pvec-to-list a) ((v (pvec a)) (i i64) (acc (list a))) -> (list a)
+    (if (fx< i 0) acc (pvec-to-list v (fx- i 1) (cons (pvec-ref v i) acc))))
+
+  ;; Elements of pv newest first (the last element first), prepended to acc.
+  (def- (pvec-rev a) ((pv (pvec a)) (i i64) (n i64) (acc (list a))) -> (list a)
+    (if (fx>= i n) acc (pvec-rev pv (fx+ i 1) n (cons (pvec-ref pv i) acc))))
+
+  ;; True for 64-bit integer kinds.
+  (def- kind64? ((k i64)) -> bool
+    (case k
+      ((3 4 6 16 18) t)
+      (else nil)))
+
+  ;; Element k (from the head) of a list, or dflt past its end.
+  (def- (small-nth a) ((es (list a)) (k i64) (dflt a)) -> a
+    (cond
+      ((null es) dflt)
+      ((fx<= k 0) (car es))
+      (t (small-nth (cdr es) (fx- k 1) dflt))))
+
+  ;; es with element k (from the head, so at most 15 cells deep) replaced by e.
+  (def- (small-set a) ((es (list a)) (k i64) (e a)) -> (list a)
+    (cond
+      ((null es) nil)
+      ((fx<= k 0) (cons e (cdr es)))
+      (t (cons (car es) (small-set (cdr es) (fx- k 1) e)))))
+
+  ;; Leaves the printer's catch-return boundary with an error (the partial output is dropped).
+  (def- tx-fail ((msg str)) -> !strbuf
+    (return-val (res/Err msg)))
+
+  ;; Fails unless k more bytes fit under the output limit. Callers bind the result to a `!strbuf` variable before
+  ;; pushing: a call result passed straight into a strbuf-push builtin is copied.
+  (def- tx-room ((cap i64) (sb !strbuf) (k i64)) -> !strbuf
+    (if (fx> (fx+ (strbuf-len sb) k) cap) (tx-fail "protobuf: text output exceeds max-bytes") sb))
+
+  ;; Appends one `ind label: text` line.
+  (def- tx-line ((cap i64) (sb !strbuf) (ind str) (label str) (text str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (len text) 3)))))
+      (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") text) 10)))
+
+  ;; Appends `ind label {` and a newline.
+  (def- tx-open ((cap i64) (sb !strbuf) (ind str) (label str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) 3))))
+      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) " {\n")))
+
+  ;; Appends `ind }` and a newline.
+  (def- tx-close ((cap i64) (sb !strbuf) (ind str)) -> !strbuf
+    (let (((r !strbuf) (tx-room cap sb (fx+ (len ind) 2))))
+      (strbuf-push-str! (strbuf-push-str! r ind) "}\n")))
+
+  ;; Appends `ind label: "escaped x"` for string or bytes payload x, checking the escaped size against the cap first
+  ;; and escaping straight into the output buffer.
+  (def- tx-quoted ((cap i64) (sb !strbuf) (ind str) (label str) (x str)) -> !strbuf
+    (let* (((r !strbuf) (tx-room cap sb (fx+ (fx+ (len ind) (len label)) (fx+ (esc-len x 0 (len x) 0) 5))))
+           ((q !strbuf) (cesc-loop x 0 (len x) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! r ind) label) ": ") 34))))
+      (strbuf-push-byte! (strbuf-push-byte! q 34) 10))))
