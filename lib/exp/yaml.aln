@@ -84,9 +84,10 @@
   (def yaml-max-anchors-ceiling () -> i64
     4096)
 
-  ;; Erases a polymorphic value without runtime checks so generic numeric comparisons can clamp BigInts safely.
+  ;; Erases a polymorphic value via a non-constant index read without runtime checks so generic numeric comparisons
+  ;; can clamp BigInts safely.
   (def- (erase-val a b) ((v a)) -> b
-    (vec-ref (vec 0 v) 1))
+    (let ((k 1)) (vec-ref (vec 0 v) k)))
 
   ;; Clamps any integer (including arbitrary BigInts) into [0, ceiling]; non-integers clamp to 0 without raising.
   (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
