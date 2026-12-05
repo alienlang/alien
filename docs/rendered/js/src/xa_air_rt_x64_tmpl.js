@@ -796,13 +796,13 @@ function xaAirM4bModUsesJitP(lmod, bclos) {
 }
 
 /**
- * Keep the original CLI and worker implementations when just the unavailable xa-jit-call path is
- * linked: --jit-aln must still report the no-compiler diagnostic and sandbox-worker retain its ABI.
+ * Preserve the no-compiler --jit-aln diagnostic for a binary that refers to xa-jit-call but cannot host JIT.
+ * A plain call cannot launch an isolated worker; the actual isolated builtin roots its worker separately.
  */
 function xaAirM4bUnbackedJitRoots(refs, bclos, roots) {
   if ((al_truthy(xaAirRtM4bStrInP("rt_b_xa_jit_call", refs)) ||
     al_truthy(xaAirRtM4bStrInP("rt_clo_xa_jit_call", bclos)))) {
-    return cons("rt_sandbox_worker_main", cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots)));
+    return cons("rt_w2s_jit_cli_exec", cons("rt_w2s_jit_cli_cleanup", roots));
   } else {
     return roots;
   }
