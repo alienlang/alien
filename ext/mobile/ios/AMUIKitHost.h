@@ -14,6 +14,12 @@ AMUIKitOps am_uikit_host_ops(void);
 @interface AMUIKitViewController : UIViewController
 @property(nonatomic, readonly) AmIosHost *alienHost;
 - (instancetype)initWithPolicyMask:(uint32_t)mask;
+/* feat-compact-slab: initialize the host with an explicit slab tier
+ * (&AM_SLAB_COMPACT for counter/forms, &AM_SLAB_FEED for virtualized feeds,
+ * &AM_SLAB_MAX for the historical ~114 MiB worst-case). A NULL cfg falls back
+ * to AM_SLAB_MAX, keeping initWithPolicyMask: byte-for-byte backward compatible. */
+- (instancetype)initWithPolicyMask:(uint32_t)mask
+                        slabConfig:(const AmSlabConfig *)cfg;
 - (int)loadBytecodeData:(NSData *)data;
 - (UIScrollView *)primaryScrollView;
 @end
