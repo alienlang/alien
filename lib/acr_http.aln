@@ -18,6 +18,10 @@
           acr-http-stream-chunk
           acr-http-stream-end
           acr-http-router
+          acr-http-router-typed
+          acr-http-route
+          acr-http-route-prefix
+          Route
           acr-http-request
           acr-http-get
           acr-http-post
@@ -1244,51 +1248,83 @@
   (def- route-method-ok-p ((route-method str) (req-method str)) -> bool
     (or (equal route-method "*") (equal route-method req-method)))
 
-  ;; Normalizes trailing-star patterns at router construction, not on every request.
-  (def- (normalize-routes r) ((routes (list r)) (acc (list r))) -> (list r)
-    (if (null routes)
-      (reverse acc)
-      (let ((route (if (fx= 0 1) 'route (car routes))))
-        (if (and (pairp route) (not (eq (car route) 'prefix)))
-          (let* ((pattern (nth 1 route))
-                 (n (if (stringp pattern) (len pattern) 0)))
-            (if (and (fx> n 0) (fx= (char-code-at pattern (fx- n 1)) 42))
-              (let ((normalized (if (fx= 0 1) 'route
-                                  (list 'prefix (nth 0 route) (sub pattern 0 (fx- n 1)) (nth 2 route)))))
-                (normalize-routes (cdr routes) (cons normalized acc)))
-              (normalize-routes (cdr routes) (cons (car routes) acc))))
-          (normalize-routes (cdr routes) (cons (car routes) acc))))))
+  ;; One dispatch entry: its method ("*" matches any), match path, prefix flag and request handler.
+  ;; The !e parameter publishes the handler's capabilities, so dispatch needs no dynamic call.
+  (struct (Route v w !e)
+    (method str)
+    (path str)
+    (prefix bool)
+    (handler (fn ((map sym v)) (map sym w) !e)))
 
-  ;; Dispatches exact and normalized prefix routes in original declaration order.
-  (def- (router-dispatch-loop r v w) ((routes (list r)) (req (map sym v)) (method str) (path str)) -> (map sym w)
-                                     (!io !actors !dyn)
+  ;; Builds an exact-path route for acr-http-router-typed ("*" as the method matches every method).
+  (def (acr-http-route v w !e) ((method str) (path str) (handler (fn ((map sym v)) (map sym w) !e)))
+                               -> (Route v w !e) !e
+    (make-Route method path nil handler))
+
+  ;; Builds a prefix route matching every request path that starts with path.
+  (def (acr-http-route-prefix v w !e) ((method str) (path str) (handler (fn ((map sym v)) (map sym w) !e)))
+                                      -> (Route v w !e) !e
+    (make-Route method path t handler))
+
+  ;; Dispatches exact and prefix routes in original declaration order, 404 when none matches.
+  ;; Each handler call is statically effect-checked through the route table's !e parameter.
+  (def- (route-dispatch-loop v w !e) ((routes (list (Route v w !e))) (req (map sym v))
+                                      (method str) (path str)) -> (map sym w) (!io !actors !e)
     (if (null routes)
       (acr-http-text 404 "Not Found")
-      (let ((r0 (if (fx= 0 1) 'route (car routes))))
-        (cond
-          ((and (pairp r0) (eq (car r0) 'prefix))
-           (let ((rm (nth 1 r0))
-                 (rp (nth 2 r0))
-                 (rfn (nth 3 r0)))
-             (if (and (route-method-ok-p rm method) (starts-with-p path rp))
-               (rfn req)
-               (router-dispatch-loop (cdr routes) req method path))))
-          ((pairp r0)
-           (let ((rm (nth 0 r0))
-                 (rp (nth 1 r0))
-                 (rfn (nth 2 r0)))
-             (if (and (route-method-ok-p rm method) (equal path rp))
-               (rfn req)
-               (router-dispatch-loop (cdr routes) req method path))))
-          (t
-           (router-dispatch-loop (cdr routes) req method path))))))
+      (let ((r0 (car routes)))
+        (if (and (route-method-ok-p (Route-method r0) method)
+                 (if (Route-prefix r0)
+                   (starts-with-p path (Route-path r0))
+                   (equal path (Route-path r0))))
+          (funcall (Route-handler r0) req)
+          (route-dispatch-loop (cdr routes) req method path)))))
+
+  ;; Builds a request handler closure over a statically typed route table, with zero dynamic dispatch.
+  (def (acr-http-router-typed v w !e) ((routes (list (Route v w !e))))
+                                      -> (fn ((map sym v)) (map sym w) !e) (!io !actors !e)
+    (lambda ((req (map sym v))) -> (map sym w)
+      (let ((rq (if (fx= 0 1) 'req req)))
+        (route-dispatch-loop routes req (get rq ':method) (get rq ':path)))))
+
+  ;; Route table built from a legacy untyped route list: its handlers publish no effects, so the
+  ;; table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
+  (type (LegacyRoute v w) (Route v w !dyn))
+
+  ;; Keeps a legacy route's method/path typed: a non-string field can never match a request.
+  (def- (route-field-str a) ((field0 a)) -> str
+    (let ((field (if (fx= 0 1) 'field field0)))
+      (if (stringp field) field "")))
+
+  ;; Converts one legacy (method path handler) or ('prefix method path handler) list into a Route,
+  ;; normalizing a trailing-star pattern to a prefix match; nil for a malformed entry.
+  (def- (legacy-route r v w) ((route0 r)) -> (? (LegacyRoute v w)) !dyn
+    (let ((route (if (fx= 0 1) 'route route0)))
+      (cond
+        ((not (pairp route)) nil)
+        ((eq (car route) 'prefix)
+         (make-Route (route-field-str (nth 1 route)) (route-field-str (nth 2 route)) t (nth 3 route)))
+        (t
+         (let* ((pattern (route-field-str (nth 1 route)))
+                (n (len pattern)))
+           (if (and (fx> n 0) (fx= (char-code-at pattern (fx- n 1)) 42))
+             (make-Route (route-field-str (nth 0 route)) (sub pattern 0 (fx- n 1)) t (nth 2 route))
+             (make-Route (route-field-str (nth 0 route)) pattern nil (nth 2 route))))))))
+
+  ;; Builds the typed route table of a legacy route list, preserving declaration order and
+  ;; skipping malformed entries exactly as the untyped dispatcher used to skip them.
+  (def- (legacy-routes r v w) ((routes (list r)) (acc (list (LegacyRoute v w))))
+                              -> (list (LegacyRoute v w)) !dyn
+    (if (null routes)
+      (reverse acc)
+      (let ((rt (legacy-route (car routes))))
+        (legacy-routes (cdr routes) (if (null rt) acc (cons rt acc))))))
 
   ;; Builds an HTTP request handler closure dispatching exact and prefix routes with 404 fallback.
+  ;; Legacy route lists carry untyped handlers, so their effects stay dynamic; acr-http-router-typed
+  ;; takes the same tables statically.
   (def (acr-http-router r v w) ((routes (list r))) -> (fn ((map sym v)) (map sym w)) (!io !actors !dyn)
-    (let ((normalized (normalize-routes routes nil)))
-      (lambda ((req (map sym v))) -> (map sym w)
-        (let ((rq (if (fx= 0 1) 'req req)))
-          (router-dispatch-loop normalized req (get rq ':method) (get rq ':path))))))
+    (acr-http-router-typed (legacy-routes routes nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Server Connection Actor, Reaper & Supervised Listener
@@ -1371,8 +1407,8 @@
 
   ;; Serves sequential HTTP/1.1 keep-alive requests on one accepted TCP connection. A 1xx handler response
   ;; ends it, or the peer would take the answer to its next pipelined request as this one's final response.
-  (def- (conn-serve-loop v w) ((fd i64) (buf str) (handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
-                               (rem-reqs i64)) -> sym (!io !actors !dyn)
+  (def- (conn-serve-loop v w !e) ((fd i64) (buf str) (handler (fn ((map sym v)) (map sym w) !e))
+                                  (cfg (map sym i64)) (rem-reqs i64)) -> sym (!io !actors !e)
     (if (fx<= rem-reqs 0)
       'max-requests
       (let* ((rr (read-http-request fd buf cfg))
@@ -1413,9 +1449,9 @@
                'bad-resp)))))))
 
   ;; Per-connection green actor: serves requests, closes fd cleanly, and notifies reaper before exiting.
-  (def- (conn-actor v w) ((fd i64) (handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
-                          (reaper (pid HttpReaperMsg))) -> sym
-                         (!io !actors !dyn)
+  (def- (conn-actor v w !e) ((fd i64) (handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
+                             (reaper (pid HttpReaperMsg))) -> sym
+                            (!io !actors !e)
     (conn-serve-loop fd "" handler cfg (get cfg ':max-keep-alive-requests))
     (net/acr-tcp-close fd)
     (send reaper (cons 'closed (cons (self) nil)))
@@ -1459,9 +1495,9 @@
 
   ;; Connection spawner & crash-cleanup reaper: spawns unlinked connection actors, monitors them,
   ;; and immediately closes any client fd whose connection actor crashed before normal cleanup.
-  (def- (conn-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
-                                (reaper-self (pid HttpReaperMsg))
-                                (active (map (pid HttpConnMsg) i64))) -> sym (!io !actors !dyn)
+  (def- (conn-reaper-loop v w !e) ((handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
+                                   (reaper-self (pid HttpReaperMsg))
+                                   (active (map (pid HttpConnMsg) i64))) -> sym (!io !actors !e)
     (let ((msg (recv)))
       (cond
         ((and (numberp msg) (not (f64p msg)))
@@ -1525,6 +1561,7 @@
     (if (fx<= n 0) nil (cons fd (http-shared-listeners fd (fx- n 1)))))
 
   ;; Builds supervisor specs for all listeners so shutdown covers the entire group.
+  ;; The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
   (def- (http-listener-specs e) ((listeners (list i64)) (reaper (pid HttpReaperMsg)) (poll-ms i64)
                                  (acc (list e))) -> (list e) (!io !actors !dyn)
     (if (null listeners) acc
@@ -1533,8 +1570,9 @@
         (http-listener-specs (cdr listeners) reaper poll-ms (cons spec acc)))))
 
   ;; Acquires all listeners before starting actors, returning nil if any bind fails.
-  (def- (http-start-impl u v w x) ((port i64) (handler (fn ((map sym v)) (map sym w))) (opts (? (map sym u)))
-                                   (n i64) (reuseport bool)) -> (? (map sym x)) (!io !actors !dyn)
+  (def- (http-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                      (opts (? (map sym u)))
+                                      (n i64) (reuseport bool)) -> (? (map sym x)) (!io !actors !dyn !e)
     (let ((lp (if reuseport (net/acr-tcp-listen-reuseport-opt port) (net/acr-tcp-listen-opt port))))
       (if (null lp)
         nil
@@ -1562,8 +1600,9 @@
 
   ;; Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
   ;; :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-  (def (acr-http-start u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w))) (opts (? (map sym u)))) -> r
-                                (!io !actors !dyn)
+  (def (acr-http-start u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                    (opts (? (map sym u)))) -> r
+                                   (!io !actors !dyn !e)
     (let* ((n (opt-i64 opts ':acceptors (if (fx< port 0) 1 4)))
            (reuseport (and (mapp opts) (has opts ':reuseport) (not (null (get opts ':reuseport)))))
            (srv (if (fx= 0 1) 'server
@@ -1571,11 +1610,13 @@
       srv))
 
   ;; Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-  (def (acr-http-listen v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))) -> r (!io !actors !dyn)
+  (def (acr-http-listen v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))) -> r
+                                  (!io !actors !dyn !e)
     (acr-http-start port handler (map)))
 
   ;; Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-  (def (acr-http-serve v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))) -> r (!io !actors !dyn)
+  (def (acr-http-serve v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))) -> r
+                                 (!io !actors !dyn !e)
     (acr-http-start port handler (map)))
 
   ;; Returns the bound TCP port number of a running HTTP server handle.
@@ -1681,10 +1722,10 @@
 
   ;; Serves sequential HTTP/1.1 keep-alive requests over one accepted TLS 1.3 connection.
   ;; Returns the latest usable TLSConnection for authenticated close_notify, or nil if already closed.
-  (def- (https-conn-serve-loop v w) ((conn tls/TLSConnection) (buf str)
-                                     (handler (fn ((map sym v)) (map sym w)))
-                                     (cfg (map sym i64)) (rem-reqs i64) (reaper (pid HttpsReaperMsg)))
-                                    -> (? tls/TLSConnection) (!io !actors !dyn)
+  (def- (https-conn-serve-loop v w !e) ((conn tls/TLSConnection) (buf str)
+                                        (handler (fn ((map sym v)) (map sym w) !e))
+                                        (cfg (map sym i64)) (rem-reqs i64) (reaper (pid HttpsReaperMsg)))
+                                       -> (? tls/TLSConnection) (!io !actors !e)
     (if (fx<= rem-reqs 0)
       conn
       (let* ((rr (tls-read-http-request conn buf cfg))
@@ -1724,8 +1765,8 @@
                (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))))))))
 
   ;; Per-connection green actor for HTTPS: serves keep-alive requests, sends close_notify, and notifies reaper.
-  (def- (https-conn-actor v w) ((conn tls/TLSConnection) (handler (fn ((map sym v)) (map sym w)))
-                                (cfg (map sym i64)) (reaper (pid HttpsReaperMsg))) -> sym (!io !actors !dyn)
+  (def- (https-conn-actor v w !e) ((conn tls/TLSConnection) (handler (fn ((map sym v)) (map sym w) !e))
+                                   (cfg (map sym i64)) (reaper (pid HttpsReaperMsg))) -> sym (!io !actors !e)
     (let ((final-conn (https-conn-serve-loop conn "" handler cfg (get cfg ':max-keep-alive-requests) reaper)))
       (if (not (null final-conn))
         (tls/acr-tls-close final-conn)
@@ -1758,9 +1799,9 @@
 
   ;; Connection spawner & crash-cleanup reaper for HTTPS connections.
   ;; Tracks only raw TCP fds (never stale TLSConnection seq state) so crash/stop cleanup cannot reuse an AEAD nonce.
-  (def- (https-reaper-loop v w) ((handler (fn ((map sym v)) (map sym w))) (cfg (map sym i64))
-                                (reaper-self (pid HttpsReaperMsg))
-                                (active (map (pid HttpsTracked) i64))) -> sym (!io !actors !dyn)
+  (def- (https-reaper-loop v w !e) ((handler (fn ((map sym v)) (map sym w) !e)) (cfg (map sym i64))
+                                    (reaper-self (pid HttpsReaperMsg))
+                                    (active (map (pid HttpsTracked) i64))) -> sym (!io !actors !e)
     (let ((msg (recv)))
       (cond
         ((and (pairp msg) (eq (car msg) 'accept-tls))
@@ -1806,9 +1847,9 @@
       (https-accept-loop-actor lfd cert-der priv-seed reaper hs-tmo)))
 
   ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
-  (def- (https-start-impl u v w x) ((port i64) (handler (fn ((map sym v)) (map sym w)))
-                                    (cert-der str) (priv-seed str) (opts (? (map sym u))))
-                                   -> (? (map sym x)) (!io !fs-ro !actors !dyn)
+  (def- (https-start-impl u v w x !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                       (cert-der str) (priv-seed str) (opts (? (map sym u))))
+                                      -> (? (map sym x)) (!io !fs-ro !actors !dyn !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -1832,15 +1873,15 @@
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
   ;; Returned server handle works with acr-http-port and acr-http-stop.
-  (def (acr-https-serve-opts u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
-                                       (cert-der str) (priv-seed str) (opts (? (map sym u)))) -> r
-                                      (!io !fs-ro !actors !dyn)
+  (def (acr-https-serve-opts u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                          (cert-der str) (priv-seed str) (opts (? (map sym u)))) -> r
+                                         (!io !fs-ro !actors !dyn !e)
     (let ((srv (if (fx= 0 1) 'server (https-start-impl port handler cert-der priv-seed opts))))
       srv))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-  (def (acr-https-serve v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
-                                (cert-der str) (priv-seed str)) -> r (!io !fs-ro !actors !dyn)
+  (def (acr-https-serve v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                   (cert-der str) (priv-seed str)) -> r (!io !fs-ro !actors !dyn !e)
     (acr-https-serve-opts port handler cert-der priv-seed (map)))
 
   ;; Starts a supervised HTTPS server dispatching routes via acr-http-router with custom options.
@@ -2148,9 +2189,9 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-  (def (acr-http-serve-multi u v w r) ((port i64) (handler (fn ((map sym v)) (map sym w)))
-                                      (n-acceptors i64) (opts (? (map sym u)))) -> r
-                                     (!io !actors !dyn)
+  (def (acr-http-serve-multi u v w r !e) ((port i64) (handler (fn ((map sym v)) (map sym w) !e))
+                                          (n-acceptors i64) (opts (? (map sym u)))) -> r
+                                         (!io !actors !dyn !e)
     (let ((srv (if (fx= 0 1) 'server
                 (http-start-impl port handler opts
                   (if (fx< n-acceptors 1) 1 (if (fx> n-acceptors 16) 16 n-acceptors)) t))))

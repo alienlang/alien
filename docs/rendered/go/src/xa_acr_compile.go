@@ -847,7 +847,7 @@ func xaAcrSelftestFrameGuard() any {
 }
 
 // Run all ACR compiler self-tests (manifest validation, ASM signatures, runtime, dirty-io, reactor, pass,
-// par, and the green-stack frame-guard accounting).
+// par, green-stack frame-guard accounting, and opt-in soft-real-time QoS).
 // !caps: (!jit !io !try)
 func xaAcrSelftestAll() any {
 	r1 := xaAcrSelftestManifest()
@@ -866,6 +866,8 @@ func xaAcrSelftestAll() any {
 	_7 := xaAcrCShowSelftest(r7)
 	r8 := xaAcrSelftestFrameGuard()
 	_8 := xaAcrCShowSelftest(r8)
-	return "acr-selftest-all ok (8/8)"
+	r9 := xaAcrSelftestRtQos()
+	_9 := xaAcrCShowSelftest(r9)
+	return "acr-selftest-all ok (9/9)"
 }
 
