@@ -36,7 +36,7 @@ KV-cache decode (prefill 8 tokens, then N teacher-forced steps, each step one st
 bench/ml/xform/run_decode_xform.sh        # PyTorch reference data, Alien runs, logits parity table
 ```
 
-## Results (A100-80GB `PG509-210`, PyTorch 2.17 with TF32 off, GPU0 under the swarm lock)
+## Results (NVIDIA A100-SXM4-80GB, PyTorch 2.17 with TF32 off, single-GPU locked run)
 
 | Workload | Alien (wall / GPU) | PyTorch eager | PyTorch best | Parity vs PyTorch |
 | --- | --- | --- | --- | --- |
