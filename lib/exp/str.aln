@@ -263,24 +263,42 @@
         ((fx= nsep 1) (split-char-loop s 0 (len s) (byte sep 0) nil))
         (t (split-str-loop s 0 (len s) sep nsep nil)))))
 
-  ;; Accumulates unchanged slices and replacement strings for replace-all (linear copying; searches retain
-  ;; string-find's O(n*m) worst case). A first miss can return the original input without copying.
-  (def- replace-all-loop ((s str) (pos i64) (n i64) (old str) (nold i64) (old-byte i64) (new str) (keep-new bool) (acc StrList)) -> str
-    (let ((hit (if (fx>= old-byte 0) (bytes-find-byte s pos old-byte) (string-find s old pos))))
-      (if (fx< hit 0)
-        (if (fx= pos 0)
-          s
-          (bytes-concat (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc))))
-        (let* ((acc2 (if (fx> hit pos) (cons (sub s pos hit) acc) acc))
-               (acc3 (if keep-new (cons new acc2) acc2)))
-          (replace-all-loop s (fx+ hit nold) n old nold old-byte new keep-new acc3)))))
+  ;; Largest string the concatenation primitives build (64 MiB); the buffered builders below keep that limit.
+  (def- max-str-bytes () -> i64
+    67108864)
 
-  ;; Replaces all non-overlapping occurrences of old in s with new (returns s unchanged if old is empty).
+  ;; Raises the error bytes-concat raised for an oversized result before these builders wrote into one buffer.
+  (def- str-limit-error () -> str
+    (error "String length limit exceeded (limit 67108864 bytes)"))
+
+  ;; Finds the next occurrence of old at or after pos, with a byte scan for a one-byte needle (old-byte >= 0).
+  (def- find-old ((s str) (pos i64) (old str) (old-byte i64)) -> i64
+    (if (fx>= old-byte 0) (bytes-find-byte s pos old-byte) (string-find s old pos)))
+
+  ;; Copies the unchanged slice before hit and the replacement into one buffer, then continues after hit (searches
+  ;; keep string-find's O(n*m) worst case); size counts the bytes written so far against the 64 MiB limit. A list cell
+  ;; per slice and replacement held 390 MB live for 8 MB of hits.
+  (def- replace-all-loop ((s str) (pos i64) (hit i64) (n i64) (old str) (nold i64) (old-byte i64) (new str)
+                          (size i64) (out !strbuf)) -> str
+    (if (fx< hit 0)
+      (if (fx> (fx+ size (fx- n pos)) (max-str-bytes))
+        (str-limit-error)
+        (strbuf-to-str (strbuf-push-slice! out s pos n)))
+      (let ((size2 (fx+ size (fx+ (fx- hit pos) (len new)))))
+        (if (fx> size2 (max-str-bytes))
+          (str-limit-error)
+          (let ((next (fx+ hit nold)))
+            (replace-all-loop s next (find-old s next old old-byte) n old nold old-byte new size2
+                              (strbuf-push-str! (strbuf-push-slice! out s pos hit) new)))))))
+
+  ;; Replaces all non-overlapping occurrences of old in s with new (returns s unchanged if old is empty or absent).
   (def replace-all ((s str) (old str) (new str)) -> str
     (let ((nold (len old)))
       (if (fx= nold 0)
         s
-        (replace-all-loop s 0 (len s) old nold (if (fx= nold 1) (byte old 0) -1) new (fx> (len new) 0) nil))))
+        (let* ((old-byte (if (fx= nold 1) (byte old 0) -1))
+               (hit (find-old s 0 old old-byte)))
+          (if (fx< hit 0) s (replace-all-loop s 0 hit (len s) old nold old-byte new 0 (strbuf-new (len s))))))))
 
   ;; Copies an already-validated non-empty string prefix [cur..stop) in reverse onto acc.
   (def- take-prefix-rev ((cur (list (? str))) (stop (list (? str))) (acc StrList)) -> StrList
@@ -819,24 +837,27 @@
 
   ;; ---- Hex encoding & decoding ----
 
-  ;; Encodes a 4-bit nibble (0..15) as a lowercase ASCII hex digit byte string.
-  (def- hex-nibble-str ((v i64)) -> str
-    (if (fx< v 10)
-      (bytes-byte (fx+ 48 v))
-      (bytes-byte (fx+ 87 v))))
+  ;; Byte code of the lowercase ASCII hex digit for a 4-bit nibble (0..15).
+  (def- hex-nibble-code ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
 
-  ;; Accumulates 2-character lowercase hex pairs for every byte in s[i..n).
-  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (acc StrList)) -> str
+  ;; Writes the 2-character lowercase hex pair of every byte in s[i..n) into out, sized exactly by the caller
+  ;; (two one-byte strings and list cells per input byte held 776 MB live for 8 MB).
+  (def- bytes-to-hex-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((b (byte s i))
-             (hi (hex-nibble-str (fxand (fxshr b 4) 15)))
-             (lo (hex-nibble-str (fxand b 15))))
-        (bytes-to-hex-loop s (fx+ i 1) n (cons lo (cons hi acc))))))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (bytes-to-hex-loop s (fx+ i 1) n
+                           (strbuf-push-byte! (strbuf-push-byte! out (hex-nibble-code (fxand (fxshr b 4) 15)))
+                                              (hex-nibble-code (fxand b 15)))))))
 
   ;; Encodes an arbitrary byte string (such as a sha256 digest) as lowercase hexadecimal.
   (def bytes-to-hex ((s str)) -> str
-    (bytes-to-hex-loop s 0 (len s) nil))
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((fx> (fx* 2 n) (max-str-bytes)) (str-limit-error))
+        (t (bytes-to-hex-loop s 0 n (strbuf-new (fx* 2 n)))))))
 
   ;; Decodes one ASCII hex character byte to 0..15, or -1 if invalid.
   (def- hex-val ((b i64)) -> i64
@@ -846,21 +867,27 @@
       ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
       (t -1)))
 
-  ;; Decodes consecutive hex character pairs in s[i..n) into raw bytes, returning nil on any invalid digit.
-  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (acc StrList)) -> (? str)
+  ;; Decodes consecutive hex character pairs in s[i..n) into out (one byte per pair), returning nil on any invalid digit.
+  (def- hex-to-bytes-loop ((s str) (i i64) (n i64) (out !strbuf)) -> (? str)
     (if (fx>= i n)
-      (bytes-concat (reverse acc))
+      (strbuf-to-str out)
       (let ((hi (hex-val (byte s i)))
             (lo (hex-val (byte s (fx+ i 1)))))
         (if (or (fx< hi 0) (fx< lo 0))
           nil
-          (hex-to-bytes-loop s (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+          (hex-to-bytes-loop s (fx+ i 2) n (strbuf-push-byte! out (fxor (fxshl hi 4) lo)))))))
+
+  ;; True when every byte of s[i..n) is an ASCII hex digit, so an oversized decode fails exactly as it used to.
+  (def- all-hex? ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fx>= (hex-val (byte s i)) 0) (all-hex? s (fx+ i 1) n))))
 
   ;; Decodes an even-length hexadecimal string (upper or lower case) to raw bytes, returning nil on invalid input.
   (def hex-to-bytes (s)
     (if (not (stringp s))
       nil
       (let ((n (len s)))
-        (if (fx= (fxand n 1) 1)
-          nil
-          (hex-to-bytes-loop s 0 n nil))))))
+        (cond
+          ((fx= (fxand n 1) 1) nil)
+          ((fx= n 0) "")
+          ((fx> (fxshr n 1) (max-str-bytes)) (if (all-hex? s 0 n) (str-limit-error) nil))
+          (t (hex-to-bytes-loop s 0 n (strbuf-new (fxshr n 1)))))))))
