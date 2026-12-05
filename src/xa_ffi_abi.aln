@@ -150,11 +150,13 @@
 (def xa-ffi-type-is-fpr-p (ty)
   (and (stringp ty) (or (equal ty "f64") (equal ty "f32"))))
 
-;; Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+;; Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+;; fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+;; [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
 (def xa-ffi-type-to-alien-norm (ty)
   (cond
-    ((xa-ffi-c-fn-ty-p ty) 1)
-    ((or (equal ty "i64") (equal ty "u64") (equal ty "i32") (equal ty "u32") (equal ty "c-ptr")) 1)
+    ((xa-ffi-c-fn-ty-p ty) 0)
+    ((or (equal ty "i32") (equal ty "u32")) 1)
     ((or (equal ty "f64") (equal ty "f32")) "f64")
     ((equal ty "bool") "bool")
     ((equal ty "c-str") "str")
@@ -168,7 +170,10 @@
     ((stringp raw-ty) (string-downcase raw-ty))
     (t nil)))
 
-;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation.
+;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
+;; unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
+;; `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
+;; i64 overflow error.
 (def xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
   (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
     (cond
@@ -253,6 +258,16 @@
 (def xa-ffi-parse-params-loop (ps seen acc ctx)
   (xa-ffi-parse-params-loop-opts ps seen acc ctx nil nil))
 
+;; Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+;; `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+;; any call, so an extern-c binding of that name could never be called.
+(def xa-ffi-special-form-name-p (low)
+  (xa-ffi-str-in-p low
+    (list "quote" "quasiquote" "unquote" "unquote-splicing" "if" "cond" "case" "match" "recv-match" "let" "let*"
+          "par-let" "mv-let" "bind" "lambda" "fn" "progn" "and" "or" "def" "def-" "defun" "defun-local" "defmacro"
+          "struct" "defstruct" "data" "module" "import" "export" "setq" "defvar" "while" "with-arena" "catch-return"
+          "return-val" "values" "future" "->>" "extern-c" "export-c" "ffi-callback")))
+
 ;; Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 (def xa-ffi-parse-extern (form)
   (if (or (null (pairp form)) (not (fx= (xa-ffi-list-len form) 6)))
@@ -267,6 +282,8 @@
          (error "FFI error: extern-c alien-name must be a non-reserved symbol"))
         ((equal (string-downcase (str aname-sym)) "ffi-callback")
          (error "FFI error: extern-c alien-name ffi-callback is a reserved form"))
+        ((xa-ffi-special-form-name-p (string-downcase (str aname-sym)))
+         (error (cat "FFI error: extern-c alien-name " (cat (str aname-sym) " is a special form or reserved keyword (the form would shadow every call)"))))
         ((let ((low (string-downcase (str aname-sym))))
            (and (fx>= (len low) 5) (equal (sub low 0 5) "__xa_")))
          (error (cat "FFI error: extern-c alien-name cannot start with __xa_: " (str aname-sym))))
@@ -926,14 +943,20 @@
   (and (pairp ps)
        (or (xa-ffi-c-fn-ty-p (cdr (car ps))) (xa-ffi-has-c-fn-param-p (cdr ps)))))
 
-;; Map extern-c names with c-fn parameters to their complete parameter lists.
+;; Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+;; calls and rejects any extern-c binding used as a first-class value.
 (def xa-ffi-extern-params-map-loop (exts tbl)
   (if (null exts)
     tbl
-    (let* ((d (car exts))
-           (ps (xa-ffi-ext-params d)))
-      (xa-ffi-extern-params-map-loop (cdr exts)
-        (if (xa-ffi-has-c-fn-param-p ps) (put tbl (xa-ffi-ext-alien-name d) ps) tbl)))))
+    (let ((d (car exts)))
+      (xa-ffi-extern-params-map-loop (cdr exts) (put tbl (xa-ffi-ext-alien-name d) (xa-ffi-ext-params d))))))
+
+;; Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+;; directly (a direct call is also what lets the checker verify c-fn callback arguments).
+(def xa-ffi-first-class-extern-err (nm ps)
+  (if (xa-ffi-has-c-fn-param-p ps)
+    (error (cat "FFI error: extern-c with c-fn parameters requires a direct call: " nm))
+    (error (cat "FFI error: extern-c " (cat nm " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")))))
 
 ;; Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
 (def xa-ffi-cb-mismatch-err (ext-name idx cb exp-ps exp-rty)
@@ -1043,7 +1066,8 @@
       (error (cat "FFI error in ffi-callback: target " (cat (nth 1 cb) " is a local binding (lambdas/closures are not allowed); it must name a top-level def function")))
       t)))
 
-;; Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+;; Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+;; callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
 (def xa-ffi-check-cb-calls-loop (stk ext-map)
   (if (null stk)
     t
@@ -1053,7 +1077,7 @@
            (rem (cdr stk)))
       (if (null (pairp e))
         (if (and (symbolp e) (not (null e)) (has ext-map (str e)) (not (has cb-env (str e))))
-          (error (cat "FFI error: extern-c with c-fn parameters requires a direct call: " (str e)))
+          (xa-ffi-first-class-extern-err (str e) (get ext-map (str e)))
           (xa-ffi-check-cb-calls-loop rem ext-map))
         (let ((hd (car e))
               (args (cdr e)))
@@ -1116,7 +1140,7 @@
 (def xa-ffi-cb-body-env (body)
   (put (map) 'ffi-mutated (xa-typ-scan-mset-loop body nil)))
 
-;; Check all functions and top-level expressions when callbacks or typed externs require analysis.
+;; Check all functions and top-level expressions of a module with callbacks or extern-c declarations.
 (def xa-ffi-check-callback-call-sites (mod exts cbs)
   (let ((ext-map (xa-ffi-extern-params-map-loop exts (map))))
     (if (and (null cbs) (fx= (map-len ext-map) 0))

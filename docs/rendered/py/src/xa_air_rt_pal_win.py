@@ -1268,41 +1268,33 @@ def xa_air_rt_pal_win_routines():
         ],
         [
             sym("routine"),
-            "rt_pal_thread_spawn",
-            [[sym("fn_ptr"), sym("i64")], [sym("arg"), sym("i64")], [sym("out_tid"), sym("i64")]],
+            "rt_pal_spawn_thread",
+            [
+                [sym("entry"), sym("i64")],
+                [sym("arg"), sym("i64")],
+                [sym("sbase"), sym("i64")],
+                [sym("ssz"), sym("i64")],
+                [sym("tc"), sym("i64")],
+                [sym("counted"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), -38]
+        ],
+        [
+            sym("routine"),
+            "rt_pal_thread_handle",
+            None,
             sym("->"),
             [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
-                sym("let"),
-                [[sym("tid_buf"), sym("ptr"), [sym("alloca"), 8]]],
-                [sym("store"), sym("i64"), sym("tid_buf"), 0, 0],
+                sym("ret"),
                 [
-                    sym("let"),
-                    [
-                        [
-                            sym("h"),
-                            sym("i64"),
-                            [
-                                sym("call-ext-raw"),
-                                "CreateThread",
-                                0,
-                                0,
-                                8388608,
-                                sym("fn_ptr"),
-                                sym("arg"),
-                                0,
-                                [sym("ptr->i64"), sym("tid_buf")]
-                            ]
-                        ]
-                    ],
-                    [sym("if"), [sym("=="), sym("h"), 0], [sym("ret"), [sym("call"), "rt_pal_neg_errno"]]],
-                    [
-                        sym("if"),
-                        [sym("!="), sym("out_tid"), 0],
-                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("out_tid")], 0, sym("h")]
-                    ],
-                    [sym("ret"), 0]
+                    sym("zext"),
+                    sym("i64"),
+                    [sym("trunc"), sym("i32"), [sym("call-ext-raw"), "GetCurrentThreadId", 0]]
                 ]
             ]
         ],
@@ -3355,7 +3347,11 @@ def xa_air_rt_pal_win_routines():
                 ],
                 [
                     sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040]], 0], 0],
+                    [
+                        sym("or"),
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70040]], 0], 0],
+                        [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 70072]], 0], 0]
+                    ],
                     [sym("progn"), [sym("call-void"), "rt_lib_lock_release"], [sym("ret"), -1]]
                 ],
                 [

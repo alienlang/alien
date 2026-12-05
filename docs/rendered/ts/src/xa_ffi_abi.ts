@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 147 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -295,15 +295,15 @@ export function xaFfiTypeIsFprP(ty: unknown): unknown {
   return (stringp(ty) && (al_equal(ty, "f64") || al_equal(ty, "f32")));
 }
 
-/** Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any). */
+/**
+ * Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+ * fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+ * [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
+ */
 export function xaFfiTypeToAlienNorm(ty: unknown): unknown {
   if (al_truthy(xaFfiCFnTyP(ty))) {
-    return 1n;
-  } else if ((al_equal(ty, "i64") ||
-    al_equal(ty, "u64") ||
-    al_equal(ty, "i32") ||
-    al_equal(ty, "u32") ||
-    al_equal(ty, "c-ptr"))) {
+    return 0n;
+  } else if ((al_equal(ty, "i32") || al_equal(ty, "u32"))) {
     return 1n;
   } else if ((al_equal(ty, "f64") || al_equal(ty, "f32"))) {
     return "f64";
@@ -329,7 +329,12 @@ export function xaFfiRawTypeAtom(rawTy: unknown): unknown {
   }
 }
 
-/** Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. */
+/**
+ * Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
+ * unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
+ * `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
+ * i64 overflow error.
+ */
 export function xaFfiAlienTypeCompatP(ffiTy: unknown, normTy: unknown, rawTy: unknown, isRetP: unknown): unknown {
   const ratom = xaFfiRawTypeAtom(rawTy);
   if ((al_truthy(isRetP) && al_equal(ffiTy, "void"))) {
@@ -436,6 +441,58 @@ export function xaFfiParseParamsLoop(ps: unknown, seen: unknown, acc: unknown, c
   return xaFfiParseParamsLoopOpts(ps, seen, acc, ctx, null, null);
 }
 
+/**
+ * Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+ * `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+ * any call, so an extern-c binding of that name could never be called.
+ */
+export function xaFfiSpecialFormNameP(low: unknown): unknown {
+  return xaFfiStrInP(low, [
+    "quote",
+    "quasiquote",
+    "unquote",
+    "unquote-splicing",
+    "if",
+    "cond",
+    "case",
+    "match",
+    "recv-match",
+    "let",
+    "let*",
+    "par-let",
+    "mv-let",
+    "bind",
+    "lambda",
+    "fn",
+    "progn",
+    "and",
+    "or",
+    "def",
+    "def-",
+    "defun",
+    "defun-local",
+    "defmacro",
+    "struct",
+    "defstruct",
+    "data",
+    "module",
+    "import",
+    "export",
+    "setq",
+    "defvar",
+    "while",
+    "with-arena",
+    "catch-return",
+    "return-val",
+    "values",
+    "future",
+    "->>",
+    "extern-c",
+    "export-c",
+    "ffi-callback"
+  ]);
+}
+
 /** Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form. */
 export function xaFfiParseExtern(form: unknown): unknown {
   if (((pairp(form) === null) || (!(xaFfiListLen(form) === 6n)))) {
@@ -450,6 +507,8 @@ export function xaFfiParseExtern(form: unknown): unknown {
       throw new Error("FFI error: extern-c alien-name must be a non-reserved symbol");
     } else if (al_equal(stringDowncase(al_str(anameSym)), "ffi-callback")) {
       throw new Error("FFI error: extern-c alien-name ffi-callback is a reserved form");
+    } else if (al_truthy(xaFfiSpecialFormNameP(stringDowncase(al_str(anameSym))))) {
+      throw new Error(("FFI error: extern-c alien-name " + (al_str(anameSym) + " is a special form or reserved keyword (the form would shadow every call)")));
     } else if (al_truthy((() => {
       const low = stringDowncase(al_str(anameSym));
       return (al_bool((al_len(low) >= 5n)) && al_equal(al_sub(low, 0n, 5n), "__xa_"));
@@ -1400,14 +1459,28 @@ export function xaFfiHasCFnParamP(ps: unknown): unknown {
   return (pairp(ps) ? al_or(xaFfiCFnTyP(tail(head(ps))), () => xaFfiHasCFnParamP(tail(ps))) : null);
 }
 
-/** Map extern-c names with c-fn parameters to their complete parameter lists. */
+/**
+ * Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+ * calls and rejects any extern-c binding used as a first-class value.
+ */
 export function xaFfiExternParamsMapLoop(exts: unknown, tbl: unknown): unknown {
   if ((exts === null)) {
     return tbl;
   } else {
     const d = head(exts);
-    const ps = xaFfiExtParams(d);
-    return xaFfiExternParamsMapLoop(tail(exts), (al_truthy(xaFfiHasCFnParamP(ps)) ? mapPut(tbl, xaFfiExtAlienName(d), ps) : tbl));
+    return xaFfiExternParamsMapLoop(tail(exts), mapPut(tbl, xaFfiExtAlienName(d), xaFfiExtParams(d)));
+  }
+}
+
+/**
+ * Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+ * directly (a direct call is also what lets the checker verify c-fn callback arguments).
+ */
+export function xaFfiFirstClassExternErr(nm: unknown, ps: unknown): unknown {
+  if (al_truthy(xaFfiHasCFnParamP(ps))) {
+    throw new Error(("FFI error: extern-c with c-fn parameters requires a direct call: " + nm));
+  } else {
+    throw new Error(("FFI error: extern-c " + (nm + " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")));
   }
 }
 
@@ -1550,7 +1623,10 @@ export function xaFfiCheckCbTargetLocal(e: unknown, cbEnv: unknown): unknown {
   }
 }
 
-/** Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets. */
+/**
+ * Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+ * callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
+ */
 export function xaFfiCheckCbCallsLoop(stk: unknown, extMap: unknown): unknown {
   if ((stk === null)) {
     return true;
@@ -1561,7 +1637,7 @@ export function xaFfiCheckCbCallsLoop(stk: unknown, extMap: unknown): unknown {
     const rem = tail(stk);
     if ((pairp(e) === null)) {
       if ((symbolp(e) && (!(e === null)) && extMap.has(al_str(e)) && (!cbEnv.has(al_str(e))))) {
-        throw new Error(("FFI error: extern-c with c-fn parameters requires a direct call: " + al_str(e)));
+        return xaFfiFirstClassExternErr(al_str(e), extMap.get(al_str(e)));
       } else {
         return xaFfiCheckCbCallsLoop(rem, extMap);
       }
@@ -1641,7 +1717,7 @@ export function xaFfiCbBodyEnv(body: unknown): unknown {
   return mapPut(new Map(), sym("ffi-mutated"), xaTypScanMsetLoop(body, null));
 }
 
-/** Check all functions and top-level expressions when callbacks or typed externs require analysis. */
+/** Check all functions and top-level expressions of a module with callbacks or extern-c declarations. */
 export function xaFfiCheckCallbackCallSites(mod: unknown, exts: unknown, cbs: unknown): unknown {
   const extMap = xaFfiExternParamsMapLoop(exts, new Map());
   if (((cbs === null) && (al_len(extMap) === 0n))) {

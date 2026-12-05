@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 288 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 316 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -224,6 +224,55 @@ func xaBeWasmGGcStress() any {
 // Global index of the number of collections requested by the stress flag.
 func xaBeWasmGGcStressCount() any {
 	return 18
+}
+
+// Global index of the in-wasm flag ($act, i32): set while an export-c wrapper or the entry point runs wasm code and
+// cleared around host import calls, so a host entry that still finds it set knows an uncatchable trap killed the
+// previous activation.
+func xaBeWasmGAct() any {
+	return 19
+}
+
+// Global index of the innermost suspended host import record ($imp_rec, i64 shadow-stack address, 0 = none).
+func xaBeWasmGImpRec() any {
+	return 20
+}
+
+// Lowest shadow-stack address ordinary functions may allocate down to; the 64 KiB red zone below it is reserved for
+// noguard runtime routines (the fatal-error path) so reporting an overflow never needs more stack.
+func xaBeWasmShadowSoft() any {
+	return alWrap((xaBeWasmShadowLo() + 65536))
+}
+
+// Absolute address of the with-arena depth TC slot (TC[65496]).
+func xaBeWasmTcArenaDepth() any {
+	return alWrap((xaBeWasmTcBase() + 65496))
+}
+
+// Absolute address of the FFI cleanup list head TC slot (TC[70064], ffi-cleanup-top).
+func xaBeWasmTcFfiTop() any {
+	return alWrap((xaBeWasmTcBase() + 70064))
+}
+
+// Absolute address of the c-str scratch arena top offset (TC[70080]).
+func xaBeWasmTcCstrTop() any {
+	return alWrap((xaBeWasmTcBase() + 70080))
+}
+
+// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
+// top, $act} at offsets 0..40.
+func xaBeWasmHostRecSize() any {
+	return 48
+}
+
+// Static message reported by rt_wasm_oob_trap (formatted like rt_fatal_str output).
+func xaBeWasmMsgOob() any {
+	return "LispError: Memory access out of bounds\n"
+}
+
+// Static message reported by rt_wasm_stack_trap when the shadow stack floor is reached.
+func xaBeWasmMsgStk() any {
+	return "LispError: Stack overflow\n"
 }
 
 // Type index of the uniform closure signature (env i64, argv i32, argc i32) -> i64.
@@ -1628,24 +1677,74 @@ func xaBeWasmZmask(ty any) any {
 	}
 }
 
-// Turn the i64 address on the stack into a bounds-checked i32 address (traps below 4 KiB, past memory, or >= 2^32).
-func xaBeWasmChkAddr(fx_2 any, acc any) any {
+// Byte span of one load or store of AIR memory type ty (i8/b1 1, i16 2, i32/f32 4, vec 16, else 8).
+func xaBeWasmMemWidth(ty any) any {
+	if (alEqual(ty, "i8") || alEqual(ty, "b1")) {
+		return 1
+	} else if alEqual(ty, "i16") {
+		return 2
+	} else if (alEqual(ty, "i32") || alEqual(ty, "f32")) {
+		return 4
+	} else if alEqual(ty, "vec") {
+		return 16
+	} else {
+		return 8
+	}
+}
+
+// Turn the i64 address on the stack into a bounds-checked i32 address for an access of nb bytes (its width plus any
+// static memarg offset). An address below 4 KiB, or one whose last byte lies past memory, raises the recoverable
+// memory-fault error (rt_wasm_oob_trap leaves through the exit tag) instead of an uncatchable wasm trap, so export-c
+// wrappers still unwind their shadow frames, arenas and FFI buffers. The test is (addr - 4096) >u ($memlim4k - nb);
+// $memlim4k is always far above nb, so the right side cannot wrap.
+func xaBeWasmChkAddr(nb any, fx_2 any, mc any, acc any) any {
 	ta := alGet(fx_2, "ta")
 	__th_1 := acc
 	__th_2 := xaObjWasmLocalTee(ta, __th_1)
 	__th_3 := xaObjWasmI64Const(4096, __th_2)
 	__th_4 := xaObjWasmOp(125, __th_3)
 	__th_5 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_4)
-	__th_6 := xaObjWasmOp(90, __th_5)
+	__th_6 := xaBeWasmChkSpan(nb, __th_5)
 	__th_7 := xaObjWasmIf(64, __th_6)
-	__th_8 := xaObjWasmUnreachable(__th_7)
-	__th_9 := xaObjWasmEnd(__th_8)
-	__th_10 := xaObjWasmLocalGet(ta, __th_9)
-	return xaObjWasmOp(167, __th_10)
+	__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_7)
+	__th_9 := xaObjWasmUnreachable(__th_8)
+	__th_10 := xaObjWasmEnd(__th_9)
+	__th_11 := xaObjWasmLocalGet(ta, __th_10)
+	return xaObjWasmOp(167, __th_11)
 }
 
-// Push the checked i32 address base + off (both operands, off typically immediate).
-func xaBeWasmAddr(base any, off any, fx_2 any, mc any, acc any) any {
+// Finish the bounds compare of xa-be-wasm-chk-addr ($memlim4k is on the stack above addr - 4096): a one-byte access
+// traps on (addr - 4096) >=u $memlim4k, a wider one on (addr - 4096) >u ($memlim4k - nb).
+func xaBeWasmChkSpan(nb any, acc any) any {
+	if (nb <= 1) {
+		return xaObjWasmOp(90, acc)
+	} else {
+		__th_1 := acc
+		__th_2 := xaObjWasmI64Const(nb, __th_1)
+		__th_3 := xaObjWasmOp(125, __th_2)
+		return xaObjWasmOp(86, __th_3)
+	}
+}
+
+// Raise the memory-fault error unless [ta, ta + n) stays inside linear memory, given that xa-be-wasm-chk-addr has just
+// accepted ta and the i64 local n holds a count already known to be <= $memlim4k (so the sum cannot wrap).
+func xaBeWasmChkRange(n any, fx_2 any, mc any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmLocalGet(alGet(fx_2, "ta"), __th_1)
+	__th_3 := xaObjWasmI64Const(4096, __th_2)
+	__th_4 := xaObjWasmOp(125, __th_3)
+	__th_5 := xaObjWasmLocalGet(n, __th_4)
+	__th_6 := xaObjWasmOp(124, __th_5)
+	__th_7 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_6)
+	__th_8 := xaObjWasmOp(86, __th_7)
+	__th_9 := xaObjWasmIf(64, __th_8)
+	__th_10 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_9)
+	__th_11 := xaObjWasmUnreachable(__th_10)
+	return xaObjWasmEnd(__th_11)
+}
+
+// Push the i32 address base + off (both operands, off typically immediate), checked for an nb-byte access.
+func xaBeWasmAddr(base any, off any, nb any, fx_2 any, mc any, acc any) any {
 	r0 := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
 	r1 := func() any {
 		if (alEq(xaAirVOpTag(off), alSym("imm-i")) && (xaAirVOpArg1(off) == 0)) {
@@ -1655,17 +1754,17 @@ func xaBeWasmAddr(base any, off any, fx_2 any, mc any, acc any) any {
 			return alCons(alCons(124, alHead(r)), alTail(r))
 		}
 	}()
-	return alCons(xaBeWasmChkAddr(fx_2, alHead(r1)), alTail(r1))
+	return alCons(xaBeWasmChkAddr(nb, fx_2, alTail(r1), alHead(r1)), alTail(r1))
 }
 
-// Push the checked i32 address base + idx*scale + off.
-func xaBeWasmAddrx(base any, idx any, scale any, off any, fx_2 any, mc any, acc any) any {
+// Push the i32 address base + idx*scale + off, checked for an nb-byte access.
+func xaBeWasmAddrx(base any, idx any, scale any, off any, nb any, fx_2 any, mc any, acc any) any {
 	r0 := xaBeWasmOp(base, 126, nil, fx_2, mc, acc)
 	r1 := xaBeWasmOp(idx, 126, nil, fx_2, alTail(r0), alHead(r0))
 	r2 := xaBeWasmOp(scale, 126, nil, fx_2, alTail(r1), alHead(r1))
 	a2 := alCons(124, alCons(126, alHead(r2)))
 	r3 := xaBeWasmOp(off, 126, nil, fx_2, alTail(r2), a2)
-	return alCons(xaBeWasmChkAddr(fx_2, alCons(124, alHead(r3))), alTail(r3))
+	return alCons(xaBeWasmChkAddr(nb, fx_2, alTail(r3), alCons(124, alHead(r3))), alTail(r3))
 }
 
 // Emit a typed load from the i32 address on the stack, leaving the value in its natural valtype.
@@ -1991,7 +2090,7 @@ func xaBeWasmCloCallee(clo any, argc any, tailP any, fx_2 any, mc any, acc any) 
 		__th_14 := xaObjWasmLocalGet(ta, __th_13)
 		__th_15 := xaObjWasmI64Const(-8, __th_14)
 		__th_16 := xaObjWasmOp(131, __th_15)
-		__th_17 := xaBeWasmChkAddr(fx_2, __th_16)
+		__th_17 := xaBeWasmChkAddr(16, fx_2, mc, __th_16)
 		__th_18 := xaObjWasmMem(41, 3, 8, __th_17)
 		return xaObjWasmOp(167, __th_18)
 	}()
@@ -2563,6 +2662,7 @@ func xaBeWasmEmitLoad(ins any, fx_2 any, mc any, acc any) any {
 	r := xaBeWasmAddr(
 		nth(0, rest),
 		func() any { if pairp(alTail(rest)) { return nth(1, rest) }; return []any{alSym("imm-i"), 0} }(),
+		xaBeWasmMemWidth(mty),
 		fx_2,
 		mc,
 		acc,
@@ -2577,7 +2677,7 @@ func xaBeWasmEmitStore(ins any, fx_2 any, mc any, acc any) any {
 	rest := func() any { if (ty == nil) { return args }; return alTail(args) }()
 	vop := nth(2, rest)
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx_2) }; return ty }()
-	r0 := xaBeWasmAddr(nth(0, rest), nth(1, rest), fx_2, mc, acc)
+	r0 := xaBeWasmAddr(nth(0, rest), nth(1, rest), xaBeWasmMemWidth(mty), fx_2, mc, acc)
 	r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, alTail(r0), alHead(r0))
 	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
 }
@@ -2590,7 +2690,16 @@ func xaBeWasmEmitLoadx(ins any, fx_2 any, mc any, acc any) any {
 	d := alHead(xaAirInstDsts(ins))
 	mty := func() any { if (ty == nil) { return xaBeWasmTyname(xaAirVDstType(d)) }; return ty }()
 	off := func() any { if (xaListLen(rest) >= 4) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
-	r := xaBeWasmAddrx(nth(0, rest), nth(1, rest), nth(2, rest), off, fx_2, mc, acc)
+	r := xaBeWasmAddrx(
+		nth(0, rest),
+		nth(1, rest),
+		nth(2, rest),
+		off,
+		xaBeWasmMemWidth(mty),
+		fx_2,
+		mc,
+		acc,
+	)
 	return alCons(xaBeWasmSet(xaAirVDstName(d), xaBeWasmMemVt(mty), fx_2, xaBeWasmLoadTy(mty, alHead(r))), alTail(r))
 }
 
@@ -2603,7 +2712,16 @@ func xaBeWasmEmitStorex(ins any, fx_2 any, mc any, acc any) any {
 	vop := nth(alWrap((n - 1)), rest)
 	off := func() any { if (n >= 5) { return nth(3, rest) }; return []any{alSym("imm-i"), 0} }()
 	mty := func() any { if (ty == nil) { return xaBeWasmOpty(vop, fx_2) }; return ty }()
-	r0 := xaBeWasmAddrx(nth(0, rest), nth(1, rest), nth(2, rest), off, fx_2, mc, acc)
+	r0 := xaBeWasmAddrx(
+		nth(0, rest),
+		nth(1, rest),
+		nth(2, rest),
+		off,
+		xaBeWasmMemWidth(mty),
+		fx_2,
+		mc,
+		acc,
+	)
 	r1 := xaBeWasmOp(vop, xaBeWasmMemVt(mty), nil, fx_2, alTail(r0), alHead(r0))
 	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
 }
@@ -2614,7 +2732,7 @@ func xaBeWasmEmitStoreWb(ins any, fx_2 any, mc any, acc any) any {
 	obj := nth(0, args)
 	off := nth(1, args)
 	v := nth(2, args)
-	r0 := xaBeWasmAddr(obj, off, fx_2, mc, acc)
+	r0 := xaBeWasmAddr(obj, off, 8, fx_2, mc, acc)
 	r1 := xaBeWasmOp(v, 126, nil, fx_2, alTail(r0), alHead(r0))
 	a2 := xaObjWasmMem(55, 3, 0, alHead(r1))
 	r3 := xaBeWasmOp(obj, 126, nil, fx_2, alTail(r1), a2)
@@ -2634,7 +2752,7 @@ func xaBeWasmTcAddr(sname any, idx any, fx_2 any, mc any, acc any) any {
 		return alCons(xaObjWasmI32Const((off + (8 * xaAirVOpArg1(idx))), acc), mc)
 	} else {
 		r := xaBeWasmOp(idx, 126, nil, fx_2, mc, xaObjWasmI64Const(off, acc))
-		return alCons(xaBeWasmChkAddr(fx_2, alCons(124, alCons(134, xaObjWasmI64Const(3, alHead(r))))), alTail(r))
+		return alCons(xaBeWasmChkAddr(8, fx_2, alTail(r), alCons(124, alCons(134, xaObjWasmI64Const(3, alHead(r))))), alTail(r))
 	}
 }
 
@@ -2674,7 +2792,8 @@ func xaBeWasmEmitTcStore(ins any, fx_2 any, mc any, acc any) any {
 	return alCons(xaBeWasmStoreTy(mty, alHead(r1)), alTail(r1))
 }
 
-// Lower l.memcpy dst src n / l.memset dst byte n (no-op for n <= 0; checked endpoints).
+// Lower l.memcpy dst src n / l.memset dst byte n: a zero count is a no-op, and a count or range outside linear memory
+// raises the recoverable memory-fault error before memory.copy/fill could trap uncatchably.
 func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	tc := alGet(fx_2, "tc")
@@ -2685,19 +2804,20 @@ func xaBeWasmEmitMemBulk(ins any, copyP any, fx_2 any, mc any, acc any) any {
 		__th_3 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_2)
 		__th_4 := xaObjWasmOp(86, __th_3)
 		__th_5 := xaObjWasmIf(64, __th_4)
-		__th_6 := xaObjWasmUnreachable(__th_5)
-		__th_7 := xaObjWasmEnd(__th_6)
-		__th_8 := xaObjWasmLocalGet(tc, __th_7)
-		__th_9 := xaObjWasmOp(80, __th_8)
-		__th_10 := xaObjWasmOp(69, __th_9)
-		return xaObjWasmIf(64, __th_10)
+		__th_6 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_5)
+		__th_7 := xaObjWasmUnreachable(__th_6)
+		__th_8 := xaObjWasmEnd(__th_7)
+		__th_9 := xaObjWasmLocalGet(tc, __th_8)
+		__th_10 := xaObjWasmOp(80, __th_9)
+		__th_11 := xaObjWasmOp(69, __th_10)
+		return xaObjWasmIf(64, __th_11)
 	}()
 	r1 := xaBeWasmOp(nth(0, args), 126, nil, fx_2, alTail(r0), a0)
-	a1 := xaBeWasmChkAddr(fx_2, alHead(r1))
+	a1 := xaBeWasmChkRange(tc, fx_2, alTail(r1), xaBeWasmChkAddr(1, fx_2, alTail(r1), alHead(r1)))
 	r2 := func() any {
 		if alTruthy(copyP) {
 			r := xaBeWasmOp(nth(1, args), 126, nil, fx_2, alTail(r1), a1)
-			return alCons(xaBeWasmChkAddr(fx_2, alHead(r)), alTail(r))
+			return alCons(xaBeWasmChkRange(tc, fx_2, alTail(r), xaBeWasmChkAddr(1, fx_2, alTail(r), alHead(r))), alTail(r))
 		} else {
 			return xaBeWasmOp(nth(1, args), 127, nil, fx_2, alTail(r1), a1)
 		}
@@ -2722,7 +2842,7 @@ func xaBeWasmEmitAtomic(ins any, kind any, fx_2 any, mc any, acc any) any {
 	ta := alGet(fx_2, "ta")
 	ti := alGet(fx_2, "ti")
 	tb := alGet(fx_2, "tb")
-	r0 := xaBeWasmAddr(nth(0, rem), nth(1, rem), fx_2, mc, acc)
+	r0 := xaBeWasmAddr(nth(0, rem), nth(1, rem), xaBeWasmMemWidth(mty), fx_2, mc, acc)
 	a0 := xaObjWasmLocalSet(ti, alHead(r0))
 	oldA := xaBeWasmLoadTy(mty, xaObjWasmLocalGet(ti, a0))
 	a1 := xaObjWasmLocalSet(tb, xaBeWasmConv(mvt, 126, oldA))
@@ -3116,12 +3236,13 @@ func xaBeWasmEmitUnary(ins any, op any, fx_2 any, mc any, acc any) any {
 		}()
 		return alCons(xaBeWasmSet(dn, 126, fx_2, a1), alTail(r))
 	} else if alEqual(op, "l.cvt.f64.i64") {
+		f32p := alEqual(dt, "f32")
 		r := xaBeWasmOp(src, 126, nil, fx_2, mc, acc)
 		return alCons(xaBeWasmSet(
 			dn,
-			124,
+			func() any { if alTruthy(f32p) { return 125 }; return 124 }(),
 			fx_2,
-			alCons(func() any { if alEqual(dt, "f32") { return 180 }; return 185 }(), alHead(r)),
+			alCons(func() any { if alTruthy(f32p) { return 180 }; return 185 }(), alHead(r)),
 		), alTail(r))
 	} else if alEqual(op, "l.cvt.f32.f64") {
 		r := xaBeWasmOp(src, 124, nil, fx_2, mc, acc)
@@ -3429,10 +3550,10 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	} else if alEqual(op, "h.arena.exit") {
 		return xaBeWasmEmitArenaExit(ins, bi, ii, fx_2, mc, acc)
 	} else if alEqual(op, "v.load") {
-		r := xaBeWasmAddr(nth(1, args), nth(2, args), fx_2, mc, acc)
+		r := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
 		return alCons(xaBeWasmSet(d0, 123, fx_2, xaBeWasmLoadTy("vec", alHead(r))), alTail(r))
 	} else if alEqual(op, "v.store") {
-		r0 := xaBeWasmAddr(nth(1, args), nth(2, args), fx_2, mc, acc)
+		r0 := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx_2, mc, acc)
 		r1 := xaBeWasmOp(nth(3, args), 123, nil, fx_2, alTail(r0), alHead(r0))
 		return alCons(xaBeWasmStoreTy("vec", alHead(r1)), alTail(r1))
 	} else {
@@ -3454,7 +3575,9 @@ func xaBeWasmFfiVt(ty any) any {
 	}
 }
 
-// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol).
+// Lower call.ext / call.ext.raw to a declared extern-c host import (fail closed for any other symbol). The import runs
+// inside a host import record, so an export the host re-enters can roll back to this call site and the caller resumes
+// on its own shadow frame and arena state even if the host caught a trap of a nested export.
 func xaBeWasmEmitCallExt(ins any, bi any, ii any, fx_2 any, mc any, acc any) any {
 	args := xaAirInstArgs(ins)
 	sym := alStr(xaAirVOpArg1(alHead(args)))
@@ -3467,7 +3590,12 @@ func xaBeWasmEmitCallExt(ins any, bi any, ii any, fx_2 any, mc any, acc any) any
 		xs := xaBeWasmAcross(bi, ii, fx_2)
 		a0 := xaBeWasmSpill(xs, fx_2, acc)
 		r := xaBeWasmExtArgs(cargs, pvts, fx_2, mc, a0)
-		a1 := xaObjWasmCall(nth(0, imp), alHead(r))
+		a1 := func() any {
+			__th_1 := alHead(r)
+			__th_2 := xaBeWasmHostEnter(fx_2, mc, __th_1)
+			__th_3 := xaObjWasmCall(nth(0, imp), __th_2)
+			return xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_return", mc), __th_3)
+		}()
 		rvt := nth(2, imp)
 		dsts := xaAirInstDsts(ins)
 		a2 := func() any {
@@ -3517,6 +3645,59 @@ func xaBeWasmExtArgs(ops any, vts any, fx_2 any, mc any, acc any) any {
 	}
 }
 
+// Push a host import record ({previous record, $fp, arena depth, FFI cleanup head, c-str scratch top, $act}) below
+// $ssp, publish it as $imp_rec and clear the in-wasm flag for the host call; the call arguments stay on the operand
+// stack. A record that would reach the 64 KiB red zone raises the recoverable Stack overflow error instead.
+// rt_wasm_host_return pops the record once the import returns.
+func xaBeWasmHostEnter(fx_2 any, mc any, acc any) any {
+	ta := alGet(fx_2, "ta")
+	__th_1 := acc
+	__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
+	__th_3 := xaObjWasmI64Const(xaBeWasmHostRecSize(), __th_2)
+	__th_4 := xaObjWasmOp(125, __th_3)
+	__th_5 := xaObjWasmLocalTee(ta, __th_4)
+	__th_6 := xaObjWasmI64Const(xaBeWasmShadowSoft(), __th_5)
+	__th_7 := xaObjWasmOp(83, __th_6)
+	__th_8 := xaObjWasmIf(64, __th_7)
+	__th_9 := xaObjWasmCall(xaBeWasmFidx("rt_sb_stack_err", mc), __th_8)
+	__th_10 := xaObjWasmUnreachable(__th_9)
+	__th_11 := xaObjWasmEnd(__th_10)
+	__th_12 := xaObjWasmLocalGet(ta, __th_11)
+	__th_13 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_12)
+	__th_14 := xaObjWasmLocalGet(ta, __th_13)
+	__th_15 := xaObjWasmOp(167, __th_14)
+	__th_16 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_15)
+	__th_17 := xaObjWasmMem(55, 3, 0, __th_16)
+	__th_18 := xaObjWasmLocalGet(ta, __th_17)
+	__th_19 := xaObjWasmOp(167, __th_18)
+	__th_20 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_19)
+	__th_21 := xaObjWasmMem(55, 3, 8, __th_20)
+	__th_22 := xaObjWasmLocalGet(ta, __th_21)
+	__th_23 := xaObjWasmOp(167, __th_22)
+	__th_24 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_23)
+	__th_25 := xaObjWasmMem(41, 3, 0, __th_24)
+	__th_26 := xaObjWasmMem(55, 3, 16, __th_25)
+	__th_27 := xaObjWasmLocalGet(ta, __th_26)
+	__th_28 := xaObjWasmOp(167, __th_27)
+	__th_29 := xaObjWasmI32Const(xaBeWasmTcFfiTop(), __th_28)
+	__th_30 := xaObjWasmMem(41, 3, 0, __th_29)
+	__th_31 := xaObjWasmMem(55, 3, 24, __th_30)
+	__th_32 := xaObjWasmLocalGet(ta, __th_31)
+	__th_33 := xaObjWasmOp(167, __th_32)
+	__th_34 := xaObjWasmI32Const(xaBeWasmTcCstrTop(), __th_33)
+	__th_35 := xaObjWasmMem(41, 3, 0, __th_34)
+	__th_36 := xaObjWasmMem(55, 3, 32, __th_35)
+	__th_37 := xaObjWasmLocalGet(ta, __th_36)
+	__th_38 := xaObjWasmOp(167, __th_37)
+	__th_39 := xaObjWasmGlobalGet(xaBeWasmGAct(), __th_38)
+	__th_40 := xaObjWasmOp(173, __th_39)
+	__th_41 := xaObjWasmMem(55, 3, 40, __th_40)
+	__th_42 := xaObjWasmLocalGet(ta, __th_41)
+	__th_43 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_42)
+	__th_44 := xaObjWasmI32Const(0, __th_43)
+	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_44)
+}
+
 // Emit the frame epilogue (restore $fp and $ssp) when the function owns a shadow frame.
 func xaBeWasmEpi(fx_2 any, acc any) any {
 	if (!(alTruthy(alGet(fx_2, "framed")))) {
@@ -3533,7 +3714,11 @@ func xaBeWasmEpi(fx_2 any, acc any) any {
 	}
 }
 
-// Emit the frame prologue: allocate [raw area | N GC slots | N | prev-fp], zero slots, link $fp.
+// Emit the frame prologue: check the shadow stack, allocate [raw area | N GC slots | N | prev-fp], zero slots, link
+// $fp. Ordinary functions must stay above the 64 KiB red zone (rt_sb_stack_err raises the recoverable Stack overflow
+// error); noguard runtime routines, the whole fatal-error path among them, may use the red zone down to the shadow
+// floor, where rt_wasm_stack_trap reports the overflow without a frame, so reporting it never recurses. The signed
+// compare keeps a frame larger than $ssp from wrapping past the check.
 func xaBeWasmPro(fx_2 any, mc any, acc any) any {
 	if (!(alTruthy(alGet(fx_2, "framed")))) {
 		return acc
@@ -3542,15 +3727,20 @@ func xaBeWasmPro(fx_2 any, mc any, acc any) any {
 		rb := alGet(fx_2, "R")
 		ta := alGet(fx_2, "ta")
 		tot := alWrap((alWrap((8 * alWrap((n + 2)))) + rb))
-		err := nth(0, xaBeWasmFnInfo("rt_sb_stack_err", mc))
+		ng := alGet(fx_2, "noguard")
+		lim := func() any { if alTruthy(ng) { return xaBeWasmShadowLo() }; return xaBeWasmShadowSoft() }()
+		err := xaBeWasmFidx(
+			func() any { if alTruthy(ng) { return "rt_wasm_stack_trap" }; return "rt_sb_stack_err" }(),
+			mc,
+		)
 		a0 := func() any {
 			__th_1 := acc
 			__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
 			__th_3 := xaObjWasmI64Const(tot, __th_2)
 			__th_4 := xaObjWasmOp(125, __th_3)
 			__th_5 := xaObjWasmLocalTee(ta, __th_4)
-			__th_6 := xaObjWasmI64Const(alWrap((xaBeWasmShadowLo() + 65536)), __th_5)
-			__th_7 := xaObjWasmOp(84, __th_6)
+			__th_6 := xaObjWasmI64Const(lim, __th_5)
+			__th_7 := xaObjWasmOp(83, __th_6)
 			__th_8 := xaObjWasmIf(64, __th_7)
 			__th_9 := xaObjWasmCall(err, __th_8)
 			__th_10 := xaObjWasmUnreachable(__th_9)
@@ -4213,14 +4403,15 @@ func xaBeWasmTermStage(tm any, mc any) any {
 	}
 }
 
-// Scan a function for stage need, alloca offsets (16-byte aligned) and fp.get use: (S R alloca-map fp-p).
-func xaBeWasmScanFn(blks any, i any, n any, mc any, s any, r any, am any, fpp any) any {
+// Scan a function for stage need, alloca offsets (16-byte aligned), fp.get use and non-tail calls:
+// (S R alloca-map fp-p calls-p).
+func xaBeWasmScanFn(blks any, i any, n any, mc any, s any, r any, am any, fpp any, cp any) any {
 	if (i >= n) {
-		return []any{s, r, am, fpp}
+		return []any{s, r, am, fpp, cp}
 	} else {
 		b := xaAirVBlkAt(blks, i)
 		insts := xaAirBlkInsts(b)
-		res := xaBeWasmScanInsts(insts, 0, xaAirVNinsts(insts), mc, s, r, am, fpp)
+		res := xaBeWasmScanInsts(insts, 0, xaAirVNinsts(insts), mc, s, r, am, fpp, cp)
 		s2 := func() any {
 			ts := xaBeWasmTermStage(xaAirBlkTerm(b), mc)
 			if (ts > nth(0, res)) {
@@ -4229,14 +4420,44 @@ func xaBeWasmScanFn(blks any, i any, n any, mc any, s any, r any, am any, fpp an
 				return nth(0, res)
 			}
 		}()
-		return xaBeWasmScanFn(blks, alWrap((i + 1)), n, mc, s2, nth(1, res), nth(2, res), nth(3, res))
+		return xaBeWasmScanFn(
+			blks,
+			alWrap((i + 1)),
+			n,
+			mc,
+			s2,
+			nth(1, res),
+			nth(2, res),
+			nth(3, res),
+			nth(4, res),
+		)
 	}
 }
 
+// True for the AIR ops lowered to a wasm call that keeps the caller's engine frame live while the callee runs
+// (direct, runtime, closure and host import calls; tail calls are terminators and reuse the frame).
+func xaBeWasmCallOpP(op any) any {
+	return (alEqual(op, "call") ||
+		alEqual(op, "call.u") ||
+		alEqual(op, "call.rt") ||
+		alEqual(op, "call.clo") ||
+		alEqual(op, "h.mv.call") ||
+		alEqual(op, "call.ext") ||
+		alEqual(op, "call.ext.raw"))
+}
+
+// Shadow-stack bytes a function that makes calls reserves for its own engine frame: 10 bytes per wasm param or local
+// plus 128, 16-aligned. V8's baseline frames measure about 8.3 bytes per local, so the 960 KiB above the red zone
+// holds less recursion than V8's default 984 KiB stack, and deep Alien recursion raises the recoverable Stack overflow
+// error before the engine could raise an uncatchable RangeError that skips every export-c cleanup.
+func xaBeWasmNativeReserve(nvars any) any {
+	return xaBeWasmAlign(alWrap((alWrap((10 * nvars)) + 128)), 16)
+}
+
 // Scan instructions of one block (see xa-be-wasm-scan-fn).
-func xaBeWasmScanInsts(insts any, i any, n any, mc any, s any, r any, am any, fpp any) any {
+func xaBeWasmScanInsts(insts any, i any, n any, mc any, s any, r any, am any, fpp any, cp any) any {
 	if (i >= n) {
-		return []any{s, r, am, fpp}
+		return []any{s, r, am, fpp, cp}
 	} else {
 		ins := xaAirVInstAt(insts, i)
 		op := alStr(xaAirInstOp(ins))
@@ -4264,6 +4485,7 @@ func xaBeWasmScanInsts(insts any, i any, n any, mc any, s any, r any, am any, fp
 			alWrap((r + asz)),
 			am1,
 			alOr(fpp, func() any { return alEqual(op, "l.fp.get") }),
+			alOr(cp, func() any { return xaBeWasmCallOpP(op) }),
 		)
 	}
 }
@@ -4321,16 +4543,17 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	across := xaBeWasmAcrossAll(blks, infos, livein, 0, nb, valtbl, map[any]any{})
 	sl := xaBeWasmAssignSlots(mapKeys(across), across, map[any]any{}, 0)
 	k := alTail(sl)
-	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil)
+	scan := xaBeWasmScanFn(blks, 0, nb, mc, 0, 0, map[any]any{}, nil, nil)
 	s := nth(0, scan)
 	r := nth(1, scan)
+	temps := []any{126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126}
+	nat := func() any { if alTruthy(nth(4, scan)) { return xaBeWasmNativeReserve(alWrap((np + alWrap((xaListLen(temps) + xaListLen(nth(3, al))))))) }; return 0 }()
 	framed := alOr(
 		(alWrap((k + s)) > 0),
 		func() any {
-			return alOr((r > 0), func() any { return nth(3, scan) })
+			return alOr((r > 0), func() any { return alOr(nth(3, scan), func() any { return (nat > 0) }) })
 		},
 	)
-	temps := []any{126, 126, 126, 124, 124, 125, 125, 127, 127, 127, 127, 127, 126}
 	rets := xaAirFnRets(fn)
 	__th_1 := map[any]any{}
 	__th_2 := xaBeWasmMput("name", xaAirFnName(fn), __th_1)
@@ -4355,19 +4578,20 @@ func xaBeWasmMkFx(fn any, dm any, flm any, rtP any, mc any) any {
 	__th_21 := xaBeWasmMput("K", k, __th_20)
 	__th_22 := xaBeWasmMput("S", s, __th_21)
 	__th_23 := xaBeWasmMput("N", alWrap((k + s)), __th_22)
-	__th_24 := xaBeWasmMput("R", xaBeWasmAlign(r, 16), __th_23)
+	__th_24 := xaBeWasmMput("R", alWrap((xaBeWasmAlign(r, 16) + nat)), __th_23)
 	__th_25 := xaBeWasmMput("alloca", nth(2, scan), __th_24)
 	__th_26 := xaBeWasmMput("framed", framed, __th_25)
-	__th_27 := xaBeWasmMput("across", across, __th_26)
-	__th_28 := xaBeWasmMput("bidx", nth(1, cfg), __th_27)
-	__th_29 := xaBeWasmMput("bparams", xaBeWasmBparams(blks, 0, nb, map[any]any{}), __th_28)
-	__th_30 := xaBeWasmMput("nb", nb, __th_29)
-	__th_31 := xaBeWasmMput("back", xaBeWasmHasBackP(infos, 0, nb), __th_30)
-	__th_32 := xaBeWasmMput("res", xaBeWasmResVts(rets), __th_31)
-	__th_33 := xaBeWasmMput("rets", rets, __th_32)
-	__th_34 := xaBeWasmMput("dm", dm, __th_33)
-	__th_35 := xaBeWasmMput("flm", flm, __th_34)
-	return xaBeWasmMput("rt-p", rtP, __th_35)
+	__th_27 := xaBeWasmMput("noguard", xaAirVHasAttrP(xaAirFnAttrs(fn), "noguard"), __th_26)
+	__th_28 := xaBeWasmMput("across", across, __th_27)
+	__th_29 := xaBeWasmMput("bidx", nth(1, cfg), __th_28)
+	__th_30 := xaBeWasmMput("bparams", xaBeWasmBparams(blks, 0, nb, map[any]any{}), __th_29)
+	__th_31 := xaBeWasmMput("nb", nb, __th_30)
+	__th_32 := xaBeWasmMput("back", xaBeWasmHasBackP(infos, 0, nb), __th_31)
+	__th_33 := xaBeWasmMput("res", xaBeWasmResVts(rets), __th_32)
+	__th_34 := xaBeWasmMput("rets", rets, __th_33)
+	__th_35 := xaBeWasmMput("dm", dm, __th_34)
+	__th_36 := xaBeWasmMput("flm", flm, __th_35)
+	return xaBeWasmMput("rt-p", rtP, __th_36)
 }
 
 // Emit one block's instructions and terminator.
@@ -4878,6 +5102,17 @@ func xaBeWasmStubSpecs() any {
 			[]any{126},
 		},
 		[]any{"rt_lib_run_init_on_tc", []any{"i64"}, []any{"i64"}, []any{126}, []any{126}},
+		[]any{"rt_wasm_oob_trap", nil, nil, nil, nil},
+		[]any{"rt_wasm_stack_trap", nil, nil, nil, nil},
+		[]any{"rt_wasm_reset_state", nil, nil, nil, nil},
+		[]any{
+			"rt_wasm_restore_state",
+			[]any{"i64", "i64", "i64", "i64", "i64", "i64"},
+			nil,
+			[]any{126, 126, 126, 126, 126, 126},
+			nil,
+		},
+		[]any{"rt_wasm_host_return", nil, nil, nil, nil},
 	}
 }
 
@@ -4923,12 +5158,12 @@ func xaBeWasmLasterrAppend(lsrc any, ln any, lt any, acc any) any {
 }
 
 // Load the table index only after checking the untagged closure address.
-func xaBeWasmLoadCloIndex(clo any, fx_2 any, acc any) any {
+func xaBeWasmLoadCloIndex(clo any, fx_2 any, mc any, acc any) any {
 	__th_1 := acc
 	__th_2 := xaObjWasmLocalGet(clo, __th_1)
 	__th_3 := xaObjWasmI64Const(-8, __th_2)
 	__th_4 := xaObjWasmOp(131, __th_3)
-	__th_5 := xaBeWasmChkAddr(fx_2, __th_4)
+	__th_5 := xaBeWasmChkAddr(16, fx_2, mc, __th_4)
 	__th_6 := xaObjWasmMem(41, 3, 8, __th_5)
 	return xaObjWasmOp(167, __th_6)
 }
@@ -4963,7 +5198,7 @@ func xaBeWasmCallVectorBody(mc any) any {
 			__th_20 := xaObjWasmLocalGet(1, __th_19)
 			__th_21 := xaObjWasmI64Const(5, __th_20)
 			__th_22 := xaObjWasmOp(125, __th_21)
-			__th_23 := xaBeWasmChkAddr(fx_2, __th_22)
+			__th_23 := xaBeWasmChkAddr(16, fx_2, mc, __th_22)
 			__th_24 := xaObjWasmLocalTee(vec, __th_23)
 			__th_25 := xaObjWasmMem(41, 3, 0, __th_24)
 			__th_26 := xaObjWasmI64Const(248, __th_25)
@@ -4986,21 +5221,35 @@ func xaBeWasmCallVectorBody(mc any) any {
 			__th_43 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_42)
 			__th_44 := xaObjWasmOp(167, __th_43)
 			__th_45 := xaObjWasmLocalSet(argc, __th_44)
-			__th_46 := xaBeWasmPro(fx_2, mc, __th_45)
-			__th_47 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_46)
-			__th_48 := xaObjWasmLocalGet(vec, __th_47)
-			__th_49 := xaObjWasmI32Const(16, __th_48)
-			__th_50 := xaObjWasmOp(106, __th_49)
-			__th_51 := xaObjWasmLocalGet(argc, __th_50)
-			__th_52 := xaObjWasmI32Const(3, __th_51)
-			__th_53 := xaObjWasmOp(116, __th_52)
-			__th_54 := xaObjWasmMemoryCopy(__th_53)
-			__th_55 := xaObjWasmLocalGet(0, __th_54)
-			__th_56 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_55)
-			__th_57 := xaObjWasmLocalGet(argc, __th_56)
-			__th_58 := xaBeWasmLoadCloIndex(0, fx_2, __th_57)
-			__th_59 := xaObjWasmCallIndirect(xaBeWasmCloType(), __th_58)
-			return xaBeWasmEpi(fx_2, __th_59)
+			__th_46 := xaObjWasmLocalGet(vec, __th_45)
+			__th_47 := xaObjWasmOp(173, __th_46)
+			__th_48 := xaObjWasmI64Const(4080, __th_47)
+			__th_49 := xaObjWasmOp(125, __th_48)
+			__th_50 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_49)
+			__th_51 := xaObjWasmI64Const(3, __th_50)
+			__th_52 := xaObjWasmOp(134, __th_51)
+			__th_53 := xaObjWasmOp(124, __th_52)
+			__th_54 := xaObjWasmGlobalGet(xaBeWasmGMemlim(), __th_53)
+			__th_55 := xaObjWasmOp(86, __th_54)
+			__th_56 := xaObjWasmIf(64, __th_55)
+			__th_57 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_oob_trap", mc), __th_56)
+			__th_58 := xaObjWasmUnreachable(__th_57)
+			__th_59 := xaObjWasmEnd(__th_58)
+			__th_60 := xaBeWasmPro(fx_2, mc, __th_59)
+			__th_61 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_60)
+			__th_62 := xaObjWasmLocalGet(vec, __th_61)
+			__th_63 := xaObjWasmI32Const(16, __th_62)
+			__th_64 := xaObjWasmOp(106, __th_63)
+			__th_65 := xaObjWasmLocalGet(argc, __th_64)
+			__th_66 := xaObjWasmI32Const(3, __th_65)
+			__th_67 := xaObjWasmOp(116, __th_66)
+			__th_68 := xaObjWasmMemoryCopy(__th_67)
+			__th_69 := xaObjWasmLocalGet(0, __th_68)
+			__th_70 := xaObjWasmLocalGet(alGet(fx_2, "tsb"), __th_69)
+			__th_71 := xaObjWasmLocalGet(argc, __th_70)
+			__th_72 := xaBeWasmLoadCloIndex(0, fx_2, mc, __th_71)
+			__th_73 := xaObjWasmCallIndirect(xaBeWasmCloType(), __th_72)
+			return xaBeWasmEpi(fx_2, __th_73)
 		}(),
 	}
 }
@@ -5030,7 +5279,7 @@ func xaBeWasmStubBody(nm any, mc any) any {
 				__th_13 := xaObjWasmOp(167, __th_12)
 				__th_14 := xaObjWasmLocalGet(1, __th_13)
 				__th_15 := xaObjWasmOp(167, __th_14)
-				__th_16 := xaBeWasmLoadCloIndex(0, alPut(map[any]any{}, "ta", 3), __th_15)
+				__th_16 := xaBeWasmLoadCloIndex(0, alPut(map[any]any{}, "ta", 3), mc, __th_15)
 				return xaObjWasmReturnCallIndirect(xaBeWasmCloType(), __th_16)
 			}(),
 		}
@@ -5275,9 +5524,154 @@ func xaBeWasmStubBody(nm any, mc any) any {
 				}(),
 			}
 		}
+	} else if alEqual(nm, "rt_wasm_oob_trap") {
+		return []any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_oob", alLen(xaBeWasmMsgOob()), mc)}
+	} else if alEqual(nm, "rt_wasm_stack_trap") {
+		return []any{nil, xaBeWasmFatalStubBody("rt_wasm_msg_stk", alLen(xaBeWasmMsgStk()), mc)}
+	} else if alEqual(nm, "rt_wasm_reset_state") {
+		return []any{[]any{127}, xaBeWasmResetStateBody(mc)}
+	} else if alEqual(nm, "rt_wasm_restore_state") {
+		return []any{nil, xaBeWasmRestoreStateBody(mc)}
+	} else if alEqual(nm, "rt_wasm_host_return") {
+		return []any{[]any{127}, xaBeWasmHostReturnBody(mc)}
 	} else {
 		panic(alCat("xa-be-wasm: no stub body for ", nm))
 	}
+}
+
+// Report a fatal runtime error from the static message at data label lbl (n bytes) without touching the shadow stack:
+// write it to stderr (also the last-error buffer of export-c callers), then leave through rt_wasm_host_exit (WASI
+// proc_exit in a standalone WASI module, else the exit tag that export-c wrappers and the entry point catch).
+func xaBeWasmFatalStubBody(lbl any, n any, mc any) any {
+	__th_1 := nil
+	__th_2 := xaObjWasmI64Const(2, __th_1)
+	__th_3 := xaBeWasmAddr64(lbl, 0, __th_2)
+	__th_4 := xaObjWasmI64Const(n, __th_3)
+	__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_write", mc), __th_4)
+	__th_6 := xaObjWasmDrop(__th_5)
+	__th_7 := xaObjWasmI64Const(1, __th_6)
+	__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_host_exit", mc), __th_7)
+	return xaObjWasmUnreachable(__th_8)
+}
+
+// Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
+// when it differs from TC[65496].
+func xaBeWasmUnwindArenaTo(tgt any, mc any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_1)
+	__th_3 := xaObjWasmMem(41, 3, 0, __th_2)
+	__th_4 := xaBeWasmAccAppend(tgt, __th_3)
+	__th_5 := xaObjWasmOp(82, __th_4)
+	__th_6 := xaObjWasmIf(64, __th_5)
+	__th_7 := xaBeWasmAccAppend(tgt, __th_6)
+	__th_8 := xaObjWasmI64Const(1, __th_7)
+	__th_9 := xaObjWasmCall(xaBeWasmFidx("rt_arena_unwind_to_depth", mc), __th_8)
+	return xaObjWasmEnd(__th_9)
+}
+
+// Release FFI cleanup buffers down to the list head pushed by the reversed fragment tgt, calling rt_ffi_cleanup_unwind
+// only when it differs from TC[70064].
+func xaBeWasmUnwindFfiTo(tgt any, mc any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmI32Const(xaBeWasmTcFfiTop(), __th_1)
+	__th_3 := xaObjWasmMem(41, 3, 0, __th_2)
+	__th_4 := xaBeWasmAccAppend(tgt, __th_3)
+	__th_5 := xaObjWasmOp(82, __th_4)
+	__th_6 := xaObjWasmIf(64, __th_5)
+	__th_7 := xaBeWasmAccAppend(tgt, __th_6)
+	__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_ffi_cleanup_unwind", mc), __th_7)
+	return xaObjWasmEnd(__th_8)
+}
+
+// Store the i64 pushed by the reversed fragment tgt as the c-str scratch arena top (TC[70080]).
+func xaBeWasmSetCstrTop(tgt any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmI32Const(xaBeWasmTcCstrTop(), __th_1)
+	__th_3 := xaBeWasmAccAppend(tgt, __th_2)
+	return xaObjWasmMem(55, 3, 0, __th_3)
+}
+
+// Body of rt_wasm_restore_state(ssp fp ad fc cs ir): reinstate the activation state an export-c wrapper or the entry
+// point saved on entry, releasing the arenas and FFI buffers the activation left behind.
+func xaBeWasmRestoreStateBody(mc any) any {
+	__th_1 := nil
+	__th_2 := xaObjWasmLocalGet(0, __th_1)
+	__th_3 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_2)
+	__th_4 := xaObjWasmLocalGet(1, __th_3)
+	__th_5 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_4)
+	__th_6 := xaBeWasmUnwindArenaTo(xaObjWasmLocalGet(2, nil), mc, __th_5)
+	__th_7 := xaBeWasmUnwindFfiTo(xaObjWasmLocalGet(3, nil), mc, __th_6)
+	__th_8 := xaBeWasmSetCstrTop(xaObjWasmLocalGet(4, nil), __th_7)
+	__th_9 := xaObjWasmLocalGet(5, __th_8)
+	return xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_9)
+}
+
+// Body of rt_wasm_host_return: pop the host import record at $imp_rec once the import returned, restoring the caller's
+// $ssp, $fp and in-wasm flag and unwinding arena or FFI state a nested export left behind if the host caught its trap
+// (the import result stays on the caller's operand stack). $fp is back on the caller's live frame before the unwind
+// routines run (a collection they trigger walks that chain), and the record stays reserved until its fields are read.
+func xaBeWasmHostReturnBody(mc any) any {
+	rec := xaObjWasmLocalGet(0, nil)
+	__th_1 := nil
+	__th_2 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_1)
+	__th_3 := xaObjWasmOp(167, __th_2)
+	__th_4 := xaObjWasmLocalSet(0, __th_3)
+	__th_5 := xaObjWasmLocalGet(0, __th_4)
+	__th_6 := xaObjWasmOp(173, __th_5)
+	__th_7 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_6)
+	__th_8 := xaObjWasmLocalGet(0, __th_7)
+	__th_9 := xaObjWasmMem(41, 3, 8, __th_8)
+	__th_10 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_9)
+	__th_11 := xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc, __th_10)
+	__th_12 := xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc, __th_11)
+	__th_13 := xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec), __th_12)
+	__th_14 := xaObjWasmLocalGet(0, __th_13)
+	__th_15 := xaObjWasmMem(41, 3, 40, __th_14)
+	__th_16 := xaObjWasmOp(167, __th_15)
+	__th_17 := xaObjWasmGlobalSet(xaBeWasmGAct(), __th_16)
+	__th_18 := xaObjWasmLocalGet(0, __th_17)
+	__th_19 := xaObjWasmMem(41, 3, 0, __th_18)
+	__th_20 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_19)
+	__th_21 := xaObjWasmLocalGet(0, __th_20)
+	__th_22 := xaObjWasmOp(173, __th_21)
+	__th_23 := xaObjWasmI64Const(xaBeWasmHostRecSize(), __th_22)
+	__th_24 := xaObjWasmOp(124, __th_23)
+	return xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_24)
+}
+
+// Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
+// previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
+// import record, whose caller may still be live. Clears the flag.
+func xaBeWasmResetStateBody(mc any) any {
+	rec := xaObjWasmLocalGet(0, nil)
+	zero := xaObjWasmI64Const(0, nil)
+	__th_1 := nil
+	__th_2 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_1)
+	__th_3 := xaObjWasmOp(80, __th_2)
+	__th_4 := xaObjWasmIf(64, __th_3)
+	__th_5 := xaObjWasmI64Const(xaBeWasmShadowHi(), __th_4)
+	__th_6 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_5)
+	__th_7 := xaObjWasmI64Const(0, __th_6)
+	__th_8 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_7)
+	__th_9 := xaBeWasmUnwindArenaTo(zero, mc, __th_8)
+	__th_10 := xaBeWasmUnwindFfiTo(zero, mc, __th_9)
+	__th_11 := xaBeWasmSetCstrTop(zero, __th_10)
+	__th_12 := xaObjWasmElse(__th_11)
+	__th_13 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_12)
+	__th_14 := xaObjWasmOp(167, __th_13)
+	__th_15 := xaObjWasmLocalSet(0, __th_14)
+	__th_16 := xaObjWasmLocalGet(0, __th_15)
+	__th_17 := xaObjWasmOp(173, __th_16)
+	__th_18 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_17)
+	__th_19 := xaObjWasmLocalGet(0, __th_18)
+	__th_20 := xaObjWasmMem(41, 3, 8, __th_19)
+	__th_21 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_20)
+	__th_22 := xaBeWasmUnwindArenaTo(xaObjWasmMem(41, 3, 16, rec), mc, __th_21)
+	__th_23 := xaBeWasmUnwindFfiTo(xaObjWasmMem(41, 3, 24, rec), mc, __th_22)
+	__th_24 := xaBeWasmSetCstrTop(xaObjWasmMem(41, 3, 32, rec), __th_23)
+	__th_25 := xaObjWasmEnd(__th_24)
+	__th_26 := xaObjWasmI32Const(0, __th_25)
+	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_26)
 }
 
 // Root a variadic tail handoff before calling code that can allocate or enter another closure.
@@ -6151,10 +6545,68 @@ func xaBeWasmGenRtInit(mc any) any {
 	return []any{"__wasm_rt_init", nil, nil, nil, a}
 }
 
-// Generate the standalone entry: init + entry function, exit code from a fixnum result, exit-tag catch.
+// Enter wasm from the host: when the in-wasm flag is still set, an uncatchable trap killed the previous activation, so
+// rt_wasm_reset_state recovers its shadow stack, arenas and FFI buffers first; then mark wasm code as running.
+func xaBeWasmEnter(mc any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmGlobalGet(xaBeWasmGAct(), __th_1)
+	__th_3 := xaObjWasmIf(64, __th_2)
+	__th_4 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_reset_state", mc), __th_3)
+	__th_5 := xaObjWasmEnd(__th_4)
+	__th_6 := xaObjWasmI32Const(1, __th_5)
+	return xaObjWasmGlobalSet(xaBeWasmGAct(), __th_6)
+}
+
+// Leave wasm for the host: clear the in-wasm flag.
+func xaBeWasmLeave(acc any) any {
+	return xaObjWasmGlobalSet(xaBeWasmGAct(), xaObjWasmI32Const(0, acc))
+}
+
+// Save the activation state into six i64 locals from sv: $ssp, $fp, the with-arena depth, the FFI cleanup list head,
+// the c-str scratch top and the host import record ($imp_rec).
+func xaBeWasmSaveState(sv any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
+	__th_3 := xaObjWasmLocalSet(sv, __th_2)
+	__th_4 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_3)
+	__th_5 := xaObjWasmLocalSet(alWrap((sv + 1)), __th_4)
+	__th_6 := xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_5)
+	__th_7 := xaObjWasmMem(41, 3, 0, __th_6)
+	__th_8 := xaObjWasmLocalSet(alWrap((sv + 2)), __th_7)
+	__th_9 := xaObjWasmI32Const(xaBeWasmTcFfiTop(), __th_8)
+	__th_10 := xaObjWasmMem(41, 3, 0, __th_9)
+	__th_11 := xaObjWasmLocalSet(alWrap((sv + 3)), __th_10)
+	__th_12 := xaObjWasmI32Const(xaBeWasmTcCstrTop(), __th_11)
+	__th_13 := xaObjWasmMem(41, 3, 0, __th_12)
+	__th_14 := xaObjWasmLocalSet(alWrap((sv + 4)), __th_13)
+	__th_15 := xaObjWasmGlobalGet(xaBeWasmGImpRec(), __th_14)
+	return xaObjWasmLocalSet(alWrap((sv + 5)), __th_15)
+}
+
+// Restore the state xa-be-wasm-save-state stored at sv (stack-neutral, so a pending result stays on the stack).
+func xaBeWasmRestoreState(sv any, mc any, acc any) any {
+	__th_1 := acc
+	__th_2 := xaObjWasmLocalGet(sv, __th_1)
+	__th_3 := xaObjWasmLocalGet(alWrap((sv + 1)), __th_2)
+	__th_4 := xaObjWasmLocalGet(alWrap((sv + 2)), __th_3)
+	__th_5 := xaObjWasmLocalGet(alWrap((sv + 3)), __th_4)
+	__th_6 := xaObjWasmLocalGet(alWrap((sv + 4)), __th_5)
+	__th_7 := xaObjWasmLocalGet(alWrap((sv + 5)), __th_6)
+	return xaObjWasmCall(xaBeWasmFidx("rt_wasm_restore_state", mc), __th_7)
+}
+
+// Wasm valtypes of the six saved-state locals of an export-c wrapper or the entry point.
+func xaBeWasmStateLocals() any {
+	return []any{126, 126, 126, 126, 126, 126}
+}
+
+// Generate the standalone entry: init + entry function, exit code from a fixnum result, exit-tag catch. Like an
+// export-c wrapper it follows the activation protocol, so exports called later start from clean state even after
+// the program exited through the exit tag, a host exception (catch_all) or an uncatchable trap.
 func xaBeWasmGenMain(entry any, mc any) any {
 	scr := xaBeWasmScratch()
 	wasi := alGet(mc, "wasi")
+	sv := func() any { if alTruthy(wasi) { return 2 }; return 1 }()
 	einfo := func() any { if (entry == nil) { return nil }; return xaBeWasmFnInfo(entry, mc) }()
 	_ = func() any { if (pairp(einfo) && pairp(nth(1, einfo))) { return func() any { panic(alCat("unsupported on wasm32: entry function requires arguments: ", entry)) }() }; return true }()
 	callEntry := func() any {
@@ -6168,32 +6620,40 @@ func xaBeWasmGenMain(entry any, mc any) any {
 	}()
 	a0 := func() any {
 		__th_1 := nil
-		__th_2 := xaObjWasmTry(127, __th_1)
-		__th_3 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_2)
-		__th_4 := xaBeWasmAccAppend(callEntry, __th_3)
-		__th_5 := xaObjWasmLocalTee(0, __th_4)
-		__th_6 := xaObjWasmI64Const(7, __th_5)
-		__th_7 := xaObjWasmOp(131, __th_6)
-		__th_8 := xaObjWasmOp(80, __th_7)
-		__th_9 := xaObjWasmIf(127, __th_8)
-		__th_10 := xaObjWasmLocalGet(0, __th_9)
-		__th_11 := xaObjWasmI64Const(3, __th_10)
-		__th_12 := xaObjWasmOp(135, __th_11)
-		__th_13 := xaObjWasmOp(167, __th_12)
-		__th_14 := xaObjWasmElse(__th_13)
-		__th_15 := xaObjWasmI32Const(0, __th_14)
-		__th_16 := xaObjWasmEnd(__th_15)
-		__th_17 := xaObjWasmCatch(xaBeWasmExitTag(), __th_16)
-		__th_18 := xaObjWasmI32Const((scr + 8), __th_17)
-		__th_19 := xaObjWasmMem(40, 2, 0, __th_18)
-		return xaObjWasmEnd(__th_19)
+		__th_2 := xaBeWasmEnter(mc, __th_1)
+		__th_3 := xaBeWasmSaveState(sv, __th_2)
+		__th_4 := xaObjWasmTry(127, __th_3)
+		__th_5 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_4)
+		__th_6 := xaBeWasmAccAppend(callEntry, __th_5)
+		__th_7 := xaObjWasmLocalTee(0, __th_6)
+		__th_8 := xaObjWasmI64Const(7, __th_7)
+		__th_9 := xaObjWasmOp(131, __th_8)
+		__th_10 := xaObjWasmOp(80, __th_9)
+		__th_11 := xaObjWasmIf(127, __th_10)
+		__th_12 := xaObjWasmLocalGet(0, __th_11)
+		__th_13 := xaObjWasmI64Const(3, __th_12)
+		__th_14 := xaObjWasmOp(135, __th_13)
+		__th_15 := xaObjWasmOp(167, __th_14)
+		__th_16 := xaObjWasmElse(__th_15)
+		__th_17 := xaObjWasmI32Const(0, __th_16)
+		__th_18 := xaObjWasmEnd(__th_17)
+		__th_19 := xaObjWasmCatch(xaBeWasmExitTag(), __th_18)
+		__th_20 := xaObjWasmI32Const((scr + 8), __th_19)
+		__th_21 := xaObjWasmMem(40, 2, 0, __th_20)
+		__th_22 := xaObjWasmCatchAll(__th_21)
+		__th_23 := xaBeWasmRestoreState(sv, mc, __th_22)
+		__th_24 := xaBeWasmLeave(__th_23)
+		__th_25 := xaObjWasmRethrow(0, __th_24)
+		__th_26 := xaObjWasmEnd(__th_25)
+		__th_27 := xaBeWasmRestoreState(sv, mc, __th_26)
+		return xaBeWasmLeave(__th_27)
 	}()
 	if alTruthy(wasi) {
 		return []any{
 			"_start",
 			nil,
 			nil,
-			[]any{126, 127},
+			xaAppendFast([]any{126, 127}, xaBeWasmStateLocals()),
 			func() any {
 				__th_1 := a0
 				__th_2 := xaObjWasmLocalTee(1, __th_1)
@@ -6204,11 +6664,12 @@ func xaBeWasmGenMain(entry any, mc any) any {
 			}(),
 		}
 	} else {
-		return []any{"main", nil, []any{127}, []any{126}, a0}
+		return []any{"main", nil, []any{127}, alCons(126, xaBeWasmStateLocals()), a0}
 	}
 }
 
-// Runtime routine converting an FFI parameter of type ty (wasm valtype already on stack) into a val.
+// Runtime routine converting an FFI parameter of type ty (wasm valtype already on stack) into a val; a bool keeps only
+// its C ABI low byte (as the native movzbq / ldrb loads do), so dirty upper bits never read as true.
 func xaBeWasmFfiIn(ty any, mc any, acc any) any {
 	s := alStr(ty)
 	if (alEqual(s, "i64") || alEqual(s, "int")) {
@@ -6305,7 +6766,9 @@ func xaBeWasmPushSlots(i any, n any, fx_2 any, acc any) any {
 	}
 }
 
-// Generate one export-c wrapper: init, marshal params into GC slots, call, marshal result, contain exits.
+// Generate one export-c wrapper: recover from a trapped previous activation, init, marshal params into GC slots, call,
+// marshal the result. Every exit (return, the exit tag of an Alien error, or a host exception through catch_all)
+// restores the entry shadow stack, arena depth, FFI cleanup list and c-str scratch top, so a failed call leaks nothing.
 func xaBeWasmGenExport(d any, mc any) any {
 	csym := xaFfiExpCSym(d)
 	afn := xaFfiExpAlienFn(d)
@@ -6317,7 +6780,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 	info := xaBeWasmFnInfo(afn, mc)
 	_ = func() any { if (info == nil) { return func() any { panic(alCat("xa-be-wasm: export-c target not found: ", alStr(afn))) }() }; return true }()
 	fx_2 := xaBeWasmGenFx(np, func() any { if (np > 0) { return np }; return 1 }())
-	adLoc := alWrap((np + 13))
+	sv := alWrap((np + 13))
 	bt := func() any { if (rvt == nil) { return 64 }; return rvt }()
 	call := func() any {
 		a := xaObjWasmCall(nth(0, info), xaBeWasmPushSlots(0, np, fx_2, nil))
@@ -6329,45 +6792,35 @@ func xaBeWasmGenExport(d any, mc any) any {
 	}()
 	a0 := func() any {
 		__th_1 := nil
-		__th_2 := xaObjWasmGlobalGet(xaBeWasmGSsp(), __th_1)
-		__th_3 := xaObjWasmLocalSet(alGet(fx_2, "tc"), __th_2)
-		__th_4 := xaObjWasmGlobalGet(xaBeWasmGFp(), __th_3)
-		__th_5 := xaObjWasmLocalSet(alGet(fx_2, "tb"), __th_4)
-		__th_6 := xaObjWasmI32Const((xaBeWasmTcBase() + 65496), __th_5)
-		__th_7 := xaObjWasmMem(41, 3, 0, __th_6)
-		__th_8 := xaObjWasmLocalSet(adLoc, __th_7)
-		__th_9 := xaObjWasmTry(bt, __th_8)
-		__th_10 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_9)
-		__th_11 := xaObjWasmI32Const((xaBeWasmScratch() + 24), __th_10)
-		__th_12 := xaObjWasmI32Const(0, __th_11)
-		__th_13 := xaObjWasmMem(54, 2, 0, __th_12)
-		__th_14 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_13)
-		__th_15 := xaObjWasmI32Const(0, __th_14)
-		__th_16 := xaObjWasmMem(58, 0, 0, __th_15)
-		__th_17 := xaBeWasmPro(fx_2, mc, __th_16)
-		__th_18 := xaBeWasmExpParams(ps, 0, fx_2, mc, __th_17)
-		__th_19 := xaBeWasmAccAppend(call, __th_18)
-		__th_20 := xaBeWasmFfiOut(ret, mc, __th_19)
-		__th_21 := xaObjWasmCatch(xaBeWasmExitTag(), __th_20)
-		__th_22 := xaObjWasmLocalGet(alGet(fx_2, "tc"), __th_21)
-		__th_23 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_22)
-		__th_24 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_23)
-		__th_25 := xaObjWasmGlobalSet(xaBeWasmGFp(), __th_24)
-		__th_26 := xaObjWasmLocalGet(adLoc, __th_25)
-		__th_27 := xaObjWasmI64Const(1, __th_26)
-		__th_28 := xaObjWasmCall(xaBeWasmFidx("rt_arena_unwind_to_depth", mc), __th_27)
-		__th_29 := xaBeWasmFfiZero(ret, __th_28)
-		__th_30 := xaObjWasmEnd(__th_29)
-		__th_31 := xaObjWasmLocalGet(alGet(fx_2, "tc"), __th_30)
-		__th_32 := xaObjWasmGlobalSet(xaBeWasmGSsp(), __th_31)
-		__th_33 := xaObjWasmLocalGet(alGet(fx_2, "tb"), __th_32)
-		return xaObjWasmGlobalSet(xaBeWasmGFp(), __th_33)
+		__th_2 := xaBeWasmEnter(mc, __th_1)
+		__th_3 := xaBeWasmSaveState(sv, __th_2)
+		__th_4 := xaObjWasmTry(bt, __th_3)
+		__th_5 := xaObjWasmCall(xaBeWasmFidx("__wasm_rt_init", mc), __th_4)
+		__th_6 := xaObjWasmI32Const((xaBeWasmScratch() + 24), __th_5)
+		__th_7 := xaObjWasmI32Const(0, __th_6)
+		__th_8 := xaObjWasmMem(54, 2, 0, __th_7)
+		__th_9 := xaObjWasmI32Const(xaBeWasmLasterr(), __th_8)
+		__th_10 := xaObjWasmI32Const(0, __th_9)
+		__th_11 := xaObjWasmMem(58, 0, 0, __th_10)
+		__th_12 := xaBeWasmPro(fx_2, mc, __th_11)
+		__th_13 := xaBeWasmExpParams(ps, 0, fx_2, mc, __th_12)
+		__th_14 := xaBeWasmAccAppend(call, __th_13)
+		__th_15 := xaBeWasmFfiOut(ret, mc, __th_14)
+		__th_16 := xaObjWasmCatch(xaBeWasmExitTag(), __th_15)
+		__th_17 := xaBeWasmFfiZero(ret, __th_16)
+		__th_18 := xaObjWasmCatchAll(__th_17)
+		__th_19 := xaBeWasmRestoreState(sv, mc, __th_18)
+		__th_20 := xaBeWasmLeave(__th_19)
+		__th_21 := xaObjWasmRethrow(0, __th_20)
+		__th_22 := xaObjWasmEnd(__th_21)
+		__th_23 := xaBeWasmRestoreState(sv, mc, __th_22)
+		return xaBeWasmLeave(__th_23)
 	}()
 	return []any{
 		csym,
 		pvts,
 		func() any { if (rvt == nil) { return nil }; return []any{rvt} }(),
-		xaAppendFast(xaBeWasmGenLocals(), []any{126}),
+		xaAppendFast(xaBeWasmGenLocals(), xaBeWasmStateLocals()),
 		a0,
 	}
 }
@@ -6381,7 +6834,28 @@ func xaBeWasmFfiPvts(ps any, acc any) any {
 	}
 }
 
-// Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code).
+// Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
+// save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
+// yield the reversed fragment dflt on the exit tag, and restore the state on every exit.
+func xaBeWasmHelperGuard(sv any, bt any, body any, dflt any, mc any) any {
+	__th_1 := nil
+	__th_2 := xaBeWasmEnter(mc, __th_1)
+	__th_3 := xaBeWasmSaveState(sv, __th_2)
+	__th_4 := xaObjWasmTry(bt, __th_3)
+	__th_5 := xaBeWasmAccAppend(body, __th_4)
+	__th_6 := xaObjWasmCatch(xaBeWasmExitTag(), __th_5)
+	__th_7 := xaBeWasmAccAppend(dflt, __th_6)
+	__th_8 := xaObjWasmCatchAll(__th_7)
+	__th_9 := xaBeWasmRestoreState(sv, mc, __th_8)
+	__th_10 := xaBeWasmLeave(__th_9)
+	__th_11 := xaObjWasmRethrow(0, __th_10)
+	__th_12 := xaObjWasmEnd(__th_11)
+	__th_13 := xaBeWasmRestoreState(sv, mc, __th_12)
+	return xaBeWasmLeave(__th_13)
+}
+
+// Generate the host helper exports (allocator, prefixed lifecycle, last error, output capture, exit code, and the
+// alien_wasm_reset recovery call). The helpers that run wasm code follow the export-c activation protocol.
 func xaBeWasmGenHelpers(mc any, libPfx any) any {
 	scr := xaBeWasmScratch()
 	init := xaBeWasmFidx("__wasm_rt_init", mc)
@@ -6391,36 +6865,53 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			"alien_wasm_alloc",
 			[]any{127},
 			[]any{127},
-			nil,
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmTry(127, __th_1)
-				__th_3 := xaObjWasmCall(init, __th_2)
-				__th_4 := xaObjWasmLocalGet(0, __th_3)
-				__th_5 := xaObjWasmOp(173, __th_4)
-				__th_6 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_alloc", mc), __th_5)
-				__th_7 := xaObjWasmOp(167, __th_6)
-				__th_8 := xaObjWasmCatch(xaBeWasmExitTag(), __th_7)
-				__th_9 := xaObjWasmI32Const(0, __th_8)
-				return xaObjWasmEnd(__th_9)
-			}(),
+			xaBeWasmStateLocals(),
+			xaBeWasmHelperGuard(
+				1,
+				127,
+				func() any {
+					__th_1 := nil
+					__th_2 := xaObjWasmCall(init, __th_1)
+					__th_3 := xaObjWasmLocalGet(0, __th_2)
+					__th_4 := xaObjWasmOp(173, __th_3)
+					__th_5 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_alloc", mc), __th_4)
+					return xaObjWasmOp(167, __th_5)
+				}(),
+				xaObjWasmI32Const(0, nil),
+				mc,
+			),
 		},
 		[]any{
 			"alien_wasm_free",
 			[]any{127, 127},
 			nil,
+			xaBeWasmStateLocals(),
+			xaBeWasmHelperGuard(
+				2,
+				64,
+				func() any {
+					__th_1 := nil
+					__th_2 := xaObjWasmCall(init, __th_1)
+					__th_3 := xaObjWasmLocalGet(0, __th_2)
+					__th_4 := xaObjWasmOp(173, __th_3)
+					__th_5 := xaObjWasmLocalGet(1, __th_4)
+					__th_6 := xaObjWasmOp(173, __th_5)
+					return xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_free", mc), __th_6)
+				}(),
+				nil,
+				mc,
+			),
+		},
+		[]any{
+			"alien_wasm_reset",
+			nil,
+			nil,
 			nil,
 			func() any {
 				__th_1 := nil
-				__th_2 := xaObjWasmTry(64, __th_1)
-				__th_3 := xaObjWasmCall(init, __th_2)
-				__th_4 := xaObjWasmLocalGet(0, __th_3)
-				__th_5 := xaObjWasmOp(173, __th_4)
-				__th_6 := xaObjWasmLocalGet(1, __th_5)
-				__th_7 := xaObjWasmOp(173, __th_6)
-				__th_8 := xaObjWasmCall(xaBeWasmFidx("rt_wasm_ffi_free", mc), __th_7)
-				__th_9 := xaObjWasmCatch(xaBeWasmExitTag(), __th_8)
-				return xaObjWasmEnd(__th_9)
+				__th_2 := xaObjWasmI64Const(0, __th_1)
+				__th_3 := xaObjWasmGlobalSet(xaBeWasmGImpRec(), __th_2)
+				return xaObjWasmCall(xaBeWasmFidx("rt_wasm_reset_state", mc), __th_3)
 			}(),
 		},
 		[]any{alCat(pfx, "alien_abi_version"), nil, []any{127}, nil, xaObjWasmI32Const(1, nil)},
@@ -6485,16 +6976,18 @@ func xaBeWasmGenHelpers(mc any, libPfx any) any {
 			alCat(pfx, "alien_lib_init"),
 			nil,
 			[]any{127},
-			nil,
-			func() any {
-				__th_1 := nil
-				__th_2 := xaObjWasmTry(127, __th_1)
-				__th_3 := xaObjWasmCall(init, __th_2)
-				__th_4 := xaObjWasmI32Const(0, __th_3)
-				__th_5 := xaObjWasmCatch(xaBeWasmExitTag(), __th_4)
-				__th_6 := xaObjWasmI32Const(-1, __th_5)
-				return xaObjWasmEnd(__th_6)
-			}(),
+			xaBeWasmStateLocals(),
+			xaBeWasmHelperGuard(
+				0,
+				127,
+				func() any {
+					__th_1 := nil
+					__th_2 := xaObjWasmCall(init, __th_1)
+					return xaObjWasmI32Const(0, __th_2)
+				}(),
+				xaObjWasmI32Const(-1, nil),
+				mc,
+			),
 		},
 		[]any{alCat(pfx, "alien_lib_thread_detach"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
 		[]any{alCat(pfx, "alien_lib_shutdown"), nil, []any{127}, nil, xaObjWasmI32Const(0, nil)},
@@ -6635,7 +7128,8 @@ func xaBeWasmDropN(xs any, n any) any {
 	}
 }
 
-// Wasm-specific static cells appended to the data image.
+// Wasm-specific static cells appended to the data image (allocator heads, tail-call handoff buffer, and the messages of
+// the frameless fatal-error stubs).
 func xaBeWasmOwnData() any {
 	return []any{
 		[]any{50},
@@ -6649,6 +7143,11 @@ func xaBeWasmOwnData() any {
 		[]any{46, 0},
 		[]any{0, "rt_wasm_tail_argv"},
 		[]any{49, 8192},
+		[]any{0, "rt_wasm_msg_oob"},
+		[]any{48, xaBeWasmMsgOob()},
+		[]any{0, "rt_wasm_msg_stk"},
+		[]any{48, xaBeWasmMsgStk()},
+		[]any{50},
 		[]any{0, "rt_wasm_image_end"},
 	}
 }
@@ -6937,6 +7436,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 			"rt_arena_exit",
 			"rt_arena_exit_mv",
 			"rt_arena_unwind_to_depth",
+			"rt_ffi_cleanup_unwind",
 			"rt_div_zero",
 			"rt_err_type",
 			"rt_b_error",
@@ -7032,7 +7532,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	r4 := xaBeWasmRegNamed(stubSpecs, alTail(r3), alHead(r3))
 	gspecs := xaBeWasmGenSpecs(libP, exps)
 	r5 := xaBeWasmRegNamed(gspecs, alTail(r4), alHead(r4))
-	helpersN := 13
+	helpersN := 14
 	genBase := alTail(r4)
 	thunkBase := alWrap((alTail(r5) + helpersN))
 	lbl2 := xaBeWasmRtLblMap(
@@ -7072,6 +7572,7 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	expRecs := xaBeWasmGenExports(exps, mc3, nil)
 	gens := func() any { if alTruthy(libP) { return expRecs }; return alCons(xaBeWasmGenMain(xaBeWasmEntryName(mc3), mc3), expRecs) }()
 	helpers := xaBeWasmGenHelpers(mc3, libPfx)
+	_hn := func() any { if (xaListLen(helpers) == helpersN) { return true }; return func() any { panic(alCat("xa-be-wasm: ", alCat(alStr(xaListLen(helpers)), " host helper exports, but helpers-n reserves ", alStr(helpersN)))) }() }()
 	cm3 := alGet(mc3, "cmod")
 	udata := xaNormInsts(xaBuildUserData(cm3))
 	rtdata := xaNormInsts(xaBeWasmRtData(bcloRefs1))
@@ -7191,6 +7692,8 @@ func xaBeWasmGlobals(memlim any, ffiBase any, ffiLimit any) any {
 		[]any{127, true, z32},
 		[]any{126, true, reverse(xaObjWasmI64Const(ffiBase, nil))},
 		[]any{126, true, reverse(xaObjWasmI64Const(ffiLimit, nil))},
+		[]any{127, true, z32},
+		[]any{126, true, z64},
 		[]any{127, true, z32},
 		[]any{126, true, z64},
 	}

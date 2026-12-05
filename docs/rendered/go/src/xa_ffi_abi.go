@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -365,15 +365,13 @@ func xaFfiTypeIsFprP(ty any) any {
 	return (stringp(ty) && (alEqual(ty, "f64") || alEqual(ty, "f32")))
 }
 
-// Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+// Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+// fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+// [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
 func xaFfiTypeToAlienNorm(ty any) any {
 	if alTruthy(xaFfiCFnTyP(ty)) {
-		return 1
-	} else if (alEqual(ty, "i64") ||
-		alEqual(ty, "u64") ||
-		alEqual(ty, "i32") ||
-		alEqual(ty, "u32") ||
-		alEqual(ty, "c-ptr")) {
+		return 0
+	} else if (alEqual(ty, "i32") || alEqual(ty, "u32")) {
 		return 1
 	} else if (alEqual(ty, "f64") || alEqual(ty, "f32")) {
 		return "f64"
@@ -399,7 +397,10 @@ func xaFfiRawTypeAtom(rawTy any) any {
 	}
 }
 
-// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation.
+// Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
+// unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
+// `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
+// i64 overflow error.
 func xaFfiAlienTypeCompatP(ffiTy any, normTy any, rawTy any, isRetP any) any {
 	ratom := xaFfiRawTypeAtom(rawTy)
 	if (alTruthy(isRetP) && alEqual(ffiTy, "void")) {
@@ -510,6 +511,59 @@ func xaFfiParseParamsLoop(ps any, seen any, acc any, ctx any) any {
 	return xaFfiParseParamsLoopOpts(ps, seen, acc, ctx, nil, nil)
 }
 
+// Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+// `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+// any call, so an extern-c binding of that name could never be called.
+func xaFfiSpecialFormNameP(low any) any {
+	return xaFfiStrInP(
+		low,
+		[]any{
+			"quote",
+			"quasiquote",
+			"unquote",
+			"unquote-splicing",
+			"if",
+			"cond",
+			"case",
+			"match",
+			"recv-match",
+			"let",
+			"let*",
+			"par-let",
+			"mv-let",
+			"bind",
+			"lambda",
+			"fn",
+			"progn",
+			"and",
+			"or",
+			"def",
+			"def-",
+			"defun",
+			"defun-local",
+			"defmacro",
+			"struct",
+			"defstruct",
+			"data",
+			"module",
+			"import",
+			"export",
+			"setq",
+			"defvar",
+			"while",
+			"with-arena",
+			"catch-return",
+			"return-val",
+			"values",
+			"future",
+			"->>",
+			"extern-c",
+			"export-c",
+			"ffi-callback",
+		},
+	)
+}
+
 // Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 func xaFfiParseExtern(form any) any {
 	if ((pairp(form) == nil) || (!(xaFfiListLen(form) == 6))) {
@@ -524,6 +578,8 @@ func xaFfiParseExtern(form any) any {
 			panic("FFI error: extern-c alien-name must be a non-reserved symbol")
 		} else if alEqual(stringDowncase(alStr(anameSym)), "ffi-callback") {
 			panic("FFI error: extern-c alien-name ffi-callback is a reserved form")
+		} else if alTruthy(xaFfiSpecialFormNameP(stringDowncase(alStr(anameSym)))) {
+			panic(alCat("FFI error: extern-c alien-name ", alCat(alStr(anameSym), " is a special form or reserved keyword (the form would shadow every call)")))
 		} else if alTruthy(func() any {
 			low := stringDowncase(alStr(anameSym))
 			return ((alLen(low) >= 5) && alEqual(alSub(low, 0, 5), "__xa_"))
@@ -1495,17 +1551,24 @@ func xaFfiHasCFnParamP(ps any) any {
 	)
 }
 
-// Map extern-c names with c-fn parameters to their complete parameter lists.
+// Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+// calls and rejects any extern-c binding used as a first-class value.
 func xaFfiExternParamsMapLoop(exts any, tbl any) any {
 	if (exts == nil) {
 		return tbl
 	} else {
 		d := alHead(exts)
-		ps := xaFfiExtParams(d)
-		return xaFfiExternParamsMapLoop(
-			alTail(exts),
-			func() any { if alTruthy(xaFfiHasCFnParamP(ps)) { return alPut(tbl, xaFfiExtAlienName(d), ps) }; return tbl }(),
-		)
+		return xaFfiExternParamsMapLoop(alTail(exts), alPut(tbl, xaFfiExtAlienName(d), xaFfiExtParams(d)))
+	}
+}
+
+// Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+// directly (a direct call is also what lets the checker verify c-fn callback arguments).
+func xaFfiFirstClassExternErr(nm any, ps any) any {
+	if alTruthy(xaFfiHasCFnParamP(ps)) {
+		panic(alCat("FFI error: extern-c with c-fn parameters requires a direct call: ", nm))
+	} else {
+		panic(alCat("FFI error: extern-c ", alCat(nm, " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")))
 	}
 }
 
@@ -1667,7 +1730,8 @@ func xaFfiCheckCbTargetLocal(e any, cbEnv any) any {
 	}
 }
 
-// Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+// Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+// callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
 func xaFfiCheckCbCallsLoop(stk any, extMap any) any {
 	if (stk == nil) {
 		return true
@@ -1678,7 +1742,7 @@ func xaFfiCheckCbCallsLoop(stk any, extMap any) any {
 		rem := alTail(stk)
 		if (pairp(e) == nil) {
 			if (symbolp(e) && (!(e == nil)) && alHas(extMap, alStr(e)) && (!(alHas(cbEnv, alStr(e))))) {
-				panic(alCat("FFI error: extern-c with c-fn parameters requires a direct call: ", alStr(e)))
+				return xaFfiFirstClassExternErr(alStr(e), alGet(extMap, alStr(e)))
 			} else {
 				return xaFfiCheckCbCallsLoop(rem, extMap)
 			}
@@ -1768,7 +1832,7 @@ func xaFfiCbBodyEnv(body any) any {
 	return alPut(map[any]any{}, alSym("ffi-mutated"), xaTypScanMsetLoop(body, nil))
 }
 
-// Check all functions and top-level expressions when callbacks or typed externs require analysis.
+// Check all functions and top-level expressions of a module with callbacks or extern-c declarations.
 func xaFfiCheckCallbackCallSites(mod any, exts any, cbs any) any {
 	extMap := xaFfiExternParamsMapLoop(exts, map[any]any{})
 	if ((cbs == nil) && (alLen(extMap) == 0)) {

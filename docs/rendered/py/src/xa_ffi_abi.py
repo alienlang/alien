@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 145 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -248,15 +248,13 @@ def xa_ffi_raw_c_fn_form_p(x):
 def xa_ffi_type_is_fpr_p(ty):
     return (stringp(ty) and (al_equal(ty, "f64") or al_equal(ty, "f32")))
 
-# Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form (`1`=int/i64, `"f64"`, `"bool"`, `"str"`, `0`=any).
+# Map an FFI boundary type (atomic string or `c-fn`) to its gradual-type normal form. Only `i32`/`u32` values always
+# fit the 61-bit fixnum `1` (int/i64); `i64`, `u64`, `c-ptr` and `c-fn` words marshal to a BigInt outside
+# [-2^60, 2^60-1], so they normalize to `0` (any) and never get a fixnum guard; else `"f64"`, `"bool"`, `"str"`.
 def xa_ffi_type_to_alien_norm(ty):
     if al_truthy(xa_ffi_c_fn_ty_p(ty)):
-        return 1
-    elif (al_equal(ty, "i64") or
-        al_equal(ty, "u64") or
-        al_equal(ty, "i32") or
-        al_equal(ty, "u32") or
-        al_equal(ty, "c-ptr")):
+        return 0
+    elif (al_equal(ty, "i32") or al_equal(ty, "u32")):
         return 1
     elif (al_equal(ty, "f64") or al_equal(ty, "f32")):
         return "f64"
@@ -278,7 +276,10 @@ def xa_ffi_raw_type_atom(raw_ty):
     else:
         return None
 
-# Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation.
+# Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
+# unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
+# `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
+# i64 overflow error.
 def xa_ffi_alien_type_compat_p(ffi_ty, norm_ty, raw_ty, is_ret_p):
     ratom = xa_ffi_raw_type_atom(raw_ty)
     if (al_truthy(is_ret_p) and al_equal(ffi_ty, "void")):
@@ -372,6 +373,55 @@ def xa_ffi_parse_params_loop_opts(ps, seen, acc, ctx, allow_cfn, in_cfn):
 def xa_ffi_parse_params_loop(ps, seen, acc, ctx):
     return xa_ffi_parse_params_loop_opts(ps, seen, acc, ctx, None, None)
 
+# Return true when downcased name `low` is a special form, a definition or reader form, or a reserved keyword (`if`,
+# `let`, `quote`, `lambda`, `setq`, `while`, `def`, `defmacro`, `match`, `fn`, ...): such a form is dispatched before
+# any call, so an extern-c binding of that name could never be called.
+def xa_ffi_special_form_name_p(low):
+    return xa_ffi_str_in_p(low, [
+        "quote",
+        "quasiquote",
+        "unquote",
+        "unquote-splicing",
+        "if",
+        "cond",
+        "case",
+        "match",
+        "recv-match",
+        "let",
+        "let*",
+        "par-let",
+        "mv-let",
+        "bind",
+        "lambda",
+        "fn",
+        "progn",
+        "and",
+        "or",
+        "def",
+        "def-",
+        "defun",
+        "defun-local",
+        "defmacro",
+        "struct",
+        "defstruct",
+        "data",
+        "module",
+        "import",
+        "export",
+        "setq",
+        "defvar",
+        "while",
+        "with-arena",
+        "catch-return",
+        "return-val",
+        "values",
+        "future",
+        "->>",
+        "extern-c",
+        "export-c",
+        "ffi-callback"
+    ])
+
 # Parse and validate a top-level `(extern-c alien-name "c_sym" ((p0 ty0) ...) -> ret-ty)` form.
 def xa_ffi_parse_extern(form):
     if ((pairp(form) is None) or (not al_num_eq(xa_ffi_list_len(form), 6))):
@@ -386,6 +436,8 @@ def xa_ffi_parse_extern(form):
             raise RuntimeError("FFI error: extern-c alien-name must be a non-reserved symbol")
         elif al_equal(string_downcase(str(aname_sym)), "ffi-callback"):
             raise RuntimeError("FFI error: extern-c alien-name ffi-callback is a reserved form")
+        elif al_truthy(xa_ffi_special_form_name_p(string_downcase(str(aname_sym)))):
+            raise RuntimeError(("FFI error: extern-c alien-name " + (str(aname_sym) + " is a special form or reserved keyword (the form would shadow every call)")))
         elif al_truthy((
             lambda low:
                 (al_bool((al_len(low) >= 5)) and al_equal(al_sub(low, 0, 5), "__xa_"))
@@ -1210,14 +1262,22 @@ def xa_ffi_has_c_fn_param_p(ps):
         else None
     )
 
-# Map extern-c names with c-fn parameters to their complete parameter lists.
+# Map every extern-c Alien name to its complete parameter list: the call-site checker verifies c-fn arguments of direct
+# calls and rejects any extern-c binding used as a first-class value.
 def xa_ffi_extern_params_map_loop(exts, tbl):
     if (exts is None):
         return tbl
     else:
         d = head(exts)
-        ps = xa_ffi_ext_params(d)
-        return xa_ffi_extern_params_map_loop(tail(exts), (map_put(tbl, xa_ffi_ext_alien_name(d), ps) if al_truthy(xa_ffi_has_c_fn_param_p(ps)) else tbl))
+        return xa_ffi_extern_params_map_loop(tail(exts), map_put(tbl, xa_ffi_ext_alien_name(d), xa_ffi_ext_params(d)))
+
+# Reject extern-c binding nm used as a value: it names a C symbol with no closure object, so it can only be called
+# directly (a direct call is also what lets the checker verify c-fn callback arguments).
+def xa_ffi_first_class_extern_err(nm, ps):
+    if al_truthy(xa_ffi_has_c_fn_param_p(ps)):
+        raise RuntimeError(("FFI error: extern-c with c-fn parameters requires a direct call: " + nm))
+    else:
+        raise RuntimeError(("FFI error: extern-c " + (nm + " is not a first-class function value; call it directly (wrap the call in a lambda or def to pass it as a function)")))
 
 # Raise the standard callback signature mismatch error for parameter `idx` of extern-c `ext-name`.
 def xa_ffi_cb_mismatch_err(ext_name, idx, cb, exp_ps, exp_rty):
@@ -1335,7 +1395,8 @@ def xa_ffi_check_cb_target_local(e, cb_env):
     else:
         return True
 
-# Iteratively verify all call sites in `stk`: `c-fn` callback signatures at `extern-c` calls and callback targets.
+# Iteratively verify all call sites in `stk` (the scanner has already expanded `->>` into direct calls): `c-fn`
+# callback signatures at `extern-c` calls, callback targets, and that every extern-c binding is only called directly.
 def xa_ffi_check_cb_calls_loop(stk, ext_map):
     if (stk is None):
         return True
@@ -1346,7 +1407,7 @@ def xa_ffi_check_cb_calls_loop(stk, ext_map):
         rem = tail(stk)
         if (pairp(e) is None):
             if (symbolp(e) and (not (e is None)) and (str(e) in ext_map) and (not (str(e) in cb_env))):
-                raise RuntimeError(("FFI error: extern-c with c-fn parameters requires a direct call: " + str(e)))
+                return xa_ffi_first_class_extern_err(str(e), ext_map.get(str(e)))
             else:
                 return xa_ffi_check_cb_calls_loop(rem, ext_map)
         else:
@@ -1413,7 +1474,7 @@ def xa_ffi_cmod_env_items_loop(names, funs, acc):
 def xa_ffi_cb_body_env(body):
     return map_put({}, sym("ffi-mutated"), xa_typ_scan_mset_loop(body, None))
 
-# Check all functions and top-level expressions when callbacks or typed externs require analysis.
+# Check all functions and top-level expressions of a module with callbacks or extern-c declarations.
 def xa_ffi_check_callback_call_sites(mod, exts, cbs):
     ext_map = xa_ffi_extern_params_map_loop(exts, {})
     if ((cbs is None) and al_num_eq(al_len(ext_map), 0)):
