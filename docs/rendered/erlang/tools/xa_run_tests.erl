@@ -2531,7 +2531,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/template.aln",
         "lib/exp/glob.aln",
         "lib/exp/cbor.aln",
-        "lib/exp/xml.aln"
+        "lib/exp/xml.aln",
+        "lib/exp/cidr.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2624,7 +2625,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_cbor_test.aln",
         "tests/exp_cbor_bomb_time.aln",
         "tests/exp_xml_test.aln",
-        "tests/exp_xml_scale_test.aln"
+        "tests/exp_xml_scale_test.aln",
+        "tests/exp_cidr_test.aln",
+        "tests/exp_cidr_scale_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -3023,6 +3026,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-xml-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["xml"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-cidr-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["cidr"]),
             EnvS,
             Wd,
             nil
