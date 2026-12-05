@@ -2144,7 +2144,8 @@ def xrt_fmt_check_files(repo_root):
         "lib/exp/csv.aln",
         "lib/exp/template.aln",
         "lib/exp/glob.aln",
-        "lib/exp/cbor.aln"
+        "lib/exp/cbor.aln",
+        "lib/exp/xml.aln"
     ]
     ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None)
     bench_fs = [
@@ -2233,7 +2234,9 @@ def xrt_fmt_check_files(repo_root):
         "tests/exp_glob_test.aln",
         "tests/exp_glob_redos_test.aln",
         "tests/exp_cbor_test.aln",
-        "tests/exp_cbor_bomb_time.aln"
+        "tests/exp_cbor_bomb_time.aln",
+        "tests/exp_xml_test.aln",
+        "tests/exp_xml_scale_test.aln"
     ]
     return append(
         src_fs,
@@ -2323,6 +2326,7 @@ def xrt_wave1_jobs(cfg, irv_log):
         xrt_cmd_job("exp-template-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["template"]), env_s, wd, None),
         xrt_cmd_job("exp-glob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["glob"]), env_s, wd, None),
         xrt_cmd_job("exp-cbor-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cbor"]), env_s, wd, None),
+        xrt_cmd_job("exp-xml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["xml"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", ["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", ["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),

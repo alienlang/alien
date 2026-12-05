@@ -2618,6 +2618,7 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"lib/exp/template.aln",
 		"lib/exp/glob.aln",
 		"lib/exp/cbor.aln",
+		"lib/exp/xml.aln",
 	}
 	exFs := xrtListMatchingFiles(repoRoot, "examples", "", ".aln", nil)
 	benchFs := []any{
@@ -2707,6 +2708,8 @@ func xrtFmtCheckFiles(repoRoot any) any {
 		"tests/exp_glob_redos_test.aln",
 		"tests/exp_cbor_test.aln",
 		"tests/exp_cbor_bomb_time.aln",
+		"tests/exp_xml_test.aln",
+		"tests/exp_xml_scale_test.aln",
 	}
 	return append(
 		srcFs,
@@ -3101,6 +3104,14 @@ func xrtWave1Jobs(cfg any, irvLog any) any {
 			"exp-cbor-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"cbor"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-xml-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"xml"}),
 			envS,
 			wd,
 			nil,
