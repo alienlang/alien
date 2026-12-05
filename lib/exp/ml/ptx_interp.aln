@@ -347,6 +347,7 @@
              ((or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) u64v)
              ((eq ty 's32) (num/u32-to-i32 (num/u64-lo u64v)))
              ((or (eq ty 'u8) (eq ty 'b8)) (fxand (num/u64-lo u64v) 255))
+             ((or (eq ty 'u16) (eq ty 'b16)) (fxand (num/u64-lo u64v) 65535))
              ((eq ty 'pred) (not (fx= (num/u64-lo u64v) 0)))
              (t (num/u64-lo u64v)))))
         ((eq tag 'sreg) (num/u32-mask (eval-sreg ctx tid (cadr op))))
@@ -494,13 +495,13 @@
         (t (cons 'ok (mem-write-ty smem off ty val))))))
 
   ;; Extracts byte offset from a shared memory address register (32-bit or 64-bit); a 64-bit
-  ;; address with nonzero high limb returns -1 so the access faults instead of aliasing offset lo.
+  ;; address with nonzero high limb, or a float/pred register, returns -1 so the access faults.
   (def- smem-addr-off ((regs any) (slot i64)) -> i64
     (let* ((v (pvec-ref regs slot)))
       (cond
-        ((not (pairp v)) (num/u32-mask v))
-        ((fx= (num/u64-hi v) 0) (num/u64-lo v))
-        (t -1))))
+        ((pairp v) (if (fx= (num/u64-hi v) 0) (num/u64-lo v) -1))
+        ((or (not (numberp v)) (f64p v)) -1)
+        (t (num/u32-mask v)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Numeric conversions (cvt.*)
@@ -705,19 +706,23 @@
               (not (or (equal cmp "eq") (equal cmp "ne"))))
          (cons 'err (cat "PTX setp on bit type supports only eq/ne: " op)))
         ((or (equal ty-str "u16") (equal ty-str "b16") (equal ty-str "s16"))
-         (let* ((a (fxand (eval-op ctx tid regs a-op 'u32) 65535))
-                (b (fxand (eval-op ctx tid regs b-op 'u32) 65535)))
+         (let* ((a (fxand (op-to-b32 ctx tid regs a-op) 65535))
+                (b (fxand (op-to-b32 ctx tid regs b-op) 65535)))
            (if (equal ty-str "s16")
              (eval-setp-int cmp "s32" (sext16 a) (sext16 b))
              (eval-setp-int cmp "u32" a b))))
-        ((or (equal ty-str "s32") (equal ty-str "u32") (equal ty-str "b32"))
+        ((equal ty-str "b32")
+         (eval-setp-int cmp "u32" (op-to-b32 ctx tid regs a-op) (op-to-b32 ctx tid regs b-op)))
+        ((equal ty-str "b64")
+         (eval-setp-int cmp "u64" (op-to-b64 ctx tid regs a-op) (op-to-b64 ctx tid regs b-op)))
+        ((or (equal ty-str "s32") (equal ty-str "u32"))
          (let ((ty-sym (if (equal ty-str "s32") 's32 'u32)))
-           (eval-setp-int cmp (if (equal ty-str "s32") "s32" "u32")
+           (eval-setp-int cmp ty-str
                           (eval-op ctx tid regs a-op ty-sym)
                           (eval-op ctx tid regs b-op ty-sym))))
-        ((or (equal ty-str "s64") (equal ty-str "u64") (equal ty-str "b64"))
+        ((or (equal ty-str "s64") (equal ty-str "u64"))
          (let ((ty-sym (if (equal ty-str "s64") 's64 'u64)))
-           (eval-setp-int cmp (if (equal ty-str "s64") "s64" "u64")
+           (eval-setp-int cmp ty-str
                           (eval-op ctx tid regs a-op ty-sym)
                           (eval-op ctx tid regs b-op ty-sym))))
         (t (cons 'err (cat "PTX unsupported setp type: " op))))))
@@ -1609,21 +1614,25 @@
          (tag-op-p (car args) 'reg)
          (all-src-p (cdr args))))
 
-  ;; Returns t iff instruction op/args has the operand shape exec-inst and the warp ops index into.
+  ;; Returns t iff instruction op/args has the exact operand shape exec-inst and the warp ops index into.
   (def- inst-shape-ok-p ((op str) (args (list any))) -> bool
     (let ((n (length args)))
       (cond
         ((equal op "ret") (fx= n 0))
         ((equal op "bra") (and (fx= n 1) (tag-op-p (car args) 'label)))
-        ((or (equal op "bar.sync") (str-starts-with op "atom.") (str-starts-with op "red.")
-             (equal op "cp.async.commit_group") (equal op "cp.async.wait_group"))
-         t)
+        ((or (equal op "bar.sync") (equal op "cp.async.wait_group"))
+         (and (fx= n 1) (src-op-p (car args))))
+        ((equal op "cp.async.commit_group") (fx= n 0))
+        ((str-starts-with op "atom.")
+         (and (fx= n 3) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'mem) (src-op-p (nth 2 args))))
+        ((str-starts-with op "red.")
+         (and (fx= n 2) (tag-op-p (car args) 'mem) (src-op-p (cadr args))))
         ((equal op "cp.async.ca.shared.global")
          (and (fx= n 3) (tag-op-p (car args) 'mem) (tag-op-p (cadr args) 'mem) (src-op-p (nth 2 args))))
         ((equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
          (and (fx= n 4) (reg-vec-n-p (nth 0 args) 4) (reg-vec-n-p (nth 1 args) 4)
               (reg-vec-n-p (nth 2 args) 2) (reg-vec-n-p (nth 3 args) 4)))
-        ((str-starts-with op "shfl.sync.") (dst-srcs-ok-p args 2))
+        ((str-starts-with op "shfl.sync.") (and (fx<= n 5) (dst-srcs-ok-p args 2)))
         ((str-starts-with op "ld.param.")
          (and (fx= n 2) (tag-op-p (car args) 'reg) (tag-op-p (cadr args) 'param)))
         ((or (str-starts-with op "ld.global.") (str-starts-with op "ld.shared."))
@@ -1635,17 +1644,130 @@
         ((str-starts-with op "setp.") (and (fx= n 3) (dst-srcs-ok-p args 2)))
         ((or (str-starts-with op "selp.") (str-starts-with op "fma."))
          (and (fx= n 4) (dst-srcs-ok-p args 3)))
-        (t (dst-srcs-ok-p args 2)))))
+        (t (and (fx= n 3) (dst-srcs-ok-p args 2))))))
 
-  ;; Returns (ok . nil) or (err . msg) naming the first instruction whose operands are malformed.
+  ;; ---------------------------------------------------------------------------
+  ;; Register-kind validation: each register's declared kind must match the representation the
+  ;; instruction reads or writes ('n 32/16/8-bit int, 'w 64-bit pair, 'f4 f32, 'f8 f64, 'p pred).
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits op at '.' into its tokens, scanning backwards from index i.
+  (def- op-tokens-loop ((op str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx< i 0) (cons (sub op 0 end) acc))
+      ((fx= (byte op i) 46) (op-tokens-loop op (fx- i 1) i (cons (sub op (fx+ i 1) end) acc)))
+      (t (op-tokens-loop op (fx- i 1) end acc))))
+
+  ;; Returns the register kind holding values of declared PTX register type ty.
+  (def- reg-kind ((ty sym)) -> sym
+    (cond
+      ((eq ty 'f32) 'f4)
+      ((eq ty 'f64) 'f8)
+      ((or (eq ty 's64) (eq ty 'u64) (eq ty 'b64)) 'w)
+      ((eq ty 'pred) 'p)
+      (t 'n)))
+
+  ;; Returns the register kinds an operand of instruction type ty-str may use; bits-p marks
+  ;; .b32 / .b64 operands decoded by op-to-b32 / op-to-b64 (which also accept float registers).
+  (def- ty-kinds ((ty-str str) (bits-p bool)) -> (list sym)
+    (cond
+      ((equal ty-str "f32") (list 'f4))
+      ((equal ty-str "f64") (list 'f8))
+      ((or (equal ty-str "s64") (equal ty-str "u64")) (list 'w))
+      ((equal ty-str "b64") (if bits-p (list 'w 'f8) (list 'w)))
+      ((equal ty-str "b32") (if bits-p (list 'n 'f4) (list 'n)))
+      ((equal ty-str "pred") (list 'p))
+      (t (list 'n))))
+
+  ;; Returns a list of n copies of x.
+  (def- rep-list ((n i64) (x any)) -> (list any)
+    (rep-list-loop n x nil))
+
+  ;; Accumulates n copies of x onto acc.
+  (def- rep-list-loop ((n i64) (x any) (acc (list any))) -> (list any)
+    (if (fx<= n 0) acc (rep-list-loop (fx- n 1) x (cons x acc))))
+
+  ;; Returns t iff kind k is in ks.
+  (def- kind-in-p ((k sym) (ks (list sym))) -> bool
+    (cond
+      ((null ks) nil)
+      ((eq (car ks) k) t)
+      (t (kind-in-p k (cdr ks)))))
+
+  ;; Returns the last token of a non-empty token list.
+  (def- last-tok ((toks (list str))) -> str
+    (if (null (cdr toks)) (car toks) (last-tok (cdr toks))))
+
+  ;; Returns one allowed-kind list per operand of op (nil entry: any operand), or nil to skip the check.
+  (def- inst-kind-spec ((op str) (n i64)) -> (list any)
+    (let* ((toks (op-tokens-loop op (fx- (len op) 1) (len op) nil))
+           (base (car toks))
+           (ty (last-tok toks))
+           (k (ty-kinds ty nil))
+           (kb (ty-kinds ty t))
+           (nk (list 'n)))
+      (cond
+        ((equal op "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32")
+         (list (list 'f4) (list 'n 'f4) (list 'n 'f4) (list 'f4)))
+        ((or (equal base "and") (equal base "or") (equal base "xor") (equal base "not"))
+         (if (equal ty "pred") (rep-list n k) (cons k (rep-list (fx- n 1) kb))))
+        ((equal base "shl") (list k kb nk))
+        ((equal base "shr") (list k k nk))
+        ((or (equal base "mov") (equal base "selp"))
+         (if (equal base "mov") (rep-list n kb) (list kb kb kb (list 'p))))
+        ((equal base "cvta") (list (list 'w) (list 'w)))
+        ((equal base "cvt") (list (ty-kinds (nth (fx- (length toks) 2) toks) nil) k))
+        ((equal base "ld") (list k nil))
+        ((equal base "st") (list nil k))
+        ((equal base "setp") (list (list 'p) kb kb))
+        ((equal base "shfl") (cons (list 'n 'f4) (cons (list 'n 'f4) (rep-list (fx- n 2) nk))))
+        ((equal base "atom") (list k nil k))
+        ((equal base "red") (list nil k))
+        ((equal op "cp.async.ca.shared.global") (list nil nil nk))
+        ((or (equal op "bar.sync") (equal op "cp.async.wait_group")) (list nk))
+        ((or (equal op "ret") (equal op "bra") (equal op "cp.async.commit_group")) nil)
+        (t (rep-list n k)))))
+
+  ;; Returns t iff operand o can be used where register kinds ks are allowed (nil: anything).
+  (def- operand-kind-ok-p ((o any) (ks (list sym))) -> bool
+    (let ((tag (car o)))
+      (cond
+        ((null ks) t)
+        ((eq tag 'reg) (kind-in-p (reg-kind (nth 2 o)) ks))
+        ((eq tag 'reg-vec) (reg-vec-kind-ok-p (cadr o) ks))
+        ((eq tag 'imm-f32) (kind-in-p 'f4 ks))
+        ((eq tag 'imm-f64) (kind-in-p 'f8 ks))
+        ((eq tag 'sreg) (kind-in-p 'n ks))
+        ((eq tag 'smem) (or (kind-in-p 'n ks) (kind-in-p 'w ks)))
+        (t t))))
+
+  ;; Returns t iff every register in a 'reg-vec element list has a kind in ks.
+  (def- reg-vec-kind-ok-p ((es (list any)) (ks (list sym))) -> bool
+    (cond
+      ((null es) t)
+      ((operand-kind-ok-p (car es) ks) (reg-vec-kind-ok-p (cdr es) ks))
+      (t nil)))
+
+  ;; Returns t iff each operand of args satisfies the matching allowed-kind list in spec.
+  (def- operands-kind-ok-p ((args (list any)) (spec (list any))) -> bool
+    (cond
+      ((or (null args) (null spec)) t)
+      ((operand-kind-ok-p (car args) (car spec)) (operands-kind-ok-p (cdr args) (cdr spec)))
+      (t nil)))
+
+  ;; Returns (ok . nil) or (err . msg) naming the first instruction with malformed operands or register kinds.
   (def- validate-insts ((insts any) (i i64) (n i64)) -> (pair sym any)
     (if (fx>= i n)
       (cons 'ok nil)
       (let* ((inst (vec-ref insts i))
-             (op (pp/ptxinst-op inst)))
-        (if (inst-shape-ok-p op (pp/ptxinst-args inst))
-          (validate-insts insts (fx+ i 1) n)
-          (cons 'err (cat "PTX malformed operands for " op " at instruction " (str i)))))))
+             (op (pp/ptxinst-op inst))
+             (args (pp/ptxinst-args inst)))
+        (cond
+          ((not (inst-shape-ok-p op args))
+           (cons 'err (cat "PTX malformed operands for " op " at instruction " (str i))))
+          ((not (operands-kind-ok-p args (inst-kind-spec op (length args))))
+           (cons 'err (cat "PTX register kind mismatch for " op " at instruction " (str i))))
+          (t (validate-insts insts (fx+ i 1) n))))))
 
   ;; Shared PTX launch core; when gir-kernel-opt is non-nil, enforces :alias rules and re-keys outputs.
   (def- ptx-launch-core ((ptx-str str) (grid-dims (list i64)) (block-dims (list i64))
