@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 200 fns, 0 structs | 82 effectful]
-// effects: sys-exec=34, io=6
+// [Alien pure view (go) | 219 fns, 0 structs | 90 effectful]
+// effects: sys-exec=35, io=6
 package alien
 
 // Alien semantics helpers used below
@@ -2812,6 +2812,238 @@ func xarCollectScriptDeps(scriptPath string, libDir any) XarResult {
 	)
 }
 
+// Classify a top-level definition head as 'pub (def/defun), 'priv (def-/defun-local), or nil for any other head.
+// local
+func xarDefKind(hd any) any {
+	if (alEq(hd, alSym("def")) || alEq(hd, alSym("defun"))) {
+		return alSym("pub")
+	} else if (alEq(hd, alSym("def-")) || alEq(hd, alSym("defun-local"))) {
+		return alSym("priv")
+	} else {
+		return nil
+	}
+}
+
+// Return the name a `(def name ...)` or generic `(def (name tvar ...) ...)` form defines, or nil when it has none.
+// local
+func xarDefName(f any) any {
+	if (!pairp(alTail(f))) {
+		return nil
+	} else {
+		h := alHead(alTail(f))
+		if symbolp(h) {
+			return alStr(h)
+		} else if (pairp(h) && symbolp(alHead(h))) {
+			return alStr(alHead(h))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Recognize declaration heads (functions, macros, types, exports, FFI) that never run code at program init.
+// local
+func xarInertHeadP(hd any) bool {
+	return ((!(xarDefKind(hd) == nil)) ||
+		alEq(hd, alSym("defmacro")) ||
+		alEq(hd, alSym("struct")) ||
+		alEq(hd, alSym("data")) ||
+		alEq(hd, alSym("type")) ||
+		alEq(hd, alSym("export")) ||
+		alEq(hd, alSym("export-c")) ||
+		alEq(hd, alSym("extern-c")))
+}
+
+// True when every form of a list is a declaration or an `(import ...)`, so evaluating it at init runs no code.
+// local
+func xarInertFormsP(forms any) bool {
+	if (!pairp(forms)) {
+		return (forms == nil)
+	} else {
+		f := alHead(forms)
+		return alAnd(
+			pairp(f),
+			func() any {
+				return alAnd(
+					alOr(xarInertHeadP(alHead(f)), func() any { return alEq(alHead(f), alSym("import")) }),
+					func() any {
+						return xarInertFormsP(alTail(forms))
+					},
+				)
+			},
+		)
+	}
+}
+
+// Collect the compiler's export names from an `(export ...)` element list (it applies `str` to every element).
+// local
+func xarExportNamesLoop(xs any, acc XarStrList) XarStrList {
+	if (!pairp(xs)) {
+		return acc
+	} else {
+		x := alHead(xs)
+		return xarExportNamesLoop(
+			alTail(xs),
+			alCons(func() any { if (symbolp(x) || stringp(x)) { return alStr(x) }; return "" }(), acc),
+		)
+	}
+}
+
+// True when a `(module name ...)` body directly defines xa-cli-main, which stays module-scoped and is never exported.
+// local
+func xarModDefinesCliP(forms any) bool {
+	if (!pairp(forms)) {
+		return nil
+	} else {
+		f := alHead(forms)
+		return alOr(
+			(pairp(f) && (!(xarDefKind(alHead(f)) == nil)) && alEqual(xarDefName(f), "xa-cli-main")),
+			func() any {
+				return xarModDefinesCliP(alTail(forms))
+			},
+		)
+	}
+}
+
+// Fold entry-script top-level forms into #(cli-kind cli-in-mod main-def export-names active-p), where active-p
+// marks a form (expression, macro call, defvar, code-running module) that runs or may generate code at init.
+// local
+func xarEntryScanLoop(forms any, cliKind any, cliInMod bool, mainDef bool, exps XarStrList, active bool) XarVecRes {
+	if (!pairp(forms)) {
+		return []any{cliKind, cliInMod, mainDef, exps, active}
+	} else {
+		f := alHead(forms)
+		rest := alTail(forms)
+		hd := func() any { if pairp(f) { return alHead(f) }; return nil }()
+		kind := xarDefKind(hd)
+		nm := func() any { if (kind == nil) { return nil }; return xarDefName(f) }()
+		if (!pairp(f)) {
+			return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, true)
+		} else if ((!(kind == nil)) && alEqual(nm, "xa-cli-main")) {
+			return xarEntryScanLoop(
+				rest,
+				func() any { if alEq(cliKind, alSym("pub")) { return alSym("pub") }; return kind }(),
+				cliInMod,
+				mainDef,
+				exps,
+				active,
+			)
+		} else if ((!(kind == nil)) && alEqual(nm, "main")) {
+			return xarEntryScanLoop(rest, cliKind, cliInMod, true, exps, active)
+		} else if alEq(hd, alSym("export")) {
+			return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, xarExportNamesLoop(alTail(f), exps), active)
+		} else if alEq(hd, alSym("export-c")) {
+			afn := func() any { if (pairp(alTail(f)) && pairp(alTail(alTail(f))) && symbolp(alHead(alTail(alTail(f))))) { return alStr(alHead(alTail(alTail(f)))) }; return "" }()
+			return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, alCons(afn, exps), active)
+		} else if (alTruthy(xarInertHeadP(hd)) || alEq(hd, alSym("import"))) {
+			return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, active)
+		} else if alEq(hd, alSym("module")) {
+			body := func() any { if pairp(alTail(f)) { return alTail(alTail(f)) }; return nil }()
+			return xarEntryScanLoop(
+				rest,
+				cliKind,
+				alOr(cliInMod, func() any { return xarModDefinesCliP(body) }),
+				mainDef,
+				exps,
+				alOr(active, func() any { return (!alTruthy(xarInertFormsP(body))) }),
+			)
+		} else {
+			return xarEntryScanLoop(rest, cliKind, cliInMod, mainDef, exps, true)
+		}
+	}
+}
+
+// True when every transitively imported module source parses to declarations only (no init-time code).
+// local
+func xarModsInertP(mods []XarVecRes) bool {
+	if (mods == nil) {
+		return true
+	} else {
+		r := tryParseLisp(alVecGetOr(alHead(mods), 2, ""))
+		return alAnd(
+			alEq(alVecGetOr(r, 0, alSym("err")), alSym("ok")),
+			func() any {
+				return alAnd(
+					xarModsFormsInertP(alVecGetOr(r, 1, nil)),
+					func() any {
+						return xarModsInertP(alTail(mods))
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when a module file's top-level forms are declarations, imports, or `(module name ...)` forms of declarations.
+// local
+func xarModsFormsInertP(forms any) bool {
+	if (!pairp(forms)) {
+		return (forms == nil)
+	} else {
+		f := alHead(forms)
+		return alAnd(
+			pairp(f),
+			func() any {
+				return alAnd(
+					alOr(
+						xarInertHeadP(alHead(f)),
+						func() any {
+							return alOr(
+								alEq(alHead(f), alSym("import")),
+								func() any {
+									return alAnd(
+										alEq(alHead(f), alSym("module")),
+										func() any {
+											return alAnd(pairp(alTail(f)), func() any { return xarInertFormsP(alTail(alTail(f))) })
+										},
+									)
+								},
+							)
+						},
+					),
+					func() any {
+						return xarModsFormsInertP(alTail(forms))
+					},
+				)
+			},
+		)
+	}
+}
+
+// Diagnose an entry script whose compiled binary would never call an exported `(def xa-cli-main () ...)`: the
+// runtime then runs only top-level init code and exits 0, so a `main`/private/unexported entry silently does nothing.
+// Returns nil when xa-cli-main is exported, the source does not parse (the compiler reports it), or init code may run
+// (mods-known nil means the imported modules were not resolved, so they may hold init code).
+func xarEntryDiagnostic(label string, src string, mods []XarVecRes, modsKnown bool) any {
+	r := tryParseLisp(src)
+	if (!(alEq(alVecGetOr(r, 0, alSym("err")), alSym("ok")))) {
+		return nil
+	} else {
+		sc := xarEntryScanLoop(alVecGetOr(r, 1, nil), nil, nil, nil, nil, nil)
+		cliKind := alVecGetOr(sc, 0, nil)
+		exps := alVecGetOr(sc, 3, nil)
+		active := alVecGetOr(sc, 4, nil)
+		listed := xarStrListContainsP(exps, "xa-cli-main")
+		pfx := alCat(label, ": ")
+		hint := " (alien-run calls (def xa-cli-main () ...), whose integer result is the exit code)"
+		if (alEq(cliKind, alSym("pub")) && ((exps == nil) || alTruthy(listed))) {
+			return nil
+		} else if alEq(cliKind, alSym("pub")) {
+			return alCat(pfx, "a top-level (export ...) or (export-c ...) form omits xa-cli-main, so it is not exported and", " the script would exit 0 without running it; add xa-cli-main to the export list")
+		} else if alEq(cliKind, alSym("priv")) {
+			return alCat(pfx, "xa-cli-main is defined with def- or defun-local, so it is not exported and the script would", " exit 0 without running it; define it with def")
+		} else if alTruthy(alVecGetOr(sc, 1, nil)) {
+			return alCat(pfx, "xa-cli-main is defined inside a (module ...) form, where it is module-scoped and never run;", " define it at top level")
+		} else if (alTruthy(alVecGetOr(sc, 2, nil)) && (!alTruthy(active))) {
+			return alCat(pfx, "defines main but no xa-cli-main entrypoint, so the script would exit 0 without running main;", " rename main to xa-cli-main", hint, ", or run: alien --file ", label, " --run main")
+		} else if ((!alTruthy(active)) && alTruthy(modsKnown) && alTruthy(xarModsInertP(mods))) {
+			return alCat(pfx, "defines no xa-cli-main entrypoint and no top-level expressions, so the script would exit 0", " without running anything; define (def xa-cli-main () ...)", hint)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Append length-framed module name and source byte entries onto the SHA-256 preimage list.
 func xarKeyAppendMods(mods []XarVecRes, acc XarStrList) XarStrList {
 	if (mods == nil) {
@@ -2914,7 +3146,8 @@ func xarComputeHintKey(opts XarOpts, rp1 string, st1 any, rp2 string, st2 any, s
 	return xarComputeHintKeyBlob(opts, rp1, st1, rp2, st2, xarBuildKeyBodyBlob(src, mods))
 }
 
-// Compute the alien-run-v2 SHA-256 hex cache key reusing a pre-built script+mods payload blob.
+// Compute the alien-run-v3 SHA-256 hex cache key reusing a pre-built script+mods payload blob (v3 retires v2
+// entries, which predate the entrypoint check and could cache a silently no-op entrypoint-less binary).
 // local
 func xarComputeCacheKeyBlob(opts XarOpts, toolFp string, bodyBlob string) string {
 	tier := func() any { if alTruthy(alMapGetOr(opts, "o2", nil)) { return "O2" }; return "O1" }()
@@ -2933,7 +3166,7 @@ func xarComputeCacheKeyBlob(opts XarOpts, toolFp string, bodyBlob string) string
 	fastK := func() any { if alTruthy(alMapGetOr(opts, "fast", nil)) { return "1" }; return "0" }()
 	shakeK := func() any { if alTruthy(alMapGetOr(opts, "shake", nil)) { return "1" }; return "0" }()
 	parts := []any{
-		"alien-run-v2\n",
+		"alien-run-v3\n",
 		"tier:",
 		alStr(alLen(tier)),
 		":",
@@ -2974,7 +3207,7 @@ func xarComputeCacheKeyBlob(opts XarOpts, toolFp string, bodyBlob string) string
 	return xarSha256Hex(bytesConcat(parts))
 }
 
-// Compute the alien-run-v2 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
+// Compute the alien-run-v3 SHA-256 hex cache key covering all compilation flags, typecheck mode, tool fingerprint, script, and transitive modules.
 func xarComputeCacheKey(opts XarOpts, toolFp string, src string, mods []XarVecRes) string {
 	return xarComputeCacheKeyBlob(opts, toolFp, xarBuildKeyBodyBlob(src, mods))
 }
@@ -3323,13 +3556,97 @@ func xarRefreshHintBestEffort(cacheDir string, hintKey any, fullKey string) any 
 	}
 }
 
-// Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional hint.
+// True when the script and every transitively imported module still hash to key after compilation, proving the
+// compiler read the exact sources the key covers (a concurrent edit must never be cached under the old key).
+// local
+// !caps: (!fs-ro !try)
+func xarSourcesStillMatchP(key string, opts XarOpts, toolFp string, scriptPath string, libDir any) bool {
+	dr := xarCollectScriptDeps(scriptPath, libDir)
+	return alAnd(
+		alHead(dr),
+		func() any {
+			return alEqual(xarComputeCacheKey(opts, toolFp, alVecGetOr(alTail(dr), 0, ""), alVecGetOr(alTail(dr), 1, nil)), key)
+		},
+	)
+}
+
+// True for cache-dir temporaries that only a killed alien-run leaves behind (staging dirs, hint and owner temps).
+// local
+func xarStaleTempNameP(name string) bool {
+	return alAnd(
+		(alLen(name) > 5),
+		func() any {
+			return alAnd(
+				stringEqAt(name, 0, ".tmp."),
+				func() any {
+					return alOr(
+						stringEqAt(name, 5, "stage."),
+						func() any {
+							return alOr(stringEqAt(name, 5, "hint-"), func() any { return stringEqAt(name, 5, "owner.") })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Remove listed alien-run temporaries whose mtime is over a day older than now-sec (no live compile runs that long).
+// local
 // !caps: (!fs !exec !try)
-func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string) XarVecRes {
+func xarSweepStaleLoop(cacheDir string, names XarStrList, nowSec int64) any {
+	if (names == nil) {
+		return nil
+	} else {
+		nm := alHead(names)
+		if (!alTruthy(xarStaleTempNameP(nm))) {
+			return xarSweepStaleLoop(cacheDir, alTail(names), nowSec)
+		} else {
+			p := xarPathJoin(cacheDir, nm)
+			st := xarTryLstat(p)
+			if ((st == nil) || (!((nth(1, st) + 86400) < nowSec))) {
+				return xarSweepStaleLoop(cacheDir, alTail(names), nowSec)
+			} else if alTruthy(xarDirStatP(st)) {
+				xarRmTempDir(p)
+				return xarSweepStaleLoop(cacheDir, alTail(names), nowSec)
+			} else {
+				_u := xaTry(
+					func() any {
+						return sysUnlink(p)
+					},
+				)
+				return xarSweepStaleLoop(cacheDir, alTail(names), nowSec)
+			}
+		}
+	}
+}
+
+// Best-effort sweep of day-old temporaries left in cache-dir by runs killed mid-compile, timed by the fresh stage dir.
+// local
+// !caps: (!fs !exec !try)
+func xarSweepStaleTemps(cacheDir string, stageDir string) any {
+	st := xarTryLstat(stageDir)
+	r := xaTry(
+		func() any {
+			return sysReaddir(cacheDir)
+		},
+	)
+	if (alTruthy(xarDirStatP(st)) && alEq(alVecGetOr(r, 0, alSym("err")), alSym("ok"))) {
+		return xarSweepStaleLoop(cacheDir, alVecGetOr(r, 1, nil), nth(1, st))
+	} else {
+		return nil
+	}
+}
+
+// Compile script into a private staging directory inside cache-dir and atomically publish sidecar, binary, and optional
+// hint; returns #(changed) without publishing when a source changed while compiling, so the caller re-hashes and retries.
+// !caps: (!fs !exec !try)
+func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, compiler string, libDir any, opts XarOpts, scriptPath string, toolFp string) XarVecRes {
 	return xarLetOkWith(
 		e([]any{alSym("sys-err"), e}),
 		(stageDir(xarMktempDirIn(cacheDir, ".tmp.stage")))(),
 		func() any {
+			_sw := xarSweepStaleTemps(cacheDir, stageDir)
 			stagedBin := xarPathJoin(stageDir, "script")
 			stagedSha := xarPathJoin(stageDir, "script.sha256")
 			entry := xarPathJoin(cacheDir, alCat("script-", key))
@@ -3338,45 +3655,57 @@ func xarCacheCompileStore(cacheDir string, key string, hintKey any, cli string, 
 			if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
 				xarRmTempDir(stageDir)
 				return cres
-			} else if (!alTruthy(xarRegularFileP(stagedBin))) {
+			} else if (!(alTruthy(xarSourcesStillMatchP(key, opts, toolFp, scriptPath, libDir)))) {
 				xarRmTempDir(stageDir)
-				return []any{alSym("sys-err"), "compiler succeeded but produced no binary"}
-			} else if (!(alTruthy(xarEnsureFileMode(stagedBin, 448, "00700")))) {
-				xarRmTempDir(stageDir)
-				return []any{alSym("sys-err"), "failed to chmod 0700 staged script binary"}
+				return []any{alSym("changed"), nil}
 			} else {
-				br := xarTryMmapFile(stagedBin)
-				if (alHead(br) == nil) {
-					xarRmTempDir(stageDir)
-					return []any{alSym("sys-err"), alTail(br)}
-				} else {
-					bsha := xarSha256Hex(alTail(br))
-					wr := xaTry(
-						func() any {
-							return bytesWriteFile(alCat(bsha, "\n"), stagedSha, 384)
-						},
-					)
-					if (!(alEq(alVecGetOr(wr, 0, alSym("err")), alSym("ok")))) {
-						xarRmTempDir(stageDir)
-						return []any{alSym("sys-err"), "failed to write cache sha256 sidecar"}
-					} else if (!(alTruthy(xarEnsureFileMode(stagedSha, 384, "00600")))) {
-						xarRmTempDir(stageDir)
-						return []any{alSym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"}
-					} else if (!(alTruthy(sysRename(stagedSha, sidecar)))) {
-						xarRmTempDir(stageDir)
-						return []any{alSym("sys-err"), "failed to publish cache sha256 sidecar"}
-					} else if (!(alTruthy(sysRename(stagedBin, entry)))) {
-						xarRmTempDir(stageDir)
-						return []any{alSym("sys-err"), "failed to publish cached script binary"}
-					} else {
-						xarPublishHintInStage(stageDir, cacheDir, hintKey, key)
-						xarRmTempDir(stageDir)
-						return []any{alSym("ok"), entry}
-					}
-				}
+				return xarCachePublishStaged(stageDir, stagedBin, stagedSha, entry, sidecar, cacheDir, hintKey, key)
 			}
 		}(),
 	)
+}
+
+// Verify the staged binary, write its mode-0600 SHA-256 sidecar, and publish sidecar, binary, and hint by atomic renames.
+// local
+// !caps: (!fs !exec !try)
+func xarCachePublishStaged(stageDir string, stagedBin string, stagedSha string, entry string, sidecar string, cacheDir string, hintKey any, key string) XarVecRes {
+	if (!alTruthy(xarRegularFileP(stagedBin))) {
+		xarRmTempDir(stageDir)
+		return []any{alSym("sys-err"), "compiler succeeded but produced no binary"}
+	} else if (!(alTruthy(xarEnsureFileMode(stagedBin, 448, "00700")))) {
+		xarRmTempDir(stageDir)
+		return []any{alSym("sys-err"), "failed to chmod 0700 staged script binary"}
+	} else {
+		br := xarTryMmapFile(stagedBin)
+		if (alHead(br) == nil) {
+			xarRmTempDir(stageDir)
+			return []any{alSym("sys-err"), alTail(br)}
+		} else {
+			bsha := xarSha256Hex(alTail(br))
+			wr := xaTry(
+				func() any {
+					return bytesWriteFile(alCat(bsha, "\n"), stagedSha, 384)
+				},
+			)
+			if (!(alEq(alVecGetOr(wr, 0, alSym("err")), alSym("ok")))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "failed to write cache sha256 sidecar"}
+			} else if (!(alTruthy(xarEnsureFileMode(stagedSha, 384, "00600")))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "failed to chmod 0600 cache sha256 sidecar"}
+			} else if (!(alTruthy(sysRename(stagedSha, sidecar)))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "failed to publish cache sha256 sidecar"}
+			} else if (!(alTruthy(sysRename(stagedBin, entry)))) {
+				xarRmTempDir(stageDir)
+				return []any{alSym("sys-err"), "failed to publish cached script binary"}
+			} else {
+				xarPublishHintInStage(stageDir, cacheDir, hintKey, key)
+				xarRmTempDir(stageDir)
+				return []any{alSym("ok"), entry}
+			}
+		}
+	}
 }
 
 // Shield an executable path containing '=' from env's NAME=VALUE argument parser.
@@ -3452,27 +3781,55 @@ func xarReportCompileFail(cres XarVecRes) int64 {
 	}
 }
 
+// Entrypoint diagnostic for --no-cache runs, which compile without alien-run's import resolver: when that resolver
+// fails, only the import-independent cases are diagnosed and the compiler still reports the real error.
+// local
+// !caps: (!fs-ro !try)
+func xarNoCacheEntryDiagnostic(scriptPath string, libDir any) any {
+	dr := xarCollectScriptDeps(scriptPath, libDir)
+	if alTruthy(alHead(dr)) {
+		return xarEntryDiagnostic(
+			scriptPath,
+			alVecGetOr(alTail(dr), 0, ""),
+			alVecGetOr(alTail(dr), 1, nil),
+			true,
+		)
+	} else {
+		sr := xarTryReadFile(scriptPath)
+		if alTruthy(alHead(sr)) {
+			return xarEntryDiagnostic(scriptPath, alTail(sr), nil, nil)
+		} else {
+			return nil
+		}
+	}
+}
+
 // Execute a script in --no-cache mode inside a private temp directory that is always removed after execution.
 // !caps: (!io !fs !exec !try)
 func xarRunNoCache(opts XarOpts, cli string, compiler string, libDir any) int64 {
 	scriptPath := alMapGetOr(opts, "script", "")
 	scriptArgs := alMapGetOr(opts, "script-args", nil)
-	return xarLetOkWith(
-		e(xarErr(e, 1)),
-		tmpDir(xarMktempDir("alien-run"))(),
-		func() any {
-			tmpBin := xarPathJoin(tmpDir, "script")
-			cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin)
-			if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
-				xarRmTempDir(tmpDir)
-				return xarReportCompileFail(cres)
-			} else {
-				rc := xarRunCompiled(tmpBin, scriptPath, scriptArgs)
-				xarRmTempDir(tmpDir)
-				return rc
-			}
-		}(),
-	)
+	diag := xarNoCacheEntryDiagnostic(scriptPath, libDir)
+	if (!(diag == nil)) {
+		return xarErr(diag, 1)
+	} else {
+		return xarLetOkWith(
+			e(xarErr(e, 1)),
+			tmpDir(xarMktempDir("alien-run"))(),
+			func() any {
+				tmpBin := xarPathJoin(tmpDir, "script")
+				cres := xarCompileToBin(cli, compiler, libDir, opts, scriptPath, tmpBin)
+				if (!(alEq(alVecGetOr(cres, 0, alSym("err")), alSym("ok")))) {
+					xarRmTempDir(tmpDir)
+					return xarReportCompileFail(cres)
+				} else {
+					rc := xarRunCompiled(tmpBin, scriptPath, scriptArgs)
+					xarRmTempDir(tmpDir)
+					return rc
+				}
+			}(),
+		)
+	}
 }
 
 // Compute the candidate raw cache directory path without creating or mutating anything, for single-stat warm-hit probing.
@@ -3667,6 +4024,13 @@ func xarTryFastWarmHit(rawDir any, opts XarOpts, compiler string, cli string, sr
 // Compile/fetch a script in cached mode, then either print the binary path (--build-only) or execute it.
 // !caps: (!io !fs !exec !try)
 func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoot any, procEnv any, procSt XarVecRes, mnts any) int64 {
+	return xarRunCachedTry(opts, cli, compiler, libDir, repoRoot, procEnv, procSt, mnts, 1)
+}
+
+// One cached-mode attempt; re-hashes and recompiles (at most 3 attempts) when a source changed during compilation.
+// local
+// !caps: (!io !fs !exec !try)
+func xarRunCachedTry(opts XarOpts, cli string, compiler string, libDir any, repoRoot any, procEnv any, procSt XarVecRes, mnts any, attempt int64) int64 {
 	scriptPath := alMapGetOr(opts, "script", "")
 	scriptArgs := alMapGetOr(opts, "script-args", nil)
 	buildOnly := alMapGetOr(opts, "build-only", nil)
@@ -3706,19 +4070,41 @@ func xarRunCached(opts XarOpts, cli string, compiler string, libDir any, repoRoo
 								return xarRunCompiled(binPath, scriptPath, scriptArgs)
 							}
 						} else {
-							sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath)
-							if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
-								binPath := alVecGetOr(sres, 1, "")
-								if alTruthy(buildOnly) {
-									print(binPath)
-									return 0
-								} else {
-									return xarRunCompiled(binPath, scriptPath, scriptArgs)
-								}
-							} else if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("err")) {
-								return xarReportCompileFail(sres)
+							diag := xarEntryDiagnostic(scriptPath, src, mods, true)
+							if (!(diag == nil)) {
+								return xarErr(diag, 1)
 							} else {
-								return xarErr(alVecGetOr(sres, 1, "cache compile error"), 1)
+								sres := xarCacheCompileStore(cacheDir, key, hkey, cli, compiler, libDir, opts, scriptPath, toolFp)
+								if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("ok")) {
+									binPath := alVecGetOr(sres, 1, "")
+									if alTruthy(buildOnly) {
+										print(binPath)
+										return 0
+									} else {
+										return xarRunCompiled(binPath, scriptPath, scriptArgs)
+									}
+								} else if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("err")) {
+									return xarReportCompileFail(sres)
+								} else if (alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("changed")) && (attempt < 3)) {
+									return xarRunCachedTry(
+										opts,
+										cli,
+										compiler,
+										libDir,
+										repoRoot,
+										procEnv,
+										procSt,
+										mnts,
+										alWrap((attempt + 1)),
+									)
+								} else if alEq(alVecGetOr(sres, 0, alSym("sys-err")), alSym("changed")) {
+									return xarErr(
+										alCat("script or imported module sources kept changing during compilation (", alStr(attempt), " attempts); refusing to cache a binary that does not match them"),
+										1,
+									)
+								} else {
+									return xarErr(alVecGetOr(sres, 1, "cache compile error"), 1)
+								}
 							}
 						}
 					}(),
@@ -4216,6 +4602,202 @@ func xarStRunAuditChecks(selfExe string, cli string, compiler string, base XarSt
 	return st22
 }
 
+// Run one entrypoint-diagnostic case and require exit status 1 with diag-sub on stderr and empty stdout.
+// local
+// !caps: (!io !exec)
+func xarStEntryRejectedP(base XarStrList, flags XarStrList, script string, diagSub string) bool {
+	r := xarStExec(append(base, append(flags, []any{script})))
+	return alAnd(
+		(alVecGetOr(r, 0, 0) == 1),
+		func() any {
+			return alAnd(
+				alEqual(alVecGetOr(r, 1, "x"), ""),
+				func() any {
+					return xarStrContainsP(alVecGetOr(r, 2, ""), diagSub)
+				},
+			)
+		},
+	)
+}
+
+// Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
+// a source edited while it compiles is never cached under the key alien-run hashed, and killed runs' temps are swept.
+// !caps: (!io !fs !exec !try)
+func xarStRunEntryChecks(cli string, base XarStrList, work string, st0 []int64) []int64 {
+	epMain := xarPathJoin(work, "ep_main.aln")
+	epPriv := xarPathJoin(work, "ep_priv.aln")
+	epUnexp := xarPathJoin(work, "ep_unexported.aln")
+	epMod := xarPathJoin(work, "ep_module.aln")
+	epNone := xarPathJoin(work, "ep_none.aln")
+	epTop := xarPathJoin(work, "ep_toplevel.aln")
+	epCall := xarPathJoin(work, "ep_main_called.aln")
+	epMac := xarPathJoin(work, "ep_macro.aln")
+	epGen := xarPathJoin(work, "ep_generic.aln")
+	epCache := xarPathJoin(work, "ep_cache")
+	_w1 := writeFile(epMain, "(def main () -> i64 !io (print \"main-ran\") 7)\n")
+	_w2 := writeFile(epPriv, "(def- xa-cli-main () -> i64 !io (print \"priv-ran\") 7)\n")
+	_w3 := writeFile(
+		epUnexp,
+		"(export helper)\n(def helper () 1)\n(def xa-cli-main () -> i64 !io (print \"unexp-ran\") 7)\n",
+	)
+	_w4 := writeFile(
+		epMod,
+		"(module m (export xa-cli-main) (def xa-cli-main () -> i64 !io (print \"mod-ran\") 7))\n",
+	)
+	_w5 := writeFile(epNone, "(def helper () 1)\n(def run () -> i64 !io (print \"run-ran\") 7)\n")
+	_w6 := writeFile(epTop, "(def helper () 1)\n(print \"top-ran\")\n")
+	_w7 := writeFile(epCall, "(def main () -> i64 !io (print \"called-ran\") 0)\n(main)\n")
+	_w8 := writeFile(
+		epMac,
+		"(defmacro mk () '(def xa-cli-main () -> i64 !io (print \"macro-ran\") 5))\n(mk)\n",
+	)
+	_w9 := writeFile(epGen, "(def (xa-cli-main a) () -> i64 !io (print \"generic-ran\") 6)\n")
+	cf := []any{"--cache-dir", epCache}
+	rejOk := alAnd(
+		xarStEntryRejectedP(base, cf, epMain, "defines main but no xa-cli-main entrypoint"),
+		func() any {
+			return alAnd(
+				xarStEntryRejectedP(
+					base,
+					[]any{"--no-cache"},
+					epMain,
+					"defines main but no xa-cli-main entrypoint",
+				),
+				func() any {
+					return alAnd(
+						xarStEntryRejectedP(
+							base,
+							append(cf, []any{"--build-only"}),
+							epMain,
+							"defines main but no xa-cli-main",
+						),
+						func() any {
+							return alAnd(
+								xarStEntryRejectedP(base, cf, epPriv, "defined with def- or defun-local"),
+								func() any {
+									return alAnd(
+										xarStEntryRejectedP(base, cf, epUnexp, "omits xa-cli-main"),
+										func() any {
+											return alAnd(
+												xarStEntryRejectedP(base, cf, epMod, "module-scoped"),
+												func() any {
+													return xarStEntryRejectedP(base, cf, epNone, "defines no xa-cli-main entrypoint")
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	rTop := xarStExec(append(base, append(cf, []any{epTop})))
+	rCall := xarStExec(append(base, append(cf, []any{epCall})))
+	rMac := xarStExec(append(base, append(cf, []any{epMac})))
+	rGen := xarStExec(append(base, append(cf, []any{epGen})))
+	left := func() any { if alTruthy(xarDirP(epCache)) { return xarStDirEntryCount(epCache) }; return 0 }()
+	ok24 := alAnd(
+		rejOk,
+		func() any {
+			return ((alVecGetOr(rTop, 0, 1) == 0) &&
+				alEqual(alVecGetOr(rTop, 1, ""), "top-ran\n") &&
+				(alVecGetOr(rCall, 0, 1) == 0) &&
+				alEqual(alVecGetOr(rCall, 1, ""), "called-ran\n") &&
+				(alVecGetOr(rMac, 0, 1) == 5) &&
+				alEqual(alVecGetOr(rMac, 1, ""), "macro-ran\n") &&
+				(alVecGetOr(rGen, 0, 1) == 6) &&
+				alEqual(alVecGetOr(rGen, 1, ""), "generic-ran\n"))
+		},
+	)
+	st24 := xarStRecord(
+		ok24,
+		"missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0",
+		func() any { if alTruthy(ok24) { return "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run" }; return alCat("rejected=", func() any { if alTruthy(rejOk) { return "ok" }; return "FAIL" }(), " top=", alStr(alVecGetOr(rTop, 0, -1)), " call=", alStr(alVecGetOr(rCall, 0, -1)), " macro=", alStr(alVecGetOr(rMac, 0, -1)), " generic=", alStr(alVecGetOr(rGen, 0, -1)), " cache-entries=", alStr(left)) }(),
+		st0,
+	)
+	ttDir := xarPathJoin(work, "toctou")
+	_md := sysMkdir(ttDir)
+	ttScript := xarPathJoin(ttDir, "s.aln")
+	ttCli := xarPathJoin(ttDir, "fakecli")
+	ttCache := xarPathJoin(ttDir, "cache")
+	v1Src := "(def xa-cli-main () -> i64 !io (print \"v1\") 0)\n"
+	_wv1 := writeFile(ttScript, v1Src)
+	_wfc := writeFile(
+		ttCli,
+		alCat("#!/bin/sh\n", "if [ ! -e \"$XAR_TT_DIR/marker\" ]; then : > \"$XAR_TT_DIR/marker\"; ", "printf '%s\\n' '(def xa-cli-main () -> i64 !io (print \"v2\") 0)' > \"$XAR_TT_DIR/s.aln\"; fi\n", "exec \"$XAR_TT_CLI\" \"$@\"\n"),
+	)
+	_cfc := sysExec([]any{"chmod", "755", "--", ttCli}, "")
+	ttEnv := []any{"/usr/bin/env", alCat("XAR_TT_DIR=", ttDir), alCat("XAR_TT_CLI=", cli)}
+	ttCmd := append(ttEnv, append(base, []any{"--cli", ttCli, "--cache-dir", ttCache, ttScript}))
+	r25a := xarStExec(ttCmd)
+	_wv2 := writeFile(ttScript, v1Src)
+	r25b := xarStExec(ttCmd)
+	ok25 := ((alVecGetOr(r25a, 0, 1) == 0) &&
+		alEqual(alVecGetOr(r25a, 1, ""), "v2\n") &&
+		(alVecGetOr(r25b, 0, 1) == 0) &&
+		alEqual(alVecGetOr(r25b, 1, ""), "v1\n"))
+	st25 := xarStRecord(
+		ok25,
+		"source edited mid-compile is never cached under the pre-edit key",
+		func() any { if alTruthy(ok25) { return "edit re-hashed & recompiled; restored source recompiled" }; return alCat("run1=", xarStripOneNl(alVecGetOr(r25a, 1, "")), " run2=", xarStripOneNl(alVecGetOr(r25b, 1, "")), " ", alVecGetOr(r25a, 2, ""), alVecGetOr(r25b, 2, "")) }(),
+		st24,
+	)
+	swCache := xarPathJoin(work, "sweep_cache")
+	swScript := xarPathJoin(work, "sweep_s.aln")
+	_ws1 := writeFile(swScript, "(def xa-cli-main () -> i64 !io (print \"sw1\") 0)\n")
+	r26a := xarStExec(append(base, []any{"--cache-dir", swCache, swScript}))
+	swSh := alCat("set -eu; c=\"$1\"; mkdir -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.stage.NEWX\"; : > \"$c/.tmp.stage.OLDX/script\"; ", ": > \"$c/.tmp.hint-1\"; : > \"$c/.tmp.keep\"; ", "touch -d '2 days ago' -- \"$c/.tmp.stage.OLDX\" \"$c/.tmp.hint-1\" \"$c/.tmp.keep\"")
+	r26s := xarStExec([]any{"/bin/sh", "-c", swSh, "_", swCache})
+	_ws2 := writeFile(swScript, "(def xa-cli-main () -> i64 !io (print \"sw2\") 0)\n")
+	r26b := xarStExec(append(base, []any{"--cache-dir", swCache, swScript}))
+	ok26 := alAnd(
+		(alVecGetOr(r26a, 0, 1) == 0),
+		func() any {
+			return alAnd(
+				(alVecGetOr(r26s, 0, 1) == 0),
+				func() any {
+					return alAnd(
+						(alVecGetOr(r26b, 0, 1) == 0),
+						func() any {
+							return alAnd(
+								alEqual(alVecGetOr(r26b, 1, ""), "sw2\n"),
+								func() any {
+									return alAnd(
+										(xarTryLstat(xarPathJoin(swCache, ".tmp.stage.OLDX")) == nil),
+										func() any {
+											return alAnd(
+												(xarTryLstat(xarPathJoin(swCache, ".tmp.hint-1")) == nil),
+												func() any {
+													return alAnd(
+														xarDirP(xarPathJoin(swCache, ".tmp.stage.NEWX")),
+														func() any {
+															return (!(xarTryLstat(xarPathJoin(swCache, ".tmp.keep")) == nil))
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	st26 := xarStRecord(
+		ok26,
+		"day-old staging dirs/temps of killed runs are swept on the next cold compile",
+		func() any { if alTruthy(ok26) { return "stale stage dir & hint temp removed; fresh stage dir kept" }; return alCat("rc=", alStr(alVecGetOr(r26a, 0, -1)), "/", alStr(alVecGetOr(r26s, 0, -1)), "/", alStr(alVecGetOr(r26b, 0, -1)), " ", alVecGetOr(r26s, 2, "")) }(),
+		st25,
+	)
+	return st26
+}
+
 // Run self-test checks 10..13 covering --caps, --check-contracts, flag cache separation, and warm cache latency.
 // !caps: (!io !fs !exec !try)
 func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 []int64) []int64 {
@@ -4385,7 +4967,7 @@ func xarStRunSafetyAndSpeed(base XarStrList, work string, cacheDir string, st0 [
 	return st13
 }
 
-// Execute the 20-check built-in self-test suite in an isolated temporary workspace.
+// Execute the 26-check built-in self-test suite in an isolated temporary workspace.
 // !caps: (!io !fs !exec !try)
 func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int64 {
 	return xarLetOkWith(
@@ -4981,7 +5563,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				func() any { if alTruthy(ok15s) { return "3 distinct tc/no-tc/strict cache keys" }; return alCat("cf=", alStr(alVecGetOr(r15Cf, 0, -1)), " run=", alStr(alVecGetOr(r15Run, 0, -1))) }(),
 				st14,
 			)
-			stFinal := xarStRunAuditChecks(
+			st23 := xarStRunAuditChecks(
 				selfExe,
 				cliAbs,
 				compAbs,
@@ -4991,6 +5573,7 @@ func xarRunSelfTest(opts XarOpts, selfExe string, selfDir string, mnts any) int6
 				xarPathJoin(work, "fast_hello.aln"),
 				st15s,
 			)
+			stFinal := xarStRunEntryChecks(cliAbs, base, work, st23)
 			xarRmTempDir(work)
 			print(alCat("alien-run self-test: ", alStr(alVecGetOr(stFinal, 0, 0)), " passed, ", alStr(alVecGetOr(stFinal, 1, 1)), " failed"))
 			if (alVecGetOr(stFinal, 1, 1) == 0) {

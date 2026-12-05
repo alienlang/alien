@@ -2,7 +2,8 @@
 ;;; tests/ml/m10_cuda_fuse_test.aln -- cuda_fuse_lower: fused == unfused bit-exactness, launch/FILL/copy savings,
 ;;; zero leaked handles, and ptxas sm_80/sm_90 0-spill on every fused kernel of a real GPT training step.
 ;;;
-;;; Usage: build/alien --file tests/ml/m10_cuda_fuse_test.aln --lib-dir lib --bin /tmp/m10 -O2 && /tmp/m10 --call main
+;;; Usage: PATH="$PWD/build:$PATH" ./tests/ml/m10_cuda_fuse_test.aln [--require-gpu]
+;;;    or: build/alien --file tests/ml/m10_cuda_fuse_test.aln --lib-dir lib --bin /tmp/m10 -O2 && /tmp/m10 --call main
 ;;; Pure planning gates always run; GPU gates need an NVIDIA GPU (pass --require-gpu to fail instead of skip).
 
 (import exp.str :as strx)
@@ -512,3 +513,8 @@
           (rt/rt-stop sess))))
     (print "M10_CUDA_FUSE_TESTS_PASSED")
     0))
+
+;; alien-run entry point for the shebang: runs every gate through main (exit 0), and a failing gate's error
+;; escapes as exit status 1 instead of the silent exit 0 of a script without an exported xa-cli-main.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (main))

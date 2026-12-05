@@ -35,7 +35,7 @@ func tryReadFile(path any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alList(alSym("rio-path#"), alSym("str")), alUnquote(path))), alList(alSym("let"), alList(alList(alList(alSym("rio-res#"), alList(alSym("result"), alSym("str"), alSym("str"))), alList(alSym("from-try"), alList(alSym("xa-try"), alList(alSym("lambda"), nil, alSym("->"), alSym("str"), alList(alSym("read-file"), alSym("rio-path#"))))))), alSym("rio-res#"))))
 }
 
-// Memory-maps a file read-only into Ok string content or Err message on failure (caller needs !fs-ro !try).
+// Reads a GC-managed mmap-file snapshot into Ok string content or Err message on failure (caller needs !fs-ro !try).
 // macro
 func tryMmapFile(path any) any {
 	return alQuasiquote(alList(alSym("let"), alList(alList(alList(alSym("rio-path#"), alSym("str")), alUnquote(path))), alList(alSym("let"), alList(alList(alList(alSym("rio-res#"), alList(alSym("result"), alSym("str"), alSym("str"))), alList(alSym("from-try"), alList(alSym("xa-try"), alList(alSym("lambda"), nil, alSym("->"), alSym("str"), alList(alSym("mmap-file"), alSym("rio-path#"))))))), alSym("rio-res#"))))

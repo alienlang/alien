@@ -609,7 +609,7 @@ All 15 generic combinators and container lookups declare explicit function-level
 |---|---|---|---|
 | [`try-result`](../lib/result_io.aln#L18) | `((fn () a !e)) -> (Result a str)` | `!try` + `!e` | Invoke a zero-argument thunk and wrap its value or error; propagate its capabilities without `!dyn`. |
 | [`try-read-file`](../lib/result_io.aln#L23) *(macro)* | `(try-read-file path)` (`str -> (Result str str)`) | `!fs-ro !try` | Read file contents into `(Ok text)` or `(Err msg)` on I/O failure. |
-| [`try-mmap-file`](../lib/result_io.aln#L29) *(macro)* | `(try-mmap-file path)` (`str -> (Result str str)`) | `!fs-ro !try` | Memory-map a file read-only into `(Ok text)` or `(Err msg)` on failure. |
+| [`try-mmap-file`](../lib/result_io.aln#L29) *(macro)* | `(try-mmap-file path)` (`str -> (Result str str)`) | `!fs-ro !try` | Read a GC-managed `mmap-file` snapshot into `(Ok text)` or `(Err msg)` on failure. |
 | [`try-write-file`](../lib/result_io.aln#L35) *(macro)* | `(try-write-file path data)` (`str str -> (Result bool str)`) | `!fs-rw !try` | Write string `data` to `path`, returning `(Ok t)` or `(Err msg)` on I/O failure. |
 | [`try-sys-exec`](../lib/result_io.aln#L43) *(macro)* | `(try-sys-exec argv stdin-str)` (`(list str) str -> (Result list str)`) | `!exec !try` | Return `(Ok (exit-code stdout stderr))`, including nonzero exits and failed `execve` (127). Return `(Err msg)` only if `sys-exec` raises. |
 
