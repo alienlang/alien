@@ -2516,7 +2516,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/archive.aln",
         "lib/exp/sat.aln",
         "lib/exp/sql.aln",
-        "lib/exp/toml.aln"
+        "lib/exp/toml.aln",
+        "lib/exp/graph.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2587,7 +2588,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_sat_test.aln",
         "tests/exp_sql_test.aln",
         "tests/exp_toml_test.aln",
-        "tests/exp_toml_dos_time.aln"
+        "tests/exp_toml_dos_time.aln",
+        "tests/exp_graph_test.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -2898,6 +2900,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-toml-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["toml"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-graph-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["graph"]),
             EnvS,
             Wd,
             nil
