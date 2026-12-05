@@ -628,6 +628,7 @@ static void rt_interact_dot_bwd_worker(void *vctx, int tid, int nthreads) {
 
 #if defined(__AVX512F__)
         if (M <= 64) {
+            int64_t p = 0;
                 for (int64_t r = 0; r < M; ++r) {
                 G_sym[r * M + r] = 0.0f;
                 for (int64_t c_idx = r + 1; c_idx < M; ++c_idx) {
