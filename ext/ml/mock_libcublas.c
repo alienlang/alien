@@ -12,6 +12,7 @@
 #define CUBLAS_STATUS_NOT_INITIALIZED 1
 #define CUBLAS_STATUS_ALLOC_FAILED 3
 #define CUBLAS_STATUS_INVALID_VALUE 7
+#define CUBLAS_STATUS_EXECUTION_FAILED 13
 
 struct cublasContext {
     CUstream stream;
@@ -191,6 +192,31 @@ cublasStatus_t cublasSetMathMode(cublasHandle_t handle, cublasMath_t mode) {
         ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_INVALID_VALUE;
 }
 
+/* CR2-W3: leading layout of mock_libcuda's stream; GEMMs go through its host-work hook so they
+ * are recorded into mock CUDA Graphs (replayed in order) instead of running at capture time. */
+#define MOCK_STREAM_MAGIC UINT64_C(0x4d4f434b53545231)
+typedef void (*MockHostFn)(const void *ctx);
+typedef struct {
+    unsigned int flags;
+    unsigned int pad;
+    uint64_t magic;
+    CUresult (*enqueue_host)(CUstream, MockHostFn, const void *, size_t);
+} MockStreamAbi;
+
+typedef struct {
+    cublasOperation_t transa, transb;
+    int m, n, k, lda, ldb, ldc;
+    float alpha, beta;
+    const float *A, *B;
+    float *C;
+} MockSgemmCtx;
+
+static void mock_sgemm_host(const void *ctx) {
+    const MockSgemmCtx *c = (const MockSgemmCtx *)ctx;
+    colmajor_sgemm_one(c->transa, c->transb, c->m, c->n, c->k, c->alpha, c->A, c->lda, c->B, c->ldb,
+                       c->beta, c->C, c->ldc);
+}
+
 cublasStatus_t cublasSgemm_v2(cublasHandle_t handle,
                               cublasOperation_t transa, cublasOperation_t transb,
                               int m, int n, int k,
@@ -208,6 +234,12 @@ cublasStatus_t cublasSgemm_v2(cublasHandle_t handle,
     }
     if (m == 0 || n == 0) {
         return CUBLAS_STATUS_SUCCESS;
+    }
+    const MockStreamAbi *ms = (const MockStreamAbi *)(const void *)handle->stream;
+    if (ms && ms->magic == MOCK_STREAM_MAGIC && ms->enqueue_host) {
+        MockSgemmCtx c = { transa, transb, m, n, k, lda, ldb, ldc, *alpha, *beta, A, B, C };
+        return ms->enqueue_host(handle->stream, mock_sgemm_host, &c, sizeof(c)) == CUDA_SUCCESS
+            ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
     }
     colmajor_sgemm_one(transa, transb, m, n, k, *alpha, A, lda, B, ldb, *beta, C, ldc);
     return CUBLAS_STATUS_SUCCESS;
