@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 round-2 review (Neon e2cdf750) #5: reserved local binders hidden in a `let` initializer inside a match
+;; guard are still found.
+(trait (Ord a) (cmp ((x a) (y a)) -> i64))
+(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
+(def (max-of (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
+(def main () -> i64
+  (match 1
+    (n :when (> (let ((z (let ((max-of__xat_i64 (lambda ((p i64) (q i64)) -> i64 4242))) (max-of 3 9)))) z) 0) n)
+    (_ 0)))
