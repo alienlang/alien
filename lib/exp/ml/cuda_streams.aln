@@ -44,24 +44,63 @@
         (let ((v (s/parse-int-strict (s/trim (cdr r)))))
           (if (null v) (cons 'err (cat "expected int, got: " (cdr r))) (cons 'ok v))))))
 
+  ;; Scans exponent digits [0-9]+ starting at i after an optional sign.
+  (def- float-exp-loop ((raw str) (i i64) (n i64) (digits bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (float-exp-loop raw (fx+ i 1) n t)
+          nil))))
+
+  ;; Scans decimal mantissa digits with at most one dot and optional exponent.
+  (def- float-mant-loop ((raw str) (i i64) (n i64) (digits bool) (seen-dot bool)) -> bool
+    (if (fx>= i n)
+      digits
+      (let ((c (byte raw i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57)) (float-mant-loop raw (fx+ i 1) n t seen-dot))
+          ((and (fx= c 46) (not seen-dot)) (float-mant-loop raw (fx+ i 1) n digits t))
+          ((and digits (or (fx= c 101) (fx= c 69)))
+           (let* ((j (fx+ i 1))
+                  (k (if (and (fx< j n) (or (fx= (byte raw j) 43) (fx= (byte raw j) 45))) (fx+ j 1) j)))
+             (float-exp-loop raw k n nil)))
+          (t nil)))))
+
+  ;; True iff raw is a strict finite decimal floating-point literal.
+  (def- valid-finite-f64-p ((raw str)) -> bool
+    (let ((n (len raw)))
+      (if (fx= n 0)
+        nil
+        (let* ((c0 (byte raw 0))
+               (start (if (or (fx= c0 43) (fx= c0 45)) 1 0)))
+          (float-mant-loop raw start n nil nil)))))
+
+  ;; Sends an RPC expecting one strict finite floating-point payload.
   (def- rpc-f64! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
     (let ((r (rpc! sess cmd)))
       (if (eq (car r) 'err)
         r
         (let ((raw (s/trim (cdr r))))
-          (if (fx= (len raw) 0)
-            (cons 'err "expected float, got empty string")
+          (if (not (valid-finite-f64-p raw))
+            (cons 'err (cat "expected finite float, got: " raw))
             (let* ((v (f64 raw))
                    (d (f64- v v)))
               (if (f64= d d)
                 (cons 'ok v)
                 (cons 'err (cat "expected finite float, got: " raw)))))))))
 
+  ;; Converts an NCCL reduction op symbol or string to its wire name.
   (def- op-str ((op any)) -> str
     (cond
       ((stringp op) op)
       ((symbolp op) (symbol-to-string op))
       (t (str op))))
+
+  ;; True iff op-name is a valid NCCL reduction op accepted by the daemon.
+  (def- valid-nccl-op-p ((op-name str)) -> bool
+    (or (equal op-name "sum") (equal op-name "mean") (equal op-name "avg")
+        (equal op-name "min") (equal op-name "max") (equal op-name "prod")))
 
   (def- i64-list-to-strs ((xs (list i64)) (acc (list str))) -> (list str)
     (if (null xs)
@@ -135,8 +174,11 @@
   ;; in-h and out-h may be equal for in-place reduction.
   (def nccl-allreduce-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
                               (op any) (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (string-join (list "NCCL_ALLREDUCE_ASYNC" (str pg-id) (str in-h) (str out-h)
-                                  (op-str op) (str wait-eid) (str done-eid)) " ")))
+    (let ((op-s (op-str op)))
+      (if (not (valid-nccl-op-p op-s))
+        (cons 'err (cat "nccl-allreduce-async!: unsupported op: " op-s))
+        (rpc! sess (string-join (list "NCCL_ALLREDUCE_ASYNC" (str pg-id) (str in-h) (str out-h)
+                                      op-s (str wait-eid) (str done-eid)) " ")))))
 
   ;; Launches async ncclAllGather on comm_stream into pre-allocated out-h (world_size * in_numel).
   (def nccl-allgather-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
@@ -147,8 +189,11 @@
   ;; Launches async ncclReduceScatter on comm_stream into pre-allocated shard out-h (in_numel / world_size).
   (def nccl-reducescatter-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
                                   (op any) (wait-eid i64) (done-eid i64)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (string-join (list "NCCL_REDUCESCATTER_ASYNC" (str pg-id) (str in-h) (str out-h)
-                                  (op-str op) (str wait-eid) (str done-eid)) " ")))
+    (let ((op-s (op-str op)))
+      (if (not (valid-nccl-op-p op-s))
+        (cons 'err (cat "nccl-reducescatter-async!: unsupported op: " op-s))
+        (rpc! sess (string-join (list "NCCL_REDUCESCATTER_ASYNC" (str pg-id) (str in-h) (str out-h)
+                                      op-s (str wait-eid) (str done-eid)) " ")))))
 
   ;; Launches async ncclBroadcast on comm_stream from root rank.
   (def nccl-broadcast-async! ((sess rt/RtSession) (pg-id i64) (in-h i64) (out-h i64)
@@ -166,22 +211,27 @@
   (def ddp-bucket-allreduce-async! ((sess rt/RtSession) (pg-id i64) (op any)
                                     (wait-eid i64) (done-eid i64) (handles (list i64)))
     -> (pair sym any) (!io !net !try)
-    (let ((n (len handles)))
-      (if (fx<= n 0)
-        (cons 'err "ddp-bucket-allreduce-async!: empty handle list")
-        (rpc! sess (string-join (list "NCCL_BUCKET_ALLREDUCE_ASYNC" (str pg-id) (op-str op)
-                                      (str wait-eid) (str done-eid) (str n)
-                                      (join-handles-csv handles)) " ")))))
+    (let ((n (len handles))
+          (op-s (op-str op)))
+      (cond
+        ((fx<= n 0) (cons 'err "ddp-bucket-allreduce-async!: empty handle list"))
+        ((not (valid-nccl-op-p op-s)) (cons 'err (cat "ddp-bucket-allreduce-async!: unsupported op: " op-s)))
+        (t (rpc! sess (string-join (list "NCCL_BUCKET_ALLREDUCE_ASYNC" (str pg-id) op-s
+                                         (str wait-eid) (str done-eid) (str n)
+                                         (join-handles-csv handles)) " "))))))
 
   ;; Out-of-place fused bucketed DDP AllReduce from in-handles into out-handles.
   (def ddp-bucket-allreduce-out-async! ((sess rt/RtSession) (pg-id i64) (op any)
                                         (wait-eid i64) (done-eid i64)
                                         (in-handles (list i64)) (out-handles (list i64)))
     -> (pair sym any) (!io !net !try)
-    (let ((n (len in-handles)))
-      (if (or (fx<= n 0) (not (fx= n (len out-handles))))
-        (cons 'err "ddp-bucket-allreduce-out-async!: empty or mismatched handle lists")
-        (rpc! sess (string-join (list "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC" (str pg-id) (op-str op)
-                                      (str wait-eid) (str done-eid) (str n)
-                                      (join-handles-csv in-handles)
-                                      (join-handles-csv out-handles)) " "))))))
+    (let ((n (len in-handles))
+          (op-s (op-str op)))
+      (cond
+        ((or (fx<= n 0) (not (fx= n (len out-handles))))
+         (cons 'err "ddp-bucket-allreduce-out-async!: empty or mismatched handle lists"))
+        ((not (valid-nccl-op-p op-s)) (cons 'err (cat "ddp-bucket-allreduce-out-async!: unsupported op: " op-s)))
+        (t (rpc! sess (string-join (list "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC" (str pg-id) op-s
+                                         (str wait-eid) (str done-eid) (str n)
+                                         (join-handles-csv in-handles)
+                                         (join-handles-csv out-handles)) " ")))))))
