@@ -762,12 +762,8 @@ func xaStdAllDigits(s string, idx int64, n int64) bool {
 // Recognizes base-10 integer literals (optional leading '-' followed by one or more digits).
 func xaStdIsIntStr(s string) bool {
 	n := alLen(s)
-	return alAnd(
-		(n > 0),
-		func() any {
-			return xaStdAllDigits(s, func() any { if ((n > 1) && (alAt(s, 0) == 45)) { return 1 }; return 0 }(), n)
-		},
-	)
+	return ((n > 0) &&
+		alTruthy(xaStdAllDigits(s, func() any { if ((n > 1) && (alAt(s, 0) == 45)) { return 1 }; return 0 }(), n)))
 }
 
 // ---- f64 literal syntax ----

@@ -1738,109 +1738,37 @@ func xafLeanOracleTemplateSelfTest() bool {
 	)
 	typed := xafLeanOracleThm("def fuzz_main_typed : Int := 3\n", "-3")
 	fast := xafLeanFastHeader()
-	return alAnd(
-		xafBeforeP(plain, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 1 := "),
-		func() any {
-			return alAnd(
-				xafContains(plain, unfoldDec),
-				func() any {
-					return alAnd(
-						xafBeforeP(plain, "  | (simp [FuzzCheck.fuzz_main]; first | rfl | decide | ", bareUnfold),
-						func() any {
-							return alAnd(
-								xafContains(plain, "simp only [FuzzCheck.fuzz_main]; "),
-								func() any {
-									return alAnd(
-										(!(alTruthy(xafContains(plain, "aCaseHit_int")))),
-										func() any {
-											return alAnd(
-												(!(alTruthy(xafContains(plain, "of_decide_eq_true; rfl")))),
-												func() any {
-													return alAnd(
-														xafBeforeP(cased, var_, "private theorem aCaseHit_int"),
-														func() any {
-															return alAnd(
-																xafBeforeP(
-																	cased,
-																	"private theorem aCaseHit_int",
-																	"theorem oracle_match : FuzzCheck.fuzz_main 100 = .int (-5) := ",
-																),
-																func() any {
-																	return alAnd(
-																		xafBeforeP(
-																			cased,
-																			"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; first | rfl | decide | ",
-																			bareUnfold,
-																		),
-																		func() any {
-																			return alAnd(
-																				xafContains(cased, "simp only [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; "),
-																				func() any {
-																					return alAnd(
-																						(!(alTruthy(xafContains(cased, "f_rec")))),
-																						func() any {
-																							return alAnd(
-																								(!(alTruthy(xafContains(cased, "of_decide_eq_true; rfl")))),
-																								func() any {
-																									return alAnd(
-																										xafBeforeP(adt, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 189 := "),
-																										func() any {
-																											return alAnd(
-																												xafBeforeP(
-																													adt,
-																													"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; first | rfl | decide | ",
-																													bareUnfold,
-																												),
-																												func() any {
-																													return alAnd(
-																														xafContains(adt, "simp only [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; "),
-																														func() any {
-																															return alAnd(
-																																(!(alTruthy(xafContains(adt, "eval_ft")))),
-																																func() any {
-																																	return alAnd(
-																																		xafBeforeP(typed, var_, "theorem oracle_match : FuzzCheck.fuzz_main_typed = (-3) := "),
-																																		func() any {
-																																			return alAnd(
-																																				xafBeforeP(fast, "\nnamespace FuzzCheck\n", "\nvariable [AValModel]\n"),
-																																				func() any {
-																																					return xafBeforeP(fast, "import FuzzPrelude\n", "\nnamespace FuzzCheck\n")
-																																				},
-																																			)
-																																		},
-																																	)
-																																},
-																															)
-																														},
-																													)
-																												},
-																											)
-																										},
-																									)
-																								},
-																							)
-																						},
-																					)
-																				},
-																			)
-																		},
-																	)
-																},
-															)
-														},
-													)
-												},
-											)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return (alTruthy(xafBeforeP(plain, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 1 := ")) &&
+		alTruthy(xafContains(plain, unfoldDec)) &&
+		alTruthy(xafBeforeP(plain, "  | (simp [FuzzCheck.fuzz_main]; first | rfl | decide | ", bareUnfold)) &&
+		alTruthy(xafContains(plain, "simp only [FuzzCheck.fuzz_main]; ")) &&
+		(!(alTruthy(xafContains(plain, "aCaseHit_int")))) &&
+		(!(alTruthy(xafContains(plain, "of_decide_eq_true; rfl")))) &&
+		alTruthy(xafBeforeP(cased, var_, "private theorem aCaseHit_int")) &&
+		alTruthy(xafBeforeP(
+			cased,
+			"private theorem aCaseHit_int",
+			"theorem oracle_match : FuzzCheck.fuzz_main 100 = .int (-5) := ",
+		)) &&
+		alTruthy(xafBeforeP(
+			cased,
+			"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; first | rfl | decide | ",
+			bareUnfold,
+		)) &&
+		alTruthy(xafContains(cased, "simp only [FuzzCheck.fuzz_main, FuzzCheck.f_help, aCaseHit_int]; ")) &&
+		(!(alTruthy(xafContains(cased, "f_rec")))) &&
+		(!(alTruthy(xafContains(cased, "of_decide_eq_true; rfl")))) &&
+		alTruthy(xafBeforeP(adt, var_, "theorem oracle_match : FuzzCheck.fuzz_main = .int 189 := ")) &&
+		alTruthy(xafBeforeP(
+			adt,
+			"  | (simp [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; first | rfl | decide | ",
+			bareUnfold,
+		)) &&
+		alTruthy(xafContains(adt, "simp only [FuzzCheck.fuzz_main, FuzzCheck.nested_chk, FuzzCheck.mix_fp]; ")) &&
+		(!(alTruthy(xafContains(adt, "eval_ft")))) &&
+		alTruthy(xafBeforeP(typed, var_, "theorem oracle_match : FuzzCheck.fuzz_main_typed = (-3) := ")) &&
+		alTruthy(xafBeforeP(fast, "\nnamespace FuzzCheck\n", "\nvariable [AValModel]\n")) &&
+		alTruthy(xafBeforeP(fast, "import FuzzPrelude\n", "\nnamespace FuzzCheck\n")))
 }
 
 // Append oracle_match proof to extracted td/<case-id>.lean and kernel-check via live Lean 4 (importing fresh td/FuzzPrelude.olean when available).
@@ -1961,27 +1889,11 @@ func xafIrPassSummaryP(out string, pos int64, n int64, seen bool) bool {
 		} else if alTruthy(stringEqAt(out, pos, "IR-VERIFY PASS (")) {
 			start := alWrap((pos + 16))
 			after := xafIrSummaryDigits(out, start, end)
-			return alAnd(
-				(!alTruthy(seen)),
-				func() any {
-					return alAnd(
-						(after > start),
-						func() any {
-							return alAnd(
-								(alWrap((after + 6)) < end),
-								func() any {
-									return alAnd(
-										stringEqAt(out, after, " ms): "),
-										func() any {
-											return xafIrPassSummaryP(out, alWrap((end + 1)), n, true)
-										},
-									)
-								},
-							)
-						},
-					)
-				},
-			)
+			return ((!alTruthy(seen)) &&
+				(after > start) &&
+				(alWrap((after + 6)) < end) &&
+				alTruthy(stringEqAt(out, after, " ms): ")) &&
+				alTruthy(xafIrPassSummaryP(out, alWrap((end + 1)), n, true)))
 		} else {
 			return xafIrPassSummaryP(out, alWrap((end + 1)), n, seen)
 		}
@@ -1996,15 +1908,11 @@ func xafIrSummarySelfTest() bool {
 	duplicate := alCat(pass, "\n", pass, "\n")
 	mention := alCat("warning: expected ", pass)
 	malformed := "IR-VERIFY PASS ( ms): verified"
-	return alAnd(
-		xafIrPassSummaryP(pass, 0, alLen(pass), nil),
-		func() any {
-			return ((!(alTruthy(xafIrPassSummaryP(mixed, 0, alLen(mixed), nil)))) &&
-				(!(alTruthy(xafIrPassSummaryP(duplicate, 0, alLen(duplicate), nil)))) &&
-				(!(alTruthy(xafIrPassSummaryP(mention, 0, alLen(mention), nil)))) &&
-				(!(alTruthy(xafIrPassSummaryP(malformed, 0, alLen(malformed), nil)))))
-		},
-	)
+	return (alTruthy(xafIrPassSummaryP(pass, 0, alLen(pass), nil)) &&
+		(!(alTruthy(xafIrPassSummaryP(mixed, 0, alLen(mixed), nil)))) &&
+		(!(alTruthy(xafIrPassSummaryP(duplicate, 0, alLen(duplicate), nil)))) &&
+		(!(alTruthy(xafIrPassSummaryP(mention, 0, alLen(mention), nil)))) &&
+		(!(alTruthy(xafIrPassSummaryP(malformed, 0, alLen(malformed), nil)))))
 }
 
 // Run the live alien-ir-verify CFG verifier on a fuzz program and require an explicit IR-VERIFY PASS marker.

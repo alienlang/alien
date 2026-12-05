@@ -1,9 +1,112 @@
 // [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
+// Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
+// panics past the i128 range, and an integer literal outside it is a compile error.
+pub type AlienInt = i128;
+pub fn al_int_add(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_add(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_sub(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_sub(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+pub fn al_int_mul(a: impl Into<AlienInt>, b: impl Into<AlienInt>) -> AlienInt {
+    a.into().checked_mul(b.into()).expect("Alien int overflow: exceeds the Rust view's i128 range")
+}
+// Alien `num` is any number: an exact integer or an f64; mixing the two in arithmetic or a comparison panics,
+// as Alien raises a type error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlienNum {
+    Int(AlienInt),
+    F64(f64),
+}
+impl From<i32> for AlienNum {
+    fn from(x: i32) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i64> for AlienNum {
+    fn from(x: i64) -> Self {
+        AlienNum::Int(x as AlienInt)
+    }
+}
+impl From<i128> for AlienNum {
+    fn from(x: i128) -> Self {
+        AlienNum::Int(x)
+    }
+}
+impl From<f64> for AlienNum {
+    fn from(x: f64) -> Self {
+        AlienNum::F64(x)
+    }
+}
+impl PartialOrd for AlienNum {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        match (self, o) {
+            (AlienNum::Int(a), AlienNum::Int(b)) => a.partial_cmp(b),
+            (AlienNum::F64(a), AlienNum::F64(b)) => a.partial_cmp(b),
+            _ => panic!("Alien num comparison: cannot mix int and f64"),
+        }
+    }
+}
+impl std::fmt::Display for AlienNum {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AlienNum::Int(v) => write!(f, "{}", v),
+            AlienNum::F64(v) => write!(f, "{:?}", v),
+        }
+    }
+}
+pub fn al_num_from<T: Into<AlienNum>>(x: T) -> AlienNum {
+    x.into()
+}
+pub fn al_num_arith(a: AlienNum, b: AlienNum, op: char) -> AlienNum {
+    match (a, b) {
+        (AlienNum::Int(x), AlienNum::Int(y)) => AlienNum::Int(match op { '+' => al_int_add(x, y), '-' => al_int_sub(x, y), _ => al_int_mul(x, y) }),
+        (AlienNum::F64(x), AlienNum::F64(y)) => AlienNum::F64(match op { '+' => x + y, '-' => x - y, _ => x * y }),
+        _ => panic!("Alien num arithmetic: cannot mix int and f64 (Alien raises a type error)"),
+    }
+}
+pub fn al_num_add(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '+')
+}
+impl std::ops::Add for AlienNum {
+    type Output = AlienNum;
+    fn add(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '+')
+    }
+}
+pub fn al_num_sub(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '-')
+}
+impl std::ops::Sub for AlienNum {
+    type Output = AlienNum;
+    fn sub(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '-')
+    }
+}
+pub fn al_num_mul(a: impl Into<AlienNum>, b: impl Into<AlienNum>) -> AlienNum {
+    al_num_arith(a.into(), b.into(), '*')
+}
+impl std::ops::Mul for AlienNum {
+    type Output = AlienNum;
+    fn mul(self, o: AlienNum) -> AlienNum {
+        al_num_arith(self, o, '*')
+    }
+}
+
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -172,7 +275,7 @@ pub fn xa_std_push_rev_elems(relems: Val, stk: Val) -> Val {
 
 /// Formats a cons cell as 'x for quote forms or schedules its parenthesized/dotted elements on the worklist.
 pub fn xa_std_fmt_pair(item: Val, stk: Val, out: Val, lp: Val, rp: Val) -> Val {
-    if al_truthy(xa_std_is_quote_form(item)) {
+    if al_truthy(&(xa_std_is_quote_form(item))) {
         xa_std_fmt_loop(cons(cons(1, nth(1, item)), stk), cons("'", out), lp, rp)
     } else {
         let (relems, tail_2): (Vec<Val>, _) = xa_std_collect_list(item, None);
@@ -615,7 +718,7 @@ pub fn xa_std_tok_loop(s: String, idx: i64, n: i64, msg: String) -> (Symbol, Val
             }
         } else if ((cc == 44) && (next < n) && (al_at(s, next) == 64)) {
             xa_std_tok_loop(s, al_wrap((next + 1)), n, msg)
-        } else if al_truthy(xa_std_is_delim(cc)) {
+        } else if al_truthy(&(xa_std_is_delim(cc))) {
             xa_std_tok_loop(s, next, n, msg)
         } else {
             xa_std_tok_loop(s, xa_std_scan_atom(s, next, n), n, msg)
@@ -680,12 +783,12 @@ pub fn xa_std_fl_lit_p(s: Val) -> Val {
         None
     } else {
         let dot = ((e1 < n) && (al_at(s, e1) == 46));
-        let e2 = (if al_truthy(dot) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
-        if (al_truthy(dot) && (e2 == (e1 + 1))) {
+        let e2 = (if al_truthy(&(dot)) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
+        if (al_truthy(&(dot)) && (e2 == (e1 + 1))) {
             None
         } else {
             let e3 = xa_std_fl_exp_end(s, e2, n);
-            (if (e3 == n) { (if al_truthy(dot) { dot } else { (e3 > e2) }) } else { None })
+            (if (e3 == n) { (if al_truthy(&(dot)) { dot } else { (e3 > e2) }) } else { None })
         }
     }
 }
@@ -716,7 +819,7 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
                 v
             } else {
                 let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if al_truthy(xa_std_fl_lit_p(text)) {
+                if al_truthy(&(xa_std_fl_lit_p(text))) {
                     xa_std_f64_parse(text)
                 } else {
                     string_to_symbol(text)
@@ -724,9 +827,9 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
             }
         } else {
             let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if al_truthy(xa_std_is_int_str(text)) {
+            if al_truthy(&(xa_std_is_int_str(text))) {
                 (text as i64)
-            } else if al_truthy(xa_std_fl_lit_p(text)) {
+            } else if al_truthy(&(xa_std_fl_lit_p(text))) {
                 xa_std_f64_parse(text)
             } else {
                 string_to_symbol(text)
@@ -741,7 +844,7 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
                 al_wrap((0 - v))
             } else {
                 let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-                if al_truthy(xa_std_fl_lit_p(text)) {
+                if al_truthy(&(xa_std_fl_lit_p(text))) {
                     xa_std_f64_parse(text)
                 } else {
                     string_to_symbol(text)
@@ -749,9 +852,9 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
             }
         } else {
             let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if al_truthy(xa_std_is_int_str(text)) {
+            if al_truthy(&(xa_std_is_int_str(text))) {
                 (text as i64)
-            } else if al_truthy(xa_std_fl_lit_p(text)) {
+            } else if al_truthy(&(xa_std_fl_lit_p(text))) {
                 xa_std_f64_parse(text)
             } else {
                 string_to_symbol(text)
@@ -761,18 +864,18 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
         true
     } else if ((n == 3) &&
         ((cc == 110) || (cc == 78)) &&
-        al_truthy({
+        al_truthy(&({
             let c1 = al_at(s, al_wrap((idx + 1)));
             let c2 = al_at(s, al_wrap((idx + 2)));
             (((c1 == 105) || (c1 == 73)) && ((c2 == 108) || (c2 == 76)))
-        })) {
+        }))) {
         None
     } else if (cc == 43) {
         if (n == 1) {
             sym("+")
         } else {
             let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if al_truthy(xa_std_fl_lit_p(text)) {
+            if al_truthy(&(xa_std_fl_lit_p(text))) {
                 xa_std_f64_parse(text)
             } else {
                 string_to_symbol(text)
@@ -812,7 +915,7 @@ pub fn xa_std_dot_p(x: Val) -> Val {
 
 /// Restores a dotted-pair sentinel to the ordinary symbol '. when not acting as a cons separator.
 pub fn xa_std_undot(x: Val) -> Val {
-    if al_truthy(xa_std_dot_p(x)) {
+    if al_truthy(&(xa_std_dot_p(x))) {
         sym(".")
     } else {
         x
@@ -852,7 +955,7 @@ pub fn xa_std_dot_penult_p(ritems: Val) -> Val {
 
 /// Closes a (...) frame into a dotted pair list when penultimate is a bare dot, else a proper list.
 pub fn xa_std_close_list(ritems: Val) -> Val {
-    if al_truthy(xa_std_dot_penult_p(ritems)) {
+    if al_truthy(&(xa_std_dot_penult_p(ritems))) {
         xa_std_build_list_rev(tail(tail(ritems)), xa_std_undot(head(ritems)))
     } else {
         xa_std_fix_dots(ritems, None)
@@ -898,7 +1001,7 @@ pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, ki
         xa_std_tok_loop(s, idx, n, "Unexpected ')'")
     } else if (!pfx.is_none()) {
         xa_std_tok_loop(s, idx, n, "Dangling quote before ')'")
-    } else if ((kind == 6) && al_truthy(xa_std_dot_penult_p(items))) {
+    } else if ((kind == 6) && al_truthy(&(xa_std_dot_penult_p(items)))) {
         xa_std_tok_loop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
     } else {
         let val = xa_std_close_frame(kind, items);
@@ -970,7 +1073,7 @@ pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind
 /// Pure shared reader core, skipping a line-0 shebang and returning #(ok forms) or #(err msg).
 pub fn xa_std_parse_lisp_try(src: Val) -> (Symbol, Val) {
     let n = src.len();
-    let start = if ((n >= 2) && al_truthy(string_eq_at(src, 0, "#!"))) {
+    let start = if ((n >= 2) && al_truthy(&(string_eq_at(src, 0, "#!")))) {
         xa_std_tok_comment(src, 2, n)
     } else {
         0
@@ -1001,7 +1104,7 @@ pub fn xa_std_sym_bad_char(cc: Val) -> Val {
 pub fn xa_std_sym_scan(s: Val, i: Val, n: Val) -> Val {
     if (i >= n) {
         None
-    } else if al_truthy(xa_std_sym_bad_char(al_at(s, i))) {
+    } else if al_truthy(&(xa_std_sym_bad_char(al_at(s, i)))) {
         true
     } else {
         xa_std_sym_scan(s, (i + 1), n)
@@ -1069,7 +1172,7 @@ pub fn xa_std_sym_bar_esc(s: Val, i: Val, n: Val, acc: Val) -> Val {
 
 /// Returns a symbol's round-trip-safe printed form, bar-quoting only when plain syntax would misparse.
 pub fn xa_std_sym_repr(s: Val) -> Val {
-    if al_truthy(xa_std_sym_needs_bar(s)) {
+    if al_truthy(&(xa_std_sym_needs_bar(s))) {
         xa_std_sym_bar_esc(s, 0, s.len(), vec!["|"])
     } else {
         s
@@ -1142,7 +1245,7 @@ pub fn xa_std_f64_ldexp(x: Val, k: Val) -> Val {
 /// Scales the rounded 53-bit significand q by 2^(-k) and applies sign, overflowing to +-inf past 2^1024.
 pub fn xa_std_f64_build(q: Val, k: Val, neg: Val) -> Val {
     let x = (if ((xa_std_bitlen_lo(q, 0) - k) > 1024) { f64("inf") } else { xa_std_f64_ldexp(f64(q), k) });
-    if al_truthy(neg) {
+    if al_truthy(&(neg)) {
         (x * f64(-1))
     } else {
         x
@@ -1169,13 +1272,13 @@ pub fn xa_std_f64_from_ratio(num: Val, den: Val, neg: Val) -> Val {
 /// Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
 pub fn xa_std_f64_conv(d: Val, e: Val, l: Val, neg: Val) -> Val {
     if (((l - 1) + e) >= 309) {
-        if al_truthy(neg) {
+        if al_truthy(&(neg)) {
             f64("-inf")
         } else {
             f64("inf")
         }
     } else if ((l + e) <= -326) {
-        if al_truthy(neg) {
+        if al_truthy(&(neg)) {
             (f64(0) * f64(-1))
         } else {
             f64(0)
@@ -1270,7 +1373,7 @@ pub fn xa_std_f64_from_digits(all: Val, f: Val, ex: Val, neg: Val) -> Val {
     let nl = all.len();
     let z = xa_std_f64_lead0(all, 0, nl);
     if (z >= nl) {
-        if al_truthy(neg) {
+        if al_truthy(&(neg)) {
             (f64(0) * f64(-1))
         } else {
             f64(0)
@@ -1278,7 +1381,7 @@ pub fn xa_std_f64_from_digits(all: Val, f: Val, ex: Val, neg: Val) -> Val {
     } else {
         let sig = (nl - z);
         if (sig > 800) {
-            let d = ((concat((&all[z..(z + 800)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(xa_std_f64_any_nz(all, (z + 800), nl)) { "1" } else { "0" }))) as i64);
+            let d = ((concat((&all[z..(z + 800)] /* approximate: byte-string sub, panics off a UTF-8 boundary */), (if al_truthy(&(xa_std_f64_any_nz(all, (z + 800), nl))) { "1" } else { "0" }))) as i64);
             xa_std_f64_conv(d, ((ex - f) + (sig - 801)), 801, neg)
         } else {
             xa_std_f64_conv(((&all[z..nl] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64), (ex - f), sig, neg)
@@ -1294,8 +1397,8 @@ pub fn xa_std_f64_parse(s: Val) -> Val {
     let i1 = (if ((c0 == 45) || (c0 == 43)) { (i0 + 1) } else { i0 });
     let e1 = xa_std_f64_scan_digits(s, i1, n);
     let dot = ((e1 < n) && (al_at(s, e1) == 46));
-    let e2 = (if al_truthy(dot) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
-    let fs = if al_truthy(dot) {
+    let e2 = (if al_truthy(&(dot)) { xa_std_f64_scan_digits(s, (e1 + 1), n) } else { e1 });
+    let fs = if al_truthy(&(dot)) {
         (&s[(e1 + 1)..e2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
     } else {
         ""
@@ -1335,8 +1438,8 @@ pub fn xa_std_jx_in(s: Val, i: Val, n: Val, lo: Val, hi: Val) -> Val {
 
 /// Validates a 4-byte UTF-8 sequence (0xF0..0xF4), rejecting overlong encodings and > U+10FFFF.
 pub fn xa_std_jx_seq4(s: Val, i: Val, n: Val, c: Val) -> Val {
-    if al_truthy((if (c == 240) { xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) } else { (if (c == 244) { xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) } else { xa_std_jx_cont(s, al_wrap((i + 1)), n) }) })) {
-        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 2)), n)) {
+    if al_truthy(&((if (c == 240) { xa_std_jx_in(s, al_wrap((i + 1)), n, 144, 191) } else { (if (c == 244) { xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 143) } else { xa_std_jx_cont(s, al_wrap((i + 1)), n) }) }))) {
+        if al_truthy(&(xa_std_jx_cont(s, al_wrap((i + 2)), n))) {
             xa_std_jx_cont(s, al_wrap((i + 3)), n)
         } else {
             None
@@ -1349,19 +1452,19 @@ pub fn xa_std_jx_seq4(s: Val, i: Val, n: Val, c: Val) -> Val {
 /// Validates a 3-byte UTF-8 sequence (0xE0..0xEF), rejecting overlong encodings and UTF-16 surrogates.
 pub fn xa_std_jx_seq3(s: Val, i: Val, n: Val, c: Val) -> Val {
     if (c == 224) {
-        if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191)) {
+        if al_truthy(&(xa_std_jx_in(s, al_wrap((i + 1)), n, 160, 191))) {
             xa_std_jx_cont(s, al_wrap((i + 2)), n)
         } else {
             None
         }
     } else if (c == 237) {
-        if al_truthy(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159)) {
+        if al_truthy(&(xa_std_jx_in(s, al_wrap((i + 1)), n, 128, 159))) {
             xa_std_jx_cont(s, al_wrap((i + 2)), n)
         } else {
             None
         }
     } else {
-        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) {
+        if al_truthy(&(xa_std_jx_cont(s, al_wrap((i + 1)), n))) {
             xa_std_jx_cont(s, al_wrap((i + 2)), n)
         } else {
             None
@@ -1372,18 +1475,18 @@ pub fn xa_std_jx_seq3(s: Val, i: Val, n: Val, c: Val) -> Val {
 /// Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
 pub fn xa_std_jx_seq(s: Val, i: Val, n: Val, c: Val) -> Val {
     if ((c >= 194) && (c <= 223)) {
-        if al_truthy(xa_std_jx_cont(s, al_wrap((i + 1)), n)) {
+        if al_truthy(&(xa_std_jx_cont(s, al_wrap((i + 1)), n))) {
             2
         } else {
             0
         }
     } else if ((c >= 224) && (c <= 239)) {
-        if al_truthy(xa_std_jx_seq3(s, i, n, c)) {
+        if al_truthy(&(xa_std_jx_seq3(s, i, n, c))) {
             3
         } else {
             0
         }
-    } else if ((c >= 240) && (c <= 244) && al_truthy(xa_std_jx_seq4(s, i, n, c))) {
+    } else if ((c >= 240) && (c <= 244) && al_truthy(&(xa_std_jx_seq4(s, i, n, c)))) {
         4
     } else {
         0
@@ -1476,7 +1579,7 @@ pub fn xa_std_kr_tail(v: Val) -> Val {
     if (c == 34) {
         8
     } else if (c == 35) {
-        if al_truthy(xa_std_f64v_name_p(s)) {
+        if al_truthy(&(xa_std_f64v_name_p(s))) {
             11
         } else if ((n >= 10) &&
             ((&s[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "#<f32-vec:")) {
@@ -1855,14 +1958,14 @@ pub fn xa_std_ms_merge(a: Val, b: Val, acc: Val, dir: Val) -> Val {
         xa_std_ms_rev_onto(b, acc)
     } else if b.is_none() {
         xa_std_ms_rev_onto(a, acc)
-    } else if al_truthy({
+    } else if al_truthy(&({
         let c = xa_std_dcmp(head(a), head(b));
         if (dir == 1) {
             (c <= 0)
         } else {
             (c >= 0)
         }
-    }) {
+    })) {
         xa_std_ms_merge(tail(a), b, cons(head(a), acc), dir)
     } else {
         xa_std_ms_merge(a, tail(b), cons(head(b), acc), dir)
@@ -2003,11 +2106,11 @@ pub fn xa_std_sort3_str_desc(a: Val, b: Val, c: Val) -> Val {
 /// Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
 pub fn xa_std_sort4_str(a: Val, b: Val, c: Val, d: Val) -> Val {
     let ab = (xa_std_cmp_str(a, b) <= 0);
-    let lo1 = (if al_truthy(ab) { a } else { b });
-    let hi1 = (if al_truthy(ab) { b } else { a });
+    let lo1 = (if al_truthy(&(ab)) { a } else { b });
+    let hi1 = (if al_truthy(&(ab)) { b } else { a });
     let cd = (xa_std_cmp_str(c, d) <= 0);
-    let lo2 = (if al_truthy(cd) { c } else { d });
-    let hi2 = (if al_truthy(cd) { d } else { c });
+    let lo2 = (if al_truthy(&(cd)) { c } else { d });
+    let hi2 = (if al_truthy(&(cd)) { d } else { c });
     if (xa_std_cmp_str(lo1, lo2) <= 0) {
         if (xa_std_cmp_str(hi1, lo2) <= 0) {
             cons(lo1, cons(hi1, cons(lo2, cons(hi2, None))))
@@ -2028,11 +2131,11 @@ pub fn xa_std_sort4_str(a: Val, b: Val, c: Val, d: Val) -> Val {
 /// Sorts 4 string keys descending so merging two descending runs yields ascending order with zero reverse.
 pub fn xa_std_sort4_str_desc(a: Val, b: Val, c: Val, d: Val) -> Val {
     let ab = (xa_std_cmp_str(a, b) <= 0);
-    let lo1 = (if al_truthy(ab) { a } else { b });
-    let hi1 = (if al_truthy(ab) { b } else { a });
+    let lo1 = (if al_truthy(&(ab)) { a } else { b });
+    let hi1 = (if al_truthy(&(ab)) { b } else { a });
     let cd = (xa_std_cmp_str(c, d) <= 0);
-    let lo2 = (if al_truthy(cd) { c } else { d });
-    let hi2 = (if al_truthy(cd) { d } else { c });
+    let lo2 = (if al_truthy(&(cd)) { c } else { d });
+    let hi2 = (if al_truthy(&(cd)) { d } else { c });
     if (xa_std_cmp_str(lo1, lo2) <= 0) {
         if (xa_std_cmp_str(hi1, lo2) <= 0) {
             cons(hi2, cons(lo2, cons(hi1, cons(lo1, None))))
@@ -2101,12 +2204,12 @@ pub fn xa_std_sms_pass_desc(runs: Val, acc: Val) -> Val {
 /// Alternates ascending and descending undecorated string merge passes until one ascending run remains.
 pub fn xa_std_sms_loop(runs: Val, asc: Val) -> Val {
     if tail(runs).is_none() {
-        if al_truthy(asc) {
+        if al_truthy(&(asc)) {
             head(runs)
         } else {
             reverse(head(runs))
         }
-    } else if al_truthy(asc) {
+    } else if al_truthy(&(asc)) {
         xa_std_sms_loop(xa_std_sms_pass_asc(runs, None), None)
     } else {
         xa_std_sms_loop(xa_std_sms_pass_desc(runs, None), true)
@@ -2241,14 +2344,14 @@ pub fn xa_std_rms_merge(r: Val, a: Val, b: Val, acc: Val, dir: Val) -> Val {
         xa_std_ms_rev_onto(b, acc)
     } else if b.is_none() {
         xa_std_ms_rev_onto(a, acc)
-    } else if al_truthy({
+    } else if al_truthy(&({
         let c = (if (r == 5) { xa_std_cmp_pair(head(a), head(b)) } else { (if (r == 6) { xa_std_cmp_vec(head(a), head(b)) } else { (if (r == 0) { xa_std_cmp_num(head(a), head(b)) } else { xa_std_cmp_f64(head(a), head(b)) }) }) });
         if (dir == 1) {
             (c <= 0)
         } else {
             (c >= 0)
         }
-    }) {
+    })) {
         xa_std_rms_merge(r, tail(a), b, cons(head(a), acc), dir)
     } else {
         xa_std_rms_merge(r, a, tail(b), cons(head(b), acc), dir)
@@ -2382,7 +2485,7 @@ pub fn xa_std_sort_keys(ks: Val) -> Val {
                         } else {
                             xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                         }
-                    } else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xa_std_all_str_p(t4))) {
+                    } else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(&(xa_std_all_str_p(t4)))) {
                         xa_std_sort_str_keys(a, b, c, d, t4)
                     } else {
                         xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)

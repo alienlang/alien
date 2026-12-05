@@ -40,15 +40,15 @@
 ;; Entry point exercising bignum literals, fixnums, and f64s through undeclared and declared types.
 (def main () !try
   (list
-    (preds-zork 999999999999999999999999999999)
+    (preds-zork 4611686018427387904)
     (preds-zork (id 5))
     (preds-zork (id (f64 "1.5")))
-    (preds-number 999999999999999999999999999999)
+    (preds-number 4611686018427387904)
     (preds-number (id 5))
     (preds-number (id (f64 "1.5")))
-    (br-zork 999999999999999999999999999999)
+    (br-zork 4611686018427387904)
     (br-zork (id 5))
     (br-zork (id (f64 "1.5")))
     (preds-pt (make-pt 1 2))
-    (tag (lambda () (preds-pt 999999999999999999999999999999)))
-    (tag (lambda () (call-need-vec 999999999999999999999999999999)))))
+    (tag (lambda () (preds-pt 4611686018427387904)))
+    (tag (lambda () (call-need-vec 4611686018427387904)))))

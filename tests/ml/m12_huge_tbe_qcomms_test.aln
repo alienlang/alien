@@ -434,45 +434,48 @@
       (rt/rt-free sess hm-qtr)
       (rt/rt-free sess hm-tr))
 
-    ;; 1e. Multi-GB (1.0 GiB) out-of-core mmap TBE lookup with low RSS proof.
-    (let* ((big-rows 4194304)
-           (big-dim 64)
-           (big-numel (fx* big-rows big-dim))
-           (big-bytes (fx* big-numel 4))
-           (p-big (sh/path-join tmpdir "tbe_1gb.bin"))
-           ;; Create sparse 1 GiB file and write 4 scattered known rows via /usr/bin/python3.
-           (prep-py (cat "import struct\n"
-                         "with open('" p-big "', 'wb') as f:\n"
-                         "    f.truncate(" (str big-bytes) ")\n"
-                         "    for r, base in [(0, 1.0), (100000, 2.5), (2000000, -3.25), (4194303, 7.5)]:\n"
-                         "        f.seek(r * 64 * 4)\n"
-                         "        f.write(struct.pack('<64f', *[base + 0.01 * d for d in range(64)]))\n"))
-           (pr (sh/exec-cmd (list "/usr/bin/python3" "-c" prep-py) "")))
-      (assert-eq "prep-1gb rc" 0 (at pr 0))
-      (let* ((pid (parse-daemon-pid (rt/rtsession-dir sess)))
-             (rss-before (if (null pid) -1 (read-proc-rss-kb! pid)))
-             (hm-big (assert-ok "mmap-1gb" (rt/rt-tbe-mmap-open sess p-big "f32" big-numel nil)))
-             (big-ro (assert-ok "up-big-ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 big-rows)))))
-             (big-idx (assert-ok "up-big-idx" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 100000 2000000 4194303)))))
-             (big-bo (assert-ok "up-big-bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 2 4)))))
-             (big-out-h (assert-ok "fwd-1gb" (rt/rt-tbe-fwd sess hm-big big-ro big-idx big-bo nil 2 1 big-dim 0)))
-             (big-out (assert-ok "dl-1gb" (rt/rt-download-f32 sess big-out-h)))
-             (rss-after (if (null pid) -1 (read-proc-rss-kb! pid))))
-        ;; Bag 0 = row(0) + row(100000) -> lane 0 = 1.0 + 2.5 = 3.5; lane 10 = 1.1 + 2.6 = 3.7
-        ;; Bag 1 = row(2000000) + row(4194303) -> lane 0 = -3.25 + 7.5 = 4.25
-        (assert-true "1gb bag0 lane0" (f64< (f64-abs (f64- (f32-vec-ref big-out 0) 3.5)) 1.0e-5))
-        (assert-true "1gb bag0 lane10" (f64< (f64-abs (f64- (f32-vec-ref big-out 10) 3.7)) 1.0e-4))
-        (assert-true "1gb bag1 lane0" (f64< (f64-abs (f64- (f32-vec-ref big-out 64) 4.25)) 1.0e-5))
-        ;; RSS delta MUST be << 1 GiB (1048576 KiB); assert total RSS < 256 MiB (262144 KiB) for zero-copy!
-        (assert-true "1gb pid valid" (and (not (null pid)) (fx> rss-after 0)))
-        (assert-true "1gb rss << file size" (fx< rss-after 262144))
-        (print (cat "  [OK] 1 GiB mmap TBE lookup verified: VmRSS=" (str rss-before) "->"
-                    (str rss-after) " KiB (file=1048576 KiB)"))
-        (rt/rt-free sess big-out-h)
-        (rt/rt-free sess big-bo)
-        (rt/rt-free sess big-idx)
-        (rt/rt-free sess big-ro)
-        (rt/rt-free sess hm-big)))
+    ;; 1e. Multi-GB (1.0 GiB) out-of-core mmap TBE lookup with low RSS proof. The sparse fixture is written
+    ;; by /usr/bin/python3, an optional host tool: report [SKIP] instead of failing when it is absent.
+    (if (not (sh/exec-p "/usr/bin/python3"))
+      (print "[SKIP] Gate 1e 1 GiB mmap TBE lookup: /usr/bin/python3 not found")
+      (let* ((big-rows 4194304)
+             (big-dim 64)
+             (big-numel (fx* big-rows big-dim))
+             (big-bytes (fx* big-numel 4))
+             (p-big (sh/path-join tmpdir "tbe_1gb.bin"))
+             ;; Create sparse 1 GiB file and write 4 scattered known rows via /usr/bin/python3.
+             (prep-py (cat "import struct\n"
+                           "with open('" p-big "', 'wb') as f:\n"
+                           "    f.truncate(" (str big-bytes) ")\n"
+                           "    for r, base in [(0, 1.0), (100000, 2.5), (2000000, -3.25), (4194303, 7.5)]:\n"
+                           "        f.seek(r * 64 * 4)\n"
+                           "        f.write(struct.pack('<64f', *[base + 0.01 * d for d in range(64)]))\n"))
+             (pr (sh/exec-cmd (list "/usr/bin/python3" "-c" prep-py) "")))
+        (assert-eq "prep-1gb rc" 0 (at pr 0))
+        (let* ((pid (parse-daemon-pid (rt/rtsession-dir sess)))
+               (rss-before (if (null pid) -1 (read-proc-rss-kb! pid)))
+               (hm-big (assert-ok "mmap-1gb" (rt/rt-tbe-mmap-open sess p-big "f32" big-numel nil)))
+               (big-ro (assert-ok "up-big-ro" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 big-rows)))))
+               (big-idx (assert-ok "up-big-idx" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 100000 2000000 4194303)))))
+               (big-bo (assert-ok "up-big-bo" (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 2 4)))))
+               (big-out-h (assert-ok "fwd-1gb" (rt/rt-tbe-fwd sess hm-big big-ro big-idx big-bo nil 2 1 big-dim 0)))
+               (big-out (assert-ok "dl-1gb" (rt/rt-download-f32 sess big-out-h)))
+               (rss-after (if (null pid) -1 (read-proc-rss-kb! pid))))
+          ;; Bag 0 = row(0) + row(100000) -> lane 0 = 1.0 + 2.5 = 3.5; lane 10 = 1.1 + 2.6 = 3.7
+          ;; Bag 1 = row(2000000) + row(4194303) -> lane 0 = -3.25 + 7.5 = 4.25
+          (assert-true "1gb bag0 lane0" (f64< (f64-abs (f64- (f32-vec-ref big-out 0) 3.5)) 1.0e-5))
+          (assert-true "1gb bag0 lane10" (f64< (f64-abs (f64- (f32-vec-ref big-out 10) 3.7)) 1.0e-4))
+          (assert-true "1gb bag1 lane0" (f64< (f64-abs (f64- (f32-vec-ref big-out 64) 4.25)) 1.0e-5))
+          ;; RSS delta MUST be << 1 GiB (1048576 KiB); assert total RSS < 256 MiB (262144 KiB) for zero-copy!
+          (assert-true "1gb pid valid" (and (not (null pid)) (fx> rss-after 0)))
+          (assert-true "1gb rss << file size" (fx< rss-after 262144))
+          (print (cat "  [OK] 1 GiB mmap TBE lookup verified: VmRSS=" (str rss-before) "->"
+                      (str rss-after) " KiB (file=1048576 KiB)"))
+          (rt/rt-free sess big-out-h)
+          (rt/rt-free sess big-bo)
+          (rt/rt-free sess big-idx)
+          (rt/rt-free sess big-ro)
+          (rt/rt-free sess hm-big))))
 
     ;; Cleanup remaining Gate 1 handles.
     (rt/rt-free sess h-q4-p)

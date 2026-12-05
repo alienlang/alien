@@ -170,23 +170,22 @@
     ((stringp raw-ty) (string-downcase raw-ty))
     (t nil)))
 
-;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any` or
-;; unannotated targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt outside the fixnum range); `int`,
-;; `i64` and `fixnum` targets are the 61-bit checked form, so a value outside [-2^60, 2^60-1] fails cleanly with the
-;; i64 overflow error.
+;; Check exact §3.2 Alien type compatibility between an FFI boundary type and an Alien param/return annotation. `any`,
+;; unannotated, and exact `int` (`norm-ty = "int"`) targets carry the full 64-bit range of `i64`/`u64`/`c-ptr` (BigInt
+;; outside the fixnum range); `i64` and `fixnum` (`norm-ty = 1`) are the 61-bit checked form, rejected for `u64`/`c-ptr`.
 (def xa-ffi-alien-type-compat-p (ffi-ty norm-ty raw-ty is-ret-p)
   (let ((ratom (xa-ffi-raw-type-atom raw-ty)))
     (cond
       ((and is-ret-p (equal ffi-ty "void")) t)
       ((and (equal norm-ty 0) (or (null ratom) (equal ratom "any"))) t)
       ((equal ffi-ty "i64")
-       (and (equal norm-ty 1)
+       (and (or (equal norm-ty 1) (equal norm-ty "int"))
             (or (null ratom) (equal ratom "int") (equal ratom "i64") (equal ratom "fixnum"))))
       ((or (equal ffi-ty "u64") (equal ffi-ty "c-ptr"))
-       (and (equal norm-ty 1)
+       (and (equal norm-ty "int")
             (or (null ratom) (equal ratom "int"))))
       ((or (equal ffi-ty "i32") (equal ffi-ty "u32"))
-       (and (equal norm-ty 1)
+       (and (or (equal norm-ty 1) (equal norm-ty "int"))
             (or (null ratom) (equal ratom "i64") (equal ratom "int") (equal ratom "fixnum"))))
       ((or (equal ffi-ty "f64") (equal ffi-ty "f32"))
        (equal norm-ty "f64"))

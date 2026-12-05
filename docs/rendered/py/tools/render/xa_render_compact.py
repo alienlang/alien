@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 99 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -429,6 +429,20 @@ def xar_compact_top_form_ctx_b(f, top_bound, stbl, mod_ctx):
             return cons(nhd, cons(fname, cons(params2, rest2)))
         elif al_truthy(xar_trait_form_p(f)):
             return f
+        elif (al_truthy(xar_impl_form_p(f)) and al_truthy(xar_impl_param_p(f))):
+            return cons(
+                head(f),
+                cons(
+                    head(tail(f)),
+                    cons(
+                        head(tail(tail(f))),
+                        xar_map_list(
+                            tail(tail(tail(f))),
+                            (lambda d: xar_compact_top_form_ctx_b(d, top_bound, stbl, mod_ctx))
+                        )
+                    )
+                )
+            )
         elif al_truthy(xar_impl_form_p(f)):
             return cons(
                 head(f),
@@ -771,6 +785,35 @@ def xar_fmt_compact_if(node, col):
     els_s = ("" if (els_rest is None) else (sep + xar_fmt_compact_node(head(els_rest), bcol)))
     return ("(if " + tst_s + thn_s + els_s + ")")
 
+# Break a `trait` or `impl` across lines while keeping its header flat on the first line: the trait
+# header with any `:super` operand, or the impl header with a parameterized impl's constraint list.
+def xar_fmt_compact_trait_impl(node, col) -> str:
+    is_trait = al_equal(str(head(node)), "trait")
+    nhead = (4 if (al_truthy(is_trait) and
+        pairp(tail(tail(node))) and
+        symbolp(head(tail(tail(node)))) and
+        al_equal(string_downcase(str(head(tail(tail(node))))), ":super") and
+        pairp(tail(tail(tail(node))))) else (3 if ((not al_truthy(is_trait)) and al_truthy(xar_impl_param_p(node))) else 2))
+    bcol = al_wrap((col + 2))
+    sep = ("\n" + xar_spaces_loop(bcol, None))
+    return ("(" + string_join(xar_map_list(xar_take_n(node, nhead, None), (lambda x: xar_fmt_compact_flat(x))), " ") + xar_fmt_compact_items(xar_drop_n(node, nhead), bcol, sep, None) + ")")
+
+# List remaining after dropping the first `n` elements.
+# local
+def xar_drop_n(xs, n: int):
+    if ((n <= 0) or (not pairp(xs))):
+        return xs
+    else:
+        return xar_drop_n(tail(xs), al_wrap((n - 1)))
+
+# First `n` elements of a list, in order.
+# local
+def xar_take_n(xs, n: int, acc):
+    if ((n <= 0) or (not pairp(xs))):
+        return reverse(acc)
+    else:
+        return xar_take_n(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+
 # Pretty-print any compact S-expression node, keeping forms under 72 chars (and column 96) flat and
 # breaking special forms idiomatically.
 def xar_fmt_compact_node(node, col):
@@ -813,6 +856,9 @@ def xar_fmt_compact_node(node, col):
                     bcol = al_wrap((col + 2))
                     sep = ("\n" + xar_spaces_loop(bcol, None))
                     return ("(" + hn + " " + xar_fmt_compact_flat(head(tail(node))) + xar_fmt_compact_items(tail(tail(node)), bcol, sep, None) + ")")
+                elif ((al_equal(hn, "trait") and al_truthy(xar_trait_form_p(node))) or
+                    (al_equal(hn, "impl") and al_truthy(xar_impl_form_p(node)))):
+                    return xar_fmt_compact_trait_impl(node, col)
                 elif (al_truthy(xar_str_eq2(hn, "fn", "function")) and
                     ((al_num_eq(len_2, 3) and (head(tail(node)) is None)) or
                         (al_num_eq(len_2, 4) and
@@ -1950,8 +1996,9 @@ def xar_py_needs_future_ann_p(body, stbl):
         )
     )
 
-# Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
-# fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
+# Full rendering pipeline: match normalization, then per target the Wave-T11 preparation, pre-scan,
+# injective mangling, PascalCase collision fix, TS import disambiguation, banner, body, minimal
+# `al_*` prelude, and UTF-8 byte escaping.
 def xar_render_program_with_cases(forms0, lang, annotate, cases, docmap):
     forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(xar_ffi_cb_norm_forms(forms0), lang))
     return xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
@@ -1968,46 +2015,52 @@ def xar_render_program_dispatch(forms, lang, annotate, cases, docmap):
         return xar_render_cpp_program_full(forms, annotate, cases, docmap)
     else:
         r = (
-            lambda stats:
+            lambda forms_2, info:
                 (
-                    lambda stbl0:
+                    lambda stats:
                         (
-                            lambda stbl:
+                            lambda stbl00:
                                 (
-                                    lambda banner0:
+                                    lambda stbl0:
                                         (
-                                            lambda body:
+                                            lambda stbl:
                                                 (
-                                                    lambda banner:
+                                                    lambda banner0:
                                                         (
-                                                            lambda prelude:
+                                                            lambda body:
                                                                 (
-                                                                    lambda out:
-                                                                        [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
-                                                                )(xar_fix_bytes((banner if al_num_eq(al_len(body), 0) else (banner + prelude + "\n" + body)), lang))
-                                                        )(xar_render_prelude(body, lang))
-                                                )((
-                                                        (banner0 + "from __future__ import annotations\n")
-                                                        if (al_equal(lang, "py") and
-                                                            (not al_truthy(xar_str_contains_p(banner0, "from __future__ import annotations"))) and
-                                                            al_truthy(xar_py_needs_future_ann_p(body, stbl)))
-                                                        else banner0
-                                                    ))
-                                        )(xar_render_top_loop_env(
-                                                forms,
-                                                stbl,
-                                                lang,
-                                                annotate,
-                                                xar_env_seed_top_defs_in(forms, xar_env_empty_s(lang, stbl), stbl, lang),
-                                                docmap,
-                                                "t:",
-                                                0,
-                                                None
-                                            ))
-                                )(xar_render_banner(stats, lang))
-                        )((xar_ts_prescan_imports(forms, stbl0) if al_equal(lang, "ts") else stbl0))
-                )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), ("__kw_" + lang), xar_build_mangle(forms, lang, al_at(stats, 7)))))
-        )(xar_prescan_with_cases(forms, cases))
+                                                                    lambda banner:
+                                                                        (
+                                                                            lambda prelude:
+                                                                                (
+                                                                                    lambda out:
+                                                                                        [out, al_at(stats, 0), al_at(stats, 1), al_at(stats, 2), xar_count_lines(out)]
+                                                                                )(xar_fix_bytes((banner if al_num_eq(al_len(body), 0) else (banner + prelude + "\n" + body)), lang))
+                                                                        )((xar_t11_num_prelude(lang, stbl) + xar_render_prelude(body, lang)))
+                                                                )((
+                                                                        (banner0 + "from __future__ import annotations\n")
+                                                                        if (al_equal(lang, "py") and
+                                                                            (not al_truthy(xar_str_contains_p(banner0, "from __future__ import annotations"))) and
+                                                                            al_truthy(xar_py_needs_future_ann_p(body, stbl)))
+                                                                        else banner0
+                                                                    ))
+                                                        )(xar_render_top_loop_env(
+                                                                forms_2,
+                                                                stbl,
+                                                                lang,
+                                                                annotate,
+                                                                xar_env_seed_top_defs_in(forms_2, xar_env_empty_s(lang, stbl), stbl, lang),
+                                                                docmap,
+                                                                "t:",
+                                                                0,
+                                                                None
+                                                            ))
+                                                )(xar_render_banner(stats, lang))
+                                        )((xar_ts_prescan_imports(forms_2, stbl0) if al_equal(lang, "ts") else stbl0))
+                                )(xar_t11_stbl(stbl00, info, lang))
+                        )(xar_fix_pascal_collisions(map_put(al_at(stats, 7), ("__kw_" + lang), xar_build_mangle(forms_2, lang, al_at(stats, 7)))))
+                )(xar_prescan_with_cases(forms_2, cases))
+        )(*(xar_t11_prepare(forms, lang)))
         return (al_at(r, 0), al_at(r, 1), al_at(r, 2), al_at(r, 3), al_at(r, 4))
 
 # Render a parsed program while scanning raw source text first to preserve original type/variant

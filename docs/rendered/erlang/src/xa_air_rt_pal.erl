@@ -7044,7 +7044,8 @@ xa_air_rt_pal_lib_routines() ->
                     [store, val, ['i64->ptr', ['sym-addr', "rt_val_t"]], 0, tv]
                 ],
                 ['tc-store', 'ffi-saved-hp', ['hp-get']],
-                ['tc-store', 'ffi-saved-hl', ['hl-get']]
+                ['tc-store', 'ffi-saved-hl', ['hl-get']],
+                ['tc-store', 'ffi-tramp-prev', 1]
             ]
         ],
         [
@@ -7119,6 +7120,7 @@ xa_air_rt_pal_lib_routines() ->
             [
                 impl,
                 [static, [ret, -1]],
+                ['acr-lib', [tailcall, "rt_acr_lib_init_rollback", itc]],
                 [
                     portable,
                     [
