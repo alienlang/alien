@@ -783,158 +783,223 @@ export namespace acr_tls {
   /** Fifteen radix-2^17 limbs span exactly 255 bits. 2^255 folds to 19 modulo p. */
   export type Field = bigint[] /* len=15 */;
 
+  /** Emit n unrolled 15-limb radix-2^17 carry passes folding 2^255 -> 19, then pack into a Field vector. */
+  // macro
+  export function fpReducePasses(n: unknown): unknown {
+    const limb = ((i) => {
+      return stringToSymbol(("v" + al_str(i)));
+    });
+    const addPass = ((self, i, acc) => {
+      if ((i >= 15n)) {
+        return cons([sym("v0"), [sym("fx+"), sym("v0"), [sym("fx*"), sym("c"), 19n]]], acc);
+      } else {
+        const v = limb(i);
+        const acc1 = ((i === 0n) ? acc : cons([v, [sym("fx+"), v, sym("c")]], acc));
+        const acc2 = cons([sym("c"), [sym("fxshr"), v, 17n]], acc1);
+        const acc3 = cons([v, [sym("fxand"), v, 131071n]], acc2);
+        return self(self, (i + 1n), acc3);
+      }
+    });
+    const passes = ((self, p, acc) => {
+      if ((p >= n)) {
+        return acc;
+      } else {
+        return self(self, (p + 1n), addPass(addPass, 0n, acc));
+      }
+    });
+    const limbs = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return acc;
+      } else {
+        return self(self, (i - 1n), cons(limb(i), acc));
+      }
+    });
+    const bnds = reverse(
+      cons(
+        [
+          [sym("r"), [sym("!i64-vec"), 15n]],
+          [sym("i64-vec-from-list"), cons(sym("list"), limbs(limbs, 14n, null))]
+        ],
+        passes(passes, 0n, null)
+      )
+    );
+    return [sym("let*"), bnds, sym("r")];
+  }
+
+  /** Emit a 15-limb fp-reduce call applying binary op to corresponding limbs of a and b. */
+  // macro
+  export function fpBinopReduce(op: unknown, a: unknown, b: unknown): unknown {
+    const go = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return cons(sym("fp-reduce"), acc);
+      } else {
+        return self(self, (i - 1n), cons([op, [sym("i64-vec-ref"), a, i], [sym("i64-vec-ref"), b, i]], acc));
+      }
+    });
+    return go(go, 14n, null);
+  }
+
+  /** Emit a 15-limb fp-reduce call scaling each limb of a by constant or scalar k. */
+  // macro
+  export function fpScaleReduce(a: unknown, k: unknown): unknown {
+    const go = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return cons(sym("fp-reduce"), acc);
+      } else {
+        return self(self, (i - 1n), cons([sym("fx*"), k, [sym("i64-vec-ref"), a, i]], acc));
+      }
+    });
+    return go(go, 14n, null);
+  }
+
+  /** Emit a 15-limb masked selection packed into a Field vector. */
+  // macro
+  export function fpSelectLimbs(a: unknown, b: unknown, mask: unknown): unknown {
+    const go = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return [sym("i64-vec-from-list"), cons(sym("list"), acc)];
+      } else {
+        return self(self, (i - 1n), cons([sym("fp-select-limb"), a, b, mask, i], acc));
+      }
+    });
+    return go(go, 14n, null);
+  }
+
+  /** Emit unrolled 15-limb schoolbook multiplication with left-linear fx+ chains and 2^255 -> 19 folding. */
+  // macro
+  export function fpMulBody(a: unknown, b: unknown): unknown {
+    const lsym = ((pfx, i) => {
+      return stringToSymbol((pfx + al_str(i)));
+    });
+    const sumFold = ((self, acc, xs) => {
+      if ((xs === null)) {
+        return acc;
+      } else {
+        return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
+      }
+    });
+    const sumList = ((xs) => {
+      return sumFold(sumFold, head(xs), tail(xs));
+    });
+    const loads = ((self, pfx, vec_2, i, acc) => {
+      if ((i < 0n)) {
+        return acc;
+      } else {
+        return self(self, pfx, vec_2, (i - 1n), cons([lsym(pfx, i), [sym("i64-vec-ref"), vec_2, i]], acc));
+      }
+    });
+    const terms = ((self, i, hi, k, acc) => {
+      if ((i > hi)) {
+        return reverse(acc);
+      } else {
+        return self(self, (i + 1n), hi, k, cons([sym("fx*"), lsym("a", i), lsym("b", (k - i))], acc));
+      }
+    });
+    const coeff = ((k) => {
+      const lo = sumList(terms(terms, 0n, k, k, null));
+      if ((k === 14n)) {
+        return lo;
+      } else {
+        return [sym("fx+"), lo, [sym("fx*"), 19n, sumList(terms(terms, (k + 1n), 14n, (k + 15n), null))]];
+      }
+    });
+    const coeffs = ((self, k, acc) => {
+      if ((k < 0n)) {
+        return acc;
+      } else {
+        return self(self, (k - 1n), cons(coeff(k), acc));
+      }
+    });
+    const bnds = loads(loads, "a", a, 14n, loads(loads, "b", b, 14n, null));
+    return [sym("let*"), bnds, cons(sym("fp-reduce"), coeffs(coeffs, 14n, null))];
+  }
+
+  /** Emit unrolled 15-limb squaring exploiting off-diagonal symmetry (2x low, 38x high, 19x high diagonal). */
+  // macro
+  export function fpSquareBody(a: unknown): unknown {
+    const asym = ((i) => {
+      return stringToSymbol(("a" + al_str(i)));
+    });
+    const sumFold = ((self, acc, xs) => {
+      if ((xs === null)) {
+        return acc;
+      } else {
+        return self(self, [sym("fx+"), acc, head(xs)], tail(xs));
+      }
+    });
+    const sumList = ((xs) => {
+      return sumFold(sumFold, head(xs), tail(xs));
+    });
+    const loads = ((self, i, acc) => {
+      if ((i < 0n)) {
+        return acc;
+      } else {
+        return self(self, (i - 1n), cons([asym(i), [sym("i64-vec-ref"), a, i]], acc));
+      }
+    });
+    const pairs = ((self, i, hi, sum_2, acc) => {
+      if ((i > hi)) {
+        return reverse(acc);
+      } else {
+        return self(self, (i + 1n), hi, sum_2, cons([sym("fx*"), asym(i), asym((sum_2 - i))], acc));
+      }
+    });
+    const coeff = ((k) => {
+      const evenK = al_bool((al_mod(k, 2n) === 0n));
+      const loDiag = (
+        al_truthy(evenK)
+          ? (() => {
+            const m = al_div(k, 2n);
+            return [[sym("fx*"), asym(m), asym(m)]];
+          })()
+          : null
+      );
+      const loHi = (al_truthy(evenK) ? (al_div(k, 2n) - 1n) : al_div((k - 1n), 2n));
+      const loPs = ((loHi >= 0n) ? [[sym("fx*"), 2n, sumList(pairs(pairs, 0n, loHi, k, null))]] : null);
+      const hiSum = (k + 15n);
+      const hiDiag = (
+        al_truthy(evenK)
+          ? null
+          : (() => {
+            const m = al_div(hiSum, 2n);
+            return [[sym("fx*"), 19n, [sym("fx*"), asym(m), asym(m)]]];
+          })()
+      );
+      const hiHi = (al_truthy(evenK) ? al_div((hiSum - 1n), 2n) : (al_div(hiSum, 2n) - 1n));
+      const hiPs = (
+        ((k + 1n) <= hiHi)
+          ? [[sym("fx*"), 38n, sumList(pairs(pairs, (k + 1n), hiHi, hiSum, null))]]
+          : null
+      );
+      const parts = append(loDiag, append(loPs, append(hiDiag, hiPs)));
+      return sumList(parts);
+    });
+    const coeffs = ((self, k, acc) => {
+      if ((k < 0n)) {
+        return acc;
+      } else {
+        return self(self, (k - 1n), cons(coeff(k), acc));
+      }
+    });
+    return [sym("let*"), loads(loads, 14n, null), cons(sym("fp-reduce"), coeffs(coeffs, 14n, null))];
+  }
+
   /** Reduce fifteen unreduced limb sums through three unrolled carry passes and materialize one Field vector. */
   // local
   function fpReduce(v0: bigint, v1: bigint, v2: bigint, v3: bigint, v4: bigint, v5: bigint, v6: bigint, v7: bigint, v8: bigint, v9: bigint, v10: bigint, v11: bigint, v12: bigint, v13: bigint, v14: bigint): Field {
-    const c = (v0 >> 17n);
-    const v0_2 = (v0 & 131071n);
-    const v1_2 = al_wrap((v1 + c));
-    const c_2 = (v1_2 >> 17n);
-    const v1_3 = (v1_2 & 131071n);
-    const v2_2 = al_wrap((v2 + c_2));
-    const c_3 = (v2_2 >> 17n);
-    const v2_3 = (v2_2 & 131071n);
-    const v3_2 = al_wrap((v3 + c_3));
-    const c_4 = (v3_2 >> 17n);
-    const v3_3 = (v3_2 & 131071n);
-    const v4_2 = al_wrap((v4 + c_4));
-    const c_5 = (v4_2 >> 17n);
-    const v4_3 = (v4_2 & 131071n);
-    const v5_2 = al_wrap((v5 + c_5));
-    const c_6 = (v5_2 >> 17n);
-    const v5_3 = (v5_2 & 131071n);
-    const v6_2 = al_wrap((v6 + c_6));
-    const c_7 = (v6_2 >> 17n);
-    const v6_3 = (v6_2 & 131071n);
-    const v7_2 = al_wrap((v7 + c_7));
-    const c_8 = (v7_2 >> 17n);
-    const v7_3 = (v7_2 & 131071n);
-    const v8_2 = al_wrap((v8 + c_8));
-    const c_9 = (v8_2 >> 17n);
-    const v8_3 = (v8_2 & 131071n);
-    const v9_2 = al_wrap((v9 + c_9));
-    const c_10 = (v9_2 >> 17n);
-    const v9_3 = (v9_2 & 131071n);
-    const v10_2 = al_wrap((v10 + c_10));
-    const c_11 = (v10_2 >> 17n);
-    const v10_3 = (v10_2 & 131071n);
-    const v11_2 = al_wrap((v11 + c_11));
-    const c_12 = (v11_2 >> 17n);
-    const v11_3 = (v11_2 & 131071n);
-    const v12_2 = al_wrap((v12 + c_12));
-    const c_13 = (v12_2 >> 17n);
-    const v12_3 = (v12_2 & 131071n);
-    const v13_2 = al_wrap((v13 + c_13));
-    const c_14 = (v13_2 >> 17n);
-    const v13_3 = (v13_2 & 131071n);
-    const v14_2 = al_wrap((v14 + c_14));
-    const c_15 = (v14_2 >> 17n);
-    const v14_3 = (v14_2 & 131071n);
-    const v0_3 = al_wrap((v0_2 + al_wrap((c_15 * 19n))));
-    const c_16 = (v0_3 >> 17n);
-    const v0_4 = (v0_3 & 131071n);
-    const v1_4 = al_wrap((v1_3 + c_16));
-    const c_17 = (v1_4 >> 17n);
-    const v1_5 = (v1_4 & 131071n);
-    const v2_4 = al_wrap((v2_3 + c_17));
-    const c_18 = (v2_4 >> 17n);
-    const v2_5 = (v2_4 & 131071n);
-    const v3_4 = al_wrap((v3_3 + c_18));
-    const c_19 = (v3_4 >> 17n);
-    const v3_5 = (v3_4 & 131071n);
-    const v4_4 = al_wrap((v4_3 + c_19));
-    const c_20 = (v4_4 >> 17n);
-    const v4_5 = (v4_4 & 131071n);
-    const v5_4 = al_wrap((v5_3 + c_20));
-    const c_21 = (v5_4 >> 17n);
-    const v5_5 = (v5_4 & 131071n);
-    const v6_4 = al_wrap((v6_3 + c_21));
-    const c_22 = (v6_4 >> 17n);
-    const v6_5 = (v6_4 & 131071n);
-    const v7_4 = al_wrap((v7_3 + c_22));
-    const c_23 = (v7_4 >> 17n);
-    const v7_5 = (v7_4 & 131071n);
-    const v8_4 = al_wrap((v8_3 + c_23));
-    const c_24 = (v8_4 >> 17n);
-    const v8_5 = (v8_4 & 131071n);
-    const v9_4 = al_wrap((v9_3 + c_24));
-    const c_25 = (v9_4 >> 17n);
-    const v9_5 = (v9_4 & 131071n);
-    const v10_4 = al_wrap((v10_3 + c_25));
-    const c_26 = (v10_4 >> 17n);
-    const v10_5 = (v10_4 & 131071n);
-    const v11_4 = al_wrap((v11_3 + c_26));
-    const c_27 = (v11_4 >> 17n);
-    const v11_5 = (v11_4 & 131071n);
-    const v12_4 = al_wrap((v12_3 + c_27));
-    const c_28 = (v12_4 >> 17n);
-    const v12_5 = (v12_4 & 131071n);
-    const v13_4 = al_wrap((v13_3 + c_28));
-    const c_29 = (v13_4 >> 17n);
-    const v13_5 = (v13_4 & 131071n);
-    const v14_4 = al_wrap((v14_3 + c_29));
-    const c_30 = (v14_4 >> 17n);
-    const v14_5 = (v14_4 & 131071n);
-    const v0_5 = al_wrap((v0_4 + al_wrap((c_30 * 19n))));
-    const c_31 = (v0_5 >> 17n);
-    const v0_6 = (v0_5 & 131071n);
-    const v1_6 = al_wrap((v1_5 + c_31));
-    const c_32 = (v1_6 >> 17n);
-    const v1_7 = (v1_6 & 131071n);
-    const v2_6 = al_wrap((v2_5 + c_32));
-    const c_33 = (v2_6 >> 17n);
-    const v2_7 = (v2_6 & 131071n);
-    const v3_6 = al_wrap((v3_5 + c_33));
-    const c_34 = (v3_6 >> 17n);
-    const v3_7 = (v3_6 & 131071n);
-    const v4_6 = al_wrap((v4_5 + c_34));
-    const c_35 = (v4_6 >> 17n);
-    const v4_7 = (v4_6 & 131071n);
-    const v5_6 = al_wrap((v5_5 + c_35));
-    const c_36 = (v5_6 >> 17n);
-    const v5_7 = (v5_6 & 131071n);
-    const v6_6 = al_wrap((v6_5 + c_36));
-    const c_37 = (v6_6 >> 17n);
-    const v6_7 = (v6_6 & 131071n);
-    const v7_6 = al_wrap((v7_5 + c_37));
-    const c_38 = (v7_6 >> 17n);
-    const v7_7 = (v7_6 & 131071n);
-    const v8_6 = al_wrap((v8_5 + c_38));
-    const c_39 = (v8_6 >> 17n);
-    const v8_7 = (v8_6 & 131071n);
-    const v9_6 = al_wrap((v9_5 + c_39));
-    const c_40 = (v9_6 >> 17n);
-    const v9_7 = (v9_6 & 131071n);
-    const v10_6 = al_wrap((v10_5 + c_40));
-    const c_41 = (v10_6 >> 17n);
-    const v10_7 = (v10_6 & 131071n);
-    const v11_6 = al_wrap((v11_5 + c_41));
-    const c_42 = (v11_6 >> 17n);
-    const v11_7 = (v11_6 & 131071n);
-    const v12_6 = al_wrap((v12_5 + c_42));
-    const c_43 = (v12_6 >> 17n);
-    const v12_7 = (v12_6 & 131071n);
-    const v13_6 = al_wrap((v13_5 + c_43));
-    const c_44 = (v13_6 >> 17n);
-    const v13_7 = (v13_6 & 131071n);
-    const v14_6 = al_wrap((v14_5 + c_44));
-    const c_45 = (v14_6 >> 17n);
-    const v14_7 = (v14_6 & 131071n);
-    const v0_7 = al_wrap((v0_6 + al_wrap((c_45 * 19n))));
-    const r: bigint[] /* len=15 */ = [...[v0_7, v1_7, v2_7, v3_7, v4_7, v5_7, v6_7, v7_7, v8_7, v9_7, v10_7, v11_7, v12_7, v13_7, v14_7]];
-    return r;
+    return fpReducePasses(3n);
   }
 
   /** Add two field elements modulo p. */
   // local
   function fpAdd(a: Field, b: Field): Field {
-    return fpReduce(al_wrap((al_vec_ref(a, 0n) + al_vec_ref(b, 0n))), al_wrap((al_vec_ref(a, 1n) + al_vec_ref(b, 1n))), al_wrap((al_vec_ref(a, 2n) + al_vec_ref(b, 2n))), al_wrap((al_vec_ref(a, 3n) + al_vec_ref(b, 3n))), al_wrap((al_vec_ref(a, 4n) + al_vec_ref(b, 4n))), al_wrap((al_vec_ref(a, 5n) + al_vec_ref(b, 5n))), al_wrap((al_vec_ref(a, 6n) + al_vec_ref(b, 6n))), al_wrap((al_vec_ref(a, 7n) + al_vec_ref(b, 7n))), al_wrap((al_vec_ref(a, 8n) + al_vec_ref(b, 8n))), al_wrap((al_vec_ref(a, 9n) + al_vec_ref(b, 9n))), al_wrap((al_vec_ref(a, 10n) + al_vec_ref(b, 10n))), al_wrap((al_vec_ref(a, 11n) + al_vec_ref(b, 11n))), al_wrap((al_vec_ref(a, 12n) + al_vec_ref(b, 12n))), al_wrap((al_vec_ref(a, 13n) + al_vec_ref(b, 13n))), al_wrap((al_vec_ref(a, 14n) + al_vec_ref(b, 14n))));
+    return fpBinopReduce(fxPlus, a, b);
   }
 
   /** Subtract two field elements modulo p; negative limbs are carried with arithmetic shifts. */
   // local
   function fpSub(a: Field, b: Field): Field {
-    return fpReduce(al_wrap((al_vec_ref(a, 0n) - al_vec_ref(b, 0n))), al_wrap((al_vec_ref(a, 1n) - al_vec_ref(b, 1n))), al_wrap((al_vec_ref(a, 2n) - al_vec_ref(b, 2n))), al_wrap((al_vec_ref(a, 3n) - al_vec_ref(b, 3n))), al_wrap((al_vec_ref(a, 4n) - al_vec_ref(b, 4n))), al_wrap((al_vec_ref(a, 5n) - al_vec_ref(b, 5n))), al_wrap((al_vec_ref(a, 6n) - al_vec_ref(b, 6n))), al_wrap((al_vec_ref(a, 7n) - al_vec_ref(b, 7n))), al_wrap((al_vec_ref(a, 8n) - al_vec_ref(b, 8n))), al_wrap((al_vec_ref(a, 9n) - al_vec_ref(b, 9n))), al_wrap((al_vec_ref(a, 10n) - al_vec_ref(b, 10n))), al_wrap((al_vec_ref(a, 11n) - al_vec_ref(b, 11n))), al_wrap((al_vec_ref(a, 12n) - al_vec_ref(b, 12n))), al_wrap((al_vec_ref(a, 13n) - al_vec_ref(b, 13n))), al_wrap((al_vec_ref(a, 14n) - al_vec_ref(b, 14n))));
+    return fpBinopReduce(fx, a, b);
   }
 
   /**
@@ -943,43 +1008,13 @@ export namespace acr_tls {
    */
   // local
   function fpMul(a: Field, b: Field): Field {
-    const a0 = al_vec_ref(a, 0n);
-    const a1 = al_vec_ref(a, 1n);
-    const a2 = al_vec_ref(a, 2n);
-    const a3 = al_vec_ref(a, 3n);
-    const a4 = al_vec_ref(a, 4n);
-    const a5 = al_vec_ref(a, 5n);
-    const a6 = al_vec_ref(a, 6n);
-    const a7 = al_vec_ref(a, 7n);
-    const a8 = al_vec_ref(a, 8n);
-    const a9 = al_vec_ref(a, 9n);
-    const a10 = al_vec_ref(a, 10n);
-    const a11 = al_vec_ref(a, 11n);
-    const a12 = al_vec_ref(a, 12n);
-    const a13 = al_vec_ref(a, 13n);
-    const a14 = al_vec_ref(a, 14n);
-    const b0 = al_vec_ref(b, 0n);
-    const b1 = al_vec_ref(b, 1n);
-    const b2 = al_vec_ref(b, 2n);
-    const b3 = al_vec_ref(b, 3n);
-    const b4 = al_vec_ref(b, 4n);
-    const b5 = al_vec_ref(b, 5n);
-    const b6 = al_vec_ref(b, 6n);
-    const b7 = al_vec_ref(b, 7n);
-    const b8 = al_vec_ref(b, 8n);
-    const b9 = al_vec_ref(b, 9n);
-    const b10 = al_vec_ref(b, 10n);
-    const b11 = al_vec_ref(b, 11n);
-    const b12 = al_vec_ref(b, 12n);
-    const b13 = al_vec_ref(b, 13n);
-    const b14 = al_vec_ref(b, 14n);
-    return fpReduce(al_wrap((al_wrap((a0 * b0)) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a1 * b14)) + al_wrap((al_wrap((a2 * b13)) + al_wrap((a3 * b12)))))) + al_wrap((al_wrap((al_wrap((a4 * b11)) + al_wrap((a5 * b10)))) + al_wrap((al_wrap((a6 * b9)) + al_wrap((a7 * b8)))))))) + al_wrap((al_wrap((al_wrap((a8 * b7)) + al_wrap((al_wrap((a9 * b6)) + al_wrap((a10 * b5)))))) + al_wrap((al_wrap((al_wrap((a11 * b4)) + al_wrap((a12 * b3)))) + al_wrap((al_wrap((a13 * b2)) + al_wrap((a14 * b1)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b1)) + al_wrap((a1 * b0)))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a2 * b14)) + al_wrap((al_wrap((a3 * b13)) + al_wrap((a4 * b12)))))) + al_wrap((al_wrap((a5 * b11)) + al_wrap((al_wrap((a6 * b10)) + al_wrap((a7 * b9)))))))) + al_wrap((al_wrap((al_wrap((a8 * b8)) + al_wrap((al_wrap((a9 * b7)) + al_wrap((a10 * b6)))))) + al_wrap((al_wrap((al_wrap((a11 * b5)) + al_wrap((a12 * b4)))) + al_wrap((al_wrap((a13 * b3)) + al_wrap((a14 * b2)))))))))))))), al_wrap((al_wrap((al_wrap((a0 * b2)) + al_wrap((al_wrap((a1 * b1)) + al_wrap((a2 * b0)))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a3 * b14)) + al_wrap((al_wrap((a4 * b13)) + al_wrap((a5 * b12)))))) + al_wrap((al_wrap((a6 * b11)) + al_wrap((al_wrap((a7 * b10)) + al_wrap((a8 * b9)))))))) + al_wrap((al_wrap((al_wrap((a9 * b8)) + al_wrap((al_wrap((a10 * b7)) + al_wrap((a11 * b6)))))) + al_wrap((al_wrap((a12 * b5)) + al_wrap((al_wrap((a13 * b4)) + al_wrap((a14 * b3)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b3)) + al_wrap((a1 * b2)))) + al_wrap((al_wrap((a2 * b1)) + al_wrap((a3 * b0)))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a4 * b14)) + al_wrap((a5 * b13)))) + al_wrap((al_wrap((a6 * b12)) + al_wrap((al_wrap((a7 * b11)) + al_wrap((a8 * b10)))))))) + al_wrap((al_wrap((al_wrap((a9 * b9)) + al_wrap((al_wrap((a10 * b8)) + al_wrap((a11 * b7)))))) + al_wrap((al_wrap((a12 * b6)) + al_wrap((al_wrap((a13 * b5)) + al_wrap((a14 * b4)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b4)) + al_wrap((a1 * b3)))) + al_wrap((al_wrap((a2 * b2)) + al_wrap((al_wrap((a3 * b1)) + al_wrap((a4 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a5 * b14)) + al_wrap((a6 * b13)))) + al_wrap((al_wrap((a7 * b12)) + al_wrap((al_wrap((a8 * b11)) + al_wrap((a9 * b10)))))))) + al_wrap((al_wrap((al_wrap((a10 * b9)) + al_wrap((a11 * b8)))) + al_wrap((al_wrap((a12 * b7)) + al_wrap((al_wrap((a13 * b6)) + al_wrap((a14 * b5)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b5)) + al_wrap((al_wrap((a1 * b4)) + al_wrap((a2 * b3)))))) + al_wrap((al_wrap((a3 * b2)) + al_wrap((al_wrap((a4 * b1)) + al_wrap((a5 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a6 * b14)) + al_wrap((a7 * b13)))) + al_wrap((al_wrap((a8 * b12)) + al_wrap((a9 * b11)))))) + al_wrap((al_wrap((al_wrap((a10 * b10)) + al_wrap((a11 * b9)))) + al_wrap((al_wrap((a12 * b8)) + al_wrap((al_wrap((a13 * b7)) + al_wrap((a14 * b6)))))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b6)) + al_wrap((al_wrap((a1 * b5)) + al_wrap((a2 * b4)))))) + al_wrap((al_wrap((al_wrap((a3 * b3)) + al_wrap((a4 * b2)))) + al_wrap((al_wrap((a5 * b1)) + al_wrap((a6 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((al_wrap((a7 * b14)) + al_wrap((a8 * b13)))) + al_wrap((al_wrap((a9 * b12)) + al_wrap((a10 * b11)))))) + al_wrap((al_wrap((al_wrap((a11 * b10)) + al_wrap((a12 * b9)))) + al_wrap((al_wrap((a13 * b8)) + al_wrap((a14 * b7)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b7)) + al_wrap((a1 * b6)))) + al_wrap((al_wrap((a2 * b5)) + al_wrap((a3 * b4)))))) + al_wrap((al_wrap((al_wrap((a4 * b3)) + al_wrap((a5 * b2)))) + al_wrap((al_wrap((a6 * b1)) + al_wrap((a7 * b0)))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a8 * b14)) + al_wrap((al_wrap((a9 * b13)) + al_wrap((a10 * b12)))))) + al_wrap((al_wrap((al_wrap((a11 * b11)) + al_wrap((a12 * b10)))) + al_wrap((al_wrap((a13 * b9)) + al_wrap((a14 * b8)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b8)) + al_wrap((a1 * b7)))) + al_wrap((al_wrap((a2 * b6)) + al_wrap((a3 * b5)))))) + al_wrap((al_wrap((al_wrap((a4 * b4)) + al_wrap((a5 * b3)))) + al_wrap((al_wrap((a6 * b2)) + al_wrap((al_wrap((a7 * b1)) + al_wrap((a8 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a9 * b14)) + al_wrap((al_wrap((a10 * b13)) + al_wrap((a11 * b12)))))) + al_wrap((al_wrap((a12 * b11)) + al_wrap((al_wrap((a13 * b10)) + al_wrap((a14 * b9)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b9)) + al_wrap((a1 * b8)))) + al_wrap((al_wrap((a2 * b7)) + al_wrap((al_wrap((a3 * b6)) + al_wrap((a4 * b5)))))))) + al_wrap((al_wrap((al_wrap((a5 * b4)) + al_wrap((a6 * b3)))) + al_wrap((al_wrap((a7 * b2)) + al_wrap((al_wrap((a8 * b1)) + al_wrap((a9 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a10 * b14)) + al_wrap((a11 * b13)))) + al_wrap((al_wrap((a12 * b12)) + al_wrap((al_wrap((a13 * b11)) + al_wrap((a14 * b10)))))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b10)) + al_wrap((a1 * b9)))) + al_wrap((al_wrap((a2 * b8)) + al_wrap((al_wrap((a3 * b7)) + al_wrap((a4 * b6)))))))) + al_wrap((al_wrap((al_wrap((a5 * b5)) + al_wrap((al_wrap((a6 * b4)) + al_wrap((a7 * b3)))))) + al_wrap((al_wrap((a8 * b2)) + al_wrap((al_wrap((a9 * b1)) + al_wrap((a10 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((al_wrap((a11 * b14)) + al_wrap((a12 * b13)))) + al_wrap((al_wrap((a13 * b12)) + al_wrap((a14 * b11)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b11)) + al_wrap((al_wrap((a1 * b10)) + al_wrap((a2 * b9)))))) + al_wrap((al_wrap((a3 * b8)) + al_wrap((al_wrap((a4 * b7)) + al_wrap((a5 * b6)))))))) + al_wrap((al_wrap((al_wrap((a6 * b5)) + al_wrap((al_wrap((a7 * b4)) + al_wrap((a8 * b3)))))) + al_wrap((al_wrap((a9 * b2)) + al_wrap((al_wrap((a10 * b1)) + al_wrap((a11 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((a12 * b14)) + al_wrap((al_wrap((a13 * b13)) + al_wrap((a14 * b12)))))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b12)) + al_wrap((al_wrap((a1 * b11)) + al_wrap((a2 * b10)))))) + al_wrap((al_wrap((a3 * b9)) + al_wrap((al_wrap((a4 * b8)) + al_wrap((a5 * b7)))))))) + al_wrap((al_wrap((al_wrap((a6 * b6)) + al_wrap((al_wrap((a7 * b5)) + al_wrap((a8 * b4)))))) + al_wrap((al_wrap((al_wrap((a9 * b3)) + al_wrap((a10 * b2)))) + al_wrap((al_wrap((a11 * b1)) + al_wrap((a12 * b0)))))))))) + al_wrap((19n * al_wrap((al_wrap((a13 * b14)) + al_wrap((a14 * b13)))))))), al_wrap((al_wrap((al_wrap((al_wrap((al_wrap((a0 * b13)) + al_wrap((al_wrap((a1 * b12)) + al_wrap((a2 * b11)))))) + al_wrap((al_wrap((al_wrap((a3 * b10)) + al_wrap((a4 * b9)))) + al_wrap((al_wrap((a5 * b8)) + al_wrap((a6 * b7)))))))) + al_wrap((al_wrap((al_wrap((a7 * b6)) + al_wrap((al_wrap((a8 * b5)) + al_wrap((a9 * b4)))))) + al_wrap((al_wrap((al_wrap((a10 * b3)) + al_wrap((a11 * b2)))) + al_wrap((al_wrap((a12 * b1)) + al_wrap((a13 * b0)))))))))) + al_wrap((19n * al_wrap((a14 * b14)))))), al_wrap((al_wrap((al_wrap((al_wrap((a0 * b14)) + al_wrap((al_wrap((a1 * b13)) + al_wrap((a2 * b12)))))) + al_wrap((al_wrap((al_wrap((a3 * b11)) + al_wrap((a4 * b10)))) + al_wrap((al_wrap((a5 * b9)) + al_wrap((a6 * b8)))))))) + al_wrap((al_wrap((al_wrap((al_wrap((a7 * b7)) + al_wrap((a8 * b6)))) + al_wrap((al_wrap((a9 * b5)) + al_wrap((a10 * b4)))))) + al_wrap((al_wrap((al_wrap((a11 * b3)) + al_wrap((a12 * b2)))) + al_wrap((al_wrap((a13 * b1)) + al_wrap((a14 * b0)))))))))));
+    return fpMulBody(a, b);
   }
 
   /** Multiply by the public Montgomery coefficient without a full convolution. */
   // local
   function fpScale(a: Field, k: bigint): Field {
-    return fpReduce(al_wrap((k * al_vec_ref(a, 0n))), al_wrap((k * al_vec_ref(a, 1n))), al_wrap((k * al_vec_ref(a, 2n))), al_wrap((k * al_vec_ref(a, 3n))), al_wrap((k * al_vec_ref(a, 4n))), al_wrap((k * al_vec_ref(a, 5n))), al_wrap((k * al_vec_ref(a, 6n))), al_wrap((k * al_vec_ref(a, 7n))), al_wrap((k * al_vec_ref(a, 8n))), al_wrap((k * al_vec_ref(a, 9n))), al_wrap((k * al_vec_ref(a, 10n))), al_wrap((k * al_vec_ref(a, 11n))), al_wrap((k * al_vec_ref(a, 12n))), al_wrap((k * al_vec_ref(a, 13n))), al_wrap((k * al_vec_ref(a, 14n))));
+    return fpScaleReduce(a, k);
   }
 
   /** Build the public field constants smaller than one limb. */
@@ -1057,23 +1092,7 @@ export namespace acr_tls {
   // local
   function fpSelect(a: Field, b: Field, bit: bigint): Field {
     const mask = al_wrap((-bit));
-    const r: bigint[] /* len=15 */ = [...[
-      fpSelectLimb(a, b, mask, 0n),
-      fpSelectLimb(a, b, mask, 1n),
-      fpSelectLimb(a, b, mask, 2n),
-      fpSelectLimb(a, b, mask, 3n),
-      fpSelectLimb(a, b, mask, 4n),
-      fpSelectLimb(a, b, mask, 5n),
-      fpSelectLimb(a, b, mask, 6n),
-      fpSelectLimb(a, b, mask, 7n),
-      fpSelectLimb(a, b, mask, 8n),
-      fpSelectLimb(a, b, mask, 9n),
-      fpSelectLimb(a, b, mask, 10n),
-      fpSelectLimb(a, b, mask, 11n),
-      fpSelectLimb(a, b, mask, 12n),
-      fpSelectLimb(a, b, mask, 13n),
-      fpSelectLimb(a, b, mask, 14n)
-    ]];
+    const r: bigint[] /* len=15 */ = fpSelectLimbs(a, b, mask);
     return r;
   }
 
@@ -1083,22 +1102,7 @@ export namespace acr_tls {
    */
   // local
   function fpSquare(a: Field): Field {
-    const a0 = al_vec_ref(a, 0n);
-    const a1 = al_vec_ref(a, 1n);
-    const a2 = al_vec_ref(a, 2n);
-    const a3 = al_vec_ref(a, 3n);
-    const a4 = al_vec_ref(a, 4n);
-    const a5 = al_vec_ref(a, 5n);
-    const a6 = al_vec_ref(a, 6n);
-    const a7 = al_vec_ref(a, 7n);
-    const a8 = al_vec_ref(a, 8n);
-    const a9 = al_vec_ref(a, 9n);
-    const a10 = al_vec_ref(a, 10n);
-    const a11 = al_vec_ref(a, 11n);
-    const a12 = al_vec_ref(a, 12n);
-    const a13 = al_vec_ref(a, 13n);
-    const a14 = al_vec_ref(a, 14n);
-    return fpReduce(al_wrap((al_wrap((a0 * a0)) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a1 * a14)) + al_wrap((al_wrap((a2 * a13)) + al_wrap((a3 * a12)))))) + al_wrap((al_wrap((al_wrap((a4 * a11)) + al_wrap((a5 * a10)))) + al_wrap((al_wrap((a6 * a9)) + al_wrap((a7 * a8)))))))))))), al_wrap((al_wrap((2n * al_wrap((a0 * a1)))) + al_wrap((al_wrap((19n * al_wrap((a8 * a8)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a2 * a14)) + al_wrap((al_wrap((a3 * a13)) + al_wrap((a4 * a12)))))) + al_wrap((al_wrap((a5 * a11)) + al_wrap((al_wrap((a6 * a10)) + al_wrap((a7 * a9)))))))))))))), al_wrap((al_wrap((a1 * a1)) + al_wrap((al_wrap((2n * al_wrap((a0 * a2)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a3 * a14)) + al_wrap((al_wrap((a4 * a13)) + al_wrap((a5 * a12)))))) + al_wrap((al_wrap((a6 * a11)) + al_wrap((al_wrap((a7 * a10)) + al_wrap((a8 * a9)))))))))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a3)) + al_wrap((a1 * a2)))))) + al_wrap((al_wrap((19n * al_wrap((a9 * a9)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a4 * a14)) + al_wrap((a5 * a13)))) + al_wrap((al_wrap((a6 * a12)) + al_wrap((al_wrap((a7 * a11)) + al_wrap((a8 * a10)))))))))))))), al_wrap((al_wrap((a2 * a2)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a4)) + al_wrap((a1 * a3)))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a5 * a14)) + al_wrap((a6 * a13)))) + al_wrap((al_wrap((a7 * a12)) + al_wrap((al_wrap((a8 * a11)) + al_wrap((a9 * a10)))))))))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a5)) + al_wrap((al_wrap((a1 * a4)) + al_wrap((a2 * a3)))))))) + al_wrap((al_wrap((19n * al_wrap((a10 * a10)))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a6 * a14)) + al_wrap((a7 * a13)))) + al_wrap((al_wrap((a8 * a12)) + al_wrap((a9 * a11)))))))))))), al_wrap((al_wrap((a3 * a3)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((a0 * a6)) + al_wrap((al_wrap((a1 * a5)) + al_wrap((a2 * a4)))))))) + al_wrap((38n * al_wrap((al_wrap((al_wrap((a7 * a14)) + al_wrap((a8 * a13)))) + al_wrap((al_wrap((a9 * a12)) + al_wrap((a10 * a11)))))))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a7)) + al_wrap((a1 * a6)))) + al_wrap((al_wrap((a2 * a5)) + al_wrap((a3 * a4)))))))) + al_wrap((al_wrap((19n * al_wrap((a11 * a11)))) + al_wrap((38n * al_wrap((al_wrap((a8 * a14)) + al_wrap((al_wrap((a9 * a13)) + al_wrap((a10 * a12)))))))))))), al_wrap((al_wrap((a4 * a4)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a8)) + al_wrap((a1 * a7)))) + al_wrap((al_wrap((a2 * a6)) + al_wrap((a3 * a5)))))))) + al_wrap((38n * al_wrap((al_wrap((a9 * a14)) + al_wrap((al_wrap((a10 * a13)) + al_wrap((a11 * a12)))))))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a9)) + al_wrap((a1 * a8)))) + al_wrap((al_wrap((a2 * a7)) + al_wrap((al_wrap((a3 * a6)) + al_wrap((a4 * a5)))))))))) + al_wrap((al_wrap((19n * al_wrap((a12 * a12)))) + al_wrap((38n * al_wrap((al_wrap((a10 * a14)) + al_wrap((a11 * a13)))))))))), al_wrap((al_wrap((a5 * a5)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a10)) + al_wrap((a1 * a9)))) + al_wrap((al_wrap((a2 * a8)) + al_wrap((al_wrap((a3 * a7)) + al_wrap((a4 * a6)))))))))) + al_wrap((38n * al_wrap((al_wrap((a11 * a14)) + al_wrap((a12 * a13)))))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a11)) + al_wrap((al_wrap((a1 * a10)) + al_wrap((a2 * a9)))))) + al_wrap((al_wrap((a3 * a8)) + al_wrap((al_wrap((a4 * a7)) + al_wrap((a5 * a6)))))))))) + al_wrap((al_wrap((19n * al_wrap((a13 * a13)))) + al_wrap((38n * al_wrap((a12 * a14)))))))), al_wrap((al_wrap((a6 * a6)) + al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a12)) + al_wrap((al_wrap((a1 * a11)) + al_wrap((a2 * a10)))))) + al_wrap((al_wrap((a3 * a9)) + al_wrap((al_wrap((a4 * a8)) + al_wrap((a5 * a7)))))))))) + al_wrap((38n * al_wrap((a13 * a14)))))))), al_wrap((al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a13)) + al_wrap((al_wrap((a1 * a12)) + al_wrap((a2 * a11)))))) + al_wrap((al_wrap((al_wrap((a3 * a10)) + al_wrap((a4 * a9)))) + al_wrap((al_wrap((a5 * a8)) + al_wrap((a6 * a7)))))))))) + al_wrap((19n * al_wrap((a14 * a14)))))), al_wrap((al_wrap((a7 * a7)) + al_wrap((2n * al_wrap((al_wrap((al_wrap((a0 * a14)) + al_wrap((al_wrap((a1 * a13)) + al_wrap((a2 * a12)))))) + al_wrap((al_wrap((al_wrap((a3 * a11)) + al_wrap((a4 * a10)))) + al_wrap((al_wrap((a5 * a9)) + al_wrap((a6 * a8)))))))))))));
+    return fpSquareBody(a);
   }
 
   /** Repeated squares over a fixed field exponent or addition-chain segment. */
@@ -1196,1000 +1200,110 @@ export namespace acr_tls {
     return x25519Scalarmult(k, base9);
   }
 
+  /** Emit 20-round unrolled ChaCha20 keystream XOR into flat let* locals so state stays in registers. */
+  // macro
+  export function chacha20UnrolledXor64(key: unknown, ctr: unknown, nonce: unknown, data: unknown, off: unknown): unknown {
+    const xsym = ((i) => {
+      return stringToSymbol(("x" + al_str(i)));
+    });
+    const rot32 = ((v, l, r) => {
+      return [sym("fxand"), [sym("fxor"), [sym("fxshl"), v, l], [sym("fxshr"), v, r]], 4294967295n];
+    });
+    const qrStep = ((a, b, d, l, r, acc) => {
+      return cons(
+        [d, rot32(d, l, r)],
+        cons([d, [sym("fxxor"), d, a]], cons([a, [sym("fxand"), [sym("fx+"), a, b], 4294967295n]], acc))
+      );
+    });
+    const qr = ((ia, ib, ic, id, acc) => {
+      const a = xsym(ia);
+      const b = xsym(ib);
+      const c = xsym(ic);
+      const d = xsym(id);
+      return qrStep(c, d, b, 7n, 25n, qrStep(a, b, d, 8n, 24n, qrStep(c, d, b, 12n, 20n, qrStep(a, b, d, 16n, 16n, acc))));
+    });
+    const dr = ((acc) => {
+      return qr(3n, 4n, 9n, 14n, qr(2n, 7n, 8n, 13n, qr(1n, 6n, 11n, 12n, qr(0n, 5n, 10n, 15n, qr(3n, 7n, 11n, 15n, qr(2n, 6n, 10n, 14n, qr(1n, 5n, 9n, 13n, qr(0n, 4n, 8n, 12n, acc))))))));
+    });
+    const rounds = ((self, n, acc) => {
+      if ((n <= 0n)) {
+        return acc;
+      } else {
+        return self(self, (n - 1n), dr(acc));
+      }
+    });
+    const initBnds = [
+      [sym("k0"), [sym("bytes-u32-at"), key, 0n]],
+      [sym("k1"), [sym("bytes-u32-at"), key, 4n]],
+      [sym("k2"), [sym("bytes-u32-at"), key, 8n]],
+      [sym("k3"), [sym("bytes-u32-at"), key, 12n]],
+      [sym("k4"), [sym("bytes-u32-at"), key, 16n]],
+      [sym("k5"), [sym("bytes-u32-at"), key, 20n]],
+      [sym("k6"), [sym("bytes-u32-at"), key, 24n]],
+      [sym("k7"), [sym("bytes-u32-at"), key, 28n]],
+      [sym("n0"), [sym("bytes-u32-at"), nonce, 0n]],
+      [sym("n1"), [sym("bytes-u32-at"), nonce, 4n]],
+      [sym("n2"), [sym("bytes-u32-at"), nonce, 8n]],
+      [sym("x0"), 1634760805n],
+      [sym("x1"), 857760878n],
+      [sym("x2"), 2036477234n],
+      [sym("x3"), 1797285236n],
+      [sym("x4"), sym("k0")],
+      [sym("x5"), sym("k1")],
+      [sym("x6"), sym("k2")],
+      [sym("x7"), sym("k3")],
+      [sym("x8"), sym("k4")],
+      [sym("x9"), sym("k5")],
+      [sym("x10"), sym("k6")],
+      [sym("x11"), sym("k7")],
+      [sym("x12"), ctr],
+      [sym("x13"), sym("n0")],
+      [sym("x14"), sym("n1")],
+      [sym("x15"), sym("n2")]
+    ];
+    const inits = [
+      1634760805n,
+      857760878n,
+      2036477234n,
+      1797285236n,
+      sym("k0"),
+      sym("k1"),
+      sym("k2"),
+      sym("k3"),
+      sym("k4"),
+      sym("k5"),
+      sym("k6"),
+      sym("k7"),
+      ctr,
+      sym("n0"),
+      sym("n1"),
+      sym("n2")
+    ];
+    const outWords = ((self, i, ys, acc) => {
+      if ((ys === null)) {
+        return cons(sym("cat"), reverse(acc));
+      } else {
+        const pos = ((i === 0n) ? off : [sym("fx+"), off, (i * 4n)]);
+        return self(self, (i + 1n), tail(ys), cons(
+          [
+            sym("bytes-u32"),
+            [sym("fxxor"), [sym("fx+"), xsym(i), head(ys)], [sym("bytes-u32-at"), data, pos]]
+          ],
+          acc
+        ));
+      }
+    });
+    const allBnds = reverse(rounds(rounds, 10n, reverse(initBnds)));
+    return [sym("let*"), allBnds, outWords(outWords, 0n, inits, null)];
+  }
+
   /**
    * XOR the 64 bytes at data[off..off+64) with the keystream block for counter ctr. All twenty rounds
-   * are unrolled directly in locals (zero defmacro overhead) so the state stays in registers/frame.
+   * are unrolled at compile time into flat locals so the state stays in registers/frame.
    */
   // local
   function chacha20Xor64(key: string, ctr: bigint, nonce: string, data: string, off: bigint): string {
-    const k0 = bytesU32At(key, 0n);
-    const k1 = bytesU32At(key, 4n);
-    const k2 = bytesU32At(key, 8n);
-    const k3 = bytesU32At(key, 12n);
-    const k4 = bytesU32At(key, 16n);
-    const k5 = bytesU32At(key, 20n);
-    const k6 = bytesU32At(key, 24n);
-    const k7 = bytesU32At(key, 28n);
-    const n0 = bytesU32At(nonce, 0n);
-    const n1 = bytesU32At(nonce, 4n);
-    const n2 = bytesU32At(nonce, 8n);
-    const x0 = 1634760805n;
-    const x1 = 857760878n;
-    const x2 = 2036477234n;
-    const x3 = 1797285236n;
-    const x4 = k0;
-    const x5 = k1;
-    const x6 = k2;
-    const x7 = k3;
-    const x8 = k4;
-    const x9 = k5;
-    const x10 = k6;
-    const x11 = k7;
-    const x12 = ctr;
-    const x13 = n0;
-    const x14 = n1;
-    const x15 = n2;
-    const x0_2 = (al_wrap((x0 + x4)) & 4294967295n);
-    const x12_2 = (x12 ^ x0_2);
-    const x12_3 = ((al_wrap((x12_2 << 16n)) | (x12_2 >> 16n)) & 4294967295n);
-    const x8_2 = (al_wrap((x8 + x12_3)) & 4294967295n);
-    const x4_2 = (x4 ^ x8_2);
-    const x4_3 = ((al_wrap((x4_2 << 12n)) | (x4_2 >> 20n)) & 4294967295n);
-    const x0_3 = (al_wrap((x0_2 + x4_3)) & 4294967295n);
-    const x12_4 = (x12_3 ^ x0_3);
-    const x12_5 = ((al_wrap((x12_4 << 8n)) | (x12_4 >> 24n)) & 4294967295n);
-    const x8_3 = (al_wrap((x8_2 + x12_5)) & 4294967295n);
-    const x4_4 = (x4_3 ^ x8_3);
-    const x4_5 = ((al_wrap((x4_4 << 7n)) | (x4_4 >> 25n)) & 4294967295n);
-    const x1_2 = (al_wrap((x1 + x5)) & 4294967295n);
-    const x13_2 = (x13 ^ x1_2);
-    const x13_3 = ((al_wrap((x13_2 << 16n)) | (x13_2 >> 16n)) & 4294967295n);
-    const x9_2 = (al_wrap((x9 + x13_3)) & 4294967295n);
-    const x5_2 = (x5 ^ x9_2);
-    const x5_3 = ((al_wrap((x5_2 << 12n)) | (x5_2 >> 20n)) & 4294967295n);
-    const x1_3 = (al_wrap((x1_2 + x5_3)) & 4294967295n);
-    const x13_4 = (x13_3 ^ x1_3);
-    const x13_5 = ((al_wrap((x13_4 << 8n)) | (x13_4 >> 24n)) & 4294967295n);
-    const x9_3 = (al_wrap((x9_2 + x13_5)) & 4294967295n);
-    const x5_4 = (x5_3 ^ x9_3);
-    const x5_5 = ((al_wrap((x5_4 << 7n)) | (x5_4 >> 25n)) & 4294967295n);
-    const x2_2 = (al_wrap((x2 + x6)) & 4294967295n);
-    const x14_2 = (x14 ^ x2_2);
-    const x14_3 = ((al_wrap((x14_2 << 16n)) | (x14_2 >> 16n)) & 4294967295n);
-    const x10_2 = (al_wrap((x10 + x14_3)) & 4294967295n);
-    const x6_2 = (x6 ^ x10_2);
-    const x6_3 = ((al_wrap((x6_2 << 12n)) | (x6_2 >> 20n)) & 4294967295n);
-    const x2_3 = (al_wrap((x2_2 + x6_3)) & 4294967295n);
-    const x14_4 = (x14_3 ^ x2_3);
-    const x14_5 = ((al_wrap((x14_4 << 8n)) | (x14_4 >> 24n)) & 4294967295n);
-    const x10_3 = (al_wrap((x10_2 + x14_5)) & 4294967295n);
-    const x6_4 = (x6_3 ^ x10_3);
-    const x6_5 = ((al_wrap((x6_4 << 7n)) | (x6_4 >> 25n)) & 4294967295n);
-    const x3_2 = (al_wrap((x3 + x7)) & 4294967295n);
-    const x15_2 = (x15 ^ x3_2);
-    const x15_3 = ((al_wrap((x15_2 << 16n)) | (x15_2 >> 16n)) & 4294967295n);
-    const x11_2 = (al_wrap((x11 + x15_3)) & 4294967295n);
-    const x7_2 = (x7 ^ x11_2);
-    const x7_3 = ((al_wrap((x7_2 << 12n)) | (x7_2 >> 20n)) & 4294967295n);
-    const x3_3 = (al_wrap((x3_2 + x7_3)) & 4294967295n);
-    const x15_4 = (x15_3 ^ x3_3);
-    const x15_5 = ((al_wrap((x15_4 << 8n)) | (x15_4 >> 24n)) & 4294967295n);
-    const x11_3 = (al_wrap((x11_2 + x15_5)) & 4294967295n);
-    const x7_4 = (x7_3 ^ x11_3);
-    const x7_5 = ((al_wrap((x7_4 << 7n)) | (x7_4 >> 25n)) & 4294967295n);
-    const x0_4 = (al_wrap((x0_3 + x5_5)) & 4294967295n);
-    const x15_6 = (x15_5 ^ x0_4);
-    const x15_7 = ((al_wrap((x15_6 << 16n)) | (x15_6 >> 16n)) & 4294967295n);
-    const x10_4 = (al_wrap((x10_3 + x15_7)) & 4294967295n);
-    const x5_6 = (x5_5 ^ x10_4);
-    const x5_7 = ((al_wrap((x5_6 << 12n)) | (x5_6 >> 20n)) & 4294967295n);
-    const x0_5 = (al_wrap((x0_4 + x5_7)) & 4294967295n);
-    const x15_8 = (x15_7 ^ x0_5);
-    const x15_9 = ((al_wrap((x15_8 << 8n)) | (x15_8 >> 24n)) & 4294967295n);
-    const x10_5 = (al_wrap((x10_4 + x15_9)) & 4294967295n);
-    const x5_8 = (x5_7 ^ x10_5);
-    const x5_9 = ((al_wrap((x5_8 << 7n)) | (x5_8 >> 25n)) & 4294967295n);
-    const x1_4 = (al_wrap((x1_3 + x6_5)) & 4294967295n);
-    const x12_6 = (x12_5 ^ x1_4);
-    const x12_7 = ((al_wrap((x12_6 << 16n)) | (x12_6 >> 16n)) & 4294967295n);
-    const x11_4 = (al_wrap((x11_3 + x12_7)) & 4294967295n);
-    const x6_6 = (x6_5 ^ x11_4);
-    const x6_7 = ((al_wrap((x6_6 << 12n)) | (x6_6 >> 20n)) & 4294967295n);
-    const x1_5 = (al_wrap((x1_4 + x6_7)) & 4294967295n);
-    const x12_8 = (x12_7 ^ x1_5);
-    const x12_9 = ((al_wrap((x12_8 << 8n)) | (x12_8 >> 24n)) & 4294967295n);
-    const x11_5 = (al_wrap((x11_4 + x12_9)) & 4294967295n);
-    const x6_8 = (x6_7 ^ x11_5);
-    const x6_9 = ((al_wrap((x6_8 << 7n)) | (x6_8 >> 25n)) & 4294967295n);
-    const x2_4 = (al_wrap((x2_3 + x7_5)) & 4294967295n);
-    const x13_6 = (x13_5 ^ x2_4);
-    const x13_7 = ((al_wrap((x13_6 << 16n)) | (x13_6 >> 16n)) & 4294967295n);
-    const x8_4 = (al_wrap((x8_3 + x13_7)) & 4294967295n);
-    const x7_6 = (x7_5 ^ x8_4);
-    const x7_7 = ((al_wrap((x7_6 << 12n)) | (x7_6 >> 20n)) & 4294967295n);
-    const x2_5 = (al_wrap((x2_4 + x7_7)) & 4294967295n);
-    const x13_8 = (x13_7 ^ x2_5);
-    const x13_9 = ((al_wrap((x13_8 << 8n)) | (x13_8 >> 24n)) & 4294967295n);
-    const x8_5 = (al_wrap((x8_4 + x13_9)) & 4294967295n);
-    const x7_8 = (x7_7 ^ x8_5);
-    const x7_9 = ((al_wrap((x7_8 << 7n)) | (x7_8 >> 25n)) & 4294967295n);
-    const x3_4 = (al_wrap((x3_3 + x4_5)) & 4294967295n);
-    const x14_6 = (x14_5 ^ x3_4);
-    const x14_7 = ((al_wrap((x14_6 << 16n)) | (x14_6 >> 16n)) & 4294967295n);
-    const x9_4 = (al_wrap((x9_3 + x14_7)) & 4294967295n);
-    const x4_6 = (x4_5 ^ x9_4);
-    const x4_7 = ((al_wrap((x4_6 << 12n)) | (x4_6 >> 20n)) & 4294967295n);
-    const x3_5 = (al_wrap((x3_4 + x4_7)) & 4294967295n);
-    const x14_8 = (x14_7 ^ x3_5);
-    const x14_9 = ((al_wrap((x14_8 << 8n)) | (x14_8 >> 24n)) & 4294967295n);
-    const x9_5 = (al_wrap((x9_4 + x14_9)) & 4294967295n);
-    const x4_8 = (x4_7 ^ x9_5);
-    const x4_9 = ((al_wrap((x4_8 << 7n)) | (x4_8 >> 25n)) & 4294967295n);
-    const x0_6 = (al_wrap((x0_5 + x4_9)) & 4294967295n);
-    const x12_10 = (x12_9 ^ x0_6);
-    const x12_11 = ((al_wrap((x12_10 << 16n)) | (x12_10 >> 16n)) & 4294967295n);
-    const x8_6 = (al_wrap((x8_5 + x12_11)) & 4294967295n);
-    const x4_10 = (x4_9 ^ x8_6);
-    const x4_11 = ((al_wrap((x4_10 << 12n)) | (x4_10 >> 20n)) & 4294967295n);
-    const x0_7 = (al_wrap((x0_6 + x4_11)) & 4294967295n);
-    const x12_12 = (x12_11 ^ x0_7);
-    const x12_13 = ((al_wrap((x12_12 << 8n)) | (x12_12 >> 24n)) & 4294967295n);
-    const x8_7 = (al_wrap((x8_6 + x12_13)) & 4294967295n);
-    const x4_12 = (x4_11 ^ x8_7);
-    const x4_13 = ((al_wrap((x4_12 << 7n)) | (x4_12 >> 25n)) & 4294967295n);
-    const x1_6 = (al_wrap((x1_5 + x5_9)) & 4294967295n);
-    const x13_10 = (x13_9 ^ x1_6);
-    const x13_11 = ((al_wrap((x13_10 << 16n)) | (x13_10 >> 16n)) & 4294967295n);
-    const x9_6 = (al_wrap((x9_5 + x13_11)) & 4294967295n);
-    const x5_10 = (x5_9 ^ x9_6);
-    const x5_11 = ((al_wrap((x5_10 << 12n)) | (x5_10 >> 20n)) & 4294967295n);
-    const x1_7 = (al_wrap((x1_6 + x5_11)) & 4294967295n);
-    const x13_12 = (x13_11 ^ x1_7);
-    const x13_13 = ((al_wrap((x13_12 << 8n)) | (x13_12 >> 24n)) & 4294967295n);
-    const x9_7 = (al_wrap((x9_6 + x13_13)) & 4294967295n);
-    const x5_12 = (x5_11 ^ x9_7);
-    const x5_13 = ((al_wrap((x5_12 << 7n)) | (x5_12 >> 25n)) & 4294967295n);
-    const x2_6 = (al_wrap((x2_5 + x6_9)) & 4294967295n);
-    const x14_10 = (x14_9 ^ x2_6);
-    const x14_11 = ((al_wrap((x14_10 << 16n)) | (x14_10 >> 16n)) & 4294967295n);
-    const x10_6 = (al_wrap((x10_5 + x14_11)) & 4294967295n);
-    const x6_10 = (x6_9 ^ x10_6);
-    const x6_11 = ((al_wrap((x6_10 << 12n)) | (x6_10 >> 20n)) & 4294967295n);
-    const x2_7 = (al_wrap((x2_6 + x6_11)) & 4294967295n);
-    const x14_12 = (x14_11 ^ x2_7);
-    const x14_13 = ((al_wrap((x14_12 << 8n)) | (x14_12 >> 24n)) & 4294967295n);
-    const x10_7 = (al_wrap((x10_6 + x14_13)) & 4294967295n);
-    const x6_12 = (x6_11 ^ x10_7);
-    const x6_13 = ((al_wrap((x6_12 << 7n)) | (x6_12 >> 25n)) & 4294967295n);
-    const x3_6 = (al_wrap((x3_5 + x7_9)) & 4294967295n);
-    const x15_10 = (x15_9 ^ x3_6);
-    const x15_11 = ((al_wrap((x15_10 << 16n)) | (x15_10 >> 16n)) & 4294967295n);
-    const x11_6 = (al_wrap((x11_5 + x15_11)) & 4294967295n);
-    const x7_10 = (x7_9 ^ x11_6);
-    const x7_11 = ((al_wrap((x7_10 << 12n)) | (x7_10 >> 20n)) & 4294967295n);
-    const x3_7 = (al_wrap((x3_6 + x7_11)) & 4294967295n);
-    const x15_12 = (x15_11 ^ x3_7);
-    const x15_13 = ((al_wrap((x15_12 << 8n)) | (x15_12 >> 24n)) & 4294967295n);
-    const x11_7 = (al_wrap((x11_6 + x15_13)) & 4294967295n);
-    const x7_12 = (x7_11 ^ x11_7);
-    const x7_13 = ((al_wrap((x7_12 << 7n)) | (x7_12 >> 25n)) & 4294967295n);
-    const x0_8 = (al_wrap((x0_7 + x5_13)) & 4294967295n);
-    const x15_14 = (x15_13 ^ x0_8);
-    const x15_15 = ((al_wrap((x15_14 << 16n)) | (x15_14 >> 16n)) & 4294967295n);
-    const x10_8 = (al_wrap((x10_7 + x15_15)) & 4294967295n);
-    const x5_14 = (x5_13 ^ x10_8);
-    const x5_15 = ((al_wrap((x5_14 << 12n)) | (x5_14 >> 20n)) & 4294967295n);
-    const x0_9 = (al_wrap((x0_8 + x5_15)) & 4294967295n);
-    const x15_16 = (x15_15 ^ x0_9);
-    const x15_17 = ((al_wrap((x15_16 << 8n)) | (x15_16 >> 24n)) & 4294967295n);
-    const x10_9 = (al_wrap((x10_8 + x15_17)) & 4294967295n);
-    const x5_16 = (x5_15 ^ x10_9);
-    const x5_17 = ((al_wrap((x5_16 << 7n)) | (x5_16 >> 25n)) & 4294967295n);
-    const x1_8 = (al_wrap((x1_7 + x6_13)) & 4294967295n);
-    const x12_14 = (x12_13 ^ x1_8);
-    const x12_15 = ((al_wrap((x12_14 << 16n)) | (x12_14 >> 16n)) & 4294967295n);
-    const x11_8 = (al_wrap((x11_7 + x12_15)) & 4294967295n);
-    const x6_14 = (x6_13 ^ x11_8);
-    const x6_15 = ((al_wrap((x6_14 << 12n)) | (x6_14 >> 20n)) & 4294967295n);
-    const x1_9 = (al_wrap((x1_8 + x6_15)) & 4294967295n);
-    const x12_16 = (x12_15 ^ x1_9);
-    const x12_17 = ((al_wrap((x12_16 << 8n)) | (x12_16 >> 24n)) & 4294967295n);
-    const x11_9 = (al_wrap((x11_8 + x12_17)) & 4294967295n);
-    const x6_16 = (x6_15 ^ x11_9);
-    const x6_17 = ((al_wrap((x6_16 << 7n)) | (x6_16 >> 25n)) & 4294967295n);
-    const x2_8 = (al_wrap((x2_7 + x7_13)) & 4294967295n);
-    const x13_14 = (x13_13 ^ x2_8);
-    const x13_15 = ((al_wrap((x13_14 << 16n)) | (x13_14 >> 16n)) & 4294967295n);
-    const x8_8 = (al_wrap((x8_7 + x13_15)) & 4294967295n);
-    const x7_14 = (x7_13 ^ x8_8);
-    const x7_15 = ((al_wrap((x7_14 << 12n)) | (x7_14 >> 20n)) & 4294967295n);
-    const x2_9 = (al_wrap((x2_8 + x7_15)) & 4294967295n);
-    const x13_16 = (x13_15 ^ x2_9);
-    const x13_17 = ((al_wrap((x13_16 << 8n)) | (x13_16 >> 24n)) & 4294967295n);
-    const x8_9 = (al_wrap((x8_8 + x13_17)) & 4294967295n);
-    const x7_16 = (x7_15 ^ x8_9);
-    const x7_17 = ((al_wrap((x7_16 << 7n)) | (x7_16 >> 25n)) & 4294967295n);
-    const x3_8 = (al_wrap((x3_7 + x4_13)) & 4294967295n);
-    const x14_14 = (x14_13 ^ x3_8);
-    const x14_15 = ((al_wrap((x14_14 << 16n)) | (x14_14 >> 16n)) & 4294967295n);
-    const x9_8 = (al_wrap((x9_7 + x14_15)) & 4294967295n);
-    const x4_14 = (x4_13 ^ x9_8);
-    const x4_15 = ((al_wrap((x4_14 << 12n)) | (x4_14 >> 20n)) & 4294967295n);
-    const x3_9 = (al_wrap((x3_8 + x4_15)) & 4294967295n);
-    const x14_16 = (x14_15 ^ x3_9);
-    const x14_17 = ((al_wrap((x14_16 << 8n)) | (x14_16 >> 24n)) & 4294967295n);
-    const x9_9 = (al_wrap((x9_8 + x14_17)) & 4294967295n);
-    const x4_16 = (x4_15 ^ x9_9);
-    const x4_17 = ((al_wrap((x4_16 << 7n)) | (x4_16 >> 25n)) & 4294967295n);
-    const x0_10 = (al_wrap((x0_9 + x4_17)) & 4294967295n);
-    const x12_18 = (x12_17 ^ x0_10);
-    const x12_19 = ((al_wrap((x12_18 << 16n)) | (x12_18 >> 16n)) & 4294967295n);
-    const x8_10 = (al_wrap((x8_9 + x12_19)) & 4294967295n);
-    const x4_18 = (x4_17 ^ x8_10);
-    const x4_19 = ((al_wrap((x4_18 << 12n)) | (x4_18 >> 20n)) & 4294967295n);
-    const x0_11 = (al_wrap((x0_10 + x4_19)) & 4294967295n);
-    const x12_20 = (x12_19 ^ x0_11);
-    const x12_21 = ((al_wrap((x12_20 << 8n)) | (x12_20 >> 24n)) & 4294967295n);
-    const x8_11 = (al_wrap((x8_10 + x12_21)) & 4294967295n);
-    const x4_20 = (x4_19 ^ x8_11);
-    const x4_21 = ((al_wrap((x4_20 << 7n)) | (x4_20 >> 25n)) & 4294967295n);
-    const x1_10 = (al_wrap((x1_9 + x5_17)) & 4294967295n);
-    const x13_18 = (x13_17 ^ x1_10);
-    const x13_19 = ((al_wrap((x13_18 << 16n)) | (x13_18 >> 16n)) & 4294967295n);
-    const x9_10 = (al_wrap((x9_9 + x13_19)) & 4294967295n);
-    const x5_18 = (x5_17 ^ x9_10);
-    const x5_19 = ((al_wrap((x5_18 << 12n)) | (x5_18 >> 20n)) & 4294967295n);
-    const x1_11 = (al_wrap((x1_10 + x5_19)) & 4294967295n);
-    const x13_20 = (x13_19 ^ x1_11);
-    const x13_21 = ((al_wrap((x13_20 << 8n)) | (x13_20 >> 24n)) & 4294967295n);
-    const x9_11 = (al_wrap((x9_10 + x13_21)) & 4294967295n);
-    const x5_20 = (x5_19 ^ x9_11);
-    const x5_21 = ((al_wrap((x5_20 << 7n)) | (x5_20 >> 25n)) & 4294967295n);
-    const x2_10 = (al_wrap((x2_9 + x6_17)) & 4294967295n);
-    const x14_18 = (x14_17 ^ x2_10);
-    const x14_19 = ((al_wrap((x14_18 << 16n)) | (x14_18 >> 16n)) & 4294967295n);
-    const x10_10 = (al_wrap((x10_9 + x14_19)) & 4294967295n);
-    const x6_18 = (x6_17 ^ x10_10);
-    const x6_19 = ((al_wrap((x6_18 << 12n)) | (x6_18 >> 20n)) & 4294967295n);
-    const x2_11 = (al_wrap((x2_10 + x6_19)) & 4294967295n);
-    const x14_20 = (x14_19 ^ x2_11);
-    const x14_21 = ((al_wrap((x14_20 << 8n)) | (x14_20 >> 24n)) & 4294967295n);
-    const x10_11 = (al_wrap((x10_10 + x14_21)) & 4294967295n);
-    const x6_20 = (x6_19 ^ x10_11);
-    const x6_21 = ((al_wrap((x6_20 << 7n)) | (x6_20 >> 25n)) & 4294967295n);
-    const x3_10 = (al_wrap((x3_9 + x7_17)) & 4294967295n);
-    const x15_18 = (x15_17 ^ x3_10);
-    const x15_19 = ((al_wrap((x15_18 << 16n)) | (x15_18 >> 16n)) & 4294967295n);
-    const x11_10 = (al_wrap((x11_9 + x15_19)) & 4294967295n);
-    const x7_18 = (x7_17 ^ x11_10);
-    const x7_19 = ((al_wrap((x7_18 << 12n)) | (x7_18 >> 20n)) & 4294967295n);
-    const x3_11 = (al_wrap((x3_10 + x7_19)) & 4294967295n);
-    const x15_20 = (x15_19 ^ x3_11);
-    const x15_21 = ((al_wrap((x15_20 << 8n)) | (x15_20 >> 24n)) & 4294967295n);
-    const x11_11 = (al_wrap((x11_10 + x15_21)) & 4294967295n);
-    const x7_20 = (x7_19 ^ x11_11);
-    const x7_21 = ((al_wrap((x7_20 << 7n)) | (x7_20 >> 25n)) & 4294967295n);
-    const x0_12 = (al_wrap((x0_11 + x5_21)) & 4294967295n);
-    const x15_22 = (x15_21 ^ x0_12);
-    const x15_23 = ((al_wrap((x15_22 << 16n)) | (x15_22 >> 16n)) & 4294967295n);
-    const x10_12 = (al_wrap((x10_11 + x15_23)) & 4294967295n);
-    const x5_22 = (x5_21 ^ x10_12);
-    const x5_23 = ((al_wrap((x5_22 << 12n)) | (x5_22 >> 20n)) & 4294967295n);
-    const x0_13 = (al_wrap((x0_12 + x5_23)) & 4294967295n);
-    const x15_24 = (x15_23 ^ x0_13);
-    const x15_25 = ((al_wrap((x15_24 << 8n)) | (x15_24 >> 24n)) & 4294967295n);
-    const x10_13 = (al_wrap((x10_12 + x15_25)) & 4294967295n);
-    const x5_24 = (x5_23 ^ x10_13);
-    const x5_25 = ((al_wrap((x5_24 << 7n)) | (x5_24 >> 25n)) & 4294967295n);
-    const x1_12 = (al_wrap((x1_11 + x6_21)) & 4294967295n);
-    const x12_22 = (x12_21 ^ x1_12);
-    const x12_23 = ((al_wrap((x12_22 << 16n)) | (x12_22 >> 16n)) & 4294967295n);
-    const x11_12 = (al_wrap((x11_11 + x12_23)) & 4294967295n);
-    const x6_22 = (x6_21 ^ x11_12);
-    const x6_23 = ((al_wrap((x6_22 << 12n)) | (x6_22 >> 20n)) & 4294967295n);
-    const x1_13 = (al_wrap((x1_12 + x6_23)) & 4294967295n);
-    const x12_24 = (x12_23 ^ x1_13);
-    const x12_25 = ((al_wrap((x12_24 << 8n)) | (x12_24 >> 24n)) & 4294967295n);
-    const x11_13 = (al_wrap((x11_12 + x12_25)) & 4294967295n);
-    const x6_24 = (x6_23 ^ x11_13);
-    const x6_25 = ((al_wrap((x6_24 << 7n)) | (x6_24 >> 25n)) & 4294967295n);
-    const x2_12 = (al_wrap((x2_11 + x7_21)) & 4294967295n);
-    const x13_22 = (x13_21 ^ x2_12);
-    const x13_23 = ((al_wrap((x13_22 << 16n)) | (x13_22 >> 16n)) & 4294967295n);
-    const x8_12 = (al_wrap((x8_11 + x13_23)) & 4294967295n);
-    const x7_22 = (x7_21 ^ x8_12);
-    const x7_23 = ((al_wrap((x7_22 << 12n)) | (x7_22 >> 20n)) & 4294967295n);
-    const x2_13 = (al_wrap((x2_12 + x7_23)) & 4294967295n);
-    const x13_24 = (x13_23 ^ x2_13);
-    const x13_25 = ((al_wrap((x13_24 << 8n)) | (x13_24 >> 24n)) & 4294967295n);
-    const x8_13 = (al_wrap((x8_12 + x13_25)) & 4294967295n);
-    const x7_24 = (x7_23 ^ x8_13);
-    const x7_25 = ((al_wrap((x7_24 << 7n)) | (x7_24 >> 25n)) & 4294967295n);
-    const x3_12 = (al_wrap((x3_11 + x4_21)) & 4294967295n);
-    const x14_22 = (x14_21 ^ x3_12);
-    const x14_23 = ((al_wrap((x14_22 << 16n)) | (x14_22 >> 16n)) & 4294967295n);
-    const x9_12 = (al_wrap((x9_11 + x14_23)) & 4294967295n);
-    const x4_22 = (x4_21 ^ x9_12);
-    const x4_23 = ((al_wrap((x4_22 << 12n)) | (x4_22 >> 20n)) & 4294967295n);
-    const x3_13 = (al_wrap((x3_12 + x4_23)) & 4294967295n);
-    const x14_24 = (x14_23 ^ x3_13);
-    const x14_25 = ((al_wrap((x14_24 << 8n)) | (x14_24 >> 24n)) & 4294967295n);
-    const x9_13 = (al_wrap((x9_12 + x14_25)) & 4294967295n);
-    const x4_24 = (x4_23 ^ x9_13);
-    const x4_25 = ((al_wrap((x4_24 << 7n)) | (x4_24 >> 25n)) & 4294967295n);
-    const x0_14 = (al_wrap((x0_13 + x4_25)) & 4294967295n);
-    const x12_26 = (x12_25 ^ x0_14);
-    const x12_27 = ((al_wrap((x12_26 << 16n)) | (x12_26 >> 16n)) & 4294967295n);
-    const x8_14 = (al_wrap((x8_13 + x12_27)) & 4294967295n);
-    const x4_26 = (x4_25 ^ x8_14);
-    const x4_27 = ((al_wrap((x4_26 << 12n)) | (x4_26 >> 20n)) & 4294967295n);
-    const x0_15 = (al_wrap((x0_14 + x4_27)) & 4294967295n);
-    const x12_28 = (x12_27 ^ x0_15);
-    const x12_29 = ((al_wrap((x12_28 << 8n)) | (x12_28 >> 24n)) & 4294967295n);
-    const x8_15 = (al_wrap((x8_14 + x12_29)) & 4294967295n);
-    const x4_28 = (x4_27 ^ x8_15);
-    const x4_29 = ((al_wrap((x4_28 << 7n)) | (x4_28 >> 25n)) & 4294967295n);
-    const x1_14 = (al_wrap((x1_13 + x5_25)) & 4294967295n);
-    const x13_26 = (x13_25 ^ x1_14);
-    const x13_27 = ((al_wrap((x13_26 << 16n)) | (x13_26 >> 16n)) & 4294967295n);
-    const x9_14 = (al_wrap((x9_13 + x13_27)) & 4294967295n);
-    const x5_26 = (x5_25 ^ x9_14);
-    const x5_27 = ((al_wrap((x5_26 << 12n)) | (x5_26 >> 20n)) & 4294967295n);
-    const x1_15 = (al_wrap((x1_14 + x5_27)) & 4294967295n);
-    const x13_28 = (x13_27 ^ x1_15);
-    const x13_29 = ((al_wrap((x13_28 << 8n)) | (x13_28 >> 24n)) & 4294967295n);
-    const x9_15 = (al_wrap((x9_14 + x13_29)) & 4294967295n);
-    const x5_28 = (x5_27 ^ x9_15);
-    const x5_29 = ((al_wrap((x5_28 << 7n)) | (x5_28 >> 25n)) & 4294967295n);
-    const x2_14 = (al_wrap((x2_13 + x6_25)) & 4294967295n);
-    const x14_26 = (x14_25 ^ x2_14);
-    const x14_27 = ((al_wrap((x14_26 << 16n)) | (x14_26 >> 16n)) & 4294967295n);
-    const x10_14 = (al_wrap((x10_13 + x14_27)) & 4294967295n);
-    const x6_26 = (x6_25 ^ x10_14);
-    const x6_27 = ((al_wrap((x6_26 << 12n)) | (x6_26 >> 20n)) & 4294967295n);
-    const x2_15 = (al_wrap((x2_14 + x6_27)) & 4294967295n);
-    const x14_28 = (x14_27 ^ x2_15);
-    const x14_29 = ((al_wrap((x14_28 << 8n)) | (x14_28 >> 24n)) & 4294967295n);
-    const x10_15 = (al_wrap((x10_14 + x14_29)) & 4294967295n);
-    const x6_28 = (x6_27 ^ x10_15);
-    const x6_29 = ((al_wrap((x6_28 << 7n)) | (x6_28 >> 25n)) & 4294967295n);
-    const x3_14 = (al_wrap((x3_13 + x7_25)) & 4294967295n);
-    const x15_26 = (x15_25 ^ x3_14);
-    const x15_27 = ((al_wrap((x15_26 << 16n)) | (x15_26 >> 16n)) & 4294967295n);
-    const x11_14 = (al_wrap((x11_13 + x15_27)) & 4294967295n);
-    const x7_26 = (x7_25 ^ x11_14);
-    const x7_27 = ((al_wrap((x7_26 << 12n)) | (x7_26 >> 20n)) & 4294967295n);
-    const x3_15 = (al_wrap((x3_14 + x7_27)) & 4294967295n);
-    const x15_28 = (x15_27 ^ x3_15);
-    const x15_29 = ((al_wrap((x15_28 << 8n)) | (x15_28 >> 24n)) & 4294967295n);
-    const x11_15 = (al_wrap((x11_14 + x15_29)) & 4294967295n);
-    const x7_28 = (x7_27 ^ x11_15);
-    const x7_29 = ((al_wrap((x7_28 << 7n)) | (x7_28 >> 25n)) & 4294967295n);
-    const x0_16 = (al_wrap((x0_15 + x5_29)) & 4294967295n);
-    const x15_30 = (x15_29 ^ x0_16);
-    const x15_31 = ((al_wrap((x15_30 << 16n)) | (x15_30 >> 16n)) & 4294967295n);
-    const x10_16 = (al_wrap((x10_15 + x15_31)) & 4294967295n);
-    const x5_30 = (x5_29 ^ x10_16);
-    const x5_31 = ((al_wrap((x5_30 << 12n)) | (x5_30 >> 20n)) & 4294967295n);
-    const x0_17 = (al_wrap((x0_16 + x5_31)) & 4294967295n);
-    const x15_32 = (x15_31 ^ x0_17);
-    const x15_33 = ((al_wrap((x15_32 << 8n)) | (x15_32 >> 24n)) & 4294967295n);
-    const x10_17 = (al_wrap((x10_16 + x15_33)) & 4294967295n);
-    const x5_32 = (x5_31 ^ x10_17);
-    const x5_33 = ((al_wrap((x5_32 << 7n)) | (x5_32 >> 25n)) & 4294967295n);
-    const x1_16 = (al_wrap((x1_15 + x6_29)) & 4294967295n);
-    const x12_30 = (x12_29 ^ x1_16);
-    const x12_31 = ((al_wrap((x12_30 << 16n)) | (x12_30 >> 16n)) & 4294967295n);
-    const x11_16 = (al_wrap((x11_15 + x12_31)) & 4294967295n);
-    const x6_30 = (x6_29 ^ x11_16);
-    const x6_31 = ((al_wrap((x6_30 << 12n)) | (x6_30 >> 20n)) & 4294967295n);
-    const x1_17 = (al_wrap((x1_16 + x6_31)) & 4294967295n);
-    const x12_32 = (x12_31 ^ x1_17);
-    const x12_33 = ((al_wrap((x12_32 << 8n)) | (x12_32 >> 24n)) & 4294967295n);
-    const x11_17 = (al_wrap((x11_16 + x12_33)) & 4294967295n);
-    const x6_32 = (x6_31 ^ x11_17);
-    const x6_33 = ((al_wrap((x6_32 << 7n)) | (x6_32 >> 25n)) & 4294967295n);
-    const x2_16 = (al_wrap((x2_15 + x7_29)) & 4294967295n);
-    const x13_30 = (x13_29 ^ x2_16);
-    const x13_31 = ((al_wrap((x13_30 << 16n)) | (x13_30 >> 16n)) & 4294967295n);
-    const x8_16 = (al_wrap((x8_15 + x13_31)) & 4294967295n);
-    const x7_30 = (x7_29 ^ x8_16);
-    const x7_31 = ((al_wrap((x7_30 << 12n)) | (x7_30 >> 20n)) & 4294967295n);
-    const x2_17 = (al_wrap((x2_16 + x7_31)) & 4294967295n);
-    const x13_32 = (x13_31 ^ x2_17);
-    const x13_33 = ((al_wrap((x13_32 << 8n)) | (x13_32 >> 24n)) & 4294967295n);
-    const x8_17 = (al_wrap((x8_16 + x13_33)) & 4294967295n);
-    const x7_32 = (x7_31 ^ x8_17);
-    const x7_33 = ((al_wrap((x7_32 << 7n)) | (x7_32 >> 25n)) & 4294967295n);
-    const x3_16 = (al_wrap((x3_15 + x4_29)) & 4294967295n);
-    const x14_30 = (x14_29 ^ x3_16);
-    const x14_31 = ((al_wrap((x14_30 << 16n)) | (x14_30 >> 16n)) & 4294967295n);
-    const x9_16 = (al_wrap((x9_15 + x14_31)) & 4294967295n);
-    const x4_30 = (x4_29 ^ x9_16);
-    const x4_31 = ((al_wrap((x4_30 << 12n)) | (x4_30 >> 20n)) & 4294967295n);
-    const x3_17 = (al_wrap((x3_16 + x4_31)) & 4294967295n);
-    const x14_32 = (x14_31 ^ x3_17);
-    const x14_33 = ((al_wrap((x14_32 << 8n)) | (x14_32 >> 24n)) & 4294967295n);
-    const x9_17 = (al_wrap((x9_16 + x14_33)) & 4294967295n);
-    const x4_32 = (x4_31 ^ x9_17);
-    const x4_33 = ((al_wrap((x4_32 << 7n)) | (x4_32 >> 25n)) & 4294967295n);
-    const x0_18 = (al_wrap((x0_17 + x4_33)) & 4294967295n);
-    const x12_34 = (x12_33 ^ x0_18);
-    const x12_35 = ((al_wrap((x12_34 << 16n)) | (x12_34 >> 16n)) & 4294967295n);
-    const x8_18 = (al_wrap((x8_17 + x12_35)) & 4294967295n);
-    const x4_34 = (x4_33 ^ x8_18);
-    const x4_35 = ((al_wrap((x4_34 << 12n)) | (x4_34 >> 20n)) & 4294967295n);
-    const x0_19 = (al_wrap((x0_18 + x4_35)) & 4294967295n);
-    const x12_36 = (x12_35 ^ x0_19);
-    const x12_37 = ((al_wrap((x12_36 << 8n)) | (x12_36 >> 24n)) & 4294967295n);
-    const x8_19 = (al_wrap((x8_18 + x12_37)) & 4294967295n);
-    const x4_36 = (x4_35 ^ x8_19);
-    const x4_37 = ((al_wrap((x4_36 << 7n)) | (x4_36 >> 25n)) & 4294967295n);
-    const x1_18 = (al_wrap((x1_17 + x5_33)) & 4294967295n);
-    const x13_34 = (x13_33 ^ x1_18);
-    const x13_35 = ((al_wrap((x13_34 << 16n)) | (x13_34 >> 16n)) & 4294967295n);
-    const x9_18 = (al_wrap((x9_17 + x13_35)) & 4294967295n);
-    const x5_34 = (x5_33 ^ x9_18);
-    const x5_35 = ((al_wrap((x5_34 << 12n)) | (x5_34 >> 20n)) & 4294967295n);
-    const x1_19 = (al_wrap((x1_18 + x5_35)) & 4294967295n);
-    const x13_36 = (x13_35 ^ x1_19);
-    const x13_37 = ((al_wrap((x13_36 << 8n)) | (x13_36 >> 24n)) & 4294967295n);
-    const x9_19 = (al_wrap((x9_18 + x13_37)) & 4294967295n);
-    const x5_36 = (x5_35 ^ x9_19);
-    const x5_37 = ((al_wrap((x5_36 << 7n)) | (x5_36 >> 25n)) & 4294967295n);
-    const x2_18 = (al_wrap((x2_17 + x6_33)) & 4294967295n);
-    const x14_34 = (x14_33 ^ x2_18);
-    const x14_35 = ((al_wrap((x14_34 << 16n)) | (x14_34 >> 16n)) & 4294967295n);
-    const x10_18 = (al_wrap((x10_17 + x14_35)) & 4294967295n);
-    const x6_34 = (x6_33 ^ x10_18);
-    const x6_35 = ((al_wrap((x6_34 << 12n)) | (x6_34 >> 20n)) & 4294967295n);
-    const x2_19 = (al_wrap((x2_18 + x6_35)) & 4294967295n);
-    const x14_36 = (x14_35 ^ x2_19);
-    const x14_37 = ((al_wrap((x14_36 << 8n)) | (x14_36 >> 24n)) & 4294967295n);
-    const x10_19 = (al_wrap((x10_18 + x14_37)) & 4294967295n);
-    const x6_36 = (x6_35 ^ x10_19);
-    const x6_37 = ((al_wrap((x6_36 << 7n)) | (x6_36 >> 25n)) & 4294967295n);
-    const x3_18 = (al_wrap((x3_17 + x7_33)) & 4294967295n);
-    const x15_34 = (x15_33 ^ x3_18);
-    const x15_35 = ((al_wrap((x15_34 << 16n)) | (x15_34 >> 16n)) & 4294967295n);
-    const x11_18 = (al_wrap((x11_17 + x15_35)) & 4294967295n);
-    const x7_34 = (x7_33 ^ x11_18);
-    const x7_35 = ((al_wrap((x7_34 << 12n)) | (x7_34 >> 20n)) & 4294967295n);
-    const x3_19 = (al_wrap((x3_18 + x7_35)) & 4294967295n);
-    const x15_36 = (x15_35 ^ x3_19);
-    const x15_37 = ((al_wrap((x15_36 << 8n)) | (x15_36 >> 24n)) & 4294967295n);
-    const x11_19 = (al_wrap((x11_18 + x15_37)) & 4294967295n);
-    const x7_36 = (x7_35 ^ x11_19);
-    const x7_37 = ((al_wrap((x7_36 << 7n)) | (x7_36 >> 25n)) & 4294967295n);
-    const x0_20 = (al_wrap((x0_19 + x5_37)) & 4294967295n);
-    const x15_38 = (x15_37 ^ x0_20);
-    const x15_39 = ((al_wrap((x15_38 << 16n)) | (x15_38 >> 16n)) & 4294967295n);
-    const x10_20 = (al_wrap((x10_19 + x15_39)) & 4294967295n);
-    const x5_38 = (x5_37 ^ x10_20);
-    const x5_39 = ((al_wrap((x5_38 << 12n)) | (x5_38 >> 20n)) & 4294967295n);
-    const x0_21 = (al_wrap((x0_20 + x5_39)) & 4294967295n);
-    const x15_40 = (x15_39 ^ x0_21);
-    const x15_41 = ((al_wrap((x15_40 << 8n)) | (x15_40 >> 24n)) & 4294967295n);
-    const x10_21 = (al_wrap((x10_20 + x15_41)) & 4294967295n);
-    const x5_40 = (x5_39 ^ x10_21);
-    const x5_41 = ((al_wrap((x5_40 << 7n)) | (x5_40 >> 25n)) & 4294967295n);
-    const x1_20 = (al_wrap((x1_19 + x6_37)) & 4294967295n);
-    const x12_38 = (x12_37 ^ x1_20);
-    const x12_39 = ((al_wrap((x12_38 << 16n)) | (x12_38 >> 16n)) & 4294967295n);
-    const x11_20 = (al_wrap((x11_19 + x12_39)) & 4294967295n);
-    const x6_38 = (x6_37 ^ x11_20);
-    const x6_39 = ((al_wrap((x6_38 << 12n)) | (x6_38 >> 20n)) & 4294967295n);
-    const x1_21 = (al_wrap((x1_20 + x6_39)) & 4294967295n);
-    const x12_40 = (x12_39 ^ x1_21);
-    const x12_41 = ((al_wrap((x12_40 << 8n)) | (x12_40 >> 24n)) & 4294967295n);
-    const x11_21 = (al_wrap((x11_20 + x12_41)) & 4294967295n);
-    const x6_40 = (x6_39 ^ x11_21);
-    const x6_41 = ((al_wrap((x6_40 << 7n)) | (x6_40 >> 25n)) & 4294967295n);
-    const x2_20 = (al_wrap((x2_19 + x7_37)) & 4294967295n);
-    const x13_38 = (x13_37 ^ x2_20);
-    const x13_39 = ((al_wrap((x13_38 << 16n)) | (x13_38 >> 16n)) & 4294967295n);
-    const x8_20 = (al_wrap((x8_19 + x13_39)) & 4294967295n);
-    const x7_38 = (x7_37 ^ x8_20);
-    const x7_39 = ((al_wrap((x7_38 << 12n)) | (x7_38 >> 20n)) & 4294967295n);
-    const x2_21 = (al_wrap((x2_20 + x7_39)) & 4294967295n);
-    const x13_40 = (x13_39 ^ x2_21);
-    const x13_41 = ((al_wrap((x13_40 << 8n)) | (x13_40 >> 24n)) & 4294967295n);
-    const x8_21 = (al_wrap((x8_20 + x13_41)) & 4294967295n);
-    const x7_40 = (x7_39 ^ x8_21);
-    const x7_41 = ((al_wrap((x7_40 << 7n)) | (x7_40 >> 25n)) & 4294967295n);
-    const x3_20 = (al_wrap((x3_19 + x4_37)) & 4294967295n);
-    const x14_38 = (x14_37 ^ x3_20);
-    const x14_39 = ((al_wrap((x14_38 << 16n)) | (x14_38 >> 16n)) & 4294967295n);
-    const x9_20 = (al_wrap((x9_19 + x14_39)) & 4294967295n);
-    const x4_38 = (x4_37 ^ x9_20);
-    const x4_39 = ((al_wrap((x4_38 << 12n)) | (x4_38 >> 20n)) & 4294967295n);
-    const x3_21 = (al_wrap((x3_20 + x4_39)) & 4294967295n);
-    const x14_40 = (x14_39 ^ x3_21);
-    const x14_41 = ((al_wrap((x14_40 << 8n)) | (x14_40 >> 24n)) & 4294967295n);
-    const x9_21 = (al_wrap((x9_20 + x14_41)) & 4294967295n);
-    const x4_40 = (x4_39 ^ x9_21);
-    const x4_41 = ((al_wrap((x4_40 << 7n)) | (x4_40 >> 25n)) & 4294967295n);
-    const x0_22 = (al_wrap((x0_21 + x4_41)) & 4294967295n);
-    const x12_42 = (x12_41 ^ x0_22);
-    const x12_43 = ((al_wrap((x12_42 << 16n)) | (x12_42 >> 16n)) & 4294967295n);
-    const x8_22 = (al_wrap((x8_21 + x12_43)) & 4294967295n);
-    const x4_42 = (x4_41 ^ x8_22);
-    const x4_43 = ((al_wrap((x4_42 << 12n)) | (x4_42 >> 20n)) & 4294967295n);
-    const x0_23 = (al_wrap((x0_22 + x4_43)) & 4294967295n);
-    const x12_44 = (x12_43 ^ x0_23);
-    const x12_45 = ((al_wrap((x12_44 << 8n)) | (x12_44 >> 24n)) & 4294967295n);
-    const x8_23 = (al_wrap((x8_22 + x12_45)) & 4294967295n);
-    const x4_44 = (x4_43 ^ x8_23);
-    const x4_45 = ((al_wrap((x4_44 << 7n)) | (x4_44 >> 25n)) & 4294967295n);
-    const x1_22 = (al_wrap((x1_21 + x5_41)) & 4294967295n);
-    const x13_42 = (x13_41 ^ x1_22);
-    const x13_43 = ((al_wrap((x13_42 << 16n)) | (x13_42 >> 16n)) & 4294967295n);
-    const x9_22 = (al_wrap((x9_21 + x13_43)) & 4294967295n);
-    const x5_42 = (x5_41 ^ x9_22);
-    const x5_43 = ((al_wrap((x5_42 << 12n)) | (x5_42 >> 20n)) & 4294967295n);
-    const x1_23 = (al_wrap((x1_22 + x5_43)) & 4294967295n);
-    const x13_44 = (x13_43 ^ x1_23);
-    const x13_45 = ((al_wrap((x13_44 << 8n)) | (x13_44 >> 24n)) & 4294967295n);
-    const x9_23 = (al_wrap((x9_22 + x13_45)) & 4294967295n);
-    const x5_44 = (x5_43 ^ x9_23);
-    const x5_45 = ((al_wrap((x5_44 << 7n)) | (x5_44 >> 25n)) & 4294967295n);
-    const x2_22 = (al_wrap((x2_21 + x6_41)) & 4294967295n);
-    const x14_42 = (x14_41 ^ x2_22);
-    const x14_43 = ((al_wrap((x14_42 << 16n)) | (x14_42 >> 16n)) & 4294967295n);
-    const x10_22 = (al_wrap((x10_21 + x14_43)) & 4294967295n);
-    const x6_42 = (x6_41 ^ x10_22);
-    const x6_43 = ((al_wrap((x6_42 << 12n)) | (x6_42 >> 20n)) & 4294967295n);
-    const x2_23 = (al_wrap((x2_22 + x6_43)) & 4294967295n);
-    const x14_44 = (x14_43 ^ x2_23);
-    const x14_45 = ((al_wrap((x14_44 << 8n)) | (x14_44 >> 24n)) & 4294967295n);
-    const x10_23 = (al_wrap((x10_22 + x14_45)) & 4294967295n);
-    const x6_44 = (x6_43 ^ x10_23);
-    const x6_45 = ((al_wrap((x6_44 << 7n)) | (x6_44 >> 25n)) & 4294967295n);
-    const x3_22 = (al_wrap((x3_21 + x7_41)) & 4294967295n);
-    const x15_42 = (x15_41 ^ x3_22);
-    const x15_43 = ((al_wrap((x15_42 << 16n)) | (x15_42 >> 16n)) & 4294967295n);
-    const x11_22 = (al_wrap((x11_21 + x15_43)) & 4294967295n);
-    const x7_42 = (x7_41 ^ x11_22);
-    const x7_43 = ((al_wrap((x7_42 << 12n)) | (x7_42 >> 20n)) & 4294967295n);
-    const x3_23 = (al_wrap((x3_22 + x7_43)) & 4294967295n);
-    const x15_44 = (x15_43 ^ x3_23);
-    const x15_45 = ((al_wrap((x15_44 << 8n)) | (x15_44 >> 24n)) & 4294967295n);
-    const x11_23 = (al_wrap((x11_22 + x15_45)) & 4294967295n);
-    const x7_44 = (x7_43 ^ x11_23);
-    const x7_45 = ((al_wrap((x7_44 << 7n)) | (x7_44 >> 25n)) & 4294967295n);
-    const x0_24 = (al_wrap((x0_23 + x5_45)) & 4294967295n);
-    const x15_46 = (x15_45 ^ x0_24);
-    const x15_47 = ((al_wrap((x15_46 << 16n)) | (x15_46 >> 16n)) & 4294967295n);
-    const x10_24 = (al_wrap((x10_23 + x15_47)) & 4294967295n);
-    const x5_46 = (x5_45 ^ x10_24);
-    const x5_47 = ((al_wrap((x5_46 << 12n)) | (x5_46 >> 20n)) & 4294967295n);
-    const x0_25 = (al_wrap((x0_24 + x5_47)) & 4294967295n);
-    const x15_48 = (x15_47 ^ x0_25);
-    const x15_49 = ((al_wrap((x15_48 << 8n)) | (x15_48 >> 24n)) & 4294967295n);
-    const x10_25 = (al_wrap((x10_24 + x15_49)) & 4294967295n);
-    const x5_48 = (x5_47 ^ x10_25);
-    const x5_49 = ((al_wrap((x5_48 << 7n)) | (x5_48 >> 25n)) & 4294967295n);
-    const x1_24 = (al_wrap((x1_23 + x6_45)) & 4294967295n);
-    const x12_46 = (x12_45 ^ x1_24);
-    const x12_47 = ((al_wrap((x12_46 << 16n)) | (x12_46 >> 16n)) & 4294967295n);
-    const x11_24 = (al_wrap((x11_23 + x12_47)) & 4294967295n);
-    const x6_46 = (x6_45 ^ x11_24);
-    const x6_47 = ((al_wrap((x6_46 << 12n)) | (x6_46 >> 20n)) & 4294967295n);
-    const x1_25 = (al_wrap((x1_24 + x6_47)) & 4294967295n);
-    const x12_48 = (x12_47 ^ x1_25);
-    const x12_49 = ((al_wrap((x12_48 << 8n)) | (x12_48 >> 24n)) & 4294967295n);
-    const x11_25 = (al_wrap((x11_24 + x12_49)) & 4294967295n);
-    const x6_48 = (x6_47 ^ x11_25);
-    const x6_49 = ((al_wrap((x6_48 << 7n)) | (x6_48 >> 25n)) & 4294967295n);
-    const x2_24 = (al_wrap((x2_23 + x7_45)) & 4294967295n);
-    const x13_46 = (x13_45 ^ x2_24);
-    const x13_47 = ((al_wrap((x13_46 << 16n)) | (x13_46 >> 16n)) & 4294967295n);
-    const x8_24 = (al_wrap((x8_23 + x13_47)) & 4294967295n);
-    const x7_46 = (x7_45 ^ x8_24);
-    const x7_47 = ((al_wrap((x7_46 << 12n)) | (x7_46 >> 20n)) & 4294967295n);
-    const x2_25 = (al_wrap((x2_24 + x7_47)) & 4294967295n);
-    const x13_48 = (x13_47 ^ x2_25);
-    const x13_49 = ((al_wrap((x13_48 << 8n)) | (x13_48 >> 24n)) & 4294967295n);
-    const x8_25 = (al_wrap((x8_24 + x13_49)) & 4294967295n);
-    const x7_48 = (x7_47 ^ x8_25);
-    const x7_49 = ((al_wrap((x7_48 << 7n)) | (x7_48 >> 25n)) & 4294967295n);
-    const x3_24 = (al_wrap((x3_23 + x4_45)) & 4294967295n);
-    const x14_46 = (x14_45 ^ x3_24);
-    const x14_47 = ((al_wrap((x14_46 << 16n)) | (x14_46 >> 16n)) & 4294967295n);
-    const x9_24 = (al_wrap((x9_23 + x14_47)) & 4294967295n);
-    const x4_46 = (x4_45 ^ x9_24);
-    const x4_47 = ((al_wrap((x4_46 << 12n)) | (x4_46 >> 20n)) & 4294967295n);
-    const x3_25 = (al_wrap((x3_24 + x4_47)) & 4294967295n);
-    const x14_48 = (x14_47 ^ x3_25);
-    const x14_49 = ((al_wrap((x14_48 << 8n)) | (x14_48 >> 24n)) & 4294967295n);
-    const x9_25 = (al_wrap((x9_24 + x14_49)) & 4294967295n);
-    const x4_48 = (x4_47 ^ x9_25);
-    const x4_49 = ((al_wrap((x4_48 << 7n)) | (x4_48 >> 25n)) & 4294967295n);
-    const x0_26 = (al_wrap((x0_25 + x4_49)) & 4294967295n);
-    const x12_50 = (x12_49 ^ x0_26);
-    const x12_51 = ((al_wrap((x12_50 << 16n)) | (x12_50 >> 16n)) & 4294967295n);
-    const x8_26 = (al_wrap((x8_25 + x12_51)) & 4294967295n);
-    const x4_50 = (x4_49 ^ x8_26);
-    const x4_51 = ((al_wrap((x4_50 << 12n)) | (x4_50 >> 20n)) & 4294967295n);
-    const x0_27 = (al_wrap((x0_26 + x4_51)) & 4294967295n);
-    const x12_52 = (x12_51 ^ x0_27);
-    const x12_53 = ((al_wrap((x12_52 << 8n)) | (x12_52 >> 24n)) & 4294967295n);
-    const x8_27 = (al_wrap((x8_26 + x12_53)) & 4294967295n);
-    const x4_52 = (x4_51 ^ x8_27);
-    const x4_53 = ((al_wrap((x4_52 << 7n)) | (x4_52 >> 25n)) & 4294967295n);
-    const x1_26 = (al_wrap((x1_25 + x5_49)) & 4294967295n);
-    const x13_50 = (x13_49 ^ x1_26);
-    const x13_51 = ((al_wrap((x13_50 << 16n)) | (x13_50 >> 16n)) & 4294967295n);
-    const x9_26 = (al_wrap((x9_25 + x13_51)) & 4294967295n);
-    const x5_50 = (x5_49 ^ x9_26);
-    const x5_51 = ((al_wrap((x5_50 << 12n)) | (x5_50 >> 20n)) & 4294967295n);
-    const x1_27 = (al_wrap((x1_26 + x5_51)) & 4294967295n);
-    const x13_52 = (x13_51 ^ x1_27);
-    const x13_53 = ((al_wrap((x13_52 << 8n)) | (x13_52 >> 24n)) & 4294967295n);
-    const x9_27 = (al_wrap((x9_26 + x13_53)) & 4294967295n);
-    const x5_52 = (x5_51 ^ x9_27);
-    const x5_53 = ((al_wrap((x5_52 << 7n)) | (x5_52 >> 25n)) & 4294967295n);
-    const x2_26 = (al_wrap((x2_25 + x6_49)) & 4294967295n);
-    const x14_50 = (x14_49 ^ x2_26);
-    const x14_51 = ((al_wrap((x14_50 << 16n)) | (x14_50 >> 16n)) & 4294967295n);
-    const x10_26 = (al_wrap((x10_25 + x14_51)) & 4294967295n);
-    const x6_50 = (x6_49 ^ x10_26);
-    const x6_51 = ((al_wrap((x6_50 << 12n)) | (x6_50 >> 20n)) & 4294967295n);
-    const x2_27 = (al_wrap((x2_26 + x6_51)) & 4294967295n);
-    const x14_52 = (x14_51 ^ x2_27);
-    const x14_53 = ((al_wrap((x14_52 << 8n)) | (x14_52 >> 24n)) & 4294967295n);
-    const x10_27 = (al_wrap((x10_26 + x14_53)) & 4294967295n);
-    const x6_52 = (x6_51 ^ x10_27);
-    const x6_53 = ((al_wrap((x6_52 << 7n)) | (x6_52 >> 25n)) & 4294967295n);
-    const x3_26 = (al_wrap((x3_25 + x7_49)) & 4294967295n);
-    const x15_50 = (x15_49 ^ x3_26);
-    const x15_51 = ((al_wrap((x15_50 << 16n)) | (x15_50 >> 16n)) & 4294967295n);
-    const x11_26 = (al_wrap((x11_25 + x15_51)) & 4294967295n);
-    const x7_50 = (x7_49 ^ x11_26);
-    const x7_51 = ((al_wrap((x7_50 << 12n)) | (x7_50 >> 20n)) & 4294967295n);
-    const x3_27 = (al_wrap((x3_26 + x7_51)) & 4294967295n);
-    const x15_52 = (x15_51 ^ x3_27);
-    const x15_53 = ((al_wrap((x15_52 << 8n)) | (x15_52 >> 24n)) & 4294967295n);
-    const x11_27 = (al_wrap((x11_26 + x15_53)) & 4294967295n);
-    const x7_52 = (x7_51 ^ x11_27);
-    const x7_53 = ((al_wrap((x7_52 << 7n)) | (x7_52 >> 25n)) & 4294967295n);
-    const x0_28 = (al_wrap((x0_27 + x5_53)) & 4294967295n);
-    const x15_54 = (x15_53 ^ x0_28);
-    const x15_55 = ((al_wrap((x15_54 << 16n)) | (x15_54 >> 16n)) & 4294967295n);
-    const x10_28 = (al_wrap((x10_27 + x15_55)) & 4294967295n);
-    const x5_54 = (x5_53 ^ x10_28);
-    const x5_55 = ((al_wrap((x5_54 << 12n)) | (x5_54 >> 20n)) & 4294967295n);
-    const x0_29 = (al_wrap((x0_28 + x5_55)) & 4294967295n);
-    const x15_56 = (x15_55 ^ x0_29);
-    const x15_57 = ((al_wrap((x15_56 << 8n)) | (x15_56 >> 24n)) & 4294967295n);
-    const x10_29 = (al_wrap((x10_28 + x15_57)) & 4294967295n);
-    const x5_56 = (x5_55 ^ x10_29);
-    const x5_57 = ((al_wrap((x5_56 << 7n)) | (x5_56 >> 25n)) & 4294967295n);
-    const x1_28 = (al_wrap((x1_27 + x6_53)) & 4294967295n);
-    const x12_54 = (x12_53 ^ x1_28);
-    const x12_55 = ((al_wrap((x12_54 << 16n)) | (x12_54 >> 16n)) & 4294967295n);
-    const x11_28 = (al_wrap((x11_27 + x12_55)) & 4294967295n);
-    const x6_54 = (x6_53 ^ x11_28);
-    const x6_55 = ((al_wrap((x6_54 << 12n)) | (x6_54 >> 20n)) & 4294967295n);
-    const x1_29 = (al_wrap((x1_28 + x6_55)) & 4294967295n);
-    const x12_56 = (x12_55 ^ x1_29);
-    const x12_57 = ((al_wrap((x12_56 << 8n)) | (x12_56 >> 24n)) & 4294967295n);
-    const x11_29 = (al_wrap((x11_28 + x12_57)) & 4294967295n);
-    const x6_56 = (x6_55 ^ x11_29);
-    const x6_57 = ((al_wrap((x6_56 << 7n)) | (x6_56 >> 25n)) & 4294967295n);
-    const x2_28 = (al_wrap((x2_27 + x7_53)) & 4294967295n);
-    const x13_54 = (x13_53 ^ x2_28);
-    const x13_55 = ((al_wrap((x13_54 << 16n)) | (x13_54 >> 16n)) & 4294967295n);
-    const x8_28 = (al_wrap((x8_27 + x13_55)) & 4294967295n);
-    const x7_54 = (x7_53 ^ x8_28);
-    const x7_55 = ((al_wrap((x7_54 << 12n)) | (x7_54 >> 20n)) & 4294967295n);
-    const x2_29 = (al_wrap((x2_28 + x7_55)) & 4294967295n);
-    const x13_56 = (x13_55 ^ x2_29);
-    const x13_57 = ((al_wrap((x13_56 << 8n)) | (x13_56 >> 24n)) & 4294967295n);
-    const x8_29 = (al_wrap((x8_28 + x13_57)) & 4294967295n);
-    const x7_56 = (x7_55 ^ x8_29);
-    const x7_57 = ((al_wrap((x7_56 << 7n)) | (x7_56 >> 25n)) & 4294967295n);
-    const x3_28 = (al_wrap((x3_27 + x4_53)) & 4294967295n);
-    const x14_54 = (x14_53 ^ x3_28);
-    const x14_55 = ((al_wrap((x14_54 << 16n)) | (x14_54 >> 16n)) & 4294967295n);
-    const x9_28 = (al_wrap((x9_27 + x14_55)) & 4294967295n);
-    const x4_54 = (x4_53 ^ x9_28);
-    const x4_55 = ((al_wrap((x4_54 << 12n)) | (x4_54 >> 20n)) & 4294967295n);
-    const x3_29 = (al_wrap((x3_28 + x4_55)) & 4294967295n);
-    const x14_56 = (x14_55 ^ x3_29);
-    const x14_57 = ((al_wrap((x14_56 << 8n)) | (x14_56 >> 24n)) & 4294967295n);
-    const x9_29 = (al_wrap((x9_28 + x14_57)) & 4294967295n);
-    const x4_56 = (x4_55 ^ x9_29);
-    const x4_57 = ((al_wrap((x4_56 << 7n)) | (x4_56 >> 25n)) & 4294967295n);
-    const x0_30 = (al_wrap((x0_29 + x4_57)) & 4294967295n);
-    const x12_58 = (x12_57 ^ x0_30);
-    const x12_59 = ((al_wrap((x12_58 << 16n)) | (x12_58 >> 16n)) & 4294967295n);
-    const x8_30 = (al_wrap((x8_29 + x12_59)) & 4294967295n);
-    const x4_58 = (x4_57 ^ x8_30);
-    const x4_59 = ((al_wrap((x4_58 << 12n)) | (x4_58 >> 20n)) & 4294967295n);
-    const x0_31 = (al_wrap((x0_30 + x4_59)) & 4294967295n);
-    const x12_60 = (x12_59 ^ x0_31);
-    const x12_61 = ((al_wrap((x12_60 << 8n)) | (x12_60 >> 24n)) & 4294967295n);
-    const x8_31 = (al_wrap((x8_30 + x12_61)) & 4294967295n);
-    const x4_60 = (x4_59 ^ x8_31);
-    const x4_61 = ((al_wrap((x4_60 << 7n)) | (x4_60 >> 25n)) & 4294967295n);
-    const x1_30 = (al_wrap((x1_29 + x5_57)) & 4294967295n);
-    const x13_58 = (x13_57 ^ x1_30);
-    const x13_59 = ((al_wrap((x13_58 << 16n)) | (x13_58 >> 16n)) & 4294967295n);
-    const x9_30 = (al_wrap((x9_29 + x13_59)) & 4294967295n);
-    const x5_58 = (x5_57 ^ x9_30);
-    const x5_59 = ((al_wrap((x5_58 << 12n)) | (x5_58 >> 20n)) & 4294967295n);
-    const x1_31 = (al_wrap((x1_30 + x5_59)) & 4294967295n);
-    const x13_60 = (x13_59 ^ x1_31);
-    const x13_61 = ((al_wrap((x13_60 << 8n)) | (x13_60 >> 24n)) & 4294967295n);
-    const x9_31 = (al_wrap((x9_30 + x13_61)) & 4294967295n);
-    const x5_60 = (x5_59 ^ x9_31);
-    const x5_61 = ((al_wrap((x5_60 << 7n)) | (x5_60 >> 25n)) & 4294967295n);
-    const x2_30 = (al_wrap((x2_29 + x6_57)) & 4294967295n);
-    const x14_58 = (x14_57 ^ x2_30);
-    const x14_59 = ((al_wrap((x14_58 << 16n)) | (x14_58 >> 16n)) & 4294967295n);
-    const x10_30 = (al_wrap((x10_29 + x14_59)) & 4294967295n);
-    const x6_58 = (x6_57 ^ x10_30);
-    const x6_59 = ((al_wrap((x6_58 << 12n)) | (x6_58 >> 20n)) & 4294967295n);
-    const x2_31 = (al_wrap((x2_30 + x6_59)) & 4294967295n);
-    const x14_60 = (x14_59 ^ x2_31);
-    const x14_61 = ((al_wrap((x14_60 << 8n)) | (x14_60 >> 24n)) & 4294967295n);
-    const x10_31 = (al_wrap((x10_30 + x14_61)) & 4294967295n);
-    const x6_60 = (x6_59 ^ x10_31);
-    const x6_61 = ((al_wrap((x6_60 << 7n)) | (x6_60 >> 25n)) & 4294967295n);
-    const x3_30 = (al_wrap((x3_29 + x7_57)) & 4294967295n);
-    const x15_58 = (x15_57 ^ x3_30);
-    const x15_59 = ((al_wrap((x15_58 << 16n)) | (x15_58 >> 16n)) & 4294967295n);
-    const x11_30 = (al_wrap((x11_29 + x15_59)) & 4294967295n);
-    const x7_58 = (x7_57 ^ x11_30);
-    const x7_59 = ((al_wrap((x7_58 << 12n)) | (x7_58 >> 20n)) & 4294967295n);
-    const x3_31 = (al_wrap((x3_30 + x7_59)) & 4294967295n);
-    const x15_60 = (x15_59 ^ x3_31);
-    const x15_61 = ((al_wrap((x15_60 << 8n)) | (x15_60 >> 24n)) & 4294967295n);
-    const x11_31 = (al_wrap((x11_30 + x15_61)) & 4294967295n);
-    const x7_60 = (x7_59 ^ x11_31);
-    const x7_61 = ((al_wrap((x7_60 << 7n)) | (x7_60 >> 25n)) & 4294967295n);
-    const x0_32 = (al_wrap((x0_31 + x5_61)) & 4294967295n);
-    const x15_62 = (x15_61 ^ x0_32);
-    const x15_63 = ((al_wrap((x15_62 << 16n)) | (x15_62 >> 16n)) & 4294967295n);
-    const x10_32 = (al_wrap((x10_31 + x15_63)) & 4294967295n);
-    const x5_62 = (x5_61 ^ x10_32);
-    const x5_63 = ((al_wrap((x5_62 << 12n)) | (x5_62 >> 20n)) & 4294967295n);
-    const x0_33 = (al_wrap((x0_32 + x5_63)) & 4294967295n);
-    const x15_64 = (x15_63 ^ x0_33);
-    const x15_65 = ((al_wrap((x15_64 << 8n)) | (x15_64 >> 24n)) & 4294967295n);
-    const x10_33 = (al_wrap((x10_32 + x15_65)) & 4294967295n);
-    const x5_64 = (x5_63 ^ x10_33);
-    const x5_65 = ((al_wrap((x5_64 << 7n)) | (x5_64 >> 25n)) & 4294967295n);
-    const x1_32 = (al_wrap((x1_31 + x6_61)) & 4294967295n);
-    const x12_62 = (x12_61 ^ x1_32);
-    const x12_63 = ((al_wrap((x12_62 << 16n)) | (x12_62 >> 16n)) & 4294967295n);
-    const x11_32 = (al_wrap((x11_31 + x12_63)) & 4294967295n);
-    const x6_62 = (x6_61 ^ x11_32);
-    const x6_63 = ((al_wrap((x6_62 << 12n)) | (x6_62 >> 20n)) & 4294967295n);
-    const x1_33 = (al_wrap((x1_32 + x6_63)) & 4294967295n);
-    const x12_64 = (x12_63 ^ x1_33);
-    const x12_65 = ((al_wrap((x12_64 << 8n)) | (x12_64 >> 24n)) & 4294967295n);
-    const x11_33 = (al_wrap((x11_32 + x12_65)) & 4294967295n);
-    const x6_64 = (x6_63 ^ x11_33);
-    const x6_65 = ((al_wrap((x6_64 << 7n)) | (x6_64 >> 25n)) & 4294967295n);
-    const x2_32 = (al_wrap((x2_31 + x7_61)) & 4294967295n);
-    const x13_62 = (x13_61 ^ x2_32);
-    const x13_63 = ((al_wrap((x13_62 << 16n)) | (x13_62 >> 16n)) & 4294967295n);
-    const x8_32 = (al_wrap((x8_31 + x13_63)) & 4294967295n);
-    const x7_62 = (x7_61 ^ x8_32);
-    const x7_63 = ((al_wrap((x7_62 << 12n)) | (x7_62 >> 20n)) & 4294967295n);
-    const x2_33 = (al_wrap((x2_32 + x7_63)) & 4294967295n);
-    const x13_64 = (x13_63 ^ x2_33);
-    const x13_65 = ((al_wrap((x13_64 << 8n)) | (x13_64 >> 24n)) & 4294967295n);
-    const x8_33 = (al_wrap((x8_32 + x13_65)) & 4294967295n);
-    const x7_64 = (x7_63 ^ x8_33);
-    const x7_65 = ((al_wrap((x7_64 << 7n)) | (x7_64 >> 25n)) & 4294967295n);
-    const x3_32 = (al_wrap((x3_31 + x4_61)) & 4294967295n);
-    const x14_62 = (x14_61 ^ x3_32);
-    const x14_63 = ((al_wrap((x14_62 << 16n)) | (x14_62 >> 16n)) & 4294967295n);
-    const x9_32 = (al_wrap((x9_31 + x14_63)) & 4294967295n);
-    const x4_62 = (x4_61 ^ x9_32);
-    const x4_63 = ((al_wrap((x4_62 << 12n)) | (x4_62 >> 20n)) & 4294967295n);
-    const x3_33 = (al_wrap((x3_32 + x4_63)) & 4294967295n);
-    const x14_64 = (x14_63 ^ x3_33);
-    const x14_65 = ((al_wrap((x14_64 << 8n)) | (x14_64 >> 24n)) & 4294967295n);
-    const x9_33 = (al_wrap((x9_32 + x14_65)) & 4294967295n);
-    const x4_64 = (x4_63 ^ x9_33);
-    const x4_65 = ((al_wrap((x4_64 << 7n)) | (x4_64 >> 25n)) & 4294967295n);
-    const x0_34 = (al_wrap((x0_33 + x4_65)) & 4294967295n);
-    const x12_66 = (x12_65 ^ x0_34);
-    const x12_67 = ((al_wrap((x12_66 << 16n)) | (x12_66 >> 16n)) & 4294967295n);
-    const x8_34 = (al_wrap((x8_33 + x12_67)) & 4294967295n);
-    const x4_66 = (x4_65 ^ x8_34);
-    const x4_67 = ((al_wrap((x4_66 << 12n)) | (x4_66 >> 20n)) & 4294967295n);
-    const x0_35 = (al_wrap((x0_34 + x4_67)) & 4294967295n);
-    const x12_68 = (x12_67 ^ x0_35);
-    const x12_69 = ((al_wrap((x12_68 << 8n)) | (x12_68 >> 24n)) & 4294967295n);
-    const x8_35 = (al_wrap((x8_34 + x12_69)) & 4294967295n);
-    const x4_68 = (x4_67 ^ x8_35);
-    const x4_69 = ((al_wrap((x4_68 << 7n)) | (x4_68 >> 25n)) & 4294967295n);
-    const x1_34 = (al_wrap((x1_33 + x5_65)) & 4294967295n);
-    const x13_66 = (x13_65 ^ x1_34);
-    const x13_67 = ((al_wrap((x13_66 << 16n)) | (x13_66 >> 16n)) & 4294967295n);
-    const x9_34 = (al_wrap((x9_33 + x13_67)) & 4294967295n);
-    const x5_66 = (x5_65 ^ x9_34);
-    const x5_67 = ((al_wrap((x5_66 << 12n)) | (x5_66 >> 20n)) & 4294967295n);
-    const x1_35 = (al_wrap((x1_34 + x5_67)) & 4294967295n);
-    const x13_68 = (x13_67 ^ x1_35);
-    const x13_69 = ((al_wrap((x13_68 << 8n)) | (x13_68 >> 24n)) & 4294967295n);
-    const x9_35 = (al_wrap((x9_34 + x13_69)) & 4294967295n);
-    const x5_68 = (x5_67 ^ x9_35);
-    const x5_69 = ((al_wrap((x5_68 << 7n)) | (x5_68 >> 25n)) & 4294967295n);
-    const x2_34 = (al_wrap((x2_33 + x6_65)) & 4294967295n);
-    const x14_66 = (x14_65 ^ x2_34);
-    const x14_67 = ((al_wrap((x14_66 << 16n)) | (x14_66 >> 16n)) & 4294967295n);
-    const x10_34 = (al_wrap((x10_33 + x14_67)) & 4294967295n);
-    const x6_66 = (x6_65 ^ x10_34);
-    const x6_67 = ((al_wrap((x6_66 << 12n)) | (x6_66 >> 20n)) & 4294967295n);
-    const x2_35 = (al_wrap((x2_34 + x6_67)) & 4294967295n);
-    const x14_68 = (x14_67 ^ x2_35);
-    const x14_69 = ((al_wrap((x14_68 << 8n)) | (x14_68 >> 24n)) & 4294967295n);
-    const x10_35 = (al_wrap((x10_34 + x14_69)) & 4294967295n);
-    const x6_68 = (x6_67 ^ x10_35);
-    const x6_69 = ((al_wrap((x6_68 << 7n)) | (x6_68 >> 25n)) & 4294967295n);
-    const x3_34 = (al_wrap((x3_33 + x7_65)) & 4294967295n);
-    const x15_66 = (x15_65 ^ x3_34);
-    const x15_67 = ((al_wrap((x15_66 << 16n)) | (x15_66 >> 16n)) & 4294967295n);
-    const x11_34 = (al_wrap((x11_33 + x15_67)) & 4294967295n);
-    const x7_66 = (x7_65 ^ x11_34);
-    const x7_67 = ((al_wrap((x7_66 << 12n)) | (x7_66 >> 20n)) & 4294967295n);
-    const x3_35 = (al_wrap((x3_34 + x7_67)) & 4294967295n);
-    const x15_68 = (x15_67 ^ x3_35);
-    const x15_69 = ((al_wrap((x15_68 << 8n)) | (x15_68 >> 24n)) & 4294967295n);
-    const x11_35 = (al_wrap((x11_34 + x15_69)) & 4294967295n);
-    const x7_68 = (x7_67 ^ x11_35);
-    const x7_69 = ((al_wrap((x7_68 << 7n)) | (x7_68 >> 25n)) & 4294967295n);
-    const x0_36 = (al_wrap((x0_35 + x5_69)) & 4294967295n);
-    const x15_70 = (x15_69 ^ x0_36);
-    const x15_71 = ((al_wrap((x15_70 << 16n)) | (x15_70 >> 16n)) & 4294967295n);
-    const x10_36 = (al_wrap((x10_35 + x15_71)) & 4294967295n);
-    const x5_70 = (x5_69 ^ x10_36);
-    const x5_71 = ((al_wrap((x5_70 << 12n)) | (x5_70 >> 20n)) & 4294967295n);
-    const x0_37 = (al_wrap((x0_36 + x5_71)) & 4294967295n);
-    const x15_72 = (x15_71 ^ x0_37);
-    const x15_73 = ((al_wrap((x15_72 << 8n)) | (x15_72 >> 24n)) & 4294967295n);
-    const x10_37 = (al_wrap((x10_36 + x15_73)) & 4294967295n);
-    const x5_72 = (x5_71 ^ x10_37);
-    const x5_73 = ((al_wrap((x5_72 << 7n)) | (x5_72 >> 25n)) & 4294967295n);
-    const x1_36 = (al_wrap((x1_35 + x6_69)) & 4294967295n);
-    const x12_70 = (x12_69 ^ x1_36);
-    const x12_71 = ((al_wrap((x12_70 << 16n)) | (x12_70 >> 16n)) & 4294967295n);
-    const x11_36 = (al_wrap((x11_35 + x12_71)) & 4294967295n);
-    const x6_70 = (x6_69 ^ x11_36);
-    const x6_71 = ((al_wrap((x6_70 << 12n)) | (x6_70 >> 20n)) & 4294967295n);
-    const x1_37 = (al_wrap((x1_36 + x6_71)) & 4294967295n);
-    const x12_72 = (x12_71 ^ x1_37);
-    const x12_73 = ((al_wrap((x12_72 << 8n)) | (x12_72 >> 24n)) & 4294967295n);
-    const x11_37 = (al_wrap((x11_36 + x12_73)) & 4294967295n);
-    const x6_72 = (x6_71 ^ x11_37);
-    const x6_73 = ((al_wrap((x6_72 << 7n)) | (x6_72 >> 25n)) & 4294967295n);
-    const x2_36 = (al_wrap((x2_35 + x7_69)) & 4294967295n);
-    const x13_70 = (x13_69 ^ x2_36);
-    const x13_71 = ((al_wrap((x13_70 << 16n)) | (x13_70 >> 16n)) & 4294967295n);
-    const x8_36 = (al_wrap((x8_35 + x13_71)) & 4294967295n);
-    const x7_70 = (x7_69 ^ x8_36);
-    const x7_71 = ((al_wrap((x7_70 << 12n)) | (x7_70 >> 20n)) & 4294967295n);
-    const x2_37 = (al_wrap((x2_36 + x7_71)) & 4294967295n);
-    const x13_72 = (x13_71 ^ x2_37);
-    const x13_73 = ((al_wrap((x13_72 << 8n)) | (x13_72 >> 24n)) & 4294967295n);
-    const x8_37 = (al_wrap((x8_36 + x13_73)) & 4294967295n);
-    const x7_72 = (x7_71 ^ x8_37);
-    const x7_73 = ((al_wrap((x7_72 << 7n)) | (x7_72 >> 25n)) & 4294967295n);
-    const x3_36 = (al_wrap((x3_35 + x4_69)) & 4294967295n);
-    const x14_70 = (x14_69 ^ x3_36);
-    const x14_71 = ((al_wrap((x14_70 << 16n)) | (x14_70 >> 16n)) & 4294967295n);
-    const x9_36 = (al_wrap((x9_35 + x14_71)) & 4294967295n);
-    const x4_70 = (x4_69 ^ x9_36);
-    const x4_71 = ((al_wrap((x4_70 << 12n)) | (x4_70 >> 20n)) & 4294967295n);
-    const x3_37 = (al_wrap((x3_36 + x4_71)) & 4294967295n);
-    const x14_72 = (x14_71 ^ x3_37);
-    const x14_73 = ((al_wrap((x14_72 << 8n)) | (x14_72 >> 24n)) & 4294967295n);
-    const x9_37 = (al_wrap((x9_36 + x14_73)) & 4294967295n);
-    const x4_72 = (x4_71 ^ x9_37);
-    const x4_73 = ((al_wrap((x4_72 << 7n)) | (x4_72 >> 25n)) & 4294967295n);
-    const x0_38 = (al_wrap((x0_37 + x4_73)) & 4294967295n);
-    const x12_74 = (x12_73 ^ x0_38);
-    const x12_75 = ((al_wrap((x12_74 << 16n)) | (x12_74 >> 16n)) & 4294967295n);
-    const x8_38 = (al_wrap((x8_37 + x12_75)) & 4294967295n);
-    const x4_74 = (x4_73 ^ x8_38);
-    const x4_75 = ((al_wrap((x4_74 << 12n)) | (x4_74 >> 20n)) & 4294967295n);
-    const x0_39 = (al_wrap((x0_38 + x4_75)) & 4294967295n);
-    const x12_76 = (x12_75 ^ x0_39);
-    const x12_77 = ((al_wrap((x12_76 << 8n)) | (x12_76 >> 24n)) & 4294967295n);
-    const x8_39 = (al_wrap((x8_38 + x12_77)) & 4294967295n);
-    const x4_76 = (x4_75 ^ x8_39);
-    const x4_77 = ((al_wrap((x4_76 << 7n)) | (x4_76 >> 25n)) & 4294967295n);
-    const x1_38 = (al_wrap((x1_37 + x5_73)) & 4294967295n);
-    const x13_74 = (x13_73 ^ x1_38);
-    const x13_75 = ((al_wrap((x13_74 << 16n)) | (x13_74 >> 16n)) & 4294967295n);
-    const x9_38 = (al_wrap((x9_37 + x13_75)) & 4294967295n);
-    const x5_74 = (x5_73 ^ x9_38);
-    const x5_75 = ((al_wrap((x5_74 << 12n)) | (x5_74 >> 20n)) & 4294967295n);
-    const x1_39 = (al_wrap((x1_38 + x5_75)) & 4294967295n);
-    const x13_76 = (x13_75 ^ x1_39);
-    const x13_77 = ((al_wrap((x13_76 << 8n)) | (x13_76 >> 24n)) & 4294967295n);
-    const x9_39 = (al_wrap((x9_38 + x13_77)) & 4294967295n);
-    const x5_76 = (x5_75 ^ x9_39);
-    const x5_77 = ((al_wrap((x5_76 << 7n)) | (x5_76 >> 25n)) & 4294967295n);
-    const x2_38 = (al_wrap((x2_37 + x6_73)) & 4294967295n);
-    const x14_74 = (x14_73 ^ x2_38);
-    const x14_75 = ((al_wrap((x14_74 << 16n)) | (x14_74 >> 16n)) & 4294967295n);
-    const x10_38 = (al_wrap((x10_37 + x14_75)) & 4294967295n);
-    const x6_74 = (x6_73 ^ x10_38);
-    const x6_75 = ((al_wrap((x6_74 << 12n)) | (x6_74 >> 20n)) & 4294967295n);
-    const x2_39 = (al_wrap((x2_38 + x6_75)) & 4294967295n);
-    const x14_76 = (x14_75 ^ x2_39);
-    const x14_77 = ((al_wrap((x14_76 << 8n)) | (x14_76 >> 24n)) & 4294967295n);
-    const x10_39 = (al_wrap((x10_38 + x14_77)) & 4294967295n);
-    const x6_76 = (x6_75 ^ x10_39);
-    const x6_77 = ((al_wrap((x6_76 << 7n)) | (x6_76 >> 25n)) & 4294967295n);
-    const x3_38 = (al_wrap((x3_37 + x7_73)) & 4294967295n);
-    const x15_74 = (x15_73 ^ x3_38);
-    const x15_75 = ((al_wrap((x15_74 << 16n)) | (x15_74 >> 16n)) & 4294967295n);
-    const x11_38 = (al_wrap((x11_37 + x15_75)) & 4294967295n);
-    const x7_74 = (x7_73 ^ x11_38);
-    const x7_75 = ((al_wrap((x7_74 << 12n)) | (x7_74 >> 20n)) & 4294967295n);
-    const x3_39 = (al_wrap((x3_38 + x7_75)) & 4294967295n);
-    const x15_76 = (x15_75 ^ x3_39);
-    const x15_77 = ((al_wrap((x15_76 << 8n)) | (x15_76 >> 24n)) & 4294967295n);
-    const x11_39 = (al_wrap((x11_38 + x15_77)) & 4294967295n);
-    const x7_76 = (x7_75 ^ x11_39);
-    const x7_77 = ((al_wrap((x7_76 << 7n)) | (x7_76 >> 25n)) & 4294967295n);
-    const x0_40 = (al_wrap((x0_39 + x5_77)) & 4294967295n);
-    const x15_78 = (x15_77 ^ x0_40);
-    const x15_79 = ((al_wrap((x15_78 << 16n)) | (x15_78 >> 16n)) & 4294967295n);
-    const x10_40 = (al_wrap((x10_39 + x15_79)) & 4294967295n);
-    const x5_78 = (x5_77 ^ x10_40);
-    const x5_79 = ((al_wrap((x5_78 << 12n)) | (x5_78 >> 20n)) & 4294967295n);
-    const x0_41 = (al_wrap((x0_40 + x5_79)) & 4294967295n);
-    const x15_80 = (x15_79 ^ x0_41);
-    const x15_81 = ((al_wrap((x15_80 << 8n)) | (x15_80 >> 24n)) & 4294967295n);
-    const x10_41 = (al_wrap((x10_40 + x15_81)) & 4294967295n);
-    const x5_80 = (x5_79 ^ x10_41);
-    const x5_81 = ((al_wrap((x5_80 << 7n)) | (x5_80 >> 25n)) & 4294967295n);
-    const x1_40 = (al_wrap((x1_39 + x6_77)) & 4294967295n);
-    const x12_78 = (x12_77 ^ x1_40);
-    const x12_79 = ((al_wrap((x12_78 << 16n)) | (x12_78 >> 16n)) & 4294967295n);
-    const x11_40 = (al_wrap((x11_39 + x12_79)) & 4294967295n);
-    const x6_78 = (x6_77 ^ x11_40);
-    const x6_79 = ((al_wrap((x6_78 << 12n)) | (x6_78 >> 20n)) & 4294967295n);
-    const x1_41 = (al_wrap((x1_40 + x6_79)) & 4294967295n);
-    const x12_80 = (x12_79 ^ x1_41);
-    const x12_81 = ((al_wrap((x12_80 << 8n)) | (x12_80 >> 24n)) & 4294967295n);
-    const x11_41 = (al_wrap((x11_40 + x12_81)) & 4294967295n);
-    const x6_80 = (x6_79 ^ x11_41);
-    const x6_81 = ((al_wrap((x6_80 << 7n)) | (x6_80 >> 25n)) & 4294967295n);
-    const x2_40 = (al_wrap((x2_39 + x7_77)) & 4294967295n);
-    const x13_78 = (x13_77 ^ x2_40);
-    const x13_79 = ((al_wrap((x13_78 << 16n)) | (x13_78 >> 16n)) & 4294967295n);
-    const x8_40 = (al_wrap((x8_39 + x13_79)) & 4294967295n);
-    const x7_78 = (x7_77 ^ x8_40);
-    const x7_79 = ((al_wrap((x7_78 << 12n)) | (x7_78 >> 20n)) & 4294967295n);
-    const x2_41 = (al_wrap((x2_40 + x7_79)) & 4294967295n);
-    const x13_80 = (x13_79 ^ x2_41);
-    const x13_81 = ((al_wrap((x13_80 << 8n)) | (x13_80 >> 24n)) & 4294967295n);
-    const x8_41 = (al_wrap((x8_40 + x13_81)) & 4294967295n);
-    const x7_80 = (x7_79 ^ x8_41);
-    const x7_81 = ((al_wrap((x7_80 << 7n)) | (x7_80 >> 25n)) & 4294967295n);
-    const x3_40 = (al_wrap((x3_39 + x4_77)) & 4294967295n);
-    const x14_78 = (x14_77 ^ x3_40);
-    const x14_79 = ((al_wrap((x14_78 << 16n)) | (x14_78 >> 16n)) & 4294967295n);
-    const x9_40 = (al_wrap((x9_39 + x14_79)) & 4294967295n);
-    const x4_78 = (x4_77 ^ x9_40);
-    const x4_79 = ((al_wrap((x4_78 << 12n)) | (x4_78 >> 20n)) & 4294967295n);
-    const x3_41 = (al_wrap((x3_40 + x4_79)) & 4294967295n);
-    const x14_80 = (x14_79 ^ x3_41);
-    const x14_81 = ((al_wrap((x14_80 << 8n)) | (x14_80 >> 24n)) & 4294967295n);
-    const x9_41 = (al_wrap((x9_40 + x14_81)) & 4294967295n);
-    const x4_80 = (x4_79 ^ x9_41);
-    const x4_81 = ((al_wrap((x4_80 << 7n)) | (x4_80 >> 25n)) & 4294967295n);
-    return (bytesU32((al_wrap((x0_41 + 1634760805n)) ^ bytesU32At(data, off))) + bytesU32((al_wrap((x1_41 + 857760878n)) ^ bytesU32At(data, al_wrap((off + 4n))))) + bytesU32((al_wrap((x2_41 + 2036477234n)) ^ bytesU32At(data, al_wrap((off + 8n))))) + bytesU32((al_wrap((x3_41 + 1797285236n)) ^ bytesU32At(data, al_wrap((off + 12n))))) + bytesU32((al_wrap((x4_81 + k0)) ^ bytesU32At(data, al_wrap((off + 16n))))) + bytesU32((al_wrap((x5_81 + k1)) ^ bytesU32At(data, al_wrap((off + 20n))))) + bytesU32((al_wrap((x6_81 + k2)) ^ bytesU32At(data, al_wrap((off + 24n))))) + bytesU32((al_wrap((x7_81 + k3)) ^ bytesU32At(data, al_wrap((off + 28n))))) + bytesU32((al_wrap((x8_41 + k4)) ^ bytesU32At(data, al_wrap((off + 32n))))) + bytesU32((al_wrap((x9_41 + k5)) ^ bytesU32At(data, al_wrap((off + 36n))))) + bytesU32((al_wrap((x10_41 + k6)) ^ bytesU32At(data, al_wrap((off + 40n))))) + bytesU32((al_wrap((x11_41 + k7)) ^ bytesU32At(data, al_wrap((off + 44n))))) + bytesU32((al_wrap((x12_81 + ctr)) ^ bytesU32At(data, al_wrap((off + 48n))))) + bytesU32((al_wrap((x13_81 + n0)) ^ bytesU32At(data, al_wrap((off + 52n))))) + bytesU32((al_wrap((x14_81 + n1)) ^ bytesU32At(data, al_wrap((off + 56n))))) + bytesU32((al_wrap((x15_81 + n2)) ^ bytesU32At(data, al_wrap((off + 60n))))));
+    return chacha20UnrolledXor64(key, ctr, nonce, data, off);
   }
 
   /** Produce a block after the caller has checked key, nonce and counter bounds. */
@@ -2456,89 +1570,109 @@ export namespace acr_tls {
     return ks;
   }
 
+  /** Emit 10-round unrolled AES-128 encryption and XOR with data[off..off+16) in flat let* locals. */
+  // macro
+  export function aes128UnrolledXor(sbox: unknown, ks: unknown, w0: unknown, w1: unknown, w2: unknown, w3: unknown, data: unknown, off: unknown): unknown {
+    const addRound = ((r, acc) => {
+      const base = (r * 4n);
+      return cons(
+        [sym("s3"), sym("t3")],
+        cons(
+          [sym("s2"), sym("t2")],
+          cons(
+            [sym("s1"), sym("t1")],
+            cons(
+              [sym("s0"), sym("t0")],
+              cons(
+                [
+                  sym("t3"),
+                  [
+                    sym("aes-mix-column"),
+                    [sym("aes-sub-shift"), sbox, sym("s3"), sym("s0"), sym("s1"), sym("s2")],
+                    [sym("i64-vec-ref"), ks, (base + 3n)]
+                  ]
+                ],
+                cons(
+                  [
+                    sym("t2"),
+                    [
+                      sym("aes-mix-column"),
+                      [sym("aes-sub-shift"), sbox, sym("s2"), sym("s3"), sym("s0"), sym("s1")],
+                      [sym("i64-vec-ref"), ks, (base + 2n)]
+                    ]
+                  ],
+                  cons(
+                    [
+                      sym("t1"),
+                      [
+                        sym("aes-mix-column"),
+                        [sym("aes-sub-shift"), sbox, sym("s1"), sym("s2"), sym("s3"), sym("s0")],
+                        [sym("i64-vec-ref"), ks, (base + 1n)]
+                      ]
+                    ],
+                    cons(
+                      [
+                        sym("t0"),
+                        [
+                          sym("aes-mix-column"),
+                          [sym("aes-sub-shift"), sbox, sym("s0"), sym("s1"), sym("s2"), sym("s3")],
+                          [sym("i64-vec-ref"), ks, base]
+                        ]
+                      ],
+                      acc
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    });
+    const rounds = ((self, r, acc) => {
+      if ((r >= 10n)) {
+        return acc;
+      } else {
+        return self(self, (r + 1n), addRound(r, acc));
+      }
+    });
+    const init = [
+      [sym("s3"), [sym("fxxor"), w3, [sym("i64-vec-ref"), ks, 3n]]],
+      [sym("s2"), [sym("fxxor"), w2, [sym("i64-vec-ref"), ks, 2n]]],
+      [sym("s1"), [sym("fxxor"), w1, [sym("i64-vec-ref"), ks, 1n]]],
+      [sym("s0"), [sym("fxxor"), w0, [sym("i64-vec-ref"), ks, 0n]]]
+    ];
+    const finalWord = ((a, b, c, d, ki, byteOff) => {
+      const pos = ((byteOff === 0n) ? off : [sym("fx+"), off, byteOff]);
+      return [
+        sym("bytes-u32"),
+        [
+          sym("fxxor"),
+          [sym("fxxor"), [sym("aes-sub-shift"), sbox, a, b, c, d], [sym("i64-vec-ref"), ks, ki]],
+          [sym("bytes-u32-at"), data, pos]
+        ]
+      ];
+    });
+    return [
+      sym("let*"),
+      reverse(rounds(rounds, 1n, init)),
+      [
+        sym("cat"),
+        finalWord(sym("s0"), sym("s1"), sym("s2"), sym("s3"), 40n, 0n),
+        finalWord(sym("s1"), sym("s2"), sym("s3"), sym("s0"), 41n, 4n),
+        finalWord(sym("s2"), sym("s3"), sym("s0"), sym("s1"), 42n, 8n),
+        finalWord(sym("s3"), sym("s0"), sym("s1"), sym("s2"), 43n, 12n)
+      ]
+    ];
+  }
+
   /**
    * Encrypt the little-endian input words w0..w3 under ks and XOR the result with data[off..off+16).
-   * All ten rounds are unrolled directly in locals (zero defmacro overhead).
+   * All ten rounds are unrolled at compile time into flat locals so state stays in registers.
    */
   // local
   function aesXorBlock(sbox: string, ks: AesKeys, w0: bigint, w1: bigint, w2: bigint, w3: bigint, data: string, off: bigint): string {
-    const s0 = (w0 ^ al_vec_ref(ks, 0n));
-    const s1 = (w1 ^ al_vec_ref(ks, 1n));
-    const s2 = (w2 ^ al_vec_ref(ks, 2n));
-    const s3 = (w3 ^ al_vec_ref(ks, 3n));
-    const t0 = aesMixColumn(aesSubShift(sbox, s0, s1, s2, s3), al_vec_ref(ks, 4n));
-    const t1 = aesMixColumn(aesSubShift(sbox, s1, s2, s3, s0), al_vec_ref(ks, 5n));
-    const t2 = aesMixColumn(aesSubShift(sbox, s2, s3, s0, s1), al_vec_ref(ks, 6n));
-    const t3 = aesMixColumn(aesSubShift(sbox, s3, s0, s1, s2), al_vec_ref(ks, 7n));
-    const s0_2 = t0;
-    const s1_2 = t1;
-    const s2_2 = t2;
-    const s3_2 = t3;
-    const t0_2 = aesMixColumn(aesSubShift(sbox, s0_2, s1_2, s2_2, s3_2), al_vec_ref(ks, 8n));
-    const t1_2 = aesMixColumn(aesSubShift(sbox, s1_2, s2_2, s3_2, s0_2), al_vec_ref(ks, 9n));
-    const t2_2 = aesMixColumn(aesSubShift(sbox, s2_2, s3_2, s0_2, s1_2), al_vec_ref(ks, 10n));
-    const t3_2 = aesMixColumn(aesSubShift(sbox, s3_2, s0_2, s1_2, s2_2), al_vec_ref(ks, 11n));
-    const s0_3 = t0_2;
-    const s1_3 = t1_2;
-    const s2_3 = t2_2;
-    const s3_3 = t3_2;
-    const t0_3 = aesMixColumn(aesSubShift(sbox, s0_3, s1_3, s2_3, s3_3), al_vec_ref(ks, 12n));
-    const t1_3 = aesMixColumn(aesSubShift(sbox, s1_3, s2_3, s3_3, s0_3), al_vec_ref(ks, 13n));
-    const t2_3 = aesMixColumn(aesSubShift(sbox, s2_3, s3_3, s0_3, s1_3), al_vec_ref(ks, 14n));
-    const t3_3 = aesMixColumn(aesSubShift(sbox, s3_3, s0_3, s1_3, s2_3), al_vec_ref(ks, 15n));
-    const s0_4 = t0_3;
-    const s1_4 = t1_3;
-    const s2_4 = t2_3;
-    const s3_4 = t3_3;
-    const t0_4 = aesMixColumn(aesSubShift(sbox, s0_4, s1_4, s2_4, s3_4), al_vec_ref(ks, 16n));
-    const t1_4 = aesMixColumn(aesSubShift(sbox, s1_4, s2_4, s3_4, s0_4), al_vec_ref(ks, 17n));
-    const t2_4 = aesMixColumn(aesSubShift(sbox, s2_4, s3_4, s0_4, s1_4), al_vec_ref(ks, 18n));
-    const t3_4 = aesMixColumn(aesSubShift(sbox, s3_4, s0_4, s1_4, s2_4), al_vec_ref(ks, 19n));
-    const s0_5 = t0_4;
-    const s1_5 = t1_4;
-    const s2_5 = t2_4;
-    const s3_5 = t3_4;
-    const t0_5 = aesMixColumn(aesSubShift(sbox, s0_5, s1_5, s2_5, s3_5), al_vec_ref(ks, 20n));
-    const t1_5 = aesMixColumn(aesSubShift(sbox, s1_5, s2_5, s3_5, s0_5), al_vec_ref(ks, 21n));
-    const t2_5 = aesMixColumn(aesSubShift(sbox, s2_5, s3_5, s0_5, s1_5), al_vec_ref(ks, 22n));
-    const t3_5 = aesMixColumn(aesSubShift(sbox, s3_5, s0_5, s1_5, s2_5), al_vec_ref(ks, 23n));
-    const s0_6 = t0_5;
-    const s1_6 = t1_5;
-    const s2_6 = t2_5;
-    const s3_6 = t3_5;
-    const t0_6 = aesMixColumn(aesSubShift(sbox, s0_6, s1_6, s2_6, s3_6), al_vec_ref(ks, 24n));
-    const t1_6 = aesMixColumn(aesSubShift(sbox, s1_6, s2_6, s3_6, s0_6), al_vec_ref(ks, 25n));
-    const t2_6 = aesMixColumn(aesSubShift(sbox, s2_6, s3_6, s0_6, s1_6), al_vec_ref(ks, 26n));
-    const t3_6 = aesMixColumn(aesSubShift(sbox, s3_6, s0_6, s1_6, s2_6), al_vec_ref(ks, 27n));
-    const s0_7 = t0_6;
-    const s1_7 = t1_6;
-    const s2_7 = t2_6;
-    const s3_7 = t3_6;
-    const t0_7 = aesMixColumn(aesSubShift(sbox, s0_7, s1_7, s2_7, s3_7), al_vec_ref(ks, 28n));
-    const t1_7 = aesMixColumn(aesSubShift(sbox, s1_7, s2_7, s3_7, s0_7), al_vec_ref(ks, 29n));
-    const t2_7 = aesMixColumn(aesSubShift(sbox, s2_7, s3_7, s0_7, s1_7), al_vec_ref(ks, 30n));
-    const t3_7 = aesMixColumn(aesSubShift(sbox, s3_7, s0_7, s1_7, s2_7), al_vec_ref(ks, 31n));
-    const s0_8 = t0_7;
-    const s1_8 = t1_7;
-    const s2_8 = t2_7;
-    const s3_8 = t3_7;
-    const t0_8 = aesMixColumn(aesSubShift(sbox, s0_8, s1_8, s2_8, s3_8), al_vec_ref(ks, 32n));
-    const t1_8 = aesMixColumn(aesSubShift(sbox, s1_8, s2_8, s3_8, s0_8), al_vec_ref(ks, 33n));
-    const t2_8 = aesMixColumn(aesSubShift(sbox, s2_8, s3_8, s0_8, s1_8), al_vec_ref(ks, 34n));
-    const t3_8 = aesMixColumn(aesSubShift(sbox, s3_8, s0_8, s1_8, s2_8), al_vec_ref(ks, 35n));
-    const s0_9 = t0_8;
-    const s1_9 = t1_8;
-    const s2_9 = t2_8;
-    const s3_9 = t3_8;
-    const t0_9 = aesMixColumn(aesSubShift(sbox, s0_9, s1_9, s2_9, s3_9), al_vec_ref(ks, 36n));
-    const t1_9 = aesMixColumn(aesSubShift(sbox, s1_9, s2_9, s3_9, s0_9), al_vec_ref(ks, 37n));
-    const t2_9 = aesMixColumn(aesSubShift(sbox, s2_9, s3_9, s0_9, s1_9), al_vec_ref(ks, 38n));
-    const t3_9 = aesMixColumn(aesSubShift(sbox, s3_9, s0_9, s1_9, s2_9), al_vec_ref(ks, 39n));
-    const s0_10 = t0_9;
-    const s1_10 = t1_9;
-    const s2_10 = t2_9;
-    const s3_10 = t3_9;
-    return (bytesU32(((aesSubShift(sbox, s0_10, s1_10, s2_10, s3_10) ^ al_vec_ref(ks, 40n)) ^ bytesU32At(data, off))) + bytesU32(((aesSubShift(sbox, s1_10, s2_10, s3_10, s0_10) ^ al_vec_ref(ks, 41n)) ^ bytesU32At(data, al_wrap((off + 4n))))) + bytesU32(((aesSubShift(sbox, s2_10, s3_10, s0_10, s1_10) ^ al_vec_ref(ks, 42n)) ^ bytesU32At(data, al_wrap((off + 8n))))) + bytesU32(((aesSubShift(sbox, s3_10, s0_10, s1_10, s2_10) ^ al_vec_ref(ks, 43n)) ^ bytesU32At(data, al_wrap((off + 12n))))));
+    return aes128UnrolledXor(sbox, ks, w0, w1, w2, w3, data, off);
   }
 
   /** Encrypt one 16-byte block. */
@@ -2574,138 +1708,220 @@ export namespace acr_tls {
     return (((lo >> (s & 63n)) | al_wrap((hi << (al_wrap((32n - s)) & 63n)))) & 4294967295n);
   }
 
+  /** Emit branch-free Karatsuba GF(2^128) multiplication of (y xor block) * h into z0..z3, then evaluate body. */
+  // macro
+  export function ghashKaratsubaStep(data: unknown, off: unknown, y0: unknown, y1: unknown, y2: unknown, y3: unknown, h0: unknown, h1: unknown, h2: unknown, h3: unknown, body: unknown): unknown {
+    const psym = ((pfx, name) => {
+      return stringToSymbol((pfx + name));
+    });
+    const clmul32 = ((pfx, xExpr, yExpr, out0, out1, acc) => {
+      const vx = psym(pfx, "_x");
+      const vy = psym(pfx, "_y");
+      const xa = psym(pfx, "_xa");
+      const xb = psym(pfx, "_xb");
+      const xc = psym(pfx, "_xc");
+      const rl = psym(pfx, "_rl");
+      const rh = psym(pfx, "_rh");
+      return cons(
+        [out1, [sym("fxxor"), [sym("fxshr"), rh, 16n], [sym("fxshr"), rl, 32n]]],
+        cons(
+          [out0, [sym("fxand"), [sym("fxxor"), rl, [sym("fxshl"), rh, 16n]], 4294967295n]],
+          cons(
+            [rh, [sym("clmul-32x16"), xa, xb, xc, [sym("fxshr"), vy, 16n]]],
+            cons(
+              [rl, [sym("clmul-32x16"), xa, xb, xc, [sym("fxand"), vy, 65535n]]],
+              cons(
+                [xc, [sym("fxand"), vx, 613566756n]],
+                cons(
+                  [xb, [sym("fxand"), vx, 2454267026n]],
+                  cons([xa, [sym("fxand"), vx, 1227133513n]], cons([vy, yExpr], cons([vx, xExpr], acc)))
+                )
+              )
+            )
+          )
+        )
+      );
+    });
+    const clmul64 = ((pfx, u1E, u0E, v1E, v0E, acc) => {
+      const u1 = psym(pfx, "_u1");
+      const u0 = psym(pfx, "_u0");
+      const v1 = psym(pfx, "_v1");
+      const v0 = psym(pfx, "_v0");
+      const l0 = psym(pfx, "_l0");
+      const l1 = psym(pfx, "_l1");
+      const hh0 = psym(pfx, "_h0");
+      const hh1 = psym(pfx, "_h1");
+      const m0 = psym(pfx, "_m0");
+      const m1 = psym(pfx, "_m1");
+      const acc0 = cons([v0, v0E], cons([v1, v1E], cons([u0, u0E], cons([u1, u1E], acc))));
+      const acc1 = clmul32((pfx + "_l"), u0, v0, l0, l1, acc0);
+      const acc2 = clmul32((pfx + "_h"), u1, v1, hh0, hh1, acc1);
+      const acc3 = clmul32((pfx + "_m"), [sym("fxxor"), u0, u1], [sym("fxxor"), v0, v1], m0, m1, acc2);
+      return cons(
+        [psym(pfx, "0"), l0],
+        cons(
+          [psym(pfx, "1"), [sym("fxxor"), l1, [sym("fxxor"), m0, [sym("fxxor"), l0, hh0]]]],
+          cons(
+            [psym(pfx, "2"), [sym("fxxor"), hh0, [sym("fxxor"), m1, [sym("fxxor"), l1, hh1]]]],
+            cons([psym(pfx, "3"), hh1], acc3)
+          )
+        )
+      );
+    });
+    const init = [
+      [
+        sym("a3"),
+        [sym("fxxor"), y3, [sym("bswap32"), [sym("bytes-u32-at"), data, [sym("fx+"), off, 12n]]]]
+      ],
+      [
+        sym("a2"),
+        [sym("fxxor"), y2, [sym("bswap32"), [sym("bytes-u32-at"), data, [sym("fx+"), off, 8n]]]]
+      ],
+      [
+        sym("a1"),
+        [sym("fxxor"), y1, [sym("bswap32"), [sym("bytes-u32-at"), data, [sym("fx+"), off, 4n]]]]
+      ],
+      [sym("a0"), [sym("fxxor"), y0, [sym("bswap32"), [sym("bytes-u32-at"), data, off]]]]
+    ];
+    const afterMuls = clmul64("pm", [sym("fxxor"), sym("a0"), sym("a2")], [sym("fxxor"), sym("a1"), sym("a3")], [sym("fxxor"), h0, h2], [sym("fxxor"), h1, h3], clmul64("ph", sym("a0"), sym("a1"), h0, h1, clmul64("pl", sym("a2"), sym("a3"), h2, h3, init)));
+    const shrMix = ((hi, lo) => {
+      return [
+        sym("fxxor"),
+        [sym("fxxor"), lo, [sym("shr128-word"), hi, lo, 1n]],
+        [sym("fxxor"), [sym("shr128-word"), hi, lo, 2n], [sym("shr128-word"), hi, lo, 7n]]
+      ];
+    });
+    const reduceBnds = [
+      [
+        sym("p2"),
+        [sym("fxxor"), sym("pl2"), [sym("fxxor"), sym("pm0"), [sym("fxxor"), sym("pl0"), sym("ph0")]]]
+      ],
+      [
+        sym("p3"),
+        [sym("fxxor"), sym("pl3"), [sym("fxxor"), sym("pm1"), [sym("fxxor"), sym("pl1"), sym("ph1")]]]
+      ],
+      [
+        sym("p4"),
+        [sym("fxxor"), sym("ph0"), [sym("fxxor"), sym("pm2"), [sym("fxxor"), sym("pl2"), sym("ph2")]]]
+      ],
+      [
+        sym("p5"),
+        [sym("fxxor"), sym("ph1"), [sym("fxxor"), sym("pm3"), [sym("fxxor"), sym("pl3"), sym("ph3")]]]
+      ],
+      [sym("d0"), [sym("fxand"), [sym("fxshl"), sym("pl0"), 1n], 4294967295n]],
+      [
+        sym("d1"),
+        [
+          sym("fxand"),
+          [sym("fxor"), [sym("fxshl"), sym("pl1"), 1n], [sym("fxshr"), sym("pl0"), 31n]],
+          4294967295n
+        ]
+      ],
+      [
+        sym("d2"),
+        [
+          sym("fxand"),
+          [sym("fxor"), [sym("fxshl"), sym("p2"), 1n], [sym("fxshr"), sym("pl1"), 31n]],
+          4294967295n
+        ]
+      ],
+      [
+        sym("d3"),
+        [
+          sym("fxand"),
+          [sym("fxor"), [sym("fxshl"), sym("p3"), 1n], [sym("fxshr"), sym("p2"), 31n]],
+          4294967295n
+        ]
+      ],
+      [
+        sym("e3"),
+        [
+          sym("fxand"),
+          [
+            sym("fxxor"),
+            [sym("fxxor"), [sym("fxshl"), sym("d0"), 31n], [sym("fxshl"), sym("d0"), 30n]],
+            [sym("fxshl"), sym("d0"), 25n]
+          ],
+          4294967295n
+        ]
+      ],
+      [
+        sym("f0"),
+        [
+          sym("fxxor"),
+          [sym("fxxor"), sym("e3"), [sym("fxshr"), sym("e3"), 1n]],
+          [sym("fxxor"), [sym("fxshr"), sym("e3"), 2n], [sym("fxshr"), sym("e3"), 7n]]
+        ]
+      ],
+      [
+        sym("z0"),
+        [
+          sym("fxxor"),
+          [
+            sym("fxxor"),
+            [
+              sym("fxand"),
+              [sym("fxor"), [sym("fxshl"), sym("ph3"), 1n], [sym("fxshr"), sym("ph2"), 31n]],
+              4294967295n
+            ],
+            sym("f0")
+          ],
+          [
+            sym("fxxor"),
+            [sym("fxxor"), sym("d3"), [sym("fxshr"), sym("d3"), 1n]],
+            [sym("fxxor"), [sym("fxshr"), sym("d3"), 2n], [sym("fxshr"), sym("d3"), 7n]]
+          ]
+        ]
+      ],
+      [
+        sym("z1"),
+        [
+          sym("fxxor"),
+          [
+            sym("fxand"),
+            [sym("fxor"), [sym("fxshl"), sym("ph2"), 1n], [sym("fxshr"), sym("p5"), 31n]],
+            4294967295n
+          ],
+          shrMix(sym("d3"), sym("d2"))
+        ]
+      ],
+      [
+        sym("z2"),
+        [
+          sym("fxxor"),
+          [
+            sym("fxand"),
+            [sym("fxor"), [sym("fxshl"), sym("p5"), 1n], [sym("fxshr"), sym("p4"), 31n]],
+            4294967295n
+          ],
+          shrMix(sym("d2"), sym("d1"))
+        ]
+      ],
+      [
+        sym("z3"),
+        [
+          sym("fxxor"),
+          [
+            sym("fxand"),
+            [sym("fxor"), [sym("fxshl"), sym("p4"), 1n], [sym("fxshr"), sym("p3"), 31n]],
+            4294967295n
+          ],
+          shrMix(sym("d1"), sym("d0"))
+        ]
+      ]
+    ];
+    return [sym("let*"), append(reverse(afterMuls), reduceBnds), body];
+  }
+
   /**
    * Absorb data[off..end), then each (bytes . end) segment, into the GHASH state y0..y3 with hash subkey
-   * h0..h3, using branch-free table-free Karatsuba carry-less multiplication (zero defmacro overhead).
+   * h0..h3, using branch-free table-free Karatsuba carry-less multiplication unrolled at compile time.
    */
   // local
   function ghashLoop(data: string, off: bigint, end: bigint, segs: readonly [string, bigint][], h0: bigint, h1: bigint, h2: bigint, h3: bigint, y0: bigint, y1: bigint, y2: bigint, y3: bigint): string {
     const rem = al_wrap((end - off));
     if ((rem >= 16n)) {
-      const a0 = (y0 ^ bswap32(bytesU32At(data, off)));
-      const a1 = (y1 ^ bswap32(bytesU32At(data, al_wrap((off + 4n)))));
-      const a2 = (y2 ^ bswap32(bytesU32At(data, al_wrap((off + 8n)))));
-      const a3 = (y3 ^ bswap32(bytesU32At(data, al_wrap((off + 12n)))));
-      const pl_u1 = a2;
-      const pl_u0 = a3;
-      const pl_v1 = h2;
-      const pl_v0 = h3;
-      const pl_l_x = pl_u0;
-      const pl_l_y = pl_v0;
-      const pl_l_xa = (pl_l_x & 1227133513n);
-      const pl_l_xb = (pl_l_x & 2454267026n);
-      const pl_l_xc = (pl_l_x & 613566756n);
-      const pl_l_rl = clmul32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y & 65535n));
-      const pl_l_rh = clmul32x16(pl_l_xa, pl_l_xb, pl_l_xc, (pl_l_y >> 16n));
-      const pl_l0 = ((pl_l_rl ^ al_wrap((pl_l_rh << 16n))) & 4294967295n);
-      const pl_l1 = ((pl_l_rh >> 16n) ^ (pl_l_rl >> 32n));
-      const pl_h_x = pl_u1;
-      const pl_h_y = pl_v1;
-      const pl_h_xa = (pl_h_x & 1227133513n);
-      const pl_h_xb = (pl_h_x & 2454267026n);
-      const pl_h_xc = (pl_h_x & 613566756n);
-      const pl_h_rl = clmul32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y & 65535n));
-      const pl_h_rh = clmul32x16(pl_h_xa, pl_h_xb, pl_h_xc, (pl_h_y >> 16n));
-      const pl_h0 = ((pl_h_rl ^ al_wrap((pl_h_rh << 16n))) & 4294967295n);
-      const pl_h1 = ((pl_h_rh >> 16n) ^ (pl_h_rl >> 32n));
-      const pl_m_x = (pl_u0 ^ pl_u1);
-      const pl_m_y = (pl_v0 ^ pl_v1);
-      const pl_m_xa = (pl_m_x & 1227133513n);
-      const pl_m_xb = (pl_m_x & 2454267026n);
-      const pl_m_xc = (pl_m_x & 613566756n);
-      const pl_m_rl = clmul32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y & 65535n));
-      const pl_m_rh = clmul32x16(pl_m_xa, pl_m_xb, pl_m_xc, (pl_m_y >> 16n));
-      const pl_m0 = ((pl_m_rl ^ al_wrap((pl_m_rh << 16n))) & 4294967295n);
-      const pl_m1 = ((pl_m_rh >> 16n) ^ (pl_m_rl >> 32n));
-      const pl3 = pl_h1;
-      const pl2 = (pl_h0 ^ (pl_m1 ^ (pl_l1 ^ pl_h1)));
-      const pl1 = (pl_l1 ^ (pl_m0 ^ (pl_l0 ^ pl_h0)));
-      const pl0 = pl_l0;
-      const ph_u1 = a0;
-      const ph_u0 = a1;
-      const ph_v1 = h0;
-      const ph_v0 = h1;
-      const ph_l_x = ph_u0;
-      const ph_l_y = ph_v0;
-      const ph_l_xa = (ph_l_x & 1227133513n);
-      const ph_l_xb = (ph_l_x & 2454267026n);
-      const ph_l_xc = (ph_l_x & 613566756n);
-      const ph_l_rl = clmul32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y & 65535n));
-      const ph_l_rh = clmul32x16(ph_l_xa, ph_l_xb, ph_l_xc, (ph_l_y >> 16n));
-      const ph_l0 = ((ph_l_rl ^ al_wrap((ph_l_rh << 16n))) & 4294967295n);
-      const ph_l1 = ((ph_l_rh >> 16n) ^ (ph_l_rl >> 32n));
-      const ph_h_x = ph_u1;
-      const ph_h_y = ph_v1;
-      const ph_h_xa = (ph_h_x & 1227133513n);
-      const ph_h_xb = (ph_h_x & 2454267026n);
-      const ph_h_xc = (ph_h_x & 613566756n);
-      const ph_h_rl = clmul32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y & 65535n));
-      const ph_h_rh = clmul32x16(ph_h_xa, ph_h_xb, ph_h_xc, (ph_h_y >> 16n));
-      const ph_h0 = ((ph_h_rl ^ al_wrap((ph_h_rh << 16n))) & 4294967295n);
-      const ph_h1 = ((ph_h_rh >> 16n) ^ (ph_h_rl >> 32n));
-      const ph_m_x = (ph_u0 ^ ph_u1);
-      const ph_m_y = (ph_v0 ^ ph_v1);
-      const ph_m_xa = (ph_m_x & 1227133513n);
-      const ph_m_xb = (ph_m_x & 2454267026n);
-      const ph_m_xc = (ph_m_x & 613566756n);
-      const ph_m_rl = clmul32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y & 65535n));
-      const ph_m_rh = clmul32x16(ph_m_xa, ph_m_xb, ph_m_xc, (ph_m_y >> 16n));
-      const ph_m0 = ((ph_m_rl ^ al_wrap((ph_m_rh << 16n))) & 4294967295n);
-      const ph_m1 = ((ph_m_rh >> 16n) ^ (ph_m_rl >> 32n));
-      const ph3 = ph_h1;
-      const ph2 = (ph_h0 ^ (ph_m1 ^ (ph_l1 ^ ph_h1)));
-      const ph1 = (ph_l1 ^ (ph_m0 ^ (ph_l0 ^ ph_h0)));
-      const ph0 = ph_l0;
-      const pm_u1 = (a0 ^ a2);
-      const pm_u0 = (a1 ^ a3);
-      const pm_v1 = (h0 ^ h2);
-      const pm_v0 = (h1 ^ h3);
-      const pm_l_x = pm_u0;
-      const pm_l_y = pm_v0;
-      const pm_l_xa = (pm_l_x & 1227133513n);
-      const pm_l_xb = (pm_l_x & 2454267026n);
-      const pm_l_xc = (pm_l_x & 613566756n);
-      const pm_l_rl = clmul32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y & 65535n));
-      const pm_l_rh = clmul32x16(pm_l_xa, pm_l_xb, pm_l_xc, (pm_l_y >> 16n));
-      const pm_l0 = ((pm_l_rl ^ al_wrap((pm_l_rh << 16n))) & 4294967295n);
-      const pm_l1 = ((pm_l_rh >> 16n) ^ (pm_l_rl >> 32n));
-      const pm_h_x = pm_u1;
-      const pm_h_y = pm_v1;
-      const pm_h_xa = (pm_h_x & 1227133513n);
-      const pm_h_xb = (pm_h_x & 2454267026n);
-      const pm_h_xc = (pm_h_x & 613566756n);
-      const pm_h_rl = clmul32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y & 65535n));
-      const pm_h_rh = clmul32x16(pm_h_xa, pm_h_xb, pm_h_xc, (pm_h_y >> 16n));
-      const pm_h0 = ((pm_h_rl ^ al_wrap((pm_h_rh << 16n))) & 4294967295n);
-      const pm_h1 = ((pm_h_rh >> 16n) ^ (pm_h_rl >> 32n));
-      const pm_m_x = (pm_u0 ^ pm_u1);
-      const pm_m_y = (pm_v0 ^ pm_v1);
-      const pm_m_xa = (pm_m_x & 1227133513n);
-      const pm_m_xb = (pm_m_x & 2454267026n);
-      const pm_m_xc = (pm_m_x & 613566756n);
-      const pm_m_rl = clmul32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y & 65535n));
-      const pm_m_rh = clmul32x16(pm_m_xa, pm_m_xb, pm_m_xc, (pm_m_y >> 16n));
-      const pm_m0 = ((pm_m_rl ^ al_wrap((pm_m_rh << 16n))) & 4294967295n);
-      const pm_m1 = ((pm_m_rh >> 16n) ^ (pm_m_rl >> 32n));
-      const pm3 = pm_h1;
-      const pm2 = (pm_h0 ^ (pm_m1 ^ (pm_l1 ^ pm_h1)));
-      const pm1 = (pm_l1 ^ (pm_m0 ^ (pm_l0 ^ pm_h0)));
-      const pm0 = pm_l0;
-      const p2 = (pl2 ^ (pm0 ^ (pl0 ^ ph0)));
-      const p3 = (pl3 ^ (pm1 ^ (pl1 ^ ph1)));
-      const p4 = (ph0 ^ (pm2 ^ (pl2 ^ ph2)));
-      const p5 = (ph1 ^ (pm3 ^ (pl3 ^ ph3)));
-      const d0 = (al_wrap((pl0 << 1n)) & 4294967295n);
-      const d1 = ((al_wrap((pl1 << 1n)) | (pl0 >> 31n)) & 4294967295n);
-      const d2 = ((al_wrap((p2 << 1n)) | (pl1 >> 31n)) & 4294967295n);
-      const d3 = ((al_wrap((p3 << 1n)) | (p2 >> 31n)) & 4294967295n);
-      const e3 = (((al_wrap((d0 << 31n)) ^ al_wrap((d0 << 30n))) ^ al_wrap((d0 << 25n))) & 4294967295n);
-      const f0 = ((e3 ^ (e3 >> 1n)) ^ ((e3 >> 2n) ^ (e3 >> 7n)));
-      const z0 = ((((al_wrap((ph3 << 1n)) | (ph2 >> 31n)) & 4294967295n) ^ f0) ^ ((d3 ^ (d3 >> 1n)) ^ ((d3 >> 2n) ^ (d3 >> 7n))));
-      const z1 = (((al_wrap((ph2 << 1n)) | (p5 >> 31n)) & 4294967295n) ^ ((d2 ^ shr128Word(d3, d2, 1n)) ^ (shr128Word(d3, d2, 2n) ^ shr128Word(d3, d2, 7n))));
-      const z2 = (((al_wrap((p5 << 1n)) | (p4 >> 31n)) & 4294967295n) ^ ((d1 ^ shr128Word(d2, d1, 1n)) ^ (shr128Word(d2, d1, 2n) ^ shr128Word(d2, d1, 7n))));
-      const z3 = (((al_wrap((p4 << 1n)) | (p3 >> 31n)) & 4294967295n) ^ ((d0 ^ shr128Word(d1, d0, 1n)) ^ (shr128Word(d1, d0, 2n) ^ shr128Word(d1, d0, 7n))));
-      return ghashLoop(data, al_wrap((off + 16n)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3);
+      return ghashKaratsubaStep(data, off, y0, y1, y2, y3, h0, h1, h2, h3, ghashLoop(data, al_wrap((off + 16n)), end, segs, h0, h1, h2, h3, z0, z1, z2, z3));
     } else if ((rem > 0n)) {
       return ghashLoop((al_sub(data, off, end) + zeroBytes(al_wrap((16n - rem)))), 0n, 16n, segs, h0, h1, h2, h3, y0, y1, y2, y3);
     } else if ((segs === null)) {
