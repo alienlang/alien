@@ -1270,6 +1270,10 @@
 (def xa-be-x64-emit (ins st)
   (cons (cons ins (car st)) (cdr st)))
 
+;; Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain).
+(def xa-be-x64-emit-if (p ins st)
+  (if p (xa-be-x64-emit ins st) st))
+
 ;; Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator.
 (def xa-be-x64-emit-cold (ins st)
   (list (nth 0 st) (cons ins (nth 1 st)) (nth 2 st)))
@@ -4838,7 +4842,8 @@
   (xa-be-x64-emit-call-ext-raw-td dsts args loc-map vmap fr valtbl data-map nil st))
 
 ;; Lower call.ext for target descriptor td: combined 16B frame (shadow + stack args + FP-segment node),
-;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64).
+;; bypassing gs: save/restore under tc-r15 (Win64 and Android x86-64). Standalone --out-obj SysV skips both swaps
+;; while the startup host gs: (TC[70032]) is 0 and swaps whenever it is non-zero, matching xa-be-x64-emit-call-ext.
 (def xa-be-x64-emit-call-ext-td (dsts args loc-map vmap fr valtbl data-map td st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -4852,7 +4857,9 @@
          (spill-bytes (nth 2 meta))
          (cmod (nth 2 st))
          (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
-         (swap-gs-p (and lib-p (not tc-r15-p))))
+         (out-obj-p (and (not (null cmod)) (xa-cmod-out-obj-p cmod)))
+         (swap-gs-p (and (or lib-p out-obj-p) (not tc-r15-p)))
+         (zero-skip-p (and swap-gs-p (not lib-p))))
     (cond
       ((fx> (xa-list-len cargs) 16)
        (error (cat "x64 call.ext exceeds 16-parameter FFI v2 limit: " c-name)))
@@ -4887,6 +4894,10 @@
                          (xa-be-x64-emit (list 70 11 0))
                          (xa-be-x64-emit (list 3 4 (fx+ fp-off 16) 11))
                          (xa-be-x64-emit (list 70 10 70032))
+                         ;; --out-obj: [rsp+fp-off+24] = host gs; 0 keeps the Alien TC in gs: for the call
+                         (xa-be-x64-emit-if zero-skip-p (list 3 4 (fx+ fp-off 24) 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 5 "e" lcall))
                          (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                          (xa-be-x64-emit (list 10 11 0))
                          (xa-be-x64-emit (list 5 "e" lpre))
@@ -4909,6 +4920,10 @@
                   (st5 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st4) st4))
                   (st6 (->> st5
                          (xa-be-x64-emit (list 9 c-name))
+                         ;; --out-obj with host gs 0: gs: was never swapped, so there is nothing to restore
+                         (xa-be-x64-emit-if zero-skip-p (list 2 10 4 (fx+ fp-off 24)))
+                         (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                         (xa-be-x64-emit-if zero-skip-p (list 5 "e" ldone))
                          (xa-be-x64-emit (list 2 10 4 (fx+ fp-off 16)))
                          (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                          (xa-be-x64-emit (list 10 11 0))
@@ -4948,8 +4963,10 @@
                          (xa-be-x64-emit (list 11 4 tot)))))
              (xa-be-x64-emit-recv-c-ret dsts loc-map vmap fr st6))))))))
 
-;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --lib mode,
-;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056].
+;; Lower call.ext: flush hp/hl, chain FP-segment node on stack into TC[70056], swap host gs: in --out-obj/--lib mode,
+;; call external C symbol with SysV 16B alignment, then restore gs:, hp/hl, and TC[70056]. A standalone --out-obj
+;; skips both swaps while the host gs saved at startup (TC[70032]) is 0, the glibc default: C code that never set gs
+;; does not read it, and the two wrgsbase (or arch_prctl syscalls) would otherwise cost every call 35 to 500 ns.
 (def xa-be-x64-emit-call-ext (dsts args loc-map vmap fr valtbl data-map st)
   (let* ((c-name (xa-air-v-callee-name args))
          (nfixed (xa-air-v-op-arg1 (nth 1 args)))
@@ -4958,11 +4975,13 @@
          (ng (car cnts))
          (nf (cdr cnts))
          (cmod (nth 2 st))
-         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod))))
+         (lib-p (and (not (null cmod)) (xa-cmod-lib-mode-p cmod)))
+         (swap-gs-p (or lib-p (and (not (null cmod)) (xa-cmod-out-obj-p cmod))))
+         (zero-skip-p (and swap-gs-p (not lib-p))))
     (if (or (fx> ng 6) (fx> nf 8))
       (error (cat "x64 call.ext exceeds v1 register-only C-ABI limit (max 6 GPR, 8 FPR): " c-name))
       (let* ((st1 (xa-be-x64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st)))
-        (if lib-p
+        (if swap-gs-p
           (let* ((lpre-r (xa-be-x64-new-lbl ".Lext_prctl_pre_" st1))
                  (lpre (car lpre-r))
                  (lcall-r (xa-be-x64-new-lbl ".Lext_call_" (cdr lpre-r)))
@@ -4983,6 +5002,10 @@
                         (xa-be-x64-emit (list 70 11 0))
                         (xa-be-x64-emit (list 3 4 16 11))
                         (xa-be-x64-emit (list 70 10 70032))
+                        ;; --out-obj: [rsp+24] = host gs; 0 (never set) keeps the Alien TC in gs: for the call
+                        (xa-be-x64-emit-if zero-skip-p (list 3 4 24 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 5 "e" lcall))
                         ;; Restore host gs: = old_gs (r10) via wrgsbase or clobber-safe arch_prctl
                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
                         (xa-be-x64-emit (list 10 11 0))
@@ -5006,6 +5029,10 @@
                  (st3 (if (fx> nfixed 0) (xa-be-x64-emit (list 4 0 nf) st2) st2))
                  (st4 (->> st3
                         (xa-be-x64-emit (list 9 c-name))
+                        ;; --out-obj with host gs 0: gs: was never swapped, so there is nothing to restore
+                        (xa-be-x64-emit-if zero-skip-p (list 2 10 4 24))
+                        (xa-be-x64-emit-if zero-skip-p (list 28 10 10))
+                        (xa-be-x64-emit-if zero-skip-p (list 5 "e" ldone))
                         ;; Restore Alien gs: = my_tc ([rsp+16]) while preserving rax and xmm0
                         (xa-be-x64-emit (list 2 10 4 16))
                         (xa-be-x64-emit (list 16 11 "rt_has_fsgsbase"))
@@ -20284,6 +20311,8 @@
                (list 2 6 4 24)
                (list 53)
                (list 0 ".Lx64_cmain_gs_ok")
+               (list 2 2 4 16)
+               (list 71 70032 2)
                (list 1 0 4)
                (list 12 0 6291456)
                (list 71 504 0)

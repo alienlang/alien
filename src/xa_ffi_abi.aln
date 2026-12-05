@@ -444,6 +444,8 @@
       ((and (fx>= (len s) 8) (equal (sub s 0 8) "pthread_")) "the pthread namespace the runtime imports")
       ((xa-ffi-str-in-p s pal-imports) "a libc/libSystem symbol the Alien runtime imports")
       ((xa-ffi-libc-reserved-p s) "a core libc/loader symbol (a global definition would interpose it)")
+      ((and (fx>= (len s) 1) (fx= (at s 0) 95) (not (equal s "_start")))
+       "a reserved C file-scope identifier (leading _)")
       (t nil))))
 
 ;; Return the first reserved-name explanation (`<symbol> is reserved: <why>`) among the generated lifecycle symbol
