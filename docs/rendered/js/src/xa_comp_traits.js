@@ -2748,11 +2748,12 @@ function xaTrStubTmps(args, i, acc) {
 
 /**
  * Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
- * nil when it is pure.
+ * `!pure` when it is pure (omitting the 3rd `fn` slot would leave the stub unannotated and require `!dyn` in any
+ * module that also has escaping effectful closures).
  */
 function xaTrStubCaps(effs) {
   if ((effs === null)) {
-    return null;
+    return sym("!pure");
   } else if ((tail(effs) === null)) {
     return stringToSymbol(head(effs));
   } else {
@@ -2763,18 +2764,17 @@ function xaTrStubCaps(effs) {
 /**
  * Stands in for a trait method call on a template type variable inside the template's abstract check copy:
  *   (let ((__xat_a0 arg0) ...)
- *     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+ *     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R !eff))))
  *       (funcall __xat_stub __xat_a0 ...)))
  * (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
  * outside every generated binder, and the declared function type carries the method's exact signature and
- * effects at that type variable, so the typechecker and the capability checker see the call the trait declares
- * while no impl is chosen. The copy is never called, so the stub body never runs.
+ * effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
+ * trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
  */
 function xaTrStubCall(mrec, tp, dty, args) {
   const ptys = xaTrStubPtys(nth(2n, mrec), tp, dty, null);
   const rty = xaTrSubstTp(nth(3n, mrec), tp, dty);
-  const cap = xaTrStubCaps(nth(4n, mrec));
-  const fty = cons(sym("fn"), cons(ptys, cons(rty, ((cap === null) ? null : [cap]))));
+  const fty = [sym("fn"), ptys, rty, xaTrStubCaps(nth(4n, mrec))];
   const lam = [
     sym("lambda"),
     xaTrStubParams(ptys, 0n, null),

@@ -2822,10 +2822,11 @@ xa_tr_stub_tmps(Args, I, Acc) ->
     end.
 
 %% Capability clause re-declaring a trait method's normalized effects (lowercase `!cap` names) on its stub type, or
-%% nil when it is pure.
+%% `!pure` when it is pure (omitting the 3rd `fn` slot would leave the stub unannotated and require `!dyn` in any
+%% module that also has escaping effectful closures).
 xa_tr_stub_caps(Effs) ->
     case (Effs =:= nil orelse Effs =:= []) of
-        true -> nil;
+        true -> '!pure';
         false -> case al_null(al_cdr(Effs)) of
             true -> al_sym(al_car(Effs));
             false -> xa_tr_syms(Effs, nil)
@@ -2834,20 +2835,16 @@ xa_tr_stub_caps(Effs) ->
 
 %% Stands in for a trait method call on a template type variable inside the template's abstract check copy:
 %%   (let ((__xat_a0 arg0) ...)
-%%     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R [!eff]))))
+%%     (let ((__xat_stub (__xa_uniq nil (lambda ((p0 T0) ...) -> R (error ...)) '(fn (T0 ...) R !eff))))
 %%       (funcall __xat_stub __xat_a0 ...)))
 %% (the typed binder in the shape macro expansion gives every annotated `let`). The arguments are evaluated first,
 %% outside every generated binder, and the declared function type carries the method's exact signature and
-%% effects at that type variable, so the typechecker and the capability checker see the call the trait declares
-%% while no impl is chosen. The copy is never called, so the stub body never runs.
+%% effects (`!pure` when pure) at that type variable, so the typechecker and capability checker see the call the
+%% trait declares while no impl is chosen. The copy is never called, so the stub body never runs.
 xa_tr_stub_call(Mrec, Tp, Dty, Args) ->
     Ptys = xa_tr_stub_ptys(al_nth(2, Mrec), Tp, Dty, nil),
     Rty = xa_tr_subst_tp(al_nth(3, Mrec), Tp, Dty),
-    Cap = xa_tr_stub_caps(al_nth(4, Mrec)),
-    Fty = [fn | [Ptys | al_cons(Rty, case (Cap =:= nil orelse Cap =:= []) of
-    true -> nil;
-    false -> [Cap]
-end)]],
+    Fty = [fn, Ptys, Rty, xa_tr_stub_caps(al_nth(4, Mrec))],
     Lam = [
         lambda,
         xa_tr_stub_params(Ptys, 0, nil),
