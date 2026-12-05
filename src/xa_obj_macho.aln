@@ -512,7 +512,7 @@
          (all-syms (xa-append-fast loc-syms (xa-append-fast glob-syms ext-syms)))
          ;; Encode & validate relocations (descending r_address, ADDEND before PAGE21/PAGEOFF12)
          (trel-enc (xa-macho-encode-trelocs (xa-obj-b-trelocs bundle) text-sz loc-map ext-map nil))
-         (drel-res (xa-macho-encode-drelocs (xa-obj-b-drelocs bundle) data-sz loc-map ext-map (map) nil))
+         (drel-res (xa-macho-encode-drelocs (xa-obj-b-drelocs bundle) data-sz loc-map ext-map nil nil))
          (data-pats (car drel-res))
          (drel-enc (cdr drel-res))
          (n-trel (xa-list-len trel-enc))
