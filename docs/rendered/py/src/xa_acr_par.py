@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 13 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 20 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -89,10 +89,9 @@ def xa_acr_par_data_forms():
         ]
     ]
 
-# Return Alien-S v2 internal helpers: capability-free green spawn, future worker,
-# caching/cleanup helpers, and chunked par-run worker closure entry.
+# Provide green-worker startup without requiring the public actor capability.
 # local
-def xa_acr_par_helper_routines():
+def xa_acr_par_spawn_routines():
     return [
         [
             sym("routine"),
@@ -447,7 +446,13 @@ def xa_acr_par_helper_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect future completion, ownership and result-caching helpers.
+# local
+def xa_acr_par_worker_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_par_fut_worker",
@@ -679,7 +684,13 @@ def xa_acr_par_helper_routines():
                     [sym("ret"), sym("res")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect the chunk entry and vector slicing helpers for parallel thunk execution.
+# local
+def xa_acr_par_chunk_routines():
+    return [
         [
             sym("routine"),
             "rt_acr_par_run_chunk_entry",
@@ -781,9 +792,17 @@ def xa_acr_par_helper_routines():
         ]
     ]
 
-# Return Alien-S v2 public ACR ABI routines: future, force, pmap, pmap-vec, pfold, par-run.
+# Return the internal parallel worker and future support routines in manifest order.
 # local
-def xa_acr_par_abi_routines():
+def xa_acr_par_helper_routines():
+    return xa_append_fast(
+        xa_acr_par_spawn_routines(),
+        xa_append_fast(xa_acr_par_worker_routines(), xa_acr_par_chunk_routines())
+    )
+
+# Collect the public future creation and force routines.
+# local
+def xa_acr_par_future_abi():
     return [
         [
             sym("routine"),
@@ -1138,7 +1157,13 @@ def xa_acr_par_abi_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Collect the vector and list parallel mapping entry points.
+# local
+def xa_acr_par_map_abi():
+    return [
         [
             sym("routine"),
             "rt_acr_pmap_vec",
@@ -1560,7 +1585,13 @@ def xa_acr_par_abi_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Provide the parallel map-reduce entry point.
+# local
+def xa_acr_par_fold_abi():
+    return [
         [
             sym("routine"),
             "rt_acr_pfold",
@@ -2025,7 +2056,13 @@ def xa_acr_par_abi_routines():
                     ]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# Provide the parallel thunk-vector entry point.
+# local
+def xa_acr_par_run_abi():
+    return [
         [
             sym("routine"),
             "rt_acr_par_run",
@@ -2391,6 +2428,14 @@ def xa_acr_par_abi_routines():
             ]
         ]
     ]
+
+# Return the public structured-parallelism ABI routines in manifest order.
+# local
+def xa_acr_par_abi_routines():
+    return xa_append_fast(
+        xa_acr_par_future_abi(),
+        xa_append_fast(xa_acr_par_map_abi(), xa_append_fast(xa_acr_par_fold_abi(), xa_acr_par_run_abi()))
+    )
 
 # Return the complete list of trusted Alien-S v2 forms for the ACR structured parallelism module.
 def xa_acr_par_forms():

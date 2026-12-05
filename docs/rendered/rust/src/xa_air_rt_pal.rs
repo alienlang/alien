@@ -5922,6 +5922,15 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_sys_enosys1",
+            vec![vec![sym("a0"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), -38]
+        ],
+        vec![
+            sym("routine"),
             "rt_pal_sys_enosys2",
             vec![vec![sym("a0"), sym("i64")], vec![sym("a1"), sym("i64")]],
             sym("->"),

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 129 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 12 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2759,10 +2759,10 @@ fn xa_acr_st_no_stock_actor_bclos(refs: Val) -> Val {
     }
 }
 
-/// Comprehensive self-test covering unsupported-feature rejections, actor call + h.clo.new rewrites,
-/// poll insertion + AIR verify + x64 compile + post-RA CFG verification, and mutant rejections.
+/// Check feature gating, hook rewrites and forbidden runtime references in audit order.
+// local
 // !caps: (!jit !io !try)
-pub fn xa_acr_selftest_pass() -> Val {
+fn xa_acr_st_audit_cases() -> Val {
     xa_acr_st_expect_audit_err("mmap-file", vec![vec![sym("def"), sym("f"), None, vec![sym("!fs-ro")], vec![sym("mmap-file"), "/tmp/x"]]]);
     xa_acr_st_expect_audit_err("xa-jit-call", vec![
         vec![
@@ -3135,33 +3135,37 @@ pub fn xa_acr_selftest_pass() -> Val {
         let f_fns = xa_air_mod_funcs(nth(0, f_r));
         xa_acr_st_assert_hook_cap(f_fns, "rt_acr_tcp_sendfile", 3, cons(0, 0));
     }
-    {
-        let s_ok = xa_air_m4b_stage1_user(
-            vec![vec![sym("def"), sym("id"), vec![sym("x")], sym("x")]],
-            "all",
-            true,
-            None,
-            None
-        );
-        let r_bclo = xa_try(
-            (|| {
-                xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), vec!["rt_clo_mmap_file"], true)
-            })
-        );
-        let bad_lmod = xa_air_mk_mod(
-            "m",
-            vec![vec!["d0", "sym", "rt_b_mmap_file"]],
-            xa_air_mod_funcs(nth(4, s_ok)),
-            xa_air_mod_attrs(nth(4, s_ok))
-        );
-        let r_data = xa_try(
-            (|| {
-                xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, true)
-            })
-        );
-        xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
-        xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected");
-    }
+    let s_ok = xa_air_m4b_stage1_user(
+        vec![vec![sym("def"), sym("id"), vec![sym("x")], sym("x")]],
+        "all",
+        true,
+        None,
+        None
+    );
+    let r_bclo = xa_try(
+        (|| {
+            xa_acr_audit_and_rewrite_mod(nth(4, s_ok), nth(2, s_ok), vec!["rt_clo_mmap_file"], true)
+        })
+    );
+    let bad_lmod = xa_air_mk_mod(
+        "m",
+        vec![vec!["d0", "sym", "rt_b_mmap_file"]],
+        xa_air_mod_funcs(nth(4, s_ok)),
+        xa_air_mod_attrs(nth(4, s_ok))
+    );
+    let r_data = xa_try(
+        (|| {
+            xa_acr_audit_and_rewrite_mod(bad_lmod, nth(2, s_ok), None, true)
+        })
+    );
+    xa_acr_st_assert(al_eq(al_at(r_bclo, 0), sym("err")), "bclo-refs0 rt_clo_mmap_file not rejected");
+    xa_acr_st_assert(al_eq(al_at(r_data, 0), sym("err")), "lmod-data rt_b_mmap_file not rejected")
+}
+
+/// Exercise rewriting, poll insertion and compilation at both optimization levels; retain O1 stats.
+// local
+// !caps: (!jit !io !try)
+fn xa_acr_st_rewrite_program() -> Val {
     let forms = vec![
         vec![
             sym("def"),
@@ -3459,6 +3463,13 @@ pub fn xa_acr_selftest_pass() -> Val {
     let dt_cv = xa_acr_st_compile_and_verify(xa_air_mod_funcs(nth(0, dt_pre)), xa_acr_st_add_acr_bclos(nth(1, dt_s1)), nth(3, dt_s1), nth(2, dt_s1), true, 0, 0);
     xa_acr_st_assert((head(cv_o2) > 0), "-O2 compile-and-verify returned 0 funcs");
     xa_acr_st_assert((head(dt_cv) > 0), "-O2 dead-trampoline program returned 0 funcs");
+    cons(cv, stats)
+}
+
+/// Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
+// local
+// !caps: !try
+fn xa_acr_st_cfg_cases() -> Val {
     {
         let ptr_fn = xa_air_opt_rebuild_fn(
             xa_air_mk_fn(
@@ -3607,43 +3618,51 @@ pub fn xa_acr_selftest_pass() -> Val {
         xa_acr_st_assert(al_eq(head(dead_r), true), "dead -O2 trampoline label wrongly treated as an entry root");
         xa_acr_st_assert(al_eq(head(imm_r), true), "numeric immediate wrongly treated as a label reference");
     }
-    {
-        let jt_ir = vec![
-            vec![0, "xfn_jt"],
-            vec![9, "rt_acr_poll"],
-            vec![10, 0, 0],
-            vec![5, "e", "xjta_b_1"],
-            vec![0, ".Ldisp"],
-            vec![15, 11, "xjtbl_7"],
-            vec![44, 11, 11, 0],
-            vec![60, 11],
-            vec![0, "xjta_b_2"],
-            vec![21],
-            vec![4, 0, 1],
-            vec![21],
-            vec![0, "xjta_b_1"],
-            vec![7, ".Ldisp"]
-        ];
-        let jt_ok_ir = vec![
-            vec![0, "xfn_jt_ok"],
-            vec![9, "rt_acr_poll"],
-            vec![15, 11, "xjtbl_8"],
-            vec![44, 11, 11, 0],
-            vec![60, 11],
-            vec![0, "xjta_b_3"],
-            vec![21],
-            vec![4, 0, 1],
-            vec![21],
-            vec![0, "xjta_b_4"],
-            vec![4, 0, 2],
-            vec![21]
-        ];
-        let jt_ok = xa_acr_verify_post_ra_cfg_opts("jt_ok", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xjta_b_4"], HashMap::new()));
-        xa_acr_st_expect_cfg_err_jt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jt_ir, xa_sb_put("xjtbl_7", vec!["xjta_b_2", "xjta_b_1"], HashMap::new()));
-        xa_acr_st_expect_cfg_err_jt("jtbl-nonlocal-target", "jt_ext", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xfn_other"], HashMap::new()));
-        xa_acr_st_expect_cfg_err_jt("jtbl-missing-table", "jt_missing", jt_ok_ir, xa_sb_put("xjtbl_9", vec!["xjta_b_3"], HashMap::new()));
-        xa_acr_st_assert(al_eq(head(jt_ok), true), "exact jump-table wiring rejected a valid dispatch");
-    }
+    let jt_ir = vec![
+        vec![0, "xfn_jt"],
+        vec![9, "rt_acr_poll"],
+        vec![10, 0, 0],
+        vec![5, "e", "xjta_b_1"],
+        vec![0, ".Ldisp"],
+        vec![15, 11, "xjtbl_7"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "xjta_b_2"],
+        vec![21],
+        vec![4, 0, 1],
+        vec![21],
+        vec![0, "xjta_b_1"],
+        vec![7, ".Ldisp"]
+    ];
+    let jt_ok_ir = vec![
+        vec![0, "xfn_jt_ok"],
+        vec![9, "rt_acr_poll"],
+        vec![15, 11, "xjtbl_8"],
+        vec![44, 11, 11, 0],
+        vec![60, 11],
+        vec![0, "xjta_b_3"],
+        vec![21],
+        vec![4, 0, 1],
+        vec![21],
+        vec![0, "xjta_b_4"],
+        vec![4, 0, 2],
+        vec![21]
+    ];
+    let jt_ok = xa_acr_verify_post_ra_cfg_opts("jt_ok", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xjta_b_4"], HashMap::new()));
+    xa_acr_st_expect_cfg_err_jt("jtbl-exact-target-poll-free-cycle", "jt_cycle", jt_ir, xa_sb_put("xjtbl_7", vec!["xjta_b_2", "xjta_b_1"], HashMap::new()));
+    xa_acr_st_expect_cfg_err_jt("jtbl-nonlocal-target", "jt_ext", jt_ok_ir, xa_sb_put("xjtbl_8", vec!["xjta_b_3", "xfn_other"], HashMap::new()));
+    xa_acr_st_expect_cfg_err_jt("jtbl-missing-table", "jt_missing", jt_ok_ir, xa_sb_put("xjtbl_9", vec!["xjta_b_3"], HashMap::new()));
+    xa_acr_st_assert(al_eq(head(jt_ok), true), "exact jump-table wiring rejected a valid dispatch")
+}
+
+/// Check audit, actor rewrites, polls and post-RA CFG safety in pipeline order.
+// !caps: (!jit !io !try)
+pub fn xa_acr_selftest_pass() -> Val {
+    xa_acr_st_audit_cases();
+    let r = xa_acr_st_rewrite_program();
+    let cv = head(r);
+    let stats = tail(r);
+    xa_acr_st_cfg_cases();
     xa_acr_st_front_fast_path();
     concat("acr-pass-selftest ok: funcs=", head(cv).to_string(), " rewrites=", (nth(1, stats)).to_string(), " polls=", (nth(2, stats)).to_string(), " max_nonpoll=", tail(cv).to_string())
 }

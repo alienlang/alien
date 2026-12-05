@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 889 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 890 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1028,6 +1028,8 @@ def xa_builtin_info_f(name):
                 return [1, "rt_b_futurep", "rt_clo_futurep"]
             else:
                 return None
+        elif al_equal(__xar_case_k, 100):
+            return xa_builtin_info_fd(name)
         elif al_equal(__xar_case_k, 105):
             if al_equal(name, "fixnump"):
                 return [1, "rt_b_fixnump", "rt_clo_fixnump"]
@@ -1044,6 +1046,35 @@ def xa_builtin_info_f(name):
                 return None
         else:
             return None
+
+# Builtin table partition for `fd-*` file descriptor I/O builtins.
+def xa_builtin_info_fd(name):
+    if al_equal(name, "fd-open"):
+        return [3, "rt_b_fd_open", "rt_clo_fd_open"]
+    elif al_equal(name, "fd-close"):
+        return [1, "rt_b_fd_close", "rt_clo_fd_close"]
+    elif al_equal(name, "fd-size"):
+        return [1, "rt_b_fd_size", "rt_clo_fd_size"]
+    elif al_equal(name, "fd-pread"):
+        return [3, "rt_b_fd_pread", "rt_clo_fd_pread"]
+    elif al_equal(name, "fd-pwrite"):
+        return [3, "rt_b_fd_pwrite", "rt_clo_fd_pwrite"]
+    elif al_equal(name, "fd-write-append"):
+        return [2, "rt_b_fd_write_append", "rt_clo_fd_write_append"]
+    elif al_equal(name, "fd-pread-u8"):
+        return [3, "rt_b_fd_pread_u8", "rt_clo_fd_pread_u8"]
+    elif al_equal(name, "fd-pwrite-u8"):
+        return [5, "rt_b_fd_pwrite_u8", "rt_clo_fd_pwrite_u8"]
+    elif al_equal(name, "fd-fdatasync"):
+        return [1, "rt_b_fd_fdatasync", "rt_clo_fd_fdatasync"]
+    elif al_equal(name, "fd-ftruncate"):
+        return [2, "rt_b_fd_ftruncate", "rt_clo_fd_ftruncate"]
+    elif al_equal(name, "fd-fsync-dir"):
+        return [1, "rt_b_fd_fsync_dir", "rt_clo_fd_fsync_dir"]
+    elif al_equal(name, "fd-flock"):
+        return [2, "rt_b_fd_flock", "rt_clo_fd_flock"]
+    else:
+        return None
 
 # Builtin table partition (`m*`): HAMT map, actor monitor, mmap, and list member ops.
 def xa_builtin_info_m(name):
