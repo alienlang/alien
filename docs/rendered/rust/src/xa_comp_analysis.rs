@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 2281 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 2282 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -17722,6 +17722,14 @@ pub fn xa_bi_name(hname: Val) -> Val {
     }
 }
 
+/// True when `nm` is bound by a top-level `(extern-c ...)` of this module (` ?extern_c:<name>` in the struct table
+/// `st`). Lowering resolves such a name before any builtin of the same name (xa-air-l-plan-call-opts), as a call and
+/// as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
+/// builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
+pub fn xa_extern_c_p(nm: Val, st: Val) -> Val {
+    (if (!st.is_none()) { xa_sb_has_p(concat(" ?extern_c:", nm), st) } else { None })
+}
+
 /// Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
 pub fn xa_prep_rename_sub_loop(txt: Val, pat: Val, rep: Val, pos: Val, acc: Val) -> Val {
     let p = string_find(txt, pat, pos);
@@ -20776,9 +20784,9 @@ pub fn xa_cap_push_letstar(bnds: Val, bnd: Val, stk: Val) -> Val {
 }
 
 /// Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins.
-pub fn xa_cap_check_let(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val) -> Val {
+pub fn xa_cap_check_let(args: Val, bnd: Val, rem: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if pairp(args).is_none() {
-        xa_cap_check_loop(rem, allowed, fnname)
+        xa_cap_check_loop(rem, allowed, exts, fnname)
     } else {
         let bnds = head(args);
         let body = tail(args);
@@ -20786,14 +20794,14 @@ pub fn xa_cap_check_let(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val
         let bnames = xa_cap_let_names(bnds, None);
         let nbnd = xa_sym_set_add_list(bnames, bnd);
         let s2 = xa_push_exprs_with(nbnd, s1, body);
-        xa_cap_check_loop(s2, allowed, fnname)
+        xa_cap_check_loop(s2, allowed, exts, fnname)
     }
 }
 
 /// Static `--caps` checker step for `let*` propagating lexical shadowing across sequential bindings.
-pub fn xa_cap_check_letstar(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val) -> Val {
+pub fn xa_cap_check_letstar(args: Val, bnd: Val, rem: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if pairp(args).is_none() {
-        xa_cap_check_loop(rem, allowed, fnname)
+        xa_cap_check_loop(rem, allowed, exts, fnname)
     } else {
         let bnds = head(args);
         let body = tail(args);
@@ -20801,14 +20809,14 @@ pub fn xa_cap_check_letstar(args: Val, bnd: Val, rem: Val, allowed: Val, fnname:
         let nbnd = head(res);
         let s1 = tail(res);
         let s2 = xa_push_exprs_with(nbnd, s1, body);
-        xa_cap_check_loop(s2, allowed, fnname)
+        xa_cap_check_loop(s2, allowed, exts, fnname)
     }
 }
 
 /// Static `--caps` checker step for `mv-let`, shadowing bound variables inside the body.
-pub fn xa_cap_check_mvlet(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val) -> Val {
+pub fn xa_cap_check_mvlet(args: Val, bnd: Val, rem: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if (pairp(args).is_none() || pairp(tail(args)).is_none()) {
-        xa_cap_check_loop(rem, allowed, fnname)
+        xa_cap_check_loop(rem, allowed, exts, fnname)
     } else {
         let vars = xa_pure_param_names(head(args), None);
         let prod = nth(1, args);
@@ -20816,53 +20824,53 @@ pub fn xa_cap_check_mvlet(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: V
         let s1 = cons(cons(prod, bnd), rem);
         let nbnd = xa_sym_set_add_list(vars, bnd);
         let s2 = xa_push_exprs_with(nbnd, s1, body);
-        xa_cap_check_loop(s2, allowed, fnname)
+        xa_cap_check_loop(s2, allowed, exts, fnname)
     }
 }
 
 /// Static `--caps` checker step for `lambda`, shadowing parameter names inside the body.
-pub fn xa_cap_check_lambda(args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val) -> Val {
+pub fn xa_cap_check_lambda(args: Val, bnd: Val, rem: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if pairp(args).is_none() {
-        xa_cap_check_loop(rem, allowed, fnname)
+        xa_cap_check_loop(rem, allowed, exts, fnname)
     } else {
         let lh = xa_parse_lambda_hdr(args);
         let ps = nth(1, lh);
         let body = nth(4, lh);
         let nbnd = xa_sym_set_add_list(ps, bnd);
         let s1 = xa_push_exprs_with(nbnd, rem, body);
-        xa_cap_check_loop(s1, allowed, fnname)
+        xa_cap_check_loop(s1, allowed, exts, fnname)
     }
 }
 
 /// Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references.
-pub fn xa_cap_check_form(hd: Val, hname: Val, args: Val, bnd: Val, rem: Val, allowed: Val, fnname: Val) -> Val {
+pub fn xa_cap_check_form(hd: Val, hname: Val, args: Val, bnd: Val, rem: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if ((hname == "quote") || (hname == "__xa_vec_lit")) {
-        xa_cap_check_loop(rem, allowed, fnname)
+        xa_cap_check_loop(rem, allowed, exts, fnname)
     } else if (hname == "let") {
-        xa_cap_check_let(args, bnd, rem, allowed, fnname)
+        xa_cap_check_let(args, bnd, rem, allowed, exts, fnname)
     } else if (hname == "let*") {
-        xa_cap_check_letstar(args, bnd, rem, allowed, fnname)
+        xa_cap_check_letstar(args, bnd, rem, allowed, exts, fnname)
     } else if (hname == "mv-let") {
-        xa_cap_check_mvlet(args, bnd, rem, allowed, fnname)
+        xa_cap_check_mvlet(args, bnd, rem, allowed, exts, fnname)
     } else if (hname == "lambda") {
-        xa_cap_check_lambda(args, bnd, rem, allowed, fnname)
+        xa_cap_check_lambda(args, bnd, rem, allowed, exts, fnname)
     } else if (hname == "cond") {
-        xa_cap_check_loop(xa_push_cond_clauses(args, bnd, rem), allowed, fnname)
+        xa_cap_check_loop(xa_push_cond_clauses(args, bnd, rem), allowed, exts, fnname)
     } else if (hname == "case") {
         if pairp(args).is_none() {
-            xa_cap_check_loop(rem, allowed, fnname)
+            xa_cap_check_loop(rem, allowed, exts, fnname)
         } else {
             let s1 = cons(cons(head(args), bnd), rem);
-            xa_cap_check_loop(xa_push_case_clauses(tail(args), bnd, s1), allowed, fnname)
+            xa_cap_check_loop(xa_push_case_clauses(tail(args), bnd, s1), allowed, exts, fnname)
         }
     } else if (hname == "__xa_setq") {
         if pairp(tail(args)) {
-            xa_cap_check_loop(cons(cons(nth(1, args), bnd), rem), allowed, fnname)
+            xa_cap_check_loop(cons(cons(nth(1, args), bnd), rem), allowed, exts, fnname)
         } else {
-            xa_cap_check_loop(rem, allowed, fnname)
+            xa_cap_check_loop(rem, allowed, exts, fnname)
         }
     } else if (hname == "__xa_uniq") {
-        xa_cap_check_loop(xa_push_exprs_with(bnd, rem, (if pairp(tail(args)) { vec![nth(1, args)] } else { None })), allowed, fnname)
+        xa_cap_check_loop(xa_push_exprs_with(bnd, rem, (if pairp(tail(args)) { vec![nth(1, args)] } else { None })), allowed, exts, fnname)
     } else if ((hname == "if") ||
         (hname == "and") ||
         (hname == "or") ||
@@ -20872,15 +20880,17 @@ pub fn xa_cap_check_form(hd: Val, hname: Val, args: Val, bnd: Val, rem: Val, all
         (hname == "return-val") ||
         (hname == "values") ||
         (hname == "with-arena")) {
-        xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, fnname)
+        xa_cap_check_loop(xa_push_exprs_with(bnd, rem, args), allowed, exts, fnname)
     } else {
         let s1 = xa_push_exprs_with(bnd, rem, args);
-        xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, fnname)
+        xa_cap_check_loop(cons(cons(hd, bnd), s1), allowed, exts, fnname)
     }
 }
 
 /// Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability.
-pub fn xa_cap_check_loop(stk: Val, allowed: Val, fnname: Val) -> Val {
+/// A name bound by an `(extern-c ...)` of this module (`exts`) is a foreign function, not the builtin it shadows, so
+/// it carries no builtin capability here: `xa-check-caps-mod` already gates every `extern-c` module on `ffi`.
+pub fn xa_cap_check_loop(stk: Val, allowed: Val, exts: Val, fnname: Val) -> Val {
     if stk.is_none() {
         true
     } else {
@@ -20890,48 +20900,48 @@ pub fn xa_cap_check_loop(stk: Val, allowed: Val, fnname: Val) -> Val {
         let bnd = tail(top);
         if symbolp(expr) {
             let nm = expr.to_string();
-            if (xa_sb_has_p(nm, bnd)).is_none() {
+            if ((xa_sb_has_p(nm, bnd)).is_none() && (xa_extern_c_p(nm, exts)).is_none()) {
                 let rc = xa_op_required_cap(nm);
                 if ((!rc.is_none()) && (xa_cap_allowed_p(rc, allowed)).is_none()) {
                     panic!("{}", concat("Capability error in ", concat(fnname, concat(": ", concat(nm, concat(" requires capability ", rc))))));
                 } else {
-                    xa_cap_check_loop(rem, allowed, fnname)
+                    xa_cap_check_loop(rem, allowed, exts, fnname)
                 }
             } else {
-                xa_cap_check_loop(rem, allowed, fnname)
+                xa_cap_check_loop(rem, allowed, exts, fnname)
             }
         } else if pairp(expr).is_none() {
-            xa_cap_check_loop(rem, allowed, fnname)
+            xa_cap_check_loop(rem, allowed, exts, fnname)
         } else {
             let hd = head(expr);
             let args = tail(expr);
             if symbolp(hd) {
-                xa_cap_check_form(hd, hd.to_string(), args, bnd, rem, allowed, fnname)
+                xa_cap_check_form(hd, hd.to_string(), args, bnd, rem, allowed, exts, fnname)
             } else {
-                xa_cap_check_loop(xa_push_exprs_with(bnd, rem, expr), allowed, fnname)
+                xa_cap_check_loop(xa_push_exprs_with(bnd, rem, expr), allowed, exts, fnname)
             }
         }
     }
 }
 
 /// Runs static `--caps` verification across every compiled function body in the module.
-pub fn xa_cap_check_funs(names: Val, funs: Val, allowed: Val) -> Val {
+pub fn xa_cap_check_funs(names: Val, funs: Val, allowed: Val, exts: Val) -> Val {
     if names.is_none() {
         true
     } else {
         let fname = head(names);
         let hit = xa_sb_get(fname, funs);
         if hit.is_none() {
-            xa_cap_check_funs(tail(names), funs, allowed)
+            xa_cap_check_funs(tail(names), funs, allowed, exts)
         } else {
             let frec = tail(hit);
             let params = nth(2, frec);
             let body = nth(3, frec);
             let bnd0 = xa_sym_set_add_list(params, None);
             let stk0 = xa_push_exprs_with(bnd0, None, body);
-            let ok = xa_cap_check_loop(stk0, allowed, fname);
+            let ok = xa_cap_check_loop(stk0, allowed, exts, fname);
             if al_truthy(ok) {
-                xa_cap_check_funs(tail(names), funs, allowed)
+                xa_cap_check_funs(tail(names), funs, allowed, exts)
             } else {
                 None
             }
@@ -20950,14 +20960,16 @@ pub fn xa_check_caps_mod(mod_: Val) -> Val {
     let td = xa_cmod_target_desc(mod_);
     let deny_mask = xa_tgt_caps_deny(td);
     let out_obj_p = xa_cmod_out_obj_p(mod_);
+    let tt0 = xa_cmod_typtbl(mod_);
+    let exts = (if tt0.is_none() { None } else { head(tail(tt0)) });
     let eff_deny = (if al_truthy(out_obj_p) { deny_mask } else { (deny_mask | 512) });
     let _tok = if (eff_deny == 0) {
         true
     } else {
         {
             let tallow = xa_caps_from_deny_mask(eff_deny);
-            let _t1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), tallow);
-            let _t2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), tallow, "<top-level>");
+            let _t1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), tallow, exts);
+            let _t2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), tallow, exts, "<top-level>");
             true
         }
     };
@@ -20974,8 +20986,8 @@ pub fn xa_check_caps_mod(mod_: Val) -> Val {
         } else if (al_truthy(has_exts) && (xa_cap_allowed_p("ffi", allowed)).is_none()) {
             panic!("{}", "Capability error: extern-c requires capability ffi");
         } else {
-            let ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), allowed);
-            let ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), allowed, "<top-level>");
+            let ok1 = xa_cap_check_funs(xa_cmod_xcmfunord(mod_), xa_cmod_xcmfuns(mod_), allowed, exts);
+            let ok2 = xa_cap_check_loop(xa_push_exprs_with(None, None, xa_cmod_xcmtops(mod_)), allowed, exts, "<top-level>");
             if (al_truthy(ok1) && al_truthy(ok2)) {
                 mod_
             } else {
@@ -30435,7 +30447,7 @@ pub fn xa_gtyp_unwrap_poly(vt: Val) -> Val {
 
 /// Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
 /// `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
-/// `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+/// `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
 pub fn xa_gtyp_lam_eff_ho_arg(targ: Val, shad: Val, env: Val, state: Val, subst: Val, rem: Val, mask: Val, evs: Val) -> Val {
     if al_truthy(xa_fncap_is_inline_lam_p(targ)) {
         let lh = xa_parse_lambda_hdr(tail(targ));
@@ -30469,7 +30481,7 @@ pub fn xa_gtyp_lam_eff_ho_arg(targ: Val, shad: Val, env: Val, state: Val, subst:
                     vec![rem, (mask | nth(1, fe)), evs]
                 }
             }
-        } else if (!xa_builtin_info(xa_bi_name(tn)).is_none()) {
+        } else if ((xa_extern_c_p(tn, state[3])).is_none() && (!xa_builtin_info(xa_bi_name(tn)).is_none())) {
             let bn = xa_bi_name(tn);
             let thk = xa_fncap_ho_kind(bn);
             if (!thk.is_none()) {
@@ -30746,7 +30758,10 @@ pub fn xa_gtyp_lam_eff_poly_work(stk: Val, efdecl: Val, shad: Val, env: Val, sta
                 } else if (pairp(arg) && al_truthy(xa_proper_list_p(arg)) && symbolp(head(arg))) {
                     let ahn = head(arg).to_string();
                     let abn = xa_bi_name(ahn);
-                    if (al_truthy(xa_sb_has_p(ahn, shad)) || al_truthy(xa_sb_has_p(ahn, state[1]))) {
+                    if (al_truthy(xa_sb_has_p(ahn, shad)) ||
+                        al_truthy(xa_sb_has_p(ahn, state[1])) ||
+                        (!(xa_avl_get(ahn, head(env))).is_none()) ||
+                        al_truthy(xa_extern_c_p(ahn, state[3]))) {
                         None
                     } else if (abn == "list") {
                         xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
@@ -30769,7 +30784,11 @@ pub fn xa_gtyp_lam_eff_poly_work(stk: Val, efdecl: Val, shad: Val, env: Val, sta
                 } else if (pairp(arg) && al_truthy(xa_proper_list_p(arg)) && symbolp(head(arg))) {
                     let ahn = head(arg).to_string();
                     let abn = xa_bi_name(ahn);
-                    if ((xa_sb_has_p(ahn, shad)).is_none() && (xa_sb_has_p(ahn, state[1])).is_none() && (abn == "vec")) {
+                    if ((xa_sb_has_p(ahn, shad)).is_none() &&
+                        (xa_sb_has_p(ahn, state[1])).is_none() &&
+                        (xa_avl_get(ahn, head(env))).is_none() &&
+                        (xa_extern_c_p(ahn, state[3])).is_none() &&
+                        (abn == "vec")) {
                         xa_gtyp_lam_eff_poly_work(xa_gtyp_lam_eff_push_one_to_all(head(as_), tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
                     } else {
                         None
@@ -30793,6 +30812,8 @@ pub fn xa_gtyp_lam_eff_poly_work(stk: Val, efdecl: Val, shad: Val, env: Val, sta
                     let abn = xa_bi_name(ahn);
                     if ((xa_sb_has_p(ahn, shad)).is_none() &&
                         (xa_sb_has_p(ahn, state[1])).is_none() &&
+                        (xa_avl_get(ahn, head(env))).is_none() &&
+                        (xa_extern_c_p(ahn, state[3])).is_none() &&
                         (abn == "cons")) {
                         xa_gtyp_lam_eff_poly_work(cons(cons(nth(0, as_), nth(1, arg)), cons(cons(nth(1, as_), nth(2, arg)), srem)), efdecl, shad, env, state, subst, rem, mask, evs)
                     } else {
@@ -30815,7 +30836,11 @@ pub fn xa_gtyp_lam_eff_poly_work(stk: Val, efdecl: Val, shad: Val, env: Val, sta
                     (xa_list_len(tail(arg)) == xa_list_len(as_))) {
                     let ahn = head(arg).to_string();
                     let abn = xa_bi_name(ahn);
-                    if ((xa_sb_has_p(ahn, shad)).is_none() && (xa_sb_has_p(ahn, state[1])).is_none() && (abn == "vec")) {
+                    if ((xa_sb_has_p(ahn, shad)).is_none() &&
+                        (xa_sb_has_p(ahn, state[1])).is_none() &&
+                        (xa_avl_get(ahn, head(env))).is_none() &&
+                        (xa_extern_c_p(ahn, state[3])).is_none() &&
+                        (abn == "vec")) {
                         xa_gtyp_lam_eff_poly_work(xa_gtyp_push_type_pairs(as_, tail(arg), srem), efdecl, shad, env, state, subst, rem, mask, evs)
                     } else {
                         None
@@ -30963,6 +30988,8 @@ pub fn xa_gtyp_lam_eff_loop(stk: Val, env: Val, state: Val, subst: Val, mask: Va
                             }
                         }
                     }
+                } else if al_truthy(xa_extern_c_p(hn, state[3])) {
+                    xa_gtyp_lam_eff_loop(xa_push_exprs_with(shad, rem, args), env, state, subst, (mask | xa_cap_one_mask("ffi")), evs)
                 } else {
                     let bn = xa_bi_name(hn);
                     let rc = xa_op_required_cap(bn);
@@ -48165,16 +48192,17 @@ pub fn xa_fncap_pure_worker_kind_p(kind: Val) -> Val {
     ((kind == 2) || ((kind == 4) || ((kind == 5) || ((kind == 6) || (kind == 7)))))
 }
 
-/// Validates a worker argument passed to a parallel form, rejecting effectful builtins and recording user
-/// fns/lambdas for purity checks.
-pub fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, st: Val, sr: Val) -> Val {
+/// Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
+/// functions (`stypes`) and recording user fns/lambdas for purity checks.
+pub fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
     if (symbolp(targ) && (xa_sb_has_p(targ.to_string(), bnd)).is_none()) {
         let tn = targ.to_string();
         if al_truthy(xa_sb_has_p(tn, funs)) {
             cons(xa_fncap_st_pmapfn(st, tn), sr)
         } else {
-            let rc = xa_op_required_cap(tn);
-            let thk = xa_fncap_ho_kind(tn);
+            let ext_p = xa_extern_c_p(tn, stypes);
+            let rc = (if al_truthy(ext_p) { "ffi" } else { xa_op_required_cap(tn) });
+            let thk = (if al_truthy(ext_p) { None } else { xa_fncap_ho_kind(tn) });
             if (!rc.is_none()) {
                 panic!("{}", if (kind == 2) {
     "Capability error: pmap worker function must be pure"
@@ -48220,12 +48248,12 @@ pub fn xa_fncap_scan_pure_arg(targ: Val, kind: Val, bnd: Val, funs: Val, st: Val
 }
 
 /// Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-pub fn xa_fncap_scan_par_vec(elems: Val, kind: Val, bnd: Val, funs: Val, st: Val, sr: Val) -> Val {
+pub fn xa_fncap_scan_par_vec(elems: Val, kind: Val, bnd: Val, funs: Val, stypes: Val, st: Val, sr: Val) -> Val {
     if elems.is_none() {
         cons(st, sr)
     } else {
-        let res = xa_fncap_scan_pure_arg(head(elems), kind, bnd, funs, st, sr);
-        xa_fncap_scan_par_vec(tail(elems), kind, bnd, funs, head(res), tail(res))
+        let res = xa_fncap_scan_pure_arg(head(elems), kind, bnd, funs, stypes, st, sr);
+        xa_fncap_scan_par_vec(tail(elems), kind, bnd, funs, stypes, head(res), tail(res))
     }
 }
 
@@ -48246,7 +48274,7 @@ pub fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
             pairp(a0) &&
             symbolp(head(a0)) &&
             (head(a0).to_string() == "__xa_par_vec")) {
-            let pr = xa_fncap_scan_par_vec(tail(a0), kind, bnd, funs, st0, rem);
+            let pr = xa_fncap_scan_par_vec(tail(a0), kind, bnd, funs, nth(0, effctx), st0, rem);
             xa_fncap_scan_loop(tail(pr), funs, head(pr), effctx)
         } else {
             xa_fncap_scan_loop(xa_push_exprs_with(nbd, rem, args), funs, xa_fncap_st_pmaplam(st0, bnd, vec![vec![sym("funcall"), None]]), effctx)
@@ -48255,16 +48283,16 @@ pub fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
         let rest1 = tail(args);
         if pairp(rest1) {
             let sr0 = xa_push_exprs_with(nbd, rem, tail(rest1));
-            let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, sr0);
-            let p1 = xa_fncap_scan_pure_arg(head(rest1), kind, bnd, funs, head(p0), tail(p0));
+            let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, sr0);
+            let p1 = xa_fncap_scan_pure_arg(head(rest1), kind, bnd, funs, nth(0, effctx), head(p0), tail(p0));
             xa_fncap_scan_loop(tail(p1), funs, head(p1), effctx)
         } else {
-            let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, rem);
+            let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, rem);
             xa_fncap_scan_loop(tail(p0), funs, head(p0), effctx)
         }
     } else if al_truthy(xa_fncap_pure_worker_kind_p(kind)) {
         let sr0 = xa_push_exprs_with(nbd, rem, tail(args));
-        let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, st0, sr0);
+        let p0 = xa_fncap_scan_pure_arg(head(args), kind, bnd, funs, nth(0, effctx), st0, sr0);
         xa_fncap_scan_loop(tail(p0), funs, head(p0), effctx)
     } else {
         let targ = head(args);
@@ -48278,14 +48306,15 @@ pub fn xa_fncap_scan_ho(kind: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
             if al_truthy(xa_sb_has_p(tn, funs)) {
                 xa_fncap_scan_loop(sr, funs, xa_fncap_st_callee(st0, tn), effctx)
             } else {
-                let rc = xa_op_required_cap(tn);
-                let thk = xa_fncap_ho_kind(tn);
+                let ext_p = xa_extern_c_p(tn, nth(0, effctx));
+                let rc = (if al_truthy(ext_p) { "ffi" } else { xa_op_required_cap(tn) });
+                let thk = (if al_truthy(ext_p) { None } else { xa_fncap_ho_kind(tn) });
                 if (!rc.is_none()) {
                     if (thk == 2) {
                         panic!("{}", "Capability error: indirect pmap call cannot verify worker purity");
                     } else {
                         let st1 = xa_fncap_st_cap(st0, rc);
-                        let st2 = (if (!thk.is_none()) { xa_fncap_st_ind(st1) } else { st1 });
+                        let st2 = (if (al_truthy(ext_p) || (!thk.is_none())) { xa_fncap_st_ind(st1) } else { st1 });
                         xa_fncap_scan_loop(sr, funs, st2, effctx)
                     }
                 } else if ((thk == 4) || (thk == 5) || (thk == 6) || (thk == 7)) {
@@ -48383,8 +48412,9 @@ pub fn xa_fncap_scan_eff_args_loop(callee: Val, args: Val, idx: Val, eps: Val, b
                 if al_truthy(xa_sb_has_p(sn, funs)) {
                     xa_fncap_scan_eff_args_loop(callee, tail(args), (idx + 1), eps, bnd, funs, stypes, (if (!(xa_fncap_callee_eff_params(sn, stypes)).is_none()) { xa_fncap_st_targ(xa_fncap_st_callee(xa_fncap_st_ind(st), sn), vec![callee, emask, eevars, sym("dyn"), None, ecnt]) } else { (if ((!stypes.is_none()) && (!(xa_sb_get_val(concat(" ?fneffdecl:", sn), stypes)).is_none())) { xa_fncap_st_targ(xa_fncap_st_ind(st), vec![callee, emask, eevars, sym("dyn"), None, ecnt]) } else { xa_fncap_st_targ(st, vec![callee, emask, eevars, sym("fn"), sn, ecnt]) }) }), sr)
                 } else if (!xa_builtin_info(xa_bi_name(sn)).is_none()) {
-                    let rc = xa_op_required_cap(sn);
-                    let thk = xa_fncap_ho_kind(sn);
+                    let ext_p = xa_extern_c_p(sn, stypes);
+                    let rc = (if al_truthy(ext_p) { "ffi" } else { xa_op_required_cap(sn) });
+                    let thk = (if al_truthy(ext_p) { None } else { xa_fncap_ho_kind(sn) });
                     let bm = (if rc.is_none() { 0 } else { xa_cap_one_mask(rc) });
                     if ((thk == 2) || (thk == 4) || (thk == 5) || (thk == 6) || (thk == 7)) {
                         panic!("{}", concat("Capability error: ", concat(sn, " cannot be used as first-class value (worker purity requires direct call)")));
@@ -48543,12 +48573,16 @@ pub fn xa_fncap_scan_ho_cb(bn: Val, cbt: Val, args: Val, bnd: Val, rem: Val, fun
 }
 
 /// Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
-/// higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks), builtins, and bad `xa-try` thunks.
+/// `extern-c` calls (`!ffi`), higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks),
+/// builtins, and bad `xa-try` thunks.
 pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st: Val, effctx: Val) -> Val {
     let abnd = (if al_truthy(xa_fncap_ret_ctor_p(hn, bnd)) { bnd } else { xa_fncap_noret(bnd, effctx) });
     let s1 = xa_push_exprs_with(abnd, rem, args);
     if (((hn == "__xa_b_xa-try") ||
-            ((hn == "xa-try") && (xa_sb_has_p(hn, bnd)).is_none() && (xa_sb_get_val(hn, funs)).is_none())) &&
+            ((hn == "xa-try") &&
+                (xa_sb_has_p(hn, bnd)).is_none() &&
+                (xa_sb_get_val(hn, funs)).is_none() &&
+                (xa_extern_c_p(hn, nth(0, effctx))).is_none())) &&
         pairp(args) &&
         tail(args).is_none() &&
         al_truthy(xa_fncap_is_inline_lam_p(head(args))) &&
@@ -48569,6 +48603,8 @@ pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
         } else {
             xa_fncap_scan_loop(s1, funs, xa_fncap_st_ind(st), effctx)
         }
+    } else if al_truthy(xa_extern_c_p(hn, nth(0, effctx))) {
+        xa_fncap_scan_loop(s1, funs, xa_fncap_st_cap(st, "ffi"), effctx)
     } else {
         let frec = xa_sb_get_val(hn, funs);
         if (!frec.is_none()) {
@@ -48606,16 +48642,7 @@ pub fn xa_fncap_scan_call(hn: Val, args: Val, bnd: Val, rem: Val, funs: Val, st:
                 } else {
                     s1
                 };
-                let rc = al_or(
-                    xa_op_required_cap(hn),
-                    || if ((!(nth(0, effctx)).is_none()) &&
-                            al_truthy(xa_sb_has_p(concat(" ?extern_c:", hn), nth(0, effctx)))) {
-                        "ffi"
-                    } else {
-                        None
-                    }
-                );
-                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, rc), effctx)
+                xa_fncap_scan_loop(s2, funs, xa_fncap_st_cap(st, xa_op_required_cap(hn)), effctx)
             }
         }
     }
@@ -49011,7 +49038,7 @@ pub fn xa_fncap_scan_loop(stk: Val, funs: Val, st: Val, effctx: Val) -> Val {
                     al_eq(expr, sym("pfold"))) {
                     panic!("{}", concat("Capability error: ", concat(nm, " cannot be used as first-class value (worker purity requires direct call)")));
                 } else {
-                    let rc = xa_op_required_cap(nm);
+                    let rc = (if al_truthy(xa_extern_c_p(nm, nth(0, effctx))) { "ffi" } else { xa_op_required_cap(nm) });
                     if (!rc.is_none()) {
                         xa_fncap_scan_loop(rem, funs, xa_fncap_st_escbi(st, nm, rc), effctx)
                     } else if al_truthy(xa_sb_has_p(nm, funs)) {
@@ -49160,13 +49187,18 @@ pub fn xa_fncap_targs_lams(targs: Val, acc: Val) -> Val {
     }
 }
 
-/// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`.
-pub fn xa_fncap_escbis_mask(escbis: Val, mask: Val) -> Val {
+/// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
+/// a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+pub fn xa_fncap_escbis_mask(escbis: Val, stypes: Val, mask: Val) -> Val {
     if escbis.is_none() {
         mask
     } else {
-        let rc = xa_op_required_cap(head(escbis));
-        xa_fncap_escbis_mask(tail(escbis), (if rc.is_none() { mask } else { (mask | xa_cap_one_mask(rc)) }))
+        let rc = if al_truthy(xa_extern_c_p(head(escbis), stypes)) {
+            "ffi"
+        } else {
+            xa_op_required_cap(head(escbis))
+        };
+        xa_fncap_escbis_mask(tail(escbis), stypes, (if rc.is_none() { mask } else { (mask | xa_cap_one_mask(rc)) }))
     }
 }
 
@@ -49316,7 +49348,7 @@ pub fn xa_fncap_scan_exprs(exprs: Val, bnd0: Val, funs: Val, globs: Val, effctx:
         let all_escbis = xa_fncap_union_caps(nth(7, tr), nth(9, st0));
         let prop0 = xa_fncap_union_caps(nth(3, er), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(all_escfns, nth(2, st0))));
         let own_ind = xa_fncap_ind_join(nth(3, st0), xa_fncap_ind_join(nth(1, er), xa_fncap_ind_join(nth(0, tr), xa_fncap_ind_join(nth(0, pr), (if al_truthy(xa_fncap_has_unknown_ext_p(prop0, funs, globs)) { true } else { None })))));
-        let caps0 = (xa_fncap_escbis_mask(nth(7, tr), 0) | (nth(0, er) | nth(0, st0)));
+        let caps0 = (xa_fncap_escbis_mask(nth(7, tr), nth(0, effctx), 0) | (nth(0, er) | nth(0, st0)));
         let all_pfns = xa_fncap_union_caps(nth(1, tr), xa_fncap_union_caps(nth(1, pr), xa_fncap_union_caps(nth(4, er), nth(7, st0))));
         let hasu = (nth(10, st0) | (nth(6, er) | (nth(3, tr) | nth(3, pr))));
         vec![
@@ -50176,7 +50208,9 @@ pub fn xa_fncap_param_ind_loop(stk: Val, pmap: Val, pset: Val, funs: Val, info: 
                                         (xa_fncap_unknown_ext_p(tn, funs, info, globs)).is_none() &&
                                         (stypes.is_none() || (xa_sb_get_val(concat(" ?fneffdecl:", tn), stypes)).is_none())) {
                                         xa_fncap_param_ind_loop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
-                                    } else if ((!xa_builtin_info(xa_bi_name(tn)).is_none()) && xa_fncap_ho_kind(tn).is_none()) {
+                                    } else if ((!xa_builtin_info(xa_bi_name(tn)).is_none()) &&
+                                        xa_fncap_ho_kind(tn).is_none() &&
+                                        (xa_extern_c_p(tn, stypes)).is_none()) {
                                         xa_fncap_param_ind_loop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
                                     } else {
                                         sym("bad")
@@ -50354,7 +50388,10 @@ pub fn xa_fncap_pure_ho_arg_p(arg: Val, sh: Val, all_lex: Val, cur_fn: Val, cur_
         } else {
             (
                 (!xa_builtin_info(xa_bi_name(anm)).is_none()) &&
-                (xa_op_required_cap(anm).is_none() && xa_fncap_ho_kind(anm).is_none())
+                (
+                    (xa_extern_c_p(anm, stypes)).is_none() &&
+                    (xa_op_required_cap(anm).is_none() && xa_fncap_ho_kind(anm).is_none())
+                )
             )
         }
     } else {
