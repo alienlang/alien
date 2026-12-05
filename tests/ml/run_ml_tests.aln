@@ -557,6 +557,13 @@
         (ml-modes))
       (run-modes repo-dir
         alien
+        "m7_gradscaler_r16_test"
+        "tests/ml/m7_gradscaler_r16_test.aln"
+        nil
+        "M7_GRADSCALER_R16_ALL_PASSED"
+        (ml-modes))
+      (run-modes repo-dir
+        alien
         "gpt2_lora_demo"
         "examples/ml/gpt2_lora_demo.aln"
         nil
@@ -808,12 +815,16 @@
         nil "M10_TRAINER_TEST_OK" (ml-modes))
       (run-modes repo-dir alien "m10_bug_swarm_r23_test" "tests/ml/m10_bug_swarm_r23_test.aln"
         nil "M10_BUG_SWARM_R23_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_bug_swarm_sol2_r63_test" "tests/ml/m10_bug_swarm_sol2_r63_test.aln"
+        nil "M10_BUG_SWARM_SOL2_R63_ALL_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_tbe_quant_dist_test" "tests/ml/m10_tbe_quant_dist_test.aln"
         nil "M10_ALL_TESTS_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_fused_cpu_perf_test" "tests/ml/m10_fused_cpu_perf_test.aln"
         nil "xa-cli-main" "M10_FUSED_CPU_PERF_PASSED" (list 'o2))
       (run-modes repo-dir alien "m10_cpu_fused_ops_test" "tests/ml/m10_cpu_fused_ops_test.aln"
         nil "M10_CPU_FUSED_OPS_ALL_TESTS_PASSED" (list 'o1 'o2))
+      (run-modes repo-dir alien "m10_cpu_gemm_sdpa_r16_test" "tests/ml/m10_cpu_gemm_sdpa_r16_test.aln"
+        nil "M10_CPU_GEMM_SDPA_R16_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
         nil "M10_FAST_LOWERING_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_ipc_rt_perf_test" "tests/ml/m10_ipc_rt_perf_test.aln"

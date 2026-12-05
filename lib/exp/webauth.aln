@@ -4,6 +4,7 @@
   (import result :as res)
   (import exp.crypto :as crypto)
   (import exp.json :as json)
+  (import exp.json_scan :as scan)
   (export JwtVerifyOpts make-jwtverifyopts jwt-default-opts
           jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519
           jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519 jwt-verify-opts
@@ -488,14 +489,43 @@
     (or (fx= i n) (let ((b (byte s i)))
                    (and (or (digit-p b) (fx= b 46)) (decimal-dots-p s (fx+ i 1) n)))))
 
-  ;; Disallow ambiguous dotted numeric hosts, including percent-encoded spellings.
+  ;; Find the first byte after the last dot at or before index i, or 0 when the label starts the host.
+  (def- label-start ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) 0) ((fx= (byte s i) 46) (fx+ i 1)) (t (label-start s (fx- i 1)))))
+
+  ;; Match a label that WHATWG, inet_aton, and curl read as an IPv4 number: decimal digits or 0x/0X hex.
+  (def- ipv4-number-p ((s str) (i i64) (end i64)) -> bool
+    (if (and (fx>= (fx- end i) 2) (fx= (byte s i) 48) (fx= (fxor (byte s (fx+ i 1)) 32) 120))
+      (all-hex-p s (fx+ i 2) end)
+      (and (fx< i end) (decimal-dots-p s i end))))
+
+  ;; UTS46 maps fullwidth digits, superscripts, and ideographic full stops to ASCII, so treat decoded
+  ;; non-ASCII text as a possible digit or dot when the rest of the label is only hex digits and x.
+  (def- mapped-number-p ((s str) (i i64) (end i64) (wide bool)) -> bool
+    (if (fx= i end) wide
+      (let ((b (byte s i)))
+        (and (or (fx>= b 128) (fx>= (hex-val b) 0) (fx= (fxor b 32) 120))
+             (mapped-number-p s (fx+ i 1) end (or wide (fx>= b 128)))))))
+
+  ;; Apply the WHATWG ends-in-a-number test to the final label, ignoring one trailing dot.
+  (def- numeric-label-p ((s str)) -> bool
+    (let* ((n (len s))
+           (end (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 46)) (fx- n 1) n))
+           (start (label-start s (fx- end 1))))
+      (or (ipv4-number-p s start end) (mapped-number-p s start end nil))))
+
+  ;; Require UTF-8 escapes and allow an address-like host only as a canonical dotted quad, so no single-number,
+  ;; hex, octal, shorthand, or UTS46-mapped spelling (percent-encoded or not) reaches another parser as an IPv4 address.
   (def- reg-name-p ((s str)) -> bool
     (and (valid-component-p s 3)
          (match (pct-read s 0 (len s) nil)
            ((res/Err _e) nil)
            ((res/Ok decoded)
-            (or (fx< (string-find decoded "." 0) 0) (not (decimal-dots-p decoded 0 (len decoded)))
-                (ipv4-parts-p decoded 0 (len decoded) 4))))))
+            (let ((n (len decoded)))
+              (and (scan/valid-utf8-p decoded)
+                   (or (ipv4-parts-p decoded 0 n 4)
+                       (not (or (numeric-label-p decoded)
+                                (and (fx>= (string-find decoded "." 0) 0) (decimal-dots-p decoded 0 n)))))))))))
 
   ;; Check the hexadecimal span of an IPv6 group or IPvFuture version.
   (def- all-hex-p ((s str) (i i64) (end i64)) -> bool

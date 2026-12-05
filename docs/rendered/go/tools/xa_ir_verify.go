@@ -2292,7 +2292,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, xavBit(nth(1, ins)), xavBit(nth(2, ins)), 0)
 	case 81, 95, 97, 106, 111, 114, 121, 126, 127, 134:
 		return alValues(xavBit(nth(2, ins)), 0, 0, xavBit(nth(1, ins)))
-	case 82, 83, 85, 86, 87, 88, 89, 99, 100, 101, 102, 118, 119, 153, 154, 156, 157, 159, 160:
+	case 82, 83, 85, 86, 87, 88, 89, 99, 100, 101, 102, 118, 119, 153, 154, 156, 157, 159, 160, 179:
 		d := nth(1, ins)
 		s := nth(2, ins)
 		return alValues(0, 0, (xavBit(d) | xavBit(s)), xavBit(d))
@@ -2345,6 +2345,10 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, 0, (xavBit(nth(2, ins)) | xavBit(nth(3, ins))), xavBit(nth(1, ins)))
 	case 175, 176:
 		return alValues(0, 0, (xavBit(nth(1, ins)) | (xavBit(nth(2, ins)) | xavBit(nth(3, ins)))), xavBit(nth(1, ins)))
+	case 177:
+		return alValues(0, xavBit(nth(1, ins)), 0, 0)
+	case 178:
+		return alValues(xavBit(nth(1, ins)), 0, 0, 0)
 	default:
 		return alValues(0, 0, 0, 0)
 	}
@@ -3213,7 +3217,7 @@ func xavGprWriteSuperset(ins []any) int64 {
 		return 16
 	case 19:
 		return (xavBit(nth(1, ins)) | 16)
-	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162:
+	case 0, 3, 5, 6, 7, 8, 10, 13, 17, 21, 22, 28, 39, 41, 43, 45, 46, 47, 48, 49, 50, 51, 60, 71, 75, 79, 81, 82, 83, 85, 86, 87, 88, 89, 90, 91, 92, 94, 95, 96, 97, 98, 99, 100, 101, 102, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 133, 134, 136, 142, 144, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159, 160, 161, 162, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 178, 179:
 		return 0
 	default:
 		_r, wm, _xr, _xw := xavAmirRwMasks(ins)
@@ -3895,7 +3899,7 @@ func xavFmtIrLoop(insts []any, acc XaiStrList) string {
 	}
 }
 
-// Exhaustive generator helpers (all 174 active opcodes in 0..176, tricky REX/ModRM/SIB/VEX edge cases!)
+// Exhaustive generator helpers (all 177 active opcodes in 0..179, tricky REX/ModRM/SIB/VEX edge cases!)
 // Emit mov-rm, mov-mr, and lea-rm test cases across displacements for one base register.
 func xavGenMovRmMrDisps(base int64, disps XaiIntList, acc []any) []any {
 	if (disps == nil) {
@@ -4198,7 +4202,7 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 		__th_16,
 	)
 	__th_18 := xavGenRrOps(
-		[]any{152, 153, 154, 156, 158, 159, 160},
+		[]any{152, 153, 154, 156, 158, 159, 160, 179},
 		[]any{alCons(0, 1), alCons(0, 7), alCons(7, 8), alCons(8, 12), alCons(12, 15), alCons(15, 0)},
 		__th_17,
 	)
@@ -4230,10 +4234,12 @@ func xavGenR5Ops(ccs XaiStrList, a0 []any) []any {
 	__th_26 := xavGenCross(172, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_25)
 	__th_27 := xavGenCross(174, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_26)
 	__th_28 := xavGenCross(175, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_27)
-	return xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_28)
+	__th_29 := xavGenCross(176, []any{[]any{0, 8, 15}, []any{0, 7, 12}, []any{0, 8, 15}}, __th_28)
+	__th_30 := xavGenCross(177, []any{regs16}, __th_29)
+	return xavGenCross(178, []any{regs16}, __th_30)
 }
 
-// Build exhaustive executable IR covering all 169 executable opcodes in 0..176 (excluding data pseudos 46..50 and
+// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 // reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).
 func xavBuildEncCodeIr() []any {
 	ccs := []any{"e", "ne", "l", "le", "g", "ge", "b", "be", "a", "ae", "o", "no", "s", "ns"}
@@ -4370,7 +4376,7 @@ func xavBuildEncCodeIr() []any {
 	return reverse(a_77)
 }
 
-// Build IR for xa-check-enc-sizes covering all 174 active opcodes in 0..176 (adds data pseudos 46..50).
+// Build IR for xa-check-enc-sizes covering all 177 active opcodes in 0..179 (adds data pseudos 46..50).
 func xavBuildEncAll114Ir() []any {
 	var tail []any = []any{
 		[]any{50},
@@ -6548,15 +6554,21 @@ func xavAirVerifyModOpts(modForm any, allowEmpty bool) (any, any, any) {
 	}
 }
 
-// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176).
+// Check structure and operand bounds for AIR-emitted x86-64 MIR, including extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179).
 func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrSet, fnEntries XaiStrSet) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
 		op := alHead(ins)
 		alen := xavListLen(ins)
-		if ((!numberp(op)) || (op < 0) || (op > 176) || (op == 146) || (op == 147) || (op == 149)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..176: ", alStr(op))
+		if ((!numberp(op)) || (op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..179: ", alStr(op))
+		} else if ((op == 177) || (op == 178)) {
+			if ((alen == 2) && alTruthy(xavRegOkP(nth(1, ins)))) {
+				return nil
+			} else {
+				return alCat(fnName, "@", alStr(idx), ": invalid FSGSBASE reg operand in op ", alStr(op))
+			}
 		} else if (((op >= 164) && (op <= 170)) || (op == 173)) {
 			if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
 				return nil
@@ -6690,7 +6702,8 @@ func xavAmirCheckInstBounds(ins any, fnName string, idx int64, localLbls XaiStrS
 			(op == 156) ||
 			(op == 158) ||
 			(op == 159) ||
-			(op == 160)) {
+			(op == 160) ||
+			(op == 179)) {
 			if ((alen == 3) && alTruthy(xavRegOkP(nth(1, ins))) && alTruthy(xavRegOkP(nth(2, ins)))) {
 				return nil
 			} else {
@@ -7444,6 +7457,9 @@ func xavAmirUpdateVkind(ins []any, prevIns any, prevVk int64, prevAux int64, pre
 		return alValues(xavVkSet(vk, dst, k), rslots, xavNfxClr(nfx, dst))
 	case 150:
 		return alValues(vk, rslots, nfx)
+	case 177:
+		d := nth(1, ins)
+		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 12:
 		dst := nth(1, ins)
 		imm := nth(2, ins)
@@ -9402,7 +9418,7 @@ func xavAmirVerifyFnsLoop(fents []any, fnEntries XaiStrSet, rtTbls []any, codeLb
 	}
 }
 
-// Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (176 for
+// Analysis 0 (shape): every IR instruction must be a proper list headed by a fixnum opcode in 0..MAX-OP (179 for
 // AIR MIR). Checked before the label/CFG pre-passes read any operand, so a malformed dump (empty instruction,
 // non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of crashing.
 func xavIrShapeErr(insts any, idx int64, what string, maxOp int64) any {
@@ -9460,7 +9476,7 @@ func xavAmirJtblsShapeErr(jtbls any, fnName string) any {
 
 // AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 // nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-// instruction (opcodes in 0..176), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+// instruction (opcodes in 0..179), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 func xavAmirShapeErr(fents any) any {
 	if (!pairp(fents)) {
 		return nil
@@ -9475,7 +9491,7 @@ func xavAmirShapeErr(fents any) any {
 			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
 				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
 			} else {
-				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 176)
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 179)
 				if (!(ie == nil)) {
 					return ie
 				} else if (flen == 6) {
@@ -13604,6 +13620,45 @@ func xavAirNegativeTests() any {
 			[]any{19, 5},
 			[]any{21},
 		),
+		xavAmirNeg(
+			"air-mir-neg-rdgsbase-launder",
+			"xfn_aneg151",
+			2,
+			true,
+			[]any{0, "xfn_aneg151"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{4, 0, 0},
+			[]any{177, 0},
+			[]any{3, 5, -24, 0},
+			[]any{9, "rt_b_cons"},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
+		xavAmirNeg(
+			"air-mir-neg-wrgsbase-bad-reg",
+			"xfn_aneg152",
+			2,
+			true,
+			[]any{0, "xfn_aneg152"},
+			[]any{18, 5},
+			[]any{1, 5, 4},
+			[]any{20, 2},
+			[]any{18, 3},
+			[]any{20, 7},
+			[]any{12, 4, 64},
+			[]any{178, 99},
+			[]any{2, 3, 5, -16},
+			[]any{1, 4, 5},
+			[]any{19, 5},
+			[]any{21},
+		),
 	}
 }
 
@@ -14065,6 +14120,8 @@ func xavAirNegExpected() XaiStrPairList {
 		alCons("air-mir-neg-zero-guard-copy-clobbered", "xfn_aneg148@13: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-fx-guard-untag-ptr", "xfn_aneg149@12: R1 violation: raw/uninit value live in GC-root slot"),
 		alCons("air-mir-neg-fx-guard-untag-imul-launder", "xfn_aneg150@14: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-rdgsbase-launder", "xfn_aneg151@10: R1 violation: raw/uninit value live in GC-root slot"),
+		alCons("air-mir-neg-wrgsbase-bad-reg", "xfn_aneg152@7: invalid FSGSBASE reg operand in op 178"),
 	}
 }
 
@@ -15129,7 +15186,7 @@ func xavSelfTestUsage() string {
 // Print CLI usage and option descriptions for alien-ir-verify.
 // !caps: !io
 func xavPrintHelp() any {
-	print("Alien Pure Native AIR/MIR CFG Verifier & 0..176 (174-Opcode) Encoder Cross-Checker")
+	print("Alien Pure Native AIR/MIR CFG Verifier & 0..179 (177-Opcode) Encoder Cross-Checker")
 	print("")
 	print("Usage: alien-ir-verify [options]")
 	print("  --file <aln>        Dump & verify AIR-H/AIR-L CFG/SSA/P1 and x86-64 MIR CFG/R1-R4 at -O1 and -O2")

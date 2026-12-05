@@ -6881,28 +6881,45 @@ xaire_call_byte_op(Spec, Args, St) ->
                     true -> {values, nil, Text};
                     false -> {values, true, [xaire_wrap_arena(Text, Astk)]}
                 end;
-                false -> {values, Ok_1, V} = xaire_deref_mem(al_car(Args), Dgen, Mem),
-                case (Ok_1 =:= nil orelse Ok_1 =:= []) of
-                    true -> {values, nil, V};
-                    false -> case (Arity == 1) of
-                        true -> case (not is_number(V)) of
-                            true -> {values, nil, [trap, "type", "Expected integer"]};
-                            false ->
-                                Text_1 = case Op of
-                                    byte -> bytes_byte(al_mod(V, 256));
-                                    u32 -> bytes_u32(al_mod(V, 4294967296));
-                                    _ -> bytes_u64(al_mod(V, 18446744073709551616))
-                                end,
-                                {values, true, [
+                false -> case (Op =:= 'find-in') of
+                    true -> {values, OkByte, N} = xaire_deref_mem(al_nth(3, Args), Dgen, Mem),
+                    case (OkByte =:= nil orelse OkByte =:= []) of
+                        true -> {values, nil, N};
+                        false -> case (not al_truthy(xaire_fixnum_p(N))) of
+                            true -> {values, nil, [trap, "bounds", "Index out of bounds"]};
+                            false -> {values, Ok_1, V} = xaire_deref_mem(al_car(Args), Dgen, Mem),
+                            case (Ok_1 =:= nil orelse Ok_1 =:= []) of
+                                true -> {values, nil, V};
+                                false -> case (not is_list(V)) of
+                                    true -> {values, nil, [trap, "type", "Expected string"]};
+                                    false -> xaire_byte_indexed(Op, al_nth(3, Spec), V, al_cdr(Args), Dgen, Astk, Mem)
+                                end
+                            end
+                        end
+                    end;
+                    false -> {values, Ok_2, V_1} = xaire_deref_mem(al_car(Args), Dgen, Mem),
+                    case (Ok_2 =:= nil orelse Ok_2 =:= []) of
+                        true -> {values, nil, V_1};
+                        false -> case (Arity == 1) of
+                            true -> case (not is_number(V_1)) of
+                                true -> {values, nil, [trap, "type", "Expected integer"]};
+                                false ->
+                                    Text_1 = case Op of
+                                        byte -> bytes_byte(al_mod(V_1, 256));
+                                        u32 -> bytes_u32(al_mod(V_1, 4294967296));
+                                        _ -> bytes_u64(al_mod(V_1, 18446744073709551616))
+                                    end,
+                                    {values, true, [
     case (Op =:= byte) of
         true -> Text_1;
         false -> xaire_wrap_arena(Text_1, Astk)
     end
 ]}
-                        end;
-                        false -> case (not is_list(V)) of
-                            true -> {values, nil, [trap, "type", "Expected string"]};
-                            false -> xaire_byte_indexed(Op, al_nth(3, Spec), V, al_cdr(Args), Dgen, Astk, Mem)
+                            end;
+                            false -> case (not is_list(V_1)) of
+                                true -> {values, nil, [trap, "type", "Expected string"]};
+                                false -> xaire_byte_indexed(Op, al_nth(3, Spec), V_1, al_cdr(Args), Dgen, Astk, Mem)
+                            end
                         end
                     end
                 end

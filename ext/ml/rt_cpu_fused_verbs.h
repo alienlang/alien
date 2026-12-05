@@ -299,9 +299,10 @@ static inline double rt_cfo_ddot3_f32(const float *a, const float *b, const floa
 #endif
 }
 
-/* Fast f32-accumulated dot product (attention scores). */
-static inline float rt_cfo_fdot_f32(const float *a, const float *b, int64_t n) {
 #if defined(__AVX512F__)
+/* Lanes of the f32 attention dot before its horizontal sum: two FMA chains over 32-wide
+ * steps, a masked 16-wide tail on the first chain, then a0 + a1. */
+static inline __m512 rt_cfo_fdot_lanes_f32(const float *a, const float *b, int64_t n) {
     __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
     int64_t j = 0;
     for (; j + 32 <= n; j += 32) {
@@ -312,7 +313,45 @@ static inline float rt_cfo_fdot_f32(const float *a, const float *b, int64_t n) {
         __mmask16 m = rt_cfo_m16(n - j);
         a0 = _mm512_fmadd_ps(_mm512_maskz_loadu_ps(m, a + j), _mm512_maskz_loadu_ps(m, b + j), a0);
     }
-    return _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+    return _mm512_add_ps(a0, a1);
+}
+
+/* Horizontal sum with a fixed pairing: lane i + lane i+8, then i + i+4, then i + i+2, then
+ * lane 0 + lane 1 (the _mm512_reduce_add_ps tree), so every caller rounds identically. */
+static inline float rt_cfo_hsum_ps(__m512 v) {
+    __m256 h = _mm256_add_ps(_mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1)),
+                             _mm512_castps512_ps256(v));
+    __m128 q = _mm_add_ps(_mm256_extractf128_ps(h, 1), _mm256_castps256_ps128(h));
+    __m128 e = _mm_add_ps(q, _mm_shuffle_ps(q, q, _MM_SHUFFLE(1, 0, 3, 2)));
+    return _mm_cvtss_f32(e) + _mm_cvtss_f32(_mm_shuffle_ps(e, e, _MM_SHUFFLE(1, 1, 1, 1)));
+}
+
+/* Sixteen rt_cfo_hsum_ps reductions at once with the same pairing at every level. Lane j of
+ * the result reduces v[4 * (j & 3) + (j >> 2)], so callers store item j in that slot. */
+static inline __m512 rt_cfo_hsum16_ps(const __m512 v[16]) {
+    __m512 s1[8], s2[4], s3[2];
+    for (int t = 0; t < 8; ++t) {
+        __m512 x = v[2 * t], y = v[2 * t + 1];
+        s1[t] = _mm512_add_ps(_mm512_shuffle_f32x4(x, y, 0xEE), _mm512_shuffle_f32x4(x, y, 0x44));
+    }
+    for (int t = 0; t < 4; ++t) {
+        __m512 x = s1[2 * t], y = s1[2 * t + 1];
+        s2[t] = _mm512_add_ps(_mm512_shuffle_f32x4(x, y, 0xDD), _mm512_shuffle_f32x4(x, y, 0x88));
+    }
+    for (int t = 0; t < 2; ++t) {
+        __m512 x = s2[2 * t], y = s2[2 * t + 1];
+        s3[t] = _mm512_add_ps(_mm512_shuffle_ps(x, y, _MM_SHUFFLE(1, 0, 1, 0)),
+                              _mm512_shuffle_ps(x, y, _MM_SHUFFLE(3, 2, 3, 2)));
+    }
+    return _mm512_add_ps(_mm512_shuffle_ps(s3[0], s3[1], _MM_SHUFFLE(2, 0, 2, 0)),
+                         _mm512_shuffle_ps(s3[0], s3[1], _MM_SHUFFLE(3, 1, 3, 1)));
+}
+#endif
+
+/* Fast f32-accumulated dot product (attention scores). */
+static inline float rt_cfo_fdot_f32(const float *a, const float *b, int64_t n) {
+#if defined(__AVX512F__)
+    return rt_cfo_hsum_ps(rt_cfo_fdot_lanes_f32(a, b, n));
 #else
     float s = 0.0f;
     for (int64_t j = 0; j < n; ++j) s += a[j] * b[j];
@@ -374,9 +413,18 @@ static inline double rt_cfo_exp_sub_f32(const float *x, float *e, int64_t n, flo
 #if defined(__AVX512F__)
     __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
     __m512 vm = _mm512_set1_ps(m);
-    for (int64_t j = 0; j < n; j += 16) {
+    int64_t j = 0;
+    for (; j + 16 <= n; j += 16) {
+        __m512 ev = rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_loadu_ps(x + j), vm));
+        if (e) _mm512_storeu_ps(e + j, ev);
+        a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
+        a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
+    }
+    if (j < n) {
+        /* Masked-off tail lanes take m, so they evaluate exp(0) instead of exp(0 - m), which
+         * raises FE_OVERFLOW / FE_INVALID when m is very negative; they are zeroed after. */
         __mmask16 k = rt_cfo_m16(n - j);
-        __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_maskz_loadu_ps(k, x + j), vm)));
+        __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_mask_loadu_ps(vm, k, x + j), vm)));
         if (e) _mm512_mask_storeu_ps(e + j, k, ev);
         a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
         a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
@@ -1081,14 +1129,79 @@ static inline int64_t rt_cfo_sdpa_imin(const RtCfoArgs *a, int64_t j) {
     return i < 0 ? 0 : i;
 }
 
+#if defined(__AVX512F__)
+/* Scaled scores of keys K[0..nk) (nk <= 16, rows of D floats) in lanes 0..nk-1, zero beyond:
+ * each key's dot lanes are exactly rt_cfo_fdot_lanes_f32's, reduced by rt_cfo_hsum16_ps. */
+static inline __m512 rt_cfo_sdpa_score16_f32(const float *q, const float *K, int64_t D, int64_t nk,
+                                             __m512 vsc) {
+    __m512 v[16];
+    const __m512 z = _mm512_setzero_ps();
+    if (D <= 16) {
+        /* One masked FMA chain: the same lanes rt_cfo_fdot_lanes_f32 forms for n <= 16. */
+        __mmask16 m = rt_cfo_m16(D);
+        __m512 qv = _mm512_maskz_loadu_ps(m, q);
+        for (int u = 0; u < 16; ++u) {
+            int64_t t = 4 * (u & 3) + (u >> 2);
+            v[u] = t < nk ? _mm512_add_ps(_mm512_fmadd_ps(qv, _mm512_maskz_loadu_ps(m, K + t * D), z), z) : z;
+        }
+    } else {
+        for (int u = 0; u < 16; ++u) {
+            int64_t t = 4 * (u & 3) + (u >> 2);
+            v[u] = t < nk ? rt_cfo_fdot_lanes_f32(q, K + t * D, D) : z;
+        }
+    }
+    return _mm512_mul_ps(rt_cfo_hsum16_ps(v), vsc);
+}
+#endif
+
 /* Fills p[0..jn) with the normalized probabilities exp(score - m) * (1/sum) and returns 1/sum,
  * or NaN when the row is nonfinite. Normalizing before touching V keeps sum_j p_j v_j finite
- * whenever the values are (e.g. two equal 3e38 values average to 3e38, not Inf). */
+ * whenever the values are (e.g. two equal 3e38 values average to 3e38, not Inf). p must have
+ * room for jn rounded up to 16 floats: AVX-512 scores 16 keys per block (each score equals
+ * rt_cfo_fdot_f32 * scale bit for bit) and keeps rows of up to 64 keys in registers through
+ * the max, exp and normalization, with the same per-chunk operations as the helpers below. */
 static inline double rt_cfo_sdpa_probs_f32(const RtCfoArgs *a, const float *q, const float *K,
                                            int64_t jn, float *p, float *m_out) {
     int64_t D = a->D;
     float sc = (float)a->f0;
+#if defined(__AVX512F__)
+    const __m512 vsc = _mm512_set1_ps(sc), ninf = _mm512_set1_ps(-INFINITY);
+    if (jn <= 64) {
+        __m512 s[4];
+        int nb = (int)((jn + 15) / 16);
+        __m512 vm = ninf;
+        unsigned nm = 0;
+        for (int b = 0; b < nb; ++b) {
+            int64_t nk = jn - 16 * b < 16 ? jn - 16 * b : 16;
+            s[b] = rt_cfo_sdpa_score16_f32(q, K + 16 * b * D, D, nk, vsc);
+            __m512 v = _mm512_mask_mov_ps(ninf, rt_cfo_m16(nk), s[b]);
+            nm |= (unsigned)_mm512_cmp_ps_mask(v, v, _CMP_UNORD_Q);
+            vm = _mm512_max_ps(vm, v);
+        }
+        float m = _mm512_reduce_max_ps(vm);
+        *m_out = m;
+        if (nm != 0 || isinf(m)) return (double)NAN;
+        __m512d a0 = _mm512_setzero_pd(), a1 = _mm512_setzero_pd();
+        __m512 vmb = _mm512_set1_ps(m);
+        for (int b = 0; b < nb; ++b) {
+            __mmask16 k = rt_cfo_m16(jn - 16 * b);
+            /* Masked-off lanes take m (exp(0), zeroed after): exp(0 - m) can raise FP exceptions. */
+            __m512 ev = _mm512_maskz_mov_ps(k, rt_cfo_exp_neg_ps(_mm512_sub_ps(_mm512_mask_mov_ps(vmb, k, s[b]), vmb)));
+            s[b] = ev;
+            a0 = _mm512_add_pd(a0, rt_cfo_lo_pd(ev));
+            a1 = _mm512_add_pd(a1, rt_cfo_hi_pd(ev));
+        }
+        double inv = 1.0 / _mm512_reduce_add_pd(_mm512_add_pd(a0, a1));
+        __m512 vinv = _mm512_set1_ps((float)inv);
+        for (int b = 0; b < nb; ++b) _mm512_storeu_ps(p + 16 * b, _mm512_mul_ps(s[b], vinv));
+        return inv;
+    }
+    /* Unmasked block stores (p is padded) let the passes below forward from them. */
+    for (int64_t j0 = 0; j0 < jn; j0 += 16)
+        _mm512_storeu_ps(p + j0, rt_cfo_sdpa_score16_f32(q, K + j0 * D, D, jn - j0 < 16 ? jn - j0 : 16, vsc));
+#else
     for (int64_t j = 0; j < jn; ++j) p[j] = rt_cfo_fdot_f32(q, K + j * D, D) * sc;
+#endif
     bool nn = false;
     float m = rt_cfo_rowmax_f32(p, jn, &nn);
     *m_out = m;
@@ -1143,8 +1256,8 @@ static double rt_cfo_sdpa_fix_col(const void *V, bool f32, const void *p, int64_
     return r;
 }
 
-/* Per-thread SDPA scratch region (heap path): [0, acc_off) holds Sk probabilities, then D
- * accumulator slots of up to sizeof(long double) bytes each. */
+/* Per-thread SDPA scratch region (heap path): [0, acc_off) holds Sk probabilities (four f32
+ * rows of Sk in the forward), then D accumulator slots of up to sizeof(long double) bytes each. */
 static inline void *rt_cfo_tbuf(const RtCfoArgs *a, int tid, int64_t off) {
     return (void *)((char *)a->scratch + (size_t)tid * (size_t)a->spt + (size_t)off);
 }
@@ -1165,10 +1278,182 @@ static inline void rt_cfo_daxpy_f32(double *acc, double alpha, const float *x, i
 #endif
 }
 
-/* Forward over rows (bh, i) in [r0, r1). */
+#if defined(__AVX512F__)
+/* Stores one 16-wide output chunk (columns d0..) and repairs any nonfinite column, found by
+ * its all-ones exponent bits (an integer test, so an Inf column raises no FP exception). */
+static inline void rt_cfo_sdpa_pv_store(float *o, __m512 acc, __mmask16 m, const float *V,
+                                        const float *p, int64_t jn, int64_t D, int64_t d0) {
+    _mm512_mask_storeu_ps(o, m, acc);
+    const __m512i ex = _mm512_set1_epi32(0x7f800000);
+    __mmask16 bad = _mm512_mask_cmpeq_epi32_mask(m, _mm512_and_si512(_mm512_castps_si512(acc), ex), ex);
+    while (__builtin_expect(bad != 0, 0)) {
+        int l = __builtin_ctz((unsigned)bad);
+        bad = (__mmask16)(bad & (bad - 1u));
+        o[l] = (float)rt_cfo_sdpa_fix_col(V, true, p, jn, D, d0 + l, (double)o[l]);
+    }
+}
+
+/* One key of a single-row pass into the first NW accumulators (vector c covers columns
+ * d0 + 16c ..): pointers are formed only for vectors that hold at least one column. */
+#define RT_CFO_PV1_LOOP(NW)                                                  \
+    for (int64_t j = 0; j < jn; ++j) {                                       \
+        const float *vr = vb + j * D;                                        \
+        __m512 b = _mm512_set1_ps(p[j]);                                     \
+        c0 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[0], vr), c0);       \
+        if ((NW) >= 2) c1 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[1], vr + 16), c1); \
+        if ((NW) >= 3) c2 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[2], vr + 32), c2); \
+        if ((NW) >= 4) c3 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[3], vr + 48), c3); \
+        if ((NW) >= 5) c4 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[4], vr + 64), c4); \
+        if ((NW) >= 6) c5 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[5], vr + 80), c5); \
+        if ((NW) >= 7) c6 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[6], vr + 96), c6); \
+        if ((NW) >= 8) c7 = _mm512_fmadd_ps(b, _mm512_maskz_loadu_ps(mk[7], vr + 112), c7); \
+    }
+
+/* Single-row P @ V in 128-column passes of exactly ceil(w / 16) accumulators (up to eight
+ * independent FMA chains), each output element the same ascending-j FMA chain from +0 as
+ * rt_cfo_axpy_f32. */
+static void rt_cfo_sdpa_pv1_f32(const float *p, int64_t jn, const float *V, int64_t D, float *o) {
+    for (int64_t d0 = 0; d0 < D; d0 += 128) {
+        int64_t w = D - d0;
+        int nw = w >= 128 ? 8 : (int)((w + 15) / 16);
+        __mmask16 mk[8];
+        for (int c = 0; c < 8; ++c) mk[c] = c < nw ? rt_cfo_m16(w - 16 * c) : (__mmask16)0;
+        const float *vb = V + d0;
+        __m512 c0 = _mm512_setzero_ps(), c1 = c0, c2 = c0, c3 = c0, c4 = c0, c5 = c0, c6 = c0, c7 = c0;
+        switch (nw) {
+            case 1: RT_CFO_PV1_LOOP(1) break;
+            case 2: RT_CFO_PV1_LOOP(2) break;
+            case 3: RT_CFO_PV1_LOOP(3) break;
+            case 4: RT_CFO_PV1_LOOP(4) break;
+            case 5: RT_CFO_PV1_LOOP(5) break;
+            case 6: RT_CFO_PV1_LOOP(6) break;
+            case 7: RT_CFO_PV1_LOOP(7) break;
+            default: RT_CFO_PV1_LOOP(8) break;
+        }
+        __m512 cs[8] = { c0, c1, c2, c3, c4, c5, c6, c7 };
+        for (int c = 0; c < nw; ++c) rt_cfo_sdpa_pv_store(o + d0 + 16 * c, cs[c], mk[c], V, p, jn, D, d0 + 16 * c);
+    }
+}
+#undef RT_CFO_PV1_LOOP
+
+/* Row T's accumulators for vector slots 0..W-1 of the current key. */
+#define RT_CFO_PV_ACC(T, W)                                                  \
+    {                                                                        \
+        __m512 b_ = _mm512_set1_ps(p[T][j]);                                 \
+        c##T##0 = _mm512_fmadd_ps(b_, v0, c##T##0);                          \
+        if ((W) >= 2) c##T##1 = _mm512_fmadd_ps(b_, v1, c##T##1);            \
+        if ((W) >= 3) c##T##2 = _mm512_fmadd_ps(b_, v2, c##T##2);            \
+        if ((W) >= 4) c##T##3 = _mm512_fmadd_ps(b_, v3, c##T##3);            \
+    }
+/* Keys [0, jmin) shared by all NV rows: each V vector is loaded once for every query row. */
+#define RT_CFO_PV_JOINT(NV, W)                                               \
+    for (int64_t j = 0; j < jmin; ++j) {                                     \
+        const float *vr = vb + j * D;                                        \
+        __m512 v0 = _mm512_maskz_loadu_ps(mk[0], vr);                        \
+        __m512 v1 = (W) >= 2 ? _mm512_maskz_loadu_ps(mk[1], vr + 16) : v0;   \
+        __m512 v2 = (W) >= 3 ? _mm512_maskz_loadu_ps(mk[2], vr + 32) : v0;   \
+        __m512 v3 = (W) >= 4 ? _mm512_maskz_loadu_ps(mk[3], vr + 48) : v0;   \
+        (void)v1; (void)v2; (void)v3;                                        \
+        RT_CFO_PV_ACC(0, W)                                                  \
+        RT_CFO_PV_ACC(1, W)                                                  \
+        if ((NV) >= 3) RT_CFO_PV_ACC(2, W)                                   \
+        if ((NV) >= 4) RT_CFO_PV_ACC(3, W)                                   \
+    }
+/* Row T's own keys [jmin, jn[T]), then its stores and the rare nonfinite-column repair. */
+#define RT_CFO_PV_FINISH(T)                                                  \
+    if ((T) < nv) {                                                          \
+        for (int64_t j = jmin; j < jn[T]; ++j) {                             \
+            const float *vr = vb + j * D;                                    \
+            __m512 b_ = _mm512_set1_ps(p[T][j]);                             \
+            c##T##0 = _mm512_fmadd_ps(b_, _mm512_maskz_loadu_ps(mk[0], vr), c##T##0); \
+            if (mk[1]) c##T##1 = _mm512_fmadd_ps(b_, _mm512_maskz_loadu_ps(mk[1], vr + 16), c##T##1); \
+            if (mk[2]) c##T##2 = _mm512_fmadd_ps(b_, _mm512_maskz_loadu_ps(mk[2], vr + 32), c##T##2); \
+            if (mk[3]) c##T##3 = _mm512_fmadd_ps(b_, _mm512_maskz_loadu_ps(mk[3], vr + 48), c##T##3); \
+        }                                                                    \
+        rt_cfo_sdpa_pv_store(o[T] + d0, c##T##0, mk[0], V, p[T], jn[T], D, d0); \
+        if (mk[1]) rt_cfo_sdpa_pv_store(o[T] + d0 + 16, c##T##1, mk[1], V, p[T], jn[T], D, d0 + 16); \
+        if (mk[2]) rt_cfo_sdpa_pv_store(o[T] + d0 + 32, c##T##2, mk[2], V, p[T], jn[T], D, d0 + 32); \
+        if (mk[3]) rt_cfo_sdpa_pv_store(o[T] + d0 + 48, c##T##3, mk[3], V, p[T], jn[T], D, d0 + 48); \
+    }
+
+/* P @ V for 2 <= nv <= 4 rows of one head in 64-column passes. Every output element is the
+ * same ascending-j FMA chain from +0 as rt_cfo_axpy_f32; the rows share each V load, and a
+ * row whose causal window is longer finishes its own keys afterwards. */
+static void rt_cfo_sdpa_pvn_f32(int nv, float *const *p, const int64_t *jn, const float *V,
+                                int64_t D, float *const *o) {
+    int64_t jmin = jn[0];
+    for (int t = 1; t < nv; ++t)
+        if (jn[t] < jmin) jmin = jn[t];
+    for (int64_t d0 = 0; d0 < D; d0 += 64) {
+        int64_t w = D - d0;
+        int nw = w >= 64 ? 4 : (int)((w + 15) / 16);
+        __mmask16 mk[4];
+        for (int c = 0; c < 4; ++c) mk[c] = w > 16 * c ? rt_cfo_m16(w - 16 * c) : (__mmask16)0;
+        const float *vb = V + d0;
+        __m512 c00 = _mm512_setzero_ps(), c01 = c00, c02 = c00, c03 = c00;
+        __m512 c10 = c00, c11 = c00, c12 = c00, c13 = c00;
+        __m512 c20 = c00, c21 = c00, c22 = c00, c23 = c00;
+        __m512 c30 = c00, c31 = c00, c32 = c00, c33 = c00;
+        switch ((nv - 2) * 4 + (nw - 1)) {
+            case 0: RT_CFO_PV_JOINT(2, 1) break;
+            case 1: RT_CFO_PV_JOINT(2, 2) break;
+            case 2: RT_CFO_PV_JOINT(2, 3) break;
+            case 3: RT_CFO_PV_JOINT(2, 4) break;
+            case 4: RT_CFO_PV_JOINT(3, 1) break;
+            case 5: RT_CFO_PV_JOINT(3, 2) break;
+            case 6: RT_CFO_PV_JOINT(3, 3) break;
+            case 7: RT_CFO_PV_JOINT(3, 4) break;
+            case 8: RT_CFO_PV_JOINT(4, 1) break;
+            case 9: RT_CFO_PV_JOINT(4, 2) break;
+            case 10: RT_CFO_PV_JOINT(4, 3) break;
+            default: RT_CFO_PV_JOINT(4, 4) break;
+        }
+        RT_CFO_PV_FINISH(0)
+        RT_CFO_PV_FINISH(1)
+        RT_CFO_PV_FINISH(2)
+        RT_CFO_PV_FINISH(3)
+    }
+}
+#undef RT_CFO_PV_ACC
+#undef RT_CFO_PV_JOINT
+#undef RT_CFO_PV_FINISH
+#endif
+
+/* Forward over rows (bh, i) in [r0, r1). The AVX-512 f32 path scores and normalizes up to
+ * four consecutive rows of one head, then forms their P @ V together. */
 static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r1) {
     int64_t D = a->D, Sq = a->Sq, Sk = a->Sk;
     if (a->dt == DT_F32) {
+#if defined(__AVX512F__)
+        /* Four rows of probabilities, each padded to a multiple of 16 floats. */
+        float sp[4 * RT_CFO_STACK_SK];
+        float *pb = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
+        int64_t pst = (Sk + 15) & ~(int64_t)15;
+        for (int64_t r = r0; r < r1;) {
+            int64_t bh = r / Sq, i = r % Sq, nb = r1 - r;
+            if (nb > 4) nb = 4;
+            if (nb > Sq - i) nb = Sq - i;
+            const float *K = (const float *)a->y + bh * Sk * D, *V = (const float *)a->z + bh * Sk * D;
+            float *pr[4], *orow[4];
+            int64_t jr[4];
+            int nv = 0;
+            for (int64_t t = 0; t < nb; ++t) {
+                int64_t jn = rt_cfo_sdpa_jn(a, i + t);
+                float *o = (float *)a->out + (r + t) * D;
+                if (jn == 0) { rt_cfo_fill_f32(o, D, 0.0f); continue; }
+                float *p = pb + t * pst, m = 0.0f;
+                double inv = rt_cfo_sdpa_probs_f32(a, (const float *)a->x + (r + t) * D, K, jn, p, &m);
+                if (isnan(inv)) { rt_cfo_fill_f32(o, D, (float)NAN); continue; }
+                pr[nv] = p;
+                jr[nv] = jn;
+                orow[nv] = o;
+                ++nv;
+            }
+            if (nv == 1) rt_cfo_sdpa_pv1_f32(pr[0], jr[0], V, D, orow[0]);
+            else if (nv > 1) rt_cfo_sdpa_pvn_f32(nv, pr, jr, V, D, orow);
+            r += nb;
+        }
+#else
         float sp[RT_CFO_STACK_SK], sacc[RT_CFO_STACK_D];
         float *p = a->scratch ? (float *)rt_cfo_tbuf(a, tid, 0) : sp;
         float *acc = a->scratch ? (float *)rt_cfo_tbuf(a, tid, a->acc_off) : sacc;
@@ -1189,6 +1474,7 @@ static void rt_cfo_sdpa_fwd_k(const RtCfoArgs *a, int tid, int64_t r0, int64_t r
                     o[d] = (float)rt_cfo_sdpa_fix_col(V, true, p, jn, D, d, (double)acc[d]);
             }
         }
+#endif
     } else {
         double sp[RT_CFO_STACK_SK], sacc[RT_CFO_STACK_D];
         double *p = a->scratch ? (double *)rt_cfo_tbuf(a, tid, 0) : sp;
@@ -1802,11 +2088,13 @@ static bool rt_cfo_sdpa(RtCfoCtx *c, int kind) {
     long double stack_stats[3 * 512];
     long double *stats = NULL;
     if (Sk > RT_CFO_STACK_SK || D > RT_CFO_STACK_D) {
-        /* Per thread: Sk probabilities (8-byte slots), then D accumulators of up to
+        /* Per thread: Sk probabilities padded to a multiple of 16 keys (8-byte slots; the
+         * forward's four padded f32 rows take 16 bytes per key), then D accumulators of up to
          * sizeof(long double), each region rounded to 64 bytes. */
         int64_t pb = 0, ab = 0;
         size_t bytes = 0;
-        if (__builtin_mul_overflow(Sk, 8, &pb) || __builtin_add_overflow(pb, 63, &pb) ||
+        if (__builtin_add_overflow(Sk, 15, &pb) || __builtin_mul_overflow(pb & ~(int64_t)15, kind == 0 ? 16 : 8, &pb) ||
+            __builtin_add_overflow(pb, 63, &pb) ||
             __builtin_mul_overflow(D, sizeof(long double), &ab) || __builtin_add_overflow(ab, 63, &ab))
             return rt_cfo_fail(c, "ERR_INVALID_ARG", "SDPA scratch size overflow");
         pb &= ~(int64_t)63;

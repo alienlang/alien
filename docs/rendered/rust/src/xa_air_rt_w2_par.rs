@@ -1529,9 +1529,11 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         vec![sym("ne"), sym("i64"), vec![sym("tc-load"), sym("nursery-end")]],
                         vec![sym("os"), sym("i64"), vec![sym("tc-load"), sym("old-start")]],
                         vec![sym("oe"), sym("i64"), vec![sym("tc-load"), sym("old-end")]],
+                        vec![sym("sb_mc"), sym("i64"), vec![sym("tc-load"), sym("sandbox")]],
                         vec![sym("need_gc"), sym("i64"), 0],
                         vec![sym("bkt"), sym("i64"), 0]
                     ],
+                    vec![sym("if"), vec![sym("=="), sym("sb_mc"), 3], vec![sym("tc-store"), sym("sandbox"), 0]],
                     vec![
                         sym("while"),
                         vec![sym("<"), sym("bkt"), 16384],
@@ -1733,7 +1735,8 @@ pub fn xa_air_rt_w2p_lock_codec_routines() -> Val {
                         sym("if"),
                         vec![sym("!="), vec![sym("or"), vec![sym("call"), "rt_w2s_freeze_chain_roots"], sym("need_gc")], 0],
                         vec![sym("progn"), vec![sym("tc-store"), sym("is-major"), 1], vec![sym("call-void"), "rt_gc_entry"]]
-                    ]
+                    ],
+                    vec![sym("if"), vec![sym("=="), sym("sb_mc"), 3], vec![sym("tc-store"), sym("sandbox"), 3]]
                 ]
             ]
         ],

@@ -7671,10 +7671,15 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
         "vec"
     } else if (((bn == "make-map") || (bn == "map")) && (argc == 0)) {
         "map"
-    } else if (((argc == 2) && (bn == "i64-vec-make")) || ((argc == 1) && (bn == "i64-vec-from-list"))) {
+    } else if (((argc == 2) && ((bn == "i64-vec-make") || (bn == "ffi-read-i64-vec"))) ||
+        ((argc == 1) && (bn == "i64-vec-from-list"))) {
         "i64-vec"
     } else if (((argc == 1) && (bn == "f64-vec-from-list")) ||
-        ((argc == 2) && ((bn == "f64-vec-add") || (bn == "f64-vec-mul") || (bn == "f64-vec-scale")))) {
+        ((argc == 2) &&
+            ((bn == "f64-vec-add") ||
+                (bn == "f64-vec-mul") ||
+                (bn == "f64-vec-scale") ||
+                (bn == "ffi-read-f64-vec")))) {
         "f64-vec"
     } else if (((argc == 1) && (bn == "f32-vec-from-list")) ||
         ((argc == 2) && ((bn == "f32-vec-make") || (bn == "f32-vec-add") || (bn == "f32-vec-scale")))) {
@@ -7682,7 +7687,9 @@ pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     } else if (((argc == 1) && (bn == "i32-vec-from-list")) ||
         ((argc == 2) && ((bn == "i32-vec-make") || (bn == "i32-vec-add")))) {
         "i32-vec"
-    } else if (((argc == 1) && (bn == "u8-vec-from-list")) || ((argc == 2) && (bn == "u8-vec-make"))) {
+    } else if (((argc == 1) && (bn == "u8-vec-from-list")) ||
+        ((argc == 2) &&
+            ((bn == "u8-vec-make") || (bn == "ffi-read-bytes") || (bn == "sys-fd-read-bytes")))) {
         "u8-vec"
     } else {
         None

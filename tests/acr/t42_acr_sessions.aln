@@ -516,6 +516,187 @@
            "cap=1 producer killed mid-close never orphans consumer")
     (check (null (recv-timeout 0)) "no stale mail after cap=1 atomic handoff tests")))
 
+;; Parse the local actor id from `#<pid:NODE.LOCAL>` for zero-PID-burn regression checks.
+(def- parse-uint-range ((s str) (i i64) (end i64) (acc i64)) -> i64
+  (if (fx>= i end)
+    acc
+    (parse-uint-range s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Extract the numeric local actor id of pid p.
+(def- (pid-local-id m) ((p (pid m))) -> i64
+  (let* ((ps (str p))
+         (dot (string-find ps "." 0))
+         (gt (string-find ps ">" dot)))
+    (if (or (fx< dot 0) (fx< gt 0))
+      (error (cat "t42: unexpected pid format: " ps))
+      (parse-uint-range ps (fx+ dot 1) gt 0))))
+
+;; Send n items through a bounded channel and verify each send succeeds.
+(def- send-n-chan ((ch (s/BoundedChan i64)) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (check (eq (s/bounded-chan-send ch i) t) "bounded send in zero-pid-burn loop")
+      (send-n-chan ch (fx+ i 1) n))))
+
+;; Repeat n alternating post-close sends and closes, checking every call returns SessionClosed with want.
+(def- repeat-post-close-ops ((ch (s/BoundedChan i64)) (want sym) (i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (progn
+      (check (closed-bool (s/bounded-chan-send ch i) want) "repeated send after close returns SessionClosed")
+      (check (closed-bool (s/bounded-chan-close ch) want) "repeated close after close returns SessionClosed")
+      (repeat-post-close-ops ch want (fx+ i 1) n))))
+
+;; Consume items until SessionClosed and exit cleanly.
+(def- drain-chan ((r (s/BoundedReceiver i64))) -> bool !actors
+  (if (s/sessionclosed-p (s/bounded-chan-recv r))
+    t
+    (drain-chan r)))
+
+;; Run n rounds of send + close + post-close ops with 2 unrelated messages queued in the producer
+;; mailbox under ALIEN_ACR_MAX_MBOX=4, exiting each producer so its closed coordinator exits too.
+(def- mbox4-queued-close-rounds ((i i64) (n i64)) -> bool !actors
+  (if (fx>= i n)
+    t
+    (let* (((report (pid sym)) (self))
+           (prod (spawn (lambda ()
+                          (let* (((me (pid sym)) (self))
+                                 (ch (s/bounded-chan-new 2 drain-chan)))
+                            (send me 'u1)
+                            (send me 'u2)
+                            (let ((ok (and (eq (s/bounded-chan-send ch i) t)
+                                           (eq (s/bounded-chan-close ch) t)
+                                           (closed-bool (s/bounded-chan-close ch) 'closed)
+                                           (closed-bool (s/bounded-chan-send ch (fx+ i 1)) 'closed)
+                                           (eq (recv) 'u1)
+                                           (eq (recv) 'u2)
+                                           (null (recv-timeout 0)))))
+                              (send report (if ok 'ok 'bad))
+                              ok)))
+                        nil)))
+      (monitor prod)
+      (check (eq (recv-match ('ok 'ok) ('bad 'bad) ((:after 3000) 'hang)) 'ok)
+             "bounded-chan-close with 2 unrelated messages under MAX_MBOX=4")
+      (recv-match ((list 'down from _) :when (equal from prod) t))
+      (mbox4-queued-close-rounds (fx+ i 1) n))))
+
+;; Regression: send or close after a finished bounded-chan-close must return SessionClosed
+;; immediately without blocking, burning zero PIDs per send/close, fitting ALIEN_ACR_MAX_MBOX=4
+;; with 2 unrelated messages queued, and leaving zero stale DOWN notices or leaked actors.
+(def- test-post-close-nonblocking () -> bool (!actors !io)
+  ;; 1. Double bounded-chan-close after normal close, preserving 2 unrelated queued messages.
+  (let* (((me (pid sym)) (self))
+         (ch (s/bounded-chan-new 2 drain-chan)))
+    (send me 'unrelated-1)
+    (send me 'unrelated-2)
+    (check (eq (s/bounded-chan-send ch 10) t) "normal send before double-close")
+    (check (eq (s/bounded-chan-close ch) t) "first close succeeds")
+    (check (closed-bool (s/bounded-chan-close ch) 'closed) "second close returns SessionClosed immediately")
+    (check (closed-bool (s/bounded-chan-send ch 11) 'closed) "send after double-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-close ch) 'closed) "close after send-after-close returns SessionClosed")
+    (check (eq (recv) 'unrelated-1) "first unrelated message preserved across post-close ops")
+    (check (eq (recv) 'unrelated-2) "second unrelated message preserved across post-close ops")
+    (check (null (recv-timeout 0)) "zero stale DOWN after double-close"))
+  ;; 2. Send after normal close, then close after send after close.
+  (let ((ch (s/bounded-chan-new 1 drain-chan)))
+    (check (eq (s/bounded-chan-send ch 1) t) "cap=1 send before close")
+    (check (eq (s/bounded-chan-close ch) t) "cap=1 clean close")
+    (check (closed-bool (s/bounded-chan-send ch 2) 'closed) "cap=1 send after close")
+    (check (closed-bool (s/bounded-chan-close ch) 'closed) "cap=1 close after send after close")
+    (check (null (recv-timeout 0)) "zero stale DOWN after cap=1 send-after-close"))
+  ;; 3. Zero PID burn across 1,000 sends + close + 100 repeated post-close sends and closes.
+  (let* ((p-before (spawn (lambda () t) nil))
+         (ch (s/bounded-chan-new 4 drain-chan)))
+    (monitor p-before)
+    (recv-match ((list 'down from _) :when (equal from p-before) t))
+    (send-n-chan ch 0 1000)
+    (check (eq (s/bounded-chan-close ch) t) "close before 100x post-close stress")
+    (repeat-post-close-ops ch 'closed 0 100)
+    (let ((p-after (spawn (lambda () t) nil)))
+      (monitor p-after)
+      (recv-match ((list 'down from _) :when (equal from p-after) t))
+      ;; Only ctrl and worker were spawned by bounded-chan-new (+2), plus p-after (+1) = +3.
+      (check (fx= (fx- (pid-local-id p-after) (pid-local-id p-before)) 3)
+             "zero extra actors spawned during 1000 sends, close, and 200 post-close ops"))
+    (check (null (recv-timeout 0)) "zero stale DOWN after 100 repeated post-close sends and closes"))
+  ;; 4. Repeated close with 2 unrelated queued messages under ALIEN_ACR_MAX_MBOX=4 and owner exit cleanup.
+  (mbox4-queued-close-rounds 0 100)
+  ;; 5. Close after consumer crash, followed by repeated sends and closes.
+  (let ((ch (s/bounded-chan-new 2 crash-stream)))
+    (check (eq (s/bounded-chan-send ch 1) t) "send 1 before consumer crash")
+    (check (closed-bool (s/bounded-chan-close ch) 'error) "first close reports consumer crash")
+    (check (closed-bool (s/bounded-chan-close ch) 'error) "second close after crash-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-send ch 2) 'error) "send after crash-close returns SessionClosed")
+    (check (closed-bool (s/bounded-chan-close ch) 'error) "close after send-after-crash-close returns SessionClosed")
+    (check (null (recv-timeout 0)) "zero stale DOWN after crash-close post-close ops"))
+  ;; 6. Close after early normal consumer exit, followed by double-close and send-after-close.
+  (let ((ch (s/bounded-chan-new 4 ignore-stream)))
+    (let ((st (s/bounded-chan-close ch)))
+      (check (and (s/sessionclosed-p st)
+                  (or (eq (s/sessionclosed-reason st) 'normal) (eq (s/sessionclosed-reason st) 'noproc)))
+             "early exit close reports SessionClosed")
+      (if (s/sessionclosed-p st)
+        (let ((why (s/sessionclosed-reason st)))
+          (check (closed-bool (s/bounded-chan-close ch) why) "double-close after early exit")
+          (check (closed-bool (s/bounded-chan-send ch 99) why) "send after early exit close"))
+        nil))
+    (check (null (recv-timeout 0)) "zero stale DOWN after early exit post-close ops"))
+  ;; 7. Owner with trap-exit enabled sees zero spurious exit/DOWN notices across send, close, and post-close ops.
+  (let ((prev-trap (sup/trap-exit t)))
+    (let ((ch (s/bounded-chan-new 2 drain-chan)))
+      (check (eq (s/bounded-chan-send ch 7) t) "trap-exit owner send")
+      (check (eq (s/bounded-chan-close ch) t) "trap-exit owner close")
+      (check (closed-bool (s/bounded-chan-send ch 8) 'closed) "trap-exit owner send after close")
+      (check (closed-bool (s/bounded-chan-close ch) 'closed) "trap-exit owner double-close"))
+    (sup/trap-exit prev-trap)
+    (check (null (recv-timeout 0)) "zero stale exit or DOWN with trap-exit owner"))
+  ;; 8. Producer killed mid-send while blocked on credits=0 (cap=1 and cap=4): consumer drains and aborts cleanly.
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 80000000))
+         (p-kill1 (spawn (lambda ()
+                           (let ((ch (s/bounded-chan-new 1
+                                       (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                         (wait-until release)
+                                         (drain-until-closed r 0 1 'error report)
+                                         t))))
+                             (s/bounded-chan-send ch 0)
+                             ;; Blocks waiting for credit while consumer is stalled.
+                             (s/bounded-chan-send ch 1)
+                             t))
+                         nil)))
+    (monitor p-kill1)
+    (wait-until (fx+ (sys-time-ns) 25000000))
+    (sup/exit-actor p-kill1 'kill)
+    (recv-match ((list 'down from _) :when (equal from p-kill1) t))
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
+               'abort-ok)
+           "cap=1 producer killed mid-send wakes consumer cleanly"))
+  (let* (((report (pid sym)) (self))
+         (release (fx+ (sys-time-ns) 80000000))
+         (p-kill4 (spawn (lambda ()
+                           (let ((ch (s/bounded-chan-new 4
+                                       (lambda ((r (s/BoundedReceiver i64))) -> bool
+                                         (wait-until release)
+                                         (drain-until-closed r 0 4 'error report)
+                                         t))))
+                             (s/bounded-chan-send ch 0)
+                             (s/bounded-chan-send ch 1)
+                             (s/bounded-chan-send ch 2)
+                             (s/bounded-chan-send ch 3)
+                             ;; Blocks waiting for credit while consumer is stalled with full mailbox.
+                             (s/bounded-chan-send ch 4)
+                             t))
+                         nil)))
+    (monitor p-kill4)
+    (wait-until (fx+ (sys-time-ns) 25000000))
+    (sup/exit-actor p-kill4 'kill)
+    (recv-match ((list 'down from _) :when (equal from p-kill4) t))
+    (check (eq (recv-match ('abort-ok 'abort-ok) ('bad-item 'bad-item) ('bad-abort 'bad-abort) ((:after 3000) 'orphaned))
+               'abort-ok)
+           "cap=4 producer killed mid-send wakes consumer cleanly")
+    (check (null (recv-timeout 0)) "zero stale mail after producer-kill mid-send tests")))
+
 ;; Run pure validation and live actor tests from a clean mailbox.
 (def xa-cli-main () -> i64 (!actors !io !try)
   (test-protocols)
@@ -534,5 +715,6 @@
   (test-full-mbox-crash)
   (test-producer-crash-wakes-consumer)
   (test-cap1-atomic-handoff)
+  (test-post-close-nonblocking)
   (print "PASS t42_acr_sessions")
   0)

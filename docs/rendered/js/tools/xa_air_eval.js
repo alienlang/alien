@@ -6886,6 +6886,22 @@ function xaireCallByteOp(spec, args, st) {
     } else {
       return [true, [xaireWrapArena(text, astk)]];
     }
+  } else if (al_eq(op, sym("find-in"))) {
+    const [okByte, n] = xaireDerefMem(nth(3n, args), dgen, mem);
+    if ((okByte === null)) {
+      return [null, n];
+    } else if ((!al_truthy(xaireFixnumP(n)))) {
+      return [null, [sym("trap"), "bounds", "Index out of bounds"]];
+    } else {
+      const [ok, v] = xaireDerefMem(head(args), dgen, mem);
+      if ((ok === null)) {
+        return [null, v];
+      } else if ((!stringp(v))) {
+        return [null, [sym("trap"), "type", "Expected string"]];
+      } else {
+        return xaireByteIndexed(op, nth(3n, spec), v, tail(args), dgen, astk, mem);
+      }
+    }
   } else {
     const [ok, v] = xaireDerefMem(head(args), dgen, mem);
     if ((ok === null)) {

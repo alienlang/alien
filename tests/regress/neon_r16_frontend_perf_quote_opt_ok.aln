@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Verifies `xa-gtyp-quote-flat-list` uses `xa-gtyp-mk-opt-k` (preserving `'inf` and collapsing bool+nil to `bool`).
+(def mk-opt-ints ()
+  (quote (1 nil 2)))
+
+;; Accepts `(list i64)` (gradual widening of inferred `(? i64 'inf)` elements from `mk-opt-ints`).
+(def take-ints ((xs (list i64))) -> i64
+  (len xs))
+
+;; Accepts `(list bool)` from quoted `'(t nil)` and `'(nil t)` lists.
+(def take-bools ((bs (list bool))) -> i64
+  (len bs))
+
+;; Entry checking both flat-quoted-list optional/bool inference cases.
+(def main () -> (list i64)
+  (list (take-ints (mk-opt-ints))
+        (take-bools (quote (t nil)))
+        (take-bools (quote (nil t)))))

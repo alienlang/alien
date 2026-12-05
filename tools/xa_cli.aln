@@ -947,9 +947,8 @@
                    (fx= (fxand mode 18) 0)
                    (xac-proc-euid-nonzero-p))))))))
 
-;; Pre-create a private mode-0600 staging file in dir using 122-bit kernel CSPRNG entropy before spawning the compiler.
-;; Returns ('file . path) on success, or nil to fall back to mktemp -d staging (unlinking any partial file created on failure).
-(def- xac-alloc-staging-file ((dir str)) -> any (!fs !try)
+;; Write a private mode-0600 staging file with a kernel CSPRNG name, or return nil for directory staging.
+(def- xac-alloc-staging-file ((dir str) (body str)) -> any (!fs !try)
   (if (or (fx= (len dir) 0) (not (xac-staging-dir-safe-for-file-p dir)))
     nil
     (let ((uuid (xac-read-proc-uuid)))
@@ -958,7 +957,7 @@
         (let ((path (xac-path-join dir (cat ".alien-build." uuid))))
           (if (not (null (xac-try-lstat path)))
             nil
-            (let ((w (xa-try (lambda () (bytes-write-file "" path 384)))))
+            (let ((w (xa-try (lambda () (bytes-write-file body path 384)))))
               (if (not (eq (at w 0) 'ok))
                 (let ((st-fail (xac-try-lstat path)))
                   (if (and (not (null st-fail))
@@ -970,7 +969,7 @@
                   (if (and (not (null st))
                            (null (nth 3 st))
                            (fx= (fxand (nth 2 st) 61440) 32768)
-                           (fx= (nth 0 st) 0)
+                           (fx= (nth 0 st) (len body))
                            (fx= (fxand (nth 2 st) 511) 384))
                     (cons 'file path)
                     (progn
@@ -1097,6 +1096,7 @@
     (print "  --file <path>             Input .aln source file to compile or extract")
     (print "  --aln-manifest <path>     Manifest file listing .aln sources to compile")
     (print "  --jit-aln <path>          Run in-process W^X JIT directly via native compiler")
+    (print "  --no-macro-cache          Bypass the private macro expansion cache")
     (print "  --sandbox                 Run --jit-aln in Tier 1 hardened in-process sandbox")
     (print "  --safe-jit                Run --jit-aln in Tier 2 OS-isolated seccomp-bpf sandbox (--caps none)")
     (print "  --compile-daemon          Invoke native compiler --compile-daemon")
@@ -1594,6 +1594,8 @@
          (xac-take-str a rest opts "manifest"))
         ((equal a "--jit-aln")
          (xac-take-str a rest opts "jit-aln"))
+        ((equal a "--no-macro-cache")
+         (xac-parse-args-loop rest (put opts "no-macro-cache" t)))
         ((equal a "--reader-self-test")
          (xac-parse-args-loop rest (put opts "reader-self-test" t)))
         ((equal a "--sandbox")
@@ -2922,12 +2924,14 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
           (let ((jit-path (get opts "jit-aln")))
             (if (not (xac-regular-file-p jit-path))
               (xac-err-opts opts "jit" (cat "JIT input file not found: " jit-path) 1 t0)
-              (xac-let-tagged (e (xac-err-opts opts "jit" e 1 t0))
-                'bundled work-path bpair (xac-prepare-bundled-file opts jit-path)
-                (xac-let-ok-with (e (progn (xac-cleanup-bundle bpair)
-                                           (xac-err-opts opts "jit" e 1 t0)))
-                  ((runner (xac-jit-resolve-runner opts self-dir)))
-                  (let* ((compiler (cdr runner))
+              (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
+                ((runner (xac-jit-resolve-runner opts self-dir)))
+                (xac-let-tagged (e (xac-err-opts opts "jit" e 1 t0))
+                  'bundled bundled-path bpair (xac-prepare-bundled-file-ex opts jit-path nil self-dir runner)
+                  (let* ((mac (xac-macro-compile-input opts runner bundled-path bpair))
+                         (mpair (if (eq (car mac) 'expanded) (cdr mac) nil))
+                         (work-path (if mpair (cdr mpair) bundled-path))
+                         (compiler (cdr runner))
                          (run-fn (get opts "run"))
                          (base0 (append (car runner)
                                         (cond
@@ -2944,6 +2948,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                          (err (nth 2 ex))
                          (nrc (xac-norm-rc rc)))
                     (progn
+                      (xac-cleanup-mac mpair)
                       (xac-cleanup-bundle bpair)
                       (if (get opts "json")
                         (if (fx= rc 0)
@@ -3632,7 +3637,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (xao-destination (cons t (vec nil nil)))
     ((and (not (null destination)) (null (get opts "xao-cache")) (not (xac-fast-eligible-p opts)))
      (let* ((stage-dir (xac-dirname destination))
-            (sf (xac-alloc-staging-file stage-dir)))
+            (sf (xac-alloc-staging-file stage-dir "")))
        (if (and (pairp sf) (eq (car sf) 'file))
          (cons t (vec nil (cdr sf)))
          (let ((dr (xac-build-staging-dir destination)))
@@ -3776,10 +3781,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "lean" (cat "input file not found: " file-p) 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "lean" e 1 t0))
-         'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
                                    (xac-err-opts opts "lean" e 1 t0)))
-           'expanded work-path mpair (xac-maybe-expand-macros opts self-dir work-path0)
+           'expanded work-path mpair (xac-maybe-expand-macros opts self-dir work-path0 bpair)
            (if (get opts "opt")
              (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                         (xac-cleanup-bundle bpair)
@@ -3846,10 +3851,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "render" (cat "input file not found: " file-p) 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "render" e 1 t0))
-         'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-path0 bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
                                    (xac-err-opts opts "render" e 1 t0)))
-           'expanded work-path mpair (xac-maybe-expand-macros opts self-dir work-path0)
+           'expanded work-path mpair (xac-maybe-expand-macros opts self-dir work-path0 bpair)
            (if (get opts "opt")
              (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                         (xac-cleanup-bundle bpair)
@@ -4031,12 +4036,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                    ((cached (xac-ensure-bundle-cached xao-dir bsrc)))
                    (xac-do-compile-with (put eff-opts "xao-files" (list cached)) compiler self-dir t0))))))))
       (xac-let-tagged (e (xac-err-opts eff-opts "compile" e 1 t0))
-        'bundled work-path bpair (xac-prepare-bundled-file-ex eff-opts file-p lib-ok)
-        (let ((opts-w (put eff-opts "file" work-path)))
+        'bundled work-path bpair (xac-prepare-bundled-file-ex eff-opts file-p lib-ok self-dir (cons nil compiler))
+        (let ((opts-w (put (put eff-opts "orig-file" (xac-orig-label eff-opts "file")) "file" work-path)))
           (if (get opts-w "opt")
             (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
                                       (xac-err-opts opts-w "opt" e 1 t0)))
-              'expanded mac-path mpair (xac-maybe-expand-macros opts-w self-dir work-path)
+              'expanded mac-path mpair (xac-macro-source-input opts-w (cons nil compiler) work-path bpair t)
               (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                          (xac-cleanup-bundle bpair)
                                          (xac-err-opts opts-w "opt" e 1 t0)))
@@ -4046,7 +4051,11 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                   (xac-cleanup-mac mpair)
                   (xac-cleanup-bundle bpair)
                   rc)))
-            (let ((rc (xac-do-compile-with opts-w compiler self-dir t0)))
+            (let* ((mac (xac-macro-compile-input opts-w (cons nil compiler) work-path bpair))
+                   (mpair (if (eq (car mac) 'expanded) (cdr mac) nil))
+                   (run-opts (if mpair (put opts-w "file" (cdr mpair)) opts-w))
+                   (rc (xac-do-compile-with run-opts compiler self-dir t0)))
+              (xac-cleanup-mac mpair)
               (xac-cleanup-bundle bpair)
               rc)))))))
 
@@ -4750,32 +4759,328 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
     (let ((n (len s)))
       (xac-may-have-defmacro-loop s (xac-skip-shebang s n) n t))))
 
-;; Remove the temporary directory created for macro-expanded source.
-(def xac-cleanup-mac ((mpair any)) !exec
-  (if (null mpair)
-    nil
-    (xac-rm-temp-dir (car mpair))))
+;; Check the CLI and environment bypasses before looking at the cache filesystem.
+(def- xac-macro-cache-enabled-p ((opts xac-Opts)) -> bool (!fs-ro !exec !try)
+  (and (not (get opts "no-macro-cache"))
+       (not (equal (xac-getenv "ALIEN_NO_MACRO_CACHE") "1"))
+       (not (equal (xac-getenv "ALIEN_NO_DERIVED_CACHE") "1"))
+       (not (equal (xac-getenv "ALIEN_SCRIPT_NO_CACHE") "1"))))
 
-;; If src-path contains (defmacro ...), expand macros via alien-compiler into a
-;; private 0700 temp file. Returns:
-;;   ('direct . src-path) | ('expanded . (tmpdir . expanded-path)) | ('err . msg)
-(def xac-maybe-expand-macros ((opts xac-Opts) (self-dir str) (src-path str)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((src (read-file src-path)))
-    (if (null (xac-may-have-defmacro-p src))
-      (cons 'direct src-path)
-      (xac-let-ok-with (e (cons 'err e))
-        ((compiler (xac-resolve-compiler opts self-dir)))
-        (xac-let-ok-with (e (cons 'err e))
-          ((dir (xac-mktemp-dir "xa_mac")))
-          (let* ((dest (xac-path-join dir "expanded.aln"))
-                 (ex (sys-exec (list compiler "--call" "xa-expand-program-source" "--aln-file-arg" src-path "--raw" "--out" dest) ""))
-                 (rc (nth 0 ex))
-                 (out (nth 1 ex))
-                 (err (nth 2 ex)))
-            (if (not (fx= rc 0))
-              (progn (xac-rm-temp-dir dir)
-                     (cons 'err (xac-pick-err-msg out err "macro expansion failed")))
-              (cons 'expanded (cons dir dest)))))))))
+;; Treat an empty override as unset so cache directory precedence is unambiguous.
+(def- xac-macro-cache-env ((name str)) -> any (!fs-ro !exec !try)
+  (let ((value (xac-getenv name)))
+    (if (and value (fx> (len value) 0)) value nil)))
+
+;; Select an absolute cache path and whether its managed immediate parent may be created.
+(def- xac-macro-cache-root () -> any (!fs-ro !exec !try)
+  (let ((direct (xac-macro-cache-env "ALIEN_MACRO_CACHE")))
+    (if direct
+      (if (xac-abs-path-p direct) (cons direct nil) nil)
+      (let ((derived (xac-macro-cache-env "ALIEN_DERIVED_CACHE")))
+        (if derived
+          (if (xac-abs-path-p derived) (cons (xac-path-join derived "macros") t) nil)
+          (let ((xdg (xac-macro-cache-env "XDG_CACHE_HOME")))
+            (if (xac-abs-path-p xdg)
+              (cons (xac-path-join xdg "alien-macros") nil)
+              (let ((home (xac-macro-cache-env "HOME")))
+                (if (xac-abs-path-p home)
+                  (cons (xac-path-join home ".cache/alien-macros") t)
+                  nil)))))))))
+
+;; Linux only exposes mode through sys-lstat. Without DAC bypass, successful search of
+;; a mode-0700 directory proves ownership (POSIX ACL masks also exclude group/named users).
+(def- xac-macro-cache-dac-p () -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file "/proc/self/status")))))
+    (if (eq (at r 0) 'ok)
+      (let* ((s (at r 1))
+             (i (string-find s "\nCapEff:\t" 0))
+             (end (if (fx< i 0) -1 (bytes-find-byte s (fx+ i 9) 10))))
+        (and (fx= end (fx+ i 25)) (fx>= i 0)
+             (let ((c (at s (fx- end 1))))
+               (or (fx= c 48) (fx= c 49) (fx= c 56) (fx= c 57)))))
+      nil)))
+
+;; Verify every directory component, returning the first missing path if safe to create.
+;; A standard sticky temp directory must be followed by a private, searchable directory.
+(def- xac-macro-dir-state ((parent str) (segs xac-StrList) (sticky bool)) -> any (!fs-ro !try)
+  (let* ((dir (xac-path-join parent (car segs)))
+         (st (xac-try-lstat dir)))
+    (if (null st)
+      dir
+      (let ((mode (nth 2 st)))
+        (cond
+          ((not (nth 3 st)) 'unsafe)
+          ((and (or sticky (null (cdr segs)))
+                (not (and (fx= (fxand mode 4095) 448) (xac-try-lstat (cat dir "/.")))))
+           'unsafe)
+          ((null (cdr segs)) 'ready)
+          ((fx= (fxand mode 18) 0) (xac-macro-dir-state dir (cdr segs) nil))
+          ((and (or (equal dir "/tmp") (equal dir "/var/tmp") (equal dir "/dev/shm"))
+                (not (fx= (fxand mode 512) 0)) (xac-protected-symlinks-p))
+           (xac-macro-dir-state dir (cdr segs) t))
+          (t 'unsafe))))))
+
+;; Create one component at a time; never chmod or mark an existing user directory.
+(def- xac-macro-create-dir ((dir str) (leaf bool)) !exec
+  (sys-exec (list "/bin/sh" "-c"
+              "PATH=/usr/bin:/bin:/usr/local/bin; unset -f mkdir chmod printf 2>/dev/null; umask 077; if mkdir -- \"$1\"; then chmod 00700 -- \"$1\" || exit; if [ \"$2\" = yes ]; then printf '%s\\n' 'Alien macro cache' > \"$1/.alien-cache-marker\"; fi; fi"
+              "_" dir (if leaf "yes" "no")) ""))
+
+;; Only create the leaf and, for a managed path, its immediate parent. Recheck after each creation.
+(def- xac-macro-ensure-dir ((dir str) (segs xac-StrList) (make-parent bool)) -> any (!fs-ro !exec !try)
+  (let ((state (xac-macro-dir-state "/" segs nil)))
+    (cond
+      ((eq state 'ready) dir)
+      ((equal state dir)
+       (xa-try (lambda () (xac-macro-create-dir dir t)))
+       (if (eq (xac-macro-dir-state "/" segs nil) 'ready) dir nil))
+      ((and make-parent (equal state (xac-path-parent dir)))
+       (xa-try (lambda () (xac-macro-create-dir state nil)))
+       (xac-macro-ensure-dir dir segs nil))
+      (t nil))))
+
+;; Return a private, searchable cache directory or nil. Unsafe and unsupported hosts miss silently.
+(def- xac-macro-cache-dir ((opts xac-Opts)) -> any (!fs-ro !exec !try)
+  (if (not (xac-macro-cache-enabled-p opts))
+    nil
+    (let* ((root (xac-macro-cache-root))
+           (abs (if root (car root) nil))
+           (segs (if abs (xac-split-path-segs abs) nil)))
+      (if (and segs (not (xac-has-bad-path-ctrl-p abs)) (not (xac-has-dot-seg-p segs))
+               (xac-macro-cache-dac-p))
+        (xac-macro-ensure-dir (cat "/" (string-join segs "/")) segs (cdr root))
+        nil))))
+
+;; Encode a raw SHA-256 digest as 64 lowercase hexadecimal bytes for filenames and sidecars.
+(def- xac-macro-hex-loop ((raw str) (i i64) (acc xac-StrList)) -> str
+  (if (fx= i 32)
+    (bytes-concat (reverse acc))
+    (let ((b (at raw i)))
+      (xac-macro-hex-loop raw (fx+ i 1)
+        (cons (xac-hex-nibble (fxand b 15)) (cons (xac-hex-nibble (fxshr b 4)) acc))))))
+
+;; Format the SHA-256 of source bytes without delegating to a subprocess.
+(def- xac-macro-digest ((src str)) -> str
+  (xac-macro-hex-loop (sha256 src) 0 nil))
+
+;; Read a bounded span without copying the entire compiler (Alien's mmap-file is a copied snapshot).
+(def- xac-macro-compiler-span ((path str) (offset i64)) -> any !exec
+  (let ((r (sys-exec (list "dd" (cat "if=" path) "bs=4096" "iflag=skip_bytes,fullblock"
+                          (cat "skip=" (str offset)) "count=1" "status=none") "")))
+    (if (and (fx= (car r) 0) (fx= (len (nth 1 r)) 4096)) (nth 1 r) nil)))
+
+;; Hash small compilers and wrappers in full; sample only three 4 KiB spans of larger binaries.
+(def- xac-macro-compiler-digest ((path str) (size i64)) -> any (!fs-ro !exec !try)
+  (let ((r (xa-try (lambda ()
+                    (if (fx<= size 65536)
+                      (let ((body (read-file path)))
+                        (if (fx= (len body) size) (xac-macro-digest body) nil))
+                      (let* ((head (xac-macro-compiler-span path 0))
+                             (mid (if head (xac-macro-compiler-span path (fx- (fxshr size 1) 2048)) nil))
+                             (tail (if mid (xac-macro-compiler-span path (fx- size 4096)) nil)))
+                        (if tail (xac-macro-digest (bytes-concat (list head mid tail))) nil)))))))
+    (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+;; Bind both tiers to the resolved compiler's stat tuple and content fingerprint. Failed probes bypass caching.
+(def- xac-macro-context ((opts xac-Opts) (compiler str)) -> any (!fs-ro !exec !try)
+  (let* ((dir (xac-macro-cache-dir opts))
+         (path (if dir (xac-realpath compiler) nil))
+         (st (if path (xac-try-stat path) nil))
+         (digest (if (xac-stat-regular-p st) (xac-macro-compiler-digest path (car st)) nil)))
+    (if (and digest (equal st (xac-try-stat path)))
+      (cons dir (format-sexp (list path st digest)))
+      nil)))
+
+;; Invalidate old module decisions without evicting compatible whole-program expansions.
+(def- xac-macro-key ((ctx any) (kind str) (src str)) -> str
+  (xac-macro-digest (cat (if (equal kind "prog") "alien-macro-cache-v2\n" "alien-macro-cache-v3\n")
+                         kind "\n" (cdr ctx) "\n" src)))
+
+;; Give an entry's payload and sidecar the same basename.
+(def- xac-macro-entry ((ctx any) (kind str) (key str)) -> str
+  (xac-path-join (car ctx) (cat kind "_" key)))
+
+;; Verify a private regular payload and its exact digest; return bytes, never an unchecked path.
+(def- xac-macro-read ((entry str)) -> any (!fs-ro !try)
+  (let* ((src (cat entry ".aln"))
+         (sum (cat entry ".sha256"))
+         (ss (xac-try-lstat sum))
+         (ps (if (and ss (fx= (nth 2 ss) 33152) (fx= (car ss) 64)) (xac-try-lstat src) nil)))
+    (if (and ps (fx= (nth 2 ps) 33152) (fx<= (car ps) 33554432))
+      (let ((r (xa-try (lambda ()
+                         (let ((body (read-file src)))
+                           (if (equal (read-file sum) (xac-macro-digest body)) body nil))))))
+        (if (eq (at r 0) 'ok) (at r 1) nil))
+      nil)))
+
+;; Identify only entries in this cache's namespace for best-effort bounded pruning.
+(def- xac-macro-prune-stems ((names xac-StrList) (acc xac-StrList)) -> xac-StrList
+  (if (null names)
+    acc
+    (let* ((name (car names))
+           (n (len name))
+           (suffix (cond ((xac-str-ends-with-p name ".aln") 4)
+                         ((xac-str-ends-with-p name ".sha256") 7)
+                         (t 0)))
+           (stem (sub name 0 (fx- n suffix)))
+           (valid (and (fx> suffix 0)
+                       (or (and (fx= (len stem) 68) (xac-starts-with-p stem "mod_"))
+                           (and (fx= (len stem) 69)
+                                (or (xac-starts-with-p stem "skip_") (xac-starts-with-p stem "prog_"))))
+                       (xac-uuid-chars-p stem (fx- (len stem) 64) (len stem)))))
+      (xac-macro-prune-stems (cdr names) (if valid (cons stem acc) acc)))))
+
+;; Remove cache pairs when the number of artifact files exceeds twice the entry budget.
+(def- xac-macro-prune-loop ((dir str) (stems xac-StrList) (keep str) (excess i64)) -> nil !fs
+  (if (or (null stems) (fx<= excess 0))
+    nil
+    (let* ((entry (xac-path-join dir (car stems)))
+           (removed (if (equal entry keep) 0
+                      (fx+ (if (sys-unlink (cat entry ".aln")) 1 0)
+                           (if (sys-unlink (cat entry ".sha256")) 1 0)))))
+      (xac-macro-prune-loop dir (cdr stems) keep (fx- excess removed)))))
+
+;; Reap only regular staging files in our namespace that predate this publication by at least a day.
+(def- xac-macro-prune-temps ((dir str) (names xac-StrList) (cutoff i64)) -> nil (!fs !try)
+  (if (null names)
+    nil
+    (let* ((name (car names))
+           (n (len name))
+           (end (cond ((xac-str-ends-with-p name ".aln") (fx- n 4))
+                      ((xac-str-ends-with-p name ".sha256") (fx- n 7))
+                      (t 0))))
+      (if (and (fx>= end 41) (fx<= end 69) (xac-starts-with-p name ".tmp.")
+               (xac-uuid-chars-p name 5 end))
+        (let* ((path (xac-path-join dir name))
+               (st (xac-try-lstat path)))
+          (if (and (xac-stat-regular-p st) (< (nth 1 st) cutoff)) (sys-unlink path) nil))
+        nil)
+      (xac-macro-prune-temps dir (cdr names) cutoff))))
+
+;; Publish checked pairs atomically. A corrupt pair is replaced, not unlinked by racing readers.
+(def- xac-macro-publish ((ctx any) (entry str) (body str)) -> nil (!fs !try)
+  (let ((id (if (fx<= (len body) 33554432) (xac-read-proc-uuid) nil)))
+    (if id
+      (let* ((dir (car ctx))
+             (tmp (xac-path-join dir (cat ".tmp." id)))
+             (s (cat tmp ".sha256"))
+             (p (cat tmp ".aln"))
+             (_ (xa-try (lambda ()
+                          (if (and (bytes-write-file (xac-macro-digest body) s 384)
+                                   (bytes-write-file body p 384)
+                                   (sys-rename s (cat entry ".sha256"))
+                                   (sys-rename p (cat entry ".aln")))
+                            (let* ((names (sys-readdir dir))
+                                   (published (xac-try-lstat (cat entry ".aln")))
+                                   (stems (xac-macro-prune-stems names nil))
+                                   (n (len stems)))
+                              (if published (xac-macro-prune-temps dir names (- (nth 1 published) 86400)) nil)
+                              (if (fx> n 1024) (xac-macro-prune-loop dir stems entry (fx- n 1024)) nil))
+                            nil)))))
+        (sys-unlink s)
+        (sys-unlink p)
+        nil)
+      nil)))
+
+;; Delete only private staging files or directories. Cache entries are never passed to cleanup.
+(def- xac-cleanup-source-stage ((pair any)) -> nil (!fs !exec !try)
+  (if pair
+    (let ((tok (car pair)))
+      (if (eq tok 'file)
+        (let ((_ (xa-try (lambda () (sys-unlink (cdr pair)))))) nil)
+        (xac-rm-temp-dir tok)))
+    nil))
+
+;; Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
+(def- xac-stage-source ((src str)) -> (xac-Result any) (!fs !exec !try)
+  (let ((sf (xac-alloc-staging-file (xac-tmp-base) src)))
+    (if sf
+      (cons t sf)
+      (xac-let-ok-with (e (cons nil e))
+        ((dir (xac-mktemp-dir "xa_cli_src")))
+        (let* ((path (xac-path-join dir "source.aln"))
+               (r (xa-try (lambda () (bytes-write-file src path 384)))))
+          (if (eq (at r 0) 'ok)
+            (cons t (cons dir path))
+            (progn (xac-rm-temp-dir dir) (cons nil "cannot write temporary source"))))))))
+
+;; Run the native pure macro expander, preserving the subprocess's status and diagnostics.
+(def- xac-macro-run ((runner any) (entry str) (path str)) -> any !exec
+  (sys-exec (append (car runner) (list (cdr runner) "--call" entry "--aln-file-arg" path "--raw")) ""))
+
+;; Expand the exact bytes used as the cache key, not an input path that may have changed.
+(def- xac-macro-run-snapshot ((runner any) (entry str) (src str)) -> any (!fs !exec !try)
+  (let ((st (xac-stage-source src)))
+    (if (car st)
+      (let* ((pair (cdr st))
+             (r (xa-try (lambda () (xac-macro-run runner entry (cdr pair))))))
+        (xac-cleanup-source-stage pair)
+        (if (eq (at r 0) 'ok) (at r 1) (list 1 "" (format-sexp (at r 1)))))
+      (list 1 "" (cdr st)))))
+
+;; Return the cached whole-program expansion or expand/publish an exact snapshot on a miss.
+(def- xac-macro-program ((runner any) (ctx any) (path str) (src str)) -> any (!fs !exec !try)
+  (if (null ctx)
+    (xac-macro-run runner "xa-expand-program-source" path)
+    (let* ((entry (xac-macro-entry ctx "prog" (xac-macro-key ctx "prog" src)))
+           (hit (xac-macro-read entry)))
+      (if (stringp hit)
+        (list 0 hit "")
+        (let ((r (xac-macro-run-snapshot runner "xa-expand-program-source" src)))
+          (if (fx= (nth 0 r) 0) (xac-macro-publish ctx entry (nth 1 r)) nil)
+          r)))))
+
+;; Release the staging snapshot of an expansion. It never points at a cache entry.
+(def xac-cleanup-mac ((mpair any)) -> nil (!fs !exec !try)
+  (xac-cleanup-source-stage mpair))
+
+;; For compile/JIT, only split out expansion when caching is available. Tooling must expand even without it.
+(def- xac-expand-macro-input ((opts xac-Opts) (runner any) (src-path str) (src str) (bundle any) (required bool)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((ctx (if bundle (at (car bundle) 1) (xac-macro-context opts (cdr runner)))))
+    (if (or ctx required)
+      (let ((r (xac-macro-program runner ctx src-path src)))
+        (cond
+          ((fx= (nth 0 r) 0)
+           (xac-let-ok-with (e (if required (cons 'err e) (cons 'direct src-path)))
+             ((stage (xac-stage-source (nth 1 r))))
+             (cons 'expanded stage)))
+          (required
+           (cons 'err (xac-pick-err-msg (nth 1 r) (nth 2 r) "macro expansion failed")))
+          (t (cons 'direct src-path))))
+      (cons 'direct src-path))))
+
+;; Reuse the validated compiler when the bundler already resolved it for Tier 1.
+(def- xac-bundle-compiler ((opts xac-Opts) (self-dir str) (bundle any)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let ((runner (if bundle (at (car bundle) 2) nil)))
+    (if runner (cons t (cdr runner)) (xac-resolve-compiler opts self-dir))))
+
+;; Expand likely macro sources for tooling; return tagged read failures for the caller's bundle cleanup.
+(def xac-maybe-expand-macros ((opts xac-Opts) (self-dir str) (src-path str) (bundle any)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((r (xa-try (lambda () (read-file src-path)))))
+    (cond
+      ((not (eq (at r 0) 'ok)) (cons 'err (format-sexp (at r 1))))
+      ((not (xac-may-have-defmacro-p (at r 1))) (cons 'direct src-path))
+      (t
+       (xac-let-ok-with (e (cons 'err e))
+         ((compiler (xac-bundle-compiler opts self-dir bundle)))
+         (xac-expand-macro-input opts (cons nil compiler) src-path (at r 1) bundle t))))))
+
+;; Skip expansion when the source has no macro token. Report required reads as tagged errors so callers can clean up.
+(def- xac-macro-source-input ((opts xac-Opts) (runner any) (src-path str) (bundle any) (required bool)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((r (xa-try (lambda () (read-file src-path)))))
+    (cond
+      ((not (eq (at r 0) 'ok))
+       (if required (cons 'err (format-sexp (at r 1))) (cons 'direct src-path)))
+      ((xac-may-have-defmacro-p (at r 1))
+       (xac-expand-macro-input opts runner src-path (at r 1) bundle required))
+      (t (cons 'direct src-path)))))
+
+;; Opportunistically expand for compile/JIT, falling back to the original compiler path after a failed cache probe.
+(def- xac-macro-compile-input ((opts xac-Opts) (runner any) (src-path str) (bundle any)) -> (xac-Tagged any) (!fs !exec !try)
+  (if (xac-macro-cache-enabled-p opts)
+    (let ((r (xa-try (lambda () (xac-macro-source-input opts runner src-path bundle nil)))))
+      (if (eq (at r 0) 'ok) (at r 1) (cons 'direct src-path)))
+    (cons 'direct src-path)))
 
 ;; Find the first active CLI option key in ks rejected by a mode's allowed-key predicate.
 (def xac-find-bad-opt-key ((ks xac-StrList) (opts xac-Opts) (allowed-p (fn (str) bool))) -> any
@@ -4790,7 +5095,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-expand-macros-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "expand-macros") (equal k "file") (equal k "orig-file")
       (equal k "lean-out") (equal k "compiler") (equal k "lib-dir")
-      (equal k "json") (equal k "assemble")))
+      (equal k "no-macro-cache") (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --expand-macros.
 (def xac-expand-macros-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
@@ -4835,15 +5140,21 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "expand-macros" (cat "input file not found: " file-p) 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "expand-macros" e 1 t0))
-         'bundled work-path bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-path bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-ok-with (e (progn (xac-cleanup-bundle bpair)
                                     (xac-err-opts opts "expand-macros" e 1 t0)))
-           ((compiler (xac-resolve-compiler opts self-dir)))
+           ((compiler (xac-bundle-compiler opts self-dir bpair)))
            (let* ((out-p (get opts "lean-out"))
                   (oerr (xac-validate-expand-out opts out-p compiler)))
              (if (not (null oerr))
                (progn (xac-cleanup-bundle bpair) (xac-err-opts opts "expand-macros" oerr 1 t0))
-               (let* ((ex (sys-exec (list compiler "--call" "xa-expand-program-source" "--aln-file-arg" work-path "--raw") ""))
+               (let* ((probe (xa-try (lambda ()
+                                       (let* ((src (read-file work-path))
+                                              (ctx (if bpair (at (car bpair) 1)
+                                                     (if (xac-may-have-defmacro-p src) (xac-macro-context opts compiler) nil))))
+                                         (xac-macro-program (cons nil compiler) ctx work-path src)))))
+                      (ex (if (eq (at probe 0) 'ok) (at probe 1)
+                            (list 1 "" (format-sexp (at probe 1)))))
                       (rc (nth 0 ex))
                       (out (nth 1 ex))
                       (err (nth 2 ex))
@@ -4885,7 +5196,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 ;; Whitelist option keys permitted alongside --emit-air / --emit-air-l.
 (def xac-emit-air-allowed-key-p ((k str)) -> bool
   (or (equal k "lean-out-flag") (equal k "lean-out")
-      (equal k "emit-air") (equal k "emit-air-l")
+      (equal k "emit-air") (equal k "emit-air-l") (equal k "no-macro-cache")
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
@@ -4934,10 +5245,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts stage (cat "input file not found: " file-p) 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts stage e 1 t0))
-         'bundled work-path bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-path bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-ok-with (e (progn (xac-cleanup-bundle bpair)
                                     (xac-err-opts opts stage e 1 t0)))
-           ((compiler (xac-resolve-compiler opts self-dir)))
+           ((compiler (xac-bundle-compiler opts self-dir bpair)))
            (let* ((out-p (get opts "lean-out"))
                   (oerr (xac-validate-expand-out opts out-p compiler)))
              (if (not (null oerr))
@@ -5417,10 +5728,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-scan-file-imports ((path str) (txt str)) -> (xac-Result any)
   (xac-let-ok-with (e (cons nil (cat "parse error in " path ": " e)))
     ((forms (xac-parse-lisp txt)))
-    (xac-scan-ast-mods-imports forms)))
+    (xac-let-ok ((info (xac-scan-ast-mods-imports forms)))
+      (cons t (vec (at info 0) (at info 1)
+                   (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'module)))))))
 
-;; Iteratively resolve transitive external (import ...) dependencies in topological order with cycle/depth/count guards.
-(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list xac-StrPair)) (entry-dir str) (lib-dir any)) -> (xac-Result any) (!fs-ro !exec !try)
+;; Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
+(def xac-resolve-dfs-loop ((stack (list any)) (visiting xac-StrSet) (active xac-StrList) (visited xac-StrSet) (cnt i64) (ordered-rev (list any)) (entry-dir str) (lib-dir any)) -> (xac-Result any) (!fs-ro !exec !try)
   (if (null stack)
     (cons t (reverse ordered-rev))
     (let* ((fr (car stack))
@@ -5428,12 +5741,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (tag (car fr))
            (mname (nth 1 fr)))
       (if (eq tag 'finish)
-        (let ((mpath (nth 2 fr))
-              (mtxt (nth 3 fr)))
-          (xac-resolve-dfs-loop
-            rem (del visiting mname) (cdr active)
-            (put visited mname t) cnt (cons (cons mpath mtxt) ordered-rev)
-            entry-dir lib-dir))
+        (xac-resolve-dfs-loop
+          rem (del visiting mname) (cdr active)
+          (put visited mname t) cnt (cons (nth 2 fr) ordered-rev)
+          entry-dir lib-dir)
         (let ((depth (nth 2 fr)))
           (cond
             ((has visited mname)
@@ -5458,7 +5769,8 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                         (cons nil (cat "Module error: circular import detected: " mname " -> " mname)))
                        (t
                         (let* ((ext-imps (xac-filter-ext-imports-loop imps inlines nil))
-                               (st1 (cons (list 'finish mname mpath mtxt) rem))
+                               (part (vec (cons mpath mtxt) mname ext-imps (at info 2)))
+                               (st1 (cons (list 'finish mname part) rem))
                                (st2 (xac-push-visit-frames (reverse ext-imps) (fx+ depth 1) st1)))
                           (xac-resolve-dfs-loop
                             st2 (put visiting mname t) (cons mname active)
@@ -5480,8 +5792,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         nil
         (xac-module-output-alias-loop output out-st modules)))))
 
-;; Resolve transitive external imports for an entry file, skipping --lib-dir re-validation when lib-ok is true.
-(def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
+;; Project resolved records back to source pairs for bundling and output-alias checks.
+(def- xac-dep-source-pairs ((parts (list any)) (acc (list xac-StrPair))) -> (list xac-StrPair)
+  (if (null parts) (reverse acc)
+    (xac-dep-source-pairs (cdr parts) (cons (at (car parts) 0) acc))))
+
+;; Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
+(def- xac-resolve-entry-deps-info ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
   (let ((lib-err (if lib-ok nil (xac-validate-lib-dir opts))))
     (if (not (null lib-err))
       (cons 'err lib-err)
@@ -5500,11 +5817,17 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
                        (init-st (xac-push-visit-frames (reverse ext-imps) 1 nil)))
                   (xac-let-ok-with (e (cons 'err e))
                     ((mods (xac-resolve-dfs-loop init-st (map) nil (map) 0 nil entry-dir lib-dir)))
-                    (if (or (xac-module-output-alias-p (get opts "bin") mods)
-                            (and (get opts "expand-macros")
-                                 (xac-module-output-alias-p (get opts "lean-out") mods)))
-                      (cons 'err "output aliases an imported source")
-                      (cons 'mods (append mods (list (cons entry-path src)))))))))))))))
+                    (let ((pairs (xac-dep-source-pairs mods nil)))
+                      (if (or (xac-module-output-alias-p (get opts "bin") pairs)
+                              (and (get opts "expand-macros")
+                                   (xac-module-output-alias-p (get opts "lean-out") pairs)))
+                        (cons 'err "output aliases an imported source")
+                        (cons 'mods (append mods (list (vec (cons entry-path src) nil nil nil))))))))))))))))
+
+;; Return the original source pairs to callers that do not need Tier 1 dependency metadata.
+(def- xac-resolve-entry-deps-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs-ro !exec !try)
+  (let ((r (xac-resolve-entry-deps-info opts entry-path lib-ok)))
+    (if (eq (car r) 'mods) (cons 'mods (xac-dep-source-pairs (cdr r) nil)) r)))
 
 ;; Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
 (def xac-resolve-entry-deps ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs-ro !exec !try)
@@ -5524,69 +5847,111 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (acc2 (if (and (fx> tn 0) (fx= (at txt -1) 10)) acc1 (cons "\n" acc1))))
       (xac-concat-pair-contents-loop (cdr pairs) acc2))))
 
-;; Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
-(def- xac-prepare-bundled-file-ex ((opts xac-Opts) (entry-path str) (lib-ok bool)) -> (xac-Tagged any) (!fs !exec !try)
-  (let ((dres (xac-resolve-entry-deps-ex opts entry-path lib-ok)))
+;; Check raw bundle parts so macro-free builds never resolve or hash a compiler for the cache.
+(def- xac-macro-pairs-p ((pairs (list xac-StrPair))) -> bool
+  (and pairs (or (xac-may-have-defmacro-p (cdr (car pairs))) (xac-macro-pairs-p (cdr pairs)))))
+
+;; Order a target's clean dependency closure by its own imports, independent of the caller's DFS order.
+;; Pending names visit dependencies; pending source pairs finish visits. A missing name fails closed.
+(def- xac-macro-deps-loop ((pending (list any)) (clean-deps (map str any)) (seen xac-StrSet) (acc (list xac-StrPair))) -> (xac-Result (list xac-StrPair))
+  (if (null pending)
+    (cons t (reverse acc))
+    (let ((item (car pending))
+          (rest (cdr pending)))
+      (cond
+        ((pairp item) (xac-macro-deps-loop rest clean-deps seen (cons item acc)))
+        ((has seen item) (xac-macro-deps-loop rest clean-deps seen acc))
+        ((has clean-deps item)
+         (let ((dep (get clean-deps item)))
+           (xac-macro-deps-loop (append (at dep 1) (cons (at dep 0) rest)) clean-deps (put seen item t) acc)))
+        (t (cons nil nil))))))
+
+;; Build the exact compiler input, or decline if a dependency cannot be supplied as a macro-free module.
+(def- xac-macro-module-input ((part any) (clean-deps (map str any))) -> any
+  (if (at part 3)
+    (let ((imports (at part 2))
+          (pair (at part 0)))
+      (if (null imports)
+        (cdr pair)
+        (let ((deps (xac-macro-deps-loop imports clean-deps (map) nil)))
+          (if (car deps) (xac-concat-pair-contents-loop (append (cdr deps) (list pair)) nil) nil))))
+    nil))
+
+;; Only a single macro-free module with the target name can replace one source pair in the bundle.
+(def- xac-macro-module-output-p ((out str) (name str)) -> bool
+  (and (not (xac-may-have-defmacro-p out))
+       (let* ((r (xac-parse-lisp out))
+              (forms (cdr r))
+              (form (if (pairp forms) (car forms) nil)))
+         (and (car r) (pairp form) (null (cdr forms)) (eq (car form) 'module)
+              (pairp (cdr form)) (symbolp (cadr form)) (equal (str (cadr form)) name)
+              (fx>= (xac-proper-list-len-loop form 0) 2)))))
+
+;; Cache only the expanded target. Keep its raw text when the closure is incomplete or expansion is rejected.
+(def- xac-macro-module ((runner any) (ctx any) (src str) (input any) (name str)) -> str (!fs !exec !try)
+  (let* ((entry (if input (xac-macro-entry ctx "mod" (xac-macro-key ctx "mod" input)) nil))
+         (hit (if entry (xac-macro-read entry) nil)))
+    (if (stringp hit) hit
+      (let ((skip (xac-macro-entry ctx "skip" (xac-macro-key ctx "skip" (if input input src)))))
+        (cond
+          ((equal (xac-macro-read skip) "skip") src)
+          ((null input) (progn (xac-macro-publish ctx skip "skip") src))
+          (t
+           (let* ((r (xac-macro-run-snapshot runner "xa-expand-module-private-macros-source" input))
+                  (rc (nth 0 r))
+                  (out (nth 1 r)))
+             (if (and (fx= rc 0) (xac-macro-module-output-p out name))
+               (progn (xac-macro-publish ctx entry out) out)
+               (let ((msg (cat out (nth 2 r))))
+                 (if (or (fx= rc 0)
+                         (fx>= (string-find msg "NOT_PRIVATE_MODULE:" 0) 0)
+                         (fx>= (string-find msg "Unknown exported function" 0) 0))
+                   (xac-macro-publish ctx skip "skip") nil)
+                 src)))))))))
+
+;; Preserve bundle order and index preceding macro-free modules, including Tier 1 hits and expansions.
+(def- xac-macro-modules-loop ((runner any) (ctx any) (parts (list any)) (clean-deps (map str any)) (acc (list xac-StrPair))) -> (list xac-StrPair) (!fs !exec !try)
+  (let* ((part (car parts))
+         (item (at part 0)))
+    (if (null (cdr parts))
+      (reverse (cons item acc))
+      (let* ((src (cdr item))
+             (next (if (xac-may-have-defmacro-p src)
+                     (cons (car item) (xac-macro-module runner ctx src (xac-macro-module-input part clean-deps) (at part 1)))
+                     item))
+             (clean (if (and (at part 3) (null (xac-may-have-defmacro-p (cdr next))))
+                      (put clean-deps (at part 1) (vec next (at part 2)))
+                      clean-deps)))
+        (xac-macro-modules-loop runner ctx (cdr parts) clean (cons next acc))))))
+
+;; Materialize imports and carry one cache context through both expansion tiers.
+(def- xac-prepare-bundled-file-ex ((opts xac-Opts) (entry-path str) (lib-ok bool) (self-dir str) (runner any)) -> (xac-Tagged any) (!fs !exec !try)
+  (let ((dres (xac-resolve-entry-deps-info opts entry-path lib-ok)))
     (cond
       ((eq (car dres) 'err) dres)
       ((eq (car dres) 'direct) (cons 'direct entry-path))
       (t
-       (let* ((bundle-src (xac-concat-pair-contents-loop (cdr dres) nil))
-              (tbase (xac-tmp-base))
-              (sf (if (xac-staging-dir-safe-for-file-p tbase)
-                    (let ((uuid (xac-read-proc-uuid)))
-                      (if (null uuid)
-                        nil
-                        (let ((bpath (xac-path-join tbase (cat ".alien-bundle." uuid ".aln"))))
-                          (if (not (null (xac-try-lstat bpath)))
-                            nil
-                            (let ((w (xa-try (lambda () (bytes-write-file bundle-src bpath 384)))))
-                              (if (not (eq (at w 0) 'ok))
-                                (let ((st-fail (xac-try-lstat bpath)))
-                                  (if (and (not (null st-fail))
-                                           (null (nth 3 st-fail))
-                                           (fx= (fxand (nth 2 st-fail) 61440) 32768))
-                                    (let ((_ (xa-try (lambda () (sys-unlink bpath))))) nil)
-                                    nil))
-                                (let ((st (xac-try-lstat bpath)))
-                                  (if (and (not (null st))
-                                           (null (nth 3 st))
-                                           (fx= (fxand (nth 2 st) 61440) 32768)
-                                           (fx= (nth 0 st) (len bundle-src))
-                                           (fx= (fxand (nth 2 st) 511) 384))
-                                    bpath
-                                    (progn
-                                      (if (and (not (null st))
-                                               (null (nth 3 st))
-                                               (fx= (fxand (nth 2 st) 61440) 32768))
-                                        (let ((_ (xa-try (lambda () (sys-unlink bpath))))) nil)
-                                        nil)
-                                      nil)))))))))
-                    nil)))
-         (if (not (null sf))
-           (cons 'bundled (cons (cons 'file sf) sf))
-           (xac-let-ok-with (e (cons 'err e))
-             ((tmp-dir (xac-mktemp-dir "xa_cli_mod")))
-             (let* ((bundle-path (xac-path-join tmp-dir "bundle.aln"))
-                    (w (xa-try (lambda () (bytes-write-file bundle-src bundle-path 384)))))
-               (if (eq (at w 0) 'ok)
-                 (cons 'bundled (cons tmp-dir bundle-path))
-                 (progn
-                   (xac-rm-temp-dir tmp-dir)
-                   (cons 'err "cannot write temporary module bundle")))))))))))
+       (let* ((resolved (cdr dres))
+              (pairs (xac-dep-source-pairs resolved nil))
+              (mac-runner (if (and (xac-macro-cache-enabled-p opts) (xac-macro-pairs-p pairs))
+                            (if runner runner
+                              (let ((r (xac-resolve-compiler opts self-dir)))
+                                (if (car r) (cons nil (cdr r)) nil)))
+                            nil))
+              (ctx (if mac-runner (xac-macro-context opts (cdr mac-runner)) nil))
+              (parts (if ctx (xac-macro-modules-loop mac-runner ctx resolved (map) nil) pairs))
+              (src (xac-concat-pair-contents-loop parts nil)))
+         (xac-let-ok-with (e (cons 'err e))
+           ((stage (xac-stage-source src)))
+           (cons 'bundled (cons (vec stage ctx mac-runner) (cdr stage)))))))))
 
-;; Return the entry file directly when self-contained, or materialize a private bundle combining all resolved imports.
-(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str)) -> (xac-Tagged any) (!fs !exec !try)
-  (xac-prepare-bundled-file-ex opts entry-path nil))
+;; Return a self-contained entry directly or snapshot resolved imports for source tooling.
+(def xac-prepare-bundled-file ((opts xac-Opts) (entry-path str) (self-dir str)) -> (xac-Tagged any) (!fs !exec !try)
+  (xac-prepare-bundled-file-ex opts entry-path nil self-dir nil))
 
-;; Remove the temporary bundle file or directory created by xac-prepare-bundled-file.
-(def xac-cleanup-bundle ((bpair any)) (!fs !exec !try)
-  (if (not (null bpair))
-    (let ((tok (car bpair)))
-      (if (and (pairp tok) (eq (car tok) 'file))
-        (let ((_ (xa-try (lambda () (sys-unlink (cdr tok)))))) nil)
-        (xac-rm-temp-dir tok)))
-    nil))
+;; Release only the staging snapshot, not the cache context or any of its entries.
+(def xac-cleanup-bundle ((bpair any)) -> nil (!fs !exec !try)
+  (if bpair (xac-cleanup-source-stage (at (car bpair) 0)) nil))
 
 ;; Return the length of a proper list, or -1 if the list is dotted/improper.
 (def xac-proper-list-len-loop ((xs any) (acc i64)) -> i64
@@ -7244,7 +7609,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
       (equal k "file") (equal k "orig-file")
       (equal k "caps")
       (equal k "opt") (equal k "opt-bin") (equal k "opt-stats")
-      (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir")
+      (equal k "verify-bin") (equal k "compiler") (equal k "lib-dir") (equal k "no-macro-cache")
       (equal k "json") (equal k "o2") (equal k "o1-set") (equal k "strict-types")))
 
 ;; Find the first active CLI option key incompatible with --verify-native.
@@ -7283,10 +7648,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "verify-native" (cat "input file not found: " file-p) 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "verify-native" e 1 t0))
-         'bundled work-src0 bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-src0 bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
                                    (xac-err-opts opts "verify-native" e 1 t0)))
-           'expanded work-src mpair (xac-maybe-expand-macros opts self-dir work-src0)
+           'expanded work-src mpair (xac-maybe-expand-macros opts self-dir work-src0 bpair)
            (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                       (xac-cleanup-bundle bpair)
                                       (xac-err-opts opts "verify-native" e 1 t0)))
@@ -7323,10 +7688,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
        (xac-err-opts opts "verify" "--verify requires built-in optimizer laws" 1 t0))
       (t
        (xac-let-tagged (e (xac-err-opts opts "verify" e 1 t0))
-         'bundled work-src0 bpair (xac-prepare-bundled-file opts file-p)
+         'bundled work-src0 bpair (xac-prepare-bundled-file opts file-p self-dir)
          (xac-let-tagged (e (progn (xac-cleanup-bundle bpair)
                                    (xac-err-opts opts "verify" e 1 t0)))
-           'expanded work-src mpair (xac-maybe-expand-macros opts self-dir work-src0)
+           'expanded work-src mpair (xac-maybe-expand-macros opts self-dir work-src0 bpair)
            (xac-let-ok-with (e (progn (xac-cleanup-mac mpair)
                                       (xac-cleanup-bundle bpair)
                                       (xac-err-opts opts "verify" e 1 t0)))

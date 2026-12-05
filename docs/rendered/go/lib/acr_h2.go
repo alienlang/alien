@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 226 fns, 39 structs | 96 effectful]
+// [Alien pure view (go) | 228 fns, 39 structs | 98 effectful]
 // effects: spawn=12
 package acr_h2
 
@@ -159,7 +159,7 @@ func alRecvTimeout(ms int64) any { _ = ms; return nil }
 
 // module acr_h2
 
-// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-await, acr-h2-reset-stream, acr-h2-ping, acr-h2-close
+// export: h2transport, h2tcptransport, h2actortransport, h2transportcmd, h2trread, h2trwrite, h2trclose, h2transportreply, h2trreadres, h2trwriteres, h2trcloseres, h2frame, h2framedecoderes, h2frameok, h2frameneedmore, h2frameerr, hpackintres, hpackintok, hpackinterr, hpackctx, hpackdecoderes, hpackok, hpackerr, h2val, h2vint, h2vstr, h2vhdrs, h2reqmap, h2respmap, h2result, h2ok, h2streamreset, h2goawayerr, h2err, h2client, h2streamhandle, h2server, make-h2frame, h2frame-ftype, h2frame-flags, h2frame-stream-id, h2frame-payload, h2streamhandle-stream-id, hpackctx-entries, hpackctx-size, hpackctx-max-size, acr-h2-preface, acr-h2-encode-frame, acr-h2-decode-frame, acr-h2-frame-settings, acr-h2-frame-settings-ack, acr-h2-frame-ping, acr-h2-frame-goaway, acr-h2-frame-rst-stream, acr-h2-frame-window-update, acr-h2-hpack-int-encode, acr-h2-hpack-int-decode, acr-h2-huffman-encode, acr-h2-huffman-decode, acr-h2-hpack-new, acr-h2-hpack-set-max-size, acr-h2-hpack-set-proto-max, acr-h2-hpack-encode, acr-h2-hpack-decode, acr-h2-tcp-transport, acr-h2-make-transport, acr-h2-response, acr-h2-req-method, acr-h2-req-path, acr-h2-req-scheme, acr-h2-req-authority, acr-h2-req-headers, acr-h2-req-body, acr-h2-req-trailers, acr-h2-default-max-body, acr-h2-max-header-list, acr-h2-max-conn-buffer, acr-h2-max-pending-ctl, acr-h2-max-ctl-frames, acr-h2-reader-window, acr-h2-resp-status, acr-h2-resp-headers, acr-h2-resp-body, acr-h2-serve-transport, acr-h2-serve-transport-opts, acr-h2-start, acr-h2-start-opts, acr-h2-serve, acr-h2-port, acr-h2-stop, acr-h2-connect-transport, acr-h2-connect-transport-opts, acr-h2-connect, acr-h2-connect-opts, acr-h2-request, acr-h2-request-timeout, acr-h2-request-async, acr-h2-request-async-within, acr-h2-await, acr-h2-reset-stream, acr-h2-cancel-stream, acr-h2-ping, acr-h2-close
 
 // import acr_net as net
 
@@ -2515,14 +2515,15 @@ func hpackDecodeEmit(ctx HpackCtx, block string, pos int64, blen int64, name str
 	if (used1 > acrH2MaxHeaderList()) {
 		return HpackErr{Detail: hpackListErr()}
 	} else {
-		return hpackDecodeLoop(ctx, block, pos, blen, nil, alCons(alCons(name, val), acc), used1)
+		return hpackDecodeLoop(ctx, block, pos, blen, -1, alCons(alCons(name, val), acc), used1)
 	}
 }
 
-// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, and
-// the acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
+// Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement, a bound
+// on consecutive leading dynamic table size updates (upds-left: -1 after any field), and the
+// acr-h2-max-header-list budget (used) that bounds dynamic-table bombs before they allocate.
 // local
-func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSizeUpd bool, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
+func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, updsLeft int64, acc []struct{ Head string; Tail string }, used int64) HpackDecodeRes {
 	if (pos >= blen) {
 		return HpackOk{Headers: reverse(acc), Ctx: ctx}
 	} else {
@@ -2550,8 +2551,10 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSiz
 		} else if (!((b & 64) == 0)) {
 			return hpackDecodeLiteral(ctx, block, pos, 6, true, acc, used)
 		} else if (!((b & 32) == 0)) {
-			if (!alTruthy(allowSizeUpd)) {
+			if (updsLeft < 0) {
 				return HpackErr{Detail: "HPACK dynamic table size update after header field"}
+			} else if (updsLeft == 0) {
+				return HpackErr{Detail: "too many HPACK dynamic table size updates"}
 			} else {
 				__xar_m := acrH2HpackIntDecode(block, pos, 5)
 				if __xar_v, ok := __xar_m.(HpackIntErr); ok {
@@ -2567,7 +2570,15 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSiz
 					if (nsz > hpackctxProtoMaxSize(ctx)) {
 						return HpackErr{Detail: "HPACK dynamic table size update exceeds protocol max"}
 					} else {
-						return hpackDecodeLoop(acrH2HpackSetMaxSize(ctx, nsz), block, p1, blen, true, acc, used)
+						return hpackDecodeLoop(
+							acrH2HpackSetMaxSize(ctx, nsz),
+							block,
+							p1,
+							blen,
+							alWrap((updsLeft - 1)),
+							acc,
+							used,
+						)
 					}
 				}
 				panic("non-exhaustive")
@@ -2580,7 +2591,7 @@ func hpackDecodeLoop(ctx HpackCtx, block string, pos int64, blen int64, allowSiz
 
 // Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
 func acrH2HpackDecode(ctx HpackCtx, block string) HpackDecodeRes {
-	return hpackDecodeLoop(ctx, block, 0, alLen(block), true, nil, 0)
+	return hpackDecodeLoop(ctx, block, 0, alLen(block), 32, nil, 0)
 }
 
 // Wrap a lib/acr_net.aln TCP socket descriptor in a pluggable H2Transport.
@@ -2590,8 +2601,9 @@ func acrH2TcpTransport(fd int64) H2Transport {
 
 // Actor loop backing a closure-based pluggable H2Transport; only the owns-close actor invokes cfn
 // so the underlying descriptor is closed exactly once.
+// The !e parameter publishes the closures' capabilities, so each call is statically effect-checked.
 // local
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func h2ClosureTrLoop(rfn func(int64, int64) *string, wfn func(string, int64) *int64, cfn func() bool, ownsClose bool) AlSym {
 	tself := self()
 	__xar_msg := alRecv() // recv-match
@@ -2628,7 +2640,7 @@ func h2ClosureTrLoop(rfn func(int64, int64) *string, wfn func(string, int64) *in
 }
 
 // Construct a full-duplex pluggable H2Transport from read, write, and close closures (e.g. TLS 1.3 ALPN h2).
-// !caps: (!io !actors !dyn)
+// !caps: (!io !actors !e)
 func acrH2MakeTransport(rfn func(int64, int64) *string, wfn func(string, int64) *int64, cfn func() bool) H2Transport {
 	rActor := spawn(
 		func() any {
@@ -5604,26 +5616,28 @@ func h2CliCoordLoop(cs H2CliState) AlSym {
 		_ = replyTo
 		monitor(writer)
 		send(writer, H2WGoAwayAndClose{LastSid: 0, ErrCode: 0, Debug: "client close", ReplyTo: nil})
-		{
+		closedOk := func() any {
 			__xar_msg_2 := alRecvTimeout(2000) // recv-match
 			if __xar_msg_2 == nil {
-				_ = nil
+				return nil
 			} else {
 				__xar_m := alAt(__xar_msg_2, 1)
-				if ((alIsPair(__xar_m) &&
-						(alHead(__xar_m) == alSym("down")) &&
-						(alIsPair(alTail(__xar_m)) &&
-							(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) &&
-					func() bool { p := alHead(alTail(__xar_m)); _ = p; return alEqual(p, writer) }()) {
+				if (alIsPair(__xar_m) &&
+					(alHead(__xar_m) == alSym("down")) &&
+					(alIsPair(alTail(__xar_m)) &&
+						(alIsPair(alTail(alTail(__xar_m))) && (alTail(alTail(alTail(__xar_m))) == nil)))) {
 					p := alHead(alTail(__xar_m))
 					_ = p
-					_ = true
+					if alEqual(p, writer) {
+						return true
+					}
 				}
+				return nil
 			}
-		}
+		}()
 		cliWakeReader(cs)
 		cliFailEverything(cs, H2Err{Detail: "client closed"})
-		send(replyTo, H2CloseAns{From: cself, Ok: true})
+		send(replyTo, H2CloseAns{From: cself, Ok: closedOk})
 		return alSym("closed")
 	}
 	if _, ok := __xar_msg.(H2CliInEof); ok {
@@ -5741,14 +5755,23 @@ func acrH2Connect(host string, port int64) *H2Client {
 	return acrH2ConnectOpts(host, port, acrH2DefaultMaxBody())
 }
 
-// Start an asynchronous HTTP/2 request on client, returning an H2StreamHandle immediately.
+// Start an asynchronous HTTP/2 request on client, returning its H2StreamHandle once the coordinator has
+// assigned a stream ID (queued requests get one at once), or a handle with stream ID -1 after 10 s.
 // !caps: !actors
 func acrH2RequestAsync(client H2Client, method string, path string, headers map[string]string, body string) H2StreamHandle {
+	return acrH2RequestAsyncWithin(client, method, path, headers, body, 10000)
+}
+
+// acr-h2-request-async waiting at most admit-ms for the stream ID, so a caller with a deadline is never held past
+// it by a slow or dead coordinator (stream ID -1 then). A late ID only leaves a stale reply in this actor's mailbox:
+// call it from a short-lived actor when that matters.
+// !caps: !actors
+func acrH2RequestAsyncWithin(client H2Client, method string, path string, headers map[string]string, body string, admitMs int64) H2StreamHandle {
 	me := self()
 	coord := h2clientCoord(client)
 	send(coord, H2CliReq{ReplyTo: me, Method: method, Path: path, Headers: headers, Body: body})
 	sid := func() any {
-		__xar_msg := alRecvTimeout(10000) // recv-match
+		__xar_msg := alRecvTimeout(fxMax(admitMs, 0)) // recv-match
 		if __xar_msg == nil {
 			return -1
 		} else {
@@ -5846,6 +5869,14 @@ func acrH2ResetStream(client H2Client, streamId int64, errCode int64) bool {
 	}
 }
 
+// Cancel a client stream like acr-h2-reset-stream with CANCEL (8), without waiting for (or ever receiving) an
+// answer, so a caller past its deadline never blocks on the coordinator. t once the request was queued.
+// !caps: !actors
+func acrH2CancelStream(client H2Client, streamId int64) bool {
+	send(h2clientCoord(client), H2CliCancel{Sid: streamId})
+	return true
+}
+
 // Send an HTTP/2 PING with an 8-byte opaque payload and wait up to timeout-ms for its ACK; returns
 // nil on timeout (the waiter is then marked stale), when the same payload is still outstanding, or
 // when 64 pings are already outstanding.
@@ -5902,7 +5933,8 @@ func acrH2Ping(client H2Client, opaque8 string, timeoutMs int64) *string {
 }
 
 // Gracefully close an HTTP/2 client connection by sending GOAWAY(NO_ERROR) and closing transport;
-// returns nil at once when the connection already ended (coordinator down).
+// returns nil at once when the connection already ended (coordinator down). The coordinator exits right after
+// answering, and its down notice is consumed too, so connect/close cycles leave nothing in the caller's mailbox.
 // !caps: !actors
 func acrH2Close(client H2Client) bool {
 	me := self()
@@ -5920,6 +5952,23 @@ func acrH2Close(client H2Client) bool {
 			ok := __xar_v.Ok
 			_ = ok
 			if alEqual(from, coord) {
+				{
+					__xar_msg_2 := alRecvTimeout(5000) // recv-match
+					if __xar_msg_2 == nil {
+						_ = nil
+					} else {
+						__xar_m_2 := alAt(__xar_msg_2, 1)
+						if ((alIsPair(__xar_m_2) &&
+								(alHead(__xar_m_2) == alSym("down")) &&
+								(alIsPair(alTail(__xar_m_2)) &&
+									(alIsPair(alTail(alTail(__xar_m_2))) && (alTail(alTail(alTail(__xar_m_2))) == nil)))) &&
+							func() bool { p := alHead(alTail(__xar_m_2)); _ = p; return alEqual(p, coord) }()) {
+							p := alHead(alTail(__xar_m_2))
+							_ = p
+							_ = true
+						}
+					}
+				}
 				return ok
 			}
 		}

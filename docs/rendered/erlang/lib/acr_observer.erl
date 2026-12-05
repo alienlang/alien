@@ -2486,45 +2486,45 @@ handle_http_kill(Engine, Opts, KillToken, Query, Origin, ReqTok) ->
         end
     end.
 
-%% Build the HTTP request handler dispatching dashboard HTML, JSON APIs, and opt-in /api/kill.
+%% Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
+%% A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
 % local
-% !caps: (!io !actors !dyn !try)
-% -spec make_http_handler(pid(), obsopts(), integer(), string()) -> fun((#{atom() => V}) -> #{atom() => W}).
-make_http_handler(Engine, Opts, WsPort, KillToken) ->
-    HtmlBody = render_dashboard_html(Opts, WsPort, KillToken),
-    fun(Req) -> Method = req_str(Req, ':method'),
-        Path = req_str(Req, ':path'),
-        Query = req_str(Req, ':query'),
-        case ((Method =:= "GET") andalso (Path =:= "/")) of
-            true -> http_html_resp(200, HtmlBody);
-            false -> case ((Method =:= "GET") andalso (Path =:= "/api/summary")) of
-                true -> Ref = next_rpc_ref(),
-                http_json_rpc_resp(Engine, Ref, {obsgetsummaryjson, self(), Ref});
-                false -> case ((Method =:= "GET") andalso (Path =:= "/api/processes")) of
-                    true -> Ref_1 = next_rpc_ref(),
-                    http_json_rpc_resp(Engine, Ref_1, {obsgetprocessesjson, self(), Ref_1});
-                    false -> case ((Method =:= "GET") andalso (Path =:= "/api/tree")) of
-                        true -> Ref_2 = next_rpc_ref(),
-                        http_json_rpc_resp(Engine, Ref_2, {obsgettreejson, self(), Ref_2});
-                        false -> case ((Method =:= "GET") andalso (Path =:= "/api/events")) of
-                            true -> Ref_3 = next_rpc_ref(),
-                            http_json_rpc_resp(Engine, Ref_3, {obsgeteventsjson, self(), Ref_3});
-                            false -> case ((Method =:= "POST") andalso (Path =:= "/api/kill")) of
-                                true -> handle_http_kill(
-                                    Engine,
-                                    Opts,
-                                    KillToken,
-                                    Query,
-                                    req_header(Req, "origin"),
-                                    req_header(Req, "x-observer-token")
-                                );
-                                false -> http_json_resp(404, "{\"error\":\"not_found\"}")
-                            end
+% !caps: (!io !actors !try)
+% -spec obs_http_dispatch(pid(), obsopts(), string(), string(), #{atom() => V}) -> #{atom() => W}.
+obs_http_dispatch(Engine, Opts, KillToken, HtmlBody, Req) ->
+    Method = req_str(Req, ':method'),
+    Path = req_str(Req, ':path'),
+    Query = req_str(Req, ':query'),
+    case ((Method =:= "GET") andalso (Path =:= "/")) of
+        true -> http_html_resp(200, HtmlBody);
+        false -> case ((Method =:= "GET") andalso (Path =:= "/api/summary")) of
+            true -> Ref = next_rpc_ref(),
+            http_json_rpc_resp(Engine, Ref, {obsgetsummaryjson, self(), Ref});
+            false -> case ((Method =:= "GET") andalso (Path =:= "/api/processes")) of
+                true -> Ref_1 = next_rpc_ref(),
+                http_json_rpc_resp(Engine, Ref_1, {obsgetprocessesjson, self(), Ref_1});
+                false -> case ((Method =:= "GET") andalso (Path =:= "/api/tree")) of
+                    true -> Ref_2 = next_rpc_ref(),
+                    http_json_rpc_resp(Engine, Ref_2, {obsgettreejson, self(), Ref_2});
+                    false -> case ((Method =:= "GET") andalso (Path =:= "/api/events")) of
+                        true -> Ref_3 = next_rpc_ref(),
+                        http_json_rpc_resp(Engine, Ref_3, {obsgeteventsjson, self(), Ref_3});
+                        false -> case ((Method =:= "POST") andalso (Path =:= "/api/kill")) of
+                            true -> handle_http_kill(
+                                Engine,
+                                Opts,
+                                KillToken,
+                                Query,
+                                req_header(Req, "origin"),
+                                req_header(Req, "x-observer-token")
+                            );
+                            false -> http_json_resp(404, "{\"error\":\"not_found\"}")
                         end
                     end
                 end
             end
-        end end.
+        end
+    end.
 
 %% Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
 % local
@@ -2621,40 +2621,41 @@ query_engine_http_port(Engine) ->
             end
     end.
 
-%% Build the per-connection WebSocket handler validating path & Origin before attaching and streaming.
+%% Serve one WebSocket connection, validating path & Origin before attaching and streaming.
+%% A top-level handler keeps the server's callback a statically effect-checked call, not a dynamic one.
 % local
-% !caps: (!io !fs-ro !actors !dyn !try)
-% -spec make_ws_handler(pid()) -> fun((acr_ws:wsconn()) -> atom()).
-make_ws_handler(Engine) ->
-    fun(Conn) -> Path = acr_ws:wsconn_path(Conn),
-        Origin = al_map_get_or(acr_ws:wsconn_headers(Conn), "origin", ""),
-        HttpPort = query_engine_http_port(Engine),
-        case (HttpPort < 0) of
-            true -> acr_ws:acr_ws_close(Conn, 1011, "engine unavailable"),
-            unavailable;
-            false -> case ((not (Path =:= "/ws")) orelse (not al_truthy(allowed_origin_p(Origin, HttpPort)))) of
-                true -> acr_ws:acr_ws_close(Conn, 1008, "forbidden origin or path"),
-                forbidden;
-                false -> Pusher = spawn(fun() -> al_apply(fun() -> ws_pusher_loop(Conn, Engine) end, nil) end),
-                _Mon = erlang:monitor(process, Pusher),
-                Aref = next_rpc_ref(),
-                case (al_truthy(try_send_engine(Engine, {obswsattach, self(), Aref, Pusher})) andalso
-                    (not al_null(await_obs_reply_opt(Aref, 1500)))) of
-                    true ->
-                        Sref = next_rpc_ref(),
-                        Snap = rpc_json_opt(Engine, Sref, {obsgetsnapshotjson, self(), Sref}, 1500),
-                        case ((not (Snap =:= nil orelse Snap =:= [])) andalso al_truthy(acr_ws:acr_ws_send_text(Conn, Snap))) of
-                            true -> ws_recv_loop(Conn, Engine, Pusher);
-                            false -> nil
-                        end;
-                    false -> nil
-                end,
-                try_send_engine(Engine, {obswsdetach, Pusher}),
-                try_send_ws(Pusher, {wssubstop}),
-                acr_ws:acr_ws_close(Conn, 1000, "bye"),
-                ok
-            end
-        end end.
+% !caps: (!io !fs-ro !actors !try)
+% -spec obs_ws_dispatch(pid(), acr_ws:wsconn()) -> atom().
+obs_ws_dispatch(Engine, Conn) ->
+    Path = acr_ws:wsconn_path(Conn),
+    Origin = al_map_get_or(acr_ws:wsconn_headers(Conn), "origin", ""),
+    HttpPort = query_engine_http_port(Engine),
+    case (HttpPort < 0) of
+        true -> acr_ws:acr_ws_close(Conn, 1011, "engine unavailable"),
+        unavailable;
+        false -> case ((not (Path =:= "/ws")) orelse (not al_truthy(allowed_origin_p(Origin, HttpPort)))) of
+            true -> acr_ws:acr_ws_close(Conn, 1008, "forbidden origin or path"),
+            forbidden;
+            false -> Pusher = spawn(fun() -> al_apply(fun() -> ws_pusher_loop(Conn, Engine) end, nil) end),
+            _Mon = erlang:monitor(process, Pusher),
+            Aref = next_rpc_ref(),
+            case (al_truthy(try_send_engine(Engine, {obswsattach, self(), Aref, Pusher})) andalso
+                (not al_null(await_obs_reply_opt(Aref, 1500)))) of
+                true ->
+                    Sref = next_rpc_ref(),
+                    Snap = rpc_json_opt(Engine, Sref, {obsgetsnapshotjson, self(), Sref}, 1500),
+                    case ((not (Snap =:= nil orelse Snap =:= [])) andalso al_truthy(acr_ws:acr_ws_send_text(Conn, Snap))) of
+                        true -> ws_recv_loop(Conn, Engine, Pusher);
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            try_send_engine(Engine, {obswsdetach, Pusher}),
+            try_send_ws(Pusher, {wssubstop}),
+            acr_ws:acr_ws_close(Conn, 1000, "bye"),
+            ok
+        end
+    end.
 
 %% Return default observer options: 256-event ring buffer, kill disabled (fail-closed), WS enabled.
 % -spec observer_default_opts() -> obsopts().
@@ -2694,7 +2695,7 @@ observer_pid(O) ->
     observer_engine(O).
 
 %% Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
-% !caps: (!io !fs-ro !actors !dyn !try)
+% !caps: (!io !fs-ro !actors !try)
 % -spec observer_start_opts_with_token(integer(), obsopts(), string()) -> observer() | nil.
 observer_start_opts_with_token(Port, Opts, KillToken) ->
     case ((Port < 0) orelse (Port > 65535)) of
@@ -2707,8 +2708,8 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
             end,
             StartNs = sys_time_ns(),
             Me = self(),
-            Specs = [['obs-engine', fun obs_engine_entry/3, [Me, StartNs, Opts]]],
-            EngSup = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 5, 60),
+            Specs = [acr_supervisor:acr_child_spec('obs-engine', fun() -> obs_engine_entry(Me, StartNs, Opts) end)],
+            EngSup = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 5, 60),
             Eng = receive
                 {obsengineready, P} -> P
             after 5000 ->
@@ -2725,16 +2726,22 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
                         ok
                     end,
                     WsSrv = case al_truthy(obsopts_ws_enabled(Opts)) of
-                        true -> acr_ws:acr_ws_serve_opts(0, make_ws_handler(Eng), acr_ws:acr_ws_default_opts());
+                        true ->
+                            acr_ws:acr_ws_serve_opts(
+                                0,
+                                fun(Conn) -> obs_ws_dispatch(Eng, Conn) end,
+                                acr_ws:acr_ws_default_opts()
+                            );
                         false -> nil
                     end,
                     Wport = case (WsSrv =:= nil orelse WsSrv =:= []) of
                         true -> 0;
                         false -> acr_ws:acr_ws_port(WsSrv)
                     end,
+                    HtmlBody = render_dashboard_html(Opts, Wport, ActiveToken),
                     HttpSrv = acr_http:acr_http_start(
                         Port,
-                        make_http_handler(Eng, Opts, Wport, ActiveToken),
+                        fun(Req) -> obs_http_dispatch(Eng, Opts, ActiveToken, HtmlBody, Req) end,
                         #{':read-timeout-ms' => obsopts_read_timeout_ms(Opts)}
                     ),
                     case (HttpSrv =:= nil orelse HttpSrv =:= []) of
@@ -2765,7 +2772,7 @@ observer_start_opts_with_token(Port, Opts, KillToken) ->
     end.
 
 %% Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
-% !caps: (!io !fs-ro !actors !dyn !try)
+% !caps: (!io !fs-ro !actors !try)
 % -spec observer_start_opts(integer(), obsopts()) -> observer() | nil.
 observer_start_opts(Port, Opts) ->
     case ((Port < 0) orelse (Port > 65535)) of
@@ -2779,7 +2786,7 @@ observer_start_opts(Port, Opts) ->
     end.
 
 %% Start a supervised observer on port (0 for ephemeral) with default fail-closed options.
-% !caps: (!io !fs-ro !actors !dyn !try)
+% !caps: (!io !fs-ro !actors !try)
 % -spec observer_start(integer()) -> observer() | nil.
 observer_start(Port) ->
     observer_start_opts(Port, observer_default_opts()).

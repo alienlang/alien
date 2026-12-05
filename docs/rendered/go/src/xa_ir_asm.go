@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 401 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 405 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -975,7 +975,9 @@ func xaRtProSlots(extra any, acc any) any {
 }
 
 // Emit the standard Alien runtime GC-scannable frame prologue: push rbp, nslots tag, rbx/r14/r15, nil slots, and raw scratch.
+// A frame needing more GC slots than the walkers scan fails the compile (`xa-frame-slots-check`).
 func xaRtProWith(nslots any, rawb any, acc any) any {
+	_n := xaFrameSlotsCheck(nslots)
 	buf := xaAsm(acc, push(5))
 	buf_2 := xaAsm(buf, movRr(5, 4))
 	buf_3 := xaAsm(buf_2, pushI(nslots))
@@ -1013,6 +1015,37 @@ func xaRtDataQ(lbl any, val any, acc any) any {
 func xaSlotOff(slot int64) int64 {
 	s8 := (slot * 8)
 	return (-40 - s8)
+}
+
+// Largest GC slot count a counted frame may declare in its `[fp-8]` header: the runtime GC stack walkers scan a frame
+// only while that header is below 65536, so the slots of a larger frame would never be traced or updated.
+func xaFrameMaxSlots() int64 {
+	return 65535
+}
+
+// Return `nslots` when a counted frame of that many GC slots stays within `xa-frame-max-slots`; otherwise fail the
+// compile, since the GC would silently skip the whole frame and leave its objects stale after the first collection.
+func xaFrameSlotsCheck(nslots int64) int64 {
+	if (nslots > xaFrameMaxSlots()) {
+		panic(alCat("Frame error: a counted GC frame needs ", alCat(alStr(nslots), " slots, above the 65535 the GC stack walkers scan (nest quoted literals less deeply or split the function)")))
+	} else {
+		return nslots
+	}
+}
+
+// Highest init-frame GC slot a quoted `#(...)` literal may stage its elements in for one `rt_b_vec` call (16 KiB of
+// slots, half the 4096-slot sandbox frame cap). A literal whose `n` staging slots would end past it is built in place in
+// a heap vector instead (one slot), which keeps every startup init frame small and far below `xa-frame-max-slots`
+// however wide its quoted vectors are.
+func xaInitQvecSlotBudget() int64 {
+	return 2048
+}
+
+// True when a quoted vector literal of `n` elements whose staging slots start at init-frame slot `slot` evaluates its
+// elements into consecutive GC slots for `rt_b_vec`; nil selects the in-place build (`rt_w2p_alloc_vec_nil`, then one
+// `rt_rem_slot` barrier store per element). Every x86-64 and AArch64 quote emitter and slot counter uses this test.
+func xaInitQvecStagedP(slot int64, n int64) bool {
+	return (alWrap((slot + n)) <= xaInitQvecSlotBudget())
 }
 
 // Emits one static 40-byte first-class builtin closure descriptor (header 10272, entry label, arity, nenv=0, self=nil),
@@ -8567,7 +8600,7 @@ func xaEncMovR15i64Raw(off any, imm any, acc any) any {
 	return alCons(xaPkU32(i32), __th_2)
 }
 
-// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+// Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150 and Win64 probe op 180.
 func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 	if alTruthy(tcR15P) {
 		op := alHead(ins)
@@ -8575,7 +8608,7 @@ func xaInstSizeOpts(ins any, pos any, tcR15P any) any {
 			return 7
 		} else if (op == 150) {
 			return 11
-		} else if (op == 179) {
+		} else if (op == 180) {
 			return 8
 		} else {
 			return xaInstSize(ins, pos)
@@ -8598,7 +8631,7 @@ func xaEncInstRawOpts(ins any, vaddr any, lbls any, acc any, tcR15P any, win64P 
 		return xaEncR15opRaw(137, nth(2, ins), nth(1, ins), acc)
 	} else if (alTruthy(tcR15P) && (op == 150)) {
 		return xaEncMovR15i64Raw(nth(1, ins), nth(2, ins), acc)
-	} else if (alTruthy(win64P) && (op == 179)) {
+	} else if (alTruthy(win64P) && (op == 180)) {
 		return alCons(xaPkU32(xaChkI32(nth(1, ins), "win64-probe")), alCons(xaPk4(72, 133, 164, 36), acc))
 	} else {
 		return xaEncInstRaw(ins, vaddr, lbls, acc)
@@ -9109,7 +9142,7 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 						nk,
 						acc,
 					)
-				} else if (op == 179) {
+				} else if (op == 180) {
 					return xaObjX64CollectUnwind(alTail(insts), npos, tcR15P, fn, start, alSym("nofp"), pro, ops, nk, acc)
 				} else if ((op == 1) && (nth(1, ins) == 5) && (nth(2, ins) == 4)) {
 					return xaObjX64CollectUnwind(
@@ -9180,16 +9213,16 @@ func xaObjX64CollectUnwind(insts any, pos any, tcR15P any, fn any, start any, mo
 	}
 }
 
-// Emit Win64 page probes (op 179 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
+// Emit Win64 page probes (op 180 = test [rsp+d], rsp) for every 4 KiB page from rsp-4096 down to rsp-n.
 func xaObjX64Win64Probes(k any, n any, acc any) any {
 	if (k > n) {
 		if ((n & 4095) == 0) {
 			return acc
 		} else {
-			return alCons([]any{179, alWrap((0 - n))}, acc)
+			return alCons([]any{180, alWrap((0 - n))}, acc)
 		}
 	} else {
-		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{179, alWrap((0 - k))}, acc))
+		return xaObjX64Win64Probes(alWrap((k + 4096)), n, alCons([]any{180, alWrap((0 - k))}, acc))
 	}
 }
 

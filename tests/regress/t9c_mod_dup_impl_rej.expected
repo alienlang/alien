@@ -1,0 +1,1 @@
+COMPILE-ERROR: Impl error: duplicate impl of trait m/ord for i64
