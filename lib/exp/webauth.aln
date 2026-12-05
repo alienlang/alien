@@ -1,0 +1,724 @@
+;;; Pure compact JWT/JWS, HOTP/TOTP, and strict RFC 3986 URI primitives.
+
+(module exp.webauth
+  (import result :as res)
+  (import exp.crypto :as crypto)
+  (import exp.json :as json)
+  (export JwtVerifyOpts make-jwtverifyopts jwt-default-opts
+          jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519
+          jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519 jwt-verify-opts
+          base32-encode base32-decode
+          hotp-sha256 hotp-sha512 totp-sha256 totp-sha512 totp-verify-sha256
+          Url make-url url-scheme url-userinfo url-host url-port url-path url-query url-fragment
+          url-parse url-format url-resolve pct-encode pct-decode query-parse query-format)
+
+  ;; Typed policy fields are range-checked before any token processing.
+  (struct JwtVerifyOpts (now-unix i64) (leeway-secs i64) (iss (? str)) (sub (? str))
+    (aud (? str)) (max-age (? i64)) (max-token-bytes i64))
+
+  ;; Nil distinguishes an absent component from an explicitly empty one.
+  (struct Url (scheme (? str)) (userinfo (? str)) (host (? str)) (port (? i64))
+    (path str) (query (? str)) (fragment (? str)))
+
+  ;; Ordered decoded pairs retain repeated names, bare fields, and empty values.
+  (type QueryPairs (list (pair str (? str))))
+
+  ;; Bound untrusted URI and JWT input before scanning or cryptography.
+  (def- byte-limit () -> i64 65536)
+
+  ;; Keeps bytes and key material out of diagnostics.
+  (def- (bad a) ((message str)) -> (res/Result a str)
+    (res/Err (cat "webauth: " message)))
+
+  ;; Recognize decimal digits without locale-specific rules.
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Recognize ASCII letters for the scheme and binary codecs.
+  (def- alpha-p ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Decode an ASCII hex nibble, or return -1 for another byte.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((digit-p b) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; Bound exact policy integers before narrowing or doing arithmetic.
+  (def- (int-in-p a b c) ((raw-value a) (raw-lo b) (raw-hi c)) -> bool
+    (let ((value (vec-ref (vec 0 raw-value) 1)) (lo (vec-ref (vec 0 raw-lo) 1)) (hi (vec-ref (vec 0 raw-hi) 1)))
+      (and (numberp value) (>= value lo) (<= value hi))))
+
+  ;; Bound NumericDate to the range with lossless integer seconds in binary64.
+  (def- (date-p a) ((raw-value a)) -> bool
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (if (f64p value)
+        (and (f64> value -9007199254740992.0) (f64< value 9007199254740992.0))
+        (int-in-p value -9007199254740991 9007199254740991))))
+
+  ;; Compare a previously checked NumericDate to an exact integer threshold.
+  (def- (date-before-p a) ((raw-value a) (threshold i64)) -> bool
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (if (f64p value) (f64< value (f64 threshold)) (< value threshold))))
+
+  ;; Default to no clock tolerance, no required identity, and the hard token ceiling.
+  (def jwt-default-opts ((now-unix i64)) -> JwtVerifyOpts
+    (make-jwtverifyopts now-unix 0 nil nil nil nil (byte-limit)))
+
+  ;; Check optional text fields before accessing a possibly untyped record.
+  (def- (optional-text-p v) ((value v)) -> bool (or (null value) (stringp value)))
+
+  ;; Validate boxed fields before typed accessors can trap on an invalid record.
+  (def- (valid-opts-fields-p v) ((fields (vec v))) -> bool
+    (and (int-in-p (at fields 1) -9007199254740991 9007199254740991)
+         (int-in-p (at fields 2) 0 9007199254740991)
+         (optional-text-p (at fields 3)) (optional-text-p (at fields 4)) (optional-text-p (at fields 5))
+         (or (null (at fields 6)) (int-in-p (at fields 6) 0 9007199254740991))
+         (int-in-p (at fields 7) 1 (byte-limit))))
+
+  ;; Return the fixed signature width for each supported algorithm, never from the token header.
+  (def- signature-size ((algorithm str)) -> i64
+    (cond ((equal algorithm "HS256") 32)
+          ((or (equal algorithm "HS512") (equal algorithm "EdDSA")) 64)
+          (t 0)))
+
+  ;; Enforce JWA HMAC key minima and raw Ed25519 key width.
+  (def- jwt-key-p ((algorithm str) (key str)) -> bool
+    (let ((n (len key)) (width (signature-size algorithm)))
+      (and (fx> width 0)
+           (if (equal algorithm "EdDSA") (fx= n 32)
+             (and (fx>= n width) (fx<= n (byte-limit)))))))
+
+  ;; Require a unique-key claims object with valid registered claim shapes before signing.
+  (def- jwt-object-p ((text str)) -> bool
+    (let* ((parsed (json/parse-unique text)) (claims (cdr parsed)))
+      (and (car parsed) (mapp claims) (null (registered-error claims nil nil nil)))))
+
+  ;; Match an optional string claim without coercion.
+  (def- (string-claim-p v) ((claims (map str v)) (name str) (expected (? str))) -> bool
+    (if (has claims name)
+      (let ((value (get claims name))) (and (stringp value) (or (null expected) (equal value expected))))
+      (null expected)))
+
+  ;; Check every audience entry, even after the required audience has been found.
+  (def- (aud-array-p v) ((items (vec v)) (expected (? str)) (i i64) (found bool)) -> bool
+    (if (fx= i (len items)) found
+      (let ((value (at items i)))
+        (and (stringp value) (aud-array-p items expected (fx+ i 1) (or found (equal value expected)))))))
+
+  ;; Accept either JSON audience representation and require exact matches when configured.
+  (def- (aud-claim-p v) ((claims (map str v)) (expected (? str))) -> bool
+    (if (not (has claims "aud")) (null expected)
+      (let ((value (vec-ref (vec 0 (get claims "aud")) 1)))
+        (cond ((stringp value) (or (null expected) (equal value expected)))
+              ((vecp value) (aud-array-p value expected 0 (null expected)))
+              (t nil)))))
+
+  ;; Reject malformed registered claims and apply any required identity checks.
+  (def- (registered-error v) ((claims (map str v)) (iss (? str)) (sub (? str)) (aud (? str))) -> (? str)
+    (cond ((not (string-claim-p claims "iss" iss)) "invalid issuer")
+          ((not (string-claim-p claims "sub" sub)) "invalid subject")
+          ((not (aud-claim-p claims aud)) "invalid audience")
+          ((and (has claims "exp") (not (date-p (get claims "exp")))) "invalid exp")
+          ((and (has claims "nbf") (not (date-p (get claims "nbf")))) "invalid nbf")
+          ((and (has claims "iat") (not (date-p (get claims "iat")))) "invalid iat")
+          (t nil)))
+
+  ;; Apply exact leeway boundaries only to authenticated, structurally valid claims.
+  (def- (claim-error v) ((claims (map str v)) (opts JwtVerifyOpts)) -> (? str)
+    (let* ((now (jwtverifyopts-now-unix opts))
+           (leeway (jwtverifyopts-leeway-secs opts))
+           (age (jwtverifyopts-max-age opts))
+           (early (- now leeway))
+           (late (+ now leeway))
+           (exp (get claims "exp"))
+           (nbf (get claims "nbf"))
+           (iat (get claims "iat"))
+           (invalid (registered-error claims (jwtverifyopts-iss opts) (jwtverifyopts-sub opts) (jwtverifyopts-aud opts))))
+      (cond (invalid invalid)
+            ((and (has claims "exp") (not (date-after-p exp early))) "expired token")
+            ((and (has claims "nbf") (date-after-p nbf late)) "token not yet valid")
+            ((and (not (null age))
+                  (or (not (has claims "iat")) (date-after-p iat late)
+                      (date-before-p iat (- early age)))) "invalid token age")
+            (t nil))))
+
+  ;; Check strict upper-bound relations without generic mixed integer/float comparisons.
+  (def- (date-after-p a) ((raw-value a) (threshold i64)) -> bool
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (if (f64p value) (f64> value (f64 threshold)) (> value threshold))))
+
+  ;; Construct the protected header; no caller-supplied JOSE policy can enter it.
+  (def- jwt-header ((algorithm str)) -> str
+    (cat "{\"alg\":\"" algorithm "\",\"typ\":\"JWT\"}"))
+
+  ;; Apply the explicit signing algorithm only after checking payload syntax and output length.
+  (def- (jwt-sign a b) ((algorithm str) (raw-key a) (raw-payload b)) -> (res/Result str str)
+    (let ((key (vec-ref (vec 0 raw-key) 1)) (payload (vec-ref (vec 0 raw-payload) 1)))
+      (cond ((not (and (stringp key) (jwt-key-p algorithm key))) (bad "invalid JWT key"))
+            ((not (stringp payload)) (bad "expected JSON payload string"))
+            ((fx> (len payload) (byte-limit)) (bad "JWT exceeds byte limit"))
+            ((not (jwt-object-p payload)) (bad "invalid JWT claims object"))
+            (t (let* ((input (cat (crypto/base64url-nopad-encode (jwt-header algorithm)) "."
+                                     (crypto/base64url-nopad-encode payload)))
+                         (sig-len (fx/ (fx+ (fx* (signature-size algorithm) 4) 2) 3)))
+                    (if (fx> (fx+ (fx+ (len input) 1) sig-len) (byte-limit))
+                      (bad "JWT exceeds byte limit")
+                      (match (cond ((equal algorithm "HS256") (res/Ok (crypto/hmac-sha256 key input)))
+                                   ((equal algorithm "HS512") (res/Ok (crypto/hmac-sha512 key input)))
+                                   (t (crypto/ed25519-sign key input)))
+                        ((res/Err _e) (bad "JWT signing failed"))
+                        ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig)))))))))))
+
+  ;; Sign a compact JWT with a caller-selected HS256 secret.
+  (def (jwt-sign-hs256 a b) ((key a) (payload b)) -> (res/Result str str) (jwt-sign "HS256" key payload))
+
+  ;; Sign a compact JWT with a caller-selected HS512 secret.
+  (def (jwt-sign-hs512 a b) ((key a) (payload b)) -> (res/Result str str) (jwt-sign "HS512" key payload))
+
+  ;; Sign a compact EdDSA JWT with a raw Ed25519 seed.
+  (def (jwt-sign-ed25519 a b) ((seed a) (payload b)) -> (res/Result str str) (jwt-sign "EdDSA" seed payload))
+
+  ;; Require strict JOSE header JSON and reject unsupported critical extensions.
+  (def- jwt-header-p ((encoded str) (algorithm str)) -> bool
+    (match (crypto/base64url-nopad-decode encoded)
+      ((res/Err _e) nil)
+      ((res/Ok text)
+       (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
+         (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
+              (not (has hdr "crit")) (not (has hdr "b64")))))))
+
+  ;; Verify the original compact signing input without algorithm fallback or key discovery.
+  (def- jwt-signature-p ((algorithm str) (key str) (input str) (signature str)) -> bool
+    (and (fx= (len signature) (signature-size algorithm))
+         (cond ((equal algorithm "HS256") (crypto/ct-eq (crypto/hmac-sha256 key input) signature))
+               ((equal algorithm "HS512") (crypto/ct-eq (crypto/hmac-sha512 key input) signature))
+               (t (crypto/ed25519-verify key input signature)))))
+
+  ;; Decode claims only after authentication, then apply caller policy.
+  (def- jwt-claims ((encoded str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (match (crypto/base64url-nopad-decode encoded)
+      ((res/Err _e) (bad "invalid JWT payload encoding"))
+      ((res/Ok text)
+       (let* ((parsed (json/parse-unique text)) (claims (cdr parsed)))
+         (if (and (car parsed) (mapp claims))
+           (let ((failure (claim-error claims opts))) (if failure (bad failure) (res/Ok text)))
+           (bad "invalid JWT claims object"))))))
+
+  ;; Enforce exactly three nonempty compact segments before reading protected content.
+  (def- jwt-compact ((algorithm str) (key str) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
+    (let* ((end (len token))
+           (d1 (string-find token "." 0))
+           (d2 (if (fx> d1 0) (string-find token "." (fx+ d1 1)) -1)))
+      (cond ((or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
+                 (fx>= (string-find token "." (fx+ d2 1)) 0)) (bad "expected three nonempty JWT segments"))
+            ((not (jwt-header-p (sub token 0 d1) algorithm)) (bad "invalid JOSE header or algorithm mismatch"))
+            (t (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
+                 ((res/Err _e) (bad "invalid JWT signature encoding"))
+                 ((res/Ok sig)
+                  (if (jwt-signature-p algorithm key (sub token 0 d2) sig)
+                    (jwt-claims (sub token (fx+ d1 1) d2) opts)
+                    (bad "JWT signature mismatch"))))))))
+
+  ;; Verify using caller-pinned algorithm, key, size ceiling, clock, and identity constraints.
+  (def (jwt-verify-opts a b c d) ((raw-algorithm a) (raw-key b) (raw-token c) (raw-opts d)) -> (res/Result str str)
+    (let ((algorithm (vec-ref (vec 0 raw-algorithm) 1)) (key (vec-ref (vec 0 raw-key) 1)) (token (vec-ref (vec 0 raw-token) 1)) (opts (vec-ref (vec 0 raw-opts) 1)))
+      (cond ((not (and (stringp algorithm) (stringp key) (jwt-key-p algorithm key))) (bad "invalid JWT algorithm or key"))
+            ((not (and (vecp opts) (fx= (len opts) 8) (valid-opts-fields-p opts) (jwtverifyopts-p opts)))
+             (bad "invalid JWT verification options"))
+            ((not (stringp token)) (bad "expected compact JWT string"))
+            ((> (len token) (jwtverifyopts-max-token-bytes opts)) (bad "JWT exceeds byte limit"))
+            (t (jwt-compact algorithm key token opts)))))
+
+  ;; Verify HS256 and check temporal claims against caller-supplied Unix time.
+  (def (jwt-verify-hs256 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
+    (if (int-in-p now-unix -9007199254740991 9007199254740991)
+      (jwt-verify-opts "HS256" key token (jwt-default-opts (int now-unix)))
+      (bad "invalid JWT clock")))
+
+  ;; Verify HS512 and check temporal claims against caller-supplied Unix time.
+  (def (jwt-verify-hs512 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
+    (if (int-in-p now-unix -9007199254740991 9007199254740991)
+      (jwt-verify-opts "HS512" key token (jwt-default-opts (int now-unix)))
+      (bad "invalid JWT clock")))
+
+  ;; Verify EdDSA with a raw Ed25519 public key and check temporal claims.
+  (def (jwt-verify-ed25519 a b c) ((key a) (token b) (now-unix c)) -> (res/Result str str)
+    (if (int-in-p now-unix -9007199254740991 9007199254740991)
+      (jwt-verify-opts "EdDSA" key token (jwt-default-opts (int now-unix)))
+      (bad "invalid JWT clock")))
+
+  ;; Map the next five-bit group into the RFC 4648 uppercase alphabet.
+  (def- base32-char ((b i64)) -> str (bytes-byte (if (fx< b 26) (fx+ b 65) (fx+ b 24))))
+
+  ;; Map an uppercase Base32 character to five bits, excluding aliases and whitespace.
+  (def- base32-value ((b i64)) -> i64
+    (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 65))
+          ((and (fx>= b 50) (fx<= b 55)) (fx- b 24))
+          (t -1)))
+
+  ;; Extract complete groups and pad the last octet of encoded symbols.
+  (def- base32-emit ((s str) (i i64) (n i64) (bits i64) (used i64) (count i64) (acc (list str))) -> str
+    (cond ((fx>= used 5)
+           (let ((left (fx- used 5)))
+             (base32-emit s i n (fxand bits (fx- (fxshl 1 left) 1)) left (fx+ count 1)
+               (cons (base32-char (fxshr bits left)) acc))))
+          ((fx< i n) (base32-emit s (fx+ i 1) n (fxor (fxshl bits 8) (byte s i)) (fx+ used 8) count acc))
+          ((fx> used 0) (base32-emit s i n 0 0 (fx+ count 1) (cons (base32-char (fxshl bits (fx- 5 used))) acc)))
+          ((not (fx= (fxand count 7) 0)) (base32-emit s i n 0 0 (fx+ count 1) (cons "=" acc)))
+          (t (bytes-concat (reverse acc)))))
+
+  ;; Encode bytes as padded RFC 4648 Base32 under the encoded byte ceiling.
+  (def (base32-encode a) ((raw-value a)) -> (res/Result str str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected bytes for Base32"))
+            ((fx> (len value) 40960) (bad "Base32 exceeds byte limit"))
+            (t (res/Ok (base32-emit value 0 (len value) 0 0 0 nil))))))
+
+  ;; Validate one exact terminal padding run.
+  (def- eq-pad-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fx= (byte s i) 61) (eq-pad-p s (fx+ i 1) n))))
+
+  ;; Decode complete octets and require all unused bits to be zero.
+  (def- base32-read ((s str) (i i64) (end i64) (bits i64) (used i64) (acc (list str))) -> (res/Result str str)
+    (cond ((fx>= used 8)
+           (let ((left (fx- used 8)))
+             (base32-read s i end (fxand bits (fx- (fxshl 1 left) 1)) left
+               (cons (bytes-byte (fxshr bits left)) acc))))
+          ((fx= i end) (if (fx= bits 0) (res/Ok (bytes-concat (reverse acc))) (bad "nonzero Base32 trailing bits")))
+          (t (let ((v (base32-value (byte s i))))
+               (if (fx< v 0) (bad "invalid Base32 character")
+                 (base32-read s (fx+ i 1) end (fxor (fxshl bits 5) v) (fx+ used 5) acc))))))
+
+  ;; Decode only padded, canonical RFC 4648 Base32, with no implicit case folding.
+  (def (base32-decode a) ((raw-value a)) -> (res/Result str str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected Base32 string"))
+            ((fx> (len value) (byte-limit)) (bad "Base32 exceeds byte limit"))
+            (t (let* ((n (len value)) (first-pad (string-find value "=" 0))
+                      (end (if (fx< first-pad 0) n first-pad))
+                      (need (case (fxand end 7) (0 0) (2 6) (4 4) (5 3) (7 1) (else -1))))
+                 (if (and (fx= (fx- n end) need) (eq-pad-p value end n))
+                   (base32-read value 0 end 0 0 nil)
+                   (bad "invalid Base32 length or padding")))))))
+
+  ;; Accept the full unsigned 64-bit counter domain, including BigInt values.
+  (def- (u64-p a) ((n a)) -> bool (int-in-p n 0 18446744073709551615))
+
+  ;; Encode the unsigned moving factor in network byte order without truncating BigInts.
+  (def- (counter-bytes a) ((raw-counter a) (remaining i64) (acc (list str))) -> str
+    (let ((counter (int raw-counter)))
+      (if (fx= remaining 0) (bytes-concat acc)
+        (counter-bytes (/ counter 256) (fx- remaining 1) (cons (bytes-byte (mod counter 256)) acc)))))
+
+  ;; Bound OTP work and require at least 128 bits of supplied secret bytes.
+  (def- (otp-params-p a b) ((raw-key a) (digits b)) -> bool
+    (let ((key (vec-ref (vec 0 raw-key) 1)))
+      (and (stringp key) (fx>= (len key) 16) (fx<= (len key) (byte-limit)) (int-in-p digits 6 8))))
+
+  ;; Map supported display widths to exact powers of ten.
+  (def- otp-modulus ((digits i64)) -> i64
+    (case digits (6 1000000) (7 10000000) (else 100000000)))
+
+  ;; Turn fixnum equality into an all-ones mask without a secret-dependent branch.
+  (def- equal-mask ((a i64) (b i64)) -> i64
+    (let ((difference (fxxor a b)))
+      (fxxor -1 (fxshr (fxor difference (fx- 0 difference)) 60))))
+
+  ;; Read every eligible 31-bit word, selecting the RFC 4226 offset by mask.
+  (def- otp-select ((mac str) (offset i64) (i i64) (acc i64)) -> i64
+    (if (fx= i 16) acc
+      (let* ((a (fxshl (fxand (byte mac i) 127) 24))
+             (b (fxshl (byte mac (fx+ i 1)) 16))
+             (c (fxshl (byte mac (fx+ i 2)) 8))
+             (word (fxor a (fxor b (fxor c (byte mac (fx+ i 3)))))))
+        (otp-select mac offset (fx+ i 1) (fxor acc (fxand word (equal-mask i offset)))))))
+
+  ;; Apply RFC 4226 dynamic truncation using the last digest byte for the offset.
+  (def- (otp-number a) ((key str) (counter a) (digits i64) (sha512 bool)) -> i64
+    (let* ((msg (counter-bytes counter 8 nil))
+           (mac (if sha512 (crypto/hmac-sha512 key msg) (crypto/hmac-sha256 key msg)))
+           (offset (fxand (byte mac (fx- (len mac) 1)) 15)))
+      (fxmod (otp-select mac offset 0 0) (otp-modulus digits))))
+
+  ;; Keep the leading zeroes required by the configured display width.
+  (def- otp-string ((n i64) (digits i64)) -> str
+    (let ((s (str n))) (cat (sub "00000000" 0 (fx- digits (len s))) s)))
+
+  ;; Check counter and key inputs before deriving an OTP.
+  (def- (hotp a b c) ((raw-key a) (counter b) (raw-digits c) (sha512 bool)) -> (res/Result str str)
+    (let ((key (vec-ref (vec 0 raw-key) 1)) (digits (vec-ref (vec 0 raw-digits) 1)))
+      (if (and (otp-params-p key digits) (u64-p counter))
+        (res/Ok (otp-string (otp-number key counter digits sha512) digits))
+        (bad "invalid HOTP key, counter, or digits"))))
+
+  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-256.
+  (def (hotp-sha256 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits nil))
+
+  ;; Derive a counter-based RFC 4226-style OTP with HMAC-SHA-512.
+  (def (hotp-sha512 a b c) ((key a) (counter b) (digits c)) -> (res/Result str str) (hotp key counter digits t))
+
+  ;; Check caller-provided time and period before converting them into a moving factor.
+  (def- (totp a b c d) ((key a) (raw-now b) (raw-period c) (digits d) (sha512 bool)) -> (res/Result str str)
+    (let ((now (vec-ref (vec 0 raw-now) 1)) (period (vec-ref (vec 0 raw-period) 1)))
+      (if (and (u64-p now) (u64-p period) (> period 0))
+        (hotp key (/ now period) digits sha512)
+        (bad "invalid TOTP time or period"))))
+
+  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-256.
+  (def (totp-sha256 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits nil))
+
+  ;; Derive an RFC 6238 TOTP from caller time with T0 = 0 and HMAC-SHA-512.
+  (def (totp-sha512 a b c d) ((key a) (now b) (period c) (digits d)) -> (res/Result str str) (totp key now period digits t))
+
+  ;; Parse a fixed-width public candidate, using -1 for any nondecimal byte.
+  (def- decimal-code ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n) acc
+      (let ((b (byte s i)))
+        (if (digit-p b) (decimal-code s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))) -1))))
+
+  ;; Check every requested step, masking dummy counters rather than shortening edge windows.
+  (def- (otp-window a) ((key str) (raw-base a) (offset i64) (skew i64) (digits i64) (candidate i64) (found i64)) -> bool
+    (let ((base (int raw-base)))
+      (if (fx> offset skew) (not (fx= found 0))
+        (let* ((counter (+ base offset))
+               (valid (u64-p counter))
+               (code (otp-number key (if valid counter 0) digits nil)))
+          (otp-window key base (fx+ offset 1) skew digits candidate
+            (fxor found (fxand (if valid 1 0) (equal-mask code candidate))))))))
+
+  ;; Verify all steps of a public SHA-256 window (0..64 skew) without early success.
+  (def (totp-verify-sha256 a b c d e f) ((raw-key a) (raw-now b) (raw-period c) (raw-digits d) (raw-skew e) (raw-code f)) -> (res/Result bool str)
+    (let ((key (vec-ref (vec 0 raw-key) 1)) (now (vec-ref (vec 0 raw-now) 1)) (period (vec-ref (vec 0 raw-period) 1)) (digits (vec-ref (vec 0 raw-digits) 1)) (skew (vec-ref (vec 0 raw-skew) 1)) (code (vec-ref (vec 0 raw-code) 1)))
+      (cond ((not (and (otp-params-p key digits) (u64-p now) (u64-p period) (> period 0) (int-in-p skew 0 64)))
+             (bad "invalid TOTP verification parameters"))
+            ((not (and (stringp code) (fx= (len code) digits))) (bad "invalid TOTP code"))
+            (t (let ((n (decimal-code code 0 digits 0)))
+                 (if (fx< n 0) (bad "invalid TOTP code")
+                   (res/Ok (otp-window key (/ now period) (fx- 0 skew) skew digits n 0))))))))
+
+  ;; Common URI characters may pass through percent encoding unchanged.
+  (def- unreserved-p ((b i64)) -> bool
+    (or (alpha-p b) (digit-p b) (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+
+  ;; Sub-delimiters belong to several URI components, but are escaped in query values.
+  (def- sub-delim-p ((b i64)) -> bool
+    (case b (33 t) (36 t) (38 t) (39 t) (40 t) (41 t) (42 t) (43 t) (44 t) (59 t) (61 t) (else nil)))
+
+  ;; Escape every non-unreserved byte with uppercase hexadecimal digits.
+  (def- pct-emit ((s str) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (let ((b (byte s i)))
+        (pct-emit s (fx- i 1)
+          (cons (if (unreserved-p b) (bytes-byte b)
+                  (cat "%" (bytes-byte (byte "0123456789ABCDEF" (fxshr b 4)))
+                    (bytes-byte (byte "0123456789ABCDEF" (fxand b 15))))) acc)))))
+
+  ;; Encode arbitrary bytes (including UTF-8) for one URI component.
+  (def (pct-encode a) ((raw-value a)) -> (res/Result str str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected bytes for percent encoding"))
+            ((fx> (len value) (byte-limit)) (bad "URI exceeds byte limit"))
+            (t (let ((text (pct-emit value (fx- (len value) 1) nil)))
+                 (if (fx> (len text) (byte-limit)) (bad "URI exceeds byte limit") (res/Ok text)))))))
+
+  ;; Read one escape in bounds, using -1 for incomplete or malformed hexadecimal.
+  (def- pct-at ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= (fx+ i 2) n) -1
+      (let ((hi (hex-val (byte s (fx+ i 1)))) (lo (hex-val (byte s (fx+ i 2)))))
+        (if (or (fx< hi 0) (fx< lo 0)) -1 (fxor (fxshl hi 4) lo)))))
+
+  ;; Copy raw runs and decode each escape once, without treating plus as space.
+  (def- pct-read ((s str) (i i64) (n i64) (acc (list str))) -> (res/Result str str)
+    (let ((j (string-find s "%" i)))
+      (if (fx< j 0) (res/Ok (if (null acc) s (bytes-concat (reverse (cons (sub s i n) acc)))))
+        (let ((b (pct-at s j n)))
+          (if (fx< b 0) (bad "invalid percent escape")
+            (pct-read s (fx+ j 3) n (cons (bytes-byte b) (cons (sub s i j) acc))))))))
+
+  ;; Decode exact percent triplets into bytes, preserving literal plus characters.
+  (def (pct-decode a) ((raw-value a)) -> (res/Result str str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected percent-encoded string"))
+            ((fx> (len value) (byte-limit)) (bad "URI exceeds byte limit"))
+            (t (pct-read value 0 (len value) nil)))))
+
+  ;; Reject escaped controls and backslashes in authority; host ASCII escapes may only be unreserved.
+  (def- escaped-p ((b i64) (mode i64)) -> bool
+    (and (fx>= b 0)
+         (cond ((fx= mode 2) (and (fx> b 32) (not (fx= b 92)) (not (fx= b 127))))
+               ((fx= mode 3) (or (fx>= b 128) (unreserved-p b)))
+               ((fx= mode 4) nil)
+               (t t))))
+
+  ;; Validate the RFC 3986 component grammar: path 0, query/fragment 1, userinfo 2, host 3, IPvFuture 4.
+  (def- component-p ((s str) (i i64) (n i64) (mode i64)) -> bool
+    (if (fx= i n) t
+      (let ((b (byte s i)))
+        (cond ((fx= b 37) (and (escaped-p (pct-at s i n) mode) (component-p s (fx+ i 3) n mode)))
+              ((or (unreserved-p b) (sub-delim-p b)
+                   (and (fx= b 58) (not (fx= mode 3)))
+                   (and (fx<= mode 1) (or (fx= b 64) (fx= b 47)))
+                   (and (fx= mode 1) (fx= b 63))) (component-p s (fx+ i 1) n mode))
+              (t nil)))))
+
+  ;; Validate a short component value without sharing delimiter positions with the caller.
+  (def- valid-component-p ((s str) (mode i64)) -> bool (component-p s 0 (len s) mode))
+
+  ;; Scan until a separator, treating EOF as an implicit bound.
+  (def- find-end ((s str) (separator str) (start i64) (end i64)) -> i64
+    (let ((i (string-find s separator start))) (if (or (fx< i 0) (fx> i end)) end i)))
+
+  ;; Parse decimal digits incrementally, rejecting non-digits and values above the bound.
+  (def- bounded-decimal ((s str) (i i64) (end i64) (limit i64) (acc i64)) -> i64
+    (if (fx= i end) acc
+      (let* ((b (byte s i)) (next (fx+ (fx* acc 10) (fx- b 48))))
+        (if (and (digit-p b) (fx<= next limit)) (bounded-decimal s (fx+ i 1) end limit next) -1))))
+
+  ;; Recognize canonical four-part decimal IPv4, never octal or shorthand.
+  (def- ipv4-parts-p ((s str) (i i64) (end i64) (parts i64)) -> bool
+    (let* ((j (find-end s "." i end)) (width (fx- j i)))
+      (and (fx> width 0) (fx<= width 3) (or (fx= width 1) (not (fx= (byte s i) 48)))
+           (fx>= (bounded-decimal s i j 255 0) 0)
+           (if (fx= j end) (fx= parts 1)
+             (and (fx> parts 1) (ipv4-parts-p s (fx+ j 1) end (fx- parts 1)))))))
+
+  ;; Recognize numeric-looking host names so alternate dotted IPv4 forms can be rejected.
+  (def- decimal-dots-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx= i n) (let ((b (byte s i)))
+                   (and (or (digit-p b) (fx= b 46)) (decimal-dots-p s (fx+ i 1) n)))))
+
+  ;; Disallow ambiguous dotted numeric hosts, including percent-encoded spellings.
+  (def- reg-name-p ((s str)) -> bool
+    (and (valid-component-p s 3)
+         (match (pct-read s 0 (len s) nil)
+           ((res/Err _e) nil)
+           ((res/Ok decoded)
+            (or (fx< (string-find decoded "." 0) 0) (not (decimal-dots-p decoded 0 (len decoded)))
+                (ipv4-parts-p decoded 0 (len decoded) 4))))))
+
+  ;; Check the hexadecimal span of an IPv6 group or IPvFuture version.
+  (def- all-hex-p ((s str) (i i64) (end i64)) -> bool
+    (or (fx= i end) (and (fx>= (hex-val (byte s i)) 0) (all-hex-p s (fx+ i 1) end))))
+
+  ;; Count 16-bit groups on one side of compression; embedded IPv4 consumes two groups.
+  (def- ipv6-groups ((s str) (i i64) (end i64) (allow-v4 bool) (count i64)) -> i64
+    (let* ((j (find-end s ":" i end)) (width (fx- j i)))
+      (cond ((or (fx<= width 0) (fx>= count 8)) -1)
+            ((and (fx<= width 4) (all-hex-p s i j))
+             (if (fx= j end) (fx+ count 1) (ipv6-groups s (fx+ j 1) end allow-v4 (fx+ count 1))))
+            ((and allow-v4 (fx= j end) (ipv4-parts-p s i end 4)) (fx+ count 2))
+            (t -1))))
+
+  ;; Allow at most one compression marker, which must stand for at least one group.
+  (def- ipv6-p ((s str)) -> bool
+    (let ((n (len s)) (gap (string-find s "::" 0)))
+      (if (fx< gap 0) (fx= (ipv6-groups s 0 n t 0) 8)
+        (let* ((after (fx+ gap 2))
+               (left (if (fx= gap 0) 0 (ipv6-groups s 0 gap nil 0)))
+               (right (if (fx= after n) 0 (ipv6-groups s after n t 0))))
+          (and (fx>= left 0) (fx>= right 0) (fx< (fx+ left right) 8))))))
+
+  ;; Validate bracketed IPv6 and RFC 3986 IPvFuture without accepting zone identifiers.
+  (def- ip-literal-p ((s str)) -> bool
+    (let ((n (len s)))
+      (if (and (fx> n 0) (or (fx= (byte s 0) 118) (fx= (byte s 0) 86)))
+        (let ((dot (find-end s "." 1 n)))
+          (and (fx> dot 1) (fx< (fx+ dot 1) n) (all-hex-p s 1 dot) (component-p s (fx+ dot 1) n 4)))
+        (ipv6-p s))))
+
+  ;; Isolate a port suffix once the host boundary and closing bracket are known.
+  (def- uri-port ((s str) (start i64) (n i64)) -> i64
+    (cond ((fx= start n) -1)
+          ((or (not (fx= (byte s start) 58)) (fx= (fx+ start 1) n)) -2)
+          (t (let ((p (bounded-decimal s (fx+ start 1) n 65535 0))) (if (fx< p 0) -2 p)))))
+
+  ;; Split authority on a single userinfo marker and the host/port boundary.
+  (def- authority ((s str)) -> (values bool (? str) str (? i64))
+    (let* ((n (len s)) (mark (string-find s "@" 0))
+           (userinfo (if (fx< mark 0) nil (sub s 0 mark)))
+           (start (fx+ mark 1))
+           (bracketed (and (fx< start n) (fx= (byte s start) 91)))
+           (close (if bracketed (string-find s "]" (fx+ start 1)) -1)))
+      (if (or (and userinfo (not (valid-component-p userinfo 2))) (and bracketed (fx< close 0)))
+        (values nil nil "" nil)
+        (let* ((end (if bracketed (fx+ close 1) (find-end s ":" start n)))
+               (host (sub s start end)) (port (uri-port s end n)))
+          (if (and (fx>= port -1) (or (fx> (len host) 0) (and (null userinfo) (fx= port -1)))
+                   (if bracketed (ip-literal-p (sub s (fx+ start 1) close)) (reg-name-p host)))
+            (values t userinfo host (if (fx< port 0) nil port))
+            (values nil nil "" nil))))))
+
+  ;; Find the initial scheme separator, excluding colons after the first path slash.
+  (def- scheme-end ((s str) (i i64) (end i64)) -> i64
+    (if (fx= i end) -1
+      (case (byte s i) (47 -1) (58 i) (else (scheme-end s (fx+ i 1) end)))))
+
+  ;; Check and lowercase a scheme in one scan; the empty sentinel indicates invalid syntax.
+  (def- scheme-read ((s str) (j i64) (acc (list str))) -> str
+    (if (fx< j 0) (bytes-concat acc)
+      (let ((b (byte s j)))
+        (if (or (alpha-p b) (and (fx> j 0) (or (digit-p b) (fx= b 43) (fx= b 45) (fx= b 46))))
+          (scheme-read s (fx- j 1) (cons (bytes-byte (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)) acc))
+          ""))))
+
+  ;; Build the parsed record only after every URI component passes its grammar and size checks.
+  (def- uri-components ((text str) (scheme (? str)) (start i64) (end i64) (query (? str)) (fragment (? str))) -> (res/Result Url str)
+    (let* ((has-auth (string-eq-at text start "//"))
+           (auth-start (if has-auth (fx+ start 2) start))
+           (path-start (if has-auth (find-end text "/" auth-start end) start))
+           (path (sub text path-start end)))
+      (cond ((or (not (valid-component-p path 0))
+                 (and query (not (valid-component-p query 1)))
+                 (and fragment (not (valid-component-p fragment 1)))) (bad "invalid URI component"))
+            (has-auth
+             (bind (ok userinfo host port) (authority (sub text auth-start path-start))
+               (if ok (res/Ok (make-url scheme userinfo host port path query fragment)) (bad "invalid URI authority"))))
+            (t (res/Ok (make-url scheme nil nil nil path query fragment))))))
+
+  ;; Parse an RFC 3986 URI reference without decoding its components or removing dot segments.
+  (def (url-parse a) ((raw-value a)) -> (res/Result Url str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected URI reference string"))
+            ((fx> (len value) (byte-limit)) (bad "URI exceeds byte limit"))
+            (t (let* ((n (len value)) (hash (find-end value "#" 0 n)) (question (find-end value "?" 0 hash))
+                      (colon (scheme-end value 0 question))
+                      (query (if (fx< question hash) (sub value (fx+ question 1) hash) nil))
+                      (fragment (if (fx< hash n) (sub value (fx+ hash 1) n) nil)))
+                 (if (fx< colon 0) (uri-components value nil 0 question query fragment)
+                   (let ((scheme (scheme-read value (fx- colon 1) nil)))
+                     (if (fx= (len scheme) 0) (bad "invalid URI scheme")
+                       (uri-components value scheme (fx+ colon 1) question query fragment)))))))))
+
+  ;; Check boxed URI fields before passing them to string and integer primitives.
+  (def- (valid-url-fields-p v) ((fields (vec v))) -> bool
+    (and (optional-text-p (at fields 1)) (optional-text-p (at fields 2)) (optional-text-p (at fields 3))
+         (or (null (at fields 4)) (int-in-p (at fields 4) 0 65535))
+         (stringp (at fields 5)) (optional-text-p (at fields 6)) (optional-text-p (at fields 7))))
+
+  ;; Serialize only bounded, unambiguous component records that reparse to the same URI.
+  (def (url-format a) ((raw-value a)) -> (res/Result str str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (if (not (and (vecp value) (fx= (len value) 8) (valid-url-fields-p value) (url-p value)))
+        (bad "invalid URI record")
+        (let* ((scheme (url-scheme value)) (userinfo (url-userinfo value))
+               (host (url-host value)) (port (url-port value)) (path (url-path value))
+               (query (url-query value)) (fragment (url-fragment value)))
+          (if (fx> (fx+ (len path) (fx+ (len (or scheme ""))
+                    (fx+ (len (or userinfo "")) (fx+ (len (or host ""))
+                      (fx+ (len (or query "")) (len (or fragment ""))))))) (byte-limit))
+            (bad "URI exceeds byte limit")
+            (let* ((normalized (if scheme (scheme-read scheme (fx- (len scheme) 1) nil) nil))
+                   (text (cat (if normalized (cat normalized ":") "")
+                           (if host (cat "//" (if userinfo (cat userinfo "@") "") host (if port (cat ":" (str port)) "")) "")
+                           path (if query (cat "?" query) "") (if fragment (cat "#" fragment) ""))))
+              (match (url-parse text)
+                ((res/Err e) (res/Err e))
+                ((res/Ok roundtrip)
+                 (if (and (equal normalized (url-scheme roundtrip)) (equal userinfo (url-userinfo roundtrip))
+                          (equal host (url-host roundtrip)) (equal port (url-port roundtrip))
+                          (equal path (url-path roundtrip)) (equal query (url-query roundtrip))
+                          (equal fragment (url-fragment roundtrip)))
+                   (res/Ok text) (bad "ambiguous URI record"))))))))))
+
+  ;; Implement RFC 3986 §5.2.4 with an output segment stack, preserving repeated slashes.
+  (def- dot-scan ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (cond ((fx= i n) (bytes-concat (reverse acc)))
+          ((string-eq-at s i "../") (dot-scan s (fx+ i 3) n acc))
+          ((string-eq-at s i "./") (dot-scan s (fx+ i 2) n acc))
+          ((string-eq-at s i "/./") (dot-scan s (fx+ i 2) n acc))
+          ((string-eq-at s i "/../") (dot-scan s (fx+ i 3) n (if (null acc) nil (cdr acc))))
+          ((and (fx= (fx+ i 2) n) (string-eq-at s i "/.")) (bytes-concat (reverse (cons "/" acc))))
+          ((and (fx= (fx+ i 3) n) (string-eq-at s i "/.."))
+           (bytes-concat (reverse (cons "/" (if (null acc) nil (cdr acc))))))
+          ((or (and (fx= (fx+ i 1) n) (string-eq-at s i "."))
+               (and (fx= (fx+ i 2) n) (string-eq-at s i ".."))) (bytes-concat (reverse acc)))
+          (t (let ((j (find-end s "/" (if (fx= (byte s i) 47) (fx+ i 1) i) n)))
+               (dot-scan s j n (cons (sub s i j) acc))))))
+
+  ;; Apply path normalization only while resolving, not while parsing a URI.
+  (def- without-dots ((s str)) -> str (dot-scan s 0 (len s) nil))
+
+  ;; Find the first byte after the last slash to merge a relative path.
+  (def- slash-prefix ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) 0) ((fx= (byte s i) 47) (fx+ i 1)) (t (slash-prefix s (fx- i 1)))))
+
+  ;; Use a leading slash when the base has authority but no path.
+  (def- merge-path ((base Url) (path str)) -> str
+    (let* ((old (url-path base)) (n (len old)))
+      (if (and (url-host base) (fx= n 0)) (cat "/" path)
+        (cat (sub old 0 (slash-prefix old (fx- n 1))) path))))
+
+  ;; Inherit authority and query only in the branches specified by RFC 3986 §5.2.2.
+  (def- resolve-parts ((base Url) (ref Url)) -> Url
+    (let* ((own-scheme (url-scheme ref)) (own-host (url-host ref))
+           (source (if (or own-scheme own-host) ref base))
+           (path (url-path ref)) (query (url-query ref)) (blank (fx= (len path) 0))
+           (inherit (and (null own-scheme) (null own-host) blank)))
+      (make-url (or own-scheme (url-scheme base)) (url-userinfo source) (url-host source) (url-port source)
+        (cond ((or own-scheme own-host (string-eq-at path 0 "/")) (without-dots path))
+              (blank (url-path base))
+              (t (without-dots (merge-path base path))))
+        (if (and inherit (null query)) (url-query base) query) (url-fragment ref))))
+
+  ;; Resolve an RFC 3986 URI reference against an absolute base, without scheme guessing.
+  (def (url-resolve a b) ((base a) (reference b)) -> (res/Result str str)
+    (match (url-parse base)
+      ((res/Err e) (res/Err e))
+      ((res/Ok parsed)
+       (if (null (url-scheme parsed)) (bad "expected absolute base URI")
+         (match (url-parse reference)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ref) (url-format (resolve-parts parsed ref))))))))
+
+  ;; Split only raw ampersands and the first raw equals sign in each field.
+  (def- query-read ((s str) (i i64) (n i64) (acc QueryPairs)) -> (res/Result QueryPairs str)
+    (let* ((j (find-end s "&" i n)) (field (sub s i j))
+           (end (len field)) (sep (find-end field "=" 0 end)))
+      (match (pct-read (sub field 0 sep) 0 sep nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok name)
+         (match (if (fx= sep end) (res/Ok nil) (pct-decode (sub field (fx+ sep 1) end)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok value)
+            (let ((next (cons (cons name value) acc)))
+              (if (fx= j n) (res/Ok (reverse next)) (query-read s (fx+ j 1) n next)))))))))
+
+  ;; Parse an ordered query as byte pairs, with no form-encoding or duplicate collapsing.
+  (def (query-parse a) ((raw-value a)) -> (res/Result QueryPairs str)
+    (let ((value (vec-ref (vec 0 raw-value) 1)))
+      (cond ((not (stringp value)) (bad "expected URI query string"))
+            ((fx> (len value) (byte-limit)) (bad "URI exceeds byte limit"))
+            ((not (valid-component-p value 1)) (bad "invalid URI query"))
+            ((fx= (len value) 0) (res/Ok nil))
+            (t (query-read value 0 (len value) nil)))))
+
+  ;; Encode one pair, preserving the distinction between missing and empty values.
+  (def- (query-field a) ((raw-entry a)) -> (res/Result str str)
+    (let ((entry (vec-ref (vec 0 raw-entry) 1)))
+      (if (not (pairp entry)) (bad "expected query name/value pair")
+        (match (pct-encode (car entry))
+          ((res/Err e) (res/Err e))
+          ((res/Ok name)
+           (let ((value (cdr entry)))
+             (if (null value) (res/Ok name)
+               (match (pct-encode value)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok text) (res/Ok (cat name "=" text)))))))))))
+
+  ;; Join escaped fields under the same byte ceiling enforced by the query parser.
+  (def- (query-emit a) ((raw-entries a) (size i64) (acc (list str))) -> (res/Result str str)
+    (let ((entries (vec-ref (vec 0 raw-entries) 1)))
+      (cond ((null entries) (res/Ok (string-join (reverse acc) "&")))
+            ((not (pairp entries)) (bad "expected proper list of query pairs"))
+            (t (match (query-field (car entries))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok field)
+                  (let ((next (fx+ size (fx+ (len field) (if (null acc) 0 1)))) (rest (cdr entries)))
+                    (cond ((fx> next (byte-limit)) (bad "URI exceeds byte limit"))
+                          ((and (null acc) (null rest) (fx= next 0)) (bad "empty bare query field is ambiguous"))
+                          (t (query-emit rest next (cons field acc)))))))))))
+
+  ;; Format an ordered proper list of decoded query pairs using RFC 3986 percent encoding.
+  (def (query-format a) ((entries a)) -> (res/Result str str) (query-emit entries 0 nil))
+)

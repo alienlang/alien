@@ -1668,7 +1668,7 @@
                        "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
                        "lib/exp/fs_safe.aln" "lib/exp/path.aln" "lib/exp/lsp.aln"
                        "lib/exp/prop.aln" "lib/exp/prop_json.aln" "lib/exp/prop_try.aln" "lib/exp/regex.aln"
-                       "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
+                       "lib/exp/deflate.aln" "lib/exp/crypto.aln" "lib/exp/webauth.aln" "lib/exp/wasm.aln" "lib/exp/archive.aln"
                        "lib/exp/sat.aln"
                        "lib/exp/sql.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
@@ -1701,7 +1701,7 @@
                         "tests/exp_prop_test.aln" "tests/exp_prop_cli_test.aln"
                         "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln"
                         "tests/exp_deflate_test.aln" "tests/exp_deflate_bomb_time.aln"
-                        "tests/exp_crypto_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
+                        "tests/exp_crypto_test.aln" "tests/exp_webauth_test.aln" "tests/exp_wasm_test.aln" "tests/exp_wasm_e2e_test.aln"
                         "tests/exp_wasm_scale_test.aln"
                         "tests/exp_archive_test.aln" "tests/exp_archive_bomb_time.aln"
                         "tests/exp_sat_test.aln"
@@ -1806,6 +1806,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "deflate")) env-s wd nil)
       (xrt-cmd-job "exp-crypto-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "crypto")) env-s wd nil)
+      (xrt-cmd-job "exp-webauth-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "webauth")) env-s wd nil)
       (xrt-cmd-job "exp-wasm-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "wasm")) env-s wd nil)
       (xrt-cmd-job "exp-archive-test" ""
