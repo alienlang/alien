@@ -6,7 +6,7 @@
   (export QuantWeight make-quantweight quantweight-p
           quantweight-scheme quantweight-n quantweight-k quantweight-group-size
           quantweight-w-handle quantweight-s-handle quantweight-weight-bytes
-          quantize-weight! quant-linear! quant-free-weight!)
+          quantize-weight! quant-linear! quant-run-mode quant-free-weight!)
 
   ;; Immutable quantized weight descriptor binding packed u8 weights and f32 scales together.
   (struct QuantWeight
@@ -115,6 +115,12 @@
                       (quantweight-w-handle qw) (quantweight-s-handle qw)
                       m (quantweight-n qw) (quantweight-k qw)))
         (t (quant-linear-bias! sess mode x-h m qw bias-h)))))
+
+  ;; Returns the QGEMM mode that runs qw under the model mode: the model mode when it fits the packed
+  ;; scheme (q8_vnni on q8_0 packs), else the packed scheme's own kernel, so a q4 model's q8_0 fallback
+  ;; projections (K not group-aligned) still dispatch correctly.
+  (def quant-run-mode ((mode sym) (qw QuantWeight)) -> sym
+    (if (mode-compatible-p mode (quantweight-scheme qw)) mode (quantweight-scheme qw)))
 
   ;; Frees both packed weight and scale handles belonging to qw.
   (def quant-free-weight! ((sess rt/RtSession) (qw QuantWeight)) -> (pair sym any) (!io !fs !net !try)
