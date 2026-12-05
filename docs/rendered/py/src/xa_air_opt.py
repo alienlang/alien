@@ -11740,7 +11740,7 @@ def xa_air_opt_selftest():
         ), "l-unpriv-callrt-no-eff-forge"),
         xa_air_opt_st_check((
             lambda er:
-                (al_bool((head(er) is None)) and al_bool(al_num_eq(al_len(tail(er)), 0)))
+                (al_bool((head(er) is None)) and al_bool(al_num_eq(xa_air_opt_rn_count(tail(er)), 0)))
         )(xa_air_opt_blks_rpo_opt([], None, None)), "rpo-empty-blocks")
     ]
     fails = xa_air_opt_st_collect_fails(checks, None)

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus r15 steady -O2 stack-guard sinking: `r15-depth` is shrink-wrapped (its base case exits before any frame), so
+;; its stack-limit check now runs after the `n < 0` test, right before the frame push. Unbounded recursion through it
+;; must still stop at the clean stack-overflow error on every level, never a SIGSEGV.
+(def- r15-depth ((n i64)) -> i64
+  (if (< n 0) 0 (fx+ 1 (r15-depth (fx+ n 1)))))
+(def main () (r15-depth 0))

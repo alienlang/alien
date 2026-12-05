@@ -1,0 +1,32 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus r15 steady -O2 runtime tail calls and guard sinking on framed paths: each `r15-*` helper first makes a real
+;; call (so it owns a frame), then returns the result of a single-value runtime helper (`sym`, `sub`, `cat`, `get`,
+;; `equal`, `reverse`), which -O2 now emits as a jump after the epilogue. Shrink-wrapped recursions with early exits
+;; run deep enough to cross many frames. `hl-boom1` keeps values live across a GC-free `get` (an uncounted frame with
+;; callee-saved registers) and reaches its converted tail `get` through conditional branches, the shape where a
+;; frame the callee-saved remapper strips must still never turn into a cross-function `jcc` (checked by
+;; `alien-ir-verify --file`). All levels must agree on every value.
+(def- r15-id (x) (if (null x) x (car (list x))))
+(def- r15-mk-sym ((s str) (a i64) (b i64)) (let ((t0 (r15-id s))) (sym (slice t0 a b))))
+(def- r15-sub ((s str) (a i64) (b i64)) (let ((t0 (r15-id s))) (sub t0 a b)))
+(def- r15-cat ((a str) (b str)) (let ((t0 (r15-id a))) (cat t0 b)))
+(def- r15-get (m k) (let ((t0 (r15-id m))) (get m (r15-id k))))
+(def- r15-eq (a b) (let ((t0 (r15-id a))) (equal t0 b)))
+(def- r15-rev (xs) (let ((t0 (r15-id xs))) (reverse t0)))
+(def- r15-depth-sum ((n i64)) -> i64 (if (< n 1) 0 (fx+ n (r15-depth-sum (fx- n 1)))))
+(def- r15-count-down ((n i64) (acc i64)) -> i64
+  (if (< n 1) acc (r15-count-down (fx- n 1) (fx+ acc (r15-depth-sum (fx- n (fx* (fx/ n 3) 3)))))))
+(def- hl-boom1 (m k j)
+  (let ((a (get m k)))
+    (cond
+      ((null a) (get m j))
+      ((eq a j) (get m a))
+      (t a))))
+(def main ()
+  (let ((m (put (put (map) 'alpha 1) "beta" (list 2 3))))
+    (list (r15-mk-sym "xxalphayy" 2 7) (eq (r15-mk-sym "xxalphayy" 2 7) 'alpha)
+          (r15-sub "steady-state" 3 9) (r15-cat "steady" "-o2")
+          (r15-get m 'alpha) (r15-get m "beta") (r15-get m 'gamma)
+          (r15-eq (list 1 "two" 'three) (list 1 "two" 'three)) (r15-eq "a" "b")
+          (r15-rev (list 1 2 3 4)) (r15-depth-sum 4000) (r15-count-down 3000 0)
+          (hl-boom1 m 'alpha 'gamma) (hl-boom1 m 'gamma "beta") (hl-boom1 (put m 'delta 'alpha) 'delta 'alpha))))
