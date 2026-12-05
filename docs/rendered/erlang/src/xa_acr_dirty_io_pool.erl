@@ -3448,6 +3448,13 @@ xa_acr_dio_pool_worker() ->
                             [
                                 progn,
                                 [
+                                    impl,
+                                    [
+                                        'acr-lib',
+                                        ['if', ['!=', ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_lib_stopping"]], 0], 0], [break]]
+                                    ]
+                                ],
+                                [
                                     'if',
                                     ['!=', skipped, 0],
                                     [
