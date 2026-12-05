@@ -2442,7 +2442,8 @@
         (if (or (not (null sa)) (not (null sb))) (list sa sb) nil))
       nil))
 
-  ;; Emits the GEMM/BMM transpose flags so prepared weights and cached keys need no layout copy.
+  ;; Emits GEMM/BMM transpose flags so prepared weights and cached keys need no layout copy.
+  ;; The transposed GEMV reduction can round differently from multi-row GEMM.
   (def- lower-gemm-trans ((inputs (list ten/Tensor)) (src-refs (list str)) (ta bool) (tb bool) (st LowerState)) -> (pair sym any)
     (let* ((b (cadr inputs))
            (mr (unwrap-sh-res (sh/shape-matmul (ten/tensor-shape (car inputs)) (ten/tensor-shape b)))))
