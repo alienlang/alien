@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 731 fns, 0 structs | 199 effectful]
+// [Alien pure view (go) | 748 fns, 0 structs | 200 effectful]
 // effects: sys-exec=37, spawn=8, pmap=2
 package alien
 
@@ -8785,14 +8785,14 @@ func xalExecMexpJobNt(job []any, ts string) any {
 			[]any{
 				comp,
 				"--call",
-				"xa-xao-expand-unit",
+				"xa-xao-expand-unit-xme",
 				"--aln-file-arg",
 				srcTmp,
 				"--aln-file-arg",
 				preTmp,
 				"--arg",
 				alStr(idx),
-				"--format-program",
+				"--raw",
 				"--out",
 				outTmp,
 			},
@@ -8823,7 +8823,7 @@ func xalExecMexpJobNt(job []any, ts string) any {
 			} else {
 				txt := func() any { if (alHead(st) == 0) { return "" }; return readFile(outTmp) }()
 				sysUnlink(outTmp)
-				if (!(alEq(alAt(tryParseLisp(txt), 0), alSym("ok")))) {
+				if ((xalParseXmeMeta(txt) == nil) || (!(alEq(alAt(tryParseLisp(txt), 0), alSym("ok"))))) {
 					return alCat("Compiler produced malformed macro expansion for ", srcPath)
 				} else if alTruthy(xalAtomicWriteAuthTs(secret, txt, out, 420, alCat("xme", alStr(idx)), ts)) {
 					return nil
@@ -12026,37 +12026,45 @@ func xalXifOtherOwner(ixs XalIntList, self int64) int64 {
 	}
 }
 
-// Checks the trait methods of unit `i` against every definition of the other units and every user macro (macros
-// expand across all units through the shared macro prelude, so a macro of any unit, this one included, would rewrite
-// the method's calls everywhere).
-func xalXifTraitCollideUnit(ms []any, i int64, owners map[string]XalIntList, mowners map[string]int64, paths XalStrList) any {
+// Checks the trait methods of unit `i` against every definition of the other units, every user macro (macros
+// expand across all units through the shared macro prelude and per-unit wave expansion), and every unqualified
+// top-level import (`iowners`, which binds a module member in unqualified call position and captures the method).
+func xalXifTraitCollideUnit(ms []any, i int64, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, paths XalStrList) any {
 	if (ms == nil) {
 		return nil
 	} else {
 		m := alHead(alHead(ms))
 		k := alMapGetOr(mowners, m, -1)
+		q := alMapGetOr(iowners, m, -1)
 		j := xalXifOtherOwner(alMapGetOr(owners, m, nil), i)
 		if (k >= 0) {
 			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with the definition of macro ", m, " in ", nth(k, paths))
+		} else if (q >= 0) {
+			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with imported name ", m, " in ", nth(q, paths))
 		} else if (j >= 0) {
 			return alCat("Link error: trait method ", m, " of trait ", alTail(alHead(ms)), " (in ", nth(i, paths), ") collides with the definition of ", m, " in ", nth(j, paths))
 		} else {
-			return xalXifTraitCollideUnit(alTail(ms), i, owners, mowners, paths)
+			return xalXifTraitCollideUnit(alTail(ms), i, owners, mowners, iowners, paths)
 		}
 	}
 }
 
 // Trait methods resolve by head name in every unit that sees the trait, so a method named like a function another
-// unit defines (a struct or ADT helper, a typed or untyped public function) or like a user macro of any unit would
-// capture that unit's calls. Rejects every such pair across the whole manifest, independent of which interfaces
-// each unit pulls; `mowners` maps each top-level `defmacro` name to its unit.
-func xalXifTraitCollideCheck(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64) any {
+// unit defines (a struct or ADT helper, a typed or untyped public function), like a user macro of any wave in any
+// unit (`mowners`), or like an unqualified top-level import (`iowners`) would capture calls. Rejects every such pair
+// across the whole manifest, independent of which interfaces each unit pulls.
+func xalXifTraitCollideCheckWith(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64, iowners map[string]int64) any {
 	owners := xalXifOwnerMap(0, n, imap, sums, map[any]any{})
-	return xalXifTraitCollideLoop(0, n, imap, owners, mowners, paths)
+	return xalXifTraitCollideLoop(0, n, imap, owners, mowners, iowners, paths)
 }
 
-// Walks every unit's trait records for `xal-xif-trait-collide-check`.
-func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[string]XalIntList, mowners map[string]int64, paths XalStrList) any {
+// Wrapper for `xal-xif-trait-collide-check-with` with no unqualified import owners.
+func xalXifTraitCollideCheck(imap XalIdxVecMap, sums XalVecList, n int64, paths XalStrList, mowners map[string]int64) any {
+	return xalXifTraitCollideCheckWith(imap, sums, n, paths, mowners, map[any]any{})
+}
+
+// Walks every unit's trait records for `xal-xif-trait-collide-check-with`.
+func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[string]XalIntList, mowners map[string]int64, iowners map[string]int64, paths XalStrList) any {
 	if (i >= n) {
 		return nil
 	} else {
@@ -12065,12 +12073,13 @@ func xalXifTraitCollideLoop(i int64, n int64, imap XalIdxVecMap, owners map[stri
 			i,
 			owners,
 			mowners,
+			iowners,
 			paths,
 		)
 		if alTruthy(e) {
 			return e
 		} else {
-			return xalXifTraitCollideLoop(alWrap((i + 1)), n, imap, owners, mowners, paths)
+			return xalXifTraitCollideLoop(alWrap((i + 1)), n, imap, owners, mowners, iowners, paths)
 		}
 	}
 }
@@ -12107,9 +12116,9 @@ func xalMacroNamesLoop(forms []any, acc XalStrList) XalStrList {
 }
 
 // Top-level `defmacro` names of one unit source (nil when it mentions none or does not parse: its compile reports
-// that), after any `#!` line.
+// that), after any `#!` line; uses `xal-may-have-defmacro-p` so uppercase and `|...|`-escaped spellings are caught.
 func xalSrcMacroNames(src string) XalStrList {
-	if (stringFind(src, "defmacro", 0) < 0) {
+	if (!alTruthy(xalMayHaveDefmacroP(src))) {
 		return nil
 	} else {
 		n := alLen(src)
@@ -12131,6 +12140,105 @@ func xalPutOwner(names XalStrList, i int64, acc map[string]int64) map[string]int
 	}
 }
 
+// Copies `(name -> unit-idx)` entries for `ks` from `src` into `dst`.
+func xalMergeOwnerKeys(ks XalStrList, src map[string]int64, dst map[string]int64) map[string]int64 {
+	if (ks == nil) {
+		return dst
+	} else {
+		return xalMergeOwnerKeys(alTail(ks), src, alPut(dst, alHead(ks), alGet(src, alHead(ks))))
+	}
+}
+
+// Merges all `(name -> unit-idx)` entries from `src` into `dst`.
+func xalMergeOwnerMap(src map[string]int64, dst map[string]int64) map[string]int64 {
+	if (alLen(src) == 0) {
+		return dst
+	} else {
+		return xalMergeOwnerKeys(mapKeys(src), src, dst)
+	}
+}
+
+// Parses the authenticated leading `;; xao-xme-meta: ((macs...) (imps...))` line of an `.xme` file, returning
+// `(macs . imps)` or `nil` when missing or malformed.
+func xalParseXmeMeta(txt string) any {
+	if (!(alTruthy(stringEqAt(txt, 0, ";; xao-xme-meta: ")))) {
+		return nil
+	} else {
+		nl := bytesFindByte(txt, 17, 10)
+		if (nl < 0) {
+			return nil
+		} else {
+			r := tryParseLisp(alSub(txt, 17, nl))
+			if (alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1)) && (alTail(alAt(r, 1)) == nil)) {
+				hdr := alHead(alAt(r, 1))
+				if (pairp(hdr) &&
+					pairp(alTail(hdr)) &&
+					(alTail(alTail(hdr)) == nil) &&
+					alTruthy(xalXifStrListP(alHead(hdr))) &&
+					alTruthy(xalXifStrListP(alHead(alTail(hdr))))) {
+					return alCons(alHead(hdr), alHead(alTail(hdr)))
+				} else {
+					return nil
+				}
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Records each `(xao-pre-item <uid> (defmacro <name> ...))` of a parsed macro prelude into `acc`.
+func xalPreludeMacroOwnersLoop(items []any, nUnits int64, acc map[string]int64) map[string]int64 {
+	if (!pairp(items)) {
+		return acc
+	} else {
+		it := alHead(items)
+		if (pairp(it) &&
+			symbolp(alHead(it)) &&
+			(!(alHead(it) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(it))), "xao-pre-item") &&
+			pairp(alTail(it)) &&
+			numberp(alHead(alTail(it))) &&
+			(alHead(alTail(it)) >= 0) &&
+			(alHead(alTail(it)) < nUnits) &&
+			pairp(alTail(alTail(it))) &&
+			(alTail(alTail(alTail(it))) == nil)) {
+			form := nth(2, it)
+			if (pairp(form) &&
+				symbolp(alHead(form)) &&
+				(!(alHead(form) == nil)) &&
+				alEqual(stringDowncase(alStr(alHead(form))), "defmacro") &&
+				pairp(alTail(form)) &&
+				symbolp(nth(1, form)) &&
+				(!(nth(1, form) == nil))) {
+				return xalPreludeMacroOwnersLoop(
+					alTail(items),
+					nUnits,
+					alPut(acc, stringDowncase(alStr(nth(1, form))), alHead(alTail(it))),
+				)
+			} else {
+				return xalPreludeMacroOwnersLoop(alTail(items), nUnits, acc)
+			}
+		} else {
+			return xalPreludeMacroOwnersLoop(alTail(items), nUnits, acc)
+		}
+	}
+}
+
+// Adds every macro from the extracted manifest prelude `pre-txt` (wave-generated macros included) to `acc`.
+func xalPreludeMacroOwners(preTxt string, nUnits int64, acc map[string]int64) map[string]int64 {
+	if (alLen(preTxt) == 0) {
+		return acc
+	} else {
+		r := tryParseLisp(preTxt)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return xalPreludeMacroOwnersLoop(alAt(r, 1), nUnits, acc)
+		} else {
+			return acc
+		}
+	}
+}
+
 // Macro owner map of the unit sources: each top-level `defmacro` name to the index of a unit defining it. Read only
 // when some unit declares a trait.
 // !caps: !fs-ro
@@ -12143,6 +12251,177 @@ func xalMacroOwnerMap(paths XalStrList, i int64, acc map[string]int64) any {
 			alTail(paths),
 			alWrap((i + 1)),
 			func() any { if stringp(src) { return xalPutOwner(xalSrcMacroNames(src), i, acc) }; return acc }(),
+		)
+	}
+}
+
+// Records every `(__xa_mod_meta mname exps ...)` export list from one unit's XIF1 metas into `acc`.
+func xalXifModExpsOf(ms XalStrList, acc map[string]XalStrList) map[string]XalStrList {
+	if (ms == nil) {
+		return acc
+	} else {
+		m := alHead(ms)
+		r := func() any { if alTruthy(stringEqAt(m, 0, "(__xa_mod_meta")) { return tryParseLisp(m) }; return nil }()
+		f := func() any { if ((!(r == nil)) && alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1))) { return alHead(alAt(r, 1)) }; return nil }()
+		return xalXifModExpsOf(
+			alTail(ms),
+			func() any { if (pairp(f) && (xalListLen(f) == 6) && stringp(nth(1, f)) && alTruthy(xalXifStrListP(nth(2, f)))) { return alPut(acc, stringDowncase(nth(1, f)), nth(2, f)) }; return acc }(),
+		)
+	}
+}
+
+// Collects `module-name -> exported-names` from all units' XIF1 metas in `imap`.
+func xalImapModExports(i int64, n int64, imap XalIdxVecMap, acc map[string]XalStrList) map[string]XalStrList {
+	if (i >= n) {
+		return acc
+	} else {
+		return xalImapModExports(alWrap((i + 1)), n, imap, xalXifModExpsOf(alAt(alGet(imap, i), 1), acc))
+	}
+}
+
+// Records every `(mname exps ...)` entry of `(xao-pre-mods (...))` into `acc`.
+func xalPreModEntries(ents []any, acc map[string]XalStrList) map[string]XalStrList {
+	if (!pairp(ents)) {
+		return acc
+	} else {
+		e := alHead(ents)
+		return xalPreModEntries(
+			alTail(ents),
+			func() any { if (pairp(e) && (xalListLen(e) == 5) && stringp(nth(0, e)) && alTruthy(xalXifStrListP(nth(1, e)))) { return alPut(acc, stringDowncase(nth(0, e)), nth(1, e)) }; return acc }(),
+		)
+	}
+}
+
+// Adds module export lists carried in `(xao-pre-mods ...)` of a parsed macro prelude into `acc`.
+func xalPreludeModExportsLoop(items []any, acc map[string]XalStrList) map[string]XalStrList {
+	if (!pairp(items)) {
+		return acc
+	} else {
+		it := alHead(items)
+		if (pairp(it) &&
+			symbolp(alHead(it)) &&
+			(!(alHead(it) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(it))), "xao-pre-mods") &&
+			pairp(alTail(it)) &&
+			(alTail(alTail(it)) == nil) &&
+			pairp(alHead(alTail(it)))) {
+			return xalPreludeModExportsLoop(alTail(items), xalPreModEntries(alHead(alTail(it)), acc))
+		} else {
+			return xalPreludeModExportsLoop(alTail(items), acc)
+		}
+	}
+}
+
+// Collects module export lists from `pre-txt` (covering macro-only modules omitted from `.xme` XIFs).
+func xalPreludeModExports(preTxt string, acc map[string]XalStrList) map[string]XalStrList {
+	if (alLen(preTxt) == 0) {
+		return acc
+	} else {
+		r := tryParseLisp(preTxt)
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return xalPreludeModExportsLoop(alAt(r, 1), acc)
+		} else {
+			return acc
+		}
+	}
+}
+
+// Lowercases symbol elements of an `(import m :only (...))` list onto `acc`.
+func xalSymNamesLower(xs []any, acc XalStrList) XalStrList {
+	if (!pairp(xs)) {
+		return acc
+	} else if (symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xalSymNamesLower(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	} else {
+		return xalSymNamesLower(alTail(xs), acc)
+	}
+}
+
+// Prepends all elements of `xs` onto `acc`.
+func xalStrPrepend(xs XalStrList, acc XalStrList) XalStrList {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xalStrPrepend(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Scans `(import <mod> ...)` options, returning `(has-as has-only . only-syms)`.
+func xalImportOpts(opts []any, hasAs bool, hasOnly bool, onlySyms []any) any {
+	if (!pairp(opts)) {
+		return alCons(hasAs, alCons(hasOnly, onlySyms))
+	} else if (symbolp(alHead(opts)) && (!(alHead(opts) == nil)) && pairp(alTail(opts))) {
+		k := stringDowncase(alStr(alHead(opts)))
+		if alEqual(k, ":as") {
+			return xalImportOpts(alTail(alTail(opts)), true, hasOnly, onlySyms)
+		} else if alEqual(k, ":only") {
+			return xalImportOpts(alTail(alTail(opts)), hasAs, true, alHead(alTail(opts)))
+		} else {
+			return xalImportOpts(alTail(opts), hasAs, hasOnly, onlySyms)
+		}
+	} else {
+		return xalImportOpts(alTail(opts), hasAs, hasOnly, onlySyms)
+	}
+}
+
+// Collects unqualified names bound by top-level `(import ...)` forms using `mod-exps`.
+func xalImportNamesLoop(forms []any, modExps map[string]XalStrList, acc XalStrList) XalStrList {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		if (pairp(f) &&
+			symbolp(alHead(f)) &&
+			(!(alHead(f) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(f))), "import") &&
+			pairp(alTail(f)) &&
+			symbolp(alHead(alTail(f))) &&
+			(!(alHead(alTail(f)) == nil))) {
+			tname := stringDowncase(alStr(alHead(alTail(f))))
+			op := xalImportOpts(alTail(alTail(f)), nil, nil, nil)
+			hasAs := alHead(op)
+			hasOnly := alHead(alTail(op))
+			onlySyms := alTail(alTail(op))
+			if alTruthy(hasAs) {
+				return xalImportNamesLoop(alTail(forms), modExps, acc)
+			} else if alTruthy(hasOnly) {
+				return xalImportNamesLoop(alTail(forms), modExps, xalSymNamesLower(onlySyms, acc))
+			} else {
+				return xalImportNamesLoop(alTail(forms), modExps, xalStrPrepend(alMapGetOr(modExps, tname, nil), acc))
+			}
+		} else {
+			return xalImportNamesLoop(alTail(forms), modExps, acc)
+		}
+	}
+}
+
+// Unqualified imported names of one unit source (handles uppercase `IMPORT` and `|...|`-escaped spellings).
+func xalSrcUnqualImportNames(src string, modExps map[string]XalStrList) XalStrList {
+	if (!((bytesFindByte(src, 0, 124) >= 0) || (stringFind(stringDowncase(src), "import", 0) >= 0))) {
+		return nil
+	} else {
+		n := alLen(src)
+		r := tryParseLisp(alSub(src, xalSkipShebang(src, n), n))
+		if alEq(alAt(r, 0), alSym("ok")) {
+			return xalImportNamesLoop(alAt(r, 1), modExps, nil)
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Owner map of unqualified top-level imported names across all unit sources. Read only when some unit declares a trait.
+// !caps: !fs-ro
+func xalImportOwnerMap(paths XalStrList, modExps map[string]XalStrList, i int64, acc map[string]int64) any {
+	if (paths == nil) {
+		return acc
+	} else {
+		src := readFile(alHead(paths))
+		return xalImportOwnerMap(
+			alTail(paths),
+			modExps,
+			alWrap((i + 1)),
+			func() any { if stringp(src) { return xalPutOwner(xalSrcUnqualImportNames(src, modExps), i, acc) }; return acc }(),
 		)
 	}
 }
@@ -13061,7 +13340,7 @@ func xalUnitNeedsMexpP(src any, pmset any) any {
 func xalXmePath(cacheDir string, compKey string, idx int64, srcSha string, preSha string) string {
 	return xalPathJoin(
 		cacheDir,
-		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme2", alStr(idx), srcSha, preSha}), ".xme"),
+		alCat("xme_", xalSha256MultiHex([]any{compKey, "xme3", alStr(idx), srcSha, preSha}), ".xme"),
 	)
 }
 
@@ -13133,11 +13412,12 @@ func xalXmeCollectLoop(fstats XalVecList, srcShas XalStrList, srcs XalStrList, p
 	}
 }
 
-// Authenticate and hash cached .xme expanded units while passing skipped no-op unit fstats through directly.
+// Authenticate and hash cached .xme expanded units while collecting per-unit wave-defined macro and unqualified
+// import owners from each authenticated `.xme` header and passing skipped no-op unit fstats through directly.
 // !caps: (!fs-ro !try)
-func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrList, fstatsRev XalVecList) (any, any, any) {
+func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrList, fstatsRev XalVecList, mowners map[string]int64, iowners map[string]int64) (any, any, any, any, any) {
 	if (entries == nil) {
-		return reverse(pathsRev), reverse(fstatsRev), nil
+		return reverse(pathsRev), reverse(fstatsRev), mowners, iowners, nil
 	} else {
 		ent := alHead(entries)
 		if (alHead(ent) == nil) {
@@ -13148,36 +13428,45 @@ func xalXmeLoadFstats(entries []any, secret string, idx int64, pathsRev XalStrLi
 				alWrap((idx + 1)),
 				alCons(alAt(fs, 1), pathsRev),
 				alCons(fs, fstatsRev),
+				mowners,
+				iowners,
 			)
 		} else {
 			xp := alTail(ent)
 			txt := xalReadAuthentic(secret, xp)
 			if (txt == nil) {
-				return nil, nil, alCat("Cannot read cached macro expansion: ", xp)
+				return nil, nil, map[any]any{}, map[any]any{}, alCat("Cannot read cached macro expansion: ", xp)
 			} else {
-				return xalXmeLoadFstats(
-					alTail(entries),
-					secret,
-					alWrap((idx + 1)),
-					alCons(xp, pathsRev),
-					alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev),
-				)
+				meta := xalParseXmeMeta(txt)
+				if (meta == nil) {
+					return nil, nil, map[any]any{}, map[any]any{}, alCat("Malformed cached macro expansion metadata: ", xp)
+				} else {
+					return xalXmeLoadFstats(
+						alTail(entries),
+						secret,
+						alWrap((idx + 1)),
+						alCons(xp, pathsRev),
+						alCons([]any{idx, xp, alLen(txt), 0, xalHash16(txt)}, fstatsRev),
+						xalPutOwner(alHead(meta), idx, mowners),
+						xalPutOwner(alTail(meta), idx, iowners),
+					)
+				}
 			}
 		}
 	}
 }
 
-// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist.
+// When any manifest file has a defmacro, extract and cache the shared macro prelude (.xmp) and expand only affected units in parallel (.xme), reusing src-map when no macros exist; returns (values eff-paths eff-fstats eff-src-map pre-txt xme-mowners xme-iowners err).
 // !caps: (!io !fs !exec !actors !try)
 func xalPrepareMacroFstatsWith(userPaths any, fstats any, srcMap any, compKey any, cacheDir any, compilerBin any, secret any, nw any) any {
 	hasMac, herr := xalAnyHasDefmacroLoopWith(fstats, srcMap)
 	if alTruthy(herr) {
-		return alValues(nil, nil, nil, herr)
+		return alValues(nil, nil, nil, "", map[any]any{}, map[any]any{}, herr)
 	} else if (hasMac == nil) {
-		return alValues(userPaths, fstats, srcMap, nil)
+		return alValues(userPaths, fstats, srcMap, "", map[any]any{}, map[any]any{}, nil)
 	} else {
-		effP, effF, err := xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw)
-		return alValues(effP, effF, nil, err)
+		effP, effF, preTxt, xmeM, xmeI, err := xalPrepareMacroFstats(userPaths, fstats, compKey, cacheDir, compilerBin, secret, nw)
+		return alValues(effP, effF, nil, preTxt, xmeM, xmeI, err)
 	}
 }
 
@@ -13274,9 +13563,9 @@ func xalExtractMacroPrelude(srcs XalStrList, compilerBin string, cacheDir string
 
 // Cache the extracted prelude (.xmp) and expand only the units that use its macros (.xme), in parallel.
 // !caps: (!io !fs !exec !actors !try)
-func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVecList, srcShas XalStrList, srcs XalStrList, compKey string, cacheDir string, compilerBin string, secret string, nw int64, ts string) (any, any, any) {
+func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVecList, srcShas XalStrList, srcs XalStrList, compKey string, cacheDir string, compilerBin string, secret string, nw int64, ts string) (any, any, any, any, any, any) {
 	if (alLen(preTxt) == 0) {
-		return userPaths, fstats, nil
+		return userPaths, fstats, "", map[any]any{}, map[any]any{}, nil
 	} else {
 		preSha := xalSha256MultiHex([]any{compKey, "xmac2", preTxt})
 		prePath := xalPathJoin(cacheDir, alCat("xmp_", preSha, ".xmp"))
@@ -13294,9 +13583,9 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVe
 		}()
 		if (!(alEq(alAt(preRes, 0), alSym("ok")))) {
 			xalCleanupAtomicTmps(prePath, "xmp", ts)
-			return nil, nil, alCat("Failed writing macro prelude cache: ", prePath, " (", alAt(preRes, 1), ")")
+			return nil, nil, "", map[any]any{}, map[any]any{}, alCat("Failed writing macro prelude cache: ", prePath, " (", alAt(preRes, 1), ")")
 		} else if (!(alTruthy(alAt(preRes, 1)))) {
-			return nil, nil, alCat("Failed writing macro prelude cache: ", prePath)
+			return nil, nil, "", map[any]any{}, map[any]any{}, alCat("Failed writing macro prelude cache: ", prePath)
 		} else {
 			pmset := xalPreludeMacroNames(preTxt)
 			jobs, entries := xalXmeCollectLoop(
@@ -13316,13 +13605,13 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVe
 )
 			jerr := xalRunCompileJobs(jobs, nw)
 			if alTruthy(jerr) {
-				return nil, nil, jerr
+				return nil, nil, "", map[any]any{}, map[any]any{}, jerr
 			} else {
-				effPaths, effFstats, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil)
+				effPaths, effFstats, xmeM, xmeI, lerr := xalXmeLoadFstats(entries, secret, 0, nil, nil, map[any]any{}, map[any]any{})
 				if alTruthy(lerr) {
-					return nil, nil, lerr
+					return nil, nil, "", map[any]any{}, map[any]any{}, lerr
 				} else {
-					return effPaths, effFstats, nil
+					return effPaths, effFstats, preTxt, xmeM, xmeI, nil
 				}
 			}
 		}
@@ -13335,13 +13624,13 @@ func xalMacroFstatsFromPrelude(preTxt string, userPaths XalStrList, fstats XalVe
 func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey string, cacheDir string, compilerBin string, secret string, nw int64) any {
 	hasMac, herr := xalAnyHasDefmacroLoop(fstats)
 	if alTruthy(herr) {
-		return alValues(nil, nil, herr)
+		return alValues(nil, nil, "", map[any]any{}, map[any]any{}, herr)
 	} else if (hasMac == nil) {
-		return alValues(userPaths, fstats, nil)
+		return alValues(userPaths, fstats, "", map[any]any{}, map[any]any{}, nil)
 	} else {
 		srcShas, srcs, cerr := xalPackageUnitSrcsLoop(fstats, nil, nil)
 		if alTruthy(cerr) {
-			return alValues(nil, nil, cerr)
+			return alValues(nil, nil, "", map[any]any{}, map[any]any{}, cerr)
 		} else {
 			ts := alStr(sysTimeNs())
 			memoPath := xalPreludeMemoPath(cacheDir, compKey, srcShas)
@@ -13363,7 +13652,7 @@ func xalPrepareMacroFstats(userPaths XalStrList, fstats XalVecList, compKey stri
 			} else {
 				preTxt, perr := xalExtractMacroPrelude(srcs, compilerBin, cacheDir, ts)
 				if alTruthy(perr) {
-					return alValues(nil, nil, perr)
+					return alValues(nil, nil, "", map[any]any{}, map[any]any{}, perr)
 				} else {
 					mw := xaTry(
 						func() any {
@@ -14777,7 +15066,7 @@ func xalJoinRtActor(rtPid any) any {
 // !caps: (!io !fs !exec !actors !try)
 func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any, rtRaw any, rtSeqJob any, manifestPath any, outElf any, compilerBin any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tScan0 any, tcMode any) any {
 	nUser := xalListLen(userPaths)
-	effPaths, effFstats, effSrcMap, macErr := xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw)
+	effPaths, effFstats, effSrcMap, preTxt, xmeMowners, xmeIowners, macErr := xalPrepareMacroFstatsWith(userPaths, fstats, srcMap, compKey, cacheDir, compilerBin, secret, nw)
 	if alTruthy(macErr) {
 		return []any{nil, nil, 0, 0, macErr, nil}
 	} else {
@@ -14849,13 +15138,14 @@ func xalIncrPipeline(userPaths any, fstats any, srcMap any, rtX2 any, rtHit any,
 							func() any {
 								return func() any {
 									if alTruthy(xalXifAnyTraitP(0, alLen(xifXps), imap0)) {
-										return xalXifTraitCollideCheck(
-											imap0,
-											sums,
-											alLen(xifXps),
-											userPaths,
-											xalMacroOwnerMap(userPaths, 0, map[any]any{}),
+										nU := alLen(xifXps)
+										modExps := xalPreludeModExports(preTxt, xalImapModExports(0, nU, imap0, map[any]any{}))
+										mowners := xalMergeOwnerMap(
+											xmeMowners,
+											xalPreludeMacroOwners(preTxt, nUser, xalMacroOwnerMap(userPaths, 0, map[any]any{})),
 										)
+										iowners := xalMergeOwnerMap(xmeIowners, xalImportOwnerMap(userPaths, modExps, 0, map[any]any{}))
+										return xalXifTraitCollideCheckWith(imap0, sums, nU, userPaths, mowners, iowners)
 									} else {
 										return nil
 									}
@@ -16174,6 +16464,38 @@ func xalRunSelfTestT9cTypes() any {
 		return "Self-test failed: linker accepted a trait method named like a user macro"
 	} else if (!(alEqual(xalSrcMacroNames("#!/usr/bin/env alien-run\n(defmacro twice (e) e)\n(def f () 1)\n"), []any{"twice"}))) {
 		return "Self-test failed: linker missed a top-level defmacro name"
+	} else if (!(alEqual(xalSrcMacroNames("(DEFMACRO twice (e) e)\n"), []any{"twice"}))) {
+		return "Self-test failed: linker missed an uppercase top-level DEFMACRO name"
+	} else if (!(alEqual(xalSrcMacroNames("(|de\\fmacro| twice (e) e)\n"), []any{"twice"}))) {
+		return "Self-test failed: linker missed a pipe-escaped top-level defmacro name"
+	} else if (xalXifTraitCollideCheck(
+		imapNohij,
+		nil,
+		2,
+		paths,
+		xalPreludeMacroOwners("(xao-pre-item 1 (defmacro pt-x (x) x))\n", 2, map[any]any{}),
+	) == nil) {
+		return "Self-test failed: linker accepted a trait method named like a prelude wave-generated macro"
+	} else if (!(alEqual(xalParseXmeMeta(";; xao-xme-meta: ((\"bar\" \"m1\") (\"baz\"))\n(def main () 1)\n"), alCons([]any{"bar", "m1"}, []any{"baz"})))) {
+		return "Self-test failed: linker misparsed a valid xao-xme-meta header"
+	} else if (!(xalParseXmeMeta("(def main () 1)\n") == nil)) {
+		return "Self-test failed: linker accepted an .xme payload missing xao-xme-meta"
+	} else if (!(xalParseXmeMeta(";; xao-xme-meta: ((123) ())\n(def main () 1)\n") == nil)) {
+		return "Self-test failed: linker accepted a malformed xao-xme-meta header"
+	} else if (xalXifTraitCollideCheckWith(
+		imapNohij,
+		nil,
+		2,
+		paths,
+		map[any]any{},
+		alPut(map[any]any{}, "pt-x", 1),
+	) == nil) {
+		return "Self-test failed: linker accepted a trait method named like an unqualified import"
+	} else if (!(alEqual(xalSrcUnqualImportNames(
+		"(IMPORT mb)\n(import mc :as c)\n(import md :only (qux))\n",
+		alPut(alPut(map[any]any{}, "mb", []any{"bar"}), "mc", []any{"baz"}),
+	), []any{"qux", "bar"}))) {
+		return "Self-test failed: linker miscollected unqualified import names from source"
 	} else if (!((xalListLen(alAt(rec, 2)) == 1) &&
 		alEqual(alAt(alHead(alAt(rec, 2)), 0), "max-of") &&
 		alEqual(alAt(alHead(alAt(rec, 2)), 2), stubCon))) {
@@ -18166,7 +18488,7 @@ func xalStMovedPlanCheck(td string) any {
 
 // Return a fake compiler script that exits 0 after writing malformed XAO7, XIF1, macro-expansion, or prelude output to --out.
 func xalStBadCompScript() string {
-	return alCat("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n", "case \" $* \" in\n", "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n", "  *\" xa-xao-expand-unit \"*) printf '(def main () (* 2' > \"$out\";;\n", "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n", "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n", "esac\nexit 0\n")
+	return alCat("#!/bin/sh\nout=; prev=\nfor a in \"$@\"; do [ \"$prev\" = --out ] && out=$a; prev=$a; done\n", "case \" $* \" in\n", "  *\" xa-xao-iface \"*) printf 'XIF1\\nZ bogus\\n' > \"$out\";;\n", "  *\" xa-xao-expand-unit\"*) printf '(def main () (* 2' > \"$out\";;\n", "  *\" xa-xao-macro-prelude-srcs \"*) printf '(defmacro m (x)' > \"$out\";;\n", "  *) printf XAO7 > \"$out\" && head -c 88 /dev/zero >> \"$out\";;\n", "esac\nexit 0\n")
 }
 
 // Test that path p and its HMAC sidecar are both absent (nothing was signed into the cache).

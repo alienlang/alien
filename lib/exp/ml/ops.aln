@@ -28,6 +28,7 @@
           t-layer-norm t-layer-norm-bwd
           ;; CR1-W3 end
           t-cross-entropy t-rope t-rope-offset t-rope-pair-offset t-mask-causal-scores t-causal-sdpa t-decode-attention
+          t-gelu-tanh-cached t-decode-attention-cached
           CpuFusion tensor-cpu-fusion cpufusion-verb cpufusion-inputs cpufusion-args with-cpu-fusion)
 
   ;; Optional eager CPU lowering. Portable consumers still see the complete primitive op.
@@ -115,9 +116,9 @@
   (def- broadcast-shape ((fn-name str) (a (list i64)) (b (list i64))) -> (list i64)
     (if (or (null a) (null b) (list-i64-eq a b))
       (let ((shape (if (null a) b a)))
-        (if (sh/shape-valid-p shape) shape
+        (if (ten/fast-shape-valid-p shape) shape
           (error (cat fn-name ": broadcast: invalid input shape"))))
-      (unwrap-shape fn-name (sh/shape-broadcast a b))))
+      (unwrap-shape fn-name (ten/fast-shape-broadcast a b))))
 
   ;; Builds a zero stride for each target axis of a rank-zero view.
   (def- zero-strides ((shape (list i64)) (out (list i64))) -> (list i64)
@@ -311,7 +312,7 @@
         ((not (float-dtype-p dta))
          (error "t-matmul: requires floating-point tensors"))
         (t
-         (let* ((info (unwrap-shape "t-matmul" (sh/shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
+         (let* ((info (unwrap-shape "t-matmul" (ten/fast-shape-matmul (ten/tensor-shape a) (ten/tensor-shape b))))
                 (out-shape (car info)))
            (ten/make-op-tensor 'matmul dta out-shape (list a b) '()))))))
 
@@ -471,7 +472,7 @@
           (error "t-concat: axis out of range")
           (let* ((total-dim (concat-validate-loop inputs dt ref-sh norm-axis 0))
                  (out-shape (set-nth-i64 ref-sh norm-axis total-dim)))
-            (if (sh/shape-valid-p out-shape)
+            (if (ten/fast-shape-valid-p out-shape)
               (ten/make-op-tensor 'concat dt out-shape inputs (list norm-axis))
               (error "t-concat: output shape overflow")))))))
 
@@ -572,17 +573,37 @@
 
   ;; Builds GPT-2's tanh GELU while retaining the portable primitive graph and its derivative.
   (def t-gelu-tanh ((x ten/Tensor)) -> ten/Tensor
+    (car (t-gelu-tanh-cached x nil)))
+
+  ;; The four tanh-GELU scalar constants broadcast to one activation dtype and shape.
+  (struct GeluTanhConsts (dtype sym) (shape (list i64))
+    (half ten/Tensor) (one ten/Tensor) (cubic ten/Tensor) (s2pi ten/Tensor))
+
+  ;; Broadcasts the constants exactly as t-gelu-tanh's first broadcasting t-mul would, with its validation.
+  (def- gelu-tanh-consts ((dt sym) (shape (list i64))) -> GeluTanhConsts
+    (let ((s (if (null shape) shape (broadcast-shape "t-mul" nil shape))))
+      (make-gelutanhconsts dt shape
+                           (maybe-expand (ten/tensor-full nil dt 0.5) s)
+                           (maybe-expand (ten/tensor-full nil dt 1.0) s)
+                           (maybe-expand (ten/tensor-full nil dt 0.044715) s)
+                           (maybe-expand (ten/tensor-full nil dt 0.7978845608028654) s))))
+
+  ;; t-gelu-tanh returning (out . cache) with an identical graph; a cache from an earlier same-dtype, same-shape
+  ;; call (e.g. the previous layer) supplies the broadcast constants, anything else (nil) builds them.
+  (def t-gelu-tanh-cached ((x ten/Tensor) (cache any)) -> (pair ten/Tensor GeluTanhConsts)
     (let* ((dt (ten/tensor-dtype x))
-           (half (ten/tensor-full nil dt 0.5))
-           (one (ten/tensor-full nil dt 1.0))
-           (cubic (ten/tensor-full nil dt 0.044715))
-           (sqrt-two-over-pi (ten/tensor-full nil dt 0.7978845608028654))
+           (shape (ten/tensor-shape x))
+           (c (if (and (gelutanhconsts-p cache) (eq (gelutanhconsts-dtype cache) dt)
+                       (list-i64-eq (gelutanhconsts-shape cache) shape))
+                cache
+                (gelu-tanh-consts dt shape)))
            (x3 (t-mul (t-mul x x) x))
-           (u (t-mul sqrt-two-over-pi (t-add x (t-mul cubic x3))))
-           (out (t-mul (t-mul half x) (t-add one (t-tanh u)))))
-      (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0))
-        (with-cpu-fusion out 'gelu-tanh-fwd (list x) nil)
-        out)))
+           (u (t-mul (gelutanhconsts-s2pi c) (t-add x (t-mul (gelutanhconsts-cubic c) x3))))
+           (out (t-mul (t-mul (gelutanhconsts-half c) x) (t-add (gelutanhconsts-one c) (t-tanh u)))))
+      (cons (if (and (eq dt 'f32) (fx> (ten/tensor-numel x) 0))
+              (with-cpu-fusion out 'gelu-tanh-fwd (list x) nil)
+              out)
+            c)))
 
   ;; Applies the SiLU gate to an up projection with the usual portable broadcasting fallback.
   (def t-swiglu ((gate ten/Tensor) (up ten/Tensor)) -> ten/Tensor
@@ -737,34 +758,43 @@
               (angles (t-mul pos (ten/t-unsqueeze inv-freq 0))))
          (cons (t-cos angles) (t-sin angles))))))
 
-  ;; Applies shared trig tables in their work dtype and rounds the rotation only once.
-  (def- rope-rotate ((x ten/Tensor) (d i64) (tables (pair ten/Tensor ten/Tensor))) -> ten/Tensor
+  ;; Applies shared trig tables in their work dtype, rounding once, and returns (out . bcast) where bcast
+  ;; holds each table's half-width broadcast view, reused by an equal-shaped later call (else pass nil).
+  (def- rope-rotate ((x ten/Tensor) (d i64) (tables (pair ten/Tensor ten/Tensor)) (bcast any)) -> (pair ten/Tensor any)
     (let* ((half (fx/ d 2))
            (cos-t (car tables))
            (sin-t (cdr tables))
            (work (ten/tensor-dtype cos-t))
            (x1 (t-cast (ten/t-slice x -1 0 half) work))
            (x2 (t-cast (ten/t-slice x -1 half d) work))
-           (out1 (t-sub (t-mul x1 cos-t) (t-mul x2 sin-t)))
-           (out2 (t-add (t-mul x1 sin-t) (t-mul x2 cos-t))))
-      (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x))))
+           (s (broadcast-shape "t-mul" (ten/tensor-shape x1) (ten/tensor-shape cos-t)))
+           (bc (if (and (pairp bcast) (list-i64-eq (car bcast) s))
+                 bcast
+                 (list s (maybe-expand cos-t s) (maybe-expand sin-t s))))
+           (cos-e (cadr bc))
+           (sin-e (car (cddr bc)))
+           (out1 (t-sub (t-mul x1 cos-e) (t-mul x2 sin-e)))
+           (out2 (t-add (t-mul x1 sin-e) (t-mul x2 cos-e))))
+      (cons (t-cast (t-concat (list out1 out2) -1) (ten/tensor-dtype x)) bc)))
 
-  ;; Keeps the portable phase-table graph and offers an equivalent NeoX CPU kernel.
+  ;; Keeps the portable phase-table graph and offers an equivalent NeoX CPU kernel; returns (out . bcast).
   (def- rope-rotate-with-hint ((x ten/Tensor) (shape (list i64)) (tables (pair ten/Tensor ten/Tensor))
-                              (base f64) (pos-offset i64)) -> ten/Tensor
+                              (base f64) (pos-offset i64) (bcast any)) -> (pair ten/Tensor any)
     (let* ((d (nth-i64 shape 3))
-           (out (rope-rotate x d tables)))
-      (if (and (eq (ten/tensor-dtype x) 'f32) (fx> (ten/tensor-numel x) 0))
-        (with-cpu-fusion out 'rope-neox-fwd (list x)
-                         (list (car shape) (cadr shape) (nth-i64 shape 2) d pos-offset base))
-        out)))
+           (r (rope-rotate x d tables bcast))
+           (out (car r)))
+      (cons (if (and (eq (ten/tensor-dtype x) 'f32) (fx> (ten/tensor-numel x) 0))
+              (with-cpu-fusion out 'rope-neox-fwd (list x)
+                               (list (car shape) (cadr shape) (nth-i64 shape 2) d pos-offset base))
+              out)
+            (cdr r))))
 
   ;; Applies NeoX half-split rotary embedding to (B, H, S, D), starting at pos-offset.
   (def t-rope-offset ((x ten/Tensor) (base f64) (pos-offset i64)) -> ten/Tensor
     (let* ((shape (rope-shape x))
            (d (nth-i64 shape 3))
            (tables (rope-tables (nth-i64 shape 2) d (ten/tensor-dtype x) base pos-offset)))
-      (rope-rotate-with-hint x shape tables base pos-offset)))
+      (car (rope-rotate-with-hint x shape tables base pos-offset nil))))
 
   ;; Rotates query and key tensors with one table, even when their head counts differ.
   (def t-rope-pair-offset ((q ten/Tensor) (k ten/Tensor) (base f64) (pos-offset i64)) -> (pair ten/Tensor ten/Tensor)
@@ -774,9 +804,9 @@
            (d (nth-i64 qs 3))
            (dt (ten/tensor-dtype q)))
       (if (and (fx= s (nth-i64 ks 2)) (fx= d (nth-i64 ks 3)) (eq dt (ten/tensor-dtype k)))
-        (let ((tables (rope-tables s d dt base pos-offset)))
-          (cons (rope-rotate-with-hint q qs tables base pos-offset)
-                (rope-rotate-with-hint k ks tables base pos-offset)))
+        (let* ((tables (rope-tables s d dt base pos-offset))
+               (rq (rope-rotate-with-hint q qs tables base pos-offset nil)))
+          (cons (car rq) (car (rope-rotate-with-hint k ks tables base pos-offset (cdr rq)))))
         (error "t-rope-pair-offset: query and key must match in length, width, and dtype"))))
 
   ;; Rotary Positional Embedding (NeoX half-split) for x of shape (B, H, S, D) with even D.
@@ -820,9 +850,28 @@
 
   ;; Scores a decode query against the entire supplied KV cache, with no causal mask.
   (def t-decode-attention ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (scale f64)) -> ten/Tensor
-    (let* ((scores (t-mul (t-matmul q (ten/t-transpose k -2 -1)) (ten/tensor-full nil (ten/tensor-dtype q) scale)))
-           (out (t-matmul (t-softmax scores -1) v)))
-      (maybe-fuse-sdpa out q k v nil scale)))
+    (car (t-decode-attention-cached q k v scale nil)))
+
+  ;; A scalar scale fill broadcast to one scores shape, as the scores t-mul broadcasts it.
+  (struct ScaleConst (fill ten/Tensor) (shape (list i64)) (value ten/Tensor))
+
+  ;; Reuses cache when it holds the same scale fill (by content ID) for the same scores shape.
+  (def- scale-const ((dt sym) (shape (list i64)) (scale f64) (cache any)) -> ScaleConst
+    (let ((fill (ten/tensor-full nil dt scale)))
+      (if (and (scaleconst-p cache) (list-i64-eq (scaleconst-shape cache) shape)
+               (fx= (ten/tensor-id-lo (scaleconst-fill cache)) (ten/tensor-id-lo fill))
+               (fx= (ten/tensor-id-hi (scaleconst-fill cache)) (ten/tensor-id-hi fill)))
+        cache
+        (make-scaleconst fill shape (maybe-expand fill (broadcast-shape "t-mul" shape nil))))))
+
+  ;; t-decode-attention returning (out . cache): stacked layers attending over equal-length caches
+  ;; share one broadcast scale constant. The graph is identical to t-decode-attention's.
+  (def t-decode-attention-cached ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor) (scale f64) (cache any))
+    -> (pair ten/Tensor ScaleConst)
+    (let* ((raw (t-matmul q (ten/t-transpose k -2 -1)))
+           (c (scale-const (ten/tensor-dtype q) (ten/tensor-shape raw) scale cache))
+           (out (t-matmul (t-softmax (t-mul raw (scaleconst-value c)) -1) v)))
+      (cons (maybe-fuse-sdpa out q k v nil scale) c)))
 
   ;; Causal Scaled Dot-Product Attention for q, k, v of shape (B, H, S, D).
   (def t-causal-sdpa ((q ten/Tensor) (k ten/Tensor) (v ten/Tensor)) -> ten/Tensor
