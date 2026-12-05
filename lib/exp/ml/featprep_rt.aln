@@ -120,14 +120,14 @@
     (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
          (equal (ten/tensor-node x) '(const))))
 
-  ;; Uploads host data, borrows a whole daemon buffer, or materializes any other daemon view into a
-  ;; fresh buffer of exactly n elements (an epoch temporary) with the requested dtype.
+  ;; Borrows a whole daemon buffer, uploads realized host data, or runs any other daemon view or lazy
+  ;; tensor (e.g. t-contiguous of an offset slice) into a fresh n-element buffer (an epoch temporary).
   (def- tensor-handle! ((sess rt/RtSession) (x ten/Tensor) (dtype sym) (n i64)) -> i64 (!io !fs !net !try)
     (cond
       ((not (and (eq (ten/tensor-dtype x) dtype) (fx= (ten/tensor-numel x) n)))
        (error "feature input: unexpected tensor dtype, size or view"))
-      ((or (not (ten/tensor-is-rt-p x)) (full-rt-handle-p x))
-       (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x))))
+      ((full-rt-handle-p x) (ten/tensor-rt-handle x))
+      ((ten/tensor-is-pure-p x) (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x))))
       (t (ten/tensor-rt-handle (car (must (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))))))
 
   ;; Resolves one scalar column from its packed vector or Tensor representation.
