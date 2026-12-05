@@ -1709,6 +1709,8 @@ func xrtCompilerModules() any {
 		"src/xa_air_rt_core_str.aln",
 		"src/xa_air_rt_link.aln",
 		"src/xa_air_rt_pal.aln",
+		"src/xa_air_rt_pal_ffi.aln",
+		"src/xa_air_rt_pal_lib.aln",
 		"src/xa_air_rt_pal_win.aln",
 		"src/xa_air_rt_w1_num.aln",
 		"src/xa_air_rt_w1_num_big.aln",
