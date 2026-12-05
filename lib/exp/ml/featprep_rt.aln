@@ -10,7 +10,7 @@
   (export hash-ids! hash-bytes! hash-bucket! hashed-cross!
           vocab-build! vocab-remap! dense-transform! dense-stats! quantile-boundaries! list-slice!
           FeatureBatch featurebatch-dense featurebatch-sparse featurebatch-handles
-          featprep-run! featprep-run-shard!)
+          featprep-cpu-thread-budget featprep-run! featprep-run-shard!)
 
   ;; Owns the listed daemon handles once; singleton sparse bags share offsets.
   ;; Free with rt-free or let the enclosing epoch reclaim the batch.
@@ -98,6 +98,17 @@
   (def list-slice! ((sess rt/RtSession) (values i64) (offsets i64) (n i64) (last bool) (unique bool)) -> (pair sym any) (!io !net !try)
     (handle-rpc sess (cat "LIST_SLICE " (str values) " " (str offsets) " " (str n)
                          (if last " 1" " 0") (if unique " 1" " 0"))))
+
+  ;; Reads the daemon's configured CPU pool width after environment clamping.
+  ;; Individual kernels may use fewer threads for small or serial operations.
+  (def featprep-cpu-thread-budget ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt/rt-info sess)))
+      (if (eq (car r) 'err) r
+        (let* ((info (cdr r))
+               (n (s/parse-int-strict (map-get-or info "cpu_threads" ""))))
+          (if (and (equal (map-get-or info "backend" "") "cpu") (numberp n) (> n 0) (<= n 2147483647))
+            (cons 'ok n)
+            (cons 'err "feature preprocessing: invalid CPU thread budget in daemon INFO"))))))
 
   ;; Unwraps inside an epoch transaction, where the fault boundary reclaims temporaries.
   (def- must ((r (pair sym any))) -> any
@@ -196,16 +207,17 @@
                (must (hash-bucket! sess alg seed buckets h nil))))))))
 
   ;; Executes the sparse plan, sharing one identity offset tensor across scalar outputs.
-  (def- run-sparse! ((sess rt/RtSession) (xs (list fp/SparseFeature)) (cols (map str any)) (rows i64)
-                     (shared (? ten/Tensor)) (acc (list rec/CsrBag)) (keep (list i64))) -> (pair (list rec/CsrBag) (list i64))
+  (def- run-sparse! ((sess rt/RtSession) (xs (list fp/SparseFeature)) (cols (map str any)) (lists (map str any))
+                     (rows i64) (shared (? ten/Tensor)) (acc (list rec/CsrBag)) (keep (list i64)))
+    -> (pair (list rec/CsrBag) (list i64))
     (!io !fs !fs-ro !net !try)
     (if (null xs) (cons (reverse acc) keep)
       (let* ((f (car xs))
              (kind (fp/sparsefeature-kind f)))
         (if (eq kind 'list)
-          (let* ((x (map-get-or cols (car (fp/sparsefeature-sources f)) nil))
+          (let* ((x (map-get-or lists (car (fp/sparsefeature-sources f)) nil))
                  (bag (run-list! sess x f rows)))
-            (run-sparse! sess (cdr xs) cols rows shared (cons bag acc)
+            (run-sparse! sess (cdr xs) cols lists rows shared (cons bag acc)
                          (cons (ten/tensor-rt-handle (rec/csrbag-offsets bag))
                                (cons (ten/tensor-rt-handle (rec/csrbag-values bag)) keep))))
           (let* ((v (run-categorical! sess f cols rows))
@@ -213,42 +225,49 @@
                       (ten/tensor-from-rt-handle (must (rt/rt-arange sess 'i64 (fx+ rows 1))) 'i64 (list (fx+ rows 1)))
                       shared))
                  (bag (rec/make-csrbag rows (ten/tensor-from-rt-handle v 'i64 (list rows)) o nil)))
-            (run-sparse! sess (cdr xs) cols rows o (cons bag acc)
+            (run-sparse! sess (cdr xs) cols lists rows o (cons bag acc)
                          (cons v (if (null shared) (cons (ten/tensor-rt-handle o) keep) keep))))))))
 
-  ;; Runs preprocessing over packed columns or borrowed tensors. Returns daemon-
-  ;; backed dense [B, Nd] and per-feature CsrBags in FeatureSpec order.
+  ;; Executes a validated spec in an epoch, retaining only output handles on success.
+  (def- run-columns! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (lists (map str any)) (rows i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((ds (fp/featurespec-dense spec))
+               (dh (run-dense! sess ds cols rows))
+               (csr (run-sparse! sess (fp/featurespec-sparse spec) cols lists rows nil nil (list dh))))
+          (make-featurebatch (ten/tensor-from-rt-handle dh 'f32 (list rows (len ds))) (car csr) (cdr csr))))
+      featurebatch-handles))
+
+  ;; Runs a single in-memory column namespace, returning daemon-backed dense and CSR outputs.
   (def featprep-run! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (rows i64)) -> (pair sym any)
     (!io !fs !fs-ro !net !try)
     (if (or (fx< rows 0) (fx> rows 8589934591) (not (fp/feature-spec-valid-p spec)))
       (cons 'err "feature spec: invalid parameters or row count")
-      (rt/with-ml-epoch sess
-        (lambda ()
-          (let* ((ds (fp/featurespec-dense spec))
-                 (dh (run-dense! sess ds cols rows))
-                 (csr (run-sparse! sess (fp/featurespec-sparse spec) cols rows nil nil (list dh))))
-            (make-featurebatch (ten/tensor-from-rt-handle dh 'f32 (list rows (len ds))) (car csr) (cdr csr))))
-        featurebatch-handles)))
+      (run-columns! sess spec cols cols rows)))
 
   ;; Loads one numeric or jagged source from a shard, reusing repeated sources.
   (def- shard-columns ((shard data/AlnDataShard) (names (list str)) (start i64) (end i64)
                        (jagged bool) (cols (map str any))) -> (map str any)
     (if (null names) cols
       (let* ((name (car names))
-             (x (if (has cols name) (get cols name)
-                  (must (if jagged (data/alndata-read-jagged-batch shard name start end)
-                           (data/alndata-read-dense-batch shard name start end))))))
-        (shard-columns shard (cdr names) start end jagged (put cols name x)))))
+             (next (if (has cols name) cols
+                     (put cols name (must (if jagged (data/alndata-read-jagged-batch shard name start end)
+                                           (data/alndata-read-dense-batch shard name start end)))))))
+        (shard-columns shard (cdr names) start end jagged next))))
 
-  ;; Loads sparse shard inputs. ALNDATA1 does not encode byte-string columns.
+  ;; Keeps scalar and jagged sources in their separate ALNDATA1 namespaces.
   (def- shard-sparse ((shard data/AlnDataShard) (xs (list fp/SparseFeature)) (start i64) (end i64)
-                      (cols (map str any))) -> (map str any)
-    (if (null xs) cols
+                      (cols (map str any)) (lists (map str any))) -> (pair (map str any) (map str any))
+    (if (null xs) (cons cols lists)
       (let* ((f (car xs))
-             (kind (fp/sparsefeature-kind f)))
-        (if (eq kind 'bytes) (error "ALNDATA1 does not store byte strings; use a ByteColumn in featprep-run!")
-          (shard-sparse shard (cdr xs) start end
-                        (shard-columns shard (fp/sparsefeature-sources f) start end (eq kind 'list) cols))))))
+             (kind (fp/sparsefeature-kind f))
+             (names (fp/sparsefeature-sources f)))
+        (cond
+          ((eq kind 'bytes) (error "ALNDATA1 does not store byte strings; use a ByteColumn in featprep-run!"))
+          ((eq kind 'list)
+           (shard-sparse shard (cdr xs) start end cols (shard-columns shard names start end t lists)))
+          (t (shard-sparse shard (cdr xs) start end (shard-columns shard names start end nil cols) lists))))))
 
   ;; Extracts dense source names for the shard loader.
   (def- dense-sources ((xs (list fp/DenseFeature)) (acc (list str))) -> (list str)
@@ -257,11 +276,14 @@
   ;; Reads a nonempty numeric/jagged row interval from an open ALNDATA1 shard.
   (def featprep-run-shard! ((sess rt/RtSession) (spec fp/FeatureSpec) (shard data/AlnDataShard) (start i64) (end i64))
     -> (pair sym any) (!io !fs !fs-ro !net !try)
-    (if (or (fx< start 0) (fx<= end start) (fx> end (data/alndatashard-num-rows shard)) (not (fp/feature-spec-valid-p spec)))
+    (if (or (fx< start 0) (fx<= end start) (fx> end (data/alndatashard-num-rows shard))
+            (fx> (fx- end start) 8589934591) (not (fp/feature-spec-valid-p spec)))
       (cons 'err "feature shard: invalid range or spec")
-      (let ((r (xa-try (lambda ()
-                        (shard-sparse shard (fp/featurespec-sparse spec) start end
-                          (shard-columns shard (dense-sources (fp/featurespec-dense spec) nil) start end nil (map)))))))
+      (let* ((r (xa-try (lambda ()
+                         (shard-sparse shard (fp/featurespec-sparse spec) start end
+                           (shard-columns shard (dense-sources (fp/featurespec-dense spec) nil) start end nil (map))
+                           (map)))))
+             (payload (at r 1)))
         (if (eq (at r 0) 'ok)
-          (featprep-run! sess spec (at r 1) (fx- end start))
-          (cons 'err (at r 1)))))))
+          (run-columns! sess spec (car payload) (cdr payload) (fx- end start))
+          (cons 'err payload))))))
