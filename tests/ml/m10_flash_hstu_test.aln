@@ -160,6 +160,51 @@
     t))
 
 ;; ---------------------------------------------------------------------------
+;; 1b. CUDA uniform-offset HSTU decomposition parity (pure, no GPU needed)
+;; ---------------------------------------------------------------------------
+
+;; Returns the uniform CSR offsets [0, s, 2s, ..., b*s] as a list.
+(def uniform-offs-list (b s i acc)
+  (if (fx> i b) (reverse acc) (uniform-offs-list b s (fx+ i 1) (cons (fx* i s) acc))))
+
+;; Checks one (norm-mode, causal, bias) case: the decomposition the CUDA lowering runs must match the jagged
+;; reference evaluator (norm-mode 2 is unnormalized; it was once divided by sqrt(max_S)).
+(def check-cuda-decomp-case! (b s h d nm causal bias-kind seed)
+  (let* ((tl (fx* b s))
+         (q (det-f32-tensor (list tl h d) seed 0.8))
+         (k (det-f32-tensor (list tl h d) (fx+ seed 1) 0.8))
+         (v (det-f32-tensor (list tl h d) (fx+ seed 2) 0.8))
+         (offs (ten/tensor-from-i64-list (list (fx+ b 1)) (uniform-offs-list b s 0 nil)))
+         (bias (cond
+                 ((eq bias-kind 'toeplitz) (det-f32-tensor (list h (fx- (fx* 2 s) 1)) (fx+ seed 3) 0.5))
+                 ((eq bias-kind 'dense) (det-f32-tensor (list 1 h s s) (fx+ seed 4) 0.5))
+                 (t nil)))
+         (tn (ops/t-hstu-attn q k v offs bias 0.5 nm causal s))
+         (dec (ex/cuda-hstu-fwd-decompose tn))
+         (label (cat "cuda hstu decomposition norm" (str nm) (if causal " causal " " noncausal ") (str bias-kind))))
+    (assert-true (cat label " decomposes") (not (null dec)))
+    (assert-close-list label
+                       (ten/tensor-to-list (ten/ml-eval-pure dec))
+                       (ten/tensor-to-list (ten/ml-eval-pure tn))
+                       1.0e-5)))
+
+;; Runs the decomposition parity cases over every norm mode, both causal settings and all bias layouts, and checks
+;; that non-uniform offsets are declined.
+(def test-cuda-decomp-parity! () !io
+  (check-cuda-decomp-case! 2 4 2 3 0 t 'none 11)
+  (check-cuda-decomp-case! 2 4 2 3 1 nil 'toeplitz 21)
+  (check-cuda-decomp-case! 2 4 2 3 2 t 'none 31)
+  (check-cuda-decomp-case! 2 4 2 3 2 nil 'toeplitz 41)
+  (check-cuda-decomp-case! 3 5 2 4 2 t 'dense 51)
+  (check-cuda-decomp-case! 1 6 1 5 2 nil 'none 61)
+  (let* ((q (det-f32-tensor (list 6 1 2) 71 0.8))
+         (offs (ten/tensor-from-i64-list (list 3) (list 0 2 6)))
+         (tn (ops/t-hstu-attn q q q offs nil 0.5 2 t 4)))
+    (assert-true "cuda hstu decomposition declines non-uniform offsets" (null (ex/cuda-hstu-fwd-decompose tn))))
+  (print "  [OK] M10-1b: CUDA uniform HSTU decomposition matches the jagged reference (norm 0/1/2, causal, biases)")
+  t)
+
+;; ---------------------------------------------------------------------------
 ;; 2. PyTorch 2.5.1 Reference Parity & Autograd VJP Gate
 ;; ---------------------------------------------------------------------------
 
@@ -969,6 +1014,8 @@
                       (not (ptxas-output-zero-spill-p "    0 bytes stack frame, 0 bytes spill stores, 10 bytes spill loads")))
                     ;; 1. Purity gate
                     (test-caps-none-purity! tmpdir)
+                    ;; 1b. CUDA uniform-offset HSTU decomposition vs the jagged reference (pure)
+                    (test-cuda-decomp-parity!)
                     ;; 2 & 3 & 5. Daemon parity, autograd, long-seq, benchmark
                     (let ((sess (assert-ok "rt-start" (rt/rt-start rt-bin "cpu"))))
                       (let ((inner (xa-try

@@ -16,7 +16,7 @@
 ;;; R2 NCCL_BUCKET_ALLREDUCE(_OUT)_ASYNC range-check the bucket count before 8 + n / 8 + 2n.
 ;;; R3 TBE_FWD/TBE_BWD_ADAGRAD_BF16 bound out_f_off + T, B*out_F*D and T, and keep out off tables.
 ;;; R4 TBE_BWD_ADAGRAD_BF16 sizes ht_cap/max_active by min(nnz, rows), checks the nnz_slot and
-;;;    row_acc capacities, lr/eps and 12 distinct slots (else GPU hang or out-of-bounds writes).
+;;;    row_acc capacities, finite lr/eps and 12 distinct slots (else GPU hang or out-of-bounds writes).
 ;;; R5 DLRM_INTERACT_FWD/BWD_BF16 bound B*F*D, need P >= F*(F-1)/2 and non-aliased outputs.
 ;;; R6 COPY_2D_TO_3D/3D_TO_2D/2D_SLICE/UNPACK_SHARDED_BF16 bound their s32 extents and need src != dst.
 ;;; R7 BIAS_RELU / RELU_BIAS_BWD / BCE / ADAM_STEP / GEMM_INTO_BF16 reject aliased outputs.
@@ -210,6 +210,16 @@
              "ERR_INVALID_ARG")
   (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 eps = 0" (tbe-bwd-specs 8 5 5 6)
              (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 lr = inf" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 inf 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 eps = 1e39 (f32 inf)" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 1e39"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_F16 lr = 1e39 (f32 inf)"
+             (cons "f16 20" (cons "f32 5" (cons "i64 2" (cons "i32 6" (cons "i32 5" (cons "f16 16" (list-tail (tbe-bwd-specs 8 5 5 6) 6)))))))
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_F16 " (hj h) " 2 2 4 2 0 0 8 5 1e39 0.000001"))
              "ERR_INVALID_ARG")
   (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 valid" (tbe-bwd-specs 8 5 5 6)
              (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))

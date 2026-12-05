@@ -252,6 +252,11 @@ static uint32_t rt_shm_handle_bin_upload(RtState *st, const uint8_t *head, const
     if ((size_t)(req_len - RT_SHM_BIN_HDR) != expected) {
         return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n");
     }
+    /* This frame bypasses handle_line, so it repeats the UPLOAD_INLINE/UPLOAD capture check
+     * before allocating anything: memset nodes cannot record a larger upload. */
+    if (st->is_cuda && st->cu.is_capturing && !rt_cuda_upload_capturable(expected)) {
+        return rt_shm_write_text(resp, resp_cap, "ERR 0 0 ERR_CAPTURE " RT_CGRAPH_NO_UPLOAD "\n");
+    }
     uint64_t h = 0;
     char errbuf[256] = {0};
     int slot = rt_alloc_slot_ex(st, dt, (int64_t)numel_u64, false, &h, errbuf, sizeof(errbuf));
@@ -294,6 +299,9 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uin
     const char *err_msg = NULL;
     if (st->poisoned) {
         err_msg = "ERR_SESSION_POISONED session is poisoned";
+    } else if (st->cu.is_capturing) {
+        /* As handle_line refuses DOWNLOAD*: the readback would sync the capturing stream. */
+        err_msg = "ERR_CAPTURE " RT_CGRAPH_NO_DOWNLOAD;
     } else if (req_len != RT_SHM_BIN_HDR) {
         err_msg = "ERR_PARSE binary download expects 12-byte request";
     } else {
@@ -331,6 +339,26 @@ static uint32_t rt_shm_handle_bin_download(RtState *st, const uint8_t *head, uin
     if (elen > (size_t)resp_cap - 1u) elen = (size_t)resp_cap - 1u;
     if (elen > 0) memcpy(resp + 1, err_msg, elen);
     return (uint32_t)(1u + elen);
+}
+
+/* A failed binary frame ends an open capture, as send_err does for a failed text request (the
+ * graph would silently lack the frame's work), and its error text (a "\n"-terminated line when
+ * text is set) gets the same note when it fits. Returns the response length. */
+static uint32_t rt_shm_note_capture_abort(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap, bool text) {
+    if (!rt_cgraph_abort_capture(st)) return n;
+    static const char note[] = " (CUDA Graph capture aborted)";
+    uint32_t body = (text && n > 0u && resp[n - 1u] == '\n') ? n - 1u : n;
+    if ((uint64_t)body + (sizeof(note) - 1u) + (text ? 1u : 0u) > (uint64_t)cap) return n;
+    memcpy(resp + body, note, sizeof(note) - 1u);
+    body += (uint32_t)(sizeof(note) - 1u);
+    if (text) resp[body++] = '\n';
+    return body;
+}
+
+/* Writes the text error for a request the ring rejects before handle_line runs (framing errors),
+ * aborting an open capture with the same note, as send_err does (rev-1 R47 LOW-1). */
+static uint32_t rt_shm_text_err(RtState *st, uint8_t *resp, uint32_t cap, const char *msg) {
+    return rt_shm_note_capture_abort(st, resp, rt_shm_write_text(resp, cap, msg), cap, true);
 }
 
 /* Checks whether the paired AF_UNIX client socket has closed or errored. */
@@ -417,8 +445,8 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         /* Acquire after req_seq: pairs with the client's release-store of req_len before req_seq. */
         uint32_t rlen = atomic_load_explicit(&hdr->req_len, memory_order_acquire);
         if (rlen > st->shm_req_cap) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                           "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n");
+            uint32_t n = rt_shm_text_err(st, resp_buf, st->shm_resp_cap,
+                                         "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n");
             rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
@@ -429,11 +457,17 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
         if (rlen > 0) memcpy(head, req_buf, rlen < RT_SHM_BIN_HDR ? rlen : RT_SHM_BIN_HDR);
         if (rlen > 0 && head[0] == RT_SHM_BIN_UPLOAD) {
             uint32_t n = rt_shm_handle_bin_upload(st, head, req_buf, rlen, resp_buf, st->shm_resp_cap);
+            if (n >= 4u && memcmp(resp_buf, "ERR ", 4) == 0) {
+                n = rt_shm_note_capture_abort(st, resp_buf, n, st->shm_resp_cap, true);
+            }
             rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
         if (rlen > 0 && head[0] == RT_SHM_BIN_DOWNLOAD) {
             uint32_t n = rt_shm_handle_bin_download(st, head, rlen, resp_buf, st->shm_resp_cap);
+            if (n >= 1u && resp_buf[0] == RT_SHM_BIN_ERR) {
+                n = rt_shm_note_capture_abort(st, resp_buf, n, st->shm_resp_cap, false);
+            }
             rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
@@ -446,8 +480,8 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             if ((size_t)rlen + 1u > heap_cap) {
                 char *nb = (char *)realloc(heap_line, (size_t)rlen + 1u);
                 if (!nb) {
-                    uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                                   "ERR 0 0 ERR_OOM failed to allocate line buffer\n");
+                    uint32_t n = rt_shm_text_err(st, resp_buf, st->shm_resp_cap,
+                                                 "ERR 0 0 ERR_OOM failed to allocate line buffer\n");
                     rt_shm_publish_resp(hdr, cur_seq, n);
                     continue;
                 }
@@ -469,7 +503,7 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
             bad = "ERR 0 0 ERR_PARSE embedded LF not allowed\n";
         }
         if (bad != NULL) {
-            uint32_t n = rt_shm_write_text(resp_buf, st->shm_resp_cap, bad);
+            uint32_t n = rt_shm_text_err(st, resp_buf, st->shm_resp_cap, bad);
             rt_shm_publish_resp(hdr, cur_seq, n);
             continue;
         }
@@ -482,8 +516,9 @@ static bool rt_shm_serve_loop(RtState *st, int cli_fd, volatile sig_atomic_t *st
 
         uint32_t out_len = 0;
         if (st->shm_resp_overflow) {
-            out_len = rt_shm_write_text(resp_buf, st->shm_resp_cap,
-                                        "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n");
+            /* The client sees a failure, so a capture must not keep the request's work. */
+            out_len = rt_shm_text_err(st, resp_buf, st->shm_resp_cap,
+                                      "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n");
         } else {
             out_len = (uint32_t)st->shm_resp_pos;
         }

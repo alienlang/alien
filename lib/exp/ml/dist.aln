@@ -176,6 +176,14 @@
       acc
       (zip-to-map (cdr ks) (cdr vs) (put acc (car ks) (car vs)))))
 
+  ;; Drops adjacent duplicates from sorted DDP keys: a repeated key would be reduced twice and its
+  ;; first result handle overwritten (leaked) when the results are put into the gradient map.
+  (def- dedupe-sorted-keys ((ks (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) (reverse acc))
+      ((and (not (null acc)) (equal (car ks) (car acc))) (dedupe-sorted-keys (cdr ks) acc))
+      (t (dedupe-sorted-keys (cdr ks) (cons (car ks) acc)))))
+
   ;; Returns true only for pre-execution daemon limits on the number of ops or outputs.
   (def- batch-limit-p ((r (pair sym any))) -> bool
     (and (eq (car r) 'err) (stringp (cdr r)) (s/starts-with (cdr r) "ERR ")
@@ -571,11 +579,11 @@
               (ddp-sync-grads-loop! pg seq1 (cdr ks) local-grads scale
                                     (put acc k (cdr scaled-r)))))))))
 
-  ;; Synchronizes gradients across pg in sorted key order, scaling by 1/global_valid (0 if 0).
+  ;; Synchronizes gradients across pg in sorted, de-duplicated key order, scaling by 1/global_valid (0 if 0).
   (def ddp-sync-grads! ((pg DistGroup) (seq i64) (param-keys (list str))
                         (local-grads any) (local-valid-tokens any)) -> (pair sym any) (!io !fs !net !try)
     (let* ((sess (distgroup-sess pg))
-           (sorted-ks (s/sort-strings param-keys))
+           (sorted-ks (dedupe-sorted-keys (s/sort-strings param-keys) '()))
            (lv-t (ten/tensor-from-f64-list '(1) (list (to-f64 local-valid-tokens))))
            (vr (dist-all-reduce! pg seq lv-t 'sum)))
       (if (eq (car vr) 'err)
@@ -1816,10 +1824,10 @@
            (ddp-bucket-plan-loop (cdr ks) local-grads cap-bytes
                                  (list k) kb kdt (cons (reverse cur-keys) acc)))))))
 
-  ;; Pure planner grouping sorted parameter keys into contiguous buckets up to bucket-cap-bytes.
+  ;; Pure planner grouping sorted, de-duplicated parameter keys into contiguous buckets up to bucket-cap-bytes.
   (def ddp-bucket-plan ((param-keys (list str)) (local-grads any) (bucket-cap-bytes i64)) -> (list (list str))
     (let ((cap (if (fx<= bucket-cap-bytes 1) 1 bucket-cap-bytes)))
-      (ddp-bucket-plan-loop (s/sort-strings param-keys) local-grads cap '() 0 'f32 '())))
+      (ddp-bucket-plan-loop (dedupe-sorted-keys (s/sort-strings param-keys) '()) local-grads cap '() 0 'f32 '())))
 
   ;; Flattens all gradient tensors for bucket keys ks into 1D tensors for concatenation.
   (def- flatten-bucket-grads ((ks (list str)) (local-grads any)

@@ -212,6 +212,26 @@
     (let ((hit (assoc i pairs)))
       (lens-with-loop (fx+ i 1) n pairs (cons (if (null hit) 0 (cdr hit)) acc)))))
 
+;; A final dynamic block whose 16 repeat starts at the last literal/length length (code 257) and ends in
+;; the distance lengths, which RFC 1951 3.2.7 codes as one sequence: literal/length lengths 65:1, 256:2,
+;; 257:2 and four 2-bit distance codes; the data is "A", a length-3 distance-1 match and end-of-block.
+(def- dyn-cross16 () -> str
+  (let* ((w0 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 1 5) 3 5) 14 4))
+         (w1 (put3 w0 (list 2 0 2 0 0 0 0 0 0 0 0 0 0 0 0 2 0 2)))
+         (w2 (bput (bcode (bput (bcode (bcode (bput (bcode w1 3 2) 54 7) 0 2) 3 2) 127 7) 3 2) 41 7))
+         (w3 (bcode (bcode (bput (bcode (bcode w2 1 2) 2 2) 0 2) 1 2) 1 2)))
+    (bdone (bcode (bcode (bcode (bcode w3 0 1) 3 2) 0 2) 2 2))))
+
+;; A final dynamic block whose 18 run of 11 zeros covers literal/length codes 258..265 and distance codes
+;; 0..2; distance code 3 is the lone 1-bit code. The data is "AAAA", a length-3 distance-4 match and
+;; end-of-block.
+(def- dyn-cross18 () -> str
+  (let* ((w0 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 9 5) 3 5) 14 4))
+         (w1 (put3 w0 (list 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 2 0 2)))
+         (w2 (bput (bcode (bput (bcode (bcode (bput (bcode w1 0 1) 54 7) 2 2) 0 1) 127 7) 0 1) 41 7))
+         (w3 (bcode (bput (bcode (bcode (bcode w2 3 2) 3 2) 0 1) 0 7) 2 2)))
+    (bdone (bcode (bcode (bcode (bcode (bcode (bcode (bcode w3 0 1) 0 1) 0 1) 0 1) 3 2) 0 1) 2 2))))
+
 ;; k empty non-final fixed Huffman blocks, then a final one holding the literal "z".
 (def- fixed-run ((w Bw) (k i64)) -> Bw
   (if (fx<= k 0) (fx-lit (fx-lit (bput (bput w 1 1) 1 2) 122) 256) (fixed-run (fx-lit (bput (bput w 0 1) 1 2) 256) (fx- k 1))))
@@ -298,7 +318,17 @@
     (check "level 0 emits a stored block" (fx= (fxand (fxshr (byte (z/deflate-compress-level (prose) 0) 0) 1) 3) 0))
     (check "short input emits a fixed block" (fx= (fxand (fxshr (byte (z/deflate-compress "abcabc") 0) 1) 3) 1))
     (check "long text emits a dynamic block" (fx= (fxand (fxshr (byte (z/deflate-compress (json-doc 50)) 0) 1) 3) 2))
-    (check "noise falls back to stored" (fx= (fxand (fxshr (byte (z/deflate-compress (noise 5 3000)) 0) 1) 3) 0))))
+    (check "noise falls back to stored" (fx= (fxand (fxshr (byte (z/deflate-compress (noise 5 3000)) 0) 1) 3) 0))
+    (check "noise grows by at most 42 bits per started 16 KiB plus 1 byte" (grows-within (noise 17 131073) 0))))
+
+;; True when compressing data at every level from lv to 9 adds at most 42 bits per started 16 KiB of input plus
+;; one byte: the bound behind "inputs up to 64 MiB minus 24 KiB always fit" (level 0 stores 64 KiB blocks).
+(def- grows-within ((data str) (lv i64)) -> bool
+  (let ((n (len data)))
+    (cond
+      ((fx> lv 9) t)
+      ((fx> (len (z/deflate-compress-level data lv)) (fx+ (fx+ n 1) (fxshr (fx+ (fx* 42 (fx/ (fx+ n 16383) 16384)) 7) 3))) nil)
+      (t (grows-within data (fx+ lv 1))))))
 
 ;; Compression ratios on JSON, source-like text and repetitive data.
 (def- t-ratios ((tl Tally)) -> Tally
@@ -387,6 +417,9 @@
       (check "incomplete code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 0 0 1 0)))) "deflate: invalid code length code lengths"))
       (check "empty code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 0 0 0 0)))) "deflate: invalid code length code lengths"))
       (check "oversubscribed code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 1 1 1 0)))) "deflate: invalid code length code lengths"))
+      (check "16 repeat from the last literal/length length into the distance lengths"
+             (ok-is (z/deflate-decompress (dyn-cross16)) "AAAA"))
+      (check "18 zero run across the literal/length and distance lengths" (ok-is (z/deflate-decompress (dyn-cross18)) "AAAAAAA"))
       (check "every proper prefix is rejected" (prefixes-rejected ok-stream 0)))))
 
 ;; True when every proper prefix of a raw stream fails to decode.
