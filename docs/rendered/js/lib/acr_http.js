@@ -2759,26 +2759,29 @@ function acr_http__httpSharedListeners(fd, n) {
 
 /**
  * Builds supervisor specs for all listeners so shutdown covers the entire group.
- * The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+ * Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
  */
 // local
-/** @template E @param {readonly bigint[]} listeners @param {Pid<AcrHttp__HttpReaperMsg>} reaper @param {bigint} pollMs @param {readonly E[]} acc @caps (!io !actors !dyn) @returns {readonly E[]} */
-function acr_http__httpListenerSpecs(listeners, reaper, pollMs, acc) {
+/** @param {readonly bigint[]} listeners @param {Pid<AcrHttp__HttpReaperMsg>} reaper @param {bigint} pollMs @caps (!io !actors !e) @ensures al_truthy(sup.childspec(sym, sym, Bange)) @returns {readonly unknown[]} */
+function acr_http__httpListenerSpecs(listeners, reaper, pollMs) {
   if ((listeners === null)) {
-    return acc;
+    return null;
   } else {
-    const spec = (
-      (0n === 1n)
-        ? sym("spec")
-        : [sym("http-listener"), acr_http__acceptLoopActor, [head(listeners), reaper, pollMs]]
+    return cons(
+      sup.acrChildSpec(
+        sym("http-listener"),
+        (() => {
+          return acr_http__acceptLoopActor(head(listeners), reaper, pollMs);
+        })
+      ),
+      acr_http__httpListenerSpecs(tail(listeners), reaper, pollMs)
     );
-    return acr_http__httpListenerSpecs(tail(listeners), reaper, pollMs, cons(spec, acc));
   }
 }
 
 /** Acquires all listeners before starting actors, returning nil if any bind fails. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @param {bigint} n @param {boolean} reuseport @caps (!io !actors !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
   const lp = (al_truthy(reuseport) ? net.acrTcpListenReuseportOpt(port) : net.acrTcpListenOpt(port));
   if ((lp === null)) {
@@ -2809,8 +2812,8 @@ function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
         }),
         null
       );
-      const specs = acr_http__httpListenerSpecs(acceptListeners, reaper, pollMs, null);
-      const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+      const specs = acr_http__httpListenerSpecs(acceptListeners, reaper, pollMs);
+      const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
       const handle = acr_http__hrec(new Map([
         [sym(":lfd"), lfd],
         [sym(":listeners"), listeners],
@@ -2840,7 +2843,7 @@ function acr_http__httpStartImpl(port, handler, opts, n, reuseport) {
  * Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
  * :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpStart(port, handler, opts) {
   const n = acr_http__optI64(opts, sym(":acceptors"), ((port < 0n) ? 1n : 4n));
   const reuseport = (
@@ -2856,13 +2859,13 @@ function acr_http__acrHttpStart(port, handler, opts) {
 }
 
 /** Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpListen(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
 
 /** Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpServe(port, handler) {
   return acr_http__acrHttpStart(port, handler, new Map());
 }
@@ -3248,7 +3251,7 @@ function acr_http__httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo) {
 
 /** Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil. */
 // local
-/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {(ReadonlyMap<string, X> | null)} */
+/** @template U, V, W, X @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !e) @returns {(ReadonlyMap<string, X> | null)} */
 function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
   const lp = net.acrTcpListenOpt(port);
   if ((lp === null)) {
@@ -3271,8 +3274,15 @@ function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
       }),
       null
     );
-    const specs = [[sym("https-listener"), acr_http__httpsAcceptLoopActor, [lfd, certDer, privSeed, reaper, hsTmo]]];
-    const supPid = sup.startSupervisorOpts(sym("one-for-one"), specs, 100n, 60n);
+    const specs = [
+      sup.acrChildSpec(
+        sym("https-listener"),
+        (() => {
+          return acr_http__httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo);
+        })
+      )
+    ];
+    const supPid = sup.startSupervisorTypedOpts(sym("one-for-one"), specs, 100n, 60n);
     const _ready = (() => {
       const __xar_msg = recvTimeout(5000n); // recv-match
       if (__xar_msg === null) {
@@ -3301,14 +3311,14 @@ function acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts) {
  * Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
  * Returned server handle works with acr-http-port and acr-http-stop.
  */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !fs-ro !actors !e) @returns {R} */
 function acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, opts) {
   const srv = ((0n === 1n) ? sym("server") : acr_http__httpsStartImpl(port, handler, certDer, privSeed, opts));
   return srv;
 }
 
 /** Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options. */
-/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !dyn !e) @returns {R} */
+/** @template V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {string} certDer @param {string} privSeed @caps (!io !fs-ro !actors !e) @returns {R} */
 function acr_http__acrHttpsServe(port, handler, certDer, privSeed) {
   return acr_http__acrHttpsServeOpts(port, handler, certDer, privSeed, new Map());
 }
@@ -3805,7 +3815,7 @@ function acr_http__acrHttpsSessionClose(sess) {
 }
 
 /** Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address. */
-/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !dyn !e) @returns {R} */
+/** @template U, V, W, R @param {bigint} port @param {((a0: ReadonlyMap<string, V>) => ReadonlyMap<string, W>)} handler @param {bigint} nAcceptors @param {(ReadonlyMap<string, U> | null)} opts @caps (!io !actors !e) @returns {R} */
 function acr_http__acrHttpServeMulti(port, handler, nAcceptors, opts) {
   const srv = (
     (0n === 1n)

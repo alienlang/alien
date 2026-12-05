@@ -2816,21 +2816,29 @@ func httpSharedListeners(fd int64, n int64) []int64 {
 }
 
 // Builds supervisor specs for all listeners so shutdown covers the entire group.
-// The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+// Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 // local
-// !caps: (!io !actors !dyn)
-func httpListenerSpecs[E any](listeners []int64, reaper AlPid[HttpReaperMsg], pollMs int64, acc []E) []E {
-	if (listeners == nil) {
-		return acc
-	} else {
-		spec := func() any { if (0 == 1) { return alSym("spec") }; return []any{alSym("http-listener"), acceptLoopActor, []any{alHead(listeners), reaper, pollMs}} }()
-		return httpListenerSpecs(alTail(listeners), reaper, pollMs, alCons(spec, acc))
-	}
+// !caps: (!io !actors !e)
+func httpListenerSpecs(listeners []int64, reaper AlPid[HttpReaperMsg], pollMs int64) []any {
+	result := func() []any {
+		if (listeners == nil) {
+			return nil
+		} else {
+			return alCons(sup.acrChildSpec(
+				alSym("http-listener"),
+				func() any {
+					return acceptLoopActor(alHead(listeners), reaper, pollMs)
+				},
+			), httpListenerSpecs(alTail(listeners), reaper, pollMs))
+		}
+	}()
+	alAssert(alTruthy(sup.childspec(sym, sym, Bange)), "ensures")
+	return result
 }
 
 // Acquires all listeners before starting actors, returning nil if any bind fails.
 // local
-// !caps: (!io !actors !dyn !e)
+// !caps: (!io !actors !e)
 func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U, n int64, reuseport bool) *map[AlSym]X {
 	lp := func() any { if alTruthy(reuseport) { return net.acrTcpListenReuseportOpt(port) }; return net.acrTcpListenOpt(port) }()
 	if (lp == nil) {
@@ -2867,8 +2875,8 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 				},
 				nil,
 			)
-			specs := httpListenerSpecs(acceptListeners, reaper, pollMs, nil)
-			supPid := sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+			specs := httpListenerSpecs(acceptListeners, reaper, pollMs)
+			supPid := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
 			handle := hrec(
 				map[any]any{
 					alSym(":lfd"): lfd,
@@ -2902,7 +2910,7 @@ func httpStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSy
 
 // Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 // :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-// !caps: (!io !actors !dyn !e)
+// !caps: (!io !actors !e)
 func acrHttpStart[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, opts *map[AlSym]U) R {
 	n := optI64(opts, alSym(":acceptors"), func() any { if (port < 0) { return 1 }; return 4 }())
 	reuseport := (mapp(opts) && alHas(opts, alSym(":reuseport")) && (!(alGet(opts, alSym(":reuseport")) == nil)))
@@ -2923,13 +2931,13 @@ func acrHttpStart[U any, V any, W any, R any](port int64, handler func(map[AlSym
 }
 
 // Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-// !caps: (!io !actors !dyn !e)
+// !caps: (!io !actors !e)
 func acrHttpListen[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
 	return acrHttpStart(port, handler, map[any]any{})
 }
 
 // Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-// !caps: (!io !actors !dyn !e)
+// !caps: (!io !actors !e)
 func acrHttpServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W) R {
 	return acrHttpStart(port, handler, map[any]any{})
 }
@@ -3341,7 +3349,7 @@ func httpsAcceptLoopActor(lfd int64, certDer string, privSeed string, reaper AlP
 
 // Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 // local
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) *map[AlSym]X {
 	lp := net.acrTcpListenOpt(port)
 	if (lp == nil) {
@@ -3365,13 +3373,14 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 			nil,
 		)
 		specs := []any{
-			[]any{
+			sup.acrChildSpec(
 				alSym("https-listener"),
-				httpsAcceptLoopActor,
-				[]any{lfd, certDer, privSeed, reaper, hsTmo},
-			},
+				func() any {
+					return httpsAcceptLoopActor(lfd, certDer, privSeed, reaper, hsTmo)
+				},
+			),
 		}
-		supPid := sup.startSupervisorOpts(alSym("one-for-one"), specs, 100, 60)
+		supPid := sup.startSupervisorTypedOpts(alSym("one-for-one"), specs, 100, 60)
 		_ready := func() any {
 			__xar_msg := alRecvTimeout(5000) // recv-match
 			if __xar_msg == nil {
@@ -3404,14 +3413,14 @@ func httpsStartImpl[U any, V any, W any, X any](port int64, handler func(map[AlS
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 // Returned server handle works with acr-http-port and acr-http-stop.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrHttpsServeOpts[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string, opts *map[AlSym]U) R {
 	srv := func() any { if (0 == 1) { return alSym("server") }; return httpsStartImpl(port, handler, certDer, privSeed, opts) }()
 	return srv
 }
 
 // Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-// !caps: (!io !fs-ro !actors !dyn !e)
+// !caps: (!io !fs-ro !actors !e)
 func acrHttpsServe[V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, certDer string, privSeed string) R {
 	return acrHttpsServeOpts(port, handler, certDer, privSeed, map[any]any{})
 }
@@ -3906,7 +3915,7 @@ func acrHttpsSessionClose(sess HttpsSession) bool {
 }
 
 // Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-// !caps: (!io !actors !dyn !e)
+// !caps: (!io !actors !e)
 func acrHttpServeMulti[U any, V any, W any, R any](port int64, handler func(map[AlSym]V) map[AlSym]W, nAcceptors int64, opts *map[AlSym]U) R {
 	srv := func() any {
 		if (0 == 1) {

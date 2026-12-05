@@ -2413,24 +2413,25 @@ http_shared_listeners(Fd, N) ->
     end.
 
 %% Builds supervisor specs for all listeners so shutdown covers the entire group.
-%% The supervisor spawns each spec's actor dynamically, so the escaping accept actor needs !dyn here.
+%% Each spec carries the listener's accept-actor thunk, so the supervisor starts it statically.
 % local
-% !caps: (!io !actors !dyn)
-% -spec http_listener_specs(list(integer()), pid(), integer(), list(E)) -> list(E).
-http_listener_specs(Listeners, Reaper, PollMs, Acc) ->
-    case (Listeners =:= nil orelse Listeners =:= []) of
-        true -> Acc;
+% !caps: (!io !actors !e)
+% -spec http_listener_specs(list(integer()), pid(), integer()) -> list().
+http_listener_specs(Listeners, Reaper, PollMs) ->
+    Result_1 = case (Listeners =:= nil orelse Listeners =:= []) of
+        true -> nil;
         false ->
-            Spec = case (0 =:= 1) of
-                true -> spec;
-                false -> ['http-listener', fun accept_loop_actor/3, [al_car(Listeners), Reaper, PollMs]]
-            end,
-            http_listener_specs(al_cdr(Listeners), Reaper, PollMs, al_cons(Spec, Acc))
-    end.
+            al_cons(acr_supervisor:acr_child_spec(
+    'http-listener',
+    fun() -> accept_loop_actor(al_car(Listeners), Reaper, PollMs) end
+), http_listener_specs(al_cdr(Listeners), Reaper, PollMs))
+    end,
+    al_assert(al_truthy(acr_supervisor:childspec(sym, sym, '!e')), "ensures"),
+    Result_1.
 
 %% Acquires all listeners before starting actors, returning nil if any bind fails.
 % local
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec http_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil, integer(), boolean()) -> #{atom() => X} | nil.
 http_start_impl(Port, Handler, Opts, N, Reuseport) ->
     Lp = case al_truthy(Reuseport) of
@@ -2464,8 +2465,8 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
                     Cfg = #{':read-timeout-ms' => opt_i64(Opts, ':read-timeout-ms', 15000), ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
                     PollMs = opt_i64(Opts, ':accept-poll-ms', 200),
                     Reaper = spawn(fun() -> al_apply(fun() -> conn_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs, nil),
-                    SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+                    Specs = http_listener_specs(AcceptListeners, Reaper, PollMs),
+                    SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
                     Handle = hrec(#{':lfd' => Lfd, ':listeners' => Listeners, ':port' => BoundPort, ':sup' => SupPid, ':reaper' => Reaper}),
                     receive
                         ['sup-ready', P, _] when (P =:= SupPid) -> Handle
@@ -2478,7 +2479,7 @@ http_start_impl(Port, Handler, Opts, N, Reuseport) ->
 
 %% Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
 %% :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_start(integer(), fun((#{atom() => V}) -> #{atom() => W}), #{atom() => U} | nil) -> R.
 acr_http_start(Port, Handler, Opts) ->
     N = opt_i64(
@@ -2513,13 +2514,13 @@ acr_http_start(Port, Handler, Opts) ->
     Srv.
 
 %% Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle map.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_listen(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_listen(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
 
 %% Alias for acr-http-listen starting a green-actor HTTP/1.1 server on port with default options.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_serve(integer(), fun((#{atom() => V}) -> #{atom() => W})) -> R.
 acr_http_serve(Port, Handler) ->
     acr_http_start(Port, Handler, #{}).
@@ -2855,7 +2856,7 @@ https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) ->
 
 %% Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle map or nil.
 % local
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec https_start_impl(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> #{atom() => X} | nil.
 https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
     Lp = acr_net:acr_tcp_listen_opt(Port),
@@ -2868,8 +2869,13 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
             Cfg = #{':read-timeout-ms' => RdTmo, ':write-timeout-ms' => opt_i64(Opts, ':write-timeout-ms', 15000), ':max-header-bytes' => opt_i64(Opts, ':max-header-bytes', 65536), ':max-body-bytes' => opt_i64(Opts, ':max-body-bytes', 16777216), ':max-keep-alive-requests' => opt_i64(Opts, ':max-keep-alive-requests', 1000)},
             HsTmo = opt_i64(Opts, ':handshake-timeout-ms', RdTmo),
             Reaper = spawn(fun() -> al_apply(fun() -> https_reaper_loop(Handler, Cfg, self(), #{}) end, nil) end),
-            Specs = [['https-listener', fun https_accept_loop_actor/5, [Lfd, CertDer, PrivSeed, Reaper, HsTmo]]],
-            SupPid = acr_supervisor:start_supervisor_opts('one-for-one', Specs, 100, 60),
+            Specs = [
+                acr_supervisor:acr_child_spec(
+                    'https-listener',
+                    fun() -> https_accept_loop_actor(Lfd, CertDer, PrivSeed, Reaper, HsTmo) end
+                )
+            ],
+            SupPid = acr_supervisor:start_supervisor_typed_opts('one-for-one', Specs, 100, 60),
             _Ready = receive
                 ['sup-ready', P, _] when (P =:= SupPid) -> ok
             after 5000 ->
@@ -2880,7 +2886,7 @@ https_start_impl(Port, Handler, CertDer, PrivSeed, Opts) ->
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
 %% Returned server handle works with acr-http-port and acr-http-stop.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_serve_opts(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string(), #{atom() => U} | nil) -> R.
 acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv = case (0 =:= 1) of
@@ -2890,7 +2896,7 @@ acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, Opts) ->
     Srv.
 
 %% Starts a supervised green-actor HTTPS (TLS 1.3) server on port with default options.
-% !caps: (!io !fs-ro !actors !dyn !e)
+% !caps: (!io !fs-ro !actors !e)
 % -spec acr_https_serve(integer(), fun((#{atom() => V}) -> #{atom() => W}), string(), string()) -> R.
 acr_https_serve(Port, Handler, CertDer, PrivSeed) ->
     acr_https_serve_opts(Port, Handler, CertDer, PrivSeed, #{}).
@@ -3347,7 +3353,7 @@ acr_https_session_close(Sess) ->
     acr_tls:acr_tls_close(httpssession_conn(Sess)).
 
 %% Starts a supervised HTTP/1.1 server with 1..16 listeners on the same bind address.
-% !caps: (!io !actors !dyn !e)
+% !caps: (!io !actors !e)
 % -spec acr_http_serve_multi(integer(), fun((#{atom() => V}) -> #{atom() => W}), integer(), #{atom() => U} | nil) -> R.
 acr_http_serve_multi(Port, Handler, NAcceptors, Opts) ->
     Srv = case (0 =:= 1) of

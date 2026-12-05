@@ -1472,7 +1472,7 @@
       (ws-accept-loop lfd reaper poll-ms)))
 
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with custom WsOpts.
-  (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+  (def (acr-ws-serve-opts r !e) ((port i64) (handler (fn (WsConn) r !e)) (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -1480,15 +1480,16 @@
                (bound-port (cdr lp))
                (poll-ms (wsopts-accept-poll-ms opts))
                (reaper (spawn (lambda () (ws-reaper-loop handler opts (self) (map))) nil))
-               (specs (list (list 'ws-listener ws-accept-loop (list lfd reaper poll-ms))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (specs (list (sup/acr-child-spec 'ws-listener
+                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
           (make-wsserver lfd bound-port sup-pid reaper)))))
 
   ;; Start a supervised green-actor WebSocket server on port (0 = ephemeral) with default WsOpts.
-  (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+  (def (acr-ws-serve r !e) ((port i64) (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !e)
     (acr-ws-serve-opts port handler (acr-ws-default-opts)))
 
   ;; Return the bound TCP port number of a running WebSocket server.
@@ -2232,7 +2233,7 @@
   ;; by read-timeout-ms (15 s when <= 0). TLS record writes use acr_tls's fixed per-record write timeout.
   (def (acr-wss-serve-opts r !e) ((port i64) (cert-der str) (priv-seed str)
                                   (handler (fn (WsConn) r !e))
-                                  (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+                                  (opts WsOpts)) -> (? WsServer) (!io !fs-ro !actors !e)
     (let ((lp (net/acr-tcp-listen-opt port)))
       (if (null lp)
         nil
@@ -2242,8 +2243,9 @@
                (reaper (spawn (lambda ()
                          (wss-reaper-loop cert-der priv-seed handler opts (self) (map)))
                          nil))
-               (specs (list (list 'wss-listener ws-accept-loop (list lfd reaper poll-ms))))
-               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-opts 'one-for-one specs 100 60))
+               (specs (list (sup/acr-child-spec 'wss-listener
+                              (lambda () (ws-accept-loop lfd reaper poll-ms)))))
+               ((sup-pid (pid WsSupCmd)) (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
                (_ready (recv-match
                          ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
                          ((:after 5000) 'timeout))))
@@ -2251,5 +2253,5 @@
 
   ;; Start a supervised green-actor WSS server on port (0 = ephemeral) with default WsOpts.
   (def (acr-wss-serve r !e) ((port i64) (cert-der str) (priv-seed str)
-                             (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !dyn !e)
+                             (handler (fn (WsConn) r !e))) -> (? WsServer) (!io !fs-ro !actors !e)
     (acr-wss-serve-opts port cert-der priv-seed handler (acr-ws-default-opts))))
