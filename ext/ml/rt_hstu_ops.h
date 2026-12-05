@@ -471,6 +471,9 @@ static void hstu_fwd_qtile(const float *Q, const float *K, const float *V,
                            int64_t h, int64_t max_S, int64_t bias_H,
                            float scale, float norm_scale, bool causal,
                            int64_t q0) {
+/* CR1-W1 begin */
+    if (!rel_bias) max_S = 1; /* Bound unused bias indexing; normalization was computed by the caller. */
+/* CR1-W1 end */
     int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
     int64_t row_st = H * D;
     const float *Qb = Q + (start_b * H + h) * D;
@@ -588,6 +591,9 @@ static void hstu_bwd_bh(const float *dO, const float *Q, const float *K, const f
                         int64_t h, int64_t max_S, int64_t bias_H,
                         float scale, float norm_scale, bool causal) {
     if (L_b <= 0) return;
+/* CR1-W1 begin */
+    if (!rel_bias) max_S = 1; /* No bias extent is needed, regardless of the caller's max_S. */
+/* CR1-W1 end */
     int64_t row_st = H * D;
     const float *dOb = dO + (start_b * H + h) * D;
     const float *Qb  = Q  + (start_b * H + h) * D;
@@ -966,12 +972,6 @@ static bool rt_hstu_validate(const RtState *st,
     if (offs->numel < 1 || offs->numel - 1 != B) {
         return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "HSTU_ATTN seq_offsets length must be B+1");
     }
-/* CR1-W1 begin */
-    /* Bound signed relative-index arithmetic even without a bias tensor. */
-    if (Q->dtype == DT_BF16 && max_S > INT64_MAX / 2) {
-        return rt_op_err(errcode, errbuf, errsz, "BAD_ARG", "BF16 HSTU_ATTN max_S out of range");
-    }
-/* CR1-W1 end */
     int64_t bias_numel = 0;
     if (rel_bias) {
         if ((bias_H != 1 && bias_H != H) || max_S <= 0) {
@@ -1090,6 +1090,7 @@ static bool hstu_fwd_qtile_bf16(const uint16_t *Q, const uint16_t *K, const uint
                                 int64_t h, int64_t max_S, int64_t bias_H,
                                 float scale, float norm_scale, bool causal,
                                 int64_t q0) {
+    if (!rel_bias) max_S = 1; /* Bound unused bias indexing, as in the f32 kernel. */
     int br = (L_b - q0 < HSTU_BR) ? (int)(L_b - q0) : HSTU_BR;
     int64_t row_st = H * D;
     const uint16_t *Qb = Q + (start_b * H + h) * D;
@@ -1231,6 +1232,7 @@ static void hstu_bwd_bh_bf16(const uint16_t *dO, const uint16_t *Q, const uint16
                              int64_t h, int64_t max_S, int64_t bias_H,
                              float scale, float norm_scale, bool causal) {
     if (L_b <= 0) return;
+    if (!rel_bias) max_S = 1; /* No bias extent is needed, as in the f32 kernel. */
     int64_t row_st = H * D;
     const uint16_t *dOb = dO + (start_b * H + h) * D;
     const uint16_t *Qb  = Q  + (start_b * H + h) * D;
