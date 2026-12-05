@@ -6679,7 +6679,9 @@ pub fn xa_air_rt_pal_compat_routines() -> Val {
 /// Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 /// reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 /// Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-/// past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+/// past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+/// air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+/// and the scalar marshalers only compute, compare or convert integers and floats.
 pub fn xa_air_rt_pal_ffi_routines() -> Val {
     vec![
         vec![
@@ -6691,6 +6693,16 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("attrs"), sym("noguard"), sym("noreturn")],
             vec![sym("call-void"), "rt_sb_cap_err"],
             vec![sym("ret"), vec![None]]
+        ],
+        vec![
+            sym("routine"),
+            "rt_ffi_sb_cap_i64",
+            None,
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_sb_cap_err"],
+            vec![sym("ret"), 0]
         ],
         vec![
             sym("routine"),
@@ -6929,6 +6941,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_val"]
+            ],
+            vec![
+                sym("if"),
                 vec![sym("=="), sym("p"), 0],
                 vec![
                     sym("progn"),
@@ -6988,6 +7005,11 @@ pub fn xa_air_rt_pal_ffi_routines() -> Val {
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("if"),
+                vec![sym("=="), vec![sym("tc-load"), sym("sandbox")], 2],
+                vec![sym("tailcall"), "rt_ffi_sb_cap_i64"]
+            ],
             vec![
                 sym("let"),
                 vec![vec![sym("w"), sym("i64"), vec![sym("val->i64"), sym("v")]]],
