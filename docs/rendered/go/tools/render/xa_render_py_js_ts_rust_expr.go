@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1781,75 +1781,10 @@ func xarPjtrMCallList(fn string, args any, env any, stbl any, lang any) string {
 	return alCat(fn, "(", stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", "), ")")
 }
 
-// Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-// forms, ADT constructors, or user calls.
-func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
-	hd := alHead(expr)
-	args := alTail(expr)
-	hn := alStr(hd)
-	n := xarProperListLen(args)
-	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
-		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
-		vals := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
-		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
-		return alCat(fn, "(", stringJoin(vals, ", "), ")")
-	} else if alEqual(hn, "quote") {
-		if pairp(args) {
-			return xarRenderQuote(alHead(args), lang)
-		} else {
-			return xarLitNil(lang)
-		}
-	} else if alEqual(hn, "quasiquote") {
-		if pairp(args) {
-			return xarRenderQq(alHead(args), env, stbl, lang, 1)
-		} else {
-			return xarLitNil(lang)
-		}
-	} else if (alEqual(hn, "unquote") && (n == 1)) {
-		return alCat("unquote(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
-	} else if (alEqual(hn, "unquote-splicing") && (n == 1)) {
-		return alCat("unquote_splicing(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
-	} else if alEqual(hn, "->>") {
-		return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang)
-	} else if alEqual(hn, "__xa_vec_lit") {
-		inner := stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", ")
-		if alEqual(lang, "rust") {
-			return alCat("vec![", inner, "]")
-		} else {
-			return alCat("[", inner, "]")
-		}
-	} else if alTruthy(xarStrEq2(hn, "and", "or")) {
-		return xarRenderAndor(hn, args, env, stbl, lang)
-	} else if (alEqual(hn, "eq") && (n == 2)) {
-		return xarPjtrMCallList("al_eq", args, env, stbl, lang)
-	} else if (alEqual(hn, "equal") &&
-		(n == 2) &&
-		(alEqual(lang, "py") || alTruthy(xarStrEq2(lang, "js", "ts")))) {
-		return xarPjtrMCallList("al_equal", args, env, stbl, lang)
-	} else if (alEqual(hn, "f64/") && alEqual(lang, "py") && (n >= 2)) {
-		vals := xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, nil), nil)
-		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
-	} else if (alEqual(hn, "/") && (n >= 2)) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
-	} else if (alEqual(hn, "fx/") && (n >= 2) && (!(alEqual(lang, "py")))) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarFxWrap(xarRenderHelperFold("al_div", alTail(vals), alHead(vals)))
-	} else if (alTruthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2) && (!(alEqual(lang, "py")))) {
-		vals := xarRenderExprList(args, env, stbl, lang, nil)
-		return xarRenderHelperFold("al_mod", alTail(vals), alHead(vals))
-	} else if alTruthy(xarRawBoolCallP(hn, n)) {
-		return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
-	} else if alTruthy(xarInfixOp(hn, lang)) {
-		return xarRenderInfix(hn, args, env, stbl, lang)
-	} else if (alEqual(hn, "if") && (n >= 2)) {
-		return xarFmtCondExpr(
-			xarRenderCond(alHead(args), env, stbl, lang),
-			xarRenderExpr(alHead(alTail(args)), env, stbl, lang),
-			func() any { if (n >= 3) { return xarRenderExpr(alHead(alTail(alTail(args))), env, stbl, lang) }; return xarLitNil(lang) }(),
-			lang,
-		)
-	} else if (alTruthy(xarPjtrMStrIn(
+// Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+// local
+func xarRenderPrimitiveCall(expr any, hd any, hn string, args any, n int64, env any, stbl any, lang string) string {
+	if (alTruthy(xarPjtrMStrIn(
 			hn,
 			"vec-ref",
 			"at",
@@ -2013,7 +1948,15 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 		} else {
 			return alCat("al_int(", x, ")")
 		}
-	} else if (alEqual(hn, "car") && (n == 1)) {
+	} else {
+		return xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang)
+	}
+}
+
+// Render compound and constructor calls before falling back to the scoped function.
+// local
+func xarRenderCompoundCall(expr any, hd any, hn string, args any, n int64, env any, stbl any, lang string) string {
+	if (alEqual(hn, "car") && (n == 1)) {
 		return alCat("head(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
 	} else if (alEqual(hn, "cdr") && (n == 1)) {
 		return alCat("tail(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
@@ -2139,6 +2082,78 @@ func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
 			}
 		}()
 		return xarFmtDelim(alCat(fn, "("), ")", vals, xarLangUnit(lang), nil, 100)
+	}
+}
+
+// Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
+func xarRenderBuiltinExpr(expr any, env any, stbl any, lang any) any {
+	hd := alHead(expr)
+	args := alTail(expr)
+	hn := alStr(hd)
+	n := xarProperListLen(args)
+	if ((!alTruthy(xarSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
+		vals0 := xarRenderExprList(args, env, stbl, lang, nil)
+		vals := func() any { if alEqual(lang, "rust") { return xarRustPackArgs(vals0, xarVarfnCallK(hn, env, stbl, lang)) }; return vals0 }()
+		fn := xarEnvLookupInOpt(hn, env, stbl, lang, nil)
+		return alCat(fn, "(", stringJoin(vals, ", "), ")")
+	} else if alEqual(hn, "quote") {
+		if pairp(args) {
+			return xarRenderQuote(alHead(args), lang)
+		} else {
+			return xarLitNil(lang)
+		}
+	} else if alEqual(hn, "quasiquote") {
+		if pairp(args) {
+			return xarRenderQq(alHead(args), env, stbl, lang, 1)
+		} else {
+			return xarLitNil(lang)
+		}
+	} else if (alEqual(hn, "unquote") && (n == 1)) {
+		return alCat("unquote(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	} else if (alEqual(hn, "unquote-splicing") && (n == 1)) {
+		return alCat("unquote_splicing(", xarRenderExpr(alHead(args), env, stbl, lang), ")")
+	} else if alEqual(hn, "->>") {
+		return xarRenderExpr(xarDesugarThread(args, env), env, stbl, lang)
+	} else if alEqual(hn, "__xa_vec_lit") {
+		inner := stringJoin(xarRenderExprList(args, env, stbl, lang, nil), ", ")
+		if alEqual(lang, "rust") {
+			return alCat("vec![", inner, "]")
+		} else {
+			return alCat("[", inner, "]")
+		}
+	} else if alTruthy(xarStrEq2(hn, "and", "or")) {
+		return xarRenderAndor(hn, args, env, stbl, lang)
+	} else if (alEqual(hn, "eq") && (n == 2)) {
+		return xarPjtrMCallList("al_eq", args, env, stbl, lang)
+	} else if (alEqual(hn, "equal") &&
+		(n == 2) &&
+		(alEqual(lang, "py") || alTruthy(xarStrEq2(lang, "js", "ts")))) {
+		return xarPjtrMCallList("al_equal", args, env, stbl, lang)
+	} else if (alEqual(hn, "f64/") && alEqual(lang, "py") && (n >= 2)) {
+		vals := xarPyFloatVals(args, xarRenderExprList(args, env, stbl, lang, nil), nil)
+		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
+	} else if (alEqual(hn, "/") && (n >= 2)) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarRenderHelperFold("al_div", alTail(vals), alHead(vals))
+	} else if (alEqual(hn, "fx/") && (n >= 2) && (!(alEqual(lang, "py")))) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarFxWrap(xarRenderHelperFold("al_div", alTail(vals), alHead(vals)))
+	} else if (alTruthy(xarStrEq2(hn, "mod", "fxmod")) && (n >= 2) && (!(alEqual(lang, "py")))) {
+		vals := xarRenderExprList(args, env, stbl, lang, nil)
+		return xarRenderHelperFold("al_mod", alTail(vals), alHead(vals))
+	} else if alTruthy(xarRawBoolCallP(hn, n)) {
+		return xarWrapAlBool(xarRenderRawBoolCall(hn, args, n, env, stbl, lang), lang)
+	} else if alTruthy(xarInfixOp(hn, lang)) {
+		return xarRenderInfix(hn, args, env, stbl, lang)
+	} else if (alEqual(hn, "if") && (n >= 2)) {
+		return xarFmtCondExpr(
+			xarRenderCond(alHead(args), env, stbl, lang),
+			xarRenderExpr(alHead(alTail(args)), env, stbl, lang),
+			func() any { if (n >= 3) { return xarRenderExpr(alHead(alTail(alTail(args))), env, stbl, lang) }; return xarLitNil(lang) }(),
+			lang,
+		)
+	} else {
+		return xarRenderPrimitiveCall(expr, hd, hn, args, n, env, stbl, lang)
 	}
 }
 
