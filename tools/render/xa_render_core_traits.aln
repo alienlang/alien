@@ -1,3 +1,4 @@
+;;; xa_render_core_traits.aln -- Shared type parameters, trait metadata and trait desugaring
 
 ;; Return true when a type symbol or parameterized unique container carries Alien's leading `!` linear/unique ownership sigil.
 (def xar-ty-is-unique-p (ty)
@@ -393,10 +394,11 @@
 ;; bounds or traits are active.
 (def xar-stbl-pat-tys (stbl pat env (lang str))
   (if (and (equal lang "rust") (not (null stbl)) (or (has stbl "__cur_bounds") (has stbl "__has_traits")))
-    (let* ((hint (get stbl "__cur_match_scrut_ty"))
-           (vt (map-get-or stbl "__cur_var_tys" (map)))
-           (st2 (put stbl "__cur_var_tys" (xar-stbl-pat-tys-loop pat hint env stbl vt))))
-      (xar-stbl-clear-match-scrut st2))
+    (let ((hint (get stbl "__cur_match_scrut_ty")))
+      (->> (map-get-or stbl "__cur_var_tys" (map))
+        (xar-stbl-pat-tys-loop pat hint env stbl)
+        (put stbl "__cur_var_tys")
+        xar-stbl-clear-match-scrut))
     stbl))
 
 ;; Collect all parameter indices of a trait method whose declared type is the trait's type variable.

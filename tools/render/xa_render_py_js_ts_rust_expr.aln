@@ -1,9 +1,9 @@
 ;;; xa_render_py_js_ts_rust_expr.aln -- Python / JS / TS / Rust expression and pattern renderer
 ;;;
-;;; Shard 2 of the `alien-render` sources.  The four curly/indent targets share one expression
-;;; renderer that dispatches per language, so they live together: idiomatic single-expression
-;;; rendering with the `al_*` Alien-fidelity prelude, plus pattern matching (Python `match`,
-;;; JS/TS if-chains, Rust `match`).
+;;; The four targets share an expression renderer that dispatches per language.
+;;; This shard emits single expressions, the `al_*` Alien-fidelity prelude, and patterns
+;;; using Python `match`, JS/TS if-chains, or Rust `match`.
+;;; Statement and declaration rendering follow in separate shards.
 
 ;;; ============================================================================
 ;;; Section 5: Idiomatic Expression Renderer (100% Syntax-Valid Single Exprs)
@@ -1260,8 +1260,177 @@
 (def- xar-pjtr-m-call-list ((fn str) args env stbl lang) -> str
   (cat fn "(" (string-join (xar-render-expr-list args env stbl lang nil) ", ") ")"))
 
-;; Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
-;; forms, ADT constructors, or user calls.
+;; Render typed arrays, indexing, maps and scalar conversions for the shared targets.
+(def- xar-render-primitive-call (expr hd (hn str) args (n i64) env stbl (lang str)) -> str
+  (cond
+    ((and (xar-pjtr-m-str-in hn "vec-ref" "at" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref" "i32-vec-ref" "u8-vec-ref")
+          (fx= n 2))
+     (let* ((v0 (xar-render-expr (car args) env stbl lang))
+            (i (xar-render-expr (cadr args) env stbl lang))
+            (lit-ok (and (numberp (cadr args)) (>= (cadr args) 0) (xar-str-eq2 lang "py" "rust"))))
+       (cond
+         ((equal hn "at") (cat "al_at(" v0 ", " i ")"))
+         (lit-ok (cat (xar-wrap-recv v0) "[" i "]"))
+         (t (cat "al_vec_ref(" v0 ", " i ")")))))
+    ((and (xar-pjtr-m-str-in hn "i64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
+          (fx= n 2))
+     (let ((cnt (xar-render-expr (car args) env stbl lang))
+           (fill (xar-render-expr (cadr args) env stbl lang))
+           (js-ctor (xar-pjtr-m-str-case hn
+                      ("f32-vec-make" "Float32Array")
+                      ("i32-vec-make" "Int32Array")
+                      ("u8-vec-make" "Uint8Array")
+                      (else nil))))
+       (xar-lang-case lang
+         (cat "([" fill "] * " (xar-wrap-recv cnt) ")")
+         (if (null js-ctor)
+           (cat "new Array(al_idx(" cnt ")).fill(" fill ")")
+           (cat "new " js-ctor "(al_idx(" cnt ")).fill("
+                (if (xar-str-eq2 hn "u8-vec-make" "i32-vec-make") (cat "Number(" fill ")") fill) ")"))
+         (cat "vec![" fill "; (" cnt ") as usize]"))))
+    ((and (xar-pjtr-m-str-in hn "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
+          (fx= n 1))
+     (let ((xs (xar-render-expr (car args) env stbl lang))
+           (js-ctor (xar-pjtr-m-str-case hn
+                      ("f64-vec-from-list" "Float64Array")
+                      ("f32-vec-from-list" "Float32Array")
+                      ("i32-vec-from-list" "Int32Array")
+                      ("u8-vec-from-list" "Uint8Array")
+                      (else nil))))
+       (xar-lang-case lang
+         (if (equal hn "f64-vec-from-list") (cat "[float(_x) for _x in " xs "]") (cat "list(" xs ")"))
+         (cond
+           ((null js-ctor) (cat "[..." xs "]"))
+           ((xar-pjtr-m-str-in hn "f64-vec-from-list" "u8-vec-from-list" "i32-vec-from-list")
+            (cat js-ctor ".from(" xs ", Number)"))
+           (t (cat "new " js-ctor "(" xs ")")))
+         (cat (xar-wrap-recv xs) ".clone()"))))
+    ((and (xar-pjtr-m-str-in hn "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
+          (fx= n 1))
+     (let ((v (xar-render-expr (car args) env stbl lang)))
+       (xar-lang-case lang
+         (cat "sum(" v ")")
+         (cond
+           ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0n)"))
+           ((xar-str-eq2 hn "i32-vec-sum" "u8-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
+           (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)")))
+         (cat (xar-wrap-recv v) ".iter().sum()"))))
+    ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
+     (cat (xar-wrap-recv (xar-render-expr (car args) env stbl lang)) ".get(" (xar-render-expr (cadr args) env stbl lang) ")"))
+    ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
+    ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_vec_get_or" args env stbl lang))
+    ((and (equal hn "list-head-or") (fx= n 2)) (xar-pjtr-m-call-list "al_list_head_or" args env stbl lang))
+    ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-put" env lang) args env stbl lang))
+    ((and (xar-str-eq2 hn "map-del" "del") (fx= n 2)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-del" env lang) args env stbl lang))
+    ((and (xar-pjtr-m-str-in hn "slice" "substring" "sub") (fx= n 3))
+     (let ((s (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
+           (i (xar-render-expr (cadr args) env stbl lang))
+           (j (xar-render-expr (car (cddr args)) env stbl lang)))
+       (if (equal lang "rust")
+         (cat "(&" s "[" i ".." j "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")
+         (cat "al_sub(" s ", " i ", " j ")"))))
+    ((and (xar-str-eq2 hn "char-code-at" "byte") (fx= n 2))
+     (cat "al_at(" (xar-render-expr (car args) env stbl lang) ", " (xar-render-expr (cadr args) env stbl lang) ")"))
+    ((and (xar-pjtr-m-str-in hn "string-length" "vec-len" "map-len" "length" "slice-len"
+            "i64-vec-len" "f64-vec-len" "f32-vec-len" "i32-vec-len" "u8-vec-len" "len")
+          (fx= n 1))
+     (let ((x (xar-render-expr (car args) env stbl lang)))
+       (if (equal lang "rust") (cat (xar-wrap-recv x) ".len()") (cat "al_len(" x ")"))))
+    ((xar-str-eq2 hn "string-append" "cat")
+     (let ((vals (xar-render-expr-list args env stbl lang nil)))
+       (cond
+         ((equal lang "rust") (cat "concat(" (string-join vals ", ") ")"))
+         ((null vals) "\"\"")
+         ((null (cdr vals)) (car vals))
+         (t (cat "(" (string-join vals " + ") ")")))))
+    ((and (equal hn "str") (fx= n 1))
+     (let ((x (xar-render-expr (car args) env stbl lang)))
+       (xar-lang-case lang (cat "str(" x ")") (cat "al_str(" x ")") (cat (xar-wrap-recv x) ".to_string()"))))
+    ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
+     (cat (xar-env-lookup-str "string-to-symbol" env lang) "(" (xar-render-expr (car args) env stbl lang) ")"))
+    ((and (equal hn "int") (fx= n 1))
+     (let ((x (xar-render-expr (car args) env stbl lang)))
+       (if (equal lang "rust") (cat "(" (xar-wrap-recv x) " as i64)") (cat "al_int(" x ")"))))
+    (t (xar-render-compound-call expr hd hn args n env stbl lang))))
+
+;; Render compound and constructor calls before falling back to the scoped function.
+(def- xar-render-compound-call (expr hd (hn str) args (n i64) env stbl (lang str)) -> str
+  (cond
+    ((and (equal hn "car") (fx= n 1)) (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
+    ((and (equal hn "cdr") (fx= n 1)) (cat "tail(" (xar-render-expr (car args) env stbl lang) ")"))
+    ((and (equal hn "cadr") (fx= n 1)) (cat "head(tail(" (xar-render-expr (car args) env stbl lang) "))"))
+    ((and (equal hn "cddr") (fx= n 1)) (cat "tail(tail(" (xar-render-expr (car args) env stbl lang) "))"))
+    ((and (equal hn "list") (fx= n 0)) (xar-lit-nil lang))
+    ((xar-str-eq2 hn "list" "vec")
+     (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]"
+       (xar-render-expr-list args env stbl lang nil) (xar-lang-unit lang) nil 100))
+    ((and (equal hn "make-map") (fx= n 0)) (xar-lang-case lang "{}" "new Map()" "Map::new()"))
+    ((equal hn "map") (xar-render-map-expr args env stbl lang))
+    ((and (equal hn "funcall") (fx>= n 1))
+     (let* ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
+            (vals0 (xar-render-expr-list (cdr args) env stbl lang nil))
+            (rest-vals (if (equal lang "rust") (xar-rust-pack-args vals0 (xar-lamvar-call-k (car args) stbl)) vals0)))
+       (cat f "(" (string-join rest-vals ", ") ")")))
+    ((and (equal hn "apply") (fx= n 2))
+     (let ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
+           (a (xar-render-expr (cadr args) env stbl lang)))
+       (xar-lang-case lang
+         (cat f "(*" (xar-wrap-recv a) ")")
+         (cat f "(..." (xar-wrap-recv a) ")")
+         (cat "apply(" f ", " a ")"))))
+    ((equal hn "values")
+     (let ((vals (xar-render-expr-list args env stbl lang nil)))
+       (cond
+         ((fx= (xar-proper-list-len vals) 1) (car vals))
+         ((xar-str-eq2 lang "js" "ts") (cat "[" (string-join vals ", ") "]"))
+         (t (cat "(" (string-join vals ", ") ")")))))
+    ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "progn" "with-arena"
+       "cond" "case" "match" "recv-match" "lambda" "error" "catch-return" "return-val")
+     (xar-render-compound-expr expr env stbl lang))
+    ((xar-pjtr-m-str-in hn "mmap-file" "f64-vec-axpy" "f64-vec-set"
+       "f32-vec-set" "f32-vec-dot" "f32-vec-add" "f32-vec-scale"
+       "i32-vec-set" "i32-vec-add" "i32-vec-dot" "u8-vec-set" "u8-vec-find"
+       "xa-jit-sandbox-stats" "xa-jit-sandbox-isolated"
+       "unix-listen" "unix-accept" "unix-connect" "unix-read-line" "unix-write" "unix-close")
+     (xar-pjtr-m-call-list (xar-env-lookup-str hn env lang) args env stbl lang))
+    ((xar-adt-ctor-head-p hn env stbl)
+     (bind (adt-key base-key vmem tmod) (xar-resolve-adt-var hn env stbl)
+       (let* ((kw (xar-env-kw env))
+              (vname (xar-lookup-pascal-in hn env stbl kw lang))
+              (enum-raw (get stbl adt-key))
+              (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw)))
+              (ctor (if (equal lang "rust")
+                      (cat (xar-lookup-pascal-in enum-key env stbl kw lang) "::" vname)
+                      vname))
+              (vals0 (xar-render-expr-list args env stbl lang nil))
+              (vals (if (equal lang "rust")
+                      (xar-wrap-rust-box-args vals0 (get stbl (cat "__adt_self_" base-key)) nil)
+                      vals0)))
+         (if (and (equal lang "rust") (null vals))
+           ctor
+           (xar-fmt-delim (cat ctor "(") ")" vals (xar-lang-unit lang) nil 100)))))
+    (t
+     (let* ((raw-hd (str hd))
+            (btv (if (equal lang "rust") (xar-rust-call-bound-tv-in raw-hd args env stbl) nil))
+            (fn (if (not (null btv))
+                  (cat btv "::" (xar-sanitize-ident (xar-key-base raw-hd) "rust" (xar-env-kw env)))
+                  (xar-env-lookup-in-opt raw-hd env stbl lang nil)))
+            (vals0 (xar-render-expr-list args env stbl lang nil))
+            (vals1 (if (equal lang "rust")
+                     (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang))
+                     vals0))
+            (vals (cond
+                    ((not (null btv))
+                     (xar-rust-clone-bound-args-typed args vals1 stbl nil))
+                    ((and (equal lang "rust") (not (null stbl)) (has stbl "__has_traits")
+                          (null (get (xar-env-rmap env) raw-hd))
+                          (bind (tl mlow) (xar-method-trait-in raw-hd env stbl)
+                            (and (not (null tl)) (xar-trait-owns-method-p tl mlow stbl))))
+                     (xar-rust-coerce-trait-str-args args vals1 stbl nil))
+                    (t vals1))))
+       (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100)))))
+
+;; Resolve local call shadowing, syntax and operators before dispatching other shared-backend calls.
 (def xar-render-builtin-expr (expr env stbl lang)
   (let* ((hd (car expr))
          (args (cdr expr))
@@ -1314,167 +1483,7 @@
          (xar-render-expr (cadr args) env stbl lang)
          (if (fx>= n 3) (xar-render-expr (car (cddr args)) env stbl lang) (xar-lit-nil lang))
          lang))
-      ((and (xar-pjtr-m-str-in hn "vec-ref" "at" "i64-vec-ref" "f64-vec-ref" "f32-vec-ref" "i32-vec-ref" "u8-vec-ref")
-            (fx= n 2))
-       (let* ((v0 (xar-render-expr (car args) env stbl lang))
-              (i (xar-render-expr (cadr args) env stbl lang))
-              (lit-ok (and (numberp (cadr args)) (>= (cadr args) 0) (xar-str-eq2 lang "py" "rust"))))
-         (cond
-           ((equal hn "at") (cat "al_at(" v0 ", " i ")"))
-           (lit-ok (cat (xar-wrap-recv v0) "[" i "]"))
-           (t (cat "al_vec_ref(" v0 ", " i ")")))))
-      ((and (xar-pjtr-m-str-in hn "i64-vec-make" "f32-vec-make" "i32-vec-make" "u8-vec-make")
-            (fx= n 2))
-       (let ((cnt (xar-render-expr (car args) env stbl lang))
-             (fill (xar-render-expr (cadr args) env stbl lang))
-             (js-ctor (xar-pjtr-m-str-case hn
-                        ("f32-vec-make" "Float32Array")
-                        ("i32-vec-make" "Int32Array")
-                        ("u8-vec-make" "Uint8Array")
-                        (else nil))))
-         (xar-lang-case lang
-           (cat "([" fill "] * " (xar-wrap-recv cnt) ")")
-           (if (null js-ctor)
-             (cat "new Array(al_idx(" cnt ")).fill(" fill ")")
-             (cat "new " js-ctor "(al_idx(" cnt ")).fill("
-                  (if (xar-str-eq2 hn "u8-vec-make" "i32-vec-make") (cat "Number(" fill ")") fill) ")"))
-           (cat "vec![" fill "; (" cnt ") as usize]"))))
-      ((and (xar-pjtr-m-str-in hn "i64-vec-from-list" "f64-vec-from-list" "f32-vec-from-list" "i32-vec-from-list" "u8-vec-from-list")
-            (fx= n 1))
-       (let ((xs (xar-render-expr (car args) env stbl lang))
-             (js-ctor (xar-pjtr-m-str-case hn
-                        ("f64-vec-from-list" "Float64Array")
-                        ("f32-vec-from-list" "Float32Array")
-                        ("i32-vec-from-list" "Int32Array")
-                        ("u8-vec-from-list" "Uint8Array")
-                        (else nil))))
-         (xar-lang-case lang
-           (if (equal hn "f64-vec-from-list") (cat "[float(_x) for _x in " xs "]") (cat "list(" xs ")"))
-           (cond
-             ((null js-ctor) (cat "[..." xs "]"))
-             ((xar-pjtr-m-str-in hn "f64-vec-from-list" "u8-vec-from-list" "i32-vec-from-list")
-              (cat js-ctor ".from(" xs ", Number)"))
-             (t (cat "new " js-ctor "(" xs ")")))
-           (cat (xar-wrap-recv xs) ".clone()"))))
-      ((and (xar-pjtr-m-str-in hn "i64-vec-sum" "f64-vec-sum" "f32-vec-sum" "i32-vec-sum" "u8-vec-sum")
-            (fx= n 1))
-       (let ((v (xar-render-expr (car args) env stbl lang)))
-         (xar-lang-case lang
-           (cat "sum(" v ")")
-           (cond
-             ((equal hn "i64-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0n)"))
-             ((xar-str-eq2 hn "i32-vec-sum" "u8-vec-sum") (cat (xar-wrap-recv v) ".reduce((a, b) => a + BigInt(b), 0n)"))
-             (t (cat (xar-wrap-recv v) ".reduce((a, b) => a + b, 0)")))
-           (cat (xar-wrap-recv v) ".iter().sum()"))))
-      ((and (xar-str-eq2 hn "map-get" "get") (fx= n 2))
-       (cat (xar-wrap-recv (xar-render-expr (car args) env stbl lang)) ".get(" (xar-render-expr (cadr args) env stbl lang) ")"))
-      ((and (xar-str-eq2 hn "map-get-or" "get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_map_get_or" args env stbl lang))
-      ((and (xar-str-eq2 hn "vec-get-or" "pvec-get-or") (fx= n 3)) (xar-pjtr-m-call-list "al_vec_get_or" args env stbl lang))
-      ((and (equal hn "list-head-or") (fx= n 2)) (xar-pjtr-m-call-list "al_list_head_or" args env stbl lang))
-      ((and (xar-str-eq2 hn "map-put" "put") (fx= n 3)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-put" env lang) args env stbl lang))
-      ((and (xar-str-eq2 hn "map-del" "del") (fx= n 2)) (xar-pjtr-m-call-list (xar-env-lookup-str "map-del" env lang) args env stbl lang))
-      ((and (xar-pjtr-m-str-in hn "slice" "substring" "sub") (fx= n 3))
-       (let ((s (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
-             (i (xar-render-expr (cadr args) env stbl lang))
-             (j (xar-render-expr (car (cddr args)) env stbl lang)))
-         (if (equal lang "rust")
-           (cat "(&" s "[" i ".." j "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")
-           (cat "al_sub(" s ", " i ", " j ")"))))
-      ((and (xar-str-eq2 hn "char-code-at" "byte") (fx= n 2))
-       (cat "al_at(" (xar-render-expr (car args) env stbl lang) ", " (xar-render-expr (cadr args) env stbl lang) ")"))
-      ((and (xar-pjtr-m-str-in hn "string-length" "vec-len" "map-len" "length" "slice-len"
-              "i64-vec-len" "f64-vec-len" "f32-vec-len" "i32-vec-len" "u8-vec-len" "len")
-            (fx= n 1))
-       (let ((x (xar-render-expr (car args) env stbl lang)))
-         (if (equal lang "rust") (cat (xar-wrap-recv x) ".len()") (cat "al_len(" x ")"))))
-      ((xar-str-eq2 hn "string-append" "cat")
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cond
-           ((equal lang "rust") (cat "concat(" (string-join vals ", ") ")"))
-           ((null vals) "\"\"")
-           ((null (cdr vals)) (car vals))
-           (t (cat "(" (string-join vals " + ") ")")))))
-      ((and (equal hn "str") (fx= n 1))
-       (let ((x (xar-render-expr (car args) env stbl lang)))
-         (xar-lang-case lang (cat "str(" x ")") (cat "al_str(" x ")") (cat (xar-wrap-recv x) ".to_string()"))))
-      ((and (xar-str-eq2 hn "string-to-symbol" "sym") (fx= n 1))
-       (cat (xar-env-lookup-str "string-to-symbol" env lang) "(" (xar-render-expr (car args) env stbl lang) ")"))
-      ((and (equal hn "int") (fx= n 1))
-       (let ((x (xar-render-expr (car args) env stbl lang)))
-         (if (equal lang "rust") (cat "(" (xar-wrap-recv x) " as i64)") (cat "al_int(" x ")"))))
-      ((and (equal hn "car") (fx= n 1)) (cat "head(" (xar-render-expr (car args) env stbl lang) ")"))
-      ((and (equal hn "cdr") (fx= n 1)) (cat "tail(" (xar-render-expr (car args) env stbl lang) ")"))
-      ((and (equal hn "cadr") (fx= n 1)) (cat "head(tail(" (xar-render-expr (car args) env stbl lang) "))"))
-      ((and (equal hn "cddr") (fx= n 1)) (cat "tail(tail(" (xar-render-expr (car args) env stbl lang) "))"))
-      ((and (equal hn "list") (fx= n 0)) (xar-lit-nil lang))
-      ((xar-str-eq2 hn "list" "vec")
-       (xar-fmt-delim (if (equal lang "rust") "vec![" "[") "]"
-         (xar-render-expr-list args env stbl lang nil) (xar-lang-unit lang) nil 100))
-      ((and (equal hn "make-map") (fx= n 0)) (xar-lang-case lang "{}" "new Map()" "Map::new()"))
-      ((equal hn "map") (xar-render-map-expr args env stbl lang))
-      ((and (equal hn "funcall") (fx>= n 1))
-       (let* ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
-              (vals0 (xar-render-expr-list (cdr args) env stbl lang nil))
-              (rest-vals (if (equal lang "rust") (xar-rust-pack-args vals0 (xar-lamvar-call-k (car args) stbl)) vals0)))
-         (cat f "(" (string-join rest-vals ", ") ")")))
-      ((and (equal hn "apply") (fx= n 2))
-       (let ((f (xar-wrap-recv (xar-render-expr (car args) env stbl lang)))
-             (a (xar-render-expr (cadr args) env stbl lang)))
-         (xar-lang-case lang
-           (cat f "(*" (xar-wrap-recv a) ")")
-           (cat f "(..." (xar-wrap-recv a) ")")
-           (cat "apply(" f ", " a ")"))))
-      ((equal hn "values")
-       (let ((vals (xar-render-expr-list args env stbl lang nil)))
-         (cond
-           ((fx= (xar-proper-list-len vals) 1) (car vals))
-           ((xar-str-eq2 lang "js" "ts") (cat "[" (string-join vals ", ") "]"))
-           (t (cat "(" (string-join vals ", ") ")")))))
-      ((xar-pjtr-m-str-in hn "let" "par-let" "let*" "mv-let" "bind" "progn" "with-arena"
-         "cond" "case" "match" "recv-match" "lambda" "error" "catch-return" "return-val")
-       (xar-render-compound-expr expr env stbl lang))
-      ((xar-pjtr-m-str-in hn "mmap-file" "f64-vec-axpy" "f64-vec-set"
-         "f32-vec-set" "f32-vec-dot" "f32-vec-add" "f32-vec-scale"
-         "i32-vec-set" "i32-vec-add" "i32-vec-dot" "u8-vec-set" "u8-vec-find"
-         "xa-jit-sandbox-stats" "xa-jit-sandbox-isolated"
-         "unix-listen" "unix-accept" "unix-connect" "unix-read-line" "unix-write" "unix-close")
-       (xar-pjtr-m-call-list (xar-env-lookup-str hn env lang) args env stbl lang))
-      ((xar-adt-ctor-head-p hn env stbl)
-       (bind (adt-key base-key vmem tmod) (xar-resolve-adt-var hn env stbl)
-         (let* ((kw (xar-env-kw env))
-                (vname (xar-lookup-pascal-in hn env stbl kw lang))
-                (enum-raw (get stbl adt-key))
-                (enum-key (if (null tmod) enum-raw (cat tmod "/" enum-raw)))
-                (ctor (if (equal lang "rust")
-                        (cat (xar-lookup-pascal-in enum-key env stbl kw lang) "::" vname)
-                        vname))
-                (vals0 (xar-render-expr-list args env stbl lang nil))
-                (vals (if (equal lang "rust")
-                        (xar-wrap-rust-box-args vals0 (get stbl (cat "__adt_self_" base-key)) nil)
-                        vals0)))
-           (if (and (equal lang "rust") (null vals))
-             ctor
-             (xar-fmt-delim (cat ctor "(") ")" vals (xar-lang-unit lang) nil 100)))))
-      (t
-       (let* ((raw-hd (str hd))
-              (btv (if (equal lang "rust") (xar-rust-call-bound-tv-in raw-hd args env stbl) nil))
-              (fn (if (not (null btv))
-                    (cat btv "::" (xar-sanitize-ident (xar-key-base raw-hd) "rust" (xar-env-kw env)))
-                    (xar-env-lookup-in-opt raw-hd env stbl lang nil)))
-              (vals0 (xar-render-expr-list args env stbl lang nil))
-              (vals1 (if (equal lang "rust")
-                       (xar-rust-pack-args vals0 (xar-varfn-call-k raw-hd env stbl lang))
-                       vals0))
-              (vals (cond
-                      ((not (null btv))
-                       (xar-rust-clone-bound-args-typed args vals1 stbl nil))
-                      ((and (equal lang "rust") (not (null stbl)) (has stbl "__has_traits")
-                            (null (get (xar-env-rmap env) raw-hd))
-                            (bind (tl mlow) (xar-method-trait-in raw-hd env stbl)
-                              (and (not (null tl)) (xar-trait-owns-method-p tl mlow stbl))))
-                       (xar-rust-coerce-trait-str-args args vals1 stbl nil))
-                      (t vals1))))
-         (xar-fmt-delim (cat fn "(") ")" vals (xar-lang-unit lang) nil 100))))))
+      (t (xar-render-primitive-call expr hd hn args n env stbl lang)))))
 
 ;; Resolve a call head to the fixed leading parameter count of a variadic `&rest` function in scope
 ;; (qualified, module-local, unqualified import, or top level), or -1 when the callee is not variadic.
