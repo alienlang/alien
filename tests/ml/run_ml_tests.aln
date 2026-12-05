@@ -1420,10 +1420,14 @@
             (t23 (if (or all-p (equal section "m11") (equal section "m12"))
                    (run-modes-entry repo-dir alien "m12_gpu_plan_recsys_test" "tests/ml/m12_gpu_plan_recsys_test.aln"
                      nil "xa-cli-main" "M12_GPU_PLAN_RECSYS_PASSED" (ml-modes) t22)
-                   t22)))
+                   t22))
+            (t24 (if (or all-p (equal section "m11"))
+                   (run-modes repo-dir alien "m11_bug_swarm_neon2_r42_test" "tests/ml/m11_bug_swarm_neon2_r42_test.aln"
+                     nil "M11_BUG_SWARM_NEON2_R42_ALL_PASSED" (ml-modes) t23)
+                   t23)))
        (if (or all-p (equal section "cli"))
-         (run-cli repo-dir alien tmp-dir t23)
-         t23)))))
+         (run-cli repo-dir alien tmp-dir t24)
+         t24)))))
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
