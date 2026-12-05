@@ -5454,15 +5454,16 @@ export function xaBeWasmGenRtInit(mc: unknown): unknown {
     const __th_39 = xaObjWasmGlobalSet(xaBeWasmGFp(), __th_38);
     const __th_40 = xaObjWasmI64Const(0n, __th_39);
     const __th_41 = xaObjWasmI64Const(0n, __th_40);
-    const __th_42 = xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_41);
-    const __th_43 = xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_42);
-    const __th_44 = xaObjWasmI32Const(2n, __th_43);
-    const __th_45 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_44);
-    const __th_46 = xaObjWasmCatchAll(__th_45);
-    const __th_47 = xaObjWasmI32Const(-1n, __th_46);
-    const __th_48 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_47);
-    const __th_49 = xaObjWasmRethrow(0n, __th_48);
-    return xaObjWasmEnd(__th_49);
+    const __th_42 = xaObjWasmI64Const(4194304n, __th_41);
+    const __th_43 = xaObjWasmCall(xaBeWasmFidx("rt_init_main_tc", mc), __th_42);
+    const __th_44 = xaObjWasmCall(xaBeWasmFidx("xa_init_program", mc), __th_43);
+    const __th_45 = xaObjWasmI32Const(2n, __th_44);
+    const __th_46 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_45);
+    const __th_47 = xaObjWasmCatchAll(__th_46);
+    const __th_48 = xaObjWasmI32Const(-1n, __th_47);
+    const __th_49 = xaObjWasmGlobalSet(xaBeWasmGInited(), __th_48);
+    const __th_50 = xaObjWasmRethrow(0n, __th_49);
+    return xaObjWasmEnd(__th_50);
   })();
   return ["__wasm_rt_init", null, null, null, a];
 }
@@ -5532,7 +5533,11 @@ export function xaBeWasmFfiIn(ty: unknown, mc: unknown, acc: unknown): unknown {
   } else if ((al_equal(s, "u32") || al_equal(s, "c-ptr"))) {
     return xaObjWasmCall(xaBeWasmFidx("rt_ffi_u64_to_val", mc), cons(173n, acc));
   } else if (al_equal(s, "bool")) {
-    return xaObjWasmCall(xaBeWasmFidx("rt_ffi_bool_to_val", mc), cons(173n, acc));
+    const __th_1 = acc;
+    const __th_2 = xaObjWasmI32Const(255n, __th_1);
+    const __th_3 = cons(113n, __th_2);
+    const __th_4 = cons(173n, __th_3);
+    return xaObjWasmCall(xaBeWasmFidx("rt_ffi_bool_to_val", mc), __th_4);
   } else if (al_equal(s, "f64")) {
     return xaObjWasmCall(xaBeWasmFidx("rt_ffi_box_f64", mc), acc);
   } else if (al_equal(s, "f32")) {

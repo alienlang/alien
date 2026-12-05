@@ -5141,10 +5141,11 @@ xac_obj_compile_argv(Opts, Compiler, ObjPath) ->
     R3 = xac_push_opt_kv(R3a, "--emit-modulemap", maps:get("emit-modulemap", Opts, nil)),
     R4 = xac_push_opt_kv(R3, "--minos", maps:get("minos", Opts, nil)),
     R5 = xac_push_opt_kv(R4, "--sdk-version", maps:get("sdk-version", Opts, nil)),
+    R5a = xac_push_opt_kv(R5, "--gc-size", maps:get("gc-size", Opts, nil)),
     R6 = al_cons(case al_truthy(maps:get("o2", Opts, nil)) of
     true -> "-O2";
     false -> "-O1"
-end, R5),
+end, R5a),
     R7 = xac_push_opt_kv(R6, "--caps", maps:get("caps", Opts, nil)),
     R8 = case al_truthy(maps:get("no-typecheck", Opts, nil)) of
         true -> al_cons("--no-typecheck", R7);

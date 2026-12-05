@@ -2408,9 +2408,13 @@ xa_ffi_param_ty_of(P) ->
             true -> P;
             false -> case (is_list(P) andalso P =/= []) of
                 true -> D = al_cdr(P),
-                case ((is_list(D) andalso D =/= []) andalso al_null(al_cdr(D)) andalso al_null(xa_ffi_c_fn_ty_p(D))) of
+                Ty = case ((is_list(D) andalso D =/= []) andalso al_null(al_cdr(D)) andalso al_null(xa_ffi_c_fn_ty_p(D))) of
                     true -> al_car(D);
                     false -> D
+                end,
+                case is_atom(Ty) of
+                    true -> al_str(Ty);
+                    false -> Ty
                 end;
                 false -> al_str(P)
             end

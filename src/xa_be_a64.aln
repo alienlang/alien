@@ -23602,6 +23602,7 @@
              base
              frame-sz)))
         ((equal fty "bool")
+         ;; The byte load narrows both spilled register args and incoming stack args.
          (->> acc
            (xa-be-a64-emit-load-off-onto 'b 0 31 src-off 17)
            (cons (list 'adr-ldr-x 16 "rt_val_t"))
@@ -24007,7 +24008,7 @@
     (reverse a1)))
 
 ;; Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-(def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
+(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes)
   (let* ((_chk (if (and (not (null tgt-desc)) (xa-tgt-darwin-p tgt-desc)) t
                  (error "xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target")))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -24056,6 +24057,7 @@
          (a5 (->> a4
                (cons (list 'mov-rr 0 19))
                (cons (list 'mov-rr 1 20))
+               (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons (list 'bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)
@@ -24089,8 +24091,12 @@
                (cons (list 'ret)))))
     (reverse a6)))
 
+;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
+(def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
+  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304))
+
 ;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
-(def xa-be-a64-emit-linux-c-main (entry-fn-lbl)
+(def xa-be-a64-emit-linux-c-main (entry-fn-lbl nursery-bytes)
   (let* ((saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
                        (xa-be-a64-tramp-reg-pairs 19 28 48 nil)))
          (frame-sz 128)
@@ -24112,6 +24118,7 @@
                (xa-be-a64-emit-store-off-onto 'x 0 28 504 17)
                (cons (list 'mov-rr 0 19))
                (cons (list 'mov-rr 1 20))
+               (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons (list 'bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
                (xa-be-a64-emit-load-off-onto 'x 26 28 70024 17)

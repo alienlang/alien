@@ -6461,26 +6461,34 @@ pub fn xa_air_rt_pal_lib_routines() -> Val {
         vec![
             sym("routine"),
             "rt_init_main_tc",
-            vec![vec![sym("argc"), sym("i64")], vec![sym("argv"), sym("i64")]],
+            vec![
+                vec![sym("argc"), sym("i64")],
+                vec![sym("argv"), sym("i64")],
+                vec![sym("nursery_bytes"), sym("i64")]
+            ],
             sym("->"),
             None,
             vec![sym("attrs"), sym("noguard")],
             vec![
                 sym("let"),
-                vec![vec![sym("nur"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", 4194304]]],
+                vec![vec![sym("nur"), sym("i64"), vec![sym("call"), "rt_pal_mmap_anon_raw", sym("nursery_bytes")]]],
                 vec![
                     sym("if"),
                     vec![sym("or"), vec![sym("<="), sym("nur"), 0], vec![sym("u>"), sym("nur"), -4096]],
                     vec![sym("call-void"), "rt_pal_exit", 1]
                 ],
-                vec![sym("tc-store"), sym("nursery-start"), sym("nur")],
-                vec![sym("tc-store"), sym("nursery-end"), vec![sym("+"), sym("nur"), 4194304]],
-                vec![sym("tc-store"), sym("nursery-size"), 4194304],
-                vec![sym("tc-store"), sym("semi-size"), 4194304],
-                vec![sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
-                vec![sym("tc-store"), sym("ffi-saved-hl"), vec![sym("+"), sym("nur"), 4194304]],
-                vec![sym("hp-set"), sym("nur")],
-                vec![sym("hl-set"), vec![sym("+"), sym("nur"), 4194304]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("end"), sym("i64"), vec![sym("+"), sym("nur"), sym("nursery_bytes")]]],
+                    vec![sym("tc-store"), sym("nursery-start"), sym("nur")],
+                    vec![sym("tc-store"), sym("nursery-end"), sym("end")],
+                    vec![sym("tc-store"), sym("nursery-size"), sym("nursery_bytes")],
+                    vec![sym("tc-store"), sym("semi-size"), sym("nursery_bytes")],
+                    vec![sym("tc-store"), sym("ffi-saved-hp"), sym("nur")],
+                    vec![sym("tc-store"), sym("ffi-saved-hl"), sym("end")],
+                    vec![sym("hp-set"), sym("nur")],
+                    vec![sym("hl-set"), sym("end")]
+                ],
                 vec![
                     sym("store"),
                     sym("i64"),
