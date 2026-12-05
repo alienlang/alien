@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 766 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 771 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1749,6 +1749,76 @@ export function xaAirRaRepKind(rep: unknown): unknown {
 }
 
 /**
+ * Vreg id of AIR variable `nm` in a name table: a name -> id map, or a function value table whose `(vid ty ...)` entries
+ * carry the bridge ids (see `xa-air-ra-bridge-vregs-v`); nil when absent.
+ */
+export function xaAirRaVmapGet(vmap: unknown, nm: unknown): unknown {
+  const v = vmap.get(nm);
+  if (pairp(v)) {
+    return head(v);
+  } else {
+    return v;
+  }
+}
+
+/** Representation of vreg `vid` in a rep table: a vector indexed by vreg id, or a vid -> rep map; nil when absent. */
+export function xaAirRaVrepGet(vrep: unknown, vid: unknown): unknown {
+  if (vecp(vrep)) {
+    if ((numberp(vid) && (vid >= 0n) && (vid < al_len(vrep)))) {
+      return al_vec_ref(vrep, vid);
+    } else {
+      return null;
+    }
+  } else {
+    return vrep.get(vid);
+  }
+}
+
+/**
+ * Bridge vregs for the ordered variables `vars` with no map insert per variable: `(list vmap vrep vregs)` with the same
+ * ids as `xa-air-ra-bridge-vregs-loop`, where vrep is the rep vector indexed by vreg id and vmap is `valtbl` itself
+ * when its entries already carry every variable's position as their id (a freshly rebuilt table holding exactly the
+ * variables), else a name -> id map. Read both through `xa-air-ra-vmap-get` and `xa-air-ra-vrep-get`.
+ */
+export function xaAirRaBridgeVregsV(vars: unknown, valtbl: unknown): unknown {
+  const r = xaAirRaBridgeVregsScan(vars, valtbl, 0n, true, null, null);
+  return [
+    (
+      (al_truthy(al_vec_ref(r, 0n)) && (!(valtbl === null)) && (al_len(valtbl) === al_vec_ref(r, 1n)))
+        ? valtbl
+        : xaAirRaBridgeVmapLoop(vars, 0n, new Map())
+    ),
+    xaAirListToVec(reverse(al_vec_ref(r, 2n))),
+    xaAirListToVec(reverse(al_vec_ref(r, 3n)))
+  ];
+}
+
+/**
+ * One pass of `xa-air-ra-bridge-vregs-v`: `(vec ok n reps-rev vregs-rev)`, `ok` while each variable's value-table
+ * entry holds its own position as the id.
+ */
+export function xaAirRaBridgeVregsScan(vars: unknown, valtbl: unknown, vid: unknown, ok: unknown, reps: unknown, acc: unknown): unknown {
+  if ((vars === null)) {
+    return [ok, vid, reps, acc];
+  } else {
+    const nm = head(vars);
+    const ent = ((valtbl === null) ? null : valtbl.get(nm));
+    const ty = nth(1n, ent);
+    const rep = xaAirRaNormRep(((ty === null) ? "val" : ty));
+    return xaAirRaBridgeVregsScan(tail(vars), valtbl, al_wrap((vid + 1n)), (al_truthy(ok) ? (pairp(ent) && al_eq(head(ent), vid)) : null), cons(rep, reps), cons([vid, nm, rep], acc));
+  }
+}
+
+/** Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id). */
+export function xaAirRaBridgeVmapLoop(vars: unknown, vid: unknown, vmap: unknown): unknown {
+  if ((vars === null)) {
+    return vmap;
+  } else {
+    return xaAirRaBridgeVmapLoop(tail(vars), al_wrap((vid + 1n)), mapPut(vmap, head(vars), vid));
+  }
+}
+
+/**
  * AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
  * Assigns dense sequential vreg IDs to ordered AIR variables and builds name-to-vid and vid-to-rep maps.
  */
@@ -1780,7 +1850,7 @@ export function xaAirRaBridgeParamVids(params: unknown, vmap: unknown, acc: unkn
     return reverse(acc);
   } else {
     const nm = xaAirVParamName(head(params));
-    const vid = vmap.get(nm);
+    const vid = xaAirRaVmapGet(vmap, nm);
     return xaAirRaBridgeParamVids(tail(params), vmap, ((vid === null) ? acc : cons(vid, acc)));
   }
 }
@@ -1992,7 +2062,7 @@ export function xaAirRaBridgeDstVids(dsts: unknown, vmap: unknown, acc: unknown)
   if ((dsts === null)) {
     return reverse(acc);
   } else {
-    const vid = vmap.get(xaAirVDstName(head(dsts)));
+    const vid = xaAirRaVmapGet(vmap, xaAirVDstName(head(dsts)));
     return xaAirRaBridgeDstVids(tail(dsts), vmap, ((vid === null) ? acc : cons(vid, acc)));
   }
 }
@@ -2009,11 +2079,11 @@ export function xaAirRaBridgeBuildUsesRaw(rawArgs: unknown, rawIdx: unknown, vma
     if ((!(al_eq(xaAirVOpTag(a), sym("var"))))) {
       return xaAirRaBridgeBuildUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc);
     } else {
-      const vid = vmap.get(xaAirVOpArg1(a));
+      const vid = xaAirRaVmapGet(vmap, xaAirVOpArg1(a));
       if ((vid === null)) {
         return xaAirRaBridgeBuildUsesRaw(tail(rawArgs), al_wrap((rawIdx + 1n)), vmap, vrepM, opstr, target, callP, cloCallP, x64P, gidx, fidx, acc);
       } else {
-        const rep0 = vrepM.get(vid);
+        const rep0 = xaAirRaVrepGet(vrepM, vid);
         const rep = ((rep0 === null) ? "val" : rep0);
         const rk = xaAirRaRepKind(rep);
         const targs = xaAirRaTgtArgs(target);
@@ -2047,7 +2117,7 @@ export function xaAirRaBridgeBuildDefs(dvids: unknown, idx: unknown, vrepM: unkn
     return reverse(acc);
   } else {
     const vid = head(dvids);
-    const rep0 = vrepM.get(vid);
+    const rep0 = xaAirRaVrepGet(vrepM, vid);
     const rep = ((rep0 === null) ? "val" : rep0);
     const rk = xaAirRaRepKind(rep);
     const trets = xaAirRaTgtRets(target);
@@ -2174,7 +2244,7 @@ export function xaAirRaBridgeEdgePairs(params: unknown, args: unknown, vmap: unk
     const pvid = head(params);
     const aop = head(args);
     if (al_eq(xaAirVOpTag(aop), sym("var"))) {
-      const vid = vmap.get(xaAirVOpArg1(aop));
+      const vid = xaAirRaVmapGet(vmap, xaAirVOpArg1(aop));
       if ((vid === null)) {
         return xaAirRaBridgeEdgePairs(tail(params), tail(args), vmap, acc);
       } else {
@@ -9284,7 +9354,7 @@ export function xaAirRaBuildScrubPlanFast(aeList: unknown, blks: unknown, ordRem
  */
 export function xaAirRaParcopyTagLoc(vid: unknown, loc: unknown, vrepM: unknown): unknown {
   if ((al_truthy(xaAirRaRawSlotP(loc)) && (!(vrepM === null)))) {
-    const rep = vrepM.get(vid);
+    const rep = xaAirRaVrepGet(vrepM, vid);
     if (((!(rep === null)) && al_equal(rep, "simd"))) {
       return [sym("simd-slot"), nth(1n, loc)];
     } else {
