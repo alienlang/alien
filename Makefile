@@ -68,7 +68,7 @@ endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
 	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
-COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_airl_a.aln air_opt_airl_b.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_a64.aln be_wasm.aln be_wasm_isel.aln comp_mac.aln comp_traits.aln comp_types.aln comp_o2.aln comp_caps.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
+COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_lower.aln ffi_abi.aln air_rt.aln air_rt_pal.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_data.aln air_rt_w1_sys.aln air_rt_w2_sb.aln air_rt_w2_par.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_airl_a.aln air_opt_airl_b.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_a64.aln be_wasm.aln be_wasm_isel.aln comp_mac.aln comp_traits.aln comp_types.aln comp_o2.aln comp_caps.aln comp_mod.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
 # then Compact, Go, Erlang, C++, the self-tests and finally the tools/xa_render.aln CLI driver.
@@ -283,7 +283,7 @@ ifneq ($(filter compiler,$(MAKECMDGOALS)),)
 COMPILER_FORCE := force-compiler
 endif
 
-# Incremental per-module .xao dev build of the 48-module compiler (cross-file macros + .xao cache)
+# Incremental per-module .xao dev build of the compiler (cross-file macros + .xao cache)
 compiler-fast: build/alien-compiler-fast
 
 build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
