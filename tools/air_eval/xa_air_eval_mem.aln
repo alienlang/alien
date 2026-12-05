@@ -1,3 +1,6 @@
+;;; xa_air_eval_mem.aln -- alien-air-eval shard 2: virtual memory, heap allocator and thread
+;;; context, the AIR s-expression parser, and the state accessors and runtime value helpers.
+;;; Concatenated after xa_air_eval_core.aln into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
 
 ;;; ============================================================================
 ;;; Section 4: Virtual Memory, Heap Allocator & Thread Context

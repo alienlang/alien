@@ -1,10 +1,20 @@
+;;; xa_air_eval_exec.aln -- alien-air-eval shard 3: runtime routine calls (call.rt), AIR-H/AIR-L
+;;; scalar evaluation helpers, AIR-L memory/atomic ops and SIMD lanes.
+;;; Concatenated after xa_air_eval_mem.aln into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
 
-;; Runtime routine fallback for call.rt / tailcall.rt
+;; Binds the arena stack, dead/arena generation sets and memory captured from `st` for the
+;; `xaire-call-rt*` runtime-routine groups (expects `st` in scope).
+(defmacro xaire-with-rt-ctx (&rest body)
+  `(let ((astk (xaire-st-astk st))
+         (dgen (xaire-st-dgen st))
+         (agen (xaire-st-agen st))
+         (mem (xaire-st-mem st)))
+     ,@body))
+
+;; Runtime routine fallback for call.rt / tailcall.rt: list accessors, text, futures, f64 boxing and
+;; f64 arithmetic here, then the `xaire-call-rt-num-str` -> `-conv` -> `-map` groups for other names.
 (def xaire-call-rt ((rname str) (vals xaae-any-list) (st xaae-state)) !try
-  (let ((astk (xaire-st-astk st))
-        (dgen (xaire-st-dgen st))
-        (agen (xaire-st-agen st))
-        (mem (xaire-st-mem st)))
+  (xaire-with-rt-ctx
     (case rname
       (("rt_b_car" "rt_b_cdr" "rt_b_caar" "rt_b_cadr" "rt_b_cdar" "rt_b_cddr")
        (xaire-rt-accessor rname vals dgen mem))
@@ -88,6 +98,13 @@
                         ("rt_b_f64_gt" (f64> fa fb))
                         (else (f64= fa fb)))))
              (values t (list (if res t nil)))))))
+      (else (xaire-call-rt-num-str rname vals st)))))
+
+;; Runtime routines for generic arithmetic/comparison, equality, vectors and string access,
+;; falling through to `xaire-call-rt-conv` for unmatched names.
+(def- xaire-call-rt-num-str ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (case rname
       (("rt_add2" "rt_sub2" "rt_mul2" "rt_div2" "rt_mod2" "rt_b_add" "rt_b_sub" "rt_b_mul")
        (xaire-rt-num-binop rname vals dgen astk mem))
       (("rt_add2_fold" "rt_sub2_fold" "rt_mul2_fold")
@@ -194,6 +211,13 @@
            (if (stringp dv)
              (values t (list (string-to-symbol dv)))
              (xaire-trap "type" "rt_b_string_to_symbol expects string")))))
+      (else (xaire-call-rt-conv rname vals st)))))
+
+;; Runtime routines for symbol/int/f64 conversions, list `nth`/`reverse`, string append and map
+;; construction/length, falling through to `xaire-call-rt-map`.
+(def- xaire-call-rt-conv ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (case rname
       ("rt_b_sym"
        (xaire-req-arity 1 "rt_b_sym" vals
          (xaire-ok* ((dv (xaire-deref-mem (nth 0 vals) dgen mem)))
@@ -267,6 +291,13 @@
              ((and (xaire-tag-head-p dm 'xaire-href) (= (nth 2 dm) 5) (equal (xaire-href-hdr-kind (nth 1 dm) mem) 168))
               (values t (list (xaire-unwrap-int (xaire-mem-load mem (+ (nth 1 dm) 8) "i64")))))
              (t (xaire-trap "type" "Expected map"))))))
+      (else (xaire-call-rt-map rname vals st)))))
+
+;; Runtime routines for map get/has/put, FBIP reverse, string ranges and `rt_b_put`, then the
+;; fixnum, packed-vector and byte-op fallbacks or an unknown-routine trap.
+(def- xaire-call-rt-map ((rname str) (vals xaae-any-list) (st xaae-state)) !try
+  (xaire-with-rt-ctx
+    (case rname
       (("rt_b_map_get" "rt_b_map_get_sym_raw" "rt_b_map_get_raw")
        (xaire-req-arity 2 rname vals
          (xaire-ok* ((dm (xaire-deref-mem (nth 0 vals) dgen mem))
@@ -953,24 +984,31 @@
       (xaire-trap "bounds" (cat op ": unaligned atomic access"))
       (values t eff))))
 
-;; Executes AIR-L memory, heap allocation, tagging, atomic RMW/alignment, memcpy/memset (fuel-charged), and TC slot ops.
+;; Binds the operands, destination type and interpreter state fields shared by the AIR-L memory
+;; handlers `xaire-eval-l-mem` and `xaire-eval-l-mem-atomic` (expects `inst` and `st` in scope).
+(defmacro xaire-with-lmem-ctx (&rest body)
+  `(let* ((op (nth 2 inst))
+          (args (nth 3 inst))
+          (dsts (nth 1 inst))
+          (facts (nth 4 inst))
+          (d0ty (if (pairp dsts) (nth 1 (car dsts)) "i64"))
+          (fn (xaire-st-fn st))
+          (pc (xaire-st-pc st))
+          (env (xaire-st-env st))
+          (vt (nth 6 fn))
+          (dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (asize (xaire-st-asize st))
+          (mem (xaire-st-mem st))
+          (hp (xaire-st-hp st))
+          (tc (xaire-st-tc st))
+          (mdata (xaire-st-data st)))
+     ,@body))
+
+;; Executes AIR-L heap allocation, tagging, `l.addr` and plain/atomic loads and stores (incl. indexed),
+;; delegating atomics, memcpy/memset and TC slot ops to `xaire-eval-l-mem-atomic`.
 (def xaire-eval-l-mem ((inst xaae-any-list) (st xaae-state))
-  (let* ((op (nth 2 inst))
-         (args (nth 3 inst))
-         (dsts (nth 1 inst))
-         (facts (nth 4 inst))
-         (d0ty (if (pairp dsts) (nth 1 (car dsts)) "i64"))
-         (fn (xaire-st-fn st))
-         (pc (xaire-st-pc st))
-         (env (xaire-st-env st))
-         (vt (nth 6 fn))
-         (dgen (xaire-st-dgen st))
-         (agen (xaire-st-agen st))
-         (asize (xaire-st-asize st))
-         (mem (xaire-st-mem st))
-         (hp (xaire-st-hp st))
-         (tc (xaire-st-tc st))
-         (mdata (xaire-st-data st)))
+  (xaire-with-lmem-ctx
     (case op
       (("l.alloc" "l.alloc.fill")
        (let ((need (if (equal op "l.alloc.fill") 3 2)))
@@ -1088,7 +1126,13 @@
                  (xaire-ok* ((eff (xaire-check-addr-live (+ baddr (+ (* idx scale) disp)) dgen agen))
                              (nm (xaire-mem-store-safe mem eff mty sval op)))
                    (values t (xaire-st-with-mem st (fx+ pc 1) env agen nm hp tc 1 asize)))))))))
+      (else (xaire-eval-l-mem-atomic inst st)))))
 
+;; Executes AIR-L atomics (`l.cas`, `l.xchg`, `l.xadd`), fuel-charged `l.memcpy`/`l.memset`,
+;; and TC slot `l.tc.load`/`l.tc.store`, trapping on any other memory op.
+(def- xaire-eval-l-mem-atomic ((inst xaae-any-list) (st xaae-state))
+  (xaire-with-lmem-ctx
+    (case op
       ("l.cas"
        (let* ((mr (xaire-extract-mty-and-rest args d0ty))
               (mty (car mr))
@@ -1189,23 +1233,29 @@
     mem
     (xaire-alloc-fill-loop (xaire-mem-store mem (+ base off) "val" v) base (+ off 8) limit v)))
 
-;; Executes AIR-L SIMD vector instructions (`v.load`, `v.store`, `v.broadcast`, `v.add`, `v.mul`, `v.fma`,
-;; `v.cmpeq`, `v.movemask`, `v.reduce`, `v.or`, `v.widen`, `v.extract`, and the no-op `v.zeroupper`).
+;; Binds the operands, destination type and interpreter state fields shared by the AIR-L SIMD
+;; handlers `xaire-eval-simd` and `xaire-eval-simd-lanes` (expects `inst` and `st` in scope).
+(defmacro xaire-with-simd-ctx (&rest body)
+  `(let* ((op (nth 2 inst))
+          (args (nth 3 inst))
+          (dsts (nth 1 inst))
+          (facts (nth 4 inst))
+          (d0ty (if (pairp dsts) (nth 1 (car dsts)) nil))
+          (fn (xaire-st-fn st))
+          (blk (xaire-st-blk st))
+          (pc (xaire-st-pc st))
+          (env (xaire-st-env st))
+          (vt (nth 6 fn))
+          (dgen (xaire-st-dgen st))
+          (agen (xaire-st-agen st))
+          (mem (xaire-st-mem st))
+          (mdata (xaire-st-data st)))
+     ,@body))
+
+;; Executes AIR-L SIMD `v.load`, `v.store`, `v.broadcast`, `v.add`/`v.mul`/`v.cmpeq`/`v.or`, `v.fma` and
+;; `v.movemask`, delegating `v.reduce`, `v.widen`, `v.extract` and `v.zeroupper` to `xaire-eval-simd-lanes`.
 (def xaire-eval-simd ((inst xaae-any-list) (st xaae-state))
-  (let* ((op (nth 2 inst))
-         (args (nth 3 inst))
-         (dsts (nth 1 inst))
-         (facts (nth 4 inst))
-         (d0ty (if (pairp dsts) (nth 1 (car dsts)) nil))
-         (fn (xaire-st-fn st))
-         (blk (xaire-st-blk st))
-         (pc (xaire-st-pc st))
-         (env (xaire-st-env st))
-         (vt (nth 6 fn))
-         (dgen (xaire-st-dgen st))
-         (agen (xaire-st-agen st))
-         (mem (xaire-st-mem st))
-         (mdata (xaire-st-data st)))
+  (xaire-with-simd-ctx
     (case op
       ("v.load"
        (let* ((mr (xaire-extract-mty-and-rest args d0ty))
@@ -1296,7 +1346,13 @@
                  ((not (xaire-tag-head-p v0 'xaire-vec)) (xaire-trap "type" "v.movemask expects xaire-vec"))
                  ((not (xaire-simd-vec-matches-mty-p v0 mty)) (xaire-trap "type" "v.movemask operand mismatches imm-type"))
                  (t (xaire-finish1 st dsts (xaire-mk-i64 (xaire-simd-movemask-loop (nth 1 v0) (nth 2 v0) 1 0)) facts))))))))
+      (else (xaire-eval-simd-lanes inst st)))))
 
+;; Executes the lane-wise SIMD ops `v.reduce`, `v.widen`, `v.extract` and the no-op
+;; `v.zeroupper`, trapping on any other SIMD op.
+(def- xaire-eval-simd-lanes ((inst xaae-any-list) (st xaae-state))
+  (xaire-with-simd-ctx
+    (case op
       ("v.reduce"
        (let* ((has-rop (and (pairp args) (eq (car (car args)) 'imm-sym)))
               (rop (if has-rop (string-downcase (nth 1 (car args))) "add"))

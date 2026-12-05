@@ -1,3 +1,5 @@
+;;; xa_air_eval.aln -- alien-air-eval CLI driver: argument parsing and the exported xa-cli-main.
+;;; Concatenated last, after the tools/air_eval/ shards, into build/xa_air_eval_all.aln (Makefile AIR_EVAL_MODULES).
 
 ;;; ============================================================================
 ;;; Section 8: CLI Argument Parsing & Exported Entrypoint (xa-cli-main)
