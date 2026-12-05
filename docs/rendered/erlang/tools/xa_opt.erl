@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 833 fns, 0 structs | 75 effectful]
-% effects: sys-exec=25
+% [Alien pure view (erlang) | 849 fns, 0 structs | 88 effectful]
+% effects: sys-exec=25, spawn=2
 -module(alien_mod).
--export([xao_write_stdout/1, xao_write_stderr/1, xao_err/1, xao_rev_append/2, xao_append_fast/2, xao_proper_list_all_p/2, xao_proper_list_len_loop/2, xao_proper_list_len/1, xao_non_nil_sym_p/1, xao_all_symbols_p/1, xao_all_non_nil_syms_p/1, xao_eparam_sym_p/1, xao_trait_name_p/1, xao_fn_hdr_constraint_p/1, xao_fn_hdr_param_binder/1, xao_fn_hdr_params_valid_loop/2, xao_fn_hdr_filter_params_loop/3, xao_fn_hdr_valid_p/1, xao_fn_hdr_name/1, xao_fn_hdr_tparams/1, xao_fn_hdr_eparams/1, xao_add_uniq_elem/2, xao_add_uniq_sym/2, xao_fixnum_fits/1, xao_ms_since/1, xao_format_ms/1, xao_parse_uint_loop/4, xao_parse_uint/1, xao_last_slash/2, xao_dirname/1, xao_path_join/2, xao_regular_file_p/1, xao_try_stat/1, xao_mod_file_probe/1, xao_mod_file_p/1, xao_dir_p/1, xao_has_bad_path_ctrl_loop/3, xao_has_bad_path_ctrl_p/1, xao_validate_lib_dirs/1, xao_executable_p/1, xao_push_vec_elems/3, xao_ast_size_spine/3, xao_ast_size_loop/2, xao_ast_size/1, xao_prog_ast_size_loop/2, xao_prog_ast_size/1, xao_fl_enc/1, xao_fl_form_p/1, xao_f64_pfx_p/2, xao_str_has_f64_pfx_loop/3, xao_str_has_f64_pfx_p/1, xao_esc_sym/1, xao_unesc_sym/1, xao_fl_lit/2, xao_needs_dec_vec_p/3, xao_needs_dec_loop/2, xao_fl_dec_list/3, xao_fl_dec_vec/4, xao_fl_dec_m_core/2, xao_fl_dec_m/2, xao_fl_dec/1, xao_tok_delim_p/1, xao_skip_comment/3, xao_tok_end/3, xao_str_end/3, xao_bar_end/3, xao_rewrite_atom/1, xao_fixup_flush/5, xao_fixup_loop/5, xao_format_out/1, xao_needs_enc_vec_p/3, xao_needs_enc_loop/2, xao_enc_list/2, xao_enc_vec/3, xao_enc_core/1, xao_enc_with_hint/2, xao_enc/1, xao_proper_list_p/1, xao_improper_push/3, xao_improper_push_vec/4, xao_code_spine_ok_p/1, xao_macro_params_ok_p/1, xao_improper_push_clauses/3, xao_improper_qq/4, xao_improper_loop/2, xao_improper_walk/4, xao_improper_code_m/2, xao_improper_code/1, xao_lc_first/1, xao_parse_lisp/1, xao_thread_bad_head_p/1, xao_check_thread_list/2, xao_check_thread_qq_vec/5, xao_check_thread_qq_list/3, xao_check_thread_qq/3, xao_check_thread_steps/2, xao_check_thread_bnds/2, xao_check_thread_cond/2, xao_check_thread_case/2, xao_check_thread_match/2, xao_check_thread_recv/2, xao_check_thread_expr/2, xao_check_thread_params/2, xao_check_thread_def_rest_with_eff/4, xao_check_thread_def_rest_with/3, xao_check_thread_top/2, xao_improper_msg/1, xao_reader_macro_p/2, xao_parse_program_raw/1, xao_macro_reserved_p/1, xao_check_res/3, xao_parse_program/1, xao_pure_op_p/1, xao_sym_bang_p/1, xao_int_type_p/1, xao_list_type_p/1, xao_bind_var_sym/1, xao_bind_var_type/1, xao_rest_kw_p/1, xao_non_int_type_p/1, xao_param_sym/1, xao_param_type/1, xao_shadow_add_params/2, xao_shadow_add_syms/2, xao_intvars_del_syms/2, xao_intvars_del_mut_syms/2, xao_intvars_mark_non_int_syms/2, xao_intvars_del_params/2, xao_intvars_update_binder_params_loop/3, xao_intvars_update_binder_params/2, xao_collect_match_pat_vars/2, xao_collect_match_subpat_vars/2, xao_collect_match_pat_vars_list/2, xao_collect_setq_vars_loop/2, xao_push_vec_or_pair/2, xao_collect_setq_vars/2, xao_collect_setq_vars_list/2, xao_builtin_type_name_p/1, xao_type_fbip_base_p/1, xao_builtin_type_ctor_p/1, xao_tctx_epset/1, xao_tctx_aliases/1, xao_make_tctx/2, xao_or_has_non_nil_loop/1, xao_or_has_non_nil_p/1, xao_lower_syms_loop/2, xao_push_targs_tag/3, xao_push_targs_ctx/6, xao_lift_targs_stk/2, xao_bind_alias_subst/4, xao_expand_alias_for_list_loop/4, xao_expand_alias_for_list_p/2, xao_reserved_type_alias_name_p/1, xao_type_expr_loop_eff_ctx/5, xao_type_expr_loop_eff/4, xao_type_expr_loop/3, xao_type_expr_p_with_eff/4, xao_type_expr_p_with/3, xao_collect_type_aliases_loop/2, xao_str_list_to_set/2, xao_validate_type_aliases_loop/2, xao_collect_and_validate_aliases/2, xao_ret_mentions_result_loop/1, xao_ret_mentions_result_p/1, xao_ret_pred_head_p/1, xao_or_looks_like_pred_loop/2, xao_or_looks_like_pred_with_p/2, xao_or_looks_like_pred_p/1, xao_ret_is_pred_with_p/4, xao_ret_is_pred_p/3, xao_type_hdr_params_valid_loop/2, xao_type_hdr_valid_p/1, xao_type_hdr_name/1, xao_type_hdr_params/1, xao_type_hdr_tparams/1, xao_type_hdr_eparams/1, xao_split_ret_refinement_with_ctx/4, xao_split_ret_refinement_with_eff/3, xao_split_ret_refinement_with/2, xao_split_ret_base_type_with_eff/3, xao_split_ret_base_type_with/2, xao_split_ret_base_type/1, xao_user_struct_ret_p_with_eff/3, xao_user_struct_ret_p_with/2, xao_user_struct_ret_p/1, xao_prefix_has_ensures_p/1, xao_def_root_class/3, xao_opt_root_body/10, xao_prefix_ret_type/1, xao_split_param_info_loop/5, xao_split_param_info/4, xao_defun_head_p/1, xao_split_contracts_loop/2, xao_cap_name_valid_p/1, xao_valid_cap_sym_p/1, xao_valid_cap_sym_with_p/2, xao_valid_cap_list_with_p/2, xao_valid_cap_list_p/1, xao_valid_cap_spec_with_p/2, xao_valid_cap_spec_p/1, xao_valid_fn_eff_spec_p/2, xao_cap_slot_p/1, xao_prefix_has_cap_p/2, xao_split_def_parts/1, xao_split_def_parts_with/2, xao_hdr_like_p/1, xao_def_body_keep_header/3, xao_binder_type_ok_with_p/2, xao_binder_type_ok_p/1, xao_valid_typed_binder_with_p/2, xao_valid_typed_binder_p/1, xao_valid_typed_binders_with_p/2, xao_valid_typed_binders_p/1, xao_valid_rest_param_with_p/4, xao_valid_def_param_with_p/3, xao_param_seen_add/2, xao_parse_params_loop/7, xao_parse_params_with/5, xao_parse_params/1, xao_valid_lambda_params_with_p/2, xao_split_lambda_parts_with/2, xao_split_lambda_parts/1, xao_valid_lambda_form_with_p/2, xao_valid_lambda_form_p/1, xao_push_bind_vals_sh/3, xao_extend_bind_shadow/2, xao_push_letstar_sh/4, xao_push_exprs_sh/3, xao_push_cond_clauses_sh/3, xao_push_case_clauses_sh/3, xao_nonzero_int_lit_p/1, xao_valid_let_bind_with_p/3, xao_valid_let_binds_with_p/3, xao_valid_let_binds_p/1, xao_valid_cond_clauses_p/1, xao_valid_case_clauses_p/1, xao_split_match_clause/1, xao_valid_match_clauses_p/1, xao_push_match_clauses_sh/3, xao_pure_expr_loop_ctx/3, xao_pure_expr_loop/2, xao_pure_expr_sh_ctx_p/4, xao_pure_expr_sh_p/3, xao_pure_expr_with_p/2, xao_pure_expr_p/1, xao_scan_defuns_impure_pass_mod_a/5, xao_scan_defuns_impure_pass_mod/4, xao_scan_defuns_impure_pass_a/4, xao_scan_defuns_impure_pass/3, xao_find_impure_defuns_loop_a/4, xao_find_impure_defuns_with/2, xao_find_impure_defuns/1, xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/5, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/3, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, xao_eg_empty/0, xao_eg_next/1, xao_eg_uf/1, xao_eg_raw/1, xao_eg_hcons/1, xao_eg_classes/1, xao_eg_pedges/1, xao_eg_reduced/1, xao_eg_opnids/1, xao_nd_enode/1, xao_nd_expr/1, xao_nd_size/1, xao_nd_pure/1, xao_find/2, xao_list_len_eq_fast/2, xao_canon_args_same_p/2, xao_canon_args_loop/3, xao_canon_enode/2, xao_build_expr_args/5, xao_enode_to_ndata/4, xao_add_opnid/3, xao_add_opnid_lin/3, xao_intern_fresh/5, xao_intern_existing/5, xao_intern_raw/4, xao_special_opaque_head_p/1, xao_add_expr_list/5, xao_add_expr/4, xao_union_roots/4, xao_union/4, xao_flatten_uf_loop/3, xao_maybe_queue_merge/4, xao_rebuild_scan_loop/6, xao_apply_cong_merges/2, xao_build_classes_loop/5, xao_rebuild/1, xao_ematch_pvar/3, xao_ematch_plit/4, xao_ematch_arg_envs/5, xao_ematch_args/4, xao_ematch_app_nids/7, xao_ematch_pat/4, xao_rhs_resolve_args/4, xao_rhs_resolve/3, xao_queue_envs/11, xao_ematch_root_nids/13, xao_ematch_rule_dir/4, xao_comm_swap_p/2, xao_rule_tier/3, xao_dir_literal_keys/2, xao_all_match_literals_p/2, xao_make_dir_rule/9, xao_index_add_dr/4, xao_reverse_map_lists/3, xao_add_cf_ops/1, xao_build_law_index_loop/6, xao_build_law_index/1, xao_ensure_law_index/1, xao_merge_two_dr/3, xao_merge_dr_lists/2, xao_collect_active_dr_lists/4, xao_match_active_drs/7, xao_collect_matches_indexed/3, xao_nd_size_eval/1, xao_scan_min_nid/4, xao_pick_min_nid/2, xao_concretize_env_loop/4, xao_check_cenv_pure_ctx/6, xao_check_cenv_pure/5, xao_check_cenv_reqs_ctx/6, xao_check_cenv_reqs/5, xao_cenv_exprs/4, xao_cenv_has_non_int_ctx_p/6, xao_cenv_has_non_int_p/5, xao_match_type_ok_ctx_p/8, xao_match_type_ok_p/7, xao_intern_subst_list/6, xao_intern_subst/5, xao_mark_reduced/2, xao_apply_one_match_ctx/8, xao_apply_one_match/7, xao_apply_matches_loop_ctx/9, xao_apply_matches_loop/8, xao_find_num_nid/2, xao_try_fold_nid/6, xao_try_fold_nid_g/7, xao_fold_op_nids/7, xao_const_fold_ops_loop/6, xao_const_fold_pass/4, xao_root_fold_pass/5, xao_root_fold_ops/7, xao_root_fold_nids/8, xao_root_const_opt_loop/3, xao_root_optimal_p/2, xao_sat_loop_ctx/11, xao_sat_loop/10, xao_op_cost/1, xao_cost_relax_all/14, xao_cost_relax_sparse/14, xao_compute_costs/1, xao_cost_best_nid/2, xao_extract_args_loop/7, xao_extract_best/6, xao_flip_dir/1, xao_add_adj/5, xao_add_adj_lin/5, xao_build_adj_loop/2, xao_trace_bfs/3, xao_bfs_step/8, xao_bfs_path/3, xao_exprs_of_nids/3, xao_lift_arg_steps/5, xao_expand_cong_args/8, xao_expand_one_edge/5, xao_expand_path/5, xao_explain_nodes/5, xao_find_loop_tail/2, xao_prune_steps/2, xao_explain/3, xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/14, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4, xao_str_contains_p/2, xao_str_starts_with_p/2, xao_join/2, xao_lean_keyword_p/1, xao_lean_ident_char_p/1, xao_lean_san_char/1, xao_lean_san_loop/5, xao_lean_ident/1, xao_lean_law_ident/1, xao_lean_int/1, xao_lean_esc_loop/5, xao_lean_str/1, xao_add_uniq_str/2, xao_collect_steps_rules/3, xao_pcert_list_collect_rules/3, xao_bcerts_collect_rules/3, xao_pcert_collect_rules/3, xao_collect_crecs_rules/3, xao_builtin_law_names_map_loop/2, xao_builtin_law_names_map/0, xao_cert_op_info/1, xao_cert_expr_list_ok_p/3, xao_cert_let_binds_ok_p/6, xao_cert_expr_ok_p/3, xao_cert_steps_ok_p/4, xao_cert_arg_pcerts_ok_p/6, xao_cert_bcerts_ok_p/7, xao_cert_pcert_ok_p/6, xao_pred_is_total_p/1, xao_pred_is_int_p/1, xao_pred_is_tint_p/1, xao_pred_is_fix_p/1, xao_pred_is_list_p/1, xao_pred_join/3, xao_cert_all_total_p/3, xao_cert_infer_pred/3, xao_cert_pred_lean_name/1, xao_emit_cert_args/4, xao_emit_cert_list_elems/3, xao_emit_cert_letstar/4, xao_emit_cert_let/5, xao_emit_cert_expr/3, xao_emit_cert_root_step/3, xao_find_diff_idx_loop/3, xao_emit_cert_args_with_hole/7, xao_emit_cert_list_with_hole/6, xao_emit_cert_ctx_hole/5, xao_emit_cert_one_step/9, xao_emit_cert_step_chain/6, xao_replace_nth_loop/5, xao_emit_cert_app_args/12, xao_cert_closure_lemma/2, xao_cert_let_guard_tactic/3, xao_cert_promote_let_pred/1, xao_emit_cert_letstar_proof/10, xao_emit_cert_let_proof/14, xao_emit_cert_proof/9, xao_build_param_cert_envs/6, xao_pick_unique_thm_name_loop/3, xao_emit_defun_cert_body/10, xao_emit_defun_cert/4, xao_emit_defun_certs_loop/5, xao_lean_str_list/2, xao_emit_lean_proof_text_core/2, xao_emit_lean_proof_text/2, xao_st_report/3, xao_st_check_opt/4, xao_st_test_custom_laws/2, xao_st_test_tampered/1, xao_resolve_compiler/0, xao_st_e2e_parity/2, xao_st_check_prog/4, xao_st_check_text/4, xao_st_test_float_literals/1, xao_st_test_soundness/1, xao_st_test_macro_guard_and_laws/1, xao_st_test_emit_lean_proof/1, xao_st_test_sprint234/1, xao_st_test_parallel_parity/1, xao_st_test_encoding/1, xao_rc_snippets/0, xao_rc_same/2, xao_rc_check/1, xao_rc_check_all/2, xao_rc_corpus_path/0, xao_st_test_reader_parity/1, xao_st_test_r5_r4_soundness/2, xao_st_test_w2c/2, xao_st_test_n07_import_soundness/2, xao_st_test_t7/2, xao_st_check_guarded/6, xao_st_kept_guarded/4, xao_st_test_syntax_slots/2, xao_st_test_macro_guard_2/2, xao_st_test_redteam_fixes/2, xao_st_test_r2_fixes/2, xao_st_test_r3_root/3, xao_st_probe_lean/0, xao_st_rules_file/0, xao_st_test_opt_e2e_lean/3, xao_st_e2e_pair/5, xao_st_e2e_pairs/4, xao_st_test_opt_e2e/2, xao_st_test_w8_fixes/2, xao_st_test_t9a/2, xao_st_test_t9b/3, xao_st_test_t9c/2, xao_st_test_r29_soundness/2, xao_run_self_test_in/1, xao_self_test_dir_ok_p/1, xao_run_self_test_in_guarded/1, xao_run_self_test/0, xao_print_help/0, xao_law_definition/1, xao_print_builtin_laws_loop/2, xao_list_builtin_laws/1, xao_default_opts/0, xao_take_str/4, xao_take_lib_dir/3, xao_take_uint/4, xao_parse_args_loop/2, xao_mg_add_macro/4, xao_mg_collect/4, xao_mg_collect_in_file_mod/4, xao_mg_imports/2, xao_mg_in_file_module_p/2, xao_str_has_slash/1, xao_str_has_slash_loop/2, xao_mg_find_mod_in_roots/3, xao_mg_find_mod_file/3, xao_mg_import_loop/9, xao_mg_walk/2, xao_mg_push_elems/2, xao_opt_module_form_p/1, xao_opt_trait_form_p/1, xao_opt_impl_form_p/1, xao_opt_defun_form_p/1, xao_mg_guarded_def_p/2, xao_mg_protect_loop/4, xao_mg_restore_loop/4, xao_mg_decl_head_p/1, xao_mg_mentions_p/2, xao_mg_add_atoms/2, xao_mg_scan_toplevel/3, xao_count_defuns/2, xao_mg_resolve/3, xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0, al_toplevel/0]).
+-export([xao_write_stdout/1, xao_write_stderr/1, xao_err/1, xao_rev_append/2, xao_append_fast/2, xao_proper_list_all_p/2, xao_proper_list_len_loop/2, xao_proper_list_len/1, xao_non_nil_sym_p/1, xao_all_symbols_p/1, xao_all_non_nil_syms_p/1, xao_eparam_sym_p/1, xao_trait_name_p/1, xao_fn_hdr_constraint_p/1, xao_fn_hdr_param_binder/1, xao_fn_hdr_params_valid_loop/2, xao_fn_hdr_filter_params_loop/3, xao_fn_hdr_valid_p/1, xao_fn_hdr_name/1, xao_fn_hdr_tparams/1, xao_fn_hdr_eparams/1, xao_add_uniq_elem/2, xao_add_uniq_sym/2, xao_fixnum_fits/1, xao_ms_since/1, xao_format_ms/1, xao_parse_uint_loop/4, xao_parse_uint/1, xao_last_slash/2, xao_dirname/1, xao_path_join/2, xao_regular_file_p/1, xao_try_stat/1, xao_mod_file_probe/1, xao_mod_file_p/1, xao_dir_p/1, xao_has_bad_path_ctrl_loop/3, xao_has_bad_path_ctrl_p/1, xao_validate_lib_dirs/1, xao_executable_p/1, xao_push_vec_elems/3, xao_ast_size_spine/3, xao_ast_size_loop/2, xao_ast_size/1, xao_prog_ast_size_loop/2, xao_prog_ast_size/1, xao_fl_enc/1, xao_fl_form_p/1, xao_f64_pfx_p/2, xao_str_has_f64_pfx_loop/3, xao_str_has_f64_pfx_p/1, xao_esc_sym/1, xao_unesc_sym/1, xao_fl_lit/2, xao_needs_dec_vec_p/3, xao_needs_dec_loop/2, xao_fl_dec_list/3, xao_fl_dec_vec/4, xao_fl_dec_m_core/2, xao_fl_dec_m/2, xao_fl_dec/1, xao_tok_delim_p/1, xao_skip_comment/3, xao_tok_end/3, xao_str_end/3, xao_bar_end/3, xao_rewrite_atom/1, xao_fixup_flush/5, xao_fixup_loop/5, xao_format_out/1, xao_needs_enc_vec_p/3, xao_needs_enc_loop/2, xao_enc_list/2, xao_enc_vec/3, xao_enc_core/1, xao_enc_with_hint/2, xao_enc/1, xao_proper_list_p/1, xao_improper_push/3, xao_improper_push_vec/4, xao_code_spine_ok_p/1, xao_macro_params_ok_p/1, xao_improper_push_clauses/3, xao_improper_qq/4, xao_improper_loop/2, xao_improper_walk/4, xao_improper_code_m/2, xao_improper_code/1, xao_lc_first/1, xao_parse_lisp/1, xao_thread_bad_head_p/1, xao_check_thread_list/2, xao_check_thread_qq_vec/5, xao_check_thread_qq_list/3, xao_check_thread_qq/3, xao_check_thread_steps/2, xao_check_thread_bnds/2, xao_check_thread_cond/2, xao_check_thread_case/2, xao_check_thread_match/2, xao_check_thread_recv/2, xao_check_thread_expr/2, xao_check_thread_params/2, xao_check_thread_def_rest_with_eff/4, xao_check_thread_def_rest_with/3, xao_check_thread_top/2, xao_improper_msg/1, xao_reader_macro_p/2, xao_parse_program_raw/1, xao_macro_reserved_p/1, xao_check_res/3, xao_parse_program/1, xao_pure_op_p/1, xao_sym_bang_p/1, xao_int_type_p/1, xao_list_type_p/1, xao_bind_var_sym/1, xao_bind_var_type/1, xao_rest_kw_p/1, xao_non_int_type_p/1, xao_param_sym/1, xao_param_type/1, xao_shadow_add_params/2, xao_shadow_add_syms/2, xao_intvars_del_syms/2, xao_intvars_del_mut_syms/2, xao_intvars_mark_non_int_syms/2, xao_intvars_del_params/2, xao_intvars_update_binder_params_loop/3, xao_intvars_update_binder_params/2, xao_collect_match_pat_vars/2, xao_collect_match_subpat_vars/2, xao_collect_match_pat_vars_list/2, xao_collect_setq_vars_loop/2, xao_push_vec_or_pair/2, xao_collect_setq_vars/2, xao_collect_setq_vars_list/2, xao_builtin_type_name_p/1, xao_type_fbip_base_p/1, xao_builtin_type_ctor_p/1, xao_tctx_epset/1, xao_tctx_aliases/1, xao_make_tctx/2, xao_or_has_non_nil_loop/1, xao_or_has_non_nil_p/1, xao_lower_syms_loop/2, xao_push_targs_tag/3, xao_push_targs_ctx/6, xao_lift_targs_stk/2, xao_bind_alias_subst/4, xao_expand_alias_for_list_loop/4, xao_expand_alias_for_list_p/2, xao_reserved_type_alias_name_p/1, xao_type_expr_loop_eff_ctx/5, xao_type_expr_loop_eff/4, xao_type_expr_loop/3, xao_type_expr_p_with_eff/4, xao_type_expr_p_with/3, xao_collect_type_aliases_loop/2, xao_str_list_to_set/2, xao_validate_type_aliases_loop/2, xao_collect_and_validate_aliases/2, xao_ret_mentions_result_loop/1, xao_ret_mentions_result_p/1, xao_ret_pred_head_p/1, xao_or_looks_like_pred_loop/2, xao_or_looks_like_pred_with_p/2, xao_or_looks_like_pred_p/1, xao_ret_is_pred_with_p/4, xao_ret_is_pred_p/3, xao_type_hdr_params_valid_loop/2, xao_type_hdr_valid_p/1, xao_type_hdr_name/1, xao_type_hdr_params/1, xao_type_hdr_tparams/1, xao_type_hdr_eparams/1, xao_split_ret_refinement_with_ctx/4, xao_split_ret_refinement_with_eff/3, xao_split_ret_refinement_with/2, xao_split_ret_base_type_with_eff/3, xao_split_ret_base_type_with/2, xao_split_ret_base_type/1, xao_user_struct_ret_p_with_eff/3, xao_user_struct_ret_p_with/2, xao_user_struct_ret_p/1, xao_prefix_has_ensures_p/1, xao_def_root_class/3, xao_opt_root_body/10, xao_prefix_ret_type/1, xao_split_param_info_loop/5, xao_split_param_info/4, xao_defun_head_p/1, xao_split_contracts_loop/2, xao_cap_name_valid_p/1, xao_valid_cap_sym_p/1, xao_valid_cap_sym_with_p/2, xao_valid_cap_list_with_p/2, xao_valid_cap_list_p/1, xao_valid_cap_spec_with_p/2, xao_valid_cap_spec_p/1, xao_valid_fn_eff_spec_p/2, xao_cap_slot_p/1, xao_prefix_has_cap_p/2, xao_split_def_parts/1, xao_split_def_parts_with/2, xao_hdr_like_p/1, xao_def_body_keep_header/3, xao_binder_type_ok_with_p/2, xao_binder_type_ok_p/1, xao_valid_typed_binder_with_p/2, xao_valid_typed_binder_p/1, xao_valid_typed_binders_with_p/2, xao_valid_typed_binders_p/1, xao_valid_rest_param_with_p/4, xao_valid_def_param_with_p/3, xao_param_seen_add/2, xao_parse_params_loop/7, xao_parse_params_with/5, xao_parse_params/1, xao_valid_lambda_params_with_p/2, xao_split_lambda_parts_with/2, xao_split_lambda_parts/1, xao_valid_lambda_form_with_p/2, xao_valid_lambda_form_p/1, xao_push_bind_vals_sh/3, xao_extend_bind_shadow/2, xao_push_letstar_sh/4, xao_push_exprs_sh/3, xao_push_cond_clauses_sh/3, xao_push_case_clauses_sh/3, xao_nonzero_int_lit_p/1, xao_valid_let_bind_with_p/3, xao_valid_let_binds_with_p/3, xao_valid_let_binds_p/1, xao_valid_cond_clauses_p/1, xao_valid_case_clauses_p/1, xao_split_match_clause/1, xao_valid_match_clauses_p/1, xao_push_match_clauses_sh/3, xao_pure_expr_loop_ctx/3, xao_pure_expr_loop/2, xao_pure_expr_sh_ctx_p/4, xao_pure_expr_sh_p/3, xao_pure_expr_with_p/2, xao_pure_expr_p/1, xao_scan_defuns_impure_pass_mod_a/5, xao_scan_defuns_impure_pass_mod/4, xao_scan_defuns_impure_pass_a/4, xao_scan_defuns_impure_pass/3, xao_find_impure_defuns_loop_a/4, xao_find_impure_defuns_with/2, xao_find_impure_defuns/1, xao_compile_pat_args/3, xao_compile_pat/2, xao_pat_var_seq_loop/2, xao_pat_var_seq/1, xao_pat_size_loop/2, xao_pat_size/1, xao_uniq_syms_loop/2, xao_all_in_list_p/2, xao_make_law_ex/9, xao_total_reqs_for_vars/2, xao_make_law/5, xao_law_name/1, xao_law_bidi/1, xao_law_vars/1, xao_law_lhs/1, xao_law_rhs/1, xao_law_fwd_pure/1, xao_law_bwd_pure/1, xao_law_lhs_sz/1, xao_law_rhs_sz/1, xao_law_fwd_reqs/1, xao_law_bwd_reqs/1, xao_dir_safe_p/2, xao_build_law_map_loop/2, xao_build_law_map/1, xao_parse_law_form/1, xao_ls_pow2/1, xao_ls_fix_wrap/1, xao_ls_fix_op_p/1, xao_ls_eval_args/3, xao_ls_fold/3, xao_ls_apply/2, xao_ls_eval/2, xao_ls_unsupported_args/1, xao_ls_unsupported/1, xao_ls_special/1, xao_ls_sample/2, xao_ls_assign/3, xao_ls_trial/2, xao_law_sanity_loop/3, xao_law_sanity/1, xao_law_unchecked_note/1, xao_parse_law_forms_loop/3, xao_parse_law_forms/1, xao_load_laws_file/1, xao_const_fold_op_p/1, xao_fold_fixnum_result/1, xao_eval_const_fold/3, xao_eval_generic_fold/3, xao_match_sexp_list/3, xao_match_sexp/3, xao_subst_sexp_list/3, xao_subst_sexp/2, xao_int_lit_p/1, xao_var_is_fix_p/2, xao_var_is_int_p/2, xao_var_is_list_p/2, xao_last_elem/1, xao_fix_op_p/1, xao_int_ret1_op_p/1, xao_int_expr_list_p/3, xao_int_result_p/3, xao_fix_result_p/3, xao_total_fix_list_p/3, xao_total_fix_p/3, xao_total_int_list_p/3, xao_total_int_p/3, xao_list_result_p/3, xao_total_pred1_op_p/1, xao_total_cmp_int_op_p/1, xao_total_cmp_fix_op_p/1, xao_total_expr_list_ctx_p/4, xao_total_expr_ctx_p/4, xao_total_expr_p/3, xao_expr_satisfies_req_ctx_p/5, xao_expr_satisfies_req_p/4, xao_pat_uses_shadow_list_p/2, xao_pat_uses_shadow_p/2, xao_check_env_pure_ctx/5, xao_check_env_pure/4, xao_check_env_reqs_ctx/5, xao_check_env_reqs/4, xao_type_narrowing_law_p/1, xao_branch_class/3, xao_if_branches_same_class_p/4, xao_trivial_term_p/3, xao_if_drop_ok_p/4, xao_root_narrow_ok_p/6, xao_i64_law_p/1, xao_push_ni_exprs/4, xao_push_ni_cond/5, xao_push_ni_case/5, xao_push_ni_match/5, xao_bind_mv_values_loop/6, xao_bind_mv_single_loop/3, xao_bind_update_mv_intvars/6, xao_expr_may_be_non_int_loop_ctx/2, xao_expr_may_be_non_int_ctx_p/4, xao_expr_may_be_non_int_p/3, xao_env_has_non_int_ctx_p/5, xao_env_has_non_int_p/4, xao_law_type_ok_k_ctx_p/7, xao_law_type_ok_k_p/6, xao_verify_root_step/8, xao_verify_root_step_k_ctx/10, xao_verify_root_step_k/9, xao_find_single_diff_loop/3, xao_find_single_bind_diff/3, xao_bind_update_intvars_into_ctx/5, xao_bind_update_intvars_into/4, xao_bind_update_intvars_ctx/4, xao_bind_update_intvars/3, xao_let_update_envs_ctx/6, xao_let_update_envs/5, xao_letstar_step_envs/4, xao_find_single_diff_prefix/4, xao_find_single_bind_diff_iv/4, xao_find_letstar_bind_diff_ctx/7, xao_find_letstar_bind_diff/6, xao_letstar_final_envs_ctx/5, xao_letstar_final_envs/4, xao_binds_rhs_setq_syms/2, xao_verify_one_step_ctx_eff/9, xao_verify_one_step_ctx/8, xao_verify_one_step/6, xao_verify_chain_loop/7, xao_verify_chain_loop_k_ctx/9, xao_verify_chain_loop_k/8, xao_verify_rewrite_ctx/7, xao_verify_rewrite_with/5, xao_verify_rewrite/4, xao_eg_empty/0, xao_eg_next/1, xao_eg_uf/1, xao_eg_raw/1, xao_eg_hcons/1, xao_eg_classes/1, xao_eg_pedges/1, xao_eg_reduced/1, xao_eg_opnids/1, xao_nd_enode/1, xao_nd_expr/1, xao_nd_size/1, xao_nd_pure/1, xao_find/2, xao_list_len_eq_fast/2, xao_canon_args_same_p/2, xao_canon_args_loop/3, xao_canon_enode/2, xao_build_expr_args/5, xao_enode_to_ndata/4, xao_add_opnid/3, xao_add_opnid_lin/3, xao_intern_fresh/5, xao_intern_existing/5, xao_intern_raw/4, xao_special_opaque_head_p/1, xao_add_expr_list/5, xao_add_expr/4, xao_union_roots/4, xao_union/4, xao_flatten_uf_loop/3, xao_maybe_queue_merge/4, xao_rebuild_scan_loop/6, xao_apply_cong_merges/2, xao_build_classes_loop/5, xao_rebuild/1, xao_ematch_pvar/3, xao_ematch_plit/4, xao_ematch_arg_envs/5, xao_ematch_args/4, xao_ematch_app_nids/7, xao_ematch_pat/4, xao_rhs_resolve_args/4, xao_rhs_resolve/3, xao_queue_envs/11, xao_ematch_root_nids/13, xao_ematch_rule_dir/4, xao_comm_swap_p/2, xao_rule_tier/3, xao_dir_literal_keys/2, xao_all_match_literals_p/2, xao_make_dir_rule/9, xao_index_add_dr/4, xao_reverse_map_lists/3, xao_add_cf_ops/1, xao_build_law_index_loop/6, xao_build_law_index/1, xao_ensure_law_index/1, xao_merge_two_dr/3, xao_merge_dr_lists/2, xao_collect_active_dr_lists/4, xao_match_active_drs/7, xao_collect_matches_indexed/3, xao_nd_size_eval/1, xao_scan_min_nid/4, xao_pick_min_nid/2, xao_concretize_env_loop/4, xao_check_cenv_pure_ctx/6, xao_check_cenv_pure/5, xao_check_cenv_reqs_ctx/6, xao_check_cenv_reqs/5, xao_cenv_exprs/4, xao_cenv_has_non_int_ctx_p/6, xao_cenv_has_non_int_p/5, xao_match_type_ok_ctx_p/8, xao_match_type_ok_p/7, xao_intern_subst_list/6, xao_intern_subst/5, xao_mark_reduced/2, xao_apply_one_match_ctx/8, xao_apply_one_match/7, xao_apply_matches_loop_ctx/9, xao_apply_matches_loop/8, xao_find_num_nid/2, xao_try_fold_nid/6, xao_try_fold_nid_g/7, xao_fold_op_nids/7, xao_const_fold_ops_loop/6, xao_const_fold_pass/4, xao_root_fold_pass/5, xao_root_fold_ops/7, xao_root_fold_nids/8, xao_root_const_opt_loop/3, xao_root_optimal_p/2, xao_sat_loop_ctx/11, xao_sat_loop/10, xao_op_cost/1, xao_cost_relax_all/14, xao_cost_relax_sparse/14, xao_compute_costs/1, xao_cost_best_nid/2, xao_extract_args_loop/7, xao_extract_best/6, xao_flip_dir/1, xao_add_adj/5, xao_add_adj_lin/5, xao_build_adj_loop/2, xao_trace_bfs/3, xao_bfs_step/8, xao_bfs_path/3, xao_exprs_of_nids/3, xao_lift_arg_steps/5, xao_expand_cong_args/8, xao_expand_one_edge/5, xao_expand_path/5, xao_explain_nodes/5, xao_find_loop_tail/2, xao_prune_steps/2, xao_explain/3, xao_filter_unshadowed_laws_loop/3, xao_filter_unshadowed_laws/2, xao_expr_has_relevant_op_loop/3, xao_lambda_paths_loop/2, xao_push_path_items/3, xao_lambda_moved_p/2, xao_vec_like_head_p/1, xao_tag_lit_p/1, xao_vec_tags_loop/2, xao_count_keys/2, xao_vec_tag_created_p/2, xao_some_key_grew_p/3, xao_keep_vec_tag/3, xao_egraph_optimize_single/7, xao_egraph_optimize_single_k_ctx/9, xao_egraph_optimize_single_k/8, xao_bcerts_pcerts/2, xao_drop_setq_iv/3, xao_drop_setq_iv_list/3, xao_opt_expr_list/13, xao_opt_bindings/13, xao_opt_letstar_bindings/14, xao_cond_marker_p/1, xao_when_kw_p/1, xao_guardless_body_fix/2, xao_opt_cond_clauses/13, xao_opt_case_clauses/13, xao_opt_match_clauses/14, xao_opt_recv_clauses/13, xao_classify_expr_loop/4, xao_optimize_expr_rec/9, xao_optimize_expr_rec_k/10, xao_optimize_expr/4, xao_put_sym_both/2, xao_put_sym_type/2, xao_shadow_struct_fields/3, xao_shadow_data_var_fields/3, xao_shadow_data_variants/2, xao_known_field_type_p/1, xao_tparams_set/2, xao_eparams_set/2, xao_extract_struct_fields_with/2, xao_extract_struct_fields/1, xao_shadow_trait_members/2, xao_collect_top_shadow/2, xao_shadow_prefix_all/4, xao_shadow_merge_op_only_loop/2, xao_shadow_merge_op_only/2, xao_shadow_merge_preserve_loop/3, xao_shadow_merge_preserve_val/2, xao_shadow_merge_loop/3, xao_shadow_merge/2, xao_defun_certifiable_p/9, xao_collect_mod_body_exps/3, xao_put_sym_both_shared/2, xao_append_syms_to_map/2, xao_export_kind/2, xao_rekind_exports_loop/3, xao_rekind_exports/2, xao_append_only_syms/3, xao_collect_mod_exports_with_imps/2, xao_has_top_module_p/2, xao_collect_ext_mod_exports/3, xao_collect_mod_exports/2, xao_mod_seg_start_p/1, xao_mod_seg_char_p/1, xao_valid_mod_seg_loop/3, xao_valid_mod_seg_p/1, xao_valid_mod_name_loop/5, xao_valid_mod_name_p/1, xao_split_mod_segs_loop/5, xao_mod_name_to_relpath/1, xao_all_syms_no_slash_p/1, xao_parse_import_opts_strict/4, xao_apply_import_shadow/3, xao_apply_imports_in_body/3, xao_any_custom_name_p/2, xao_certs_use_custom_p/2, xao_cert_shadow_keys/0, xao_narrow_cert_shadow_loop/3, xao_narrow_cert_shadow/1, xao_user_struct_base_p/1, xao_opt_one_defun_form_a/9, xao_opt_one_defun_form/8, xao_opt_impl_members_loop/14, xao_opt_one_top_form_a/11, xao_opt_one_top_form/10, xao_opt_one_form_task/8, xao_opt_program_seq_loop_m_a/16, xao_opt_program_seq_loop_m/15, xao_opt_program_seq_loop/14, xao_pair_forms_with_shadow/4, xao_opt_pforms_seq_loop_a/14, xao_opt_program_chunk_a/9, xao_opt_program_chunk/8, xao_form_opt_weight/1, xao_weigh_items_loop/4, xao_unwrap_wforms_loop/2, xao_take_weight_chunk/4, xao_split_4_chunks_by/2, xao_split_4_chunks/1, xao_pmap_chunks/2, xao_merge_chunk_results/1, xao_has_top_import_p/1, xao_opt_forms_chunk_uniform_a/10, xao_opt_forms_chunk_uniform/9, xao_split_4_chunks_plain/1, xao_opt_program_loop_ex_a/11, xao_opt_program_loop_ex/10, xao_opt_program_loop/8, xao_optimize_program_cert_with_shadow_ex/7, xao_optimize_program_cert_with_shadow/6, xao_optimize_program_cert_ex/5, xao_optimize_program_cert/4, xao_optimize_program/4, xao_str_contains_p/2, xao_str_starts_with_p/2, xao_join/2, xao_lean_keyword_p/1, xao_lean_ident_char_p/1, xao_lean_san_char/1, xao_lean_san_loop/5, xao_lean_ident/1, xao_lean_law_ident/1, xao_lean_int/1, xao_lean_esc_loop/5, xao_lean_str/1, xao_add_uniq_str/2, xao_collect_steps_rules/3, xao_pcert_list_collect_rules/3, xao_bcerts_collect_rules/3, xao_pcert_collect_rules/3, xao_collect_crecs_rules/3, xao_builtin_law_names_map_loop/2, xao_builtin_law_names_map/0, xao_cert_op_info/1, xao_cert_expr_list_ok_p/3, xao_cert_let_binds_ok_p/6, xao_cert_expr_ok_p/3, xao_cert_steps_ok_p/4, xao_cert_arg_pcerts_ok_p/6, xao_cert_bcerts_ok_p/7, xao_cert_pcert_ok_p/6, xao_pred_is_total_p/1, xao_pred_is_int_p/1, xao_pred_is_tint_p/1, xao_pred_is_fix_p/1, xao_pred_is_list_p/1, xao_pred_join/3, xao_cert_all_total_p/3, xao_cert_infer_pred/3, xao_cert_pred_lean_name/1, xao_emit_cert_args/4, xao_emit_cert_list_elems/3, xao_emit_cert_letstar/4, xao_emit_cert_let/5, xao_emit_cert_expr/3, xao_emit_cert_root_step/3, xao_find_diff_idx_loop/3, xao_emit_cert_args_with_hole/7, xao_emit_cert_list_with_hole/6, xao_emit_cert_ctx_hole/5, xao_emit_cert_one_step/9, xao_emit_cert_step_chain/6, xao_replace_nth_loop/5, xao_emit_cert_app_args/12, xao_cert_closure_lemma/2, xao_cert_let_guard_tactic/3, xao_cert_promote_let_pred/1, xao_emit_cert_letstar_proof/10, xao_emit_cert_let_proof/14, xao_emit_cert_proof/9, xao_build_param_cert_envs/6, xao_pick_unique_thm_name_loop/3, xao_emit_defun_cert_body/10, xao_emit_defun_cert/4, xao_emit_defun_certs_loop/5, xao_lean_str_list/2, xao_emit_lean_proof_text_core/2, xao_emit_lean_proof_text/2, xao_st_report/3, xao_st_check_opt/4, xao_st_test_custom_laws/2, xao_st_test_tampered/1, xao_resolve_compiler/0, xao_st_e2e_parity/2, xao_st_check_prog/4, xao_st_check_text/4, xao_st_test_float_literals/1, xao_st_test_soundness/1, xao_st_test_macro_guard_and_laws/1, xao_st_test_emit_lean_proof/1, xao_st_test_sprint234/1, xao_st_test_parallel_parity/1, xao_st_test_encoding/1, xao_rc_snippets/0, xao_rc_same/2, xao_rc_check/1, xao_rc_check_all/2, xao_rc_corpus_path/0, xao_st_test_reader_parity/1, xao_st_test_r5_r4_soundness/2, xao_st_test_w2c/2, xao_st_test_r16_import_cache/1, xao_st_test_n07_import_soundness/2, xao_st_test_t7/2, xao_st_check_guarded/6, xao_st_kept_guarded/4, xao_st_test_syntax_slots/2, xao_st_test_macro_guard_2/2, xao_st_test_redteam_fixes/2, xao_st_test_r2_fixes/2, xao_st_test_r3_root/3, xao_st_probe_lean/0, xao_st_rules_file/0, xao_st_cert_worker/5, xao_st_lean_chain/3, xao_st_test_opt_e2e_lean/3, xao_st_e2e_pair/5, xao_st_e2e_pairs/4, xao_st_test_opt_e2e/2, xao_st_test_w8_fixes/2, xao_st_test_t9a/2, xao_st_test_t9b/3, xao_st_test_t9c/2, xao_st_test_r29_soundness/2, xao_run_self_test_in/1, xao_self_test_dir_ok_p/1, xao_run_self_test_in_guarded/1, xao_run_self_test/0, xao_print_help/0, xao_law_definition/1, xao_print_builtin_laws_loop/2, xao_list_builtin_laws/1, xao_default_opts/0, xao_take_str/4, xao_take_lib_dir/3, xao_take_uint/4, xao_parse_args_loop/2, xao_mg_add_macro/4, xao_mg_collect/4, xao_mg_collect_in_file_mod/4, xao_mg_imports/2, xao_mg_in_file_module_p/2, xao_str_has_slash/1, xao_str_has_slash_loop/2, xao_mg_find_mod_in_roots/3, xao_mg_find_mod_file/3, xao_mg_import_loop/9, xao_mg_walk/2, xao_mg_push_elems/2, xao_opt_module_form_p/1, xao_opt_trait_form_p/1, xao_opt_impl_form_p/1, xao_opt_defun_form_p/1, xao_mg_guarded_def_p/2, xao_mg_protect_loop/4, xao_mg_restore_loop/4, xao_mg_decl_head_p/1, xao_mg_mentions_p/2, xao_mg_add_atoms/2, xao_mg_scan_toplevel/3, xao_count_defuns/2, xao_mg_resolve/3, xao_guard_keep_all/1, xao_optimize_program_guarded_res/6, xao_optimize_program_guarded_ex/7, xao_optimize_program_guarded/6, xao_law_notes_loop/2, xao_format_stats/8, xao_parse_program_file/2, xao_run_optimize_file/1, xa_cli_main/0, al_toplevel/0]).
 -export_type([xao_str_list/0, xao_sym_list/0, xao_int_list/0, xao_req_list/0, xao_str_set/0, xao_uniq_str_set/0, xao_sym_set/0, xao_uniq_sym_set/0, xao_shadow_set/0, xao_uniq_shadow_set/0, xao_int_set/0, xao_uniq_int_set/0, xao_int_map/0, xao_uniq_int_map/0, xao_sym_int_map/0, xao_uniq_sym_int_map/0, xao_sym_str_map/0, xao_sym_any_map/0, xao_law_map/0, xao_uniq_law_map/0, xao_raw_table/0, xao_hcons_map/0, xao_uniq_hcons_map/0, xao_class_map/0, xao_uniq_class_map/0, xao_opnids_map/0, xao_uniq_opnids_map/0, xao_op_rules_map/0, xao_sparse_costs/0, xao_uniq_sparse_costs/0, xao_adj_map/0, xao_uniq_adj_map/0, xao_bfs_par_map/0, xao_uniq_bfs_par_map/0, xao_mod_exports/0, xao_opts_map/0]).
 
 %% List of strings.
@@ -17487,6 +17487,59 @@ xao_st_test_w2c(Laws, TmpDir) ->
         false -> nil
     end.
 
+%% Diamond imports (B and C both import D; the entry imports B, C and D again under alias d2): one resolution parses
+%% each module file once (3 cached paths for 4 imports of 3 files), stays resolved, and sees D's macro under every name.
+% !caps: (!io !fs !try)
+% -spec xao_st_test_r16_import_cache(string()) -> boolean().
+xao_st_test_r16_import_cache(TmpDir) ->
+    Root = xao_path_join(TmpDir, "r16dia"),
+    _M = sys_mkdir(Root),
+    _D = write_file(
+        xao_path_join(Root, "dmod.aln"),
+        "(module dmod (export dval) (defmacro dmac (x) x) (def dval () 7))\n"
+    ),
+    _B = write_file(
+        xao_path_join(Root, "bmod.aln"),
+        "(module bmod (import dmod) (export bval) (def bval () 1))\n"
+    ),
+    _C = write_file(
+        xao_path_join(Root, "cmod.aln"),
+        "(module cmod (import dmod :as dd) (export cval) (def cval () 2))\n"
+    ),
+    Pp = xao_parse_program("(import bmod) (import cmod) (import dmod :as d2) (def f ((x i64)) -> i64 (fx+ x 0))"),
+    Forms = case al_truthy(al_car(Pp)) of
+        true -> al_cdr(Pp);
+        false -> nil
+    end,
+    {values, M, Unres, _Me, _Et, _Es, Vis, _Mt, Pc} = xao_mg_import_loop_t(
+        xao_mg_imports(Forms, nil),
+        Forms,
+        [Root],
+        #{},
+        nil,
+        #{},
+        #{},
+        nil,
+        #{},
+        #{},
+        #{}
+    ),
+    xao_st_report(
+        "r16-import-diamond-parse-once",
+        case al_truthy(al_car(Pp)) of
+            true ->
+                ((not al_truthy(Unres)) andalso
+                    (al_len(Pc) =:= 3) andalso
+                    (al_len(Vis) =:= 3) andalso
+                    maps:is_key(dmac, M) andalso
+                    maps:is_key('dmod/dmac', M) andalso
+                    maps:is_key('dd/dmac', M) andalso
+                    maps:is_key('d2/dmac', M));
+            false -> nil
+        end,
+        "diamond imports parse each of the 3 module files once; resolution complete; macro seen under every alias"
+    ).
+
 %% Self-test N-07: unresolved/dotted imports, repeatable --lib-dir resolution, :as/:only/sneaky top-level shadows, and Lean cert honesty.
 % !caps: (!io !fs !try)
 xao_st_test_n07_import_soundness(Laws, TmpDir) ->
@@ -19414,7 +19467,7 @@ xao_st_test_r2_fixes(Laws, TmpDir) ->
 %% Self-test review round 3: the declared-return root exception (cancel-demo in plain and Lean-cert mode, no exception
 %% without a plain matching return type or below the root), trivial dropped if branches, and the run_verify live module.
 % !caps: (!io !fs !exec !try)
-xao_st_test_r3_root(Laws, TmpDir, RulesResult) ->
+xao_st_test_r3_root(Laws, TmpDir, Certs) ->
     CdSrc = "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))",
     CdExp = [[def, 'cancel-demo', [[x, i64], [y, i64]], '->', i64, x]],
     CdP = xao_parse_program(CdSrc),
@@ -19438,17 +19491,7 @@ xao_st_test_r3_root(Laws, TmpDir, RulesResult) ->
             end;
         false -> nil
     end,
-    OcSrc = ("(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n" ++ "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" ++ "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n" ++ "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n" ++ "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n" ++ "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n"),
-    OcP = xao_parse_program(OcSrc),
-    OcLean = case al_truthy(al_car(OcP)) of
-        true ->
-            {values, _Of, Sv_1, Cr_1} = xao_optimize_program_guarded(al_cdr(OcP), Laws, 4, 250, true, TmpDir),
-            case ((al_at(Sv_1, 1) =:= 6) andalso (al_at(Sv_1, 2) =:= 6)) of
-                true -> xao_emit_lean_proof_text(Cr_1, Laws);
-                false -> ""
-            end;
-        false -> ""
-    end,
+    OcLean = xao_st_r3_live_cert(Laws, TmpDir),
     OcThmOk = case al_truthy(xao_str_contains_p(OcLean, "theorem opt_cert_laws_certified")) of
         true ->
             case al_truthy(xao_str_contains_p(OcLean, "theorem opt_cert_steps_certified")) of
@@ -19583,7 +19626,7 @@ xao_st_test_r3_root(Laws, TmpDir, RulesResult) ->
             "run_verify live module: rewritten=6 verified=6 with all 8 required theorems and a direct fx closure guard"
         ), case (al_len(OcLean) =:= 0) of
             true -> xao_st_report("r3-live-module-lean-kernel", nil, "no certificate emitted");
-            false -> xao_st_lean_kernel_check_named("r3-live-module-lean-kernel", OcLean, TmpDir, RulesResult)
+            false -> xao_st_defer_kernel_check("r3-live-module-lean-kernel", OcLean, Certs)
         end]
     ).
 
@@ -19613,7 +19656,8 @@ xao_st_rules_file() ->
         false -> nil
     end.
 
-%% Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean.
+%% Compile the trusted rule module once in private self-test scratch; never reuse a persistent .olean. The module is
+%% the critical path of the self-test, so Lean elaborates its independent declarations on 4 threads.
 % local
 % !caps: (!fs !exec)
 % -spec xao_st_prepare_lean(string()) -> list().
@@ -19626,7 +19670,10 @@ xao_st_prepare_lean(TmpDir) ->
             true -> al_vec([skip, "bench/verify/alien_opt_rules.lean not found"]);
             false -> Rl = xao_path_join(TmpDir, "alien_opt_rules.lean"),
             _W = write_file(Rl, read_file(Rules)),
-            R = sys_exec([Lean, "-R", TmpDir, "-o", xao_path_join(TmpDir, "alien_opt_rules.olean"), Rl], ""),
+            R = sys_exec(
+                [Lean, "-j", "4", "-R", TmpDir, "-o", xao_path_join(TmpDir, "alien_opt_rules.olean"), Rl],
+                ""
+            ),
             Diag = (al_nth(1, R) ++ al_nth(2, R)),
             case ((al_car(R) =:= 0) andalso (not al_truthy(xao_str_contains_p(Diag, "sorry")))) of
                 true -> al_vec([ok, Lean]);
@@ -19635,47 +19682,269 @@ xao_st_prepare_lean(TmpDir) ->
         end
     end.
 
-%% Kernel-check each independently emitted certificate against the same verified rules, without recompiling them.
+%% Lean certificate of the run_verify live module (xao-st-test-r3-root) in Lean-certificate mode, or "" unless all six
+%% defs were rewritten and verified.
 % local
-% !caps: (!io !fs !exec)
-% -spec xao_st_lean_kernel_check_named(string(), string(), string(), list()) -> boolean().
-xao_st_lean_kernel_check_named(Name, LeanTxt, TmpDir, RulesResult) ->
-    Status = al_at(RulesResult, 0),
-    Detail = al_at(RulesResult, 1),
-    case (Status =:= skip) of
-        true -> print(("[SKIP] " ++ Name ++ ": " ++ Detail)),
-        true;
-        false -> case (not (Status =:= ok)) of
-            true -> xao_st_report(Name, nil, Detail);
-            false -> Cp = xao_path_join(TmpDir, (Name ++ ".lean")),
-            _W = write_file(Cp, LeanTxt),
-            R = sys_exec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", TmpDir, Detail, Cp], ""),
-            Diag = (al_nth(1, R) ++ al_nth(2, R)),
-            Ok = ((al_car(R) =:= 0) andalso (not al_truthy(xao_str_contains_p(Diag, "sorry")))),
-            xao_st_report(
-                Name,
-                Ok,
-                case al_truthy(Ok) of
-                    true -> "Lean-mode certificate kernel-checked (exit 0, no sorry)";
-                    false ->
-                        ("lean exit " ++ al_str(al_car(R)) ++ " " ++ case (al_len(Diag) < 300) of
-                    true -> Diag;
-                    false -> al_sub(Diag, 0, 300)
-                end)
-                end
-            )
+% !caps: (!fs-ro !try)
+% -spec xao_st_r3_live_cert(any(), string()) -> string().
+xao_st_r3_live_cert(Laws, TmpDir) ->
+    OcP = xao_parse_program(("(def factor-demo ((a i64) (b i64) (c i64)) -> i64 (+ (* a b) (* a c)))\n" ++ "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" ++ "(def strength-demo ((x i64)) -> i64 (fx* x 8))\n" ++ "(def dead-branch-demo ((c bool) (x i64) (y i64)) -> i64 (+ (if t x y) (if c y y)))\n" ++ "(def let-demo ((x i64) (y i64)) -> i64 (let* ((a (+ x 0)) (b (fx* a 4))) (- (+ b y) y)))\n" ++ "(def strict-let-demo (x) (let ((a (car x))) (if a 1 1)))\n")),
+    case al_truthy(al_car(OcP)) of
+        true ->
+            {values, _Of, Sv, Cr} = xao_optimize_program_guarded(al_cdr(OcP), Laws, 4, 250, true, TmpDir),
+            case ((al_at(Sv, 1) =:= 6) andalso (al_at(Sv, 2) =:= 6)) of
+                true -> xao_emit_lean_proof_text(Cr, Laws);
+                false -> ""
+            end;
+        false -> ""
+    end.
+
+%% Lean certificate of the T9B F2 router-let program (xao-st-test-t9b), or "" unless it rewrote exactly as expected.
+% local
+% -spec xao_st_t9b_f2_cert(any()) -> string().
+xao_st_t9b_f2_cert(Laws) ->
+    F2P = xao_parse_program(("(struct (Router !e) (h (fn (i64) i64 !e)))\n" ++ "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n")),
+    case al_truthy(al_car(F2P)) of
+        true ->
+            {values, Of, Sv, Cr} = xao_optimize_program_cert_ex(al_cdr(F2P), Laws, 4, 250, true),
+            case ((Of =:= [
+                    [struct, [router, '!e'], [h, [fn, [i64], i64, '!e']]],
+                    [
+                        def,
+                        [f, '!e'],
+                        [[r, [router, '!e']], [n, i64]],
+                        '->',
+                        i64,
+                        '!e',
+                        [fxshl, ['let', [[[w, [router, '!e']], r]], n], 3]
+                    ]
+                ]) andalso
+                (al_at(Sv, 1) =:= 1) andalso
+                (al_at(Sv, 2) =:= 1)) of
+                true -> xao_emit_lean_proof_text(Cr, Laws);
+                false -> ""
+            end;
+        false -> ""
+    end.
+
+%% The (name . certificate) list the background Lean chain kernel-checks, in reporting order.
+% local
+% !caps: (!fs-ro !try)
+% -spec xao_st_kernel_certs(any(), string()) -> list(any()).
+xao_st_kernel_certs(Laws, TmpDir) ->
+    [
+        al_cons("r3-live-module-lean-kernel", xao_st_r3_live_cert(Laws, TmpDir)),
+        al_cons("opt-e2e-lean-kernel", xao_st_opt_e2e_lean_cert(Laws, TmpDir)),
+        al_cons("t9b-f2-lean-kernel-router-let", xao_st_t9b_f2_cert(Laws))
+    ].
+
+%% Certificate queued under name, or nil.
+% local
+% -spec xao_st_cert_text(string(), list(any())) -> any().
+xao_st_cert_text(Name, Certs) ->
+    case (Certs =:= nil orelse Certs =:= []) of
+        true -> nil;
+        false -> case (al_car(al_car(Certs)) =:= Name) of
+            true -> al_cdr(al_car(Certs));
+            false -> xao_st_cert_text(Name, al_cdr(Certs))
         end
     end.
 
+%% A kernel check runs in the background Lean chain and is reported after the last test; at the test's own position
+%% only confirm that the certificate it built is exactly the one queued for checking.
+% local
+% !caps: !io
+% -spec xao_st_defer_kernel_check(string(), string(), list(any())) -> boolean().
+xao_st_defer_kernel_check(Name, LeanTxt, Certs) ->
+    case (xao_st_cert_text(Name, Certs) =:= LeanTxt) of
+        true -> true;
+        false -> xao_st_report(Name, nil, "certificate differs from the one queued for the kernel check")
+    end.
+
+%% Kernel-check worker actor: write one certificate and check it against the compiled rules (LEAN_PATH = scratch),
+%% replying (cert name (rc out err)) to parent; a raised error replies rc -1.
+% !caps: (!actors !fs !exec !try)
+% -spec xao_st_cert_worker(any(), string(), string(), string(), string()) -> any().
+xao_st_cert_worker(Parent, Name, Lean, TmpDir, Txt) ->
+    Cp = xao_path_join(TmpDir, (Name ++ ".lean")),
+    R = al_try(fun() -> write_file(Cp, Txt),
+    sys_exec(["/bin/sh", "-c", "LEAN_PATH=\"$1\" exec \"$2\" \"$3\"", "sh", TmpDir, Lean, Cp], "") end),
+    (Parent ! [
+    cert,
+    Name,
+    case (al_at(R, 0) =:= ok) of
+        true -> al_at(R, 1);
+        false -> [-1, "", ("kernel check raised: " ++ al_str(al_at(R, 1)))]
+    end
+]).
+
+%% Spawn and monitor one kernel-check worker per nonempty certificate; returns the pid -> name map.
+% local
+% !caps: (!actors !fs !exec !try)
+% -spec xao_st_spawn_cert_workers(string(), string(), list(any()), any()) -> any().
+xao_st_spawn_cert_workers(Lean, TmpDir, Certs, Pids) ->
+    case (Certs =:= nil orelse Certs =:= []) of
+        true -> Pids;
+        false ->
+            C = al_car(Certs),
+            case (al_len(al_cdr(C)) =:= 0) of
+                true -> xao_st_spawn_cert_workers(Lean, TmpDir, al_cdr(Certs), Pids);
+                false ->
+                    Pid = spawn(fun() -> xao_st_cert_worker(self(), al_car(C), Lean, TmpDir, al_cdr(C)) end),
+                    erlang:monitor(process, Pid),
+                    xao_st_spawn_cert_workers(Lean, TmpDir, al_cdr(Certs), al_put(Pids, Pid, al_car(C)))
+            end
+    end.
+
+%% Collect n worker replies into a name -> (rc out err) map; a worker that dies first counts as a failed check, and
+%% the normal-exit notices are ignored.
+% local
+% !caps: (!actors)
+% -spec xao_st_collect_certs(any(), any(), integer()) -> any().
+xao_st_collect_certs(Pids, Results, N) ->
+    case (N =< 0) of
+        true -> Results;
+        false ->
+            Msg = receive AlMsg_1 -> AlMsg_1 end,
+            case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= cert)) of
+                true -> xao_st_collect_certs(Pids, al_put(Results, al_nth(1, Msg), al_nth(2, Msg)), al_wrap((N - 1)));
+                false -> case ((is_list(Msg) andalso Msg =/= []) andalso
+                    (al_car(Msg) =:= down) andalso
+                    maps:is_key(al_nth(1, Msg), Pids) andalso
+                    (not (al_nth(2, Msg) =:= normal)) andalso
+                    (not maps:is_key(maps:get(al_nth(1, Msg), Pids, nil), Results))) of
+                    true -> xao_st_collect_certs(
+                        Pids,
+                        al_put(Results, maps:get(al_nth(1, Msg), Pids, nil), [-1, "", "kernel check worker crashed"]),
+                        al_wrap((N - 1))
+                    );
+                    false -> xao_st_collect_certs(Pids, Results, N)
+                end
+            end
+    end.
+
+%% Background half of the self-test, started before the first test: compile the trusted rule module once, then
+%% kernel-check every queued certificate concurrently against it. Replies (lean-chain rules-result results) to parent.
+% !caps: (!actors !fs !exec !try)
+% -spec xao_st_lean_chain(any(), string(), list(any())) -> any().
+xao_st_lean_chain(Parent, TmpDir, Certs) ->
+    Rr = xao_st_prepare_lean(TmpDir),
+    Res = case (al_at(Rr, 0) =:= ok) of
+        true ->
+            Pids = xao_st_spawn_cert_workers(al_at(Rr, 1), TmpDir, Certs, #{}),
+            xao_st_collect_certs(Pids, #{}, al_len(Pids));
+        false -> #{}
+    end,
+    (Parent ! ['lean-chain', Rr, Res]).
+
+%% Start the background Lean chain under a monitor; returns its pid.
+% local
+% !caps: (!actors !fs !exec !try)
+% -spec xao_st_start_lean_chain(string(), list(any())) -> any().
+xao_st_start_lean_chain(TmpDir, Certs) ->
+    Pid = spawn(fun() -> xao_st_lean_chain(self(), TmpDir, Certs) end),
+    erlang:monitor(process, Pid),
+    Pid.
+
+%% Wait for the background Lean chain; a chain that dies first is reported as a failed rule-module build.
+% local
+% !caps: !actors
+% -spec xao_st_await_lean_chain(any()) -> list().
+xao_st_await_lean_chain(Pid) ->
+    Msg = receive AlMsg_1 -> AlMsg_1 end,
+    case ((is_list(Msg) andalso Msg =/= []) andalso (al_car(Msg) =:= 'lean-chain')) of
+        true -> al_vec([al_nth(1, Msg), al_nth(2, Msg)]);
+        false -> case ((is_list(Msg) andalso Msg =/= []) andalso
+            (al_car(Msg) =:= down) andalso
+            (al_nth(1, Msg) =:= Pid)) of
+            true -> al_vec([al_vec([fail, ("Lean chain died: " ++ al_str(al_nth(2, Msg)))]), #{}]);
+            false -> xao_st_await_lean_chain(Pid)
+        end
+    end.
+
+%% Report the kernel checks in queue order like the inline checks did: SKIP without lean or rules, the build failure
+%% for every check when the rule module failed, else exit 0 with no sorry for each nonempty certificate.
+% local
+% !caps: !io
+% -spec xao_st_report_kernel_certs(list(any()), list(), any(), boolean()) -> boolean().
+xao_st_report_kernel_certs(Certs, Rr, Results, Acc) ->
+    case (Certs =:= nil orelse Certs =:= []) of
+        true -> Acc;
+        false ->
+            Name = al_car(al_car(Certs)),
+            Txt = al_cdr(al_car(Certs)),
+            Status = al_at(Rr, 0),
+            Detail = al_at(Rr, 1),
+            Ok = case (Status =:= skip) of
+                true -> print(("[SKIP] " ++ Name ++ ": " ++ Detail)),
+                true;
+                false -> case (not (Status =:= ok)) of
+                    true -> xao_st_report(Name, nil, Detail);
+                    false -> case (al_len(Txt) =:= 0) of
+                        true -> xao_st_report(Name, nil, "no certificate emitted");
+                        false -> R = al_map_get_or(Results, Name, [-1, "", "missing kernel check result"]),
+                        Diag = (al_nth(1, R) ++ al_nth(2, R)),
+                        Pass = ((al_car(R) =:= 0) andalso (not al_truthy(xao_str_contains_p(Diag, "sorry")))),
+                        xao_st_report(
+                            Name,
+                            Pass,
+                            case al_truthy(Pass) of
+                                true -> "Lean-mode certificate kernel-checked (exit 0, no sorry)";
+                                false ->
+                                    ("lean exit " ++ al_str(al_car(R)) ++ " " ++ case (al_len(Diag) < 300) of
+                                true -> Diag;
+                                false -> al_sub(Diag, 0, 300)
+                            end)
+                            end
+                        )
+                    end
+                end
+            end,
+            xao_st_report_kernel_certs(
+                al_cdr(Certs),
+                Rr,
+                Results,
+                case al_truthy(Acc) of true -> Ok; false -> nil end
+            )
+    end.
+
+%% Join the background Lean chain after the last test and report its kernel checks.
+% local
+% !caps: (!io !actors)
+% -spec xao_st_finish_lean_chain(any(), list(any())) -> boolean().
+xao_st_finish_lean_chain(Pid, Certs) ->
+    R = xao_st_await_lean_chain(Pid),
+    xao_st_report_kernel_certs(Certs, al_at(R, 0), al_at(R, 1), true).
+
+%% Source of the Lean-certificate-mode e2e parity program (xao-st-test-opt-e2e-lean): four certified rewrites and
+%% three type-narrowing cases that must get no theorem.
+% local
+% -spec xao_st_opt_e2e_lean_src() -> string().
+xao_st_opt_e2e_lean_src() ->
+    ("(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n" ++ "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n" ++ "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" ++ "(def fold3 () -> i64 (+ 1 2))\n" ++ "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n" ++ "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n" ++ "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n" ++ "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n").
+
+%% Lean certificate of the e2e parity program in Lean-certificate mode ("" when it does not parse).
+% local
+% !caps: (!fs-ro !try)
+% -spec xao_st_opt_e2e_lean_cert(any(), string()) -> string().
+xao_st_opt_e2e_lean_cert(Laws, TmpDir) ->
+    Pres = xao_parse_program(xao_st_opt_e2e_lean_src()),
+    case al_null(al_car(Pres)) of
+        true -> "";
+        false ->
+            {values, _Of, _Sv, Cr} = xao_optimize_program_guarded(al_cdr(Pres), Laws, 4, 250, true, TmpDir),
+            xao_emit_lean_proof_text(Cr, Laws)
+    end.
+
 %% E2E parity in Lean-certificate mode: the cert-mode output compiles and runs like the original, the type-narrowing
-%% cases get no theorem, and the certificate kernel-checks with lean when it is installed.
+%% cases get no theorem, and the certificate kernel-checks with lean when it is installed (in the background chain).
 % !caps: (!io !fs !exec !try)
-xao_st_test_opt_e2e_lean(Laws, TmpDir, RulesResult) ->
+xao_st_test_opt_e2e_lean(Laws, TmpDir, Certs) ->
     Comp = xao_resolve_compiler(),
     case (Comp =:= nil orelse Comp =:= []) of
         true -> xao_st_report("opt-e2e-lean-parity", nil, "alien-compiler binary not found");
         false ->
-            Src = ("(def fold ((x i64)) -> i64 (fx+ (fx* x 8) (fx+ 2 3)))\n" ++ "(def dead ((x i64) (y i64)) -> i64 (if t (fx+ x 0) y))\n" ++ "(def cancel-demo ((x i64) (y i64)) -> i64 (- (+ x y) y))\n" ++ "(def fold3 () -> i64 (+ 1 2))\n" ++ "(def n1 ((c bool)) (if c (+ (if t t 0) 1) 7))\n" ++ "(def n2 (c) (if c (string-length (car (cons 5 0))) 7))\n" ++ "(def n3 (c (y i64)) (if c (string-length (+ y 0)) 7))\n" ++ "(def main () (list (fold 5) (dead 1 2) (cancel-demo 3 4) (fold3) (n1 nil) (n2 nil) (n3 nil 2)))\n"),
+            Src = xao_st_opt_e2e_lean_src(),
             Pres = xao_parse_program(Src),
             case al_null(al_car(Pres)) of
                 true -> xao_st_report("opt-e2e-lean-parity", nil, al_cdr(Pres));
@@ -19749,7 +20018,7 @@ xao_st_test_opt_e2e_lean(Laws, TmpDir, RulesResult) ->
                         end)
                     )) of
                         true ->
-                            xao_st_lean_kernel_check_named("opt-e2e-lean-kernel", LeanTxt, TmpDir, RulesResult);
+                            xao_st_defer_kernel_check("opt-e2e-lean-kernel", LeanTxt, Certs);
                         false -> nil
                     end
             end
@@ -20777,7 +21046,7 @@ xao_st_test_t9a(Laws, TmpDir) ->
 
 %% Self-test Wave-T9B support: !e effect parameters in struct/data/type headers, length-indexed vectors, return-refinement preservation, end-to-end round-trips, and adversarial review regressions (F1..F8).
 % !caps: (!io !fs !exec !try)
-xao_st_test_t9b(Laws, TmpDir, RulesResult) ->
+xao_st_test_t9b(Laws, TmpDir, Certs) ->
     TpA = al_put(#{}, "a", true),
     EpE = al_put(#{}, "!e", true),
     EmptySym = al_sym(""),
@@ -21547,30 +21816,7 @@ xao_st_test_t9b(Laws, TmpDir, RulesResult) ->
             );
         false -> nil
     end,
-    F2Src = ("(struct (Router !e) (h (fn (i64) i64 !e)))\n" ++ "(def (f !e) ((r (Router !e)) (n i64)) -> i64 !e (fx* (let (((w (Router !e)) r)) n) 8))\n"),
-    F2P = xao_parse_program(F2Src),
-    F2Lean = case al_truthy(al_car(F2P)) of
-        true ->
-            {values, Of_1, Sv, Cr} = xao_optimize_program_cert_ex(al_cdr(F2P), Laws, 4, 250, true),
-            case ((Of_1 =:= [
-                    [struct, [router, '!e'], [h, [fn, [i64], i64, '!e']]],
-                    [
-                        def,
-                        [f, '!e'],
-                        [[r, [router, '!e']], [n, i64]],
-                        '->',
-                        i64,
-                        '!e',
-                        [fxshl, ['let', [[[w, [router, '!e']], r]], n], 3]
-                    ]
-                ]) andalso
-                (al_at(Sv, 1) =:= 1) andalso
-                (al_at(Sv, 2) =:= 1)) of
-                true -> xao_emit_lean_proof_text(Cr, Laws);
-                false -> ""
-            end;
-        false -> ""
-    end,
+    F2Lean = xao_st_t9b_f2_cert(Laws),
     F2Ok = case (al_len(F2Lean) > 0) of
         true ->
             case al_truthy(xao_str_contains_p(F2Lean, "theorem opt_f_sound")) of
@@ -21579,7 +21825,7 @@ xao_st_test_t9b(Laws, TmpDir, RulesResult) ->
                         true ->
                             case (not al_truthy(xao_str_contains_p(F2Lean, "congrArg"))) of
                                 true ->
-                                    xao_st_lean_kernel_check_named("t9b-f2-lean-kernel-router-let", F2Lean, TmpDir, RulesResult);
+                                    xao_st_defer_kernel_check("t9b-f2-lean-kernel-router-let", F2Lean, Certs);
                                 false -> nil
                             end;
                         false -> nil
@@ -21645,9 +21891,9 @@ xao_st_test_t9b(Laws, TmpDir, RulesResult) ->
     F4ExtOk = case al_truthy(al_car(F4ExtBadP)) of
         true ->
             begin
-                {values, Of_2, Sv_1, _Cr} = xao_optimize_program_guarded(al_cdr(F4ExtBadP), Laws, 4, 250, nil, TmpDir),
-                ((al_at(Sv_1, 1) =:= 1) andalso
-                    (Of_2 =:= [
+                {values, Of_1, Sv, _Cr} = xao_optimize_program_guarded(al_cdr(F4ExtBadP), Laws, 4, 250, nil, TmpDir),
+                ((al_at(Sv, 1) =:= 1) andalso
+                    (Of_1 =:= [
                         [import, t9b_extmod],
                         [def, 'bad-arity', [[x, ['t9b_extmod/box', i64, str]], [n, i64]], '->', i64, ['fx+', n, 0]],
                         [def, 'bad-eff', [[r, ['t9b_extmod/router', i64]], [n, i64]], '->', i64, ['fx+', n, 0]],
@@ -21674,9 +21920,9 @@ xao_st_test_t9b(Laws, TmpDir, RulesResult) ->
     F4WrapOk = case al_truthy(al_car(F4WrapP)) of
         true ->
             begin
-                {values, Of_3, Sv_2, _Cr_1} = xao_optimize_program_guarded(al_cdr(F4WrapP), Laws, 4, 250, nil, TmpDir),
-                ((al_at(Sv_2, 1) =:= 1) andalso
-                    (Of_3 =:= [
+                {values, Of_2, Sv_1, _Cr_1} = xao_optimize_program_guarded(al_cdr(F4WrapP), Laws, 4, 250, nil, TmpDir),
+                ((al_at(Sv_1, 1) =:= 1) andalso
+                    (Of_2 =:= [
                         [
                             module,
                             client_mod,
@@ -22225,12 +22471,15 @@ xao_st_test_r29_soundness(Laws, TmpDir) ->
         false -> nil
     end.
 
-%% Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory.
-% !caps: (!io !fs !exec !try)
+%% Execute the full internal optimizer self-test suite inside a pre-validated private scratch directory. The Lean chain
+%% (rule module build plus the kernel checks of three precomputed certificates) runs in the background while the
+%% in-process tests run, and its checks are reported after them.
+% !caps: (!io !fs !exec !actors !try)
 xao_run_self_test_in(TmpDir) ->
     T0 = sys_time_ns(),
     Laws = xao_builtin_laws(),
-    RulesResult = xao_st_prepare_lean(TmpDir),
+    Certs = xao_st_kernel_certs(Laws, TmpDir),
+    Chain = xao_st_start_lean_chain(TmpDir, Certs),
     AllOk = xao_all_pass(
         [xao_st_check_prog(
             "greedy-trap-factor",
@@ -22305,7 +22554,7 @@ xao_run_self_test_in(TmpDir) ->
                 [def, s4, [[x, i64], [k, symbol]], [match, k, [quote, [setq, x, "boom"], ['+', x, 0]]]]
             ],
             Laws
-        ), xao_st_test_macro_guard_and_laws(Laws), xao_st_test_r5_r4_soundness(Laws, TmpDir), xao_st_test_w2c(Laws, TmpDir), xao_st_test_n07_import_soundness(Laws, TmpDir), xao_st_test_t7(Laws, TmpDir), xao_st_test_syntax_slots(Laws, TmpDir), xao_st_test_macro_guard_2(Laws, TmpDir), xao_st_test_redteam_fixes(Laws, TmpDir), xao_st_test_r2_fixes(Laws, TmpDir), xao_st_test_r3_root(Laws, TmpDir, RulesResult), xao_st_test_opt_e2e(Laws, TmpDir), xao_st_test_opt_e2e_lean(Laws, TmpDir, RulesResult), xao_st_test_w8_fixes(Laws, TmpDir), xao_st_test_t9a(Laws, TmpDir), xao_st_test_t9b(Laws, TmpDir, RulesResult), xao_st_test_t9c(Laws, TmpDir), xao_st_test_r29_soundness(Laws, TmpDir), begin
+        ), xao_st_test_macro_guard_and_laws(Laws), xao_st_test_r5_r4_soundness(Laws, TmpDir), xao_st_test_w2c(Laws, TmpDir), xao_st_test_n07_import_soundness(Laws, TmpDir), xao_st_test_r16_import_cache(TmpDir), xao_st_test_t7(Laws, TmpDir), xao_st_test_syntax_slots(Laws, TmpDir), xao_st_test_macro_guard_2(Laws, TmpDir), xao_st_test_redteam_fixes(Laws, TmpDir), xao_st_test_r2_fixes(Laws, TmpDir), xao_st_test_r3_root(Laws, TmpDir, Certs), xao_st_test_opt_e2e(Laws, TmpDir), xao_st_test_opt_e2e_lean(Laws, TmpDir, Certs), xao_st_test_w8_fixes(Laws, TmpDir), xao_st_test_t9a(Laws, TmpDir), xao_st_test_t9b(Laws, TmpDir, Certs), xao_st_test_t9c(Laws, TmpDir), xao_st_test_r29_soundness(Laws, TmpDir), begin
             BadVer = xao_verify_one_step_ctx(
                 ['->>', 5, ['-', x, 0]],
                 ['->>', 5, x],
@@ -22323,7 +22572,7 @@ xao_run_self_test_in(TmpDir) ->
                 end ++ "] thread-last-verify-reject")
             ),
             (BadVer =:= nil orelse BadVer =:= [])
-        end]
+        end, xao_st_finish_lean_chain(Chain, Certs)]
     ),
     Ms = xao_format_ms((sys_time_ns() - T0)),
     print(
@@ -22357,7 +22606,7 @@ xao_self_test_dir_ok_p(Dir) ->
         )) =:= 0)).
 
 %% Validate the scratch directory passed to --self-test-in, run the suite, and delete all scratch contents.
-% !caps: (!io !fs !exec !try)
+% !caps: (!io !fs !exec !actors !try)
 % -spec xao_run_self_test_in_guarded(string()) -> integer().
 xao_run_self_test_in_guarded(Dir) ->
     case al_truthy(xao_self_test_dir_ok_p(Dir)) of
@@ -22737,13 +22986,35 @@ xao_collect_ext_mod_tdecls(ExtForms, Mname, ModTdecls) ->
             end
     end.
 
-%% Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, and exported module type declarations.
+%% Read and parse one imported module file, reusing a parse already made in this resolution (the same path is
+%% imported by many modules and the result depends only on the file): returns (vec ok-p forms pcache).
 % local
 % !caps: (!fs-ro !try)
-% -spec xao_mg_import_loop_t(list(any()), list(any()), xao_str_list(), xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set(), any()) -> {xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set(), any()}.
-xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStrict, Visited, ModTdecls) ->
+% -spec xao_mg_read_module(string(), any()) -> list().
+xao_mg_read_module(Path, Pcache) ->
+    Hit = al_map_get_or(Pcache, Path, nil),
+    case (not (Hit =:= nil orelse Hit =:= [])) of
+        true -> al_vec([true, Hit, Pcache]);
+        false ->
+            Rd = al_try(fun() -> read_file(Path) end),
+            case (not (al_at(Rd, 0) =:= ok)) of
+                true -> al_vec([nil, nil, Pcache]);
+                false ->
+                    Pr = xao_parse_program_raw(al_at(Rd, 1)),
+                    case al_null(al_car(Pr)) of
+                        true -> al_vec([nil, nil, Pcache]);
+                        false -> al_vec([true, al_cdr(Pr), al_put(Pcache, Path, al_cdr(Pr))])
+                    end
+            end
+    end.
+
+%% Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache.
+% local
+% !caps: (!fs-ro !try)
+% -spec xao_mg_import_loop_t(list(any()), list(any()), xao_str_list(), xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set(), any(), any()) -> {xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set(), any(), any()}.
+xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStrict, Visited, ModTdecls, Pc) ->
     case (Imps =:= nil orelse Imps =:= []) of
-        true -> {values, M, Unres, ModExps, ExtTop, ExtStrict, Visited, ModTdecls};
+        true -> {values, M, Unres, ModExps, ExtTop, ExtStrict, Visited, ModTdecls, Pc};
         false ->
             Imp = al_car(Imps),
             RawName = case (al_pairp(al_cdr(Imp)) andalso is_atom(al_car(al_cdr(Imp)))) of
@@ -22773,7 +23044,8 @@ xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStr
                     ExtTop,
                     ExtStrict,
                     Visited,
-                    ModTdecls
+                    ModTdecls,
+                    Pc
                 );
                 false -> case al_truthy(xao_mg_in_file_module_p(Forms, Mname)) of
                     true -> M1 = xao_mg_collect_in_file_mod(Forms, Mname, Alias, M),
@@ -22787,7 +23059,8 @@ xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStr
                         ExtTop,
                         ExtStrict,
                         Visited,
-                        ModTdecls
+                        ModTdecls,
+                        Pc
                     );
                     false -> Path = xao_mg_find_mod_file(SearchRoots, RawName, Mname),
                     case ((Path =:= nil orelse Path =:= []) orelse (Path =:= err)) of
@@ -22802,11 +23075,13 @@ xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStr
                                 ExtTop,
                                 ExtStrict,
                                 Visited,
-                                ModTdecls
+                                ModTdecls,
+                                Pc
                             );
                         false ->
-                            Rd = al_try(fun() -> read_file(Path) end),
-                            case (not (al_at(Rd, 0) =:= ok)) of
+                            Rm = xao_mg_read_module(Path, Pc),
+                            Pc1 = al_at(Rm, 2),
+                            case al_null(al_at(Rm, 0)) of
                                 true ->
                                     xao_mg_import_loop_t(
                                         al_cdr(Imps),
@@ -22818,81 +23093,80 @@ xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStr
                                         ExtTop,
                                         ExtStrict,
                                         Visited,
-                                        ModTdecls
+                                        ModTdecls,
+                                        Pc1
                                     );
                                 false ->
-                                    Pr = xao_parse_program_raw(al_at(Rd, 1)),
-                                    case al_null(al_car(Pr)) of
-                                        true ->
-                                            xao_mg_import_loop_t(
+                                    ExtForms = al_at(Rm, 1),
+                                    M1_1 = xao_mg_collect(ExtForms, Mname, Alias, M),
+                                    case maps:is_key(Path, Visited) of
+                                        true -> xao_mg_import_loop_t(
+                                            al_cdr(Imps),
+                                            Forms,
+                                            SearchRoots,
+                                            M1_1,
+                                            Unres,
+                                            ModExps,
+                                            ExtTop,
+                                            ExtStrict,
+                                            Visited,
+                                            ModTdecls,
+                                            Pc1
+                                        );
+                                        false -> case (al_len(Visited) >= 256) of
+                                            true -> xao_mg_import_loop_t(
                                                 al_cdr(Imps),
                                                 Forms,
                                                 SearchRoots,
-                                                M,
+                                                M1_1,
                                                 true,
                                                 ModExps,
                                                 ExtTop,
                                                 ExtStrict,
                                                 Visited,
-                                                ModTdecls
+                                                ModTdecls,
+                                                Pc1
                                             );
-                                        false ->
-                                            ExtForms = al_cdr(Pr),
-                                            M1_1 = xao_mg_collect(ExtForms, Mname, Alias, M),
-                                            case maps:is_key(Path, Visited) of
-                                                true -> xao_mg_import_loop_t(
-                                                    al_cdr(Imps),
-                                                    Forms,
-                                                    SearchRoots,
-                                                    M1_1,
-                                                    Unres,
-                                                    ModExps,
-                                                    ExtTop,
-                                                    ExtStrict,
-                                                    Visited,
-                                                    ModTdecls
-                                                );
-                                                false -> case (al_len(Visited) >= 256) of
-                                                    true -> xao_mg_import_loop_t(
-                                                        al_cdr(Imps),
-                                                        Forms,
-                                                        SearchRoots,
-                                                        M1_1,
-                                                        true,
-                                                        ModExps,
-                                                        ExtTop,
-                                                        ExtStrict,
-                                                        Visited,
-                                                        ModTdecls
-                                                    );
-                                                    false -> Vis1 = al_put(Visited, Path, true),
-                                                    SubImps = xao_mg_imports(ExtForms, nil),
-                                                    {values, M2, Unres2, Me2, Et2, Es2, Vis2, Mt2} = xao_mg_import_loop_t(
-                                                        SubImps,
-                                                        ExtForms,
-                                                        SearchRoots,
-                                                        M1_1,
-                                                        Unres,
-                                                        ModExps,
-                                                        ExtTop,
-                                                        ExtStrict,
-                                                        Vis1,
-                                                        ModTdecls
-                                                    ),
-                                                    Me3 = xao_collect_ext_mod_exports(ExtForms, Mname, Me2),
-                                                    ScExt = xao_mg_scan_toplevel(ExtForms, Es2, M2),
-                                                    Mtr = xao_collect_ext_mod_tdecls(ExtForms, Mname, Mt2),
-                                                    Es3 = case al_car(ScExt) of
-                                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                        _ ->
-                                                            al_null(al_car(Mtr))
-                                                    end,
-                                                    M3 = al_cdr(ScExt),
-                                                    EtLocal = xao_apply_imports_in_body(ExtForms, Me3, xao_collect_top_shadow(ExtForms, #{})),
-                                                    Et3 = xao_shadow_merge_op_only(Et2, EtLocal),
-                                                    xao_mg_import_loop_t(al_cdr(Imps), Forms, SearchRoots, M3, Unres2, Me3, Et3, Es3, Vis2, al_cdr(Mtr))
-                                                end
-                                            end
+                                            false -> Vis1 = al_put(Visited, Path, true),
+                                            SubImps = xao_mg_imports(ExtForms, nil),
+                                            {values, M2, Unres2, Me2, Et2, Es2, Vis2, Mt2, Pc2} = xao_mg_import_loop_t(
+                                                SubImps,
+                                                ExtForms,
+                                                SearchRoots,
+                                                M1_1,
+                                                Unres,
+                                                ModExps,
+                                                ExtTop,
+                                                ExtStrict,
+                                                Vis1,
+                                                ModTdecls,
+                                                Pc1
+                                            ),
+                                            Me3 = xao_collect_ext_mod_exports(ExtForms, Mname, Me2),
+                                            ScExt = xao_mg_scan_toplevel(ExtForms, Es2, M2),
+                                            Mtr = xao_collect_ext_mod_tdecls(ExtForms, Mname, Mt2),
+                                            Es3 = case al_car(ScExt) of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    al_null(al_car(Mtr))
+                                            end,
+                                            M3 = al_cdr(ScExt),
+                                            EtLocal = xao_apply_imports_in_body(ExtForms, Me3, xao_collect_top_shadow(ExtForms, #{})),
+                                            Et3 = xao_shadow_merge_op_only(Et2, EtLocal),
+                                            xao_mg_import_loop_t(
+                                                al_cdr(Imps),
+                                                Forms,
+                                                SearchRoots,
+                                                M3,
+                                                Unres2,
+                                                Me3,
+                                                Et3,
+                                                Es3,
+                                                Vis2,
+                                                al_cdr(Mtr),
+                                                Pc2
+                                            )
+                                        end
                                     end
                             end
                     end
@@ -22904,7 +23178,19 @@ xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStr
 % !caps: (!fs-ro !try)
 % -spec xao_mg_import_loop(list(any()), list(any()), xao_str_list(), xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set()) -> {xao_sym_set(), boolean(), xao_mod_exports(), xao_shadow_set(), boolean(), xao_str_set()}.
 xao_mg_import_loop(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStrict, Visited) ->
-    {values, M1, U1, Me1, Et1, Es1, Vis1, _Mt1} = xao_mg_import_loop_t(Imps, Forms, SearchRoots, M, Unres, ModExps, ExtTop, ExtStrict, Visited, #{}),
+    {values, M1, U1, Me1, Et1, Es1, Vis1, _Mt1, _Pc1} = xao_mg_import_loop_t(
+        Imps,
+        Forms,
+        SearchRoots,
+        M,
+        Unres,
+        ModExps,
+        ExtTop,
+        ExtStrict,
+        Visited,
+        #{},
+        #{}
+    ),
     {values, M1, U1, Me1, Et1, Es1, Vis1}.
 
 %% Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
@@ -23266,7 +23552,7 @@ xao_count_defuns(Forms, Acc) ->
 xao_mg_resolve(Forms, Dir, LibDirs) ->
     M0 = xao_mg_collect(Forms, nil, nil, #{}),
     Me0 = xao_collect_mod_exports_with_imps(Forms, xao_collect_mod_exports(Forms, #{})),
-    {values, M1, Unres, ModExps, ExtTop, ExtStrict, _Vis, ModTdecls} = xao_mg_import_loop_t(
+    {values, M1, Unres, ModExps, ExtTop, ExtStrict, _Vis, ModTdecls, _Pc} = xao_mg_import_loop_t(
         xao_mg_imports(Forms, nil),
         Forms,
         al_cons(Dir, LibDirs),
@@ -23275,6 +23561,7 @@ xao_mg_resolve(Forms, Dir, LibDirs) ->
         Me0,
         #{},
         nil,
+        #{},
         #{},
         #{}
     ),
@@ -23521,7 +23808,7 @@ xao_run_optimize_file(Opts) ->
     end.
 
 %% Exported CLI entrypoint dispatching help, built-in law listing, self-test, and file optimization modes.
-% !caps: (!io !fs !exec !try)
+% !caps: (!io !fs !exec !actors !try)
 xa_cli_main() ->
     Argv = sys_argv(),
     Args = case (Argv =:= nil orelse Argv =:= []) of

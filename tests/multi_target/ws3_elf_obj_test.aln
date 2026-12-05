@@ -121,8 +121,9 @@
          (b (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0
               text-bs data-bs 64 trelocs drelocs locals globals exts))
          (elf (xa-obj-elf-emit b)))
-    (ws3-assert "a64-elf-magic" (equal (list (nth 0 elf) (nth 1 elf) (nth 2 elf) (nth 3 elf)) '(127 69 76 70)))
-    (ws3-assert "a64-e-machine" (fx= (nth 18 elf) 183))
+    (ws3-assert "a64-elf-str" (stringp elf))
+    (ws3-assert "a64-elf-magic" (equal (list (byte elf 0) (byte elf 1) (byte elf 2) (byte elf 3)) '(127 69 76 70)))
+    (ws3-assert "a64-e-machine" (fx= (byte elf 18) 183))
     (xa-obj-write-file path elf)
     t))
 
@@ -293,8 +294,9 @@
                    (list "c_host_callback")
                    (list (cons 'lib-p t) (cons 'lib-pfx "ws3_"))))
          (elf (xa-obj-elf-emit bundle)))
-    (ws3-assert "x64-elf-magic" (equal (list (nth 0 elf) (nth 1 elf) (nth 2 elf) (nth 3 elf)) '(127 69 76 70)))
-    (ws3-assert "x64-e-machine" (fx= (nth 18 elf) 62))
+    (ws3-assert "x64-elf-str" (stringp elf))
+    (ws3-assert "x64-elf-magic" (equal (list (byte elf 0) (byte elf 1) (byte elf 2) (byte elf 3)) '(127 69 76 70)))
+    (ws3-assert "x64-e-machine" (fx= (byte elf 18) 62))
     (xa-obj-write-file path elf)
     t))
 

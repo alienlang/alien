@@ -3,12 +3,15 @@ package com.alien.mobile.sdk;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import com.alien.mobile.AlienJniBridge;
 import com.alien.mobile.AlienMobileHost;
@@ -49,6 +52,7 @@ public final class AlienPulseFeedActivity extends Activity {
     private int lastHeightPx = -1;
     private boolean benchExecuted = false;
     private String modeName = "vm";
+    private OnBackInvokedCallback backCallback;
 
     private static void checkUiThread() {
         Looper main = Looper.getMainLooper();
@@ -101,7 +105,8 @@ public final class AlienPulseFeedActivity extends Activity {
                                        int ol, int ot, int or_, int ob) {
                 int w = r - l;
                 int h = b - t;
-                if (host != null && w > 0 && h > 0 && (w != lastWidthPx || h != lastHeightPx)) {
+                if (host != null && !host.isClosed() && w > 0 && h > 0
+                        && (w != lastWidthPx || h != lastHeightPx)) {
                     int vpW = backend.pxToQ4(w);
                     int vpH = backend.pxToQ4(h);
                     int mounted = host.sendViewport(backend.scaleQ4(), vpW, vpH, 0, 0);
@@ -122,6 +127,30 @@ public final class AlienPulseFeedActivity extends Activity {
                 }
             }
         });
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallback = new OnBackInvokedCallback() {
+                @Override
+                public void onBackInvoked() {
+                    if (backend == null || host == null || host.isClosed()
+                            || !backend.handleBackPressed()) {
+                        finish();
+                    }
+                }
+            };
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+        }
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        checkUiThread();
+        if (backend != null && host != null && !host.isClosed() && backend.handleBackPressed()) {
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -262,6 +291,10 @@ public final class AlienPulseFeedActivity extends Activity {
     @Override
     protected void onDestroy() {
         checkUiThread();
+        if (Build.VERSION.SDK_INT >= 33 && backCallback != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+            backCallback = null;
+        }
         if (host != null) {
             host.close();
             host = null;

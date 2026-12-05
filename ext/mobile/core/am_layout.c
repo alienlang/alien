@@ -273,17 +273,25 @@ int am_lazy_compute_window(const AmLazyIn *in, AmLazyOut *o) {
 /* Measurement cache                                                         */
 /* ========================================================================= */
 
+/* FNV1a over the measurement key: the 6 numeric fields are folded into two
+ * 64-bit header words (identical bit pattern across call sites, no wire
+ * serialization), then the text bytes are hashed with the same prime. The
+ * hash is a transient in-RAM cache key (AmMEntry.hash / AmMReq.hash), never
+ * reaches the AMBP wire, so the mixing can diverge from the old scheme. */
 static uint64_t mk_hash(const AmMKey *k) {
     uint64_t h = 1469598103934665603ULL;
-    uint8_t hdr[16];
-    am_wr_u16(hdr, k->font_id);
-    am_wr_u16(hdr + 2, k->font_weight);
-    am_wr_u16(hdr + 4, k->max_lines);
-    am_wr_u16(hdr + 6, k->text_len);
-    am_wr_i32(hdr + 8, k->font_size_q4);
-    am_wr_i32(hdr + 12, k->max_w_q4);
-    for (uint32_t i = 0; i < 16U; ++i) {
-        h ^= hdr[i];
+    uint64_t w0 = ((uint64_t)k->font_id) |
+                  ((uint64_t)k->font_weight << 16) |
+                  ((uint64_t)k->max_lines << 32) |
+                  ((uint64_t)k->text_len << 48);
+    uint64_t w1 = ((uint64_t)(uint32_t)k->font_size_q4) |
+                  ((uint64_t)(uint32_t)k->max_w_q4 << 32);
+    for (uint32_t i = 0; i < 8U; ++i) {
+        h ^= (w0 >> (i * 8U)) & 0xFFU;
+        h *= 1099511628211ULL;
+    }
+    for (uint32_t i = 0; i < 8U; ++i) {
+        h ^= (w1 >> (i * 8U)) & 0xFFU;
         h *= 1099511628211ULL;
     }
     for (uint32_t i = 0; i < k->text_len; ++i) {
@@ -300,18 +308,12 @@ static bool mk_entry_eq(const AmApp *app, const AmMEntry *e, const AmMKey *k, ui
            am_memcmp(app->mcache_pool + e->str_off, k->text, k->text_len) == 0;
 }
 
-void am_mcache_flush(AmApp *app, uint32_t env_gen) {
-    if (app->mcache_count != 0U) {
-        for (uint32_t i = 0; i < AM_MCACHE_SLOTS; ++i) app->mcache[i].used = 0;
-    }
-    app->mcache_count = 0;
-    app->mcache_pool_used = 0;
-    app->mcache_env_gen = env_gen;
-}
-
-uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h) {
+/* Internal lookup that takes a precomputed hash. Lets lay_measure compute
+ * mk_hash() once and reuse it for both the cache probe and the pending-queue
+ * dedup, halving the per-text FNV1a work on every measurement cache miss. */
+static uint32_t mcache_lookup_h(AmApp *app, const AmMKey *k, uint64_t hs,
+                                int32_t *w, int32_t *h) {
     if (app->mcache_count == 0U) return 0;
-    uint64_t hs = mk_hash(k);
     uint32_t s = (uint32_t)(hs & (AM_MCACHE_SLOTS - 1U));
     for (uint32_t probe = 0; probe < AM_MCACHE_SLOTS; ++probe) {
         AmMEntry *e = &app->mcache[(s + probe) & (AM_MCACHE_SLOTS - 1U)];
@@ -323,6 +325,20 @@ uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h) {
         }
     }
     return 0;
+}
+
+void am_mcache_flush(AmApp *app, uint32_t env_gen) {
+    if (app->mcache_count != 0U) {
+        for (uint32_t i = 0; i < AM_MCACHE_SLOTS; ++i) app->mcache[i].used = 0;
+    }
+    app->mcache_count = 0;
+    app->mcache_pool_used = 0;
+    app->mcache_env_gen = env_gen;
+}
+
+uint32_t am_mcache_lookup(AmApp *app, const AmMKey *k, int32_t *w, int32_t *h) {
+    if (app->mcache_count == 0U) return 0;
+    return mcache_lookup_h(app, k, mk_hash(k), w, h);
 }
 
 int am_mcache_insert(AmApp *app, const AmMKey *k, int32_t w, int32_t h) {
@@ -587,15 +603,29 @@ static void lay_text_key(Lay *L, const AmTNode *n, int32_t max_w, AmMKey *k) {
     }
 }
 
-/* Looks up a measurement; on miss enqueues a deduplicated AMMQ request. */
+/* Looks up a measurement; on miss enqueues a deduplicated AMMQ request.
+ * Computes mk_hash() at most once per call and reuses the value for the LRU
+ * cache probe, the pending-queue dedup and the enqueue write (used to hash
+ * up to three times per text node). The hash is skipped entirely when both
+ * the cache and the pending queue are empty (first-frame or post-flush), so
+ * the cache-cold path is strictly cheaper than before. */
 static bool lay_measure(Lay *L, const AmMKey *k, int32_t *w, int32_t *h) {
     AmApp *app = L->app;
-    if (am_mcache_lookup(app, k, w, h)) {
-        app->stats.measure_cache_hits += 1U;
-        return true;
+    bool have_hash = false;
+    uint64_t hs = 0;
+    if (app->mcache_count != 0U) {
+        hs = mk_hash(k);
+        have_hash = true;
+        if (mcache_lookup_h(app, k, hs, w, h)) {
+            app->stats.measure_cache_hits += 1U;
+            return true;
+        }
     }
     L->misses += 1U;
-    uint64_t hs = mk_hash(k);
+    if (app->mreq_count != 0U && !have_hash) {
+        hs = mk_hash(k);
+        have_hash = true;
+    }
     for (uint32_t i = 0; i < app->mreq_count; ++i) {
         AmMReq *r = &app->mreqs[i];
         if (r->hash == hs && r->text_len == k->text_len && r->font_id == k->font_id &&
@@ -610,6 +640,7 @@ static bool lay_measure(Lay *L, const AmMKey *k, int32_t *w, int32_t *h) {
         L->batch_full = true;
         return false;
     }
+    if (!have_hash) hs = mk_hash(k);
     AmMReq *r = &app->mreqs[app->mreq_count++];
     r->req_id = app->turn.next_req_id++;
     r->font_id = k->font_id;

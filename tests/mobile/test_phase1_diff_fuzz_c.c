@@ -26,10 +26,20 @@
  * counted scalar props, string props, bind pairs, then counted child nodes.
  * Strings are length-prefixed UTF-8, never C strings on the wire.
  */
-enum { CASES = 245, FRAME_CAP = 65536, CASE_CAP = 6 * FRAME_CAP };
+enum { CASES = 520, FRAME_CAP = 65536, CASE_CAP = 6 * FRAME_CAP };
 typedef struct { const char *data; uint32_t len; } Text;
 #define TEXT(s) ((Text){s, (uint32_t)(sizeof(s) - 1U)})
-static const Text labels[] = { {"hi", 2}, {"é水", 5}, {"a\0🙂z", 7}, {"🦊", 4} };
+static const Text labels[] = {
+    {"hi", 2},
+    {"\xc3\xa9\xe6\xb0\xb4", 5}, /* é水 */
+    {"a\0\xf0\x9f\x99\x82z", 7}, /* a\0🙂z */
+    {"\xf0\x9f\xa6\x8a", 4}, /* 🦊 */
+    {"\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x91\xa7\xe2\x80\x8d\xf0\x9f\x91\xa6", 25}, /* 👨‍👩‍👧‍👦 */
+    {"\xf0\x9f\x87\xaf\xf0\x9f\x87\xb5\xe6\x97\xa5\xe6\x9c\xac\0\xe3\x83\x86", 18}, /* 🇯🇵日本\0テ */
+    {"\x7f\xc2\x80\xdf\xbf\xe0\xa0\x80\xed\x9f\xbf\xee\x80\x80\xef\xbf\xbf", 17}, /* UTF-8 BMP boundaries */
+    {"\xf0\x90\x80\x80\xf4\x8f\xbf\xbf", 8} /* U+10000 + U+10FFFF */
+};
+enum { NUM_LABELS = (int)(sizeof(labels) / sizeof(labels[0])) };
 
 typedef struct { uint8_t bytes[FRAME_CAP]; size_t len; } Writer;
 typedef struct { const uint8_t *p, *end; } Reader;
@@ -169,7 +179,7 @@ static void widget(Writer *w, uint64_t *rng, int key, int kind, int frame, bool 
     if (has_text) chosen[np++] = props[2];
     if (kind == AM_VIEW_TOGGLE && frame % 2 == 0) chosen[np++] = props[3];
     if (kind == AM_VIEW_TEXT_FIELD) chosen[np++] = props[4];
-    StringProp strings[] = {{AM_PROP_TEXT, labels[(key + frame) % 4]}, {AM_PROP_A11Y_LABEL, TEXT("label")}};
+    StringProp strings[] = {{AM_PROP_TEXT, labels[(key + frame) % NUM_LABELS]}, {AM_PROP_A11Y_LABEL, TEXT("label")}};
     node(w, kind, key, s, NULL, chosen, np, strings, has_text ? (frame == 2 ? 1 : 2) : 0,
          ev, ev != 0 && frame != 2 ? key + 100 + frame : 0, 0);
 }
@@ -221,22 +231,39 @@ static void scroll(Writer *w, int n, int child_h, int bottom, int target, int se
     for (int i = 0; i < n; ++i) simple(w, AM_VIEW_BOX, i + 2, fixed(64, child_h), 0);
 }
 
-static void screens(Writer *w, int frame) {
+static void screens(Writer *w, int frame, bool rich) {
     int n = frame == 2 ? 2 : (frame == 1 || frame == 3 || frame == 5 ? 1 : 0);
     word(w, n);
     for (int i = 0; i < n; ++i) {
         int sid = frame == 3 || i == 1 ? 92 : 91;
         word(w, sid);
-        word(w, sid == 91 ? AM_PRES_NAV : AM_PRES_SHEET);
-        text(w, labels[(frame + i) % 4]);
-        simple(w, AM_VIEW_BOX, sid, style(), 0);
+        word(w, sid == 91 ? AM_PRES_NAV : (rich && (frame % 2 == 0) ? AM_PRES_ALERT : AM_PRES_SHEET));
+        text(w, labels[(frame + i) % NUM_LABELS]);
+        if (rich) {
+            /* Nested modal content containing TEXT_FIELD + TOGGLE + UTF-8 TEXT. */
+            simple(w, AM_VIEW_VSTACK, sid, style(), 3);
+            const Scalar tf_props[] = {{AM_PROP_FIELD_ID, sid + 100}};
+            const StringProp tf_str[] = {{AM_PROP_TEXT, labels[(frame + i + 2) % NUM_LABELS]}};
+            node(w, AM_VIEW_TEXT_FIELD, sid * 10 + 1, fixed(140, 36), NULL,
+                 tf_props, 1, tf_str, 1, AM_EV_TEXT_CHANGE, sid + 200, 0);
+            const Scalar tg_props[] = {{AM_PROP_CHECKED, (frame + i) & 1}};
+            node(w, AM_VIEW_TOGGLE, sid * 10 + 2, fixed(48, 32), NULL,
+                 tg_props, 1, NULL, 0, AM_EV_TOGGLE, sid + 210, 0);
+            const StringProp lbl_str[] = {{AM_PROP_TEXT, labels[(frame + i + 4) % NUM_LABELS]}};
+            node(w, AM_VIEW_TEXT, sid * 10 + 3, fixed(160, 28), NULL,
+                 NULL, 0, lbl_str, 1, 0, 0, 0);
+        } else {
+            simple(w, AM_VIEW_BOX, sid, style(), 0);
+        }
     }
 }
 
 static int frames_in_case(int id) {
     if (id == 7 || id == 8 || id == 9 || id == 10 || id == 11 || id == 12) return 6;
-    if (id < 16 || id >= 240) return 1;
-    return id % 4 == 2 ? 1 : 6;
+    if (id < 16 || (id >= 240 && id <= 244)) return 1;
+    if (id < 240) return id % 4 == 2 ? 1 : 6;
+    /* Cases 245..519: extended randomized fuzzing (4 frames each for rich coverage). */
+    return id % 5 == 2 ? 2 : 4;
 }
 
 static void fixture(Writer *w, uint64_t seed, int id, int frame) {
@@ -248,8 +275,10 @@ static void fixture(Writer *w, uint64_t seed, int id, int frame) {
     bool sample = false;
     int item_h = 48 + (int)pick(&rng, 240);
     /* Cases 0..15 and 240..244 are fixed boundary/regression fixtures.
-     * Cases 16..239 alternate flat reorder, nested trees, scroll, and lists. */
-    if (id < 16 || id >= 240) { width = 200; height = 104; scale = 16; }
+     * Cases 16..239 alternate flat reorder, nested trees, scroll, and lists.
+     * Cases 245..519 expand randomized differential fuzzing to 520 total cases
+     * with UTF-8/emoji/ZWJ/NUL labels and rich nested PRESENT_STACK modals. */
+    if (id < 16 || (id >= 240 && id <= 244)) { width = 200; height = 104; scale = 16; }
     if (id == 2 || id == 3 || id == 6 || id == 240) scale = 128;
     if (id == 240) height = 63 * 65536;
     if (id == 3) status = AM_ERR_OVERFLOW;
@@ -257,9 +286,10 @@ static void fixture(Writer *w, uint64_t seed, int id, int frame) {
     if (id == 6) { height = 63 * 65536 + 1; status = AM_ERR_VIEWPORT_ROWS; }
     if (id == 7) { height = 100 + frame; sample = frame == 2; y = 65; velocity = -513; }
     if (id == 8 && frame == 4) status = AM_ERR_DUP_KEY;
-    if (id >= 16 && id < 240 && id % 4 == 3) {
+    bool is_rand_lazy = (id >= 16 && id < 240 && id % 4 == 3) || (id >= 245 && id % 5 == 3);
+    if (is_rand_lazy) {
         height = 1 + (int)pick(&rng, 8) * item_h + frame;
-        sample = frame == 2 || frame == 4;
+        sample = frame == 2 || frame == 4 || (id >= 245 && frame == 1);
         y = (int)pick(&rng, 45) * item_h + 1;
         velocity = (int)pick(&rng, 8192) - 4096;
     }
@@ -350,26 +380,69 @@ static void fixture(Writer *w, uint64_t seed, int id, int frame) {
             break;
         }
         default:
-            switch (id % 4) {
-                case 0: random_tree(w, seed, id, frame, false); break;
-                case 1: random_tree(w, seed, id, frame, true); break;
-                case 2: {
-                    int children = (int)pick(&rng, 5);
-                    int child_h = height + (int)pick(&rng, 1000);
-                    int bottom = 1 + (int)pick(&rng, 200);
-                    scroll(w, children, child_h, bottom, 0, 0);
-                    break;
+            if (id < 240) {
+                switch (id % 4) {
+                    case 0: random_tree(w, seed, id, frame, false); break;
+                    case 1: random_tree(w, seed, id, frame, true); break;
+                    case 2: {
+                        int children = (int)pick(&rng, 5);
+                        int child_h = height + (int)pick(&rng, 1000);
+                        int bottom = 1 + (int)pick(&rng, 200);
+                        scroll(w, children, child_h, bottom, 0, 0);
+                        break;
+                    }
+                    default: {
+                        int total = 30 + (int)pick(&rng, 75);
+                        int base = (int)pick(&rng, 6);
+                        int over = (int)pick(&rng, 8);
+                        lazy(w, total, item_h, base, over, 4 * item_h + 1, frame >= 3 ? 1 : 0);
+                        break;
+                    }
                 }
-                default: {
-                    int total = 30 + (int)pick(&rng, 75);
-                    int base = (int)pick(&rng, 6);
-                    int over = (int)pick(&rng, 8);
-                    lazy(w, total, item_h, base, over, 4 * item_h + 1, frame >= 3 ? 1 : 0);
-                    break;
+            } else {
+                switch (id % 5) {
+                    case 0: random_tree(w, seed, id, frame, false); break;
+                    case 1: random_tree(w, seed, id, frame, true); break;
+                    case 2: {
+                        int children = (int)pick(&rng, 6);
+                        int child_h = height + (int)pick(&rng, 1200);
+                        int bottom = 1 + (int)pick(&rng, 250);
+                        int target = (int)pick(&rng, 400);
+                        scroll(w, children, child_h, bottom, target, frame >= 1 ? 1 : 0);
+                        break;
+                    }
+                    case 3: {
+                        int total = 40 + (int)pick(&rng, 200);
+                        int base = (int)pick(&rng, 8);
+                        int over = (int)pick(&rng, 10);
+                        lazy(w, total, item_h, base, over, 5 * item_h + 3, frame >= 2 ? 1 : 0);
+                        break;
+                    }
+                    default: {
+                        /* Combined VSTACK with TEXT_FIELD + TOGGLE + UTF-8 TEXT + nested HSTACK. */
+                        Style root = random_style(&rng);
+                        simple(w, AM_VIEW_VSTACK, 1, root, 4);
+                        const Scalar tf_p[] = {{AM_PROP_FIELD_ID, 42}, {AM_PROP_FONT_SIZE_Q4, 224}};
+                        const StringProp tf_s[] = {{AM_PROP_TEXT, labels[(id + frame) % NUM_LABELS]}};
+                        node(w, AM_VIEW_TEXT_FIELD, 2, fixed(220, 48), NULL,
+                             tf_p, 2, tf_s, 1, AM_EV_TEXT_CHANGE, 301, 0);
+                        const Scalar tg_p[] = {{AM_PROP_CHECKED, (id + frame) & 1}};
+                        node(w, AM_VIEW_TOGGLE, 3, fixed(60, 36), NULL,
+                             tg_p, 1, NULL, 0, AM_EV_TOGGLE, 302, 0);
+                        const StringProp tx_s[] = {{AM_PROP_TEXT, labels[(id + frame + 3) % NUM_LABELS]}};
+                        node(w, AM_VIEW_TEXT, 4, random_style(&rng), NULL,
+                             NULL, 0, tx_s, 1, 0, 0, 0);
+                        simple(w, AM_VIEW_HSTACK, 5, random_style(&rng), 2);
+                        widget(w, &rng, 6, AM_VIEW_BUTTON, frame, true);
+                        widget(w, &rng, 7, AM_VIEW_TEXT, frame, true);
+                        break;
+                    }
                 }
             }
     }
-    screens(w, (id >= 16 && id % 4 <= 1) ? frame : 0);
+    bool rich_screens = (id >= 245 && (id % 5 == 3 || id % 5 == 4));
+    bool has_screens = (id >= 16 && id < 240 && id % 4 <= 1) || (id >= 245 && id % 5 != 2);
+    screens(w, has_screens ? frame : 0, rich_screens);
 }
 
 static int generate(FILE *out) {

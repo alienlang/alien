@@ -151,21 +151,24 @@
 
   ;; Builds a compiled daemon plan for one quantized linear layer:
   ;;   inputs: (p:0 = x [m, k], p:1 = qw.w-handle, p:2 = qw.s-handle [, p:3 = bias [n]])
-  ;; Optional act in {nil, 'relu, 'silu, 'gelu, 'sigmoid} runs inside the same plan.
+  ;; Optional act in {nil, 'relu, 'silu, 'gelu, 'sigmoid} runs inside the same plan. Like quant-linear!, a
+  ;; bias plan first checks that the bias holds exactly n elements (a 1-element bias would otherwise
+  ;; broadcast and a longer one would be read as its prefix), and m * n is formed exactly.
   (def rt-qgemm-plan-create! ((sess rt/RtSession) (mode sym) (m i64) (qw q/QuantWeight)
                               (has-bias bool) (act any)) -> (pair sym any) (!io !fs !net !try)
     (let* ((n (q/quantweight-n qw))
            (k (q/quantweight-k qw))
            (n-inputs (if has-bias 4 3))
            (qline (qgemm-plan-line mode "p:0" "p:1" "p:2" m n k))
+           (check (cat "REDUCE_AXIS sum p:3 1 " (str n) " 1"))
            (ops-after-bias
              (cond
                ((not has-bias) (list qline))
-               ((fx= m 1) (list qline "EW_BINARY add r:0 p:3"))
+               ((fx= m 1) (list check qline "EW_BINARY add r:1 p:3"))
                (t
                 (let ((bcast (cat "COPY_STRIDED p:3 2 0 " (str m) "," (str n) " 0,1 "
-                                  (str (fx* m n)) " 0 " (str n) ",1")))
-                  (list qline bcast "EW_BINARY add r:0 r:1")))))
+                                  (str (* m n)) " 0 " (str n) ",1")))
+                  (list check qline bcast "EW_BINARY add r:1 r:2")))))
            (last-reg (fx- (length ops-after-bias) 1))
            (ops (if (null act)
                   ops-after-bias
