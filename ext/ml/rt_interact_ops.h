@@ -242,11 +242,12 @@ static inline void rt_interact_dot_tile(const float *vt, const float *db, const 
     }
 #endif
     for (; r < r_end; r += 4) {
-        const float *row[4];
-        float *dst[4];
-        int lo[4];
+        const float *row[4] = {0};
+        float *dst[4] = {0};
+        int lo[4] = {0};
         RtInteractVec acc[4];
         int nr = (r_end - r < 4) ? (int)(r_end - r) : 4;
+        if (nr <= 0) break;
         for (int u = 0; u < nr; ++u) {
             int64_t ru = r + u;
             lo[u] = (ru + 1 > c0) ? (int)(ru + 1 - c0) : 0;
@@ -373,11 +374,12 @@ static RT_INTERACT_NOINLINE void rt_interact_dot_tile_trapsafe(
     }
 #endif
     for (; r < r_end; r += 4) {
-        const float *row[4];
-        float *dst[4];
-        int lo[4];
+        const float *row[4] = {0};
+        float *dst[4] = {0};
+        int lo[4] = {0};
         RtInteractVec acc[4];
         int nr = (r_end - r < 4) ? (int)(r_end - r) : 4;
+        if (nr <= 0) break;
         bool all_full = (nr == 4) && (cb == RT_INTERACT_LANES) && (r + 4 <= c0);
         for (int u = 0; u < nr; ++u) {
             int64_t ru = r + u;
