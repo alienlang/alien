@@ -816,17 +816,20 @@ xa_builtin_info_b(Name) ->
                                                 true -> [2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
                                                 false -> case (Name =:= "bytes-find-byte") of
                                                     true -> [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
-                                                    false -> case (Name =:= "bytes-find-byte-in") of
-                                                        true -> [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
-                                                        false -> case (Name =:= "bytes-find-json-special") of
-                                                            true -> [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
-                                                            false -> case (Name =:= "bytes-skip-json-ws") of
-                                                                true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
-                                                                false -> case (Name =:= "bytes-span-eq") of
-                                                                    true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                    false -> case (Name =:= "bytes-i64-at") of
-                                                                        true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                        false -> nil
+                                                    false -> case (Name =:= "bytes-find-non-ascii") of
+                                                        true -> [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
+                                                        false -> case (Name =:= "bytes-find-byte-in") of
+                                                            true -> [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
+                                                            false -> case (Name =:= "bytes-find-json-special") of
+                                                                true -> [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
+                                                                false -> case (Name =:= "bytes-skip-json-ws") of
+                                                                    true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
+                                                                    false -> case (Name =:= "bytes-span-eq") of
+                                                                        true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
+                                                                        false -> case (Name =:= "bytes-i64-at") of
+                                                                            true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
+                                                                            false -> nil
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -1580,11 +1583,14 @@ xa_builtin_info_u8(Name) ->
                         true -> [2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"];
                         false -> case (Name =:= "u8-vec-set") of
                             true -> [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
-                            false -> case (Name =:= "u8-vec-find") of
-                                true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
-                                false -> case (Name =:= "u8-vec-sum") of
-                                    true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                    false -> nil
+                            false -> case (Name =:= "u8-vec-copy-str") of
+                                true -> [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
+                                false -> case (Name =:= "u8-vec-find") of
+                                    true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
+                                    false -> case (Name =:= "u8-vec-sum") of
+                                        true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
+                                        false -> nil
+                                    end
                                 end
                             end
                         end
@@ -28280,7 +28286,16 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                         end;
                                         false -> case ((Argc =:= 2) andalso (Hn =:= "u8-vec-make")) of
                                             true -> 1;
-                                            false -> nil
+                                            false -> case ((Argc =:= 3) andalso (Hn =:= "u8-vec-copy-str")) of
+                                                true -> case (Idx =:= 0) of
+                                                    true -> "u8-vec";
+                                                    false -> case (Idx =:= 1) of
+                                                        true -> 1;
+                                                        false -> "str"
+                                                    end
+                                                end;
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end
@@ -64192,7 +64207,7 @@ xa_uq_upd_result_base(Hn, Vbase) ->
                 true -> "f32-vec";
                 false -> case (Hn =:= "i32-vec-set") of
                     true -> "i32-vec";
-                    false -> case (Hn =:= "u8-vec-set") of
+                    false -> case al_truthy(xa_str_in(Hn, ["u8-vec-set", "u8-vec-copy-str"])) of
                         true -> "u8-vec";
                         false -> case (Hn =:= "vec-set") of
                             true -> "vec";
@@ -64222,6 +64237,7 @@ xa_uq_upd_target_idx(Hn, Argc) ->
                         (Hn =:= "f32-vec-set") orelse
                         (Hn =:= "i32-vec-set") orelse
                         (Hn =:= "u8-vec-set") orelse
+                        (Hn =:= "u8-vec-copy-str") orelse
                         (Hn =:= "map-put") orelse
                         (Hn =:= "ffi-read-f64-vec-into!"))) orelse
                 ((Argc =:= 2) andalso ((Hn =:= "map-del") orelse (Hn =:= "del")))) of

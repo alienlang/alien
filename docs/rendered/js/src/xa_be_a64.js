@@ -15224,7 +15224,10 @@ function xaBeA64RtNogcP(rtName) {
         al_equal(rtName, "rt_b_char_code_at") ||
         (
           al_equal(rtName, "rt_b_string_eq_at") ||
-          (al_equal(rtName, "rt_b_bytes_u32_at") || al_equal(rtName, "rt_val_to_raw_i64"))
+          (
+            al_equal(rtName, "rt_b_bytes_u32_at") ||
+            (al_equal(rtName, "rt_val_to_raw_i64") || al_equal(rtName, "rt_w1d_in_nursery"))
+          )
         )
       );
     }
@@ -15265,6 +15268,10 @@ function xaBeA64RtNogcP(rtName) {
     case 24n:
     {
       return al_equal(rtName, "rt_arena_unwind_to_depth");
+    }
+    case 25n:
+    {
+      return al_equal(rtName, "rt_b_bytes_find_non_ascii");
     }
     default:
     {
@@ -15591,6 +15598,7 @@ function xaBeA64RtFixedArity1(rtName) {
       } else if ((al_equal(rtName, "rt_b_bytes_i64_at") ||
         al_equal(rtName, "rt_b_bytes_u32_at") ||
         al_equal(rtName, "rt_b_bytes_u64_at") ||
+        al_equal(rtName, "rt_b_bytes_find_non_ascii") ||
         al_equal(rtName, "rt_b_char_code_at") ||
         al_equal(rtName, "rt_b_f32_vec_make") ||
         al_equal(rtName, "rt_b_i32_vec_make") ||

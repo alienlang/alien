@@ -890,6 +890,8 @@ pub fn xa_builtin_info_b(name: Val) -> Val {
         vec![2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"]
     } else if (name == "bytes-find-byte") {
         vec![3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
+    } else if (name == "bytes-find-non-ascii") {
+        vec![2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
     } else if (name == "bytes-find-byte-in") {
         vec![4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
     } else if (name == "bytes-find-json-special") {
@@ -1524,6 +1526,8 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![2, "rt_b_u8_vec_ref", "rt_clo_u8_vec_ref"]
     } else if (name == "u8-vec-set") {
         vec![3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
+    } else if (name == "u8-vec-copy-str") {
+        vec![3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -25534,6 +25538,14 @@ pub fn xa_typ_builtin_vec3_arg(hn: Val, argc: Val, idx: Val) -> Val {
         }
     } else if ((argc == 2) && (hn == "u8-vec-make")) {
         1
+    } else if ((argc == 3) && (hn == "u8-vec-copy-str")) {
+        if (idx == 0) {
+            "u8-vec"
+        } else if (idx == 1) {
+            1
+        } else {
+            "str"
+        }
     } else {
         None
     }
@@ -54199,7 +54211,7 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "f32-vec"
     } else if (hn == "i32-vec-set") {
         "i32-vec"
-    } else if (hn == "u8-vec-set") {
+    } else if al_truthy(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str")) {
         "u8-vec"
     } else if (hn == "vec-set") {
         "vec"
@@ -54225,6 +54237,7 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "f32-vec-set") ||
                 (hn == "i32-vec-set") ||
                 (hn == "u8-vec-set") ||
+                (hn == "u8-vec-copy-str") ||
                 (hn == "map-put") ||
                 (hn == "ffi-read-f64-vec-into!"))) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {

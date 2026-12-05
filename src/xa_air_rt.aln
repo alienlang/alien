@@ -6499,7 +6499,7 @@
                  ("shm_ring_attach" 1) ("shm_ring_call" 3) ("shm_ring_close" 1))
                (map)))
          (m1 (xa-air-rt-bclo-add-specs
-               '(("bytes_skip_ws" 2) ("bytes_scan_atom" 2) ("bytes_find_byte" 3)
+               '(("bytes_skip_ws" 2) ("bytes_scan_atom" 2) ("bytes_find_byte" 3) ("bytes_find_non_ascii" 2)
                  ("bytes_find_byte_in" 4) ("bytes_find_json_special" 3) ("bytes_skip_json_ws" 3)
                  ("strbuf_new" 1) ("strbufp" 1) ("strbuf_len" 1) ("strbuf_to_str" 1) ("strbuf_clear" 1)
                  ("strbuf_push_byte" 2) ("strbuf_push_str" 2) ("strbuf_push_i64" 2) ("strbuf_push_slice" 4)
@@ -6519,7 +6519,7 @@
                  ("i32_vec_make" 2) ("i32_vec_from_list" 1) ("i32_vecp" 1) ("i32_vec_len" 1)
                  ("i32_vec_ref" 2) ("i32_vec_set" 3) ("i32_vec_add" 2) ("i32_vec_dot" 2)
                  ("i32_vec_sum" 1) ("u8_vec_make" 2) ("u8_vec_from_list" 1) ("u8_vecp" 1)
-                 ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3)
+                 ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3) ("u8_vec_copy_str" 3)
                  ("u8_vec_sum" 1) ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
                  ("force" 1) ("futurep" 1) ("sha256" 1) ("hmac_sha256" 2)
                  ("xa_jit_sandbox_isolated" -1))

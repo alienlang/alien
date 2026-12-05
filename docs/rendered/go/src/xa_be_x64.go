@@ -490,6 +490,8 @@ func xaBeX64RtVariadicP(rtName string) bool {
 func xaBeX64RtNogcP(rtName string) bool {
 	if (alLen(rtName) < 6) {
 		return nil
+	} else if alEqual(rtName, "rt_w1d_in_nursery") {
+		return true
 	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
 		__xar_case_k := alAt(rtName, 5)
 		switch __xar_case_k {
@@ -497,6 +499,7 @@ func xaBeX64RtNogcP(rtName string) bool {
 			return (alEqual(rtName, "rt_b_bytes_byte") ||
 				alEqual(rtName, "rt_b_bytes_u32_at") ||
 				alEqual(rtName, "rt_b_bytes_find_byte") ||
+				alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
 				alEqual(rtName, "rt_b_bytes_skip_ws"))
 		case 99:
 			return (alEqual(rtName, "rt_b_char_code") || alEqual(rtName, "rt_b_char_code_at"))
@@ -641,6 +644,7 @@ func xaBeX64RtFixedArityB(rtName any) any {
 			alEqual(rtName, "rt_b_bytes_u64_at") ||
 			alEqual(rtName, "rt_b_bytes_i64_at") ||
 			alEqual(rtName, "rt_b_bytes_skip_ws") ||
+			alEqual(rtName, "rt_b_bytes_find_non_ascii") ||
 			alEqual(rtName, "rt_b_bytes_scan_atom")) {
 			return 2
 		} else if (alEqual(rtName, "rt_b_bytes_patch_u32") ||

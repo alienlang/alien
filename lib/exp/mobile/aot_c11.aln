@@ -133,6 +133,24 @@
                    (t (cat "_x" (byte-hex-raw b) "_")))))
         (mangle-loop s (+ i 1) n (cons ch acc)))))
 
+  ;; Map name bytes [i, n) to C-comment-safe text: [A-Za-z0-9_-] pass through
+  ;; and every other byte becomes `_`, so no `*/`, `/*`, newline, backslash
+  ;; line splice, `??/` trigraph or preprocessor `#` can be smuggled out of a
+  ;; comment however the MIR was built (R15 C-1).
+  (def- c-comment-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (>= i n)
+      (join (reverse acc) "" nil)
+      (let* ((b (byte s i))
+             (ok (or (and (>= b 97) (<= b 122))
+                     (and (>= b 65) (<= b 90))
+                     (and (>= b 48) (<= b 57))
+                     (= b 95) (= b 45))))
+        (c-comment-loop s (+ i 1) n (cons (if ok (bytes-byte b) "_") acc)))))
+
+  ;; Sanitize an Alien name for interpolation inside a C `/* ... */` comment.
+  (def- c-comment-text ((s str)) -> str
+    (c-comment-loop s 0 (len s) nil))
+
   ;; Stable C identifier for a function parameter: `v_<mangled>_p<idx>`. Params
   ;; are declared ONCE outside the for(;;) loop so self-tail-calls can rebind
   ;; them in place; the `_p<idx>` suffix keeps the name constant across the
@@ -332,7 +350,7 @@
       ((fe/MEStrOp op args) (lower-strop op args env st))
       ((fe/MEPrim op args) (lower-prim op args env st))
       ((fe/MEMkStruct tidx cid args) (lower-mk-struct tidx cid args env st))
-      ((fe/MEStructGet obj fidx) (lower-struct-get obj fidx env st))
+      ((fe/MEStructGet obj fidx _) (lower-struct-get obj fidx env st))
       ((fe/MEStructPred obj tidx cid) (lower-struct-pred obj tidx cid env st))
       ((fe/MEMkVNode kind key props binds children style extra)
        (lower-mk-vnode kind key props binds children style extra env st))
@@ -530,7 +548,10 @@
                     (let* ((st5 (emit-line st4 (cat tn " = " bex ";")))
                            (st6 (indent-1 st5))
                            (st7 (emit-line st6 "}")))
-                      (lower-match-arms (cdr arms) sn tagn tn env1 st7 in-tail
+                      ;; Arm binders are scoped to their own C block: later
+                      ;; arms resolve names against the OUTER env, never
+                      ;; against this arm's out-of-scope C locals (R15 H-3).
+                      (lower-match-arms (cdr arms) sn tagn tn env st7 in-tail
                                         (cons t seen)))))))))))))
 
   ;; Extract pattern fields from a struct scrutinee into local AmVal bindings.
@@ -565,6 +586,8 @@
               (st2 (emit-line st1 (cat "AmVal " tn " = AM_FALSE;"))))
          (lower-and-loop es env st2 tn)))))
 
+  ;; Short-circuit `and` chain: each operand runs only while the previous one
+  ;; was truthy, leaving the last evaluated value in tn.
   (def- lower-and-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)
                         (tn str)) -> LowRes
     (if (null (cdr es))
@@ -585,6 +608,7 @@
                      (st7 (emit-line st6 "}")))
                 (LowOk st7 tn)))))))))
 
+  ;; Lower `or` into a fresh AM_NIL temp updated by a short-circuit chain.
   (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)) -> LowRes
     (cond
       ((null es) (LowOk st "AM_NIL"))
@@ -596,6 +620,8 @@
               (st2 (emit-line st1 (cat "AmVal " tn " = AM_NIL;"))))
          (lower-or-loop es env st2 tn)))))
 
+  ;; Short-circuit `or` chain: each operand runs only while every previous one
+  ;; was falsy, leaving the first truthy (or last) value in tn.
   (def- lower-or-loop ((es (list fe/MirExpr)) (env (list (pair str str))) (st EmitSt)
                        (tn str)) -> LowRes
     (if (null (cdr es))
@@ -645,6 +671,8 @@
                  (tn (cdr fr)))
             (lower-binop-body op lex rex tn st3)))))))
 
+  ;; Emit the C11 body of binary op over the evaluated operands lex/rex into tn,
+  ;; failing the call with the VM's error code on a non-integer operand.
   (def- lower-binop-body ((op str) (lex str) (rex str) (tn str) (st EmitSt)) -> LowRes
     (cond
       ((or (equal op "<") (equal op "<=") (equal op ">") (equal op ">="))
@@ -938,8 +966,18 @@
          (LowOk st5 tn)))))
 
   ;; Lower MEMkStruct via am_rt_mk_struct with the computed runtime type_tag.
+  ;; Event structs are host-created only: the AMBC VM traps MAKE_STRUCT on
+  ;; AM_EVENT_TYPE_ID (am_vm.c), so the AOT refuses to build one at all
+  ;; instead of silently diverging from the VM (R15 M-2).
   (def- lower-mk-struct ((tidx i64) (cid i64) (args (list fe/MirExpr))
                          (env (list (pair str str))) (st EmitSt)) -> LowRes
+    (if (= tidx 32000)
+      (LowErr (p/AM-ERR-VERIFY) "Event constructors cannot be called directly")
+      (lower-mk-struct-ok tidx cid args env st)))
+
+  ;; Emit the am_rt_mk_struct call for a constructible (non-Event) struct tag.
+  (def- lower-mk-struct-ok ((tidx i64) (cid i64) (args (list fe/MirExpr))
+                            (env (list (pair str str))) (st EmitSt)) -> LowRes
     (match (lower-args args env st nil)
       ((res/Err ep) (LowErr (car ep) (cdr ep)))
       ((res/Ok pr)
@@ -1106,7 +1144,7 @@
            (arity (len (fe/mirfn-params f)))
            (env (init-env (fe/mirfn-params f) 0 nil))
            (st0 (make-emitst sym-prefix fns nil 0 1 nil (fe/mirfn-name f)))
-           (st1 (emit-line st0 (cat "/* " (fe/mirfn-name f) "/" (d arity) " */")))
+           (st1 (emit-line st0 (cat "/* " (c-comment-text (fe/mirfn-name f)) "/" (d arity) " */")))
            (st2 (emit-line st1 "int __rc = am_rt_enter_fn(ctx); if (__rc != AM_OK) return __rc;"))
            (st3 (emit-line st2 "int err = 0; (void)err; (void)argc; (void)args;"))
            ;; Declare mutable local param vars ONCE outside the loop; self-tail
@@ -1307,6 +1345,7 @@
             nil
             (c-ident-ok-loop s 1 n))))))
 
+  ;; True iff bytes [i, n) of s are all C identifier continuation characters.
   (def- c-ident-ok-loop ((s str) (i i64) (n i64)) -> bool
     (if (>= i n)
       t

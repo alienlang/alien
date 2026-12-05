@@ -633,9 +633,10 @@
     (len t) (at t)
     (else nil)))
 
-;; Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
+;; Reserve the native byte primitives without treating them as proved or exempting their range checks.
 (def xan-reserved-op-p (sym)
-  (or (xan-special-head-p sym) (xan-pure-builtin-p sym) (xan-impure-op-p sym)))
+  (or (xan-special-head-p sym) (xan-pure-builtin-p sym) (xan-impure-op-p sym)
+      (eq sym 'bytes-find-non-ascii) (eq sym 'u8-vec-copy-str)))
 
 ;; Module name validation & flattening
 ;; Validate the leading ASCII letter or underscore of a module-name path segment.

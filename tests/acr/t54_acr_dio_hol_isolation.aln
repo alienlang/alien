@@ -3,7 +3,8 @@
 ;;;   1. 12 concurrent slow sys-exec (/bin/sleep 0.4) actors never HOL-block 200 fast sys-stat + read-file ops (< 80 ms)
 ;;;   2. 10,000 small read-file + sys-stat ops (plus 0 B, 4096 B, 4097 B, 16 KiB, /proc/self/stat) with zero fd leaks
 ;;;   3. Kill cancellation on a blocked sys-exec actor exits promptly
-;;;   4. Writerless FIFO read-file parks in the slow lane without stalling fast-lane reads and cancels on kill
+;;;   4. Writerless FIFO read-file and readerless FIFO write-file/append-file/bytes-write-file park in the slow lane
+;;;      without stalling fast-lane reads, deliver full bytes to a 300 ms late reader, and cancel cleanly on kill
 
 (import acr_supervisor :as sup)
 
@@ -113,14 +114,70 @@
   (let ((s (read-file fifo)))
     (send parent (list 'fifo-unexpected (len s)))))
 
-;; Verify a writerless FIFO moves off the fast lane, never stalls fast read-file, and cancels on kill.
-(def- check-fifo-nonblock ((dir str) (small-path str) (small-body str)) -> i64 (!io !fs !exec !actors)
+;; Actor writing payload to fifo via kind (0=write-file, 1=append-file, 2=bytes-write-file) and notifying parent.
+(def- fifo-writer-actor ((parent pid) (tag sym) (kind i64) (fifo str) (payload str)) (!fs !actors)
+  (send parent (list 'fifo-w-started tag))
+  (cond
+    ((fx= kind 0) (write-file fifo payload))
+    ((fx= kind 1) (append-file fifo payload))
+    (t (bytes-write-file payload fifo 420)))
+  (send parent (list 'fifo-w-done tag)))
+
+;; Verify one late-reader FIFO write: writer starts with no reader yet, fast-lane read-file/sys-stat stays
+;; unblocked while writer parks 300 ms in slow-lane OP 22, then late reader receives exact payload.
+(def- check-fifo-late-write ((me pid) (tag sym) (kind i64) (fifo str) (payload str) (small-path str) (small-body str)) (!io !fs !actors)
+  (spawn fifo-writer-actor (list me tag kind fifo payload))
+  (assert-ok (cat "fifo-w-started-" (str tag))
+    (recv-match
+      ((list 'fifo-w-started t1) :when (eq t1 tag) t)
+      ((:after 5000) nil)))
+  (recv-timeout 60)
+  (let* ((t0 (sys-time-ns))
+         (st (sys-stat small-path))
+         (sib (read-file small-path))
+         (ms (if (> (sys-time-ns) t0) (/ (- (sys-time-ns) t0) 1000000) 0)))
+    (assert-ok (cat "fifo-w-sib-stat-" (str tag)) (and (not (null st)) (fx= (car st) (len small-body))))
+    (assert-ok (cat "fifo-w-sib-read-" (str tag)) (equal sib small-body))
+    (assert-ok (cat "fifo-w-sib-fast-" (str tag) " (" (str ms) " ms)") (< ms 100)))
+  (recv-timeout 240)
+  (let ((got (read-file fifo)))
+    (assert-ok (cat "fifo-w-late-exact-" (str tag)) (equal got payload)))
+  (assert-ok (cat "fifo-w-done-" (str tag))
+    (recv-match
+      ((list 'fifo-w-done t1) :when (eq t1 tag) t)
+      ((:after 5000) nil))))
+
+;; Verify writerless FIFO read-file and readerless FIFO write-file/append-file/bytes-write-file move off the
+;; fast lane, deliver exact bytes to a 300 ms late reader, and cancel promptly on kill with zero fd leaks.
+(def- check-fifo-nonblock ((dir str) (small-path str) (small-body str)) -> i64 (!io !fs !exec !actors !try)
   (if (null (sys-stat "/usr/bin/mkfifo"))
     (progn (print "  [SKIP] t54 fifo: /usr/bin/mkfifo not found") 0)
     (let* ((me (self))
            (fifo (cat dir "/test.fifo"))
            (mk (sys-exec (list "/usr/bin/mkfifo" fifo) ""))
            (_chk-mk (assert-ok "mkfifo-ok" (fx= (car mk) 0)))
+           ;; Late-reader FIFO writes across write-file, append-file, and bytes-write-file.
+           (_lw0 (check-fifo-late-write me 'wr 0 fifo "t54-late-write-ok\n" small-path small-body))
+           (_lw1 (check-fifo-late-write me 'ap 1 fifo "t54-late-append-ok\n" small-path small-body))
+           (_lw2 (check-fifo-late-write me 'bw 2 fifo "t54-late-bytes-ok\n" small-path small-body))
+           ;; Kill a readerless FIFO writer parked in slow-lane OP 22.
+           (wvictim (spawn fifo-writer-actor (list me 'wkill 0 fifo "never-read")))
+           (_wmon (monitor wvictim))
+           (_wstart (assert-ok "fifo-wkill-started"
+                      (recv-match
+                        ((list 'fifo-w-started 'wkill) t)
+                        ((:after 5000) nil))))
+           (_wsettle (recv-timeout 60))
+           (_wsib (assert-ok "fifo-wkill-fast-unblocked" (equal (read-file small-path) small-body)))
+           (tw0 (sys-time-ns))
+           (_wk (sup/exit-actor wvictim 'kill))
+           (wwhy (recv-match
+                   ((list 'down who r) :when (equal who wvictim) r)
+                   ((:after 5000) 'timeout)))
+           (wkill-ms (if (> (sys-time-ns) tw0) (/ (- (sys-time-ns) tw0) 1000000) 0))
+           (_chk-wkill (assert-ok (cat "fifo-wkill-error why=" (format-sexp wwhy)) (eq wwhy 'error)))
+           (_chk-wfast (assert-ok (cat "fifo-wkill-fast (" (str wkill-ms) " ms)") (< wkill-ms 1000)))
+           ;; Kill a writerless FIFO reader parked in slow-lane OP 21.
            (victim (spawn fifo-victim-actor (list me fifo)))
            (_mon (monitor victim))
            (started (recv-match
@@ -204,10 +261,13 @@
          (_chk-rd (assert-ok "10k-read-bytes" (fx= rd-bytes (fx* 5000 (len small-body)))))
          (_chk-st (assert-ok "10k-stat-bytes" (fx= st-bytes (fx* 5000 (len small-body)))))
          (_chk-fd (assert-ok (cat "no-fd-leak before=" (str fds-before) " after=" (str fds-after))
-                    (fx<= fds-after (fx+ fds-before 4))))
+                    (fx= fds-after fds-before)))
          ;; Phase 3: Kill cancellation & FIFO non-blocking safety.
          (kill-ms (check-kill-cancel))
          (fifo-ms (check-fifo-nonblock dir small-path small-body))
+         (fds-final (length (sys-readdir "/proc/self/fd")))
+         (_chk-fd-final (assert-ok (cat "final-fd-eq before=" (str fds-before) " final=" (str fds-final))
+                          (fx= fds-final fds-before)))
          (_un (sys-unlink small-path))
          (_rm (sys-exec (list "/bin/rmdir" dir) "")))
     (print (cat "PASS t54_acr_dio_hol_isolation: fast_200ops_ms=" (str fast-ms)
