@@ -249,7 +249,7 @@ def xa_acr_links_routines():
                                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192, 2],
                                 [
                                     sym("let"),
-                                    [[sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 32]]],
+                                    [[sym("tc"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 32]]],
                                     [
                                         sym("if"),
                                         [sym("!="), sym("tc"), 0],

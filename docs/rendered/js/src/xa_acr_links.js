@@ -249,7 +249,7 @@ function xaAcrLinksRoutines() {
                 [sym("store-rel"), sym("i64"), [sym("i64->ptr"), sym("target")], 192n, 2n],
                 [
                   sym("let"),
-                  [[sym("tc"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("target")], 32n]]],
+                  [[sym("tc"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("target")], 32n]]],
                   [
                     sym("if"),
                     [sym("!="), sym("tc"), 0n],

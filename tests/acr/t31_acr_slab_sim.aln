@@ -2,7 +2,9 @@
 ;;; Exercises 2,000-live fanout, 2,000-actor churn, isolated stack overflow, one oversized allocation (larger than
 ;;; the actor nursery, so rt_alloc_slow pre-tenures it into old-gen; rt_gc_grow_for is unreachable for <= 256 KiB
 ;;; actor nurseries) torn down by normal exit and by kill, a green-spawned fanout/churn wave, the same checks under
-;;; ALIEN_ACR_GUARD_PAGES=1 and ALIEN_ACR_NURSERY_KB=64, and byte-for-byte deterministic seeded schedule traces.
+;;; ALIEN_ACR_GUARD_PAGES=1, ALIEN_ACR_NURSERY_KB=64 and ALIEN_ACR_TC_CACHE=4, and deterministic seeded traces.
+;;; Detached recv coverage includes GC, stash roots, timed receive, xa-try exclusion, captured closures, shared
+;;; binary and future tables, and monitor notifications on both normal exit and kill.
 ;;; Regressions: timer-list descriptor reuse (W=1), guard-page region teardown after remset replacement, bounded
 ;;; native-main spawn churn, singleton steal behind a blocked owner (W=2), kill before first slice (W=1), and
 ;;; seeded `(force (future 42))` plus a trapped exit signal under ALIEN_ACR_SIM_SEED=42.
@@ -236,9 +238,192 @@
     (test-fanout me)
     (send parent (list 'green-done (churn-waves me 0 600 0)))))
 
+;; Sum a proper list of fixnums.
+(def- sum-list ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))
+
+;; Build enough live pairs to cross the standard slab nursery limit during each round.
+(def- detach-list ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (detach-list (fx- n 1) (cons n acc))))
+
+;; Detach/reattach worker: every round parks in recv (detaching its TC when over the cache limit), builds a fresh
+;; k-element list (minor GCs while attached to whatever TC it resumed on) and keeps a growing list of per-round
+;; sums live across all parks, so a lost nursery, old-gen or root slot shows up as a wrong sum or a crash.
+(def- cr-child ((parent pid) (id i64) (rounds i64) (keep (list i64))) !actors
+  (if (fx<= rounds 0)
+    (progn
+      (recv)
+      (send parent (list 'cr-done id (len keep) (sum-list keep 0))))
+    (let* ((m (recv))
+           (k (nth 1 m))
+           (s (sum-list (detach-list k nil) 0))
+           (keep2 (cons s keep)))
+      (send parent (list 'cr id s))
+      (cr-child parent id (fx- rounds 1) keep2))))
+
+;; Spawn n detach/reattach workers.
+(def- cr-spawn ((parent pid) (i i64) (n i64) (rounds i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx>= i n)
+    acc
+    (cr-spawn parent (fx+ i 1) n rounds (cons (spawn cr-child (list parent i rounds nil)) acc))))
+
+;; Send one round's item count (or the final-summary request) to all workers.
+(def- cr-send-round ((ps (list pid)) (k i64)) !actors
+  (if (null ps) t (progn (send (car ps) (list 'work k)) (cr-send-round (cdr ps) k))))
+
+;; Collect n round replies, each the sum 1..k.
+(def- cr-collect ((n i64) (k i64)) !actors
+  (if (fx<= n 0)
+    t
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "detach round reply"
+        (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'cr) (fx= (nth 2 (cdr m)) (/ (* k (+ k 1)) 2))))
+      (cr-collect (fx- n 1) k))))
+
+;; Drive all rounds and verify every worker kept every per-round sum.
+(def- cr-rounds ((ps (list pid)) (n i64) (r i64) (rounds i64)) !actors
+  (if (fx>= r rounds)
+    t
+    (let ((k (fx+ 900 r)))
+      (cr-send-round ps k)
+      (cr-collect n k)
+      (cr-rounds ps n (fx+ r 1) rounds))))
+
+;; Collect the final per-worker summaries.
+(def- cr-done ((n i64) (want i64)) !actors
+  (if (fx<= n 0)
+    t
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "detach summary"
+        (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'cr-done) (fx= (nth 3 (cdr m)) want)))
+      (cr-done (fx- n 1) want))))
+
+;; Expected sum over rounds r of sum(1..900+r).
+(def- cr-want ((r i64) (rounds i64) (acc i64)) -> i64
+  (if (fx>= r rounds) acc (let ((k (fx+ 900 r))) (cr-want (fx+ r 1) rounds (fx+ acc (/ (* k (+ k 1)) 2))))))
+
+;; Run 400 workers through 6 detach/reattach rounds.
+(def- test-detach-rounds ((me pid)) !actors
+  (let* ((n 400)
+         (rounds 6)
+         (ps (cr-spawn me 0 n rounds nil)))
+    (cr-rounds ps n 0 rounds)
+    (cr-send-round ps 0)
+    (cr-done n (cr-want 0 rounds 0))))
+
+;; Selective receive keeps unmatched mail in the root stash across parks: 'second must be taken before 'first.
+(def- stash-child ((parent pid)) !actors
+  (let* ((a (recv-match ((list 'second v) v) ((:after 30000) -1)))
+         (b (recv-match ((list 'first v) v) ((:after 30000) -1)))
+         (c (recv-timeout 50)))
+    (send parent (list 'stash a b (null c)))))
+
+;; A recv parked inside xa-try holds a TC catch record, so its TC must stay attached; then errors are thrown
+;; and caught after the resume, and an uncaught one ends the actor as an error exit.
+(def- try-child ((parent pid)) (!actors !try)
+  (let* ((r1 (xa-try (lambda () (let ((m (recv))) (if (eq m 'boom) (error "boom-err") m)))))
+         (r2 (xa-try (lambda () (let ((m (recv))) (if (eq m 'boom) (error "boom-err") m))))))
+    (send parent (list 'try (at r1 0) (at r2 0) (at r2 1)))
+    (recv)
+    (error "uncaught after resume")))
+
+;; Parked actor killed while detached; it must exit as an error without running further.
+(def- kill-child ((parent pid)) !actors
+  (send parent (list 'kill-ready (self)))
+  (recv)
+  (send parent 'kill-ran))
+
+;; Closure-capturing spawn (needs a spawn-time TC for its capture) that parks, resumes and reports its capture.
+(def- spawn-capture ((parent pid) (tagv i64)) !actors
+  (let ((cap (list tagv (fx+ tagv 1))))
+    (spawn (lambda () (let ((m (recv))) (send parent (list 'cap m (sum-list cap 0))))) nil)))
+
+;; Await a monitor notice for p and return its reason.
+(def- down-reason ((p pid)) !actors
+  (recv-match
+    ((list 'down who reason) :when (equal who p) reason)
+    ((:after 30000) 'timeout)))
+
+;; Verify root stashes, xa-try frames, kills and captured closures across parks.
+(def- test-park-state ((me pid)) (!actors !try)
+  (let ((sp (spawn stash-child (list me))))
+    (send sp (list 'first 1))
+    (recv-timeout 20)
+    (send sp (list 'second 2))
+    (let ((m (recv-timeout 30000)))
+      (assert-ok "stash order"
+        (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'stash)
+             (fx= (nth 1 (cdr m)) 2) (fx= (nth 2 (cdr m)) 1) (nth 3 (cdr m))))))
+  (let ((tp (spawn try-child (list me))))
+    (monitor tp)
+    (send tp 'boom)
+    (recv-timeout 20)
+    (send tp 'plain)
+    (let ((m (recv-match ((list 'try a b c) (list a b c)) ((:after 30000) nil))))
+      (assert-ok "xa-try across park" (equal m (list 'err 'ok 'plain))))
+    (send tp 'go)
+    (assert-ok "uncaught error exit" (eq (down-reason tp) 'error)))
+  (let ((kp (spawn kill-child (list me))))
+    (monitor kp)
+    (recv-match ((list 'kill-ready who) :when (equal who kp) t) ((:after 30000) nil))
+    (recv-timeout 20)
+    (sup/exit-actor kp 'kill)
+    (assert-ok "killed while parked" (eq (down-reason kp) 'error))
+    (assert-ok "killed actor did not run" (null (recv-match (x :when (eq x 'kill-ran) t) ((:after 50) nil)))))
+  (let ((cp (spawn-capture me 40)))
+    (recv-timeout 20)
+    (send cp 'hi)
+    (let ((m (recv-match ((list 'cap a s) (list a s)) ((:after 30000) nil))))
+      (assert-ok "captured closure across park" (equal m (list 'hi 81))))))
+
+;; Hold a shared wire string and a future table entry across recv, and force minor GC after reattachment.
+(def- resource-child ((parent pid) (payload str) (k i64)) !actors
+  (let* ((f (future (fx+ k 42)))
+         (g (young-churn 3000 0)))
+    (send parent 'resources-ready)
+    (recv)
+    (send parent (list 'resources-ok
+                   (and (fx= g (young-churn 3000 0))
+                        (fx= (force f) (fx+ k 42))
+                        (equal (sub payload (fx- (len payload) 3) (len payload)) "end"))))))
+
+;; Fill the TC cache with recv waiters before parking victims with live shared-binary and future tables.
+(def- resource-spawn ((me pid) (payload str) (n i64) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= n 0)
+    acc
+    (let ((p (spawn resource-child (list me payload n))))
+      (monitor p)
+      (recv-n 'resources-ready 1)
+      (resource-spawn me payload (fx- n 1) (cons p acc)))))
+
+;; Kill one parked owner of both tables; then check its neighbour can allocate and read both resources.
+(def- test-detach-resources ((me pid)) !actors
+  (let* ((payload (cat (repeat-double "0123456789abcdef" 9) "end"))
+         (ps (resource-spawn me payload 12 nil)))
+    (recv-timeout 20)
+    (sup/exit-actor (car ps) 'kill)
+    (assert-ok "detached resource owner killed" (eq (down-reason (car ps)) 'error))
+    (assert-ok "killed resource owner did not resume"
+      (null (recv-match ((list 'resources-ok _) t) ((:after 20) nil))))
+    (check-resource-resume (cdr ps))))
+
+;; Resume every remaining owner, checking its tables before requiring a normal monitor notification.
+(def- check-resource-resume ((ps (list pid))) !actors
+  (if (null ps)
+    t
+    (let ((p (car ps)))
+      (send p 'go)
+      (assert-ok "shared binary and future after reattach"
+        (eq (recv-match ((list 'resources-ok ok) ok) ((:after 30000) 'timeout)) t))
+      (assert-ok "reattached resource owner exited" (eq (down-reason p) 'normal))
+      (check-resource-resume (cdr ps)))))
+
 ;; Run the fanout/churn/overflow/growth checks plus a green-spawned wave inside this process.
-(def- run-core-checks ((me pid)) !actors
+(def- run-core-checks ((me pid)) (!actors !try)
   (test-fanout me)
+  (test-detach-rounds me)
+  (test-park-state me)
+  (test-detach-resources me)
   (let ((sum (churn-waves me 0 2000 0)))
     (assert-ok "churn checksum" (fx= sum (+ (/ (* 3 (* 2000 1999)) 2) (* 7 2000)))))
   (test-isolation-growth me)
@@ -248,10 +433,22 @@
       (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'green-done)
            (fx= (nth 1 (cdr m)) (+ (/ (* 3 (* 600 599)) 2) (* 7 600)))))))
 
-;; Verify the legacy guard-page mode and a non-default nursery size pass the same core checks.
+;; Repeat core checks with guarded legacy regions, a larger nursery and forced TC detach/reattach.
 (def- test-env-modes ((pre (list str)) (exe str)) !exec
   (assert-mode "guard-page mode" (run-mode pre exe (list "ALIEN_ACR_GUARD_PAGES=1") "--core") "CORE-OK")
-  (assert-mode "64 KiB nursery mode" (run-mode pre exe (list "ALIEN_ACR_NURSERY_KB=64") "--core") "CORE-OK"))
+  (assert-mode "64 KiB nursery mode" (run-mode pre exe (list "ALIEN_ACR_NURSERY_KB=64") "--core") "CORE-OK")
+  (assert-mode "detach with a four-TC cache" (run-mode pre exe (list "ALIEN_ACR_TC_CACHE=4") "--core") "CORE-OK")
+  (assert-mode "detach without cache headroom" (run-mode pre exe (list "ALIEN_ACR_TC_CACHE=0") "--park-state")
+    "PARK-STATE-OK")
+  (assert-mode "future caching after replacing the owner's TC"
+    (run-mode pre exe (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_BUDGET=100000") "--future-owner")
+    "FUTURE-OWNER-OK")
+  (assert-mode "reattach OOM is isolated"
+    (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_SIM_TC_OOM=1") "--reattach-oom")
+    "REATTACH-OOM-OK")
+  (assert-mode "detached runnext chain leaves room for FIFO"
+    (run-mode pre exe (list "ALIEN_ACR_WORKERS=1" "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_BUDGET=100000") "--runnext-fairness")
+    "RUNNEXT-FAIRNESS-OK"))
 
 ;;; ---------------------------------------------------------------------------------------------------------
 ;;; Regression: timer-list node must never outlive its descriptor (W=1)
@@ -540,12 +737,99 @@
   (assert-mode "seeded trapped exit signal" (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42") "--sim-trap")
     "SIM-TRAP-OK"))
 
+;; A private future must cache a compound result even if its owner cannot get its original TC back.
+(def- cache-owner ((parent pid) (k i64)) !actors
+  (let ((f (future (list k))))
+    ;; On W=1 the second future runs after the first, leaving no intervening worker to recycle a TC.
+    (force (future 0))
+    (send parent 'cache-owner-ready)
+    (recv)
+    (let ((a (force f)) (b (force f)))
+      ;; Object identity, not value equality: without caching the two wire decodes allocate distinct lists.
+      (send parent (if (and (equal a (list k)) (eq a b)) 'future-cached 'future-not-cached)))))
+
+;; Stay attached in recv so the owner cannot restore onto the TC just recycled by its first park.
+(def- cache-pin ((parent pid)) (!actors !try)
+  (xa-try (lambda () (send parent 'cache-pin-ready) (recv))))
+
+;; Serialize the parks on one worker. Cache-pin checks out the owner's former TC from its LIFO magazine.
+(def- run-future-owner () (!io !actors !try)
+  (let* ((me (self))
+         (owner (spawn cache-owner (list me 53))))
+    (recv-n 'cache-owner-ready 1)
+    (let ((pin (spawn cache-pin (list me))))
+      (recv-n 'cache-pin-ready 1)
+      (send owner 'run)
+      (let ((r (recv-match ('future-cached t) ('future-not-cached nil) ((:after 30000) nil))))
+        (assert-ok "force cached after moving TC" r))
+      (send pin 'done))
+    (print "FUTURE-OWNER-OK")
+    0))
+
+;; Confirm a receiver is off the worker before waking it into the seeded reattachment-failure path.
+(def- reattach-oom-once ((me pid) (kill bool)) !actors
+  (let ((p (spawn kill-child (list me))))
+    (monitor p)
+    (assert-ok "OOM victim ready" (recv-match ((list 'kill-ready who) :when (equal who p) t) ((:after 30000) nil)))
+    (spawn singleton-child (list me))
+    (recv-n 'singleton-ran 1)
+    (if kill (sup/exit-actor p 'kill) (send p 'run))
+    (assert-ok "OOM victim exited without resuming" (eq (down-reason p) 'error))))
+
+;; Exercise wake and kill with one reserve TC; a receiver with a live catch must never need it.
+(def- run-reattach-oom () (!io !actors !try)
+  (let ((me (self)))
+    (reattach-oom-once me nil)
+    (reattach-oom-once me t)
+    (let ((p (spawn cache-pin (list me))))
+      (monitor p)
+      (recv-n 'cache-pin-ready 1)
+      (spawn singleton-child (list me))
+      (recv-n 'singleton-ran 1)
+      (send p 'done)
+      (assert-ok "receiver with a live catch never needs to reattach" (eq (down-reason p) 'normal)))
+    (print "REATTACH-OOM-OK")
+    0))
+
+;; Keep replenishing the worker's runnext with an untimed receiver. Stop only at the parent's request.
+(def- fairness-relay ((next pid)) !actors
+  (if (eq (recv) 'stop)
+    (send next 'stop)
+    (progn (send next 'token) (fairness-relay next))))
+
+;; Confirm the token round trip before letting the parent enqueue a fresh actor on the same worker's FIFO.
+(def- fairness-head ((parent pid)) !actors
+  (let ((next (recv)))
+    (send next 'token)
+    (recv)
+    (send parent 'token-returned)
+    (send next 'token)
+    (fairness-relay next)))
+
+;; A relay whose detached peer needs a TC can only take the scheduler path, not a counted direct handoff.
+(def- run-runnext-fairness () (!io !actors)
+  (let* ((me (self))
+         (head (spawn fairness-head (list me)))
+         (tail (spawn fairness-relay (list head))))
+    (send head tail)
+    (recv-n 'token-returned 1)
+    (spawn singleton-child (list me))
+    (assert-ok "FIFO runs without waiting for the relay to stop"
+      (recv-match ('singleton-ran t) ((:after 3000) nil)))
+    (send head 'stop)
+    (print "RUNNEXT-FAIRNESS-OK")
+    0))
+
 ;; Dispatch one child-process mode by name, returning 0.
-(def- run-child-mode ((mode str)) -> i64 (!io !fs-ro !actors)
+(def- run-child-mode ((mode str)) -> i64 (!io !fs-ro !actors !try)
   (cond
     ((equal mode "--trace") (run-trace-mode))
     ((equal mode "--probe") (progn (print "PROBE-OK") 0))
     ((equal mode "--core") (progn (run-core-checks (self)) (print "CORE-OK") 0))
+    ((equal mode "--park-state") (progn (test-park-state (self)) (print "PARK-STATE-OK") 0))
+    ((equal mode "--future-owner") (run-future-owner))
+    ((equal mode "--reattach-oom") (run-reattach-oom))
+    ((equal mode "--runnext-fairness") (run-runnext-fairness))
     ((equal mode "--timer-reuse") (progn (run-timer-reuse 1500) (print "TIMER-REUSE-OK") 0))
     ((equal mode "--grow-legacy") (progn (run-grow-legacy (self) 0 4) (print "GROW-LEGACY-OK") 0))
     ((equal mode "--main-churn") (progn (run-main-churn) 0))
@@ -556,7 +840,7 @@
     (t (error (cat "t31: unknown mode " mode)))))
 
 ;; Dispatch child modes or run the complete slab/scheduler/simulator regression.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors !try)
   (let ((args (cli-args)))
     (if (not (null args))
       (run-child-mode (car args))
@@ -568,5 +852,5 @@
         (test-env-modes pre exe)
         (test-subprocess-regressions pre exe)
         (test-simulator pre exe)
-        (print "PASS t31_acr_slab_sim: fanout=2000 churn=2000 overflow=isolated grow=exit+kill green=ok modes=ok timer=ok legacy-grow=ok main-churn=bounded singleton=stolen kill-fresh=ok sim=deterministic+future+trap")
+        (print "PASS t31_acr_slab_sim: fanout=2000 churn=2000 detach=ok overflow=isolated grow=exit+kill green=ok modes=ok timer=ok legacy-grow=ok main-churn=bounded singleton=stolen kill-fresh=ok sim=deterministic+future+trap")
         0))))

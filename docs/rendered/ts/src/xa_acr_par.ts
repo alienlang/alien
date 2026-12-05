@@ -281,7 +281,7 @@ function xaAcrParHelperRoutines(): unknown {
                     [sym("set!"), sym("rb0"), sym("arb")],
                     [
                       sym("if"),
-                      [sym("=="), sym("tc"), 0n],
+                      [sym("=="), sym("stk"), 0n],
                       [
                         sym("progn"),
                         [sym("call-void"), "rt_acr_desc_release", sym("act")],
@@ -291,8 +291,42 @@ function xaAcrParHelperRoutines(): unknown {
                     ]
                   ]
                 ],
-                [sym("set!"), sym("ns0"), [sym("+"), sym("tc"), 123008n]],
-                [sym("set!"), sym("rb0"), [sym("+"), sym("ns0"), sym("nur_bytes")]],
+                [
+                  sym("if"),
+                  [sym("=="), sym("slab"), 0n],
+                  [
+                    sym("progn"),
+                    [sym("set!"), sym("ns0"), [sym("+"), sym("tc"), 123008n]],
+                    [sym("set!"), sym("rb0"), [sym("+"), sym("ns0"), sym("nur_bytes")]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("!="), [sym("call"), "rt_acr_fn_needs_tc", sym("fn_keep")], 0n],
+                    [
+                      sym("progn"),
+                      [sym("set!"), sym("tc"), [sym("call"), "rt_acr_tc_fresh"]],
+                      [
+                        sym("if"),
+                        [sym("=="), sym("tc"), 0n],
+                        [
+                          sym("progn"),
+                          [
+                            sym("call-void"),
+                            "rt_acr_free_actor_region",
+                            sym("stk"),
+                            0n,
+                            sym("ns0"),
+                            sym("rb0"),
+                            sym("stk_bytes")
+                          ],
+                          [sym("call-void"), "rt_acr_desc_release", sym("act")],
+                          [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n, -1n],
+                          [sym("ret"), 0n]
+                        ]
+                      ]
+                    ]
+                  ]
+                ],
                 [
                   sym("let-mv"),
                   [
@@ -307,10 +341,18 @@ function xaAcrParHelperRoutines(): unknown {
                     [sym("<"), sym("cap_b"), 0n],
                     [
                       sym("progn"),
-                      [sym("call-void"), "rt_w2p_sbin_release_all_tc", sym("tc"), 1n],
-                      [sym("call-void"), "rt_w1s_fut_weak_release_all", sym("tc"), 0n],
-                      [sym("call-void"), "rt_w2p_fut_drain_dead", sym("tc")],
-                      [sym("call-void"), "rt_w1s_fut_weak_unmap_tab", sym("tc")],
+                      [
+                        sym("if"),
+                        [sym("!="), sym("tc"), 0n],
+                        [
+                          sym("progn"),
+                          [sym("call-void"), "rt_w2p_sbin_release_all_tc", sym("tc"), 1n],
+                          [sym("call-void"), "rt_w1s_fut_weak_release_all", sym("tc"), 0n],
+                          [sym("call-void"), "rt_w2p_fut_drain_dead", sym("tc")],
+                          [sym("call-void"), "rt_w1s_fut_weak_unmap_tab", sym("tc")],
+                          [sym("if"), [sym("!="), sym("slab"), 0n], [sym("call-void"), "rt_acr_tc_put", sym("tc")]]
+                        ]
+                      ],
                       [
                         sym("call-void"),
                         "rt_acr_free_actor_region",
@@ -489,14 +531,41 @@ function xaAcrParHelperRoutines(): unknown {
     ],
     [
       sym("routine"),
+      "rt_acr_par_owner_key",
+      null,
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
+      [
+        sym("let*"),
+        [
+          [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
+          [
+            sym("act"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 122888n]], 0n]
+          ]
+        ],
+        [
+          sym("ret"),
+          [
+            sym("if"),
+            [sym("=="), sym("act"), 0n],
+            sym("tc"),
+            [sym("or"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 0n], 1n], 1n]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_acr_par_can_cache",
       [[sym("fobj"), sym("i64")], [sym("cell"), sym("i64")]],
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
-        sym("let"),
-        [[sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]]],
+        sym("progn"),
         [sym("if"), [sym("!="), [sym("tc-load"), sym("arena-depth")], 0n], [sym("ret"), 0n]],
         [
           sym("if"),
@@ -505,7 +574,11 @@ function xaAcrParHelperRoutines(): unknown {
             [sym("!="), sym("cell"), 0n],
             [
               sym("or"),
-              [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cell")], 24n], sym("tc")],
+              [
+                sym("!="),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), sym("cell")], 24n],
+                [sym("call"), "rt_acr_par_owner_key"]
+              ],
               [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("cell"), 64n]], 0n], 0n]
             ]
           ],
@@ -754,12 +827,15 @@ function xaAcrParAbiRoutines(): unknown {
             [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [null]]]
           ],
           [
-            sym("let"),
-            [[sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cell")]]],
+            sym("let*"),
+            [
+              [sym("owner"), sym("i64"), [sym("call"), "rt_acr_par_owner_key"]],
+              [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cell")]]
+            ],
             [sym("store"), sym("i64"), sym("cp"), 0n, 0n],
             [sym("store"), sym("i64"), sym("cp"), 8n, 0n],
             [sym("store"), sym("i64"), sym("cp"), 16n, 0n],
-            [sym("store"), sym("i64"), sym("cp"), 24n, [sym("tc-load"), sym("base")]],
+            [sym("store"), sym("i64"), sym("cp"), 24n, sym("owner")],
             [sym("store"), sym("i64"), sym("cp"), 32n, 0n],
             [sym("store"), sym("i64"), sym("cp"), 40n, 0n],
             [sym("store"), sym("i64"), sym("cp"), 48n, 0n],
@@ -2356,6 +2432,7 @@ export function xaAcrParExpectedSigs(): unknown {
   return [
     ["rt_acr_par_spawn_green", ["val"], ["i64"]],
     ["rt_acr_par_fut_worker", null, ["val"]],
+    ["rt_acr_par_owner_key", null, ["i64"]],
     ["rt_acr_par_can_cache", ["i64", "i64"], ["i64"]],
     ["rt_acr_par_cache_and_free", ["val", "val", "i64", "i64"], ["val"]],
     ["rt_acr_par_run_chunk_entry", null, ["val"]],

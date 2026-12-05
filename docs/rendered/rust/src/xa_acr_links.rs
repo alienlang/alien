@@ -260,7 +260,13 @@ pub fn xa_acr_links_routines() -> Val {
                                 vec![sym("store-rel"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 192, 2],
                                 vec![
                                     sym("let"),
-                                    vec![vec![sym("tc"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 32]]],
+                                    vec![
+                                        vec![
+                                            sym("tc"),
+                                            sym("i64"),
+                                            vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("target")], 32]
+                                        ]
+                                    ],
                                     vec![
                                         sym("if"),
                                         vec![sym("!="), sym("tc"), 0],
