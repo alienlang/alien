@@ -603,7 +603,7 @@ def _top5_ids(logits_1d: torch.Tensor) -> List[int]:
 def _env_provenance() -> Dict[str, object]:
     return {
         "torch_version": torch.__version__,
-        "python_executable": sys.executable,
+        "python_executable": os.path.basename(sys.executable),
         "threads": torch.get_num_threads(),
         "omp_num_threads": os.environ.get("OMP_NUM_THREADS", ""),
         "mkl_num_threads": os.environ.get("MKL_NUM_THREADS", ""),
