@@ -5319,6 +5319,7 @@
       ((eq tag 'papp)
        (let ((nids (get (xao-eg-opnids eg) (cadr pat))))
          (if (or (null nids) (not (xao-all-match-literals-p (at dr 10) hc))
+                 (not (xao-match-heads-present-p (at dr 11) (xao-eg-opnids eg)))
                  (xao-pat-uses-shadow-p pat shadow) (xao-pat-uses-shadow-p repl shadow))
            nil
            (xao-ematch-root-nids nids (car (cddr pat)) (at dr 9) pat repl (at dr 4)
@@ -5373,11 +5374,25 @@
   (or (null keys)
       (and (has hc (car keys)) (xao-all-match-literals-p (cdr keys) hc))))
 
-;; Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch.
+;; Record operators required by nested application patterns, not heads from the replacement.
+(def- xao-dir-match-heads ((pats (list any)) (acc xao-sym-list)) -> xao-sym-list
+  (if (null pats)
+    acc
+    (let ((p (car pats)))
+      (if (eq (car p) 'papp)
+        (xao-dir-match-heads (cdr pats) (xao-dir-match-heads (car (cddr p)) (cons (cadr p) acc)))
+        (xao-dir-match-heads (cdr pats) acc)))))
+
+;; A nested application cannot match unless its head occurs in some canonical e-node.
+(def- xao-match-heads-present-p ((heads xao-sym-list) (opnids xao-opnids-map)) -> bool
+  (or (null heads)
+      (and (has opnids (car heads)) (xao-match-heads-present-p (cdr heads) opnids))))
+
+;; Pack one directed rewrite rule with its precomputed arity, literal keys and nested heads.
 (def xao-make-dir-rule ((ridx i64) (tier i64) pat repl (rname sym) (dir sym) (is-bidi bool) (pure-vars xao-sym-list) (reqs xao-req-list)) -> vec
   (let ((pargs (if (eq (car pat) 'papp) (car (cddr pat)) nil)))
     (vec ridx tier pat repl rname dir is-bidi pure-vars reqs (xao-proper-list-len pargs)
-         (xao-dir-literal-keys pargs nil))))
+         (xao-dir-literal-keys pargs nil) (xao-dir-match-heads pargs nil))))
 
 ;; Insert a directed rule into the operator-keyed map (for `'papp` patterns) or literal-rule list (for `'plit` patterns) and mark its head op relevant.
 (def xao-index-add-dr ((dr vec) (op-rules xao-op-rules-map) (lit-rules (list vec)) (rel-ops xao-sym-set)) -> (values xao-op-rules-map (list vec) xao-sym-set)
@@ -10681,8 +10696,16 @@
                           (if par " parity=EXACT" " parity=MISMATCH") (if thm "" " theorems=WRONG")))
                    (xao-st-lean-kernel-check-named "opt-e2e-lean-kernel" lean-txt tmp-dir rules-result)))))))))
 
-;; E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
-;; main in both, and require the same compile and run exit codes and the same output.
+;; Compile both sides independently and wait for both exit codes before running either binary.
+(def- xao-st-compile-parity ((comp str) (sp str) (op str) (sb str) (ob str)) -> i64 !exec
+  (car (sys-exec
+         (list "/bin/sh" "-c"
+               (cat "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$2\" --out-elf \"$4\" & orig=$!; "
+                    "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$3\" --out-elf \"$5\"; opt_rc=$?; "
+                    "wait \"$orig\" || exit 101; [ \"$opt_rc\" = 0 ] || exit 102")
+               "sh" comp sp op sb ob) "")))
+
+;; E2E parity for one program: compile both versions, then require identical run exit codes and output.
 (def xao-st-e2e-pair (comp tmp-dir tag src laws) (!io !fs !exec !try)
   (let ((pres (xao-parse-program src)))
     (if (null (car pres))
@@ -10694,11 +10717,10 @@
                (ob (xao-path-join tmp-dir (cat tag "-opt.elf")))
                (_w1 (write-file sp src))
                (_w2 (write-file op (xao-format-out oforms)))
-               (c1 (sys-exec (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" sp "--out-elf" sb) ""))
-               (c2 (sys-exec (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" op "--out-elf" ob) "")))
+               (rc (xao-st-compile-parity comp sp op sb ob)))
           (cond
-            ((not (fx= (car c1) 0)) (cons nil (cat tag ": original failed to compile")))
-            ((not (fx= (car c2) 0)) (cons nil (cat tag ": optimized output failed to compile")))
+            ((fx= rc 101) (cons nil (cat tag ": original failed to compile")))
+            ((not (fx= rc 0)) (cons nil (cat tag ": optimized output or compile driver failed (exit " (str rc) ")")))
             (t
              (let ((r1 (sys-exec (list sb "--call" "main") ""))
                    (r2 (sys-exec (list ob "--call" "main") "")))

@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 815 fns, 0 structs | 72 effectful]
-// effects: sys-exec=26
+// [Alien pure view (go) | 818 fns, 0 structs | 73 effectful]
+// effects: sys-exec=25
 package alien
 
 // Alien semantics helpers used below
@@ -9062,6 +9062,7 @@ func xaoEmatchRuleDir(dr []any, emptyEnv XaoSymIntMap, eg []any, shadow XaoShado
 		nids := alGet(xaoEgOpnids(eg), alHead(alTail(pat)))
 		if ((nids == nil) ||
 			(!(alTruthy(xaoAllMatchLiteralsP(alAt(dr, 10), hc)))) ||
+			(!(alTruthy(xaoMatchHeadsPresentP(alAt(dr, 11), xaoEgOpnids(eg))))) ||
 			alTruthy(xaoPatUsesShadowP(pat, shadow)) ||
 			alTruthy(xaoPatUsesShadowP(repl, shadow))) {
 			return nil
@@ -9180,7 +9181,41 @@ func xaoAllMatchLiteralsP(keys []any, hc XaoHconsMap) bool {
 	)
 }
 
-// Pack one directed rewrite rule with its precomputed arity and literal keys for fast dispatch.
+// Record operators required by nested application patterns, not heads from the replacement.
+// local
+func xaoDirMatchHeads(pats []any, acc XaoSymList) XaoSymList {
+	if (pats == nil) {
+		return acc
+	} else {
+		p := alHead(pats)
+		if alEq(alHead(p), alSym("papp")) {
+			return xaoDirMatchHeads(
+				alTail(pats),
+				xaoDirMatchHeads(alHead(alTail(alTail(p))), alCons(alHead(alTail(p)), acc)),
+			)
+		} else {
+			return xaoDirMatchHeads(alTail(pats), acc)
+		}
+	}
+}
+
+// A nested application cannot match unless its head occurs in some canonical e-node.
+// local
+func xaoMatchHeadsPresentP(heads XaoSymList, opnids XaoOpnidsMap) bool {
+	return alOr(
+		(heads == nil),
+		func() any {
+			return alAnd(
+				alHas(opnids, alHead(heads)),
+				func() any {
+					return xaoMatchHeadsPresentP(alTail(heads), opnids)
+				},
+			)
+		},
+	)
+}
+
+// Pack one directed rewrite rule with its precomputed arity, literal keys and nested heads.
 func xaoMakeDirRule(ridx int64, tier int64, pat any, repl any, rname AlSym, dir AlSym, isBidi bool, pureVars XaoSymList, reqs XaoReqList) []any {
 	pargs := func() any { if alEq(alHead(pat), alSym("papp")) { return alHead(alTail(alTail(pat))) }; return nil }()
 	return []any{
@@ -9195,6 +9230,7 @@ func xaoMakeDirRule(ridx int64, tier int64, pat any, repl any, rname AlSym, dir 
 		reqs,
 		xaoProperListLen(pargs),
 		xaoDirLiteralKeys(pargs, nil),
+		xaoDirMatchHeads(pargs, nil),
 	}
 }
 
@@ -22398,8 +22434,27 @@ func xaoStTestOptE2eLean(laws any, tmpDir any, rulesResult any) any {
 	}
 }
 
-// E2E parity for one program: compile the source and its guarded-optimized print-back with the sibling compiler, run
-// main in both, and require the same compile and run exit codes and the same output.
+// Compile both sides independently and wait for both exit codes before running either binary.
+// local
+// !caps: !exec
+func xaoStCompileParity(comp string, sp string, op string, sb string, ob string) int64 {
+	return alHead(sysExec(
+		[]any{
+			"/bin/sh",
+			"-c",
+			alCat("\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$2\" --out-elf \"$4\" & orig=$!; ", "\"$1\" --call xa-compile-air-m4b-elf-packed --aln-file-arg \"$3\" --out-elf \"$5\"; opt_rc=$?; ", "wait \"$orig\" || exit 101; [ \"$opt_rc\" = 0 ] || exit 102"),
+			"sh",
+			comp,
+			sp,
+			op,
+			sb,
+			ob,
+		},
+		"",
+	))
+}
+
+// E2E parity for one program: compile both versions, then require identical run exit codes and output.
 // !caps: (!io !fs !exec !try)
 func xaoStE2ePair(comp any, tmpDir any, tag any, src any, laws any) any {
 	pres := xaoParseProgram(src)
@@ -22413,18 +22468,11 @@ func xaoStE2ePair(comp any, tmpDir any, tag any, src any, laws any) any {
 		ob := xaoPathJoin(tmpDir, alCat(tag, "-opt.elf"))
 		_w1 := writeFile(sp, src)
 		_w2 := writeFile(op, xaoFormatOut(oforms))
-		c1 := sysExec(
-			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", sp, "--out-elf", sb},
-			"",
-		)
-		c2 := sysExec(
-			[]any{comp, "--call", "xa-compile-air-m4b-elf-packed", "--aln-file-arg", op, "--out-elf", ob},
-			"",
-		)
-		if (!(alHead(c1) == 0)) {
+		rc := xaoStCompileParity(comp, sp, op, sb, ob)
+		if (rc == 101) {
 			return alCons(nil, alCat(tag, ": original failed to compile"))
-		} else if (!(alHead(c2) == 0)) {
-			return alCons(nil, alCat(tag, ": optimized output failed to compile"))
+		} else if (!(rc == 0)) {
+			return alCons(nil, alCat(tag, ": optimized output or compile driver failed (exit ", alStr(rc), ")"))
 		} else {
 			r1 := sysExec([]any{sb, "--call", "main"}, "")
 			r2 := sysExec([]any{ob, "--call", "main"}, "")

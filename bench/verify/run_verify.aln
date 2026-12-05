@@ -260,6 +260,7 @@
 ;; On wide hosts let the kernel self-test use its staged prelude; on small hosts share CPU with the proof DAG.
 (def- rv-selftest-jobs ((cpus i64) (verify-jobs i64)) -> i64
   (cond
+    ((>= cpus 48) (if (> verify-jobs 12) 12 verify-jobs))
     ((>= cpus 32) (if (> verify-jobs 8) 8 verify-jobs))
     ((> cpus verify-jobs) (if (> (- cpus verify-jobs) 4) 4 (- cpus verify-jobs)))
     (t 1)))
@@ -861,22 +862,28 @@
      (rv-collect-proved-names nil (cdr no-ax-names) (put pmap (car no-ax-names) t)))
     (t pmap)))
 
-;; Test whether theorem name thm is covered by proved-keys (exact match or ".<thm>" suffix).
-(def rv-theorem-covered-p (thm proved-keys)
-  (cond
-    ((null proved-keys) nil)
-    ((or (equal (car proved-keys) thm)
-         (s/ends-with (car proved-keys) (cat "." thm)))
-     t)
-    (t (rv-theorem-covered-p thm (cdr proved-keys)))))
+;; Insert each dot-delimited suffix to preserve exact-or-qualified report coverage without pairwise scans.
+(def- rv-index-theorem-suffixes ((name str) (start i64) (index (!map str bool))) -> (!map str bool)
+  (let ((dot (string-find name "." start)))
+    (if (fx< dot 0)
+      index
+      (let ((next (fx+ dot 1)))
+        (rv-index-theorem-suffixes name next (put index (sub name next (len name)) t))))))
 
-;; Collect any expected public theorems missing from proved-keys.
-(def rv-find-missing-theorems (expected proved-keys acc)
+;; Index audited names and their qualified suffixes once per proof file.
+(def- rv-index-theorem-coverage ((names (list str)) (index (!map str bool))) -> (!map str bool)
+  (if (null names)
+    index
+    (let ((name (car names)))
+      (rv-index-theorem-coverage (cdr names) (rv-index-theorem-suffixes name 0 (put index name t))))))
+
+;; Collect expected public theorems that have no exact or dot-qualified axiom report.
+(def- rv-find-missing-theorems ((expected (list str)) (covered (map str bool)) (acc (list str))) -> (list str)
   (if (null expected)
     (reverse acc)
     (let ((thm (car expected)))
-      (rv-find-missing-theorems (cdr expected) proved-keys
-        (if (rv-theorem-covered-p thm proved-keys) acc (cons thm acc))))))
+      (rv-find-missing-theorems (cdr expected) covered
+        (if (has covered thm) acc (cons thm acc))))))
 
 ;; Check one theorem's comma-separated axiom list against ALLOWED_AXIOMS, updating axiom set and sorryAx count.
 (def rv-check-ax-list (thm axs label ax-map sax-cnt)
@@ -920,7 +927,7 @@
       (t
        (let ((missing (if (null expected-theorems)
                         nil
-                        (rv-find-missing-theorems expected-theorems (map-keys proved) nil))))
+                        (rv-find-missing-theorems expected-theorems (rv-index-theorem-coverage (map-keys proved) (map)) nil))))
          (if (not (null missing))
            (cons 'err (cat label ": public theorem(s) missing #print axioms report: " (string-join missing ", ")))
            (let ((chk (rv-check-all-ax-entries ax-entries label (map) 0)))
