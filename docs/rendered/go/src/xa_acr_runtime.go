@@ -6975,9 +6975,17 @@ func xaAcrRtCoreRoutines() any {
 							[]any{
 								alSym("if"),
 								[]any{
-									alSym(">"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 32},
-									0,
+									alSym("or"),
+									[]any{
+										alSym(">"),
+										[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 32},
+										0,
+									},
+									[]any{
+										alSym("!="),
+										[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("sh")}, 48},
+										0,
+									},
 								},
 								1,
 								0,

@@ -103,7 +103,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3389). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L3391). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -133,7 +133,9 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 
 Global slab reclamation retains up to 64 warm spilled slots at slab pool caps above 16. At caps of 16 or below it retains none; idle reclaim discards the pages while keeping the slab addresses available for reuse.
 
-On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry ring per reactor shard. The backend uses raw syscalls, one-shot polls, batched submission/completion, and timed `GETEVENTS`. Owned TCP/UDP operations use the ring with their existing descriptor borrow, not a new descriptor per wait. Raw descriptor waits arm epoll synchronously; the ring polls the epoll descriptor for those events and eventfd wakeups. The ring requires `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`/`POLL_REMOVE`. If any ring cannot initialize, all shards start on epoll. A running ring that fails or loses completions migrates live waits to its shard's epoll backend, retaining their original deadlines. `acr-net-uring-probe` reports only setup support; `acr-net-uring-shards` counts active ring shards without initializing the reactor. Epoll remains the default.
+On Linux x86-64 and AArch64, `ALIEN_ACR_IO_URING=1` tries a 256-entry multishot ring per worker. Owned TCP and UDP sockets reuse their existing descriptor borrow and keep a read watch across waits; the runtime adds write interest only while a writer is blocked. Workers drain ready completions directly from the mapped ring, even with no parked actors, and batch submissions with timed waits. There are no SQPOLL kernel threads. Raw descriptor readiness and scheduler nudges still go through epoll, which the ring watches.
+
+If multishot is unavailable, or `ALIEN_ACR_REACTORS` explicitly requests dedicated reactors, the runtime tries dedicated one-shot rings before falling back to epoll. Rings require `IORING_FEAT_NODROP`, `IORING_FEAT_EXT_ARG`, and `POLL_ADD`, plus `ASYNC_CANCEL` for multishot or `POLL_REMOVE` for one-shot. A failed running ring migrates live waits to epoll with their original deadlines. `acr-net-uring-probe` checks setup only; `acr-net-uring-shards` counts active rings without starting the reactor. Epoll remains the default.
 
 ## 5. Verification results and head-to-head benchmarks
 

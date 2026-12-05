@@ -5158,7 +5158,11 @@ function xaAcrRtCoreRoutines() {
               sym("ret"),
               [
                 sym("if"),
-                [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 32n], 0n],
+                [
+                  sym("or"),
+                  [sym(">"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 32n], 0n],
+                  [sym("!="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("sh")], 48n], 0n]
+                ],
                 1n,
                 0n
               ]
