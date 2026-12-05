@@ -24399,27 +24399,26 @@
         (cons dname valord-rev)
         (fx+ vid 1)))))
 
-;; Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
-;; 1-dst cases directly without tuple allocation.
+;; Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
 (def xa-air-l-reg-insts-vt (insts i n blk-id valtbl valord-rev vid)
   (if (fx>= i n)
     (list valtbl valord-rev vid)
-    (let* ((ins (vec-ref insts i))
-           (dsts (xa-air-inst-dsts ins)))
-      (cond
-        ((null dsts)
-         (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid))
-        ((null (cdr dsts))
-         (let* ((d (car dsts))
-                (dname (car d)))
-           (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
-             (put valtbl dname (list vid (car (cdr d)) (xa-air-inst-facts ins) blk-id i (xa-air-inst-op ins)))
-             (cons dname valord-rev)
-             (fx+ vid 1))))
-        (t
-         (let ((st (xa-air-l-reg-dsts-vt dsts (xa-air-inst-op ins)
-                     (xa-air-inst-facts ins) blk-id i valtbl valord-rev vid)))
-           (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id (nth 0 st) (nth 1 st) (nth 2 st))))))))
+    (let* ((fields (cdr (vec-ref insts i)))
+           (dsts (car fields)))
+      (if (null dsts)
+        (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid)
+        (let* ((tail (cdr fields))
+               (op (car tail))
+               (facts (car (cdr (cdr tail)))))
+          (if (null (cdr dsts))
+            (let* ((d (car dsts))
+                   (dname (car d)))
+              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
+                (put valtbl dname (list vid (cadr d) facts blk-id i op))
+                (cons dname valord-rev)
+                (fx+ vid 1)))
+            (let ((st (xa-air-l-reg-dsts-vt dsts op facts blk-id i valtbl valord-rev vid)))
+              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id (car st) (cadr st) (nth 2 st)))))))))
 
 ;; Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 ;; building `valtbl`, `valord`, and `blkidx`.
@@ -24435,11 +24434,11 @@
            (battrs (if (and loophdr (equal bname self-tgt)) (cons "loop-header" battrs0) battrs0))
            (blk (xa-air-mk-blk blk-id bname bparams insts-vec term battrs))
            (nblkidx (put blkidx bname blk-id))
-           (stp (if (null bparams)
-                  (list valtbl valord-rev vid)
-                  (xa-air-l-reg-params-vt bparams blk-id valtbl valord-rev vid)))
-           (sti (xa-air-l-reg-insts-vt insts-vec 0 (vec-len insts-vec) blk-id
-                  (nth 0 stp) (nth 1 stp) (nth 2 stp))))
+           (inst-n (vec-len insts-vec))
+           (sti (if (null bparams)
+                  (xa-air-l-reg-insts-vt insts-vec 0 inst-n blk-id valtbl valord-rev vid)
+                  (let ((stp (xa-air-l-reg-params-vt bparams blk-id valtbl valord-rev vid)))
+                    (xa-air-l-reg-insts-vt insts-vec 0 inst-n blk-id (car stp) (cadr stp) (nth 2 stp))))))
       (xa-air-l-build-blks-loop (cdr raw-blks) (fx+ blk-id 1) loophdr self-tgt
         (cons blk blk-acc) (nth 0 sti) (nth 1 sti) (nth 2 sti) nblkidx))))
 
@@ -27557,15 +27556,6 @@
 ;; Read the variable substitution map collapsing eliminated `h.refine`/`h.check` results to their source
 ;; SSA values.
 (def xa-air-h2l-st-subst (st) (vec-ref (vec-ref st 5) 2))
-;; Read the label of the currently open AIR-L basic block, or nil when closed.
-(def xa-air-h2l-st-bname (st)
-  (let ((h (vec-ref st 4))) (if (null h) nil (vec-ref h 0))))
-;; Read the SSA block-parameter list of the currently open AIR-L basic block.
-(def xa-air-h2l-st-bparams (st)
-  (let ((h (vec-ref st 4))) (if (null h) nil (vec-ref h 1))))
-;; Read the attribute list of the currently open AIR-L basic block.
-(def xa-air-h2l-st-battrs (st)
-  (let ((h (vec-ref st 4))) (if (null h) nil (vec-ref h 2))))
 ;; Read the source-location metadata attached to the AIR-H instruction currently being lowered.
 (def xa-air-h2l-st-src (st) (vec-ref (vec-ref st 5) 3))
 ;; Read the SSA value-to-kind map used to elide redundant tag checks during H->L lowering.
@@ -27593,7 +27583,7 @@
 
 ;; Prepend a lowered AIR-L instruction onto the currently open block's reversed instruction list.
 (def xa-air-h2l-st-push-inst (st ins)
-  (vec (vec-ref st 0) (cons ins (vec-ref st 1)) (vec-ref st 2) (vec-ref st 3) (vec-ref st 4) (vec-ref st 5)))
+  (vec-set st 1 (cons ins (vec-ref st 1))))
 
 ;; Update the next `lb_*` basic-block ID counter in the hot H->L state.
 (def xa-air-h2l-st-set-bid (st bid)
@@ -27720,13 +27710,13 @@
 (def xa-air-h2l-emit-inst (ins st)
   (xa-air-h2l-st-push-inst st ins))
 
-;; Finalize the currently open AIR-L basic block with a terminator, reversing instructions into order.
+;; Record a raw block in lowering order, unpacking the shared header only once.
 (def xa-air-h2l-close-blk (term st)
-  (let ((fblk (list (xa-air-h2l-st-bname st)
-                    (xa-air-h2l-st-bparams st)
-                    (reverse (xa-air-h2l-st-insts st))
-                    term
-                    (xa-air-h2l-st-battrs st))))
+  (let* ((hdr (vec-ref st 4))
+         (insts (reverse (xa-air-h2l-st-insts st)))
+         (fblk (if (null hdr)
+                 (list nil nil insts term nil)
+                 (list (vec-ref hdr 0) (vec-ref hdr 1) insts term (vec-ref hdr 2)))))
     (xa-air-h2l-st-add-fblk st fblk)))
 
 ;; Emit an AIR-L instruction carrying the current source location and empty fact list.
@@ -27858,6 +27848,21 @@
   (let ((fk (xa-air-h2l-extract-fact-kind facts)))
     (cond
       ((not (null fk)) fk)
+      ((equal op "h.const")
+       (if (null args)
+         nil
+         (let ((tg (xa-air-v-op-tag (car args))))
+           (cond
+             ((eq tg 'imm-i) "fix")
+             ((eq tg 'imm-nil) "nil")
+             ((eq tg 'imm-sym) "symbol")
+             ((eq tg 'imm-str) "string")
+             ((eq tg 'imm-data)
+              (xa-sb-get-val (str (xa-air-v-op-arg1 (car args))) data-map))
+             (t nil)))))
+      ;; Already-legalized ops supply no implicit kind, except for word-to-fixnum boxing.
+      ((equal op "l.fix.word") "fix")
+      ((string-eq-at op 0 "l.") nil)
       ((equal op "h.refine")
        (let* ((f1 (if (pairp (cdr args)) (xa-air-v-op-arg1 (nth 1 args)) nil))
               (rk (if (null f1) nil (xa-air-h2l-extract-fact-kind (list f1)))))
@@ -27867,19 +27872,7 @@
             (xa-sb-get-val (xa-air-v-op-arg1 (car args)) kind-map))
            (t nil))))
       ((equal op "h.check")
-       (if (pairp args) (str (xa-air-v-op-arg1 (nth 0 args))) nil))
-      ((equal op "h.const")
-       (if (null args)
-         nil
-         (let ((tg (xa-air-v-op-tag (nth 0 args))))
-           (cond
-             ((eq tg 'imm-i) "fix")
-             ((eq tg 'imm-nil) "nil")
-             ((eq tg 'imm-sym) "symbol")
-             ((eq tg 'imm-str) "string")
-             ((eq tg 'imm-data)
-              (xa-sb-get-val (str (xa-air-v-op-arg1 (nth 0 args))) data-map))
-             (t nil)))))
+       (if (pairp args) (str (xa-air-v-op-arg1 (car args))) nil))
       ((equal op "h.cons") "pair")
       ((equal op "h.vec.new") "vec")
       ((equal op "h.f64.box") "f64")
@@ -27888,7 +27881,7 @@
                 (or (not (null (xa-air-h2l-fx-bin-l-op op)))
                     (equal op "h.fx.mul") (equal op "h.fx.shl") (equal op "h.fx.shr")
                     (equal op "h.fx.div") (equal op "h.fx.mod")))
-           (equal op "l.fix.word") (equal op "h.vec.len") (equal op "h.str.len") (equal op "h.str.byte"))
+           (equal op "h.vec.len") (equal op "h.str.len") (equal op "h.str.byte"))
        "fix")
       ((equal op "call.rt")
        (let ((rtn (if (and (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym))
@@ -28050,11 +28043,12 @@
 (def xa-air-h2l-mark-inst-blkrefs (ops acc)
   (if (null ops)
     acc
-    (let ((o (car ops)))
+    (let* ((o (car ops))
+           (tag (if (pairp o) (car o) nil)))
       (cond
-        ((eq (xa-air-v-op-tag o) 'blk-ref)
-         (xa-air-h2l-mark-inst-blkrefs (cdr ops) (xa-sb-put (nth 1 o) t acc)))
-        ((and (pairp o) (eq (car o) 'sw-arm))
+        ((eq tag 'blk-ref)
+         (xa-air-h2l-mark-inst-blkrefs (cdr ops) (xa-sb-put (cadr o) t acc)))
+        ((eq tag 'sw-arm)
          (xa-air-h2l-mark-inst-blkrefs (cons (nth 2 o) (cdr ops)) acc))
         (t (xa-air-h2l-mark-inst-blkrefs (cdr ops) acc))))))
 
@@ -28470,21 +28464,24 @@
     (let ((ve (xa-air-v-val-entry (xa-air-v-op-arg1 opnd) valtbl)))
       (if (null ve)
         nil
-        (let* ((ve4 (cdr (cdr (cdr (cdr ve)))))
-               (def-op (str (car (cdr ve4))))
-               (def-blk (nth 3 ve))
-               (def-idx (car ve4)))
-          (if (and (equal def-op "h.const") (fx>= def-blk 0) (fx>= def-idx 0))
-            (let* ((blk (xa-air-v-blk-at blocks def-blk))
-                   (inst (xa-air-v-inst-at (xa-air-blk-insts blk) def-idx))
-                   (iargs (xa-air-inst-args inst)))
-              (if (and (pairp iargs) (eq (xa-air-v-op-tag (car iargs)) 'imm-i))
-                (let ((n (xa-air-v-op-arg1 (car iargs))))
-                  (if (and (numberp n) (not (f64p n)) (xa-air-l-fixnum-fits n))
-                    (cons t n)
+        (let* ((def-site (cdr (cdr (cdr ve))))
+               (def-inst (cdr def-site))
+               (op0 (cadr def-inst)))
+          (if (not (equal (if (stringp op0) op0 (str op0)) "h.const"))
+            nil
+            (let ((b (car def-site))
+                  (i (car def-inst)))
+              (if (and (fx>= b 0) (fx>= i 0))
+                (let* ((blk (xa-air-v-blk-at blocks b))
+                       (inst (xa-air-v-inst-at (xa-air-blk-insts blk) i))
+                       (iargs (xa-air-inst-args inst)))
+                  (if (and (pairp iargs) (eq (xa-air-v-op-tag (car iargs)) 'imm-i))
+                    (let ((n (xa-air-v-op-arg1 (car iargs))))
+                      (if (and (numberp n) (not (f64p n)) (xa-air-l-fixnum-fits n))
+                        (cons t n)
+                        nil))
                     nil))
-                nil))
-            nil))))))
+                nil))))))))
 
 ;; Check whether an operand is statically known to hold a tagged fixnum via immediate, `fix` fact chain,
 ;; or `h.const`.
@@ -29027,7 +29024,7 @@
              (xa-air-h2l-open-blk jblk (list (list dst "val" nil)) nil st6))))))))
 
 ;; Direct runtime-mapped H ops (fallback for larger vec.new or ops without inline fast paths)
-(def xa-air-h2l-rt-op-name (op nargs)
+(def xa-air-h2l-rt-op-name (op args)
   (cond
     ((equal op "h.div")           "rt_div2")
     ((equal op "h.mod")           "rt_mod2")
@@ -29038,7 +29035,7 @@
     ((equal op "h.vec.set.reuse") "rt_fbip_vec_set")
     ((equal op "h.str.len")       "rt_b_string_length")
     ((equal op "h.str.byte")      "rt_b_char_code_at")
-    ((equal op "h.str.cat")       (if (fx= nargs 2) "rt_str_append2" "rt_b_string_append"))
+    ((equal op "h.str.cat")       (if (fx= (xa-list-len args) 2) "rt_str_append2" "rt_b_string_append"))
     ((equal op "h.map.get")       "rt_b_map_get")
     ((equal op "h.map.put")       "rt_b_map_put")
     ((equal op "h.map.put.reuse") "rt_fbip_map_put")
@@ -30357,30 +30354,39 @@
       (t
        (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st)))))
 
-;; Dispatch one AIR-H instruction -> AIR-L, fast-pathing pass-through (`l.*`, `h.const`, `call`, `call.clo`)
-;; and simple H-ops before computing arithmetic/kind/constant metadata needed only by numeric/indexing ops.
+;; Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
+;; facts or attributes when an unchanged instruction can be forwarded verbatim.
 (def xa-air-h2l-inst (ins valtbl blocks st)
-  (let* ((op0 (xa-air-inst-op ins))
+  (let* ((fields (cdr ins))
+         (op-args (cdr fields))
+         (arg-meta (cdr op-args))
+         (meta (cdr arg-meta))
+         (op0 (car op-args))
          (op (if (stringp op0) op0 (str op0)))
-         (dsts (xa-air-inst-dsts ins))
-         (subst (xa-air-h2l-st-subst st))
-         (orig-args (xa-air-inst-args ins))
-         (args (if (fx= (map-len subst) 0) orig-args (xa-air-h2l-subst-ops orig-args subst)))
-         (facts (xa-air-inst-facts ins))
-         (src (xa-air-inst-src ins))
-         (attrs (xa-air-inst-attrs ins))
-         (st0 (xa-air-h2l-st-set-src st src)))
+         (dsts (car fields))
+         (src (cadr meta))
+         (st0 (xa-air-h2l-st-set-src st src))
+         (action (xa-air-h2l-vs-action dsts (xa-air-h2l-st-vs st0))))
     (cond
-      ((xa-air-h2l-vs-skip-p dsts st0) st0)
-      ((not (null (xa-air-h2l-vs-cmp-known dsts st0)))
-       ;; A length comparison the dominating length facts decide: the constant b1 (`l.eq 0 0` / `l.eq 0 1`).
+      ((eq action 'skip) st0)
+      ((not (null action))
+       ;; A length comparison the dominating length facts decide: `l.eq 0 0` / `l.eq 0 1`.
        (xa-air-h2l-emit-dst (car (car dsts)) "b1" "l.eq"
-         (list (list 'imm-i 0) (list 'imm-i (if (eq (xa-air-h2l-vs-cmp-known dsts st0) 't) 0 1))) nil st0))
-      ((or (and (fx>= (len op) 2) (fx= (char-code-at op 0) 108) (fx= (char-code-at op 1) 46))
-           (equal op "h.const")
-           (equal op "call")
-           (equal op "call.clo"))
-       (xa-air-h2l-emit-inst (if (eq args orig-args) ins (xa-air-mk-inst dsts op0 args facts src attrs)) st0))
+         (list (list 'imm-i 0) (list 'imm-i (if (eq action 't) 0 1))) nil st0))
+      (t
+       (let* ((orig-args (car arg-meta))
+              (subst (xa-air-h2l-st-subst st0))
+              (args (if (or (null orig-args) (fx= (map-len subst) 0))
+                      orig-args
+                      (xa-air-h2l-subst-scan orig-args orig-args subst))))
+         (if (or (string-eq-at op 0 "l.") (equal op "h.const") (equal op "call") (equal op "call.clo"))
+           (xa-air-h2l-emit-inst
+             (if (eq args orig-args) ins (xa-air-mk-inst dsts op0 args (car meta) src (nth 2 meta))) st0)
+           (xa-air-h2l-inst-h ins op0 op dsts orig-args args (car meta) src (nth 2 meta) subst valtbl blocks st0)))))))
+
+;; Lower simple H-ops before handing arithmetic and runtime specializations to the slow dispatch.
+(def- xa-air-h2l-inst-h (ins op0 op dsts orig-args args facts src attrs subst valtbl blocks st0)
+  (cond
       ((equal op "h.refine")
        (let ((a0 (nth 0 args)))
          (cond
@@ -30469,15 +30475,15 @@
       ((and (equal op "h.vec.new") (fx<= (xa-list-len args) 12))
        (xa-air-h2l-emit-vec-new args (if (pairp dsts) (nth 0 (car dsts)) nil) facts attrs st0))
       (t
-       (xa-air-h2l-inst-slow ins op dsts orig-args args facts src attrs valtbl blocks st0)))))
+       (xa-air-h2l-inst-slow ins op dsts orig-args args facts src attrs valtbl blocks st0))))
 
-;; Compute whether argument `j` is statically known to be a fixnum via attribute `ak`, `kmap`, or fact chain.
+;; Check the kind attribute and the operand's aliases before looking up its defining AIR instruction.
 (def xa-air-h2l-arg-fix-p (j ak orig-args args kmap valtbl blocks)
   (or (equal ak "fix")
-      (and (fx< j (xa-list-len orig-args)) (xa-air-h2l-op-is-kind-p (nth j orig-args) kmap "fix"))
-      (and (fx< j (xa-list-len args))
-           (or (xa-air-h2l-op-is-kind-p (nth j args) kmap "fix")
-               (xa-air-h2l-op-known-fix-p (nth j args) valtbl blocks)))))
+      (xa-air-h2l-op-is-kind-p (nth j orig-args) kmap "fix")
+      (let ((a (nth j args)))
+        (or (xa-air-h2l-op-is-kind-p a kmap "fix")
+            (xa-air-h2l-op-known-fix-p a valtbl blocks)))))
 
 ;; Lower arithmetic, comparison, container-access, f64, and `call.rt` AIR-H ops requiring kind/constant analysis.
 ;; Dispatches non-arithmetic ops (`h.car`/`h.cdr`, `h.vec.*`, `h.str.*`, `h.map.get`, `h.f64.*`, `call.rt`) before
@@ -30488,12 +30494,9 @@
          (d0ty (if (pairp dsts) (xa-air-v-dst-type (car dsts)) nil))
          (has-a0 (pairp args))
          (has-a1 (and has-a0 (pairp (cdr args))))
-         (ak0h (xa-air-v-get-attr attrs "k0"))
-         (ak0 (if (null ak0h) nil (cdr ak0h)))
-         (ak1h (xa-air-v-get-attr attrs "k1"))
-         (ak1 (if (null ak1h) nil (cdr ak1h)))
-         (ak2h (xa-air-v-get-attr attrs "k2"))
-         (ak2 (if (null ak2h) nil (cdr ak2h))))
+         (ak0 (if (null attrs) nil (cdr (xa-air-v-get-attr attrs "k0"))))
+         (ak1 (if (null attrs) nil (cdr (xa-air-v-get-attr attrs "k1"))))
+         (ak2 (if (null attrs) nil (cdr (xa-air-v-get-attr attrs "k2")))))
     (cond
       ((and (equal op "h.vec.len") (not (null (xa-air-h2l-vs-len-known dst st0))))
        (xa-air-h2l-emit-const-len (xa-air-h2l-vs-len-known dst st0) dst st0))
@@ -30746,14 +30749,15 @@
            (t
             (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0)))))
       (t
-       (let ((rtn (xa-air-h2l-rt-op-name op (xa-list-len args)))
-             (gai (xa-air-h2l-gen-arith-info-attrs op attrs))
-             (gci (xa-air-h2l-gen-cmp-info op)))
+       (let* ((fx-p (string-eq-at op 0 "h.fx."))
+              (gai (if fx-p nil (xa-air-h2l-gen-arith-info-attrs op attrs)))
+              (gci (if fx-p nil (xa-air-h2l-gen-cmp-info op))))
          (cond
-           ((or (not (null (xa-air-h2l-fx-bin-l-op op)))
-                (not (null (xa-air-h2l-fx-cmp-l-op op)))
-                (equal op "h.fx.mul") (equal op "h.fx.shl") (equal op "h.fx.shr")
-                (equal op "h.fx.div") (equal op "h.fx.mod")
+           ((or (and fx-p
+                     (or (not (null (xa-air-h2l-fx-bin-l-op op)))
+                         (not (null (xa-air-h2l-fx-cmp-l-op op)))
+                         (equal op "h.fx.mul") (equal op "h.fx.shl") (equal op "h.fx.shr")
+                         (equal op "h.fx.div") (equal op "h.fx.mod")))
                 (not (null gai)) (not (null gci))
                 (equal op "h.div") (equal op "h.mod"))
             (let* ((a-const (if has-a0 (xa-air-h2l-const-fixnum (nth 0 args) valtbl blocks) nil))
@@ -30774,14 +30778,16 @@
                  (xa-air-h2l-emit-gen-divmod (equal op "h.div") (nth 0 args) (nth 1 args) dst kfix0 kfix1 a-const b-const st0))
                 (t
                  (xa-air-h2l-emit-fx op (nth 0 args) (nth 1 args) dst attrs kfix0 kfix1 a-const b-const st0)))))
-           ((not (null rtn))
-            (let* ((br (xa-air-h2l-box-i64-idx-op op args valtbl st0))
-                   (rargs (car br))
-                   (st1 (cdr br))
-                   (rattrs (xa-air-h2l-reuse-attrs op attrs)))
-              (xa-air-h2l-emit-facts dsts "call.rt" (cons (list 'imm-sym rtn) rargs) facts rattrs st1)))
            (t
-            (xa-air-h2l-emit-inst (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs) st0))))))))
+            (let ((rtn (xa-air-h2l-rt-op-name op args)))
+              (if (null rtn)
+                (xa-air-h2l-emit-inst
+                  (if (eq args orig-args) ins (xa-air-mk-inst dsts (xa-air-inst-op ins) args facts src attrs)) st0)
+                (let* ((br (xa-air-h2l-box-i64-idx-op op args valtbl st0))
+                       (rargs (car br))
+                       (st1 (cdr br))
+                       (rattrs (xa-air-h2l-reuse-attrs op attrs)))
+                  (xa-air-h2l-emit-facts dsts "call.rt" (cons (list 'imm-sym rtn) rargs) facts rattrs st1)))))))))))
 
 ;; Classify an instruction as an inline unboxed-f64 consumer (`'unbox`, `'sqrt`, `'f64-to-str`, or
 ;; `'bin`) that can read `f64-unbox-map` directly.
@@ -32045,18 +32051,14 @@
   (let ((vs (xa-air-h2l-st-vs st)))
     (and (not (null vs)) (not (null dst)) (xa-sb-has-p dst (vec-ref vs 1)))))
 
-;; Truth ('t or 'f) of the length comparison producing the single destination `dsts`, decided by the dominating length
-;; facts (`xa-air-h2l-vs-cmp-truth`), else nil.
-(def xa-air-h2l-vs-cmp-known (dsts st)
-  (let ((vs (xa-air-h2l-st-vs st)))
-    (if (and (not (null vs)) (pairp dsts) (null (cdr dsts)))
-      (xa-sb-get-val (car (car dsts)) (vec-ref vs 5))
-      nil)))
-
-;; True when the instruction producing `dst` is a read replaced by a dominating one (emit nothing).
-(def xa-air-h2l-vs-skip-p (dsts st)
-  (let ((vs (xa-air-h2l-st-vs st)))
-    (and (not (null vs)) (pairp dsts) (null (cdr dsts)) (xa-sb-has-p (car (car dsts)) (vec-ref vs 0)))))
+;; Skip a read replaced by a dominating one, fold a decided length comparison ('t / 'f), or lower normally (nil).
+(def- xa-air-h2l-vs-action (dsts vs)
+  (if (and (not (null vs)) (pairp dsts) (null (cdr dsts)))
+    (let ((dst (car (car dsts))))
+      (if (xa-sb-has-p dst (vec-ref vs 0))
+        'skip
+        (xa-sb-get-val dst (vec-ref vs 5))))
+    nil))
 
 ;; Start lowering block `b`: the published headers are those at the end of its immediate dominator when that block
 ;; was already lowered (blocks lower in index order), else none; plus the subtag a fused vector test published for its
