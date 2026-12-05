@@ -24,11 +24,10 @@
 
 ;; Probe a list of candidate absolute paths for an executable file.
 (def find-tool-in ((paths (list str))) -> (? str) !fs-ro
-  (if (null paths)
-    nil
-    (if (sh/exec-p (car paths))
-      (car paths)
-      (find-tool-in (cdr paths)))))
+  (cond
+    ((null paths) nil)
+    ((sh/exec-p (car paths)) (car paths))
+    (t (find-tool-in (cdr paths)))))
 
 ;; Verify that EXACT_DIR is at the pinned commit and has a clean working tree.
 (def verify-exact-readonly ((exact-dir str) (phase str)) -> bool (!io !exec)
