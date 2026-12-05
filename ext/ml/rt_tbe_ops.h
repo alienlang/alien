@@ -2592,6 +2592,25 @@ static void rt_tbe_quant_pack_worker_guarded(void *vctx, int tid, int nthreads) 
     RT_SIGBUS_TRY_END()
 }
 
+/* CR2-W3 begin */
+/* Shared single-thread host packer for CUDA TBE_QUANT_PACK so GPU and CPU codes are byte-identical. */
+static void rt_tbe_quant_pack_rows(const float *wp, int64_t rows, int64_t D, int bits,
+                                   uint8_t *qp, float *pp) {
+    if (rows <= 0) return;
+    RtTbeQuantPackCtx pctx;
+    pctx.wp = wp;
+    pctx.qp = qp;
+    pctx.pp = pp;
+    pctx.rows = rows;
+    pctx.D = D;
+    pctx.q_stride = (bits == 8) ? D : ((D / 2) + (D & 1));
+    pctx.bits = bits;
+    pctx.qmax_d = (bits == 8) ? 255.0 : 15.0;
+    atomic_init(&pctx.sigbus_hit, false);
+    rt_tbe_quant_pack_worker(&pctx, 0, 1);
+}
+/* CR2-W3 end */
+
 static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
                                  int64_t rows, int64_t D, int bits,
                                  uint64_t *out_q_h, uint64_t *out_p_h,
@@ -2660,6 +2679,48 @@ static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
         return rt_op_err(errcode, errbuf, errsz, "ERR_IO",
                          "TBE_QUANT_PACK mmap I/O error (SIGBUS: backing file truncated)");
     }
+}
+/* CR2-W3 end */
+
+static bool rt_op_tbe_quant_pack(RtState *st, const RtSlot *weights,
+                                 int64_t rows, int64_t D, int bits,
+                                 uint64_t *out_q_h, uint64_t *out_p_h,
+                                 char *errcode, char *errbuf, size_t errsz) {
+    if (st->is_cuda || (weights && weights->is_cuda)) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "CPU TBE_QUANT_PACK not supported on CUDA backend");
+    }
+    if (!weights || weights->dtype != DT_F32 || rows < 0 || D <= 0 || (bits != 4 && bits != 8)) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "invalid TBE_QUANT_PACK args");
+    }
+    int64_t w_needed = 0, q_stride = (bits == 8) ? D : ((D / 2) + (D & 1));
+    int64_t q_numel = 0, p_numel = 0;
+    if (__builtin_mul_overflow(rows, D, &w_needed) ||
+        weights->numel < w_needed ||
+        __builtin_mul_overflow(rows, q_stride, &q_numel) ||
+        __builtin_mul_overflow(rows, 2, &p_numel)) {
+        return rt_op_err(errcode, errbuf, errsz, "ERR_RANGE", "TBE_QUANT_PACK shape overflow or weights too small");
+    }
+
+    /* Validate all values are finite before allocating outputs. */
+    const float *wp = (const float *)weights->host_ptr;
+    for (int64_t i = 0; i < w_needed; ++i) {
+        if (!isfinite(wp[i])) {
+            return rt_op_err(errcode, errbuf, errsz, "ERR_INVALID_ARG", "TBE_QUANT_PACK non-finite weight");
+        }
+    }
+
+    int qslot = rt_alloc_slot_ex(st, DT_U8, q_numel, false, out_q_h, errbuf, errsz);
+    if (qslot < 0) return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
+    int pslot = rt_alloc_slot_ex(st, DT_F32, p_numel, false, out_p_h, errbuf, errsz);
+    if (pslot < 0) {
+        rt_free_slot_idx(st, qslot);
+        *out_q_h = 0;
+        return rt_op_err(errcode, NULL, 0, "ERR_OOM", "");
+    }
+    if (rows == 0) return true;
+
+    rt_tbe_quant_pack_rows(wp, rows, D, bits,
+                           (uint8_t *)st->slots[qslot].host_ptr, (float *)st->slots[pslot].host_ptr);
     return true;
 }
 
