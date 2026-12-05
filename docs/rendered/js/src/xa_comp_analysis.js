@@ -4605,6 +4605,8 @@ function xaCcMutFinishCall(hn, pvals, env, mut, kstk, state) {
       if ((tidx >= 0n)) {
         const tp = nth(tidx, pvals);
         return xaCcMutCont(tp, xaCcMutMark(tp, mut), kstk, state);
+      } else if ((al_equal(bhn, "send") && al_equal(xaListLen(pvals), 2n))) {
+        return xaCcMutCont(null, xaCcMutMark(nth(1n, pvals), mut), kstk, state);
       } else {
         return xaCcMutCont(null, mut, kstk, state);
       }

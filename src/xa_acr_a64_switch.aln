@@ -350,12 +350,17 @@
     (list 'lbl "rt_acr_poll.ok")
     (list 'ret)))
 
-;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0.
-;; Linux AArch64 SYS_madvise = 233.
+;; Emit forward AArch64 assembler IR for rt_acr_madvise(x0=addr, x1=len, x2=advice) -> x0 and rt_acr_sys_mremap.
+;; Linux AArch64 SYS_madvise = 233, SYS_mremap = 216.
 (def xa-acr-a64-madvise-ir ()
   (list
     (list 'lbl "rt_acr_madvise")
     (list 'movz 8 233 0)
+    (list 'svc 0)
+    (list 'ret)
+    ;; rt_acr_sys_mremap(x0..x4) -> x0, SYS_mremap = 216: page-table moves of linear packed-vector sends.
+    (list 'lbl "rt_acr_sys_mremap")
+    (list 'movz 8 216 0)
     (list 'svc 0)
     (list 'ret)))
 
