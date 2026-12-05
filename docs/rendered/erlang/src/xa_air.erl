@@ -13149,7 +13149,7 @@ xa_air_v_hdr_kind_tag(Kind) ->
         end
     end.
 
-%% Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+%% Validates that an allocation header's low kind byte matches a defined heap object kind.
 xa_air_v_hdr_kind_valid_p(Kind) ->
     ((Kind == 8) orelse
         (Kind == 16) orelse
@@ -13169,6 +13169,7 @@ xa_air_v_hdr_kind_valid_p(Kind) ->
         (Kind == 184) orelse
         (Kind == 200) orelse
         (Kind == 216) orelse
+        (Kind == 208) orelse
         (Kind == 232) orelse
         (Kind == 248)).
 
@@ -13200,18 +13201,21 @@ xa_air_v_hdr_kind_size_ok_p(Kind, Sz) ->
                         true -> (Sz >= 24);
                         false -> case (Kind == 32) of
                             true -> (Sz >= 40);
-                            false -> case ((Kind == 16) orelse
-                                (Kind == 56) orelse
-                                (Kind == 88) orelse
-                                (Kind == 104) orelse
-                                (Kind == 120) orelse
-                                (Kind == 136) orelse
-                                (Kind == 152) orelse
-                                (Kind == 184) orelse
-                                (Kind == 232) orelse
-                                (Kind == 248)) of
-                                true -> (Sz >= 16);
-                                false -> nil
+                            false -> case (Kind == 208) of
+                                true -> (Sz >= 56);
+                                false -> case ((Kind == 16) orelse
+                                    (Kind == 56) orelse
+                                    (Kind == 88) orelse
+                                    (Kind == 104) orelse
+                                    (Kind == 120) orelse
+                                    (Kind == 136) orelse
+                                    (Kind == 152) orelse
+                                    (Kind == 184) orelse
+                                    (Kind == 232) orelse
+                                    (Kind == 248)) of
+                                    true -> (Sz >= 16);
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -13227,6 +13231,7 @@ xa_air_v_hdr_kind_priv_alloc_p(Kind) ->
         (Kind == 168) orelse
         (Kind == 176) orelse
         (Kind == 200) orelse
+        (Kind == 208) orelse
         (Kind == 232)).
 
 %% Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.

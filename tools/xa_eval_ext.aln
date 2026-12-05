@@ -431,6 +431,7 @@
     ((f32-vecp v) "f32-vec")
     ((i32-vecp v) "i32-vec")
     ((u8-vecp v) "u8-vec")
+    ((strbufp v) "strbuf")
     (t "object")))
 
 ;; Normalizes anonymous lambda/future/empty names to "function" for arity mismatch messages.
@@ -2631,7 +2632,7 @@
       (or (equal s "i64") (equal s "int") (equal s "fixnum")
           (equal s "f64") (equal s "float") (equal s "bool")
           (equal s "boolean") (equal s "str") (equal s "string")
-          (equal s "sym") (equal s "symbol") (equal s "slice")
+          (equal s "sym") (equal s "symbol") (equal s "slice") (equal s "strbuf")
           (equal s "f64-vec") (equal s "i64-vec") (equal s "f32-vec")
           (equal s "i32-vec") (equal s "u8-vec") (equal s "vec")
           (equal s "vector") (equal s "pvec") (equal s "map")
@@ -2655,11 +2656,11 @@
           (equal s "vector") (equal s "pvec") (equal s "map")
           (equal s "pid") (equal s "any") (equal s "t") (equal s "nil")
           (equal s "_") (equal s "list") (equal s "pair") (equal s "fn")
-          (equal s "function") (equal s "future")))))
+          (equal s "function") (equal s "future") (equal s "strbuf")))))
 
 ;; Lists the container base types eligible for ! uniqueness/FBIP annotations.
 (def xae-type-fbip-base-p (s)
-  (or (equal s "vec") (equal s "map")
+  (or (equal s "vec") (equal s "map") (equal s "strbuf")
       (equal s "i64-vec") (equal s "f64-vec")
       (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")))
 
@@ -4063,7 +4064,7 @@
 ;; Runtime type descriptors (mirror of the compiler's normalised types):
 ;;   0 any / 1 i64 (fixnum) / "i64raw" (raw all-i64 struct field: any int64)
 ;;   "f64" "bool" "str" "sym" "slice" "f64-vec" "i64-vec" "f32-vec" "i32-vec"
-;;   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future"
+;;   "u8-vec" "vec" "pvec" "map" "pid" "pair" "list" "fn" "future" "strbuf"
 ;;   "tup:<N>" fixed-length tuple / "opt:<inner>" nullable type
 ;;   (name-sym . dtype-key-sym)  struct / data type reference
 ;; Constructs the (name-sym . __dtype:name) runtime type descriptor pair for struct/ADT checks.
@@ -4079,7 +4080,7 @@
     ((or (equal s "bool") (equal s "boolean")) "bool")
     ((or (equal s "str") (equal s "string")) "str")
     ((or (equal s "sym") (equal s "symbol")) "sym")
-    ((or (equal s "slice") (equal s "f64-vec") (equal s "i64-vec")
+    ((or (equal s "slice") (equal s "strbuf") (equal s "f64-vec") (equal s "i64-vec")
          (equal s "f32-vec") (equal s "i32-vec") (equal s "u8-vec")) s)
     ((or (equal s "vec") (equal s "vector")) "vec")
     ((or (equal s "pvec") (equal s "map") (equal s "pid") (equal s "pair") (equal s "list") (equal s "future")) s)
@@ -4364,6 +4365,7 @@
     ((equal pt "f32-vec") (f32-vecp v))
     ((equal pt "i32-vec") (i32-vecp v))
     ((equal pt "u8-vec") (u8-vecp v))
+    ((equal pt "strbuf") (strbufp v))
     ((equal pt "f64-vec") (f64-vecp v))
     ((equal pt "i64raw") (xae-fix64p v))
     ((xae-str-pfx-p pt "vecn:")
@@ -6647,6 +6649,22 @@
       (progn
         (xae-check-join-list xs)
         (string-join xs sep)))))
+
+;; Use the shared native builder entries, even for interpreted !strbuf bindings.
+;; No interpreted affine annotation can turn a host call into a destructive update.
+(xae-def-b xae-b-strbuf-new "strbuf-new" strbuf-new any)
+(xae-def-b xae-b-strbufp "strbufp" strbufp any)
+(xae-def-b xae-b-strbuf-len "strbuf-len" strbuf-len any)
+(xae-def-b xae-b-strbuf-push-byte "strbuf-push-byte!" strbuf-push-byte! any any)
+(xae-def-b xae-b-strbuf-push-str "strbuf-push-str!" strbuf-push-str! any any)
+(xae-def-b xae-b-strbuf-push-i64 "strbuf-push-i64!" strbuf-push-i64! any any)
+(xae-def-b xae-b-strbuf-to-str "strbuf-to-str" strbuf-to-str any)
+(xae-def-b xae-b-strbuf-clear "strbuf-clear!" strbuf-clear! any)
+
+;; Delegate span validation and copy-on-write to the native shared append.
+(def- xae-b-strbuf-push-slice ((args (list any)) (genv any)) -> strbuf
+  (xae-arity4 args "strbuf-push-slice!")
+  (strbuf-push-slice! (car args) (cadr args) (nth 2 args) (nth 3 args)))
 
 ;; --- 8d. Higher-Order, I/O, Formatting & Errors ---
 
@@ -13542,6 +13560,15 @@
     (bytes-find-json-special (xae-b-bounded-scan arg-vals "bytes-find-json-special" 'special))
     (bytes-skip-json-ws (xae-b-bounded-scan arg-vals "bytes-skip-json-ws" 'ws))
     (bytes-span-eq (xae-b-string-eq-at arg-vals genv))
+    (strbuf-new (xae-b-strbuf-new arg-vals genv))
+    (strbufp (xae-b-strbufp arg-vals genv))
+    (strbuf-len (xae-b-strbuf-len arg-vals genv))
+    (strbuf-push-byte! (xae-b-strbuf-push-byte arg-vals genv))
+    (strbuf-push-str! (xae-b-strbuf-push-str arg-vals genv))
+    (strbuf-push-slice! (xae-b-strbuf-push-slice arg-vals genv))
+    (strbuf-push-i64! (xae-b-strbuf-push-i64 arg-vals genv))
+    (strbuf-to-str (xae-b-strbuf-to-str arg-vals genv))
+    (strbuf-clear! (xae-b-strbuf-clear arg-vals genv))
     (bytes-i64-at (xae-b-bytes-i64-at arg-vals genv))
     (slice (xae-b-slice arg-vals genv))
     (slicep (xae-b-slicep arg-vals genv))
@@ -13789,6 +13816,14 @@
     (proc-wait (values (xae-b-proc-wait arg-vals genv) genv))
     (else (values (xae-dispatch-pure-1 bname arg-vals genv) genv))))
 
+;; Preserve native builder errors, translating the host representation of interpreter-only wrapper values.
+(def- xae-dispatch-strbuf ((bname sym) (args (list any)) (genv any)) !try
+  (let* ((r (xa-try (lambda () (catch-return (vec xae-ok-sentinel (xae-dispatch-pure-1 bname args genv) genv)))))
+         (prefix "strbuf: expected builder, got "))
+    (if (and (eq (at r 0) 'err) (xae-str-pfx-p (at r 1) prefix))
+      (xae-raise-nonl (cat prefix (xae-type-name (car args)) "\n"))
+      (xae-unwrap-guard-mv r))))
+
 ;; Top-level builtin dispatcher guarding leaf effectful and host-throwing builtins with xa-try while keeping recursion unclamped.
 (def xae-dispatch-builtin (bname arg-vals genv) (!io !fs !net !exec !actors !jit !try)
   (case bname
@@ -13806,6 +13841,9 @@
     (pmap-vec (xae-b-pmap-vec arg-vals genv))
     (pfold (xae-b-pfold arg-vals genv))
     (force (xae-b-force arg-vals genv))
+    ((strbuf-new strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
+      strbuf-push-i64! strbuf-to-str strbuf-clear!)
+     (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
       sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink sys-readdir sys-exec
@@ -13862,6 +13900,8 @@
                  pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-i64-at
                  bytes-find-byte-in bytes-find-json-special bytes-skip-json-ws bytes-span-eq
+                 strbuf-new strbufp strbuf-len strbuf-push-byte! strbuf-push-str! strbuf-push-slice!
+                 strbuf-push-i64! strbuf-to-str strbuf-clear!
                  slice slicep slice-len slice-ref slice-to-string slice-to-symbol slice-eq
                  map-from-pairs map-merge
                  f64-vec-from-list f64-vec-len f64-vec-ref f64-vec-set f64-vec-dot

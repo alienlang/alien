@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 474 fns, 0 structs | 33 effectful]
+# [Alien pure view (python) | 475 fns, 0 structs | 33 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2273,6 +2273,8 @@ def xaire_kind_info(name: str) -> XaaeIntList:
         return [184, 5]
     elif al_equal(name, "slice"):
         return [200, 5]
+    elif al_equal(name, "strbuf"):
+        return [208, 5]
     elif al_equal(name, "f64"):
         return [216, 5]
     elif al_equal(name, "hnode"):
@@ -2427,6 +2429,7 @@ def xaire_val_tag(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
             isinstance(dv, list) or
             isinstance(dv, list) or
             al_truthy(slicep(dv)) or
+            al_truthy(strbufp(dv)) or
             al_truthy(pidp(dv)) or
             al_truthy(futurep(dv))) else -1))))))))))))))
 
@@ -2519,11 +2522,11 @@ def xaire_val_is_kind_p(v: Any, kname: str, dead_gens: XaaeGenSet, mem: XaaeMemM
             al_equal(nth(1, dv), "raw-i64-struct")
             if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct")))
             else None
-        ) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (al_or(futurep(dv), lambda: xaire_tag_head_p(dv, sym("xaire-fut"))) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((
+        ) if al_equal(kname, "raw-i64-struct") else (mapp(dv) if al_equal(kname, "map") else (al_or(futurep(dv), lambda: xaire_tag_head_p(dv, sym("xaire-fut"))) if al_equal(kname, "future") else (al_bool(isinstance(dv, list)) if al_equal(kname, "i32-vec") else (slicep(dv) if al_equal(kname, "slice") else (strbufp(dv) if al_equal(kname, "strbuf") else (f64p(dv) if al_equal(kname, "f64") else (al_bool(isinstance(dv, list)) if al_equal(kname, "u8-vec") else ((al_equal(nth(1, dv), "cell") if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct"))) else None) if al_equal(kname, "cell") else ((
             al_equal(nth(1, dv), "hnode")
             if al_truthy(xaire_tag_head_p(dv, sym("xaire-struct")))
             else None
-        ) if al_equal(kname, "hnode") else None))))))))))))))))))))))
+        ) if al_equal(kname, "hnode") else None)))))))))))))))))))))))
 
 # Computes logical length of a collection, string, struct, href, or list for dynamic (len-of ...) fact verification.
 def xaire_val_len(v: Any, dead_gens: XaaeGenSet, mem: XaaeMemMap):
@@ -5080,7 +5083,7 @@ def xaire_rt_f64_to_int(fv: float, astk: XaaeArenaStack):
         iv = f64_to_int(fv)
         return (True, [(iv if al_truthy(xaire_fixnum_p(iv)) else xaire_wrap_arena(iv, astk))])
 
-# Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+# Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities.
 def xaire_packed_rt_spec(rname: str):
     match rname:
         case "rt_b_i64_vec_from_list":
@@ -5187,6 +5190,22 @@ def xaire_packed_rt_spec(rname: str):
             return cons(1, slice_to_symbol)
         case "rt_b_slice_eq":
             return cons(2, slice_eq)
+        case "rt_b_strbuf_new":
+            return cons(1, strbuf_new)
+        case "rt_b_strbuf_len":
+            return cons(1, strbuf_len)
+        case "rt_b_strbuf_to_str":
+            return cons(1, strbuf_to_str)
+        case "rt_b_strbuf_push_byte" | "rt_fbip_strbuf_push_byte":
+            return cons(2, strbuf_push_byte_bang)
+        case "rt_b_strbuf_push_str" | "rt_fbip_strbuf_push_str":
+            return cons(2, strbuf_push_str_bang)
+        case "rt_b_strbuf_push_slice" | "rt_fbip_strbuf_push_slice":
+            return cons(4, strbuf_push_slice_bang)
+        case "rt_b_strbuf_push_i64" | "rt_fbip_strbuf_push_i64":
+            return cons(2, strbuf_push_i64_bang)
+        case "rt_b_strbuf_clear" | "rt_fbip_strbuf_clear":
+            return cons(1, strbuf_clear_bang)
         case _:
             return None
 
@@ -5221,9 +5240,67 @@ def xaire_packed_args(xs: XaaeAnyList, dgen: XaaeGenSet, agen: XaaeIntMap, mem: 
         else:
             return xaire_packed_args(tail(xs), dgen, agen, mem, cons(dv, acc))
 
+# Recover the native error type name for a virtual value passed to the host as a wrapper.
+# local
+def xaire_virtual_type_name(v: Any, mem: XaaeMemMap) -> str | None:
+    if al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))):
+        return "function"
+    elif al_truthy(xaire_tag_head_p(v, sym("xaire-struct"))):
+        if al_equal(nth(1, v), "vec"):
+            return "vec"
+        else:
+            return "struct"
+    elif (al_truthy(xaire_tag_head_p(v, sym("xaire-fut"))) or
+        al_truthy(xaire_tag_head_p(v, sym("xaire-hamt-fallback")))):
+        return "object"
+    elif al_truthy(xaire_tag_head_p(v, sym("xaire-href"))):
+        __xar_case_k = nth(2, v)
+        if al_equal(__xar_case_k, 1):
+            return "pair"
+        elif al_equal(__xar_case_k, 2):
+            return "string"
+        elif al_equal(__xar_case_k, 3):
+            return "symbol"
+        elif al_equal(__xar_case_k, 4):
+            return "function"
+        elif al_equal(__xar_case_k, 6):
+            return "integer"
+        elif al_equal(__xar_case_k, 5):
+            __xar_case_k_2 = xaire_href_hdr_kind(nth(1, v), mem)
+            if al_equal(__xar_case_k_2, 56):
+                return "f64-vec"
+            elif al_equal(__xar_case_k_2, 72):
+                return "pid"
+            elif al_equal(__xar_case_k_2, 88):
+                return "f32-vec"
+            elif al_equal(__xar_case_k_2, 104):
+                return "vec"
+            elif al_equal(__xar_case_k_2, 120) or al_equal(__xar_case_k_2, 152):
+                return "struct"
+            elif al_equal(__xar_case_k_2, 136):
+                return "i64-vec"
+            elif al_equal(__xar_case_k_2, 168):
+                return "map"
+            elif al_equal(__xar_case_k_2, 184):
+                return "i32-vec"
+            elif al_equal(__xar_case_k_2, 200):
+                return "slice"
+            elif al_equal(__xar_case_k_2, 216):
+                return "f64"
+            elif al_equal(__xar_case_k_2, 248):
+                return "u8-vec"
+            else:
+                return "object"
+        else:
+            return "object"
+    elif al_truthy(else_):
+        return None
+    else:
+        return None
+
 # Run a checked host builtin and translate its native error into a catchable interpreter trap.
 # !caps: !try
-def xaire_packed_apply(f, args: XaaeAnyList, astk: XaaeArenaStack):
+def xaire_packed_apply(rname: str, f, args: XaaeAnyList, astk: XaaeArenaStack, mem: XaaeMemMap):
     r = xa_try((lambda : f(*args)))
     if al_eq(r[0], sym("ok")):
         v = r[1]
@@ -5246,7 +5323,18 @@ def xaire_packed_apply(f, args: XaaeAnyList, astk: XaaeArenaStack):
             (stringp(msg) and
                 (al_len(msg) >= 24) and
                 al_equal(al_sub(msg, 0, 24), "Vector size out of range"))) else ("pair" if al_equal(msg, "Expected pair") else "type"))
-        return (None, [sym("trap"), kind, msg])
+        strbuf_op = al_or(string_eq_at(rname, 0, "rt_b_strbuf_"), lambda: string_eq_at(rname, 0, "rt_fbip_strbuf_"))
+        prefix = "strbuf: expected builder, got "
+        virtual_type = (
+            xaire_virtual_type_name(head(args), mem)
+            if (al_truthy(strbuf_op) and stringp(msg) and al_truthy(string_eq_at(msg, 0, prefix)))
+            else None
+        )
+        return (None, [
+            sym("trap"),
+            kind,
+            ((prefix + virtual_type + "\n") if al_truthy(virtual_type) else (raw if al_truthy(strbuf_op) else (msg if al_truthy(else_) else None)))
+        ])
 
 # Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
 # !caps: !try
@@ -5269,13 +5357,13 @@ def xaire_call_packed_rt(rname: str, spec, vals: XaaeAnyList, st: XaaeState):
             if (ok2 is None):
                 return (None, elems)
             else:
-                return xaire_packed_apply(f, [elems], astk)
+                return xaire_packed_apply(rname, f, [elems], astk, mem)
     else:
         ok, args = xaire_packed_args(vals, dgen, agen, mem, None)
         if (ok is None):
             return (None, args)
         else:
-            return xaire_packed_apply(f, args, astk)
+            return xaire_packed_apply(rname, f, args, astk, mem)
 
 # Recognize the same byte primitives from a direct runtime call or a first-class builtin closure.
 def xaire_byte_op(key: str):
@@ -5596,6 +5684,8 @@ def xaire_rt_type_name(v: Any, mem: XaaeMemMap) -> str:
         return "symbol"
     elif mapp(v):
         return "map"
+    elif al_truthy(strbufp(v)):
+        return "strbuf"
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-clo"))):
         return "function"
     elif al_truthy(xaire_tag_head_p(v, sym("xaire-href"))):
@@ -5610,6 +5700,8 @@ def xaire_rt_type_name(v: Any, mem: XaaeMemMap) -> str:
                 return "f64"
             elif al_equal(hk, 168):
                 return "map"
+            elif al_equal(hk, 208):
+                return "strbuf"
             else:
                 return "object"
         else:
@@ -6224,15 +6316,16 @@ def xaire_call_rt(rname: str, vals: XaaeAnyList, st: XaaeState):
                 return (True, [xaire_wrap_arena(xaire_mk_fut(nth(0, vals)), astk)])
         else:
             return (None, [sym("trap"), "arity", "rt_b_future expects 1 arg"])
-    elif al_equal(rname, "rt_b_futurep"):
+    elif (al_equal(rname, "rt_b_futurep") or al_equal(rname, "rt_b_strbufp")):
         if al_num_eq(xaire_list_len(vals), 1):
-            okk, res = xaire_val_is_kind_p(nth(0, vals), "future", dgen, mem)
+            kind = ("strbuf" if al_equal(rname, "rt_b_strbufp") else "future")
+            okk, res = xaire_val_is_kind_p(head(vals), kind, dgen, mem)
             if (okk is None):
                 return (None, res)
             else:
                 return (True, [(True if al_truthy(res) else None)])
         else:
-            return (None, [sym("trap"), "arity", "rt_b_futurep expects 1 arg"])
+            return (None, [sym("trap"), "arity", (rname + " expects 1 arg")])
     elif (al_equal(rname, "rt_cons_slow") or al_equal(rname, "rt_b_cons")):
         if al_num_eq(xaire_list_len(vals), 2):
             return (True, [xaire_wrap_arena(cons(nth(0, vals), nth(1, vals)), astk)])
@@ -7142,6 +7235,8 @@ def xaire_host_tag5_subtag(dv):
         return 216
     elif al_truthy(slicep(dv)):
         return 200
+    elif al_truthy(strbufp(dv)):
+        return 208
     elif isinstance(dv, list):
         return 56
     elif isinstance(dv, list):
@@ -8936,6 +9031,18 @@ def xaire_call_builtin_vals(bname: str, vals: XaaeAnyList, st: XaaeState):
             return (None, [sym("trap"), "arity", (bname + " expects 1 arg")])
     elif al_equal(bname, "numberp"):
         return xaire_call_rt("rt_b_numberp", vals, st)
+    elif al_equal(bname, "strbufp"):
+        return xaire_call_rt("rt_b_strbufp", vals, st)
+    elif al_equal(bname, "strbuf-push-byte!"):
+        return xaire_call_rt("rt_b_strbuf_push_byte", vals, st)
+    elif al_equal(bname, "strbuf-push-str!"):
+        return xaire_call_rt("rt_b_strbuf_push_str", vals, st)
+    elif al_equal(bname, "strbuf-push-slice!"):
+        return xaire_call_rt("rt_b_strbuf_push_slice", vals, st)
+    elif al_equal(bname, "strbuf-push-i64!"):
+        return xaire_call_rt("rt_b_strbuf_push_i64", vals, st)
+    elif al_equal(bname, "strbuf-clear!"):
+        return xaire_call_rt("rt_b_strbuf_clear", vals, st)
     elif (al_equal(bname, "pairp") or
         al_equal(bname, "stringp") or
         al_equal(bname, "symbolp") or
