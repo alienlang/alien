@@ -37,58 +37,51 @@ static inline bool rt_parse_gemm_epi_act(const char *s, RtGemmEpiAct *out) {
     return false;
 }
 
-static inline float rt_sigmoid_f32_scalar(float x) {
-    return x >= 0.0f ? (1.0f / (1.0f + expf(-x))) : (expf(x) / (1.0f + expf(x)));
-}
-
-static inline float rt_gelu_tanh_f32_scalar(float x) {
-    static const float SQRT_2_OVER_PI = 0.7978845608028654f;
-    static const float COEFF = 0.044715f;
-    if (isinf(x)) return x > 0.0f ? x : 0.0f;
-    float x3 = x * x * x;
-    float inner = SQRT_2_OVER_PI * (x + COEFF * x3);
-    return 0.5f * x * (1.0f + tanhf(inner));
+/* gelu_tanh(x) = 0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715 * x^3))) with the lane-wise tanh, so
+ * it equals that composition of eager f32 ops bit for bit for every finite x (gelu_tanh(-inf) is the
+ * limit 0). Beyond |x| = 10 the tanh argument exceeds 43, where tanhf is exactly +-1 and the result is
+ * exactly x or -0.0: this returns those (and NaN unchanged, the limit 0 at -Inf) from the bits alone,
+ * with no FP compare and no x^3 (which overflows past 6.9e12), so +-Inf, +-FLT_MAX and NaN raise no
+ * FE_INVALID / FE_OVERFLOW. Meaningful only for |x| > 10 or NaN. */
+static inline float rt_gelu_tanh_edge_f32(float x) {
+    uint32_t u = rt_f32_bits(x), ax = u & 0x7fffffffu;
+    if (ax > 0x7f800000u || !(u >> 31)) return x;
+    return ax == 0x7f800000u ? 0.0f : -0.0f;
 }
 
 #if defined(__AVX512F__)
-/* Exact match to rt_op_ew_unary UOP_TANH on 16 f32 lanes. */
-static inline __m512 rt_epi_avx512_tanh_ps(__m512 vx, const float *fallback_src, bool *used_scalar, float *scalar_out) {
-    __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-    __m512i vsign_mask = _mm512_set1_epi32((int)0x80000000u);
-    __m512 vlim = _mm512_set1_ps(10.0f);
-    __m512 vtiny = _mm512_set1_ps(0.0625f);
-    __m512 vm2 = _mm512_set1_ps(-2.0f);
-    __m512 vone = _mm512_set1_ps(1.0f);
-    __m512 vc3 = _mm512_set1_ps(-1.0f / 3.0f);
-    __m512 vc5 = _mm512_set1_ps(2.0f / 15.0f);
-    __m512 vc7 = _mm512_set1_ps(17.0f / 315.0f);
-    __m512i vxi = _mm512_castps_si512(vx);
-    __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(vxi, vabs_mask));
-    __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-    if (__builtin_expect(bad == 0, 1)) {
-        *used_scalar = false;
-        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm2, ax));
-        __m512 t = _mm512_div_ps(_mm512_sub_ps(vone, e), _mm512_add_ps(vone, e));
-        __m512 res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(t),
-                                                         _mm512_and_si512(vxi, vsign_mask)));
-        __mmask16 sm = _mm512_cmp_ps_mask(ax, vtiny, _CMP_LT_OQ);
-        if (__builtin_expect(sm != 0, 0)) {
-            __m512 x2 = _mm512_mul_ps(vx, vx);
-            __m512 q = _mm512_sub_ps(vc5, _mm512_mul_ps(x2, vc7));
-            q = _mm512_add_ps(vc3, _mm512_mul_ps(x2, q));
-            q = _mm512_add_ps(vone, _mm512_mul_ps(x2, q));
-            res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(vx, q));
-        }
-        return res;
-    }
-    *used_scalar = true;
-    for (int j = 0; j < 16; ++j) scalar_out[j] = tanhf(fallback_src[j]);
-    return _mm512_loadu_ps(scalar_out);
+/* gelu_tanh of 16 lanes; a lane's result is meaningful only for |x| <= 10. */
+static inline __m512 rt_avx512_gelu_tanh_poly_ps(__m512 vx) {
+    __m512 x3 = _mm512_mul_ps(_mm512_mul_ps(vx, vx), vx);
+    __m512 inner = _mm512_mul_ps(_mm512_set1_ps(0.7978845608028654f),
+                                 _mm512_add_ps(vx, _mm512_mul_ps(_mm512_set1_ps(0.044715f), x3)));
+    return _mm512_mul_ps(_mm512_mul_ps(_mm512_set1_ps(0.5f), vx),
+                         _mm512_add_ps(_mm512_set1_ps(1.0f), rt_avx512_tanh_ps(inner)));
+}
+
+/* Lane-wise gelu_tanh (see rt_avx512_silu_ps): |x| > 10 and NaN lanes take rt_gelu_tanh_edge_f32. */
+static inline __m512 rt_avx512_gelu_tanh_ps(__m512 vx) {
+    __mmask16 bad = rt_avx512_out_of_range(vx, 10.0f);
+    if (__builtin_expect(bad == 0, 1)) return rt_avx512_gelu_tanh_poly_ps(vx);
+    return rt_avx512_bad_lanes_ps(vx, bad, rt_avx512_gelu_tanh_poly_ps, rt_gelu_tanh_edge_f32);
 }
 #endif
 
-/* Applies activation in-place to contiguous flat f32 slice [0, n) using the exact
- * same AVX-512/scalar chunking and math as rt_op_ew_unary. */
+/* Scalar gelu_tanh equal to one lane of rt_avx512_gelu_tanh_ps; without AVX-512 the formula with the
+ * libm tanh for |x| <= 10. */
+static inline float rt_gelu_tanh_f32(float x) {
+    if (rt_f32_abs_bits(x) > rt_f32_abs_bits(10.0f)) return rt_gelu_tanh_edge_f32(x);
+#if defined(__AVX512F__)
+    return _mm_cvtss_f32(_mm512_castps512_ps128(rt_avx512_gelu_tanh_poly_ps(_mm512_set1_ps(x))));
+#else
+    float x3 = x * x * x;
+    float inner = 0.7978845608028654f * (x + 0.044715f * x3);
+    return 0.5f * x * (1.0f + rt_tanh_f32(inner));
+#endif
+}
+
+/* Applies activation in-place to contiguous flat f32 slice [0, n) through the lane-wise kernels of
+ * rt_op_ew_unary, so the result never depends on where the slice starts or how a caller tiles it. */
 static void rt_gemm_epi_act_flat_f32(float * __restrict__ p, int64_t n, RtGemmEpiAct act) {
     int64_t i = 0;
     switch (act) {
@@ -110,133 +103,47 @@ static void rt_gemm_epi_act_flat_f32(float * __restrict__ p, int64_t n, RtGemmEp
             }
             return;
         }
-        case RT_EPI_SIGMOID: {
+        case RT_EPI_SIGMOID:
 #if defined(__AVX512F__)
-            __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-            __m512 vlim = _mm512_set1_ps(87.0f);
-            __m512 vzero = _mm512_setzero_ps();
-            __m512 vone = _mm512_set1_ps(1.0f);
-            __m512 vm1 = _mm512_set1_ps(-1.0f);
-            for (; i + 16 <= n; i += 16) {
-                __m512 vx = _mm512_loadu_ps(p + i);
-                __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                if (__builtin_expect(bad == 0, 1)) {
-                    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
-                    __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
-                    __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                    _mm512_storeu_ps(p + i, _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv)));
-                } else {
-                    for (int64_t j = 0; j < 16; ++j) p[i + j] = rt_sigmoid_f32_scalar(p[i + j]);
-                }
-            }
+            rt_avx512_map_ps(p, p, n, rt_avx512_sigmoid_ps);
+#else
+            for (; i < n; ++i) p[i] = rt_sigmoid_f32(p[i]);
 #endif
-            for (; i < n; ++i) p[i] = rt_sigmoid_f32_scalar(p[i]);
             return;
-        }
-        case RT_EPI_SILU: {
+        case RT_EPI_SILU:
 #if defined(__AVX512F__)
-            __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-            __m512 vlim = _mm512_set1_ps(87.0f);
-            __m512 vzero = _mm512_setzero_ps();
-            __m512 vone = _mm512_set1_ps(1.0f);
-            __m512 vm1 = _mm512_set1_ps(-1.0f);
-            for (; i + 16 <= n; i += 16) {
-                __m512 vx = _mm512_loadu_ps(p + i);
-                __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                if (__builtin_expect(bad == 0, 1)) {
-                    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(vm1, ax));
-                    __m512 inv = _mm512_div_ps(vone, _mm512_add_ps(vone, e));
-                    __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                    __m512 s = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
-                    _mm512_storeu_ps(p + i, _mm512_mul_ps(vx, s));
-                } else {
-                    for (int64_t j = 0; j < 16; ++j) p[i + j] = rt_silu_f32(p[i + j]);
-                }
-            }
-#endif
+            rt_avx512_map_ps(p, p, n, rt_avx512_silu_ps);
+#else
             for (; i < n; ++i) p[i] = rt_silu_f32(p[i]);
-            return;
-        }
-        case RT_EPI_GELU_ERF: {
-#if defined(__AVX512F__)
-            static const float INV_SQRT2_F = 0.7071067811865475f;
-            __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-            __m512 vlim = _mm512_set1_ps(12.0f);
-            __m512 vzero = _mm512_setzero_ps();
-            __m512 vhalf = _mm512_set1_ps(0.5f);
-            __m512 vone = _mm512_set1_ps(1.0f);
-            __m512 vtwo = _mm512_set1_ps(2.0f);
-            __m512 vm1 = _mm512_set1_ps(-1.0f);
-            __m512 vinv_s2 = _mm512_set1_ps(INV_SQRT2_F);
-            __m512 vp = _mm512_set1_ps(0.3275911f);
-            __m512 va1 = _mm512_set1_ps(0.254829592f);
-            __m512 va2 = _mm512_set1_ps(-0.284496736f);
-            __m512 va3 = _mm512_set1_ps(1.421413741f);
-            __m512 va4 = _mm512_set1_ps(-1.453152027f);
-            __m512 va5 = _mm512_set1_ps(1.061405429f);
-            for (; i + 16 <= n; i += 16) {
-                __m512 vx = _mm512_loadu_ps(p + i);
-                __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                __mmask16 bad = _mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ);
-                if (__builtin_expect(bad == 0, 1)) {
-                    __m512 y = _mm512_mul_ps(ax, vinv_s2);
-                    __m512 t = _mm512_div_ps(vone, _mm512_add_ps(vone, _mm512_mul_ps(vp, y)));
-                    __m512 poly = _mm512_add_ps(_mm512_mul_ps(va5, t), va4);
-                    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va3);
-                    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va2);
-                    poly = _mm512_add_ps(_mm512_mul_ps(poly, t), va1);
-                    poly = _mm512_mul_ps(poly, t);
-                    __m512 erfc_y = _mm512_mul_ps(poly, rt_avx512_exp_ps(_mm512_mul_ps(vm1, _mm512_mul_ps(y, y))));
-                    __mmask16 neg = _mm512_cmp_ps_mask(vx, vzero, _CMP_LT_OQ);
-                    __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(vtwo, erfc_y), neg, erfc_y);
-                    _mm512_storeu_ps(p + i, _mm512_mul_ps(_mm512_mul_ps(vhalf, vx), factor));
-                } else {
-                    for (int64_t j = 0; j < 16; ++j) p[i + j] = rt_gelu_f32(p[i + j]);
-                }
-            }
 #endif
+            return;
+        case RT_EPI_GELU_ERF:
+#if defined(__AVX512F__)
+            rt_avx512_map_ps(p, p, n, rt_avx512_gelu_ps);
+#else
             for (; i < n; ++i) p[i] = rt_gelu_f32(p[i]);
-            return;
-        }
-        case RT_EPI_GELU_TANH: {
-#if defined(__AVX512F__)
-            __m512 vhalf = _mm512_set1_ps(0.5f);
-            __m512 vone = _mm512_set1_ps(1.0f);
-            __m512 vk = _mm512_set1_ps(0.7978845608028654f);
-            __m512 vc = _mm512_set1_ps(0.044715f);
-            for (; i + 16 <= n; i += 16) {
-                __m512 vx = _mm512_loadu_ps(p + i);
-                __m512 vx3 = _mm512_mul_ps(_mm512_mul_ps(vx, vx), vx);
-                __m512 vinner = _mm512_mul_ps(vk, _mm512_add_ps(vx, _mm512_mul_ps(vc, vx3)));
-                float tmp_in[16], tmp_out[16];
-                _mm512_storeu_ps(tmp_in, vinner);
-                bool used_scalar = false;
-                __m512 vth = rt_epi_avx512_tanh_ps(vinner, tmp_in, &used_scalar, tmp_out);
-                if (used_scalar) {
-                    for (int64_t j = 0; j < 16; ++j) p[i + j] = rt_gelu_tanh_f32_scalar(p[i + j]);
-                } else {
-                    _mm512_storeu_ps(p + i, _mm512_mul_ps(_mm512_mul_ps(vhalf, vx), _mm512_add_ps(vone, vth)));
-                }
-            }
 #endif
-            for (; i < n; ++i) p[i] = rt_gelu_tanh_f32_scalar(p[i]);
             return;
-        }
+        case RT_EPI_GELU_TANH:
+#if defined(__AVX512F__)
+            rt_avx512_map_ps(p, p, n, rt_avx512_gelu_tanh_ps);
+#else
+            for (; i < n; ++i) p[i] = rt_gelu_tanh_f32(p[i]);
+#endif
+            return;
     }
 }
 
 /* Applies tile-hot epilogue to C[m0..m1, n0..n1):
  *   1. If act == RT_EPI_RELU_BWD: C[r,c] = (res[r,c] <= 0.0f) ? 0.0f : C[r,c]
- *   2. Else: optional + bias[c], then optional + res[r,c], then optional act
- *      (in-tile when apply_act_in_tile is true). */
+ *   2. Else: optional + bias[c], then optional + res[r,c], then optional act. The activation
+ *      kernels are lane-wise, so applying them per tile row equals one flat pass over C. */
 static void rt_gemm_epi_apply_tile(float * __restrict__ C,
                                    const float * __restrict__ bias,
                                    const float * __restrict__ res,
                                    int64_t N, int64_t m0, int64_t m1,
                                    int64_t n0, int64_t n1,
-                                   RtGemmEpiAct act, bool apply_act_in_tile) {
+                                   RtGemmEpiAct act) {
     if (act == RT_EPI_RELU_BWD) {
         for (int64_t r = m0; r < m1; ++r) {
             float * __restrict__ cr = C + r * N + n0;
@@ -266,7 +173,7 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
         const float * __restrict__ rr = res ? (res + r * N + n0) : NULL;
         int64_t j = 0;
 #if defined(__AVX512F__)
-        if (apply_act_in_tile && act == RT_EPI_RELU) {
+        if (act == RT_EPI_RELU) {
             __m512 vzero = _mm512_setzero_ps();
             for (; j + 16 <= nc; j += 16) {
                 __m512 v = _mm512_loadu_ps(cr + j);
@@ -306,9 +213,7 @@ static void rt_gemm_epi_apply_tile(float * __restrict__ C,
         } else if (rr) {
             for (; j < nc; ++j) cr[j] += rr[j];
         }
-        if (apply_act_in_tile && act != RT_EPI_NONE) {
-            rt_gemm_epi_act_flat_f32(cr, nc, act);
-        }
+        if (act != RT_EPI_NONE) rt_gemm_epi_act_flat_f32(cr, nc, act);
     }
 }
 
@@ -322,7 +227,6 @@ typedef struct {
     bool trans_a, trans_b;
     int64_t n_unit;
     RtGemmEpiAct act;
-    bool apply_act_in_tile;
 } RtGemmEpiPoolCtx;
 
 static void rt_gemm_epi_gemv_pool_task(void *ctx, int tid, int nthreads) {
@@ -336,8 +240,7 @@ static void rt_gemm_epi_gemv_pool_task(void *ctx, int tid, int nthreads) {
     if (n1 > c->N) n1 = c->N;
     if (n0 >= n1) return;
     rt_gemv_f32_nrange(c->A, c->B, c->C, c->N, c->K, c->trans_b, n0, n1);
-    rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, 0, 1, n0, n1,
-                           c->act, c->apply_act_in_tile);
+    rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, 0, 1, n0, n1, c->act);
 }
 
 static void rt_gemm_epi_run_block_tiled(const RtGemmEpiPoolCtx *c,
@@ -356,8 +259,7 @@ static void rt_gemm_epi_run_block_tiled(const RtGemmEpiPoolCtx *c,
         if (mb1 > m1) mb1 = m1;
         rt_gemm_f32_tile(c->A, c->B, c->C, c->M, c->N, c->K,
                          c->trans_a, c->trans_b, mb, mb1, n0, n1);
-        rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, mb, mb1, n0, n1,
-                               c->act, c->apply_act_in_tile);
+        rt_gemm_epi_apply_tile(c->C, c->bias, c->res, c->N, mb, mb1, n0, n1, c->act);
     }
 }
 
@@ -429,23 +331,15 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
     const float *resp = res ? (const float *)res->host_ptr : NULL;
     float *cp = (float *)out->host_ptr;
 
-    /* For sigmoid/silu/gelu on AVX-512 when N is not a multiple of 16, flat rt_op_ew_unary
-     * vectorizes across row boundaries in 16-element chunks and runs scalar on the last
-     * (M*N)%16 tail. Keep in-tile activation for every N%16==0 or lane-identical op, and
-     * apply the flat activation pass only for non-16-aligned transcendental N to preserve
-     * 0-ULP bit-identity with unfused GEMM -> add -> act. */
-    bool lane_chunk_sensitive = (act == RT_EPI_SIGMOID || act == RT_EPI_SILU ||
-                                 act == RT_EPI_GELU_ERF || act == RT_EPI_GELU_TANH);
-    bool apply_act_in_tile = (!lane_chunk_sensitive) || ((N % 16) == 0) || (M == 1);
-
+    /* The epilogue always runs in-tile: rt_op_ew_unary's activations are lane-wise, so a tile row
+     * segment gets exactly the bits a flat pass over the unfused GEMM -> add result would. */
     if (K == 0) {
-        rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, M, 0, N, act, apply_act_in_tile);
-        if (!apply_act_in_tile) rt_gemm_epi_act_flat_f32(cp, mn, act);
+        rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, M, 0, N, act);
         return true;
     }
 
     RtGemmEpiPoolCtx gctx = {
-        ap, bp, biasp, resp, cp, M, N, K, trans_a, trans_b, 0, act, apply_act_in_tile
+        ap, bp, biasp, resp, cp, M, N, K, trans_a, trans_b, 0, act
     };
 
     if (M == 1) {
@@ -455,7 +349,7 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
             rt_pool_run(&st->pool, max_t, rt_gemm_epi_gemv_pool_task, &gctx);
         } else {
             rt_gemv_f32_nrange(ap, bp, cp, N, K, trans_b, 0, N);
-            rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, 1, 0, N, act, apply_act_in_tile);
+            rt_gemm_epi_apply_tile(cp, biasp, resp, N, 0, 1, 0, N, act);
         }
         return true;
     }
@@ -471,20 +365,17 @@ static bool rt_op_gemm_epi(RtState *st, const char *act_str,
             if (nt >= 2) {
                 gctx.n_unit = unit;
                 rt_pool_run(&st->pool, (int)nt, rt_gemm_epi_pool_task, &gctx);
-                if (!apply_act_in_tile) rt_gemm_epi_act_flat_f32(cp, mn, act);
                 return true;
             }
         }
         if (M >= 2) {
             int max_t = M < RT_POOL_MAX_THREADS ? (int)M : RT_POOL_MAX_THREADS;
             rt_pool_run(&st->pool, max_t, rt_gemm_epi_pool_task, &gctx);
-            if (!apply_act_in_tile) rt_gemm_epi_act_flat_f32(cp, mn, act);
             return true;
         }
     }
 
     rt_gemm_epi_run_block_tiled(&gctx, 0, M, 0, N);
-    if (!apply_act_in_tile) rt_gemm_epi_act_flat_f32(cp, mn, act);
     return true;
 }
 
@@ -1030,8 +921,9 @@ static bool rt_op_layernorm_bwd(RtState *st, const RtSlot *dy, const RtSlot *x,
  * Each step is either a unary op (neg, abs, exp, log, sqrt, rsqrt, tanh,
  * sigmoid, relu, silu, gelu, sin, cos) or binary-with-scalar op
  * (adds, subs, rsubs, muls, divs, rdivs, maxs, mins, pows).
- * Processes 256-element L1-hot chunks in exact 16-lane AVX-512 / scalar order
- * matching unfused rt_op_ew_unary and rt_op_ew_binary bit-for-bit.
+ * Processes 256-element L1-hot chunks through the same lane-wise unary kernels
+ * and exact elementwise binary ops as unfused rt_op_ew_unary and rt_op_ew_binary,
+ * matching them bit-for-bit.
  * ------------------------------------------------------------------------- */
 
 #define RT_EW_CHAIN_MAX_STEPS 16
@@ -1150,38 +1042,23 @@ static void rt_ew_chain_apply_step_f32(float * __restrict__ buf, int64_t len, co
             for (; i < len; ++i) buf[i] = 1.0f / sqrtf(buf[i]);
             return;
         }
-        case EWC_EXP: {
+        case EWC_EXP:
 #if defined(__AVX512F__)
-            __m512i vabs_mask = _mm512_set1_epi32(0x7fffffff);
-            __m512 vlim = _mm512_set1_ps(87.0f);
-            for (; i + 16 <= len; i += 16) {
-                __m512 vx = _mm512_loadu_ps(buf + i);
-                __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(vx), vabs_mask));
-                if (__builtin_expect(_mm512_cmp_ps_mask(ax, vlim, _CMP_NLE_UQ) == 0, 1))
-                    _mm512_storeu_ps(buf + i, rt_avx512_exp_ps(vx));
-                else
-                    for (int64_t j = 0; j < 16; ++j) buf[i + j] = expf(buf[i + j]);
-            }
+            rt_avx512_map_ps(buf, buf, len, rt_avx512_exp_full_ps);
+#else
+            for (; i < len; ++i) buf[i] = rt_exp_f32(buf[i]);
 #endif
-            for (; i < len; ++i) buf[i] = expf(buf[i]);
             return;
-        }
         case EWC_LOG:
             for (i = 0; i < len; ++i) buf[i] = logf(buf[i]);
             return;
-        case EWC_TANH: {
+        case EWC_TANH:
 #if defined(__AVX512F__)
-            for (; i + 16 <= len; i += 16) {
-                __m512 vx = _mm512_loadu_ps(buf + i);
-                float tmp[16];
-                bool used_scalar = false;
-                __m512 r = rt_epi_avx512_tanh_ps(vx, buf + i, &used_scalar, tmp);
-                _mm512_storeu_ps(buf + i, r);
-            }
+            rt_avx512_map_ps(buf, buf, len, rt_avx512_tanh_ps);
+#else
+            for (; i < len; ++i) buf[i] = rt_tanh_f32(buf[i]);
 #endif
-            for (; i < len; ++i) buf[i] = tanhf(buf[i]);
             return;
-        }
         case EWC_SIGMOID: rt_gemm_epi_act_flat_f32(buf, len, RT_EPI_SIGMOID); return;
         case EWC_RELU:    rt_gemm_epi_act_flat_f32(buf, len, RT_EPI_RELU);    return;
         case EWC_SILU:    rt_gemm_epi_act_flat_f32(buf, len, RT_EPI_SILU);    return;

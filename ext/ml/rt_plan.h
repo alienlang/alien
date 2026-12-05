@@ -1526,7 +1526,8 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
     return true;
 }
 
-/* Use the same f32 operation and exceptional-value rules as eager rt_ops. */
+/* Use the same f32 operation and exceptional-value rules as eager rt_ops: the activations are
+ * rt_ops.h's one-lane helpers, equal to a lane of the vector tiles below and of eager EW_UNARY. */
 static inline float rt_cpu_fused_scalar(unsigned code, float a, float b) {
     switch (code) {
         case CF_ADD: return a + b;
@@ -1538,9 +1539,9 @@ static inline float rt_cpu_fused_scalar(unsigned code, float a, float b) {
         case CF_SQRT: return sqrtf(a);
         case CF_RSQRT: return 1.0f / sqrtf(a);
         case CF_RELU: return isnan(a) ? a : (a > 0.0f ? a : 0.0f);
-        case CF_EXP: return expf(a);
-        case CF_TANH: return tanhf(a);
-        case CF_SIGMOID: return a >= 0.0f ? 1.0f / (1.0f + expf(-a)) : expf(a) / (1.0f + expf(a));
+        case CF_EXP: return rt_exp_f32(a);
+        case CF_TANH: return rt_tanh_f32(a);
+        case CF_SIGMOID: return rt_sigmoid_f32(a);
         case CF_SILU: return rt_silu_f32(a);
         case CF_GELU: return rt_gelu_f32(a);
         default: return 0.0f;
@@ -1574,54 +1575,17 @@ static inline RtCpuFusedValue rt_cpu_fused_scalar_insn(const RtCpuFusedInsn *ins
 }
 
 #if defined(__AVX512F__)
-/* Match eager's approximation, rounding, and whole-tile fallback on exceptional
- * lanes. Switching only the exceptional lanes would change the other lanes. */
+/* Eager EW_UNARY's lane-wise kernels on one 16-column tile: each lane depends on its own input
+ * alone (polynomial in range, trap-safe libm outside it), so tiles, scalar tail columns
+ * (rt_cpu_fused_scalar) and eager agree bit for bit wherever a column falls. */
 static inline __m512 rt_cpu_fused_activation(unsigned code, __m512 x) {
-#define CF_V(x) _mm512_set1_ps(x)
-    const __m512 one = CF_V(1.0f), zero = _mm512_setzero_ps();
-    const __m512i bits = _mm512_castps_si512(x);
-    const __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(bits, _mm512_set1_epi32(0x7fffffff)));
-    const float limit = code == CF_GELU ? 12.0f : code == CF_TANH ? 10.0f : 87.0f;
-    if (__builtin_expect(_mm512_cmp_ps_mask(ax, CF_V(limit), _CMP_NLE_UQ) != 0, 0)) {
-        float lanes[16];
-        _mm512_storeu_ps(lanes, x);
-        for (int i = 0; i < 16; ++i) lanes[i] = rt_cpu_fused_scalar(code, lanes[i], 0.0f);
-        return _mm512_loadu_ps(lanes);
+    switch (code) {
+        case CF_EXP: return rt_avx512_exp_full_ps(x);
+        case CF_TANH: return rt_avx512_tanh_ps(x);
+        case CF_SIGMOID: return rt_avx512_sigmoid_ps(x);
+        case CF_SILU: return rt_avx512_silu_ps(x);
+        default: return rt_avx512_gelu_ps(x);
     }
-    if (code == CF_EXP) return rt_avx512_exp_ps(x);
-    if (code == CF_TANH) {
-        __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-2.0f), ax));
-        __m512 t = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
-        __m512 res = _mm512_castsi512_ps(_mm512_or_si512(_mm512_castps_si512(t),
-                           _mm512_and_si512(bits, _mm512_set1_epi32(INT32_MIN))));
-        __mmask16 sm = _mm512_cmp_ps_mask(ax, CF_V(0.0625f), _CMP_LT_OQ);
-        if (__builtin_expect(sm != 0, 0)) {
-            __m512 x2 = _mm512_mul_ps(x, x);
-            __m512 q = _mm512_sub_ps(CF_V(2.0f / 15.0f), _mm512_mul_ps(x2, CF_V(17.0f / 315.0f)));
-            q = _mm512_add_ps(CF_V(-1.0f / 3.0f), _mm512_mul_ps(x2, q));
-            q = _mm512_add_ps(one, _mm512_mul_ps(x2, q));
-            res = _mm512_mask_mov_ps(res, sm, _mm512_mul_ps(x, q));
-        }
-        return res;
-    }
-    const __mmask16 neg = _mm512_cmp_ps_mask(x, zero, _CMP_LT_OQ);
-    if (code == CF_GELU) {
-        __m512 y = _mm512_mul_ps(ax, CF_V(0.7071067811865475f));
-        __m512 t = _mm512_div_ps(one, _mm512_add_ps(one, _mm512_mul_ps(CF_V(0.3275911f), y)));
-        __m512 poly = _mm512_add_ps(_mm512_mul_ps(CF_V(1.061405429f), t), CF_V(-1.453152027f));
-        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(1.421413741f));
-        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(-0.284496736f));
-        poly = _mm512_add_ps(_mm512_mul_ps(poly, t), CF_V(0.254829592f));
-        poly = _mm512_mul_ps(poly, t);
-        __m512 erfc_y = _mm512_mul_ps(poly, rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-1.0f), _mm512_mul_ps(y, y))));
-        __m512 factor = _mm512_mask_mov_ps(_mm512_sub_ps(CF_V(2.0f), erfc_y), neg, erfc_y);
-        return _mm512_mul_ps(_mm512_mul_ps(CF_V(0.5f), x), factor);
-    }
-    __m512 e = rt_avx512_exp_ps(_mm512_mul_ps(CF_V(-1.0f), ax));
-    __m512 inv = _mm512_div_ps(one, _mm512_add_ps(one, e));
-    __m512 sigmoid = _mm512_mask_mov_ps(inv, neg, _mm512_mul_ps(e, inv));
-    return code == CF_SILU ? _mm512_mul_ps(x, sigmoid) : sigmoid;
-#undef CF_V
 }
 
 /* Evaluate several independent tiles per dispatch, amortizing bytecode decode. */
