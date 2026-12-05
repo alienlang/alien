@@ -13761,14 +13761,18 @@
     (xat-p19-drop-jit (cdr names)
       (if (and (fx>= (len (car names)) 6) (equal (sub (car names) 0 6) "xa-jit")) acc (cons (car names) acc)))))
 
-;; Drop the `!ffi` foreign-memory builtins (every `ffi-*` name except the pure `ffi-null-ptr` / `ffi-ptr-null?`): the
-;; ffi capability exists only in relocatable --out-obj builds, never in static ELF, --jit-aln or sandbox code.
+;; Drop `!ffi` foreign-memory and raw-pointer FD builtins (every `ffi-*` except pure `ffi-null-ptr`/`ffi-ptr-null?`,
+;; plus `sys-fd-*-ptr`): the Tier-1 sandbox never grants `!ffi`, so Phase 19 checks non-`!ffi` builtins there.
 (def xat-p19-drop-ffi (names acc)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
       (xat-p19-drop-ffi (cdr names)
-        (if (and (fx>= (len nm) 4) (equal (sub nm 0 4) "ffi-") (not (equal nm "ffi-null-ptr")) (not (equal nm "ffi-ptr-null?")))
+        (if (or (and (fx>= (len nm) 4) (equal (sub nm 0 4) "ffi-")
+                     (not (equal nm "ffi-null-ptr")) (not (equal nm "ffi-ptr-null?")))
+                (equal nm "sys-fd-read-ptr")
+                (equal nm "sys-fd-read-exact-ptr")
+                (equal nm "sys-fd-write-ptr"))
           acc
           (cons nm acc))))))
 
