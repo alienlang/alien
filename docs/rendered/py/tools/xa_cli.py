@@ -2358,6 +2358,8 @@ def xac_compiler_modules() -> XacStrList:
         "xa_air_rt_core_str.aln",
         "xa_air_rt_link.aln",
         "xa_air_rt_pal.aln",
+        "xa_air_rt_pal_ffi.aln",
+        "xa_air_rt_pal_lib.aln",
         "xa_air_rt_pal_win.aln",
         "xa_air_rt_w1_num.aln",
         "xa_air_rt_w1_num_big.aln",

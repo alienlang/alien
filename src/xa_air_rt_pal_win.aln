@@ -17,8 +17,8 @@
 (def xa-air-rt-pal-win-data ()
   nil)
 
-;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
-(def xa-air-rt-pal-win-routines ()
+;; Normalize Win32 errors and provide virtual memory wrappers.
+(def- xa-air-rt-pal-win-core ()
   '(
     ;; ========================================================================
     ;; 1. Error Normalization & FSGSBASE No-Op
@@ -141,7 +141,11 @@
     (routine "rt_pal_jit_wx" ((write_p i64)) -> ()
       (attrs noguard)
       (ret))
+   ))
 
+;; Store native handles and sockets behind PAL descriptors.
+(def- xa-air-rt-pal-win-fd-table ()
+  '(
     ;; ========================================================================
     ;; 3. PAL fd Table, File & Console I/O (kernel32)
     ;; ========================================================================
@@ -208,7 +212,11 @@
         (store i64 (i64->ptr (+ ft (shl fd 4))) 0 0)
         (store-rel i64 (i64->ptr (+ ft (+ (shl fd 4) 8))) 0 0)
         (ret)))
+   ))
 
+;; Open, close, read, write, and stat Win32 files and console handles.
+(def- xa-air-rt-pal-win-fd-io ()
+  '(
     ;; Open or create a file via CreateFileA, translating canonical PAL open flags (rdonly=0,wronly=1,rdwr=2,creat=4,
     ;; trunc=8,append=16). Append without trunc opens with FILE_APPEND_DATA|SYNCHRONIZE (no FILE_WRITE_DATA), so
     ;; every WriteFile lands at end-of-file; append+trunc needs GENERIC_WRITE and seeks to the end before each write.
@@ -338,7 +346,11 @@
             (store i64 op 8 33188)
             (store i64 op 16 0)
             (ret 0)))))
+   ))
 
+;; Wrap Windows path operations and descriptor flags; stub unsupported calls.
+(def- xa-air-rt-pal-win-paths-and-flags ()
+  '(
     ;; Create a directory via CreateDirectoryA.
     (routine "rt_pal_mkdir" ((path i64) (mode i64)) -> (i64)
       (attrs noguard)
@@ -391,7 +403,11 @@
         (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "ioctlsocket" 0 (call "rt_win_fd_to_handle" fd) 2147772030
                                                  (ptr->i64 argp))))))
           (if (!= rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
+   ))
 
+;; Provide clocks, RNG, process operations, and thread stack bounds.
+(def- xa-air-rt-pal-win-process-and-threads ()
+  '(
     ;; ========================================================================
     ;; 4. Clocks, Sleep, Random, Process, Threads & Stack Limits (kernel32 + bcrypt)
     ;; ========================================================================
@@ -490,7 +506,11 @@
     (routine "rt_pal_thread_handle" () -> (i64)
       (attrs noguard)
       (ret (zext i64 (trunc i32 (call-ext-raw "GetCurrentThreadId" 0)))))
+   ))
 
+;; Provide Win32 futex waits and wakes using SRW locks and condition variables.
+(def- xa-air-rt-pal-win-futex ()
+  '(
     ;; ========================================================================
     ;; 5. 64-Bucket SRWLOCK + CONDITION_VARIABLE Futex Table (kernel32 only!)
     ;; ========================================================================
@@ -560,7 +580,11 @@
           (if (> w 0) (call-ext-raw-void "WakeAllConditionVariable" 0 cv))
           (call-ext-raw-void "ReleaseSRWLockExclusive" 0 srw)
           (if (< w count) (ret w) (ret count)))))
+   ))
 
+;; Initialize Winsock and translate PAL socket handles, addresses, and flags.
+(def- xa-air-rt-pal-win-socket-helpers ()
+  '(
     ;; ========================================================================
     ;; 6. Winsock2 Sockets (ws2_32.lib)
     ;; ========================================================================
@@ -634,7 +658,11 @@
           (store i64 argp 0 1)
           (call-ext-raw-void "ioctlsocket" 0 s 2147772030 (ptr->i64 argp))))
       (ret))
+   ))
 
+;; Provide Winsock connection setup and datagram I/O.
+(def- xa-air-rt-pal-win-socket-io ()
+  '(
     ;; Create a Winsock2 socket (AF_INET6 10 -> 23) and publish it as a PAL fd.
     (routine "rt_pal_socket" ((domain i64) (stype i64) (proto i64)) -> (i64)
       (attrs noguard)
@@ -718,7 +746,11 @@
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")))
           (call-void "rt_win_sa_out" addr)
           (ret rc))))
+   ))
 
+;; Translate socket options and provide option access and shutdown.
+(def- xa-air-rt-pal-win-socket-options ()
+  '(
     ;; Map a Linux SOL_SOCKET option name to Winsock (-1 when Winsock has no equivalent, e.g. SO_REUSEPORT).
     (routine "rt_win_sol_opt" ((opt i64)) -> (i64)
       (attrs noguard no-tc)
@@ -804,7 +836,11 @@
         (if (== s -1) (ret -88))
         (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "shutdown" 0 s how)))))
           (if (< rc 0) (ret (call "rt_win_wsa_neg_errno")) (ret 0)))))
+   ))
 
+;; Translate poll event masks and poll Win32 sockets.
+(def- xa-air-rt-pal-win-poll ()
+  '(
     ;; Translate WSAPoll revents to Linux poll bits (IN 1, PRI 2, OUT 4, ERR 8, HUP 16, NVAL 32).
     (routine "rt_win_poll_rev" ((w i64)) -> (i64)
       (attrs noguard no-tc)
@@ -875,7 +911,11 @@
                       (set! nready (+ nready 1)))))))
             (set! i (+ i 1)))
           (ret nready))))
+   ))
 
+;; Bridge the legacy Linux syscall surface or report unsupported calls.
+(def- xa-air-rt-pal-win-compat ()
+  '(
     ;; ========================================================================
     ;; 7. Win32 Bridges for Linux (sys ...) Compatibility Layer
     ;; ========================================================================
@@ -990,7 +1030,11 @@
     (routine "rt_pal_sys_getrlimit" ((res i64) (rlim i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_statx" ((dirfd i64) (path i64) (flags i64) (mask i64) (out_buf i64)) -> (i64) (attrs noguard) (ret -38))
     (routine "rt_pal_sys_fstatat" ((dirfd i64) (path i64) (out_buf i64) (flags i64)) -> (i64) (attrs noguard) (ret -38))
+   ))
 
+;; Initialize library TLS and attach caller threads under the lifecycle lock.
+(def- xa-air-rt-pal-win-init-and-attach ()
+  '(
     ;; ========================================================================
     ;; 8. Win32 TLS (--lib) Lifecycle Overrides (TlsAlloc / TlsGetValue / TlsSetValue / TlsFree)
     ;; ========================================================================
@@ -1100,7 +1144,11 @@
             (store i64 cp 0 (+ (load i64 cp 0) 1)))
           (call-void "rt_lib_lock_release")
           (ret tc))))
+   ))
 
+;; Detach threads, tear down library TLS, and report the last error.
+(def- xa-air-rt-pal-win-shutdown-and-error ()
+  '(
     ;; Detach calling thread's TC on Windows via TlsGetValue / TlsSetValue(key, NULL). Refuses (-1) inside an active
     ;; export-c frame (TC+70040 ffi-depth) and on library-owned runtime threads (TC+70072 marker), whose TC the runtime
     ;; owns, matching the portable rt_lib_thread_detach.
@@ -1178,6 +1226,22 @@
         (call-void "rt_lib_lock_release")
         (ret res)))
    ))
+
+;; Return Win32 PAL (routine ...) overrides for x86-64-pc-windows-msvc.
+(def xa-air-rt-pal-win-routines ()
+  (->> (xa-air-rt-pal-win-shutdown-and-error)
+    (xa-append-fast (xa-air-rt-pal-win-init-and-attach))
+    (xa-append-fast (xa-air-rt-pal-win-compat))
+    (xa-append-fast (xa-air-rt-pal-win-poll))
+    (xa-append-fast (xa-air-rt-pal-win-socket-options))
+    (xa-append-fast (xa-air-rt-pal-win-socket-io))
+    (xa-append-fast (xa-air-rt-pal-win-socket-helpers))
+    (xa-append-fast (xa-air-rt-pal-win-futex))
+    (xa-append-fast (xa-air-rt-pal-win-process-and-threads))
+    (xa-append-fast (xa-air-rt-pal-win-paths-and-flags))
+    (xa-append-fast (xa-air-rt-pal-win-fd-io))
+    (xa-append-fast (xa-air-rt-pal-win-fd-table))
+    (xa-append-fast (xa-air-rt-pal-win-core))))
 
 ;; Return the deduplicated Win32 symbols the Windows PAL overrides import (every call-ext target): the extra legitimate
 ;; external references of a Windows relocatable object.
