@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 1210 fns, 0 structs | 147 effectful]
+// [Alien pure view (rust) | 1213 fns, 0 structs | 147 effectful]
 // effects: sys-exec=4, xa-jit-call=1, spawn=3, pmap=2, io=9
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -4562,9 +4562,9 @@ pub fn xae_typed_vec_len_form_p(args: Val, n: i64, disp: String) -> bool {
     (if (n == 1) { xae_vec_len_index_p(head(args), disp) } else { None })
 }
 
-/// Recognizes a !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told apart
-/// from `!vec`/`!map` container sigils wherever an effect argument is legal.
-pub fn xae_eff_arg_shape_p(x: Val) -> bool {
+/// Recognizes a single !-prefixed symbol that names an effect rather than a uniqueness annotation, so it can be told
+/// apart from `!vec`/`!map` container sigils wherever an effect argument is legal.
+pub fn xae_eff_sym_shape_p(x: Val) -> bool {
     if al_truthy(xae_sym_bang_p(x)) {
         {
             let base = xae_unbang_type_str(x);
@@ -4575,19 +4575,61 @@ pub fn xae_eff_arg_shape_p(x: Val) -> bool {
     }
 }
 
-/// Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`): a concrete capability,
-/// `!pure`, or an effect parameter declared by the enclosing header.
-pub fn xae_eff_type_arg_p(x: Val, effset: Val) -> bool {
-    if al_truthy(xae_eff_arg_shape_p(x)) {
-        {
-            let low = string_downcase(x.to_string());
-            let base = (&low[1..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-            if (base == "pure") {
-                true
+/// True when every element of a proper list `xs` is a non-`!pure` effect symbol (shape of `(!io !actors)`).
+pub fn xae_eff_list_elems_shape_p(xs: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        let h = head(xs);
+        if al_truthy(xae_eff_sym_shape_p(h)) {
+            if (!(xae_unbang_type_str(h) == "pure")) {
+                xae_eff_list_elems_shape_p(tail(xs))
             } else {
-                al_or(xae_cap_name_valid_p(base), || effset.contains_key(low))
+                None
             }
+        } else {
+            None
         }
+    } else {
+        None
+    }
+}
+
+/// Recognizes an effect type argument shape: a single `!`-effect symbol or a non-empty list `(!io !actors)`.
+pub fn xae_eff_arg_shape_p(x: Val) -> bool {
+    al_or(xae_eff_sym_shape_p(x), || (if pairp(x) { xae_eff_list_elems_shape_p(x) } else { None }))
+}
+
+/// Validates every element of an effect-list type argument against concrete capabilities and enclosing effect params.
+pub fn xae_eff_list_type_arg_p(xs: Val, effset: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if pairp(xs) {
+        let low = string_downcase(head(xs).to_string());
+        let base = (&low[1..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if al_truthy(al_or(xae_cap_name_valid_p(base), || effset.contains_key(low))) {
+            xae_eff_list_type_arg_p(tail(xs), effset)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Accepts an effect type argument (`(Router !io)`, `(Router !pure)`, `(Router !e)`, or `(Router (!io !fs))`):
+/// a concrete capability, `!pure`, a declared effect parameter, or a non-empty list of capabilities/effect vars.
+pub fn xae_eff_type_arg_p(x: Val, effset: Val) -> bool {
+    if al_truthy(xae_eff_sym_shape_p(x)) {
+        let low = string_downcase(x.to_string());
+        let base = (&low[1..low.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        if (base == "pure") {
+            true
+        } else {
+            al_or(xae_cap_name_valid_p(base), || effset.contains_key(low))
+        }
+    } else if (pairp(x) && al_truthy(xae_eff_list_elems_shape_p(x))) {
+        xae_eff_list_type_arg_p(x, effset)
     } else {
         None
     }

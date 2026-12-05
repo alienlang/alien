@@ -1,0 +1,546 @@
+;;; tests/exp_deflate_test.aln -- Pure regression suite for lib/exp/deflate.aln (run with --caps none --strict-types)
+;;;
+;;; Covers CRC-32 and Adler-32 reference vectors, round trips at every level for raw DEFLATE, zlib and gzip over
+;;; empty, 1-byte, all-256-byte, pseudo-random, repetitive, text and JSON inputs, Python-made stored, fixed and
+;;; dynamic streams, hand-built streams for overlapping matches (distances 1, 2, 3 and 32768), malformed Huffman
+;;; tables, bad codes, corrupted headers, checksums and truncations, gzip header flags and members, and a 100 MiB
+;;; decompression bomb that must fail at a 64 KiB cap. main prints "ALL_TESTS_PASSED <checks>" when every check
+;;; holds, otherwise "FAIL: <labels>". ratio-file checks a real file passed with --file-arg.
+
+(import exp.deflate :as z)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Check plumbing
+;; ---------------------------------------------------------------------------
+
+;; Failure labels and the number of checks run.
+(struct Tally (fails (list str)) (count i64))
+
+;; Records one check.
+(def- check ((label str) (ok-p bool) (tl Tally)) -> Tally
+  (make-tally (if ok-p (tally-fails tl) (cons label (tally-fails tl))) (fx+ (tally-count tl) 1)))
+
+;; True when r is (Ok want).
+(def- ok-is ((r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok v) (equal v want))
+    ((res/Err _) nil)))
+
+;; True when r is (Err msg).
+(def- err-is ((r (res/Result str str)) (msg str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err m) (equal m msg))))
+
+;; True when r is any error.
+(def- err-p ((r (res/Result str str))) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err _) t)))
+
+;; ---------------------------------------------------------------------------
+;; Byte-string builders
+;; ---------------------------------------------------------------------------
+
+;; s repeated k times (by doubling).
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Single-byte strings of xs, in order.
+(def- byte-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (byte-strs (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; The byte string of a list of byte values.
+(def- bytes-of ((xs (list i64))) -> str
+  (bytes-concat (byte-strs xs nil)))
+
+;; Value of one hex digit.
+(def- hex-val ((b i64)) -> i64
+  (cond
+    ((fx<= b 57) (fx- b 48))
+    ((fx<= b 70) (fx- b 55))
+    (t (fx- b 87))))
+
+;; Decodes a lowercase hex string.
+(def- unhex-loop ((h str) (i i64) (acc (list str))) -> str
+  (if (fx>= (fx+ i 1) (len h))
+    (bytes-concat (reverse acc))
+    (unhex-loop h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))) acc))))
+
+;; Decodes a hex string.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 nil))
+
+;; Bytes 0..255 in order.
+(def- all-bytes () -> str
+  (bytes-of (iota 0 256 nil)))
+
+;; The list lo .. hi-1.
+(def- iota ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) (reverse acc) (iota (fx+ lo 1) hi (cons lo acc))))
+
+;; n pseudo-random bytes from a 31-bit LCG seeded with seed.
+(def- lcg-loop ((x i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0)
+    acc
+    (let ((y (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+      (lcg-loop y (fx- n 1) (cons (bytes-byte (fxshr y 16)) acc)))))
+
+;; n pseudo-random bytes.
+(def- noise ((seed i64) (n i64)) -> str
+  (bytes-concat (lcg-loop seed n nil)))
+
+;; One synthetic JSON record.
+(def- json-rec ((i i64)) -> str
+  (cat "{\"id\":" (str i) ",\"name\":\"user-" (str (fxmod (fx* i 37) 1000)) "\",\"email\":\"u" (str i)
+       "@example.com\",\"active\":" (if (fx= (fxand i 1) 0) "true" "false") ",\"score\":" (str (fxmod (fx* i 7919) 10007))
+       ",\"tags\":[\"alpha\",\"beta\"]}"))
+
+;; Synthetic JSON array of n records.
+(def- json-doc ((n i64)) -> str
+  (cat "[" (string-join (json-recs 0 n nil) ",") "]"))
+
+;; Records 0 .. n-1.
+(def- json-recs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (json-recs (fx+ i 1) n (cons (json-rec i) acc))))
+
+;; A paragraph of English prose.
+(def- prose () -> str
+  (cat "It was the best of times, it was the worst of times, it was the age of wisdom, it was the age of foolishness, "
+       "it was the epoch of belief, it was the epoch of incredulity, it was the season of Light, it was the season of "
+       "Darkness, it was the spring of hope, it was the winter of despair, we had everything before us, we had nothing "
+       "before us, we were all going direct to Heaven, we were all going direct the other way. "))
+
+;; A small Alien program used as source-code input.
+(def- alien-src () -> str
+  (cat ";; Sums the squares of xs with an accumulator.\n(def- sum-sq ((xs (list i64)) (acc i64)) -> i64\n"
+       "  (if (null xs) acc (sum-sq (cdr xs) (fx+ acc (fx* (car xs) (car xs))))))\n\n"
+       ";; Entry point printing the sum of squares of 1..10.\n(def main () -> i64 !io\n"
+       "  (let ((n (sum-sq (list 1 2 3 4 5 6 7 8 9 10) 0)))\n    (print n)\n    0))\n"))
+
+;; ---------------------------------------------------------------------------
+;; LSB-first bit writer for hand-built streams
+;; ---------------------------------------------------------------------------
+
+;; Finished bytes (newest first) and pending bits.
+(struct Bw (acc (list str)) (b i64) (n i64))
+
+;; An empty bit writer.
+(def- bw0 () -> Bw
+  (make-bw nil 0 0))
+
+;; Moves whole bytes out of the pending bits.
+(def- bflush ((w Bw)) -> Bw
+  (if (fx< (bw-n w) 8) w (bflush (make-bw (cons (bytes-byte (bw-b w)) (bw-acc w)) (fxshr (bw-b w) 8) (fx- (bw-n w) 8)))))
+
+;; Appends the k (at most 24) low bits of v, least significant first.
+(def- bput ((w Bw) (v i64) (k i64)) -> Bw
+  (bflush (make-bw (bw-acc w) (fxor (bw-b w) (fxshl (fxand v (fx- (fxshl 1 k) 1)) (bw-n w))) (fx+ (bw-n w) k))))
+
+;; Reverses the low k bits of x.
+(def- rev ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (rev (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Appends a Huffman code of k bits (sent most significant bit first).
+(def- bcode ((w Bw) (code i64) (k i64)) -> Bw
+  (bput w (rev code k 0) k))
+
+;; Appends k zero bits, whole bytes in one piece.
+(def- bzeros ((w Bw) (k i64)) -> Bw
+  (let* ((f
+           (cond
+             ((fx= (bw-n w) 0) 0)
+             ((fx< k (fx- 8 (bw-n w))) k)
+             (t (fx- 8 (bw-n w)))))
+         (w1 (bput w 0 f))
+         (q (fxshr (fx- k f) 3)))
+    (if (fx> q 0)
+      (bput (make-bw (cons (rep (bytes-byte 0) q) (bw-acc w1)) (bw-b w1) (bw-n w1)) 0 (fxand (fx- k f) 7))
+      (bput w1 0 (fx- k f)))))
+
+;; Pads the last byte with zeros and joins the bytes.
+(def- bdone ((w Bw)) -> str
+  (bytes-concat (reverse (bw-acc (bput w 0 (fxand (fx- 8 (bw-n w)) 7))))))
+
+;; Appends literal/length symbol sym in the fixed Huffman code.
+(def- fx-lit ((w Bw) (sym i64)) -> Bw
+  (cond
+    ((fx< sym 144) (bcode w (fx+ 48 sym) 8))
+    ((fx< sym 256) (bcode w (fx+ 400 (fx- sym 144)) 9))
+    ((fx< sym 280) (bcode w (fx- sym 256) 7))
+    (t (bcode w (fx+ 192 (fx- sym 280)) 8))))
+
+;; Appends the bytes of s as fixed-code literals.
+(def- fx-str ((w Bw) (s str) (i i64)) -> Bw
+  (if (fx>= i (len s)) w (fx-str (fx-lit w (byte s i)) s (fx+ i 1))))
+
+;; Starts a fixed Huffman block (BFINAL set when fin).
+(def- fx-start ((fin bool)) -> Bw
+  (bput (bput (bw0) (if fin 1 0) 1) 1 2))
+
+;; Appends code length values (3 bits each).
+(def- put3 ((w Bw) (xs (list i64))) -> Bw
+  (if (null xs) w (put3 (bput w (car xs) 3) (cdr xs))))
+
+;; Appends code lengths with the 4-bit-per-symbol code length code used by dyn-head.
+(def- put-lens ((w Bw) (xs (list i64))) -> Bw
+  (if (null xs) w (put-lens (bcode w (car xs) 4) (cdr xs))))
+
+;; Starts a final dynamic block whose code length code gives symbols 0..15 four bits each, then sends the given
+;; literal/length and distance code lengths.
+(def- dyn-head ((ll (list i64)) (dl (list i64))) -> Bw
+  (let ((w (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) (fx- (length ll) 257) 5) (fx- (length dl) 1) 5) 15 4)))
+    (put-lens (put-lens (put3 w (list 0 0 0 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4 4)) ll) dl)))
+
+;; A list of k copies of v.
+(def- copies ((v i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (copies v (fx- k 1) (cons v acc))))
+
+;; Code lengths 0..285 that are zero except the given (symbol . length) pairs.
+(def- lens-with ((n i64) (pairs (list (pair i64 i64)))) -> (list i64)
+  (lens-with-loop 0 n pairs nil))
+
+;; Builds the length list of lens-with.
+(def- lens-with-loop ((i i64) (n i64) (pairs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((hit (assoc i pairs)))
+      (lens-with-loop (fx+ i 1) n pairs (cons (if (null hit) 0 (cdr hit)) acc)))))
+
+;; k empty non-final fixed Huffman blocks, then a final one holding the literal "z".
+(def- fixed-run ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) (fx-lit (fx-lit (bput (bput w 1 1) 1 2) 122) 256) (fixed-run (fx-lit (bput (bput w 0 1) 1 2) 256) (fx- k 1))))
+
+;; Dynamic-block decompression bomb: one literal 0, then k (length 258, distance 1) matches of 2 bits each, so the
+;; output is 1 + 258k bytes from about k/4 input bytes.
+(def- bomb ((k i64)) -> str
+  (let* ((w1 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 29 5) 0 5) 14 4))
+         (w2 (put3 w1 (list 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 2 0 2)))
+         (w3 (bput (bcode (bput (bcode (bcode w2 3 2) 0 1) 127 7) 0 1) 106 7))
+         (w4 (bcode (bcode (bput (bcode (bcode w3 3 2) 0 1) 17 7) 2 2) 2 2))
+         (w5 (bzeros (bcode w4 2 2) (fx* 2 k))))
+    (bdone (bcode w5 3 2))))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; CRC-32 and Adler-32 reference values (zlib), chaining, and the slicing path against the byte path.
+(def- t-checksums ((tl Tally)) -> Tally
+  (let* ((big (rep (bytes-byte 255) 1000000))
+         (rb (rep (all-bytes) 4000))
+         (nz (noise 7 5000)))
+    (->> tl
+      (check "crc32 empty" (fx= (z/crc32 "") 0))
+      (check "crc32 a" (fx= (z/crc32 "a") 3904355907))
+      (check "crc32 check value" (fx= (z/crc32 "123456789") 3421780262))
+      (check "crc32 fox" (fx= (z/crc32 "The quick brown fox jumps over the lazy dog") 1095738169))
+      (check "crc32 1 MB of 0xff" (fx= (z/crc32 big) 335272461))
+      (check "crc32 chained = whole" (fx= (z/crc32-update (z/crc32 (sub nz 0 1234)) (sub nz 1234 5000)) (z/crc32 nz)))
+      (check "crc32 byte path = slicing path" (fx= (z/crc32-update (z/crc32-update (z/crc32 (sub nz 0 1000)) (sub nz 1000 2000)) (sub nz 2000 5000))
+                                                    (z/crc32-update (z/crc32 (sub nz 0 1)) (sub nz 1 5000))))
+      (check "crc32-update reduces mod 2^32" (fx= (z/crc32-update (+ 4294967296 (z/crc32 "ab")) "c") (z/crc32 "abc")))
+      (check "adler32 empty" (fx= (z/adler32 "") 1))
+      (check "adler32 Wikipedia" (fx= (z/adler32 "Wikipedia") 300286872))
+      (check "adler32 check value" (fx= (z/adler32 "123456789") 152961502))
+      (check "adler32 1 MB of 0xff (chunked sums)" (fx= (z/adler32 big) 943972798))
+      (check "adler32 1 MB of 0..255" (fx= (z/adler32 rb) 1302045881))
+      (check "adler32 chained = whole" (fx= (z/adler32-update (z/adler32 (sub nz 0 777)) (sub nz 777 5000)) (z/adler32 nz))))))
+
+;; Round trips of data through raw, zlib and gzip at levels lv .. 9.
+(def- rt-levels ((name str) (data str) (lv i64) (tl Tally)) -> Tally
+  (if (fx> lv 9)
+    tl
+    (rt-levels name data (fx+ lv 1)
+      (->> tl
+        (check (cat name " raw level " (str lv)) (ok-is (z/deflate-decompress (z/deflate-compress-level data lv)) data))
+        (check (cat name " zlib level " (str lv)) (ok-is (z/zlib-decompress (z/zlib-compress-level data lv)) data))
+        (check (cat name " gzip level " (str lv)) (ok-is (z/gzip-decompress (z/gzip-compress-level data lv)) data))))))
+
+;; Round trips at every level for each input class.
+(def- t-roundtrips ((tl Tally)) -> Tally
+  (let* ((period (noise 99 32768))
+         (far (cat period (sub period 0 5000))))
+    (->> tl
+      (rt-levels "empty" "" 0)
+      (rt-levels "1-byte" "Z" 0)
+      (rt-levels "2-byte" "ab" 0)
+      (rt-levels "all-256" (all-bytes) 0)
+      (rt-levels "binary noise" (noise 1 20000) 0)
+      (rt-levels "repetitive" (rep "abcabcabd" 3000) 0)
+      (rt-levels "runs" (cat (rep "x" 70000) (rep (bytes-byte 0) 300) "y") 0)
+      (rt-levels "prose" (rep (prose) 20) 0)
+      (rt-levels "json" (json-doc 300) 0)
+      (rt-levels "source" (alien-src) 0)
+      (rt-levels "distance 32768" far 0)
+      (check "default wrappers" (and (ok-is (z/deflate-decompress (z/deflate-compress (prose))) (prose))
+                                     (ok-is (z/zlib-decompress (z/zlib-compress (prose))) (prose))
+                                     (ok-is (z/gzip-decompress (z/gzip-compress (prose))) (prose))))
+      (check "level below 0 means 6" (equal (z/deflate-compress-level (prose) -1) (z/deflate-compress (prose))))
+      (check "level above 9 means 9" (equal (z/deflate-compress-level (prose) 42) (z/deflate-compress-level (prose) 9)))
+      (check "large stored input spans blocks" (ok-is (z/deflate-decompress (z/deflate-compress-level (noise 3 140000) 0)) (noise 3 140000))))))
+
+;; Exact encoder bytes for small inputs (identical to zlib's) and the block type each level picks.
+(def- t-encoder-shape ((tl Tally)) -> Tally
+  (->> tl
+    (check "zlib empty = 78 9c 03 00 00 00 00 01" (equal (z/zlib-compress "") (unhex "789c030000000001")))
+    (check "zlib level 0 empty" (equal (z/zlib-compress-level "" 0) (unhex "7801010000ffff00000001")))
+    (check "zlib hello world = zlib's bytes" (equal (z/zlib-compress "hello world") (unhex "789ccb48cdc9c95728cf2fca4901001a0b045d")))
+    (check "gzip hello world = Python's bytes" (equal (z/gzip-compress "hello world") (unhex "1f8b08000000000000ffcb48cdc9c95728cf2fca49010085114a0d0b000000")))
+    (check "zlib header level 1" (equal (sub (z/zlib-compress-level "x" 1) 0 2) (unhex "7801")))
+    (check "zlib header level 9" (equal (sub (z/zlib-compress-level "x" 9) 0 2) (unhex "78da")))
+    (check "zlib header level 4" (equal (sub (z/zlib-compress-level "x" 4) 0 2) (unhex "785e")))
+    (check "level 0 emits a stored block" (fx= (fxand (fxshr (byte (z/deflate-compress-level (prose) 0) 0) 1) 3) 0))
+    (check "short input emits a fixed block" (fx= (fxand (fxshr (byte (z/deflate-compress "abcabc") 0) 1) 3) 1))
+    (check "long text emits a dynamic block" (fx= (fxand (fxshr (byte (z/deflate-compress (json-doc 50)) 0) 1) 3) 2))
+    (check "noise falls back to stored" (fx= (fxand (fxshr (byte (z/deflate-compress (noise 5 3000)) 0) 1) 3) 0))))
+
+;; Compression ratios on JSON, source-like text and repetitive data.
+(def- t-ratios ((tl Tally)) -> Tally
+  (let* ((js (json-doc 1000))
+         (rp (rep "abcdefgh" 20000))
+         (zero (rep (bytes-byte 0) 1000000))
+         (src (rep (alien-src) 3)))
+    (->> tl
+      (check "json ratio >= 3x" (fx>= (len js) (fx* 3 (len (z/deflate-compress js)))))
+      (check "json level 9 ratio >= 3x" (fx>= (len js) (fx* 3 (len (z/deflate-compress-level js 9)))))
+      (check "repetitive ratio > 50x" (fx> (len rp) (fx* 50 (len (z/deflate-compress rp)))))
+      (check "1 MB of zeros ratio > 500x" (fx> (len zero) (fx* 500 (len (z/deflate-compress zero)))))
+      (check "1 MB of zeros round trip" (ok-is (z/gzip-decompress (z/gzip-compress zero)) zero))
+      (check "level 1 ratio on json >= 3x" (fx>= (len js) (fx* 3 (len (z/deflate-compress-level js 1)))))
+      (check "source ratio >= 3x" (fx>= (len src) (fx* 3 (len (z/deflate-compress src))))))))
+
+;; Python-made stored, fixed and dynamic streams and the gzip/zlib vectors.
+(def- t-python-vectors ((tl Tally)) -> Tally
+  (let ((dyn (unhex (cat "c58d490e83301443afe2137087cea5f3009d76bffd6e8804090a08c4ed1b71896e2c3d4bcf4e1dda8278d358e7"
+                         "ac3323e5ce760c0dd14b834fa0b4d40459611b14b1a9440941e95bf82f6afaba24a230409c1953e3201d7aab2c07"
+                         "041a094a4574056f5154be6382f48fdf93e96cbe58aed6e966bbdb1f8ea7f3e59ae5b7fbe3f9fa01"))))
+    (->> tl
+      (check "python stored block" (ok-is (z/deflate-decompress (unhex "010d00f2ff73746f72656420626c6f636b21")) "stored block!"))
+      (check "python fixed block" (ok-is (z/deflate-decompress (unhex "4bcbac484d51484322334ad3d27213f300")) "fixed fixed fixed huffman"))
+      (check "python dynamic block is dynamic" (fx= (fxand (fxshr (byte dyn 0) 1) 3) 2))
+      (check "python dynamic block crc" (match (z/deflate-decompress dyn)
+                                          ((res/Ok v) (and (fx= (len v) 274) (fx= (z/crc32 v) 748724571)))
+                                          ((res/Err _) nil)))
+      (check "python zlib hello" (ok-is (z/zlib-decompress (unhex "789ccb48cdc9c95728cf2fca4901001a0b045d")) "hello world"))
+      (check "python gzip hello" (ok-is (z/gzip-decompress (unhex "1f8b08000000000000ffcb48cdc9c95728cf2fca49010085114a0d0b000000")) "hello world")))))
+
+;; Hand-built fixed blocks with overlapping and maximum-distance matches.
+(def- t-overlap ((tl Tally)) -> Tally
+  (let* ((d1 (bdone (fx-lit (fx-lit (fx-start t) 97) 285)))
+         (d1b (bdone (fx-lit (bcode (fx-lit (fx-lit (fx-start t) 97) 285) 0 5) 256)))
+         (d2 (bdone (fx-lit (bcode (fx-lit (fx-str (fx-start t) "ab" 0) 264) 1 5) 256)))
+         (d3 (bdone (fx-lit (bcode (fx-lit (fx-str (fx-start t) "xyz" 0) 261) 2 5) 256)))
+         (pat (noise 11 32768))
+         (stored (cat (unhex "000080ff7f") pat))
+         (far (cat stored (bdone (fx-lit (bput (bcode (fx-lit (fx-start t) 259) 29 5) 8191 13) 256)))))
+    (->> tl
+      (check "stream ending inside a block" (err-is (z/deflate-decompress d1) "deflate: unexpected end of stream"))
+      (check "distance 1 run (length 258)" (ok-is (z/deflate-decompress d1b) (rep "a" 259)))
+      (check "distance 2 overlap" (ok-is (z/deflate-decompress d2) "abababababab"))
+      (check "distance 3 overlap" (ok-is (z/deflate-decompress d3) "xyzxyzxyzx"))
+      (check "distance 32768 after a stored block" (ok-is (z/deflate-decompress far) (cat pat (sub pat 0 5)))))))
+
+;; Malformed raw streams: block types, stored lengths, Huffman tables, codes, distances and truncations.
+(def- t-raw-errors ((tl Tally)) -> Tally
+  (let* ((ok-stream (z/deflate-compress (json-doc 20)))
+         (eob-only (bdone (bcode (dyn-head (lens-with 257 (list (cons 256 1))) (list 0)) 0 1))))
+    (->> tl
+      (check "empty input" (err-is (z/deflate-decompress "") "deflate: unexpected end of stream"))
+      (check "block type 3" (err-is (z/deflate-decompress (bytes-of (list 7))) "deflate: invalid block type"))
+      (check "stored LEN != ~NLEN" (err-is (z/deflate-decompress (unhex "010500000061")) "deflate: invalid stored block lengths"))
+      (check "stored data truncated" (err-is (z/deflate-decompress (unhex "010500faff6162")) "deflate: unexpected end of stream"))
+      (check "non-final block then end" (err-is (z/deflate-decompress (unhex "000000ffff")) "deflate: unexpected end of stream"))
+      (check "trailing data after final block" (err-is (z/deflate-decompress (cat ok-stream "x")) "deflate: trailing data after end of stream"))
+      (check "fixed length code 286" (err-is (z/deflate-decompress (bdone (fx-lit (fx-start t) 286))) "deflate: invalid literal/length code"))
+      (check "fixed length code 287" (err-is (z/deflate-decompress (bdone (fx-lit (fx-start t) 287))) "deflate: invalid literal/length code"))
+      (check "fixed distance code 30" (err-is (z/deflate-decompress (bdone (bcode (fx-lit (fx-str (fx-start t) "abc" 0) 257) 30 5))) "deflate: invalid distance code"))
+      (check "fixed distance code 31" (err-is (z/deflate-decompress (bdone (bcode (fx-lit (fx-str (fx-start t) "abc" 0) 257) 31 5))) "deflate: invalid distance code"))
+      (check "distance too far back" (err-is (z/deflate-decompress (bdone (fx-lit (bcode (fx-lit (fx-lit (fx-start t) 97) 257) 1 5) 256))) "deflate: invalid distance too far back"))
+      (check "oversubscribed literal/length lengths"
+             (err-is (z/deflate-decompress (bdone (dyn-head (lens-with 257 (list (cons 0 1) (cons 1 1) (cons 256 1))) (list 1)))) "deflate: invalid literal/length code lengths"))
+      (check "incomplete literal/length lengths (two 2-bit codes)"
+             (err-is (z/deflate-decompress (bdone (dyn-head (lens-with 257 (list (cons 0 2) (cons 256 2))) (list 1)))) "deflate: invalid literal/length code lengths"))
+      (check "missing end-of-block code"
+             (err-is (z/deflate-decompress (bdone (dyn-head (lens-with 257 (list (cons 0 1) (cons 1 1))) (list 1)))) "deflate: missing end-of-block code"))
+      (check "oversubscribed distance lengths"
+             (err-is (z/deflate-decompress (bdone (dyn-head (lens-with 257 (list (cons 0 1) (cons 256 1))) (list 1 1 1)))) "deflate: invalid distance code lengths"))
+      (check "incomplete distance lengths (one 2-bit code)"
+             (err-is (z/deflate-decompress (bdone (dyn-head (lens-with 257 (list (cons 0 1) (cons 256 1))) (list 2)))) "deflate: invalid distance code lengths"))
+      (check "lone 1-bit end-of-block code decodes" (ok-is (z/deflate-decompress eob-only) ""))
+      (check "unused code of a lone 1-bit code"
+             (err-is (z/deflate-decompress (bdone (bcode (dyn-head (lens-with 257 (list (cons 256 1))) (list 0)) 1 1))) "deflate: invalid literal/length code"))
+      (check "no distance codes: literals only"
+             (ok-is (z/deflate-decompress (bdone (bcode (bcode (dyn-head (lens-with 257 (list (cons 65 1) (cons 256 1))) (list 0)) 0 1) 1 1))) "A"))
+      (check "no distance codes: a length code fails"
+             (err-is (z/deflate-decompress (bdone (bcode (bcode (dyn-head (lens-with 258 (list (cons 65 1) (cons 256 2) (cons 257 2))) (list 0)) 0 1) 3 2)))
+                     "deflate: invalid distance code"))
+      (check "HLIT 287 symbols" (err-is (z/deflate-decompress (bdone (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 30 5) 0 5) 15 4))) "deflate: too many length or distance codes"))
+      (check "HDIST 31 symbols" (err-is (z/deflate-decompress (bdone (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 30 5) 15 4))) "deflate: too many length or distance codes"))
+      (check "repeat code 16 first" (err-is (z/deflate-decompress (bdone (bput (bcode (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 1 0 0 1)) 1 1) 0 2))) "deflate: invalid code length repeat"))
+      (check "repeat past the last length" (err-is (z/deflate-decompress (bdone (bput (bcode (bput (bcode (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 0 1 1 0)) 1 1) 127 7) 1 1) 127 7))) "deflate: invalid code length repeat"))
+      (check "incomplete code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 0 0 1 0)))) "deflate: invalid code length code lengths"))
+      (check "empty code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 0 0 0 0)))) "deflate: invalid code length code lengths"))
+      (check "oversubscribed code length code" (err-is (z/deflate-decompress (bdone (put3 (bput (bput (bput (bput (bput (bw0) 1 1) 2 2) 0 5) 0 5) 0 4) (list 1 1 1 0)))) "deflate: invalid code length code lengths"))
+      (check "every proper prefix is rejected" (prefixes-rejected ok-stream 0)))))
+
+;; True when every proper prefix of a raw stream fails to decode.
+(def- prefixes-rejected ((s str) (k i64)) -> bool
+  (cond
+    ((fx>= k (len s)) t)
+    ((err-p (z/deflate-decompress (sub s 0 k))) (prefixes-rejected s (fx+ k 1)))
+    (t nil)))
+
+;; True when every proper prefix of a gzip or zlib stream fails to decode.
+(def- prefixes-rejected-wrap ((s str) (k i64) (gz bool)) -> bool
+  (cond
+    ((fx>= k (len s)) t)
+    ((err-p (if gz (z/gzip-decompress (sub s 0 k)) (z/zlib-decompress (sub s 0 k)))) (prefixes-rejected-wrap s (fx+ k 1) gz))
+    (t nil)))
+
+;; s with bit b (0 = least significant bit of byte 0) inverted.
+(def- flip ((s str) (b i64)) -> str
+  (let ((i (fxshr b 3)))
+    (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fxshl 1 (fxand b 7)))) (sub s (fx+ i 1) (len s)))))
+
+;; Number of single-bit flips of a gzip or zlib stream that still decode (each must yield want; -1 otherwise).
+;; Only the zero padding after the final block's last code may flip unnoticed.
+(def- flips-accepted ((s str) (b i64) (gz bool) (want str) (acc i64)) -> i64
+  (if (fx>= b (fx* 8 (len s)))
+    acc
+    (let ((r (if gz (z/gzip-decompress (flip s b)) (z/zlib-decompress (flip s b)))))
+      (cond
+        ((err-p r) (flips-accepted s (fx+ b 1) gz want acc))
+        ((ok-is r want) (flips-accepted s (fx+ b 1) gz want (fx+ acc 1)))
+        (t -1)))))
+
+;; zlib header, trailer and framing checks.
+(def- t-zlib ((tl Tally)) -> Tally
+  (let* ((hello (unhex "789ccb48cdc9c95728cf2fca4901001a0b045d"))
+         (body (sub hello 2 (fx- (len hello) 4)))
+         (tr (sub hello (fx- (len hello) 4) (len hello))))
+    (->> tl
+      (check "zlib empty input" (err-is (z/zlib-decompress "") "zlib: truncated header"))
+      (check "zlib one byte" (err-is (z/zlib-decompress "x") "zlib: truncated header"))
+      (check "zlib CM 7" (err-is (z/zlib-decompress (cat (unhex "7701") body tr)) "zlib: unsupported compression method"))
+      (check "zlib CINFO 8" (err-is (z/zlib-decompress (cat (unhex "881c") body tr)) "zlib: invalid window size"))
+      (check "zlib FCHECK" (err-is (z/zlib-decompress (cat (unhex "789d") body tr)) "zlib: header check failed"))
+      (check "zlib FDICT" (err-is (z/zlib-decompress (cat (unhex "78bb") (unhex "00000000") body tr)) "zlib: preset dictionary not supported"))
+      (check "zlib CINFO 0 accepted" (ok-is (z/zlib-decompress (cat (unhex "081d") body tr)) "hello world"))
+      (check "zlib adler mismatch" (err-is (z/zlib-decompress (cat (unhex "789c") body (unhex "1a0b045e"))) "zlib: adler-32 mismatch"))
+      (check "zlib truncated trailer" (err-is (z/zlib-decompress (sub hello 0 (fx- (len hello) 1))) "zlib: truncated adler-32 trailer"))
+      (check "zlib trailing garbage" (err-is (z/zlib-decompress (cat hello (bytes-byte 0))) "zlib: trailing data after stream"))
+      (check "zlib every prefix rejected" (prefixes-rejected-wrap hello 0 nil))
+      (check "zlib bit flips: only the 6 padding bits pass (as in zlib)" (fx= (flips-accepted hello 0 nil "hello world" 0) 6)))))
+
+;; gzip headers, flags, members and trailers.
+(def- t-gzip ((tl Tally)) -> Tally
+  (let* ((d "gzip flag test payload, gzip flag test payload")
+         (opts (z/make-gzipopts "file.txt" "a comment" (unhex "4142030078797a") 1700000000 t))
+         (full (match (z/gzip-compress-opts d 9 opts) ((res/Ok v) v) ((res/Err _) "")))
+         (plain (z/gzip-compress d))
+         (raw (z/deflate-compress d))
+         (trail (cat (bytes-u32 (z/crc32 d)) (bytes-u32 (len d))))
+         (hdr (unhex "1f8b0800000000000003")))
+    (->> tl
+      (check "gzip all flags round trip" (ok-is (z/gzip-decompress full) d))
+      (check "gzip FLG = FHCRC|FEXTRA|FNAME|FCOMMENT" (fx= (byte full 3) 30))
+      (check "gzip MTIME stored" (fx= (bytes-u32-at full 4) 1700000000))
+      (check "gzip XFL 2 at level 9" (fx= (byte full 8) 2))
+      (check "gzip bad header crc" (err-is (z/gzip-decompress (flip full 100)) "gzip: header crc mismatch"))
+      (check "gzip FEXTRA only" (ok-is (z/gzip-decompress (cat (unhex "1f8b0804000000000003") (unhex "0300414243") raw trail)) d))
+      (check "gzip FNAME only" (ok-is (z/gzip-decompress (cat (unhex "1f8b0808000000000003") "name" (bytes-byte 0) raw trail)) d))
+      (check "gzip FCOMMENT only" (ok-is (z/gzip-decompress (cat (unhex "1f8b0810000000000003") "c" (bytes-byte 0) raw trail)) d))
+      (check "gzip FTEXT ignored" (ok-is (z/gzip-decompress (cat (unhex "1f8b0801000000000003") raw trail)) d))
+      (check "gzip FHCRC only" (let ((h (unhex "1f8b0802000000000003")))
+                                 (ok-is (z/gzip-decompress (cat h (sub (bytes-u32 (z/crc32 h)) 0 2) raw trail)) d)))
+      (check "gzip reserved flag bit" (err-is (z/gzip-decompress (cat (unhex "1f8b0820000000000003") raw trail)) "gzip: reserved flag bits set"))
+      (check "gzip bad magic" (err-is (z/gzip-decompress (cat (unhex "1f8c0800000000000003") raw trail)) "gzip: bad magic"))
+      (check "gzip CM 7" (err-is (z/gzip-decompress (cat (unhex "1f8b0700000000000003") raw trail)) "gzip: unsupported compression method"))
+      (check "gzip crc mismatch" (err-is (z/gzip-decompress (cat hdr raw (bytes-u32 (fx+ 1 (z/crc32 d))) (bytes-u32 (len d)))) "gzip: crc-32 mismatch"))
+      (check "gzip isize mismatch" (err-is (z/gzip-decompress (cat hdr raw (bytes-u32 (z/crc32 d)) (bytes-u32 (fx+ 1 (len d))))) "gzip: isize mismatch"))
+      (check "gzip truncated trailer" (err-is (z/gzip-decompress (cat hdr raw (sub trail 0 7))) "gzip: truncated trailer"))
+      (check "gzip empty input" (err-is (z/gzip-decompress "") "gzip: truncated header"))
+      (check "gzip FEXTRA past end" (err-is (z/gzip-decompress (unhex "1f8b08040000000000030900")) "gzip: truncated header"))
+      (check "gzip FNAME without NUL" (err-is (z/gzip-decompress (cat (unhex "1f8b0808000000000003") "abc")) "gzip: truncated header"))
+      (check "gzip FHCRC past end" (err-is (z/gzip-decompress (cat (unhex "1f8b0802000000000003") "a")) "gzip: truncated header"))
+      (check "gzip two members join" (ok-is (z/gzip-decompress (cat plain full)) (cat d d)))
+      (check "gzip three members join" (ok-is (z/gzip-decompress (cat plain (z/gzip-compress "x") plain)) (cat d "x" d)))
+      (check "gzip empty member" (ok-is (z/gzip-decompress (cat (z/gzip-compress "") plain)) d))
+      (check "gzip trailing garbage" (err-is (z/gzip-decompress (cat plain "junk-bytes")) "gzip: bad magic"))
+      (check "gzip zero padding" (err-is (z/gzip-decompress (cat plain (rep (bytes-byte 0) 12))) "gzip: bad magic"))
+      (check "gzip partial second member" (err-is (z/gzip-decompress (cat plain (unhex "1f8b08"))) "gzip: truncated header"))
+      (check "gzip options: NUL in name" (err-p (z/gzip-compress-opts d 6 (z/make-gzipopts (cat "a" (bytes-byte 0)) "" "" 0 nil))))
+      (check "gzip options: NUL in comment" (err-p (z/gzip-compress-opts d 6 (z/make-gzipopts "" (cat (bytes-byte 0) "b") "" 0 nil))))
+      (check "gzip options: extra too long" (err-p (z/gzip-compress-opts d 6 (z/make-gzipopts "" "" (rep "e" 65536) 0 nil))))
+      (check "gzip options: mtime range" (err-p (z/gzip-compress-opts d 6 (z/make-gzipopts "" "" "" 4294967296 nil))))
+      (check "gzip every prefix rejected" (prefixes-rejected-wrap full 0 t))
+      (check "gzip bit flips (FHCRC): only padding bits pass"
+             (let ((k (flips-accepted full 0 t d 0))) (and (fx>= k 0) (fx<= k 7)))))))
+
+;; Output caps: exact boundaries, wrappers, and the 100 MiB bomb at a 64 KiB cap.
+(def- t-limits ((tl Tally)) -> Tally
+  (let* ((small (bomb 4000))
+         (big (bomb 406425))
+         (want (rep (bytes-byte 0) 1032001))
+         (lim "deflate: output exceeds limit")
+         (stored (z/deflate-compress-level "0123456789" 0)))
+    (->> tl
+      (check "bomb is the 101620-byte stream of the timing test" (and (fx= (len big) 101620) (equal (sub big 0 13) (unhex "edc0810000000080a0fda917a9"))))
+      (check "1 MB bomb decodes under a sufficient cap" (ok-is (z/deflate-decompress-limit small 1032001) want))
+      (check "1 MB bomb one byte over the cap" (err-is (z/deflate-decompress-limit small 1032000) lim))
+      (check "100 MiB bomb at a 64 KiB cap" (err-is (z/deflate-decompress-limit big 65536) lim))
+      (check "100 MiB bomb at the default 16 MiB cap" (err-is (z/deflate-decompress big) lim))
+      (check "100 MiB bomb in zlib framing" (err-is (z/zlib-decompress-limit (cat (unhex "789c") big (unhex "00000000")) 65536) lim))
+      (check "100 MiB bomb in gzip framing" (err-is (z/gzip-decompress-limit (cat (unhex "1f8b0800000000000003") big (unhex "0000000000000000")) 65536) lim))
+      (check "stored block over the cap" (err-is (z/deflate-decompress-limit stored 9) lim))
+      (check "stored block at the cap" (ok-is (z/deflate-decompress-limit stored 10) "0123456789"))
+      (check "zero cap, empty output" (ok-is (z/deflate-decompress-limit (z/deflate-compress "") 0) ""))
+      (check "zero cap, one literal" (err-is (z/deflate-decompress-limit (z/deflate-compress "a") 0) lim))
+      (check "negative cap acts as zero" (err-is (z/deflate-decompress-limit (z/deflate-compress "a") -5) lim))
+      (check "gzip members share one cap" (err-is (z/gzip-decompress-limit (cat (z/gzip-compress "abcdef") (z/gzip-compress "ghijkl")) 11) lim))
+      (check "gzip members within the cap" (ok-is (z/gzip-decompress-limit (cat (z/gzip-compress "abcdef") (z/gzip-compress "ghijkl")) 12) "abcdefghijkl"))
+      (check "default cap is 16 MiB" (fx= (z/default-max-out-bytes) 16777216))
+      (check "100000 empty fixed blocks decode (fixed tables built once)" (ok-is (z/deflate-decompress (bdone (fixed-run (bw0) 100000))) "z")))))
+
+;; Pure suite entry.
+(def main () -> str
+  (let ((tl (->> (make-tally nil 0)
+              (t-checksums)
+              (t-roundtrips)
+              (t-encoder-shape)
+              (t-ratios)
+              (t-python-vectors)
+              (t-overlap)
+              (t-raw-errors)
+              (t-zlib)
+              (t-gzip)
+              (t-limits))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
+      (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))
+
+;; Checks a real file (passed with --file-arg): exact round trips at levels 1, 6 and 9, and level 6 shrinking it by
+;; at least min-ratio (given in tenths).
+(def- ratio-check ((text str) (min-tenths i64)) -> str
+  (let ((c6 (z/deflate-compress text)))
+    (cond
+      ((not (ok-is (z/deflate-decompress c6) text)) "FAIL: level 6 round trip")
+      ((not (ok-is (z/zlib-decompress (z/zlib-compress-level text 1)) text)) "FAIL: level 1 round trip")
+      ((not (ok-is (z/gzip-decompress (z/gzip-compress-level text 9)) text)) "FAIL: level 9 round trip")
+      ((fx< (fx* 10 (len text)) (fx* min-tenths (len c6)))
+       (cat "FAIL: ratio " (str (len text)) " / " (str (len c6)) " below " (str min-tenths) " tenths"))
+      (t (cat "ALL_TESTS_PASSED ratio " (str (fx/ (fx* 100 (len text)) (len c6))) " hundredths")))))
+
+;; Source code or JSON file: at least 3x.
+(def ratio-file ((text str)) -> str
+  (ratio-check text 30))
+
+;; English prose file: at least 2.5x (DEFLATE itself, zlib included, stays near 2.8x on prose).
+(def ratio-prose ((text str)) -> str
+  (ratio-check text 25))
