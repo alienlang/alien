@@ -18,28 +18,44 @@
     t
     (error (cat "Mismatch: " label))))
 
-;; Populates rows that mix signed near-ties, signed zero, and f32 subnormals.
+;; Exercises unit scale with signed ties, subnormal clamping, signed zero, and non-unit scales.
 (def- pack-values ((v !f32-vec) (i i64) (n i64) (span i64) (qmax f64)) -> !f32-vec
   (if (fx= i n)
     v
     (let* ((j (fxmod i span))
-           (p (fxmod (fx/ i span) 3))
+           (p (fxmod (fx/ i span) 4))
+           (neg (fx= (fxmod j 2) 0))
            (center (fx- (fxmod (fx* j 7) 13) 6))
+           (edge (if (f64= qmax 127.0) 190.0 10.0))
            (x (cond
-                ((fx= p 1) (f64* (f64 center) 1.401298464324817e-45))
-                ((fx= p 2) (if (fx= (fxmod j 2) 0) -0.0 0.0))
+                ((fx= p 1) (f64* (if neg (f64- 0.0 edge) edge) 1.401298464324817e-45))
+                ((fx= p 2) (if neg -0.0 0.0))
+                ((fx= p 3) (f64* (f64 center) 0.125))
                 ((fx= j 0) qmax)
+                ((fx= j 1) (f64- qmax 0.5))
+                ((fx= j 2) (f64- 0.5 qmax))
                 (t (f64+ (f64 center) 0.5)))))
       (pack-values (put v i x) (fx+ i 1) n span qmax))))
 
-;; Fills activations with exact binary fractions or inserts an all-zero second row.
-(def- activations ((v !f32-vec) (i i64) (n i64) (k i64) (zero bool)) -> !f32-vec
+;; Fills rows with binary fractions, alternating extremes, or an all-zero fallback row.
+(def- activations ((v !f32-vec) (i i64) (n i64) (k i64) (zero bool) (extreme bool)) -> !f32-vec
   (if (fx= i n)
     v
-    (let ((x (if (and zero (fx= (fx/ i k) 1))
-               0.0
-               (f64* 0.03125 (f64 (fx- (fxmod (fx* i 13) 251) 125))))))
-      (activations (put v i x) (fx+ i 1) n k zero))))
+    (let* ((row (fx/ i k))
+           (x (cond
+                ((and zero (fx= row 1)) 0.0)
+                (extreme (if (fx= (fxmod row 2) 0) 1.0 -1.0))
+                (t (f64* 0.03125 (f64 (fx- (fxmod (fx* i 13) 251) 125)))))))
+      (activations (put v i x) (fx+ i 1) n k zero extreme))))
+
+;; Varies both K lanes and weight rows so the VNNI dot and column routing cannot pass on zeroes.
+(def- weight-values ((v !u8-vec) (i i64) (n i64) (k i64)) -> !u8-vec
+  (if (fx= i n)
+    v
+    (let* ((col (fx/ i k))
+           (j (fxmod i k))
+           (w (fxmod (fx+ (fx* col 53) (fx* j 13)) 256)))
+      (weight-values (put v i w) (fx+ i 1) n k))))
 
 ;; Downloads packed bytes and f32 scale bytes, releasing all inputs and outputs.
 (def- pack-case! ((s rt/RtSession) (scheme sym) (g i64) (n i64) (k i64)) -> (pair str str) (!io !fs !net !try)
@@ -55,13 +71,15 @@
     (ok! "free packed scales" (rt/rt-free s sc))
     (cons wb sb)))
 
-;; Exercises raw weight byte 0x80 (signed -128), alternating scale signs, and the column tail.
-(def- vnni-case! ((s rt/RtSession) (m i64) (n i64) (k i64) (zero bool)) -> str (!io !fs !net !try)
+;; Exercises signed weight bytes and scales; all 0x7f weights reach the raw accumulator bound.
+(def- vnni-case! ((s rt/RtSession) (m i64) (n i64) (k i64) (zero bool) (extreme bool)) -> str (!io !fs !net !try)
   (let* ((mk (fx* m k))
          (nk (fx* n k))
-         (a (ok! "upload activations" (rt/rt-upload-f32 s (activations (f32-vec-make mk 0.0) 0 mk k zero))))
-         (w (ok! "weight bytes" (rt/rt-fill s 'u8 nk 128)))
-         (sc (ok! "weight scales" (rt/rt-upload-f32 s (activations (f32-vec-make n 0.0) 0 n n nil))))
+         (a (ok! "upload activations" (rt/rt-upload-f32 s (activations (f32-vec-make mk 0.0) 0 mk k zero extreme))))
+         (w (ok! "weight bytes" (if extreme
+                                 (rt/rt-fill s 'u8 nk 127)
+                                 (rt/rt-upload-bytes s 'u8 nk (weight-values (u8-vec-make nk 0) 0 nk k)))))
+         (sc (ok! "weight scales" (rt/rt-upload-f32 s (activations (f32-vec-make n 0.0) 0 n n nil nil))))
          (y (ok! "q8_vnni output" (rt/rt-qgemm! s 'q8_vnni a w sc m n k)))
          (data (ok! "download output" (rt/rt-download-bytes s y))))
     (ok! "free activations" (rt/rt-free s a))
@@ -76,7 +94,7 @@
     t
     (let* ((m (car rows))
            (tag (cat "q8_vnni M=" (str m) " N=" (str n) " K=" (str k))))
-      (same! tag (vnni-case! scalar m n k nil) (vnni-case! native m n k nil))
+      (same! tag (vnni-case! scalar m n k nil nil) (vnni-case! native m n k nil nil))
       (vnni-shapes! scalar native k n (cdr rows)))))
 
 ;; Asserts all test-owned handles were released before shutting down the daemon.
@@ -110,9 +128,11 @@
                    (vnni-shapes! scalar native 129 19 '(2 5))
                    (vnni-shapes! scalar native 16384 67 '(5))
                    (vnni-shapes! scalar native 16448 19 '(2))
+                   (same! "q8_vnni max positive and negative raw dots"
+                          (vnni-case! scalar 5 67 16384 nil t) (vnni-case! native 5 67 16384 nil t))
                    ;; Large enough for eight workers, with one final tail column.
                    (vnni-shapes! scalar native 2048 513 '(5))
-                   (same! "q8_vnni mixed zero rows" (vnni-case! scalar 5 513 2048 t) (vnni-case! native 5 513 2048 t))
+                   (same! "q8_vnni mixed zero rows" (vnni-case! scalar 5 513 2048 t nil) (vnni-case! native 5 513 2048 t nil))
                    (check-handles! scalar)
                    (check-handles! native)))))
         (ok! "stop scalar" (rt/rt-stop scalar))
