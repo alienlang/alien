@@ -4688,7 +4688,203 @@
           text-bytes data-bytes bss-size
           trelocs drelocs local-defs gdefs-resolved ext-syms)))
 
-;; Wave 0 interface wrapper: emit x86-64 ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
+;; Encode 7-byte r15-pinned TC load/store (REX.W|B opc ModRM(10,r,7) disp32).
+(def xa-enc-r15op-raw (opc r off acc)
+  (let* ((rex (xa-rex 1 (xa-reg-hi r) 0 1))
+         (mrm (xa-modrm 2 (xa-reg-lo r) 7))
+         (d32 (xa-chk-i32 off "tc-r15-offset")))
+    (cons (xa-pk3-u32 rex opc mrm d32) acc)))
+
+;; Encode 11-byte r15-pinned TC 64-bit immediate store (0x49 0xC7 0x87 off32 imm32).
+(def xa-enc-mov-r15i64-raw (off imm acc)
+  (let* ((o32 (xa-chk-i32 off "tc-r15-imm-off"))
+         (i32 (xa-chk-i32 imm "tc-r15-imm-val")))
+    (->> acc
+      (cons (xa-pk3-u32 73 199 135 o32))
+      (cons (xa-pk-u32 i32)))))
+
+;; Return exact encoded byte length of an IR instruction, honoring tc-r15 sizing for ops 70/71/150.
+(def xa-inst-size-opts (ins pos tc-r15-p)
+  (if tc-r15-p
+    (let ((op (car ins)))
+      (cond
+        ((or (fx= op 70) (fx= op 71)) 7)
+        ((fx= op 150) 11)
+        (t (xa-inst-size ins pos))))
+    (xa-inst-size ins pos)))
+
+;; Encode one x86-64 IR instruction honoring tc-r15 TC lowering and fail-closed target checks.
+(def xa-enc-inst-raw-opts (ins vaddr lbls acc tc-r15-p win64-p)
+  (let ((op (car ins)))
+    (cond
+      ((and win64-p (fx= op 53))
+       (error "xa-enc-inst-raw-opts: raw syscall instruction (op 53) is forbidden on Windows x64"))
+      ((and tc-r15-p (or (fx= op 177) (fx= op 178)))
+       (error "xa-enc-inst-raw-opts: rdgsbase/wrgsbase (ops 177/178) are forbidden in tc-r15 mode"))
+      ((and tc-r15-p (fx= op 70))
+       (xa-enc-r15op-raw 139 (nth 1 ins) (nth 2 ins) acc))
+      ((and tc-r15-p (fx= op 71))
+       (xa-enc-r15op-raw 137 (nth 2 ins) (nth 1 ins) acc))
+      ((and tc-r15-p (fx= op 150))
+       (xa-enc-mov-r15i64-raw (nth 1 ins) (nth 2 ins) acc))
+      (t (xa-enc-inst-raw ins vaddr lbls acc)))))
+
+;; Pass 1 for relocatable .text/.data with optional tc-r15 instruction sizing.
+(def xa-obj-x64-pass1-opts (insts pos lmap rev-ord tc-r15-p)
+  (if (null insts)
+    (list pos lmap (reverse rev-ord))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (xa-obj-x64-pass1-opts (cdr insts) pos (put lmap lbl pos) (cons (cons lbl pos) rev-ord) tc-r15-p))
+        (xa-obj-x64-pass1-opts (cdr insts) (fx+ pos (xa-inst-size-opts ins pos tc-r15-p)) lmap rev-ord tc-r15-p)))))
+
+;; Pass 2 for relocatable .text honoring tc-r15 encoding and Win64 fail-closed checks.
+(def xa-obj-x64-pass2-code-opts (insts pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p)
+  (if (null insts)
+    (cons (reverse bytes-acc) (reverse rels-acc))
+    (let* ((ins (car insts))
+           (op (car ins))
+           (sz (xa-inst-size-opts ins pos tc-r15-p)))
+      (case op
+        (0 (xa-obj-x64-pass2-code-opts (cdr insts) pos text-m data-m bss-m ext-m bytes-acc rels-acc tc-r15-p win64-p))
+        ((7 9) ;; jmp / call
+          (let ((lbl (nth 1 ins)))
+            (cond
+              ((has text-m lbl)
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (xa-enc-rel5-dst (if (fx= op 9) 232 233) lbl (get text-m lbl) pos bytes-acc) rels-acc tc-r15-p win64-p))
+              ((has ext-m lbl)
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+                 (cons (xa-pk1-u32 (if (fx= op 9) 232 233) 0) bytes-acc)
+                 (cons (list (fx+ pos 1) 'x64-plt32 'ext lbl 0 (fx+ pos 5)) rels-acc) tc-r15-p win64-p))
+              (t
+               (error (cat "xa-emit-x64-obj-bundle-opts: undefined call/jmp target: " lbl))))))
+        ((5 6 8) ;; jcc / jcc-s / jmp-s (intra-.text)
+         (let* ((lbl (if (fx= op 8) (nth 1 ins) (nth 2 ins)))
+                (dst (get text-m lbl)))
+           (if (null dst)
+             (error (cat "xa-emit-x64-obj-bundle-opts: undefined intra-text branch target: " lbl))
+             (let ((nb (case op
+                         (5 (xa-enc-jcc-dst (nth 1 ins) lbl dst pos bytes-acc))
+                         (6 (xa-enc-jccs-raw (nth 1 ins) lbl pos text-m bytes-acc))
+                         (else (xa-enc-jmps-raw-to lbl pos text-m bytes-acc)))))
+               (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb rels-acc tc-r15-p win64-p)))))
+        ((15 16 17) ;; lea-rip, mov-rrip, mov-ripr -> x64-pc32
+         (let* ((lbl (if (fx= op 17) (nth 1 ins) (nth 2 ins)))
+                (r (if (fx= op 17) (nth 2 ins) (nth 1 ins)))
+                (opc (case op (15 141) (16 139) (else 137)))
+                (skind (xa-obj-x64-classify-lbl lbl text-m data-m bss-m ext-m))
+                (nb (cons (xa-pk3-u32 (xa-rex-w1 (xa-reg-hi r) 0) opc (xa-modrm 0 (xa-reg-lo r) 5) 0) bytes-acc))
+                (nr (cons (list (fx+ pos 3) 'x64-pc32 skind lbl 0 (fx+ pos 7)) rels-acc)))
+           (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m nb nr tc-r15-p win64-p)))
+        (47 (error (cat "xa-emit-x64-obj-bundle-opts: quad-label (op 47) is not permitted in .text: " (str (nth 1 ins)))))
+        (else
+         (xa-obj-x64-pass2-code-opts (cdr insts) (fx+ pos sz) text-m data-m bss-m ext-m
+           (xa-enc-inst-raw-opts ins pos text-m bytes-acc tc-r15-p win64-p) rels-acc tc-r15-p win64-p))))))
+
+;; Return true when x86-64 GPR number r is nonvolatile under the Windows x64 ABI (rbx,rbp,rsi,rdi,r12..r15).
+(def xa-obj-x64-win64-nonvol-p (r)
+  (or (fx= r 3) (fx= r 5) (fx= r 6) (fx= r 7)
+      (fx= r 12) (fx= r 13) (fx= r 14) (fx= r 15)))
+
+;; Collect per-function Win64 SEH prologue unwind records from normalized .text IR.
+;; Each record is (fn-name start-off end-off prolog-size ops-list) in ascending function order.
+(def xa-obj-x64-collect-unwind (insts pos tc-r15-p cur-fn cur-start in-pro pro-sz ops acc)
+  (if (null insts)
+    (let ((acc1 (if (and (not (null cur-fn)) (pairp ops))
+                  (cons (list cur-fn cur-start pos pro-sz (reverse ops)) acc)
+                  acc)))
+      (reverse acc1))
+    (let* ((ins (car insts))
+           (op (car ins)))
+      (if (fx= op 0)
+        (let ((lbl (nth 1 ins)))
+          (if (and (stringp lbl) (not (xa-obj-dot-lbl-p lbl)))
+            (let ((acc1 (if (and (not (null cur-fn)) (pairp ops))
+                          (cons (list cur-fn cur-start pos pro-sz (reverse ops)) acc)
+                          acc)))
+              (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p lbl pos t 0 nil acc1))
+            (xa-obj-x64-collect-unwind (cdr insts) pos tc-r15-p cur-fn cur-start nil pro-sz ops acc)))
+        (let* ((sz (xa-inst-size-opts ins pos tc-r15-p))
+               (npos (fx+ pos sz)))
+          (if (not in-pro)
+            (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)
+            (let ((rel-end (fx- npos cur-start)))
+              (if (fx> rel-end 255)
+                (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)
+                (cond
+                  ((fx= op 18)
+                   (let* ((r (nth 1 ins))
+                          (uop (if (xa-obj-x64-win64-nonvol-p r)
+                                 (list 'push-nonvol rel-end r)
+                                 (list 'alloc rel-end 8))))
+                     (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end (cons uop ops) acc)))
+                  ((fx= op 20)
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
+                     (cons (list 'alloc rel-end 8) ops) acc))
+                  ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
+                     (cons (list 'set-fpreg rel-end 5 0) ops) acc))
+                  ((and (fx= op 11) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
+                     (cons (list 'alloc rel-end (nth 2 ins)) ops) acc))
+                  ((and (or (fx= op 151) (fx= op 98))
+                        (fx= (nth 1 ins) 4)
+                        (fx>= (nth 3 ins) 6)
+                        (fx>= (nth 2 ins) 0)
+                        (fx= (fxand (nth 2 ins) 15) 0))
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
+                     (cons (list 'save-xmm128 rel-end (nth 3 ins) (nth 2 ins)) ops) acc))
+                  (t
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start nil pro-sz ops acc)))))))))))
+
+;; Assemble x86-64 code/data IR into a relocatable ObjBundle honoring tc-r15 and win64 COFF/.pdata options.
 (def xa-emit-x64-obj-bundle-opts (code-insts data-insts bss-size global-defs ext-syms opts)
-  (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts))
+  (let* ((tc-r15-p (not (null (xa-obj-x64-opt-get opts 'tc-r15 nil))))
+         (win64-p (not (null (xa-obj-x64-opt-get opts 'win64 nil)))))
+    (if (and (not tc-r15-p) (not win64-p))
+      (xa-emit-x64-obj-bundle code-insts data-insts bss-size global-defs ext-syms opts)
+      (let* ((ncode (xa-norm-insts code-insts))
+             (ndata (xa-norm-insts data-insts))
+             (cp1 (xa-obj-x64-pass1-opts ncode 0 (map) nil tc-r15-p))
+             (text-sz (nth 0 cp1))
+             (text-m (nth 1 cp1))
+             (text-ord (nth 2 cp1))
+             (dp1 (xa-obj-x64-pass1-opts ndata 0 (map) nil nil))
+             (data-sz (nth 0 dp1))
+             (data-m (nth 1 dp1))
+             (data-ord (nth 2 dp1))
+             (bss-pairs0 (xa-obj-x64-opt-get opts 'bss-labels nil))
+             (bss-pairs (if (null (assoc "xa_bss_base" bss-pairs0))
+                          (cons (cons "xa_bss_base" 0) bss-pairs0)
+                          bss-pairs0))
+             (bss-r (xa-obj-x64-index-bss bss-pairs (map) nil))
+             (bss-m (car bss-r))
+             (bss-syms (cdr bss-r))
+             (ext-m (xa-obj-x64-str-set ext-syms (map)))
+             (text-syms (xa-obj-x64-mk-sec-syms text-ord 'text text-sz 'func nil))
+             (data-syms (xa-obj-x64-mk-sec-syms data-ord 'data data-sz 'obj nil))
+             (local-defs (append text-syms (append data-syms bss-syms)))
+             (sym-m (xa-obj-x64-sym-map local-defs (map)))
+             (gdefs-resolved (xa-obj-x64-resolve-globals global-defs sym-m nil))
+             (cp2 (xa-obj-x64-pass2-code-opts ncode 0 text-m data-m bss-m ext-m nil nil tc-r15-p win64-p))
+             (text-bytes (xa-obj-unpack-chunks-loop (car cp2) nil))
+             (trelocs (cdr cp2))
+             (dp2 (xa-obj-x64-pass2-data ndata 0 text-m data-m bss-m ext-m nil nil))
+             (data-bytes (xa-obj-unpack-chunks-loop (car dp2) nil))
+             (drelocs (cdr dp2))
+             (lib-p (xa-obj-x64-opt-get opts 'lib-p nil))
+             (lib-pfx (xa-obj-x64-opt-get opts 'lib-pfx ""))
+             (os-name (if win64-p "windows" "android"))
+             (obj-fmt (if win64-p "coff64" "elf64")))
+        (if win64-p
+          (let ((unw (xa-obj-x64-collect-unwind ncode 0 tc-r15-p nil 0 nil 0 nil nil)))
+            (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
+                  text-bytes data-bytes bss-size
+                  trelocs drelocs local-defs gdefs-resolved ext-syms unw))
+          (list "x86-64" os-name obj-fmt lib-p lib-pfx 0 0
+                text-bytes data-bytes bss-size
+                trelocs drelocs local-defs gdefs-resolved ext-syms))))))
 
