@@ -1111,7 +1111,9 @@ static RtMetalStatus rt_metal_elem_check(RtMetalCtx *ctx, RtMetalSlot **out, con
     }
     if (!rt_metal_dims_ok(n, 0, 0)) return RT_METAL_ERR_OVERFLOW;
     for (int i = 0; i < nh; ++i) {
-        if (out[i]->logical_bytes < (uint64_t)n * (uint64_t)es[i]) return RT_METAL_ERR_INVALID_ARG;
+        uint64_t need = 0;
+        if (!rt_metal_mul_u64(n, es[i], &need)) return RT_METAL_ERR_OVERFLOW;
+        if (out[i]->logical_bytes < need) return RT_METAL_ERR_INVALID_ARG;
     }
     return RT_METAL_OK;
 }
@@ -1159,12 +1161,17 @@ RtMetalStatus rt_metal_embed_f32(RtMetalCtx *ctx, uint64_t h_table, uint64_t h_i
     }
     if (T == 0 || D == 0) return RT_METAL_OK;
     if (!rt_metal_dims_ok(T, D, V)) return RT_METAL_ERR_OVERFLOW;
-    uint64_t td = 0, vd = 0;
+    uint64_t td = 0, vd = 0, ids_bytes = 0, out_bytes = 0, table_bytes = 0;
     size_t id_bytes = (id_kind == RT_METAL_ID_I64) ? 8u : 4u;
-    if (!rt_metal_mul_u64(T, D, &td) || !rt_metal_mul_u64(V, D, &vd)) return RT_METAL_ERR_OVERFLOW;
+    /* V * D can reach 2^62, so every byte size is overflow-checked (V = D = 2^31: vd * 4 wraps to 0). */
+    if (!rt_metal_mul_u64(T, D, &td) || !rt_metal_mul_u64(V, D, &vd) ||
+        !rt_metal_mul_u64(T, id_bytes, &ids_bytes) || !rt_metal_mul_u64(td, sizeof(float), &out_bytes) ||
+        !rt_metal_mul_u64(vd, sizeof(float), &table_bytes)) {
+        return RT_METAL_ERR_OVERFLOW;
+    }
     if (td > (uint64_t)RT_METAL_MAX_DIM) return RT_METAL_ERR_OVERFLOW;
-    if (si->logical_bytes < (uint64_t)T * id_bytes || so->logical_bytes < td * 4u ||
-        st_->logical_bytes < vd * 4u || so == st_ || so == si) {
+    if (si->logical_bytes < ids_bytes || so->logical_bytes < out_bytes ||
+        st_->logical_bytes < table_bytes || so == st_ || so == si) {
         return RT_METAL_ERR_INVALID_ARG;
     }
     /* Shared storage: validate the ids on the host so a bad token fails deterministically. */

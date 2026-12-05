@@ -82,6 +82,7 @@ _Static_assert(offsetof(RtShmHeader, client_sleeping) == 52, "client_sleeping of
 /* rpc.shm fd whose flock(LOCK_EX) advertises server liveness; the daemon serves one ring per process. */
 static int rt_shm_lock_fd = -1;
 
+#if defined(__linux__)
 /* Cross-process futex wait (FUTEX_WAIT = 0, NEVER FUTEX_WAIT_PRIVATE). */
 static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
                                      const struct timespec *timeout) {
@@ -92,6 +93,40 @@ static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
 static inline long rt_shm_futex_wake(_Atomic uint32_t *uaddr, int count) {
     return syscall(SYS_futex, (uint32_t *)uaddr, FUTEX_WAKE, count, NULL, NULL, 0);
 }
+#else
+/* No cross-process futex on this host: poll the shared word in 50 us sleeps until it changes or the
+ * relative timeout elapses, with FUTEX_WAIT's return contract (0, or -1 with EAGAIN / ETIMEDOUT). */
+static inline long rt_shm_futex_wait(_Atomic uint32_t *uaddr, uint32_t expected,
+                                     const struct timespec *timeout) {
+    if (atomic_load_explicit(uaddr, memory_order_acquire) != expected) {
+        errno = EAGAIN;
+        return -1;
+    }
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const struct timespec tick = { 0, 50L * 1000L };
+    for (;;) {
+        (void)nanosleep(&tick, NULL);
+        if (atomic_load_explicit(uaddr, memory_order_acquire) != expected) return 0;
+        if (timeout) {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            int64_t el = (int64_t)(now.tv_sec - t0.tv_sec) * 1000000000LL + (int64_t)(now.tv_nsec - t0.tv_nsec);
+            if (el >= (int64_t)timeout->tv_sec * 1000000000LL + (int64_t)timeout->tv_nsec) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+        }
+    }
+}
+
+/* The polling waiter above needs no wakeup. */
+static inline long rt_shm_futex_wake(_Atomic uint32_t *uaddr, int count) {
+    (void)uaddr;
+    (void)count;
+    return 0;
+}
+#endif
 
 static inline uint64_t rt_shm_read_u64_le(const uint8_t *p) {
     uint64_t v = 0;

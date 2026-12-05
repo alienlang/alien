@@ -247,9 +247,12 @@ static bool rt_mtl_f32(const char *tok, float *out, RtMtlErr *e) {
     return true;
 }
 
-/* Requires a slot to hold at least a * b elements (a, b <= 2^32 so the product cannot wrap). */
+/* Requires a slot to hold at least x * y elements (an overflowing product is rejected, never wrapped). */
 static bool rt_mtl_need(const RtMtlArg *a, uint64_t x, uint64_t y, const char *what, RtMtlErr *e) {
-    uint64_t need = x * y;
+    uint64_t need = 0;
+    if (__builtin_mul_overflow(x, y, &need)) {
+        return rt_mtl_fail(e, "ERR_INVALID_ARG", "%s extent %" PRIu64 " x %" PRIu64 " overflows", what, x, y);
+    }
     if (a->s->numel < 0 || (uint64_t)a->s->numel < need) {
         return rt_mtl_fail(e, "ERR_INVALID_ARG", "%s needs %" PRIu64 " elements, handle has %" PRId64,
                            what, need, a->s->numel);
@@ -335,6 +338,7 @@ static void rt_mtl_cpu_q4(const float *a, const uint8_t *w, const float *s, floa
 
 /* Row RMSNorm with optional weight (FP64 sum of squares never overflows for f32 input). */
 static void rt_mtl_cpu_rmsnorm(const float *x, const float *w, float *y, uint32_t rows, uint32_t D, float eps) {
+    if (D == 0) return; /* an empty row has nothing to normalize (and ss / D would divide by zero) */
     for (uint64_t r = 0; r < rows; ++r) {
         double ss = 0.0;
         for (uint64_t j = 0; j < D; ++j) ss += (double)x[r * D + j] * (double)x[r * D + j];
@@ -583,6 +587,7 @@ static bool rt_mtl_v_rmsnorm(RtState *st, char **a, uint64_t *out, RtMtlErr *e) 
         return false;
     }
     *out = Y.h;
+    if (rows == 0 || D == 0) return true;
     if (st->is_metal) {
         return rt_mtl_status(st, rt_metal_rmsnorm_f32(st->metal, X.s->metal_handle, has_w ? W.s->metal_handle : 0,
                                                       Y.s->metal_handle, rows, D, eps),
@@ -634,6 +639,7 @@ static bool rt_mtl_v_softmax(RtState *st, char **a, uint64_t *out, RtMtlErr *e) 
         return false;
     }
     *out = Y.h;
+    if (rows == 0 || D == 0) return true;
     if (st->is_metal) {
         return rt_mtl_status(st, rt_metal_softmax_f32(st->metal, X.s->metal_handle, Y.s->metal_handle, rows, D),
                              "MTL_SOFTMAX", e);
