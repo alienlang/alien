@@ -1,0 +1,127 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Every use of an `(extern-c ...)` binding is a foreign call, in call-head position and as a first-class value:
+;; lowering resolves the binding before any builtin of the same name. The capability scanners read such a name as
+;; the builtin it shadows instead, which both let `!ffi` escape (a pure function could `funcall` / `apply` an
+;; `extern-c fx+`, pass it where a typed-effect callback is expected, or hand it to `pmap`/`pmap-vec`/`xa-try` as a
+;; worker) and rejected valid programs (an `extern-c print` charged `!io`, and `--caps ffi` refused a module calling
+;; it with "print requires capability io"). `extern-c` needs `--out-obj`, which the regress harness cannot pass to a
+;; case, so each source is built here by `./build/alien --out-obj`, plain and at -O2: every escape is refused with
+;; the `!ffi` or worker-purity diagnostic, the `--caps` runs behave, and the same programs without the `extern-c`
+;; line keep their old builtin behaviour.
+
+;; `(rc . stdout+stderr)` of building source `s` (written to `path`) with the `extra` flags.
+(def- build ((path str) (obj str) (s str) (extra (list str))) -> list (!fs !exec)
+  (let* ((_w (write-file path s))
+         (r (sys-exec (append (list "./build/alien" "--file" path) (append extra (list "--out-obj" obj))) ""))
+         (_u (sys-unlink path)))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; `t` when source `s` is refused with a diagnostic containing `diag`, plain and at -O2.
+(def- rejects-p ((path str) (obj str) (s str) (diag str)) -> bool (!fs !exec)
+  (let ((r1 (build path obj s nil))
+        (r2 (build path obj s (list "-O2"))))
+    (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) diag 0) 0)
+         (not (fx= (car r2) 0)) (fx>= (string-find (cdr r2) diag 0) 0))))
+
+;; `t` when source `s` builds, plain and at -O2.
+(def- builds-p ((path str) (obj str) (s str)) -> bool (!fs !exec)
+  (and (fx= (car (build path obj s nil)) 0) (fx= (car (build path obj s (list "-O2"))) 0)))
+
+;; `t` when source `s` builds under the extra flags `extra`.
+(def- builds-with-p ((path str) (obj str) (s str) (extra (list str))) -> bool (!fs !exec)
+  (fx= (car (build path obj s extra)) 0))
+
+;; `t` when source `s` is refused under the extra flags `extra` with a diagnostic containing `diag`.
+(def- rejects-with-p ((path str) (obj str) (s str) (extra (list str)) (diag str)) -> bool (!fs !exec)
+  (let ((r (build path obj s extra)))
+    (and (not (fx= (car r) 0)) (fx>= (string-find (cdr r) diag 0) 0))))
+
+;; A module binding `nm` to a C symbol with `decl`, whose `run` has capabilities `caps` and body `body`.
+(def- src ((decl str) (caps str) (body str)) -> str
+  (string-join
+    (list decl
+          (cat "(def run ((x i64)) -> i64 " caps " " body ")")
+          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+    "\n"))
+
+;; A module whose `run` passes `arg` to the effect-polymorphic `appl`, declaring capabilities `caps`.
+(def- poly-src ((decl str) (caps str) (arg str)) -> str
+  (string-join
+    (list decl
+          "(def (appl !e) ((f (fn (i64) i64 !e)) (x i64)) -> i64 !e (f x))"
+          (cat "(def run ((x i64)) -> i64 " caps " (appl " arg " x))")
+          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+    "\n"))
+
+;; A module whose `work` hands `arg` to `pmap` (a list worker form), declaring capabilities `caps`.
+(def- pmap-src ((decl str) (caps str) (arg str)) -> str
+  (string-join
+    (list decl
+          "(def pinc ((x i64)) -> i64 (+ x 1))"
+          (cat "(def work ((xs (list i64))) -> (list i64) " caps " (pmap " arg " xs))")
+          "(def run ((x i64)) -> i64 (!actors !ffi !dyn) (len (work (cons x nil))))"
+          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+    "\n"))
+
+;; A module whose `work` hands `arg` to `pmap-vec` (a vector worker form), declaring capabilities `caps`.
+(def- pmapvec-src ((decl str) (caps str) (arg str)) -> str
+  (string-join
+    (list decl
+          "(def pinc ((x i64)) -> i64 (+ x 1))"
+          (cat "(def work ((xs (vec i64))) -> (vec i64) " caps " (pmap-vec " arg " xs))")
+          "(def run ((x i64)) -> i64 (!ffi !dyn) (len (work (vec x))))"
+          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+    "\n"))
+
+;; Builds every first-class and capability case over an `extern-c` binding, plus its unshadowed control.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (path (cat "/tmp/alien_r15_fc_" tag ".aln"))
+         (obj (cat "/tmp/alien_r15_fc_" tag ".o"))
+         (dfx "(extern-c fx+ \"labs\" ((x i64)) -> i64)")
+         (dpr "(extern-c print \"labs\" ((x i64)) -> i64)")
+         (ffi-req "requires !ffi")
+         (res (list
+                ;; funcall / apply of an extern-c binding from a pure function.
+                (rejects-p path obj (src dfx "" "(funcall fx+ x)") ffi-req)
+                (rejects-p path obj (src dpr "" "(apply print (cons x nil))") ffi-req)
+                ;; The same through a `(fn (i64) i64)` parameter of another function.
+                (rejects-p path obj
+                  (string-join
+                    (list dfx
+                          "(def use2 ((f (fn (i64) i64)) (x i64)) -> i64 !dyn (funcall f x))"
+                          "(def run ((x i64)) -> i64 !dyn (use2 fx+ x))"
+                          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+                    "\n")
+                  ffi-req)
+                ;; An extern-c binding passed where an effect-polymorphic callback is expected.
+                (rejects-p path obj (poly-src dpr "(!io !dyn)" "print") ffi-req)
+                ;; Worker purity: pmap and pmap-vec must refuse a foreign worker.
+                (rejects-p path obj (pmap-src dfx "(!actors !ffi)" "fx+") "worker function must be pure")
+                (rejects-p path obj (pmapvec-src dfx "!ffi" "fx+") "worker function must be pure")
+                ;; `xa-try` over an extern-c thunk is a foreign call, not the builtin it shadows.
+                (rejects-p path obj
+                  (string-join
+                    (list "(extern-c getpid \"getpid\" () -> i64)"
+                          "(def run ((x i64)) -> i64 !try (xa-try getpid))"
+                          "(export-c \"alien_run\" run ((x i64)) -> i64)")
+                    "\n")
+                  ffi-req)
+                ;; `--caps`: a module calling an extern-c `print` needs `ffi`, not the builtin's `io`.
+                (builds-with-p path obj (src dpr "!ffi" "(print x)") (list "--caps" "ffi"))
+                (rejects-with-p path obj (src dpr "!ffi" "(print x)") (list "--caps" "io")
+                  "declared !ffi not allowed by module --caps")
+                ;; A real `!io` builtin still needs `io` in `--caps`.
+                (rejects-with-p path obj
+                  (string-join (list "(def run ((x i64)) -> i64 !io (print x))"
+                                     "(export-c \"alien_run\" run ((x i64)) -> i64)")
+                    "\n")
+                  (list "--caps" "ffi") "declared !io not allowed by module --caps")
+                ;; Controls with no `extern-c`: the builtins keep their own rules.
+                (builds-p path obj (src "" "(!io !dyn)" "(funcall print x)"))
+                (builds-p path obj (poly-src "" "(!io !dyn)" "print"))
+                (builds-p path obj (pmap-src "" "!actors" "pinc"))
+                (builds-p path obj (pmapvec-src "" "" "pinc"))
+                (rejects-p path obj (src "" "" "(funcall print x)") "requires !io")))
+         (_u (sys-unlink obj)))
+    res))

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 530 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 532 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -172,7 +172,7 @@ func xaAirErrP(res XaAirRes) bool {
 	return (alHead(res) == nil)
 }
 
-// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 8 elements build the
+// Converts a Lisp list into a fixed-length vector, handling the empty-list case. Lists of up to 16 elements build the
 // vector with one direct `vec` call: `apply` on the variadic `vec` walks the list twice and allocates twice.
 func xaAirListToVec(xs []any) []any {
 	if (xs == nil) {
@@ -217,8 +217,166 @@ func xaAirListToVec(xs []any) []any {
 										alHead(t7),
 									}
 								} else {
-									return alApply(vec, xs)
+									return xaAirListToVecLong(xs, alTail(t7))
 								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// xa-air-list-to-vec for a list of more than 8 elements (`t8`: the cell of its ninth): one direct `vec` call up to 16
+// elements, `apply` beyond.
+func xaAirListToVecLong(xs []any, t8 any) []any {
+	c1 := alTail(xs)
+	c2 := alTail(c1)
+	c3 := alTail(c2)
+	c4 := alTail(c3)
+	c5 := alTail(c4)
+	c6 := alTail(c5)
+	c7 := alTail(c6)
+	t9 := alTail(t8)
+	if (t9 == nil) {
+		return []any{
+			alHead(xs),
+			alHead(c1),
+			alHead(c2),
+			alHead(c3),
+			alHead(c4),
+			alHead(c5),
+			alHead(c6),
+			alHead(c7),
+			alHead(t8),
+		}
+	} else {
+		t10 := alTail(t9)
+		if (t10 == nil) {
+			return []any{
+				alHead(xs),
+				alHead(c1),
+				alHead(c2),
+				alHead(c3),
+				alHead(c4),
+				alHead(c5),
+				alHead(c6),
+				alHead(c7),
+				alHead(t8),
+				alHead(t9),
+			}
+		} else {
+			t11 := alTail(t10)
+			if (t11 == nil) {
+				return []any{
+					alHead(xs),
+					alHead(c1),
+					alHead(c2),
+					alHead(c3),
+					alHead(c4),
+					alHead(c5),
+					alHead(c6),
+					alHead(c7),
+					alHead(t8),
+					alHead(t9),
+					alHead(t10),
+				}
+			} else {
+				t12 := alTail(t11)
+				if (t12 == nil) {
+					return []any{
+						alHead(xs),
+						alHead(c1),
+						alHead(c2),
+						alHead(c3),
+						alHead(c4),
+						alHead(c5),
+						alHead(c6),
+						alHead(c7),
+						alHead(t8),
+						alHead(t9),
+						alHead(t10),
+						alHead(t11),
+					}
+				} else {
+					t13 := alTail(t12)
+					if (t13 == nil) {
+						return []any{
+							alHead(xs),
+							alHead(c1),
+							alHead(c2),
+							alHead(c3),
+							alHead(c4),
+							alHead(c5),
+							alHead(c6),
+							alHead(c7),
+							alHead(t8),
+							alHead(t9),
+							alHead(t10),
+							alHead(t11),
+							alHead(t12),
+						}
+					} else {
+						t14 := alTail(t13)
+						if (t14 == nil) {
+							return []any{
+								alHead(xs),
+								alHead(c1),
+								alHead(c2),
+								alHead(c3),
+								alHead(c4),
+								alHead(c5),
+								alHead(c6),
+								alHead(c7),
+								alHead(t8),
+								alHead(t9),
+								alHead(t10),
+								alHead(t11),
+								alHead(t12),
+								alHead(t13),
+							}
+						} else {
+							t15 := alTail(t14)
+							if (t15 == nil) {
+								return []any{
+									alHead(xs),
+									alHead(c1),
+									alHead(c2),
+									alHead(c3),
+									alHead(c4),
+									alHead(c5),
+									alHead(c6),
+									alHead(c7),
+									alHead(t8),
+									alHead(t9),
+									alHead(t10),
+									alHead(t11),
+									alHead(t12),
+									alHead(t13),
+									alHead(t14),
+								}
+							} else if (alTail(t15) == nil) {
+								return []any{
+									alHead(xs),
+									alHead(c1),
+									alHead(c2),
+									alHead(c3),
+									alHead(c4),
+									alHead(c5),
+									alHead(c6),
+									alHead(c7),
+									alHead(t8),
+									alHead(t9),
+									alHead(t10),
+									alHead(t11),
+									alHead(t12),
+									alHead(t13),
+									alHead(t14),
+									alHead(t15),
+								}
+							} else {
+								return alApply(vec, xs)
 							}
 						}
 					}
@@ -4591,6 +4749,12 @@ func xaAirVSetEqP(m1 any, m2 any, orderedKeys any) any {
 	}
 }
 
+// True when `new`, the xa-air-v-set-union of the set `old` (nil for empty) with another set, has more members than
+// `old`: a union contains `old`, so equal sizes mean equal sets and no key scan is needed.
+func xaAirVSetGrewP(old any, new_2 any) any {
+	return (!(func() any { if (old == nil) { return 0 }; return alLen(old) }() == func() any { if (new_2 == nil) { return 0 }; return alLen(new_2) }()))
+}
+
 // Pushes a block ID onto a dataflow worklist if not already queued, updating the membership map.
 func xaAirVWlPush(b any, wl any, inWl any) any {
 	if (!(alTruthy(xaSbHasP(b, inWl)))) {
@@ -6136,10 +6300,11 @@ func xaAirVMemOperands(args any) any {
 }
 
 // Resolves the heap-layout window governing a constant-offset access on a val base: the nearest `kind`
-// refinement, superseded by a `tag` refinement contradicting it. A value re-proven to carry pointer tag N on
-// this edge is no longer described by an ancestor kind of a different tag (a union member guard reads the
-// header of a tag-5 object the compiler statically knows as a string), so only tag N's open-ended window
-// applies. Returns `(name tag min-off max-off var-size-p)`, or nil when no layout is known.
+// refinement, or only the header word of a tag-N object when a `tag` refinement contradicts that kind. Facts that
+// disagree describe a path no value takes, and the one access the compiler emits there is a union member guard
+// reading the header of a tag-5 object it statically knows as a string, so every other offset fails closed and a
+// contradicting non-pointer tag (0 or 7) admits none. Returns `(name tag min-off max-off var-size-p)`, or nil when
+// no layout is known.
 func xaAirVOffsetWindow(bname any, valtbl any, blocks any) any {
 	kf := xaAirVChainGetFactLoop(bname, "kind", valtbl, blocks, map[any]any{}, 0)
 	if (kf == nil) {
@@ -6152,10 +6317,12 @@ func xaAirVOffsetWindow(bname any, valtbl any, blocks any) any {
 		} else {
 			tf := xaAirVChainGetFactLoop(bname, "tag", valtbl, blocks, map[any]any{}, 0)
 			tg := func() any { if (tf == nil) { return nil }; return alTail(tf) }()
-			if (numberp(tg) && (!(tg == nth(1, kinfo)))) {
-				return []any{alCat("tag ", alStr(tg)), tg, (0 - tg), -1, true}
-			} else {
+			if ((!numberp(tg)) || (tg == nth(1, kinfo))) {
 				return []any{kname, nth(1, kinfo), nth(2, kinfo), nth(3, kinfo), nth(4, kinfo)}
+			} else if ((tg >= 1) && (tg <= 6)) {
+				return []any{alCat(kname, alCat(" refined to tag ", alStr(tg))), tg, (0 - tg), (0 - tg), nil}
+			} else {
+				return []any{alCat(kname, alCat(" refined to non-pointer tag ", alStr(tg))), tg, 0, -8, nil}
 			}
 		}
 	}
@@ -10385,9 +10552,17 @@ func xaAirVPropArenaEdges(edges any, aout any, kout any, blocks any, rstackM any
 			}
 		}()
 		newK := func() any { if (seenP == nil) { return edgeK }; return xaAirVSetUnion(alTail(oldKh), edgeK, orderedVars) }()
-		changed := ((seenP == nil) ||
-			(!(alTruthy(xaAirVArenaValsEqP(alTail(oldAh), newA, orderedVars)))) ||
-			(!(alTruthy(xaAirVSetEqP(alTail(oldKh), newK, orderedVars)))))
+		changed := alOr(
+			(seenP == nil),
+			func() any {
+				return alOr(
+					(!(alTruthy(xaAirVArenaValsEqP(alTail(oldAh), newA, orderedVars)))),
+					func() any {
+						return xaAirVSetGrewP(alTail(oldKh), newK)
+					},
+				)
+			},
+		)
 		wp := func() any { if alTruthy(changed) { return xaAirVWlPush(tb, wl, inWl) }; return alCons(wl, inWl) }()
 		return xaAirVPropArenaEdges(
 			alTail(edges),
@@ -11640,9 +11815,17 @@ func xaAirVP1PropEdges(edges any, dout any, pout any, blocks any, dinM any, pinM
 		seenP := (!(oldDh == nil))
 		newD := func() any { if (seenP == nil) { return edgeD }; return xaAirVSetUnion(alTail(oldDh), edgeD, orderedVars) }()
 		newP := func() any { if (seenP == nil) { return edgeP }; return xaAirVSetUnion(alTail(oldPh), edgeP, orderedVars) }()
-		changed := ((seenP == nil) ||
-			(!(alTruthy(xaAirVSetEqP(alTail(oldDh), newD, orderedVars)))) ||
-			(!(alTruthy(xaAirVSetEqP(alTail(oldPh), newP, orderedVars)))))
+		changed := alOr(
+			(seenP == nil),
+			func() any {
+				return alOr(
+					xaAirVSetGrewP(alTail(oldDh), newD),
+					func() any {
+						return xaAirVSetGrewP(alTail(oldPh), newP)
+					},
+				)
+			},
+		)
 		wp := func() any { if alTruthy(changed) { return xaAirVWlPush(tb, wl, inWl) }; return alCons(wl, inWl) }()
 		return xaAirVP1PropEdges(
 			alTail(edges),
@@ -13458,7 +13641,7 @@ func xaAirVConsumeProp(edges any, cout any, blocks any, cinM any, wl any, inWl a
 		edgeC := xaAirVConsumeEdgeParams(argOps, tparams, cout, valtbl, blocks, cclean)
 		oldH := xaSbGet(tb, cinM)
 		newC := func() any { if (oldH == nil) { return edgeC }; return xaAirVSetUnion(alTail(oldH), edgeC, orderedVars) }()
-		changed := ((oldH == nil) || (!(alTruthy(xaAirVSetEqP(alTail(oldH), newC, orderedVars)))))
+		changed := alOr((oldH == nil), func() any { return xaAirVSetGrewP(alTail(oldH), newC) })
 		wp := func() any { if alTruthy(changed) { return xaAirVWlPush(tb, wl, inWl) }; return alCons(wl, inWl) }()
 		return xaAirVConsumeProp(
 			alTail(edges),
@@ -14996,10 +15179,40 @@ func xaAirM4aSelftest() any {
 		},
 	}
 	e6 := xaAirM4aCheckPassAll(r1PosUnpriv, nil, e5)
-	if (e6 == nil) {
+	owNeg := []any{
+		[]any{
+			"rev-ow-pair-tag5-far",
+			"(air-module ow1 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 4096))) (ret w))))",
+		},
+		[]any{
+			"rev-ow-pair-tag5-car",
+			"(air-module ow2 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 5)))\n                    (= (w val) (l.load val q (i 7))) (ret w))))",
+		},
+		[]any{
+			"rev-ow-string-tag5-past-hdr",
+			"(air-module ow3 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i 3))) (ret w))))",
+		},
+		[]any{
+			"rev-ow-pair-tag0-word",
+			"(air-module ow4 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 0)))\n                    (= (w i64) (l.load i64 q (i 8))) (ret w))))",
+		},
+	}
+	e7 := xaAirM4aCheckRejectAll(owNeg, nil, e6)
+	owPos := []any{
+		[]any{
+			"rev-ow-pos-string-tag5-hdr",
+			"(air-module ow5 (func f ((x val)) -> (i64) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind string))) (= (q val) (h.refine p (tag 5)))\n                    (= (w i64) (l.load i64 q (i -5))) (ret w))))",
+		},
+		[]any{
+			"rev-ow-pos-pair-tag1-cdr",
+			"(air-module ow6 (func f ((x val)) -> (val) (attrs (effects read) (caps))\n                  (block entry ((x val)) (= (p val) (h.refine x (kind pair))) (= (q val) (h.refine p (tag 1)))\n                    (= (w val) (l.load val q (i 15))) (ret w))))",
+		},
+	}
+	e8 := xaAirM4aCheckPassAll(owPos, nil, e7)
+	if (e8 == nil) {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
-		return []any{nil, "xa-air-m4a-selftest", reverse(e6)}
+		return []any{nil, "xa-air-m4a-selftest", reverse(e8)}
 	}
 }
 

@@ -16023,6 +16023,32 @@
     (and (xa-be-x64-tail-frame-test-loop fns target a64-p nil)
          (xa-be-x64-tail-frame-test-loop fns target a64-p t))))
 
+;; Normal successor lists (xa-air-ra-mblk-norm-succs) of MIR blocks `blks` from index `i` down to 0, in block order.
+(def xa-be-x64-norm-succs-loop (blks i acc)
+  (if (fx< i 0)
+    acc
+    (xa-be-x64-norm-succs-loop blks (fx- i 1) (cons (xa-air-ra-mblk-norm-succs (vec-ref blks i)) acc))))
+
+;; Arena-edge shape `m1` .. `m5` of xa-air-ra-arena-edge-air built by the x86-64 (`x64-`) or AArch64 (`a64-`) backend's
+;; own MIR builder, then allocated by linear scan or, under a leading `fast-`, the fast allocator. Each block must get
+;; the normal successors the AIR-to-MIR bridge derives (a lost normal edge would escape the arena region checks), so
+;; the allocator refuses m3 .. m5 naming the handler and the post-RA checker's `(ok errs)` accepts m1/m2.
+(def xa-be-x64-arena-edge-refusal (which)
+  (let* ((fast-p (and (fx> (len which) 5) (string-eq-at which 0 "fast-")))
+         (n0 (if fast-p (sub which 5 (len which)) which))
+         (a64-p (and (fx> (len n0) 4) (string-eq-at n0 0 "a64-")))
+         (x64-p (and (fx> (len n0) 4) (string-eq-at n0 0 "x64-")))
+         (_pok (if (or a64-p x64-p) t (error (cat "be-arena-edge: expected an x64- or a64- shape, got " which))))
+         (tgt (if a64-p (xa-air-ra-target-a64) (xa-air-ra-target-x64)))
+         (f (cdr (xa-air-parse-func (car (xa-std-parse-lisp (xa-air-ra-arena-edge-air (sub n0 4 (len n0))))))))
+         (mfn (car (if a64-p (xa-be-a64-build-mir f tgt) (xa-be-x64-build-mir f tgt))))
+         (blks (xa-air-ra-mfn-blks mfn))
+         (bblks (xa-air-ra-mfn-blks (xa-air-ra-from-air-fn f tgt))))
+    (if (equal (xa-be-x64-norm-succs-loop blks (fx- (vec-len blks) 1) nil)
+               (xa-be-x64-norm-succs-loop bblks (fx- (vec-len bblks) 1) nil))
+      (xa-air-ra-check-result mfn tgt (if fast-p (xa-air-ra-allocate-fast mfn tgt) (xa-air-ra-allocate mfn tgt)))
+      (error (cat "be-arena-edge: backend MIR normal successors differ from the AIR-to-MIR bridge for " which)))))
+
 ;; Selftest helper: collect the `jl` targets of every contiguous sandbox fuel tick (gs:[328] load, `sub 1`, store, `jl`).
 (def xa-be-x64-ir-fuel-tick-tgts (ir acc)
   (cond
