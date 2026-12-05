@@ -911,7 +911,7 @@
                   (cbs (xa-ffi-collect-callbacks cmod0b))
                   (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
-                                 (xa-append-fast u-refs (xa-obj-rt-extra-roots lib-p1 has-ffi bclo-flbls))))
+                                 (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts td1 nil extra-roots nil))
                   (rt-mod (car rt-pr))
                   (rt-fn-lbl-map (cdr rt-pr))
@@ -919,10 +919,10 @@
                   (rt-mod-data (xa-air-mod-data rt-mod))
                   (rt-dm (xa-be-a64-build-data-map-loop rt-mod-data (map)))
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
-                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder.
-                  (rt-fns (if apple-p
-                            (xa-air-rt-pal-drop-fallback-tramp (xa-air-mod-funcs rt-mod) nil)
-                            (xa-air-mod-funcs rt-mod)))
+                  ;; Apple: the machine-level pthread trampoline replaces the fail-closed AIR placeholder, only when the
+                  ;; shaker kept it (objects that never start a thread must not reference its prep/fini helpers).
+                  (pswap (xa-obj-a64-apple-pthread-swap apple-p (xa-air-mod-funcs rt-mod)))
+                  (rt-fns (car pswap))
                   (rr (xa-obj-a64-compile-fns rt-fns rt-fn-lbl-map rt-dm cmod0r ra-tgt nil))
                   (cmod1 (car rr))
                   (rt-irs (cdr rr))
@@ -935,11 +935,8 @@
                   (modf (car ipr))
                   (init-ir (cdr ipr))
                   (bclo-refs-f (xa-be-a64-merge-bclos bclo-refs3 (xa-air-rt-collect-bclo-refs nil modf)))
-                  ;; Apple objects also carry the machine-level pthread start trampoline (x28/x27/x26 setup).
-                  (tramp-ir (if apple-p
-                              (xa-append-fast (xa-obj-a64-rt-tramps t (or lib-p1 has-ffi))
-                                (xa-air-rt-pal-a64-pthread-tramp-ir))
-                              (xa-obj-a64-rt-tramps nil (or lib-p1 has-ffi))))
+                  ;; Apple objects that start threads also carry the machine-level pthread start trampoline (pswap).
+                  (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps apple-p (or lib-p1 has-ffi)) (cdr pswap)))
                   ;; export-c entry points and ffi-callback trampolines (R8 #3), as in xa-obj-finish-a64.
                   (exp-ir (xa-obj-a64-emit-tramps-opts exps pfx td1 fn-lbl-map lib-p1 nil))
                   (cb-ir (xa-be-a64-emit-callback-tramps cbs lib-p1 td1 fn-lbl-map))
@@ -977,7 +974,13 @@
                            (cons "main" exp-csyms)))
                   (opts (list (cons 'lib-p lib-p1) (cons 'lib-pfx pfx) (cons 'minos nil) (cons 'sdk nil)
                               (cons 'bss-lbls (cddr rt-split))))
-                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts)))
+                  (bundle (xa-be-a64-emit-obj-bundle code-all data-all (cadr rt-split) gdefs nil td1 opts))
+                  ;; Fail closed on any unresolved internal symbol (a runtime routine the shaker dropped), as stock does.
+                  ;; Legitimate imports: the PAL and user extern-c set, every call-ext of the ACR runtime routines, and
+                  ;; the madvise/_exit calls xa-acr-a64-strip-svc-apple substitutes for Linux svc traps.
+                  (acr-exts (xa-air-rt-pal-ext-names-loop opt-rforms0 (list "madvise" "_exit")))
+                  (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle)
+                           (xa-obj-str-set-loop acr-exts (xa-obj-allowed-exts-td exts td1)))))
              (if apple-p
                (xa-obj-macho-emit bundle)
                (xa-obj-elf-emit bundle)))))))))

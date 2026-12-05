@@ -1099,7 +1099,7 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
             extra_roots = xa_obj_a64_darwin_main_roots(
                 apple_p,
                 lib_p1,
-                xa_append_fast(u_refs, xa_obj_rt_extra_roots(lib_p1, has_ffi, bclo_flbls))
+                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
             )
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None)
             rt_mod = head(rt_pr)
@@ -1108,11 +1108,8 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
             rt_mod_data = xa_air_mod_data(rt_mod)
             rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
             cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c)
-            rt_fns = (
-                xa_air_rt_pal_drop_fallback_tramp(xa_air_mod_funcs(rt_mod), None)
-                if al_truthy(apple_p)
-                else xa_air_mod_funcs(rt_mod)
-            )
+            pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod))
+            rt_fns = head(pswap)
             rr = xa_obj_a64_compile_fns(rt_fns, rt_fn_lbl_map, rt_dm, cmod0r, ra_tgt, None)
             cmod1 = head(rr)
             rt_irs = tail(rr)
@@ -1125,13 +1122,9 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
             modf = head(ipr)
             init_ir = tail(ipr)
             bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf))
-            tramp_ir = (
-                xa_append_fast(
-                    xa_obj_a64_rt_tramps(True, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
-                    xa_air_rt_pal_a64_pthread_tramp_ir()
-                )
-                if al_truthy(apple_p)
-                else xa_obj_a64_rt_tramps(None, (lib_p1 if al_truthy(lib_p1) else has_ffi))
+            tramp_ir = xa_append_fast(
+                xa_obj_a64_rt_tramps(apple_p, (lib_p1 if al_truthy(lib_p1) else has_ffi)),
+                tail(pswap)
             )
             exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None)
             cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map)
@@ -1182,6 +1175,11 @@ def xa_acr_compile_a64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx):
                 cons(sym("bss-lbls"), tail(tail(rt_split)))
             ]
             bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, td1, opts)
+            acr_exts = xa_air_rt_pal_ext_names_loop(opt_rforms0, ["madvise", "_exit"])
+            _xchk = xa_obj_check_exts(
+                xa_obj_b_exts(bundle),
+                xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1))
+            )
             if al_truthy(apple_p):
                 return xa_obj_macho_emit(bundle)
             else:

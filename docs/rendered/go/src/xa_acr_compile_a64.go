@@ -1407,7 +1407,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			extraRoots := xaObjA64DarwinMainRoots(
 				appleP,
 				libP1,
-				xaAppendFast(uRefs, xaObjRtExtraRoots(libP1, hasFfi, bcloFlbls)),
+				xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP1, hasFfi, bcloFlbls)),
 			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
@@ -1416,7 +1416,8 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			rtModData := xaAirModData(rtMod)
 			rtDm := xaBeA64BuildDataMapLoop(rtModData, map[any]any{})
 			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
-			rtFns := func() any { if alTruthy(appleP) { return xaAirRtPalDropFallbackTramp(xaAirModFuncs(rtMod), nil) }; return xaAirModFuncs(rtMod) }()
+			pswap := xaObjA64ApplePthreadSwap(appleP, xaAirModFuncs(rtMod))
+			rtFns := alHead(pswap)
 			rr := xaObjA64CompileFns(rtFns, rtFnLblMap, rtDm, cmod0r, raTgt, nil)
 			cmod1 := alHead(rr)
 			rtIrs := alTail(rr)
@@ -1429,16 +1430,7 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			modf := alHead(ipr)
 			initIr := alTail(ipr)
 			bcloRefsF := xaBeA64MergeBclos(bcloRefs3, xaAirRtCollectBcloRefs(nil, modf))
-			trampIr := func() any {
-				if alTruthy(appleP) {
-					return xaAppendFast(
-						xaObjA64RtTramps(true, alOr(libP1, func() any { return hasFfi })),
-						xaAirRtPalA64PthreadTrampIr(),
-					)
-				} else {
-					return xaObjA64RtTramps(nil, alOr(libP1, func() any { return hasFfi }))
-				}
-			}()
+			trampIr := xaAppendFast(xaObjA64RtTramps(appleP, alOr(libP1, func() any { return hasFfi })), alTail(pswap))
 			expIr := xaObjA64EmitTrampsOpts(exps, pfx, td1, fnLblMap, libP1, nil)
 			cbIr := xaBeA64EmitCallbackTramps(cbs, libP1, td1, fnLblMap)
 			saP := xaObjSaAnchorP(libP1, exps, cbs)
@@ -1497,6 +1489,8 @@ func xaAcrCompileA64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 				alCons(alSym("bss-lbls"), alTail(alTail(rtSplit))),
 			}
 			bundle := xaBeA64EmitObjBundle(codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, nil, td1, opts)
+			acrExts := xaAirRtPalExtNamesLoop(optRforms0, []any{"madvise", "_exit"})
+			_xchk := xaObjCheckExts(xaObjBExts(bundle), xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)))
 			if alTruthy(appleP) {
 				return xaObjMachoEmit(bundle)
 			} else {

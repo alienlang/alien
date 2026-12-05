@@ -1321,7 +1321,8 @@
                  (p i64 (if (!= addr 0) (call "rt_pal_sockaddr_to_darwin" addr addrlen sa_i) 0))
                  (dfl0 i64 (and flags -16449)) ;; strip Linux MSG_NOSIGNAL=0x4000 and MSG_DONTWAIT=0x40
                  (dfl i64 (if (!= (and flags 64) 0) (or dfl0 128) dfl0))
-                 (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p addrlen)))
+                 (dlen i64 (if (!= p 0) (call "rt_pal_sockaddr_len_darwin" p addrlen) 0))
+                 (rc i64 (call-ext-raw "sendto" 0 fd buf n dfl p dlen)))
             (if (< rc 0) (tailcall "rt_pal_neg_errno"))
             (ret rc)))
         (portable
@@ -1372,7 +1373,9 @@
       (if (== optname 9) (ret 8))        ;; SO_KEEPALIVE
       (if (== optname 10) (ret 256))     ;; SO_OOBINLINE (0x100)
       (if (== optname 13) (ret 4224))    ;; SO_LINGER -> SO_LINGER_SEC (0x1080, seconds like Linux)
-      (if (== optname 15) (ret 512))     ;; SO_REUSEPORT (0x200)
+      ;; SO_REUSEPORT (0x200). XNU has no SO_REUSEPORT_LB (that is FreeBSD's 0x10000): Darwin shares the port
+      ;; but does not load-balance accepts across listeners, so one listener may take every connection.
+      (if (== optname 15) (ret 512))
       (if (== optname 18) (ret 4100))    ;; SO_RCVLOWAT (0x1004)
       (if (== optname 19) (ret 4099))    ;; SO_SNDLOWAT (0x1003)
       (if (== optname 20) (ret 4102))    ;; SO_RCVTIMEO (0x1006)
@@ -1535,20 +1538,31 @@
           (tailcall "rt_pal_futex_wake" addr val))
         (ret -38)))
 
-    ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2).
+    ;; Bridge Linux fcntl(fd, cmd, arg) to Apple variadic fcntl(2), translating every command the runtime issues.
+    ;; F_DUPFD/F_GETFD pass through, F_DUPFD_CLOEXEC 1030 -> 67, O_NONBLOCK/O_APPEND flags map both ways, others -EINVAL.
     (routine "rt_pal_sys_fcntl" ((fd i64) (cmd i64) (arg i64)) -> (i64)
       (attrs noguard)
       (impl
         (apple
-          (if (== cmd 2) (tailcall "rt_pal_fcntl_cloexec" fd))
-          (if (== cmd 3)
+          (let ((dcmd i64 (if (== cmd 1030) 67 (if (or (== cmd 0) (== cmd 1)) cmd -1))))
+            (if (>= dcmd 0)
+              (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd dcmd arg)))))
+                (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+                (ret rc))))
+          (if (== cmd 2)
+            (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 2 (and arg 1))))))
+              (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+              (ret 0)))
+          (if (or (== cmd 3) (== cmd 4))
             (let ((fl i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 3)))))
               (if (< fl 0) (tailcall "rt_pal_neg_errno"))
-              (ret (if (!= (and fl 4) 0) 2048 0))))
-          (if (== cmd 4) (tailcall "rt_pal_fcntl_nonblock" fd (if (!= (and arg 2048) 0) 1 0)))
-          (let ((rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd cmd arg)))))
-            (if (< rc 0) (tailcall "rt_pal_neg_errno"))
-            (ret rc)))
+              (if (== cmd 3)
+                (ret (or (and fl 3) (or (if (!= (and fl 4) 0) 2048 0) (if (!= (and fl 8) 0) 1024 0)))))
+              (let* ((nfl i64 (or (and fl -13) (or (if (!= (and arg 2048) 0) 4 0) (if (!= (and arg 1024) 0) 8 0))))
+                     (rc i64 (sext i64 (trunc i32 (call-ext-raw "fcntl" 2 fd 4 nfl)))))
+                (if (< rc 0) (tailcall "rt_pal_neg_errno"))
+                (ret 0))))
+          (ret -22))
         (portable
           (ret (sys fcntl fd cmd arg)))))
 

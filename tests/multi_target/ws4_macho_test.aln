@@ -11,6 +11,16 @@
     (apply vec (reverse acc))
     (xa-ws4-list-to-vec-rev (cdr bs) (cons (fxand (car bs) 255) acc))))
 
+;; Convert the flat Mach-O byte string returned by `xa-obj-macho-emit` into a list of byte integers.
+(def xa-ws4-str-to-list (s i acc)
+  (if (fx< i 0) acc (xa-ws4-str-to-list s (fx- i 1) (cons (fxand (byte s i) 255) acc))))
+
+;; Emit a Mach-O object for bundle b and return its bytes as a list of byte integers.
+(def xa-ws4-macho-bytes (b)
+  (let ((s (xa-obj-macho-emit b)))
+    (xa-ws4-assert (stringp s) "xa-obj-macho-emit must return a flat byte string")
+    (xa-ws4-str-to-list s (fx- (len s) 1) nil)))
+
 ;; Convert a list of byte integers into packed chunks for `xa-write-elf-raw`.
 (def xa-ws4-bytes-to-packed-loop (bs n acc)
   (if (null bs)
@@ -248,13 +258,20 @@
                     dummy-text dummy-data 0
                     (list (xa-obj-mk-treloc 0 'a64-ldst64-lo12 'data "d0" 4 4))
                     nil (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
-         (r-align (xa-try (lambda () (xa-obj-macho-emit b-align)))))
+         (r-align (xa-try (lambda () (xa-obj-macho-emit b-align))))
+         ;; 5. Overlapping .data pointer relocations (offsets 0 and 4) must fail closed
+         (b-ovl (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                  dummy-text (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0 nil
+                  (list (xa-obj-mk-dreloc 0 'data "d0" 0) (xa-obj-mk-dreloc 4 'data "d0" 0))
+                  (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-ovl (xa-try (lambda () (xa-obj-macho-emit b-ovl)))))
     (xa-ws4-assert (eq (vec-ref r-missing 0) 'err) "missing internal symbol must fail closed")
     (xa-ws4-assert (fx>= (string-find (vec-ref r-missing 1) "missing_lbl" 0) 0)
       "missing internal symbol error must name missing_lbl")
     (xa-ws4-assert (eq (vec-ref r-addend 0) 'err) "out-of-range 24-bit ADDEND must fail closed")
     (xa-ws4-assert (eq (vec-ref r-dup 0) 'err) "duplicate global symbol must fail closed")
     (xa-ws4-assert (eq (vec-ref r-align 0) 'err) "misaligned ldst64-lo12 must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-ovl 0) 'err) "overlapping .data relocations must fail closed")
     t))
 
 ;; Test AArch64 call.ext & call.ext.raw lowering (Darwin variadic stack vs Linux regs, 0B alloc when argc==nfixed,
@@ -392,7 +409,7 @@
          ;; 1. macOS ARM64 object (default minos=14.0.0, sdk=0)
          (b-darwin (xa-be-a64-emit-obj-bundle code-all data-all 8192 globals-darwin exts-darwin td-darwin
                      '((lib-p . nil) (lib-pfx . "ws4_") (minos . 0) (sdk . 0))))
-         (m-darwin (xa-obj-macho-emit b-darwin))
+         (m-darwin (xa-ws4-macho-bytes b-darwin))
          ;; 2. iOS ARM64 library object (default minos=17.0.0, sdk=17.4.0)
          (sdk-17-4 (xa-macho-pack-ver 17 4 0))
          (code-ios (xa-append-fast ir-tramp (xa-append-fast ir-life (xa-append-fast ir-raw ir-stubs))))
@@ -400,16 +417,16 @@
                         "ws4_alien_lib_thread_detach" "ws4_alien_lib_shutdown" "ws4_alien_last_error"))
          (b-ios (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-ios
                   (list (cons 'lib-p t) (cons 'lib-pfx "ws4_") (cons 'minos 0) (cons 'sdk sdk-17-4))))
-         (m-ios (xa-obj-macho-emit b-ios))
+         (m-ios (xa-ws4-macho-bytes b-ios))
          ;; 3. iOS-sim ARM64 library object (custom minos=18.0.0, sdk=0)
          (minos-18 (xa-macho-pack-ver 18 0 0))
          (b-iossim (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-iossim
                      (list (cons 'lib-p t) (cons 'lib-pfx "ws4_") (cons 'minos minos-18) (cons 'sdk 0))))
-         (m-iossim (xa-obj-macho-emit b-iossim))
+         (m-iossim (xa-ws4-macho-bytes b-iossim))
          ;; 4. Edge case: data_sz == 0 with non-16B-aligned text_sz (12 bytes -> 4B pad!)
          (code-nodata (list (list 'lbl "tiny_fn") (list 'movz 0 7 0) (list 'add-i 0 0 1) (list 'ret)))
          (b-nodata (xa-be-a64-emit-obj-bundle code-nodata nil 64 '("tiny_fn") nil td-darwin nil))
-         (m-nodata (xa-obj-macho-emit b-nodata))
+         (m-nodata (xa-ws4-macho-bytes b-nodata))
          ;; 5. Verify Linux AArch64 ObjBundle builds cleanly from the exact same collector
          (b-linux (xa-be-a64-emit-obj-bundle code-ios data-all 8192 globals-ios '("pthread_getspecific") td-linux
                     '((lib-p . t) (lib-pfx . "ws4_")))))

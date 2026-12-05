@@ -1196,7 +1196,7 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let extra_roots = xa_obj_a64_darwin_main_roots(
                 apple_p,
                 lib_p1,
-                xa_append_fast(u_refs, xa_obj_rt_extra_roots(lib_p1, has_ffi, bclo_flbls))
+                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p1, has_ffi, bclo_flbls))
             );
             let rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None);
             let rt_mod = head(rt_pr);
@@ -1205,11 +1205,8 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let rt_mod_data = xa_air_mod_data(rt_mod);
             let rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, HashMap::new());
             let cmod0r = xa_air_preintern_data_loop(rt_mod_data, cmod0c);
-            let rt_fns = if al_truthy(apple_p) {
-                xa_air_rt_pal_drop_fallback_tramp(xa_air_mod_funcs(rt_mod), None)
-            } else {
-                xa_air_mod_funcs(rt_mod)
-            };
+            let pswap = xa_obj_a64_apple_pthread_swap(apple_p, xa_air_mod_funcs(rt_mod));
+            let rt_fns = head(pswap);
             let rr = xa_obj_a64_compile_fns(rt_fns, rt_fn_lbl_map, rt_dm, cmod0r, ra_tgt, None);
             let cmod1 = head(rr);
             let rt_irs = tail(rr);
@@ -1222,14 +1219,10 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
             let modf = head(ipr);
             let init_ir = tail(ipr);
             let bclo_refs_f = xa_be_a64_merge_bclos(bclo_refs3, xa_air_rt_collect_bclo_refs(None, modf));
-            let tramp_ir = if al_truthy(apple_p) {
-                xa_append_fast(
-                    xa_obj_a64_rt_tramps(true, (if al_truthy(lib_p1) { lib_p1 } else { has_ffi })),
-                    xa_air_rt_pal_a64_pthread_tramp_ir()
-                )
-            } else {
-                xa_obj_a64_rt_tramps(None, (if al_truthy(lib_p1) { lib_p1 } else { has_ffi }))
-            };
+            let tramp_ir = xa_append_fast(
+                xa_obj_a64_rt_tramps(apple_p, (if al_truthy(lib_p1) { lib_p1 } else { has_ffi })),
+                tail(pswap)
+            );
             let exp_ir = xa_obj_a64_emit_tramps_opts(exps, pfx, td1, fn_lbl_map, lib_p1, None);
             let cb_ir = xa_be_a64_emit_callback_tramps(cbs, lib_p1, td1, fn_lbl_map);
             let sa_p = xa_obj_sa_anchor_p(lib_p1, exps, cbs);
@@ -1279,6 +1272,11 @@ pub fn xa_acr_compile_a64_obj_td(forms: Val, td: Val, o2_p: Val, preempt_p: Val,
                 cons(sym("bss-lbls"), tail(tail(rt_split)))
             ];
             let bundle = xa_be_a64_emit_obj_bundle(code_all, data_all, head(tail(rt_split)), gdefs, None, td1, opts);
+            let acr_exts = xa_air_rt_pal_ext_names_loop(opt_rforms0, vec!["madvise", "_exit"]);
+            let _xchk = xa_obj_check_exts(
+                xa_obj_b_exts(bundle),
+                xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1))
+            );
             if al_truthy(apple_p) {
                 xa_obj_macho_emit(bundle)
             } else {
