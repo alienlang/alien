@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 21 structs | 71 effectful]
+// [Alien pure view (go) | 97 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -481,20 +481,40 @@ func acrWsRandBytes(n int64) string {
 	return wire.acrWsRandBytes(n)
 }
 
-// Read HTTP headers until "\r\n\r\n" (bounded by max-bytes), returning WsHdrReadRes.
+// Read HTTP headers until "\r\n\r\n" (bounded by max-bytes and one deadline of timeout-ms across all reads,
+// like the WSS handshake, so a 1-byte trickle cannot hold the handshake open), returning WsHdrReadRes.
 // local
 // !caps: !io
 func readHttpHdrBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, scanFrom int64) WsHdrReadRes {
+	return readHttpHdrLoop(fd, buf, maxBytes, wssDeadline(timeoutMs), scanFrom)
+}
+
+// Timeout for the next header read: -1 (wait forever) for the infinite deadline -1, 0 once it expired.
+// local
+// !caps: !io
+func wsHdrMsLeft(deadlineNs int64) int64 {
+	if (deadlineNs < 0) {
+		return -1
+	} else {
+		return wssMsLeft(deadlineNs)
+	}
+}
+
+// Header-read loop behind read-http-hdr-block; every read waits at most until deadline-ns.
+// local
+// !caps: !io
+func readHttpHdrLoop(fd int64, buf string, maxBytes int64, deadlineNs int64, scanFrom int64) WsHdrReadRes {
 	blen := alLen(buf)
+	ms := wsHdrMsLeft(deadlineNs)
 	if (blen == 0) {
 		want := func() any { if (maxBytes < 4096) { return alWrap((maxBytes + 4)) }; return 4096 }()
-		chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+		chunk := func() any { if (ms == 0) { return nil }; return net.acrTcpReadOpt(fd, want, ms) }()
 		if (chunk == nil) {
 			return WsHdrErr{Tag: alSym("timeout"), Detail: "header read timeout"}
 		} else if (alLen(chunk) == 0) {
 			return WsHdrErr{Tag: alSym("eof"), Detail: "unexpected eof"}
 		} else {
-			return readHttpHdrBlock(fd, chunk, maxBytes, timeoutMs, 0)
+			return readHttpHdrLoop(fd, chunk, maxBytes, deadlineNs, 0)
 		}
 	} else {
 		idx := stringFind(buf, "\r\n\r\n", scanFrom)
@@ -507,10 +527,12 @@ func readHttpHdrBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, sca
 			}
 		} else if (blen >= alWrap((maxBytes + 4))) {
 			return WsHdrErr{Tag: alSym("too-large"), Detail: "header too large"}
+		} else if (ms == 0) {
+			return WsHdrErr{Tag: alSym("timeout"), Detail: "header read timeout"}
 		} else {
 			rem := alWrap((alWrap((maxBytes + 4)) - blen))
 			want := func() any { if (rem < 4096) { return rem }; return 4096 }()
-			chunk := net.acrTcpReadOpt(fd, want, timeoutMs)
+			chunk := net.acrTcpReadOpt(fd, want, ms)
 			if (chunk == nil) {
 				return WsHdrErr{Tag: alSym("timeout"), Detail: "header read timeout"}
 			} else if (alLen(chunk) == 0) {
@@ -518,7 +540,7 @@ func readHttpHdrBlock(fd int64, buf string, maxBytes int64, timeoutMs int64, sca
 			} else {
 				nextBuf := alCat(buf, chunk)
 				nextScan := func() any { if (blen > 3) { return alWrap((blen - 3)) }; return 0 }()
-				return readHttpHdrBlock(fd, nextBuf, maxBytes, timeoutMs, nextScan)
+				return readHttpHdrLoop(fd, nextBuf, maxBytes, deadlineNs, nextScan)
 			}
 		}
 	}
@@ -953,9 +975,10 @@ func wsWriterLoop(fd int64, isClient bool, writeTmo int64, closeSent bool, fdClo
 }
 
 // Read one complete WebSocket message (handling fragmentation, auto-Pong on Ping, and Close reply).
+// frag-count counts the frames of an open fragmented message, capped like WSS by wss-max-fragments.
 // local
 // !caps: (!io !actors)
-func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[WsWriterCmd], fragOp int64, fragLen int64, fragParts []string) WsReadStep {
+func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64, writer AlPid[WsWriterCmd], fragOp int64, fragLen int64, fragParts []string, fragCount int64) WsReadStep {
 	__xar_m := readOneFrame(fd, buf, isClient, maxFrameBytes, timeoutMs)
 	if _, ok := __xar_m.(WsFrameTimeout); ok {
 		if (fragOp == 0) {
@@ -1002,6 +1025,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 				fragOp,
 				fragLen,
 				fragParts,
+				fragCount,
 			)
 		} else if (opcode == 10) {
 			if (fragOp > 0) {
@@ -1015,6 +1039,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 					fragOp,
 					fragLen,
 					fragParts,
+					fragCount,
 				)
 			} else {
 				return makeWsreadstep(makeWsmessage(alSym("pong"), payload, 0), buf1, nil)
@@ -1052,6 +1077,13 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 					buf1,
 					true,
 				)
+			} else if (fragCount >= wssMaxFragments()) {
+				writerSendClose(writer, 1009, "fragmented message has too many frames", nil)
+				return makeWsreadstep(
+					makeWsmessage(alSym("error"), "fragmented message has too many frames", 1009),
+					buf1,
+					true,
+				)
 			} else {
 				parts1 := func() any { if (alLen(payload) == 0) { return fragParts }; return alCons(payload, fragParts) }()
 				if alTruthy(fin) {
@@ -1074,6 +1106,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 						fragOp,
 						alWrap((fragLen + alLen(payload))),
 						parts1,
+						alWrap((fragCount + 1)),
 					)
 				}
 			}
@@ -1104,6 +1137,7 @@ func wsReadMessageLoop(fd int64, buf string, isClient bool, maxFrameBytes int64,
 					opcode,
 					alLen(payload),
 					func() any { if (alLen(payload) == 0) { return nil }; return []any{payload} }(),
+					1,
 				)
 			}
 		}
@@ -1120,7 +1154,7 @@ func wsDrainCloseLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, 
 	if (remMs <= 0) {
 		return nil
 	} else {
-		step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0, 0, nil)
+		step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, remMs, writer, 0, 0, nil, 0)
 		msg := wsreadstepMsg(step)
 		if ((msg == nil) || alTruthy(wsreadstepTerminal(step))) {
 			return msg
@@ -1158,7 +1192,7 @@ func wsReaderLoop(fd int64, buf string, isClient bool, maxFrameBytes int64, writ
 			send(replyTo, WsReadAns{From: rself, Msg: nil})
 			return wsReaderLoop(fd, "", isClient, maxFrameBytes, writer, true, owner)
 		} else {
-			step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0, 0, nil)
+			step := wsReadMessageLoop(fd, buf, isClient, maxFrameBytes, timeoutMs, writer, 0, 0, nil, 0)
 			msg := wsreadstepMsg(step)
 			buf1 := wsreadstepNextBuf(step)
 			isTerm := wsreadstepTerminal(step)
@@ -2395,7 +2429,7 @@ func wssParseFrame(buf string, off int64, isClient bool, maxFrameBytes int64) Ws
 	}
 }
 
-// Maximum frames (including empty continuations) in one fragmented message.
+// Maximum frames (including empty continuations) in one fragmented message, for ws:// and wss://.
 // local
 func wssMaxFragments() int64 {
 	return 65536
