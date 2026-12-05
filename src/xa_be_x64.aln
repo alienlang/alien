@@ -7412,6 +7412,7 @@
     ((equal sname "mmap") 9)
     ((equal sname "mprotect") 10)
     ((equal sname "munmap") 11)
+    ((equal sname "madvise") 28)
     ((equal sname "brk") 12)
     ((equal sname "rt_sigaction") 13)
     ((equal sname "ioctl") 16)
