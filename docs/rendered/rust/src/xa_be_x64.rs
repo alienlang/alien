@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 832 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 836 fns, 0 structs | 3 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -873,7 +873,6 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_send") ||
                 (rt_name == "rt_b_sys_rename") ||
                 (rt_name == "rt_b_sys_exec") ||
-                (rt_name == "rt_b_sys_fd_read_bytes") ||
                 (rt_name == "rt_b_slice_ref") ||
                 (rt_name == "rt_b_slice_eq")) {
                 2
@@ -881,13 +880,8 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_string_eq_at") ||
                 (rt_name == "rt_b_string_find") ||
                 (rt_name == "rt_b_slice") ||
-                (rt_name == "rt_b_shm_ring_call") ||
-                (rt_name == "rt_b_sys_fd_read_ptr") ||
-                (rt_name == "rt_b_sys_fd_read_exact_ptr") ||
-                (rt_name == "rt_b_sys_fd_write_ptr")) {
+                (rt_name == "rt_b_shm_ring_call")) {
                 3
-            } else if (rt_name == "rt_b_sys_fd_write_bytes") {
-                4
             } else if ((rt_name == "rt_b_sys_argv") ||
                 (rt_name == "rt_b_sys_time_ns") ||
                 (rt_name == "rt_b_sys_getcwd") ||
@@ -1020,11 +1014,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_f64_box") ||
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
-                (rt_name == "rt_fbip_reverse") ||
-                (rt_name == "rt_ffi_alloc_buf")) {
+                (rt_name == "rt_fbip_reverse")) {
                 1
-            } else if (rt_name == "rt_ffi_free_buf") {
-                2
             } else if ((rt_name == "rt_fbip_vec_set") || (rt_name == "rt_fbip_map_put")) {
                 3
             } else {
@@ -2262,7 +2253,7 @@ pub fn xa_be_x64_build_frame_opts(air_fn: Val, mfn: Val, ra_res: Val, vrep_m: Va
     let fscan_fl = tail(fscan);
     let has_call = (!((fscan_fl & 1) == 0));
     let has_simd = xa_be_x64_vregs_has_simd_p(vregs, 0, nv);
-    let live_m = xa_be_x64_live_vids_map(xa_air_ra_ivinfo_ivs(xa_air_ra_res_ivinfo(ra_res)), HashMap::new());
+    let live_m = xa_be_x64_live_vids(xa_air_ra_ivinfo_ivs(xa_air_ra_res_ivinfo(ra_res)), nv);
     let pc_tmp = xa_be_x64_parcopies_need_tmp_p(xa_air_ra_res_parcopies(ra_res));
     let saved_roots = xa_be_x64_extract_root_regs(xa_air_ra_res_saved_roots(ra_res), None);
     let k_roots = xa_list_len(saved_roots);
@@ -4190,6 +4181,59 @@ pub fn xa_be_x64_live_vids_map(ivs: Val, m: Val) -> Val {
     }
 }
 
+/// Largest vreg id a dense live-set bit table covers: 4000 slots (32000 bytes) stay below the 32 KiB young-generation
+/// object limit and bound the whole-vector copy each `i64-vec-set` makes in the Stage-0 VM.
+pub fn xa_be_x64_live_vids_cap() -> i64 {
+    4000
+}
+
+/// Sets slot `vid` of an `nv`-slot dense live-set bit table for every interval with a valid start position, or nil
+/// for an interval whose vreg id falls outside the table (RA leaves ids equal to their vreg index except on its
+/// restart path), which sends the caller back to the hash set.
+// local
+// !unique: v: !i64-vec
+fn xa_be_x64_live_vids_fill(ivs: Val, v: Vec<i64>, nv: i64) -> Val {
+    if ivs.is_none() {
+        v
+    } else {
+        let iv = head(ivs);
+        let s = xa_air_ra_iv_start(iv);
+        let vid = xa_air_ra_iv_vid(iv);
+        if (s < 0) {
+            xa_be_x64_live_vids_fill(tail(ivs), v, nv)
+        } else if (numberp(vid) && (vid >= 0) && (vid < nv)) {
+            xa_be_x64_live_vids_fill(tail(ivs), i64_vec_set(v, vid, 1), nv)
+        } else {
+            None
+        }
+    }
+}
+
+/// Live-vreg set of an RA interval list over `nv` vregs as a dense bit table, falling back to the hash set past the
+/// dense cap or for an out-of-range id. Read it only through xa-be-x64-live-vid-p: a function's hundreds of live
+/// vreg ids cost one vector slot each here instead of a hashed map insertion.
+pub fn xa_be_x64_live_vids(ivs: Val, nv: i64) -> Val {
+    if ((nv <= 0) || (nv > xa_be_x64_live_vids_cap())) {
+        xa_be_x64_live_vids_map(ivs, HashMap::new())
+    } else {
+        let v = xa_be_x64_live_vids_fill(ivs, vec![0; (nv) as usize], nv);
+        if v.is_none() {
+            xa_be_x64_live_vids_map(ivs, HashMap::new())
+        } else {
+            v
+        }
+    }
+}
+
+/// True when vreg id `vid` has a live RA interval in either live-set representation (a nil id is never live).
+pub fn xa_be_x64_live_vid_p(live_m: Val, vid: Val) -> Val {
+    if i64_vecp(live_m) {
+        (numberp(vid) && ((vid >= 0) && ((vid < live_m.len()) && (al_vec_ref(live_m, vid) == 1))))
+    } else {
+        live_m.contains_key(vid)
+    }
+}
+
 /// Bounds-check an overflow argument slot against the 1024-qword gs:[512..] thread-context buffer.
 pub fn xa_be_x64_extra_arg_slot_ok_p(eidx: Val, rk: Val) -> Val {
     let nq = (if al_eq(rk, sym("simd")) { 2 } else { 1 });
@@ -4214,7 +4258,7 @@ pub fn xa_be_x64_entry_param_split(params: Val, gidx: Val, fidx: Val, eidx: Val,
         let simd_p = al_eq(rk, sym("simd"));
         let vid0 = vmap.get(pname);
         let vid = (if vid0.is_none() { -1 } else { vid0 });
-        let live_p = ((vid >= 0) && live_m.contains_key(vid));
+        let live_p = (if (vid >= 0) { xa_be_x64_live_vid_p(live_m, vid) } else { None });
         let loc_raw = (if (!al_truthy(live_p)) { None } else { loc_map.get(vid) });
         let loc = if ((!loc_raw.is_none()) && al_truthy(simd_p) && al_truthy(xa_air_ra_raw_slot_p(loc_raw))) {
             vec![sym("simd-slot"), nth(1, loc_raw)]
@@ -4317,7 +4361,7 @@ pub fn xa_be_x64_clo_self_pairs(vids: Val, loc_map: Val, live_m: Val, acc: Val) 
         reverse(acc)
     } else {
         let vid = head(vids);
-        let live_p = live_m.contains_key(vid);
+        let live_p = xa_be_x64_live_vid_p(live_m, vid);
         let loc = (if al_truthy(live_p) { loc_map.get(vid) } else { None });
         xa_be_x64_clo_self_pairs(tail(vids), loc_map, live_m, (if loc.is_none() { acc } else { cons(cons(loc, "r10"), acc) }))
     }
@@ -6639,7 +6683,7 @@ pub fn xa_be_x64_emit_mv_gpr_recv_core(ra_locs: Val, xlocs: Val, live_flags: Val
 /// Check whether a named AIR vreg has a live RA interval (used to skip storing dead results).
 pub fn xa_be_x64_vname_live_p(vname: Val, vmap: Val, live_m: Val) -> Val {
     let vid = vmap.get(vname);
-    ((!vid.is_none()) && live_m.contains_key(vid))
+    (if (!vid.is_none()) { xa_be_x64_live_vid_p(live_m, vid) } else { None })
 }
 
 /// Partition call return destinations into GPR return lanes and xmm0..xmm7 FP/SIMD parcopy pairs.
@@ -6653,7 +6697,7 @@ pub fn xa_be_x64_split_recv_dsts(dsts: Val, loc_map: Val, vmap: Val, fr: Val, fi
         let rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(dty));
         let fp_or_simd = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
         let vid = vmap.get(dname);
-        let live_p = xa_be_x64_fr_live_m(fr).contains_key(vid);
+        let live_p = xa_be_x64_live_vid_p(xa_be_x64_fr_live_m(fr), vid);
         let loc0 = loc_map.get(vid);
         let loc = if (al_eq(rk, sym("simd")) && al_truthy(xa_air_ra_raw_slot_p(loc0))) {
             vec![sym("simd-slot"), nth(1, loc0)]
@@ -12637,7 +12681,7 @@ pub fn xa_be_x64_collect_handler_params(params: Val, loc_map: Val, vmap: Val, fr
     } else {
         let pname = xa_air_v_param_name(head(params));
         let vid = vmap.get(pname);
-        let live_p = xa_be_x64_fr_live_m(fr).contains_key(vid);
+        let live_p = xa_be_x64_live_vid_p(xa_be_x64_fr_live_m(fr), vid);
         let raloc = loc_map.get(vid);
         let xloc = xa_be_x64_resolve_loc(raloc, fr);
         xa_be_x64_collect_handler_params(tail(params), loc_map, vmap, fr, cons(raloc, ra_acc), cons(xloc, xl_acc), cons(live_p, live_acc))
@@ -19089,27 +19133,6 @@ pub fn xa_be_x64_list_longer_p(xs: Val, n: Val) -> Val {
     }
 }
 
-/// Collect `label -> (list rev-code cc E B1)` for unaligned loop-header candidates of the hot IR (a local label some
-/// `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line test, one invertible `jcc E`, then the body
-/// label B1).
-pub fn xa_be_x64_dup_hdrs(xs: Val, cold_first: Val, prev_op: Val, jm: Val, hdrs: Val) -> Val {
-    if (xs.is_none() || ((!cold_first.is_none()) && (head(xs) == cold_first))) {
-        hdrs
-    } else if ((head(head(xs)) == 0) &&
-        (!(prev_op == 51)) &&
-        jm.contains_key(nth(1, head(xs))) &&
-        al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, head(xs))))) {
-        let hdr = xa_be_x64_rot_hdr(tail(xs), 0, None);
-        xa_be_x64_dup_hdrs(tail(xs), cold_first, 0, jm, if ((!hdr.is_none()) && (!(al_truthy(xa_be_x64_list_longer_p(nth(0, hdr), 6))))) {
-            map_put(hdrs, nth(1, head(xs)), vec![nth(0, hdr), nth(1, hdr), nth(2, hdr), nth(3, hdr)])
-        } else {
-            hdrs
-        })
-    } else {
-        xa_be_x64_dup_hdrs(tail(xs), cold_first, head(head(xs)), jm, hdrs)
-    }
-}
-
 /// Replace each hot back-edge `jmp H` to a collected unaligned loop header by a copy of H's test that branches back
 /// into the body: `H-test; j!cc B1; jmp E` (loop inversion by duplication). Every iteration then skips the jump to
 /// the header while the loop entry still falls into the original test. `seen` holds the headers already passed.
@@ -19136,22 +19159,51 @@ pub fn xa_be_x64_dup_back_edges(xs: Val, hdrs: Val, seen: Val, cold_first: Val, 
     }
 }
 
-/// Collect `label -> code` for small return blocks some `jmp` targets (per `jm`): a local label followed by at most 4
-/// straight-line instructions and `ret` (the code includes the `ret`). Only blocks that end the function path are
-/// copied, so no edge is lost.
-pub fn xa_be_x64_ret_blocks(xs: Val, jm: Val, m: Val) -> Val {
+/// One walk collecting both halves of the layout pass's label survey: `label -> (list rev-code cc E B1)` for unaligned
+/// loop-header candidates (a local label some `jmp` targets, per `jm`, whose block is a 1..6 instruction straight-line
+/// test, one invertible `jcc E`, then the body label B1) and `label -> code` for every local label whose block is a
+/// small return block (a local label followed by at most 4 straight-line instructions and `ret`, the `ret`
+/// included). Headers stop at `cold-first` (rotation never moves cold code); return
+/// blocks span the whole list and are collected for all local labels, not only the jmp-targeted ones, because header
+/// duplication grows the jump-target set with the header exits and must not pay a second traversal to see them.
+/// Back-edge duplication only rewrites `jmp H` edges, which `xa-be-x64-ret-body` already refuses, so no return block
+/// it collected here changes and none appears. Returns `(hdrs . rets)`.
+// local
+fn xa_be_x64_hdr_ret_scan(xs: Val, cold_first: Val, prev_op: i64, in_cold: Val, jm: Val, hdrs: Val, rets: Val) -> Val {
     if xs.is_none() {
-        m
+        cons(hdrs, rets)
     } else {
         let ins = head(xs);
-        if ((head(ins) == 0) &&
-            jm.contains_key(nth(1, ins)) &&
-            al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) {
+        let cold1 = (if al_truthy(in_cold) { in_cold } else { ((!cold_first.is_none()) && (ins == cold_first)) });
+        if ((head(ins) == 0) && al_truthy(xa_be_x64_peep_local_lbl_p(nth(1, ins)))) {
+            let lbl = nth(1, ins);
+            let tgt_p = jm.contains_key(lbl);
+            let hdr = if (al_truthy(cold1) || (prev_op == 51) || (!al_truthy(tgt_p))) {
+                None
+            } else {
+                xa_be_x64_rot_hdr(tail(xs), 0, None)
+            };
             let body = xa_be_x64_ret_body(tail(xs), 0, None);
-            xa_be_x64_ret_blocks(tail(xs), jm, (if body.is_none() { m } else { map_put(m, nth(1, ins), body) }))
+            xa_be_x64_hdr_ret_scan(tail(xs), cold_first, 0, cold1, jm, if ((!hdr.is_none()) && (!(al_truthy(xa_be_x64_list_longer_p(nth(0, hdr), 6))))) {
+                map_put(hdrs, lbl, vec![nth(0, hdr), nth(1, hdr), nth(2, hdr), nth(3, hdr)])
+            } else {
+                hdrs
+            }, (if body.is_none() { rets } else { map_put(rets, lbl, body) }))
         } else {
-            xa_be_x64_ret_blocks(tail(xs), jm, m)
+            xa_be_x64_hdr_ret_scan(tail(xs), cold_first, head(ins), cold1, jm, hdrs, rets)
         }
+    }
+}
+
+/// Keep only the surveyed return blocks whose label some `jmp` targets (per `jm`): the set xa-be-x64-dup-ret-jumps
+/// may copy, so no edge is lost by duplicating a block that only ends a function path.
+// local
+fn xa_be_x64_rets_for_tgts(ks: Val, rets: Val, jm: Val, m: Val) -> Val {
+    if ks.is_none() {
+        m
+    } else {
+        let k = head(ks);
+        xa_be_x64_rets_for_tgts(tail(ks), rets, jm, (if jm.contains_key(k) { map_put(m, k, rets.get(k)) } else { m }))
     }
 }
 
@@ -19236,18 +19288,25 @@ pub fn xa_be_x64_loop_layout(xs: Val, ref_: Val, cold_first: Val, has51_p: Val, 
         cons(xs, ref_)
     };
     let jm = (if al_truthy(has51_p) { xa_be_x64_jmp_tgts(head(rot), HashMap::new()) } else { jm0 });
-    let hdrs = if (jm.len() == 0) {
-        jm
+    let hr = if (jm.len() == 0) {
+        cons(jm, jm)
     } else {
-        xa_be_x64_dup_hdrs(head(rot), cold_first, 0, jm, HashMap::new())
+        xa_be_x64_hdr_ret_scan(head(rot), cold_first, 0, None, jm, HashMap::new(), HashMap::new())
     };
-    let dup = if (hdrs.len() == 0) {
+    let hdrs = head(hr);
+    let rets0 = tail(hr);
+    let no_hdr = (hdrs.len() == 0);
+    let dup = if al_truthy(no_hdr) {
         rot
     } else {
         xa_be_x64_dup_back_edges(head(rot), hdrs, HashMap::new(), cold_first, None, None, tail(rot))
     };
-    let jm2 = xa_be_x64_hdr_exits(map_keys(hdrs), hdrs, jm);
-    let rets = (if (jm2.len() == 0) { jm2 } else { xa_be_x64_ret_blocks(head(dup), jm2, HashMap::new()) });
+    let jm2 = (if al_truthy(no_hdr) { jm } else { xa_be_x64_hdr_exits(map_keys(hdrs), hdrs, jm) });
+    let rets = if (jm2.len() == 0) {
+        jm2
+    } else {
+        xa_be_x64_rets_for_tgts(map_keys(rets0), rets0, jm2, HashMap::new())
+    };
     if (rets.len() == 0) {
         dup
     } else {
