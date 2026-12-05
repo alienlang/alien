@@ -1261,6 +1261,7 @@ static int rt_pool_default_threads(RtPool *p) {
 #define RT_POOL_MAX_SPIN_ITERS 2000000u
 #define RT_POOL_MAIN_YIELD_ITERS 8
 #define RT_POOL_TAG_SHUTDOWN 0xFFu
+#define RT_POOL_GEN_MAX (UINT64_MAX >> 8)
 
 _Static_assert(RT_POOL_MAX_THREADS <= 30, "RtPool bitmasks must fit in uint32_t");
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "RtPool futex words require lock-free 32-bit atomics");
@@ -1509,6 +1510,11 @@ static void rt_pool_run(RtPool *p, int max_threads, RtPoolTaskFn fn, void *ctx) 
     if (!p || max_threads <= 1) {
         fn(ctx, 0, 1);
         return;
+    }
+    /* The dispatch word has only 56 generation bits. Recreate workers before reusing a
+     * generation: an inactive worker's last dispatch or completion can be arbitrarily old. */
+    if (p->core && __builtin_expect(p->core->cur_gen == RT_POOL_GEN_MAX, 0)) {
+        rt_pool_destroy(p);
     }
     if (!p->initialized) {
         rt_pool_init(p);

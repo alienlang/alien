@@ -278,9 +278,46 @@
   ;; x's tuple with pre-release 0, the lowest version on that tuple.
   (def- with-zero-pre ((x SemVer)) -> SemVer (v3 (semver-major x) (semver-minor x) (semver-patch x) (list "0")))
 
-  ;; The immediate successor of a pre-release: one more identifier 0.
-  (def- append-zero ((x SemVer)) -> SemVer
-    (v3 (semver-major x) (semver-minor x) (semver-patch x) (append (semver-pre x) (list "0"))))
+  ;; Builds one ASCII byte for a synthesized prerelease identifier.
+  (def- ascii-char ((c i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) c)))
+
+  ;; Increments a numeric identifier without converting it to a fixnum. If it cannot grow, '-' follows all numbers.
+  (def- inc-numeric-id ((id str) (i i64) (spare i64) (zeros (list str))) -> str
+    (cond
+      ((fx< i 0) (if (fx> spare 0) (string-join (cons "1" zeros) "") "-"))
+      ((fx= (byte id i) 57) (inc-numeric-id id (fx- i 1) spare (cons "0" zeros)))
+      (t (cat (sub id 0 i) (ascii-char (fx+ (byte id i) 1)) (string-join zeros "")))))
+
+  ;; Next character in the ordered ASCII prerelease alphabet (the caller excludes 'z').
+  (def- next-id-byte ((c i64)) -> i64
+    (cond ((fx= c 45) 48) ((fx= c 57) 65) ((fx= c 90) 97) (t (fx+ c 1))))
+
+  ;; Finds the least greater alphanumeric identifier of at most len(id) bytes.
+  (def- inc-alpha-id ((id str) (i i64) (first-nondigit i64)) -> (? str)
+    (cond
+      ((fx< i 0) nil)
+      ((fx= (byte id i) 122) (inc-alpha-id id (fx- i 1) first-nondigit))
+      (t (let ((c (next-id-byte (byte id i))) (prefix (sub id 0 i)))
+           (if (and (fx<= i first-nondigit) (digit? c))
+             (if (fx< (fx+ i 1) (len id)) (cat prefix (ascii-char c) "-") (cat prefix "A"))
+             (cat prefix (ascii-char c)))))))
+
+  ;; Tries to advance the final identifier, or drops it and carries into the preceding one.
+  (def- advance-ids ((rev-ids (list str)) (spare i64)) -> (list str)
+    (if (null rev-ids) nil
+      (let* ((id (car rev-ids)) (n (len id)) (nonnum (digits-end id 0 n))
+             (next (cond
+                     ((fx= nonnum n) (inc-numeric-id id (fx- n 1) spare nil))
+                     ((fx> spare 0) (cat id "-"))
+                     (t (inc-alpha-id id (fx- n 1) nonnum)))))
+        (if (null next) (advance-ids (cdr rev-ids) (fx+ spare (fx+ n 1)))
+          (reverse (cons next (cdr rev-ids)))))))
+
+  ;; Least strictly greater prerelease on the same tuple that fits the version text cap, or nil.
+  (def- pre-successor ((x SemVer)) -> (? SemVer)
+    (let* ((spare (fx- (max-version-len) (len (bound-text x))))
+           (ids (if (fx>= spare 2) (append (semver-pre x) (list "0")) (advance-ids (reverse (semver-pre x)) spare))))
+      (if (null ids) nil (v3 (semver-major x) (semver-minor x) (semver-patch x) ids))))
 
   ;; Next release tuple at level 0 (major), 1 (minor) or 2 (patch), carrying past the maximum; nil past the top.
   (def- succ ((lvl i64) (x SemVer)) -> (? SemVer)
@@ -371,15 +408,8 @@
   (def- set-sat? ((s ReqSet)) -> bool
     (let ((r (min-release (reqset-lo s))))
       (or (and (not (null r)) (set-match? s r))
-          (pre-cands? s (reqset-lo s))
-          (pre-cands? s (reqset-hi s)))))
-
-  ;; Least pre-release candidates on b's tuple: T-0, the lower bound itself, or its immediate successor.
-  (def- pre-cands? ((s ReqSet) (b Bound)) -> bool
-    (and (not (unb? b)) (not (null (semver-pre (bound-v b))))
-         (or (set-match? s (with-zero-pre (bound-v b)))
-             (and (not (unb? (reqset-lo s)))
-                  (or (set-match? s (bound-v (reqset-lo s))) (set-match? s (append-zero (bound-v (reqset-lo s)))))))))
+          (admits-pre? s (reqset-lo s))
+          (admits-pre? s (reqset-hi s)))))
 
   ;; Version text of a bound, without build metadata.
   (def- bound-text ((x SemVer)) -> str (semver-format (make-semver (semver-major x) (semver-minor x) (semver-patch x) (semver-pre x) nil)))
@@ -661,16 +691,15 @@
       (let ((h (fx/ n 2)))
         (merge-sets (sort-sets (take-n xs h nil) h) (sort-sets (drop-n xs h) (fx- n h)) nil))))
 
-  ;; True when s admits some pre-release on the tuple of its pre-tagged bound b (least candidates as in pre-cands?).
+  ;; True when s admits a valid pre-release on the tuple of its pre-tagged bound b.
   (def- admits-pre? ((s ReqSet) (b Bound)) -> bool
     (and (pre-bound? b)
-         (let ((x (bound-v b)) (lo (reqset-lo s)))
-           (or (pre-match? s x (with-zero-pre x))
-               (and (not (unb? lo)) (or (pre-match? s x (bound-v lo)) (pre-match? s x (append-zero (bound-v lo)))))))))
-
-  ;; True when c is a pre-release on x's tuple that s admits.
-  (def- pre-match? ((s ReqSet) (x SemVer) (c SemVer)) -> bool
-    (and (not (null (semver-pre c))) (fx= (cmp-tuple c x) 0) (set-match? s c)))
+         (let* ((x (bound-v b)) (least (with-zero-pre x)) (lo (reqset-lo s)))
+           (or (set-match? s least)
+               (and (not (lo-ok lo least))
+                    (pre-on? lo x)
+                    (let ((v (if (excl? lo) (pre-successor (bound-v lo)) (bound-v lo))))
+                      (and (not (null v)) (set-match? s v))))))))
 
   ;; True when a set admits no pre-release.
   (def- release-only? ((s ReqSet)) -> bool
@@ -764,8 +793,8 @@
   ;; A parsed release with its dependency requirements.
   (struct CVer (ver SemVer) (text str) (deps (list DepReq)))
 
-  ;; A package's releases, highest precedence first.
-  (struct CPkg (name str) (vers (list CVer)))
+  ;; A package's releases, highest precedence first, with count for budget checks before traversal.
+  (struct CPkg (name str) (vers (list CVer)) (count i64))
 
   ;; The compiled registry, or the first validation error.
   (struct Reg (index (map str CPkg)) (err str))
@@ -866,7 +895,7 @@
   ;; Validates the registry against the package and release budgets and builds the index.
   (def- compile-reg ((pkgs (list DepPackage)) (opts DepOpts) (np i64) (nv i64) (ne i64) (index (map str CPkg))) -> Reg
     (if (null pkgs) (make-reg index "")
-      (let* ((p (car pkgs)) (name (deppackage-name p)) (nv2 (fx+ nv (length (deppackage-versions p))))
+      (let* ((p (car pkgs)) (name (deppackage-name p)) (n (length (deppackage-versions p))) (nv2 (fx+ nv n))
              (ne2 (count-edges (deppackage-versions p) ne)) (max-e (fx* (edges-per-version) (depopts-max-versions opts))))
         (cond
           ((fx>= np (depopts-max-packages opts)) (make-reg index (cat "semver: registry exceeds max-packages (" (str (depopts-max-packages opts)) ")")))
@@ -876,7 +905,7 @@
           ((has index name) (make-reg index (cat "semver: duplicate package \"" name "\"")))
           (t (match (compile-vers name (deppackage-versions p) (depopts-cargo opts) nil)
                ((r/Err e) (make-reg index e))
-               ((r/Ok vs) (compile-reg (cdr pkgs) opts (fx+ np 1) nv2 ne2 (put index name (make-cpkg name vs))))))))))
+               ((r/Ok vs) (compile-reg (cdr pkgs) opts (fx+ np 1) nv2 ne2 (put index name (make-cpkg name vs n))))))))))
 
   ;; Adds requirements to the per-target map in O(1) each, newest first.
   (def- add-reqs ((m (map str (list DepReq))) (ds (list DepReq))) -> (map str (list DepReq))
@@ -887,25 +916,28 @@
   ;; Unselected required packages in byte order, their membership, and list cells walked since the last charge.
   (struct Pend (names (list str)) (set (map str bool)) (cost i64))
 
-  ;; Inserts nm into the sorted list; walked cells are charged as steps.
-  (def- insert-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool))) -> Pend
-    (if (or (null xs) (fx< (cmp-bytes nm (car xs) 0) 0))
-      (make-pend (append (reverse pre) (cons nm xs)) (put set nm t) cost)
-      (insert-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set)))
+  ;; Inserts nm into the sorted list, stopping if the walk exceeds the remaining step budget.
+  (def- insert-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool)) (limit i64)) -> Pend
+    (cond
+      ((fx> cost limit) (make-pend nil set cost))
+      ((or (null xs) (fx< (cmp-bytes nm (car xs) 0) 0)) (make-pend (append (reverse pre) (cons nm xs)) (put set nm t) cost))
+      (t (insert-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set limit))))
 
   ;; Marks dependency targets that are neither selected nor pending as pending.
-  (def- add-pending ((p Pend) (ds (list DepReq)) (sel (map str CVer))) -> Pend
+  (def- add-pending ((p Pend) (ds (list DepReq)) (sel (map str CVer)) (limit i64)) -> Pend
     (cond
-      ((null ds) p)
-      ((or (has sel (depreq-target (car ds))) (has (pend-set p) (depreq-target (car ds)))) (add-pending p (cdr ds) sel))
-      (t (add-pending (insert-name (depreq-target (car ds)) (pend-names p) nil (fx+ (pend-cost p) 1) (pend-set p)) (cdr ds) sel))))
+      ((or (null ds) (fx> (pend-cost p) limit)) p)
+      ((or (has sel (depreq-target (car ds))) (has (pend-set p) (depreq-target (car ds)))) (add-pending p (cdr ds) sel limit))
+      (t (add-pending (insert-name (depreq-target (car ds)) (pend-names p) nil (fx+ (pend-cost p) 1) (pend-set p) limit)
+                     (cdr ds) sel limit))))
 
   ;; Removes a selected name (usually near the front, since forced packages are taken first).
-  (def- remove-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool))) -> Pend
+  (def- remove-name ((nm str) (xs (list str)) (pre (list str)) (cost i64) (set (map str bool)) (limit i64)) -> Pend
     (cond
       ((null xs) (make-pend (reverse pre) set cost))
+      ((fx>= cost limit) (make-pend nil set (fx+ cost 1)))
       ((equal (car xs) nm) (make-pend (append (reverse pre) (cdr xs)) (del set nm) (fx+ cost 1)))
-      (t (remove-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set))))
+      (t (remove-name nm (cdr xs) (cons (car xs) pre) (fx+ cost 1) set limit))))
 
   ;; Merges two sorted name lists.
   (def- merge-names ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
@@ -950,16 +982,20 @@
       ((semver-matches? q (cver-ver (car xs))) (filter-req (cdr xs) q (cons (car xs) acc) (fx+ n 1)))
       (t (filter-req (cdr xs) q acc n))))
 
-  ;; Narrows each unselected target's cached candidates by its new requirement, so no level refilters from scratch;
-  ;; a requirement text already applied to the same target costs one step.
-  (def- narrow ((cm (map str Cand)) (ap (map str bool)) (ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer)) (cost i64)) -> Narrowed
-    (if (null ds) (make-narrowed cm ap cost)
-      (let* ((d (car ds)) (q (depreq-target d)) (key (cat q " " (depreq-text d))))
-        (cond
-          ((or (has sel q) (has ap key)) (narrow cm ap (cdr ds) ctx sel (fx+ cost 1)))
-          (t (let ((prev (if (has cm q) (get cm q) (let ((vs (cpkg-vers (get ctx q)))) (make-cand vs (length vs))))))
-               (narrow (put cm q (filter-req (cand-xs prev) (depreq-req d) nil 0)) (put ap key t) (cdr ds) ctx sel
-                       (fx+ cost (fx+ 1 (cand-n prev))))))))))
+  ;; Narrows each unselected target's cached candidates by its new requirement, so no level refilters from scratch.
+  ;; Charge the work before scanning candidates; cost > limit means the result must not be used.
+  (def- narrow ((cm (map str Cand)) (ap (map str bool)) (ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer))
+                (cost i64) (limit i64)) -> Narrowed
+    (cond
+      ((or (null ds) (fx> cost limit)) (make-narrowed cm ap cost))
+      ((fx= cost limit) (make-narrowed cm ap (fx+ cost 1)))
+      (t (let* ((d (car ds)) (q (depreq-target d)) (key (cat q " " (depreq-text d))))
+           (if (or (has sel q) (has ap key))
+             (narrow cm ap (cdr ds) ctx sel (fx+ cost 1) limit)
+             (let* ((prev (if (has cm q) (get cm q) (let ((pkg (get ctx q))) (make-cand (cpkg-vers pkg) (cpkg-count pkg)))))
+                    (next-cost (fx+ cost (fx+ 1 (cand-n prev)))))
+               (if (fx> next-cost limit) (make-narrowed cm ap next-cost)
+                 (narrow (put cm q (filter-req (cand-xs prev) (depreq-req d) nil 0)) (put ap key t) (cdr ds) ctx sel next-cost limit))))))))
 
   ;; At most 8 requirements joined for an explanation (each cut to 200 bytes), then a count of the rest.
   (def- req-list ((rs (list DepReq)) (acc (list str)) (k i64)) -> str
@@ -998,13 +1034,17 @@
   ;; Depth-first search for goal over selected releases' dependencies; hit, plus the stack pops it cost.
   (struct Reach (hit bool) (pops i64))
 
-  ;; Each selected package is expanded once, so the search is linear in the selected graph.
-  (def- reaches ((stack (list str)) (goal str) (sel (map str CVer)) (seen (map str bool)) (pops i64)) -> Reach
+  ;; Visits dependencies lazily, expanding each selected package once and stopping at the search budget.
+  (def- reaches ((ds (list DepReq)) (stack (list (list DepReq))) (goal str) (sel (map str CVer))
+                 (seen (map str bool)) (pops i64) (limit i64)) -> Reach
     (cond
-      ((null stack) (make-reach nil pops))
-      ((equal (car stack) goal) (make-reach t pops))
-      ((or (has seen (car stack)) (not (has sel (car stack)))) (reaches (cdr stack) goal sel seen (fx+ pops 1)))
-      (t (reaches (targets (cver-deps (get sel (car stack))) (cdr stack)) goal sel (put seen (car stack) t) (fx+ pops 1)))))
+      ((null ds) (if (null stack) (make-reach nil pops) (reaches (car stack) (cdr stack) goal sel seen pops limit)))
+      ((fx>= pops limit) (make-reach nil (fx+ pops 1)))
+      (t (let ((q (depreq-target (car ds))) (p2 (fx+ pops 1)))
+           (cond
+             ((equal q goal) (make-reach t p2))
+             ((or (has seen q) (not (has sel q))) (reaches (cdr ds) stack goal sel seen p2 limit))
+             (t (reaches (cver-deps (get sel q)) (cons (cdr ds) stack) goal sel (put seen q t) p2 limit)))))))
 
   ;; Dependency names pushed onto a stack.
   (def- targets ((ds (list DepReq)) (acc (list str))) -> (list str)
@@ -1014,26 +1054,35 @@
   (def- try-cands ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
                    (ap (map str bool)) (name str) (xs (list CVer)) (steps i64) (why str) (limit i64)) -> Out
     (cond
+      ((fx> steps limit) (make-out 2 sel steps why))
       ((null xs) (make-out 0 sel steps why))
-      ((fx>= steps limit) (make-out 2 sel steps why))
-      (t (let* ((c (car xs)) (ds (cver-deps c)) (bad (dep-conflict ds ctx sel reqs))
-                (rc (if (fx= (len bad) 0) (reaches (targets ds nil) name sel (map) 0) (make-reach nil 0)))
-                (cyc (reach-hit rc))
-                (why2 (cond
-                        ((fx> (len why) 0) why)
-                        ((fx> (len bad) 0) bad)
-                        (cyc (cat "semver: " (label name (cver-text c)) " would create a dependency cycle"))
-                        (t why)))
-                (steps2 (fx+ steps (fx+ (fx+ 1 (length ds)) (reach-pops rc)))))
-           (if (or (fx> (len bad) 0) cyc)
-             (try-cands ctx sel reqs pend cm ap name (cdr xs) steps2 why2 limit)
-             (let* ((p2 (add-pending (remove-name name (pend-names pend) nil 0 (pend-set pend)) ds sel))
-                    (nw (narrow cm ap ds ctx sel 0))
-                    (o (search ctx (put sel name c) (add-reqs reqs ds) (make-pend (pend-names p2) (pend-set p2) 0) (narrowed-cm nw)
-                               (narrowed-ap nw) (fx+ steps2 (fx+ (pend-cost p2) (narrowed-cost nw))) why2 limit)))
-               (if (fx= (out-status o) 0)
-                 (try-cands ctx sel reqs pend cm ap name (cdr xs) (out-steps o) (out-why o) limit)
-                 o)))))))
+      ((fx= steps limit) (make-out 2 sel steps why))
+      (t (let* ((c (car xs)) (ds (cver-deps c)) (base (fx+ steps (fx+ 1 (length ds)))))
+           (if (fx> base limit) (make-out 2 sel base why)
+             (let* ((bad (dep-conflict ds ctx sel reqs))
+                    (rc (if (fx= (len bad) 0) (reaches ds nil name sel (map) 0 (fx- limit base)) (make-reach nil 0)))
+                    (cyc (reach-hit rc))
+                    (why2 (cond
+                            ((fx> (len why) 0) why)
+                            ((fx> (len bad) 0) bad)
+                            (cyc (cat "semver: " (label name (cver-text c)) " would create a dependency cycle"))
+                            (t why)))
+                    (steps2 (fx+ base (reach-pops rc))))
+               (cond
+                 ((fx> steps2 limit) (make-out 2 sel steps2 why))
+                 ((or (fx> (len bad) 0) cyc)
+                  (try-cands ctx sel reqs pend cm ap name (cdr xs) steps2 why2 limit))
+                 (t (let* ((remaining (fx- limit steps2))
+                           (p2 (add-pending (remove-name name (pend-names pend) nil 0 (pend-set pend) remaining) ds sel remaining))
+                           (steps3 (fx+ steps2 (pend-cost p2)))
+                           (nw (narrow cm ap ds ctx sel 0 (fx- limit steps3)))
+                           (next (fx+ steps3 (narrowed-cost nw))))
+                      (if (fx> next limit) (make-out 2 sel next why)
+                        (let ((o (search ctx (put sel name c) (add-reqs reqs ds) (make-pend (pend-names p2) (pend-set p2) 0)
+                                         (narrowed-cm nw) (narrowed-ap nw) next why2 limit)))
+                          (if (fx= (out-status o) 0)
+                            (try-cands ctx sel reqs pend cm ap name (cdr xs) (out-steps o) (out-why o) limit)
+                            o))))))))))))
 
   ;; Backtracking search: pick the most constrained pending package and try its releases highest first.
   (def- search ((ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq))) (pend Pend) (cm (map str Cand))
@@ -1079,9 +1128,12 @@
              (match (compile-roots roots (reg-index reg) (depopts-cargo opts) nil)
                ((r/Err e) (r/Err e))
                ((r/Ok rs)
-                (let* ((nw0 (narrow (map) (map) rs (reg-index reg) (map) 0))
-                       (o (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs) (narrowed-cm nw0) (narrowed-ap nw0)
-                                  (narrowed-cost nw0) "" (depopts-max-steps opts))))
+                (let* ((limit (depopts-max-steps opts))
+                       (nw0 (narrow (map) (map) rs (reg-index reg) (map) 0 limit))
+                       (steps (narrowed-cost nw0))
+                       (o (if (fx> steps limit) (make-out 2 (map) steps "")
+                            (search (reg-index reg) (map) (add-reqs (map) rs) (pend-init rs) (narrowed-cm nw0) (narrowed-ap nw0)
+                                    steps "" limit))))
                   (cond
                     ((fx= (out-status o) 1) (r/Ok (lock-of (map-keys (out-sel o)) (out-sel o) (map))))
                     ((fx= (out-status o) 2) (r/Err (cat "semver: resolver exceeded max-steps (" (str (depopts-max-steps opts)) ")")))
