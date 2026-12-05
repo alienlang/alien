@@ -1,3 +1,4 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
 ;;; tests/regress/neon_r16_rtcorenum_num.aln -- Regression tests for w1_num fast paths: 0..99 static int string
 ;;; cache, SWAR4/SWAR8/d20 int formatting, frameless SWAR/u64 string->number, frameless comparisons/fx ops,
 ;;; unrolled Ryu shortening, and frameless f64 parse dispatch across GC64K, arena, and edge boundaries.
