@@ -1832,7 +1832,7 @@ xa_air_rt_w2p_lock_codec_routines() ->
                                 ['and', ['!=', ['and', enc, 7], 0], ['!=', enc, 7]],
                                 ['call-void', "rt_w2p_msg_free", ['and', enc, -8]]
                             ],
-                            [store, i64, ['i64->ptr', cur], 8, 4096],
+                            [store, i64, ['i64->ptr', cur], 8, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                             [store, i64, ['i64->ptr', cur], 16, 0],
                             ['call-void', "rt_w2p_msg_free", cur],
                             ['set!', cur, nxt]
@@ -5284,6 +5284,19 @@ xa_air_rt_w2p_lock_codec_routines() ->
                             ]
                         ],
                         ['if', ['!=', [xchg, i64, slkp, 0, 1], 0], ['call-void', "rt_spin_lock", slk]],
+                        [
+                            'let',
+                            [[ci, i64, [load, i64, ['i64->ptr', ['+', sc, 2152]], 0]]],
+                            [
+                                'if',
+                                ['<', ci, 64],
+                                [
+                                    progn,
+                                    [store, i64, ['i64->ptr', ['+', ['+', sc, 2160], [shl, ci, 3]]], 0, bm],
+                                    [store, i64, ['i64->ptr', ['+', sc, 2152]], 0, ['+', ci, 1]]
+                                ]
+                            ]
+                        ],
                         [store, i64, ['i64->ptr', ['+', bm, 16128]], 0, [load, i64, shd_a, 0]],
                         [store, i64, shd_a, 0, ['+', bm, 256]],
                         ['store-rel', i64, slkp, 0, 0],
@@ -8129,7 +8142,7 @@ xa_air_rt_w2p_pool_routines() ->
             [attrs, noguard],
             [
                 'let',
-                [[sc, i64, [call, "rt_perm_alloc", 2160]]],
+                [[sc, i64, [call, "rt_perm_alloc", 2672]]],
                 ['if', ['==', sc, 0], [ret, 0]],
                 [
                     'let-mv',
@@ -8914,7 +8927,7 @@ xa_air_rt_w2p_pool_routines() ->
                             ['and', ['!=', ['and', enc, 7], 0], ['!=', enc, 7]],
                             ['call-void', "rt_w2p_msg_free", ['and', enc, -8]]
                         ],
-                        [store, i64, ['i64->ptr', blk], 8, 4096],
+                        [store, i64, ['i64->ptr', blk], 8, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                         [store, i64, ['i64->ptr', blk], 16, 0],
                         ['call-void', "rt_w2p_msg_free", blk]
                     ]
@@ -11119,7 +11132,7 @@ xa_air_rt_w2p_pool_routines() ->
                                 [
                                     progn,
                                     ['if', ['!=', wreg, 0], ['call-void', "rt_w1s_fut_weak_unreg", blk]],
-                                    [store, i64, ['i64->ptr', blk], 8, 4096],
+                                    [store, i64, ['i64->ptr', blk], 8, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                                     [store, i64, ['i64->ptr', blk], 16, 0],
                                     ['call-void', "rt_w2p_msg_free", blk],
                                     ['if', ['!=', env_msg, 0], ['call-void', "rt_w2p_msg_free", env_msg]],
@@ -11878,8 +11891,18 @@ xa_air_rt_w2p_actor_routines() ->
                             i64,
                             ['if', ['and', ['!=', os, 0], ['u>', ob, os]], ['and', ['+', ['-', ob, os], 7], -8], 0]
                         ],
-                        [cap_sz0, i64, ['and', ['+', ['+', n_used, o_used], 4095], -4096]],
-                        [cap_sz, i64, ['if', ['u<', cap_sz0, 4096], 4096, cap_sz0]],
+                        [pgz, i64, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
+                        [
+                            cap_sz0,
+                            i64,
+                            [
+                                'if',
+                                ['==', ['arch-id'], 1],
+                                ['and', ['+', ['+', n_used, o_used], 16383], -16384],
+                                ['and', ['+', ['+', n_used, o_used], 4095], -4096]
+                            ]
+                        ],
+                        [cap_sz, i64, ['if', ['u<', cap_sz0, pgz], pgz, cap_sz0]],
                         [tot_map, i64, [shl, cap_sz, 1]],
                         [m, i64, [sys, mmap, 0, tot_map, 3, 34, -1, 0]]
                     ],
@@ -11958,7 +11981,20 @@ xa_air_rt_w2p_actor_routines() ->
                                 'let*',
                                 [
                                     [final_bump, i64, [load, i64, ['i64->ptr', bump_slot], 0]],
-                                    [keep_end, i64, ['and', ['+', final_bump, 4095], -4096]],
+                                    [
+                                        keep_end,
+                                        i64,
+                                        [
+                                            '+',
+                                            m,
+                                            [
+                                                'if',
+                                                ['==', ['arch-id'], 1],
+                                                ['and', ['+', ['-', final_bump, m], 16383], -16384],
+                                                ['and', ['+', ['-', final_bump, m], 4095], -4096]
+                                            ]
+                                        ]
+                                    ],
                                     [unmap_beg, i64, keep_end],
                                     [unmap_sz, i64, ['-', ['+', m, tot_map], unmap_beg]]
                                 ],
@@ -15501,6 +15537,17 @@ xa_air_rt_w2p_pool_grow_routines() ->
                                                         ]
                                                     ],
                                                     [
+                                                        android,
+                                                        [
+                                                            'let*',
+                                                            [
+                                                                [hout, i64, ['ptr->i64', [alloca, 8]]],
+                                                                [rc, i64, [call, "rt_pal_thread_spawn_tc", ['sym-addr', "rt_pool_worker_entry"], 0, tc, hout]]
+                                                            ],
+                                                            ['set!', tid, ['if', ['<', rc, 0], rc, [load, i64, ['i64->ptr', hout], 0]]]
+                                                        ]
+                                                    ],
+                                                    [
                                                         portable,
                                                         [
                                                             'set!',
@@ -15527,6 +15574,15 @@ xa_air_rt_w2p_pool_grow_routines() ->
                                                     [static, [progn]],
                                                     [
                                                         linux,
+                                                        [
+                                                            'let',
+                                                            [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, nw, 4]]]]],
+                                                            [store, i64, ep, 0, tid],
+                                                            [store, i64, ep, 8, tc]
+                                                        ]
+                                                    ],
+                                                    [
+                                                        android,
                                                         [
                                                             'let',
                                                             [[ep, ptr, ['i64->ptr', ['+', ['sym-addr', "rt_lib_pool_thr"], [shl, nw, 4]]]]],

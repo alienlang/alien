@@ -1195,7 +1195,13 @@ func xaAcrParAbiRoutines() any {
 										},
 									},
 									[]any{alSym("call-void"), "rt_w1s_fut_weak_unreg", alSym("cell")},
-									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cell")}, 8, 4096},
+									[]any{
+										alSym("store"),
+										alSym("i64"),
+										[]any{alSym("i64->ptr"), alSym("cell")},
+										8,
+										[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+									},
 									[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cell")}, 16, 0},
 									[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("cell")},
 									[]any{
@@ -1211,7 +1217,13 @@ func xaAcrParAbiRoutines() any {
 							},
 							[]any{
 								alSym("progn"),
-								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cell")}, 8, 4096},
+								[]any{
+									alSym("store"),
+									alSym("i64"),
+									[]any{alSym("i64->ptr"), alSym("cell")},
+									8,
+									[]any{alSym("if"), []any{alSym("=="), []any{alSym("arch-id")}, 1}, 16384, 4096},
+								},
 								[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("cell")}, 16, 0},
 								[]any{alSym("call-void"), "rt_w2p_msg_free", alSym("cell")},
 							},

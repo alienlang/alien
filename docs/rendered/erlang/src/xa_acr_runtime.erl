@@ -927,11 +927,14 @@ xa_acr_rt_core_routines() ->
                     ['==', slab, 0],
                     [
                         'let*',
-                        [[slot_sz, i64, ['+', ['+', ssz, 135168], nsz]], [m, i64, [sys, mmap, 0, slot_sz, 3, 34, -1, 0]]],
+                        [
+                            [slot_sz, i64, ['+', ['+', ssz, ['if', ['==', ['arch-id'], 1], 147456, 135168]], nsz]],
+                            [m, i64, [sys, mmap, 0, slot_sz, 3, 34, -1, 0]]
+                        ],
                         ['if', ['or', ['<=', m, 0], ['u>', m, -4096]], [ret, 0, 0, 0, 0]],
                         [
                             'if',
-                            ['<', [sys, mprotect, m, 4096, 0], 0],
+                            ['<', [sys, mprotect, m, ['if', ['==', ['arch-id'], 1], 16384, 4096], 0], 0],
                             [progn, ['sys-void', munmap, m, slot_sz], [ret, 0, 0, 0, 0]]
                         ],
                         ['let*', [[tc, i64, ['+', m, ssz]], [ns, i64, ['+', tc, 123008]]], [ret, m, tc, ns, ['+', ns, nsz]]]
@@ -940,7 +943,7 @@ xa_acr_rt_core_routines() ->
                 [
                     'let*',
                     [
-                        [slot_sz, i64, ['+', ['+', ssz, nsz], 12288]],
+                        [slot_sz, i64, ['+', ['+', ssz, nsz], ['if', ['==', ['arch-id'], 1], 16384, 12288]]],
                         [lk, i64, ['sym-addr', "acr_slab_lock"]],
                         [fp, i64, ['sym-addr', "acr_slab_free"]],
                         [stk, i64, 0]
@@ -1068,7 +1071,7 @@ xa_acr_rt_core_routines() ->
                 [
                     'if',
                     ['==', tc, ['+', stk, ssz]],
-                    ['sys-void', munmap, stk, ['+', ['+', ssz, 135168], nsz]],
+                    ['sys-void', munmap, stk, ['+', ['+', ssz, ['if', ['==', ['arch-id'], 1], 147456, 135168]], nsz]],
                     [progn, ['sys-void', munmap, tc, 131072], ['sys-void', munmap, stk, ssz]]
                 ]
             ]
@@ -1189,7 +1192,7 @@ xa_acr_rt_core_routines() ->
                 [
                     [ssz, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_stack_bytes"]], 0]],
                     [nsz, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_nursery_bytes"]], 0]],
-                    [slot_sz, i64, ['+', ['+', ssz, nsz], 12288]],
+                    [slot_sz, i64, ['+', ['+', ssz, nsz], ['if', ['==', ['arch-id'], 1], 16384, 12288]]],
                     [pcap, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_pool_cap"]], 0]],
                     [keep, i64, ['if', ['<=', pcap, 16], 0, 64]],
                     [warm, i64, ['sym-addr', "acr_slab_warm_count"]],
@@ -3912,6 +3915,58 @@ xa_acr_rt_core_routines() ->
         ],
         [
             routine,
+            "rt_acr_no_thp_main",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    'linux-kernel',
+                    [store, i64, ['i64->ptr', ['+', ['tc-load', base], 123000]], 0, 1],
+                    [
+                        'if',
+                        [
+                            'and',
+                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0],
+                            ['!=', ['tc-load', sandbox], 2]
+                        ],
+                        [
+                            'let*',
+                            [
+                                [ns, i64, ['tc-load', 'nursery-start']],
+                                [rb, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_base"]], 0]],
+                                [re, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "rt_nur_rsv_end"]], 0]],
+                                [os, i64, ['tc-load', 'old-start']],
+                                [oe, i64, ['tc-load', 'old-end']],
+                                [as, i64, ['tc-load', 'old-alt-start']],
+                                [ae, i64, ['tc-load', 'old-alt-end']]
+                            ],
+                            [
+                                'if',
+                                ['and', ['!=', rb, 0], ['==', rb, ns], ['u>', re, rb]],
+                                ['sys-void', madvise, rb, ['-', re, rb], 15]
+                            ],
+                            [
+                                'if',
+                                ['!=', ['and', as, 1], 0],
+                                [
+                                    'let*',
+                                    [[sb, i64, ['and', as, -2]], [rr, i64, ['-', ae, sb]]],
+                                    ['if', ['and', ['!=', os, 0], ['u>', rr, 0]], ['sys-void', madvise, os, rr, 15]],
+                                    ['if', ['and', ['!=', sb, 0], ['u>', rr, 0]], ['sys-void', madvise, sb, rr, 15]]
+                                ],
+                                ['if', ['and', ['!=', os, 0], ['u>', oe, os]], ['sys-void', madvise, os, ['-', oe, os], 15]]
+                            ]
+                        ]
+                    ]
+                ],
+                [portable, [ret]]
+            ]
+        ],
+        [
+            routine,
             "rt_acr_ensure_main",
             nil,
             '->',
@@ -3961,6 +4016,7 @@ xa_acr_rt_core_routines() ->
                         ['call-void', "rt_acr_tbl_insert", act],
                         ['store-rel', i64, ['i64->ptr', mp], 0, act],
                         ['call-void', "rt_spin_unlock", lk],
+                        ['call-void', "rt_acr_no_thp_main"],
                         [ret, act]
                     ]
                 ]
@@ -6397,8 +6453,30 @@ xa_acr_rt_sched_routines() ->
                             [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_stack_kb"]], 19, 256, 64, 2048]
                         ],
                         [mframe, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_max_frame"]], 0]],
-                        [guard_bytes, i64, ['+', 266240, ['and', ['+', mframe, 4095], -4096]]],
-                        [stk_bytes, i64, ['+', ['and', ['+', ['*', stk_kb, 1024], 4095], -4096], guard_bytes]],
+                        [
+                            guard_bytes,
+                            i64,
+                            [
+                                'if',
+                                ['==', ['arch-id'], 1],
+                                ['+', 278528, ['and', ['+', mframe, 16383], -16384]],
+                                ['+', 266240, ['and', ['+', mframe, 4095], -4096]]
+                            ]
+                        ],
+                        [
+                            stk_bytes,
+                            i64,
+                            [
+                                '+',
+                                [
+                                    'if',
+                                    ['==', ['arch-id'], 1],
+                                    ['and', ['+', ['*', stk_kb, 1024], 16383], -16384],
+                                    ['and', ['+', ['*', stk_kb, 1024], 4095], -4096]
+                                ],
+                                guard_bytes
+                            ]
+                        ],
                         [
                             max_live,
                             i64,
@@ -6448,7 +6526,16 @@ xa_acr_rt_sched_routines() ->
                             i64,
                             [call, "rt_acr_parse_env_u64", ['val->i64', [data, "acr_d_env_nursery_kb"]], 21, 16, 16, 256]
                         ],
-                        [nur_bytes, i64, ['and', ['+', ['*', nur_kb, 1024], 4095], -4096]],
+                        [
+                            nur_bytes,
+                            i64,
+                            [
+                                'if',
+                                ['==', ['arch-id'], 1],
+                                ['and', ['+', ['*', nur_kb, 1024], 16383], -16384],
+                                ['and', ['+', ['*', nur_kb, 1024], 4095], -4096]
+                            ]
+                        ],
                         [
                             tc_cache,
                             i64,
@@ -8661,8 +8748,16 @@ xa_acr_rt_abi_routines() ->
                     [
                         'let*',
                         [
-                            [a, i64, ['and', ['+', obj, 4111], -4096]],
-                            [b, i64, ['and', ['+', obj, totb], -4096]],
+                            [
+                                a,
+                                i64,
+                                ['if', ['==', ['arch-id'], 1], ['and', ['+', obj, 16399], -16384], ['and', ['+', obj, 4111], -4096]]
+                            ],
+                            [
+                                b,
+                                i64,
+                                ['if', ['==', ['arch-id'], 1], ['and', ['+', obj, totb], -16384], ['and', ['+', obj, totb], -4096]]
+                            ],
                             [len, i64, ['-', b, a]],
                             [h, i64, ['-', a, obj]],
                             [tl, i64, ['-', ['+', obj, totb], b]],
@@ -8760,31 +8855,6 @@ xa_acr_rt_abi_routines() ->
         ],
         [
             routine,
-            "rt_acr_mv_nohuge",
-            [[base, i64], ['end', i64]],
-            '->',
-            nil,
-            [attrs, noguard],
-            [
-                impl,
-                [
-                    'linux-kernel',
-                    [
-                        'if',
-                        [
-                            'and',
-                            ['!=', base, 0],
-                            ['u>', 'end', base],
-                            ['==', [load, i64, ['i64->ptr', ['sym-addr', "rt_opt_sbworker"]], 0], 0]
-                        ],
-                        ['sys-void', madvise, base, ['-', 'end', base], 15]
-                    ]
-                ],
-                [portable, [ret]]
-            ]
-        ],
-        [
-            routine,
             "rt_acr_mv_old_bump",
             [[sz0, i64]],
             '->',
@@ -8826,8 +8896,7 @@ xa_acr_rt_abi_routines() ->
                                 [need_sz, i64, ['and', ['+', sz, 4095], -4096]],
                                 [isz, i64, ['if', ['u<', base_sz, need_sz], need_sz, base_sz]]
                             ],
-                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [ret, 0]],
-                            [store, i64, ['i64->ptr', ['+', ['tc-load', base], 123000]], 0, 0]
+                            ['if', ['==', [call, "rt_w1s_old_try_init", isz], 0], [ret, 0]]
                         ]
                     ]
                 ],
@@ -8908,23 +8977,6 @@ xa_acr_rt_abi_routines() ->
                             ['if', ['or', ['==', ['tc-load', 'old-start'], 0], ['u>', ['+', ob, sz], oe]], [ret, 0]]
                         ]
                     ],
-                    [
-                        'let*',
-                        [
-                            [tc1, i64, ['tc-load', base]],
-                            [cur_os, i64, ['tc-load', 'old-start']],
-                            [nohuge_tag, i64, ['xor', cur_os, ['or', [shl, ['tc-load', 'gc-major-cnt'], 1], 1]]]
-                        ],
-                        [
-                            'if',
-                            ['!=', [load, i64, ['i64->ptr', ['+', tc1, 123000]], 0], nohuge_tag],
-                            [
-                                progn,
-                                ['call-void', "rt_acr_mv_nohuge", cur_os, ['tc-load', 'old-end']],
-                                [store, i64, ['i64->ptr', ['+', tc1, 123000]], 0, nohuge_tag]
-                            ]
-                        ]
-                    ],
                     ['tc-store', 'old-bump', ['+', ob, sz]],
                     ['tc-store', 'gc-bytes-alloc', ['+', ['tc-load', 'gc-bytes-alloc'], sz]],
                     [ret, ob]
@@ -8947,7 +8999,7 @@ xa_acr_rt_abi_routines() ->
                     [h, i64, [load, i64, ['i64->ptr', m], 40]],
                     [tl, i64, [load, i64, ['i64->ptr', m], 48]],
                     [totb, i64, [load, i64, ['i64->ptr', m], 56]],
-                    [al, i64, ['if', ['u>=', totb, 4194304], 2097152, 4096]],
+                    [al, i64, ['if', ['u>=', totb, 4194304], 2097152, ['if', ['==', ['arch-id'], 1], 16384, 4096]]],
                     [sz, i64, ['+', totb, al]]
                 ],
                 [store, i64, ['i64->ptr', ['+', tc, 88]], 0, pg],
@@ -9768,6 +9820,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_peer_runnext_locked", ["i64"], ["i64"]],
             ["rt_acr_rn_tag", ["i64"], ["i64"]],
             ["rt_acr_try_steal", ["i64"], ["i64"]],
+            ["rt_acr_no_thp_main", nil, nil],
             ["rt_acr_ensure_main", nil, ["i64"]],
             ["rt_acr_current_actor", nil, ["i64"]],
             ["rt_acr_claim_worker_wake_ex", ["i64"], ["i64"]],
@@ -9813,7 +9866,6 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_mv_detach", ["val"], ["i64"]],
             ["rt_acr_mv_drop", ["i64"], nil],
             ["rt_acr_mv_pin_ok", ["i64"], ["i64"]],
-            ["rt_acr_mv_nohuge", ["i64", "i64"], nil],
             ["rt_acr_mv_old_bump", ["i64"], ["i64"]],
             ["rt_acr_mv_adopt", ["i64"], ["val"]],
             ["rt_acr_send_move", ["val", "val"], ["val"]],

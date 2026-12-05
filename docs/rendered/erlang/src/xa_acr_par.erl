@@ -609,7 +609,7 @@ xa_acr_par_abi_routines() ->
                                         [progn, ['store-rel', i64, ['i64->ptr', ['-', ['val->i64', fval], 5]], 16, cell], [ret, fval]]
                                     ],
                                     ['call-void', "rt_w1s_fut_weak_unreg", cell],
-                                    [store, i64, ['i64->ptr', cell], 8, 4096],
+                                    [store, i64, ['i64->ptr', cell], 8, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                                     [store, i64, ['i64->ptr', cell], 16, 0],
                                     ['call-void', "rt_w2p_msg_free", cell],
                                     [
@@ -621,7 +621,7 @@ xa_acr_par_abi_routines() ->
                             ],
                             [
                                 progn,
-                                [store, i64, ['i64->ptr', cell], 8, 4096],
+                                [store, i64, ['i64->ptr', cell], 8, ['if', ['==', ['arch-id'], 1], 16384, 4096]],
                                 [store, i64, ['i64->ptr', cell], 16, 0],
                                 ['call-void', "rt_w2p_msg_free", cell]
                             ]
