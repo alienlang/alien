@@ -962,6 +962,18 @@ func xaAirRtSysPalName(sname any) any {
 		return "rt_pal_sys_fstatat"
 	} else if alEqual(sname, "getdents64") {
 		return "rt_pal_sys_enosys3"
+	} else if alEqual(sname, "pread64") {
+		return "rt_pal_sys_enosys4"
+	} else if alEqual(sname, "pwrite64") {
+		return "rt_pal_sys_enosys4"
+	} else if alEqual(sname, "fdatasync") {
+		return "rt_pal_sys_enosys1"
+	} else if alEqual(sname, "ftruncate") {
+		return "rt_pal_sys_enosys2"
+	} else if alEqual(sname, "fsync") {
+		return "rt_pal_sys_enosys1"
+	} else if alEqual(sname, "flock") {
+		return "rt_pal_sys_enosys2"
 	} else {
 		return "rt_pal_sys_enosys0"
 	}
