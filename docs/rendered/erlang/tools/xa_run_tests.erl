@@ -2537,7 +2537,8 @@ xrt_fmt_check_files(RepoRoot) ->
         "lib/exp/yaml.aln",
         "lib/exp/uri.aln",
         "lib/exp/protobuf.aln",
-        "lib/exp/dns.aln"
+        "lib/exp/dns.aln",
+        "lib/exp/graphql.aln"
     ],
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = [
@@ -2642,7 +2643,9 @@ xrt_fmt_check_files(RepoRoot) ->
         "tests/exp_protobuf_test.aln",
         "tests/exp_protobuf_bomb_time.aln",
         "tests/exp_dns_test.aln",
-        "tests/exp_dns_scale_test.aln"
+        "tests/exp_dns_scale_test.aln",
+        "tests/exp_graphql_test.aln",
+        "tests/exp_graphql_dos_time.aln"
     ],
     (SrcFs ++ (ToolFs ++ (LibFs ++ (ExpFs ++ (ExFs ++ (BenchFs ++ (ScriptFs ++ TestFs))))))).
 
@@ -3097,6 +3100,14 @@ xrt_wave1_jobs(Cfg, IrvLog) ->
             "exp-dns-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["dns"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-graphql-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["graphql"]),
             EnvS,
             Wd,
             nil
