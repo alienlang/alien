@@ -704,7 +704,7 @@ xa_obj_macho_emit(Bundle) ->
     NUndef = al_wrap((Nsyms - AfterGlob)),
     AllSyms = xa_append_fast(LocSyms, xa_append_fast(GlobSyms, ExtSyms)),
     TrelEnc = xa_macho_encode_trelocs(xa_obj_b_trelocs(Bundle), TextSz, LocMap, ExtMap, nil),
-    DrelRes = xa_macho_encode_drelocs(xa_obj_b_drelocs(Bundle), DataSz, LocMap, ExtMap, #{}, nil),
+    DrelRes = xa_macho_encode_drelocs(xa_obj_b_drelocs(Bundle), DataSz, LocMap, ExtMap, nil, nil),
     DataPats = al_car(DrelRes),
     DrelEnc = al_cdr(DrelRes),
     NTrel = xa_list_len(TrelEnc),

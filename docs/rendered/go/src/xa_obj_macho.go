@@ -859,7 +859,7 @@ func xaObjMachoEmit(bundle any) any {
 	nUndef := alWrap((nsyms - afterGlob))
 	allSyms := xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms))
 	trelEnc := xaMachoEncodeTrelocs(xaObjBTrelocs(bundle), textSz, locMap, extMap, nil)
-	drelRes := xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, map[any]any{}, nil)
+	drelRes := xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, nil, nil)
 	dataPats := alHead(drelRes)
 	drelEnc := alTail(drelRes)
 	nTrel := xaListLen(trelEnc)

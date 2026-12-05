@@ -14542,6 +14542,33 @@
       (xa-obj-coff-emit bundle)
       (xa-obj-elf-emit bundle))))
 
+;; Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
+;; every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
+;; name, find the full runtime, matching the `--out-elf` JIT build.
+(def xa-obj-a64-jit-roots (uses-jit-p roots)
+  (if uses-jit-p
+    (let ((bclo-tbl (xa-air-rt-bclo-table)))
+      (cons "rt_sandbox_worker_main"
+        (cons "rt_w2s_jit_cli_exec"
+          (cons "rt_w2s_jit_cli_cleanup"
+            (xa-be-a64-collect-bclo-flbls (map-keys bclo-tbl) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
+    roots))
+
+;; Add the labels of every IR list in `irs` to a membership map.
+(def xa-obj-a64-irs-label-set (irs m)
+  (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
+
+;; `rt_jit_symtab` entries for a JIT host object: every JIT candidate symbol defined by the runtime trampolines, runtime
+;; code, runtime data or .bss (the `--out-elf` rule), or nil for non-JIT objects, which keep the empty `(0, 0)` table.
+(def xa-obj-a64-jit-syms (uses-jit-p rt-lbl-map tramp-ir rt-irs rt-data0)
+  (if uses-jit-p
+    (let ((def-lbls (->> (put (map) "xa_bss_base" t)
+                      (xa-obj-a64-label-set tramp-ir)
+                      (xa-obj-a64-irs-label-set rt-irs)
+                      (xa-obj-a64-label-set rt-data0))))
+      (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-lbl-map) def-lbls nil))
+    nil))
+
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes)
   (let* ((apple-p (xa-tgt-apple-p tgt-desc))
@@ -14550,7 +14577,9 @@
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (cbs (xa-ffi-collect-callbacks cmod0))
          (has-ffi (or (not (null exps)) (not (null exts)) (not (null cbs))))
-         (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls)))
+         (uses-jit-p (xa-air-rt-mod-uses-jit-p lmod))
+         (extra-roots (xa-obj-a64-jit-roots uses-jit-p
+                        (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for cmod0 lib-p has-ffi bclo-flbls))))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -14569,7 +14598,9 @@
          (ipr (xa-be-a64-init-program-ir cmod3 top-fn fn-lbl-map))
          (modf (car ipr))
          (init-ir (cdr ipr))
-         (bclo-refs (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
+         (bclo-refs (if uses-jit-p
+                      (map-keys bclo-tbl)
+                      (xa-be-a64-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf))))
          ;; Apple and Android drop the raw clone trampoline (Android: its msr TPIDR_EL0 would clobber Bionic's TLS).
          (tramp-ir (xa-append-fast (xa-obj-a64-rt-tramps (or apple-p (xa-tgt-android-p tgt-desc)) (or lib-p has-ffi))
                      (cdr pswap)))
@@ -14591,7 +14622,10 @@
                      nil))
          (udata0 (xa-be-a64-x86data-to-a64-loop (xa-build-user-data modf) nil))
          (udata (if sa-p (xa-append-fast udata0 (xa-obj-a64-sa-anchor-data)) udata0))
-         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) (xa-be-a64-rt-data-pal apple-p))
+         (rt-data-pal (xa-be-a64-rt-data-pal apple-p))
+         (jit-syms (xa-obj-a64-jit-syms uses-jit-p rt-lbl-map tramp-ir rt-irs
+                     (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs nil) rt-data-pal)))
+         (rt-split (xa-rt-bss-split (xa-append-fast (xa-be-a64-rt-data-for-opts bclo-refs jit-syms) rt-data-pal)
                      'lbl
                      'zeros))
          (data-all (xa-append-fast (car rt-split) udata))

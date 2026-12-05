@@ -731,7 +731,7 @@ export function xaObjMachoEmit(bundle: unknown): unknown {
   const nUndef = al_wrap((nsyms - afterGlob));
   const allSyms = xaAppendFast(locSyms, xaAppendFast(globSyms, extSyms));
   const trelEnc = xaMachoEncodeTrelocs(xaObjBTrelocs(bundle), textSz, locMap, extMap, null);
-  const drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, new Map(), null);
+  const drelRes = xaMachoEncodeDrelocs(xaObjBDrelocs(bundle), dataSz, locMap, extMap, null, null);
   const dataPats = head(drelRes);
   const drelEnc = tail(drelRes);
   const nTrel = xaListLen(trelEnc);

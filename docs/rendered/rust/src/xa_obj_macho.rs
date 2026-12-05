@@ -674,7 +674,7 @@ pub fn xa_obj_macho_emit(bundle: Val) -> Val {
     let n_undef = al_wrap((nsyms - after_glob));
     let all_syms = xa_append_fast(loc_syms, xa_append_fast(glob_syms, ext_syms));
     let trel_enc = xa_macho_encode_trelocs(xa_obj_b_trelocs(bundle), text_sz, loc_map, ext_map, None);
-    let drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, HashMap::new(), None);
+    let drel_res = xa_macho_encode_drelocs(xa_obj_b_drelocs(bundle), data_sz, loc_map, ext_map, None, None);
     let data_pats = head(drel_res);
     let drel_enc = tail(drel_res);
     let n_trel = xa_list_len(trel_enc);
