@@ -1135,10 +1135,14 @@ static bool rt_recsys_tbe_fwd(RtState *st, RtSlot *tables, RtSlot *row_offs,
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     uint64_t total_rows = 0;
     int32_t nnz_cap = 0;
-    if (out == tables) return rt_rs_fail("TBE_FWD: output aliases tables", errcode, errbuf, errsz);
     if (!rt_rs_tbe_check("TBE_FWD", tables, row_offs, indices, offsets, out, B, T, D, 1024,
                          out_F, out_f_off, &total_rows, &nnz_cap, errcode, errbuf, errsz)) {
         return false;
+    }
+    /* After the operand checks, so two stale handles report the operand instead of an alias. */
+    RtSlot *fwd_slots[] = { tables, out };
+    if (!rt_recsys_distinct(fwd_slots, sizeof(fwd_slots) / sizeof(*fwd_slots))) {
+        return rt_rs_fail("TBE_FWD: output aliases tables", errcode, errbuf, errsz);
     }
     CUdeviceptr p0 = tables->dev_ptr, p1 = row_offs->dev_ptr, p2 = indices->dev_ptr,
                 p3 = offsets->dev_ptr, p4 = out->dev_ptr;
@@ -1195,8 +1199,10 @@ static bool rt_recsys_tbe_bwd_adagrad(RtState *st, RtSlot *tables, RtSlot *row_a
         !rt_rs_slot_ok(active_grads, DT_F32, rt_rs_mul3(max_active, D, 1), op, "active_grads", errcode, errbuf, errsz)) {
         return false;
     }
-    if (!(lr >= 0.0f) || !(eps > 0.0f)) {
-        return rt_rs_fail("TBE_BWD_ADAGRAD: need lr >= 0 and eps > 0", errcode, errbuf, errsz);
+    /* #168 also required finite coefficients (its parser rejected inf and nan; the current one
+     * accepts both, and 1e39 rounds to inf): an infinite lr turns every touched row into inf/NaN. */
+    if (!(lr >= 0.0f) || !(eps > 0.0f) || !isfinite(lr) || !isfinite(eps)) {
+        return rt_rs_fail("TBE_BWD_ADAGRAD: need finite lr >= 0 and eps > 0", errcode, errbuf, errsz);
     }
     /* Hash/work buffers and input/output tensors have distinct roles across the five kernels. */
     RtSlot *slots[] = { tables, row_acc, row_offs, indices, offsets, dout, ht_keys, ht_slots,
@@ -1404,7 +1410,9 @@ static bool rt_recsys_bce_fwd_bwd(RtState *st, RtSlot *logits, RtSlot *labels,
                                   char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     const char *op = "BCE_FWD_BWD";
-    if (B <= 0 || !(pos_weight >= 0.0f) || loss_out == logits || loss_out == labels || loss_out == dlogits) {
+    /* A non-finite weight turns every label-0 term into inf * 0 = NaN (#168 rejected it). */
+    if (B <= 0 || !(pos_weight >= 0.0f) || !isfinite(pos_weight) ||
+        loss_out == logits || loss_out == labels || loss_out == dlogits) {
         return rt_rs_fail("bad BCE_FWD_BWD args", errcode, errbuf, errsz);
     }
     if (!rt_rs_slot_ok(logits, DT_F32, B, op, "logits", errcode, errbuf, errsz) ||
@@ -1478,10 +1486,14 @@ static bool rt_recsys_adam_step(RtState *st, RtSlot *param, RtSlot *grad, RtSlot
         !rt_rs_slot_ok(step_buf, DT_F32, 4, op, "step_buf", errcode, errbuf, errsz)) {
         return false;
     }
-    /* Check scalar args and aliases only after operand validation so a bad step_buf retains its diagnostic. */
-    if (!(lr >= 0.0f) || !(eps > 0.0f) || !(wd >= 0.0f) ||
+    /* Check scalar args and aliases only after operand validation so a bad step_buf retains its diagnostic.
+     * As in #168, the coefficients must be finite and grad, m and v must have exactly param's numel. */
+    if (!(lr >= 0.0f) || !(eps > 0.0f) || !(wd >= 0.0f) || !isfinite(lr) || !isfinite(eps) || !isfinite(wd) ||
         !(beta1 >= 0.0f && beta1 < 1.0f && beta2 >= 0.0f && beta2 < 1.0f)) {
         return rt_rs_fail("bad ADAM_STEP args", errcode, errbuf, errsz);
+    }
+    if (grad->numel != param->numel || m->numel != param->numel || v->numel != param->numel) {
+        return rt_rs_fail("ADAM_STEP: grad, m and v must have param's element count", errcode, errbuf, errsz);
     }
     RtSlot *slots[] = { param, grad, m, v, step_buf };
     if (!rt_recsys_distinct(slots, sizeof(slots) / sizeof(*slots))) {
@@ -1528,8 +1540,12 @@ static bool rt_recsys_copy_2d_slice(RtState *st, RtSlot *src, RtSlot *dst, int32
                                     char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     const char *op = "COPY_2D_SLICE";
+    /* Overlapping destination rows (B > 1, ds < w) are deterministic only for an unscaled copy with
+     * matching row strides, where every writer of a dst element stores the same src element
+     * (ss == ds == 0 broadcasts one row); #168's ds >= doff + w rejected every overlap. */
     if (B <= 0 || w <= 0 || ss < 0 || so < 0 || ds < 0 || doff < 0 || !isfinite(scale) ||
         (int64_t)so + w > INT32_MAX || (int64_t)doff + w > INT32_MAX ||
+        (!scaled && B > 1 && ds < w && ss != ds) ||
         (!scaled && src && dst && (src == dst || src->dev_ptr == dst->dev_ptr)) ||
         (scaled && ((B > 1 && ds < w) || (src && dst && (src == dst || src->dev_ptr == dst->dev_ptr) && (ss != ds || so != doff))))) {
         return rt_rs_fail("bad COPY_2D_SLICE args", errcode, errbuf, errsz);
@@ -1589,7 +1605,9 @@ static int rt_cuda_ext_dispatch(RtState *st, const char *verb, char **toks, int 
         if (ntoks < 4 || ntoks > 6 || !rt_parse_int(toks[3], &gid)) {
             strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_RUN expects gid [sync] [repeat]"); return -1;
         }
-        if (ntoks >= 5 && !rt_parse_int(toks[4], &do_sync)) { strcpy(errcode, "ERR_PARSE"); return -1; }
+        if (ntoks >= 5 && (!rt_parse_int(toks[4], &do_sync) || (do_sync != 0 && do_sync != 1))) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "CGRAPH_RUN sync must be 0 or 1"); return -1;
+        }
         if (ntoks >= 6 && !rt_parse_int(toks[5], &repeat)) { strcpy(errcode, "ERR_PARSE"); return -1; }
         return rt_cgraph_run(st, gid, do_sync != 0, repeat, !many, errcode, errbuf, errsz) ? 1 : -1;
     }
