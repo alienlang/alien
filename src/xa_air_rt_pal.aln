@@ -2177,7 +2177,9 @@
 ;; Return FFI value marshaling, cleanup unwind, error buffer, and foreign-memory builtins (§3.2). Every builtin that
 ;; reads, writes, copies, allocates or frees foreign memory (and the raw-pointer sys-fd-*-ptr ones) starts with the
 ;; Tier-1 gate (sandbox == 2 tail-calls rt_ffi_sb_cap_val): a host closure handed to a sandbox reaches these entries
-;; past every static check. ffi-ptr-add, ffi-null-ptr and ffi-ptr-null? only compute or compare integers.
+;; past every static check. So do the c-str marshalers (rt_ffi_val_to_cstr_buf, rt_ffi_cstr_to_val), behind the gate
+;; air-lower emits ahead of every extern-c call and ffi-callback address. ffi-ptr-add, ffi-null-ptr, ffi-ptr-null?
+;; and the scalar marshalers only compute, compare or convert integers and floats.
 (def xa-air-rt-pal-ffi-routines ()
   '(
     ;; Tier-1 gate of the foreign-memory builtins, tail-called from their entry when sandbox == 2: no sandbox holds
@@ -2188,6 +2190,13 @@
       (attrs noguard noreturn)
       (call-void "rt_sb_cap_err")
       (ret (nil)))
+
+    ;; The same gate for the raw-word marshaler rt_ffi_val_to_cstr_buf, whose i64 result a val-typed tail call cannot
+    ;; carry.
+    (routine "rt_ffi_sb_cap_i64" () -> (i64)
+      (attrs noguard noreturn)
+      (call-void "rt_sb_cap_err")
+      (ret 0))
 
     ;; Trap cleanly with an FFI error string from static data.
     (routine "rt_ffi_trap_msg" ((msg val)) -> ()
@@ -2279,8 +2288,11 @@
         (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))))
 
     ;; Marshal C const char * into an immutable Alien str; traps on NULL or missing NUL within 16 MiB.
+    ;; Tier-1 gate: it reads foreign memory, so inside a sandbox (a host closure run there) the call is a capability
+    ;; violation.
     (routine "rt_ffi_cstr_to_val" ((p i64)) -> (val)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_val"))
       (if (== p 0)
         (progn (call-void "rt_ffi_trap_msg" (data "rt_d_ffi_null_ptr")) (ret (nil))))
       (let ((n i64 0)
@@ -2302,8 +2314,11 @@
     ;; NUL bytes before allocating. Strings up to 1023 bytes (1 KiB with the NUL) bump the per-TC LIFO scratch arena
     ;; TC+70144..72191 (top offset at TC+70080, node size 0 marks an arena node): zero syscalls on the hot path, and a
     ;; trap unwinding the node reclaims its arena space. Larger strings (or a full arena) fall back to rt_pal_mmap_anon.
+    ;; Tier-1 gate: it only feeds a foreign call, so inside a sandbox (a host closure run there) it is a capability
+    ;; violation.
     (routine "rt_ffi_val_to_cstr_buf" ((v val)) -> (i64)
       (attrs noguard)
+      (if (== (tc-load sandbox) 2) (tailcall "rt_ffi_sb_cap_i64"))
       (let ((w i64 (val->i64 v)))
         (if (!= (and w 7) 2)
           (progn (call-void "rt_err_not_str") (ret 0)))

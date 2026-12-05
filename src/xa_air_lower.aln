@@ -3041,14 +3041,14 @@
          (resr (xa-air-l-fresh-val "ffr_" st1)))
     (cons (car resr) (xa-air-l-open-blk b-join (list (list (car resr) "val" nil)) nil (cdr resr)))))
 
-;; Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L
-;; fast paths with zero hot-path safepoints, falling back to `call.rt rt_ffi_*` on edge cases.
+;; Lower scalar FFI builtins (`ffi-ptr-add`, `ffi-read/write-i64`, `ffi-read/write-u8`) to inline AIR-L fast paths,
+;; using `call.rt rt_ffi_*` on edge cases and, for memory accesses, in a Tier-1 sandbox (its entry gate refuses).
 (def xa-air-l-emit-ffi-scalar (rt-name vnames st)
   (let* ((bc (xa-air-l-fresh-blk "ffcl_" st))
          (bj (xa-air-l-fresh-blk "ffjn_" (cdr bc)))
          (b-cold (car bc))
          (b-join (car bj))
-         (st0 (cdr bj))
+         (st0 (if (equal rt-name "rt_ffi_ptr_add") (cdr bj) (xa-air-l-emit-sb2-br b-cold (cdr bj))))
          (pv (nth 0 vnames))
          (offv (nth 1 vnames)))
     (cond
@@ -3289,7 +3289,7 @@
             (rty (nth 2 data))
             (in-tail (nth 3 data))
             (want-mv (nth 4 data))
-            (st0 (xa-air-l-st-add-cap st 512))
+            (st0 (xa-air-l-emit-ffi-sb-gate (xa-air-l-st-add-cap st 512)))
             (mr (xa-air-l-ext-marshal-args vnames params nil 0 st0))
             (raw-ops (nth 0 mr))
             (cstr-cnt (nth 1 mr))
@@ -7502,8 +7502,8 @@
     (t
      (xa-air-l-emit1 "fa" "i64" "call.rt" (list (list 'imm-sym "rt_ffi_val_to_i64") (list 'var v)) st))))
 
-;; Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
-;; (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+;; Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form, behind the Tier-1 gate, to the address of its static C-ABI
+;; trampoline label (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table.
 (def xa-air-l-lower-ffi-cb (expr in-tail want-mv kstk st)
   (if (not (xa-ffi-cb-canon-p expr))
     (xa-air-l-cont (list 'err "air-lower: malformed internal ffi-callback form") kstk st)
@@ -7511,7 +7511,7 @@
            (lbl (get (xa-air-l-st-datatbl st) (cat "CB:" (xa-ffi-cb-sig-key (nth 1 cb) (nth 2 cb) (nth 3 cb))))))
       (if (not (stringp lbl))
         (xa-air-l-cont (list 'err (cat "air-lower: ffi-callback trampoline label not registered for " (nth 1 cb))) kstk st)
-        (let* ((st0 (xa-air-l-st-add-cap st 512))
+        (let* ((st0 (xa-air-l-emit-ffi-sb-gate (xa-air-l-st-add-cap st 512)))
                (ra (xa-air-l-emit1 "cba" "i64" "l.sym.addr" (list (list 'imm-sym lbl)) st0))
                (rv (xa-air-l-emit1 "cbv" "val" "call.rt"
                      (list (list 'imm-sym "rt_ffi_u64_to_val") (list 'var (car ra))) (cdr ra))))
@@ -15202,3 +15202,31 @@
       (if (xa-air-err-p lr)
         lr
         (xa-air-ok (xa-air-print-mod (cdr lr)))))))
+
+;; Test TC `sandbox` == 2, the Tier-1 mode in which AOT code runs for a host closure handed to `xa-jit-sandbox`;
+;; no sandbox holds `ffi`, so foreign code must not run there. Returns `(b1-var . st)`.
+(def xa-air-l-emit-sb2-test (st)
+  (let ((sr (xa-air-l-emit1 "sbm" "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) st)))
+    (xa-air-l-emit1 "sbc" "b1" "l.eq" (list (list 'var (car sr)) (list 'imm-i 2)) (cdr sr))))
+
+;; Emit the Tier-1 gate ahead of an `extern-c` call or an `ffi-callback` address: under a Tier-1 sandbox a cold block
+;; traps "Capability violation" (trap kind `cap`). The normal path is one TC load, a compare and a not-taken branch;
+;; returns the state positioned in the passing block.
+(def xa-air-l-emit-ffi-sb-gate (st)
+  (let* ((cr (xa-air-l-emit-sb2-test st))
+         (bt (xa-air-l-fresh-blk "sbt_" (cdr cr)))
+         (bo (xa-air-l-fresh-blk "sbo_" (cdr bt))))
+    (->> (cdr bo)
+      (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) (car bt) (car bo)))
+      (xa-air-l-open-blk (car bt) nil (list "cold"))
+      (xa-air-l-close-blk (xa-air-mk-term "trap" (list (list 'imm-sym "cap")) nil nil))
+      (xa-air-l-open-blk (car bo) nil nil))))
+
+;; Under a Tier-1 sandbox, branch to block `b-tier1` (an inline FFI op's cold `call.rt` path, whose runtime entry gate
+;; raises "Capability violation"); returns the state positioned in a fresh fall-through block.
+(def xa-air-l-emit-sb2-br (b-tier1 st)
+  (let* ((cr (xa-air-l-emit-sb2-test st))
+         (bo (xa-air-l-fresh-blk "sbo_" (cdr cr))))
+    (->> (cdr bo)
+      (xa-air-l-close-blk (xa-air-l-emit-br-plain (car cr) b-tier1 (car bo)))
+      (xa-air-l-open-blk (car bo) nil nil))))
