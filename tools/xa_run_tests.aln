@@ -1673,7 +1673,7 @@
                        "lib/exp/sat.aln"
                        "lib/exp/sql.aln"
                        "lib/exp/toml.aln" "lib/exp/graph.aln" "lib/exp/diff.aln" "lib/exp/datetime.aln" "lib/exp/markdown.aln" "lib/exp/semver.aln" "lib/exp/http1.aln" "lib/exp/csv.aln" "lib/exp/template.aln" "lib/exp/glob.aln" "lib/exp/cbor.aln" "lib/exp/xml.aln" "lib/exp/cidr.aln"
-                       "lib/exp/jsonpath.aln"))
+                       "lib/exp/jsonpath.aln" "lib/exp/yaml.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1712,7 +1712,7 @@
                         "tests/exp_toml_test.aln" "tests/exp_toml_dos_time.aln"
                         "tests/exp_toml_mem_test.aln"
                         "tests/exp_graph_test.aln" "tests/exp_diff_test.aln" "tests/exp_diff_scale_test.aln" "tests/exp_datetime_test.aln" "tests/exp_datetime_cron_time.aln" "tests/exp_markdown_test.aln" "tests/exp_markdown_redos_test.aln" "tests/exp_semver_test.aln" "tests/exp_http1_test.aln" "tests/exp_csv_test.aln" "tests/exp_csv_scale_test.aln" "tests/exp_template_test.aln" "tests/exp_template_bomb_time.aln" "tests/exp_glob_test.aln" "tests/exp_glob_redos_test.aln" "tests/exp_cbor_test.aln" "tests/exp_cbor_bomb_time.aln" "tests/exp_xml_test.aln" "tests/exp_xml_scale_test.aln" "tests/exp_cidr_test.aln" "tests/exp_cidr_scale_test.aln"
-                        "tests/exp_jsonpath_test.aln" "tests/exp_jsonpath_dos_time.aln")))
+                        "tests/exp_jsonpath_test.aln" "tests/exp_jsonpath_dos_time.aln" "tests/exp_yaml_test.aln" "tests/exp_yaml_bomb_time.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1851,6 +1851,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cidr")) env-s wd nil)
       (xrt-cmd-job "exp-jsonpath-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "jsonpath")) env-s wd nil)
+      (xrt-cmd-job "exp-yaml-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "yaml")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""
