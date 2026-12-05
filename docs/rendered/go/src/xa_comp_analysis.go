@@ -58453,7 +58453,9 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqUpdResultBase(hn any, vbase any) any {
 	if alEqual(hn, "i64-vec-set") {
 		return "i64-vec"
-	} else if (alEqual(hn, "f64-vec-set") || alEqual(hn, "f64-vec-axpy")) {
+	} else if (alEqual(hn, "f64-vec-set") ||
+		alEqual(hn, "f64-vec-axpy") ||
+		alEqual(hn, "ffi-read-f64-vec-into!")) {
 		return "f64-vec"
 	} else if alEqual(hn, "f32-vec-set") {
 		return "f32-vec"
@@ -58483,7 +58485,8 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "f32-vec-set") ||
 				alEqual(hn, "i32-vec-set") ||
 				alEqual(hn, "u8-vec-set") ||
-				alEqual(hn, "map-put"))) ||
+				alEqual(hn, "map-put") ||
+				alEqual(hn, "ffi-read-f64-vec-into!"))) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
 		return 0
 	} else {

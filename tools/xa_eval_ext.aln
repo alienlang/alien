@@ -13630,7 +13630,10 @@
      (let ((p (xae-expect-int (xae-arity1 arg-vals "ffi-ptr-null?") "ffi-ptr-null?")))
        (= p 0)))
     ((ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64)
+      ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+      ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+      ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+      ffi-read-i64-vec ffi-write-i64-vec)
      (xae-raise (cat "FFI error: cannot execute foreign memory builtin '" (str bname)
                      "' in alien-eval interpreter (compile with --out-obj)")))
     (else (xae-raise (cat "Unknown builtin: " (str bname))))))
@@ -13863,7 +13866,10 @@
                  map len at put str sym int cat sub byte xa-try get has del
                  map-get-or get-or vec-get-or pvec-get-or list-head-or try-parse-lisp
                  ffi-null-ptr ffi-ptr-null? ffi-ptr-add ffi-read-bytes ffi-write-bytes
-                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
+                 ffi-read-str ffi-read-cstr ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+                 ffi-read-i64-vec ffi-write-i64-vec))))
     (vec m2 0 (map) (map) is-child (map) nil (cons 'env-id is-child) 0 nil nil (cons 0 (map)) nil 0 0 0 0 nil)))
 
 ;; Removes a list of keys from a map (used to strip impure builtins from macro environments).
@@ -13883,7 +13889,10 @@
                  sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
                  ffi-ptr-add ffi-read-bytes ffi-write-bytes ffi-read-str ffi-read-cstr
-                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64))))
+                 ffi-read-i64 ffi-write-i64 ffi-read-f64 ffi-write-f64
+                 ffi-read-u8 ffi-write-u8 ffi-memcpy ffi-memset
+                 ffi-read-f64-vec ffi-read-f64-vec-into! ffi-write-f64-vec
+                 ffi-read-i64-vec ffi-write-i64-vec))))
     (put (xae-genv-with-bindings env bm) 7 (cons 'pure-env nil))))
 
 ;; Constructs a fresh top-level evaluator environment with default (non-contract-checking) settings.
