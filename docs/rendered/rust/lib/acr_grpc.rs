@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 252 fns, 28 structs | 121 effectful]
+// [Alien pure view (rust) | 183 fns, 25 structs | 110 effectful]
 // effects: spawn=12
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -6,7 +6,6 @@
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
-fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_grpc {
@@ -23,6 +22,10 @@ pub mod acr_grpc {
     use acr_supervisor as sup;
 
     use result::*;
+
+    use acr_grpc_codec as gc;
+
+    use acr_grpc_tls as gt;
 
     /// gRPC status 0: the call completed successfully.
     pub fn grpc_ok() -> i64 {
@@ -447,17 +450,6 @@ pub mod acr_grpc {
         GsConn { tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers }
     }
 
-    /// Validated request header block: err is "" when well-formed.
-    pub struct GsReqHdrs {
-        pub err: String,
-        pub pseudo: HashMap<String, String>,
-        pub headers: HashMap<String, String>,
-    }
-
-    pub fn make_gsreqhdrs(err: String, pseudo: HashMap<String, String>, headers: HashMap<String, String>) -> GsReqHdrs {
-        GsReqHdrs { err, pseudo, headers }
-    }
-
     /// Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
     pub struct GsSet {
         pub err: i64,
@@ -478,531 +470,46 @@ pub mod acr_grpc {
         GsPass { st, progressed }
     }
 
-    /// Smaller of two integers.
-    // local
-    fn imin(a: i64, b: i64) -> i64 {
-        if (a < b) {
-            a
-        } else {
-            b
-        }
-    }
-
-    /// Convert a monotonic deadline to a receive timeout without expiring early.
-    // local
-    fn ms_until(deadline: i64, now: i64) -> i64 {
-        if (deadline <= now) {
-            0
-        } else {
-            ceil_div(al_wrap((deadline - now)), 1000000)
-        }
-    }
-
-    /// Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
-    // macro
-    pub fn grpc_be_bytes(value: Val, width: Val) -> Val {
-        let octets = (|self_, i, acc| {
-            if (i == width) {
-                acc
-            } else {
-                let v = (if (i == 0) { value } else { vec![sym("fxshr"), value, (i * 8)] });
-                self_(self_, (i + 1), cons(vec![sym("bytes-byte"), vec![sym("fxand"), v, 255]], acc))
-            }
-        });
-        cons(sym("cat"), octets(octets, 0, None))
-    }
-
-    /// Encode v as 4 big-endian bytes.
-    // local
-    fn u32_be(v: i64) -> String {
-        grpc_be_bytes(v, 4)
-    }
-
-    /// Encode v as 2 big-endian bytes.
-    // local
-    fn u16_be(v: i64) -> String {
-        grpc_be_bytes(v, 2)
-    }
-
-    /// Read a big-endian 16-bit integer at off.
-    // local
-    fn rd_u16(s: String, off: i64) -> i64 {
-        (al_wrap((al_at(s, off) << 8)) | al_at(s, al_wrap((off + 1))))
-    }
-
-    /// Read a big-endian 32-bit integer at off.
-    // local
-    fn rd_u32(s: String, off: i64) -> i64 {
-        (al_wrap((al_at(s, off) << 24)) | (al_wrap((al_at(s, al_wrap((off + 1))) << 16)) | (al_wrap((al_at(s, al_wrap((off + 2))) << 8)) | al_at(s, al_wrap((off + 3))))))
-    }
-
-    /// True when s begins with prefix.
-    // local
-    fn starts_with(s: String, prefix: String) -> bool {
-        (
-            (s.len() >= prefix.len()) &&
-            ((&s[0..prefix.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == prefix)
-        )
-    }
-
-    /// True when s ends with suffix.
-    // local
-    fn ends_with(s: String, suffix: String) -> bool {
-        let n = s.len();
-        let k = suffix.len();
-        (
-            (n >= k) &&
-            ((&s[al_wrap((n - k))..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == suffix)
-        )
-    }
-
-    /// Upper-case hexadecimal digit for a nibble.
-    // local
-    fn hex_char(n: i64) -> String {
-        (&"0123456789ABCDEF"[n..al_wrap((n + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    }
-
-    /// Value of an ASCII hexadecimal digit, or -1.
-    // local
-    fn hex_val(c: i64) -> i64 {
-        if ((c >= 48) && (c <= 57)) {
-            al_wrap((c - 48))
-        } else if ((c >= 65) && (c <= 70)) {
-            al_wrap((c - 55))
-        } else if ((c >= 97) && (c <= 102)) {
-            al_wrap((c - 87))
-        } else {
-            -1
-        }
-    }
-
-    /// Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-    /// or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-    // local
-    fn pct_enc_loop(s: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            let c = al_at(s, i);
-            pct_enc_loop(s, al_wrap((i + 1)), n, cons(
-                if ((c < 32) || (c > 126) || (c == 37) || ((c == 32) && ((i == 0) || (i == al_wrap((n - 1)))))) {
-                    concat("%", hex_char((c >> 4)), hex_char((c & 15)))
-                } else {
-                    (&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                },
-                acc
-            ))
-        }
-    }
-
     /// Percent-encode a status message for the grpc-message header.
     pub fn grpc_pct_encode(s: String) -> String {
-        pct_enc_loop(s, 0, s.len(), None)
-    }
-
-    /// Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-    // local
-    fn pct_dec_loop(s: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            let c = al_at(s, i);
-            if ((c == 37) &&
-                (al_wrap((i + 2)) < n) &&
-                (hex_val(al_at(s, al_wrap((i + 1)))) >= 0) &&
-                (hex_val(al_at(s, al_wrap((i + 2)))) >= 0)) {
-                pct_dec_loop(s, al_wrap((i + 3)), n, cons(
-                    bytes_byte((al_wrap((hex_val(al_at(s, al_wrap((i + 1)))) << 4)) | hex_val(al_at(s, al_wrap((i + 2)))))),
-                    acc
-                ))
-            } else {
-                pct_dec_loop(s, al_wrap((i + 1)), n, cons((&s[i..al_wrap((i + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */), acc))
-            }
-        }
+        gc::grpc_pct_encode(s)
     }
 
     /// Decode a percent-encoded grpc-message value.
     pub fn grpc_pct_decode(s: String) -> String {
-        pct_dec_loop(s, 0, s.len(), None)
-    }
-
-    /// The standard Base64 alphabet.
-    // local
-    fn b64_alpha() -> String {
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    }
-
-    /// One Base64 output character for a 6-bit value.
-    // local
-    fn b64_char(v: i64) -> String {
-        (&b64_alpha()[v..al_wrap((v + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    }
-
-    /// Padded Base64 encoding, three input bytes per step.
-    // local
-    fn b64_enc_loop(s: String, i: i64, n: i64, acc: Vec<String>) -> String {
-        if (i >= n) {
-            bytes_concat(reverse(acc))
-        } else {
-            let r = al_wrap((n - i));
-            let b0 = al_at(s, i);
-            let b1 = (if (r > 1) { al_at(s, al_wrap((i + 1))) } else { 0 });
-            let b2 = (if (r > 2) { al_at(s, al_wrap((i + 2))) } else { 0 });
-            let chunk = concat(b64_char((b0 >> 2)), b64_char((al_wrap(((b0 & 3) << 4)) | (b1 >> 4))), (if (r > 1) { b64_char((al_wrap(((b1 & 15) << 2)) | (b2 >> 6))) } else { "=" }), (if (r > 2) { b64_char((b2 & 63)) } else { "=" }));
-            b64_enc_loop(s, al_wrap((i + 3)), n, cons(chunk, acc))
-        }
+        gc::grpc_pct_decode(s)
     }
 
     /// Base64-encode binary metadata ("-bin" header values).
     pub fn grpc_base64_encode(s: String) -> String {
-        b64_enc_loop(s, 0, s.len(), None)
-    }
-
-    /// Value of a standard RFC 4648 Base64 character, or -1.
-    // local
-    fn b64_val(c: i64) -> i64 {
-        if ((c >= 65) && (c <= 90)) {
-            al_wrap((c - 65))
-        } else if ((c >= 97) && (c <= 122)) {
-            al_wrap((c - 71))
-        } else if ((c >= 48) && (c <= 57)) {
-            al_wrap((c + 4))
-        } else if (c == 43) {
-            62
-        } else if (c == 47) {
-            63
-        } else {
-            -1
-        }
-    }
-
-    /// Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-    // local
-    fn b64_dec_loop(s: String, i: i64, n: i64, bits: i64, nbits: i64, acc: Vec<String>) -> Option<String> {
-        if (i >= n) {
-            if ((nbits >= 6) || (!((bits & al_wrap((al_wrap((1 << (nbits & 63))) - 1))) == 0))) {
-                None
-            } else {
-                bytes_concat(reverse(acc))
-            }
-        } else {
-            let v = b64_val(al_at(s, i));
-            if (v < 0) {
-                None
-            } else {
-                let b = ((al_wrap((bits << 6)) | v) & 4095);
-                let nb = al_wrap((nbits + 6));
-                if (nb >= 8) {
-                    b64_dec_loop(s, al_wrap((i + 1)), n, b, al_wrap((nb - 8)), cons(bytes_byte(((b >> (al_wrap((nb - 8)) & 63)) & 255)), acc))
-                } else {
-                    b64_dec_loop(s, al_wrap((i + 1)), n, b, nb, acc)
-                }
-            }
-        }
-    }
-
-    /// Strip trailing '=' padding (at most two) before decoding.
-    // local
-    fn b64_unpadded_len(s: String, n: i64, k: i64) -> i64 {
-        if ((n > 0) && (k < 2) && (al_at(s, al_wrap((n - 1))) == 61)) {
-            b64_unpadded_len(s, al_wrap((n - 1)), al_wrap((k + 1)))
-        } else {
-            n
-        }
+        gc::grpc_base64_encode(s)
     }
 
     /// Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
     pub fn grpc_base64_decode(s: String) -> Option<String> {
-        let n = b64_unpadded_len(s, s.len(), 0);
-        let r = al_mod(n, 4);
-        let pad = al_wrap((s.len() - n));
-        if ((r == 1) || ((pad > 0) && ((r < 2) || (!(pad == al_wrap((4 - r))))))) {
-            None
-        } else {
-            b64_dec_loop(s, 0, n, 0, 0, None)
-        }
-    }
-
-    /// Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
-    // local
-    fn parse_digits(s: String, i: i64, n: i64, acc: i64) -> i64 {
-        if (i >= n) {
-            acc
-        } else {
-            let c = al_at(s, i);
-            if ((c >= 48) && (c <= 57)) {
-                parse_digits(s, al_wrap((i + 1)), n, al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48)))))
-            } else {
-                -1
-            }
-        }
-    }
-
-    /// Ceiling division for non-negative operands.
-    // local
-    fn ceil_div(a: i64, b: i64) -> i64 {
-        al_wrap(al_div(al_wrap((a + al_wrap((b - 1)))), b))
-    }
-
-    /// Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-    /// rounding sub-millisecond units up; -1 when malformed.
-    pub fn grpc_parse_timeout(s: String) -> i64 {
-        let n = s.len();
-        if ((n < 2) || (n > 9)) {
-            -1
-        } else {
-            let v = parse_digits(s, 0, al_wrap((n - 1)), 0);
-            let unit = al_at(s, al_wrap((n - 1)));
-            if (v < 0) {
-                -1
-            } else if (unit == 72) {
-                al_wrap((v * 3600000))
-            } else if (unit == 77) {
-                al_wrap((v * 60000))
-            } else if (unit == 83) {
-                al_wrap((v * 1000))
-            } else if (unit == 109) {
-                v
-            } else if (unit == 117) {
-                ceil_div(v, 1000)
-            } else if (unit == 110) {
-                ceil_div(v, 1000000)
-            } else {
-                -1
-            }
-        }
-    }
-
-    /// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-    /// one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-    pub fn grpc_format_timeout(ms: i64) -> String {
-        if (ms <= 0) {
-            "0m"
-        } else if (ms <= 99999999) {
-            concat(ms.to_string(), "m")
-        } else {
-            concat((imin(al_wrap((al_wrap(al_div(ms, 1000)) + (if (al_mod(ms, 1000) == 0) { 0 } else { 1 }))), 99999999)).to_string(), "S")
-        }
-    }
-
-    /// Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
-    pub fn grpc_http_status_to_code(status: i64) -> i64 {
-        if (status == 400) {
-            13
-        } else if (status == 401) {
-            16
-        } else if (status == 403) {
-            7
-        } else if (status == 404) {
-            12
-        } else if ((status == 429) || (status == 502) || (status == 503) || (status == 504)) {
-            14
-        } else {
-            2
-        }
-    }
-
-    /// True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
-    // local
-    fn md_name_byte_ok(c: i64) -> bool {
-        (
-            ((c >= 97) && (c <= 122)) ||
-            (((c >= 48) && (c <= 57)) || ((c == 45) || ((c == 95) || (c == 46))))
-        )
-    }
-
-    /// Check every byte of a metadata name from i.
-    // local
-    fn md_name_loop(s: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
-        } else if al_truthy(md_name_byte_ok(al_at(s, i))) {
-            md_name_loop(s, al_wrap((i + 1)), n)
-        } else {
-            None
-        }
-    }
-
-    /// True for a non-empty, lowercase gRPC metadata name.
-    // local
-    fn md_name_ok(s: String) -> bool {
-        (if (s.len() > 0) { md_name_loop(s, 0, s.len()) } else { None })
-    }
-
-    /// Check every byte of an ASCII metadata value from i (printable ASCII and space only).
-    // local
-    fn md_value_loop(s: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
-        } else if ((al_at(s, i) >= 32) && (al_at(s, i) <= 126)) {
-            md_value_loop(s, al_wrap((i + 1)), n)
-        } else {
-            None
-        }
-    }
-
-    /// True for a printable-ASCII metadata value.
-    // local
-    fn md_value_ok(s: String) -> bool {
-        md_value_loop(s, 0, s.len())
-    }
-
-    /// Names an application may never set as custom metadata (transport and gRPC-reserved headers).
-    // local
-    fn md_reserved(k: String) -> bool {
-        al_or(
-            starts_with(k, "grpc-"),
-            || (
-                (k == "content-type") ||
-                (
-                    (k == "te") ||
-                    (
-                        (k == "user-agent") ||
-                        (
-                            (k == "host") ||
-                            (
-                                (k == "connection") ||
-                                (
-                                    (k == "keep-alive") ||
-                                    (
-                                        (k == "proxy-connection") ||
-                                        ((k == "transfer-encoding") || ((k == "upgrade") || (k == "content-length")))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    }
-
-    /// Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-    /// are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-    /// (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-    // local
-    fn md_to_wire(md: HashMap<String, String>, keys: Vec<String>, acc: Vec<(String, String)>) -> Vec<(String, String)> {
-        if keys.is_none() {
-            reverse(acc)
-        } else {
-            let k0 = head(keys);
-            let k = string_downcase(k0);
-            let v0 = md.get(k0);
-            let start = md_left(v0, 0, v0.len());
-            let v = if al_truthy(ends_with(k, "-bin")) {
-                v0
-            } else {
-                (&v0[start..md_right(v0, start, v0.len())] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-            };
-            if ((!al_truthy(md_name_ok(k))) || al_truthy(md_reserved(k))) {
-                md_to_wire(md, tail(keys), acc)
-            } else if al_truthy(ends_with(k, "-bin")) {
-                md_to_wire(md, tail(keys), cons(cons(k, grpc_base64_encode(v)), acc))
-            } else if al_truthy(md_value_ok(v)) {
-                md_to_wire(md, tail(keys), cons(cons(k, v), acc))
-            } else {
-                md_to_wire(md, tail(keys), acc)
-            }
-        }
-    }
-
-    /// Trim HTTP optional whitespace from the left of one metadata value.
-    // local
-    fn md_left(s: String, i: i64, end: i64) -> i64 {
-        if ((i < end) && ((al_at(s, i) == 32) || (al_at(s, i) == 9))) {
-            md_left(s, al_wrap((i + 1)), end)
-        } else {
-            i
-        }
-    }
-
-    /// Trim HTTP optional whitespace from the right of one metadata value.
-    // local
-    fn md_right(s: String, start: i64, end: i64) -> i64 {
-        if ((start < end) && ((al_at(s, al_wrap((end - 1))) == 32) || (al_at(s, al_wrap((end - 1))) == 9))) {
-            md_right(s, start, al_wrap((end - 1)))
-        } else {
-            end
-        }
-    }
-
-    /// Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
-    // local
-    fn md_bin_decode(s: String, i: i64, acc: Vec<String>) -> Vec<String> {
-        let comma = bytes_find_byte(s, i, 44);
-        let end = (if (comma < 0) { s.len() } else { comma });
-        let start = md_left(s, i, end);
-        let v = grpc_base64_decode((&s[start..md_right(s, start, end)] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
-        if v.is_none() {
-            None
-        } else if (comma < 0) {
-            reverse(cons(v, acc))
-        } else {
-            md_bin_decode(s, al_wrap((comma + 1)), cons(v, acc))
-        }
-    }
-
-    /// Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
-    // local
-    fn md_bin_key(k: String) -> String {
-        concat(":grpc-bin:", k)
+        gc::grpc_base64_decode(s)
     }
 
     /// Read all decoded occurrences of a binary metadata key, in wire order.
     /// The ordinary metadata lookup still returns the first occurrence for compatibility.
     pub fn grpc_binary_metadata_values(md: HashMap<String, String>, k: String) -> Vec<String> {
-        let multi = md_bin_key(k);
-        if md.contains_key(multi) {
-            md_bin_decode(md.get(multi), 0, None)
-        } else if (al_truthy(ends_with(k, "-bin")) && md.contains_key(k)) {
-            vec![md.get(k)]
-        } else {
-            None
-        }
+        gc::grpc_binary_metadata_values(md, k)
     }
 
-    /// Decode binary metadata, retaining repeated occurrences and dropping malformed values.
-    // local
-    fn md_from_wire(hdrs: HashMap<String, String>, keys: Vec<String>, acc: HashMap<String, String>) -> HashMap<String, String> {
-        if keys.is_none() {
-            acc
-        } else {
-            let k = head(keys);
-            let v = hdrs.get(k);
-            if al_truthy(ends_with(k, "-bin")) {
-                let ds = md_bin_decode(v, 0, None);
-                md_from_wire(hdrs, tail(keys), (if ds.is_none() { acc } else { (if tail(ds).is_none() { map_put(acc, k, head(ds)) } else { map_put(map_put(acc, k, head(ds)), md_bin_key(k), v) }) }))
-            } else {
-                md_from_wire(hdrs, tail(keys), map_put(acc, k, v))
-            }
-        }
+    /// Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+    /// rounding sub-millisecond units up; -1 when malformed.
+    pub fn grpc_parse_timeout(s: String) -> i64 {
+        gc::grpc_parse_timeout(s)
     }
 
-    /// Decode all "-bin" values of a header map.
-    // local
-    fn md_decode(hdrs: HashMap<String, String>) -> HashMap<String, String> {
-        md_from_wire(hdrs, map_keys(hdrs), HashMap::new())
+    /// Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+    pub fn grpc_format_timeout(ms: i64) -> String {
+        gc::grpc_format_timeout(ms)
     }
 
-    /// Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
-    // local
-    fn pairs_to_map(ps: Vec<(String, String)>, acc: HashMap<String, String>) -> HashMap<String, String> {
-        if ps.is_none() {
-            acc
-        } else {
-            pairs_to_map(tail(ps), map_put(acc, head(head(ps)), tail(head(ps))))
-        }
-    }
-
-    /// True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
-    // local
-    fn grpc_content_type_p(ct: String) -> bool {
-        let c = string_downcase(ct);
-        if (c == "application/grpc") {
-            true
-        } else {
-            al_or(starts_with(c, "application/grpc+"), || starts_with(c, "application/grpc;"))
-        }
+    /// Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+    pub fn grpc_http_status_to_code(status: i64) -> i64 {
+        gc::grpc_http_status_to_code(status)
     }
 
     /// Build a unary handler reply.
@@ -1105,7 +612,7 @@ pub mod acr_grpc {
             clamp_opt(grpcserveropts_max_send(o), 4194304, 1, grpc_max_message()),
             clamp_opt(grpcserveropts_max_streams(o), 100, 1, 2147483647),
             if (grpcserveropts_max_handler_ms(o) > 0) {
-                imin(grpcserveropts_max_handler_ms(o), 1000000000)
+                gc::imin(grpcserveropts_max_handler_ms(o), 1000000000)
             } else {
                 0
             },
@@ -1115,123 +622,10 @@ pub mod acr_grpc {
         )
     }
 
-    /// A single TLS application direction; each actor owns only its own record keys and sequence.
-    pub struct GrpcTlsDir {
-        pub secret: String,
-        pub key: String,
-        pub iv: String,
-        pub seq_hi: i64,
-        pub seq_lo: i64,
-    }
-
-    pub fn make_grpctlsdir(secret: String, key: String, iv: String, seq_hi: i64, seq_lo: i64) -> GrpcTlsDir {
-        GrpcTlsDir { secret, key, iv, seq_hi, seq_lo }
-    }
-
-    /// Create an I/O deadline once, not once per record or TCP wait.
-    // local
-    // !caps: !io
-    fn tls_until(ms: i64) -> i64 {
-        if (ms < 0) {
-            -1
-        } else {
-            al_wrap((net::acr_monotonic_ns() + al_wrap((imin(ms, 86400000) * 1000000))))
-        }
-    }
-
-    /// Get the remaining budget for a record-layer socket operation.
-    // local
-    // !caps: !io
-    fn tls_left(until: i64) -> i64 {
-        if (until < 0) {
-            -1
-        } else {
-            ms_until(until, net::acr_monotonic_ns())
-        }
-    }
-
-    /// Reserve the final record number to detect exhaustion before nonce reuse.
-    // local
-    fn tls_dir_live(d: GrpcTlsDir) -> bool {
-        (!((grpctlsdir_seq_hi(d) == 4294967295) && (grpctlsdir_seq_lo(d) == 4294967295)))
-    }
-
-    /// Advance after exactly one successfully authenticated or transmitted record.
-    // local
-    fn tls_dir_next(d: GrpcTlsDir) -> GrpcTlsDir {
-        let lo = al_wrap((grpctlsdir_seq_lo(d) + 1));
-        if (lo > 4294967295) {
-            grpctlsdir_with_seq_hi(grpctlsdir_with_seq_lo(d, 0), al_wrap((grpctlsdir_seq_hi(d) + 1)))
-        } else {
-            grpctlsdir_with_seq_lo(d, lo)
-        }
-    }
-
-    /// KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
-    // local
-    fn tls_dir_rotate(d: GrpcTlsDir) -> GrpcTlsDir {
-        let sec = tls::hkdf_expand_label(grpctlsdir_secret(d), "traffic upd", "", 32);
-        make_grpctlsdir(
-            sec,
-            tls::hkdf_expand_label(sec, "key", "", grpctlsdir_key(d).len()),
-            tls::hkdf_expand_label(sec, "iv", "", 12),
-            0,
-            0
-        )
-    }
-
-    /// XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-    // local
-    fn tls_nonce_xor(iv: String, seq: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
-        } else {
-            tls_nonce_xor(iv, seq, al_wrap((i - 1)), cons(bytes_byte((al_at(iv, i) ^ al_at(seq, i))), acc))
-        }
-    }
-
-    /// Derive the nonce from the current direction's record sequence.
-    // local
-    fn tls_dir_nonce(d: GrpcTlsDir) -> String {
-        tls_nonce_xor(grpctlsdir_iv(d), concat(u32_be(0), u32_be(grpctlsdir_seq_hi(d)), u32_be(grpctlsdir_seq_lo(d))), 11, None)
-    }
-
-    /// Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
-    // local
-    // !caps: !io
-    fn tls_record_write(fd: i64, d: GrpcTlsDir, typ: i64, body: String, until: i64) -> bool {
-        if (!al_truthy(tls_dir_live(d))) {
-            None
-        } else {
-            let key = grpctlsdir_key(d);
-            let nonce = tls_dir_nonce(d);
-            let header = concat(bytes_byte(23), u16_be(771), u16_be(al_wrap((body.len() + 17))));
-            let inner = concat(body, bytes_byte(typ));
-            let wire = concat(header, if (key.len() == 16) {
-                tls::aes128_gcm_encrypt(key, nonce, header, inner)
-            } else {
-                tls::aead_encrypt(key, nonce, header, inner)
-            });
-            let left = tls_left(until);
-            ((!(left == 0)) && (net::acr_tcp_write_opt(fd, wire, left) == wire.len()))
-        }
-    }
-
-    /// Emit one KeyUpdate under the old key; return the next write epoch only on success.
-    // local
-    // !caps: !io
-    fn tls_write_update(fd: i64, d: GrpcTlsDir, request: bool, until: i64) -> Option<GrpcTlsDir> {
-        if al_truthy(tls_record_write(fd, d, 22, concat(bytes_byte(24), u32_be((if al_truthy(request) { 257 } else { 256 }))), until)) {
-            tls_dir_rotate(d)
-        } else {
-            None
-        }
-    }
-
     /// Give each authenticated requested KeyUpdate priority over the next application record.
     // local
     // !caps: (!io !actors)
-    fn tls_write_owed(fd: i64, d: GrpcTlsDir, until: i64) -> Option<GrpcTlsDir> {
+    fn tls_write_owed(fd: i64, d: gt::Grpctlsdir, until: i64) -> Option<gt::Grpctlsdir> {
         let __xar_msg = recv_timeout(0); // recv-match
         match __xar_msg {
             None => {
@@ -1240,7 +634,7 @@ pub mod acr_grpc {
             Some(__xar_m) => {
                 match __xar_m {
                     acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated => {
-                        let next = tls_write_update(fd, d, None, until);
+                        let next = gt::tls_write_update(fd, d, None, until);
                         if next.is_none() {
                             None
                         } else {
@@ -1255,15 +649,21 @@ pub mod acr_grpc {
     /// Chunk a transport write into TLS records, sharing the same deadline throughout.
     // local
     // !caps: (!io !actors)
-    fn tls_write_data(fd: i64, d: GrpcTlsDir, data: String, off: i64, until: i64) -> Option<GrpcTlsDir> {
+    fn tls_write_data(fd: i64, d: gt::Grpctlsdir, data: String, off: i64, until: i64) -> Option<gt::Grpctlsdir> {
         if (off == data.len()) {
             d
         } else {
-            let end = imin(data.len(), al_wrap((off + 16384)));
+            let end = gc::imin(data.len(), al_wrap((off + 16384)));
             let ready = tls_write_owed(fd, d, until);
             if ((!ready.is_none()) &&
-                al_truthy(tls_record_write(fd, ready, 23, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), until))) {
-                tls_write_data(fd, tls_dir_next(ready), data, end, until)
+                al_truthy(gt::tls_record_write(
+                    fd,
+                    ready,
+                    23,
+                    (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    until
+                ))) {
+                tls_write_data(fd, gt::tls_dir_next(ready), data, end, until)
             } else {
                 None
             }
@@ -1274,13 +674,13 @@ pub mod acr_grpc {
     /// without attempting another encrypted record at that record number.
     // local
     // !caps: (!io !actors !try)
-    fn tls_writer_loop(fd: i64, d: Option<GrpcTlsDir>, closed: bool) -> Symbol {
+    fn tls_writer_loop(fd: i64, d: Option<gt::Grpctlsdir>, closed: bool) -> Symbol {
         let me = self_();
         let __xar_msg = recv(); // recv-match
         if false {
-            let next = (if d.is_none() { None } else { tls_write_data(fd, d, data, 0, tls_until(ms)) });
+            let next = (if d.is_none() { None } else { tls_write_data(fd, d, data, 0, gt::tls_until(ms)) });
             let done = (if (d.is_none() || (!next.is_none())) { closed } else { net::acr_tcp_close(fd) });
-            if al_truthy(grpc_send(reply, h2::h2trwriteres(me, (if next.is_none() { None } else { data.len() })))) {
+            if al_truthy(gt::grpc_send(reply, h2::h2trwriteres(me, (if next.is_none() { None } else { data.len() })))) {
                 tls_writer_loop(fd, next, done)
             } else {
                 if next.is_none() {
@@ -1296,18 +696,18 @@ pub mod acr_grpc {
         } else if matches!(__xar_msg, acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated) {
             tls_writer_update(fd, d, closed, None)
         } else if false {
-            grpc_send(reply, h2::h2trreadres(me, None));
+            gt::grpc_send(reply, h2::h2trreadres(me, None));
             tls_writer_loop(fd, d, closed)
         } else if false {
             let done = if d.is_none() {
                 closed
             } else {
                 {
-                    tls_record_write(fd, d, 21, u16_be(256), tls_until(500));
+                    gt::tls_record_write(fd, d, 21, gc::u16_be(256), gt::tls_until(500));
                     net::acr_tcp_close(fd)
                 }
             };
-            grpc_send(reply, h2::h2trcloseres(me, done));
+            gt::grpc_send(reply, h2::h2trcloseres(me, done));
             if al_truthy(done) {
                 sym("closed")
             } else {
@@ -1321,244 +721,143 @@ pub mod acr_grpc {
     /// An explicit or peer-requested update follows the same failure-to-close rule as application writes.
     // local
     // !caps: (!io !actors !try)
-    fn tls_writer_update(fd: i64, d: Option<GrpcTlsDir>, closed: bool, request: bool) -> Symbol {
+    fn tls_writer_update(fd: i64, d: Option<gt::Grpctlsdir>, closed: bool, request: bool) -> Symbol {
         if d.is_none() {
             tls_writer_loop(fd, None, closed)
         } else {
-            let next = tls_write_update(fd, d, request, tls_until(1500));
+            let next = gt::tls_write_update(fd, d, request, gt::tls_until(1500));
             tls_writer_loop(fd, next, (if next.is_none() { net::acr_tcp_close(fd) } else { None }))
         }
-    }
-
-    /// Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
-    // local
-    // !caps: !io
-    fn tls_read_exact(fd: i64, n: i64, until: i64, acc: Vec<String>) -> Option<String> {
-        if (n == 0) {
-            bytes_concat(reverse(acc))
-        } else {
-            let left = tls_left(until);
-            let c = (if (left == 0) { None } else { net::acr_tcp_read_opt(fd, n, left) });
-            if (c.is_none() || (c.len() == 0)) {
-                None
-            } else {
-                tls_read_exact(fd, al_wrap((n - c.len())), until, cons(c, acc))
-            }
-        }
-    }
-
-    /// Remove authenticated padding and reject invalid inner types or oversized content.
-    // local
-    fn tls_inner(s: String, i: i64) -> Option<(i64, String)> {
-        if (i < 0) {
-            None
-        } else {
-            let typ = al_at(s, i);
-            if (typ == 0) {
-                tls_inner(s, al_wrap((i - 1)))
-            } else if ((i <= 16384) && ((typ == 23) || ((i > 0) && ((typ == 21) || (typ == 22))))) {
-                cons(typ, (&s[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-            } else {
-                None
-            }
-        }
-    }
-
-    /// Authenticate exactly one encrypted application-epoch record, keeping its type visible.
-    // local
-    // !caps: !io
-    fn tls_record_read(fd: i64, d: GrpcTlsDir, until: i64) -> Option<(i64, String)> {
-        let header = (if al_truthy(tls_dir_live(d)) { tls_read_exact(fd, 5, until, None) } else { None });
-        if (header.is_none() || (!(al_at(header, 0) == 23)) || (!(rd_u16(header, 1) == 771))) {
-            None
-        } else {
-            let n = rd_u16(header, 3);
-            let wire = (if ((n >= 17) && (n <= 16640)) { tls_read_exact(fd, n, until, None) } else { None });
-            let key = grpctlsdir_key(d);
-            let nonce = tls_dir_nonce(d);
-            let inner = (if wire.is_none() { None } else { (if (key.len() == 16) { tls::aes128_gcm_decrypt(key, nonce, header, wire) } else { tls::aead_decrypt(key, nonce, header, wire) }) });
-            if inner.is_none() {
-                None
-            } else {
-                tls_inner(inner, al_wrap((inner.len() - 1)))
-            }
-        }
-    }
-
-    /// Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
-    // local
-    fn tls_ticket_extensions(msg: String, off: i64, end: i64) -> bool {
-        if (off == end) {
-            true
-        } else if (al_wrap((off + 4)) > end) {
-            None
-        } else {
-            tls_ticket_extensions(msg, al_wrap((al_wrap((off + 4)) + rd_u16(msg, al_wrap((off + 2))))), end)
-        }
-    }
-
-    /// Tickets are deliberately not cached, but must still have well-formed vectors.
-    // local
-    fn tls_ticket_ok(msg: String) -> bool {
-        let end = msg.len();
-        if (end >= 17) {
-            {
-                let ticket = al_wrap((13 + al_at(msg, 12)));
-                if (al_wrap((ticket + 2)) <= end) {
-                    {
-                        let n = rd_u16(msg, ticket);
-                        let ext = al_wrap((al_wrap((ticket + 2)) + n));
-                        if (n > 0) {
-                            if (al_wrap((ext + 2)) <= end) {
-                                if (al_wrap((al_wrap((ext + 2)) + rd_u16(msg, ext))) == end) {
-                                    tls_ticket_extensions(msg, al_wrap((ext + 2)), end)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// A bounded in-progress post-handshake message, with fragments held newest first.
-    pub struct GrpcTlsPost {
-        pub parts: Vec<String>,
-        pub have: i64,
-        pub need: i64,
-    }
-
-    pub fn make_grpctlspost(parts: Vec<String>, have: i64, need: i64) -> GrpcTlsPost {
-        GrpcTlsPost { parts, have, need }
     }
 
     /// Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
     /// queues exactly one write notification for each update_requested, never for an unrequested update.
     // local
     // !caps: (!actors !try)
-    fn tls_post_read(d: GrpcTlsDir, body: String, off: i64, p: GrpcTlsPost, client: bool, writer: Pid<GrpcTlsCtl>) -> Option<(GrpcTlsDir, GrpcTlsPost)> {
-        if (off == body.len()) {
+    fn tls_post_read(d: gt::Grpctlsdir, body: String, off: i64, p: gt::Grpctlspost, client: bool, writer: Pid<GrpcTlsCtl>) -> P {
+        let result = if (off == body.len()) {
             cons(d, p)
         } else {
-            let have = grpctlspost_have(p);
-            let need = grpctlspost_need(p);
-            let n = imin(al_wrap((need - have)), al_wrap((body.len() - off)));
-            let end = al_wrap((off + n));
-            let parts = cons(
-                (&body[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                grpctlspost_parts(p)
-            );
-            let total = al_wrap((have + n));
-            if (total < need) {
-                cons(d, make_grpctlspost(parts, total, need))
-            } else if (need == 4) {
-                let hdr = bytes_concat(reverse(parts));
-                let typ = al_at(hdr, 0);
-                let size = al_wrap((4 + (rd_u32(hdr, 0) & 16777215)));
-                if ((al_truthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
-                    ((typ == 24) && (size == 5))) {
-                    tls_post_read(d, body, end, make_grpctlspost(vec![hdr], 4, size), client, writer)
-                } else {
-                    None
-                }
-            } else {
-                let msg = bytes_concat(reverse(parts));
-                let empty = make_grpctlspost(None, 0, 4);
-                if (al_at(msg, 0) == 4) {
-                    if al_truthy(tls_ticket_ok(msg)) {
-                        tls_post_read(d, body, end, empty, client, writer)
+            {
+                let have = gt::grpctlspost_have(p);
+                let need = gt::grpctlspost_need(p);
+                let n = gc::imin(al_wrap((need - have)), al_wrap((body.len() - off)));
+                let end = al_wrap((off + n));
+                let parts = cons(
+                    (&body[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    gt::grpctlspost_parts(p)
+                );
+                let total = al_wrap((have + n));
+                if (total < need) {
+                    cons(d, gt::make_grpctlspost(parts, total, need))
+                } else if (need == 4) {
+                    let hdr = bytes_concat(reverse(parts));
+                    let typ = al_at(hdr, 0);
+                    let size = al_wrap((4 + (gc::rd_u32(hdr, 0) & 16777215)));
+                    if ((al_truthy(client) && (typ == 4) && (size >= 17) && (size <= 131850)) ||
+                        ((typ == 24) && (size == 5))) {
+                        tls_post_read(d, body, end, gt::make_grpctlspost(vec![hdr], 4, size), client, writer)
                     } else {
                         None
                     }
                 } else {
-                    let request = al_at(msg, 4);
-                    if ((end == body.len()) &&
-                        (request <= 1) &&
-                        ((request == 0) || al_truthy(grpc_send(writer, acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated)))) {
-                        cons(tls_dir_rotate(d), empty)
+                    let msg = bytes_concat(reverse(parts));
+                    let empty = gt::make_grpctlspost(None, 0, 4);
+                    if (al_at(msg, 0) == 4) {
+                        if al_truthy(gt::tls_ticket_ok(msg)) {
+                            tls_post_read(d, body, end, empty, client, writer)
+                        } else {
+                            None
+                        }
                     } else {
-                        None
+                        let request = al_at(msg, 4);
+                        if ((end == body.len()) &&
+                            (request <= 1) &&
+                            ((request == 0) || al_truthy(gt::grpc_send(writer, acr_grpc::GrpcTlsCtl::GrpcTlsPeerUpdated)))) {
+                            cons(gt::tls_dir_rotate(d), empty)
+                        } else {
+                            None
+                        }
                     }
                 }
             }
-        }
+        };
+        debug_assert!(al_truthy(pair(gt::grpctlsdir, gt::grpctlspost)));
+        result
     }
 
     /// Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
     // local
     // !caps: (!io !actors !try)
-    fn tls_read_data(fd: i64, d: GrpcTlsDir, client: bool, writer: Pid<GrpcTlsCtl>, until: i64, p: GrpcTlsPost, budget: i64) -> Option<(GrpcTlsDir, String)> {
-        let r = (if (budget > 0) { tls_record_read(fd, d, until) } else { None });
-        if r.is_none() {
-            None
-        } else {
-            let next = tls_dir_next(d);
-            let typ = head(r);
-            let body = tail(r);
-            if (typ == 22) {
-                let up = tls_post_read(next, body, 0, p, client, writer);
-                if up.is_none() {
-                    None
-                } else {
-                    tls_read_data(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1)))
-                }
-            } else if (!(grpctlspost_have(p) == 0)) {
+    fn tls_read_data(fd: i64, d: gt::Grpctlsdir, client: bool, writer: Pid<GrpcTlsCtl>, until: i64, p: gt::Grpctlspost, budget: i64) -> P {
+        let result = {
+            let r = (if (budget > 0) { gt::tls_record_read(fd, d, until) } else { None });
+            if r.is_none() {
                 None
-            } else if ((typ == 23) && (body.len() > 0)) {
-                cons(next, body)
-            } else if (typ == 23) {
-                tls_read_data(fd, next, client, writer, until, p, al_wrap((budget - 1)))
-            } else if (body == u16_be(256)) {
-                cons(next, "")
             } else {
-                None
+                let next = gt::tls_dir_next(d);
+                let typ = head(r);
+                let body = tail(r);
+                if (typ == 22) {
+                    let up = tls_post_read(next, body, 0, p, client, writer);
+                    if up.is_none() {
+                        None
+                    } else {
+                        tls_read_data(fd, head(up), client, writer, until, tail(up), al_wrap((budget - 1)))
+                    }
+                } else if (!(gt::grpctlspost_have(p) == 0)) {
+                    None
+                } else if ((typ == 23) && (body.len() > 0)) {
+                    cons(next, body)
+                } else if (typ == 23) {
+                    tls_read_data(fd, next, client, writer, until, p, al_wrap((budget - 1)))
+                } else if (body == gc::u16_be(256)) {
+                    cons(next, "")
+                } else {
+                    None
+                }
             }
-        }
+        };
+        debug_assert!(al_truthy(pair(gt::grpctlsdir, str)));
+        result
     }
 
     /// Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
     // local
     // !caps: (!io !actors !try)
-    fn tls_reader_loop(fd: i64, d: GrpcTlsDir, buf: String, client: bool, writer: Pid<GrpcTlsCtl>) -> Symbol {
+    fn tls_reader_loop(fd: i64, d: gt::Grpctlsdir, buf: String, client: bool, writer: Pid<GrpcTlsCtl>) -> Symbol {
         let me = self_();
         let __xar_msg = recv(); // recv-match
         if false {
             let r = if (buf.len() > 0) {
                 cons(d, buf)
             } else {
-                tls_read_data(fd, d, client, writer, tls_until(ms), make_grpctlspost(None, 0, 4), 32)
+                tls_read_data(fd, d, client, writer, gt::tls_until(ms), gt::make_grpctlspost(None, 0, 4), 32)
             };
             if (r.is_none() || (tail(r).len() == 0)) {
-                grpc_send(reply, h2::h2trreadres(me, (if r.is_none() { None } else { "" })));
+                gt::grpc_send(reply, h2::h2trreadres(me, (if r.is_none() { None } else { "" })));
                 sym("input-ended")
             } else {
                 let data = tail(r);
                 let n = data.len();
-                let take = (if (max_bytes > 0) { imin(n, max_bytes) } else { n });
-                if al_truthy(grpc_send(reply, h2::h2trreadres(
-                    me,
-                    (&data[0..take] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-                ))) {
+                let take = (if (max_bytes > 0) { gc::imin(n, max_bytes) } else { n });
+                if al_truthy(gt::grpc_send(
+                    reply,
+                    h2::h2trreadres(
+                        me,
+                        (&data[0..take] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+                    )
+                )) {
                     tls_reader_loop(fd, head(r), (&data[take..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */), client, writer)
                 } else {
                     sym("reply-failed")
                 }
             }
         } else if false {
-            grpc_send(reply, h2::h2trcloseres(me, true));
+            gt::grpc_send(reply, h2::h2trcloseres(me, true));
             sym("closed")
         } else if false {
-            grpc_send(reply, h2::h2trwriteres(me, None));
+            gt::grpc_send(reply, h2::h2trwriteres(me, None));
             tls_reader_loop(fd, d, buf, client, writer)
         } else {
             tls_reader_loop(fd, d, buf, client, writer)
@@ -1572,8 +871,8 @@ pub mod acr_grpc {
     fn tls_split(conn: tls::Tlsconnection) -> (h2::H2transport, Pid<GrpcTlsCtl>) {
         let __xar_m = conn;
         if false {
-            let c = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
-            let s = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
+            let c = gt::make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2));
+            let s = gt::make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2));
             let out = (if al_truthy(client) { c } else { s });
             let in_ = (if al_truthy(client) { s } else { c });
             let wp = spawn(
@@ -1657,142 +956,19 @@ pub mod acr_grpc {
         true
     }
 
-    /// Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
-    // local
-    // !caps: !actors
-    fn tr_watch(tr: h2::H2transport) -> bool {
-        let __xar_m = tr;
-        if false {
-            monitor(reader);
-            true
-        } else {
-            None
-        }
-    }
-
-    /// Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
-    // local
-    // !caps: (!io !actors)
-    fn tr_read(tr: h2::H2transport, max_bytes: i64) -> Option<String> {
-        let __xar_m = tr;
-        if false {
-            net::acr_tcp_read_opt(fd, max_bytes, -1)
-        } else if false {
-            let me: Pid<h2::H2transportreply> = self_();
-            send(reader, h2::h2trread(me, max_bytes, -1));
-            let __xar_msg = recv(); // recv-match
-            if (false && (from == reader)) {
-                data
-            } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
-                (|p| (p == reader))(head(tail(__xar_msg)))) {
-                let p = head(tail(__xar_msg));
-                None
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Write all bytes under one budget, treating a full writer mailbox as a transport failure.
-    // local
-    // !caps: (!io !actors !try)
-    fn tr_write_all(tr: h2::H2transport, data: String, tmo: i64) -> bool {
-        let __xar_m = tr;
-        if false {
-            let w = net::acr_tcp_write_opt(fd, data, tmo);
-            ((!w.is_none()) && (w >= data.len()))
-        } else if false {
-            let me: Pid<h2::H2transportreply> = self_();
-            if al_truthy(grpc_send(writer, h2::h2trwrite(me, data, tmo))) {
-                {
-                    let w = {
-                        let __xar_msg = recv_timeout(tmo); // recv-match
-                        match __xar_msg {
-                            None => {
-                                None
-                            }
-                            Some(__xar_m_2) => {
-                                if (false && (from == writer)) {
-                                    wrote
-                                } else {
-                                    None
-                                }
-                            }
-                        }
-                    };
-                    ((!w.is_none()) && (w >= data.len()))
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Close the transport and report success only when its socket closure is confirmed.
-    // local
-    // !caps: (!io !actors !try)
-    fn tr_close(tr: h2::H2transport) -> bool {
-        let __xar_m = tr;
-        if false {
-            net::acr_tcp_close(fd)
-        } else if false {
-            let me: Pid<h2::H2transportreply> = self_();
-            let ok = if al_truthy(grpc_send(writer, h2::h2trclose(me))) {
-                {
-                    let __xar_msg = recv_timeout(5000); // recv-match
-                    match __xar_msg {
-                        None => {
-                            None
-                        }
-                        Some(__xar_m_2) => {
-                            if (false && (from == writer)) {
-                                res
-                            } else {
-                                None
-                            }
-                        }
-                    }
-                }
-            } else {
-                None
-            };
-            grpc_send(reader, h2::h2trclose(me));
-            ok
-        } else {
-            None
-        }
-    }
-
-    /// Catch mailbox-full errors on control paths that must still release ownership.
-    // local
-    // !caps: (!actors !try)
-    fn grpc_send<M>(to: Pid<M>, msg: M) -> bool {
-        let r = xa_try(
-            (|| -> bool {
-                send(to, msg);
-                true
-            })
-        );
-        (vecp(r) && al_eq(al_at(r, 0), sym("ok")))
-    }
-
     /// Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
     // local
     fn gs_decode_frame(buf: String) -> h2::H2framedecoderes {
         if ((buf.len() >= 13) &&
             (al_at(buf, 0) == 0) &&
-            (rd_u16(buf, 1) == 4) &&
+            (gc::rd_u16(buf, 1) == 4) &&
             (al_at(buf, 3) == 8) &&
-            ((rd_u32(buf, 9) & 2147483647) == 0)) {
+            ((gc::rd_u32(buf, 9) & 2147483647) == 0)) {
             h2::h2frameok(
                 h2::make_h2frame(
                     8,
                     al_at(buf, 4),
-                    (rd_u32(buf, 5) & 2147483647),
+                    (gc::rd_u32(buf, 5) & 2147483647),
                     (&buf[9..13] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
                 ),
                 (&buf[13..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
@@ -1815,7 +991,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!actors !try)
     fn gs_reader_end(coord: Pid<GsMsg>, code: i64, detail: String) -> Symbol {
-        if al_truthy(grpc_send(coord, acr_grpc::GsMsg::GsInEnd(code, detail))) {
+        if al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsInEnd(code, detail))) {
             sym("input-ended")
         } else {
             gs_reader_abort(coord)
@@ -1828,7 +1004,7 @@ pub mod acr_grpc {
     fn gs_reader_loop(tr: h2::H2transport, buf: String, coord: Pid<GsMsg>) -> Symbol {
         let __xar_m = gs_decode_frame(buf);
         if false {
-            if (!(al_truthy(grpc_send(coord, acr_grpc::GsMsg::GsInFrame(frame, net::acr_monotonic_ns()))))) {
+            if (!(al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsInFrame(frame, net::acr_monotonic_ns()))))) {
                 gs_reader_abort(coord)
             } else {
                 let __xar_msg = recv_timeout(20000); // recv-match
@@ -1852,7 +1028,7 @@ pub mod acr_grpc {
         } else if false {
             gs_reader_end(coord, code, detail)
         } else if false {
-            let chunk = tr_read(tr, 65536);
+            let chunk = gt::tr_read(tr, 65536);
             if (chunk.is_none() || (chunk.len() == 0)) {
                 gs_reader_end(coord, 0, "eof")
             } else {
@@ -1868,13 +1044,13 @@ pub mod acr_grpc {
     // !caps: (!io !actors !try)
     fn gs_reader_preface(tr: h2::H2transport, buf: String, coord: Pid<GsMsg>) -> Symbol {
         let pre = h2::acr_h2_preface();
-        let n = imin(buf.len(), 24);
+        let n = gc::imin(buf.len(), 24);
         if (!((&buf[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == (&pre[0..n] /* approximate: byte-string sub, panics off a UTF-8 boundary */))) {
             gs_reader_end(coord, 1, "invalid connection preface")
         } else if (buf.len() >= 24) {
             gs_reader_loop(tr, (&buf[24..buf.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), coord)
         } else {
-            let chunk = tr_read(tr, 65536);
+            let chunk = gt::tr_read(tr, 65536);
             if (chunk.is_none() || (chunk.len() == 0)) {
                 gs_reader_end(coord, 0, "eof")
             } else {
@@ -1912,7 +1088,7 @@ pub mod acr_grpc {
     // local
     fn gs_header_frames(sid: i64, block: String, off: i64, max_frame: i64, es: bool, first: bool, acc: Vec<String>) -> String {
         let n = block.len();
-        let take = imin(al_wrap((n - off)), max_frame);
+        let take = gc::imin(al_wrap((n - off)), max_frame);
         let last = (al_wrap((off + take)) >= n);
         let flags = ((if (al_truthy(first) && al_truthy(es)) { 1 } else { 0 }) | (if al_truthy(last) { 4 } else { 0 }));
         let frame = h2::acr_h2_encode_frame(
@@ -1940,7 +1116,7 @@ pub mod acr_grpc {
     /// Validated custom trailer pairs from handler metadata (same rules as client metadata).
     // local
     fn gs_custom_pairs(md: HashMap<String, String>) -> Vec<(String, String)> {
-        md_to_wire(md, map_keys(md), None)
+        gc::md_to_wire(md, map_keys(md), None)
     }
 
     /// Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
@@ -2059,7 +1235,10 @@ pub mod acr_grpc {
             let head_2 = head(out);
             let off = gsstream_out_off(s);
             let rem = al_wrap((head_2.len() - off));
-            let avail = imin(imin(gsconn_conn_send_win(st), gsstream_send_win(s)), imin(imin(gsconn_peer_max_frame(st), gs_data_frame_max()), rem));
+            let avail = gc::imin(
+                gc::imin(gsconn_conn_send_win(st), gsstream_send_win(s)),
+                gc::imin(gc::imin(gsconn_peer_max_frame(st), gs_data_frame_max()), rem)
+            );
             if (avail <= 0) {
                 make_gspass(st, None)
             } else {
@@ -2346,7 +1525,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors)
     fn gs_await_emit(coord: Pid<GsMsg>, sid: i64, token: i64, until: i64) -> bool {
-        let left = ms_until(until, net::acr_monotonic_ns());
+        let left = gc::ms_until(until, net::acr_monotonic_ns());
         if (left == 0) {
             send(coord, acr_grpc::GsMsg::GsEmitCancel(sid, token));
             None
@@ -2436,7 +1615,7 @@ pub mod acr_grpc {
         } else if ((is_pair(__xar_msg) && (head(__xar_msg) == sym("down")) && (is_pair(tail(__xar_msg)) && (is_pair(tail(tail(__xar_msg))) && tail(tail(tail(__xar_msg))).is_none()))) &&
             (|p| (p == hp))(head(tail(__xar_msg)))) {
             let p = head(tail(__xar_msg));
-            if al_truthy(grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, HashMap::new()))) {
+            if al_truthy(gt::grpc_send(coord, acr_grpc::GsMsg::GsFinish(sid, 2, "handler crashed", "", None, HashMap::new()))) {
                 None;
             } else {
                 sup::exit_actor(coord, sym("kill"));
@@ -2475,7 +1654,7 @@ pub mod acr_grpc {
     // local
     // !caps: !e
     fn gs_handler_md(st: GsConn, hdrs: HashMap<String, String>) -> HashMap<String, String> {
-        let md = md_decode(map_del(map_del(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"));
+        let md = gc::md_decode(map_del(map_del(hdrs, "grpc-peer-cert-bin"), "grpc-peer-cert"));
         if (gsconn_peer_cert(st).len() == 0) {
             md
         } else {
@@ -2494,7 +1673,7 @@ pub mod acr_grpc {
         } else {
             -1
         };
-        let eff0 = (if (tmo < 0) { (if (cap > 0) { cap } else { -1 }) } else { (if (cap > 0) { imin(cap, tmo) } else { tmo }) });
+        let eff0 = (if (tmo < 0) { (if (cap > 0) { cap } else { -1 }) } else { (if (cap > 0) { gc::imin(cap, tmo) } else { tmo }) });
         let eff = (if (eff0 > 1000000000) { 1000000000 } else { eff0 });
         if (eff < 0) {
             0
@@ -2567,172 +1746,22 @@ pub mod acr_grpc {
         }
     }
 
-    /// Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
-    // local
-    fn conn_specific_p(k: String) -> bool {
-        (
-            (k == "connection") ||
-            (
-                (k == "keep-alive") ||
-                ((k == "proxy-connection") || ((k == "transfer-encoding") || (k == "upgrade")))
-            )
-        )
-    }
-
-    /// True when a header value holds no NUL, CR or LF byte.
-    // local
-    fn hv_ok_loop(v: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
-        } else if al_truthy({
-            let c = al_at(v, i);
-            ((c == 0) || ((c == 10) || (c == 13)))
-        }) {
-            None
-        } else {
-            hv_ok_loop(v, al_wrap((i + 1)), n)
-        }
-    }
-
-    /// True for ASCII SP or HTAB.
-    // local
-    fn ws_byte_p(c: i64) -> bool {
-        ((c == 32) || (c == 9))
-    }
-
-    /// RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-    /// SP or HTAB.
-    // local
-    fn hv_ok(v: String) -> bool {
-        let n = v.len();
-        if al_truthy(hv_ok_loop(v, 0, n)) {
-            (
-                (n == 0) ||
-                (!(al_truthy(ws_byte_p(al_at(v, 0))) || al_truthy(ws_byte_p(al_at(v, al_wrap((n - 1)))))))
-            )
-        } else {
-            None
-        }
-    }
-
-    /// True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
-    // local
-    fn hn_ok_loop(k: String, i: i64, n: i64) -> bool {
-        if (i >= n) {
-            true
-        } else if al_truthy({
-            let c = al_at(k, i);
-            ((c <= 32) || ((c >= 127) || (((c >= 65) && (c <= 90)) || (c == 58))))
-        }) {
-            None
-        } else {
-            hn_ok_loop(k, al_wrap((i + 1)), n)
-        }
-    }
-
-    /// A failed header validation result carrying detail d.
-    // local
-    fn make_gsreqhdrs_err(ps: HashMap<String, String>, hs: HashMap<String, String>, d: String) -> GsReqHdrs {
-        make_gsreqhdrs(d, ps, hs)
-    }
-
-    /// Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
-    // local
-    fn gs_join_hdrs(frags: HashMap<String, Vec<String>>, ks: Vec<String>, out: HashMap<String, String>) -> HashMap<String, String> {
-        if ks.is_none() {
-            out
-        } else {
-            let k = head(ks);
-            let parts = frags.get(k);
-            gs_join_hdrs(frags, tail(ks), map_put(out, k, bytes_concat(reverse(parts))))
-        }
-    }
-
-    /// Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
-    // local
-    fn gs_parse_hdrs(pairs: Vec<(String, String)>, trailers_p: bool, seen_reg: bool, r: GsReqHdrs, frags: HashMap<String, Vec<String>>) -> GsReqHdrs {
-        if pairs.is_none() {
-            gsreqhdrs_with_headers(
-                r,
-                if al_truthy(trailers_p) {
-                    HashMap::new()
-                } else {
-                    gs_join_hdrs(frags, map_keys(frags), HashMap::new())
-                }
-            )
-        } else {
-            let k = head(head(pairs));
-            let v = tail(head(pairs));
-            let ps = gsreqhdrs_pseudo(r);
-            let hs = gsreqhdrs_headers(r);
-            if (k.len() == 0) {
-                make_gsreqhdrs_err(ps, hs, "empty header name")
-            } else if (!al_truthy(hv_ok(v))) {
-                make_gsreqhdrs_err(ps, hs, "invalid header value")
-            } else if (al_at(k, 0) == 58) {
-                if al_truthy(trailers_p) {
-                    make_gsreqhdrs_err(ps, hs, "pseudo-header in trailers")
-                } else if al_truthy(seen_reg) {
-                    make_gsreqhdrs_err(ps, hs, "pseudo-header after regular header")
-                } else if (!((k == ":method") || (k == ":scheme") || (k == ":path") || (k == ":authority"))) {
-                    make_gsreqhdrs_err(ps, hs, concat("unknown pseudo-header ", k))
-                } else if ps.contains_key(k) {
-                    make_gsreqhdrs_err(ps, hs, concat("duplicate pseudo-header ", k))
-                } else {
-                    gs_parse_hdrs(tail(pairs), trailers_p, None, gsreqhdrs_with_pseudo(r, map_put(ps, k, v)), frags)
-                }
-            } else if (!(al_truthy(hn_ok_loop(k, 0, k.len())))) {
-                make_gsreqhdrs_err(ps, hs, "invalid header name")
-            } else if al_truthy(conn_specific_p(k)) {
-                make_gsreqhdrs_err(ps, hs, concat("connection-specific header ", k))
-            } else if ((k == "te") && (!(v == "trailers"))) {
-                make_gsreqhdrs_err(ps, hs, "te other than trailers")
-            } else {
-                let prev = al_map_get_or(frags, k, None);
-                let parts = if prev.is_none() {
-                    vec![v]
-                } else {
-                    cons(v, cons((if (k == "cookie") { "; " } else { ", " }), prev))
-                };
-                gs_parse_hdrs(tail(pairs), trailers_p, true, r, (if al_truthy(trailers_p) { frags } else { map_put(frags, k, parts) }))
-            }
-        }
-    }
-
-    /// Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
-    // local
-    fn gs_req_hdrs(pairs: Vec<(String, String)>) -> GsReqHdrs {
-        let r = gs_parse_hdrs(pairs, None, None, make_gsreqhdrs("", HashMap::new(), HashMap::new()), HashMap::new());
-        let ps = gsreqhdrs_pseudo(r);
-        if (!(gsreqhdrs_err(r) == "")) {
-            r
-        } else if (!(ps.contains_key(":method") && ps.contains_key(":scheme") && ps.contains_key(":path"))) {
-            gsreqhdrs_with_err(r, "missing required pseudo-header")
-        } else if ((ps.get(":method").len() == 0) ||
-            (ps.get(":scheme").len() == 0) ||
-            (ps.get(":path").len() == 0)) {
-            gsreqhdrs_with_err(r, "empty required pseudo-header")
-        } else {
-            r
-        }
-    }
-
     /// Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
     /// (dispatching immediately when the HEADERS already ended the stream).
     // local
     // !caps: (!io !actors !e !try)
     fn gs_open_stream(st: GsConn, sid: i64, pairs: Vec<(String, String)>, es: bool, at_ns: i64) -> GsConn {
-        let r = gs_req_hdrs(pairs);
-        let ps = gsreqhdrs_pseudo(r);
-        let hs = gsreqhdrs_headers(r);
+        let r = gc::gs_req_hdrs(pairs);
+        let ps = gc::gsreqhdrs_pseudo(r);
+        let hs = gc::gsreqhdrs_headers(r);
         let path = al_map_get_or(ps, ":path", "");
         let tmo_s = al_map_get_or(hs, "grpc-timeout", "");
         let enc = al_map_get_or(hs, "grpc-encoding", "identity");
-        if (!(gsreqhdrs_err(r) == "")) {
+        if (!(gc::gsreqhdrs_err(r) == "")) {
             gs_push(st, h2::acr_h2_frame_rst_stream(sid, 1))
         } else if (!(ps.get(":method") == "POST")) {
             gs_reject_http(st, sid, es, 405)
-        } else if (!(al_truthy(grpc_content_type_p(al_map_get_or(hs, "content-type", ""))))) {
+        } else if (!(al_truthy(gc::grpc_content_type_p(al_map_get_or(hs, "content-type", ""))))) {
             gs_reject_http(st, sid, es, 415)
         } else if (!(al_map_get_or(hs, "te", "") == "trailers")) {
             gs_reject(st, sid, es, 13, "te: trailers required")
@@ -2774,94 +1803,11 @@ pub mod acr_grpc {
         }
     }
 
-    /// Skip a length-prefixed HPACK literal without decoding its string bytes.
-    // local
-    fn gs_hpack_skip_str(block: String, pos: i64) -> i64 {
-        let __xar_m = h2::acr_h2_hpack_int_decode(block, pos, 7);
-        if false {
-            -1
-        } else if false {
-            if (size > al_wrap((block.len() - start))) {
-                -1
-            } else {
-                al_wrap((start + size))
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
-    // local
-    fn gs_hpack_field_end(block: String, pos: i64, prefix: i64) -> i64 {
-        let __xar_m = h2::acr_h2_hpack_int_decode(block, pos, prefix);
-        if false {
-            -1
-        } else if false {
-            if ((prefix == 7) || (prefix == 5)) {
-                next
-            } else {
-                let val = (if (idx == 0) { gs_hpack_skip_str(block, next) } else { next });
-                if (val < 0) {
-                    -1
-                } else {
-                    gs_hpack_skip_str(block, val)
-                }
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-    /// table size updates before retaining any pair. On overflow close the connection.
-    // local
-    fn gs_hpack_decode(ctx: h2::Hpackctx, block: String, pos: i64, size: i64, count: i64, upds: i64, acc: Vec<(String, String)>) -> h2::Hpackdecoderes {
-        if (pos == block.len()) {
-            h2::hpackok(reverse(acc), ctx)
-        } else {
-            let b = al_at(block, pos);
-            let prefix = (if (b >= 128) { 7 } else { (if (b >= 64) { 6 } else { (if (b >= 32) { 5 } else { 4 }) }) });
-            let next = gs_hpack_field_end(block, pos, prefix);
-            if (next < 0) {
-                h2::hpackerr("truncated HPACK representation")
-            } else if ((prefix == 5) && (count > 0)) {
-                h2::hpackerr("HPACK size update after header field")
-            } else if ((prefix == 5) && (upds >= 32)) {
-                h2::hpackerr("too many HPACK dynamic table size updates")
-            } else if ((!(prefix == 5)) && (count >= 128)) {
-                h2::hpackerr("too many decoded header fields")
-            } else {
-                let __xar_m = h2::acr_h2_hpack_decode(
-        ctx,
-        (&block[pos..next] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    );
-                if false {
-                    h2::hpackerr(detail)
-                } else if false {
-                    if fields.is_none() {
-                        gs_hpack_decode(ctx1, block, next, size, count, al_wrap((upds + 1)), acc)
-                    } else {
-                        let p = head(fields);
-                        let total = al_wrap((size + al_wrap((32 + al_wrap((head(p).len() + tail(p).len()))))));
-                        if (total > 65536) {
-                            h2::hpackerr("decoded header list exceeds 64 KiB")
-                        } else {
-                            gs_hpack_decode(ctx1, block, next, total, al_wrap((count + 1)), upds, cons(p, acc))
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     /// Decode before admitting the stream, since all header blocks share a dynamic table.
     // local
     // !caps: (!io !actors !e !try)
     fn gs_finish_headers(st: GsConn, sid: i64, block: String, es: bool, at_ns: i64) -> Option<GsConn> {
-        let __xar_m = gs_hpack_decode(gsconn_dec(st), block, 0, 0, 0, 0, None);
+        let __xar_m = gc::gs_hpack_decode(gsconn_dec(st), block, 0, 0, 0, 0, None);
         if false {
             gs_fatal(st, 9, detail)
         } else if false {
@@ -2873,7 +1819,15 @@ pub mod acr_grpc {
                     gs_reset(st1, sid, 5)
                 } else if (!al_truthy(es)) {
                     gs_reset(st1, sid, 1)
-                } else if (!(gsreqhdrs_err(gs_parse_hdrs(pairs, true, None, make_gsreqhdrs("", HashMap::new(), HashMap::new()), HashMap::new())) == "")) {
+                } else if (!(gc::gsreqhdrs_err(
+                    gc::gs_parse_hdrs(
+                        pairs,
+                        true,
+                        None,
+                        gc::make_gsreqhdrs("", HashMap::new(), HashMap::new()),
+                        HashMap::new()
+                    )
+                ) == "")) {
                     gs_reset(st1, sid, 1)
                 } else {
                     let s1 = gsstream_with_remote_closed(s, true);
@@ -2899,26 +1853,6 @@ pub mod acr_grpc {
         }
     }
 
-    /// Strip PADDED and PRIORITY fields from a validated HEADERS payload.
-    // local
-    fn strip_headers(flags: i64, payload: String) -> String {
-        let padded = (!((flags & 8) == 0));
-        let prio = (!((flags & 32) == 0));
-        let pad = (if al_truthy(padded) { al_at(payload, 0) } else { 0 });
-        let start = al_wrap(((if al_truthy(padded) { 1 } else { 0 }) + (if al_truthy(prio) { 5 } else { 0 })));
-        (&payload[start..al_wrap((payload.len() - pad))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-    }
-
-    /// Strip PADDED bytes from a validated DATA payload.
-    // local
-    fn strip_data(flags: i64, payload: String) -> String {
-        if ((flags & 8) == 0) {
-            payload
-        } else {
-            (&payload[1..al_wrap((payload.len() - al_at(payload, 0)))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
-        }
-    }
-
     /// Handle HEADERS: start a CONTINUATION sequence or finish the block now.
     // local
     // !caps: (!io !actors !e !try)
@@ -2926,7 +1860,7 @@ pub mod acr_grpc {
         let flags = h2::h2frame_flags(frame);
         let sid = h2::h2frame_stream_id(frame);
         let es = (!((flags & 1) == 0));
-        let block = strip_headers(flags, h2::h2frame_payload(frame));
+        let block = gc::strip_headers(flags, h2::h2frame_payload(frame));
         if ((flags & 4) == 0) {
             gsconn_with_cont_at(
                 gsconn_with_cont_es(gsconn_with_cont_chunks(gsconn_with_cont_sid(st, sid), vec![block]), es),
@@ -2934,16 +1868,6 @@ pub mod acr_grpc {
             )
         } else {
             gs_finish_headers(st, sid, block, es, at_ns)
-        }
-    }
-
-    /// Sum of fragment lengths.
-    // local
-    fn chunks_len(xs: Vec<String>, acc: i64) -> i64 {
-        if xs.is_none() {
-            acc
-        } else {
-            chunks_len(tail(xs), al_wrap((acc + head(xs).len())))
         }
     }
 
@@ -2957,7 +1881,7 @@ pub mod acr_grpc {
             gs_fatal(st, 1, "expected CONTINUATION")
         } else {
             let chunks = cons(h2::h2frame_payload(frame), gsconn_cont_chunks(st));
-            if ((chunks.len() > 64) || (chunks_len(chunks, 0) > 262144)) {
+            if ((chunks.len() > 64) || (gc::chunks_len(chunks, 0) > 262144)) {
                 gs_fatal(st, 11, "header block too large")
             } else if ((h2::h2frame_flags(frame) & 4) == 0) {
                 gsconn_with_cont_chunks(st, chunks)
@@ -3032,7 +1956,7 @@ pub mod acr_grpc {
                 gs_reset(st0, sid, 3)
             } else {
                 let s = ss.get(sid);
-                let data = strip_data(flags, payload);
+                let data = gc::strip_data(flags, payload);
                 let total = al_wrap((gsstream_recv_bytes(s) + data.len()));
                 if (total > al_wrap((grpcserveropts_max_recv(gsconn_opts(st0)) + 5))) {
                     gs_reject(st0, sid, es, 8, "request exceeds max receive message size")
@@ -3089,8 +2013,8 @@ pub mod acr_grpc {
         if (off >= p.len()) {
             make_gsset(0, st)
         } else {
-            let id = rd_u16(p, off);
-            let v = rd_u32(p, al_wrap((off + 2)));
+            let id = gc::rd_u16(p, off);
+            let v = gc::rd_u32(p, al_wrap((off + 2)));
             let next = al_wrap((off + 6));
             if (id == 1) {
                 gs_settings_loop(gsconn_with_enc(st, h2::acr_h2_hpack_set_proto_max(gsconn_enc(st), v)), p, next)
@@ -3209,7 +2133,7 @@ pub mod acr_grpc {
         } else if (ftype == 7) {
             gsconn_with_goaway_in(st, true)
         } else if (ftype == 8) {
-            gs_on_window_update(st, sid, (rd_u32(payload, 0) & 2147483647))
+            gs_on_window_update(st, sid, (gc::rd_u32(payload, 0) & 2147483647))
         } else if (ftype == 9) {
             gs_fatal(st, 1, "unexpected CONTINUATION")
         } else {
@@ -3249,8 +2173,12 @@ pub mod acr_grpc {
         if (off >= data.len()) {
             true
         } else {
-            let end = imin(data.len(), al_wrap((off + gs_write_chunk())));
-            if al_truthy(tr_write_all(tr, (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */), ms)) {
+            let end = gc::imin(data.len(), al_wrap((off + gs_write_chunk())));
+            if al_truthy(gt::tr_write_all(
+                    tr,
+                    (&data[off..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                    ms
+                )) {
                 gs_write_loop(tr, data, end, ms)
             } else {
                 None
@@ -3278,7 +2206,7 @@ pub mod acr_grpc {
         gs_write_out_ms(st, if al_truthy(gsconn_got_settings(st)) {
             gs_write_ms()
         } else {
-            ms_until(gsconn_preface_until(st), net::acr_monotonic_ns())
+            gc::ms_until(gsconn_preface_until(st), net::acr_monotonic_ns())
         })
     }
 
@@ -3287,7 +2215,7 @@ pub mod acr_grpc {
     // !caps: (!io !actors !try !e)
     fn gs_shutdown(st: GsConn) -> bool {
         gs_cancel_all(st, map_keys(gsconn_streams(st)));
-        tr_close(gsconn_tr(st))
+        gt::tr_close(gsconn_tr(st))
     }
 
     /// Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
@@ -3352,9 +2280,9 @@ pub mod acr_grpc {
         } else {
             let s = streams.get(head(keys));
             let d = gsstream_deadline(s);
-            let u1 = (if (d > 0) { imin(until, d) } else { until });
+            let u1 = (if (d > 0) { gc::imin(until, d) } else { until });
             let u2 = if al_truthy(gs_awaiting_p(s)) {
-                imin(u1, al_wrap((gsstream_rx_at(s) + idle_ns)))
+                gc::imin(u1, al_wrap((gsstream_rx_at(s) + idle_ns)))
             } else {
                 u1
             };
@@ -3427,7 +2355,7 @@ pub mod acr_grpc {
         let until = if al_truthy(gs_sendable_p(s, map_keys(ss))) {
             now
         } else {
-            gs_next_deadline(ss, map_keys(ss), (if al_truthy(in_cont) { imin(base_until, cont_until) } else { base_until }), idle_ns)
+            gs_next_deadline(ss, map_keys(ss), (if al_truthy(in_cont) { gc::imin(base_until, cont_until) } else { base_until }), idle_ns)
         };
         if (al_truthy(init) && (now >= gsconn_preface_until(s))) {
             gs_shutdown(s);
@@ -3444,7 +2372,7 @@ pub mod acr_grpc {
         } else {
             let s1 = gsconn_with_wbuf(s, None);
             let r = {
-                let __xar_msg = recv_timeout(ms_until(until, net::acr_monotonic_ns())); // recv-match
+                let __xar_msg = recv_timeout(gc::ms_until(until, net::acr_monotonic_ns())); // recv-match
                 match __xar_msg {
                     None => {
                         s1
@@ -3453,7 +2381,7 @@ pub mod acr_grpc {
                         if matches!(__xar_m, acr_grpc::GsMsg::GsInFrame(..)) {
                             let frame = __xar_m.frame;
                             let at_ns = __xar_m.at_ns;
-                            if al_truthy(grpc_send(reader, acr_grpc::GsReadAck::GsReadNext)) {
+                            if al_truthy(gt::grpc_send(reader, acr_grpc::GsReadAck::GsReadNext)) {
                                 gs_on_frame(gs_check_deadlines(s1), frame, at_ns)
                             } else {
                                 gs_shutdown(s1);
@@ -3525,7 +2453,7 @@ pub mod acr_grpc {
         let reader: Pid<GsReadAck> = spawn(
             (|| {
                 monitor(me);
-                tr_watch(tr);
+                gt::tr_watch(tr);
                 gs_reader_preface(tr, "", me)
             }),
             None
@@ -3593,7 +2521,7 @@ pub mod acr_grpc {
         if ks.is_none() {
             true
         } else {
-            if al_truthy(grpc_send(head(ks), acr_grpc::GsMsg::GsStop)) {
+            if al_truthy(gt::grpc_send(head(ks), acr_grpc::GsMsg::GsStop)) {
                 None;
             } else {
                 sup::exit_actor(head(ks), sym("kill"));
@@ -3616,7 +2544,7 @@ pub mod acr_grpc {
             } else {
                 spawn(
                     (|| {
-                        tr_close(tr)
+                        gt::tr_close(tr)
                     }),
                     None
                 );
@@ -3644,7 +2572,7 @@ pub mod acr_grpc {
                     if matches!(__xar_m, acr_grpc::GsMgrMsg::GsMgrAccept(..)) {
                         let acceptor = __xar_m.acceptor;
                         let deadline = __xar_m.deadline;
-                        grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
+                        gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
                         gs_mgr_drain(m, deadline_ns)
                     } else if matches!(__xar_m, acr_grpc::GsMgrMsg::GsMgrAcceptorDone) {
                         gs_mgr_drain(gsmgr_with_loops(m, al_wrap((gsmgr_loops(m) - 1))), deadline_ns)
@@ -3666,7 +2594,7 @@ pub mod acr_grpc {
     // !caps: (!io !actors !e !try)
     fn gs_mgr_admit(m: GsMgr, tr: h2::H2transport, pc: String, acceptor: Pid<GsAcceptAck>, deadline: i64) -> GsMgr {
         if ((!(net::acr_monotonic_ns() < deadline)) || (gsmgr_conns(m).len() >= gs_conn_cap())) {
-            grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
+            gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, None));
             m
         } else {
             let dispatch = gsmgr_routes_dispatch(m);
@@ -3679,9 +2607,9 @@ pub mod acr_grpc {
                 None
             );
             monitor(c);
-            if al_truthy(grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, true))) {
+            if al_truthy(gt::grpc_send(acceptor, acr_grpc::GsAcceptAck::GsAcceptAcked(deadline, true))) {
                 None;
-            } else if al_truthy(grpc_send(c, acr_grpc::GsMsg::GsStop)) {
+            } else if al_truthy(gt::grpc_send(c, acr_grpc::GsMsg::GsStop)) {
                 None;
             } else {
                 sup::exit_actor(c, sym("kill"));
@@ -3712,7 +2640,7 @@ pub mod acr_grpc {
             let reply_to = __xar_msg.reply_to;
             gs_stop_conns(map_keys(gsmgr_conns(m)));
             let ok = gs_mgr_drain(m, al_wrap((net::acr_monotonic_ns() + al_wrap((al_wrap((grpcserveropts_handshake_ms(gsmgr_opts(m)) + 3000)) * 1000000)))));
-            grpc_send(reply_to, acr_grpc::GsMgrReply::GsMgrStopped(ok));
+            gt::grpc_send(reply_to, acr_grpc::GsMgrReply::GsMgrStopped(ok));
             sym("stopped")
         } else {
             None
@@ -3736,7 +2664,7 @@ pub mod acr_grpc {
     fn gs_tls_hs_one(fd: i64, cfg: tls::Tlsservercfg, tmo: i64, mgr: Pid<GsMgrMsg>, lp: Pid<GsPoolMsg>) -> Symbol {
         let link = tls_link(tls::acr_tls_accept_fd_opts(fd, cfg, tmo));
         let me: Pid<GsAcceptAck> = self_();
-        grpc_send(lp, acr_grpc::GsPoolMsg::GsHsDone(me));
+        gt::grpc_send(lp, acr_grpc::GsPoolMsg::GsHsDone(me));
         if link.is_none() {
             sym("failed")
         } else {
@@ -3788,7 +2716,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors)
     fn gs_hs_drain(hs: GsHs, until: i64) -> bool {
-        let left = ms_until(until, net::acr_monotonic_ns());
+        let left = gc::ms_until(until, net::acr_monotonic_ns());
         if ((hs.len() == 0) || (left == 0)) {
             (hs.len() == 0)
         } else {
@@ -3839,7 +2767,7 @@ pub mod acr_grpc {
         } else if (net::acr_tcp_read_opt(lfd, 0, 0)).is_none() {
             gs_hs_cancel(hs1, map_keys(hs1));
             gs_hs_drain(hs1, al_wrap((net::acr_monotonic_ns() + 2000000000)));
-            grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
+            gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
             sym("stopped")
         } else {
             {
@@ -3863,7 +2791,7 @@ pub mod acr_grpc {
     // !caps: (!io !actors !try)
     fn gs_handoff(mgr: Pid<GsMgrMsg>, tr: h2::H2transport, pc: String) -> bool {
         let deadline = al_wrap((net::acr_monotonic_ns() + 1000000000));
-        if (al_truthy(grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAccept(tr, pc, self_(), deadline))) &&
+        if (al_truthy(gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAccept(tr, pc, self_(), deadline))) &&
             al_truthy({
                 let __xar_msg = recv(); // recv-match
                 if (matches!(__xar_msg, acr_grpc::GsAcceptAck::GsAcceptAcked(..)) &&
@@ -3881,7 +2809,7 @@ pub mod acr_grpc {
             })) {
             true
         } else {
-            tr_close(tr);
+            gt::tr_close(tr);
             None
         }
     }
@@ -3895,7 +2823,7 @@ pub mod acr_grpc {
             gs_handoff(mgr, h2::h2tcptransport(fd), "");
             gs_tcp_accept_loop(lfd, mgr)
         } else if (net::acr_tcp_read_opt(lfd, 0, 0)).is_none() {
-            grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
+            gt::grpc_send(mgr, acr_grpc::GsMgrMsg::GsMgrAcceptorDone);
             sym("stopped")
         } else {
             {
@@ -3985,7 +2913,7 @@ pub mod acr_grpc {
         } else if ((s.len() == 0) || (s.len() > 9)) {
             -1
         } else {
-            parse_digits(s, 0, s.len(), 0)
+            gc::parse_digits(s, 0, s.len(), 0)
         }
     }
 
@@ -4163,7 +3091,7 @@ pub mod acr_grpc {
         } else {
             base
         };
-        pairs_to_map(md_to_wire(md, map_keys(md), None), b1)
+        gc::pairs_to_map(gc::md_to_wire(md, map_keys(md), None), b1)
     }
 
     /// Parse a grpc-status value: a decimal code, or -1 when malformed.
@@ -4172,7 +3100,7 @@ pub mod acr_grpc {
         if ((s.len() == 0) || (s.len() > 2)) {
             -1
         } else {
-            let v = parse_digits(s, 0, s.len(), 0);
+            let v = gc::parse_digits(s, 0, s.len(), 0);
             if (v > 16) {
                 -1
             } else {
@@ -4193,8 +3121,8 @@ pub mod acr_grpc {
     fn interpret(res: h2::H2result) -> GrpcStreamResponse {
         let __xar_m = res;
         if false {
-            let headers = md_decode(hdrs);
-            let trailers = md_decode(trl);
+            let headers = gc::md_decode(hdrs);
+            let trailers = gc::md_decode(trl);
             let src = (if ((trl.len() == 0) && (body.len() == 0)) { hdrs } else { trl });
             let code = parse_status(al_map_get_or(src, "grpc-status", ""));
             let msg = grpc_pct_decode(al_map_get_or(src, "grpc-message", ""));
@@ -4206,7 +3134,7 @@ pub mod acr_grpc {
                     headers,
                     trailers
                 )
-            } else if ((!(al_truthy(grpc_content_type_p(al_map_get_or(hdrs, "content-type", ""))))) &&
+            } else if ((!(al_truthy(gc::grpc_content_type_p(al_map_get_or(hdrs, "content-type", ""))))) &&
                 ((code < 0) || (code == 0))) {
                 make_grpcstreamresponse(2, "invalid response content-type", None, headers, trailers)
             } else if (code < 0) {
@@ -4274,7 +3202,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors)
     fn call_h2(client: h2::H2client, path: String, body: String, md: HashMap<String, String>, timeout_p: bool, until: i64) -> h2::H2result {
-        let left = ms_until(until, net::acr_monotonic_ns());
+        let left = gc::ms_until(until, net::acr_monotonic_ns());
         if (left == 0) {
             h2::h2err("request timeout")
         } else {
@@ -4286,7 +3214,7 @@ pub mod acr_grpc {
                 body,
                 left
             );
-            let remaining = ms_until(until, net::acr_monotonic_ns());
+            let remaining = gc::ms_until(until, net::acr_monotonic_ns());
             let r = if (remaining == 0) {
                 h2::h2err("request timeout")
             } else {
@@ -4395,7 +3323,7 @@ pub mod acr_grpc {
     // local
     // !caps: (!io !actors)
     fn call_await(proxy: Pid<GrpcCallReply>, until: i64) -> h2::H2result {
-        let __xar_msg = recv_timeout(ms_until(until, net::acr_monotonic_ns())); // recv-match
+        let __xar_msg = recv_timeout(gc::ms_until(until, net::acr_monotonic_ns())); // recv-match
         match __xar_msg {
             None => {
                 call_wind_down(proxy)
@@ -4432,13 +3360,13 @@ pub mod acr_grpc {
         if (!al_truthy(grpc_path_ok(path))) {
             grpc_stream_error(3, "invalid grpc request path")
         } else {
-            let wait = (if (timeout_ms > 0) { imin(timeout_ms, 86400000) } else { 3600000 });
+            let wait = (if (timeout_ms > 0) { gc::imin(timeout_ms, 86400000) } else { 3600000 });
             let until = al_wrap((net::acr_monotonic_ns() + al_wrap((wait * 1000000))));
             let me: Pid<GrpcCallReply> = self_();
             let proxy: Pid<GrpcCallReply> = spawn(
                 (|| {
                     let r = call_h2(grpcclient_h2(c), path, body, md, (timeout_ms > 0), until);
-                    if (ms_until(until, net::acr_monotonic_ns()) > 0) {
+                    if (gc::ms_until(until, net::acr_monotonic_ns()) > 0) {
                         send(me, acr_grpc::GrpcCallReply::GrpcCallDone(self_(), r));
                     }
                     sym("done")
@@ -4503,10 +3431,10 @@ pub mod acr_grpc {
         if false {
             h2::acr_h2_close(grpcclient_h2(c))
         } else if false {
-            let until = tls_until(5000);
+            let until = gt::tls_until(5000);
             monitor(writer);
             let ok = h2::acr_h2_close(grpcclient_h2(c));
-            let __xar_msg = recv_timeout(tls_left(until)); // recv-match
+            let __xar_msg = recv_timeout(gt::tls_left(until)); // recv-match
             match __xar_msg {
                 None => {
                     None

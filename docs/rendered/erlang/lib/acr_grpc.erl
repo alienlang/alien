@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 252 fns, 28 structs | 121 effectful]
+% [Alien pure view (erlang) | 183 fns, 25 structs | 110 effectful]
 % effects: spawn=12
 -module(acr_grpc).
--export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_binary_metadata_values/2, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
+-export([grpc_ok/0, grpc_cancelled/0, grpc_unknown/0, grpc_invalid_argument/0, grpc_deadline_exceeded/0, grpc_not_found/0, grpc_already_exists/0, grpc_permission_denied/0, grpc_resource_exhausted/0, grpc_failed_precondition/0, grpc_aborted/0, grpc_out_of_range/0, grpc_unimplemented/0, grpc_internal/0, grpc_unavailable/0, grpc_data_loss/0, grpc_unauthenticated/0, grpc_status_name/1, grpc_code/1, grpc_pct_encode/1, grpc_pct_decode/1, grpc_base64_encode/1, grpc_base64_decode/1, grpc_binary_metadata_values/2, grpc_parse_timeout/1, grpc_format_timeout/1, grpc_http_status_to_code/1, grpc_reply_full/4, grpc_ok/1, grpc_error/2, grpc_status_ok/0, grpc_status_error/2, grpc_new_routes/0, grpc_route_unary/4, grpc_route_stream/4, grpc_default_server_opts/0, grpc_max_message/0, grpc_h2_tls_transport/1, grpc_h2_start_tls/4, grpc_h2_connect_tls/4, grpc_h2_tls_rekey/2, grpc_dispatch_unary/5, grpc_dispatch_stream/5, grpc_emit/2, grpc_server_start_dispatch_opts/4, grpc_server_start_opts/3, grpc_server_start/2, grpc_server_start_dispatch_tls_opts/7, grpc_server_start_tls_opts/6, grpc_server_start_tls/5, grpc_server_port/1, grpc_server_stop/1, grpc_connect/2, grpc_connect_tls/4, grpc_call_raw/5, grpc_call_stream/6, grpc_call/6, grpc_rekey/2, grpc_close/1]).
 -export_type([gsdispatchof/0, gshs/0]).
 
 %% An established TLS 1.3 ALPN h2 link: the actor-backed H2 transport, the writer's control handle,
@@ -54,20 +54,11 @@
 %% watcher, including cancelled ones.
 -record(gsconn, {tr, dec, enc, streams, last_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, got_settings, goaway_in, wbuf, routes_dispatch, routes_paths, opts, peer_cert, preface_until, cont_at, progress_at, activity, rx_progress, watchers}).
 
-%% Validated request header block: err is "" when well-formed.
--record(gsreqhdrs, {err, pseudo, headers}).
-
 %% Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
 -record(gsset, {err, st}).
 
 %% Result of one round-robin DATA drain pass.
 -record(gspass, {st, progressed}).
-
-%% A single TLS application direction; each actor owns only its own record keys and sequence.
--record(grpctlsdir, {secret, key, iv, seq_hi, seq_lo}).
-
-%% A bounded in-progress post-handshake message, with fragments held newest first.
--record(grpctlspost, {parts, have, need}).
 
 %% Server manager state: routes, bounds, live connections, and the count of acceptor loops (the h2c
 %% accept loop or the TLS handshake pool) that have not reported done.
@@ -484,15 +475,6 @@ gsconn_with_rx_progress(Rec, Val) -> Rec#gsconn{rx_progress = Val}.
 gsconn_watchers(#gsconn{watchers = Val}) -> Val.
 gsconn_with_watchers(Rec, Val) -> Rec#gsconn{watchers = Val}.
 
-make_gsreqhdrs(Err, Pseudo, Headers) -> #gsreqhdrs{err = Err, pseudo = Pseudo, headers = Headers}.
-gsreqhdrs_p(X) -> is_record(X, gsreqhdrs).
-gsreqhdrs_err(#gsreqhdrs{err = Val}) -> Val.
-gsreqhdrs_with_err(Rec, Val) -> Rec#gsreqhdrs{err = Val}.
-gsreqhdrs_pseudo(#gsreqhdrs{pseudo = Val}) -> Val.
-gsreqhdrs_with_pseudo(Rec, Val) -> Rec#gsreqhdrs{pseudo = Val}.
-gsreqhdrs_headers(#gsreqhdrs{headers = Val}) -> Val.
-gsreqhdrs_with_headers(Rec, Val) -> Rec#gsreqhdrs{headers = Val}.
-
 make_gsset(Err, St) -> #gsset{err = Err, st = St}.
 gsset_p(X) -> is_record(X, gsset).
 gsset_err(#gsset{err = Val}) -> Val.
@@ -507,569 +489,47 @@ gspass_with_st(Rec, Val) -> Rec#gspass{st = Val}.
 gspass_progressed(#gspass{progressed = Val}) -> Val.
 gspass_with_progressed(Rec, Val) -> Rec#gspass{progressed = Val}.
 
-%% Smaller of two integers.
-% local
-% -spec imin(integer(), integer()) -> integer().
-imin(A, B) ->
-    case (A < B) of
-        true -> A;
-        false -> B
-    end.
-
-%% Convert a monotonic deadline to a receive timeout without expiring early.
-% local
-% -spec ms_until(integer(), integer()) -> integer().
-ms_until(Deadline, Now) ->
-    case (Deadline =< Now) of
-        true -> 0;
-        false -> ceil_div(al_wrap((Deadline - Now)), 1000000)
-    end.
-
-%% Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
-% @macro
-grpc_be_bytes(Value, Width) ->
-    Octets = fun(Self, I, Acc) -> case (I == Width) of
-            true -> Acc;
-            false ->
-                V = case (I == 0) of
-                    true -> Value;
-                    false -> [fxshr, Value, (I * 8)]
-                end,
-                Self(Self, (I + 1), al_cons(['bytes-byte', [fxand, V, 255]], Acc))
-        end end,
-    al_cons(cat, Octets(Octets, 0, nil)).
-
-%% Encode v as 4 big-endian bytes.
-% local
-% -spec u32_be(integer()) -> string().
-u32_be(V) ->
-    grpc_be_bytes(V, 4).
-
-%% Encode v as 2 big-endian bytes.
-% local
-% -spec u16_be(integer()) -> string().
-u16_be(V) ->
-    grpc_be_bytes(V, 2).
-
-%% Read a big-endian 16-bit integer at off.
-% local
-% -spec rd_u16(string(), integer()) -> integer().
-rd_u16(S, Off) ->
-    (al_wrap((al_at(S, Off) bsl 8)) bor al_at(S, al_wrap((Off + 1)))).
-
-%% Read a big-endian 32-bit integer at off.
-% local
-% -spec rd_u32(string(), integer()) -> integer().
-rd_u32(S, Off) ->
-    (al_wrap((al_at(S, Off) bsl 24)) bor (al_wrap((al_at(S, al_wrap((Off + 1))) bsl 16)) bor (al_wrap((al_at(S, al_wrap((Off + 2))) bsl 8)) bor al_at(S, al_wrap((Off + 3)))))).
-
-%% True when s begins with prefix.
-% local
-% -spec starts_with(string(), string()) -> boolean().
-starts_with(S, Prefix) ->
-    ((al_len(S) >= al_len(Prefix)) andalso (al_sub(S, 0, al_len(Prefix)) =:= Prefix)).
-
-%% True when s ends with suffix.
-% local
-% -spec ends_with(string(), string()) -> boolean().
-ends_with(S, Suffix) ->
-    N = al_len(S),
-    K = al_len(Suffix),
-    ((N >= K) andalso (al_sub(S, al_wrap((N - K)), N) =:= Suffix)).
-
-%% Upper-case hexadecimal digit for a nibble.
-% local
-% -spec hex_char(integer()) -> string().
-hex_char(N) ->
-    al_sub("0123456789ABCDEF", N, al_wrap((N + 1))).
-
-%% Value of an ASCII hexadecimal digit, or -1.
-% local
-% -spec hex_val(integer()) -> integer().
-hex_val(C) ->
-    case ((C >= 48) andalso (C =< 57)) of
-        true -> al_wrap((C - 48));
-        false -> case ((C >= 65) andalso (C =< 70)) of
-            true -> al_wrap((C - 55));
-            false -> case ((C >= 97) andalso (C =< 102)) of
-                true -> al_wrap((C - 87));
-                false -> -1
-            end
-        end
-    end.
-
-%% Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-%% or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-% local
-% -spec pct_enc_loop(string(), integer(), integer(), list(string())) -> string().
-pct_enc_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            C = al_at(S, I),
-            pct_enc_loop(
-                S,
-                al_wrap((I + 1)),
-                N,
-                al_cons(case ((C < 32) orelse
-                    (C > 126) orelse
-                    (C =:= 37) orelse
-                    ((C =:= 32) andalso ((I =:= 0) orelse (I =:= al_wrap((N - 1)))))) of
-                    true -> ("%" ++ hex_char((C bsr 4)) ++ hex_char((C band 15)));
-                    false -> al_sub(S, I, al_wrap((I + 1)))
-                end, Acc)
-            )
-    end.
-
 %% Percent-encode a status message for the grpc-message header.
 % -spec grpc_pct_encode(string()) -> string().
 grpc_pct_encode(S) ->
-    pct_enc_loop(S, 0, al_len(S), nil).
-
-%% Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-% local
-% -spec pct_dec_loop(string(), integer(), integer(), list(string())) -> string().
-pct_dec_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            C = al_at(S, I),
-            case ((C =:= 37) andalso
-                (al_wrap((I + 2)) < N) andalso
-                (hex_val(al_at(S, al_wrap((I + 1)))) >= 0) andalso
-                (hex_val(al_at(S, al_wrap((I + 2)))) >= 0)) of
-                true ->
-                    pct_dec_loop(
-                        S,
-                        al_wrap((I + 3)),
-                        N,
-                        al_cons(bytes_byte((al_wrap((hex_val(al_at(S, al_wrap((I + 1)))) bsl 4)) bor hex_val(al_at(S, al_wrap((I + 2)))))), Acc)
-                    );
-                false -> pct_dec_loop(S, al_wrap((I + 1)), N, al_cons(al_sub(S, I, al_wrap((I + 1))), Acc))
-            end
-    end.
+    acr_grpc_codec:grpc_pct_encode(S).
 
 %% Decode a percent-encoded grpc-message value.
 % -spec grpc_pct_decode(string()) -> string().
 grpc_pct_decode(S) ->
-    pct_dec_loop(S, 0, al_len(S), nil).
-
-%% The standard Base64 alphabet.
-% local
-% -spec b64_alpha() -> string().
-b64_alpha() ->
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".
-
-%% One Base64 output character for a 6-bit value.
-% local
-% -spec b64_char(integer()) -> string().
-b64_char(V) ->
-    al_sub(b64_alpha(), V, al_wrap((V + 1))).
-
-%% Padded Base64 encoding, three input bytes per step.
-% local
-% -spec b64_enc_loop(string(), integer(), integer(), list(string())) -> string().
-b64_enc_loop(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            R = al_wrap((N - I)),
-            B0 = al_at(S, I),
-            B1 = case (R > 1) of
-                true -> al_at(S, al_wrap((I + 1)));
-                false -> 0
-            end,
-            B2 = case (R > 2) of
-                true -> al_at(S, al_wrap((I + 2)));
-                false -> 0
-            end,
-            Chunk = (b64_char((B0 bsr 2)) ++ b64_char((al_wrap(((B0 band 3) bsl 4)) bor (B1 bsr 4))) ++ case (R > 1) of
-    true -> b64_char((al_wrap(((B1 band 15) bsl 2)) bor (B2 bsr 6)));
-    false -> "="
-end ++ case (R > 2) of
-    true -> b64_char((B2 band 63));
-    false -> "="
-end),
-            b64_enc_loop(S, al_wrap((I + 3)), N, al_cons(Chunk, Acc))
-    end.
+    acr_grpc_codec:grpc_pct_decode(S).
 
 %% Base64-encode binary metadata ("-bin" header values).
 % -spec grpc_base64_encode(string()) -> string().
 grpc_base64_encode(S) ->
-    b64_enc_loop(S, 0, al_len(S), nil).
-
-%% Value of a standard RFC 4648 Base64 character, or -1.
-% local
-% -spec b64_val(integer()) -> integer().
-b64_val(C) ->
-    case ((C >= 65) andalso (C =< 90)) of
-        true -> al_wrap((C - 65));
-        false -> case ((C >= 97) andalso (C =< 122)) of
-            true -> al_wrap((C - 71));
-            false -> case ((C >= 48) andalso (C =< 57)) of
-                true -> al_wrap((C + 4));
-                false -> case (C =:= 43) of
-                    true -> 62;
-                    false -> case (C =:= 47) of
-                        true -> 63;
-                        false -> -1
-                    end
-                end
-            end
-        end
-    end.
-
-%% Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-% local
-% -spec b64_dec_loop(string(), integer(), integer(), integer(), integer(), list(string())) -> string() | nil.
-b64_dec_loop(S, I, N, Bits, Nbits, Acc) ->
-    case (I >= N) of
-        true ->
-            case ((Nbits >= 6) orelse (not ((Bits band al_wrap((al_wrap((1 bsl (Nbits band 63))) - 1))) =:= 0))) of
-                true -> nil;
-                false -> bytes_concat(lists:reverse(Acc))
-            end;
-        false ->
-            V = b64_val(al_at(S, I)),
-            case (V < 0) of
-                true -> nil;
-                false ->
-                    B = ((al_wrap((Bits bsl 6)) bor V) band 4095),
-                    Nb = al_wrap((Nbits + 6)),
-                    case (Nb >= 8) of
-                        true ->
-                            b64_dec_loop(
-                                S,
-                                al_wrap((I + 1)),
-                                N,
-                                B,
-                                al_wrap((Nb - 8)),
-                                al_cons(bytes_byte(((B bsr (al_wrap((Nb - 8)) band 63)) band 255)), Acc)
-                            );
-                        false -> b64_dec_loop(S, al_wrap((I + 1)), N, B, Nb, Acc)
-                    end
-            end
-    end.
-
-%% Strip trailing '=' padding (at most two) before decoding.
-% local
-% -spec b64_unpadded_len(string(), integer(), integer()) -> integer().
-b64_unpadded_len(S, N, K) ->
-    case ((N > 0) andalso (K < 2) andalso (al_at(S, al_wrap((N - 1))) =:= 61)) of
-        true -> b64_unpadded_len(S, al_wrap((N - 1)), al_wrap((K + 1)));
-        false -> N
-    end.
+    acr_grpc_codec:grpc_base64_encode(S).
 
 %% Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
 % -spec grpc_base64_decode(string()) -> string() | nil.
 grpc_base64_decode(S) ->
-    N = b64_unpadded_len(S, al_len(S), 0),
-    R = al_mod(N, 4),
-    Pad = al_wrap((al_len(S) - N)),
-    case ((R =:= 1) orelse ((Pad > 0) andalso ((R < 2) orelse (not (Pad =:= al_wrap((4 - R))))))) of
-        true -> nil;
-        false -> b64_dec_loop(S, 0, N, 0, 0, nil)
-    end.
-
-%% Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
-% local
-% -spec parse_digits(string(), integer(), integer(), integer()) -> integer().
-parse_digits(S, I, N, Acc) ->
-    case (I >= N) of
-        true -> Acc;
-        false ->
-            C = al_at(S, I),
-            case ((C >= 48) andalso (C =< 57)) of
-                true -> parse_digits(S, al_wrap((I + 1)), N, al_wrap((al_wrap((Acc * 10)) + al_wrap((C - 48)))));
-                false -> -1
-            end
-    end.
-
-%% Ceiling division for non-negative operands.
-% local
-% -spec ceil_div(integer(), integer()) -> integer().
-ceil_div(A, B) ->
-    al_wrap(al_div(al_wrap((A + al_wrap((B - 1)))), B)).
-
-%% Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-%% rounding sub-millisecond units up; -1 when malformed.
-% -spec grpc_parse_timeout(string()) -> integer().
-grpc_parse_timeout(S) ->
-    N = al_len(S),
-    case ((N < 2) orelse (N > 9)) of
-        true -> -1;
-        false ->
-            V = parse_digits(S, 0, al_wrap((N - 1)), 0),
-            Unit = al_at(S, al_wrap((N - 1))),
-            case (V < 0) of
-                true -> -1;
-                false -> case (Unit =:= 72) of
-                    true -> al_wrap((V * 3600000));
-                    false -> case (Unit =:= 77) of
-                        true -> al_wrap((V * 60000));
-                        false -> case (Unit =:= 83) of
-                            true -> al_wrap((V * 1000));
-                            false -> case (Unit =:= 109) of
-                                true -> V;
-                                false -> case (Unit =:= 117) of
-                                    true -> ceil_div(V, 1000);
-                                    false -> case (Unit =:= 110) of
-                                        true -> ceil_div(V, 1000000);
-                                        false -> -1
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-%% one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-% -spec grpc_format_timeout(integer()) -> string().
-grpc_format_timeout(Ms) ->
-    case (Ms =< 0) of
-        true -> "0m";
-        false -> case (Ms =< 99999999) of
-            true -> (al_str(Ms) ++ "m");
-            false -> (al_str(imin(
-    al_wrap((al_wrap(al_div(Ms, 1000)) + case (al_mod(Ms, 1000) =:= 0) of
-        true -> 0;
-        false -> 1
-    end)),
-    99999999
-)) ++ "S")
-        end
-    end.
-
-%% Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
-% -spec grpc_http_status_to_code(integer()) -> integer().
-grpc_http_status_to_code(Status) ->
-    case (Status =:= 400) of
-        true -> 13;
-        false -> case (Status =:= 401) of
-            true -> 16;
-            false -> case (Status =:= 403) of
-                true -> 7;
-                false -> case (Status =:= 404) of
-                    true -> 12;
-                    false -> case ((Status =:= 429) orelse (Status =:= 502) orelse (Status =:= 503) orelse (Status =:= 504)) of
-                        true -> 14;
-                        false -> 2
-                    end
-                end
-            end
-        end
-    end.
-
-%% True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
-% local
-% -spec md_name_byte_ok(integer()) -> boolean().
-md_name_byte_ok(C) ->
-    (((C >= 97) andalso (C =< 122)) orelse
-        ((C >= 48) andalso (C =< 57)) orelse
-        (C =:= 45) orelse
-        (C =:= 95) orelse
-        (C =:= 46)).
-
-%% Check every byte of a metadata name from i.
-% local
-% -spec md_name_loop(string(), integer(), integer()) -> boolean().
-md_name_loop(S, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case al_truthy(md_name_byte_ok(al_at(S, I))) of
-            true -> md_name_loop(S, al_wrap((I + 1)), N);
-            false -> nil
-        end
-    end.
-
-%% True for a non-empty, lowercase gRPC metadata name.
-% local
-% -spec md_name_ok(string()) -> boolean().
-md_name_ok(S) ->
-    case (al_len(S) > 0) of true -> md_name_loop(S, 0, al_len(S)); false -> nil end.
-
-%% Check every byte of an ASCII metadata value from i (printable ASCII and space only).
-% local
-% -spec md_value_loop(string(), integer(), integer()) -> boolean().
-md_value_loop(S, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case ((al_at(S, I) >= 32) andalso (al_at(S, I) =< 126)) of
-            true -> md_value_loop(S, al_wrap((I + 1)), N);
-            false -> nil
-        end
-    end.
-
-%% True for a printable-ASCII metadata value.
-% local
-% -spec md_value_ok(string()) -> boolean().
-md_value_ok(S) ->
-    md_value_loop(S, 0, al_len(S)).
-
-%% Names an application may never set as custom metadata (transport and gRPC-reserved headers).
-% local
-% -spec md_reserved(string()) -> boolean().
-md_reserved(K) ->
-    case starts_with(K, "grpc-") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            ((K =:= "content-type") orelse
-                (K =:= "te") orelse
-                (K =:= "user-agent") orelse
-                (K =:= "host") orelse
-                (K =:= "connection") orelse
-                (K =:= "keep-alive") orelse
-                (K =:= "proxy-connection") orelse
-                (K =:= "transfer-encoding") orelse
-                (K =:= "upgrade") orelse
-                (K =:= "content-length"))
-    end.
-
-%% Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-%% are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-%% (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-% local
-% -spec md_to_wire(#{string() => string()}, list(string()), list({string(), string()})) -> list({string(), string()}).
-md_to_wire(Md, Keys, Acc) ->
-    case (Keys =:= nil orelse Keys =:= []) of
-        true -> lists:reverse(Acc);
-        false ->
-            K0 = al_car(Keys),
-            K = string:lowercase(K0),
-            V0 = maps:get(K0, Md, nil),
-            Start = md_left(V0, 0, al_len(V0)),
-            V = case al_truthy(ends_with(K, "-bin")) of
-                true -> V0;
-                false -> al_sub(V0, Start, md_right(V0, Start, al_len(V0)))
-            end,
-            case ((not al_truthy(md_name_ok(K))) orelse al_truthy(md_reserved(K))) of
-                true -> md_to_wire(Md, al_cdr(Keys), Acc);
-                false -> case al_truthy(ends_with(K, "-bin")) of
-                    true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, grpc_base64_encode(V)), Acc));
-                    false -> case al_truthy(md_value_ok(V)) of
-                        true -> md_to_wire(Md, al_cdr(Keys), al_cons(al_cons(K, V), Acc));
-                        false -> md_to_wire(Md, al_cdr(Keys), Acc)
-                    end
-                end
-            end
-    end.
-
-%% Trim HTTP optional whitespace from the left of one metadata value.
-% local
-% -spec md_left(string(), integer(), integer()) -> integer().
-md_left(S, I, End) ->
-    case ((I < End) andalso ((al_at(S, I) =:= 32) orelse (al_at(S, I) =:= 9))) of
-        true -> md_left(S, al_wrap((I + 1)), End);
-        false -> I
-    end.
-
-%% Trim HTTP optional whitespace from the right of one metadata value.
-% local
-% -spec md_right(string(), integer(), integer()) -> integer().
-md_right(S, Start, End) ->
-    case ((Start < End) andalso
-        ((al_at(S, al_wrap((End - 1))) =:= 32) orelse (al_at(S, al_wrap((End - 1))) =:= 9))) of
-        true -> md_right(S, Start, al_wrap((End - 1)));
-        false -> End
-    end.
-
-%% Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
-% local
-% -spec md_bin_decode(string(), integer(), list(string())) -> list(string()).
-md_bin_decode(S, I, Acc) ->
-    Comma = bytes_find_byte(S, I, 44),
-    End = case (Comma < 0) of
-        true -> al_len(S);
-        false -> Comma
-    end,
-    Start = md_left(S, I, End),
-    V = grpc_base64_decode(al_sub(S, Start, md_right(S, Start, End))),
-    case (V =:= nil orelse V =:= []) of
-        true -> nil;
-        false -> case (Comma < 0) of
-            true -> lists:reverse(al_cons(V, Acc));
-            false -> md_bin_decode(S, al_wrap((Comma + 1)), al_cons(V, Acc))
-        end
-    end.
-
-%% Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
-% local
-% -spec md_bin_key(string()) -> string().
-md_bin_key(K) ->
-    (":grpc-bin:" ++ K).
+    acr_grpc_codec:grpc_base64_decode(S).
 
 %% Read all decoded occurrences of a binary metadata key, in wire order.
 %% The ordinary metadata lookup still returns the first occurrence for compatibility.
 % -spec grpc_binary_metadata_values(#{string() => string()}, string()) -> list(string()).
 grpc_binary_metadata_values(Md, K) ->
-    Multi = md_bin_key(K),
-    case maps:is_key(Multi, Md) of
-        true -> md_bin_decode(maps:get(Multi, Md, nil), 0, nil);
-        false -> case (al_truthy(ends_with(K, "-bin")) andalso maps:is_key(K, Md)) of
-            true -> [maps:get(K, Md, nil)];
-            false -> nil
-        end
-    end.
+    acr_grpc_codec:grpc_binary_metadata_values(Md, K).
 
-%% Decode binary metadata, retaining repeated occurrences and dropping malformed values.
-% local
-% -spec md_from_wire(#{string() => string()}, list(string()), #{string() => string()}) -> #{string() => string()}.
-md_from_wire(Hdrs, Keys, Acc) ->
-    case (Keys =:= nil orelse Keys =:= []) of
-        true -> Acc;
-        false ->
-            K = al_car(Keys),
-            V = maps:get(K, Hdrs, nil),
-            case al_truthy(ends_with(K, "-bin")) of
-                true ->
-                    Ds = md_bin_decode(V, 0, nil),
-                    md_from_wire(
-                        Hdrs,
-                        al_cdr(Keys),
-                        case (Ds =:= nil orelse Ds =:= []) of
-                            true -> Acc;
-                            false -> case al_null(al_cdr(Ds)) of
-                                true -> al_put(Acc, K, al_car(Ds));
-                                false -> al_put(al_put(Acc, K, al_car(Ds)), md_bin_key(K), V)
-                            end
-                        end
-                    );
-                false -> md_from_wire(Hdrs, al_cdr(Keys), al_put(Acc, K, V))
-            end
-    end.
+%% Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+%% rounding sub-millisecond units up; -1 when malformed.
+% -spec grpc_parse_timeout(string()) -> integer().
+grpc_parse_timeout(S) ->
+    acr_grpc_codec:grpc_parse_timeout(S).
 
-%% Decode all "-bin" values of a header map.
-% local
-% -spec md_decode(#{string() => string()}) -> #{string() => string()}.
-md_decode(Hdrs) ->
-    md_from_wire(Hdrs, maps:keys(Hdrs), #{}).
+%% Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+% -spec grpc_format_timeout(integer()) -> string().
+grpc_format_timeout(Ms) ->
+    acr_grpc_codec:grpc_format_timeout(Ms).
 
-%% Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
-% local
-% -spec pairs_to_map(list({string(), string()}), #{string() => string()}) -> #{string() => string()}.
-pairs_to_map(Ps, Acc) ->
-    case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
-        false -> pairs_to_map(al_cdr(Ps), al_put(Acc, al_car(al_car(Ps)), al_cdr(al_car(Ps))))
-    end.
-
-%% True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
-% local
-% -spec grpc_content_type_p(string()) -> boolean().
-grpc_content_type_p(Ct) ->
-    C = string:lowercase(Ct),
-    case (C =:= "application/grpc") of
-        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-        _ ->
-            case starts_with(C, "application/grpc+") of
-                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                _ ->
-                    starts_with(C, "application/grpc;")
-            end
-    end.
+%% Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+% -spec grpc_http_status_to_code(integer()) -> integer().
+grpc_http_status_to_code(Status) ->
+    acr_grpc_codec:grpc_http_status_to_code(Status).
 
 %% Build a unary handler reply.
 % -spec grpc_reply_full(string(), integer(), string(), #{string() => string()}) -> grpcreply().
@@ -1177,7 +637,7 @@ gs_norm_opts(O) ->
         clamp_opt(grpcserveropts_max_send(O), 4194304, 1, grpc_max_message()),
         clamp_opt(grpcserveropts_max_streams(O), 100, 1, 2147483647),
         case (grpcserveropts_max_handler_ms(O) > 0) of
-            true -> imin(grpcserveropts_max_handler_ms(O), 1000000000);
+            true -> acr_grpc_codec:imin(grpcserveropts_max_handler_ms(O), 1000000000);
             false -> 0
         end,
         clamp_opt(grpcserveropts_acceptors(O), 4, 1, 256),
@@ -1185,142 +645,13 @@ gs_norm_opts(O) ->
         clamp_opt(grpcserveropts_idle_ms(O), 15000, 1, 86400000)
     ).
 
-make_grpctlsdir(Secret, Key, Iv, SeqHi, SeqLo) -> #grpctlsdir{secret = Secret, key = Key, iv = Iv, seq_hi = SeqHi, seq_lo = SeqLo}.
-grpctlsdir_p(X) -> is_record(X, grpctlsdir).
-grpctlsdir_secret(#grpctlsdir{secret = Val}) -> Val.
-grpctlsdir_with_secret(Rec, Val) -> Rec#grpctlsdir{secret = Val}.
-grpctlsdir_key(#grpctlsdir{key = Val}) -> Val.
-grpctlsdir_with_key(Rec, Val) -> Rec#grpctlsdir{key = Val}.
-grpctlsdir_iv(#grpctlsdir{iv = Val}) -> Val.
-grpctlsdir_with_iv(Rec, Val) -> Rec#grpctlsdir{iv = Val}.
-grpctlsdir_seq_hi(#grpctlsdir{seq_hi = Val}) -> Val.
-grpctlsdir_with_seq_hi(Rec, Val) -> Rec#grpctlsdir{seq_hi = Val}.
-grpctlsdir_seq_lo(#grpctlsdir{seq_lo = Val}) -> Val.
-grpctlsdir_with_seq_lo(Rec, Val) -> Rec#grpctlsdir{seq_lo = Val}.
-
-%% Create an I/O deadline once, not once per record or TCP wait.
-% local
-% !caps: !io
-% -spec tls_until(integer()) -> integer().
-tls_until(Ms) ->
-    case (Ms < 0) of
-        true -> -1;
-        false -> al_wrap((acr_net:acr_monotonic_ns() + al_wrap((imin(Ms, 86400000) * 1000000))))
-    end.
-
-%% Get the remaining budget for a record-layer socket operation.
-% local
-% !caps: !io
-% -spec tls_left(integer()) -> integer().
-tls_left(Until) ->
-    case (Until < 0) of
-        true -> -1;
-        false -> ms_until(Until, acr_net:acr_monotonic_ns())
-    end.
-
-%% Reserve the final record number to detect exhaustion before nonce reuse.
-% local
-% -spec tls_dir_live(grpctlsdir()) -> boolean().
-tls_dir_live(D) ->
-    (not ((grpctlsdir_seq_hi(D) =:= 4294967295) andalso (grpctlsdir_seq_lo(D) =:= 4294967295))).
-
-%% Advance after exactly one successfully authenticated or transmitted record.
-% local
-% -spec tls_dir_next(grpctlsdir()) -> grpctlsdir().
-tls_dir_next(D) ->
-    Lo = al_wrap((grpctlsdir_seq_lo(D) + 1)),
-    case (Lo > 4294967295) of
-        true -> grpctlsdir_with_seq_hi(grpctlsdir_with_seq_lo(D, 0), al_wrap((grpctlsdir_seq_hi(D) + 1)));
-        false -> grpctlsdir_with_seq_lo(D, Lo)
-    end.
-
-%% KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
-% local
-% -spec tls_dir_rotate(grpctlsdir()) -> grpctlsdir().
-tls_dir_rotate(D) ->
-    Sec = acr_tls:hkdf_expand_label(grpctlsdir_secret(D), "traffic upd", "", 32),
-    make_grpctlsdir(
-        Sec,
-        acr_tls:hkdf_expand_label(Sec, "key", "", al_len(grpctlsdir_key(D))),
-        acr_tls:hkdf_expand_label(Sec, "iv", "", 12),
-        0,
-        0
-    ).
-
-%% XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-% local
-% -spec tls_nonce_xor(string(), string(), integer(), list(string())) -> string().
-tls_nonce_xor(Iv, Seq, I, Acc) ->
-    case (I < 0) of
-        true -> bytes_concat(Acc);
-        false ->
-            tls_nonce_xor(
-                Iv,
-                Seq,
-                al_wrap((I - 1)),
-                al_cons(bytes_byte((al_at(Iv, I) bxor al_at(Seq, I))), Acc)
-            )
-    end.
-
-%% Derive the nonce from the current direction's record sequence.
-% local
-% -spec tls_dir_nonce(grpctlsdir()) -> string().
-tls_dir_nonce(D) ->
-    tls_nonce_xor(
-        grpctlsdir_iv(D),
-        (u32_be(0) ++ u32_be(grpctlsdir_seq_hi(D)) ++ u32_be(grpctlsdir_seq_lo(D))),
-        11,
-        nil
-    ).
-
-%% Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
-% local
-% !caps: !io
-% -spec tls_record_write(integer(), grpctlsdir(), integer(), string(), integer()) -> boolean().
-tls_record_write(Fd, D, Typ, Body, Until) ->
-    case (not al_truthy(tls_dir_live(D))) of
-        true -> nil;
-        false ->
-            Key = grpctlsdir_key(D),
-            Nonce = tls_dir_nonce(D),
-            Header = (bytes_byte(23) ++ u16_be(771) ++ u16_be(al_wrap((al_len(Body) + 17)))),
-            Inner = (Body ++ bytes_byte(Typ)),
-            Wire = (Header ++ case (al_len(Key) =:= 16) of
-    true -> acr_tls:aes128_gcm_encrypt(Key, Nonce, Header, Inner);
-    false -> acr_tls:aead_encrypt(Key, Nonce, Header, Inner)
-end),
-            Left = tls_left(Until),
-            ((not (Left =:= 0)) andalso (acr_net:acr_tcp_write_opt(Fd, Wire, Left) =:= al_len(Wire)))
-    end.
-
-%% Emit one KeyUpdate under the old key; return the next write epoch only on success.
-% local
-% !caps: !io
-% -spec tls_write_update(integer(), grpctlsdir(), boolean(), integer()) -> grpctlsdir() | nil.
-tls_write_update(Fd, D, Request, Until) ->
-    case al_truthy(tls_record_write(
-        Fd,
-        D,
-        22,
-        (bytes_byte(24) ++ u32_be(
-            case al_truthy(Request) of
-                true -> 257;
-                false -> 256
-            end
-        )),
-        Until
-    )) of
-        true -> tls_dir_rotate(D);
-        false -> nil
-    end.
-
 %% Give each authenticated requested KeyUpdate priority over the next application record.
 % local
 % !caps: (!io !actors)
-% -spec tls_write_owed(integer(), grpctlsdir(), integer()) -> grpctlsdir() | nil.
+% -spec tls_write_owed(integer(), acr_grpc_tls:grpctlsdir(), integer()) -> acr_grpc_tls:grpctlsdir() | nil.
 tls_write_owed(Fd, D, Until) ->
     receive
-        {grpctlspeerupdated} -> Next = tls_write_update(Fd, D, nil, Until),
+        {grpctlspeerupdated} -> Next = acr_grpc_tls:tls_write_update(Fd, D, nil, Until),
         case (Next =:= nil orelse Next =:= []) of
             true -> nil;
             false -> tls_write_owed(Fd, Next, Until)
@@ -1332,16 +663,16 @@ tls_write_owed(Fd, D, Until) ->
 %% Chunk a transport write into TLS records, sharing the same deadline throughout.
 % local
 % !caps: (!io !actors)
-% -spec tls_write_data(integer(), grpctlsdir(), string(), integer(), integer()) -> grpctlsdir() | nil.
+% -spec tls_write_data(integer(), acr_grpc_tls:grpctlsdir(), string(), integer(), integer()) -> acr_grpc_tls:grpctlsdir() | nil.
 tls_write_data(Fd, D, Data, Off, Until) ->
     case (Off =:= al_len(Data)) of
         true -> D;
         false ->
-            End = imin(al_len(Data), al_wrap((Off + 16384))),
+            End = acr_grpc_codec:imin(al_len(Data), al_wrap((Off + 16384))),
             Ready = tls_write_owed(Fd, D, Until),
             case ((not (Ready =:= nil orelse Ready =:= [])) andalso
-                al_truthy(tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
-                true -> tls_write_data(Fd, tls_dir_next(Ready), Data, End, Until);
+                al_truthy(acr_grpc_tls:tls_record_write(Fd, Ready, 23, al_sub(Data, Off, End), Until))) of
+                true -> tls_write_data(Fd, acr_grpc_tls:tls_dir_next(Ready), Data, End, Until);
                 false -> nil
             end
     end.
@@ -1350,19 +681,19 @@ tls_write_data(Fd, D, Data, Off, Until) ->
 %% without attempting another encrypted record at that record number.
 % local
 % !caps: (!io !actors !try)
-% -spec tls_writer_loop(integer(), grpctlsdir() | nil, boolean()) -> atom().
+% -spec tls_writer_loop(integer(), acr_grpc_tls:grpctlsdir() | nil, boolean()) -> atom().
 tls_writer_loop(Fd, D, Closed) ->
     Me = self(),
     receive
         _ -> Next = case (D =:= nil orelse D =:= []) of
             true -> nil;
-            false -> tls_write_data(Fd, D, data, 0, tls_until(ms))
+            false -> tls_write_data(Fd, D, data, 0, acr_grpc_tls:tls_until(ms))
         end,
         Done = case ((D =:= nil orelse D =:= []) orelse (not (Next =:= nil orelse Next =:= []))) of
             true -> Closed;
             false -> acr_net:acr_tcp_close(Fd)
         end,
-        case al_truthy(grpc_send(
+        case al_truthy(acr_grpc_tls:grpc_send(
             reply,
             acr_h2:h2trwriteres(
                 Me,
@@ -1382,15 +713,15 @@ tls_writer_loop(Fd, D, Closed) ->
         end;
         {grpctlskeyupdate, Request} -> tls_writer_update(Fd, D, Closed, Request);
         {grpctlspeerupdated} -> tls_writer_update(Fd, D, Closed, nil);
-        _ -> grpc_send(reply, acr_h2:h2trreadres(Me, nil)),
+        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trreadres(Me, nil)),
         tls_writer_loop(Fd, D, Closed);
         _ -> Done_1 = case (D =:= nil orelse D =:= []) of
             true -> Closed;
             false ->
-                tls_record_write(Fd, D, 21, u16_be(256), tls_until(500)),
+                acr_grpc_tls:tls_record_write(Fd, D, 21, acr_grpc_codec:u16_be(256), acr_grpc_tls:tls_until(500)),
                 acr_net:acr_tcp_close(Fd)
         end,
-        grpc_send(reply, acr_h2:h2trcloseres(Me, Done_1)),
+        acr_grpc_tls:grpc_send(reply, acr_h2:h2trcloseres(Me, Done_1)),
         case al_truthy(Done_1) of
             true -> closed;
             false -> error("TLS socket close unconfirmed")
@@ -1401,12 +732,12 @@ tls_writer_loop(Fd, D, Closed) ->
 %% An explicit or peer-requested update follows the same failure-to-close rule as application writes.
 % local
 % !caps: (!io !actors !try)
-% -spec tls_writer_update(integer(), grpctlsdir() | nil, boolean(), boolean()) -> atom().
+% -spec tls_writer_update(integer(), acr_grpc_tls:grpctlsdir() | nil, boolean(), boolean()) -> atom().
 tls_writer_update(Fd, D, Closed, Request) ->
     case (D =:= nil orelse D =:= []) of
         true -> tls_writer_loop(Fd, nil, Closed);
         false ->
-            Next = tls_write_update(Fd, D, Request, tls_until(1500)),
+            Next = acr_grpc_tls:tls_write_update(Fd, D, Request, acr_grpc_tls:tls_until(1500)),
             tls_writer_loop(
                 Fd,
                 Next,
@@ -1417,163 +748,37 @@ tls_writer_update(Fd, D, Closed, Request) ->
             )
     end.
 
-%% Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
-% local
-% !caps: !io
-% -spec tls_read_exact(integer(), integer(), integer(), list(string())) -> string() | nil.
-tls_read_exact(Fd, N, Until, Acc) ->
-    case (N =:= 0) of
-        true -> bytes_concat(lists:reverse(Acc));
-        false ->
-            Left = tls_left(Until),
-            C = case (Left =:= 0) of
-                true -> nil;
-                false -> acr_net:acr_tcp_read_opt(Fd, N, Left)
-            end,
-            case ((C =:= nil orelse C =:= []) orelse (al_len(C) =:= 0)) of
-                true -> nil;
-                false -> tls_read_exact(Fd, al_wrap((N - al_len(C))), Until, al_cons(C, Acc))
-            end
-    end.
-
-%% Remove authenticated padding and reject invalid inner types or oversized content.
-% local
-% -spec tls_inner(string(), integer()) -> {integer(), string()} | nil.
-tls_inner(S, I) ->
-    case (I < 0) of
-        true -> nil;
-        false ->
-            Typ = al_at(S, I),
-            case (Typ =:= 0) of
-                true -> tls_inner(S, al_wrap((I - 1)));
-                false -> case ((I =< 16384) andalso
-                    ((Typ =:= 23) orelse ((I > 0) andalso ((Typ =:= 21) orelse (Typ =:= 22))))) of
-                    true -> al_cons(Typ, al_sub(S, 0, I));
-                    false -> nil
-                end
-            end
-    end.
-
-%% Authenticate exactly one encrypted application-epoch record, keeping its type visible.
-% local
-% !caps: !io
-% -spec tls_record_read(integer(), grpctlsdir(), integer()) -> {integer(), string()} | nil.
-tls_record_read(Fd, D, Until) ->
-    Header = case al_truthy(tls_dir_live(D)) of
-        true -> tls_read_exact(Fd, 5, Until, nil);
-        false -> nil
-    end,
-    case ((Header =:= nil orelse Header =:= []) orelse
-        (not (al_at(Header, 0) =:= 23)) orelse
-        (not (rd_u16(Header, 1) =:= 771))) of
-        true -> nil;
-        false ->
-            N = rd_u16(Header, 3),
-            Wire = case ((N >= 17) andalso (N =< 16640)) of
-                true -> tls_read_exact(Fd, N, Until, nil);
-                false -> nil
-            end,
-            Key = grpctlsdir_key(D),
-            Nonce = tls_dir_nonce(D),
-            Inner = case (Wire =:= nil orelse Wire =:= []) of
-                true -> nil;
-                false -> case (al_len(Key) =:= 16) of
-                    true -> acr_tls:aes128_gcm_decrypt(Key, Nonce, Header, Wire);
-                    false -> acr_tls:aead_decrypt(Key, Nonce, Header, Wire)
-                end
-            end,
-            case (Inner =:= nil orelse Inner =:= []) of
-                true -> nil;
-                false -> tls_inner(Inner, al_wrap((al_len(Inner) - 1)))
-            end
-    end.
-
-%% Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
-% local
-% -spec tls_ticket_extensions(string(), integer(), integer()) -> boolean().
-tls_ticket_extensions(Msg, Off, End) ->
-    case (Off =:= End) of
-        true -> true;
-        false -> case (al_wrap((Off + 4)) > End) of
-            true -> nil;
-            false -> tls_ticket_extensions(Msg, al_wrap((al_wrap((Off + 4)) + rd_u16(Msg, al_wrap((Off + 2))))), End)
-        end
-    end.
-
-%% Tickets are deliberately not cached, but must still have well-formed vectors.
-% local
-% -spec tls_ticket_ok(string()) -> boolean().
-tls_ticket_ok(Msg) ->
-    End = al_len(Msg),
-    case (End >= 17) of
-        true ->
-            begin
-                Ticket = al_wrap((13 + al_at(Msg, 12))),
-                case (al_wrap((Ticket + 2)) =< End) of
-                    true ->
-                        begin
-                            N = rd_u16(Msg, Ticket),
-                            Ext = al_wrap((al_wrap((Ticket + 2)) + N)),
-                            case (N > 0) of
-                                true ->
-                                    case (al_wrap((Ext + 2)) =< End) of
-                                        true ->
-                                            case (al_wrap((al_wrap((Ext + 2)) + rd_u16(Msg, Ext))) =:= End) of
-                                                true ->
-                                                    tls_ticket_extensions(Msg, al_wrap((Ext + 2)), End);
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end
-                        end;
-                    false -> nil
-                end
-            end;
-        false -> nil
-    end.
-
-make_grpctlspost(Parts, Have, Need) -> #grpctlspost{parts = Parts, have = Have, need = Need}.
-grpctlspost_p(X) -> is_record(X, grpctlspost).
-grpctlspost_parts(#grpctlspost{parts = Val}) -> Val.
-grpctlspost_with_parts(Rec, Val) -> Rec#grpctlspost{parts = Val}.
-grpctlspost_have(#grpctlspost{have = Val}) -> Val.
-grpctlspost_with_have(Rec, Val) -> Rec#grpctlspost{have = Val}.
-grpctlspost_need(#grpctlspost{need = Val}) -> Val.
-grpctlspost_with_need(Rec, Val) -> Rec#grpctlspost{need = Val}.
-
 %% Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
 %% queues exactly one write notification for each update_requested, never for an unrequested update.
 % local
 % !caps: (!actors !try)
-% -spec tls_post_read(grpctlsdir(), string(), integer(), grpctlspost(), boolean(), pid()) -> {grpctlsdir(), grpctlspost()} | nil.
+% -spec tls_post_read(acr_grpc_tls:grpctlsdir(), string(), integer(), acr_grpc_tls:grpctlspost(), boolean(), pid()) -> a__p().
 tls_post_read(D, Body, Off, P, Client, Writer) ->
-    case (Off =:= al_len(Body)) of
+    Result_1 = case (Off =:= al_len(Body)) of
         true -> al_cons(D, P);
         false ->
-            Have = grpctlspost_have(P),
-            Need = grpctlspost_need(P),
-            N = imin(al_wrap((Need - Have)), al_wrap((al_len(Body) - Off))),
+            Have = acr_grpc_tls:grpctlspost_have(P),
+            Need = acr_grpc_tls:grpctlspost_need(P),
+            N = acr_grpc_codec:imin(al_wrap((Need - Have)), al_wrap((al_len(Body) - Off))),
             End = al_wrap((Off + N)),
-            Parts = al_cons(al_sub(Body, Off, End), grpctlspost_parts(P)),
+            Parts = al_cons(al_sub(Body, Off, End), acr_grpc_tls:grpctlspost_parts(P)),
             Total = al_wrap((Have + N)),
             case (Total < Need) of
-                true -> al_cons(D, make_grpctlspost(Parts, Total, Need));
+                true -> al_cons(D, acr_grpc_tls:make_grpctlspost(Parts, Total, Need));
                 false -> case (Need =:= 4) of
                     true -> Hdr = bytes_concat(lists:reverse(Parts)),
                     Typ = al_at(Hdr, 0),
-                    Size = al_wrap((4 + (rd_u32(Hdr, 0) band 16777215))),
+                    Size = al_wrap((4 + (acr_grpc_codec:rd_u32(Hdr, 0) band 16777215))),
                     case ((al_truthy(Client) andalso (Typ =:= 4) andalso (Size >= 17) andalso (Size =< 131850)) orelse
                         ((Typ =:= 24) andalso (Size =:= 5))) of
-                        true -> tls_post_read(D, Body, End, make_grpctlspost([Hdr], 4, Size), Client, Writer);
+                        true -> tls_post_read(D, Body, End, acr_grpc_tls:make_grpctlspost([Hdr], 4, Size), Client, Writer);
                         false -> nil
                     end;
                     false -> Msg = bytes_concat(lists:reverse(Parts)),
-                    Empty = make_grpctlspost(nil, 0, 4),
+                    Empty = acr_grpc_tls:make_grpctlspost(nil, 0, 4),
                     case (al_at(Msg, 0) =:= 4) of
                         true ->
-                            case al_truthy(tls_ticket_ok(Msg)) of
+                            case al_truthy(acr_grpc_tls:tls_ticket_ok(Msg)) of
                                 true -> tls_post_read(D, Body, End, Empty, Client, Writer);
                                 false -> nil
                             end;
@@ -1581,66 +786,81 @@ tls_post_read(D, Body, Off, P, Client, Writer) ->
                             Request = al_at(Msg, 4),
                             case ((End =:= al_len(Body)) andalso
                                 (Request =< 1) andalso
-                                ((Request =:= 0) orelse al_truthy(grpc_send(Writer, {grpctlspeerupdated})))) of
-                                true -> al_cons(tls_dir_rotate(D), Empty);
+                                ((Request =:= 0) orelse al_truthy(acr_grpc_tls:grpc_send(Writer, {grpctlspeerupdated})))) of
+                                true -> al_cons(acr_grpc_tls:tls_dir_rotate(D), Empty);
                                 false -> nil
                             end
                     end
                 end
             end
-    end.
+    end,
+    al_assert(al_truthy(pair('gt/grpctlsdir', 'gt/grpctlspost')), "ensures"),
+    Result_1.
 
 %% Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
 % local
 % !caps: (!io !actors !try)
-% -spec tls_read_data(integer(), grpctlsdir(), boolean(), pid(), integer(), grpctlspost(), integer()) -> {grpctlsdir(), string()} | nil.
+% -spec tls_read_data(integer(), acr_grpc_tls:grpctlsdir(), boolean(), pid(), integer(), acr_grpc_tls:grpctlspost(), integer()) -> a__p().
 tls_read_data(Fd, D, Client, Writer, Until, P, Budget) ->
-    R = case (Budget > 0) of
-        true -> tls_record_read(Fd, D, Until);
-        false -> nil
-    end,
-    case (R =:= nil orelse R =:= []) of
-        true -> nil;
-        false ->
-            Next = tls_dir_next(D),
-            Typ = al_car(R),
-            Body = al_cdr(R),
-            case (Typ =:= 22) of
-                true -> Up = tls_post_read(Next, Body, 0, P, Client, Writer),
-                case (Up =:= nil orelse Up =:= []) of
-                    true -> nil;
-                    false -> tls_read_data(Fd, al_car(Up), Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1)))
-                end;
-                false -> case (not (grpctlspost_have(P) =:= 0)) of
-                    true -> nil;
-                    false -> case ((Typ =:= 23) andalso (al_len(Body) > 0)) of
-                        true -> al_cons(Next, Body);
-                        false -> case (Typ =:= 23) of
-                            true -> tls_read_data(Fd, Next, Client, Writer, Until, P, al_wrap((Budget - 1)));
-                            false -> case (Body =:= u16_be(256)) of
-                                true -> al_cons(Next, "");
-                                false -> nil
+    Result_1 = begin
+        R = case (Budget > 0) of
+            true -> acr_grpc_tls:tls_record_read(Fd, D, Until);
+            false -> nil
+        end,
+        case (R =:= nil orelse R =:= []) of
+            true -> nil;
+            false ->
+                Next = acr_grpc_tls:tls_dir_next(D),
+                Typ = al_car(R),
+                Body = al_cdr(R),
+                case (Typ =:= 22) of
+                    true -> Up = tls_post_read(Next, Body, 0, P, Client, Writer),
+                    case (Up =:= nil orelse Up =:= []) of
+                        true -> nil;
+                        false -> tls_read_data(Fd, al_car(Up), Client, Writer, Until, al_cdr(Up), al_wrap((Budget - 1)))
+                    end;
+                    false -> case (not (acr_grpc_tls:grpctlspost_have(P) =:= 0)) of
+                        true -> nil;
+                        false -> case ((Typ =:= 23) andalso (al_len(Body) > 0)) of
+                            true -> al_cons(Next, Body);
+                            false -> case (Typ =:= 23) of
+                                true -> tls_read_data(Fd, Next, Client, Writer, Until, P, al_wrap((Budget - 1)));
+                                false -> case (Body =:= acr_grpc_codec:u16_be(256)) of
+                                    true -> al_cons(Next, "");
+                                    false -> nil
+                                end
                             end
                         end
                     end
                 end
-            end
-    end.
+        end
+    end,
+    al_assert(al_truthy(pair('gt/grpctlsdir', str)), "ensures"),
+    Result_1.
 
 %% Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
 % local
 % !caps: (!io !actors !try)
-% -spec tls_reader_loop(integer(), grpctlsdir(), string(), boolean(), pid()) -> atom().
+% -spec tls_reader_loop(integer(), acr_grpc_tls:grpctlsdir(), string(), boolean(), pid()) -> atom().
 tls_reader_loop(Fd, D, Buf, Client, Writer) ->
     Me = self(),
     receive
         _ -> R = case (al_len(Buf) > 0) of
             true -> al_cons(D, Buf);
-            false -> tls_read_data(Fd, D, Client, Writer, tls_until(ms), make_grpctlspost(nil, 0, 4), 32)
+            false ->
+                tls_read_data(
+                    Fd,
+                    D,
+                    Client,
+                    Writer,
+                    acr_grpc_tls:tls_until(ms),
+                    acr_grpc_tls:make_grpctlspost(nil, 0, 4),
+                    32
+                )
         end,
         case ((R =:= nil orelse R =:= []) orelse (al_len(al_cdr(R)) =:= 0)) of
             true ->
-                grpc_send(
+                acr_grpc_tls:grpc_send(
                     reply,
                     acr_h2:h2trreadres(
                         Me,
@@ -1655,17 +875,17 @@ tls_reader_loop(Fd, D, Buf, Client, Writer) ->
                 Data = al_cdr(R),
                 N = al_len(Data),
                 Take = case ('max-bytes' > 0) of
-                    true -> imin(N, 'max-bytes');
+                    true -> acr_grpc_codec:imin(N, 'max-bytes');
                     false -> N
                 end,
-                case al_truthy(grpc_send(reply, acr_h2:h2trreadres(Me, al_sub(Data, 0, Take)))) of
+                case al_truthy(acr_grpc_tls:grpc_send(reply, acr_h2:h2trreadres(Me, al_sub(Data, 0, Take)))) of
                     true -> tls_reader_loop(Fd, al_car(R), al_sub(Data, Take, N), Client, Writer);
                     false -> 'reply-failed'
                 end
         end;
-        _ -> grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
+        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trcloseres(Me, true)),
         closed;
-        _ -> grpc_send(reply, acr_h2:h2trwriteres(Me, nil)),
+        _ -> acr_grpc_tls:grpc_send(reply, acr_h2:h2trwriteres(Me, nil)),
         tls_reader_loop(Fd, D, Buf, Client, Writer);
         _ -> tls_reader_loop(Fd, D, Buf, Client, Writer)
     end.
@@ -1677,8 +897,8 @@ tls_reader_loop(Fd, D, Buf, Client, Writer) ->
 % -spec tls_split(acr_tls:tlsconnection()) -> {acr_h2:h2transport(), pid()}.
 tls_split(Conn) ->
     case Conn of
-        _ -> C = make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
-        S = make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
+        _ -> C = acr_grpc_tls:make_grpctlsdir(cs, ck, ci, al_at(cq, 1), al_at(cq, 2)),
+        S = acr_grpc_tls:make_grpctlsdir(ss, sk, si, al_at(sq, 1), al_at(sq, 2)),
         Out = case al_truthy(client) of
             true -> C;
             false -> S
@@ -1755,116 +975,23 @@ grpc_h2_tls_rekey(Ctl, RequestPeer) ->
     (Ctl ! {grpctlskeyupdate, RequestPeer}),
     true.
 
-%% Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
-% local
-% !caps: !actors
-% -spec tr_watch(acr_h2:h2transport()) -> boolean().
-tr_watch(Tr) ->
-    case Tr of
-        _ -> erlang:monitor(process, reader),
-        true;
-        _ -> nil
-    end.
-
-%% Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
-% local
-% !caps: (!io !actors)
-% -spec tr_read(acr_h2:h2transport(), integer()) -> string() | nil.
-tr_read(Tr, MaxBytes) ->
-    case Tr of
-        _ -> acr_net:acr_tcp_read_opt(fd, MaxBytes, -1);
-        _ -> Me = self(),
-        (reader ! acr_h2:h2trread(Me, MaxBytes, -1)),
-        receive
-            _ ->
-                case (from =:= reader) of
-                    true -> data;
-                    false -> error(invalid_message)
-                end;
-            [down, P, _] ->
-                case (P =:= reader) of
-                    true -> nil;
-                    false -> error(invalid_message)
-                end
-        end;
-        _ -> nil
-    end.
-
-%% Write all bytes under one budget, treating a full writer mailbox as a transport failure.
-% local
-% !caps: (!io !actors !try)
-% -spec tr_write_all(acr_h2:h2transport(), string(), integer()) -> boolean().
-tr_write_all(Tr, Data, Tmo) ->
-    case Tr of
-        _ -> W = acr_net:acr_tcp_write_opt(fd, Data, Tmo),
-        ((not (W =:= nil orelse W =:= [])) andalso (W >= al_len(Data)));
-        _ -> Me = self(),
-        case al_truthy(grpc_send(writer, acr_h2:h2trwrite(Me, Data, Tmo))) of
-            true ->
-                begin
-                    W_1 = receive
-                        _ ->
-                            case (from =:= writer) of
-                                true -> wrote;
-                                false -> error(invalid_message)
-                            end
-                    after Tmo ->
-                        nil
-                    end,
-                    ((not (W_1 =:= nil orelse W_1 =:= [])) andalso (W_1 >= al_len(Data)))
-                end;
-            false -> nil
-        end;
-        _ -> nil
-    end.
-
-%% Close the transport and report success only when its socket closure is confirmed.
-% local
-% !caps: (!io !actors !try)
-% -spec tr_close(acr_h2:h2transport()) -> boolean().
-tr_close(Tr) ->
-    case Tr of
-        _ -> acr_net:acr_tcp_close(fd);
-        _ -> Me = self(),
-        Ok = case al_truthy(grpc_send(writer, acr_h2:h2trclose(Me))) of
-            true ->
-                receive
-                    _ ->
-                        case (from =:= writer) of
-                            true -> res;
-                            false -> error(invalid_message)
-                        end
-                after 5000 ->
-                    nil
-                end;
-            false -> nil
-        end,
-        grpc_send(reader, acr_h2:h2trclose(Me)),
-        Ok;
-        _ -> nil
-    end.
-
-%% Catch mailbox-full errors on control paths that must still release ownership.
-% local
-% !caps: (!actors !try)
-% -spec grpc_send(pid(), M) -> boolean().
-grpc_send(To, Msg) ->
-    R = al_try(fun() -> (To ! Msg),
-    true end),
-    ((is_tuple(R) andalso element(1, R) =:= al_vec) andalso (al_at(R, 0) =:= ok)).
-
 %% Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
 % local
 % -spec gs_decode_frame(string()) -> acr_h2:h2framedecoderes().
 gs_decode_frame(Buf) ->
     case ((al_len(Buf) >= 13) andalso
         (al_at(Buf, 0) =:= 0) andalso
-        (rd_u16(Buf, 1) =:= 4) andalso
+        (acr_grpc_codec:rd_u16(Buf, 1) =:= 4) andalso
         (al_at(Buf, 3) =:= 8) andalso
-        ((rd_u32(Buf, 9) band 2147483647) =:= 0)) of
+        ((acr_grpc_codec:rd_u32(Buf, 9) band 2147483647) =:= 0)) of
         true ->
             acr_h2:h2frameok(
-                acr_h2:make_h2frame(8, al_at(Buf, 4), (rd_u32(Buf, 5) band 2147483647), al_sub(Buf, 9, 13)),
+                acr_h2:make_h2frame(
+                    8,
+                    al_at(Buf, 4),
+                    (acr_grpc_codec:rd_u32(Buf, 5) band 2147483647),
+                    al_sub(Buf, 9, 13)
+                ),
                 al_sub(Buf, 13, al_len(Buf))
             );
         false -> acr_h2:acr_h2_decode_frame(Buf, 16384)
@@ -1884,7 +1011,7 @@ gs_reader_abort(Coord) ->
 % !caps: (!actors !try)
 % -spec gs_reader_end(pid(), integer(), string()) -> atom().
 gs_reader_end(Coord, Code, Detail) ->
-    case al_truthy(grpc_send(Coord, {gsinend, Code, Detail})) of
+    case al_truthy(acr_grpc_tls:grpc_send(Coord, {gsinend, Code, Detail})) of
         true -> 'input-ended';
         false -> gs_reader_abort(Coord)
     end.
@@ -1895,7 +1022,7 @@ gs_reader_end(Coord, Code, Detail) ->
 % -spec gs_reader_loop(acr_h2:h2transport(), string(), pid()) -> atom().
 gs_reader_loop(Tr, Buf, Coord) ->
     case gs_decode_frame(Buf) of
-        _ -> case (not al_truthy(grpc_send(Coord, {gsinframe, frame, acr_net:acr_monotonic_ns()}))) of
+        _ -> case (not al_truthy(acr_grpc_tls:grpc_send(Coord, {gsinframe, frame, acr_net:acr_monotonic_ns()}))) of
             true -> gs_reader_abort(Coord);
             false ->
                 receive
@@ -1906,7 +1033,7 @@ gs_reader_loop(Tr, Buf, Coord) ->
                 end
         end;
         _ -> gs_reader_end(Coord, code, detail);
-        _ -> Chunk = tr_read(Tr, 65536),
+        _ -> Chunk = acr_grpc_tls:tr_read(Tr, 65536),
         case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
             true -> gs_reader_end(Coord, 0, "eof");
             false -> gs_reader_loop(Tr, (Buf ++ Chunk), Coord)
@@ -1920,12 +1047,12 @@ gs_reader_loop(Tr, Buf, Coord) ->
 % -spec gs_reader_preface(acr_h2:h2transport(), string(), pid()) -> atom().
 gs_reader_preface(Tr, Buf, Coord) ->
     Pre = acr_h2:acr_h2_preface(),
-    N = imin(al_len(Buf), 24),
+    N = acr_grpc_codec:imin(al_len(Buf), 24),
     case (not (al_sub(Buf, 0, N) =:= al_sub(Pre, 0, N))) of
         true -> gs_reader_end(Coord, 1, "invalid connection preface");
         false -> case (al_len(Buf) >= 24) of
             true -> gs_reader_loop(Tr, al_sub(Buf, 24, al_len(Buf)), Coord);
-            false -> Chunk = tr_read(Tr, 65536),
+            false -> Chunk = acr_grpc_tls:tr_read(Tr, 65536),
             case ((Chunk =:= nil orelse Chunk =:= []) orelse (al_len(Chunk) =:= 0)) of
                 true -> gs_reader_end(Coord, 0, "eof");
                 false -> gs_reader_preface(Tr, (Buf ++ Chunk), Coord)
@@ -1963,7 +1090,7 @@ gs_push(St, Wire) ->
 % -spec gs_header_frames(integer(), string(), integer(), integer(), boolean(), boolean(), list(string())) -> string().
 gs_header_frames(Sid, Block, Off, MaxFrame, Es, First, Acc) ->
     N = al_len(Block),
-    Take = imin(al_wrap((N - Off)), MaxFrame),
+    Take = acr_grpc_codec:imin(al_wrap((N - Off)), MaxFrame),
     Last = (al_wrap((Off + Take)) >= N),
     Flags = (case (al_truthy(First) andalso al_truthy(Es)) of
     true -> 1;
@@ -2002,7 +1129,7 @@ gs_emit_headers(St, Sid, Pairs, Es) ->
 % local
 % -spec gs_custom_pairs(#{string() => string()}) -> list({string(), string()}).
 gs_custom_pairs(Md) ->
-    md_to_wire(Md, maps:keys(Md), nil).
+    acr_grpc_codec:md_to_wire(Md, maps:keys(Md), nil).
 
 %% Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
 % local
@@ -2135,9 +1262,9 @@ gs_send_one(St, Sid, S) ->
             Head = al_car(Out),
             Off = gsstream_out_off(S),
             Rem = al_wrap((al_len(Head) - Off)),
-            Avail = imin(
-                imin(gsconn_conn_send_win(St), gsstream_send_win(S)),
-                imin(imin(gsconn_peer_max_frame(St), gs_data_frame_max()), Rem)
+            Avail = acr_grpc_codec:imin(
+                acr_grpc_codec:imin(gsconn_conn_send_win(St), gsstream_send_win(S)),
+                acr_grpc_codec:imin(acr_grpc_codec:imin(gsconn_peer_max_frame(St), gs_data_frame_max()), Rem)
             ),
             case (Avail =< 0) of
                 true -> make_gspass(St, nil);
@@ -2427,7 +1554,7 @@ grpc_dispatch_stream(Coord, Sid, F, Req, Md) ->
 % !caps: (!io !actors)
 % -spec gs_await_emit(pid(), integer(), integer(), integer()) -> boolean().
 gs_await_emit(Coord, Sid, Token, Until) ->
-    Left = ms_until(Until, acr_net:acr_monotonic_ns()),
+    Left = acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()),
     case (Left =:= 0) of
         true ->
             (Coord ! {gsemitcancel, Sid, Token}),
@@ -2492,7 +1619,7 @@ gs_watch(Coord, Sid, Hp) ->
         {gshandlerfin} -> done;
         {gswatchcancel} -> gs_kill_handler(Hp);
         [down, P, _] when (P =:= Coord) -> gs_kill_handler(Hp);
-        [down, P_1, _] when (P_1 =:= Hp) -> case al_truthy(grpc_send(Coord, {gsfinish, Sid, 2, "handler crashed", "", nil, #{}})) of
+        [down, P_1, _] when (P_1 =:= Hp) -> case al_truthy(acr_grpc_tls:grpc_send(Coord, {gsfinish, Sid, 2, "handler crashed", "", nil, #{}})) of
             true -> nil;
             false -> acr_supervisor:exit_actor(Coord, kill)
         end,
@@ -2518,7 +1645,7 @@ gs_spawn_handler(Coord, Sid, Dispatch, Path, Req, Md) ->
 % !caps: !e
 % -spec gs_handler_md(gsconn(), #{string() => string()}) -> #{string() => string()}.
 gs_handler_md(St, Hdrs) ->
-    Md = md_decode(maps:remove("grpc-peer-cert", maps:remove("grpc-peer-cert-bin", Hdrs))),
+    Md = acr_grpc_codec:md_decode(maps:remove("grpc-peer-cert", maps:remove("grpc-peer-cert-bin", Hdrs))),
     case (al_len(gsconn_peer_cert(St)) =:= 0) of
         true -> Md;
         false -> al_put(Md, "grpc-peer-cert-bin", gsconn_peer_cert(St))
@@ -2541,7 +1668,7 @@ gs_deadline(St, Hdrs, AtNs) ->
             false -> -1
         end;
         false -> case (Cap > 0) of
-            true -> imin(Cap, Tmo);
+            true -> acr_grpc_codec:imin(Cap, Tmo);
             false -> Tmo
         end
     end,
@@ -2642,188 +1769,23 @@ gs_dispatch(St, Sid, S) ->
             )
     end.
 
-%% Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
-% local
-% -spec conn_specific_p(string()) -> boolean().
-conn_specific_p(K) ->
-    ((K =:= "connection") orelse
-        (K =:= "keep-alive") orelse
-        (K =:= "proxy-connection") orelse
-        (K =:= "transfer-encoding") orelse
-        (K =:= "upgrade")).
-
-%% True when a header value holds no NUL, CR or LF byte.
-% local
-% -spec hv_ok_loop(string(), integer(), integer()) -> boolean().
-hv_ok_loop(V, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case al_truthy(begin
-            C = al_at(V, I),
-            ((C =:= 0) orelse (C =:= 10) orelse (C =:= 13))
-        end) of
-            true -> nil;
-            false -> hv_ok_loop(V, al_wrap((I + 1)), N)
-        end
-    end.
-
-%% True for ASCII SP or HTAB.
-% local
-% -spec ws_byte_p(integer()) -> boolean().
-ws_byte_p(C) ->
-    ((C =:= 32) orelse (C =:= 9)).
-
-%% RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-%% SP or HTAB.
-% local
-% -spec hv_ok(string()) -> boolean().
-hv_ok(V) ->
-    N = al_len(V),
-    case al_truthy(hv_ok_loop(V, 0, N)) of
-        true ->
-            ((N =:= 0) orelse
-                (not (al_truthy(ws_byte_p(al_at(V, 0))) orelse al_truthy(ws_byte_p(al_at(V, al_wrap((N - 1))))))));
-        false -> nil
-    end.
-
-%% True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
-% local
-% -spec hn_ok_loop(string(), integer(), integer()) -> boolean().
-hn_ok_loop(K, I, N) ->
-    case (I >= N) of
-        true -> true;
-        false -> case al_truthy(begin
-            C = al_at(K, I),
-            ((C =< 32) orelse (C >= 127) orelse ((C >= 65) andalso (C =< 90)) orelse (C =:= 58))
-        end) of
-            true -> nil;
-            false -> hn_ok_loop(K, al_wrap((I + 1)), N)
-        end
-    end.
-
-%% A failed header validation result carrying detail d.
-% local
-% -spec make_gsreqhdrs_err(#{string() => string()}, #{string() => string()}, string()) -> gsreqhdrs().
-make_gsreqhdrs_err(Ps, Hs, D) ->
-    make_gsreqhdrs(D, Ps, Hs).
-
-%% Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
-% local
-% -spec gs_join_hdrs(#{string() => list(string())}, list(string()), #{string() => string()}) -> #{string() => string()}.
-gs_join_hdrs(Frags, Ks, Out) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Out;
-        false ->
-            K = al_car(Ks),
-            Parts = maps:get(K, Frags, nil),
-            gs_join_hdrs(Frags, al_cdr(Ks), al_put(Out, K, bytes_concat(lists:reverse(Parts))))
-    end.
-
-%% Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
-% local
-% -spec gs_parse_hdrs(list({string(), string()}), boolean(), boolean(), gsreqhdrs(), #{string() => list(string())}) -> gsreqhdrs().
-gs_parse_hdrs(Pairs, TrailersP, SeenReg, R, Frags) ->
-    case (Pairs =:= nil orelse Pairs =:= []) of
-        true ->
-            gsreqhdrs_with_headers(
-                R,
-                case al_truthy(TrailersP) of
-                    true -> #{};
-                    false -> gs_join_hdrs(Frags, maps:keys(Frags), #{})
-                end
-            );
-        false ->
-            K = al_car(al_car(Pairs)),
-            V = al_cdr(al_car(Pairs)),
-            Ps = gsreqhdrs_pseudo(R),
-            Hs = gsreqhdrs_headers(R),
-            case (al_len(K) =:= 0) of
-                true -> make_gsreqhdrs_err(Ps, Hs, "empty header name");
-                false -> case (not al_truthy(hv_ok(V))) of
-                    true -> make_gsreqhdrs_err(Ps, Hs, "invalid header value");
-                    false -> case (al_at(K, 0) =:= 58) of
-                        true -> case al_truthy(TrailersP) of
-                            true -> make_gsreqhdrs_err(Ps, Hs, "pseudo-header in trailers");
-                            false -> case al_truthy(SeenReg) of
-                                true -> make_gsreqhdrs_err(Ps, Hs, "pseudo-header after regular header");
-                                false -> case (not ((K =:= ":method") orelse (K =:= ":scheme") orelse (K =:= ":path") orelse (K =:= ":authority"))) of
-                                    true -> make_gsreqhdrs_err(Ps, Hs, ("unknown pseudo-header " ++ K));
-                                    false -> case maps:is_key(K, Ps) of
-                                        true -> make_gsreqhdrs_err(Ps, Hs, ("duplicate pseudo-header " ++ K));
-                                        false -> gs_parse_hdrs(al_cdr(Pairs), TrailersP, nil, gsreqhdrs_with_pseudo(R, al_put(Ps, K, V)), Frags)
-                                    end
-                                end
-                            end
-                        end;
-                        false -> case (not al_truthy(hn_ok_loop(K, 0, al_len(K)))) of
-                            true -> make_gsreqhdrs_err(Ps, Hs, "invalid header name");
-                            false -> case al_truthy(conn_specific_p(K)) of
-                                true -> make_gsreqhdrs_err(Ps, Hs, ("connection-specific header " ++ K));
-                                false -> case ((K =:= "te") andalso (not (V =:= "trailers"))) of
-                                    true -> make_gsreqhdrs_err(Ps, Hs, "te other than trailers");
-                                    false -> Prev = al_map_get_or(Frags, K, nil),
-                                    Parts = case (Prev =:= nil orelse Prev =:= []) of
-                                        true -> [V];
-                                        false ->
-                                            [V | al_cons(case (K =:= "cookie") of
-    true -> "; ";
-    false -> ", "
-end, Prev)]
-                                    end,
-                                    gs_parse_hdrs(
-                                        al_cdr(Pairs),
-                                        TrailersP,
-                                        true,
-                                        R,
-                                        case al_truthy(TrailersP) of
-                                            true -> Frags;
-                                            false -> al_put(Frags, K, Parts)
-                                        end
-                                    )
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
-%% Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
-% local
-% -spec gs_req_hdrs(list({string(), string()})) -> gsreqhdrs().
-gs_req_hdrs(Pairs) ->
-    R = gs_parse_hdrs(Pairs, nil, nil, make_gsreqhdrs("", #{}, #{}), #{}),
-    Ps = gsreqhdrs_pseudo(R),
-    case (not (gsreqhdrs_err(R) =:= "")) of
-        true -> R;
-        false -> case (not (maps:is_key(":method", Ps) andalso maps:is_key(":scheme", Ps) andalso maps:is_key(":path", Ps))) of
-            true -> gsreqhdrs_with_err(R, "missing required pseudo-header");
-            false -> case ((al_len(maps:get(":method", Ps, nil)) =:= 0) orelse
-                (al_len(maps:get(":scheme", Ps, nil)) =:= 0) orelse
-                (al_len(maps:get(":path", Ps, nil)) =:= 0)) of
-                true -> gsreqhdrs_with_err(R, "empty required pseudo-header");
-                false -> R
-            end
-        end
-    end.
-
 %% Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
 %% (dispatching immediately when the HEADERS already ended the stream).
 % local
 % !caps: (!io !actors !e !try)
 % -spec gs_open_stream(gsconn(), integer(), list({string(), string()}), boolean(), integer()) -> gsconn().
 gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
-    R = gs_req_hdrs(Pairs),
-    Ps = gsreqhdrs_pseudo(R),
-    Hs = gsreqhdrs_headers(R),
+    R = acr_grpc_codec:gs_req_hdrs(Pairs),
+    Ps = acr_grpc_codec:gsreqhdrs_pseudo(R),
+    Hs = acr_grpc_codec:gsreqhdrs_headers(R),
     Path = al_map_get_or(Ps, ":path", ""),
     TmoS = al_map_get_or(Hs, "grpc-timeout", ""),
     Enc = al_map_get_or(Hs, "grpc-encoding", "identity"),
-    case (not (gsreqhdrs_err(R) =:= "")) of
+    case (not (acr_grpc_codec:gsreqhdrs_err(R) =:= "")) of
         true -> gs_push(St, acr_h2:acr_h2_frame_rst_stream(Sid, 1));
         false -> case (not (maps:get(":method", Ps, nil) =:= "POST")) of
             true -> gs_reject_http(St, Sid, Es, 405);
-            false -> case (not al_truthy(grpc_content_type_p(al_map_get_or(Hs, "content-type", "")))) of
+            false -> case (not al_truthy(acr_grpc_codec:grpc_content_type_p(al_map_get_or(Hs, "content-type", "")))) of
                 true -> gs_reject_http(St, Sid, Es, 415);
                 false -> case (not (al_map_get_or(Hs, "te", "") =:= "trailers")) of
                     true -> gs_reject(St, Sid, Es, 13, "te: trailers required");
@@ -2869,94 +1831,12 @@ gs_open_stream(St, Sid, Pairs, Es, AtNs) ->
         end
     end.
 
-%% Skip a length-prefixed HPACK literal without decoding its string bytes.
-% local
-% -spec gs_hpack_skip_str(string(), integer()) -> integer().
-gs_hpack_skip_str(Block, Pos) ->
-    case acr_h2:acr_h2_hpack_int_decode(Block, Pos, 7) of
-        _ -> -1;
-        _ -> case (size > al_wrap((al_len(Block) - start))) of
-            true -> -1;
-            false -> al_wrap((start + size))
-        end;
-        _ -> nil
-    end.
-
-%% Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
-% local
-% -spec gs_hpack_field_end(string(), integer(), integer()) -> integer().
-gs_hpack_field_end(Block, Pos, Prefix) ->
-    case acr_h2:acr_h2_hpack_int_decode(Block, Pos, Prefix) of
-        _ -> -1;
-        _ -> case ((Prefix =:= 7) orelse (Prefix =:= 5)) of
-            true -> next;
-            false ->
-                Val = case (idx =:= 0) of
-                    true -> gs_hpack_skip_str(Block, next);
-                    false -> next
-                end,
-                case (Val < 0) of
-                    true -> -1;
-                    false -> gs_hpack_skip_str(Block, Val)
-                end
-        end;
-        _ -> nil
-    end.
-
-%% Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-%% table size updates before retaining any pair. On overflow close the connection.
-% local
-% -spec gs_hpack_decode(acr_h2:hpackctx(), string(), integer(), integer(), integer(), integer(), list({string(), string()})) -> acr_h2:hpackdecoderes().
-gs_hpack_decode(Ctx, Block, Pos, Size, Count, Upds, Acc) ->
-    case (Pos =:= al_len(Block)) of
-        true -> acr_h2:hpackok(lists:reverse(Acc), Ctx);
-        false ->
-            B = al_at(Block, Pos),
-            Prefix = case (B >= 128) of
-                true -> 7;
-                false -> case (B >= 64) of
-                    true -> 6;
-                    false -> case (B >= 32) of
-                        true -> 5;
-                        false -> 4
-                    end
-                end
-            end,
-            Next = gs_hpack_field_end(Block, Pos, Prefix),
-            case (Next < 0) of
-                true -> acr_h2:hpackerr("truncated HPACK representation");
-                false -> case ((Prefix =:= 5) andalso (Count > 0)) of
-                    true -> acr_h2:hpackerr("HPACK size update after header field");
-                    false -> case ((Prefix =:= 5) andalso (Upds >= 32)) of
-                        true -> acr_h2:hpackerr("too many HPACK dynamic table size updates");
-                        false -> case ((not (Prefix =:= 5)) andalso (Count >= 128)) of
-                            true -> acr_h2:hpackerr("too many decoded header fields");
-                            false -> case acr_h2:acr_h2_hpack_decode(Ctx, al_sub(Block, Pos, Next)) of
-                                _ -> acr_h2:hpackerr(detail);
-                                _ -> case (fields =:= nil orelse fields =:= []) of
-                                    true -> gs_hpack_decode(ctx1, Block, Next, Size, Count, al_wrap((Upds + 1)), Acc);
-                                    false ->
-                                        P = al_car(fields),
-                                        Total = al_wrap((Size + al_wrap((32 + al_wrap((al_len(al_car(P)) + al_len(al_cdr(P)))))))),
-                                        case (Total > 65536) of
-                                            true -> acr_h2:hpackerr("decoded header list exceeds 64 KiB");
-                                            false -> gs_hpack_decode(ctx1, Block, Next, Total, al_wrap((Count + 1)), Upds, al_cons(P, Acc))
-                                        end
-                                end;
-                                _ -> nil
-                            end
-                        end
-                    end
-                end
-            end
-    end.
-
 %% Decode before admitting the stream, since all header blocks share a dynamic table.
 % local
 % !caps: (!io !actors !e !try)
 % -spec gs_finish_headers(gsconn(), integer(), string(), boolean(), integer()) -> gsconn() | nil.
 gs_finish_headers(St, Sid, Block, Es, AtNs) ->
-    case gs_hpack_decode(gsconn_dec(St), Block, 0, 0, 0, 0, nil) of
+    case acr_grpc_codec:gs_hpack_decode(gsconn_dec(St), Block, 0, 0, 0, 0, nil) of
         _ -> gs_fatal(St, 9, detail);
         _ -> St1 = gsconn_with_dec(St, dec1),
         Ss = gsconn_streams(St1),
@@ -2966,7 +1846,7 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
                 true -> gs_reset(St1, Sid, 5);
                 false -> case (not al_truthy(Es)) of
                     true -> gs_reset(St1, Sid, 1);
-                    false -> case (not (gsreqhdrs_err(gs_parse_hdrs(pairs, true, nil, make_gsreqhdrs("", #{}, #{}), #{})) =:= "")) of
+                    false -> case (not (acr_grpc_codec:gsreqhdrs_err(acr_grpc_codec:gs_parse_hdrs(pairs, true, nil, acr_grpc_codec:make_gsreqhdrs("", #{}, #{}), #{})) =:= "")) of
                         true -> gs_reset(St1, Sid, 1);
                         false -> S1 = gsstream_with_remote_closed(S, true),
                         gs_dispatch(gs_put(St1, Sid, S1), Sid, S1)
@@ -2992,34 +1872,6 @@ gs_finish_headers(St, Sid, Block, Es, AtNs) ->
         _ -> nil
     end.
 
-%% Strip PADDED and PRIORITY fields from a validated HEADERS payload.
-% local
-% -spec strip_headers(integer(), string()) -> string().
-strip_headers(Flags, Payload) ->
-    Padded = (not ((Flags band 8) =:= 0)),
-    Prio = (not ((Flags band 32) =:= 0)),
-    Pad = case al_truthy(Padded) of
-        true -> al_at(Payload, 0);
-        false -> 0
-    end,
-    Start = al_wrap((case al_truthy(Padded) of
-    true -> 1;
-    false -> 0
-end + case al_truthy(Prio) of
-    true -> 5;
-    false -> 0
-end)),
-    al_sub(Payload, Start, al_wrap((al_len(Payload) - Pad))).
-
-%% Strip PADDED bytes from a validated DATA payload.
-% local
-% -spec strip_data(integer(), string()) -> string().
-strip_data(Flags, Payload) ->
-    case ((Flags band 8) =:= 0) of
-        true -> Payload;
-        false -> al_sub(Payload, 1, al_wrap((al_len(Payload) - al_at(Payload, 0))))
-    end.
-
 %% Handle HEADERS: start a CONTINUATION sequence or finish the block now.
 % local
 % !caps: (!io !actors !e !try)
@@ -3028,7 +1880,7 @@ gs_on_headers(St, Frame, AtNs) ->
     Flags = acr_h2:h2frame_flags(Frame),
     Sid = acr_h2:h2frame_stream_id(Frame),
     Es = (not ((Flags band 1) =:= 0)),
-    Block = strip_headers(Flags, acr_h2:h2frame_payload(Frame)),
+    Block = acr_grpc_codec:strip_headers(Flags, acr_h2:h2frame_payload(Frame)),
     case ((Flags band 4) =:= 0) of
         true ->
             gsconn_with_cont_at(
@@ -3036,15 +1888,6 @@ gs_on_headers(St, Frame, AtNs) ->
                 AtNs
             );
         false -> gs_finish_headers(St, Sid, Block, Es, AtNs)
-    end.
-
-%% Sum of fragment lengths.
-% local
-% -spec chunks_len(list(string()), integer()) -> integer().
-chunks_len(Xs, Acc) ->
-    case (Xs =:= nil orelse Xs =:= []) of
-        true -> Acc;
-        false -> chunks_len(al_cdr(Xs), al_wrap((Acc + al_len(al_car(Xs)))))
     end.
 
 %% Handle a frame while a header block is open: only CONTINUATION on the same stream is legal, and
@@ -3059,7 +1902,7 @@ gs_on_continuation(St, Frame) ->
         true -> gs_fatal(St, 1, "expected CONTINUATION");
         false ->
             Chunks = al_cons(acr_h2:h2frame_payload(Frame), gsconn_cont_chunks(St)),
-            case ((al_len(Chunks) > 64) orelse (chunks_len(Chunks, 0) > 262144)) of
+            case ((al_len(Chunks) > 64) orelse (acr_grpc_codec:chunks_len(Chunks, 0) > 262144)) of
                 true -> gs_fatal(St, 11, "header block too large");
                 false -> case ((acr_h2:h2frame_flags(Frame) band 4) =:= 0) of
                     true -> gsconn_with_cont_chunks(St, Chunks);
@@ -3141,7 +1984,7 @@ gs_on_data(St, Frame, AtNs) ->
                         false -> case (al_wrap((gsstream_recv_win(maps:get(Sid, Ss, nil)) - N)) < 0) of
                             true -> gs_reset(St0, Sid, 3);
                             false -> S = maps:get(Sid, Ss, nil),
-                            Data = strip_data(Flags, Payload),
+                            Data = acr_grpc_codec:strip_data(Flags, Payload),
                             Total = al_wrap((gsstream_recv_bytes(S) + al_len(Data))),
                             case (Total > al_wrap((grpcserveropts_max_recv(gsconn_opts(St0)) + 5))) of
                                 true -> gs_reject(St0, Sid, Es, 8, "request exceeds max receive message size");
@@ -3227,8 +2070,8 @@ gs_settings_loop(St, P, Off) ->
     case (Off >= al_len(P)) of
         true -> make_gsset(0, St);
         false ->
-            Id = rd_u16(P, Off),
-            V = rd_u32(P, al_wrap((Off + 2))),
+            Id = acr_grpc_codec:rd_u16(P, Off),
+            V = acr_grpc_codec:rd_u32(P, al_wrap((Off + 2))),
             Next = al_wrap((Off + 6)),
             case (Id =:= 1) of
                 true -> gs_settings_loop(gsconn_with_enc(St, acr_h2:acr_h2_hpack_set_proto_max(gsconn_enc(St), V)), P, Next);
@@ -3350,7 +2193,7 @@ gs_on_frame(St, Frame, AtNs) ->
                                     false -> case (Ftype =:= 7) of
                                         true -> gsconn_with_goaway_in(St, true);
                                         false -> case (Ftype =:= 8) of
-                                            true -> gs_on_window_update(St, Sid, (rd_u32(Payload, 0) band 2147483647));
+                                            true -> gs_on_window_update(St, Sid, (acr_grpc_codec:rd_u32(Payload, 0) band 2147483647));
                                             false -> case (Ftype =:= 9) of
                                                 true -> gs_fatal(St, 1, "unexpected CONTINUATION");
                                                 false -> St
@@ -3399,8 +2242,8 @@ gs_write_loop(Tr, Data, Off, Ms) ->
     case (Off >= al_len(Data)) of
         true -> true;
         false ->
-            End = imin(al_len(Data), al_wrap((Off + gs_write_chunk()))),
-            case al_truthy(tr_write_all(Tr, al_sub(Data, Off, End), Ms)) of
+            End = acr_grpc_codec:imin(al_len(Data), al_wrap((Off + gs_write_chunk()))),
+            case al_truthy(acr_grpc_tls:tr_write_all(Tr, al_sub(Data, Off, End), Ms)) of
                 true ->
                     gs_write_loop(Tr, Data, End, Ms);
                 false -> nil
@@ -3437,7 +2280,7 @@ gs_write_out(St) ->
         St,
         case al_truthy(gsconn_got_settings(St)) of
             true -> gs_write_ms();
-            false -> ms_until(gsconn_preface_until(St), acr_net:acr_monotonic_ns())
+            false -> acr_grpc_codec:ms_until(gsconn_preface_until(St), acr_net:acr_monotonic_ns())
         end
     ).
 
@@ -3447,7 +2290,7 @@ gs_write_out(St) ->
 % -spec gs_shutdown(gsconn()) -> boolean().
 gs_shutdown(St) ->
     gs_cancel_all(St, maps:keys(gsconn_streams(St))),
-    tr_close(gsconn_tr(St)).
+    acr_grpc_tls:tr_close(gsconn_tr(St)).
 
 %% Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
 %% reason the connection is going away), and tear down (always nil).
@@ -3523,11 +2366,11 @@ gs_next_deadline(Streams, Keys, Until, IdleNs) ->
             S = maps:get(al_car(Keys), Streams, nil),
             D = gsstream_deadline(S),
             U1 = case (D > 0) of
-                true -> imin(Until, D);
+                true -> acr_grpc_codec:imin(Until, D);
                 false -> Until
             end,
             U2 = case al_truthy(gs_awaiting_p(S)) of
-                true -> imin(U1, al_wrap((gsstream_rx_at(S) + IdleNs)));
+                true -> acr_grpc_codec:imin(U1, al_wrap((gsstream_rx_at(S) + IdleNs)));
                 false -> U1
             end,
             gs_next_deadline(Streams, al_cdr(Keys), U2, IdleNs)
@@ -3607,7 +2450,7 @@ gs_loop(St, Reader, Seen) ->
                 Ss,
                 maps:keys(Ss),
                 case al_truthy(InCont) of
-                    true -> imin(BaseUntil, ContUntil);
+                    true -> acr_grpc_codec:imin(BaseUntil, ContUntil);
                     false -> BaseUntil
                 end,
                 IdleNs
@@ -3627,7 +2470,7 @@ gs_loop(St, Reader, Seen) ->
                     'write-failed';
                     false -> S1 = gsconn_with_wbuf(S, nil),
                     R = receive
-                        {gsinframe, Frame, AtNs} -> case al_truthy(grpc_send(Reader, {gsreadnext})) of
+                        {gsinframe, Frame, AtNs} -> case al_truthy(acr_grpc_tls:grpc_send(Reader, {gsreadnext})) of
                             true -> gs_on_frame(gs_check_deadlines(S1), Frame, AtNs);
                             false ->
                                 gs_shutdown(S1),
@@ -3646,7 +2489,7 @@ gs_loop(St, Reader, Seen) ->
                         {gsemitcancel, Sid_1, Token_1} -> gs_cancel_emit(S1, Sid_1, Token_1);
                         {gsfinish, Sid_2, Status, Message, Payload, Unary, Md} -> gs_on_finish(gs_check_deadlines(S1), Sid_2, Status, Message, Payload, Unary, Md);
                         {gsstop} -> gs_fatal(S1, 0, "server shutdown")
-                    after ms_until(Until, acr_net:acr_monotonic_ns()) ->
+                    after acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) ->
                         S1
                     end,
                     case (R =:= nil orelse R =:= []) of
@@ -3673,7 +2516,7 @@ gs_conn_run(Tr, Dispatch, Paths, Opts, PeerCert) ->
     Now = acr_net:acr_monotonic_ns(),
     Until = al_wrap((Now + 2000000000)),
     Reader = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Me),
-    tr_watch(Tr),
+    acr_grpc_tls:tr_watch(Tr),
     gs_reader_preface(Tr, "", Me) end, nil) end),
     Init = (acr_h2:acr_h2_frame_settings([al_cons(3, grpcserveropts_max_streams(Opts)), al_cons(4, gs_stream_window()), al_cons(6, 65536)]) ++ acr_h2:acr_h2_frame_window_update(0, al_wrap((gs_conn_window() - 65535)))),
     St = make_gsconn(
@@ -3734,7 +2577,7 @@ gs_stop_conns(Ks) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
-            case al_truthy(grpc_send(al_car(Ks), {gsstop})) of
+            case al_truthy(acr_grpc_tls:grpc_send(al_car(Ks), {gsstop})) of
                 true -> nil;
                 false -> acr_supervisor:exit_actor(al_car(Ks), kill)
             end,
@@ -3753,7 +2596,7 @@ gs_conn_down(Conns, P, Reason) ->
             Tr = maps:get(P, Conns, nil),
             case (Reason =:= normal) of
                 true -> nil;
-                false -> spawn(fun() -> al_apply(fun() -> tr_close(Tr) end, nil) end)
+                false -> spawn(fun() -> al_apply(fun() -> acr_grpc_tls:tr_close(Tr) end, nil) end)
             end,
             maps:remove(P, Conns)
     end.
@@ -3770,7 +2613,7 @@ gs_mgr_drain(M, DeadlineNs) ->
         true -> Done;
         false ->
             receive
-                {gsmgraccept, _, _, Acceptor, Deadline} -> grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
+                {gsmgraccept, _, _, Acceptor, Deadline} -> acr_grpc_tls:grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
                 gs_mgr_drain(M, DeadlineNs);
                 {gsmgracceptordone} -> gs_mgr_drain(gsmgr_with_loops(M, al_wrap((gsmgr_loops(M) - 1))), DeadlineNs);
                 [down, P, Reason] -> gs_mgr_drain(gsmgr_with_conns(M, gs_conn_down(gsmgr_conns(M), P, Reason)), DeadlineNs)
@@ -3786,16 +2629,16 @@ gs_mgr_drain(M, DeadlineNs) ->
 % -spec gs_mgr_admit(gsmgr(), acr_h2:h2transport(), string(), pid(), integer()) -> gsmgr().
 gs_mgr_admit(M, Tr, Pc, Acceptor, Deadline) ->
     case ((not (acr_net:acr_monotonic_ns() < Deadline)) orelse (al_len(gsmgr_conns(M)) >= gs_conn_cap())) of
-        true -> grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
+        true -> acr_grpc_tls:grpc_send(Acceptor, {gsacceptacked, Deadline, nil}),
         M;
         false -> Dispatch = gsmgr_routes_dispatch(M),
         Paths = gsmgr_routes_paths(M),
         Opts = gsmgr_opts(M),
         C = spawn(fun() -> al_apply(fun() -> gs_conn_run(Tr, Dispatch, Paths, Opts, Pc) end, nil) end),
         erlang:monitor(process, C),
-        case al_truthy(grpc_send(Acceptor, {gsacceptacked, Deadline, true})) of
+        case al_truthy(acr_grpc_tls:grpc_send(Acceptor, {gsacceptacked, Deadline, true})) of
             true -> nil;
-            false -> case al_truthy(grpc_send(C, {gsstop})) of
+            false -> case al_truthy(acr_grpc_tls:grpc_send(C, {gsstop})) of
                 true -> nil;
                 false -> acr_supervisor:exit_actor(C, kill)
             end
@@ -3818,7 +2661,7 @@ gs_mgr_loop(M) ->
             M,
             al_wrap((acr_net:acr_monotonic_ns() + al_wrap((al_wrap((grpcserveropts_handshake_ms(gsmgr_opts(M)) + 3000)) * 1000000))))
         ),
-        grpc_send(ReplyTo, {gsmgrstopped, Ok}),
+        acr_grpc_tls:grpc_send(ReplyTo, {gsmgrstopped, Ok}),
         stopped
     end.
 
@@ -3837,7 +2680,7 @@ gs_hs_cap() ->
 gs_tls_hs_one(Fd, Cfg, Tmo, Mgr, Lp) ->
     Link = tls_link(acr_tls:acr_tls_accept_fd_opts(Fd, Cfg, Tmo)),
     Me = self(),
-    grpc_send(Lp, {gshsdone, Me}),
+    acr_grpc_tls:grpc_send(Lp, {gshsdone, Me}),
     case (Link =:= nil orelse Link =:= []) of
         true -> failed;
         false ->
@@ -3879,7 +2722,7 @@ gs_hs_cancel(Hs, Ks) ->
 % !caps: (!io !actors)
 % -spec gs_hs_drain(gshs(), integer()) -> boolean().
 gs_hs_drain(Hs, Until) ->
-    Left = ms_until(Until, acr_net:acr_monotonic_ns()),
+    Left = acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()),
     case ((al_len(Hs) =:= 0) orelse (Left =:= 0)) of
         true -> (al_len(Hs) =:= 0);
         false ->
@@ -3915,7 +2758,7 @@ gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs) ->
         false -> case al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)) of
             true -> gs_hs_cancel(Hs1, maps:keys(Hs1)),
             gs_hs_drain(Hs1, al_wrap((acr_net:acr_monotonic_ns() + 2000000000))),
-            grpc_send(Mgr, {gsmgracceptordone}),
+            acr_grpc_tls:grpc_send(Mgr, {gsmgracceptordone}),
             stopped;
             false -> receive
             after 20 ->
@@ -3933,14 +2776,14 @@ gs_tls_accept_loop(Lfd, Cfg, Tmo, Mgr, Hs) ->
 % -spec gs_handoff(pid(), acr_h2:h2transport(), string()) -> boolean().
 gs_handoff(Mgr, Tr, Pc) ->
     Deadline = al_wrap((acr_net:acr_monotonic_ns() + 1000000000)),
-    case (al_truthy(grpc_send(Mgr, {gsmgraccept, Tr, Pc, self(), Deadline})) andalso
+    case (al_truthy(acr_grpc_tls:grpc_send(Mgr, {gsmgraccept, Tr, Pc, self(), Deadline})) andalso
         al_truthy(receive
             {gsacceptacked, D, Owned} when (D =:= Deadline) -> Owned;
             [down, P, _] when (P =:= Mgr) -> nil
         end)) of
         true -> true;
         false ->
-            tr_close(Tr),
+            acr_grpc_tls:tr_close(Tr),
             nil
     end.
 
@@ -3954,7 +2797,7 @@ gs_tcp_accept_loop(Lfd, Mgr) ->
         true -> gs_handoff(Mgr, acr_h2:h2tcptransport(Fd), ""),
         gs_tcp_accept_loop(Lfd, Mgr);
         false -> case al_null(acr_net:acr_tcp_read_opt(Lfd, 0, 0)) of
-            true -> grpc_send(Mgr, {gsmgracceptordone}),
+            true -> acr_grpc_tls:grpc_send(Mgr, {gsmgracceptordone}),
             stopped;
             false -> receive
             after 20 ->
@@ -4021,7 +2864,7 @@ gs_hs_ms(Topts, Dflt) ->
         true -> Dflt;
         false -> case ((al_len(S) =:= 0) orelse (al_len(S) > 9)) of
             true -> -1;
-            false -> parse_digits(S, 0, al_len(S), 0)
+            false -> acr_grpc_codec:parse_digits(S, 0, al_len(S), 0)
         end
     end.
 
@@ -4171,7 +3014,7 @@ call_headers(Md, TimeoutMs) ->
         true -> al_put(Base, "grpc-timeout", grpc_format_timeout(TimeoutMs));
         false -> Base
     end,
-    pairs_to_map(md_to_wire(Md, maps:keys(Md), nil), B1).
+    acr_grpc_codec:pairs_to_map(acr_grpc_codec:md_to_wire(Md, maps:keys(Md), nil), B1).
 
 %% Parse a grpc-status value: a decimal code, or -1 when malformed.
 % local
@@ -4180,7 +3023,7 @@ parse_status(S) ->
     case ((al_len(S) =:= 0) orelse (al_len(S) > 2)) of
         true -> -1;
         false ->
-            V = parse_digits(S, 0, al_len(S), 0),
+            V = acr_grpc_codec:parse_digits(S, 0, al_len(S), 0),
             case (V > 16) of
                 true -> -1;
                 false -> V
@@ -4198,8 +3041,8 @@ grpc_stream_error(Code, Detail) ->
 % -spec interpret(acr_h2:h2result()) -> grpcstreamresponse().
 interpret(Res) ->
     case Res of
-        _ -> Headers = md_decode(hdrs),
-        Trailers = md_decode(trl),
+        _ -> Headers = acr_grpc_codec:md_decode(hdrs),
+        Trailers = acr_grpc_codec:md_decode(trl),
         Src = case ((al_len(trl) =:= 0) andalso (al_len(body) =:= 0)) of
             true -> hdrs;
             false -> trl
@@ -4214,7 +3057,7 @@ interpret(Res) ->
                 Headers,
                 Trailers
             );
-            false -> case ((not al_truthy(grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))) andalso
+            false -> case ((not al_truthy(acr_grpc_codec:grpc_content_type_p(al_map_get_or(hdrs, "content-type", "")))) andalso
                 ((Code < 0) orelse (Code =:= 0))) of
                 true -> make_grpcstreamresponse(2, "invalid response content-type", nil, Headers, Trailers);
                 false -> case (Code < 0) of
@@ -4276,7 +3119,7 @@ frame_payloads(Fs, Acc) ->
 % !caps: (!io !actors)
 % -spec call_h2(acr_h2:h2client(), string(), string(), #{string() => string()}, boolean(), integer()) -> acr_h2:h2result().
 call_h2(Client, Path, Body, Md, TimeoutP, Until) ->
-    Left = ms_until(Until, acr_net:acr_monotonic_ns()),
+    Left = acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()),
     case (Left =:= 0) of
         true -> acr_h2:h2err("request timeout");
         false ->
@@ -4294,7 +3137,7 @@ call_h2(Client, Path, Body, Md, TimeoutP, Until) ->
                 Body,
                 Left
             ),
-            Remaining = ms_until(Until, acr_net:acr_monotonic_ns()),
+            Remaining = acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()),
             R = case (Remaining =:= 0) of
                 true -> acr_h2:h2err("request timeout");
                 false -> acr_h2:acr_h2_await(Handle, Remaining)
@@ -4382,7 +3225,7 @@ call_await(Proxy, Until) ->
             true -> acr_h2:h2err("request timeout");
             false -> acr_h2:h2err("request proxy failed")
         end
-    after ms_until(Until, acr_net:acr_monotonic_ns()) ->
+    after acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) ->
         call_wind_down(Proxy)
     end.
 
@@ -4397,13 +3240,13 @@ grpc_call_raw(C, Path, Body, Md, TimeoutMs) ->
         true -> grpc_stream_error(3, "invalid grpc request path");
         false ->
             Wait = case (TimeoutMs > 0) of
-                true -> imin(TimeoutMs, 86400000);
+                true -> acr_grpc_codec:imin(TimeoutMs, 86400000);
                 false -> 3600000
             end,
             Until = al_wrap((acr_net:acr_monotonic_ns() + al_wrap((Wait * 1000000)))),
             Me = self(),
             Proxy = spawn(fun() -> al_apply(fun() -> R = call_h2(grpcclient_h2(C), Path, Body, Md, (TimeoutMs > 0), Until),
-    case (ms_until(Until, acr_net:acr_monotonic_ns()) > 0) of
+    case (acr_grpc_codec:ms_until(Until, acr_net:acr_monotonic_ns()) > 0) of
         true -> (Me ! {grpccalldone, self(), R});
         false -> nil
     end,
@@ -4460,7 +3303,7 @@ grpc_rekey(C, RequestPeer) ->
 grpc_close(C) ->
     case grpcclient_transport(C) of
         _ -> acr_h2:acr_h2_close(grpcclient_h2(C));
-        _ -> Until = tls_until(5000),
+        _ -> Until = acr_grpc_tls:tls_until(5000),
         erlang:monitor(process, writer),
         Ok = acr_h2:acr_h2_close(grpcclient_h2(C)),
         receive
@@ -4469,7 +3312,7 @@ grpc_close(C) ->
                     true -> case al_truthy(Ok) of true -> (Reason =:= normal); false -> nil end;
                     false -> error(invalid_message)
                 end
-        after tls_left(Until) ->
+        after acr_grpc_tls:tls_left(Until) ->
             nil
         end;
         _ -> nil
@@ -4481,6 +3324,12 @@ al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_assert(Cond, Kind) ->
+    case al_truthy(Cond) of
+        true -> ok;
+        false -> erlang:error({contract_failed, Kind})
+    end.
+
 al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     Q = A div B,
     case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
@@ -4489,13 +3338,6 @@ al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     end;
 al_div(A, B) when is_float(A), is_float(B) ->
     A / B.
-
-al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
-    M = A rem B,
-    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
-        true -> M + B;
-        false -> M
-    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

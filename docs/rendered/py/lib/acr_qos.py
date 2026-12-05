@@ -1,5 +1,5 @@
-# [Alien pure view (python) | 178 fns, 22 structs | 96 effectful]
-# effects: sys-exec=1, spawn=8
+# [Alien pure view (python) | 150 fns, 22 structs | 92 effectful]
+# effects: spawn=8
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Generic, TypeVar
@@ -41,9 +41,6 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -56,6 +53,8 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 import acr_supervisor as sup
 
 import result as res
+
+import acr_qos_affinity as qa
 
 # Compile-time `--acr-rt-qos` stamp: the driver's rt-qos entries rewrite this exact form to t.
 # local
@@ -71,65 +70,19 @@ class AcrQos__QosConfig:
     heap_quota_kb: int
     mbox_watermark: int
 
-# Parse a non-negative decimal integer at [i, n) of s, returning -1 on an empty, non-digit, or
-# oversized (> 12 digits) field; the bound is checked before multiplying, so it never wraps.
-# local
-def acr_qos__qos_parse_uint_loop(s: str, i: int, n: int, acc: int) -> int:
-    if (i >= n):
-        return acc
-    elif ((al_at(s, i) >= 48) and (al_at(s, i) <= 57) and (acc < 100000000000)):
-        return acr_qos__qos_parse_uint_loop(s, al_wrap((i + 1)), n, al_wrap((al_wrap(((0 if (acc < 0) else acc) * 10)) + al_wrap((al_at(s, i) - 48)))))
-    else:
-        return -1
-
-# Parse a whole string as a non-negative decimal integer, or -1 when it is malformed or empty.
-# local
-def acr_qos__qos_parse_uint(s: str | None) -> int:
-    if ((s is None) or al_num_eq(al_len(s), 0)):
-        return -1
-    else:
-        return acr_qos__qos_parse_uint_loop(s, 0, al_len(s), -1)
-
-# Index of the first NUL byte at or after i in s, or n when none remains.
-# local
-def acr_qos__qos_nul_at(s: str, i: int, n: int) -> int:
-    if (i >= n):
-        return n
-    elif al_num_eq(al_at(s, i), 0):
-        return i
-    else:
-        return acr_qos__qos_nul_at(s, al_wrap((i + 1)), n)
-
-# Scan NUL-separated KEY=VALUE records from i for the exact prefix pfx.
-# local
-def acr_qos__qos_environ_scan(env: str, pfx: str, i: int, n: int) -> str | None:
-    if (i >= n):
-        return None
-    else:
-        e = acr_qos__qos_nul_at(env, i, n)
-        if al_truthy(string_eq_at(env, i, pfx)):
-            return al_sub(env, al_wrap((i + al_len(pfx))), e)
-        else:
-            return acr_qos__qos_environ_scan(env, pfx, al_wrap((e + 1)), n)
-
-# Look up one variable in a raw /proc/self/environ image (exact name match), or nil.
-# local
-def acr_qos__qos_environ_get(env: str, name: str) -> str | None:
-    return acr_qos__qos_environ_scan(env, (name + "="), 0, al_len(env))
-
 # Build the effective configuration from a raw environ image and the compile-time stamp; the
 # knobs are ignored unless rt-qos is enabled, so stray variables never change a non-QoS build.
 def acr_qos__qos_config_from_environ(env: str, build_flag: bool) -> AcrQos__QosConfig:
-    on_env = al_equal(acr_qos__qos_environ_get(env, "ALIEN_ACR_RT_QOS"), "1")
+    on_env = al_equal(qa.qos_environ_get(env, "ALIEN_ACR_RT_QOS"), "1")
     enabled = (build_flag if al_truthy(build_flag) else on_env)
     src = (sym(":flag") if al_truthy(build_flag) else (sym(":env") if al_truthy(on_env) else sym(":off")))
     pin = (
-        al_equal(acr_qos__qos_environ_get(env, "ALIEN_ACR_PIN_WORKERS"), "1")
+        al_equal(qa.qos_environ_get(env, "ALIEN_ACR_PIN_WORKERS"), "1")
         if al_truthy(enabled)
         else None
     )
-    qkb = acr_qos__qos_parse_uint(acr_qos__qos_environ_get(env, "ALIEN_ACR_HEAP_QUOTA_KB"))
-    wm = acr_qos__qos_parse_uint(acr_qos__qos_environ_get(env, "ALIEN_ACR_MBOX_WATERMARK"))
+    qkb = qa.qos_parse_uint(qa.qos_environ_get(env, "ALIEN_ACR_HEAP_QUOTA_KB"))
+    wm = qa.qos_parse_uint(qa.qos_environ_get(env, "ALIEN_ACR_MBOX_WATERMARK"))
     return acr_qos__make_qosconfig(
         enabled,
         src,
@@ -142,7 +95,7 @@ def acr_qos__qos_config_from_environ(env: str, build_flag: bool) -> AcrQos__QosC
 # non-regular path is trapped and reads as an empty environment instead of raising.
 # !caps: (!fs-ro !try)
 def acr_qos__qos_config_from_file(path: str, build_flag: bool) -> AcrQos__QosConfig:
-    env = acr_qos__qos_read_proc(path)
+    env = qa.qos_read_proc(path)
     return acr_qos__qos_config_from_environ(("" if (env is None) else env), build_flag)
 
 # Effective rt-qos configuration of the running process.
@@ -155,160 +108,19 @@ def acr_qos__qos_config() -> AcrQos__QosConfig:
 def acr_qos__qos_enabled_p() -> bool:
     return acr_qos__qosconfig_enabled(acr_qos__qos_config())
 
-# Largest CPU id and largest CPU count a cpulist may name (Linux NR_CPUS tops out far below).
-# local
-def acr_qos__qos_cpu_id_max() -> int:
-    return 65535
-
-# Push lo..hi (inclusive, ascending) onto a reversed accumulator.
-# local
-def acr_qos__qos_add_range(lo: int, hi: int, acc: list[int]) -> list[int]:
-    if (lo > hi):
-        return acc
-    else:
-        return acr_qos__qos_add_range(al_wrap((lo + 1)), hi, cons(lo, acc))
-
-# Parse one decimal CPU id at [i, n) as (pair value end); value -1 when there is no digit or the id
-# exceeds qos-cpu-id-max (checked before each multiply, so accumulation never wraps).
-# local
-def acr_qos__qos_cpu_num(s: str, i: int, n: int, acc: int, any: bool) -> tuple[int, int]:
-    if ((i < n) and (al_at(s, i) >= 48) and (al_at(s, i) <= 57)):
-        v = al_wrap((al_wrap((acc * 10)) + al_wrap((al_at(s, i) - 48))))
-        if (v > acr_qos__qos_cpu_id_max()):
-            return cons(-1, i)
-        else:
-            return acr_qos__qos_cpu_num(s, al_wrap((i + 1)), n, v, True)
-    else:
-        return cons((acc if al_truthy(any) else -1), i)
-
-# Parse comma-separated `a` / `a-b` tokens strictly from i; nil on any malformed token (signs,
-# stray bytes, empty fields, reversed ranges) or once more than qos-cpu-id-max + 1 ids accumulate.
-# local
-def acr_qos__qos_cpu_tokens(s: str, i: int, n: int, acc: list[int], cnt: int) -> list[int] | None:
-    a = acr_qos__qos_cpu_num(s, i, n, 0, None)
-    lo = head(a)
-    j = tail(a)
-    if (lo < 0):
-        return None
-    else:
-        rng = (al_bool((j < n)) and al_bool(al_num_eq(al_at(s, j), 45)))
-        b = (acr_qos__qos_cpu_num(s, al_wrap((j + 1)), n, 0, None) if al_truthy(rng) else cons(lo, j))
-        hi = head(b)
-        k = tail(b)
-        cnt1 = al_wrap((cnt + al_wrap((al_wrap((hi - lo)) + 1))))
-        if ((hi < 0) or (lo > hi) or (cnt1 > al_wrap((acr_qos__qos_cpu_id_max() + 1)))):
-            return None
-        elif al_num_eq(k, n):
-            return acr_qos__qos_add_range(lo, hi, acc)
-        elif (al_num_eq(al_at(s, k), 44) and (al_wrap((k + 1)) < n)):
-            return acr_qos__qos_cpu_tokens(s, al_wrap((k + 1)), n, acr_qos__qos_add_range(lo, hi, acc), cnt1)
-        else:
-            return None
-
-# End of s with trailing newline, carriage return, space, and tab bytes trimmed.
-# local
-def acr_qos__qos_trim_end(s: str, n: int) -> int:
-    if ((n > 0) and
-        (al_num_eq(al_at(s, al_wrap((n - 1))), 10) or
-            al_num_eq(al_at(s, al_wrap((n - 1))), 13) or
-            al_num_eq(al_at(s, al_wrap((n - 1))), 32) or
-            al_num_eq(al_at(s, al_wrap((n - 1))), 9))):
-        return acr_qos__qos_trim_end(s, al_wrap((n - 1)))
-    else:
-        return n
-
-# Merge two ascending id lists.
-# local
-def acr_qos__qos_merge(a: list[int], b: list[int], acc: list[int]) -> list[int]:
-    if (a is None):
-        return append(reverse(acc), b)
-    elif (b is None):
-        return append(reverse(acc), a)
-    elif (head(a) <= head(b)):
-        return acr_qos__qos_merge(tail(a), b, cons(head(a), acc))
-    else:
-        return acr_qos__qos_merge(a, tail(b), cons(head(b), acc))
-
-# Deal a list alternately into two halves.
-# local
-def acr_qos__qos_split(xs: list[int], a: list[int], b: list[int]) -> tuple[list[int], list[int]]:
-    if (xs is None):
-        return cons(a, b)
-    else:
-        return acr_qos__qos_split(tail(xs), cons(head(xs), b), a)
-
-# O(n log n) merge sort of an id list (recursion depth is log2 n).
-# local
-def acr_qos__qos_msort(xs: list[int]) -> list[int]:
-    if ((xs is None) or (tail(xs) is None)):
-        return xs
-    else:
-        p = acr_qos__qos_split(xs, None, None)
-        return acr_qos__qos_merge(acr_qos__qos_msort(head(p)), acr_qos__qos_msort(tail(p)), None)
-
-# Drop adjacent duplicates of an ascending list.
-# local
-def acr_qos__qos_dedup(xs: list[int], acc: list[int]) -> list[int]:
-    if (xs is None):
-        return reverse(acc)
-    elif ((not (acc is None)) and al_num_eq(head(xs), head(acc))):
-        return acr_qos__qos_dedup(tail(xs), acc)
-    else:
-        return acr_qos__qos_dedup(tail(xs), cons(head(xs), acc))
-
-# Canonical CPU set: ascending with duplicates removed, so procfs readback compares exactly.
-# local
-def acr_qos__qos_cpu_set(xs: list[int]) -> list[int]:
-    return acr_qos__qos_dedup(acr_qos__qos_msort(xs), None)
-
 # Parse a Linux cpulist (`0-3,8,10-11`, trailing newline allowed) into an ascending, duplicate-free
 # CPU id list; a malformed list (`-1`, `2x3`, `1--4`, empty fields, reversed ranges) yields nil.
 def acr_qos__qos_parse_cpu_list(s: str) -> list[int]:
-    n = acr_qos__qos_trim_end(s, al_len(s))
-    if al_num_eq(n, 0):
-        return None
-    else:
-        r = acr_qos__qos_cpu_tokens(s, 0, n, None, 0)
-        if (r is None):
-            return None
-        else:
-            return acr_qos__qos_cpu_set(r)
+    return qa.qos_parse_cpu_list(s)
 
 # Render a CPU id list as a comma-separated cpulist accepted by taskset -c.
 def acr_qos__qos_format_cpu_list(cpus: list[int]) -> str:
-    return string_join(acr_qos__qos_cpu_strs(cpus, None), ",")
-
-# Convert CPU ids to decimal strings, preserving order.
-# local
-def acr_qos__qos_cpu_strs(cpus: list[int], acc: list[str]) -> list[str]:
-    if (cpus is None):
-        return reverse(acc)
-    else:
-        return acr_qos__qos_cpu_strs(tail(cpus), cons(str(head(cpus)), acc))
+    return qa.qos_format_cpu_list(cpus)
 
 # Verified Linux syscall numbers for affinity work: x86-64 203/204/309, AArch64 122/123/168
 # (asm-generic); -1 for unknown names or targets. Mirrors xa-acr-rt-qos-syscall-nr in the driver.
 def acr_qos__qos_affinity_syscall_nr(target: str, name: str) -> int:
-    if al_eq(target, sym(":x86-64")):
-        if al_eq(name, sym(":sched_setaffinity")):
-            return 203
-        elif al_eq(name, sym(":sched_getaffinity")):
-            return 204
-        elif al_eq(name, sym(":getcpu")):
-            return 309
-        else:
-            return -1
-    elif al_eq(target, sym(":aarch64")):
-        if al_eq(name, sym(":sched_setaffinity")):
-            return 122
-        elif al_eq(name, sym(":sched_getaffinity")):
-            return 123
-        elif al_eq(name, sym(":getcpu")):
-            return 168
-        else:
-            return -1
-    else:
-        return -1
+    return qa.qos_affinity_syscall_nr(target, name)
 
 # Verdict sent by a one-shot liveness proxy.
 @dataclass(frozen=True)
@@ -413,294 +225,52 @@ def acr_qos__qos_send[M](p: Pid[M], msg: M) -> bool:
     r = xa_try((lambda : send(p, msg)))
     return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
-# Skip spaces and tabs from i.
-# local
-def acr_qos__qos_skip_ws(s: str, i: int, n: int) -> int:
-    if ((i < n) and (al_num_eq(al_at(s, i), 32) or al_num_eq(al_at(s, i), 9))):
-        return acr_qos__qos_skip_ws(s, al_wrap((i + 1)), n)
-    else:
-        return i
-
-# Value of a `Key:\tvalue` line in a /proc status image, or nil when the key is absent.
-# local
-def acr_qos__qos_status_field(text: str, key: str) -> str | None:
-    pfx = (key + ":")
-    p0 = (0 if al_truthy(string_eq_at(text, 0, pfx)) else string_find(text, ("\n" + pfx), 0))
-    start = (-1 if (p0 < 0) else (al_len(pfx) if al_num_eq(p0, 0) else al_wrap((p0 + al_wrap((1 + al_len(pfx)))))))
-    if (start < 0):
-        return None
-    else:
-        n = al_len(text)
-        v0 = acr_qos__qos_skip_ws(text, start, n)
-        nl = string_find(text, "\n", v0)
-        return al_sub(text, v0, (n if (nl < 0) else nl))
-
-# Read a procfs file, or nil when it is missing or vanishes between lookup and read (a thread that
-# exited, a missing mount): the read is trapped, so no I/O error escapes the Result API.
-# local
-# !caps: (!fs-ro !try)
-def acr_qos__qos_read_proc(path: str) -> str | None:
-    r = xa_try((lambda : read_file(path)))
-    if (vecp(r) and al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1))):
-        return al_at(r, 1)
-    else:
-        return None
-
-# Parse Cpus_allowed_list from a status image into an Ok CPU list, or Err :affinity_unavailable.
-# local
-def acr_qos__qos_affinity_of(text: str | None) -> res.Result[list[int], str]:
-    v = (None if (text is None) else acr_qos__qos_status_field(text, "Cpus_allowed_list"))
-    if (v is None):
-        return res.err(sym(":affinity_unavailable"))
-    else:
-        cpus = acr_qos__qos_parse_cpu_list(v)
-        if (cpus is None):
-            return res.err(sym(":affinity_unavailable"))
-        else:
-            return res.ok(cpus)
-
 # CPUs this process may run on (sched_getaffinity view honoring cgroup cpusets).
 # !caps: (!fs-ro !try)
 def acr_qos__qos_get_affinity() -> res.Result[list[int], str]:
-    return acr_qos__qos_affinity_of(acr_qos__qos_read_proc("/proc/self/status"))
+    return qa.qos_get_affinity()
 
 # CPUs one OS thread of this process may run on, or Err :no_such_thread.
 # !caps: (!fs-ro !try)
 def acr_qos__qos_thread_affinity(tid: int) -> res.Result[list[int], str]:
-    text = acr_qos__qos_read_proc(("/proc/self/task/" + str(tid) + "/status"))
-    if (text is None):
-        return res.err(sym(":no_such_thread"))
-    else:
-        return acr_qos__qos_affinity_of(text)
+    return qa.qos_thread_affinity(tid)
 
 # Number of CPUs usable by this process (affinity mask, then sysfs online list, then 1).
 # !caps: (!fs-ro !try)
 def acr_qos__qos_cpu_count() -> int:
-    __xar_m = acr_qos__qos_get_affinity()
-    if False:
-        return al_len(cpus)
-    elif False:
-        on = acr_qos__qos_read_proc("/sys/devices/system/cpu/online")
-        n = (0 if (on is None) else al_len(acr_qos__qos_parse_cpu_list(on)))
-        if (n > 0):
-            return n
-        else:
-            return 1
-    else:
-        return None
-
-# Parse decimal directory names into thread ids, ignoring anything else.
-# local
-def acr_qos__qos_tids_of(names: list[str], acc: list[int]) -> list[int]:
-    if (names is None):
-        return acc
-    else:
-        v = acr_qos__qos_parse_uint(head(names))
-        return acr_qos__qos_tids_of(tail(names), (cons(v, acc) if (v > 0) else acc))
+    return qa.qos_cpu_count()
 
 # Ascending OS thread ids of this process (main thread, ACR workers, dirty I/O, reactor).
 # !caps: (!fs-ro !try)
 def acr_qos__qos_threads() -> list[int]:
-    r = xa_try((lambda : sys_readdir("/proc/self/task")))
-    if (vecp(r) and al_eq(al_at(r, 0), sym("ok"))):
-        return acr_qos__qos_cpu_set(acr_qos__qos_tids_of(al_at(r, 1), None))
-    else:
-        return None
-
-# Index of the last ')' in s (end of the comm field of a stat line), or -1.
-# local
-def acr_qos__qos_last_paren(s: str, i: int) -> int:
-    if (i < 0):
-        return -1
-    elif al_num_eq(al_at(s, i), 41):
-        return i
-    else:
-        return acr_qos__qos_last_paren(s, al_wrap((i - 1)))
-
-# Return the k-th space-separated field of s starting at i, or nil.
-# local
-def acr_qos__qos_nth_field(s: str, i: int, n: int, k: int) -> str | None:
-    b = acr_qos__qos_skip_ws(s, i, n)
-    e = string_find(s, " ", b)
-    e1 = (n if (e < 0) else e)
-    if (b >= n):
-        return None
-    elif al_num_eq(k, 0):
-        return al_sub(s, b, e1)
-    else:
-        return acr_qos__qos_nth_field(s, e1, n, al_wrap((k - 1)))
+    return qa.qos_threads()
 
 # CPU a thread last ran on (`/proc/self/task/<tid>/stat` field 39, the getcpu view), or -1.
 # !caps: (!fs-ro !try)
 def acr_qos__qos_thread_cpu(tid: int) -> int:
-    st = acr_qos__qos_read_proc(("/proc/self/task/" + str(tid) + "/stat"))
-    if (st is None):
-        return -1
-    else:
-        rp = acr_qos__qos_last_paren(st, al_wrap((al_len(st) - 1)))
-        if (rp < 0):
-            return -1
-        else:
-            f = acr_qos__qos_nth_field(st, al_wrap((rp + 1)), al_len(st), 36)
-            return acr_qos__qos_parse_uint(f)
-
-# True when path is a regular file with at least one execute bit (directories never qualify).
-# local
-# !caps: (!fs-ro !try)
-def acr_qos__qos_exec_file_p(path: str) -> bool:
-    r = xa_try((lambda : sys_stat(path)))
-    if (vecp(r) and al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
-        mode = nth(2, al_at(r, 1))
-        return (
-            numberp(mode) and
-            (al_bool(al_num_eq((mode & 61440), 32768)) and al_bool((not al_num_eq((mode & 73), 0))))
-        )
-    else:
-        return None
+    return qa.qos_thread_cpu(tid)
 
 # First executable regular taskset among the trusted system bin directories, or nil.
 # !caps: (!fs-ro !try)
 def acr_qos__qos_pin_tool() -> str | None:
-    if al_truthy(acr_qos__qos_exec_file_p("/usr/bin/taskset")):
-        return "/usr/bin/taskset"
-    elif al_truthy(acr_qos__qos_exec_file_p("/bin/taskset")):
-        return "/bin/taskset"
-    elif al_truthy(acr_qos__qos_exec_file_p("/usr/local/bin/taskset")):
-        return "/usr/local/bin/taskset"
-    else:
-        return None
-
-# True when every element of xs is a member of allowed.
-# local
-def acr_qos__qos_all_member(xs: list[int], allowed: list[int]) -> bool:
-    if (xs is None):
-        return True
-    elif (member(head(xs), allowed) is None):
-        return None
-    else:
-        return acr_qos__qos_all_member(tail(xs), allowed)
+    return qa.qos_pin_tool()
 
 # Restrict one OS thread to cpus (sched_setaffinity via taskset), verifying the canonical (sorted,
-# deduplicated) set through procfs. Errors: :empty_cpu_set, :affinity_unavailable,
-# :cpu_not_allowed (outside the container cpuset), :no_such_thread, :pin_tool_missing,
-# :pin_denied, :pin_unverified.
+# deduplicated) set through procfs.
 # !caps: (!fs-ro !exec !try)
 def acr_qos__qos_set_thread_affinity(tid: int, cpus0: list[int]) -> res.Result[list[int], str]:
-    cpus = acr_qos__qos_cpu_set(cpus0)
-    if (cpus is None):
-        return res.err(sym(":empty_cpu_set"))
-    else:
-        __xar_m = acr_qos__qos_get_affinity()
-        if False:
-            return res.err(e)
-        elif False:
-            if (not al_truthy(acr_qos__qos_all_member(cpus, allowed))):
-                return res.err(sym(":cpu_not_allowed"))
-            elif al_truthy(res.err_p(acr_qos__qos_thread_affinity(tid))):
-                return res.err(sym(":no_such_thread"))
-            else:
-                tool = acr_qos__qos_pin_tool()
-                if (tool is None):
-                    return res.err(sym(":pin_tool_missing"))
-                else:
-                    ex = sys_exec([tool, "-p", "-c", acr_qos__qos_format_cpu_list(cpus), str(tid)], "")
-                    if (not al_num_eq(nth(0, ex), 0)):
-                        if al_truthy(res.err_p(acr_qos__qos_thread_affinity(tid))):
-                            return res.err(sym(":no_such_thread"))
-                        else:
-                            return res.err(sym(":pin_denied"))
-                    else:
-                        __xar_m_2 = acr_qos__qos_thread_affinity(tid)
-                        if False:
-                            if al_equal(now, cpus):
-                                return res.ok(now)
-                            else:
-                                return res.err(sym(":pin_unverified"))
-                        elif False:
-                            return res.err(e)
-                        else:
-                            return None
-        else:
-            return None
+    return qa.qos_set_thread_affinity(tid, cpus0)
 
 # Pin one OS thread (an ACR worker) to a single CPU.
 # !caps: (!fs-ro !exec !try)
 def acr_qos__qos_pin_worker(tid: int, cpu: int) -> res.Result[int, str]:
-    __xar_m = acr_qos__qos_set_thread_affinity(tid, [cpu])
-    if False:
-        return res.ok(cpu)
-    elif False:
-        return res.err(e)
-    else:
-        return None
-
-# Best-effort restore of saved (tid . original-cpus) affinities after a partial pin failure.
-# local
-# !caps: (!fs-ro !exec !try)
-def acr_qos__qos_pin_rollback(saved: list[tuple[int, list[int]]]) -> bool:
-    if (saved is None):
-        return True
-    else:
-        acr_qos__qos_set_thread_affinity(head(head(saved)), tail(head(saved)))
-        return acr_qos__qos_pin_rollback(tail(saved))
-
-# Pin each thread in tids round-robin over allowed CPUs. A thread that exits meanwhile is skipped;
-# any other error restores every thread already pinned to its original mask and is returned.
-# local
-# !caps: (!fs-ro !exec !try)
-def acr_qos__qos_pin_loop(tids: list[int], cpus: list[int], all: list[int], acc: list[tuple[int, int]], saved: list[tuple[int, list[int]]]) -> res.Result[list[tuple[int, int]], str]:
-    if (tids is None):
-        return res.ok(reverse(acc))
-    else:
-        tid = head(tids)
-        cpu = (head(all) if (cpus is None) else head(cpus))
-        rest = (tail(all) if (cpus is None) else tail(cpus))
-        __xar_m = acr_qos__qos_thread_affinity(tid)
-        if False:
-            return acr_qos__qos_pin_loop(tail(tids), cpus, all, acc, saved)
-        elif False:
-            __xar_m_2 = acr_qos__qos_pin_worker(tid, cpu)
-            if False:
-                return acr_qos__qos_pin_loop(tail(tids), rest, all, cons(cons(tid, cpu), acc), cons(cons(tid, orig), saved))
-            elif False:
-                if al_eq(e, sym(":no_such_thread")):
-                    return acr_qos__qos_pin_loop(tail(tids), cpus, all, acc, saved)
-                else:
-                    acr_qos__qos_pin_rollback(cons(cons(tid, orig), saved))
-                    return res.err(e)
-            else:
-                return None
-        else:
-            return None
-
-# Remove one id from an ascending id list.
-# local
-def acr_qos__qos_drop_id(xs: list[int], id: int, acc: list[int]) -> list[int]:
-    if (xs is None):
-        return reverse(acc)
-    elif al_num_eq(head(xs), id):
-        return acr_qos__qos_drop_id(tail(xs), id, acc)
-    else:
-        return acr_qos__qos_drop_id(tail(xs), id, cons(head(xs), acc))
+    return qa.qos_pin_worker(tid, cpu)
 
 # Pin every non-main OS thread (ACR scheduler workers plus I/O helpers) to its own allowed CPU,
-# returning (tid . cpu) pairs; a failure leaves no thread partially pinned (see qos-pin-loop).
+# returning (tid . cpu) pairs; a failure leaves no thread partially pinned.
 # !caps: (!fs-ro !exec !try)
 def acr_qos__qos_pin_workers() -> res.Result[list[tuple[int, int]], str]:
-    __xar_m = acr_qos__qos_get_affinity()
-    if False:
-        return res.err(e)
-    elif False:
-        self_link = sys_readlink("/proc/self")
-        main_tid = (-1 if (self_link is None) else acr_qos__qos_parse_uint(self_link))
-        all = acr_qos__qos_threads()
-        tids = (acr_qos__qos_drop_id(all, main_tid, None) if (main_tid > 0) else (None if (all is None) else tail(all)))
-        if (all is None):
-            return res.err(sym(":no_such_thread"))
-        else:
-            return acr_qos__qos_pin_loop(tids, allowed, allowed, None, None)
-    else:
-        return None
+    return qa.qos_pin_workers()
 
 # Map any lane symbol onto :high, :normal, or :low (unknown lanes run as :normal).
 def acr_qos__qos_lane_norm(lane: str) -> str:
