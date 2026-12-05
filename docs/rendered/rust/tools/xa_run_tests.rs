@@ -2425,7 +2425,8 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "lib/exp/template.aln",
         "lib/exp/glob.aln",
         "lib/exp/cbor.aln",
-        "lib/exp/xml.aln"
+        "lib/exp/xml.aln",
+        "lib/exp/cidr.aln"
     ];
     let ex_fs = xrt_list_matching_files(repo_root, "examples", "", ".aln", None);
     let bench_fs = vec![
@@ -2518,7 +2519,9 @@ pub fn xrt_fmt_check_files(repo_root: Val) -> Val {
         "tests/exp_cbor_test.aln",
         "tests/exp_cbor_bomb_time.aln",
         "tests/exp_xml_test.aln",
-        "tests/exp_xml_scale_test.aln"
+        "tests/exp_xml_scale_test.aln",
+        "tests/exp_cidr_test.aln",
+        "tests/exp_cidr_scale_test.aln"
     ];
     append(
         src_fs,
@@ -2616,6 +2619,7 @@ pub fn xrt_wave1_jobs(cfg: Val, irv_log: Val) -> Val {
         xrt_cmd_job("exp-glob-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["glob"]), env_s, wd, None),
         xrt_cmd_job("exp-cbor-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cbor"]), env_s, wd, None),
         xrt_cmd_job("exp-xml-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["xml"]), env_s, wd, None),
+        xrt_cmd_job("exp-cidr-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["cidr"]), env_s, wd, None),
         xrt_cmd_job("alien-run --self-test", "", vec!["build/alien-run", "--self-test"], env_s, wd, None),
         xrt_cmd_job("alien-air-eval --self-test", "", vec!["build/alien-air-eval", "--self-test"], env_s, wd, None),
         xrt_cmd_job("tooling-harness-check", "", xrt_aln_script(repo, "tests/tooling_harness_check.aln", None), env_s, wd, None),
