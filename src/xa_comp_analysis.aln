@@ -13035,7 +13035,7 @@
       (xa-cmod-set-typtbl mod2)
       (xa-scan-top-raw rem))))
 
-;; Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and export roots.
+;; Parses and registers a top-level `(export-c ...)` declaration in `xa-cmod`'s FFI list and (in `--out-obj` mode) export roots.
 (def xa-scan-export-c (f rem mod)
   (let* ((decl (xa-ffi-parse-export f))
          (afn (xa-ffi-exp-alien-fn decl))
@@ -13043,8 +13043,10 @@
          (exts0 (if (pairp ffi0) (car ffi0) nil))
          (exps0 (if (pairp ffi0) (cdr ffi0) nil))
          (mod1 (xa-cmod-set-ffi mod (cons exts0 (cons decl exps0))))
-         (v (cdr (cdr (cdr mod1))))
-         (mod2 (xa-cmod-with-v mod1 (put v 16 (cons afn (at v 16))))))
+         (mod2 (if (xa-cmod-out-obj-p mod1)
+                 (let ((v (cdr (cdr (cdr mod1)))))
+                   (xa-cmod-with-v mod1 (put v 16 (cons afn (at v 16)))))
+                 mod1)))
     (xa-scan-top-raw rem mod2)))
 
 ;; Maps each ADT variant's integer discriminant tag under `"datatag:<tag>"` in `stypes` for type inference.

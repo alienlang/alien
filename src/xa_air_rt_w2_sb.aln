@@ -247,6 +247,13 @@
             (progn
               (store i64 (i64->ptr (+ tc 65520)) 0 0)
               (sys-void close (- fdp1 1)))))
+        (impl
+          (apple
+            (let ((dirp i64 (load i64 (i64->ptr (+ tc 70080)) 0)))
+              (if (!= dirp 0)
+                (progn
+                  (store i64 (i64->ptr (+ tc 70080)) 0 0)
+                  (call-ext-raw-void "closedir" 0 dirp))))))
         (let ((pjob i64 (load i64 (i64->ptr (+ tc 69656)) 0))
               (pmbytes i64 (load i64 (i64->ptr (+ tc 69664)) 0))
               (pout i64 (load i64 (i64->ptr (+ tc 69672)) 0))
@@ -323,6 +330,13 @@
                 (progn
                   (store i64 (i64->ptr (+ tc 65520)) 0 0)
                   (sys-void close (- fdp1 1)))))
+            (impl
+              (apple
+                (let ((dirp i64 (load i64 (i64->ptr (+ tc 70080)) 0)))
+                  (if (!= dirp 0)
+                    (progn
+                      (store i64 (i64->ptr (+ tc 70080)) 0 0)
+                      (call-ext-raw-void "closedir" 0 dirp))))))
             (store i64 (i64->ptr (+ tc 88)) 0 node)
             (store i64 (i64->ptr (+ tc 312)) 0 33554432)
             (store i64 (i64->ptr (+ tc 448)) 0 0)

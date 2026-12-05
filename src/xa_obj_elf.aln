@@ -89,20 +89,29 @@
 
 ;; Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator.
 (def xa-obj-elf-push-u32 (v acc)
-  (let* ((a0 (cons (fxand v 255) acc))
-         (a1 (cons (fxand (fxshr v 8) 255) a0))
-         (a2 (cons (fxand (fxshr v 16) 255) a1)))
-    (cons (fxand (fxshr v 24) 255) a2)))
+  (->> acc
+    (cons (fxand v 255))
+    (cons (fxand (fxshr v 8) 255))
+    (cons (fxand (fxshr v 16) 255))
+    (cons (fxand (fxshr v 24) 255))))
+
+;; Validate that `v` fits in a 64-bit signed or unsigned integer (`[-2^63, 2^64 - 1]`) and return its unsigned u64 bit value.
+(def xa-obj-elf-norm-u64 (v)
+  (cond
+    ((or (null (numberp v)) (< v -9223372036854775808) (> v 18446744073709551615))
+     (error (cat "xa-obj-elf-emit: 64-bit value out of range [-2^63, 2^64-1]: " (str v))))
+    ((< v 0) (+ v 18446744073709551616))
+    (t v)))
 
 ;; Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator.
 (def xa-obj-elf-push-u64 (v acc)
-  (if (and (>= v 0) (<= v 1152921504606846975))
+  (if (and (numberp v) (>= v 0) (<= v 1152921504606846975))
     (let* ((lo (fxand v 4294967295))
            (hi (fxshr v 32)))
       (xa-obj-elf-push-u32 hi (xa-obj-elf-push-u32 lo acc)))
-    (let* ((u (if (< v 0) (+ v 18446744073709551616) v))
+    (let* ((u (xa-obj-elf-norm-u64 v))
            (lo (mod u 4294967296))
-           (hi (mod (/ (- u lo) 4294967296) 4294967296)))
+           (hi (/ (- u lo) 4294967296)))
       (xa-obj-elf-push-u32 hi (xa-obj-elf-push-u32 lo acc)))))
 
 ;; Emit n zero bytes onto reversed byte accumulator.
@@ -193,7 +202,7 @@
     acc
     (xa-obj-elf-sort-unique-strs (cdr xs) (xa-obj-elf-insert-sorted (car xs) acc nil))))
 
-;; Build a lookup map of local-defs (name -> sym-rec) and validate section bounds.
+;; Build a lookup map of local-defs (name -> sym-rec) and validate duplicates and section bounds.
 (def xa-obj-elf-index-locals (defs text-sz data-sz bss-sz m)
   (if (null defs)
     m
@@ -203,9 +212,13 @@
            (off (xa-obj-sym-off d))
            (sz (xa-obj-sym-size d))
            (lim (xa-obj-elf-sec-size sec text-sz data-sz bss-sz)))
-      (if (or (< off 0) (> off lim) (< sz 0) (> (+ off sz) lim))
-        (error (cat "xa-obj-elf-emit: local symbol out of section bounds: " nm))
-        (xa-obj-elf-index-locals (cdr defs) text-sz data-sz bss-sz (put m nm d))))))
+      (cond
+        ((has m nm)
+         (error (cat "xa-obj-elf-emit: duplicate local symbol: " nm)))
+        ((or (< off 0) (> off lim) (< sz 0) (> (+ off sz) lim))
+         (error (cat "xa-obj-elf-emit: local symbol out of section bounds: " nm)))
+        (t
+         (xa-obj-elf-index-locals (cdr defs) text-sz data-sz bss-sz (put m nm d)))))))
 
 ;; Validate global-defs for duplicates and section bounds, returning a set map of global names.
 (def xa-obj-elf-check-globals (defs text-sz data-sz bss-sz seen)
@@ -225,11 +238,11 @@
 
 ;; Verify no external symbol collides with a defined global symbol.
 (def xa-obj-elf-check-exts (exts gseen)
-  (if (null exts)
-    t
-    (if (has gseen (car exts))
-      (error (cat "xa-obj-elf-emit: external symbol collides with global definition: " (car exts)))
-      (xa-obj-elf-check-exts (cdr exts) gseen))))
+  (cond
+    ((null exts) t)
+    ((has gseen (car exts))
+     (error (cat "xa-obj-elf-emit: external symbol collides with global definition: " (car exts))))
+    (t (xa-obj-elf-check-exts (cdr exts) gseen))))
 
 ;; Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)).
 (def xa-obj-elf-strtab-add (s st)
@@ -318,30 +331,30 @@
          (addend (xa-obj-tr-addend r))
          (nextoff (xa-obj-tr-nextoff r))
          (delta (if (fx> nextoff off) (fx- nextoff off) 4)))
-    (if (or (< off 0) (> (+ off 4) text-sz))
-      (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off)))
-      (cond
-        ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
-         (if (or (eq skind 'ext) (equal skind "ext"))
-           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
-                  (ra (fx- addend delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off sidx 4 ra acc))
-           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
-                  (ra (fx- (+ (cdr lr) addend) delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
-        ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
-         (if (or (eq skind 'ext) (equal skind "ext"))
-           (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
-                  (ra (fx- addend delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off sidx 2 ra acc))
-           (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
-                  (ra (fx- (+ (cdr lr) addend) delta)))
-             (xa-obj-elf-chk-pic-addend ra sname)
-             (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
-        (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind))))))))
+    (cond
+      ((or (< off 0) (> (+ off 4) text-sz))
+       (error (cat "xa-obj-elf-emit: x86-64 text reloc offset out of bounds: " (str off))))
+      ((or (eq kind 'x64-plt32) (equal kind "x64-plt32"))
+       (if (or (eq skind 'ext) (equal skind "ext"))
+         (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                (ra (fx- addend delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off sidx 4 ra acc))
+         (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                (ra (fx- (+ (cdr lr) addend) delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off (car lr) 4 ra acc))))
+      ((or (eq kind 'x64-pc32) (equal kind "x64-pc32"))
+       (if (or (eq skind 'ext) (equal skind "ext"))
+         (let* ((sidx (xa-obj-elf-resolve-ext sname ext-idx-m))
+                (ra (fx- addend delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off sidx 2 ra acc))
+         (let* ((lr (xa-obj-elf-resolve-local skind sname local-m))
+                (ra (fx- (+ (cdr lr) addend) delta)))
+           (xa-obj-elf-chk-pic-addend ra sname)
+           (xa-obj-elf-push-rela off (car lr) 2 ra acc))))
+      (t (error (cat "xa-obj-elf-emit: unsupported x86-64 text reloc kind: " (str kind)))))))
 
 ;; Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator.
 (def xa-obj-elf-emit-a64-treloc (r text-sz local-m ext-idx-m acc)
@@ -437,7 +450,7 @@
     (xa-obj-elf-push-u16 0)                  ;; e_phnum
     (xa-obj-elf-push-u16 64)                 ;; e_shentsize
     (xa-obj-elf-push-u16 shnum)              ;; e_shnum = 10
-    (xa-obj-elf-push-u16 shstrndx)))         ;; e_shstrndx = 8
+    (xa-obj-elf-push-u16 shstrndx))) ;; e_shstrndx = 8
 
 ;; Encode one 64-byte Elf64_Shdr entry onto reversed byte accumulator.
 (def xa-obj-elf-push-shdr (sh-name sh-type sh-flags sh-addr sh-off sh-size sh-link sh-info sh-align sh-entsz acc)
@@ -526,7 +539,7 @@
          (data-off (xa-obj-elf-align (fx+ text-off text-sz) 16))
          (pad-text (fx- data-off (fx+ text-off text-sz)))
          (after-data (fx+ data-off data-sz))
-         (bss-off (xa-obj-elf-align after-data 16))
+         (bss-off after-data)
          (rt-off (xa-obj-elf-align after-data 8))
          (pad-rt (fx- rt-off after-data))
          (rd-off (fx+ rt-off rt-sz))

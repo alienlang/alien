@@ -128,6 +128,10 @@
          (_8 (ws1-assert-err
                (lambda () (ws1-analyze "(def (gid T) ((x T)) -> T x) (export-c \"ef\" gid ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
                "cannot be generic" "generic export-c target rejected"))
+         ;; Negative: variadic (&rest) target
+         (_8b (ws1-assert-err
+                (lambda () (ws1-analyze "(def vfn (a &rest rest) a) (export-c \"ef\" vfn ((a i64) (b i64)) -> i64)" nil "x86-64-linux" t t ""))
+                "cannot be variadic" "variadic export-c target rejected"))
          ;; Negative: affine !vec target
          (_9 (ws1-assert-err
                (lambda () (ws1-analyze "(def af ((v !vec)) -> !vec v) (export-c \"ef\" af ((x c-ptr)) -> c-ptr)" nil "x86-64-linux" t t ""))
@@ -246,7 +250,8 @@
                   (parse-lisp
                     (cat "(export-c \"exact_add\" my-add ((a i64) (b u64)) -> i64)\n"
                     (cat "(export-c \"exact_mix\" my-mix ((x-val i32) (class u32) (f f64) (g f32) (ok bool) (p c-ptr) (s c-str)) -> c-ptr)\n"
-                         "(export-c \"exact_ping\" my-ping () -> void)\n")))))
+                    (cat "(export-c \"exact_cppkw\" my-kw ((and i64) (or i64) (not bool) (xor i64) (constexpr i64) (typeof i64)) -> i64)\n"
+                         "(export-c \"exact_ping\" my-ping () -> void)\n"))))))
          (exps (cdr decls))
          (h1 (xa-ffi-emit-header exps ""))
          (h1b (xa-ffi-emit-header exps ""))
@@ -259,6 +264,7 @@
          (_6 (ws1-assert (not (null (string-find h2 "const char *exact_alien_last_error(void);" 0))) "prefixed last_error proto"))
          (_7 (ws1-assert (not (null (string-find h1 "int64_t exact_add(int64_t a, uint64_t b);" 0))) "exact_add proto"))
          (_8 (ws1-assert (not (null (string-find h1 "void *exact_mix(int32_t x_val, uint32_t p_class, double f, float g, bool ok, void *p, const char *s);" 0))) "exact_mix proto with sanitized params"))
+         (_8b (ws1-assert (not (null (string-find h1 "int64_t exact_cppkw(int64_t p_and, int64_t p_or, bool p_not, int64_t p_xor, int64_t p_constexpr, int64_t p_typeof);" 0))) "exact_cppkw escapes GNU17/C23 typeof and C++20 alt-op keywords"))
          (_9 (ws1-assert (not (null (string-find h1 "void exact_ping(void);" 0))) "0-arg void proto"))
          (_10 (ws1-assert (not (null (string-find h1 "c-str is param-only in v1" 0))) "doc comment c-str"))
          (_11 (ws1-assert (not (null (string-find h1 "Undefined Behavior" 0))) "doc comment UB"))

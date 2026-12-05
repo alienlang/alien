@@ -594,6 +594,7 @@
     (symbol-to-string t) (string-to-symbol t) (sym t)
     (number-to-string t) (str t) (string-to-number t) (int t) (f64 t)
     (len t) (at t)
+    (ffi-null-ptr t) (ffi-ptr-null? t)
     (else nil)))
 
 ;; Return true if a symbol is any reserved special form, pure builtin, or impure builtin.
@@ -7387,6 +7388,10 @@
             (let ((is-fx (or (eq hd 'fx<) (eq hd 'fx<=) (eq hd 'fx>) (eq hd 'fx>=) (eq hd 'fx=))))
               (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
                 (xan-vc-cond-cmp-brs hd is-fx ar nil nil)))))
+         ((eq hd 'ffi-ptr-null?)
+          (if (not (fx= alen 1))
+            (xan-err-cat "Arity error: 'ffi-ptr-null?' expects 1 argument, got " (str alen))
+            (xan-vc-eval-cond (list '= (car args) 0) env st genv)))
          ((eq hd 'equal)
           (if (not (fx= alen 2))
             (xan-err-cat "Arity error: 'equal' expects 2 arguments, got "
@@ -10059,6 +10064,14 @@
          ((eq hd 'list-head-or)
           (xan-let-ok ((ar (xan-vc-eval-args-typed args (list 'empty-list exp-k) env st genv)))
             (xan-vc-eval-safe-stdlib hd ar nil)))
+         ((eq hd 'ffi-null-ptr)
+          (if (not (fx= alen 0))
+            (xan-err-cat "Arity error: 'ffi-null-ptr' expects 0 arguments, got " (str alen))
+            (xan-vc-eval 0 env st genv exp-k)))
+         ((eq hd 'ffi-ptr-null?)
+          (if (not (fx= alen 1))
+            (xan-err-cat "Arity error: 'ffi-ptr-null?' expects 1 argument, got " (str alen))
+            (xan-vc-eval (list '= (car args) 0) env st genv exp-k)))
          ((eq hd 'try-parse-lisp)
           (xan-let-ok ((ar (xan-vc-eval-args args env st genv)))
             (xan-vc-eval-safe-stdlib hd ar nil)))

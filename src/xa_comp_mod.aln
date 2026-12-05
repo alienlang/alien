@@ -10819,6 +10819,8 @@
     (mov-mr 5 -208 8)
     (mov-rgs 8 69688)
     (mov-mr 5 -216 8)
+    (mov-rgs 8 70064)
+    (mov-mr 5 -224 8)
     (call "rt_catch_barrier")
     (mov-gsr 344 5)
     (mov-gsr 352 4)
@@ -10961,6 +10963,28 @@
     (mov-ri 6 0)
     (call "rt_arena_unwind_to")
     (label ".Lm4b_try_noar")
+    (mov-rgs 0 70064)
+    (mov-rm 1 5 -224)
+    (cmp-rr 0 1)
+    (jcc "e" ".Lm4b_try_noffi")
+    (label ".Lm4b_try_ffilp")
+    (cmp-ri 0 0)
+    (jcc "e" ".Lm4b_try_ffidn")
+    (cmp-rr 0 1)
+    (jcc "e" ".Lm4b_try_ffidn")
+    (mov-rm 9 0 0)
+    (mov-rm 6 0 8)
+    (mov-rr 7 0)
+    (mov-gsr 70064 9)
+    (mov-ri 0 11)
+    (syscall)
+    (mov-rr 0 9)
+    (mov-rm 1 5 -224)
+    (jmp ".Lm4b_try_ffilp")
+    (label ".Lm4b_try_ffidn")
+    (mov-rm 1 5 -224)
+    (mov-gsr 70064 1)
+    (label ".Lm4b_try_noffi")
     (lea-rip 7 "m4b_str_err_raw")
     (mov-ri 6 3)
     (call "rt_intern_buf")
@@ -12951,11 +12975,21 @@
          (mod0a (xa-cmod-new))
          (xcmo2 (list o2 nil nil cflags))
          (mod0 (xa-cmod-upd mod0a :prof nil :pure t :o2 xcmo2))
-         (mod1 (xa-scan-top-loop-pre pforms mod0))
-         (ffi (xa-cmod-ffi mod1))
+         (mod1a (xa-scan-top-loop-pre pforms mod0))
+         (lib-p (xa-cmod-lib-mode-p mod1a))
+         (ffi (xa-cmod-ffi mod1a))
          (exps (if (pairp ffi) (cdr ffi) nil))
          (exp-roots (xa-obj-export-fn-names exps nil))
-         (std-roots (xa-append-fast exp-roots std-roots0))
+         (entry-roots (if lib-p nil (list "xa-cli-main" "main")))
+         (mod1 (if (or lib-p (null (xa-cmod-xcmexports mod1a)))
+                 mod1a
+                 (let* ((v1 (cdr (cdr (cdr mod1a))))
+                        (f1 (xa-cmod-xcmfuns mod1a))
+                        (x0 (at v1 16))
+                        (x1 (if (xa-sb-has-p "main" f1) (cons "main" x0) x0))
+                        (x2 (if (xa-sb-has-p "xa-cli-main" f1) (cons "xa-cli-main" x1) x1)))
+                   (xa-cmod-with-v mod1a (put v1 16 x2)))))
+         (std-roots (xa-append-fast entry-roots (xa-append-fast exp-roots std-roots0)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 (null shk))))
          (mod1s (xa-air-shake-mod mod1u shk std-roots has-user-std))
          (_dead (xa-air-check-dropped-user-fns mod1u mod1s))
@@ -12969,15 +13003,15 @@
          (mod1t (if o2 (nth 0 (xa-o2-transform-mod-mres-opts mod1pre mres0 (not (null prety)))) mod1pre)))
     (xa-trace-cache-retcounts (xa-infer-types-mod-opts mod1t (null prety) t))))
 
-;; Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
-(def xa-obj-rt-extra-roots (lib-p has-ffi-p bclo-flbls)
+;; Build the extra runtime root list required by --out-obj (--lib lifecycle, standalone export-c, FFI marshalers, PAL, and main init).
+(def xa-obj-rt-extra-roots (lib-p has-ffi-p has-exps-p bclo-flbls)
   (let* ((base (list "rt_gc_run" "rt_alloc_slow" "rt_cons_slow"
                      "rt_err_arity" "rt_err_notfn" "rt_sb_stack_err"
                      "rt_err_catch_depth" "rt_bad_ret" "rt_arena_unwind_to_depth"
                      "rt_freeze_const_globals" "rt_intern_buf" "rt_b_vec" "rt_b_f64"
                      "rt_pal_init_fsgsbase" "rt_pal_mmap_anon_raw" "rt_pal_munmap_raw"
                      "rt_pal_stack_limit_raw" "rt_pal_futex_table_init"
-                     "rt_pal_futex_table_destroy" "rt_pal_exit"))
+                     "rt_pal_futex_table_destroy" "rt_pal_exit" "rt_ffi_cleanup_unwind"))
          (ffi-roots (if (or lib-p has-ffi-p)
                       (list "rt_ffi_i64_to_val" "rt_ffi_u64_to_val"
                             "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
@@ -12988,19 +13022,25 @@
                             "rt_ffi_cleanup_unwind" "rt_ffi_cleanup_pop_one"
                             "rt_ffi_set_last_err" "rt_ffi_set_last_err_val")
                       nil))
-         (mode-roots (if lib-p
-                       (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
-                             "rt_lib_shutdown" "rt_lib_last_error"
-                             "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy")
-                       (list "rt_init_main_tc"))))
+         (mode-roots (cond
+                       (lib-p
+                        (list "rt_lib_init" "rt_lib_attach_tc" "rt_lib_thread_detach"
+                              "rt_lib_shutdown" "rt_lib_last_error"
+                              "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy"))
+                       (has-exps-p
+                        (list "rt_init_main_tc" "rt_lib_register_main_tc" "rt_lib_attach_tc"
+                              "rt_lib_init" "rt_lib_init_globals_on_tc" "rt_lib_tc_destroy"))
+                       (t (list "rt_init_main_tc")))))
     (xa-append-fast bclo-flbls (xa-append-fast mode-roots (xa-append-fast ffi-roots base)))))
 
 ;; Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 (def xa-obj-resolve-fn-lbl (fname fn-lbl-map)
-  (let* ((k (string-downcase (str fname)))
-         (hit (xa-sb-get k fn-lbl-map)))
+  (let* ((exact (str fname))
+         (hit0 (xa-sb-get exact fn-lbl-map))
+         (k (string-downcase exact))
+         (hit (if (not (null hit0)) hit0 (xa-sb-get k fn-lbl-map))))
     (if (null hit)
-      (error (cat "xa-compile-air-obj: export-c function label not found: " k))
+      (error (cat "xa-compile-air-obj: export-c function label not found: " exact))
       (car (cdr hit)))))
 
 ;; Pick standalone C main entry label ("xa-cli-main" or "main") from fn-lbl-map, or nil if none defined.
@@ -13124,15 +13164,16 @@
                 (xa-obj-a64-strip-clone-loop (xa-be-a64-tramp-core-ir) nil)
                 (xa-be-a64-tramp-core-ir))))
     (xa-append-fast core
-      (xa-append-fast (xa-be-a64-tramp-try-ir) (xa-be-a64-tramp-sb-ir)))))
+      (xa-append-fast (xa-be-a64-tramp-try-ir-opts apple-p) (xa-be-a64-tramp-sb-ir)))))
 
 ;; Emit x86-64 relocatable ELF64 .o bytes from prepared cmod, user lmod, and target options.
 (def xa-obj-finish-x64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx exps exts tgt-desc)
   (let* ((bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (has-ffi (or (not (null exps)) (not (null exts))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (has-exps (not (null exps)))
+         (has-ffi (or has-exps (not (null exts))))
+         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi has-exps bclo-flbls))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13152,9 +13193,13 @@
          (bclo-refs (xa-air-m4b-merge-bclos bclo-refs1 (xa-air-rt-collect-bclo-refs nil modf)))
          (tramp-ir (reverse (->> nil xa-air-m4b-tramp-clo-ir xa-air-m4b-tramp-try-unwind-ir xa-air-m4b-tramp-par-sb-ir xa-air-m4b-tramp-shani-ir)))
          (exp-ir (xa-obj-x64-emit-tramps exps lib-pfx fn-lbl-map nil))
-         (entry-ir (if lib-p
-                     (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx)
-                     (xa-be-x64-emit-x64-c-main (xa-obj-pick-entry-lbl fn-lbl-map))))
+         (entry-ir (cond
+                     (lib-p (xa-be-x64-emit-lib-lifecycle-wrappers lib-pfx))
+                     (has-exps
+                      (xa-append-fast
+                        (xa-be-x64-emit-x64-c-main-opts (xa-obj-pick-entry-lbl fn-lbl-map) t)
+                        (xa-be-x64-emit-lib-enter-ir)))
+                     (t (xa-be-x64-emit-x64-c-main-opts (xa-obj-pick-entry-lbl fn-lbl-map) nil))))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)
@@ -13180,8 +13225,9 @@
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod cmod0))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
-         (has-ffi (or (not (null exps)) (not (null exts))))
-         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi bclo-flbls))
+         (has-exps (not (null exps)))
+         (has-ffi (or has-exps (not (null exts))))
+         (extra-roots (xa-obj-rt-extra-roots lib-p has-ffi has-exps bclo-flbls))
          (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-opts tgt-desc lmod extra-roots nil))
          (rt-mod (car rt-pr))
          (rt-lbl-map (cdr rt-pr))
@@ -13204,8 +13250,12 @@
          (exp-ir (xa-obj-a64-emit-tramps exps lib-pfx tgt-desc fn-lbl-map nil))
          (entry-ir (cond
                      (lib-p (xa-be-a64-emit-lib-lifecycle-wrappers lib-pfx))
-                     (apple-p (xa-be-a64-emit-darwin-main (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc))
-                     (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map)))))
+                     (apple-p
+                      (let ((mir (xa-be-a64-emit-darwin-main-opts (xa-obj-pick-entry-lbl fn-lbl-map) tgt-desc has-exps)))
+                        (if has-exps (xa-append-fast mir (xa-be-a64-emit-lib-run-init-ir)) mir)))
+                     (t
+                      (let ((mir (xa-be-a64-emit-linux-c-main-opts (xa-obj-pick-entry-lbl fn-lbl-map) has-exps)))
+                        (if has-exps (xa-append-fast mir (xa-be-a64-emit-lib-run-init-ir)) mir)))))
          (code-all (xa-obj-flatten-irs-rev
                      (list entry-ir exp-ir tramp-ir (xa-obj-flatten-irs-rev rt-irs nil)
                            (xa-obj-flatten-irs-rev u-irs nil) init-ir)

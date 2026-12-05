@@ -1357,6 +1357,7 @@
     ((equal sname "sendto") "rt_pal_sendto")
     ((equal sname "recvfrom") "rt_pal_recvfrom")
     ((equal sname "setsockopt") "rt_pal_setsockopt")
+    ((equal sname "getsockopt") "rt_pal_getsockopt")
     ((equal sname "shutdown") "rt_pal_shutdown")
     ((equal sname "ppoll") "rt_pal_sys_ppoll")
     ((equal sname "pipe2") "rt_pal_sys_pipe2")
@@ -6444,7 +6445,18 @@
                  ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3)
                  ("u8_vec_sum" 1) ("pmap_vec" 2) ("pfold" 4) ("par_run" 1) ("future" 1)
                  ("force" 1) ("futurep" 1) ("sha256" 1) ("hmac_sha256" 2)
-                 ("xa_jit_sandbox_isolated" -1))
+                 ("xa_jit_sandbox_isolated" -1)
+                 ("ffi_null_ptr" 0 "rt_ffi_null_ptr")
+                 ("ffi_ptr_null_p" 1 "rt_ffi_ptr_null_p")
+                 ("ffi_ptr_add" 2 "rt_ffi_ptr_add")
+                 ("ffi_read_bytes" 2 "rt_ffi_read_bytes")
+                 ("ffi_write_bytes" 3 "rt_ffi_write_bytes")
+                 ("ffi_read_str" 2 "rt_ffi_read_str")
+                 ("ffi_read_cstr" 2 "rt_ffi_read_cstr")
+                 ("ffi_read_i64" 2 "rt_ffi_read_i64")
+                 ("ffi_write_i64" 3 "rt_ffi_write_i64")
+                 ("ffi_read_f64" 2 "rt_ffi_read_f64")
+                 ("ffi_write_f64" 3 "rt_ffi_write_f64"))
                m0)))
     m1))
 
@@ -7165,12 +7177,18 @@
     (label ".Lrt_tg_ok")
     (ret)))
 
-;; Predicate excluding --lib/PAL/FFI routines from the static zero-libc ELF64 JIT symbol table.
+;; Predicate excluding --lib/PAL/FFI routines and impure FFI closures from the static zero-libc ELF64 JIT symbol table,
+;; while retaining pure ffi-null-ptr / ffi-ptr-null? routines and closures for JIT, sandbox, and macro expansion.
 (def xa-air-rt-jit-skip-key-p (s)
   (and (stringp s)
+       (not (equal s "rt_ffi_null_ptr"))
+       (not (equal s "rt_ffi_ptr_null_p"))
+       (not (equal s "rt_clo_ffi_null_ptr"))
+       (not (equal s "rt_clo_ffi_ptr_null_p"))
        (or (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_lib_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_pal_"))
            (and (fx>= (len s) 7) (equal (sub s 0 7) "rt_ffi_"))
+           (and (fx>= (len s) 11) (equal (sub s 0 11) "rt_clo_ffi_"))
            (equal s "rt_init_main_tc"))))
 
 ;; Tail-recursively filters out --lib/PAL/FFI symbols from the static JIT symbol list.
@@ -7221,7 +7239,7 @@
                         "rt_has_avx2_fma" "rt_has_sha_ni"))
          (all (xa-append-fast (xa-air-rt-jit-filter-keys (map-keys lmap) nil)
                 (xa-append-fast tramps
-                  (xa-append-fast globals (map-keys bclo))))))
+                  (xa-append-fast globals (xa-air-rt-jit-filter-keys (map-keys bclo) nil))))))
     (xa-air-rt-jit-syms-dedup all (map) nil)))
 
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.

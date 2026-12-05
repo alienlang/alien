@@ -2544,7 +2544,7 @@
                               (print (cat "  [SKIP] Live IR Verifier encoder ELF64-vs-GAS cross-check: " cfg-skip-reason))
                               (print (cat "  [OK] Live CFG/GC-Root IR Verifier Gate (no encoder cross-check): "
                                           (str live-ir-cfg-ms) " ms | " cfg-summary)))
-                            (print (cat "  [OK] Live CFG/GC-Root IR Verifier & 0..176 (174-Opcode) Encoder Gate"
+                            (print (cat "  [OK] Live CFG/GC-Root IR Verifier & 0..178 (176-Opcode) Encoder Gate"
                                         (if reused-ir " (reused verified log)" "") ": "
                                         (str live-ir-cfg-ms) " ms | " cfg-summary))))
                        (_ (print (cat "  [OK] Live Pure-defmacro & XAO Parity Gate (src/xa_comp_mod.aln + tools/xa_xao_linker.aln <-> Lean 4): "

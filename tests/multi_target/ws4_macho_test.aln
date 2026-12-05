@@ -233,13 +233,66 @@
                     dummy-text dummy-data 0
                     (list (xa-obj-mk-treloc 0 'a64-ldst64-lo12 'data "d0" 4 4))
                     nil (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
-         (r-align (xa-try (lambda () (xa-obj-macho-emit b-align)))))
+         (r-align (xa-try (lambda () (xa-obj-macho-emit b-align))))
+         ;; 5. Negative .bss size fails closed
+         (b-negbss (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text nil -16 nil nil nil nil nil))
+         (r-negbss (xa-try (lambda () (xa-obj-macho-emit b-negbss))))
+         ;; 6. Local symbol off+size exceeding section size fails closed
+         (b-symsb (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                    dummy-text nil 0 nil nil
+                    (list (xa-obj-mk-sym "s_oob" 'text 0 64 'func)) nil nil))
+         (r-symsb (xa-try (lambda () (xa-obj-macho-emit b-symsb))))
+         ;; 7. True BigInt (> 2^60) 64-bit unsigned (2^63 + 7) & signed (-2^63) data relocation addends succeed and encode exact bytes
+         (big-u64 (+ (* 1073741824 8589934592) 7)) ;; 2^63 + 7 = 0x8000000000000007
+         (b-bigadd (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text dummy-data 0 nil
+                     (list (xa-obj-mk-dreloc 0 'data "d0" big-u64))
+                     (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-bigadd (xa-try (lambda () (xa-obj-macho-emit b-bigadd))))
+         (big-neg (- 0 (* 1073741824 8589934592))) ;; -2^63 = 0x8000000000000000
+         (b-bigneg (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text dummy-data 0 nil
+                     (list (xa-obj-mk-dreloc 0 'data "d0" big-neg))
+                     (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-bigneg (xa-try (lambda () (xa-obj-macho-emit b-bigneg))))
+         ;; 8. Out-of-range 64-bit values (2^64 and -2^63 - 1) must fail closed instead of silently truncating
+         (oob-hi (* 2 (* 1073741824 8589934592))) ;; 2^64
+         (b-oob-hi (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text dummy-data 0 nil
+                     (list (xa-obj-mk-dreloc 0 'data "d0" oob-hi))
+                     (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-oob-hi (xa-try (lambda () (xa-obj-macho-emit b-oob-hi))))
+         (oob-lo (- big-neg 1)) ;; -2^63 - 1
+         (b-oob-lo (xa-obj-mk-bundle "aarch64" "darwin" "macho64" t "" 0 0
+                     dummy-text dummy-data 0 nil
+                     (list (xa-obj-mk-dreloc 0 'data "d0" oob-lo))
+                     (list (xa-obj-mk-sym "d0" 'data 0 8 'obj)) nil nil))
+         (r-oob-lo (xa-try (lambda () (xa-obj-macho-emit b-oob-lo)))))
     (xa-ws4-assert (eq (vec-ref r-missing 0) 'err) "missing internal symbol must fail closed")
     (xa-ws4-assert (fx>= (string-find (vec-ref r-missing 1) "missing_lbl" 0) 0)
       "missing internal symbol error must name missing_lbl")
     (xa-ws4-assert (eq (vec-ref r-addend 0) 'err) "out-of-range 24-bit ADDEND must fail closed")
     (xa-ws4-assert (eq (vec-ref r-dup 0) 'err) "duplicate global symbol must fail closed")
     (xa-ws4-assert (eq (vec-ref r-align 0) 'err) "misaligned ldst64-lo12 must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-negbss 0) 'err) "negative .bss size must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-symsb 0) 'err) "local symbol size exceeding section must fail closed")
+    (xa-ws4-assert (eq (vec-ref r-bigadd 0) 'ok) "BigInt 2^63+7 unsigned data reloc addend must succeed")
+    (let* ((vu (xa-ws4-list-to-vec-rev (vec-ref r-bigadd 1) nil))
+           (doff (xa-ws4-u32 vu 232)))
+      (xa-ws4-assert (and (fx= (xa-ws4-u32 vu doff) 7) (fx= (xa-ws4-u32 vu (fx+ doff 4)) 2147483648))
+        "BigInt 2^63+7 data reloc bytes mismatch"))
+    (xa-ws4-assert (eq (vec-ref r-bigneg 0) 'ok) "BigInt -2^63 signed data reloc addend must succeed")
+    (let* ((vn (xa-ws4-list-to-vec-rev (vec-ref r-bigneg 1) nil))
+           (doff (xa-ws4-u32 vn 232)))
+      (xa-ws4-assert (and (fx= (xa-ws4-u32 vn doff) 0) (fx= (xa-ws4-u32 vn (fx+ doff 4)) 2147483648))
+        "BigInt -2^63 data reloc bytes mismatch"))
+    (xa-ws4-assert (eq (vec-ref r-oob-hi 0) 'err) "2^64 data reloc addend must fail closed")
+    (xa-ws4-assert (fx>= (string-find (vec-ref r-oob-hi 1) "out of range" 0) 0)
+      "2^64 error must mention out of range")
+    (xa-ws4-assert (eq (vec-ref r-oob-lo 0) 'err) "-2^63-1 data reloc addend must fail closed")
+    (xa-ws4-assert (fx>= (string-find (vec-ref r-oob-lo 1) "out of range" 0) 0)
+      "-2^63-1 error must mention out of range")
     t))
 
 ;; Test AArch64 call.ext & call.ext.raw lowering (Darwin variadic stack vs Linux regs, 0B alloc when argc==nfixed,

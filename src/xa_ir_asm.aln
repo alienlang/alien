@@ -1,4 +1,4 @@
-;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..176), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
+;;; xa_ir_asm.aln -- x86-64 IR (opcodes 0..178), 4-way radix trie, hash-AVL, GAS, Direct ELF64, W^X JIT & streaming assembler
 ;;; Pure vanilla Stage-0 English32 Lisp (100% tail-recursive, en_lisp_bijection certified)
 
 ;; List of string chunks, label names, or mnemonics used across IR and assembler passes.

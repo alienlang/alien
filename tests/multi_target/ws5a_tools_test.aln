@@ -224,6 +224,56 @@
                           (cat "rc=" (str rc-iv-bad) " out=" out-iv-bad " err=" err-iv-bad))))
                 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))))))
 
+;; Verify alien-opt E-graph optimization in FFI files, pure ffi-null-ptr/ffi-ptr-null? in verify/lean,
+;; and alien-ir-verify rejection of invalid call.ext types (val arg, val ret, unpromoted f32 vararg, 2 rets).
+(def ws5a-test-audit-regress ((td str)) -> i64 (!io !fs !exec)
+  (let* ((p-opt (cat td "/opt_ffi.aln"))
+         (p-opt-out (cat td "/opt_ffi_out.aln"))
+         (p-ver (cat td "/ver_pure_ffi.aln"))
+         (p-b1 (cat td "/iv_bad_val_arg.air"))
+         (p-b2 (cat td "/iv_bad_val_ret.air"))
+         (p-b3 (cat td "/iv_bad_var_f32.air"))
+         (p-b4 (cat td "/iv_bad_2ret.air"))
+         (_w1 (write-file p-opt
+                (cat "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n"
+                     "(def pure-id ((x i64)) -> i64 (fx+ x 0))\n"
+                     "(def ffi-call ((x f64) (y f64)) -> f64 !ffi (c-hypot x y))\n"
+                     "(export-c \"al_pure_id\" pure-id ((x i64)) -> i64)\n")))
+         (_w2 (write-file p-ver
+                (cat "(def is-zero-ptr ((p i64)) -> bool (ffi-ptr-null? p))\n"
+                     "(def mk-null () -> i64 (ensures (= result 0)) (ffi-null-ptr))\n"
+                     "(def chk-null () -> bool (ensures (equal result t)) (if (ffi-ptr-null? (ffi-null-ptr)) t nil))\n"
+                     "(export-c \"al_mk_null\" mk-null () -> i64)\n")))
+         (_w3 (write-file p-b1
+                "(air-module m1 (func f ((v val)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((v val)) (= (r i64) (call.ext (sym foo) (i 0) v)) (ret r))))\n"))
+         (_w4 (write-file p-b2
+                "(air-module m2 (func f ((x i64)) -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((x i64)) (= (r val) (call.ext (sym foo) (i 0) x)) (ret r))))\n"))
+         (_w5 (write-file p-b3
+                "(air-module m3 (func f ((x i64) (y f32)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((x i64) (y f32)) (= (r i64) (call.ext (sym foo) (i 1) x y)) (ret r))))\n"))
+         (_w6 (write-file p-b4
+                "(air-module m4 (func f ((x i64)) -> (i64) (attrs (effects read write alloc move hp trap div) (caps)) (block entry ((x i64)) (= ((r1 i64) (r2 i64)) (call.ext (sym foo) (i 0) x)) (ret r1))))\n")))
+    (bind (rc-o out-o err-o) (ws5a-exec (list "./build/alien-opt" "--stats" "--file" p-opt "--out" p-opt-out))
+      (bind (rc-v out-v err-v) (ws5a-exec (list "./build/alien-verify" "--file" p-ver))
+        (bind (rc-l out-l err-l) (ws5a-exec (list "./build/alien-lean" "--file" p-ver))
+          (bind (rc-b1 _o1 _e1) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-b1))
+            (bind (rc-b2 _o2 _e2) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-b2))
+              (bind (rc-b3 _o3 _e3) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-b3))
+                (bind (rc-b4 _o4 _e4) (ws5a-exec (list "./build/alien-ir-verify" "--air-file" p-b4))
+                  (let ((f1 (ws5a-check "alien-opt optimizes pure defs in FFI files"
+                              (and (fx= rc-o 0) (ws5a-has out-o "rewritten=1"))
+                              (cat "rc=" (str rc-o) " out=" out-o " err=" err-o)))
+                        (f2 (ws5a-check "alien-verify proves pure ffi-null-ptr & ffi-ptr-null? contracts"
+                              (fx= rc-v 0)
+                              (cat "rc=" (str rc-v) " out=" out-v " err=" err-v)))
+                        (f3 (ws5a-check "alien-lean extracts pure ffi-null-ptr & ffi-ptr-null? contracts"
+                              (and (fx= rc-l 0) (ws5a-has out-l "aFfiPtrNullP"))
+                              (cat "rc=" (str rc-l) " err=" err-l)))
+                        (f4 (ws5a-check "alien-ir-verify rejects invalid call.ext val/vararg-f32/2-ret forms"
+                              (and (not (fx= rc-b1 0)) (not (fx= rc-b2 0))
+                                   (not (fx= rc-b3 0)) (not (fx= rc-b4 0)))
+                              (cat "rcs=" (str rc-b1) "," (str rc-b2) "," (str rc-b3) "," (str rc-b4)))))
+                    (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))))))))
+
 ;; Entry point running all WS-5A cross-tool parity checks in a clean temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((td (cat "/tmp/ws5a_tools_test_" (str (sys-time-ns))))
@@ -233,7 +283,8 @@
                       (fx+ (ws5a-test-render td)
                            (fx+ (ws5a-test-lean-verify td)
                                 (fx+ (ws5a-test-eval td)
-                                     (ws5a-test-air td)))))))
+                                     (fx+ (ws5a-test-air td)
+                                          (ws5a-test-audit-regress td))))))))
       (if (fx= fails 0)
         (progn
           (print "=== WS-5A Tools Parity: ALL PASSED ===")

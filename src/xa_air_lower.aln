@@ -3031,11 +3031,9 @@
      (let ((r (xa-air-l-emit-int 0 st)))
        (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
     ((eq tag 'prim-ffi-ptr-null-p)
-     (let* ((rz (xa-air-l-emit-int 0 st))
-            (rc (xa-air-l-emit1 "c" "b1" "h.eq"
-                  (list (list 'var (car vnames)) (list 'var (car rz))) (cdr rz)))
-            (rb (xa-air-l-b1-to-val (car rc) (cdr rc))))
-       (xa-air-l-return (list 'ok (car rb)) (nth 0 data) (nth 1 data) kstk (cdr rb))))
+     (let ((r (xa-air-l-emit1 "r" "val" "call.rt"
+                (list (list 'imm-sym "rt_ffi_ptr_null_p") (list 'var (car vnames))) st)))
+       (xa-air-l-return (list 'ok (car r)) (nth 0 data) (nth 1 data) kstk (cdr r))))
     ((eq tag 'call-ext)
      (let* ((csym (nth 0 data))
             (params (nth 1 data))
@@ -13780,6 +13778,7 @@
          (op (if (stringp op0) op0 (str op0))))
     (cond
       ((or (equal op "call") (equal op "call.clo") (equal op "call.u") (equal op "h.mv.call")
+           (equal op "call.ext") (equal op "call.ext.raw")
            (equal op "l.store") (equal op "l.storex") (equal op "l.store.rel")
            (equal op "l.store.sc") (equal op "l.store.wb"))
        t)

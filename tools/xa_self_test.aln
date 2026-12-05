@@ -13563,10 +13563,15 @@
       "        (xa-try (lambda () (p19pi-with-y (make-p19pi 1 1) (p19-id (p19-mn)))))"
       "        (xa-try (lambda () (p19pi-with-y (make-p19pi 1 1) (p19-id (- (p19-mn) 1)))))))"
       (cat "(def p19-q5 () (vec-len '#(" (xat-p19-nums 0 1500 nil) ")))")
-      (cat "(def p19-q6 () (vec-len #(" (xat-p19-nums 0 1500 nil) ")))"))
+      (cat "(def p19-q6 () (vec-len #(" (xat-p19-nums 0 1500 nil) ")))")
+      "(def p19-ffi-pure () !try"
+      "  (let ((f0 ffi-null-ptr) (f1 ffi-ptr-null?))"
+      "    (list (ffi-null-ptr) (ffi-ptr-null? (ffi-null-ptr)) (ffi-ptr-null? 3)"
+      "          (funcall f0) (funcall f1 0) (funcall f1 3)"
+      "          (xa-try (lambda () (ffi-ptr-null? \"x\"))))))")
     "\n"))
 
-;; Return the Phase 19 sandbox fixture checking vector literals, `pvec`, dynamic `f64`, tail `apply`, and 9 malformed special forms in `xa-jit-sandbox`.
+;; Return the Phase 19 sandbox fixture checking vector literals, `pvec`, dynamic `f64`, tail `apply`, pure `ffi-ptr-null?`, and 9 malformed special forms in `xa-jit-sandbox`.
 (def xat-p19-sb-src ()
   (string-join
     (list
@@ -13577,6 +13582,7 @@
       "    (p19-sb-call '((def f () (pvec-len (pvec-push (pvec-push (pvec-empty) 1) 2)))) \"f\" nil)"
       "    (p19-sb-call '((def id (x) x) (def f () (let ((a (id (f64 \"1.5\")))) (list (+ a a) (< a a) (- a a a))))) \"f\" nil)"
       "    (p19-sb-call '((def lp (n) (if (= n 0) 7 (apply lp (list (- n 1))))) (def f () (lp 20000))) \"f\" nil)"
+      "    (p19-sb-call '((def f () (let ((g ffi-null-ptr) (h ffi-ptr-null?)) (list (ffi-null-ptr) (ffi-ptr-null? 0) (ffi-ptr-null? 3) (funcall g) (funcall h 0) (funcall h 3))))) \"f\" nil)"
       "    (p19-sb-call '((def f () (if))) \"f\" nil)"
       "    (p19-sb-call '((def f () (let))) \"f\" nil)"
       "    (p19-sb-call '((def f () (quote 1 2))) \"f\" nil)"
@@ -13608,11 +13614,12 @@
     (list "p19-f32" "(3.000000090284798e+60 7.000000210664529e+60 8.000000240759461e+60 4.0000001203797307e+61 2.9999999040857077e+38 8.999999712257123e+38 3.999999872114277e+39 4.000000025368615e-59 inf inf inf inf)")
     (list "p19-f32-all-lengths" "nil")
     (list "p19-raw" "(#(ok #(__struct_p19pi 4611686018427387904 1)) #(ok #(__struct_p19pi 4611686018427387904 2)) #(err \"Type error: expected i64, got string\\n\") #(err \"Type error: expected i64, got string\\n\") #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(err \"i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\\n\") #(err \"i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\\n\") #(err \"Type error: expected i64, got string\\n\") #(err \"Type error: expected i64, got nil\\n\") #(err \"Type error: expected i64, got nil\\n\"))")
-    (list "p19-raw-edges" "(#(ok #(__struct_p19pi 9223372036854775807 1)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi -9223372036854775808 1)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi 1 9223372036854775807)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi 1 -9223372036854775808)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\"))")))
+    (list "p19-raw-edges" "(#(ok #(__struct_p19pi 9223372036854775807 1)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi -9223372036854775808 1)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi 1 9223372036854775807)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\") #(ok #(__struct_p19pi 1 -9223372036854775808)) #(err \"i64 overflow: value is outside the 64-bit raw i64 range (-9223372036854775808 to 9223372036854775807)\\n\"))")
+    (list "p19-ffi-pure" "(0 t nil 0 t nil #(err \"Expected integer\\n\"))")))
 
 ;; Return the expected output vector for `p19-sb`.
 (def xat-p19-exp-sb ()
-  "(#(ok #(1 2)) #(ok 2) #(ok (3.0 nil -1.5)) #(ok 7) #(err \"Malformed if\") #(err \"Malformed let\") #(err \"quote expects 1 arg\") #(err \"setq target must be symbol: 1\") #(err \"Duplicate else clause in case\") #(err \"lambda requires params and body\") #(err \"Invalid let binding: (x 1 2)\") #(err \"Malformed cond clauses\") #(err \"Malformed while\"))")
+  "(#(ok #(1 2)) #(ok 2) #(ok (3.0 nil -1.5)) #(ok 7) #(ok (0 t nil 0 t nil)) #(err \"Malformed if\") #(err \"Malformed let\") #(err \"quote expects 1 arg\") #(err \"setq target must be symbol: 1\") #(err \"Duplicate else clause in case\") #(err \"lambda requires params and body\") #(err \"Invalid let binding: (x 1 2)\") #(err \"Malformed cond clauses\") #(err \"Malformed while\"))")
 
 ;; Every call runs -O1, -O2, -O1 under a 64 KiB GC, and --jit-aln, and must print exactly the expected text.
 (def xat-p19-run-calls (comp bp1 bp2 lp calls) !exec
@@ -13691,6 +13698,19 @@
     (cat "(def pb-all () " caps " (+ " (string-join (reverse acc) " ") "))")
     (xat-p19-builtin-sum n caps (fx+ i 1) (cons (cat "(pb" (str i) ")") acc))))
 
+;; Filter out impure `!ffi` builtins (`ffi-*` other than pure `ffi-null-ptr` / `ffi-ptr-null?`) disallowed in static ELF64/JIT/sandbox.
+(def xat-p19-drop-impure-ffi (names acc)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (xat-p19-drop-impure-ffi (cdr names)
+        (if (and (fx>= (len nm) 4)
+                 (equal (sub nm 0 4) "ffi-")
+                 (not (equal nm "ffi-null-ptr"))
+                 (not (equal nm "ffi-ptr-null?")))
+          acc
+          (cons nm acc))))))
+
 ;; Filter out `xa-jit-*` names for the Tier-1 sandbox parity check (since sandboxes can never hold `!jit`).
 (def xat-p19-drop-jit (names acc)
   (if (null names)
@@ -13705,7 +13725,8 @@
          (emb (read-file (xat-path-join dir "xa_stdlib_embed.aln")))
          (a (string-find anal "(def xa-builtin-info-a" 0))
          (z (string-find anal "(def xa-builtin-arity-range" 0))
-         (names (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)))
+         ;; Impure !ffi builtins are --out-obj-only (denied in static ELF64, --jit-aln, and sandbox); keep pure ffi-null-ptr / ffi-ptr-null?.
+         (names (xat-p19-drop-impure-ffi (append (xat-p19-collect-names anal a z nil) (xat-p19-collect-std emb 0 nil)) nil))
          (n (len names))
          ;; the Tier-1 sandbox can never be granted the jit capability, so xa-jit-* is checked on AOT / --jit-aln only
          (sbnames (xat-p19-drop-jit names nil))

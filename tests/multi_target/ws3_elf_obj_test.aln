@@ -85,6 +85,15 @@
       (xa-obj-elf-emit
         (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
           '(195) nil 2147483648 nil nil nil nil nil))))
+  ;; 6. Duplicate local symbol fails closed
+  (ws3-assert-err "dup-local-sym" "duplicate local symbol"
+    (lambda ()
+      (xa-obj-elf-emit
+        (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0
+          '(195 195 195 195) nil 0 nil nil
+          (list (xa-obj-mk-sym "dup_loc" 'text 0 2 'func)
+                (xa-obj-mk-sym "dup_loc" 'text 2 2 'func))
+          nil nil))))
   t)
 
 ;; Emit a synthetic AArch64 ELF64 ET_REL object exercising all AArch64 relocation kinds and write it to path.
