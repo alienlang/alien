@@ -85,12 +85,103 @@
     (print "[PASS] Standalone Metal header, ARC/MRC/SIMD guards, and MSL source structure check (11 kernels)")
     t))
 
-;; Compiles and executes the live Objective-C Metal GPU probe on macOS hosts, skipping on Linux.
-(def- verify-metal-live! ((dir str) (clang-bin any) (timer str)) -> bool (!io !fs-ro !exec)
+;; Returns true when uname -s reports a Darwin (macOS) host.
+(def- darwin-host? ((timer str)) -> bool (!fs-ro !exec)
   (let* ((uname-bin (sh/which "uname"))
          (os (if (null uname-bin) "" (checked! timer "10" (list (str uname-bin) "-s")))))
+    (fx>= (string-find os "Darwin" 0) 0)))
+
+;; Statically audits the full Metal driver for all 11 kernel calls plus skip, bench, MSL-dump and handle markers.
+(def- audit-metal-full-driver! () -> bool (!io !fs-ro)
+  (let ((src (read-file "tests/ml/fixtures/m13_metal_full_driver.m"))
+        (lbl "m13_metal_full_driver.m"))
+    (expect-contains! lbl src "rt_metal_gemm_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemm_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemv_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_gemv_f16(g_ctx")
+    (expect-contains! lbl src "rt_metal_q8_0_gemv(g_ctx")
+    (expect-contains! lbl src "rt_metal_q4_g32_gemv(g_ctx")
+    (expect-contains! lbl src "rt_metal_rmsnorm_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_rope_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_softmax_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_causal_sdpa_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_swiglu_f32(g_ctx")
+    (expect-contains! lbl src "rt_metal_pool_trim(g_ctx)")
+    (expect-contains! lbl src "rt_metal_active_handles(g_ctx)")
+    (expect-contains! lbl src "METAL_SKIP_NO_DEVICE")
+    (expect-contains! lbl src "\"--bench\"")
+    (expect-contains! lbl src "\"--dump-msl\"")
+    (expect-contains! lbl src "M13_METAL_FULL_DRIVER_PASSED")
+    (print "[PASS] Static audit: m13_metal_full_driver.m covers all 11 Metal kernels + pool/handle/bench/MSL dump")
+    t))
+
+;; Dumps the embedded MSL through the driver and checks it names every one of the 11 kernels.
+(def- dump-and-check-msl! ((exe str) (path str) (timer str)) -> bool (!io !fs-ro !exec)
+  (expect-contains! "MSL dump" (checked! timer "30" (list exe "--dump-msl" path)) "MSL_DUMPED")
+  (let ((msl (read-file path)))
+    (expect-contains! "MSL dump" msl "kernel void alien_gemm_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_causal_sdpa_f32(")
+    (expect-contains! "MSL dump" msl "kernel void alien_swiglu_f32(")
+    (expect-contains! "MSL dump" msl "threadgroup float ssum[256];")
+    t))
+
+;; Builds the full Metal driver as plain C11 on non-Apple hosts, runs its CPU/NEON checks and expects a clean skip.
+(def- run-metal-full-host! ((dir str) (cc str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join dir "m13-metal-full-c")))
+    (checked! timer "120"
+      (list cc "-x" "c" "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+        "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+        "tests/ml/fixtures/m13_metal_full_driver.m" "-o" exe "-lm"))
+    (let ((out (checked! timer "120" (list exe))))
+      (expect-contains! "full Metal driver (host)" out "failures=0")
+      (expect-contains! "full Metal driver (host)" out "METAL_SKIP_NO_DEVICE")
+      (dump-and-check-msl! exe (sh/path-join dir "alien_kernels.metal") timer)
+      (print "[PASS] m13_metal_full_driver.m: cc -x c -std=c11 -Werror build, CPU ref + NEON parity, METAL_SKIP_NO_DEVICE")
+      t)))
+
+;; Compiles the dumped MSL with `xcrun -sdk macosx metal -Wall -Wextra -c`, requiring zero warnings and errors.
+(def- verify-msl-xcrun! ((dir str) (exe str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((xcrun (sh/which "xcrun")))
+    (if (null xcrun)
+      (print "[SKIP] xcrun metal MSL compile: xcrun not found")
+      (let ((probe (sh/exec-cmd (list timer "30" (str xcrun) "-sdk" "macosx" "-f" "metal") "")))
+        (if (not (fx= (at probe 0) 0))
+          (print "[SKIP] xcrun metal MSL compile: metal toolchain not installed")
+          (let* ((msl (sh/path-join dir "alien_kernels.metal"))
+                 (air (sh/path-join dir "alien_kernels.air"))
+                 (_ (dump-and-check-msl! exe msl timer))
+                 (res (sh/exec-cmd (list timer "120" (str xcrun) "-sdk" "macosx" "metal"
+                                     "-Wall" "-Wextra" "-c" msl "-o" air) ""))
+                 (diag (cat (at res 1) (at res 2))))
+            (cond
+              ((not (fx= (at res 0) 0))
+               (error (cat "xcrun metal -c failed (rc=" (str (at res 0)) "): " diag)))
+              ((or (fx>= (string-find diag "warning" 0) 0) (fx>= (string-find diag "error" 0) 0))
+               (error (cat "xcrun metal -c emitted diagnostics: " diag)))
+              (t (print "[PASS] xcrun -sdk macosx metal -Wall -Wextra -c: 11 MSL kernels, 0 warnings, 0 errors")))))))
+    t))
+
+;; Builds and runs the full 11-kernel live Metal driver (ARC, -Werror) with --bench, then the xcrun MSL compile.
+(def- verify-metal-full-live! ((dir str) (clang str) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((exe (sh/path-join dir "m13-metal-full")))
+    (checked! timer "180"
+      (list clang "-fobjc-arc" "-O2" "-ffp-contract=off" "-fno-fast-math"
+        "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+        "tests/ml/fixtures/m13_metal_full_driver.m" "ext/ml/rt_metal_ops.m"
+        "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe))
+    (let ((out (checked! timer "600" (list exe "--bench"))))
+      (print out)
+      (expect-contains! "full Metal driver" out "failures=0")
+      (if (fx>= (string-find out "M13_METAL_FULL_DRIVER_PASSED" 0) 0)
+        (print "[PASS] Live Metal GPU: all 11 kernels vs FP64 reference + NEON, pool/handles, --bench")
+        (expect-contains! "full Metal driver" out "METAL_SKIP_NO_DEVICE")))
+    (verify-msl-xcrun! dir exe timer)))
+
+;; Compiles and executes the live Objective-C Metal GPU probe on macOS hosts, skipping on Linux.
+(def- verify-metal-live! ((dir str) (clang-bin any) (timer str)) -> bool (!io !fs-ro !exec)
+  (let ((darwin (darwin-host? timer)))
     (cond
-      ((fx< (string-find os "Darwin" 0) 0)
+      ((not darwin)
        (print "[SKIP] Live Apple Metal GPU probe: non-Apple host"))
       ((null clang-bin)
        (print "[SKIP] Live Apple Metal GPU probe: clang not found"))
@@ -104,7 +195,8 @@
              "-framework" "Metal" "-framework" "Foundation" "-lm" "-o" exe))
          (let ((out (checked! timer "60" (list exe))))
            (expect-contains! "live Metal driver" out "M13_NEON_PARITY_DRIVER_PASSED")
-           (print "[PASS] Live Apple Metal GPU probe (ARC + MSL compile + softmax D=255/256/511)")))))
+           (print "[PASS] Live Apple Metal GPU probe (ARC + MSL compile + softmax D=255/256/511)"))
+         (verify-metal-full-live! dir clang timer))))
     t))
 
 ;; Cross-compiles NEON kernels for ARMv8-A and ARMv8.2-A+dotprod and runs under QEMU if present.
@@ -168,8 +260,9 @@
         (clang (sh/which "clang"))
         (arm-gcc (sh/which "aarch64-linux-gnu-gcc"))
         (qemu (sh/which "qemu-aarch64"))
-        (timer (sh/which "timeout")))
+        (timer (let ((t1 (sh/which "timeout"))) (if (null t1) (sh/which "gtimeout") t1))))
     (verify-metal-sources!)
+    (audit-metal-full-driver!)
     (cond
       ((null timer) (print "[SKIP] C build and parity checks: timeout not found"))
       ((null cc) (print "[SKIP] C build and parity checks: cc not found"))
@@ -177,6 +270,9 @@
        (sh/with-temp-dir "m13-neon-metal"
          (lambda ((dir str))
            (run-native-driver! dir cc timer)
+           (if (darwin-host? timer)
+             (print "[SKIP] Plain C11 full Metal driver build: Darwin builds it as Objective-C below")
+             (run-metal-full-host! dir cc timer))
            (verify-daemon-builds! dir gcc clang timer)
            (verify-metal-live! dir clang timer)
            (verify-aarch64-cross! dir arm-gcc clang qemu timer)))
