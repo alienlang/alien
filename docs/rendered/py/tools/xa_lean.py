@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1150 fns, 0 structs | 79 effectful]
+# [Alien pure view (python) | 1181 fns, 0 structs | 79 effectful]
 # effects: sys-exec=5, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -19173,9 +19173,29 @@ def xal_t9c_data_ops(vs: Any, acc: dict[str, bool]) -> XalResPair:
         if (symbolp(v) and (not (v is None)) and (not al_eq(v, True))):
             return xal_t9c_data_ops(tail(vs), map_put(acc, string_downcase(str(v)), True))
         elif (pairp(v) and symbolp(head(v)) and (not (head(v) is None))):
-            return xal_t9c_data_ops(tail(vs), map_put(acc, string_downcase(str(head(v))), True))
+            vlow = string_downcase(str(head(v)))
+            return xal_let_ok((a(xal_t9c_var_field_ops(vlow, tail(v), map_put(map_put(acc, vlow, True), (vlow + "-p"), True))))(), xal_t9c_data_ops(tail(vs), a))
         else:
             return cons(None, "Trait error: unreadable data variant; a trait method could capture its constructors")
+
+# Registers the accessor names one data variant's fields generate, so no trait method can capture one.
+# local
+def xal_t9c_var_field_ops(vlow: str, fs: Any, acc: dict[str, bool]) -> XalResPair:
+    if (fs is None):
+        return cons(True, acc)
+    elif (not pairp(fs)):
+        return cons(
+            None,
+            "Trait error: unreadable data variant field list; a trait method could capture its accessors"
+        )
+    elif (pairp(head(fs)) and pairp(head(head(fs)))):
+        return xal_let_ok((inner(xal_t9c_var_field_ops(vlow, head(fs), acc)))(), xal_t9c_var_field_ops(vlow, tail(fs), inner))
+    elif (pairp(head(fs)) and symbolp(head(head(fs))) and (not (head(head(fs)) is None))):
+        return xal_t9c_var_field_ops(vlow, tail(fs), map_put(acc, (vlow + "-" + string_downcase(str(head(head(fs))))), True))
+    elif (symbolp(head(fs)) and (not (head(fs) is None)) and (not al_eq(head(fs), True))):
+        return xal_t9c_var_field_ops(vlow, tail(fs), map_put(acc, (vlow + "-" + string_downcase(str(head(fs)))), True))
+    else:
+        return cons(None, "Trait error: unreadable data variant field; a trait method could capture its accessors")
 
 # Collects every call head a program's declarations introduce, generated struct and data operators, FFI
 # bindings, export lists and module bodies included (an unqualified import lands those at top level), so no
@@ -19700,7 +19720,7 @@ def xal_t9c_lower_members(ms: Any, trec: list[Any], tlow: str, ctys: str, what: 
 
 # Validates an `(impl (Trait Ty) def ...)` block and returns its key together with the generated defuns.
 # local
-def xal_t9c_lower_impl(f: Any, traits: dict[str, Any], impls: dict[str, bool]) -> XalResPair:
+def xal_t9c_lower_impl(f: Any, traits: dict[str, Any], impls: dict[str, bool], mts: dict[str, bool]) -> XalResPair:
     hdr = (head(tail(f)) if (al_truthy(xal_proper_list_p(f)) and pairp(tail(f))) else None)
     if (not (al_truthy(xal_proper_list_p(f)) and (xal_proper_list_len(f) >= 2))):
         return cons(None, "Trait error: malformed impl block")
@@ -19719,10 +19739,10 @@ def xal_t9c_lower_impl(f: Any, traits: dict[str, Any], impls: dict[str, bool]) -
         key = (tlow + "/" + ctys)
         if (not (tlow in traits)):
             return cons(None, ("Trait error: impl of undeclared trait " + tlow))
-        elif (not (al_equal(ctys, "i64") or al_equal(ctys, "bool") or al_equal(ctys, "str"))):
+        elif (not al_truthy(xal_t9c_concrete_ty_p(ctys, mts))):
             return cons(
                 None,
-                ("Trait error: unmodeled trait type " + ctys + "; only i64, bool and str may carry an impl")
+                ("Trait error: unmodeled trait type " + ctys + "; only i64, bool, str and declared pure struct or data types whose fields are" + " themselves modelled may carry an impl")
             )
         elif (key in impls):
             return cons(None, ("Trait error: duplicate impl of trait " + tlow + " for " + ctys))
@@ -19790,6 +19810,42 @@ def xal_t9c_parse_hdr(xs: Any, fname: str, traits: dict[str, Any], seen: dict[st
         else:
             return xal_let_ok((bnds(xal_t9c_parse_bounds(tail(head(xs)), fname, tv, traits, {}, None)))(), xal_t9c_parse_hdr(tail(xs), fname, traits, map_put(seen, string_downcase(str(tv)), True), cons(cons(tv, bnds), cacc), eacc))
 
+# True for a type expression built only from proper lists: a dotted one is refused rather than carried into
+# substitution, where it would crash the pass instead of failing closed.
+# local
+def xal_t9c_ty_proper_p(ty: Any) -> bool:
+    if (not pairp(ty)):
+        return True
+    elif (not al_truthy(xal_proper_list_p(ty))):
+        return None
+    else:
+        return xal_t9c_ty_proper_list_p(ty)
+
+# Component check of `xal-t9c-ty-proper-p`.
+# local
+def xal_t9c_ty_proper_list_p(xs: Any) -> bool:
+    if (xs is None):
+        return True
+    elif (not pairp(xs)):
+        return None
+    elif (not al_truthy(xal_t9c_ty_proper_p(head(xs)))):
+        return None
+    else:
+        return xal_t9c_ty_proper_list_p(tail(xs))
+
+# Refuses a constrained generic whose parameter list carries a type expression this pass cannot substitute.
+# local
+def xal_t9c_params_proper_p(ps: Any, fname: str) -> XalResPair:
+    if (not pairp(ps)):
+        return cons(True, True)
+    elif (pairp(head(ps)) and
+        al_truthy(xal_proper_list_p(head(ps))) and
+        (xal_proper_list_len(head(ps)) >= 2) and
+        (not al_truthy(xal_t9c_ty_proper_p(nth(1, head(ps)))))):
+        return cons(None, ("Trait error: malformed parameter type in constrained generic " + str(fname)))
+    else:
+        return xal_t9c_params_proper_p(tail(ps), fname)
+
 # Parses a constrained generic def into `(vec keyword name constraints effects params signature tail)`.
 # local
 def xal_t9c_parse_generic(f: Any, traits: dict[str, Any], decls: dict[str, bool]) -> XalResPair:
@@ -19810,7 +19866,7 @@ def xal_t9c_parse_generic(f: Any, traits: dict[str, Any], decls: dict[str, bool]
                 ("Trait error: reserved name: constrained generic " + str(fname) + " shadows a builtin, special form, declaration keyword, type name" + " or another declaration of this program")
             )
         else:
-            return xal_let_ok((hr(xal_t9c_parse_hdr(tail(hdr), fname, traits, {}, None, None)))(), (
+            return xal_let_ok((_pp(xal_t9c_params_proper_p(nth(2, f), fname)))(hr(xal_t9c_parse_hdr(tail(hdr), fname, traits, {}, None, None))), (
                 lambda rest:
                     (
                         lambda n1:
@@ -19980,16 +20036,16 @@ def xal_t9c_impl_types(tr_list: list[str], impls: dict[str, bool], cands: list[s
 
 # Per-constraint candidate type lists in header order; a constraint set with no common impl fails closed.
 # local
-def xal_t9c_cand_lists(cs: list[Any], impls: dict[str, bool], acc: list[Any]) -> XalResPair:
+def xal_t9c_cand_lists(cs: list[Any], impls: dict[str, bool], cands: list[str], acc: list[Any]) -> XalResPair:
     if (cs is None):
         return cons(True, reverse(acc))
     else:
         tr_list = tail(head(cs))
-        tys = xal_t9c_impl_types(tr_list, impls, ["i64", "bool", "str"], None)
+        tys = xal_t9c_impl_types(tr_list, impls, cands, None)
         if (tys is None):
             return cons(None, ("Trait error: missing impl: trait " + head(tr_list) + " has no matching impl"))
         else:
-            return xal_t9c_cand_lists(tail(cs), impls, cons(tys, acc))
+            return xal_t9c_cand_lists(tail(cs), impls, cands, cons(tys, acc))
 
 # Prefixes one concrete type onto every tail combination of the cartesian product.
 # local
@@ -20025,18 +20081,32 @@ def xal_t9c_make_instances(g: list[Any], combos: list[Any], acc: list[Any]) -> X
 
 # Expands one constrained generic into its instances while enforcing the 64-instance per-program cap.
 # local
-def xal_t9c_expand_generic(g: list[Any], impls: dict[str, bool], budget: int) -> XalResPair:
-    return xal_let_ok((lists(xal_t9c_cand_lists(al_at(g, 2), impls, None)))(), (
-        lambda combos:
-            (
-                lambda n:
-                    (
-                        cons(None, "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
-                        if (n > budget)
-                        else xal_let_ok((insts(xal_t9c_make_instances(g, combos, None)))(), cons(True, cons(insts, al_wrap((budget - n)))))
-                    )
-            )(xal_proper_list_len(combos))
-    )(xal_t9c_prod(lists)))
+def xal_t9c_expand_generic(g: list[Any], impls: dict[str, bool], cands: list[str], budget: int) -> XalResPair:
+    return xal_let_ok((lists(xal_t9c_cand_lists(al_at(g, 2), impls, cands, None)))(), (
+        cons(None, "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
+        if (xal_t9c_prod_count(lists, 1, budget) > budget)
+        else (
+            lambda combos:
+                (
+                    lambda n:
+                        (
+                            cons(None, "Trait error: constrained generic expansion exceeds the 64-instance per-program cap")
+                            if (n > budget)
+                            else xal_let_ok((insts(xal_t9c_make_instances(g, combos, None)))(), cons(True, cons(insts, al_wrap((budget - n)))))
+                        )
+                )(xal_proper_list_len(combos))
+        )(xal_t9c_prod(lists))
+    ))
+
+# Size of the cartesian product, saturating at `cap` so a huge count is reported without being built.
+# local
+def xal_t9c_prod_count(lists: list[Any], acc: int, cap: int) -> int:
+    if (lists is None):
+        return acc
+    elif (acc > cap):
+        return acc
+    else:
+        return xal_t9c_prod_count(tail(lists), al_wrap((acc * xal_proper_list_len(head(lists)))), cap)
 
 # Membership check for a trait name inside one type variable's list of required trait bounds.
 # local
@@ -20058,38 +20128,350 @@ def xal_t9c_bounds_subset_p(req: list[str], have: Any) -> bool:
     else:
         return xal_t9c_bounds_subset_p(tail(req), have)
 
-# Static type of a declared annotation for T9C dispatch: `i64`, `bool`, `str`, a header type variable while
-# checking a generic pre-substitution, or nil (unknown), which fails closed at a trait call.
+# The scalars this extractor models exactly, the base case of every modelled type.
 # local
-def xal_t9c_ty_of(ty: Any, tvmap: dict[str, Any]) -> str | None:
-    base = (
-        head(ty)
-        if (pairp(ty) and
-            al_truthy(xal_proper_list_p(ty)) and
-            al_num_eq(xal_proper_list_len(ty), 2) and
-            symbolp(head(ty)) and
-            pairp(head(tail(ty))))
-        else ty
-    )
-    if ((base is None) or (not symbolp(base))):
+def xal_t9c_scalar_ty_p(s: Any) -> bool:
+    return (stringp(s) and (al_equal(s, "i64") or (al_equal(s, "bool") or al_equal(s, "str"))))
+
+# Canonical name of a declared type, type variable or scalar, or nil when the extractor does not model it.
+# local
+def xal_t9c_named_ty(ty: Any, tvmap: dict[str, Any], mts: dict[str, bool]) -> str | None:
+    if (not (symbolp(ty) and (not (ty is None)) and (not al_eq(ty, True)))):
         return None
     else:
-        s = string_downcase(str(base))
-        if al_equal(s, "i64"):
-            return s
-        elif al_equal(s, "bool"):
-            return s
-        elif al_equal(s, "str"):
+        s = string_downcase(str(ty))
+        if al_truthy(xal_t9c_scalar_ty_p(s)):
             return s
         elif (s in tvmap):
+            return s
+        elif (s in mts):
             return s
         else:
             return None
 
-# True for the three concrete types a trait may be implemented at.
+# Static type of a declared annotation for T9C dispatch: a scalar, a declared pure struct or data type, a
+# header type variable while checking a generic pre-substitution, one of the container shapes an element is
+# read back out of (`("list" T)`, `("vec" T)`, `("pair" A B)`), or nil (unknown), which fails closed.
 # local
-def xal_t9c_concrete_ty_p(s: Any) -> bool:
-    return (stringp(s) and (al_equal(s, "i64") or (al_equal(s, "bool") or al_equal(s, "str"))))
+def xal_t9c_ty_of(ty: Any, tvmap: dict[str, Any], mts: dict[str, bool]) -> Any:
+    if symbolp(ty):
+        return xal_t9c_named_ty(ty, tvmap, mts)
+    elif (not (pairp(ty) and
+        al_truthy(xal_proper_list_p(ty)) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None)))):
+        return None
+    else:
+        h = string_downcase(str(head(ty)))
+        n = xal_proper_list_len(ty)
+        if (al_num_eq(n, 2) and al_equal(h, "list")):
+            e = xal_t9c_ty_of(nth(1, ty), tvmap, mts)
+            if (e is None):
+                return None
+            else:
+                return ["list", e]
+        elif (al_num_eq(n, 2) and al_equal(h, "pvec")):
+            e = xal_t9c_ty_of(nth(1, ty), tvmap, mts)
+            if (e is None):
+                return None
+            else:
+                return ["pvec", e]
+        elif (al_num_eq(n, 2) and al_equal(h, "vec")):
+            e = xal_t9c_ty_of(nth(1, ty), tvmap, mts)
+            if (e is None):
+                return None
+            else:
+                return ["vec", e]
+        elif (al_num_eq(n, 3) and al_equal(h, "vec") and numberp(nth(2, ty))):
+            e = xal_t9c_ty_of(nth(1, ty), tvmap, mts)
+            if (e is None):
+                return None
+            else:
+                return ["vec", e]
+        elif (al_num_eq(n, 3) and al_equal(h, "pair")):
+            a = xal_t9c_ty_of(nth(1, ty), tvmap, mts)
+            b = xal_t9c_ty_of(nth(2, ty), tvmap, mts)
+            if ((a is None) or (b is None)):
+                return None
+            else:
+                return ["pair", a, b]
+        elif (al_num_eq(n, 2) and pairp(head(tail(ty)))):
+            return xal_t9c_named_ty(head(ty), tvmap, mts)
+        else:
+            return None
+
+# Head of a container type value produced by `xal-t9c-ty-of`, or the empty string for a named type.
+# local
+def xal_t9c_cty_head(ty: Any) -> str:
+    if (pairp(ty) and al_truthy(xal_proper_list_p(ty)) and stringp(head(ty))):
+        return head(ty)
+    else:
+        return ""
+
+# Type `car` reads: the element of a list, or the left component of a pair.
+# local
+def xal_t9c_car_ty(ty: Any) -> Any:
+    h = xal_t9c_cty_head(ty)
+    if (al_equal(h, "list") or al_equal(h, "pvec")):
+        return nth(1, ty)
+    elif al_equal(h, "pair"):
+        return nth(1, ty)
+    else:
+        return None
+
+# Type `cdr` returns: a list spine keeps its own type, a pair yields its right component.
+# local
+def xal_t9c_cdr_ty(ty: Any) -> Any:
+    h = xal_t9c_cty_head(ty)
+    if al_equal(h, "list"):
+        return ty
+    elif al_equal(h, "pair"):
+        return nth(2, ty)
+    else:
+        return None
+
+# Element type `at` and `vec-ref` read out of a vector.
+# local
+def xal_t9c_vec_elem_ty(ty: Any) -> Any:
+    h = xal_t9c_cty_head(ty)
+    if (al_equal(h, "vec") or al_equal(h, "pvec")):
+        return nth(1, ty)
+    else:
+        return None
+
+# True for a concrete type a trait may be implemented at: a modelled scalar or a declared pure struct or
+# data type, never a container and never a type variable.
+# local
+def xal_t9c_concrete_ty_p(s: Any, mts: dict[str, bool]) -> bool:
+    return (al_or(xal_t9c_scalar_ty_p(s), lambda: al_bool((s in mts))) if stringp(s) else None)
+
+# Field types one struct declaration declares, with a readability flag: an unreadable field spec leaves the
+# whole declaration unmodelled rather than modelled with a guessed field.
+# local
+def xal_t9c_mts_sfields(fs: Any, acc: list[Any]) -> tuple[bool, Any]:
+    if (fs is None):
+        return cons(True, reverse(acc))
+    elif (pairp(fs) and pairp(head(fs)) and pairp(head(head(fs)))):
+        inner = xal_t9c_mts_sfields(head(fs), None)
+        if (head(inner) is None):
+            return cons(None, None)
+        else:
+            rest = xal_t9c_mts_sfields(tail(fs), None)
+            if (head(rest) is None):
+                return cons(None, None)
+            else:
+                return cons(True, xal_append_fast(reverse(acc), xal_append_fast(tail(inner), tail(rest))))
+    elif (not (pairp(fs) and
+        pairp(head(fs)) and
+        al_truthy(xal_proper_list_p(head(fs))) and
+        (xal_proper_list_len(head(fs)) >= 2) and
+        symbolp(head(head(fs))) and
+        (not (head(head(fs)) is None)))):
+        return cons(None, None)
+    else:
+        return xal_t9c_mts_sfields(tail(fs), cons(nth(1, head(fs)), acc))
+
+# Flattens a grouped field list into the flat `(name type ...)` specs the operation tables index.
+# local
+def xal_t9c_flat_fields(fs: Any, acc: list[Any]) -> list[Any]:
+    if (not pairp(fs)):
+        return reverse(acc)
+    elif (pairp(head(fs)) and pairp(head(head(fs)))):
+        return xal_t9c_flat_fields(tail(fs), xal_rev_append(xal_t9c_flat_fields(head(fs), None), acc))
+    else:
+        return xal_t9c_flat_fields(tail(fs), cons(head(fs), acc))
+
+# Field types of every variant of one data declaration, with the same readability flag.
+# local
+def xal_t9c_mts_dfields(vars: Any, acc: list[Any]) -> tuple[bool, Any]:
+    if (vars is None):
+        return cons(True, acc)
+    elif (symbolp(head(vars)) and (not (head(vars) is None)) and (not al_eq(head(vars), True))):
+        return xal_t9c_mts_dfields(tail(vars), acc)
+    elif (pairp(head(vars)) and
+        al_truthy(xal_proper_list_p(head(vars))) and
+        symbolp(head(head(vars))) and
+        (not (head(head(vars)) is None))):
+        r = xal_t9c_mts_sfields(tail(head(vars)), None)
+        if (head(r) is None):
+            return cons(None, None)
+        else:
+            return xal_t9c_mts_dfields(tail(vars), xal_append_fast(acc, tail(r)))
+    else:
+        return cons(None, None)
+
+# Candidate declared types with their field types, in declaration order. A parameterized header or an
+# unreadable field shape is left out, so such a type is never modelled and every impl on it fails closed.
+# local
+def xal_t9c_mts_cands(forms: Any, acc: dict[str, Any], order: list[str]) -> tuple[Any, Any]:
+    if (not pairp(forms)):
+        return cons(acc, reverse(order))
+    else:
+        f = head(forms)
+        hn = xal_t9c_head(f)
+        nm = (
+            head(tail(f))
+            if (pairp(f) and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None)) and
+                (not al_eq(head(tail(f)), True)))
+            else None
+        )
+        r = (cons(None, None) if (nm is None) else (xal_t9c_mts_sfields(tail(tail(f)), None) if (al_equal(hn, "struct") or al_equal(hn, "defstruct")) else (xal_t9c_mts_dfields(tail(tail(f)), None) if al_equal(hn, "data") else cons(None, None))))
+        if (head(r) is None):
+            return xal_t9c_mts_cands(tail(forms), acc, order)
+        else:
+            return xal_t9c_mts_cands(tail(forms), map_put(acc, string_downcase(str(nm)), tail(r)), cons(string_downcase(str(nm)), order))
+
+# True when every field type of one candidate is a modelled scalar or a type still in the candidate set.
+# local
+def xal_t9c_mts_fields_ok_p(tys: Any, cur: dict[str, bool]) -> bool:
+    if (tys is None):
+        return True
+    elif (not (symbolp(head(tys)) and
+        (not (head(tys) is None)) and
+        (not al_eq(head(tys), True)) and
+        al_truthy((
+            lambda s:
+                al_or(xal_t9c_scalar_ty_p(s), lambda: al_bool((s in cur)))
+        )(string_downcase(str(head(tys))))))):
+        return None
+    else:
+        return xal_t9c_mts_fields_ok_p(tail(tys), cur)
+
+# One removal round over the surviving set, dropping every type that declares an unmodelled field type.
+# local
+def xal_t9c_mts_round(keys: list[str], cands: dict[str, Any], cur: dict[str, bool], acc: dict[str, bool]) -> dict[str, bool]:
+    if (keys is None):
+        return acc
+    else:
+        return xal_t9c_mts_round(tail(keys), cands, cur, (
+            map_put(acc, head(keys), True)
+            if al_truthy(xal_t9c_mts_fields_ok_p(al_map_get_or(cands, head(keys), None), cur))
+            else acc
+        ))
+
+# Greatest fixpoint of the removal round: one unmodelled field (a float, a container, an unknown name)
+# removes its owner and every type that reaches it, while recursive declarations of modelled fields survive.
+# local
+def xal_t9c_mts_fix(cands: dict[str, Any], cur: dict[str, bool], fuel: int) -> dict[str, bool]:
+    nxt = xal_t9c_mts_round(map_keys(cur), cands, cur, {})
+    if (al_num_eq(al_len(nxt), al_len(cur)) or (fuel <= 0)):
+        return nxt
+    else:
+        return xal_t9c_mts_fix(cands, nxt, al_wrap((fuel - 1)))
+
+# Seeds the fixpoint with every candidate name.
+# local
+def xal_t9c_mts_seed(keys: list[str], acc: dict[str, bool]) -> dict[str, bool]:
+    if (keys is None):
+        return acc
+    else:
+        return xal_t9c_mts_seed(tail(keys), map_put(acc, head(keys), True))
+
+# Keeps the declaration order of the modelled types, so monomorphization order stays deterministic.
+# local
+def xal_t9c_mts_keep(order: list[str], mts: dict[str, bool], acc: list[str]) -> list[str]:
+    if (order is None):
+        return reverse(acc)
+    elif (head(order) in mts):
+        return xal_t9c_mts_keep(tail(order), mts, cons(head(order), acc))
+    else:
+        return xal_t9c_mts_keep(tail(order), mts, acc)
+
+# Declared struct and data types this extractor models exactly, as a set and in declaration order.
+# local
+def xal_t9c_mts(forms: Any) -> tuple[Any, Any]:
+    cr = xal_t9c_mts_cands(forms, {}, None)
+    mts = xal_t9c_mts_fix(head(cr), xal_t9c_mts_seed(tail(cr), {}), xal_proper_list_len(tail(cr)))
+    return cons(mts, xal_t9c_mts_keep(tail(cr), mts, None))
+
+# Result types of the accessors and functional updaters one struct declaration generates.
+# local
+def xal_t9c_sop_fields(nstr: str, nm: Any, fs: Any, tvmap: dict[str, Any], mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
+    if (fs is None):
+        return acc
+    else:
+        fnm = string_downcase(str(head(head(fs))))
+        fty = xal_t9c_ty_of(nth(1, head(fs)), tvmap, mts)
+        return xal_t9c_sop_fields(nstr, nm, tail(fs), tvmap, mts, map_put((acc if (fty is None) else map_put(acc, (nstr + "-" + fnm), fty)), (nstr + "-with-" + fnm), nstr))
+
+# Result types of the operations one data variant generates: its constructor, predicate and accessors.
+# local
+def xal_t9c_sop_var(nstr: str, v: Any, tvmap: dict[str, Any], mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
+    if (symbolp(v) and (not (v is None)) and (not al_eq(v, True))):
+        return map_put(map_put(acc, string_downcase(str(v)), nstr), (string_downcase(str(v)) + "-p"), "bool")
+    else:
+        vstr = string_downcase(str(head(v)))
+        return xal_t9c_sop_vfields(vstr, xal_t9c_flat_fields(tail(v), None), tvmap, mts, map_put(map_put(acc, vstr, nstr), (vstr + "-p"), "bool"))
+
+# Accessor result types of one data variant's fields.
+# local
+def xal_t9c_sop_vfields(vstr: str, fs: Any, tvmap: dict[str, Any], mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
+    if (fs is None):
+        return acc
+    else:
+        fnm = string_downcase(str(head(head(fs))))
+        fty = xal_t9c_ty_of(nth(1, head(fs)), tvmap, mts)
+        return xal_t9c_sop_vfields(vstr, tail(fs), tvmap, mts, (acc if (fty is None) else map_put(acc, (vstr + "-" + fnm), fty)))
+
+# Result types of every operation the readable struct and data declarations generate, so a trait call on a
+# field read or on a freshly constructed record resolves at the type the compiler gives it.
+# local
+def xal_t9c_sops(forms: Any, mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = head(forms)
+        hn = xal_t9c_head(f)
+        nm = (
+            head(tail(f))
+            if (pairp(f) and
+                pairp(tail(f)) and
+                symbolp(head(tail(f))) and
+                (not (head(tail(f)) is None)) and
+                (not al_eq(head(tail(f)), True)))
+            else None
+        )
+        nstr = ("" if (nm is None) else string_downcase(str(nm)))
+        if (nm is None):
+            return xal_t9c_sops(tail(forms), mts, acc)
+        elif (al_equal(hn, "struct") or al_equal(hn, "defstruct")):
+            r = xal_t9c_mts_sfields(tail(tail(f)), None)
+            if (head(r) is None):
+                return xal_t9c_sops(tail(forms), mts, acc)
+            else:
+                return xal_t9c_sops(tail(forms), mts, xal_t9c_sop_fields(nstr, nm, xal_t9c_flat_fields(tail(tail(f)), None), {}, mts, map_put(map_put(acc, ("make-" + nstr), nstr), (nstr + "-p"), "bool")))
+        elif al_equal(hn, "data"):
+            r = xal_t9c_mts_dfields(tail(tail(f)), None)
+            if (head(r) is None):
+                return xal_t9c_sops(tail(forms), mts, acc)
+            else:
+                return xal_t9c_sops(tail(forms), mts, xal_t9c_sop_vars(nstr, tail(tail(f)), mts, map_put(acc, (nstr + "-p"), "bool")))
+        else:
+            return xal_t9c_sops(tail(forms), mts, acc)
+
+# Walks every variant of one data declaration.
+# local
+def xal_t9c_sop_vars(nstr: str, vars: Any, mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
+    if (vars is None):
+        return acc
+    else:
+        return xal_t9c_sop_vars(nstr, tail(vars), mts, xal_t9c_sop_var(nstr, head(vars), {}, mts, acc))
+
+# Carries the declaration-generated operation types into the return-type table, never over a type a
+# definition of the same name already supplied.
+# local
+def xal_t9c_defret_sops(keys: list[str], sops: dict[str, Any], acc: dict[str, Any]) -> dict[str, Any]:
+    if (keys is None):
+        return acc
+    else:
+        return xal_t9c_defret_sops(tail(keys), sops, (
+            map_put(acc, head(keys), sops.get(head(keys)))
+            if (al_map_get_or(acc, head(keys), None) is None)
+            else acc
+        ))
 
 # Collects all binder names from a parameter or `bind` list so shadowing checks can reject colliding locals.
 # local
@@ -20146,7 +20528,7 @@ def xal_t9c_clear_pat(stk: list[Any], env: dict[str, Any]) -> dict[str, Any]:
 
 # Seeds a def body's static type environment from its typed or refined parameters; untyped ones stay unknown.
 # local
-def xal_t9c_param_env(ps: Any, tvmap: dict[str, Any], env: dict[str, Any]) -> dict[str, Any]:
+def xal_t9c_param_env(ps: Any, tvmap: dict[str, Any], mts: dict[str, bool], env: dict[str, Any]) -> dict[str, Any]:
     if (not pairp(ps)):
         return env
     else:
@@ -20156,11 +20538,11 @@ def xal_t9c_param_env(ps: Any, tvmap: dict[str, Any], env: dict[str, Any]) -> di
             al_truthy((lambda n: (al_bool(al_num_eq(n, 2)) or al_bool(al_num_eq(n, 3))))(xal_proper_list_len(p))) and
             symbolp(head(p)) and
             (not (head(p) is None))):
-            return xal_t9c_param_env(tail(ps), tvmap, map_put(env, string_downcase(str(head(p))), xal_t9c_ty_of(nth(1, p), tvmap)))
+            return xal_t9c_param_env(tail(ps), tvmap, mts, map_put(env, string_downcase(str(head(p))), xal_t9c_ty_of(nth(1, p), tvmap, mts)))
         elif (symbolp(p) and (not (p is None))):
-            return xal_t9c_param_env(tail(ps), tvmap, map_put(env, string_downcase(str(p)), None))
+            return xal_t9c_param_env(tail(ps), tvmap, mts, map_put(env, string_downcase(str(p)), None))
         else:
-            return xal_t9c_param_env(tail(ps), tvmap, env)
+            return xal_t9c_param_env(tail(ps), tvmap, mts, env)
 
 # Rewrites a call's arguments, returning the rewritten list together with their inferred static types.
 # local
@@ -20192,10 +20574,16 @@ def xal_t9c_all_i64_tys_p(tys: list[Any]) -> bool:
 
 # Infers the static result type of a plain call to a total builtin or declared def, returning nil when unknown.
 # local
-def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> str | None:
+def xal_t9c_plain_ret_ty(hn: str, atys: list[Any], ctx: list[Any]) -> Any:
     dr = al_map_get_or(al_at(ctx, 4), hn, None)
     if (not (dr is None)):
         return dr
+    elif (al_equal(hn, "car") and al_num_eq(xal_proper_list_len(atys), 1)):
+        return xal_t9c_car_ty(head(atys))
+    elif (al_equal(hn, "cdr") and al_num_eq(xal_proper_list_len(atys), 1)):
+        return xal_t9c_cdr_ty(head(atys))
+    elif ((al_equal(hn, "at") or al_equal(hn, "vec-ref")) and al_num_eq(xal_proper_list_len(atys), 2)):
+        return xal_t9c_vec_elem_ty(head(atys))
     elif (al_equal(hn, "fx+") or
         al_equal(hn, "fx-") or
         al_equal(hn, "fx*") or
@@ -20267,7 +20655,7 @@ def xal_t9c_rw_binds(bs: Any, ienv: dict[str, Any], cur: dict[str, Any], seq: bo
                                     lambda ncur:
                                         xal_t9c_rw_binds(tail(bs), (ncur if al_truthy(seq) else ienv), ncur, seq, ctx, cons([bv, al_at(ir, 0)], acc))
                                 )((cur if (nm is None) else map_put(cur, string_downcase(str(nm)), ty)))
-                        )((xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5)) if al_truthy(typed) else al_at(ir, 1))))
+                        )((xal_t9c_ty_of(nth(1, bv), al_at(ctx, 5), al_at(ctx, 7)) if al_truthy(typed) else al_at(ir, 1))))
                 )((head(bv) if al_truthy(typed) else (bv if (symbolp(bv) and (not (bv is None))) else None)))
         )((
                 (
@@ -20402,7 +20790,7 @@ def xal_t9c_find_receiver_ty(tps: Any, atys: list[Any], tvlow: str, cur: Any, hn
             return xal_t9c_find_receiver_ty(tail(tps), tail(atys), tvlow, cur, hn)
         else:
             aty = head(atys)
-            if (aty is None):
+            if ((aty is None) or (not stringp(aty))):
                 return cons(
                     None,
                     ("Trait error: unconstrained trait method call " + hn + ": the receiver type cannot be inferred")
@@ -20440,14 +20828,14 @@ def xal_t9c_rw_trait_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any]) 
                             )
                             if (not al_truthy(xal_t9c_str_mem_p(tlow, (al_at(ctx, 5)).get(rty))))
                             else cons(True, [cons(head(e), al_at(ar, 0)), rt])
-                        ) if (rty in al_at(ctx, 5)) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not al_truthy(xal_t9c_concrete_ty_p(rty))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rty)) if (not ((tlow + "/" + rty) in al_at(ctx, 2))) else cons(True, [cons(xal_t9c_impl_name(tlow, rty, hn), al_at(ar, 0)), rt]))))
-                )(xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5)))
+                        ) if (rty in al_at(ctx, 5)) else (cons(None, ("Trait error: unconstrained trait method call " + hn)) if (not al_truthy(xal_t9c_concrete_ty_p(rty, al_at(ctx, 7)))) else (cons(None, ("Trait error: missing impl of trait " + tlow + " for " + rty)) if (not ((tlow + "/" + rty) in al_at(ctx, 2))) else cons(True, [cons(xal_t9c_impl_name(tlow, rty, hn), al_at(ar, 0)), rt]))))
+                )(xal_t9c_ty_of(xal_t9c_subst(al_at(tm, 2), rsub), al_at(ctx, 5), al_at(ctx, 7)))
         )(map_put({}, string_downcase(str(al_at(trec, 1))), string_to_symbol(rty))))
 
 # Solves a constrained generic's type variables by matching declared parameter types against argument types,
 # accepting caller type variables in `caller-tvs` when pre-checking a generic body.
 # local
-def xal_t9c_solve(ps: Any, tys: list[Any], tvset: dict[str, Any], caller_tvs: dict[str, Any], sol: dict[str, str]) -> XalResPair:
+def xal_t9c_solve(ps: Any, tys: list[Any], tvset: dict[str, Any], caller_tvs: dict[str, Any], mts: dict[str, bool], sol: dict[str, str]) -> XalResPair:
     if ((not pairp(ps)) or (tys is None)):
         return cons(True, sol)
     else:
@@ -20460,11 +20848,9 @@ def xal_t9c_solve(ps: Any, tys: list[Any], tvset: dict[str, Any], caller_tvs: di
             else None
         )
         low = (string_downcase(str(pty)) if (symbolp(pty) and (not (pty is None))) else "")
-        if (not (low in tvset)):
-            return xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, sol)
-        else:
+        if (low in tvset):
             aty = head(tys)
-            if (not (stringp(aty) and (al_truthy(xal_t9c_concrete_ty_p(aty)) or (aty in caller_tvs)))):
+            if (not (stringp(aty) and (al_truthy(xal_t9c_concrete_ty_p(aty, mts)) or (aty in caller_tvs)))):
                 return cons(
                     None,
                     ("Trait error: cannot infer a concrete type for type variable " + low + " at a constrained generic call")
@@ -20475,7 +20861,51 @@ def xal_t9c_solve(ps: Any, tys: list[Any], tvset: dict[str, Any], caller_tvs: di
                     ("Trait error: inconsistent bindings for type variable " + low + " at a constrained generic call")
                 )
             else:
-                return xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, map_put(sol, low, aty))
+                return xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, map_put(sol, low, aty))
+        else:
+            return xal_let_ok((nsol(xal_t9c_unify_ty(pty, head(tys), tvset, sol)))(), xal_t9c_solve(tail(ps), tail(tys), tvset, caller_tvs, mts, nsol))
+
+# Binds a callee type variable by matching one declared parameter type against one inferred argument type.
+# An unknown component or a shape the resolver cannot see through binds nothing, and a second argument that
+# disagrees with a binding already made fails the call closed rather than keeping the first one.
+# local
+def xal_t9c_unify_ty(pty: Any, aty: Any, tvset: dict[str, Any], sol: dict[str, str]) -> XalResPair:
+    if (aty is None):
+        return cons(True, sol)
+    elif (symbolp(pty) and (not (pty is None)) and (string_downcase(str(pty)) in tvset)):
+        low = string_downcase(str(pty))
+        if (not stringp(aty)):
+            return cons(True, sol)
+        elif ((low in sol) and (not al_equal(sol.get(low), aty))):
+            return cons(
+                None,
+                ("Trait error: inconsistent bindings for type variable " + low + " at a constrained generic call")
+            )
+        elif (low in sol):
+            return cons(True, sol)
+        else:
+            return cons(True, map_put(sol, low, aty))
+    elif symbolp(pty):
+        return cons(True, sol)
+    elif (not (pairp(pty) and
+        al_truthy(xal_proper_list_p(pty)) and
+        symbolp(head(pty)) and
+        (not (head(pty) is None)))):
+        return cons(True, sol)
+    else:
+        h = string_downcase(str(head(pty)))
+        n = xal_proper_list_len(pty)
+        ah = xal_t9c_cty_head(aty)
+        if ((n >= 2) and al_equal(h, "list") and al_equal(ah, "list")):
+            return xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
+        elif ((n >= 2) and al_equal(h, "pvec") and al_equal(ah, "pvec")):
+            return xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
+        elif ((n >= 2) and al_equal(h, "vec") and al_equal(ah, "vec")):
+            return xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)
+        elif (al_num_eq(n, 3) and al_equal(h, "pair") and al_equal(ah, "pair")):
+            return xal_let_ok((s1(xal_t9c_unify_ty(nth(1, pty), nth(1, aty), tvset, sol)))(), xal_t9c_unify_ty(nth(2, pty), nth(2, aty), tvset, s1))
+        else:
+            return cons(True, sol)
 
 # Checks every constrained type variable was solved to a type implementing all its traits, building the name suffix.
 # local
@@ -20532,7 +20962,7 @@ def xal_t9c_check_gen_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any])
     else:
         return xal_let_ok((ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(), (
             lambda tvset:
-                xal_let_ok((sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), {})))(_ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn))), (
+                xal_let_ok((sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, al_at(ctx, 5), al_at(ctx, 7), {})))(_ck(xal_t9c_check_sol(al_at(g, 2), sol, al_at(ctx, 5), al_at(ctx, 2), hn))), (
                     lambda sig:
                         (
                             lambda raw_rt:
@@ -20541,7 +20971,7 @@ def xal_t9c_check_gen_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any])
                                         (
                                             lambda rt:
                                                 cons(True, [cons(head(e), al_at(ar, 0)), rt])
-                                        )((sol.get(string_downcase(str(rt_base))) if (symbolp(rt_base) and (not (rt_base is None)) and (string_downcase(str(rt_base)) in sol)) else xal_t9c_ty_of(rt_base, al_at(ctx, 5))))
+                                        )((sol.get(string_downcase(str(rt_base))) if (symbolp(rt_base) and (not (rt_base is None)) and (string_downcase(str(rt_base)) in sol)) else xal_t9c_ty_of(xal_t9c_subst(rt_base, xal_t9c_sol_sub(al_at(g, 2), sol, {})), al_at(ctx, 5), al_at(ctx, 7))))
                                 )((
                                         head(raw_rt)
                                         if (pairp(raw_rt) and
@@ -20554,6 +20984,15 @@ def xal_t9c_check_gen_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any])
                         )((head(tail(sig)) if (pairp(sig) and al_eq(head(sig), sym("->")) and pairp(tail(sig))) else None))
                 )(al_at(g, 5)))
         )(xal_t9c_tvset(al_at(g, 2), {})))
+
+# Substitution carrying each solved callee type variable to the concrete or caller type it was solved at.
+# local
+def xal_t9c_sol_sub(cs: list[Any], sol: dict[str, str], acc: dict[str, Any]) -> dict[str, Any]:
+    if (cs is None):
+        return acc
+    else:
+        tv = string_downcase(str(head(head(cs))))
+        return xal_t9c_sol_sub(tail(cs), sol, (map_put(acc, tv, string_to_symbol(sol.get(tv))) if (tv in sol) else acc))
 
 # Resolves a constrained generic call to its monomorphic instance after solving every type variable.
 # local
@@ -20569,7 +21008,7 @@ def xal_t9c_rw_gen_call(e: Any, hn: str, env: dict[str, Any], ctx: list[Any]) ->
     else:
         return xal_let_ok((ar(xal_t9c_rw_args(tail(e), env, ctx, None, None)))(), (
             lambda tvset:
-                xal_let_ok((sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, {}, {})))(), xal_let_ok((sfx(xal_t9c_inst_suffix(al_at(g, 2), sol, al_at(ctx, 2), "")))(), (
+                xal_let_ok((sol(xal_t9c_solve(al_at(g, 4), al_at(ar, 1), tvset, {}, al_at(ctx, 7), {})))(), xal_let_ok((sfx(xal_t9c_inst_suffix(al_at(g, 2), sol, al_at(ctx, 2), "")))(), (
                     lambda nm:
                         (
                             lambda rt:
@@ -20628,7 +21067,7 @@ def xal_t9c_rw(e: Any, env: dict[str, Any], ctx: list[Any]) -> XalResPair:
 
 # Records each top-level def's concrete return type so calls to it can be typed during call resolution.
 # local
-def xal_t9c_defret(forms: Any, acc: dict[str, Any]) -> dict[str, Any]:
+def xal_t9c_defret(forms: Any, mts: dict[str, bool], acc: dict[str, Any]) -> dict[str, Any]:
     if (not pairp(forms)):
         return acc
     else:
@@ -20638,21 +21077,22 @@ def xal_t9c_defret(forms: Any, acc: dict[str, Any]) -> dict[str, Any]:
             al_equal(hn, "def-") or
             al_equal(hn, "defun") or
             al_equal(hn, "defun-local"))):
-            return xal_t9c_defret(tail(forms), acc)
+            return xal_t9c_defret(tail(forms), mts, acc)
         else:
             hdr = (head(tail(f)) if pairp(tail(f)) else None)
             nm = (hdr if (symbolp(hdr) and (not (hdr is None))) else (head(hdr) if (pairp(hdr) and symbolp(head(hdr)) and (not (head(hdr) is None))) else None))
             ret = (
-                xal_t9c_ty_of(nth(4, f), {})
+                xal_t9c_ty_of(nth(4, f), {}, mts)
                 if (al_truthy(xal_proper_list_p(f)) and
                     (xal_proper_list_len(f) >= 5) and
-                    al_eq(nth(3, f), sym("->")))
+                    al_eq(nth(3, f), sym("->")) and
+                    symbolp(hdr))
                 else None
             )
             if ((nm is None) or (ret is None)):
-                return xal_t9c_defret(tail(forms), acc)
+                return xal_t9c_defret(tail(forms), mts, acc)
             else:
-                return xal_t9c_defret(tail(forms), map_put(acc, string_downcase(str(nm)), ret))
+                return xal_t9c_defret(tail(forms), mts, map_put(acc, string_downcase(str(nm)), ret))
 
 # Rewrites contract and body forms of one def, binding `result` to `ret-ty` inside `ensures` clauses only.
 # local
@@ -20685,6 +21125,36 @@ def xal_t9c_rw_params(ps: Any, env: dict[str, Any], ctx: list[Any], acc: list[An
         else:
             return xal_t9c_rw_params(tail(ps), env, ctx, cons(p, acc))
 
+# Removes one name from the modelled-type set, used to mask a definition's own type parameters.
+# local
+def xal_t9c_mask_mts(names: Any, mts: dict[str, bool]) -> dict[str, bool]:
+    if (not pairp(names)):
+        return mts
+    elif (symbolp(head(names)) and (not (head(names) is None)) and (not al_eq(head(names), True))):
+        return xal_t9c_mask_mts(tail(names), map_del(mts, string_downcase(str(head(names)))))
+    elif (pairp(head(names)) and symbolp(head(head(names))) and (not (head(head(names)) is None))):
+        return xal_t9c_mask_mts(tail(names), map_del(mts, string_downcase(str(head(head(names))))))
+    else:
+        return xal_t9c_mask_mts(tail(names), mts)
+
+# Context of one definition: its own header type parameters shadow the declared types of the same name, so
+# a type variable is never read as a struct or data type the program happens to declare.
+# local
+def xal_t9c_mask_ctx(ctx: list[Any], hdr: Any) -> list[Any]:
+    if (not (pairp(hdr) and al_truthy(xal_proper_list_p(hdr)) and pairp(tail(hdr)))):
+        return ctx
+    else:
+        return [
+            al_at(ctx, 0),
+            al_at(ctx, 1),
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            al_at(ctx, 5),
+            al_at(ctx, 6),
+            xal_t9c_mask_mts(tail(hdr), al_at(ctx, 7))
+        ]
+
 # Resolves every trait and constrained generic call in one def's parameters, return refinement, contracts and body.
 # local
 def xal_t9c_resolve_def(f: Any, ctx: list[Any]) -> XalResPair:
@@ -20696,7 +21166,8 @@ def xal_t9c_resolve_def(f: Any, ctx: list[Any]) -> XalResPair:
         sp1 = xal_t9c_split_at(rest, (2 if al_truthy(hasr) else 0), None)
         sp2 = xal_t9c_split_at(tail(sp1), (1 if (pairp(tail(sp1)) and al_truthy(xal_t9c_eff_spec_p(head(tail(sp1))))) else 0), None)
         raw_rt = (head(tail(rest)) if al_truthy(hasr) else None)
-        ret_ty = (xal_t9c_ty_of(raw_rt, al_at(ctx, 5)) if al_truthy(hasr) else None)
+        dctx = xal_t9c_mask_ctx(ctx, head(tail(f)))
+        ret_ty = (xal_t9c_ty_of(raw_rt, al_at(dctx, 5), al_at(dctx, 7)) if al_truthy(hasr) else None)
         is_ref = (
             (
                 (
@@ -20713,17 +21184,17 @@ def xal_t9c_resolve_def(f: Any, ctx: list[Any]) -> XalResPair:
             if al_truthy(hasr)
             else None
         )
-        env = xal_t9c_param_env(nth(2, f), al_at(ctx, 5), {})
-        return xal_let_ok((_sh(xal_t9c_check_shadow(xal_t9c_binder_names(nth(2, f), None), ctx)))(
-            ps2(xal_t9c_rw_params(nth(2, f), env, ctx, None)),
+        env = xal_t9c_param_env(nth(2, f), al_at(dctx, 5), al_at(dctx, 7), {})
+        return xal_let_ok((_sh(xal_t9c_check_shadow(xal_t9c_binder_names(nth(2, f), None), dctx)))(
+            ps2(xal_t9c_rw_params(nth(2, f), env, dctx, None)),
             sp1b(
                 (
-                    xal_let_ok((pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), ctx)))(), cons(True, [sym("->"), [head(raw_rt), al_at(pr, 0)]]))
+                    xal_let_ok((pr(xal_t9c_rw(head(tail(raw_rt)), map_put(env, "result", ret_ty), dctx)))(), cons(True, [sym("->"), [head(raw_rt), al_at(pr, 0)]]))
                     if al_truthy(is_ref)
                     else cons(True, head(sp1))
                 )
             ),
-            body(xal_t9c_rw_def_body(tail(sp2), env, ctx, ret_ty, None))
+            body(xal_t9c_rw_def_body(tail(sp2), env, dctx, ret_ty, None))
         ), cons(
             True,
             cons(
@@ -20768,11 +21239,20 @@ def xal_t9c_resolve_forms(forms: Any, ctx: list[Any], acc: list[Any]) -> XalResP
 # local
 def xal_t9c_check_generic(g: list[Any], ctx: list[Any]) -> XalResPair:
     tvmap = xal_t9c_tvset(al_at(g, 2), {})
-    cctx = [al_at(ctx, 0), al_at(ctx, 1), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4), tvmap, sym("check")]
-    env = xal_t9c_param_env(al_at(g, 4), tvmap, {})
+    cctx = [
+        al_at(ctx, 0),
+        al_at(ctx, 1),
+        al_at(ctx, 2),
+        al_at(ctx, 3),
+        al_at(ctx, 4),
+        tvmap,
+        sym("check"),
+        al_at(ctx, 7)
+    ]
+    env = xal_t9c_param_env(al_at(g, 4), tvmap, al_at(ctx, 7), {})
     sig = al_at(g, 5)
     ret_ty = (
-        xal_t9c_ty_of(head(tail(sig)), tvmap)
+        xal_t9c_ty_of(head(tail(sig)), tvmap, al_at(ctx, 7))
         if (pairp(sig) and al_eq(head(sig), sym("->")) and pairp(tail(sig)))
         else None
     )
@@ -20791,31 +21271,31 @@ def xal_t9c_check_generics(gs: list[Any], ctx: list[Any]) -> XalResPair:
 
 # Second T9C pass: lowers every impl and parses every constrained generic, in source order.
 # local
-def xal_t9c_collect_defs(forms: Any, traits: dict[str, Any], impls: dict[str, bool], owners: dict[str, str], decls: dict[str, bool], ilow: list[Any], gens: dict[str, Any], glist: list[Any]) -> XalResPair:
+def xal_t9c_collect_defs(forms: Any, traits: dict[str, Any], impls: dict[str, bool], owners: dict[str, str], decls: dict[str, bool], ilow: list[Any], gens: dict[str, Any], glist: list[Any], mts: dict[str, bool]) -> XalResPair:
     if (not pairp(forms)):
         return cons(True, [impls, reverse(ilow), gens, reverse(glist)])
     else:
         k = xal_t9c_kind(head(forms))
         if al_eq(k, sym("impl")):
-            return xal_let_ok((lr(xal_t9c_lower_impl(head(forms), traits, impls)))(), xal_t9c_collect_defs(tail(forms), traits, map_put(impls, head(lr), True), owners, decls, cons(tail(lr), ilow), gens, glist))
+            return xal_let_ok((lr(xal_t9c_lower_impl(head(forms), traits, impls, mts)))(), xal_t9c_collect_defs(tail(forms), traits, map_put(impls, head(lr), True), owners, decls, cons(tail(lr), ilow), gens, glist, mts))
         elif al_eq(k, sym("generic")):
             return xal_let_ok((g(xal_t9c_parse_generic(head(forms), traits, decls)))(), (
                 lambda low:
                     (cons(None, ("Trait error: duplicate constrained generic " + low)) if (low in gens) else (cons(
                         None,
                         ("Trait error: reserved name: constrained generic " + low + " collides with trait method " + low)
-                    ) if (low in owners) else xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, map_put(gens, low, g), cons(g, glist))))
+                    ) if (low in owners) else xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, map_put(gens, low, g), cons(g, glist), mts)))
             )(string_downcase(str(al_at(g, 1)))))
         else:
-            return xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, gens, glist)
+            return xal_t9c_collect_defs(tail(forms), traits, impls, owners, decls, ilow, gens, glist, mts)
 
 # Expands every constrained generic in order, sharing one 64-instance per-program budget.
 # local
-def xal_t9c_expand_all(gs: list[Any], impls: dict[str, bool], budget: int, acc: list[Any]) -> XalResPair:
+def xal_t9c_expand_all(gs: list[Any], impls: dict[str, bool], cands: list[str], budget: int, acc: list[Any]) -> XalResPair:
     if (gs is None):
         return cons(True, reverse(acc))
     else:
-        return xal_let_ok((r(xal_t9c_expand_generic(head(gs), impls, budget)))(), xal_t9c_expand_all(tail(gs), impls, tail(r), cons(head(r), acc)))
+        return xal_let_ok((r(xal_t9c_expand_generic(head(gs), impls, cands, budget)))(), xal_t9c_expand_all(tail(gs), impls, cands, tail(r), cons(head(r), acc)))
 
 # Rebuilds the program: traits disappear, each impl becomes its lowered defuns and each constrained generic
 # becomes its instances in place, and every other form is carried through unchanged.
@@ -20839,13 +21319,34 @@ def xal_t9c_rebuild(forms: Any, ilow: list[Any], ginst: list[Any], acc: list[Any
 def xal_t9c_run(forms: Any) -> XalResPair:
     return xal_let_ok((decls(xal_t9c_decl_names(forms, {})))(), xal_let_ok((tr(xal_t9c_collect_traits(forms, {}, {}, decls)))(), (
         lambda traits, owners:
-            xal_let_ok((cr(xal_t9c_collect_defs(forms, traits, {}, owners, decls, None, {}, None)))(), xal_let_ok((ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), 64, None)))(), (
-                lambda out:
+            (
+                lambda mr:
                     (
-                        lambda ctx:
-                            xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
-                    )([owners, traits, al_at(cr, 0), al_at(cr, 2), xal_t9c_defret(out, {}), {}, sym("rw")])
-            )(xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None))))
+                        lambda mts:
+                            (
+                                lambda cands:
+                                    (
+                                        lambda sops:
+                                            xal_let_ok((cr(xal_t9c_collect_defs(forms, traits, {}, owners, decls, None, {}, None, mts)))(), xal_let_ok((ginst(xal_t9c_expand_all(al_at(cr, 3), al_at(cr, 0), cands, 64, None)))(), (
+                                                lambda out:
+                                                    (
+                                                        lambda ctx:
+                                                            xal_let_ok((_c(xal_t9c_check_generics(al_at(cr, 3), ctx)))(), xal_t9c_resolve_forms(out, ctx, None))
+                                                    )([
+                                                            owners,
+                                                            traits,
+                                                            al_at(cr, 0),
+                                                            al_at(cr, 2),
+                                                            xal_t9c_defret_sops(map_keys(sops), sops, xal_t9c_defret(out, mts, {})),
+                                                            {},
+                                                            sym("rw"),
+                                                            mts
+                                                        ])
+                                            )(xal_t9c_rebuild(forms, al_at(cr, 1), ginst, None))))
+                                    )(xal_t9c_sops(forms, mts, {}))
+                            )(xal_append_fast(["i64", "bool", "str"], tail(mr)))
+                    )(head(mr))
+            )(xal_t9c_mts(forms))
     )(head(tr), tail(tr))))
 
 # True when the program declares a module, where thread pre-expansion must not run before flattening.
@@ -25126,7 +25627,7 @@ def xal_st_count_occ(hay: str, needle: str, i: int, acc: int) -> int:
 # contract becomes a theorem over a concrete monomorphized impl.
 # local
 def xal_st_t9c_pos_src():
-    return ("(trait (Ord9 a)\n" + "  (cmp9 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n" + "(trait (Width9 b)\n" + "  (width9 ((v b)) -> i64 (ensures (>= result 0))))\n" + "(impl (Ord9 i64) (def cmp9 ((p i64) (q i64)) -> i64 (cond ((< p q) -1) ((> p q) 1) (t 0))))\n" + "(impl (Ord9 bool) (def cmp9 ((p bool) (q bool)) -> i64 (if p (if q 0 1) (if q -1 0))))\n" + "(impl (Ord9 str) (def cmp9 ((p str) (q str)) -> i64 (if (equal p q) 0 1)))\n" + "(impl (Width9 i64) (def width9 ((v i64)) -> i64 (ensures (<= result 1)) 1))\n" + "(impl (Width9 bool) (def width9 ((v bool)) -> i64 (if v 1 0)))\n" + "(impl (Width9 str) (def width9 ((s str)) -> i64 (if (equal s \"\") 0 2)))\n" + "(def (pick9 (a Ord9) (b Width9)) ((x a) (y a) (tg b)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (+ (cmp9 x y) (* 0 (width9 tg))))\n" + "(def (width-of9 (b Width9)) ((tg b)) -> i64 (ensures (>= result 0)) (width9 tg))\n" + "(def (eff-pick9 (a Ord9) !e) ((x a) (y a)) -> i64 (ensures (<= result 1)) (cmp9 x y))\n" + "(def use-cmp9-i64 ((x i64) (y i64)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (cmp9 x y))\n" + "(def use-cmp9-bool ((p bool) (q bool)) -> i64 (ensures (<= result 1)) (cmp9 p q))\n" + "(def use-width9-str ((s str)) -> i64 (ensures (>= result 0)) (width9 s))\n" + "(def use-pick9 ((x i64) (y i64) (tg str)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (pick9 x y tg))\n" + "(def use-width-of9 ((b bool)) -> i64 (ensures (>= result 0)) (width-of9 b))\n" + "(def use-let9 ((x i64)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (let (((y i64) x)) (cmp9 y 7)))\n" + "(def use-thread9 ((x i64)) -> i64 (ensures (>= result 0)) (->> x (cmp9 7) (width-of9)))\n" + "(def case-key9 () -> i64 (case 'cmp9 (cmp9 1) (else 2)))\n" + "(def use-cond9 ((x i64) (s str)) -> i64\n" + "  (ensures (>= result -1))\n" + "  (cond ((> (width9 s) 1) (cmp9 x 1)) (t 0)))\n" + "(trait (Eqv9 a)\n" + "  (same9 ((x a) (y a)) -> i64))\n" + "(impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0))\n" + "(def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" + "(def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" + "(def (ord-width9 (a Ord9 Width9)) ((x a) (y a)) -> i64 (ensures (>= result -1)) (+ (cmp9 x y) (* 0 (width9 x))))\n" + "(def use-ord-width9 ((x i64) (y i64)) -> i64 (ensures (>= result -1)) (ord-width9 x y))\n" + "(trait (Mix9 a) (mix9 ((n i64) (x a)) -> i64 (ensures (>= result 0))))\n" + "(impl (Mix9 str) (def mix9 ((n i64) (x str)) -> i64 2))\n" + "(def use-mix9 ((s str)) -> i64 (ensures (= result 2)) (mix9 1 s))\n" + "(def use-res-cmp9 ((x i64)) -> i64 (ensures (<= (cmp9 result x) 1)) x)\n" + "(def use-arith-recv9 ((x i64)) -> i64 (ensures (>= result -1)) (cmp9 (if t (+ x 1) x) x))\n" + "(law law-t9c-cmp-lt () (use-cmp9-i64 1 2) -1)\n" + "(law law-t9c-cmp-eq () (use-cmp9-i64 2 2) 0)\n" + "(law law-t9c-cmp-gt () (use-cmp9-i64 3 2) 1)\n" + "(law law-t9c-width-str () (use-width9-str \"ab\") 2)\n" + "(law law-t9c-width-empty () (use-width9-str \"\") 0)\n" + "(law law-t9c-pick () (use-pick9 3 2 \"z\") 1)\n" + "(law law-t9c-width-of () (use-width-of9 t) 1)\n" + "(law law-t9c-let () (use-let9 9) 1)\n" + "(law law-t9c-cond () (use-cond9 5 \"ab\") 1)\n" + "(law law-t9c-thread () (use-thread9 9) 1)\n" + "(law law-t9c-case-key () (case-key9) 1)\n")
+    return ("(trait (Ord9 a)\n" + "  (cmp9 ((x a) (y a)) -> i64 (ensures (and (>= result -1) (<= result 1)))))\n" + "(trait (Width9 b)\n" + "  (width9 ((v b)) -> i64 (ensures (>= result 0))))\n" + "(impl (Ord9 i64) (def cmp9 ((p i64) (q i64)) -> i64 (cond ((< p q) -1) ((> p q) 1) (t 0))))\n" + "(impl (Ord9 bool) (def cmp9 ((p bool) (q bool)) -> i64 (if p (if q 0 1) (if q -1 0))))\n" + "(impl (Ord9 str) (def cmp9 ((p str) (q str)) -> i64 (if (equal p q) 0 1)))\n" + "(impl (Width9 i64) (def width9 ((v i64)) -> i64 (ensures (<= result 1)) 1))\n" + "(impl (Width9 bool) (def width9 ((v bool)) -> i64 (if v 1 0)))\n" + "(impl (Width9 str) (def width9 ((s str)) -> i64 (if (equal s \"\") 0 2)))\n" + "(def (pick9 (a Ord9) (b Width9)) ((x a) (y a) (tg b)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (+ (cmp9 x y) (* 0 (width9 tg))))\n" + "(def (width-of9 (b Width9)) ((tg b)) -> i64 (ensures (>= result 0)) (width9 tg))\n" + "(def (eff-pick9 (a Ord9) !e) ((x a) (y a)) -> i64 (ensures (<= result 1)) (cmp9 x y))\n" + "(def use-cmp9-i64 ((x i64) (y i64)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (cmp9 x y))\n" + "(def use-cmp9-bool ((p bool) (q bool)) -> i64 (ensures (<= result 1)) (cmp9 p q))\n" + "(def use-width9-str ((s str)) -> i64 (ensures (>= result 0)) (width9 s))\n" + "(def use-pick9 ((x i64) (y i64) (tg str)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (pick9 x y tg))\n" + "(def use-width-of9 ((b bool)) -> i64 (ensures (>= result 0)) (width-of9 b))\n" + "(def use-let9 ((x i64)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1)))\n" + "  (let (((y i64) x)) (cmp9 y 7)))\n" + "(def use-thread9 ((x i64)) -> i64 (ensures (>= result 0)) (->> x (cmp9 7) (width-of9)))\n" + "(def case-key9 () -> i64 (case 'cmp9 (cmp9 1) (else 2)))\n" + "(def use-cond9 ((x i64) (s str)) -> i64\n" + "  (ensures (>= result -1))\n" + "  (cond ((> (width9 s) 1) (cmp9 x 1)) (t 0)))\n" + "(trait (Eqv9 a)\n" + "  (same9 ((x a) (y a)) -> i64))\n" + "(impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0))\n" + "(def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" + "(def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result y)) (if (fx> (same9 x y) 0) x y))\n" + "(def (ord-width9 (a Ord9 Width9)) ((x a) (y a)) -> i64 (ensures (>= result -1)) (+ (cmp9 x y) (* 0 (width9 x))))\n" + "(def use-ord-width9 ((x i64) (y i64)) -> i64 (ensures (>= result -1)) (ord-width9 x y))\n" + "(trait (Mix9 a) (mix9 ((n i64) (x a)) -> i64 (ensures (>= result 0))))\n" + "(impl (Mix9 str) (def mix9 ((n i64) (x str)) -> i64 2))\n" + "(def use-mix9 ((s str)) -> i64 (ensures (= result 2)) (mix9 1 s))\n" + "(def use-res-cmp9 ((x i64)) -> i64 (ensures (<= (cmp9 result x) 1)) x)\n" + "(def use-arith-recv9 ((x i64)) -> i64 (ensures (>= result -1)) (cmp9 (if t (+ x 1) x) x))\n" + "(law law-t9c-cmp-lt () (use-cmp9-i64 1 2) -1)\n" + "(law law-t9c-cmp-eq () (use-cmp9-i64 2 2) 0)\n" + "(law law-t9c-cmp-gt () (use-cmp9-i64 3 2) 1)\n" + "(law law-t9c-width-str () (use-width9-str \"ab\") 2)\n" + "(law law-t9c-width-empty () (use-width9-str \"\") 0)\n" + "(law law-t9c-pick () (use-pick9 3 2 \"z\") 1)\n" + "(law law-t9c-width-of () (use-width-of9 t) 1)\n" + "(law law-t9c-let () (use-let9 9) 1)\n" + "(law law-t9c-cond () (use-cond9 5 \"ab\") 1)\n" + "(law law-t9c-thread () (use-thread9 9) 1)\n" + "(struct Score9 (tag str) (pts i64))\n" + "(data Lvl9 (Low9) (High9 (n i64)))\n" + "(impl (Ord9 Score9)\n" + "  (def cmp9 ((p Score9) (q Score9)) -> i64\n" + "    (cond ((< (Score9-pts p) (Score9-pts q)) -1) ((> (Score9-pts p) (Score9-pts q)) 1) (t 0))))\n" + "(def- lvl-rank9 ((l Lvl9)) -> i64 (match l ((Low9) 0) ((High9 n) 1)))\n" + "(impl (Ord9 Lvl9)\n" + "  (def cmp9 ((p Lvl9) (q Lvl9)) -> i64\n" + "    (cond ((< (lvl-rank9 p) (lvl-rank9 q)) -1) ((> (lvl-rank9 p) (lvl-rank9 q)) 1) (t 0))))\n" + "(def use-field-recv9 ((p Score9)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1))) (cmp9 (Score9-pts p) 7))\n" + "(def use-ctor-recv9 ((s str) (n i64)) -> i64\n" + "  (ensures (and (>= result -1) (<= result 1))) (cmp9 (make-Score9 s n) (make-Score9 s n)))\n" + "(def (bigger9 (a Ord9)) ((x a) (y a)) -> a (if (>= (cmp9 x y) 0) x y))\n" + "(def use-bigger9 ((p Score9) (q Score9)) -> Score9 (bigger9 p q))\n" + "(def (head-cmp9 (a Ord9)) ((xs (list a)) (ys (list a))) -> i64\n" + "  (if (or (null xs) (null ys)) 0 (cmp9 (car xs) (car ys))))\n" + "(def use-head-cmp9 ((xs (list Score9)) (ys (list Score9))) -> i64 (head-cmp9 xs ys))\n" + "(law law-t9c-case-key () (case-key9) 1)\n")
 
 # Extraction-time rejections for Wave-T9C: missing and duplicate impls, impure trait methods, unconstrained
 # trait calls, invalid trait headers, signature mismatches, unmodeled trait types, reserved names, arity
@@ -25161,7 +25662,26 @@ def xal_st_t9c_extract_negs():
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> str \"\"))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord f64) (def cmp ((x f64) (y f64)) -> i64 0))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord (vec i64)) (def cmp ((x (vec i64)) (y (vec i64))) -> i64 0))",
-        "(struct Pt (x i64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))",
+        "(struct Pt (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Pt) (def cmp ((x Pt) (y Pt)) -> i64 0))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Nope) (def cmp ((x Nope) (y Nope)) -> i64 0))",
+        "(struct Box (tag str) (v (list i64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Box) (def cmp ((x Box) (y Box)) -> i64 0))",
+        "(struct (G a) (tag str) (v a)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord G) (def cmp ((x G) (y G)) -> i64 0))",
+        "(data Bad (A) (B (v f64))) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Bad) (def cmp ((x Bad) (y Bad)) -> i64 0))",
+        "(struct A1 (tag str) (v B1)) (struct B1 (tag str) (v f64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord A1) (def cmp ((x A1) (y A1)) -> i64 0))",
+        "(struct A (tag str) (v i64)) (trait (T1 x) (m1 ((p x)) -> i64)) (trait (T2 x) (m2 ((p x)) -> i64)) (impl (T1 i64) (def m1 ((p i64)) -> i64 1)) (impl (T1 A) (def m1 ((p A)) -> i64 7)) (impl (T2 i64) (def m2 ((p i64)) -> i64 99)) (impl (T2 A) (def m2 ((p A)) -> i64 7)) (def (id a) ((x a)) -> a x) (def f1 () -> i64 (m1 (id 42))) (def f2 () -> i64 (m2 (id 42))) (law bogus-eq () (f1) (f2))",
+        "(struct A (tag str) (v i64)) (trait (Tag x) (tag ((p x)) -> i64)) (impl (Tag A) (def tag ((p A)) -> i64 2)) (def (foo a) ((x a)) -> i64 (tag x))",
+        "(struct A (tag str) (v i64)) (trait (Tag x) (tag ((p x)) -> i64)) (impl (Tag A) (def tag ((p A)) -> i64 2)) (def (foo a) ((xs (list a))) -> i64 (if (null xs) 0 (tag (car xs))))",
+        "(data Box (Wrap (v i64))) (trait (Tag a) (wrap-v ((x a)) -> i64)) (impl (Tag Box) (def wrap-v ((x Box)) -> i64 99)) (def f () -> i64 (ensures (= result 99)) (wrap-v (Wrap 5)))",
+        "(data Box (Wrap (v i64))) (trait (Tag a) (wrap-p ((x a)) -> i64)) (impl (Tag i64) (def wrap-p ((x i64)) -> i64 9))",
+        "(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (impl (Tag str) (def tg ((x str)) -> i64 2)) (def (pick (a Tag)) ((xs (list a)) (ys (list a))) -> i64 (if (null ys) 0 (tg (car ys)))) (def f ((xs (list i64)) (ys (list str))) -> i64 (pick xs ys))",
+        "(trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (def (g (a Tag)) ((xs (list a))) -> i64 (if (null xs) 0 (tg (car xs)))) (def f ((xs (pvec i64))) -> i64 (g xs))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def f ((xs (list i64))) -> i64 (cmp (car (cons 5 xs)) 3))",
+        "(trait (Ord x) (cmp ((u x) (v x)) -> i64)) (trait (Sh x) (shw ((u x)) -> i64)) (impl (Ord i64) (def cmp ((u i64) (v i64)) -> i64 0)) (impl (Sh i64) (def shw ((u i64)) -> i64 1)) (def (inner (b Sh)) ((xs (list b))) -> (list b) xs) (def (outer (a Sh) (b Ord)) ((xs (list a)) (y b)) -> i64 (cmp (car (inner xs)) (car (inner xs)))) (def f ((xs (list i64))) -> i64 (outer xs 0))",
+        "(trait (Tag a) (tg ((p a)) -> i64)) (impl (Tag i64) (def tg ((p i64)) -> i64 1)) (def (g (a Tag)) ((xs (list . a))) -> i64 1)",
+        "(struct S1 (tag str) (v i64)) (struct S2 (tag str) (v i64)) (struct S3 (tag str) (v i64)) (struct S4 (tag str) (v i64)) (trait (Tag a) (tg ((x a)) -> i64)) (impl (Tag i64) (def tg ((x i64)) -> i64 1)) (impl (Tag S1) (def tg ((x S1)) -> i64 1)) (impl (Tag S2) (def tg ((x S2)) -> i64 1)) (impl (Tag S3) (def tg ((x S3)) -> i64 1)) (impl (Tag S4) (def tg ((x S4)) -> i64 1)) (def (big (p Tag) (q Tag) (r Tag)) ((a p) (b q) (c r)) -> i64 (tg a))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (def h ((xs (list i64))) -> i64 (cmp xs xs))",
+        "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (trait (Sh b) (shw ((x b)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0)) (impl (Sh i64) (def shw ((x i64)) -> i64 1)) (def (g (b Sh)) ((xs (list b))) -> i64 (cmp (car xs) (car xs)))",
+        "(struct Score (tag str) (pts i64)) (trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord Score) (def cmp ((x Score) (y Score)) -> i64 0)) (def (g (a Ord)) ((xs (list a))) -> i64 (ensures (= result 5)) (if (null xs) 0 (cmp (car xs) (car xs))))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Shw i64) (def cmp ((x i64) (y i64)) -> i64 0))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64) (shw ((x a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0))",
         "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 0) (def shw ((x i64)) -> i64 1))",
@@ -25250,6 +25770,8 @@ def xal_st_t9c_kernel_negs():
         "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 x)) (def u ((x i64)) -> i64 (c9 x)) (law bogus-t9c-call () (u 1) 99)",
         "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 x)) (def (g (a T9)) ((x a)) -> i64 (c9 x)) (law bogus-t9c-inst () (g 3) 99)",
         "(trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 i64) (def c9 ((x i64)) -> i64 1)) (def f9 () -> i64 (case 'c9 (c9 1) (else 2))) (law bogus-t9c-case () (f9) 2)",
+        "(struct Score9 (tag str) (pts i64)) (trait (T9 a) (c9 ((x a)) -> i64 (ensures (>= result 0)))) (impl (T9 Score9) (def c9 ((x Score9)) -> i64 -1))",
+        "(struct Score9 (tag str) (pts i64)) (trait (T9 a) (c9 ((x a)) -> i64)) (impl (T9 Score9) (def c9 ((x Score9)) -> i64 (Score9-pts x))) (def u9 ((p Score9)) -> i64 (ensures (= result 5)) (c9 p))",
         "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 1)) 0)) (def (mx9 (a Eqv9)) ((x a) (y a)) -> a (if (fx> (same9 x y) 0) x y))",
         "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 (ensures (= result 0)) 0)) (def (mx9 (a Eqv9)) ((x a) (y a)) -> a (ensures (equal result x)) (if (fx> (same9 x y) 0) x y))",
         "(trait (Eqv9 a) (same9 ((x a) (y a)) -> i64)) (impl (Eqv9 i64) (def same9 ((x i64) (y i64)) -> i64 0)) (def plain-mx9 ((x i64) (y i64)) -> i64 (ensures (equal result x)) (if (fx> (same9 x y) 0) x y))",
@@ -25299,7 +25821,35 @@ def xal_st_prep_t9c_traits(lean_bin, tmp_dir, use_pre):
                                                                                 (
                                                                                     (
                                                                                         (
-                                                                                            xal_str_contains_p(lean_code, "AVal.sym \"cmp9\"")
+                                                                                            (
+                                                                                                (
+                                                                                                    (
+                                                                                                        (
+                                                                                                            (
+                                                                                                                (
+                                                                                                                    (
+                                                                                                                        xal_str_contains_p(lean_code, "AVal.sym \"cmp9\"")
+                                                                                                                        if al_truthy(xal_str_contains_p(lean_code, "def head_cmp9__xat_score9"))
+                                                                                                                        else None
+                                                                                                                    )
+                                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "def bigger9__xat_score9"))
+                                                                                                                    else None
+                                                                                                                )
+                                                                                                                if al_truthy(xal_str_contains_p(lean_code, "theorem use_ctor_recv9_spec"))
+                                                                                                                else None
+                                                                                                            )
+                                                                                                            if al_truthy(xal_str_contains_p(lean_code, "theorem use_field_recv9_spec"))
+                                                                                                            else None
+                                                                                                        )
+                                                                                                        if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_lvl9_cmp9"))
+                                                                                                        else None
+                                                                                                    )
+                                                                                                    if al_truthy(xal_str_contains_p(lean_code, "theorem __xat_impl_ord9_score9_cmp9_spec"))
+                                                                                                    else None
+                                                                                                )
+                                                                                                if al_truthy(xal_str_contains_p(lean_code, "def __xat_impl_ord9_score9_cmp9"))
+                                                                                                else None
+                                                                                            )
                                                                                             if al_truthy(xal_str_contains_p(lean_code, "theorem plain_mx9_spec"))
                                                                                             else None
                                                                                         )
