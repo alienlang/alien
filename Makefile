@@ -83,6 +83,9 @@ RUN_MODULES := $(addprefix tools/run/xa_run_,core.aln exec.aln) tools/xa_run.aln
 OPT_MODULES := $(addprefix tools/opt/xa_opt_,core.aln pure.aln laws_verify.aln egraph.aln rewrite.aln lean.aln selftest_a.aln selftest_b.aln guard.aln) tools/xa_opt.aln
 VERIFY_MODULES := $(addprefix tools/verify/xa_verify_,parse.aln audit.aln kernel.aln vc.aln vc_eval.aln traits.aln equiv.aln selftest.aln) tools/xa_verify.aln
 LEAN_MODULES := $(addprefix tools/lean/xa_lean_,frontend.aln prelude.aln values.aln typed.aln contracts.aln modules.aln pipeline.aln traits.aln selftest_core.aln selftest_types.aln) tools/xa_lean.aln
+# alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
+# emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
+FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln selftest.aln) tools/xa_fmt.aln
 
 # Cache primitives. Test the host once in Make, rather than probing GNU/BSD options on every cache access.
 ifeq ($(HOST_OS),Darwin)
@@ -504,7 +507,22 @@ build/alien-fuzz: tools/xa_fuzz.aln $(compiler-prereq) | build
 build/alien-ir-verify: tools/xa_ir_verify.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
-build/alien-fmt: tools/xa_fmt.aln $(compiler-prereq) | build
+# alien-fmt is split across tools/fmt/*.aln shards plus the tools/xa_fmt.aln driver (last: every macro a shard uses is
+# defined above it). They are concatenated in FMT_MODULES order, with one newline between shards, into the gitignored
+# build/xa_fmt_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_fmt_all.aln: $(FMT_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_fmt_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(FMT_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-fmt: build/xa_fmt_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # alien-run is split across tools/run/*.aln shards plus the tools/xa_run.aln driver (last: every macro a shard uses is
