@@ -1,6 +1,6 @@
-# Mini-Alien 6-Language Benchmark Specification
+# Mini-Alien 7-Language Benchmark Specification
 
-All 6 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.c`, `mini_alien.rs`, `mini_alien.go`, `mini_alien.erl`) MUST expose the exact same CLI and produce **100% bit-for-bit identical stdout** on all 4 workloads:
+All 7 implementations (`mini_alien.aln`, `mini_alien.py`, `mini_alien.js`, `mini_alien.c`, `mini_alien.rs`, `mini_alien.go`, `mini_alien.erl`) MUST expose the exact same CLI and produce **100% bit-for-bit identical stdout** on all 4 workloads:
 
 ## CLI Interface
 ```
@@ -47,7 +47,7 @@ build/alien-compiler --jit-aln bench/mini_alien.aln --call bm-live-codegen --arg
 ### 3. `parallel-batch <repo-root> <workers>`
 - Fixed 14-file list repeated 4 times (`56` jobs total):
   `src/xa_ir_asm.aln`, `src/xa_stdlib.aln`, `src/xa_stdlib_embed.aln`, `src/xa_air.aln`, `src/xa_air_lower.aln`, `src/xa_air_rt_w1_data.aln`, `src/xa_be_x64.aln`, `src/xa_be_a64.aln`, `src/xa_comp_analysis.aln`, `src/xa_comp_mod.aln`, `tools/xa_cli.aln`, `tools/xa_xao_linker.aln`, `tools/xa_eval_ext.aln`, `tools/xa_self_test.aln`.
-- Dispatch all 56 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
+- Dispatch all 56 jobs across parallel workers (Alien's persistent work-stealing `pmap` pool, Python `ProcessPoolExecutor`, Node.js `worker_threads` with `SharedArrayBuffer` + `Atomics.add`, C `pthreads`, Rust scoped threads, Go goroutines with `sync.WaitGroup` + `atomic.Int64`, Erlang BEAM `spawn_link` process pool). For Alien, `<workers>` selects the serial path at `1` or below and the runtime-managed pool otherwise; it does not set that pool's size.
 - **Erlang scheduler fairness (`+S 4:4`)**: The harness compiles (`ERL_AFLAGS="+S 4:4" erlc ...`) and runs (`erl +S 4:4 -noshell ...`) Erlang with 4 BEAM schedulers online so BEAM does not pay an artificial startup/coordination tax spawning 100+ idle schedulers on high-vCPU hosts, while matching the 4-worker concurrency of `parallel-batch`.
 - Each worker reads the file, parses all S-expressions, counts `(defuns, forms, nodes)` using the exact `count_nodes` rule above.
 - Sum across all 56 jobs and print exact line:
@@ -65,6 +65,7 @@ build/alien-compiler --jit-aln bench/mini_alien.aln --call bm-live-codegen --arg
 - Compile/load and execute each generated function cleanly using the language's real runtime codegen mechanism:
   - Alien: `(xa-jit-call forms fn-name (list n))` (in-process W^X JIT)
   - Python: `exec(src, ns)` + `ns[fn_name](n)`
+  - Node.js: `new Function("n", src)` + `fn(n)` (V8 runtime compilation)
   - C: emit C file -> `gcc -O2 -shared -fPIC` -> `dlopen`/`dlsym` -> call -> `dlclose` + unlink
   - Rust: emit `.rs` cdylib -> `rustc -O --crate-type cdylib` -> `dlopen`/`dlsym` (via tiny `extern "C"` FFI to `libc` `dlopen`) or standalone binary -> call -> unlink!
   - Go: emit `.go` plugin source -> `go build -buildmode=plugin -o gen_k.so gen_k.go` -> `plugin.Open`/`Lookup` -> call -> unlink

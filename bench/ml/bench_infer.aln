@@ -7,10 +7,11 @@
 ;;; linear projection storage bytes directly from loaded ModelWeights / QuantWeight.
 ;;;
 ;;; Run from repo root (alien-run forwards every argument after the script verbatim):
-;;;   build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>]
+;;;   build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>] [--json <path>]
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_infer.aln --run xa-cli-main
 
 (import exp.str :as strx)
+(import exp.sjson :as sjson)
 (import exp.sh :as sh)
 (import exp.ml.num :as num)
 (import exp.ml.runtime :as rt)
@@ -227,7 +228,7 @@
       (run-mode-trials! eng3 base-prompt scfg max-new n (fx+ i 1)
         (cons ttft-ms ttft-acc) (cons tpot-ms tpot-acc) (cons tput tput-acc)))))
 
-;; Benchmarks one quantization mode, returning (table-line linear-bytes fp32-ref-bytes).
+;; Benchmarks one quantization mode, returning (table-line linear-bytes fp32-ref-bytes metrics-map).
 (def- bench-mode! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                    (params (map str ten/Tensor)) (quant-mode sym)
                    (base-prompt (list i64)) (scfg samp/SamplingConfig)
@@ -253,18 +254,30 @@
            (med-tpot (percentile tpots 0.5 n))
            (med-tput (percentile tputs 0.5 n))
            (_td (assert-ok (cat label " teardown") (eng/infer-engine-teardown! eng2)))
+           (storage-ratio (if (fx> ref-fp32-bytes 0) (f64/ (f64 lin-bytes) (f64 ref-fp32-bytes)) 0.0))
+           (compression-x (if (fx> lin-bytes 0) (f64/ (f64 ref-fp32-bytes) (f64 lin-bytes)) 0.0))
+           (metrics (put (put (put (put (put (put (put (put (put (make-map)
+                                                                 "label" label)
+                                                            "median_ttft_ms" med-ttft)
+                                                       "p95_ttft_ms" p95-ttft)
+                                                  "median_tpot_ms" med-tpot)
+                                             "decode_tok_per_sec" med-tput)
+                                        "linear_bytes" lin-bytes)
+                                   "fp32_baseline_bytes" ref-fp32-bytes)
+                              "storage_ratio" storage-ratio)
+                         "compression_x" compression-x))
            (line (cat "| " (pad-right label 11) " | "
                       (pad-left (fmt2 med-ttft) 13) " | "
                       (pad-left (fmt2 p95-ttft) 13) " | "
                       (pad-left (fmt2 med-tpot) 13) " | "
                       (pad-left (fmt2 med-tput) 18) " | "
                       (pad-left (str lin-bytes) 12) " |")))
-      (list line lin-bytes ref-fp32-bytes))))
+      (list line lin-bytes ref-fp32-bytes metrics))))
 
 ;; Benchmarks Radix prefix cache cold TTFT vs warm hit TTFT on a 32-token shared system prompt.
 (def- bench-radix! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                     (params (map str ten/Tensor)) (scfg samp/SamplingConfig))
-  -> str (!io !fs !net !try)
+  -> (pair str (map str any)) (!io !fs !net !try)
   (let* ((rinit (eng/infer-engine-init-live! sess cfg params 'q8_vnni 128 4 t)))
     (assert-true "radix init ok" (ok-p rinit))
     (let* ((engine (cdr rinit))
@@ -281,15 +294,22 @@
            (cached (eng/rolloutresult-cached-prefix-tokens rr2))
            (_chk (assert-true "radix cached_prefix == 32" (fx= cached 32)))
            (_td (assert-ok "radix teardown" (eng/infer-engine-teardown! eng3)))
-           (speedup (if (f64> warm-ms 0.0) (f64/ cold-ms warm-ms) 0.0)))
-      (cat "Radix Prefix Cache (32-tok shared prefix): cold_ttft=" (fmt2 cold-ms)
-           " ms, warm_ttft=" (fmt2 warm-ms) " ms, cached_tokens=" (str cached)
-           ", TTFT speedup=" (fmt2 speedup) "x"))))
+           (speedup (if (f64> warm-ms 0.0) (f64/ cold-ms warm-ms) 0.0))
+           (metrics (put (put (put (put (put (make-map)
+                                             "prefix_tokens" 32)
+                                        "cached_tokens" cached)
+                                   "cold_ttft_ms" cold-ms)
+                              "warm_ttft_ms" warm-ms)
+                         "speedup" speedup))
+           (line (cat "Radix Prefix Cache (32-tok shared prefix): cold_ttft=" (fmt2 cold-ms)
+                      " ms, warm_ttft=" (fmt2 warm-ms) " ms, cached_tokens=" (str cached)
+                      ", TTFT speedup=" (fmt2 speedup) "x")))
+      (cons line metrics))))
 
 ;; Benchmarks CoW fork-rollouts (G=4 shared 24-tok prompt) vs 4 independent cold requests.
 (def- bench-fork! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                    (params (map str ten/Tensor)) (scfg samp/SamplingConfig)
-                   (max-new i64)) -> str (!io !fs !net !try)
+                   (max-new i64)) -> (pair str (map str any)) (!io !fs !net !try)
   (let* ((prompt (make-token-seq 10 24 200 nil))
          (rinit1 (eng/infer-engine-init-live! sess cfg params 'q8_vnni 128 4 t)))
     (assert-true "fork init ok" (ok-p rinit1))
@@ -319,15 +339,24 @@
                  (_tdi (assert-ok "indep teardown" (eng/infer-engine-teardown! eng-i2)))
                  (fork-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
                  (indep-ms (f64/ (f64 (fx- t3 t2)) 1.0e6))
-                 (speedup (if (f64> fork-ms 0.0) (f64/ indep-ms fork-ms) 0.0)))
-            (cat "Fork-Rollouts (G=4, 24-tok prompt): fork=" (fmt2 fork-ms)
-                 " ms (shared=" (str shared) " tok), indep=" (fmt2 indep-ms)
-                 " ms, speedup=" (fmt2 speedup) "x")))))))
+                 (speedup (if (f64> fork-ms 0.0) (f64/ indep-ms fork-ms) 0.0))
+                 (metrics (put (put (put (put (put (put (put (make-map)
+                                                             "group_size" 4)
+                                                        "prompt_tokens" 24)
+                                                   "max_new_tokens" max-new)
+                                              "shared_tokens" shared)
+                                         "fork_ms" fork-ms)
+                                    "indep_ms" indep-ms)
+                               "speedup" speedup))
+                 (line (cat "Fork-Rollouts (G=4, 24-tok prompt): fork=" (fmt2 fork-ms)
+                            " ms (shared=" (str shared) " tok), indep=" (fmt2 indep-ms)
+                            " ms, speedup=" (fmt2 speedup) "x")))
+            (cons line metrics)))))))
 
 ;; Benchmarks lossless speculative decoding (q4_g32 draft + FP32 target) with exact parity check.
 (def- bench-spec! ((sess rt/RtSession) (cfg mdl/InferModelConfig)
                    (params (map str ten/Tensor)) (prompt (list i64))
-                   (scfg samp/SamplingConfig) (max-new i64)) -> str (!io !fs !net !try)
+                   (scfg samp/SamplingConfig) (max-new i64)) -> (pair str (map str any)) (!io !fs !net !try)
   (let* ((rinit-d (eng/infer-engine-init-live! sess cfg params 'q4_g32 128 4 t))
          (rinit-t (eng/infer-engine-init-live! sess cfg params 'none 128 4 t))
          (rinit-ref (eng/infer-engine-init-live! sess cfg params 'none 128 4 t)))
@@ -358,10 +387,22 @@
                (_tdt (assert-ok "spec target teardown" (eng/infer-engine-teardown! t-final)))
                (_par (assert-true "spec greedy token-for-token parity" (equal spec-toks ref-toks)))
                (spec-ms (f64/ (f64 (fx- t1 t0)) 1.0e6))
-               (ref-ms (f64/ (f64 (fx- t-ref1 t-ref0)) 1.0e6)))
-          (cat "Speculative Decode (Q4_G32 draft + FP32 target, " (str (list-len spec-toks))
-               " tok): spec=" (fmt2 spec-ms) " ms, fp32_ref=" (fmt2 ref-ms)
-               " ms, parity=EXACT"))))))
+               (ref-ms (f64/ (f64 (fx- t-ref1 t-ref0)) 1.0e6))
+               (speedup (if (f64> spec-ms 0.0) (f64/ ref-ms spec-ms) 0.0))
+               (n-tok (list-len spec-toks))
+               (metrics (put (put (put (put (put (put (put (put (make-map)
+                                                                "draft_mode" "q4_g32")
+                                                           "target_mode" "fp32")
+                                                      "draft_k" 4)
+                                                 "tokens" n-tok)
+                                            "spec_ms" spec-ms)
+                                       "fp32_ref_ms" ref-ms)
+                                  "speedup" speedup)
+                             "exact_parity" (sjson/json-true)))
+               (line (cat "Speculative Decode (Q4_G32 draft + FP32 target, " (str n-tok)
+                          " tok): spec=" (fmt2 spec-ms) " ms, fp32_ref=" (fmt2 ref-ms)
+                          " ms, parity=EXACT")))
+          (cons line metrics))))))
 
 ;; Compiles the native C11 alien-ml-rt daemon with -O3 -march=native (AVX-512F + VNNI).
 (def- build-daemon! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
@@ -375,15 +416,50 @@
         (if (fx= (at rc 0) 0) b-path
           (error (cat "gcc build failed: " (at rc 2))))))))
 
+;; Parses a strict decimal integer string with a fallback default.
+(def- parse-int-or ((raw str) (fallback i64)) -> i64
+  (let ((v (strx/parse-int-strict raw)))
+    (if (null v) fallback v)))
+
+;; Builds the structured JSON payload describing model config and all measured inference metrics.
+(def- build-infer-json ((n-trials i64) (max-new i64)
+                        (m-fp32 (map str any)) (m-q8 (map str any))
+                        (m-vnni (map str any)) (m-q4 (map str any))
+                        (radix-m (map str any)) (fork-m (map str any))
+                        (spec-m (map str any)) (peak-bytes i64) (active-handles i64)) -> (map str any)
+  (let* ((model (put (put (put (put (put (put (put (put (put (put (put (put (make-map)
+                                                                            "arch" "llama")
+                                                                       "n_layers" 2)
+                                                                  "n_heads" 4)
+                                                             "n_kv_heads" 2)
+                                                        "d_model" 128)
+                                                   "head_dim" 32)
+                                              "d_ff" 256)
+                                         "vocab_size" 256)
+                                    "max_seq_len" 512)
+                               "prompt_len" 8)
+                          "max_new_tokens" max-new)
+                     "n_trials" n-trials))
+         (modes (put (put (put (put (make-map) "fp32" m-fp32) "q8_0" m-q8)
+                          "q8_vnni" m-vnni)
+                     "q4_g32" m-q4)))
+    (put (put (put (put (put (put (put (make-map) "model" model) "modes" modes)
+                             "radix_prefix_cache" radix-m)
+                        "fork_rollouts" fork-m)
+                   "speculative_decode" spec-m)
+              "peak_bytes" peak-bytes)
+         "active_handles" active-handles)))
+
 ;; ---------------------------------------------------------------------------
 ;; Command line
 ;; ---------------------------------------------------------------------------
 
 ;; Returns the usage text for the benchmark script.
 (def- bench-usage () -> str
-  (cat "Usage: build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>]\n"
-       "  --out <path>  also write the report atomically to <path> (its directory must exist)\n"
-       "  --help        print this help"))
+  (cat "Usage: build/alien-run -O2 bench/ml/bench_infer.aln [--out <path>] [--json <path>]\n"
+       "  --out <path>   also write the Markdown report atomically to <path> (its directory must exist)\n"
+       "  --json <path>  also write the structured metrics JSON atomically to <path> (its directory must exist)\n"
+       "  --help         print this help"))
 
 ;; Drops the runtime's own flags (--call fn, --args sexp, --gc-size n, --bench n, --gc-stats, --profile),
 ;; which `build/alien --run xa-cli-main` forwards in argv after applying them; args after `--` are kept verbatim.
@@ -398,40 +474,53 @@
     ((or (equal (car args) "--gc-stats") (equal (car args) "--profile")) (drop-runtime-flags (cdr args) acc))
     (t (drop-runtime-flags (cdr args) (cons (car args) acc)))))
 
-;; Parses arguments strictly: (ok . out-path-or-nil), (help . nil), or (err . message), so a typo
-;; or a missing --out value fails before the benchmark runs instead of being ignored.
-(def- parse-bench-args ((args (list str)) (out (? str))) -> (pair sym any)
+;; Parses arguments strictly: (ok . (out . json)) with each path or nil, (help . nil), or (err . message),
+;; so a typo, a missing, empty, or flag-like path, or a repeated flag fails before the benchmark runs.
+(def- parse-bench-args ((args (list str)) (out (? str)) (json (? str))) -> (pair sym any)
   (cond
-    ((null args) (cons 'ok out))
+    ((null args) (cons 'ok (cons out json)))
     ((or (equal (car args) "--help") (equal (car args) "-h")) (cons 'help nil))
-    ((equal (car args) "--out")
-     (cond
-       ((null (cdr args)) (cons 'err "--out requires a path"))
-       ((fx= (len (car (cdr args))) 0) (cons 'err "--out requires a non-empty path"))
-       ((not (null out)) (cons 'err "--out given more than once"))
-       (t (parse-bench-args (cdr (cdr args)) (car (cdr args))))))
+    ((or (equal (car args) "--out") (equal (car args) "--json"))
+     (let* ((flag (car args))
+            (seen (if (equal flag "--out") out json)))
+       (cond
+         ((null (cdr args)) (cons 'err (cat flag " requires a path")))
+         ((fx= (len (car (cdr args))) 0) (cons 'err (cat flag " requires a non-empty path")))
+         ((strx/starts-with (car (cdr args)) "-") (cons 'err (cat flag " requires a path, not a flag: " (car (cdr args)))))
+         ((not (null seen)) (cons 'err (cat flag " given more than once")))
+         ((equal flag "--out") (parse-bench-args (cdr (cdr args)) (car (cdr args)) json))
+         (t (parse-bench-args (cdr (cdr args)) out (car (cdr args)))))))
     (t (cons 'err (cat "unknown argument: " (car args))))))
 
-;; Returns why out-path cannot receive the report (its directory is missing, or it names a directory),
-;; or nil, so a bad --out fails before the benchmark runs rather than after.
-(def- out-path-problem ((out-path str)) -> (? str) !fs-ro
+;; Returns why out-path cannot receive the file written for flag (its directory is missing, or it names
+;; a directory), or nil, so a bad --out or --json fails before the benchmark runs rather than after.
+(def- out-path-problem ((flag str) (out-path str)) -> (? str) !fs-ro
   (cond
     ((or (fx= (at out-path (fx- (len out-path) 1)) 47) (sh/dir-p out-path))
-     (cat "--out must name a file, not a directory: " out-path))
+     (cat flag " must name a file, not a directory: " out-path))
     ((not (sh/dir-p (sh/dirname out-path)))
-     (cat "--out directory does not exist: " (sh/dirname out-path)))
+     (cat flag " directory does not exist: " (sh/dirname out-path)))
     (t nil)))
 
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Script entry: parses argv, rejects bad flags or an unusable --out path (exit 2), then runs the
+;; Script entry: parses argv, rejects bad flags or an unusable --out/--json path (exit 2), then runs the
 ;; benchmark. A bare `main` would never run under the alien-run shebang.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((argv (sys-argv))
-         (pr (parse-bench-args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil) nil))
-         (problem (if (and (eq (car pr) 'ok) (not (null (cdr pr)))) (out-path-problem (cdr pr)) nil)))
+         (pr (parse-bench-args (drop-runtime-flags (if (pairp argv) (cdr argv) nil) nil) nil nil))
+         (ok (eq (car pr) 'ok))
+         (out-path (if ok (car (cdr pr)) nil))
+         (json-path (if ok (cdr (cdr pr)) nil))
+         (out-problem (if (null out-path) nil (out-path-problem "--out" out-path)))
+         (json-problem (if (null json-path) nil (out-path-problem "--json" json-path)))
+         (problem (cond
+                    ((and (not (null out-path)) (not (null json-path)) (equal out-path json-path))
+                     "--out and --json must name different files")
+                    ((not (null out-problem)) out-problem)
+                    (t json-problem))))
     (cond
       ((eq (car pr) 'help)
        (print (bench-usage))
@@ -443,11 +532,11 @@
       ((not (null problem))
        (print-err (cat "bench_infer: " problem))
        2)
-      (t (run-bench! (cdr pr))))))
+      (t (run-bench! out-path json-path)))))
 
 ;; Runs the complete M9 inference benchmark suite and asserts weight footprint and zero leaks.
-;; With out-path, the report is written atomically before the pass marker is printed.
-(def- run-bench! ((out-path (? str))) -> i64 (!io !fs !fs-ro !net !exec !try)
+;; With out-path or json-path, each file is written atomically before the pass marker is printed.
+(def- run-bench! ((out-path (? str)) (json-path (? str))) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmpdir (sh/mktemp-dir "bench-infer"))
          (_td (assert-true "mktemp ok" (and (stringp tmpdir) (fx> (len tmpdir) 0)))))
     (print "=== Alien-ML Inference Benchmark (2L Llama, d=128, h=4, kv=2, ff=256, V=256, -O3 -march=native) ===")
@@ -471,9 +560,12 @@
                                     (r-vnni (bench-mode! sess cfg params 'q8_vnni base-prompt scfg max-new n-trials "Q8_VNNI"))
                                     (r-q4 (bench-mode! sess cfg params 'q4_g32 base-prompt scfg max-new n-trials "Q4_G32"))
                                     ;; Measure Radix prefix cache, CoW fork-rollouts, and Speculative decoding
-                                    (radix-line (bench-radix! sess cfg params scfg))
-                                    (fork-line (bench-fork! sess cfg params scfg 8))
-                                    (spec-line (bench-spec! sess cfg params (cons 10 base-prompt) scfg 12))
+                                    (r-radix (bench-radix! sess cfg params scfg))
+                                    (r-fork (bench-fork! sess cfg params scfg 8))
+                                    (r-spec (bench-spec! sess cfg params (cons 10 base-prompt) scfg 12))
+                                    (radix-line (car r-radix))
+                                    (fork-line (car r-fork))
+                                    (spec-line (car r-spec))
                                     ;; Real measured linear projection storage bytes (from loaded ModelWeights)
                                     (fp32-bytes (car (cdr r-fp32)))
                                     (q8-bytes (car (cdr r-q8)))
@@ -491,6 +583,12 @@
                                     (ah (map-get-or info "active_handles" "99"))
                                     (peak-b (map-get-or info "peak_bytes" "0"))
                                     (_ah (assert-true "active_handles == 0" (equal ah "0")))
+                                    (infer-json (build-infer-json
+                                                  n-trials max-new
+                                                  (list-nth r-fp32 3) (list-nth r-q8 3)
+                                                  (list-nth r-vnni 3) (list-nth r-q4 3)
+                                                  (cdr r-radix) (cdr r-fork) (cdr r-spec)
+                                                  (parse-int-or peak-b 0) (parse-int-or ah 0)))
                                     (report (cat "\n"
                                                  "| Mode        | Med TTFT (ms) | P95 TTFT (ms) | Med TPOT (ms) | Decode Tok/s       | Linear Bytes |\n"
                                                  "|-------------|---------------|---------------|---------------|--------------------|--------------|\n"
@@ -510,6 +608,10 @@
                                ;; write-atomic returns nil on failure: fail before printing the pass marker.
                                (assert-true (cat "write --out " (if (null out-path) "" out-path))
                                  (or (null out-path) (sh/write-atomic out-path report 420)))
+                               (assert-true (cat "write --json " (if (null json-path) "" json-path))
+                                 (or (null json-path)
+                                     (sh/write-atomic json-path (cat (sjson/encode-pretty infer-json) "\n") 420)))
+                               (if (null json-path) nil (print (cat "Wrote Alien-ML inference JSON: " json-path)))
                                (print report)
                                0))))
                        (_st (rt/rt-stop sess)))
@@ -519,6 +621,6 @@
       (sh/rm-rf tmpdir)
       (let ((rc (if (and (vecp run-res) (eq (at run-res 0) 'ok)) (at run-res 1) 1)))
         (if (not (and (vecp run-res) (eq (at run-res 0) 'ok)))
-          (print (cat "ERROR: " (format-sexp run-res)))
+          (print-err (cat "ERROR: " (format-sexp run-res)))
           nil)
         rc))))

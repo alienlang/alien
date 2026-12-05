@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # bench/acr/conc_bench/run_conc_bench.sh
-# Fair, apples-to-apples 5-language concurrency & HTTP/1.1 benchmark runner:
-#   Alien ACR (--acr -O2) vs Go vs Erlang (BEAM) vs C (pthreads/epoll) vs Rust (std)
+# Fair, apples-to-apples 6-language concurrency & HTTP/1.1 benchmark runner:
+#   Alien ACR (--acr -O2) vs Go vs Erlang (BEAM) vs Node.js vs C (pthreads/epoll) vs Rust (std)
 # Zero Python dependencies: pure bash + awk + /usr/bin/time.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+OUT_JSON_EXPLICIT=0
+if [ -n "${OUT_JSON:-}" ]; then
+  OUT_JSON_EXPLICIT=1
+fi
 OUT_JSON="${OUT_JSON:-$SCRIPT_DIR/results.json}"
 RUNS="${RUNS:-3}"
 
@@ -33,7 +37,7 @@ EXP_CHURN_CHK="$((3 * CHURN_N * (CHURN_N - 1) / 2 + 7 * CHURN_N))"
 EXP_HTTP_CHK="$((HTTP_CLIENTS * HTTP_REQS * 3057))"
 
 # Preflight check required tools
-for tool in go erlc erl gcc rustc /usr/bin/time awk sort; do
+for tool in go erlc erl gcc rustc /usr/bin/time awk sort ps; do
   if ! command -v "$tool" >/dev/null 2>&1; then
     echo "ERROR: required tool not found: $tool" >&2
     exit 1
@@ -44,11 +48,72 @@ if [ ! -x "$REPO_ROOT/build/alien" ]; then
   exit 1
 fi
 
+# Resolve the real Node.js binary once (bypassing telemetry wrappers such as nodejs-wrapper -> scribe_cat)
+HAVE_NODE=0
+NODE_BIN=""
+NODE_RAW=""
+if command -v node >/dev/null 2>&1; then
+  NODE_RAW="$(command -v node)"
+  NODE_CAND="$("$NODE_RAW" -p 'process.execPath' 2>/dev/null || true)"
+  if [ -n "$NODE_CAND" ] && [ -f "$NODE_CAND" ] && [ -x "$NODE_CAND" ]; then
+    NODE_BIN="$NODE_CAND"
+  else
+    NODE_BIN="$NODE_RAW"
+  fi
+  HAVE_NODE=1
+else
+  echo "[SKIP] conc_bench Node.js arm: node not found"
+  if [ "$OUT_JSON_EXPLICIT" -eq 0 ]; then
+    OUT_JSON="$SCRIPT_DIR/results.partial.json"
+  fi
+fi
+
 WORK_DIR="$(mktemp -d /tmp/conc_bench_XXXXXX)"
+
+# List a root PID and all its live descendant PIDs (handles both single-process and cluster servers).
+proc_tree_pids() {
+  local root="$1"
+  ps -eo pid=,ppid= 2>/dev/null | awk -v root="$root" '
+    { kids[$2] = kids[$2] " " $1 }
+    END {
+      q[1] = root; qh = 1; qt = 1; seen[root] = 1
+      while (qh <= qt) {
+        p = q[qh++]
+        print p
+        n = split(kids[p], arr, " ")
+        for (i = 1; i <= n; i++) {
+          if (arr[i] != "" && !(arr[i] in seen)) {
+            seen[arr[i]] = 1
+            q[++qt] = arr[i]
+          }
+        }
+      }
+    }
+  '
+}
+
+# Sum kernel VmHWM (kB) across a process and all its live descendants.
+proc_tree_vmhwm_kb() {
+  local root="$1"
+  local total=0 p hwm
+  for p in $(proc_tree_pids "$root"); do
+    if [ -r "/proc/$p/status" ]; then
+      hwm="$(awk '/^VmHWM:/ {print $2; exit}' "/proc/$p/status" 2>/dev/null || echo 0)"
+      total=$((total + ${hwm:-0}))
+    fi
+  done
+  echo "$total"
+}
+
 stop_http_server() {
   if [ -n "$SERVER_PID" ]; then
+    local desc
+    desc="$(proc_tree_pids "$SERVER_PID" | grep -v "^${SERVER_PID}$" || true)"
     kill -TERM "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
+    if [ -n "$desc" ]; then
+      kill -TERM $desc 2>/dev/null || true
+    fi
     SERVER_PID=""
   fi
 }
@@ -57,12 +122,23 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 # Version strings for metadata
 GO_VER="$(go version | awk '{print $3}')"
 ERL_VER="OTP-$(erl -noshell -eval 'io:format("~s", [erlang:system_info(otp_release)]), halt().')"
+NODE_VER=""
+if [ "$HAVE_NODE" -eq 1 ]; then
+  NODE_VER="$("$NODE_BIN" --version)"
+fi
 GCC_VER="$(gcc --version | head -n1)"
 RUST_VER="$(rustc --version)"
 ALIEN_GIT="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 CPU_COUNT="$(nproc 2>/dev/null || echo unknown)"
 
-echo "=== Compiling all 5 languages + shared HTTP/1.1 load generator ==="
+if [ "$HAVE_NODE" -eq 1 ]; then
+  echo "=== Compiling / checking all 6 languages + shared HTTP/1.1 load generator ==="
+  if [ "$NODE_BIN" != "$NODE_RAW" ]; then
+    echo "Resolved Node.js interpreter: $NODE_BIN (bypassing wrapper $NODE_RAW)"
+  fi
+else
+  echo "=== Compiling 5 languages (Node.js skipped) + shared HTTP/1.1 load generator ==="
+fi
 (
   cd "$REPO_ROOT"
   ./build/alien --acr -O2 --lib-dir lib --file "$SCRIPT_DIR/bench_alien.aln" --bin "$WORK_DIR/bench_alien"
@@ -70,10 +146,17 @@ echo "=== Compiling all 5 languages + shared HTTP/1.1 load generator ==="
 go build -o "$WORK_DIR/bench_go" "$SCRIPT_DIR/bench_go.go"
 go build -o "$WORK_DIR/http_loadgen" "$SCRIPT_DIR/http_loadgen.go"
 erlc -o "$WORK_DIR" "$SCRIPT_DIR/bench_erl.erl"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  "$NODE_BIN" --check "$SCRIPT_DIR/bench_node.js"
+fi
 gcc -O2 -pthread -Wall -Wextra -o "$WORK_DIR/bench_c" "$SCRIPT_DIR/bench_c.c"
 rustc -O -o "$WORK_DIR/bench_rust" "$SCRIPT_DIR/bench_rust.rs"
 echo "Compiled successfully into $WORK_DIR"
-echo "Versions: Alien ACR ($ALIEN_GIT) | Go ($GO_VER) | Erlang ($ERL_VER) | $GCC_VER | $RUST_VER | W=$WORKERS | runs=$RUNS"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  echo "Versions: Alien ACR ($ALIEN_GIT) | Go ($GO_VER) | Erlang ($ERL_VER) | Node.js ($NODE_VER) | $GCC_VER | $RUST_VER | W=$WORKERS | runs=$RUNS"
+else
+  echo "Versions: Alien ACR ($ALIEN_GIT) | Go ($GO_VER) | Erlang ($ERL_VER) | $GCC_VER | $RUST_VER | W=$WORKERS | runs=$RUNS"
+fi
 echo ""
 
 # Extract key=value from a RESULT line
@@ -177,10 +260,10 @@ run_http_bench() (
       exit 1
     fi
 
-    # Capture server VmHWM before shutdown if readable
+    # Capture server VmHWM (summed across server process tree for cluster servers) before shutdown
     local rss_kb=0
     if [ -r "/proc/$SERVER_PID/status" ]; then
-      rss_kb="$(awk '/^VmHWM:/ {print $2; exit}' "/proc/$SERVER_PID/status" 2>/dev/null || echo 0)"
+      rss_kb="$(proc_tree_vmhwm_kb "$SERVER_PID")"
     fi
 
     stop_http_server
@@ -206,11 +289,16 @@ run_http_bench() (
 )
 
 declare -A RES
-LANGS=(alien go erl c rust)
+if [ "$HAVE_NODE" -eq 1 ]; then
+  LANGS=(alien go erl node c rust)
+else
+  LANGS=(alien go erl c rust)
+fi
 declare -A LANG_LABEL=(
   [alien]="Alien ACR"
   [go]="Go"
   [erl]="Erlang/BEAM"
+  [node]="Node.js"
   [c]="C (pthreads/epoll)"
   [rust]="Rust (std)"
 )
@@ -219,6 +307,9 @@ echo "=== [1/5] Running pingpong (rounds=$PP_ROUNDS, hops=$((PP_ROUNDS*2)), medi
 RES[pingpong:alien]="$(run_actor_bench alien pingpong "$EXP_PP_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- pingpong "$PP_ROUNDS")"
 RES[pingpong:go]="$(run_actor_bench go pingpong "$EXP_PP_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" pingpong "$PP_ROUNDS")"
 RES[pingpong:erl]="$(run_actor_bench erl pingpong "$EXP_PP_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra pingpong "$PP_ROUNDS")"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  RES[pingpong:node]="$(run_actor_bench node pingpong "$EXP_PP_CHK" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" pingpong "$PP_ROUNDS")"
+fi
 RES[pingpong:c]="$(run_actor_bench c pingpong "$EXP_PP_CHK" "$WORK_DIR/bench_c" pingpong "$PP_ROUNDS")"
 RES[pingpong:rust]="$(run_actor_bench rust pingpong "$EXP_PP_CHK" "$WORK_DIR/bench_rust" pingpong "$PP_ROUNDS")"
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[pingpong:$l]}"; done
@@ -228,6 +319,9 @@ echo "=== [2/5] Running ring (N=$RING_N, M=$RING_M, hops=$EXP_RING_CHK, median o
 RES[ring:alien]="$(run_actor_bench alien ring "$EXP_RING_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- ring "$RING_N" "$RING_M")"
 RES[ring:go]="$(run_actor_bench go ring "$EXP_RING_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" ring "$RING_N" "$RING_M")"
 RES[ring:erl]="$(run_actor_bench erl ring "$EXP_RING_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra ring "$RING_N" "$RING_M")"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  RES[ring:node]="$(run_actor_bench node ring "$EXP_RING_CHK" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" ring "$RING_N" "$RING_M")"
+fi
 RES[ring:c]="$(run_actor_bench c ring "$EXP_RING_CHK" "$WORK_DIR/bench_c" ring "$RING_N" "$RING_M")"
 RES[ring:rust]="$(run_actor_bench rust ring "$EXP_RING_CHK" "$WORK_DIR/bench_rust" ring "$RING_N" "$RING_M")"
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[ring:$l]}"; done
@@ -237,6 +331,9 @@ echo "=== [3/5] Running fanout (N=$FANOUT_GREEN_N green / N=$FANOUT_OSTHREAD_N O
 RES[fanout:alien]="$(run_actor_bench alien fanout "$EXP_FANOUT_GREEN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- fanout "$FANOUT_GREEN_N")"
 RES[fanout:go]="$(run_actor_bench go fanout "$EXP_FANOUT_GREEN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" fanout "$FANOUT_GREEN_N")"
 RES[fanout:erl]="$(run_actor_bench erl fanout "$EXP_FANOUT_GREEN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra fanout "$FANOUT_GREEN_N")"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  RES[fanout:node]="$(run_actor_bench node fanout "$EXP_FANOUT_GREEN_CHK" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" fanout "$FANOUT_GREEN_N")"
+fi
 RES[fanout:c]="$(run_actor_bench c fanout "$EXP_FANOUT_OS_CHK" "$WORK_DIR/bench_c" fanout "$FANOUT_OSTHREAD_N")"
 RES[fanout:rust]="$(run_actor_bench rust fanout "$EXP_FANOUT_OS_CHK" "$WORK_DIR/bench_rust" fanout "$FANOUT_OSTHREAD_N")"
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[fanout:$l]}"; done
@@ -246,6 +343,9 @@ echo "=== [4/5] Running churn (N=$CHURN_N, batch=$CHURN_BATCH, median of $RUNS) 
 RES[churn:alien]="$(run_actor_bench alien churn "$EXP_CHURN_CHK" env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- churn "$CHURN_N" "$CHURN_BATCH")"
 RES[churn:go]="$(run_actor_bench go churn "$EXP_CHURN_CHK" env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" churn "$CHURN_N" "$CHURN_BATCH")"
 RES[churn:erl]="$(run_actor_bench erl churn "$EXP_CHURN_CHK" erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra churn "$CHURN_N" "$CHURN_BATCH")"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  RES[churn:node]="$(run_actor_bench node churn "$EXP_CHURN_CHK" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" churn "$CHURN_N" "$CHURN_BATCH")"
+fi
 RES[churn:c]="$(run_actor_bench c churn "$EXP_CHURN_CHK" "$WORK_DIR/bench_c" churn "$CHURN_N" "$CHURN_BATCH")"
 RES[churn:rust]="$(run_actor_bench rust churn "$EXP_CHURN_CHK" "$WORK_DIR/bench_rust" churn "$CHURN_N" "$CHURN_BATCH")"
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[churn:$l]}"; done
@@ -255,6 +355,9 @@ echo "=== [5/5] Running http_ka (${HTTP_CLIENTS} clients x ${HTTP_REQS} reqs = $
 RES[http_ka:alien]="$(run_http_bench alien env ALIEN_ACR_WORKERS="$WORKERS" "$WORK_DIR/bench_alien" -- http_server 0)"
 RES[http_ka:go]="$(run_http_bench go env GOMAXPROCS="$WORKERS" "$WORK_DIR/bench_go" http_server 0)"
 RES[http_ka:erl]="$(run_http_bench erl erl "+S" "$WORKERS:$WORKERS" "+P" 1048576 -noshell -pa "$WORK_DIR" -s bench_erl main -extra http_server 0)"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  RES[http_ka:node]="$(run_http_bench node env WORKERS="$WORKERS" "$NODE_BIN" "$SCRIPT_DIR/bench_node.js" http_server 0 "$WORKERS")"
+fi
 RES[http_ka:c]="$(run_http_bench c "$WORK_DIR/bench_c" http_server 0)"
 RES[http_ka:rust]="$(run_http_bench rust "$WORK_DIR/bench_rust" http_server 0)"
 for l in "${LANGS[@]}"; do echo "  [$l] ${RES[http_ka:$l]}"; done
@@ -282,6 +385,9 @@ jesc() {
   echo "      \"alien\": \"Alien ACR ($ALIEN_GIT, --acr -O2)\","
   echo "      \"go\": \"$(jesc "$GO_VER")\","
   echo "      \"erlang\": \"$(jesc "$ERL_VER")\","
+  if [ "$HAVE_NODE" -eq 1 ]; then
+    echo "      \"node\": \"$(jesc "$NODE_VER")\","
+  fi
   echo "      \"c\": \"$(jesc "$GCC_VER")\","
   echo "      \"rust\": \"$(jesc "$RUST_VER")\""
   echo "    },"
@@ -364,12 +470,21 @@ jesc() {
 
 echo ""
 echo "================================================================================"
-echo "  5-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (median of $RUNS, W=$WORKERS)"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  echo "  6-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (median of $RUNS, W=$WORKERS)"
+else
+  echo "  5-LANGUAGE CONCURRENCY & HTTP/1.1 BENCHMARK SUMMARY (Node.js skipped; median of $RUNS, W=$WORKERS)"
+fi
 echo "  All checksums matched their expected values on every run (fanout uses separate actor counts)."
 echo "================================================================================"
 echo ""
-echo "| Workload | Metric | Alien ACR | Go ($GO_VER) | Erlang ($ERL_VER) | C (pthreads/epoll) | Rust (std) |"
-echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+if [ "$HAVE_NODE" -eq 1 ]; then
+  echo "| Workload | Metric | Alien ACR | Go ($GO_VER) | Erlang ($ERL_VER) | Node.js ($NODE_VER) | C (pthreads/epoll) | Rust (std) |"
+  echo "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+else
+  echo "| Workload | Metric | Alien ACR | Go ($GO_VER) | Erlang ($ERL_VER) | C (pthreads/epoll) | Rust (std) |"
+  echo "| --- | --- | ---: | ---: | ---: | ---: | ---: |"
+fi
 
 # Row 1: pingpong
 printf "| \`pingpong\` (%d rounds / %d hops) | ns/hop (wall ms) |" "$PP_ROUNDS" "$((PP_ROUNDS * 2))"
@@ -421,7 +536,9 @@ echo ""
 echo ""
 echo "Saved structured JSON results to: $OUT_JSON"
 
-if [ "${UPDATE_BENCH_DOCS:-1}" = "1" ] && [ "$OUT_JSON" -ef "$SCRIPT_DIR/results.json" ] \
+if [ "$HAVE_NODE" -eq 0 ]; then
+  echo "[SKIP] PARTIAL RUN: Node.js arm skipped; committed results.json and benchmark docs left untouched"
+elif [ "${UPDATE_BENCH_DOCS:-1}" = "1" ] && [ "$OUT_JSON" -ef "$SCRIPT_DIR/results.json" ] \
   && [ -x "$REPO_ROOT/build/alien-run" ] && [ -x "$REPO_ROOT/scripts/update-bench-docs.aln" ]; then
   echo ""
   echo "=== Updating benchmark charts & docs via scripts/update-bench-docs.aln ==="
