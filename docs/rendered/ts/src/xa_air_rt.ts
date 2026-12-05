@@ -2097,8 +2097,6 @@ export function xaAirRtAppleSysPalName(sname: unknown): unknown {
     return "rt_pal_munmap";
   } else if (al_equal(sname, "mprotect")) {
     return "rt_pal_mprotect";
-  } else if (al_equal(sname, "madvise")) {
-    return "rt_pal_madvise";
   } else if (al_equal(sname, "close")) {
     return "rt_pal_close";
   } else if (al_equal(sname, "read")) {
@@ -4178,6 +4176,7 @@ export function xaAirRtCoreData(): unknown {
     [sym("data"), "rt_d_type_map", "string", "map"],
     [sym("data"), "rt_d_type_i32v", "string", "i32-vec"],
     [sym("data"), "rt_d_type_slice", "string", "slice"],
+    [sym("data"), "rt_d_type_strbuf", "string", "strbuf"],
     [sym("data"), "rt_d_type_f64", "string", "f64"],
     [sym("data"), "rt_d_type_u8v", "string", "u8-vec"],
     [sym("data"), "rt_d_type_f64v", "string", "f64-vec"],
@@ -4650,6 +4649,7 @@ export function xaAirRtCoreIoErrRoutines(): unknown {
             [sym("if"), [sym("=="), sym("kind"), 168n], [sym("ret"), [sym("data"), "rt_d_type_map"]]],
             [sym("if"), [sym("=="), sym("kind"), 184n], [sym("ret"), [sym("data"), "rt_d_type_i32v"]]],
             [sym("if"), [sym("=="), sym("kind"), 200n], [sym("ret"), [sym("data"), "rt_d_type_slice"]]],
+            [sym("if"), [sym("=="), sym("kind"), 208n], [sym("ret"), [sym("data"), "rt_d_type_strbuf"]]],
             [sym("if"), [sym("=="), sym("kind"), 216n], [sym("ret"), [sym("data"), "rt_d_type_f64"]]],
             [sym("if"), [sym("=="), sym("kind"), 248n], [sym("ret"), [sym("data"), "rt_d_type_u8v"]]],
             [sym("if"), [sym("=="), sym("kind"), 56n], [sym("ret"), [sym("data"), "rt_d_type_f64v"]]],
@@ -13923,6 +13923,18 @@ export function xaAirRtBcloTable(): unknown {
     ["bytes_skip_ws", 2n],
     ["bytes_scan_atom", 2n],
     ["bytes_find_byte", 3n],
+    ["bytes_find_byte_in", 4n],
+    ["bytes_find_json_special", 3n],
+    ["bytes_skip_json_ws", 3n],
+    ["strbuf_new", 1n],
+    ["strbufp", 1n],
+    ["strbuf_len", 1n],
+    ["strbuf_to_str", 1n],
+    ["strbuf_clear", 1n],
+    ["strbuf_push_byte", 2n],
+    ["strbuf_push_str", 2n],
+    ["strbuf_push_i64", 2n],
+    ["strbuf_push_slice", 4n],
     ["bytes_i64_at", 2n],
     ["slice", 3n],
     ["slicep", 1n],

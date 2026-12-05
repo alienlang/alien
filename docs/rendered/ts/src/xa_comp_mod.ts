@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 941 fns, 0 structs | 107 effectful]
+// [Alien pure view (ts) | 922 fns, 0 structs | 107 effectful]
 // effects: sys-exec=2, xa-jit-call=3, io=5
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -4030,10 +4030,7 @@ export function xaXaoChkIfitems(xs: unknown): unknown {
                               (al_equal(mh, "__xa_data_base") ? xaXaoDbasePinOkP(m) : null),
                               () => al_or(
                                 (al_equal(mh, "__xa_type_meta") ? xaTaValidMetaP(m) : null),
-                                () => al_or(
-                                  (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null),
-                                  () => (al_truthy(xaStrIn(mh, "__xa_trait_meta", "__xa_impl_meta")) ? xaTrValidMetaP(m) : null)
-                                )
+                                () => (al_equal(mh, "__xa_mod_meta") ? xaModValidMetaP(m) : null)
                               )
                             )
                         )
@@ -4307,7 +4304,7 @@ export function xaCompileXaoA64CoreFmt(forms0: unknown, objid: unknown, extalist
     )
   );
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
-  const mod1s0 = xaShakeMod(xaTrmKeepImpls(mod1u), null);
+  const mod1s0 = xaShakeMod(mod1u, null);
   const mod1s = (
     al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u))
       ? mod1s0
@@ -4699,7 +4696,7 @@ export function xaCompileXaoAirX64CoreFmt(forms0: unknown, objid: unknown, extal
     )
   );
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
-  const mod1s0 = xaShakeMod(xaTrmKeepImpls(mod1u), null);
+  const mod1s0 = xaShakeMod(mod1u, null);
   const mod1s = (
     al_eq(xaCmodXcmfunord(mod1s0), xaCmodXcmfunord(mod1u))
       ? mod1s0
@@ -4880,242 +4877,6 @@ export function xaCompileXao7AirX64(forms: unknown, objid: unknown, extforms: un
   return xaCompileXao7AirX64Core(forms, objid, head(u), null, tail(u));
 }
 
-/**
- * Extract the bare type-parameter symbol of a generic header entry: the entry itself for a plain parameter or an
- * `!e` effect variable, and `a` for a constrained pair `(a Ord ...)` whose tail names the traits it implements.
- */
-export function xaTrmHdrTp(p: unknown): unknown {
-  if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)))) {
-    return head(p);
-  } else {
-    return p;
-  }
-}
-
-/** Drop the trait constraints from a generic header tail, keeping the bare type and effect parameters in order. */
-export function xaTrmHdrBareTail(ps: unknown, acc: unknown): unknown {
-  if ((pairp(ps) === null)) {
-    return reverse(acc);
-  } else {
-    return xaTrmHdrBareTail(tail(ps), cons(xaTrmHdrTp(head(ps)), acc));
-  }
-}
-
-/**
- * Rebuild a `def` header without its trait constraints, so a walker that only needs `(name a b !e)` reads the
- * same shape whether or not the source constrained the parameters.
- */
-export function xaTrmHdrBare(hdr: unknown): unknown {
-  if ((pairp(hdr) && symbolp(head(hdr)) && al_truthy(xaProperListP(hdr)))) {
-    return cons(head(hdr), xaTrmHdrBareTail(tail(hdr), null));
-  } else {
-    return hdr;
-  }
-}
-
-/** Test whether a top-level form head names a function definition that can appear as an impl method. */
-export function xaTrmDefHeadP(hn: unknown): unknown {
-  return (
-    al_equal(hn, "def") ||
-    (al_equal(hn, "defun") || (al_equal(hn, "def-") || al_equal(hn, "defun-local")))
-  );
-}
-
-/** Test whether a top-level form is a `(trait ...)` declaration. */
-export function xaTrmTraitFormP(f: unknown): unknown {
-  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "trait")));
-}
-
-/** Test whether a top-level form is an `(impl ...)` block. */
-export function xaTrmImplFormP(f: unknown): unknown {
-  return (pairp(f) && (symbolp(head(f)) && al_equal(stringDowncase(String(head(f))), "impl")));
-}
-
-/** Fold one byte of a lowered impl name: digits, lowercase letters and `_` survive, everything else becomes `_`. */
-export function xaTrmSanitizeLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    const c = al_at(s, i);
-    const okp = (
-      (al_bool((c >= 97n)) && al_bool((c <= 122n))) ||
-      ((al_bool((c >= 48n)) && al_bool((c <= 57n))) || al_bool((c === 95n)))
-    );
-    return xaTrmSanitizeLoop(s, al_wrap((i + 1n)), n, (acc + (al_truthy(okp) ? al_sub(s, i, al_wrap((i + 1n))) : "_")));
-  }
-}
-
-/** Lowercase and sanitize one component of a lowered impl function name. */
-export function xaTrmSanitize(s0: unknown): unknown {
-  const s = stringDowncase(s0);
-  return xaTrmSanitizeLoop(s, 0n, al_len(s), "");
-}
-
-/** Build the lowered global name `__xat_impl_<trait>_<type>_<method>` of one impl method. */
-export function xaTrmImplFnName(trait: unknown, type: unknown, method: unknown): unknown {
-  return ("__xat_impl_" + (xaTrmSanitize(trait) + ("_" + (xaTrmSanitize(type) + ("_" + xaTrmSanitize(method))))));
-}
-
-/**
- * Test whether a name is a lowered impl method, the form tree shaking has to keep reachable from constrained
- * generics and trait calls even when only a dispatch site names it.
- */
-export function xaTrmImplFnP(nm: unknown): unknown {
-  return (stringp(nm) && (al_bool((al_len(nm) >= 11n)) && al_equal(al_sub(nm, 0n, 11n), "__xat_impl_")));
-}
-
-/**
- * Lowercased `(trait . type)` names of an `(impl (Ord i64) ...)` header, or nil when the header is malformed;
- * a parameterized impl type `(list a)` contributes its head name, exactly as the lowering contract spells it.
- */
-export function xaTrmImplHead(f: unknown): unknown {
-  if ((pairp(f) && pairp(tail(f)) && pairp(nth(1n, f)) && pairp(tail(nth(1n, f))))) {
-    const h = nth(1n, f);
-    const tr = head(h);
-    const ty0 = nth(1n, h);
-    const ty = (pairp(ty0) ? head(ty0) : ty0);
-    if ((symbolp(tr) && (!(tr === null)) && symbolp(ty) && (!(ty === null)))) {
-      return cons(stringDowncase(String(tr)), stringDowncase(String(ty)));
-    } else {
-      return null;
-    }
-  } else {
-    return null;
-  }
-}
-
-/**
- * Rewrite one impl method into a top-level definition of its lowered name, keeping the original definition head
- * (so a `def-` method stays module-private), the generic header tail, parameter list, return type, effects and
- * body; a malformed method yields nil so the unit's own compile diagnoses it.
- */
-export function xaTrmLowerMethod(m: unknown, trait: unknown, type: unknown): unknown {
-  if ((pairp(m) &&
-    symbolp(head(m)) &&
-    al_truthy(xaProperListP(m)) &&
-    pairp(tail(m)) &&
-    pairp(tail(tail(m))) &&
-    al_truthy(xaTrmDefHeadP(stringDowncase(String(head(m))))))) {
-    const hdr = nth(1n, m);
-    const nm = xaDefHdrName(hdr);
-    if ((nm === null)) {
-      return null;
-    } else {
-      const lname = stringToSymbol(xaTrmImplFnName(trait, type, stringDowncase(String(nm))));
-      const nhdr = (pairp(hdr) ? cons(lname, tail(hdr)) : lname);
-      return cons(head(m), cons(nhdr, tail(tail(m))));
-    }
-  } else {
-    return null;
-  }
-}
-
-/** Lower every method of one `(impl ...)` block. */
-export function xaTrmLowerImplMethods(ms: unknown, trait: unknown, type: unknown, acc: unknown): unknown {
-  if ((pairp(ms) === null)) {
-    return reverse(acc);
-  } else {
-    const lw = xaTrmLowerMethod(head(ms), trait, type);
-    return xaTrmLowerImplMethods(tail(ms), trait, type, ((lw === null) ? acc : cons(lw, acc)));
-  }
-}
-
-/** Lower every `(impl ...)` block of a top-level form list to its `def` methods, in source order. */
-export function xaTrmLowerImpls(forms: unknown, acc: unknown): unknown {
-  if ((pairp(forms) === null)) {
-    return reverse(acc);
-  } else {
-    const f = head(forms);
-    return xaTrmLowerImpls(tail(forms), (
-      al_truthy(xaTrmImplFormP(f))
-        ? (() => {
-          const hd = xaTrmImplHead(f);
-          if ((hd === null)) {
-            return acc;
-          } else {
-            return xaRevPrepend(xaTrmLowerImplMethods(tail(tail(f)), head(hd), tail(hd), null), acc);
-          }
-        })()
-        : acc
-    ));
-  }
-}
-
-/** Collect the method names a `(trait ...)` declaration introduces, so they become interface triggers. */
-export function xaTrmTraitMethodNames(ms: unknown, acc: unknown): unknown {
-  if ((pairp(ms) === null)) {
-    return acc;
-  } else {
-    const m = head(ms);
-    const mh = (pairp(m) ? head(m) : null);
-    const nm = ((symbolp(mh) && (!(mh === null))) ? mh : ((pairp(mh) && symbolp(head(mh)) && (!(head(mh) === null))) ? head(mh) : null));
-    return xaTrmTraitMethodNames(tail(ms), ((nm === null) ? acc : cons(stringDowncase(String(nm)), acc)));
-  }
-}
-
-/**
- * Collect XIF1 trigger names from every `(trait ...)` and `(impl ...)` form of a unit: the trait name, each trait
- * method name and each impl's trait and type name, so a sibling unit that mentions any of them pulls this
- * module's interface and its lowered impl signatures.
- */
-export function xaTrmFormTriggers(forms: unknown, acc: unknown): unknown {
-  if ((pairp(forms) === null)) {
-    return acc;
-  } else {
-    const f = head(forms);
-    if (al_truthy(xaTrmTraitFormP(f))) {
-      const hdr = (pairp(tail(f)) ? nth(1n, f) : null);
-      const tn = ((symbolp(hdr) && (!(hdr === null))) ? hdr : ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null))) ? head(hdr) : null));
-      const acc1 = ((tn === null) ? acc : cons(stringDowncase(String(tn)), acc));
-      return xaTrmFormTriggers(tail(forms), xaTrmTraitMethodNames(tail(tail(f)), acc1));
-    } else if (al_truthy(xaTrmImplFormP(f))) {
-      const hd = xaTrmImplHead(f);
-      return xaTrmFormTriggers(tail(forms), ((hd === null) ? acc : cons(head(hd), cons(tail(hd), acc))));
-    } else {
-      return xaTrmFormTriggers(tail(forms), acc);
-    }
-  }
-}
-
-/**
- * Keep only the lowered impl methods of a name list, the tree-shaking roots a trait call or constrained generic
- * can reach through a dispatch site no reachability scan can name.
- */
-export function xaTrmImplRoots(names: unknown, acc: unknown): unknown {
-  if ((names === null)) {
-    return reverse(acc);
-  } else {
-    return xaTrmImplRoots(tail(names), (al_truthy(xaTrmImplFnP(head(names))) ? cons(head(names), acc) : acc));
-  }
-}
-
-/**
- * Extend a module's explicit `(export ...)` roots with its lowered impl methods, so `--shake` with an export list
- * never drops an impl a constrained generic or trait call still selects. A module without an explicit export list
- * is left alone: its roots are computed from the public (or user) functions, which already cover the impls.
- */
-export function xaTrmKeepImpls(mod: unknown): unknown {
-  const exps = xaCmodXcmexports(mod);
-  if ((exps === null)) {
-    return mod;
-  } else {
-    const impls = xaTrmImplRoots(xaCmodXcmfunord(mod), null);
-    if ((impls === null)) {
-      return mod;
-    } else {
-      return xaCmodWithV(mod, mapPut(tail(tail(tail(mod))), 16n, xaAppendFast(exps, impls)));
-    }
-  }
-}
-
-/** Public shake roots of a module plus every lowered impl method it defines, private (`def-`) impls included. */
-export function xaTrmPubImplRoots(mod: unknown): unknown {
-  return xaAppendFast(
-    xaShakeCollectPub(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null),
-    xaTrmImplRoots(xaCmodXcmfunord(mod), null)
-  );
-}
-
 /** Check whether a form's head symbol (case-insensitively) matches one of the names in `names`. */
 export function xaXifHeadInP(f: unknown, names: unknown): unknown {
   if ((pairp(f) && symbolp(head(f)))) {
@@ -5280,15 +5041,12 @@ export function xaXifUnionTypeArgP(p0: unknown, mentRes: unknown): unknown {
   );
 }
 
-/**
- * Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect
- * vars and reading the bare parameter out of a Wave-T9C constrained pair `(a Ord ...)`.
- */
+/** Build an AVL set of lowercase type-parameter names from a generic function header tail, skipping `!e` effect vars. */
 export function xaXifHdrTpset(ps: unknown, acc: unknown): unknown {
   if ((pairp(ps) === null)) {
     return acc;
   } else {
-    const p = xaTrmHdrTp(head(ps));
+    const p = head(ps);
     if ((symbolp(p) && (xaSymBangP(p) === null))) {
       return xaXifHdrTpset(tail(ps), xaAvlPut(stringDowncase(String(p)), true, acc));
     } else {
@@ -5297,14 +5055,11 @@ export function xaXifHdrTpset(ps: unknown, acc: unknown): unknown {
   }
 }
 
-/**
- * Test whether a generic function header tail declares any `!e` effect variable (a constrained `(a Ord)` pair
- * never is one: effect parameters carry no trait constraints).
- */
+/** Test whether a generic function header tail declares any `!e` effect variable. */
 export function xaXifHdrHasEffvarP(ps: unknown): unknown {
   if ((pairp(ps) === null)) {
     return null;
-  } else if (al_truthy(xaSymBangP(xaTrmHdrTp(head(ps))))) {
+  } else if (al_truthy(xaSymBangP(head(ps)))) {
     return true;
   } else {
     return xaXifHdrHasEffvarP(tail(ps));
@@ -5443,15 +5198,11 @@ export function xaXifBodyMvCount(body: unknown): unknown {
  * without validating types against incomplete single-file `stypes` (full validation runs during compilation with all sibling metas).
  * A `&rest` definition always gets a line, typed or not: its `&rest` marker is the only record a sibling unit
  * has that the call `(g 10 20)` has to pack its extra arguments into the one rest slot of the compiled arity.
- * A Wave-T9C constrained header `(f (a Ord) !e)` is published with its constraints stripped (`(f a !e)`): the
- * stub carries the parameter and return types a caller needs, while the trait obligations are checked where the
- * generic is defined, and the interface stays the plain symbol-tail header the linker validates.
  */
 export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unknown {
   const hdr = nth(1n, f);
   const isgenfn = pairp(hdr);
   const hdn = xaDefHdrName(hdr);
-  const sthdr = xaTrmHdrBare(hdr);
   const fname = (symbolp(hdn) ? stringDowncase(String(hdn)) : stringDowncase(String(hdr)));
   const fntpset = (al_truthy(isgenfn) ? xaXifHdrTpset(tail(hdr), null) : null);
   const params = nth(2n, f);
@@ -5477,7 +5228,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
         )
         : null
     );
-    const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), sthdr, sp, sym("->"), rawret, null] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), sthdr, sp, rawcap, null] : [sym("def"), sthdr, sp, null])))));
+    const stub = ((al_truthy(hasret) && al_truthy(keepCap)) ? [sym("def"), hdr, sp, sym("->"), rawret, rawcap, null] : (al_truthy(hasret) ? [sym("def"), hdr, sp, sym("->"), rawret, null] : (((mvCnt > 1n) && al_truthy(keepCap)) ? [sym("def"), hdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), rawcap, null] : ((mvCnt > 1n) ? [sym("def"), hdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null] : (al_truthy(keepCap) ? [sym("def"), hdr, sp, rawcap, null] : [sym("def"), hdr, sp, null])))));
     return xaCat5(
       "S ",
       xaXaoEsc(fname),
@@ -5487,7 +5238,7 @@ export function xaXifSigLine(f: unknown, stypes: unknown, isgen: unknown): unkno
     );
   } else if ((mvCnt > 1n)) {
     const sp = xaXifStripParams(params, null);
-    const stub = [sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null];
+    const stub = [sym("def"), hdr, sp, sym("->"), cons(sym("values"), xaXifMkAnys(mvCnt, null)), null];
     return xaCat5(
       "S ",
       xaXaoEsc(fname),
@@ -5665,8 +5416,6 @@ export function xaXifStripDef(f: unknown): unknown {
       }
     } else if ((al_equal(hn, "module") && pairp(tail(f)))) {
       return cons(head(f), cons(nth(1n, f), xaXifStripForms(tail(tail(f)), null)));
-    } else if ((al_equal(hn, "impl") && pairp(tail(f)))) {
-      return cons(head(f), cons(nth(1n, f), xaXifStripForms(tail(tail(f)), null)));
     } else {
       return f;
     }
@@ -5772,15 +5521,13 @@ export function xaXaoIfaceCore(forms0: unknown, ifm: unknown, pins: unknown, par
   const gdefs = head(gpub);
   const gpubSet = tail(gpub);
   const gpubKeys = ((privmap === null) ? null : xaAvlKeysStk([gpubSet], null));
-  const udefs0 = xaXifPick(mforms, ["def", "defun"], null);
-  const implDefs = xaXifPick(xaTrmLowerImpls(mforms, null), ["def", "defun"], null);
-  const udefs = ((implDefs === null) ? udefs0 : xaAppendFast(udefs0, implDefs));
+  const udefs = xaXifPick(mforms, ["def", "defun"], null);
   const sigTypes = ((privmap === null) ? null : xaXifUdefsSigTypes(udefs, null));
   const pubMetas = xaModFilterPubMetas(xaAppendFast(tmetas, sdmetas), privmap, gpubSet, gpubKeys, sigTypes, null);
-  const metas = xaAppendFast(modMetas, xaAppendFast(pubMetas, xaTrMetas(mforms)));
+  const metas = xaAppendFast(modMetas, pubMetas);
   const r1 = xaXifSigLines(reverse(udefs), stypes, null, null, null);
   const r2 = xaXifSigLines(reverse(gdefs), stypes, true, tail(r1), head(r1));
-  const trigs0 = xaTrmFormTriggers(mforms, xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null)));
+  const trigs0 = xaXifDefTriggers(gdefs, xaXifMetaTriggers(pubMetas, null));
   const mtrig = xaXifModTriggers(forms0, null, trigs0);
   const trigs = xaXifSlashModTriggers(trigs0, head(mtrig), tail(mtrig));
   const tline = xaJoinRev(cons("\n", xaXifJoinNames(trigs, ["T"])));
@@ -6849,6 +6596,7 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 160n:
     case 163n:
     case 168n:
+    case 179n:
     {
       return xaLeanPushRegreg(op, nth(1n, ins), nth(2n, ins), acc);
     }
@@ -7524,56 +7272,50 @@ export function xaUmacReservedP(hn: unknown): unknown {
                                                           (
                                                             al_equal(hn, "type") ||
                                                             (
-                                                              al_equal(hn, "trait") ||
+                                                              al_equal(hn, "module") ||
                                                               (
-                                                                al_equal(hn, "impl") ||
+                                                                al_equal(hn, "import") ||
                                                                 (
-                                                                  al_equal(hn, "module") ||
+                                                                  al_equal(hn, "export") ||
                                                                   (
-                                                                    al_equal(hn, "import") ||
+                                                                    al_equal(hn, "law") ||
                                                                     (
-                                                                      al_equal(hn, "export") ||
+                                                                      al_equal(hn, "bidi-law") ||
                                                                       (
-                                                                        al_equal(hn, "law") ||
+                                                                        al_equal(hn, "verify-theorem") ||
                                                                         (
-                                                                          al_equal(hn, "bidi-law") ||
+                                                                          al_equal(hn, "requires") ||
                                                                           (
-                                                                            al_equal(hn, "verify-theorem") ||
+                                                                            al_equal(hn, "ensures") ||
                                                                             (
-                                                                              al_equal(hn, "requires") ||
+                                                                              al_equal(hn, "decreases") ||
                                                                               (
-                                                                                al_equal(hn, "ensures") ||
+                                                                                al_equal(hn, "setq") ||
                                                                                 (
-                                                                                  al_equal(hn, "decreases") ||
+                                                                                  al_equal(hn, "defvar") ||
                                                                                   (
-                                                                                    al_equal(hn, "setq") ||
+                                                                                    al_equal(hn, "while") ||
                                                                                     (
-                                                                                      al_equal(hn, "defvar") ||
+                                                                                      al_equal(hn, "with-arena") ||
                                                                                       (
-                                                                                        al_equal(hn, "while") ||
+                                                                                        al_equal(hn, "catch-return") ||
                                                                                         (
-                                                                                          al_equal(hn, "with-arena") ||
+                                                                                          al_equal(hn, "return-val") ||
                                                                                           (
-                                                                                            al_equal(hn, "catch-return") ||
+                                                                                            al_equal(hn, "values") ||
                                                                                             (
-                                                                                              al_equal(hn, "return-val") ||
+                                                                                              al_equal(hn, "future") ||
                                                                                               (
-                                                                                                al_equal(hn, "values") ||
+                                                                                                al_equal(hn, "map") ||
                                                                                                 (
-                                                                                                  al_equal(hn, "future") ||
+                                                                                                  al_equal(hn, "->>") ||
                                                                                                   (
-                                                                                                    al_equal(hn, "map") ||
+                                                                                                    (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
                                                                                                     (
-                                                                                                      al_equal(hn, "->>") ||
+                                                                                                      (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
                                                                                                       (
-                                                                                                        (al_bool((al_len(hn) >= 5n)) && al_equal(al_sub(hn, 0n, 5n), "__xa_")) ||
-                                                                                                        (
-                                                                                                          (al_bool((al_len(hn) >= 6n)) && al_equal(al_sub(hn, 0n, 6n), "__xam_")) ||
-                                                                                                          (
-                                                                                                            (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
-                                                                                                            (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
-                                                                                                          )
-                                                                                                        )
+                                                                                                        (al_bool((al_len(hn) >= 7n)) && al_equal(al_sub(hn, 0n, 7n), "xa-std-")) ||
+                                                                                                        (al_bool((al_len(hn) >= 8n)) && al_equal(al_sub(hn, 0n, 8n), "xa-pvec-"))
                                                                                                       )
                                                                                                     )
                                                                                                   )
@@ -8864,7 +8606,7 @@ export function xaUmacWalkerSrc(): unknown {
         __th_41
       );
       const __th_43 = cons(
-        "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"trait\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (equal hn \"impl\") (fx>= (__xam_len f 0) 2)) (let* ((r (__xam_top_loop (cdr (cdr f)) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (car r))) acc)))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n",
+        "(def __xam_top_loop (todo mid tot acc) (if (null todo) (list (reverse acc) mid tot) (let ((f (car todo)) (rem (cdr todo))) (if (and (pairp f) (symbolp (car f))) (let ((hn (string-downcase (str (car f))))) (cond ((equal hn \"module\") (error \"Macro expansion cannot emit (module ...) declarations\")) ((equal hn \"import\") (error \"Macro expansion cannot emit (import ...) declarations\")) ((equal hn \"defmacro\") (if (and (pairp (cdr f)) (symbolp (nth 1 f)) (__xam_is (string-downcase (str (nth 1 f))))) (__xam_top_loop rem mid tot acc) (if (and (__xam_has_mac f) (fx>= (__xam_len f 0) 4)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r (__xam_ev_list (cdr (cdr (cdr f))) lex mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (cons (car f) (cons (nth 1 f) (cons (nth 2 f) (car r)))) acc))) (__xam_top_loop rem mid tot (cons f acc))))) ((__xam_is hn) (let* ((r (__xam_exp_top_mac f 0 mid tot)) (ef (car r)) (m1 (nth 1 r)) (t1 (nth 2 r))) (if (and (pairp ef) (symbolp (car ef)) (equal (string-downcase (str (car ef))) \"progn\") (fx>= (__xam_len ef 0) 1)) (__xam_top_loop (append (cdr ef) rem) m1 t1 acc) (__xam_top_loop (cons ef rem) m1 t1 acc)))) ((and (equal hn \"progn\") (fx>= (__xam_len f 0) 1)) (__xam_top_loop (append (cdr f) rem) mid tot acc)) ((or (equal hn \"struct\") (equal hn \"defstruct\") (equal hn \"data\") (equal hn \"type\") (equal hn \"export\") (equal hn \"extern-c\") (equal hn \"export-c\") (equal hn \"__xa_struct_meta\") (equal hn \"__xa_data_meta\") (equal hn \"__xa_mod_priv_meta\")) (__xam_top_loop rem mid tot (cons f acc))) ((null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc))) ((and (or (equal hn \"def\") (equal hn \"defun\") (equal hn \"def-\") (equal hn \"defun-local\")) (fx>= (__xam_len f 0) 4)) (let* ((ps (nth 2 f)) (lex (__xam_bind_ps ps (make-map))) (pr (__xam_exp_ps ps lex mid tot nil)) (rr (__xam_exp_rest (cdr (cdr (cdr f))) lex (nth 1 pr) (nth 2 pr)))) (__xam_top_loop rem (nth 1 rr) (nth 2 rr) (cons (cons (car f) (cons (nth 1 f) (cons (car pr) (car rr)))) acc)))) ((and (or (equal hn \"law\") (equal hn \"bidi-law\") (equal hn \"verify-theorem\")) (fx= (__xam_len f 0) 5)) (let* ((lex (__xam_bind_ps (nth 2 f) (make-map))) (r1 (__xam_ev (nth 3 f) lex 0 mid tot nil)) (r2 (__xam_ev (nth 4 f) lex 0 (nth 1 r1) (nth 2 r1) nil))) (__xam_top_loop rem (nth 1 r2) (nth 2 r2) (cons (list (car f) (nth 1 f) (nth 2 f) (car r1) (car r2)) acc)))) ((and (equal hn \"__xa_mod_top\") (fx= (__xam_len f 0) 3)) (let* ((own (nth 1 f)) (inn (nth 2 f)) (r (__xam_top_loop (list inn) mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (__xam_wrap_mtop_onto own (car r) acc)))) (t (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc)))))) (if (null (__xam_has_mac f)) (__xam_top_loop rem mid tot (cons f acc)) (let ((r (__xam_ev f (make-map) 0 mid tot nil))) (__xam_top_loop rem (nth 1 r) (nth 2 r) (cons (car r) acc))))))))\n",
         __th_42
       );
       const __th_44 = cons(
@@ -12018,7 +11760,7 @@ export function xaAirShakeAllLoop(work: unknown, funs: unknown, vis: unknown, re
 export function xaAirShakeAllStd(mod: unknown): unknown {
   const names = xaCmodXcmfunord(mod);
   const funs = xaCmodXcmfuns(mod);
-  const pubs = xaAppendFast(xaShakeCollectPub(names, xaCmodXcmlocals(mod), null), xaTrmImplRoots(names, null));
+  const pubs = xaShakeCollectPub(names, xaCmodXcmlocals(mod), null);
   const stds = [
     "xa-std-parse-lisp",
     "xa-std-format-sexp",
@@ -12041,32 +11783,24 @@ export function xaAirShakeAllStd(mod: unknown): unknown {
   }
 }
 
-/**
- * Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required
- * stdlib hook roots, and every lowered Wave-T9C impl method the unit defines.
- */
+/** Tree-shake a scanned module for AIR compilation, retaining user roots (or explicit exports) plus required stdlib hook roots. */
 export function xaAirShakeMod(mod: unknown, force_2: unknown, stdRoots: unknown, keepAllStdP: unknown): unknown {
-  const mod1 = xaTrmKeepImpls(mod);
   if (al_truthy(keepAllStdP)) {
-    if ((al_truthy(force_2) && (xaCmodXcmexports(mod1) === null) && (!(xaCmodXcmfuns(mod1) === null)))) {
-      return xaAirShakeAllStd(mod1);
+    if ((al_truthy(force_2) && (xaCmodXcmexports(mod) === null) && (!(xaCmodXcmfuns(mod) === null)))) {
+      return xaAirShakeAllStd(mod);
     } else {
-      return xaShakeModOpts(mod1, force_2, true);
+      return xaShakeModOpts(mod, force_2, true);
     }
   } else {
-    const exps = xaCmodXcmexports(mod1);
-    const funs = xaCmodXcmfuns(mod1);
+    const exps = xaCmodXcmexports(mod);
+    const funs = xaCmodXcmfuns(mod);
     const r0 = xaShakeSeedNames(stdRoots, funs, null, null);
     if (((exps === null) && (force_2 === null))) {
-      return xaShakeModFinish(
-        mod1,
-        xaAirCollectUserRoots(xaCmodXcmfunord(mod1), xaCmodXcmlocals(mod1), null),
-        r0
-      );
+      return xaShakeModFinish(mod, xaAirCollectUserRoots(xaCmodXcmfunord(mod), xaCmodXcmlocals(mod), null), r0);
     } else if ((exps === null)) {
-      return xaShakeModFinish(mod1, xaTrmPubImplRoots(mod1), r0);
+      return xaShakeModPub(mod, r0);
     } else {
-      return xaShakeModFinish(mod1, exps, r0);
+      return xaShakeModFinish(mod, exps, r0);
     }
   }
 }

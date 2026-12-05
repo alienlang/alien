@@ -2337,8 +2337,6 @@ func xaAirRtAppleSysPalName(sname any) any {
 		return "rt_pal_munmap"
 	} else if alEqual(sname, "mprotect") {
 		return "rt_pal_mprotect"
-	} else if alEqual(sname, "madvise") {
-		return "rt_pal_madvise"
 	} else if alEqual(sname, "close") {
 		return "rt_pal_close"
 	} else if alEqual(sname, "read") {
@@ -5252,6 +5250,7 @@ func xaAirRtCoreData() any {
 		[]any{alSym("data"), "rt_d_type_map", "string", "map"},
 		[]any{alSym("data"), "rt_d_type_i32v", "string", "i32-vec"},
 		[]any{alSym("data"), "rt_d_type_slice", "string", "slice"},
+		[]any{alSym("data"), "rt_d_type_strbuf", "string", "strbuf"},
 		[]any{alSym("data"), "rt_d_type_f64", "string", "f64"},
 		[]any{alSym("data"), "rt_d_type_u8v", "string", "u8-vec"},
 		[]any{alSym("data"), "rt_d_type_f64v", "string", "f64-vec"},
@@ -5905,6 +5904,11 @@ func xaAirRtCoreIoErrRoutines() any {
 							alSym("if"),
 							[]any{alSym("=="), alSym("kind"), 200},
 							[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_slice"}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("kind"), 208},
+							[]any{alSym("ret"), []any{alSym("data"), "rt_d_type_strbuf"}},
 						},
 						[]any{
 							alSym("if"),
@@ -18278,6 +18282,18 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_skip_ws", 2},
 			[]any{"bytes_scan_atom", 2},
 			[]any{"bytes_find_byte", 3},
+			[]any{"bytes_find_byte_in", 4},
+			[]any{"bytes_find_json_special", 3},
+			[]any{"bytes_skip_json_ws", 3},
+			[]any{"strbuf_new", 1},
+			[]any{"strbufp", 1},
+			[]any{"strbuf_len", 1},
+			[]any{"strbuf_to_str", 1},
+			[]any{"strbuf_clear", 1},
+			[]any{"strbuf_push_byte", 2},
+			[]any{"strbuf_push_str", 2},
+			[]any{"strbuf_push_i64", 2},
+			[]any{"strbuf_push_slice", 4},
 			[]any{"bytes_i64_at", 2},
 			[]any{"slice", 3},
 			[]any{"slicep", 1},

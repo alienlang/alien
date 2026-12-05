@@ -2161,100 +2161,97 @@ xa_air_rt_apple_sys_pal_name(Sname) ->
             true -> "rt_pal_munmap";
             false -> case (Sname =:= "mprotect") of
                 true -> "rt_pal_mprotect";
-                false -> case (Sname =:= "madvise") of
-                    true -> "rt_pal_madvise";
-                    false -> case (Sname =:= "close") of
-                        true -> "rt_pal_close";
-                        false -> case (Sname =:= "read") of
-                            true -> "rt_pal_read";
-                            false -> case (Sname =:= "write") of
-                                true -> "rt_pal_write";
-                                false -> case (Sname =:= "openat") of
-                                    true -> "rt_pal_sys_openat";
-                                    false -> case (Sname =:= "exit_group") of
-                                        true -> "rt_pal_exit";
-                                        false -> case (Sname =:= "sched_yield") of
-                                            true -> "rt_pal_sched_yield";
-                                            false -> case (Sname =:= "gettid") of
-                                                true -> "rt_pal_tid";
-                                                false -> case (Sname =:= "getrandom") of
-                                                    true -> "rt_pal_sys_getrandom";
-                                                    false -> case (Sname =:= "clock_gettime") of
-                                                        true -> "rt_pal_sys_clock_gettime";
-                                                        false -> case (Sname =:= "nanosleep") of
-                                                            true -> "rt_pal_sys_nanosleep";
-                                                            false -> case (Sname =:= "futex") of
-                                                                true -> "rt_pal_sys_futex";
-                                                                false -> case (Sname =:= "fcntl") of
-                                                                    true -> "rt_pal_sys_fcntl";
-                                                                    false -> case (Sname =:= "socket") of
-                                                                        true -> "rt_pal_socket";
-                                                                        false -> case (Sname =:= "bind") of
-                                                                            true -> "rt_pal_bind";
-                                                                            false -> case (Sname =:= "listen") of
-                                                                                true -> "rt_pal_listen";
-                                                                                false -> case (Sname =:= "accept4") of
-                                                                                    true -> "rt_pal_sys_accept4";
-                                                                                    false -> case (Sname =:= "connect") of
-                                                                                        true -> "rt_pal_connect";
-                                                                                        false -> case (Sname =:= "sendto") of
-                                                                                            true -> "rt_pal_sendto";
-                                                                                            false -> case (Sname =:= "recvfrom") of
-                                                                                                true -> "rt_pal_recvfrom";
-                                                                                                false -> case (Sname =:= "setsockopt") of
-                                                                                                    true -> "rt_pal_setsockopt";
-                                                                                                    false -> case (Sname =:= "shutdown") of
-                                                                                                        true -> "rt_pal_shutdown";
-                                                                                                        false -> case (Sname =:= "ppoll") of
-                                                                                                            true -> "rt_pal_sys_ppoll";
-                                                                                                            false -> case (Sname =:= "pipe2") of
-                                                                                                                true -> "rt_pal_sys_pipe2";
-                                                                                                                false -> case (Sname =:= "mkdirat") of
-                                                                                                                    true -> "rt_pal_sys_mkdirat";
-                                                                                                                    false -> case (Sname =:= "unlinkat") of
-                                                                                                                        true -> "rt_pal_sys_unlinkat";
-                                                                                                                        false -> case (Sname =:= "renameat") of
-                                                                                                                            true -> "rt_pal_sys_renameat";
-                                                                                                                            false -> case (Sname =:= "readlinkat") of
-                                                                                                                                true -> "rt_pal_sys_readlinkat";
-                                                                                                                                false -> case (Sname =:= "getcwd") of
-                                                                                                                                    true -> "rt_pal_getcwd";
-                                                                                                                                    false -> case (Sname =:= "fchmod") of
-                                                                                                                                        true -> "rt_pal_sys_fchmod";
-                                                                                                                                        false -> case (Sname =:= "fchmodat") of
-                                                                                                                                            true -> "rt_pal_sys_fchmodat";
-                                                                                                                                            false -> case (Sname =:= "wait4") of
-                                                                                                                                                true -> "rt_pal_sys_wait4";
-                                                                                                                                                false -> case (Sname =:= "kill") of
-                                                                                                                                                    true -> "rt_pal_sys_kill";
-                                                                                                                                                    false -> case (Sname =:= "dup3") of
-                                                                                                                                                        true -> "rt_pal_sys_dup3";
-                                                                                                                                                        false -> case (Sname =:= "ioctl") of
-                                                                                                                                                            true -> "rt_pal_sys_ioctl";
-                                                                                                                                                            false -> case (Sname =:= "rt_sigaction") of
+                false -> case (Sname =:= "close") of
+                    true -> "rt_pal_close";
+                    false -> case (Sname =:= "read") of
+                        true -> "rt_pal_read";
+                        false -> case (Sname =:= "write") of
+                            true -> "rt_pal_write";
+                            false -> case (Sname =:= "openat") of
+                                true -> "rt_pal_sys_openat";
+                                false -> case (Sname =:= "exit_group") of
+                                    true -> "rt_pal_exit";
+                                    false -> case (Sname =:= "sched_yield") of
+                                        true -> "rt_pal_sched_yield";
+                                        false -> case (Sname =:= "gettid") of
+                                            true -> "rt_pal_tid";
+                                            false -> case (Sname =:= "getrandom") of
+                                                true -> "rt_pal_sys_getrandom";
+                                                false -> case (Sname =:= "clock_gettime") of
+                                                    true -> "rt_pal_sys_clock_gettime";
+                                                    false -> case (Sname =:= "nanosleep") of
+                                                        true -> "rt_pal_sys_nanosleep";
+                                                        false -> case (Sname =:= "futex") of
+                                                            true -> "rt_pal_sys_futex";
+                                                            false -> case (Sname =:= "fcntl") of
+                                                                true -> "rt_pal_sys_fcntl";
+                                                                false -> case (Sname =:= "socket") of
+                                                                    true -> "rt_pal_socket";
+                                                                    false -> case (Sname =:= "bind") of
+                                                                        true -> "rt_pal_bind";
+                                                                        false -> case (Sname =:= "listen") of
+                                                                            true -> "rt_pal_listen";
+                                                                            false -> case (Sname =:= "accept4") of
+                                                                                true -> "rt_pal_sys_accept4";
+                                                                                false -> case (Sname =:= "connect") of
+                                                                                    true -> "rt_pal_connect";
+                                                                                    false -> case (Sname =:= "sendto") of
+                                                                                        true -> "rt_pal_sendto";
+                                                                                        false -> case (Sname =:= "recvfrom") of
+                                                                                            true -> "rt_pal_recvfrom";
+                                                                                            false -> case (Sname =:= "setsockopt") of
+                                                                                                true -> "rt_pal_setsockopt";
+                                                                                                false -> case (Sname =:= "shutdown") of
+                                                                                                    true -> "rt_pal_shutdown";
+                                                                                                    false -> case (Sname =:= "ppoll") of
+                                                                                                        true -> "rt_pal_sys_ppoll";
+                                                                                                        false -> case (Sname =:= "pipe2") of
+                                                                                                            true -> "rt_pal_sys_pipe2";
+                                                                                                            false -> case (Sname =:= "mkdirat") of
+                                                                                                                true -> "rt_pal_sys_mkdirat";
+                                                                                                                false -> case (Sname =:= "unlinkat") of
+                                                                                                                    true -> "rt_pal_sys_unlinkat";
+                                                                                                                    false -> case (Sname =:= "renameat") of
+                                                                                                                        true -> "rt_pal_sys_renameat";
+                                                                                                                        false -> case (Sname =:= "readlinkat") of
+                                                                                                                            true -> "rt_pal_sys_readlinkat";
+                                                                                                                            false -> case (Sname =:= "getcwd") of
+                                                                                                                                true -> "rt_pal_getcwd";
+                                                                                                                                false -> case (Sname =:= "fchmod") of
+                                                                                                                                    true -> "rt_pal_sys_fchmod";
+                                                                                                                                    false -> case (Sname =:= "fchmodat") of
+                                                                                                                                        true -> "rt_pal_sys_fchmodat";
+                                                                                                                                        false -> case (Sname =:= "wait4") of
+                                                                                                                                            true -> "rt_pal_sys_wait4";
+                                                                                                                                            false -> case (Sname =:= "kill") of
+                                                                                                                                                true -> "rt_pal_sys_kill";
+                                                                                                                                                false -> case (Sname =:= "dup3") of
+                                                                                                                                                    true -> "rt_pal_sys_dup3";
+                                                                                                                                                    false -> case (Sname =:= "ioctl") of
+                                                                                                                                                        true -> "rt_pal_sys_ioctl";
+                                                                                                                                                        false -> case (Sname =:= "rt_sigaction") of
+                                                                                                                                                            true -> "rt_pal_sys_enosys4";
+                                                                                                                                                            false -> case (Sname =:= "prlimit64") of
                                                                                                                                                                 true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                false -> case (Sname =:= "prlimit64") of
-                                                                                                                                                                    true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                    false -> case (Sname =:= "getrlimit") of
-                                                                                                                                                                        true -> "rt_pal_sys_enosys2";
-                                                                                                                                                                        false -> case (Sname =:= "prctl") of
-                                                                                                                                                                            true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                            false -> case (Sname =:= "seccomp") of
+                                                                                                                                                                false -> case (Sname =:= "getrlimit") of
+                                                                                                                                                                    true -> "rt_pal_sys_enosys2";
+                                                                                                                                                                    false -> case (Sname =:= "prctl") of
+                                                                                                                                                                        true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                        false -> case (Sname =:= "seccomp") of
+                                                                                                                                                                            true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                            false -> case (Sname =:= "close_range") of
                                                                                                                                                                                 true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                false -> case (Sname =:= "close_range") of
-                                                                                                                                                                                    true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                    false -> case (Sname =:= "clone") of
-                                                                                                                                                                                        true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                                        false -> case (Sname =:= "execve") of
-                                                                                                                                                                                            true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                            false -> case (Sname =:= "statx") of
-                                                                                                                                                                                                true -> "rt_pal_sys_enosys5";
-                                                                                                                                                                                                false -> case (Sname =:= "newfstatat") of
-                                                                                                                                                                                                    true -> "rt_pal_sys_enosys4";
-                                                                                                                                                                                                    false -> case (Sname =:= "getdents64") of
-                                                                                                                                                                                                        true -> "rt_pal_sys_enosys3";
-                                                                                                                                                                                                        false -> "rt_pal_sys_enosys0"
-                                                                                                                                                                                                    end
+                                                                                                                                                                                false -> case (Sname =:= "clone") of
+                                                                                                                                                                                    true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                                    false -> case (Sname =:= "execve") of
+                                                                                                                                                                                        true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                                        false -> case (Sname =:= "statx") of
+                                                                                                                                                                                            true -> "rt_pal_sys_enosys5";
+                                                                                                                                                                                            false -> case (Sname =:= "newfstatat") of
+                                                                                                                                                                                                true -> "rt_pal_sys_enosys4";
+                                                                                                                                                                                                false -> case (Sname =:= "getdents64") of
+                                                                                                                                                                                                    true -> "rt_pal_sys_enosys3";
+                                                                                                                                                                                                    false -> "rt_pal_sys_enosys0"
                                                                                                                                                                                                 end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
@@ -5145,6 +5142,7 @@ xa_air_rt_core_data() ->
         [data, "rt_d_type_map", "string", "map"],
         [data, "rt_d_type_i32v", "string", "i32-vec"],
         [data, "rt_d_type_slice", "string", "slice"],
+        [data, "rt_d_type_strbuf", "string", "strbuf"],
         [data, "rt_d_type_f64", "string", "f64"],
         [data, "rt_d_type_u8v", "string", "u8-vec"],
         [data, "rt_d_type_f64v", "string", "f64-vec"],
@@ -5482,6 +5480,7 @@ xa_air_rt_core_io_err_routines() ->
                         ['if', ['==', kind, 168], [ret, [data, "rt_d_type_map"]]],
                         ['if', ['==', kind, 184], [ret, [data, "rt_d_type_i32v"]]],
                         ['if', ['==', kind, 200], [ret, [data, "rt_d_type_slice"]]],
+                        ['if', ['==', kind, 208], [ret, [data, "rt_d_type_strbuf"]]],
                         ['if', ['==', kind, 216], [ret, [data, "rt_d_type_f64"]]],
                         ['if', ['==', kind, 248], [ret, [data, "rt_d_type_u8v"]]],
                         ['if', ['==', kind, 56], [ret, [data, "rt_d_type_f64v"]]],
@@ -11725,6 +11724,18 @@ xa_air_rt_bclo_table() ->
             ["bytes_skip_ws", 2],
             ["bytes_scan_atom", 2],
             ["bytes_find_byte", 3],
+            ["bytes_find_byte_in", 4],
+            ["bytes_find_json_special", 3],
+            ["bytes_skip_json_ws", 3],
+            ["strbuf_new", 1],
+            ["strbufp", 1],
+            ["strbuf_len", 1],
+            ["strbuf_to_str", 1],
+            ["strbuf_clear", 1],
+            ["strbuf_push_byte", 2],
+            ["strbuf_push_str", 2],
+            ["strbuf_push_i64", 2],
+            ["strbuf_push_slice", 4],
             ["bytes_i64_at", 2],
             ["slice", 3],
             ["slicep", 1],

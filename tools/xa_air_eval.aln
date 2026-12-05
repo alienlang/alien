@@ -1826,6 +1826,7 @@
     ((equal name "future")         (list 176 5))
     ((equal name "i32-vec")        (list 184 5))
     ((equal name "slice")          (list 200 5))
+    ((equal name "strbuf")         (list 208 5))
     ((equal name "f64")            (list 216 5))
     ((equal name "hnode")          (list 232 5))
     ((equal name "u8-vec")         (list 248 5))
@@ -1922,7 +1923,7 @@
           ((pairp dv) 1)
           ((or (vecp dv) (mapp dv) (f64p dv)
                (f64-vecp dv) (f32-vecp dv) (i64-vecp dv) (i32-vecp dv)
-               (u8-vecp dv) (slicep dv) (pidp dv) (futurep dv))
+               (u8-vecp dv) (slicep dv) (strbufp dv) (pidp dv) (futurep dv))
            5)
           (t -1))))))
 
@@ -2003,6 +2004,7 @@
            ((equal kname "future") (or (futurep dv) (xaire-tag-head-p dv 'xaire-fut)))
            ((equal kname "i32-vec") (i32-vecp dv))
            ((equal kname "slice") (slicep dv))
+           ((equal kname "strbuf") (strbufp dv))
            ((equal kname "f64") (f64p dv))
            ((equal kname "u8-vec") (u8-vecp dv))
            ((equal kname "cell")
@@ -3877,7 +3879,7 @@
        (let ((iv (f64->int fv)))
          (values t (list (if (xaire-fixnum-p iv) iv (xaire-wrap-arena iv astk)))))))))
 
-;; Resolve dedicated packed-vector and slice entries to the trusted host builtins and their arities.
+;; Resolve packed-vector, slice and builder entries to the trusted host builtins and their arities.
 (def xaire-packed-rt-spec ((rname str))
   (case rname
     ("rt_b_i64_vec_from_list" (cons 1 i64-vec-from-list))
@@ -3932,6 +3934,15 @@
     ("rt_b_slice_to_string" (cons 1 slice-to-string))
     ("rt_b_slice_to_symbol" (cons 1 slice-to-symbol))
     ("rt_b_slice_eq" (cons 2 slice-eq))
+    ("rt_b_strbuf_new" (cons 1 strbuf-new))
+    ("rt_b_strbuf_len" (cons 1 strbuf-len))
+    ("rt_b_strbuf_to_str" (cons 1 strbuf-to-str))
+    ;; Both update labels use the shared host entry so VM aliases remain immutable.
+    (("rt_b_strbuf_push_byte" "rt_fbip_strbuf_push_byte") (cons 2 strbuf-push-byte!))
+    (("rt_b_strbuf_push_str" "rt_fbip_strbuf_push_str") (cons 2 strbuf-push-str!))
+    (("rt_b_strbuf_push_slice" "rt_fbip_strbuf_push_slice") (cons 4 strbuf-push-slice!))
+    (("rt_b_strbuf_push_i64" "rt_fbip_strbuf_push_i64") (cons 2 strbuf-push-i64!))
+    (("rt_b_strbuf_clear" "rt_fbip_strbuf_clear") (cons 1 strbuf-clear!))
     (else nil)))
 
 ;; Check arena liveness before reifying a tag-1 heap cell or boxed lane from AIR-L memory.
@@ -3956,8 +3967,24 @@
     (bind (ok dv) (xaire-packed-deref (car xs) dgen agen mem)
       (if (null ok) (values nil dv) (xaire-packed-args (cdr xs) dgen agen mem (cons dv acc))))))
 
+;; Recover the native error type name for a virtual value passed to the host as a wrapper.
+(def- xaire-virtual-type-name ((v any) (mem xaae-mem-map)) -> (? str)
+  (cond
+    ((xaire-tag-head-p v 'xaire-clo) "function")
+    ((xaire-tag-head-p v 'xaire-struct) (if (equal (nth 1 v) "vec") "vec" "struct"))
+    ((or (xaire-tag-head-p v 'xaire-fut) (xaire-tag-head-p v 'xaire-hamt-fallback)) "object")
+    ((xaire-tag-head-p v 'xaire-href)
+     (case (nth 2 v)
+       (1 "pair") (2 "string") (3 "symbol") (4 "function") (6 "integer")
+       (5 (case (xaire-href-hdr-kind (nth 1 v) mem)
+            (56 "f64-vec") (72 "pid") (88 "f32-vec") (104 "vec")
+            ((120 152) "struct") (136 "i64-vec") (168 "map") (184 "i32-vec")
+            (200 "slice") (216 "f64") (248 "u8-vec") (else "object")))
+       (else "object")))
+    (else nil)))
+
 ;; Run a checked host builtin and translate its native error into a catchable interpreter trap.
-(def xaire-packed-apply (f (args xaae-any-list) (astk xaae-arena-stack)) !try
+(def xaire-packed-apply ((rname str) f (args xaae-any-list) (astk xaae-arena-stack) (mem xaae-mem-map)) !try
   (let ((r (xa-try (lambda () (apply f args)))))
     (if (eq (vec-ref r 0) 'ok)
       (let ((v (vec-ref r 1)))
@@ -3970,8 +3997,17 @@
                      ((or (equal msg "Index out of bounds")
                           (and (stringp msg) (fx>= (len msg) 24) (equal (sub msg 0 24) "Vector size out of range"))) "bounds")
                      ((equal msg "Expected pair") "pair")
-                     (t "type"))))
-        (values nil (list 'trap kind msg))))))
+                     (t "type")))
+             ;; Keep the native error payload for builders, including the newline seen by xa-try.
+             (strbuf-op (or (string-eq-at rname 0 "rt_b_strbuf_")
+                            (string-eq-at rname 0 "rt_fbip_strbuf_")))
+             (prefix "strbuf: expected builder, got ")
+             (virtual-type (if (and strbuf-op (stringp msg) (string-eq-at msg 0 prefix))
+                             (xaire-virtual-type-name (car args) mem) nil)))
+        (values nil (list 'trap kind
+                      (cond (virtual-type (cat prefix virtual-type "\n"))
+                            (strbuf-op raw)
+                            (else msg))))))))
 
 ;; Dispatch constructor and accessor calls through the same fallback for AIR-H, AIR-L and builtin closures.
 (def xaire-call-packed-rt ((rname str) spec (vals xaae-any-list) (st xaae-state)) !try
@@ -3989,10 +4025,10 @@
          (if (null ok)
            (values nil xs)
            (bind (ok2 elems) (xaire-packed-args xs dgen agen mem nil)
-             (if (null ok2) (values nil elems) (xaire-packed-apply f (list elems) astk))))))
+             (if (null ok2) (values nil elems) (xaire-packed-apply rname f (list elems) astk mem))))))
       (t
        (bind (ok args) (xaire-packed-args vals dgen agen mem nil)
-         (if (null ok) (values nil args) (xaire-packed-apply f args astk)))))))
+         (if (null ok) (values nil args) (xaire-packed-apply rname f args astk mem)))))))
 
 ;; Recognize the same byte primitives from a direct runtime call or a first-class builtin closure.
 (def xaire-byte-op ((key str))
@@ -4008,6 +4044,9 @@
     (("bytes-skip-ws" "rt_b_bytes_skip_ws") '("rt_b_bytes_skip_ws" 2 ws))
     (("bytes-scan-atom" "rt_b_bytes_scan_atom") '("rt_b_bytes_scan_atom" 2 atom))
     (("bytes-find-byte" "rt_b_bytes_find_byte") '("rt_b_bytes_find_byte" 3 find))
+    (("bytes-find-byte-in" "rt_b_bytes_find_byte_in") '("rt_b_bytes_find_byte_in" 4 find-in))
+    (("bytes-find-json-special" "rt_b_bytes_find_json_special") '("rt_b_bytes_find_json_special" 3 special))
+    (("bytes-skip-json-ws" "rt_b_bytes_skip_json_ws") '("rt_b_bytes_skip_json_ws" 3 json-ws))
     (("bytes-write-file" "rt_b_bytes_write_file") '("rt_b_bytes_write_file" 3 write))
     (else nil)))
 
@@ -4043,6 +4082,19 @@
            ((null ok-value) (values nil n))
            ((not (numberp n)) (values nil (list 'trap "type" "Expected integer")))
            (t (values t (list (xaire-wrap-arena (bytes-patch-u32 text i (mod n 4294967296)) astk)))))))
+      ((or (eq op 'find-in) (eq op 'special) (eq op 'json-ws))
+       (bind (ok-end end) (xaire-deref-mem (cadr args) dgen mem)
+         (cond
+           ((null ok-end) (values nil end))
+           ((not (xaire-fixnum-p end)) (values nil (list 'trap "bounds" "Index out of bounds")))
+           ((eq op 'special) (values t (list (bytes-find-json-special text i end))))
+           ((eq op 'json-ws) (values t (list (bytes-skip-json-ws text i end))))
+           (t
+            (bind (ok-byte n) (xaire-deref-mem (nth 2 args) dgen mem)
+              (cond
+                ((null ok-byte) (values nil n))
+                ((not (xaire-fixnum-p n)) (values nil (list 'trap "bounds" "Index out of bounds")))
+                (t (values t (list (bytes-find-byte-in text i end n))))))))))
       ((eq op 'find)
        (bind (ok-byte n) (xaire-deref-mem (cadr args) dgen mem)
          (cond
@@ -4200,6 +4252,7 @@
     ((f64p v) "f64")
     ((symbolp v) "symbol")
     ((mapp v) "map")
+    ((strbufp v) "strbuf")
     ((xaire-tag-head-p v 'xaire-clo) "function")
     ((xaire-tag-head-p v 'xaire-href)
      (let ((tg (nth 2 v)))
@@ -4211,6 +4264,7 @@
             (cond
               ((equal hk 216) "f64")
               ((equal hk 168) "map")
+              ((equal hk 208) "strbuf")
               (t "object"))))
          (t "object"))))
     (t "object")))
@@ -4757,11 +4811,12 @@
               (values nil (list 'trap "type" "rt_b_future expects closure")))
              (t (values t (list (xaire-wrap-arena (xaire-mk-fut (nth 0 vals)) astk))))))
          (values nil (list 'trap "arity" "rt_b_future expects 1 arg"))))
-      ((equal rname "rt_b_futurep")
+      ((or (equal rname "rt_b_futurep") (equal rname "rt_b_strbufp"))
        (if (= (xaire-list-len vals) 1)
-         (bind (okk res) (xaire-val-is-kind-p (nth 0 vals) "future" dgen mem)
-           (if (null okk) (values nil res) (values t (list (if res t nil)))))
-         (values nil (list 'trap "arity" "rt_b_futurep expects 1 arg"))))
+         (let ((kind (if (equal rname "rt_b_strbufp") "strbuf" "future")))
+           (bind (okk res) (xaire-val-is-kind-p (car vals) kind dgen mem)
+             (if (null okk) (values nil res) (values t (list (if res t nil))))))
+         (values nil (list 'trap "arity" (cat rname " expects 1 arg")))))
       ((or (equal rname "rt_cons_slow") (equal rname "rt_b_cons"))
        (if (= (xaire-list-len vals) 2)
          (values t (list (xaire-wrap-arena (cons (nth 0 vals) (nth 1 vals)) astk)))
@@ -5456,6 +5511,7 @@
     ((mapp dv) 168)
     ((f64p dv) 216)
     ((slicep dv) 200)
+    ((strbufp dv) 208)
     ((f64-vecp dv) 56)
     ((f32-vecp dv) 88)
     ((i64-vecp dv) 136)
@@ -6879,6 +6935,12 @@
            (if (null okd) (values nil dv) (values t (list (if (null dv) t nil)))))
          (values nil (list 'trap "arity" (cat bname " expects 1 arg")))))
       ((equal bname "numberp") (xaire-call-rt "rt_b_numberp" vals st))
+      ((equal bname "strbufp") (xaire-call-rt "rt_b_strbufp" vals st))
+      ((equal bname "strbuf-push-byte!") (xaire-call-rt "rt_b_strbuf_push_byte" vals st))
+      ((equal bname "strbuf-push-str!") (xaire-call-rt "rt_b_strbuf_push_str" vals st))
+      ((equal bname "strbuf-push-slice!") (xaire-call-rt "rt_b_strbuf_push_slice" vals st))
+      ((equal bname "strbuf-push-i64!") (xaire-call-rt "rt_b_strbuf_push_i64" vals st))
+      ((equal bname "strbuf-clear!") (xaire-call-rt "rt_b_strbuf_clear" vals st))
       ((or (equal bname "pairp") (equal bname "stringp") (equal bname "symbolp")
            (equal bname "vecp") (equal bname "mapp") (equal bname "f64p")
            (equal bname "slicep") (equal bname "functionp") (equal bname "pidp") (equal bname "futurep"))
@@ -6895,7 +6957,8 @@
       ((equal bname "length") (xaire-call-rt "rt_b_length" vals st))
       ((equal bname "vec-ref") (xaire-call-rt "rt_b_vec_ref" vals st))
       ((equal bname "vec-set") (xaire-call-rt "rt_b_vec_set" vals st))
-      ((equal bname "string-eq-at") (xaire-call-rt "rt_b_string_eq_at" vals st))
+      ((or (equal bname "string-eq-at") (equal bname "bytes-span-eq"))
+       (xaire-call-rt "rt_b_string_eq_at" vals st))
       ((equal bname "string-join") (xaire-call-rt "rt_b_string_join" vals st))
       ((equal bname "string-length") (xaire-call-rt "rt_b_string_length" vals st))
       ((equal bname "string-find") (xaire-call-rt "rt_b_string_find" vals st))

@@ -1017,6 +1017,8 @@ pub fn xa_air_kind_info_hi(name: Val) -> Val {
         vec![152, 5, -5, -1, true]
     } else if (name == "slice") {
         vec![200, 5, -5, 19, None]
+    } else if (name == "strbuf") {
+        vec![208, 5, -5, -1, true]
     } else if (name == "string") {
         vec![16, 2, -2, -1, true]
     } else if (name == "symbol") {
@@ -6479,151 +6481,148 @@ pub fn xa_air_v_known_sys_p(sname: Val) -> Val {
                                                 (
                                                     (sname == "munmap") ||
                                                     (
-                                                        (sname == "madvise") ||
+                                                        (sname == "brk") ||
                                                         (
-                                                            (sname == "brk") ||
+                                                            (sname == "rt_sigaction") ||
                                                             (
-                                                                (sname == "rt_sigaction") ||
+                                                                (sname == "ioctl") ||
                                                                 (
-                                                                    (sname == "ioctl") ||
+                                                                    (sname == "pread64") ||
                                                                     (
-                                                                        (sname == "pread64") ||
+                                                                        (sname == "pwrite64") ||
                                                                         (
-                                                                            (sname == "pwrite64") ||
+                                                                            (sname == "pipe") ||
                                                                             (
-                                                                                (sname == "pipe") ||
+                                                                                (sname == "sched_yield") ||
                                                                                 (
-                                                                                    (sname == "sched_yield") ||
+                                                                                    (sname == "dup") ||
                                                                                     (
-                                                                                        (sname == "dup") ||
+                                                                                        (sname == "dup2") ||
                                                                                         (
-                                                                                            (sname == "dup2") ||
+                                                                                            (sname == "nanosleep") ||
                                                                                             (
-                                                                                                (sname == "nanosleep") ||
+                                                                                                (sname == "getpid") ||
                                                                                                 (
-                                                                                                    (sname == "getpid") ||
+                                                                                                    (sname == "socket") ||
                                                                                                     (
-                                                                                                        (sname == "socket") ||
+                                                                                                        (sname == "connect") ||
                                                                                                         (
-                                                                                                            (sname == "connect") ||
+                                                                                                            (sname == "accept") ||
                                                                                                             (
-                                                                                                                (sname == "accept") ||
+                                                                                                                (sname == "sendto") ||
                                                                                                                 (
-                                                                                                                    (sname == "sendto") ||
+                                                                                                                    (sname == "recvfrom") ||
                                                                                                                     (
-                                                                                                                        (sname == "recvfrom") ||
+                                                                                                                        (sname == "shutdown") ||
                                                                                                                         (
-                                                                                                                            (sname == "shutdown") ||
+                                                                                                                            (sname == "bind") ||
                                                                                                                             (
-                                                                                                                                (sname == "bind") ||
+                                                                                                                                (sname == "listen") ||
                                                                                                                                 (
-                                                                                                                                    (sname == "listen") ||
+                                                                                                                                    (sname == "setsockopt") ||
                                                                                                                                     (
-                                                                                                                                        (sname == "setsockopt") ||
+                                                                                                                                        (sname == "getsockopt") ||
                                                                                                                                         (
-                                                                                                                                            (sname == "getsockopt") ||
+                                                                                                                                            (sname == "clone") ||
                                                                                                                                             (
-                                                                                                                                                (sname == "clone") ||
+                                                                                                                                                (sname == "fork") ||
                                                                                                                                                 (
-                                                                                                                                                    (sname == "fork") ||
+                                                                                                                                                    (sname == "execve") ||
                                                                                                                                                     (
-                                                                                                                                                        (sname == "execve") ||
+                                                                                                                                                        (sname == "exit") ||
                                                                                                                                                         (
-                                                                                                                                                            (sname == "exit") ||
+                                                                                                                                                            (sname == "wait4") ||
                                                                                                                                                             (
-                                                                                                                                                                (sname == "wait4") ||
+                                                                                                                                                                (sname == "waitid") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (sname == "waitid") ||
+                                                                                                                                                                    (sname == "kill") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (sname == "kill") ||
+                                                                                                                                                                        (sname == "setpgid") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (sname == "setpgid") ||
+                                                                                                                                                                            (sname == "fcntl") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (sname == "fcntl") ||
+                                                                                                                                                                                (sname == "flock") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (sname == "flock") ||
+                                                                                                                                                                                    (sname == "fsync") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (sname == "fsync") ||
+                                                                                                                                                                                        (sname == "fdatasync") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (sname == "fdatasync") ||
+                                                                                                                                                                                            (sname == "ftruncate") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (sname == "ftruncate") ||
+                                                                                                                                                                                                (sname == "getcwd") ||
                                                                                                                                                                                                 (
-                                                                                                                                                                                                    (sname == "getcwd") ||
+                                                                                                                                                                                                    (sname == "chdir") ||
                                                                                                                                                                                                     (
-                                                                                                                                                                                                        (sname == "chdir") ||
+                                                                                                                                                                                                        (sname == "rename") ||
                                                                                                                                                                                                         (
-                                                                                                                                                                                                            (sname == "rename") ||
+                                                                                                                                                                                                            (sname == "mkdir") ||
                                                                                                                                                                                                             (
-                                                                                                                                                                                                                (sname == "mkdir") ||
+                                                                                                                                                                                                                (sname == "rmdir") ||
                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                    (sname == "rmdir") ||
+                                                                                                                                                                                                                    (sname == "unlink") ||
                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                        (sname == "unlink") ||
+                                                                                                                                                                                                                        (sname == "readlink") ||
                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                            (sname == "readlink") ||
+                                                                                                                                                                                                                            (sname == "chmod") ||
                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                (sname == "chmod") ||
+                                                                                                                                                                                                                                (sname == "umask") ||
                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                    (sname == "umask") ||
+                                                                                                                                                                                                                                    (sname == "getrlimit") ||
                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                        (sname == "getrlimit") ||
+                                                                                                                                                                                                                                        (sname == "getuid") ||
                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                            (sname == "getuid") ||
+                                                                                                                                                                                                                                            (sname == "getgid") ||
                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                (sname == "getgid") ||
+                                                                                                                                                                                                                                                (sname == "geteuid") ||
                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                    (sname == "geteuid") ||
+                                                                                                                                                                                                                                                    (sname == "getegid") ||
                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                        (sname == "getegid") ||
+                                                                                                                                                                                                                                                        (sname == "getppid") ||
                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                            (sname == "getppid") ||
+                                                                                                                                                                                                                                                            (sname == "arch_prctl") ||
                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                (sname == "arch_prctl") ||
+                                                                                                                                                                                                                                                                (sname == "gettid") ||
                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                    (sname == "gettid") ||
+                                                                                                                                                                                                                                                                    (sname == "futex") ||
                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                        (sname == "futex") ||
+                                                                                                                                                                                                                                                                        (sname == "getdents64") ||
                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                            (sname == "getdents64") ||
+                                                                                                                                                                                                                                                                            (sname == "clock_gettime") ||
                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                (sname == "clock_gettime") ||
+                                                                                                                                                                                                                                                                                (sname == "exit_group") ||
                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                    (sname == "exit_group") ||
+                                                                                                                                                                                                                                                                                    (sname == "openat") ||
                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                        (sname == "openat") ||
+                                                                                                                                                                                                                                                                                        (sname == "mkdirat") ||
                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                            (sname == "mkdirat") ||
+                                                                                                                                                                                                                                                                                            (sname == "newfstatat") ||
                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                (sname == "newfstatat") ||
+                                                                                                                                                                                                                                                                                                (sname == "unlinkat") ||
                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                    (sname == "unlinkat") ||
+                                                                                                                                                                                                                                                                                                    (sname == "readlinkat") ||
                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                        (sname == "readlinkat") ||
+                                                                                                                                                                                                                                                                                                        (sname == "renameat") ||
                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                            (sname == "renameat") ||
+                                                                                                                                                                                                                                                                                                            (sname == "fchmodat") ||
                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                (sname == "fchmodat") ||
+                                                                                                                                                                                                                                                                                                                (sname == "ppoll") ||
                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                    (sname == "ppoll") ||
+                                                                                                                                                                                                                                                                                                                    (sname == "dup3") ||
                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                        (sname == "dup3") ||
+                                                                                                                                                                                                                                                                                                                        (sname == "pipe2") ||
                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                            (sname == "pipe2") ||
+                                                                                                                                                                                                                                                                                                                            (sname == "renameat2") ||
                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                (sname == "renameat2") ||
+                                                                                                                                                                                                                                                                                                                                (sname == "getrandom") ||
                                                                                                                                                                                                                                                                                                                                 (
-                                                                                                                                                                                                                                                                                                                                    (sname == "getrandom") ||
+                                                                                                                                                                                                                                                                                                                                    (sname == "statx") ||
                                                                                                                                                                                                                                                                                                                                     (
-                                                                                                                                                                                                                                                                                                                                        (sname == "statx") ||
+                                                                                                                                                                                                                                                                                                                                        (sname == "prctl") ||
                                                                                                                                                                                                                                                                                                                                         (
-                                                                                                                                                                                                                                                                                                                                            (sname == "prctl") ||
+                                                                                                                                                                                                                                                                                                                                            (sname == "accept4") ||
                                                                                                                                                                                                                                                                                                                                             (
-                                                                                                                                                                                                                                                                                                                                                (sname == "accept4") ||
-                                                                                                                                                                                                                                                                                                                                                (
-                                                                                                                                                                                                                                                                                                                                                    (sname == "prlimit64") ||
-                                                                                                                                                                                                                                                                                                                                                    ((sname == "seccomp") || ((sname == "close_range") || (sname == "fchmod")))
-                                                                                                                                                                                                                                                                                                                                                )
+                                                                                                                                                                                                                                                                                                                                                (sname == "prlimit64") ||
+                                                                                                                                                                                                                                                                                                                                                ((sname == "seccomp") || ((sname == "close_range") || (sname == "fchmod")))
                                                                                                                                                                                                                                                                                                                                             )
                                                                                                                                                                                                                                                                                                                                         )
                                                                                                                                                                                                                                                                                                                                     )
@@ -8406,20 +8405,23 @@ pub fn xa_air_v_ret_guard_kind_valid_p(k: Val) -> Val {
                                                 (
                                                     (k == "slice") ||
                                                     (
-                                                        (k == "pid") ||
+                                                        (k == "strbuf") ||
                                                         (
-                                                            (k == "i64-vec") ||
+                                                            (k == "pid") ||
                                                             (
-                                                                (k == "f64-vec") ||
+                                                                (k == "i64-vec") ||
                                                                 (
-                                                                    (k == "f32-vec") ||
+                                                                    (k == "f64-vec") ||
                                                                     (
-                                                                        (k == "i32-vec") ||
+                                                                        (k == "f32-vec") ||
                                                                         (
-                                                                            (k == "u8-vec") ||
+                                                                            (k == "i32-vec") ||
                                                                             (
-                                                                                (k == "number") ||
-                                                                                ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
+                                                                                (k == "u8-vec") ||
+                                                                                (
+                                                                                    (k == "number") ||
+                                                                                    ((k == "bigint") || ((k == "future") || ((k == "raw-f64-struct") || (k == "raw-i64-struct"))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -10665,7 +10667,7 @@ pub fn xa_air_v_hdr_kind_tag(kind: Val) -> Val {
     }
 }
 
-/// Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+/// Validates that an allocation header's low kind byte matches a defined heap object kind.
 pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
     (
         (kind == 8) ||
@@ -10697,7 +10699,10 @@ pub fn xa_air_v_hdr_kind_valid_p(kind: Val) -> Val {
                                                             (kind == 168) ||
                                                             (
                                                                 (kind == 176) ||
-                                                                ((kind == 184) || ((kind == 200) || ((kind == 216) || ((kind == 232) || (kind == 248)))))
+                                                                (
+                                                                    (kind == 184) ||
+                                                                    ((kind == 200) || ((kind == 216) || ((kind == 208) || ((kind == 232) || (kind == 248)))))
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -10752,6 +10757,8 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
         (sz >= 24)
     } else if (kind == 32) {
         (sz >= 40)
+    } else if (kind == 208) {
+        (sz >= 56)
     } else if ((kind == 16) ||
         (kind == 56) ||
         (kind == 88) ||
@@ -10772,7 +10779,10 @@ pub fn xa_air_v_hdr_kind_size_ok_p(kind: Val, sz: Val) -> Val {
 pub fn xa_air_v_hdr_kind_priv_alloc_p(kind: Val) -> Val {
     (
         (kind == 24) ||
-        ((kind == 32) || ((kind == 168) || ((kind == 176) || ((kind == 200) || (kind == 232)))))
+        (
+            (kind == 32) ||
+            ((kind == 168) || ((kind == 176) || ((kind == 200) || ((kind == 208) || (kind == 232)))))
+        )
     )
 }
 

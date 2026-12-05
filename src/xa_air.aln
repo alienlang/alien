@@ -598,6 +598,7 @@
     ((equal name "raw-f64-struct") '(120 5 -5 -1 t))
     ((equal name "raw-i64-struct") '(152 5 -5 -1 t))
     ((equal name "slice")          '(200 5 -5 19 nil))
+    ((equal name "strbuf")         '(208 5 -5 -1 t))
     ((equal name "string")         '(16  2 -2 -1 t))
     ((equal name "symbol")         '(24  3 -3 21 nil))
     ((equal name "u8-vec")         '(248 5 -5 -1 t))
@@ -5219,7 +5220,7 @@
   (and (stringp k)
        (or (equal k "any") (equal k "fix") (equal k "f64") (equal k "string")
            (equal k "symbol") (equal k "pair") (equal k "list") (equal k "vec")
-           (equal k "map") (equal k "closure") (equal k "slice") (equal k "pid")
+           (equal k "map") (equal k "closure") (equal k "slice") (equal k "strbuf") (equal k "pid")
            (equal k "i64-vec") (equal k "f64-vec") (equal k "f32-vec") (equal k "i32-vec")
            (equal k "u8-vec") (equal k "number") (equal k "bigint") (equal k "future")
            (equal k "raw-f64-struct") (equal k "raw-i64-struct"))))
@@ -6848,12 +6849,12 @@
     ((= kind 48) 6)
     (t 5)))
 
-;; Validates that an allocation header's low kind byte matches one of the 20 defined heap object kinds.
+;; Validates that an allocation header's low kind byte matches a defined heap object kind.
 (def xa-air-v-hdr-kind-valid-p (kind)
   (or (= kind 8) (= kind 16) (= kind 24) (= kind 32) (= kind 40) (= kind 48)
       (= kind 56) (= kind 72) (= kind 88) (= kind 104) (= kind 120) (= kind 136)
       (= kind 152) (= kind 168) (= kind 176) (= kind 184) (= kind 200) (= kind 216)
-      (= kind 232) (= kind 248)))
+      (= kind 208) (= kind 232) (= kind 248)))
 
 ;; Identifies heap object header kinds that contain at least one GC-traced `val` field.
 (def xa-air-v-hdr-kind-has-val-p (kind)
@@ -6869,6 +6870,7 @@
     ((or (= kind 24) (= kind 200)) (= sz 32))
     ((= kind 48) (>= sz 24))
     ((= kind 32) (>= sz 40))
+    ((= kind 208) (>= sz 56))
     ((or (= kind 16) (= kind 56) (= kind 88) (= kind 104) (= kind 120)
          (= kind 136) (= kind 152) (= kind 184) (= kind 232) (= kind 248))
      (>= sz 16))
@@ -6876,7 +6878,7 @@
 
 ;; Identifies internal runtime header kinds whose allocation is restricted to privileged modules.
 (def xa-air-v-hdr-kind-priv-alloc-p (kind)
-  (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 232)))
+  (or (= kind 24) (= kind 32) (= kind 168) (= kind 176) (= kind 200) (= kind 208) (= kind 232)))
 
 ;; Identifies header kinds with non-`val` payload fields that cannot be initialized solely via `l.alloc.fill`.
 (def xa-air-v-hdr-kind-no-fill-p (kind)
