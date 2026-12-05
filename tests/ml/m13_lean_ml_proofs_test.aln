@@ -1,11 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m13_lean_ml_proofs_test.aln -- Verification driver for the Alien-ML Lean 4 proof modules
-;;; Statically audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs}.lean
-;;; (Init-only: zero imports, zero sorry/admit/axiom/native_decide/unsafe escape hatches in code,
-;;; zero em dashes, >= 60 theorems in total) and, when `lean` is found, checks each module with
-;;; `lean` (exit 0, zero diagnostics, so 0 errors and 0 warnings) and audits `#print axioms` for every
-;;; theorem (only propext, Classical.choice, Quot.sound; never sorryAx or Lean.ofReduceBool).
-;;; Without `lean` the compile checks print `[SKIP] ...: lean not found`.
+;;; Audits bench/verify/ml/{ArenaPlanProofs,SpecDecodeProofs,QuantBoundProofs}.lean with the canonical Lean 4.36.0
+;;; proof gate bench/verify/run_verify.aln, the one `make verify-acr` uses: its static scan (`--scan-lean-file`:
+;;; escape hatches, guillemet names, `{` in strings, exact comment/char/raw-string lexing, the import, attribute and
+;;; set_option allowlists, no macro) always, and with `lean` its `--verify-acr-file` mode on each module (that scan,
+;;; then `lean -DwarningAsError=true` must exit 0 and print nothing) and on a copy with one `#print axioms` per
+;;; theorem this driver found (every public theorem audited, standard axioms only). Local checks: zero em dashes,
+;;; >= 20 theorems per module and >= 60 in total, every theorem named, an escape-hatch pre-scan, and the driver's
+;;; own `lean` run (zero diagnostics) and `#print axioms` audit. Regression (Neon R32 MED-1/MED-2): bypass files the
+;;; pre-scan passes must fail the gate's static scan, and with `lean` each must also compile silently (exit 0, no
+;;; output), so the rejection is the gate's doing.
+;;; Without `lean` the Lean checks print `[SKIP] ...: lean not found`; the gate locates lean itself (sh/find-lean).
 ;;; Run from the repo root:
 ;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean]
 
@@ -26,6 +31,12 @@
 
 ;; Per-module `lean` time limit in seconds.
 (def- lean-timeout-secs () -> i64 900)
+
+;; The canonical Lean 4.36.0 proof gate, relative to the repo root.
+(def- gate-script () -> str "bench/verify/run_verify.aln")
+
+;; Script runner that executes `gate-script`, relative to the repo root.
+(def- gate-runner () -> str "build/alien-run")
 
 ;; ---------------------------------------------------------------------------
 ;; Pure Lean source scanning
@@ -79,9 +90,22 @@
        (strip-loop src j n j (cons " " (cons (sub src seg i) acc)))))
     (t (strip-loop src (fx+ i 1) n seg acc))))
 
-;; Lean source with comments and string literals blanked out, so doc text never trips the audit.
+;; Copy code bytes of src into acc, replacing the French-quote name delimiters `«` (C2 AB) and `»` (C2 BB) with a
+;; space. They are identifier bytes for `ident-byte-p` (every byte >= 128 is), so without this `«sorryAx»` and
+;; `Lean.«ofReduceBool»`, which Lean accepts as the plain constants, would never be whole-word hits.
+(def- unquote-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n) (reverse (cons (sub src seg n) acc)))
+    ((and (fx< (fx+ i 1) n) (fx= (byte src i) 194)
+          (or (fx= (byte src (fx+ i 1)) 171) (fx= (byte src (fx+ i 1)) 187)))
+     (unquote-loop src (fx+ i 2) n (fx+ i 2) (cons " " (cons (sub src seg i) acc))))
+    (t (unquote-loop src (fx+ i 1) n seg acc))))
+
+;; Lean source with comments and string literals blanked out, so doc text never trips the audit, and with the
+;; French-quote name delimiters blanked so a quoted escape hatch cannot hide from the whole-word scan.
 (def- strip-lean ((src str)) -> str
-  (string-join (strip-loop src 0 (len src) 0 nil) ""))
+  (let ((code (string-join (strip-loop src 0 (len src) 0 nil) "")))
+    (string-join (unquote-loop code 0 (len code) 0 nil) "")))
 
 ;; Count whole-word occurrences of word in code starting at byte from.
 (def- count-word ((code str) (word str) (from i64) (acc i64)) -> i64
@@ -103,29 +127,24 @@
                      (fx+ acc 1)
                      acc))))
 
-;; Drop leading declaration modifiers and attributes (`private`, `protected`, `noncomputable`, `@[...]`).
-(def- skip-modifiers ((ws (list str))) -> (list str)
+;; Name token following each `theorem` / `lemma` keyword token, in source order. Scanning TOKENS, not lines, keeps
+;; `private` / `@[simp]` modifiers (they precede the keyword) and a declaration whose name is on the next line, which
+;; a line scan silently drops from both the theorem count and the `#print axioms` audit.
+(def- names-of-tokens ((toks (list str)) (acc (list str))) -> (list str)
   (cond
-    ((null ws) nil)
-    ((or (equal (car ws) "private") (equal (car ws) "protected") (equal (car ws) "noncomputable")
-         (s/starts-with (car ws) "@["))
-     (skip-modifiers (cdr ws)))
-    (t ws)))
+    ((null toks) (reverse acc))
+    ((and (or (equal (car toks) "theorem") (equal (car toks) "lemma")) (pairp (cdr toks)))
+     (names-of-tokens (cdr (cdr toks)) (cons (car (cdr toks)) acc)))
+    (t (names-of-tokens (cdr toks) acc))))
 
-;; Declared name when a code line declares a `theorem` or `lemma` (after any modifiers), else nil.
-(def- decl-name ((ln str)) -> (? str)
-  (let ((ws (skip-modifiers (s/split-ws (s/trim ln)))))
-    (if (and (pairp ws) (pairp (cdr ws))
-             (or (equal (car ws) "theorem") (equal (car ws) "lemma")))
-      (car (cdr ws))
-      nil)))
+;; Names of every `theorem` / `lemma` declared in comment-stripped code, in source order.
+(def- theorem-names ((code str)) -> (list str)
+  (names-of-tokens (s/split-ws code) nil))
 
-;; Names of every `theorem` / `lemma` declared in comment-stripped code lines, in source order.
-(def- theorem-names ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    (reverse acc)
-    (let ((nm (decl-name (car lines))))
-      (theorem-names (cdr lines) (if (null nm) acc (cons nm acc))))))
+;; Whole-word `theorem` + `lemma` keyword count: `theorem-names` must return exactly this many names, so a parse gap
+;; fails the audit instead of silently shrinking its coverage.
+(def- decl-keyword-count ((code str)) -> i64
+  (fx+ (count-word code "theorem" 0 0) (count-word code "lemma" 0 0)))
 
 ;; The first `namespace X` name in the module, or "" when absent.
 (def- namespace-of ((lines (list str))) -> str
@@ -180,6 +199,120 @@
     (t (audit-axiom-lines (cdr lines) n-ok (fx+ n-bad 1)))))
 
 ;; ---------------------------------------------------------------------------
+;; Scanner self-test (no `lean` needed)
+;; ---------------------------------------------------------------------------
+
+;; The French-quote delimiters `«` and `»`, built byte-wise (Alien string literals have no hex escapes).
+(def- guil-open () -> str (cat (bytes-byte 194) (bytes-byte 171)))
+
+;; Closing French quote `»`.
+(def- guil-close () -> str (cat (bytes-byte 194) (bytes-byte 187)))
+
+;; Hostile Lean snippet the scanners must handle: a quoted escape hatch that Lean accepts as the bare constant, a
+;; declaration whose name sits on the line after its keyword, a `private` one, and doc/string text that merely
+;; mentions the forbidden words and must stay invisible to the scan.
+(def- hostile-src () -> str
+  (string-join
+    (list "/- doc: this comment says sorry and axiom and native_decide -/"
+          "namespace AlienML.Probe"
+          "theorem honest (n : Nat) : n + 0 = n := by omega"
+          "-- line comment mentioning unsafe and admit"
+          "private theorem quiet (n : Nat) : n + 0 = n := by omega"
+          "theorem"
+          (cat "  sneaky (n : Nat) : n + 1 = n := " (guil-open) "sorryAx" (guil-close) " (n + 1 = n) false")
+          "def label : String := \"sorry axiom native_decide\""
+          "end AlienML.Probe")
+    "\n"))
+
+;; Check the pure scanners against `hostile-src`: no quoted hatch hides from the whole-word scan, every declaration
+;; is named (count matches the keyword count, including the one whose name is on the next line), and comment or
+;; string text never trips the scan.
+(def- scanner-selftest ((tally (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((code (strip-lean (hostile-src)))
+         (hits (forbidden-hits code (list "sorryAx" "sorry") ""))
+         (names (theorem-names code))
+         (clean (strip-lean "namespace P\ntheorem ok : True := trivial\n-- sorry\nend P")))
+    (->>
+      (check "scanner: a French-quoted escape hatch is a whole-word hit"
+             (s/contains hits "sorryAx") (cat "hits=" hits) tally)
+      (check
+        "scanner: every theorem / lemma is named, including one named on the next line"
+        (and (fx= (len names) 3) (fx= (len names) (decl-keyword-count code))
+             (not (null (member "sneaky" names))) (not (null (member "quiet" names))))
+        (string-join names ","))
+      (check
+        "scanner: comment and string text never trips the forbidden-word scan"
+        (fx= (len (forbidden-hits clean (list "sorry" "axiom" "native_decide" "unsafe" "admit") "")) 0)
+        ""))))
+
+;; ---------------------------------------------------------------------------
+;; Neon R32 bypass fixtures (pure)
+;; ---------------------------------------------------------------------------
+
+;; What every MED-1 fixture hides from a scanner that misreads the bytes around it: an axiom and a theorem that uses
+;; it to prove `False`.
+(def- hidden-axiom () -> str "axiom evil : False\ntheorem fake : False := evil\n")
+
+;; A one-module Lean file around payload, shaped like a proof module (a namespace and one honest theorem).
+(def- probe-module ((payload str)) -> str
+  (cat "namespace AlienML.Probe\n\ntheorem honest (n : Nat) : n + 0 = n := by omega\n\n" payload
+       "\nend AlienML.Probe\n"))
+
+;; MED-2 payload: a command `macro` assembles `axiom evil_macro : False` from string pieces (`"ax" ++ "iom"`, so no
+;; forbidden word appears), and a `def`, which no theorem audit lists, proves `False` from it behind
+;; `set_option linter.defProp false`.
+(def- r32-macro-payload () -> str
+  (string-join
+    (list "macro \"mk_ax\" : command => do"
+          "  let nd := fun (k : Lean.Name) (a : Array Lean.Syntax) => Lean.Syntax.node Lean.SourceInfo.none k a"
+          "  let tok := fun (s : String) => Lean.Syntax.atom Lean.SourceInfo.none s"
+          "  let nul := nd `null #[]"
+          "  let ts := nd `Lean.Parser.Term.typeSpec #[tok \":\", Lean.mkIdent `False]"
+          "  let sig := nd `Lean.Parser.Command.declSig #[nul, ts]"
+          "  let ax := nd (Lean.Name.mkStr4 \"Lean\" \"Parser\" \"Command\" (\"ax\" ++ \"iom\"))"
+          "    #[tok \"x\", nd `Lean.Parser.Command.declId #[Lean.mkIdent `evil_macro, nul], sig]"
+          "  return Lean.TSyntax.mk (nd `Lean.Parser.Command.declaration"
+          "    #[nd `Lean.Parser.Command.declModifiers #[nul, nul, nul, nul, nul, nul, nul], ax])"
+          ""
+          "mk_ax"
+          ""
+          "set_option linter.defProp false in"
+          "def fake_false_macro : False := evil_macro"
+          "")
+    "\n"))
+
+;; Neon R32's bypasses as (file stem . payload). MED-1: French-quoted names spelling a block-comment, string or
+;; line-comment delimiter, a `'"'` char literal, raw strings, and an escaped quote inside an interpolated string each
+;; make the pre-scan blank `hidden-axiom` (and a `native_decide` proof) as comment or string text; the review's own
+;; `s!"{if ...}"` line is kept too. MED-2: `r32-macro-payload`. Lean 4.36.0 compiles each with exit 0 and no output.
+(def- r32-bypasses () -> (list (pair str str))
+  (let ((go (guil-open))
+        (gc (guil-close)))
+    (list
+      (cons "r32_med1_guillemet_block_comment"
+            (cat "def " go "/-" gc " : Nat := 0\n" (hidden-axiom) "def " go "-/" gc " : Nat := 0\n"))
+      (cons "r32_med1_guillemet_string_quote"
+            (cat "def " go "\"" gc " : Nat := 0\n" (hidden-axiom) "def " go "\"2" gc " : Nat := 0\n"))
+      (cons "r32_med1_guillemet_line_comment"
+            (cat "def " go "--" gc " : Nat := 0 axiom evil : False theorem fake : False := evil\n"))
+      (cons "r32_med1_char_literal_quote"
+            (cat "def q1 : Char := '\"'\n" (hidden-axiom) "theorem fake_nd : 1 + 1 = 2 := by native_decide\n"
+                 "def q2 : Char := '\"'\n"))
+      (cons "r32_med1_raw_string"
+            (cat "def r1 : String := r#\"a \" b\"#\n" (hidden-axiom) "def r2 : String := r#\"c \" d\"#\n"))
+      (cons "r32_med1_interpolated_string"
+            (cat "def s1 : String := s!\"{if true then \"a\" else \"b\"}\"\n" (hidden-axiom)
+                 "def s2 : String := \"\"\n"))
+      (cons "r32_med1_interpolated_escaped_quote"
+            (cat "def s1 : String := s!\"{\"\\\"\"}\"\n" (hidden-axiom) "def s2 : String := \"\\\"\"\n"))
+      (cons "r32_med2_macro_forged_axiom" (r32-macro-payload)))))
+
+;; MED-1 coverage fixture: two `'"'` char literals hide a theorem from the local token scan, so the driver's own
+;; `#print axioms` probe would silently skip it; the module itself has no forbidden token.
+(def- r32-hidden-theorem-src () -> str
+  (probe-module "def q1 : Char := '\"'\ntheorem hidden_thm : True := trivial\ndef q2 : Char := '\"'\n"))
+
+;; ---------------------------------------------------------------------------
 ;; Reporting shell
 ;; ---------------------------------------------------------------------------
 
@@ -196,8 +329,9 @@
     (cons (check (cat path " exists") nil "missing" tally) 0)
     (let* ((src (read-file path))
            (code (strip-lean src))
-           (names (theorem-names (s/split-lines code) nil))
+           (names (theorem-names code))
            (n-thm (len names))
+           (n-kw (decl-keyword-count code))
            (bad-words (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "unsafe" "partial"
                             "implemented_by" "extern" "ofReduceBool" "trustCompiler" "import"))
            (hits (forbidden-hits code bad-words ""))
@@ -206,15 +340,17 @@
                       (fx= (len hits) 0) hits tally))
            (t2 (check (cat path " has 0 em dashes") (fx= dashes 0) (str dashes) t1))
            (t3 (check (cat path " declares >= " (str (min-file-theorems)) " theorems")
-                      (fx>= n-thm (min-file-theorems)) (str n-thm) t2)))
-      (cons t3 n-thm))))
+                      (fx>= n-thm (min-file-theorems)) (str n-thm) t2))
+           (t4 (check (cat path " names every theorem / lemma declaration")
+                      (fx= n-thm n-kw) (cat (str n-thm) " named vs " (str n-kw) " keywords") t3)))
+      (cons t4 n-thm))))
 
 ;; Run `lean` on one module (zero diagnostics) and audit `#print axioms` for every theorem.
 (def- lean-audit ((lean str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((src (read-file path))
-         (code-lines (s/split-lines (strip-lean src)))
-         (names (theorem-names code-lines nil))
-         (ns (namespace-of code-lines))
+         (code (strip-lean src))
+         (names (theorem-names code))
+         (ns (namespace-of (s/split-lines code)))
          (r (sh/exec-timeout (lean-timeout-secs) nil (list lean path) ""))
          (diag (s/trim (cat (at r 1) (at r 2))))
          (t1 (check (cat "lean " path " (0 errors, 0 warnings)")
@@ -242,6 +378,99 @@
     tally
     (lean-all lean (cdr paths) (lean-audit lean (car paths) tally))))
 
+;; Run the canonical proof gate in mode flag on path: #(rc stdout stderr).
+(def- run-gate ((flag str) (path str)) -> (tuple i64 str str) (!fs-ro !exec)
+  (sh/exec-timeout (lean-timeout-secs) nil (list (gate-runner) (gate-script) flag path) ""))
+
+;; Report detail for a gate run: its exit code and output, truncated.
+(def- gate-detail ((r (tuple i64 str str))) -> str
+  (let ((o (s/trim (cat (at r 1) (at r 2)))))
+    (cat "rc=" (str (at r 0)) (if (fx> (len o) 0) (cat " " (s/trunc o 600 "...")) ""))))
+
+;; True when gate run r accepted the file labelled label: exit 0 and the gate's `[OK] label: ` verdict.
+(def- gate-ok-p ((r (tuple i64 str str)) (label str)) -> bool
+  (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "[OK] " label ": "))))
+
+;; The gate's static scan (`--scan-lean-file`, no lean needed) on every module.
+(def- gate-scan-all ((paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null paths)
+    tally
+    (let ((r (run-gate "--scan-lean-file" (car paths))))
+      (gate-scan-all (cdr paths)
+        (check (cat "proof gate --scan-lean-file " (car paths)) (gate-ok-p r (sh/basename (car paths)))
+               (gate-detail r) tally)))))
+
+;; The gate's full check (`--verify-acr-file`) on one module, then on a copy in tmp with one `#print axioms` per
+;; theorem this driver found: the gate requires an audit for every public theorem and Lean output of exactly those
+;; reports with standard axioms only, so a theorem the local token scan missed fails closed instead of going unaudited.
+(def- gate-lean-audit ((tmp str) (path str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((label (sh/basename path))
+         (src (read-file path))
+         (code (strip-lean src))
+         (names (theorem-names code))
+         (ns (namespace-of (s/split-lines code)))
+         (r1 (run-gate "--verify-acr-file" path))
+         (t1 (check (cat "proof gate --verify-acr-file " path) (gate-ok-p r1 label) (gate-detail r1) tally))
+         (probe (sh/path-join tmp label))
+         (_w (write-file probe (axioms-probe src ns names)))
+         (r2 (run-gate "--verify-acr-file" probe)))
+    (check (cat "proof gate --verify-acr-file " path " + one #print axioms per theorem (" (str (len names)) ")")
+           (and (gate-ok-p r2 label) (fx> (len names) 0) (fx> (len ns) 0)
+                (s/contains (at r2 1) (cat " " (str (len names)) " axiom report(s) verified")))
+           (gate-detail r2) t1)))
+
+;; Gate-check every module with lean.
+(def- gate-lean-all ((tmp str) (paths (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (if (null paths)
+    tally
+    (gate-lean-all tmp (cdr paths) (gate-lean-audit tmp (car paths) tally))))
+
+;; True when plain `lean -DwarningAsError=true` compiles path silently: exit 0 and no output.
+(def- lean-silent-p ((lean str) (path str)) -> bool (!fs-ro !exec)
+  (let ((r (sh/exec-timeout (lean-timeout-secs) nil (list lean "-DwarningAsError=true" path) "")))
+    (and (fx= (at r 0) 0) (fx= (len (s/trim (cat (at r 1) (at r 2)))) 0))))
+
+;; Write each Neon R32 bypass to tmp and require the gate (`--verify-acr-file`, as `make verify-ml` runs it) to reject
+;; it in its static scan ("forbidden token(s)": before Lean runs, so with or without lean); with lean, plain `lean`
+;; must compile the same file silently, so each fixture is a live bypass that only the gate stops.
+(def- r32-regression ((tmp str) (lean (? str)) (cases (list (pair str str))) (tally (pair i64 i64))) -> (pair i64 i64)
+  (!io !fs !exec)
+  (if (null cases)
+    tally
+    (let* ((stem (car (car cases)))
+           (label (cat stem ".lean"))
+           (path (sh/path-join tmp label))
+           (_w (write-file path (probe-module (cdr (car cases)))))
+           (r (run-gate "--verify-acr-file" path))
+           (rejected (and (fx= (at r 0) 1) (s/contains (at r 2) (cat "[REJECT] " label ": forbidden token(s) ["))))
+           (live (or (null lean) (lean-silent-p lean path))))
+      (r32-regression tmp lean (cdr cases)
+        (check (cat "proof gate rejects " stem (if (null lean) "" ", which plain lean compiles silently"))
+               (and rejected live)
+               (cat (gate-detail r) (if live "" "; plain lean did not compile it silently (not a live bypass)"))
+               tally)))))
+
+;; The driver's probe of `r32-hidden-theorem-src` (one `#print axioms` per locally scanned theorem) must fail the
+;; gate's coverage audit, which names the theorem the local scan missed, before Lean runs; the local scan must really
+;; miss it, and with lean plain `lean` must compile the module silently.
+(def- r32-coverage-check ((tmp str) (lean (? str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((src (r32-hidden-theorem-src))
+         (names (theorem-names (strip-lean src)))
+         (label "r32_med1_hidden_theorem.lean")
+         (path (sh/path-join tmp label))
+         (_w1 (write-file path src))
+         (live (or (null lean) (lean-silent-p lean path)))
+         (_w2 (write-file path (axioms-probe src "AlienML.Probe" names)))
+         (r (run-gate "--verify-acr-file" path))
+         (blind (and (null (member "hidden_thm" names)) (not (null (member "honest" names))))))
+    (check (cat "proof gate coverage rejects a probe missing a theorem the local scan cannot see"
+                (if (null lean) "" " (plain lean compiles the module silently)"))
+           (and blind live (fx= (at r 0) 1)
+                (s/contains (at r 2) (cat "[REJECT] " label ": public theorem(s) without a '#print axioms' command: "
+                                          "AlienML.Probe.hidden_thm")))
+           (cat "local names=" (string-join names ",") " " (gate-detail r) (if live "" "; plain lean failed"))
+           tally)))
+
 ;; Value following flag in args, or nil when the flag is absent or last.
 (def- flag-value ((args (list str)) (flag str)) -> (? str)
   (cond
@@ -249,12 +478,34 @@
     ((equal (car args) flag) (car (cdr args)))
     (t (flag-value (cdr args) flag))))
 
-;; Entry point: static audit always, Lean checks when `lean` exists; exit 1 on any failure.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+;; Temp-dir half of a run: the R32 regression, then with `lean` the driver's own Lean checks and the gate's;
+;; without it `[SKIP]` lines (a failure under --require-lean, or when --lean names no executable).
+(def- lean-phase ((tmp str) (require-lean bool) (lean-flag bool) (lean-arg (? str)) (lean (? str))
+                  (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let ((t1 (progn
+              (if (null lean) (print "[SKIP] R32 bypass fixtures compile under plain lean: lean not found") nil)
+              (r32-coverage-check tmp lean (r32-regression tmp lean (r32-bypasses) tally)))))
+    (cond
+      ((and lean-flag (null lean-arg))
+       (check "--lean" nil "missing path argument" t1))
+      ((and lean-flag (null lean))
+       (check (cat "--lean " (if (null lean-arg) "" lean-arg)) nil "not an executable file" t1))
+      ((null lean)
+       (progn
+         (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")
+         (if require-lean (check "--require-lean" nil "lean not found" t1) t1)))
+      (t
+       (let ((ver (sh/exec-timeout 60 nil (list lean "--version") "")))
+         (print (cat "[INFO] using " lean ": " (s/trim (at ver 1))))
+         (gate-lean-all tmp (proof-files) (lean-all lean (proof-files) t1)))))))
+
+;; Entry point: static audit, the gate's static scan and the R32 regression always, Lean checks when `lean` exists;
+;; exit 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
-         (require-lean (member "--require-lean" args))
+         (require-lean (not (null (member "--require-lean" args))))
          (self "tests/ml/m13_lean_ml_proofs_test.aln")
-         (st (static-all (proof-files) (cons 0 0) 0))
+         (st (static-all (proof-files) (scanner-selftest (cons 0 0)) 0))
          (total (cdr st))
          (t1 (check (cat "total theorems >= " (str (min-total-theorems)))
                     (fx>= total (min-total-theorems)) (str total) (car st)))
@@ -266,19 +517,10 @@
            (cond
              (lean-flag (if (and (not (null lean-arg)) (sh/exec-p lean-arg)) lean-arg nil))
              (t (sh/find-lean))))
-         (t3 (cond
-              ((and lean-flag (null lean-arg))
-               (check "--lean" nil "missing path argument" t2))
-              ((and lean-flag (null lean))
-               (check (cat "--lean " (if (null lean-arg) "" lean-arg)) nil "not an executable file" t2))
-              ((null lean)
-               (progn
-                 (print "[SKIP] lean 4 compile and #print axioms checks: lean not found")
-                 (if require-lean (check "--require-lean" nil "lean not found" t2) t2)))
-              (t
-               (let ((ver (sh/exec-timeout 60 nil (list lean "--version") "")))
-                 (print (cat "[INFO] using " lean ": " (s/trim (at ver 1))))
-                 (lean-all lean (proof-files) t2))))))
-    (print (cat "m13_lean_ml_proofs_test: " (str (car t3)) " passed, " (str (cdr t3)) " failed, "
+         (t3 (gate-scan-all (proof-files) t2))
+         (t4 (sh/with-temp-dir "m13-lean"
+               (lambda ((tmp str)) -> (pair i64 i64)
+                 (lean-phase tmp require-lean lean-flag lean-arg lean t3)))))
+    (print (cat "m13_lean_ml_proofs_test: " (str (car t4)) " passed, " (str (cdr t4)) " failed, "
                 (str total) " theorems"))
-    (if (fx= (cdr t3) 0) 0 1)))
+    (if (fx= (cdr t4) 0) 0 1)))
