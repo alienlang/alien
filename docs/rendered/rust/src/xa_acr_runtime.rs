@@ -5641,7 +5641,11 @@ fn xa_acr_rt_core_routines() -> Val {
                             sym("ret"),
                             vec![
                                 sym("if"),
-                                vec![sym(">"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sh")], 32], 0],
+                                vec![
+                                    sym("or"),
+                                    vec![sym(">"), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sh")], 32], 0],
+                                    vec![sym("!="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("sh")], 48], 0]
+                                ],
                                 1,
                                 0
                             ]
