@@ -312,7 +312,7 @@ def xa_be_x64_rt_variadic_p(rt_name: str) -> bool:
         elif al_equal(__xar_case_k, 108):
             return al_equal(rt_name, "rt_b_list")
         elif al_equal(__xar_case_k, 109):
-            return al_equal(rt_name, "rt_b_mul")
+            return (al_equal(rt_name, "rt_b_mul") or al_equal(rt_name, "rt_b_map_new"))
         elif al_equal(__xar_case_k, 112):
             return (al_equal(rt_name, "rt_b_print") or al_equal(rt_name, "rt_b_print_err"))
         elif al_equal(__xar_case_k, 115):
@@ -893,7 +893,7 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
     if al_equal(__xar_case_k, 97):
         if al_equal(rt_name, "rt_alloc"):
             return 1
-        elif al_equal(rt_name, "rt_add2"):
+        elif (al_equal(rt_name, "rt_add2") or al_equal(rt_name, "rt_add2_fold")):
             return 2
         elif al_equal(rt_name, "rt_alloc_clo"):
             return 4
@@ -949,7 +949,9 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 109):
-        if (al_equal(rt_name, "rt_mul2") or al_equal(rt_name, "rt_mod2")):
+        if (al_equal(rt_name, "rt_mul2") or
+            al_equal(rt_name, "rt_mod2") or
+            al_equal(rt_name, "rt_mul2_fold")):
             return 2
         elif al_equal(rt_name, "rt_map_get_str_range"):
             return 4
@@ -971,7 +973,9 @@ def xa_be_x64_rt_fixed_arity_2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 115):
-        if (al_equal(rt_name, "rt_sub2") or al_equal(rt_name, "rt_str_append2")):
+        if (al_equal(rt_name, "rt_sub2") or
+            al_equal(rt_name, "rt_str_append2") or
+            al_equal(rt_name, "rt_sub2_fold")):
             return 2
         elif al_equal(rt_name, "rt_sb_longjmp"):
             return 1
@@ -15049,7 +15053,7 @@ def xa_be_x64_peep_rt_sv_p(lbl):
             (
                 (
                     (
-                        (lambda __xar_k: (al_equal(lbl, "rt_add2") if al_equal(__xar_k, 97) else ((
+                        (lambda __xar_k: ((al_equal(lbl, "rt_add2") or al_equal(lbl, "rt_add2_fold")) if al_equal(__xar_k, 97) else ((
                             al_equal(lbl, "rt_b_vec_ref") or
                             (
                                 al_equal(lbl, "rt_b_at") or
@@ -15076,11 +15080,14 @@ def xa_be_x64_peep_rt_sv_p(lbl):
                                     )
                                 )
                             )
-                        ) if al_equal(__xar_k, 98) else (al_equal(lbl, "rt_cmp") if al_equal(__xar_k, 99) else (al_equal(lbl, "rt_div2") if al_equal(__xar_k, 100) else (al_equal(lbl, "rt_equal_bool") if al_equal(__xar_k, 101) else (al_equal(lbl, "rt_fbip_reverse") if al_equal(__xar_k, 102) else ((al_equal(lbl, "rt_mul2") or al_equal(lbl, "rt_mod2")) if al_equal(__xar_k, 109) else (al_equal(lbl, "rt_neg") if al_equal(__xar_k, 110) else ((
+                        ) if al_equal(__xar_k, 98) else (al_equal(lbl, "rt_cmp") if al_equal(__xar_k, 99) else (al_equal(lbl, "rt_div2") if al_equal(__xar_k, 100) else (al_equal(lbl, "rt_equal_bool") if al_equal(__xar_k, 101) else (al_equal(lbl, "rt_fbip_reverse") if al_equal(__xar_k, 102) else ((al_equal(lbl, "rt_mul2") or (al_equal(lbl, "rt_mod2") or al_equal(lbl, "rt_mul2_fold"))) if al_equal(__xar_k, 109) else (al_equal(lbl, "rt_neg") if al_equal(__xar_k, 110) else ((
                             al_equal(lbl, "rt_sub2") or
                             (
                                 al_equal(lbl, "rt_str_append2") or
-                                (al_equal(lbl, "rt_str_range_to_sym") or al_equal(lbl, "rt_str_range_to_str"))
+                                (
+                                    al_equal(lbl, "rt_sub2_fold") or
+                                    (al_equal(lbl, "rt_str_range_to_sym") or al_equal(lbl, "rt_str_range_to_str"))
+                                )
                             )
                         ) if al_equal(__xar_k, 115) else None))))))))))(al_at(lbl, 3))
                         if al_num_eq(al_at(lbl, 2), 95)

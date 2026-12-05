@@ -4356,7 +4356,10 @@ xa_be_a64_peep_rt_sv_p(Lbl) ->
                                     case (al_at(Lbl, 2) =:= 95) of
                                         true ->
                                             case al_at(Lbl, 3) of
-                                                97 -> ((Lbl =:= "rt_add2") orelse (Lbl =:= "rt_alloc") orelse (Lbl =:= "rt_alloc_slow"));
+                                                97 -> ((Lbl =:= "rt_add2") orelse
+                                                    (Lbl =:= "rt_add2_fold") orelse
+                                                    (Lbl =:= "rt_alloc") orelse
+                                                    (Lbl =:= "rt_alloc_slow"));
                                                 98 -> ((Lbl =:= "rt_b_vec_ref") orelse
                                                     (Lbl =:= "rt_b_at") orelse
                                                     (Lbl =:= "rt_b_cons") orelse
@@ -4403,10 +4406,11 @@ xa_be_a64_peep_rt_sv_p(Lbl) ->
                                                 100 -> (Lbl =:= "rt_div2");
                                                 101 -> (Lbl =:= "rt_equal_bool");
                                                 102 -> ((Lbl =:= "rt_fbip_reverse") orelse (Lbl =:= "rt_fbip_map_put"));
-                                                109 -> ((Lbl =:= "rt_mul2") orelse (Lbl =:= "rt_mod2"));
+                                                109 -> ((Lbl =:= "rt_mul2") orelse (Lbl =:= "rt_mod2") orelse (Lbl =:= "rt_mul2_fold"));
                                                 110 -> (Lbl =:= "rt_neg");
                                                 115 -> ((Lbl =:= "rt_sub2") orelse
                                                     (Lbl =:= "rt_str_append2") orelse
+                                                    (Lbl =:= "rt_sub2_fold") orelse
                                                     (Lbl =:= "rt_str_range_to_sym") orelse
                                                     (Lbl =:= "rt_str_range_to_str"));
                                                 _ -> nil
@@ -12013,7 +12017,7 @@ xa_be_a64_rt_variadic_p(RtName) ->
         9 -> (RtName =:= "rt_b_list");
         10 -> ((RtName =:= "rt_b_print") orelse (RtName =:= "rt_b_apply") orelse (RtName =:= "rt_b_error"));
         11 -> (RtName =:= "rt_b_append");
-        12 -> (RtName =:= "rt_b_funcall");
+        12 -> ((RtName =:= "rt_b_funcall") orelse (RtName =:= "rt_b_map_new"));
         13 -> (RtName =:= "rt_b_fx_sub_v");
         14 -> (RtName =:= "rt_b_print_err");
         18 -> (RtName =:= "rt_b_string_append");
@@ -12263,7 +12267,10 @@ xa_be_a64_rt_fixed_arity_1(RtName) ->
                 (RtName =:= "rt_b_map_has") orelse
                 (RtName =:= "rt_b_vec_ref") orelse
                 (RtName =:= "rt_vref_f64s") orelse
-                (RtName =:= "rt_vref_i64s")) of
+                (RtName =:= "rt_vref_i64s") orelse
+                (RtName =:= "rt_add2_fold") orelse
+                (RtName =:= "rt_sub2_fold") orelse
+                (RtName =:= "rt_mul2_fold")) of
                 true -> 2;
                 false -> case ((RtName =:= "rt_b_map_put") orelse
                     (RtName =:= "rt_b_vec_set") orelse
@@ -30567,6 +30574,9 @@ xa_be_a64_ccsw_cold_callee_p(Lbl) ->
             (Lbl =:= "rt_sub2") orelse
             (Lbl =:= "rt_mul2") orelse
             (Lbl =:= "rt_div2") orelse
+            (Lbl =:= "rt_add2_fold") orelse
+            (Lbl =:= "rt_sub2_fold") orelse
+            (Lbl =:= "rt_mul2_fold") orelse
             (Lbl =:= "rt_mod2") orelse
             (Lbl =:= "rt_neg") orelse
             (Lbl =:= "rt_cmp") orelse
@@ -30869,6 +30879,9 @@ xa_be_a64_ccsw_rt_arg_mask(Lbl) ->
             (Lbl =:= "rt_mul2") orelse
             (Lbl =:= "rt_div2") orelse
             (Lbl =:= "rt_mod2") orelse
+            (Lbl =:= "rt_add2_fold") orelse
+            (Lbl =:= "rt_sub2_fold") orelse
+            (Lbl =:= "rt_mul2_fold") orelse
             (Lbl =:= "rt_cmp") orelse
             (Lbl =:= "rt_b_lt") orelse
             (Lbl =:= "rt_b_gt") orelse

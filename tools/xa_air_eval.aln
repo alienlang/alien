@@ -3693,6 +3693,15 @@
     ((or (equal op "h.gt") (equal op "rt_b_gt")) (f64> a b))
     (t (f64= a b))))
 
+;; Map a later direct-fold step's slow path (`rt_add2_fold`, `rt_sub2_fold`, `rt_mul2_fold`) to its binary routine:
+;; both trap on a mixed f64/non-f64 pair (only the native diagnostic text differs), so they share one implementation.
+(def xaire-rt-fold-base ((rname str)) -> str
+  (cond
+    ((equal rname "rt_add2_fold") "rt_add2")
+    ((equal rname "rt_sub2_fold") "rt_sub2")
+    ((equal rname "rt_mul2_fold") "rt_mul2")
+    (t rname)))
+
 ;; Implements runtime numeric binary routines (`rt_add2`, `rt_b_add`, etc.) with BigInt arena wrapping and div0 traps.
 (def xaire-rt-num-binop ((rname str) (vals xaae-any-list) (dgen xaae-gen-set) (astk xaae-arena-stack) (mem xaae-mem-map))
   (if (not (= (xaire-list-len vals) 2))
@@ -4835,6 +4844,8 @@
            (equal rname "rt_div2") (equal rname "rt_mod2")
            (equal rname "rt_b_add") (equal rname "rt_b_sub") (equal rname "rt_b_mul"))
        (xaire-rt-num-binop rname vals dgen astk mem))
+      ((or (equal rname "rt_add2_fold") (equal rname "rt_sub2_fold") (equal rname "rt_mul2_fold"))
+       (xaire-rt-num-binop (xaire-rt-fold-base rname) vals dgen astk mem))
       ((or (equal rname "rt_b_lt") (equal rname "rt_b_le") (equal rname "rt_b_gt")
            (equal rname "rt_b_ge") (equal rname "rt_b_num_eq"))
        (xaire-rt-num-cmp rname vals dgen mem))
@@ -6787,6 +6798,13 @@
     (bind (ok r) (xaire-call-rt rname (list acc (car rest)) st)
       (if (null ok) (values nil r) (xaire-fold-rt-binop rname (car r) (cdr rest) st)))))
 
+;; Puts flat alternating key/value closure arguments into acc for the first-class `map` builtin (rt_b_map_new).
+(def xaire-map-new-loop ((acc any) (kvs xaae-any-list) (st xaae-state)) !try
+  (if (null kvs)
+    (values t (list acc))
+    (bind (ok r) (xaire-call-rt "rt_b_map_put" (list acc (car kvs) (cadr kvs)) st)
+      (if (null ok) (values nil r) (xaire-map-new-loop (car r) (cddr kvs) st)))))
+
 ;; Translate the spelling of a first-class builtin to a packed runtime label, if it is supported.
 (def xaire-packed-builtin-label ((name str) (i i64) (acc xaae-str-list)) -> str
   (if (fx>= i (len name))
@@ -6801,6 +6819,16 @@
         (mem (xaire-st-mem st)))
     (cond
       ((equal bname "vec") (xaire-call-rt "rt_b_vec" vals st))
+      ((equal bname "map")
+       (if (fx= (fxand (xaire-list-len vals) 1) 1)
+         (values nil (list 'trap "user" "map expects even number of key/value arguments\n"))
+         (bind (ok0 r0) (xaire-call-rt "rt_b_make_map" nil st)
+           (if (null ok0) (values nil r0) (xaire-map-new-loop (car r0) vals st)))))
+      ((equal bname "error")
+       (if (null vals)
+         (values nil (list 'trap "user" "error"))
+         (bind (okf parts) (xaire-fmt-trap-vals vals dgen mem nil)
+           (if (null okf) (values nil parts) (values nil (list 'trap "user" (xaire-join-sp parts)))))))
       ((equal bname "+")
        (cond
          ((null vals) (values t (list 0)))
@@ -7202,7 +7230,55 @@
         ((null okd) (values nil dv))
         ((not (xaire-tag-head-p dv 'xaire-fut))
          (values nil (list 'trap "type" (cat "rt_b_force: expected future, got " (xaire-format-val (nth 0 vals))))))
-        (t (xaire-exec-clo-call (nth 1 dv) nil dsts is-tail st))))))
+        (t
+         (let ((cstk0 (xaire-st-cstk st))
+               (fid0 (if is-tail (xaire-st-cfid st) (xaire-st-nfid st))))
+           (bind (okc nst) (xaire-exec-clo-call (nth 1 dv) nil dsts is-tail st)
+             (cond
+               ((null okc) (values okc nst))
+               (is-tail (values t (xaire-push-task-rec nst (if (pairp cstk0) (car cstk0) nil) fid0)))
+               ((and (pairp (xaire-st-cstk nst)) (not (eq (xaire-st-cstk nst) cstk0)) (eq (cdr (xaire-st-cstk nst)) cstk0))
+                (values t (xaire-push-task-rec nst (car (xaire-st-cstk nst)) fid0)))
+               (t (values t nst))))))))))
+
+;; True when frame record fr is still on the call stack (compared by identity), i.e. the task returning through it
+;; has not returned or unwound yet; a nil record (a tail-forced task of the entry frame) stays live.
+(def xaire-frame-live-p (fr (cstk xaae-any-list)) -> bool
+  (cond
+    ((null fr) t)
+    ((null cstk) nil)
+    ((eq (car cstk) fr) t)
+    (t (xaire-frame-live-p fr (cdr cstk)))))
+
+;; Drops task records (innermost first) whose task already returned or unwound.
+(def xaire-live-task-recs ((recs xaae-any-list) (cstk xaae-any-list)) -> xaae-any-list
+  (cond
+    ((null recs) nil)
+    ((xaire-frame-live-p (car (car recs)) cstk) recs)
+    (t (xaire-live-task-recs (cdr recs) cstk))))
+
+;; Records a forced future body as a task in TC slot -4: (return-frame . first-frame-id), so arenas it opens get the
+;; compiled runtime's fresh per-task with-arena budget (xaire-task-arena-depth).
+(def xaire-push-task-rec ((st xaae-state) fr (fid i64)) -> xaae-state
+  (let* ((tc (xaire-st-tc st))
+         (live (xaire-live-task-recs (get-or tc -4 nil) (xaire-st-cstk st))))
+    (xaire-st-with-tc st (put tc -4 (cons (cons fr fid) live)))))
+
+;; Counts arena entries opened by frames with id >= fid (the frames of the innermost live task).
+(def xaire-count-arenas-from ((astk xaae-arena-stack) (fid i64) (acc i64)) -> i64
+  (cond
+    ((null astk) acc)
+    ((>= (cdr (car astk)) fid) (xaire-count-arenas-from (cdr astk) fid (fx+ acc 1)))
+    (t (xaire-count-arenas-from (cdr astk) fid acc))))
+
+;; Depth that counts toward the 64-level with-arena limit: all open arenas, or inside a forced future body only the
+;; ones opened since that task began (the compiled runtime gives every task a fresh budget).
+(def xaire-task-arena-depth ((astk xaae-arena-stack) (cstk xaae-any-list) (tc xaae-mem-map)) -> i64
+  (let ((n (xaire-list-len astk)))
+    (if (fx< n 64)
+      n
+      (let ((recs (xaire-live-task-recs (get-or tc -4 nil) cstk)))
+        (if (null recs) n (xaire-count-arenas-from astk (cdr (car recs)) 0))))))
 
 ;; Dispatches closure calls to AIR module functions (matching explicit, captured, or self-passing
 ;; arity) or to `__xa_b_*` builtin routines.
@@ -7838,11 +7914,13 @@
                            (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21))))))))))
 
       (h.arena.enter
-       (let ((nastk (cons (cons ngen (xaire-st-cfid st)) astk)))
-         (values t
-           (vec fn blk (fx+ pc 1) env (vec-ref st 4) (vec-ref st 5) nastk (+ ngen 1) dgen
-                 (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
-                 (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21)))))
+       (if (fx>= (xaire-task-arena-depth astk (vec-ref st 4) (vec-ref st 12)) 64)
+         (values nil (list 'trap "user" "with-arena nesting depth exceeded"))
+         (let ((nastk (cons (cons ngen (xaire-st-cfid st)) astk)))
+           (values t
+             (vec fn blk (fx+ pc 1) env (vec-ref st 4) (vec-ref st 5) nastk (+ ngen 1) dgen
+                   (vec-ref st 9) mem (vec-ref st 11) (vec-ref st 12) (- (vec-ref st 13) 1)
+                   (+ (vec-ref st 14) 1) mdata fmap chkf (vec-ref st 18) (vec-ref st 19) (vec-ref st 20) (vec-ref st 21))))))
 
       (h.arena.exit
        (if (or (null astk) (not (= (cdr (car astk)) (xaire-st-cfid st))))
@@ -10796,6 +10874,91 @@
                       (= (v val) (l.tag pv (i 5)))
                       (= nv (h.const 2) (facts (len-of v)))
                       (ret n nv))))")
+         ;; 62. R24: first-class map / error builtin closures, the 64-level with-arena limit, and the fresh per-task
+         ;; with-arena budget of a forced future body (forced inside 60 open arenas, the body still opens 10)
+         (m62 "(air-module m62
+                  (func nest ((n val)) -> (val)
+                    (block entry ((n val))
+                      (= z (h.const 0))
+                      (= (c b1) (h.le n z))
+                      (br c base deeper))
+                    (block base () (ret n))
+                    (block deeper ()
+                      (h.arena.enter)
+                      (= one (h.const 1))
+                      (= m (h.sub n one))
+                      (= r (call nest m))
+                      (= r2 (h.arena.exit r))
+                      (ret r2)))
+                  (func depth_ok () -> (val)
+                    (block entry () (= n (h.const 64)) (= r (call nest n)) (ret r)))
+                  (func depth_bad () -> (val)
+                    (block entry () (= n (h.const 65)) (= r (call nest n)) (ret r)))
+                  (func thunk10 () -> (val)
+                    (block entry () (= n (h.const 10)) (= r (call nest n)) (ret r)))
+                  (func thunk65 () -> (val)
+                    (block entry () (= n (h.const 65)) (= r (call nest n)) (ret r)))
+                  (func fut_nest ((n val) (th val)) -> (val)
+                    (block entry ((n val) (th val))
+                      (= z (h.const 0))
+                      (= (c b1) (h.le n z))
+                      (br c base deeper))
+                    (block base ()
+                      (= f (call.rt (sym rt_b_future) th))
+                      (= v (call.rt (sym rt_b_force) f))
+                      (ret v))
+                    (block deeper ()
+                      (h.arena.enter)
+                      (= one (h.const 1))
+                      (= m (h.sub n one))
+                      (= r (call fut_nest m th))
+                      (= r2 (h.arena.exit r))
+                      (ret r2)))
+                  (func fut_ok () -> (val)
+                    (block entry ()
+                      (= n (h.const 60))
+                      (= th (h.clo.new thunk10))
+                      (= r (call fut_nest n th))
+                      (ret r)))
+                  (func fut_bad () -> (val)
+                    (block entry ()
+                      (= n (h.const 2))
+                      (= th (h.clo.new thunk65))
+                      (= r (call fut_nest n th))
+                      (ret r)))
+                  (func map_clo () -> (val val val val)
+                    (block entry ()
+                      (= mc (h.clo.new map))
+                      (= ka (h.const (sym a))) (= kb (h.const (sym b)))
+                      (= v1 (h.const 1)) (= v2 (h.const 2)) (= v3 (h.const 3))
+                      (= m (call.clo mc ka v1 kb v2 ka v3))
+                      (= n (call.rt (sym rt_b_map_len) m))
+                      (= ga (h.map.get m ka))
+                      (= gb (h.map.get m kb))
+                      (= e (call.clo mc))
+                      (= ne (call.rt (sym rt_b_map_len) e))
+                      (ret n ga gb ne)))
+                  (func map_odd_thunk () -> (val)
+                    (block entry () (= mc (h.clo.new map)) (= ka (h.const (sym a))) (= r (call.clo mc ka)) (ret r)))
+                  (func err_thunk () -> (val)
+                    (block entry ()
+                      (= ec (h.clo.new error))
+                      (= s (h.const (str \"bad\")))
+                      (= v2 (h.const 2))
+                      (= y (h.const (sym y)))
+                      (= r (call.clo ec s v2 y))
+                      (ret r)))
+                  (func err0_thunk () -> (val)
+                    (block entry () (= ec (h.clo.new error)) (= r (call.clo ec)) (ret r)))
+                  (func clo_errs () -> (val val val)
+                    (block entry ()
+                      (= t1 (h.clo.new map_odd_thunk))
+                      (= r1 (call.rt (sym rt_b_xa_try) t1))
+                      (= t2 (h.clo.new err_thunk))
+                      (= r2 (call.rt (sym rt_b_xa_try) t2))
+                      (= t3 (h.clo.new err0_thunk))
+                      (= r3 (call.rt (sym rt_b_xa_try) t3))
+                      (ret r1 r2 r3))))")
          (exp200 (xaire-repeat-wrap 200 "7")))
     (->> acc
       (xaire-st-check "53a.rt_map_len_href" m53 "heap_count" nil 1000 nil 'done "3")
@@ -10830,6 +10993,13 @@
         "(values #(__struct_pt 99 20) #(__struct_pt 10 88) #(__struct_pt \"hi\" 20) #(other 10 20) #(__struct_fp 9.5 2.5) #(__struct_fp 1.5 99))")
       (xaire-st-check "61c.href_len_of_fact_check" m61 "href_len_fact" nil 1000 t 'done
         "(values 3 2)")
+      (xaire-st-check "62a.arena_depth_64_ok" m62 "depth_ok" nil 100000 nil 'done "0")
+      (xaire-st-check "62b.arena_depth_65_trap" m62 "depth_bad" nil 100000 nil 'trap "user")
+      (xaire-st-check "62c.forced_future_fresh_arena_budget" m62 "fut_ok" nil 100000 nil 'done "0")
+      (xaire-st-check "62d.forced_future_own_65_trap" m62 "fut_bad" nil 100000 nil 'trap "user")
+      (xaire-st-check "62e.first_class_map_clo" m62 "map_clo" nil 10000 nil 'done "(values 2 3 2 0)")
+      (xaire-st-check "62f.first_class_map_error_clo_msgs" m62 "clo_errs" nil 10000 nil 'done
+        "(values #(err \"map expects even number of key/value arguments\\n\") #(err \"bad 2 y\") #(err \"error\"))")
       reverse)))
 
 ;; Wraps `inner` in `n` nested parenthesis pairs for deep-reification self-test expectations.

@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; First-class builtin values: `map` passed to apply, funcall or a higher-order parameter is the variadic HAMT
+;; constructor on every backend (native compiles crashed with "Unknown x86 label: xclo_map" and -O2 rejected it as
+;; unbound), like list, vec, cat, +, apply and funcall; an odd argument count raises alien-eval's runtime error.
+(def- app (f xs) (apply f xs))
+(def- call2 (f a b) (funcall f a b))
+(def- kv (m) (list (len m) (get m 'a) (get m 'b) (has m 'c)))
+(def main () (!try)
+  (list (kv (apply map (list 'a 1 'b 2)))
+        (kv (funcall map 'a 3))
+        (kv (app map (list 'b 4 'a 5 'a 6)))
+        (kv (call2 map 'b 7))
+        (len (app map nil))
+        (mapp (funcall map))
+        (app list '(1 2)) (app vec '(1 2)) (app cat '("a" "b")) (app + '(1 2 3))
+        (call2 apply list '(4 5)) (call2 funcall car '(6 7))
+        (xa-try (lambda () (app map '(a))))
+        (xa-try (lambda () (funcall map 'a 1 'b)))))
