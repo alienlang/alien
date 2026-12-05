@@ -390,13 +390,14 @@
           (set! i (+ i 1)))))
 
     ;; Reset the control/root regions of an off-stack TC before pooling or recycling it (same ranges as
-    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,122992)).
+    ;; rt_acr_clear_tc: [0,512), [63392,63424), [65472,65536), [69632,69800), [122880,122992), plus TC+70064).
     (routine "rt_acr_scrub_tc" ((tc i64)) -> ()
       (attrs noguard)
       (call-void "rt_acr_scrub_qwords" tc 64)
       (call-void "rt_acr_scrub_qwords" (+ tc 63392) 4)
       (call-void "rt_acr_scrub_qwords" (+ tc 65472) 8)
       (call-void "rt_acr_scrub_qwords" (+ tc 69632) 21)
+      (call-void "rt_acr_scrub_qwords" (+ tc 70064) 1)
       (call-void "rt_acr_scrub_qwords" (+ tc 122880) 14))
 
     ;; Allocate one actor region, returning (stack, tc, nursery, remset) or zeros on failure.
@@ -860,16 +861,15 @@
         (if (and (!= ql 2) (or (< ql 256) (!= (and ql 255) 0)))
           (progn
             ;; StoreLoad fence (an acq_rel RMW is not one on AArch64) ordering the caller's runq push before reading
-            ;; the sleeper count; a sleeper fences between bumping the count and probing runq lengths, so one side
-            ;; always sees the other. A fence touches no shared cache line, unlike an RMW on skip_w.
+            ;; the sleeper count and peer sleeping flags; a sleeper fences between bumping the count and probing runq
+            ;; lengths, so one side always sees the other without dirtying skip_w's cache line.
             (fence)
-            (if (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0) (ret)))))
+            (if (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0) (ret)))
+          (fence)))
       (let ((nw i64 (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0)))
         (if (<= nw 1) (ret))
         (let ((warr i64 (load-acq i64 (i64->ptr (sym-addr "acr_workers_ptr")) 0)))
           (if (== warr 0) (ret))
-          ;; Full memory barrier ordering the caller's runq push before scanning peer sleeping flags.
-          (xadd i64 (i64->ptr skip_w) 32 0)
           (let ((base_id i64 (load i64 (i64->ptr skip_w) 72))
                 (k i64 0))
             (while (< k (- nw 1))
@@ -882,10 +882,10 @@
               (set! k (+ k 1)))))))
 
     ;; Steal under the victim lock; the unlocked hints only gate the attempt. Never migrate an actor still in the
-    ;; victim's timer list. A victim is robbed only when its runq is deep (w+152 >= 256) or has not drained to empty
-    ;; (drain epoch w+160 unchanged) for 200 us of this thief's probes ([epoch, first-seen ns] at sched
-    ;; TC+123008+16*vid), so a worker clearing its own bursts of short-lived spawns keeps them cache-local while a
-    ;; sustained (e.g. CPU-bound) backlog still spreads.
+    ;; victim's timer list, but skip past timed entries at the head of victim's runq so they cannot head-of-line
+    ;; block runnable actors behind them, and also rescue a runnext actor stranded behind a blocked victim for 200 us.
+    ;; A victim is robbed only when its runq is deep (w+152 >= 256) or its runq/runnext tag ([tag, first-seen ns] at
+    ;; sched TC+123008+16*vid) has persisted unchanged for 200 us, preserving locality for bursts and ping-pong.
     ;; Call without locks.
     (routine "rt_acr_try_steal" ((w i64)) -> (i64)
       (attrs noguard)
@@ -902,48 +902,62 @@
             (let* ((vid i64 (urem (+ (+ wid 1) k) nw_s))
                    (victim i64 (+ warr_s (* vid 192)))
                    (vlen i64 (load-acq i64 (i64->ptr victim) 152))
+                   (vrn_h i64 (if (> vlen 0) 0 (load-acq i64 (i64->ptr victim) 80)))
                    (snap i64 (+ (+ stc 123008) (shl vid 4)))
                    (go i64 (if (>= vlen 256) 1 0)))
-              (if (> vlen 0) (set! seen 1))
-              (if (and (> vlen 0) (== go 0))
-                (let ((vh i64 (load-acq i64 (i64->ptr victim) 160)))
-                  (if (!= vh (load i64 (i64->ptr snap) 0))
+              (if (or (> vlen 0) (!= vrn_h 0)) (set! seen 1))
+              (if (and (or (> vlen 0) (!= vrn_h 0)) (== go 0))
+                (let ((tag i64 (if (> vlen 0)
+                                 (shl (load-acq i64 (i64->ptr victim) 160) 1)
+                                 (or vrn_h 1))))
+                  (if (!= tag (load i64 (i64->ptr snap) 0))
                     (progn
-                      (store i64 (i64->ptr snap) 0 vh)
+                      (store i64 (i64->ptr snap) 0 tag)
                       (store i64 (i64->ptr snap) 8 0))
-                    ;; Same drain epoch as the last probe (the runq has not emptied since): stamp that
+                    ;; Same drain epoch (or stranded runnext actor) as the last probe: stamp that
                     ;; sighting and rob once the backlog has persisted for 200 us.
                     (let ((now i64 (call "rt_w1s_now_ns"))
                           (t0 i64 (load i64 (i64->ptr snap) 8)))
                       (if (== t0 0)
                         (store i64 (i64->ptr snap) 8 (if (== now 0) 1 now))
                         (if (or (< now t0) (>= (- now t0) 200000)) (set! go 1)))))))
-              (if (and (!= go 0) (!= (load-acq i64 (i64->ptr victim) 8) 0) (== (load-acq i64 (i64->ptr victim) 0) 0))
+              (if (and (!= go 0)
+                       (or (!= (load-acq i64 (i64->ptr victim) 8) 0)
+                           (!= (load-acq i64 (i64->ptr victim) 80) 0))
+                       (== (load-acq i64 (i64->ptr victim) 0) 0))
                 (let-mv ((old_lk i64) (got_lk b1)) (cas i64 (i64->ptr victim) 0 0 1)
                   (if got_lk
-                    (let* ((vhead i64 (load i64 (i64->ptr victim) 8))
+                    (let* ((cur i64 (load i64 (i64->ptr victim) 8))
+                           (prev i64 0)
                            (want i64 (shr (load i64 (i64->ptr victim) 152) 1))
                            (lim i64 (if (< want 1) 1 (if (> want 32) 32 want)))
                            (got i64 0)
+                           (scanned i64 0)
                            (first i64 0)
                            (last i64 0))
-                      ;; Detach up to half the victim's runq (max 32) from the head while entries are plain
-                      ;; runnable actors outside any timer list; one victim lock acquisition amortizes the batch.
-                      (while (and (!= vhead 0) (< got lim)
-                                  (== (load i64 (i64->ptr vhead) 16) 0)
-                                  (== (load i64 (i64->ptr vhead) 144) 0))
-                        (let ((vnxt i64 (load i64 (i64->ptr vhead) 56)))
-                          (store-rel i64 (i64->ptr vhead) 8 wid)
-                          (store i64 (i64->ptr (+ (load i64 (i64->ptr vhead) 32) 122896)) 0 w)
-                          (if (== first 0) (set! first vhead))
-                          (set! last vhead)
-                          (set! got (+ got 1))
-                          (set! vhead vnxt)))
-                      (if (== got 0)
-                        (call-void "rt_spin_unlock" victim)
+                      ;; Detach up to half the victim's runq (max 32) of plain runnable actors outside any timer list,
+                      ;; skipping timed entries (up to 64 scanned) so they never head-of-line block stealable actors.
+                      (while (and (!= cur 0) (< got lim) (< scanned 64))
+                        (let ((vnxt i64 (load i64 (i64->ptr cur) 56)))
+                          (set! scanned (+ scanned 1))
+                          (if (and (== (load i64 (i64->ptr cur) 16) 0)
+                                   (== (load i64 (i64->ptr cur) 144) 0))
+                            (progn
+                              (if (== prev 0)
+                                (store i64 (i64->ptr victim) 8 vnxt)
+                                (store i64 (i64->ptr prev) 56 vnxt))
+                              (if (== vnxt 0) (store i64 (i64->ptr victim) 16 prev))
+                              (store-rel i64 (i64->ptr cur) 8 wid)
+                              (store i64 (i64->ptr (+ (load i64 (i64->ptr cur) 32) 122896)) 0 w)
+                              (if (== first 0)
+                                (set! first cur)
+                                (store i64 (i64->ptr last) 56 cur))
+                              (set! last cur)
+                              (set! got (+ got 1)))
+                            (set! prev cur))
+                          (set! cur vnxt)))
+                      (if (> got 0)
                         (progn
-                          (store i64 (i64->ptr victim) 8 vhead)
-                          (if (== vhead 0) (store i64 (i64->ptr victim) 16 0))
                           (call-void "rt_acr_runq_dec_locked" victim got)
                           (store i64 (i64->ptr last) 56 0)
                           (call-void "rt_spin_unlock" victim)
@@ -963,7 +977,24 @@
                                     (set! rest rn)))
                                 (call-void "rt_spin_unlock" w)
                                 (call-void "rt_acr_wake_sleeping_peer" w))))
-                          (ret first))))))))
+                          (ret first))
+                        ;; If runq had no stealable actors, rescue a stranded runnext actor outside any timer list.
+                        (let ((vrn i64 (load i64 (i64->ptr victim) 80)))
+                          (if (and (!= vrn 0)
+                                   (== (load i64 (i64->ptr vrn) 16) 0)
+                                   (== (load i64 (i64->ptr vrn) 144) 0))
+                            (progn
+                              (store i64 (i64->ptr victim) 80 0)
+                              (store-rel i64 (i64->ptr vrn) 8 wid)
+                              (store i64 (i64->ptr (+ (load i64 (i64->ptr vrn) 32) 122896)) 0 w)
+                              (store i64 (i64->ptr vrn) 56 0)
+                              (store i64 (i64->ptr vrn) 16 1)
+                              (call-void "rt_spin_unlock" victim)
+                              (xadd i64 (i64->ptr victim) 56 -1)
+                              (xadd i64 (i64->ptr w) 56 1)
+                              (store i64 (i64->ptr snap) 8 0)
+                              (ret vrn))
+                            (call-void "rt_spin_unlock" victim)))))))))
             (set! k (+ k 1)))
           ;; Remember whether some peer still holds an unrobbed backlog (bounds this worker's next sleep).
           (store i64 (i64->ptr w) 168 seen)

@@ -1242,10 +1242,11 @@
     (let ((used1 (fx+ used (hpack-entry-size name val))))
       (if (fx> used1 (acr-h2-max-header-list))
         (HpackErr (hpack-list-err))
-        (hpack-decode-loop ctx block pos blen nil (cons (cons name val) acc) used1))))
+        (hpack-decode-loop ctx block pos blen -1 (cons (cons name val) acc) used1))))
 
-  ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules and size update placement.
-  (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (allow-size-upd bool)
+  ;; Decode an HPACK header block byte-by-byte, enforcing RFC 7541 rules, size update placement,
+  ;; and a bound on consecutive leading dynamic table size updates (upds-left: -1 after any field).
+  (def- hpack-decode-loop ((ctx HpackCtx) (block str) (pos i64) (blen i64) (upds-left i64)
                            (acc (list (pair str str))) (used i64)) -> HpackDecodeRes
     (if (fx>= pos blen)
       (HpackOk (reverse acc) ctx)
@@ -1265,21 +1266,23 @@
            (hpack-decode-literal ctx block pos 6 t acc used))
           ;; Dynamic Table Size Update (001xxxxx)
           ((not (fx= (fxand b 32) 0))
-           (if (not allow-size-upd)
-             (HpackErr "HPACK dynamic table size update after header field")
-             (match (acr-h2-hpack-int-decode block pos 5)
-               ((HpackIntErr detail) (HpackErr detail))
-               ((HpackIntOk nsz p1)
-                (if (fx> nsz (hpackctx-proto-max-size ctx))
-                  (HpackErr "HPACK dynamic table size update exceeds protocol max")
-                  (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen t acc used))))))
+           (cond
+             ((fx< upds-left 0) (HpackErr "HPACK dynamic table size update after header field"))
+             ((fx= upds-left 0) (HpackErr "too many HPACK dynamic table size updates"))
+             (t
+              (match (acr-h2-hpack-int-decode block pos 5)
+                ((HpackIntErr detail) (HpackErr detail))
+                ((HpackIntOk nsz p1)
+                 (if (fx> nsz (hpackctx-proto-max-size ctx))
+                   (HpackErr "HPACK dynamic table size update exceeds protocol max")
+                   (hpack-decode-loop (acr-h2-hpack-set-max-size ctx nsz) block p1 blen (fx- upds-left 1) acc used)))))))
           ;; Literal Header Field Never Indexed (0001xxxx) or Without Indexing (0000xxxx)
           (t
            (hpack-decode-literal ctx block pos 4 nil acc used))))))
 
   ;; Decode an RFC 7541 HPACK header block, returning HpackOk(headers, updated-ctx) or HpackErr.
   (def acr-h2-hpack-decode ((ctx HpackCtx) (block str)) -> HpackDecodeRes
-    (hpack-decode-loop ctx block 0 (len block) t nil 0))
+    (hpack-decode-loop ctx block 0 (len block) 32 nil 0))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Pluggable Transport & Request/Response Map Helpers
@@ -2788,12 +2791,12 @@
         ((H2CliClose reply-to)
          (monitor writer)
          (send writer (H2WGoAwayAndClose 0 0 "client close" nil))
-         (recv-match
-           ((list 'down p _) :when (equal p writer) t)
-           ((:after 2000) nil))
-         (cli-fail-everything cs (H2Err "client closed"))
-         (send reply-to (H2CloseAns cself t))
-         'closed)
+         (let ((closed-ok (recv-match
+                            ((list 'down p _) :when (equal p writer) t)
+                            ((:after 2000) nil))))
+           (cli-fail-everything cs (H2Err "client closed"))
+           (send reply-to (H2CloseAns cself closed-ok))
+           'closed))
         ((H2CliInEof)
          (send writer (H2WStop nil))
          (cli-fail-everything cs (H2Err "connection closed"))

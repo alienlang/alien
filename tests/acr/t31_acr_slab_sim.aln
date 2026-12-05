@@ -467,6 +467,74 @@
     (assert-mode "singleton stolen behind blocked owner" r "SINGLETON-OK")))
 
 ;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: timed actor at runq head (in_timers=1) must not head-of-line block stealing (W=2)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Timed actor parked on its worker's timer list, then woken ahead of a stealable sibling.
+(def- hol-timed ((main pid)) !actors
+  (send main 'hol-ready)
+  (recv-timeout 60000)
+  (send main 'hol-timed-done))
+
+;; Stealable child queued behind hol-timed on a worker about to block in a pipe write.
+(def- hol-child ((main pid)) !actors
+  (send main 'hol-child-ran))
+
+;; Spawn hol-timed on the same worker, wait for it to park on the timer list, wake it onto runq head
+;; (still in_timers=1), spawn hol-child behind it, and block this worker on a full stdout pipe.
+(def- hol-blocker ((main pid)) (!io !actors)
+  (let ((tpid (spawn hol-timed (list main))))
+    (recv)
+    (send tpid 'wake)
+    (spawn hol-child (list main))
+    (write-stdout (repeat-double "yyyyyyyyyyyyyyyy" 14))
+    (send main 'hol-blocker-done)))
+
+;; Child-process mode: stdout is a full pipe; hol-child must be stolen past hol-timed on W=2.
+(def- run-hol () (!io !actors)
+  (let* ((me (self))
+         (b (spawn hol-blocker (list me))))
+    (assert-ok "hol timed ready" (eq (recv-match ('hol-ready 'ok) ((:after 10000) 'bad)) 'ok))
+    (recv-timeout 200)
+    (send b 'go)
+    (let ((m (recv-match ('hol-child-ran 'ok) ((:after 1500) 'late))))
+      (write-stdout (if (eq m 'ok) "\nHOL-OK\n" "\nHOL-DEADLOCK\n")))))
+
+;; Run the head-of-line steal regression behind a pipe whose reader sleeps 4 s before draining.
+(def- test-hol ((pre (list str)) (exe str)) !exec
+  (let ((r (sys-exec (append (list "/usr/bin/timeout" "120" "/bin/sh" "-c"
+                                   "\"$@\" | { sleep 4; cat; }" "sh" "/usr/bin/env" "ALIEN_ACR_WORKERS=2")
+                             pre (list exe "--" "--hol"))
+                     "")))
+    (assert-mode "steal skips timed head-of-line actor" r "HOL-OK")))
+
+;;; ---------------------------------------------------------------------------------------------------------
+;;; Regression: forced exit while parked on timer list keeps descriptor pinned until timer scan (W=1)
+;;; ---------------------------------------------------------------------------------------------------------
+
+;; Victim that parks on its worker's timer list so forced exit tears it down while in_timers=1.
+(def- timer-kill-victim ((main pid)) !actors
+  (send main 'tk-ready)
+  (recv-timeout 60000)
+  (send main 'tk-unexpected))
+
+;; Kill n timed receivers while parked and verify each reports an error exit without descriptor UAF.
+(def- run-timer-kill-loop ((me pid) (i i64) (n i64)) !actors
+  (if (fx>= i n)
+    t
+    (let* ((v (spawn timer-kill-victim (list me)))
+           (_m (monitor v)))
+      (assert-ok "timer-kill ready" (eq (recv-match ('tk-ready 'ok) ((:after 10000) 'bad)) 'ok))
+      (sup/exit-actor v 'kill)
+      (assert-ok "timer-kill down error" (eq (await-down v) 'error))
+      (run-timer-kill-loop me (fx+ i 1) n))))
+
+;; Child-process mode for timer-list forced-exit descriptor pinning.
+(def- run-timer-kill () (!io !actors)
+  (run-timer-kill-loop (self) 0 250)
+  (print "TIMER-KILL-OK"))
+
+;;; ---------------------------------------------------------------------------------------------------------
 ;;; Regression: an actor killed before its first slice never runs its body (W=1)
 ;;; ---------------------------------------------------------------------------------------------------------
 
@@ -530,10 +598,12 @@
 ;; Run every subprocess regression mode.
 (def- test-subprocess-regressions ((pre (list str)) (exe str)) !exec
   (assert-mode "timer reuse W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--timer-reuse") "TIMER-REUSE-OK")
+  (assert-mode "timer kill pin W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--timer-kill") "TIMER-KILL-OK")
   (assert-mode "guard-page growth teardown"
     (run-mode pre exe (list "ALIEN_ACR_GUARD_PAGES=1" "ALIEN_ACR_POOL_CAP=0") "--grow-legacy") "GROW-LEGACY-OK")
   (assert-mode "native-main churn bounded" (run-mode pre exe nil "--main-churn") "MAIN-CHURN-OK")
   (test-singleton pre exe)
+  (test-hol pre exe)
   (assert-mode "kill before first slice W=1" (run-mode pre exe (list "ALIEN_ACR_WORKERS=1") "--kill-fresh")
     "KILL-FRESH-OK")
   (assert-mode "seeded force future" (run-mode pre exe (list "ALIEN_ACR_SIM_SEED=42") "--sim-future") "SIM-FUTURE-OK")
@@ -547,9 +617,11 @@
     ((equal mode "--probe") (progn (print "PROBE-OK") 0))
     ((equal mode "--core") (progn (run-core-checks (self)) (print "CORE-OK") 0))
     ((equal mode "--timer-reuse") (progn (run-timer-reuse 1500) (print "TIMER-REUSE-OK") 0))
+    ((equal mode "--timer-kill") (progn (run-timer-kill) 0))
     ((equal mode "--grow-legacy") (progn (run-grow-legacy (self) 0 4) (print "GROW-LEGACY-OK") 0))
     ((equal mode "--main-churn") (progn (run-main-churn) 0))
     ((equal mode "--singleton") (progn (run-singleton) 0))
+    ((equal mode "--hol") (progn (run-hol) 0))
     ((equal mode "--kill-fresh") (progn (run-kill-fresh) 0))
     ((equal mode "--sim-future") (progn (run-sim-future) 0))
     ((equal mode "--sim-trap") (progn (run-sim-trap) 0))
