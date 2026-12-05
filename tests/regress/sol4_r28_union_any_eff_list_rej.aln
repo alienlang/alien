@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; A list element union holding an effectful function type keeps the closed-union guard against a `(list any)`
+;; parameter, so the callback's effect cannot be erased through an untyped list element and relabeled later.
+(def take-any ((xs (list any))) -> i64 (len xs))
+
+(def go ((xs (list (or (fn (i64) i64 !io) i64)))) -> i64 (take-any xs))
+
+(def main () -> i64 0)

@@ -19433,15 +19433,42 @@
 (def xa-gtyp-open-uv-p (d)
   (and (pairp d) (equal (car d) "uv")))
 
+;; Explicit-stack test whether a type term may carry an effect that runtime guards cannot see: a function type, an
+;; effect argument (`(Router !io)` and `(Router !pure)` share one runtime layout), or a type variable or inference
+;; slot that may stand for one. A closed union holding such a member stays guarded against gradual `any` in a
+;; container argument, so no effect is relabelled by a round trip through an untyped container slot.
+(def xa-gtyp-eff-opaque-p (stk)
+  (if (null stk)
+    nil
+    (let ((t0 (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null (pairp t0)) (xa-gtyp-eff-opaque-p rem))
+        ((or (equal (car t0) "eff") (equal (car t0) "tp") (equal (car t0) "uv")
+             (and (equal (car t0) "fn") (pairp (cdr t0)) (pairp (cdr (cdr t0)))))
+         t)
+        (t (xa-gtyp-eff-opaque-p (cons (car t0) (cons (cdr t0) rem))))))))
+
+;; Gradual `any` (the unifier's `nil`) or an earlier `__err__` against a closed union in a container argument: `any`
+;; is consistent with every type, a union included, exactly as `(pair sym i64)` meets `(pair sym any)`, unless the
+;; union holds an effect-opaque member (xa-gtyp-eff-opaque-p), which keeps the closed-union guard.
+(def xa-gtyp-gradual-union-ok-p (da db)
+  (cond
+    ((and (or (null da) (equal da "__err__")) (xa-gtyp-or-p db)) (null (xa-gtyp-eff-opaque-p (list db))))
+    ((and (or (null db) (equal db "__err__")) (xa-gtyp-or-p da)) (null (xa-gtyp-eff-opaque-p (list da))))
+    (t nil)))
+
 ;; Invariance guard for a container's type argument: a closed union may only meet an identical union
 ;; there, because `(map (or i64 str) V)` and `(map i64 V)` must stay distinct types. An open type variable
 ;; is the exception: `(get m 1)` instantiates `(map K V)`, and binding `K` to the union itself keeps both
-;; sides identical, so union-keyed containers reach every generic builtin and user generic.
+;; sides identical, so union-keyed containers reach every generic builtin and user generic. Gradual `any`
+;; meets an effect-free union in either direction (xa-gtyp-gradual-union-ok-p).
 (def xa-gtyp-inv-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
       ((or (xa-gtyp-open-uv-p da) (xa-gtyp-open-uv-p db)) t)
+      ((xa-gtyp-gradual-union-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-set-eq-p (nth 1 da) (nth 1 db)))
       ((xa-gtyp-or-p da) nil)
       ((xa-gtyp-or-p db) nil)
@@ -19450,11 +19477,13 @@
 ;; Element-position guard for the immutable containers `(list T)` and `(vec T)`: a narrower actual element
 ;; may flow into a closed-union expected element (`(list i64)` into `(list (or i64 str))`), and an open type
 ;; variable binds to an actual union element (`(list-head-or xs d)`), while a wider actual union into a
-;; narrower expected element stays rejected.
+;; narrower expected element stays rejected. An effect-free union element also flows into gradual `any`
+;; (`(list (or i64 str))` into `(list any)`, xa-gtyp-gradual-union-ok-p).
 (def xa-gtyp-cov-arg-ok-p (a b subst)
   (let ((da (xa-gtyp-deref a subst))
         (db (xa-gtyp-deref b subst)))
     (cond
+      ((xa-gtyp-gradual-union-ok-p da db) t)
       ((and (xa-gtyp-or-p da) (xa-gtyp-or-p db)) (xa-gtyp-or-subset-p (nth 1 da) (nth 1 db)))
       ((and (xa-gtyp-or-p da) (null (xa-gtyp-open-uv-p db))) nil)
       (t t))))

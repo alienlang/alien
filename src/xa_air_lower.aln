@@ -11090,12 +11090,27 @@
     ((equal op "h.num.eq") (list "l.eq" "rt_b_num_eq"))
     (t nil)))
 
+;; True when a generic `h.mul` fast path by fixnum constant `c` must untag its variable operand `w-op` first. The
+;; tagged word times the untagged `c` is tag-correct only for a proven fixnum, and a fact-trusted operand (`trusted`:
+;; no tag check was emitted, as for a typed call result or a closed-world `def-` parameter) carries no proof that
+;; alien-ir-verify can see, so its product would be raw (R1) whenever it stays live across a GC call.
+(def xa-air-h2l-mul-untag-p (w-op c trusted)
+  (and trusted (eq (car w-op) 'var) (not (= (mod c 8) 0))))
+
 ;; Emit the fixnum fast-path overflow-checked arithmetic op (`l.add/sub/mul.ovf`) branching to the slow
-;; path on signed overflow.
-(def xa-air-h2l-emit-gen-arith-body (ovf-op is-mul wa-op wb-op a-const b-const oblk sblk src st)
+;; path on signed overflow. A constant multiplier against a fact-trusted operand (xa-air-h2l-mul-untag-p) multiplies
+;; `(w >> 3)` by the tagged constant `8c` like the variable-multiplier path: the same product and overflow flag for
+;; every fixnum `w`, with the low 3 bits zero whatever `w` holds, so the result is a fixnum word by construction.
+(def xa-air-h2l-emit-gen-arith-body (ovf-op is-mul wa-op wb-op a-const b-const trusted oblk sblk src st)
   (let* ((lr (cond
                ((not is-mul) (list wa-op wb-op st))
+               ((and (not (null a-const)) (xa-air-h2l-mul-untag-p wb-op (cdr a-const) trusted))
+                (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wb-op (list 'imm-i 3)) st)))
+                  (list (list 'imm-i (* (cdr a-const) 8)) (list 'var (car sr)) (cdr sr))))
                ((not (null a-const)) (list (list 'imm-i (cdr a-const)) wb-op st))
+               ((and (not (null b-const)) (xa-air-h2l-mul-untag-p wa-op (cdr b-const) trusted))
+                (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st)))
+                  (list (list 'var (car sr)) (list 'imm-i (* (cdr b-const) 8)) (cdr sr))))
                ((not (null b-const)) (list wa-op (list 'imm-i (cdr b-const)) st))
                (t
                 (let ((sr (xa-air-h2l-emit-fresh "i64" "l.sar" (list wa-op (list 'imm-i 3)) st)))
@@ -11139,7 +11154,7 @@
                        (fblk (car brf))
                        (s0 (xa-air-h2l-close-blk (xa-air-h2l-br-term ok-v fblk nil sblk nil src) (cdr brf))))
                   (xa-air-h2l-open-blk fblk nil nil s0))))
-         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const oblk sblk src st2))
+         (bdr (xa-air-h2l-emit-gen-arith-body ovf-op is-mul wa-op wb-op a-const b-const (null ok-v) oblk sblk src st2))
          (rw (car bdr))
          (st5 (cdr bdr))
          (st6 (xa-air-h2l-open-blk oblk nil nil st5))
