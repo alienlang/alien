@@ -1,6 +1,8 @@
 ;; Wave R1a split manifest for tools/xa_air_eval.aln (docs/REFACTORING-PLAN.md section 4).
 ;; Five contiguous original-order shards plus the thin CLI driver, concatenated by the
 ;; Makefile (AIR_EVAL_MODULES) into build/xa_air_eval_all.aln.
+;; The shards are byte-exact manifest output only at the mechanical split commit; the follow-up
+;; decomposition commit edits them, so replay `split-file.aln --check` against that commit.
 (split-manifest
   (source "tools/xa_air_eval.aln")
   (default "tools/xa_air_eval.aln")
