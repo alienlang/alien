@@ -397,6 +397,15 @@ xa_air_rt_pal_core_routines() ->
         ],
         [
             routine,
+            "rt_pal_madvise",
+            [[addr, i64], [sz, i64], [advice, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [impl, [apple, [ret, 0]], [portable, [ret, [sys, madvise, addr, sz, advice]]]]
+        ],
+        [
+            routine,
             "rt_pal_mmap_file_ro",
             [[fd, i64], [sz, i64]],
             '->',

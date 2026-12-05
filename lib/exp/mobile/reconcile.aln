@@ -1,0 +1,1157 @@
+;;; lib/exp/mobile/reconcile.aln -- Keyed tree reconciler, deterministic LIS move planner,
+;;; canonical 7-step AMBP v1 emitter, always-resettable pre-check, and snapshot recovery.
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module exp.mobile.reconcile
+  (import exp.mobile.proto_ids :as p)
+  (import exp.mobile.ui :as ui)
+  (import exp.mobile.layout :as lay)
+  (import exp.mobile.codec :as cod)
+  (import result :as res)
+  (export MountedNode make-mountednode mountednode-p
+          mountednode-node-id mountednode-kind mountednode-key
+          mountednode-field-id mountednode-list-id
+          mountednode-props-i32 mountednode-props-str mountednode-binds
+          mountednode-frame mountednode-children
+          mountednode-list-window mountednode-scroll-info
+          mountednode-last-core-rev mountednode-last-host-rev
+          MountedPresentEntry make-mountedpresententry mountedpresententry-p
+          mountedpresententry-screen-id mountedpresententry-root
+          mountedpresententry-pres-kind mountedpresententry-title
+          TreeSnapshot make-treesnapshot treesnapshot-p
+          treesnapshot-root treesnapshot-present-stack treesnapshot-next-node-id
+          treesnapshot-view-epoch treesnapshot-frame-seq treesnapshot-measure-env-gen
+          empty-tree-snapshot
+          ReconcileOutput make-reconcileoutput reconcileoutput-p
+          reconcileoutput-snapshot reconcileoutput-packet reconcileoutput-bytes
+          reconcileoutput-used-full-reset reconcileoutput-next-view-epoch
+          compute-lis-indices plan-child-moves
+          reconcile-trees emit-recovery-reset-patch)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Committed tree snapshot and reconciler output structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Committed mounted node with assigned monotonic node-id and resolved metadata.
+  (struct MountedNode
+    (node-id i64)
+    (kind i64)
+    (key i64)
+    (field-id i64)
+    (list-id i64)
+    (props-i32 (list ui/PropI32))
+    (props-str (list ui/PropStr))
+    (binds (list ui/EventBind))
+    (frame lay/Frame)
+    (children (list MountedNode))
+    (list-window (res/Option lay/ListWindowInfo))
+    (scroll-info (res/Option lay/ScrollViewInfo))
+    (last-core-rev i64)
+    (last-host-rev i64))
+
+  ;; Committed presentation stack screen entry.
+  (struct MountedPresentEntry
+    (screen-id i64)
+    (root MountedNode)
+    (pres-kind i64)
+    (title str))
+
+  ;; Self-contained committed tree snapshot supporting zero-layout recovery reset.
+  (struct TreeSnapshot
+    (root (res/Option MountedNode))
+    (present-stack (list MountedPresentEntry))
+    (next-node-id i64)
+    (view-epoch i64)
+    (frame-seq i64)
+    (measure-env-gen i64))
+
+  ;; Result of reconciling a laid-out view tree against a previous TreeSnapshot.
+  (struct ReconcileOutput
+    (snapshot TreeSnapshot)
+    (packet cod/AmbpPacket)
+    (bytes str)
+    (used-full-reset bool)
+    (next-view-epoch i64))
+
+  ;; Internal per-node diff record keyed by node-id for ascending-ID emission in steps 5..7.
+  (struct NodePatch
+    (node-id i64)
+    (prop-ops (list cod/BpOp))
+    (bind-ops (list cod/BpOp))
+    (frame-op (res/Option cod/BpOp))
+    (scroll-ops (list cod/BpOp)))
+
+  ;; Internal accumulator threaded across recursive tree reconciliation.
+  (struct DiffAcc
+    (next-id i64)
+    (creates (list cod/BpOp))
+    (removes (list cod/BpOp))
+    (destroys (list cod/BpOp))
+    (child-ops (list cod/BpOp))
+    (node-patches (list NodePatch))
+    (needs-reset bool))
+
+  ;; Return an empty initial TreeSnapshot at epoch 0, frame 0.
+  (def empty-tree-snapshot () -> TreeSnapshot
+    (make-treesnapshot (res/None) nil 1 0 0 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Small list and integer utilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; Return true iff integer x appears in list xs.
+  (def- int-in-list? ((x i64) (xs (list i64))) -> bool
+    (cond
+      ((null xs) nil)
+      ((= (car xs) x) t)
+      (t (int-in-list? x (cdr xs)))))
+
+  ;; Return 0-based index of x in xs, or -1 if absent.
+  (def- index-of-int ((x i64) (xs (list i64)) (i i64)) -> i64
+    (cond
+      ((null xs) -1)
+      ((= (car xs) x) i)
+      (t (index-of-int x (cdr xs) (+ i 1)))))
+
+  ;; Remove the first occurrence of x from xs.
+  (def- remove-int ((x i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((= (car xs) x) (append (reverse acc) (cdr xs)))
+      (t (remove-int x (cdr xs) (cons (car xs) acc)))))
+
+  ;; Insert x into xs at 0-based position idx.
+  (def- insert-int-at ((x i64) (idx i64) (xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (or (<= idx 0) (null xs))
+      (append (reverse acc) (cons x xs))
+      (insert-int-at x (- idx 1) (cdr xs) (cons (car xs) acc))))
+
+  ;; Return the maximum of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (> a b) a b))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact deterministic LIS (lower_bound on tails[] + prev[]) and move planner
+  ;; ---------------------------------------------------------------------------
+
+  ;; Binary search smallest pos in [lo, hi) where vals[tails[pos]] >= key.
+  (def- lis-lower-bound ((vals i64-vec) (tails i64-vec) (lo i64) (hi i64) (key i64)) -> i64
+    (if (>= lo hi)
+      lo
+      (let* ((mid (+ lo (/ (- hi lo) 2)))
+             (v (i64-vec-ref vals (i64-vec-ref tails mid))))
+        (if (< v key)
+          (lis-lower-bound vals tails (+ mid 1) hi key)
+          (lis-lower-bound vals tails lo mid key)))))
+
+  ;; Populate tails[] and prev[] across i in [0, n) using packed i64-vecs.
+  (def- lis-fill-loop ((vals i64-vec) (tails i64-vec) (prev i64-vec)
+                       (i i64) (n i64) (tlen i64)) -> (tuple i64-vec i64-vec i64)
+    (if (>= i n)
+      (vec tails prev tlen)
+      (let* ((key (i64-vec-ref vals i))
+             (pos (lis-lower-bound vals tails 0 tlen key))
+             (pidx (if (> pos 0) (i64-vec-ref tails (- pos 1)) -1))
+             (prev1 (i64-vec-set prev i pidx))
+             (tails1 (i64-vec-set tails pos i))
+             (ntlen (if (= pos tlen) (+ tlen 1) tlen)))
+        (lis-fill-loop vals tails1 prev1 (+ i 1) n ntlen))))
+
+  ;; Reconstruct LIS values by walking prev[] links backward from cur.
+  (def- lis-reconstruct ((vals i64-vec) (prev i64-vec) (cur i64) (acc (list i64))) -> (list i64)
+    (if (< cur 0)
+      acc
+      (lis-reconstruct vals prev (i64-vec-ref prev cur) (cons (i64-vec-ref vals cur) acc))))
+
+  ;; Compute exact deterministic LIS values over old-indices using lower_bound on tails[] + prev[].
+  (def compute-lis-indices ((old-indices (list i64))) -> (list i64)
+    (let ((n (len old-indices)))
+      (if (= n 0)
+        nil
+        (let* ((vals (i64-vec-from-list old-indices))
+               (tails0 (i64-vec-make n 0))
+               (prev0 (i64-vec-make n -1))
+               (res-tup (lis-fill-loop vals tails0 prev0 0 n 0))
+               (tails (at res-tup 0))
+               (prev (at res-tup 1))
+               (tlen (at res-tup 2)))
+          (if (<= tlen 0)
+            nil
+            (lis-reconstruct vals prev (i64-vec-ref tails (- tlen 1)) nil))))))
+
+  ;; Walk reversed target retained IDs right-to-left emitting (child-id . target-index) moves.
+  (def- plan-moves-rtl ((rev-target (list i64)) (cur (list i64)) (right-anchor i64)
+                        (lis-ids (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (null rev-target)
+      (reverse acc)
+      (let ((u (car rev-target)))
+        (if (int-in-list? u lis-ids)
+          (plan-moves-rtl (cdr rev-target) cur u lis-ids acc)
+          (let* ((cur1 (remove-int u cur nil))
+                 (tidx (if (= right-anchor -1)
+                         (len cur1)
+                         (index-of-int right-anchor cur1 0)))
+                 (cur2 (insert-int-at u tidx cur1 nil)))
+            (plan-moves-rtl (cdr rev-target) cur2 u lis-ids
+                            (cons (cons u tidx) acc)))))))
+
+  ;; Plan exact right-to-left neighbor-anchor OP_MOVE_CHILD sequence for retained children.
+  (def plan-child-moves ((cur-ids (list i64)) (target-ids (list i64))
+                         (lis-ids (list i64))) -> (list (pair i64 i64))
+    (plan-moves-rtl (reverse target-ids) cur-ids -1 lis-ids nil))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validation: duplicate keys, duplicate field_id/list_id, depth cap
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute child match key tuple (kind, key, field-id, list-id) for a LayoutNode.
+  (def- layout-match-key ((ln lay/LayoutNode)) -> (tuple i64 i64 i64 i64)
+    (let ((vn (lay/layoutnode-vnode ln)))
+      (vec (ui/vnode-kind vn)
+           (ui/vnode-key vn)
+           (ui/vnode-get-field-id vn)
+           (ui/vnode-get-list-id vn))))
+
+  ;; Check whether a 4-tuple key already appears in seen list.
+  (def- key4-in-list? ((k (tuple i64 i64 i64 i64)) (seen (list (tuple i64 i64 i64 i64)))) -> bool
+    (if (null seen)
+      nil
+      (let ((h (car seen)))
+        (if (and (= (at k 0) (at h 0))
+                 (= (at k 1) (at h 1))
+                 (= (at k 2) (at h 2))
+                 (= (at k 3) (at h 3)))
+          t
+          (key4-in-list? k (cdr seen))))))
+
+  ;; Validate sibling key uniqueness under one parent.
+  (def- check-sibling-keys ((cs (list lay/LayoutNode))
+                            (seen (list (tuple i64 i64 i64 i64)))) -> (res/Result i64 i64)
+    (if (null cs)
+      (res/Ok 0)
+      (let ((k (layout-match-key (car cs))))
+        (if (key4-in-list? k seen)
+          (res/Err (p/AM-ERR-DUP-KEY))
+          (check-sibling-keys (cdr cs) (cons k seen))))))
+
+  ;; Validate tree depth, sibling key uniqueness, and global unique live field_id/list_id.
+  (def- validate-layout-node ((ln lay/LayoutNode) (depth i64)
+                              (fids (list i64)) (lids (list i64))) -> (res/Result (pair (list i64) (list i64)) i64)
+    (if (> depth (p/AM-MAX-TREE-DEPTH))
+      (res/Err (p/AM-ERR-STACK))
+      (let* ((vn (lay/layoutnode-vnode ln))
+             (kind (ui/vnode-kind vn))
+             (fid (ui/vnode-get-field-id vn))
+             (lid (ui/vnode-get-list-id vn)))
+        (cond
+          ((and (= kind (p/AM-VIEW-TEXT-FIELD)) (<= fid 0))
+           (res/Err (p/AM-ERR-INVALID)))
+          ((and (= kind (p/AM-VIEW-TEXT-FIELD)) (int-in-list? fid fids))
+           (res/Err (p/AM-ERR-DUP-KEY)))
+          ((and (= kind (p/AM-VIEW-LAZY-LIST)) (<= lid 0))
+           (res/Err (p/AM-ERR-INVALID)))
+          ((and (= kind (p/AM-VIEW-LAZY-LIST)) (int-in-list? lid lids))
+           (res/Err (p/AM-ERR-DUP-KEY)))
+          (t
+           (let ((fids1 (if (= kind (p/AM-VIEW-TEXT-FIELD)) (cons fid fids) fids))
+                 (lids1 (if (= kind (p/AM-VIEW-LAZY-LIST)) (cons lid lids) lids)))
+             (match (check-sibling-keys (lay/layoutnode-children ln) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (validate-layout-children (lay/layoutnode-children ln) (+ depth 1) fids1 lids1)))))))))
+
+  ;; Recursively validate a list of child LayoutNodes.
+  (def- validate-layout-children ((cs (list lay/LayoutNode)) (depth i64)
+                                  (fids (list i64)) (lids (list i64))) -> (res/Result (pair (list i64) (list i64)) i64)
+    (if (null cs)
+      (res/Ok (cons fids lids))
+      (match (validate-layout-node (car cs) depth fids lids)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (validate-layout-children (cdr cs) depth (car pr) (cdr pr))))))
+
+  ;; Validate optional root and all presentation stack screens for uniqueness and depth.
+  (def- validate-layout-all ((root (res/Option lay/LayoutNode))
+                             (pres (list (tuple i64 lay/LayoutNode i64 str)))) -> (res/Result i64 i64)
+    (match (match root
+             ((res/None) (res/Ok (cons nil nil)))
+             ((res/Some rn) (validate-layout-node rn 0 nil nil)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (validate-pres-nodes pres (car pr) (cdr pr)))))
+
+  ;; Validate all presentation stack root trees sharing live field_id/list_id sets.
+  (def- validate-pres-nodes ((pres (list (tuple i64 lay/LayoutNode i64 str)))
+                             (fids (list i64)) (lids (list i64))) -> (res/Result i64 i64)
+    (if (null pres)
+      (res/Ok 0)
+      (match (validate-layout-node (at (car pres) 1) 0 fids lids)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr) (validate-pres-nodes (cdr pres) (car pr) (cdr pr))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Property, binding, frame, and scroll diff helpers (sorted ascending prop_id)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Look up a submitted text edit (node-id, host-rev, submitted-text) for nid.
+  (def- find-text-edit ((edits (list (tuple i64 i64 str))) (nid i64)) -> (res/Option (pair i64 str))
+    (if (null edits)
+      (res/None)
+      (let ((e (car edits)))
+        (if (= (at e 0) nid)
+          (res/Some (cons (at e 1) (at e 2)))
+          (find-text-edit (cdr edits) nid)))))
+
+  ;; Sort PropI32 list by ascending prop-id using insertion sort.
+  (def- insert-prop-i32-sorted ((x ui/PropI32) (xs (list ui/PropI32))) -> (list ui/PropI32)
+    (cond
+      ((null xs) (list x))
+      ((< (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs))) (cons x xs))
+      ((= (ui/propi32-prop-id x) (ui/propi32-prop-id (car xs)))
+       (cons x (cdr xs)))
+      (t (cons (car xs) (insert-prop-i32-sorted x (cdr xs))))))
+
+  ;; Return sorted copy of PropI32 list.
+  (def- sort-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
+    (if (null xs)
+      nil
+      (insert-prop-i32-sorted (car xs) (sort-props-i32 (cdr xs)))))
+
+  ;; Keep non-default scalars and the required ScrollView content extent.
+  (def- keep-props-i32 ((xs (list ui/PropI32))) -> (list ui/PropI32)
+    (if (null xs) nil
+      (let* ((x (car xs)) (pid (ui/propi32-prop-id x)) (rest (keep-props-i32 (cdr xs))))
+        (if (or (= pid (p/AM-PROP-SCROLL-CONTENT-H))
+                (not (= (ui/propi32-val x) (p/am-prop-i32-default pid))))
+          (cons x rest) rest))))
+
+  ;; Sort PropStr list by ascending prop-id using insertion sort.
+  (def- insert-prop-str-sorted ((x ui/PropStr) (xs (list ui/PropStr))) -> (list ui/PropStr)
+    (cond
+      ((null xs) (list x))
+      ((< (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs))) (cons x xs))
+      ((= (ui/propstr-prop-id x) (ui/propstr-prop-id (car xs)))
+       (cons x (cdr xs)))
+      (t (cons (car xs) (insert-prop-str-sorted x (cdr xs))))))
+
+  ;; Return sorted copy of PropStr list.
+  (def- sort-props-str ((xs (list ui/PropStr))) -> (list ui/PropStr)
+    (if (null xs)
+      nil
+      (insert-prop-str-sorted (car xs) (sort-props-str (cdr xs)))))
+
+  ;; Preserve explicit text on a controlled field even when the value is empty.
+  (def- keep-props-str ((xs (list ui/PropStr)) (is-field bool)) -> (list ui/PropStr)
+    (if (null xs) nil
+      (let* ((x (car xs)) (rest (keep-props-str (cdr xs) is-field)))
+        (if (or (and is-field (= (ui/propstr-prop-id x) (p/AM-PROP-TEXT)))
+                (> (len (ui/propstr-val x)) 0))
+          (cons x rest) rest))))
+
+  ;; Supply the mandatory TEXT half of the field pair when omitted by the app.
+  (def- field-text-default ((xs (list ui/PropStr))) -> (list ui/PropStr)
+    (cond
+      ((null xs) (list (ui/make-propstr (p/AM-PROP-TEXT) "")))
+      ((= (ui/propstr-prop-id (car xs)) (p/AM-PROP-TEXT)) xs)
+      (t (cons (car xs) (field-text-default (cdr xs))))))
+
+  ;; Sort EventBind list by ascending ev-kind.
+  (def- insert-bind-sorted ((x ui/EventBind) (xs (list ui/EventBind))) -> (list ui/EventBind)
+    (cond
+      ((null xs) (list x))
+      ((< (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
+       (cons x xs))
+      ((= (ui/eventbind-ev-kind x) (ui/eventbind-ev-kind (car xs)))
+       (cons x (cdr xs)))
+      (t (cons (car xs) (insert-bind-sorted x (cdr xs))))))
+
+  ;; Return sorted copy of EventBind list.
+  (def- sort-binds ((xs (list ui/EventBind))) -> (list ui/EventBind)
+    (if (null xs)
+      nil
+      (insert-bind-sorted (car xs) (sort-binds (cdr xs)))))
+
+  ;; Diff two sorted PropI32 lists in ascending prop-id order (never unsetting TEXT_REV on TEXT_FIELD).
+  (def- diff-props-i32 ((nid i64) (is-tf bool) (old (list ui/PropI32)) (cur (list ui/PropI32))
+                        (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let ((c (car cur)))
+         (diff-props-i32 nid is-tf nil (cdr cur)
+                         (cons (cod/BpSetPropI32 nid (ui/propi32-prop-id c) (ui/propi32-val c)) acc))))
+      ((null cur)
+       (let* ((o (car old))
+              (pid (ui/propi32-prop-id o))
+              (skip (and is-tf (or (= pid (p/AM-PROP-TEXT-REV)) (= pid (p/AM-PROP-FIELD-ID))))))
+         (diff-props-i32 nid is-tf (cdr old) nil
+                         (if skip acc (cons (cod/BpUnsetProp nid pid) acc)))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (opid (ui/propi32-prop-id o))
+              (cpid (ui/propi32-prop-id c)))
+         (cond
+           ((= opid cpid)
+            (let ((nacc (if (= (ui/propi32-val o) (ui/propi32-val c))
+                          acc
+                          (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))
+              (diff-props-i32 nid is-tf (cdr old) (cdr cur) nacc)))
+           ((< opid cpid)
+            (let ((skip (and is-tf (or (= opid (p/AM-PROP-TEXT-REV)) (= opid (p/AM-PROP-FIELD-ID))))))
+              (diff-props-i32 nid is-tf (cdr old) cur
+                              (if skip acc (cons (cod/BpUnsetProp nid opid) acc)))))
+           (t
+            (diff-props-i32 nid is-tf old (cdr cur)
+                            (cons (cod/BpSetPropI32 nid cpid (ui/propi32-val c)) acc))))))))
+
+  ;; Diff two sorted PropStr lists in ascending prop-id order (never unsetting TEXT on TEXT_FIELD).
+  (def- diff-props-str ((nid i64) (is-tf bool) (force-text bool)
+                        (old (list ui/PropStr)) (cur (list ui/PropStr))
+                        (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let ((c (car cur)))
+         (diff-props-str nid is-tf force-text nil (cdr cur)
+                         (cons (cod/BpSetPropStr nid (ui/propstr-prop-id c) (ui/propstr-val c)) acc))))
+      ((null cur)
+       (let* ((o (car old))
+              (pid (ui/propstr-prop-id o))
+              (skip (and is-tf (= pid (p/AM-PROP-TEXT)))))
+         (diff-props-str nid is-tf force-text (cdr old) nil
+                         (if skip acc (cons (cod/BpUnsetProp nid pid) acc)))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (opid (ui/propstr-prop-id o))
+              (cpid (ui/propstr-prop-id c)))
+         (cond
+           ((= opid cpid)
+            (let* ((same (equal (ui/propstr-val o) (ui/propstr-val c)))
+                   (emit (or (not same) (and force-text (= cpid (p/AM-PROP-TEXT)))))
+                   (nacc (if emit
+                           (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc)
+                           acc)))
+              (diff-props-str nid is-tf force-text (cdr old) (cdr cur) nacc)))
+           ((< opid cpid)
+            (let ((skip (and is-tf (= opid (p/AM-PROP-TEXT)))))
+              (diff-props-str nid is-tf force-text (cdr old) cur
+                              (if skip acc (cons (cod/BpUnsetProp nid opid) acc)))))
+           (t
+            (diff-props-str nid is-tf force-text old (cdr cur)
+                            (cons (cod/BpSetPropStr nid cpid (ui/propstr-val c)) acc))))))))
+
+  ;; Diff two sorted EventBind lists in strictly ascending ev-kind order.
+  (def- diff-binds ((nid i64) (old (list ui/EventBind)) (cur (list ui/EventBind))
+                    (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (cond
+      ((and (null old) (null cur)) (reverse acc))
+      ((null old)
+       (let ((c (car cur)))
+         (diff-binds nid nil (cdr cur)
+                     (cons (cod/BpBindEvent nid (ui/eventbind-ev-kind c)
+                                            (ui/eventbind-handler-id c)) acc))))
+      ((null cur)
+       (let ((o (car old)))
+         (diff-binds nid (cdr old) nil
+                     (cons (cod/BpBindEvent nid (ui/eventbind-ev-kind o) 0) acc))))
+      (t
+       (let* ((o (car old))
+              (c (car cur))
+              (ok (ui/eventbind-ev-kind o))
+              (ck (ui/eventbind-ev-kind c)))
+         (cond
+           ((= ok ck)
+            (let ((nacc (if (= (ui/eventbind-handler-id o) (ui/eventbind-handler-id c))
+                          acc
+                          (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc))))
+              (diff-binds nid (cdr old) (cdr cur) nacc)))
+           ((< ok ck)
+            (diff-binds nid (cdr old) cur
+                        (cons (cod/BpBindEvent nid ok 0) acc)))
+           (t
+            (diff-binds nid old (cdr cur)
+                        (cons (cod/BpBindEvent nid ck (ui/eventbind-handler-id c)) acc))))))))
+
+  ;; Compare two Frames for exact q4 equality.
+  (def- frame-eq? ((a lay/Frame) (b lay/Frame)) -> bool
+    (and (= (lay/frame-x-q4 a) (lay/frame-x-q4 b))
+         (= (lay/frame-y-q4 a) (lay/frame-y-q4 b))
+         (= (lay/frame-w-q4 a) (lay/frame-w-q4 b))
+         (= (lay/frame-h-q4 a) (lay/frame-h-q4 b))))
+
+  ;; Compare two ListWindowInfo records across all wire fields.
+  (def- list-window-eq? ((a lay/ListWindowInfo) (b lay/ListWindowInfo)) -> bool
+    (and (= (lay/listwindowinfo-list-id a) (lay/listwindowinfo-list-id b))
+         (= (lay/listwindowinfo-total-items a) (lay/listwindowinfo-total-items b))
+         (= (lay/listwindowinfo-first-idx a) (lay/listwindowinfo-first-idx b))
+         (= (lay/listwindowinfo-end-idx a) (lay/listwindowinfo-end-idx b))
+         (= (lay/listwindowinfo-item-h-q4 a) (lay/listwindowinfo-item-h-q4 b))
+         (= (lay/listwindowinfo-content-h-q4 a) (lay/listwindowinfo-content-h-q4 b))
+         (= (lay/listwindowinfo-window-origin-y-q4 a) (lay/listwindowinfo-window-origin-y-q4 b))
+         (= (lay/listwindowinfo-restore-scroll-y-q4 a) (lay/listwindowinfo-restore-scroll-y-q4 b))
+         (= (lay/listwindowinfo-scroll-gen a) (lay/listwindowinfo-scroll-gen b))
+         (= (lay/listwindowinfo-jump-seq a) (lay/listwindowinfo-jump-seq b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Subtree destruction (post-order OP_REMOVE_CHILD + leaf-first OP_DESTROY)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emit post-order removals and shallow leaf-first destroys for an unmounted subtree.
+  (def- destroy-subtree ((mn MountedNode) (acc DiffAcc)) -> DiffAcc
+    (let* ((acc1 (destroy-children (mountednode-node-id mn) (mountednode-children mn) acc))
+           (dests (cons (cod/BpDestroy (mountednode-node-id mn)) (diffacc-destroys acc1))))
+      (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
+                    (diffacc-removes acc1) dests (diffacc-child-ops acc1)
+                    (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
+
+  ;; Detach and destroy each child of parent-id in post-order.
+  (def- destroy-children ((parent-id i64) (cs (list MountedNode)) (acc DiffAcc)) -> DiffAcc
+    (if (null cs)
+      acc
+      (let* ((c (car cs))
+             (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
+                                 (cons (cod/BpRemoveChild parent-id (mountednode-node-id c))
+                                       (diffacc-removes acc))
+                                 (diffacc-destroys acc) (diffacc-child-ops acc)
+                                 (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+             (acc2 (destroy-subtree c acc1)))
+        (destroy-children parent-id (cdr cs) acc2))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recursive tree mount (create new subtree) and diff (update matched node)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build NodePatch for a newly mounted node (initial props, binds, frame, scroll ops).
+  (def- build-create-patch ((nid i64) (ln lay/LayoutNode) (is-reset bool)) -> (pair NodePatch (tuple (list ui/PropI32) (list ui/PropStr) (list ui/EventBind) i64 i64))
+    (let* ((vn (lay/layoutnode-vnode ln))
+           (kind (ui/vnode-kind vn))
+           (is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
+           (raw-pi (keep-props-i32 (ui/vnode-props-i32 vn)))
+           (pi0 (sort-props-i32 (if is-tf
+                                 (cons (ui/make-propi32 (p/AM-PROP-TEXT-REV) 1) raw-pi)
+                                 raw-pi)))
+           (raw-ps (keep-props-str (ui/vnode-props-str vn) is-tf))
+           (ps0 (sort-props-str (if is-tf (field-text-default raw-ps) raw-ps)))
+           (bs0 (sort-binds (ui/vnode-binds vn)))
+           (prop-ops (append (diff-props-i32 nid is-tf nil pi0 nil)
+                             (diff-props-str nid is-tf is-tf nil ps0 nil)))
+           (bind-ops (diff-binds nid nil bs0 nil))
+           (fr (lay/layoutnode-frame ln))
+           (fop (res/Some (cod/BpSetFrame nid (lay/frame-x-q4 fr) (lay/frame-y-q4 fr)
+                                          (lay/frame-w-q4 fr) (lay/frame-h-q4 fr))))
+           (sops (build-scroll-ops nid ln (res/None) (res/None) t is-reset)))
+      (cons (make-nodepatch nid prop-ops bind-ops fop sops)
+            (vec pi0 ps0 bs0 (if is-tf 1 0) 0))))
+
+  ;; Build Step 7 OP_LIST_WINDOW, OP_SCROLL_TO, and OP_SCROLL_RESTORE ops for node nid.
+  (def- build-scroll-ops ((nid i64) (ln lay/LayoutNode)
+                          (old-win (res/Option lay/ListWindowInfo))
+                          (old-frame (res/Option lay/Frame))
+                          (is-create bool) (is-reset bool)) -> (list cod/BpOp)
+    (let* ((lops (match (lay/layoutnode-list-window ln)
+                   ((res/None) nil)
+                   ((res/Some lw)
+                    (let* ((h-changed (match old-frame
+                                        ((res/None) t)
+                                        ((res/Some ofr) (not (= (lay/frame-h-q4 ofr)
+                                                                (lay/frame-h-q4 (lay/layoutnode-frame ln)))))))
+                           (w-changed (match old-win
+                                        ((res/None) t)
+                                        ((res/Some ow) (not (list-window-eq? ow lw)))))
+                           (emit-win (or is-reset is-create w-changed h-changed))
+                           (wop (if emit-win
+                                  (list (cod/BpListWindow
+                                          nid
+                                          (lay/listwindowinfo-list-id lw)
+                                          (lay/listwindowinfo-total-items lw)
+                                          (lay/listwindowinfo-first-idx lw)
+                                          (lay/listwindowinfo-end-idx lw)
+                                          (lay/listwindowinfo-item-h-q4 lw)
+                                          (lay/listwindowinfo-content-h-q4 lw)
+                                          (lay/listwindowinfo-window-origin-y-q4 lw)
+                                          (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                          (lay/listwindowinfo-scroll-gen lw)
+                                          (lay/listwindowinfo-jump-seq lw)))
+                                  nil))
+                           (jop (if (and (not is-reset) (lay/listwindowinfo-has-new-jump lw))
+                                  (list (cod/BpScrollTo nid
+                                                        (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                                                        (lay/listwindowinfo-jump-seq lw)))
+                                  nil)))
+                      (append wop jop)))))
+           (sops (match (lay/layoutnode-scroll-info ln)
+                   ((res/None) nil)
+                   ((res/Some si)
+                    (cond
+                      (is-reset
+                       (list (cod/BpScrollRestore nid
+                                                  (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                                  (lay/scrollviewinfo-jump-seq si))))
+                      ((lay/scrollviewinfo-has-new-jump si)
+                       (list (cod/BpScrollTo nid
+                                             (lay/scrollviewinfo-restore-scroll-y-q4 si)
+                                             (lay/scrollviewinfo-jump-seq si))))
+                      (t nil))))))
+      (append lops sops)))
+
+  ;; Mount a fresh LayoutNode subtree in pre-order, emitting OP_CREATE and OP_INSERT_CHILD.
+  (def- mount-fresh-node ((ln lay/LayoutNode) (is-reset bool) (acc DiffAcc)) -> (pair MountedNode DiffAcc)
+    (let* ((nid (diffacc-next-id acc))
+           (vn (lay/layoutnode-vnode ln))
+           (kind (ui/vnode-kind vn))
+           (need-rst (or (diffacc-needs-reset acc) (>= (+ nid 1) (p/AM-ROLLOVER-LIMIT))))
+           (acc1 (make-diffacc (+ nid 1)
+                               (cons (cod/BpCreate nid kind) (diffacc-creates acc))
+                               (diffacc-removes acc) (diffacc-destroys acc)
+                               (diffacc-child-ops acc) (diffacc-node-patches acc) need-rst))
+           (cp (build-create-patch nid ln is-reset))
+           (np (car cp))
+           (meta (cdr cp))
+           (acc2 (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
+                               (diffacc-removes acc1) (diffacc-destroys acc1)
+                               (diffacc-child-ops acc1)
+                               (cons np (diffacc-node-patches acc1))
+                               (diffacc-needs-reset acc1)))
+           (cres (mount-fresh-children nid (lay/layoutnode-children ln) 0 is-reset acc2 nil))
+           (mchildren (car cres))
+           (acc3 (cdr cres))
+           (mnode (make-mountednode nid kind (ui/vnode-key vn)
+                                    (ui/vnode-get-field-id vn) (ui/vnode-get-list-id vn)
+                                    (at meta 0) (at meta 1) (at meta 2)
+                                    (lay/layoutnode-frame ln) mchildren
+                                    (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
+                                    (at meta 3) (at meta 4))))
+      (cons mnode acc3)))
+
+  ;; Mount all children of a newly created parent and emit ascending OP_INSERT_CHILD ops.
+  (def- mount-fresh-children ((parent-id i64) (cs (list lay/LayoutNode)) (idx i64)
+                              (is-reset bool) (acc DiffAcc)
+                              (acc-kids (list MountedNode))) -> (pair (list MountedNode) DiffAcc)
+    (if (null cs)
+      (cons (reverse acc-kids) acc)
+      (let* ((res1 (mount-fresh-node (car cs) is-reset acc))
+             (mchild (car res1))
+             (acc1 (cdr res1))
+             (acc2 (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
+                                 (diffacc-removes acc1) (diffacc-destroys acc1)
+                                 (cons (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx)
+                                       (diffacc-child-ops acc1))
+                                 (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
+        (mount-fresh-children parent-id (cdr cs) (+ idx 1) is-reset acc2 (cons mchild acc-kids)))))
+
+  ;; Return true iff old MountedNode and new LayoutNode share the exact same keyed identity.
+  (def- nodes-match? ((old MountedNode) (ln lay/LayoutNode)) -> bool
+    (let ((vn (lay/layoutnode-vnode ln)))
+      (and (= (mountednode-kind old) (ui/vnode-kind vn))
+           (= (mountednode-key old) (ui/vnode-key vn))
+           (= (mountednode-field-id old) (ui/vnode-get-field-id vn))
+           (= (mountednode-list-id old) (ui/vnode-get-list-id vn)))))
+
+  ;; Find matching old child in list old-cs along with its 0-based index, or None.
+  (def- find-matching-old ((ln lay/LayoutNode) (old-cs (list MountedNode)) (idx i64)) -> (res/Option (pair MountedNode i64))
+    (cond
+      ((null old-cs) (res/None))
+      ((nodes-match? (car old-cs) ln) (res/Some (cons (car old-cs) idx)))
+      (t (find-matching-old ln (cdr old-cs) (+ idx 1)))))
+
+  ;; Return true iff old MountedNode nid is retained in target child list new-cs.
+  (def- old-retained? ((old MountedNode) (new-cs (list lay/LayoutNode))) -> bool
+    (cond
+      ((null new-cs) nil)
+      ((nodes-match? old (car new-cs)) t)
+      (t (old-retained? old (cdr new-cs)))))
+
+  ;; Remove and destroy all unretained old children of parent-id.
+  (def- remove-unretained ((parent-id i64) (old-cs (list MountedNode))
+                           (new-cs (list lay/LayoutNode)) (acc DiffAcc)
+                           (kept (list MountedNode))) -> (pair (list MountedNode) DiffAcc)
+    (if (null old-cs)
+      (cons (reverse kept) acc)
+      (let ((oc (car old-cs)))
+        (if (old-retained? oc new-cs)
+          (remove-unretained parent-id (cdr old-cs) new-cs acc (cons oc kept))
+          (let* ((acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
+                                     (cons (cod/BpRemoveChild parent-id (mountednode-node-id oc))
+                                           (diffacc-removes acc))
+                                     (diffacc-destroys acc) (diffacc-child-ops acc)
+                                     (diffacc-node-patches acc) (diffacc-needs-reset acc)))
+                 (acc2 (destroy-subtree oc acc1)))
+            (remove-unretained parent-id (cdr old-cs) new-cs acc2 kept))))))
+
+  ;; Extract node-ids from a list of MountedNodes.
+  (def- mounted-ids ((cs (list MountedNode)) (acc (list i64))) -> (list i64)
+    (if (null cs)
+      (reverse acc)
+      (mounted-ids (cdr cs) (cons (mountednode-node-id (car cs)) acc))))
+
+  ;; Collect (old-idx . node-id) pairs for retained children in target order.
+  (def- collect-retained-order ((new-cs (list lay/LayoutNode)) (kept (list MountedNode))
+                                (acc-idx (list i64)) (acc-id (list i64))) -> (pair (list i64) (list i64))
+    (if (null new-cs)
+      (cons (reverse acc-idx) (reverse acc-id))
+      (match (find-matching-old (car new-cs) kept 0)
+        ((res/None) (collect-retained-order (cdr new-cs) kept acc-idx acc-id))
+        ((res/Some pr)
+         (collect-retained-order (cdr new-cs) kept
+                                 (cons (cdr pr) acc-idx)
+                                 (cons (mountednode-node-id (car pr)) acc-id))))))
+
+  ;; Map LIS old-indices back to node-ids via parallel (old-idx, node-id) lists.
+  (def- lis-indices-to-ids ((old-idxs (list i64)) (ids (list i64)) (lis-vals (list i64))
+                            (acc (list i64))) -> (list i64)
+    (if (null old-idxs)
+      (reverse acc)
+      (let ((nacc (if (int-in-list? (car old-idxs) lis-vals)
+                    (cons (car ids) acc)
+                    acc)))
+        (lis-indices-to-ids (cdr old-idxs) (cdr ids) lis-vals nacc))))
+
+  ;; Append OP_MOVE_CHILD ops from planned (child-id . target-index) pairs.
+  (def- append-move-ops ((parent-id i64) (moves (list (pair i64 i64))) (acc DiffAcc)) -> DiffAcc
+    (if (null moves)
+      acc
+      (let* ((mv (car moves))
+             (op (cod/BpMoveChild parent-id (car mv) (cdr mv)))
+             (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
+                                 (diffacc-removes acc) (diffacc-destroys acc)
+                                 (cons op (diffacc-child-ops acc))
+                                 (diffacc-node-patches acc) (diffacc-needs-reset acc))))
+        (append-move-ops parent-id (cdr moves) acc1))))
+
+  ;; Reconcile all children of parent-id: Step 4a moves, Step 4b ascending inserts, recursive diffs.
+  (def- reconcile-children-loop ((parent-id i64) (new-cs (list lay/LayoutNode))
+                                 (kept (list MountedNode)) (idx i64)
+                                 (edits (list (tuple i64 i64 str))) (acc DiffAcc)
+                                 (acc-kids (list MountedNode))) -> (pair (list MountedNode) DiffAcc)
+    (if (null new-cs)
+      (cons (reverse acc-kids) acc)
+      (let ((nc (car new-cs)))
+        (match (find-matching-old nc kept 0)
+          ((res/Some pr)
+           (let* ((res1 (diff-matched-node (car pr) nc edits acc))
+                  (mchild (car res1))
+                  (acc1 (cdr res1)))
+             (reconcile-children-loop parent-id (cdr new-cs) kept (+ idx 1)
+                                      edits acc1 (cons mchild acc-kids))))
+          ((res/None)
+           (let* ((res1 (mount-fresh-node nc nil acc))
+                  (mchild (car res1))
+                  (acc1 (cdr res1))
+                  (acc2 (make-diffacc (diffacc-next-id acc1) (diffacc-creates acc1)
+                                      (diffacc-removes acc1) (diffacc-destroys acc1)
+                                      (cons (cod/BpInsertChild parent-id (mountednode-node-id mchild) idx)
+                                            (diffacc-child-ops acc1))
+                                      (diffacc-node-patches acc1) (diffacc-needs-reset acc1))))
+             (reconcile-children-loop parent-id (cdr new-cs) kept (+ idx 1)
+                                      edits acc2 (cons mchild acc-kids))))))))
+
+  ;; Reconcile an existing MountedNode against a matching LayoutNode.
+  (def- diff-matched-node ((old MountedNode) (ln lay/LayoutNode)
+                           (edits (list (tuple i64 i64 str))) (acc DiffAcc)) -> (pair MountedNode DiffAcc)
+    (let* ((nid (mountednode-node-id old))
+           (vn (lay/layoutnode-vnode ln))
+           (kind (ui/vnode-kind vn))
+           (is-tf (= kind (p/AM-VIEW-TEXT-FIELD)))
+           (cur-text (if is-tf (ui/vnode-get-str vn (p/AM-PROP-TEXT)) ""))
+           (old-text (if is-tf (find-str-in-list (mountednode-props-str old) (p/AM-PROP-TEXT)) ""))
+           (edit-opt (if is-tf (find-text-edit edits nid) (res/None)))
+           (host-rev (match edit-opt
+                       ((res/None) (mountednode-last-host-rev old))
+                       ((res/Some pr) (car pr))))
+           (force-text (and is-tf
+                            (or (not (equal cur-text old-text))
+                                (match edit-opt
+                                  ((res/None) nil)
+                                  ((res/Some pr) (not (equal cur-text (cdr pr))))))))
+           (next-core-rev (if force-text
+                            (fxor (+ (max2 host-rev (mountednode-last-core-rev old)) 1) 1)
+                            (mountednode-last-core-rev old)))
+           (rev-rollover (and is-tf (>= next-core-rev (p/AM-ROLLOVER-LIMIT))))
+           (sgen-rollover (match (lay/layoutnode-list-window ln)
+                            ((res/None) nil)
+                            ((res/Some lw) (>= (lay/listwindowinfo-scroll-gen lw) (p/AM-ROLLOVER-LIMIT)))))
+           (raw-pi (keep-props-i32 (ui/vnode-props-i32 vn)))
+           (pi0 (sort-props-i32 (if is-tf
+                                 (cons (ui/make-propi32 (p/AM-PROP-TEXT-REV) next-core-rev) raw-pi)
+                                 raw-pi)))
+           (raw-ps (keep-props-str (ui/vnode-props-str vn) is-tf))
+           (ps0 (sort-props-str (if is-tf (field-text-default raw-ps) raw-ps)))
+           (bs0 (sort-binds (ui/vnode-binds vn)))
+           (prop-ops (append (diff-props-i32 nid is-tf (mountednode-props-i32 old) pi0 nil)
+                             (diff-props-str nid is-tf force-text (mountednode-props-str old) ps0 nil)))
+           (bind-ops (diff-binds nid (mountednode-binds old) bs0 nil))
+           (nfr (lay/layoutnode-frame ln))
+           (fop (if (frame-eq? (mountednode-frame old) nfr)
+                  (res/None)
+                  (res/Some (cod/BpSetFrame nid (lay/frame-x-q4 nfr) (lay/frame-y-q4 nfr)
+                                            (lay/frame-w-q4 nfr) (lay/frame-h-q4 nfr)))))
+           (sops (build-scroll-ops nid ln (mountednode-list-window old)
+                                   (res/Some (mountednode-frame old)) nil nil))
+           (np (make-nodepatch nid prop-ops bind-ops fop sops))
+           (acc1 (make-diffacc (diffacc-next-id acc) (diffacc-creates acc)
+                               (diffacc-removes acc) (diffacc-destroys acc)
+                               (diffacc-child-ops acc)
+                               (cons np (diffacc-node-patches acc))
+                               (or (diffacc-needs-reset acc) rev-rollover sgen-rollover)))
+           (rem-res (remove-unretained nid (mountednode-children old)
+                                       (lay/layoutnode-children ln) acc1 nil))
+           (kept (car rem-res))
+           (acc2 (cdr rem-res))
+           (cur-ids (mounted-ids kept nil))
+           (ret-ord (collect-retained-order (lay/layoutnode-children ln) kept nil nil))
+           (lis-vals (compute-lis-indices (car ret-ord)))
+           (lis-ids (lis-indices-to-ids (car ret-ord) (cdr ret-ord) lis-vals nil))
+           (moves (plan-child-moves cur-ids (cdr ret-ord) lis-ids))
+           (acc3 (append-move-ops nid moves acc2))
+           (cres (reconcile-children-loop nid (lay/layoutnode-children ln) kept 0 edits acc3 nil))
+           (mchildren (car cres))
+           (acc4 (cdr cres))
+           (mnode (make-mountednode nid kind (ui/vnode-key vn)
+                                    (ui/vnode-get-field-id vn) (ui/vnode-get-list-id vn)
+                                    pi0 ps0 bs0 nfr mchildren
+                                    (lay/layoutnode-list-window ln) (lay/layoutnode-scroll-info ln)
+                                    next-core-rev host-rev)))
+      (cons mnode acc4)))
+
+  ;; Look up string prop value by prop-id in a PropStr list.
+  (def- find-str-in-list ((ps (list ui/PropStr)) (pid i64)) -> str
+    (cond
+      ((null ps) "")
+      ((= (ui/propstr-prop-id (car ps)) pid) (ui/propstr-val (car ps)))
+      (t (find-str-in-list (cdr ps) pid))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Ascending node-id sorting and canonical 7-step AMBP assembly
+  ;; ---------------------------------------------------------------------------
+
+  ;; Insert NodePatch into list sorted by ascending node-id.
+  (def- insert-nodepatch-sorted ((x NodePatch) (xs (list NodePatch))) -> (list NodePatch)
+    (cond
+      ((null xs) (list x))
+      ((< (nodepatch-node-id x) (nodepatch-node-id (car xs))) (cons x xs))
+      (t (cons (car xs) (insert-nodepatch-sorted x (cdr xs))))))
+
+  ;; Sort NodePatch list by ascending node-id.
+  (def- sort-nodepatches ((xs (list NodePatch))) -> (list NodePatch)
+    (if (null xs)
+      nil
+      (insert-nodepatch-sorted (car xs) (sort-nodepatches (cdr xs)))))
+
+  ;; Flatten Step 5 ops (5a props then 5b binds per ascending node-id).
+  (def- collect-step5-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (null nps)
+      acc
+      (let* ((np (car nps))
+             (cur (append (nodepatch-prop-ops np) (nodepatch-bind-ops np))))
+        (collect-step5-ops (cdr nps) (append acc cur)))))
+
+  ;; Flatten Step 6 OP_SET_FRAME ops in ascending node-id order.
+  (def- collect-step6-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (null nps)
+      (reverse acc)
+      (match (nodepatch-frame-op (car nps))
+        ((res/None) (collect-step6-ops (cdr nps) acc))
+        ((res/Some op) (collect-step6-ops (cdr nps) (cons op acc))))))
+
+  ;; Flatten Step 7 scroll ops in ascending node-id order.
+  (def- collect-step7-ops ((nps (list NodePatch)) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (null nps)
+      acc
+      (collect-step7-ops (cdr nps) (append acc (nodepatch-scroll-ops (car nps))))))
+
+  ;; Convert mounted presentation entries into BpPresentEntry wire records.
+  (def- mounted-pres-to-bp ((es (list MountedPresentEntry)) (acc (list cod/BpPresentEntry))) -> (list cod/BpPresentEntry)
+    (if (null es)
+      (reverse acc)
+      (let ((e (car es)))
+        (mounted-pres-to-bp (cdr es)
+                            (cons (cod/make-bppresententry
+                                    (mountedpresententry-screen-id e)
+                                    (mountednode-node-id (mountedpresententry-root e))
+                                    (mountedpresententry-pres-kind e)
+                                    (mountedpresententry-title e))
+                                  acc)))))
+
+  ;; Compare two MountedPresentEntry lists for identical screen-id/root-id/kind/title.
+  (def- pres-stack-eq? ((a (list MountedPresentEntry)) (b (list MountedPresentEntry))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t
+       (let ((ha (car a))
+             (hb (car b)))
+         (if (and (= (mountedpresententry-screen-id ha) (mountedpresententry-screen-id hb))
+                  (= (mountednode-node-id (mountedpresententry-root ha))
+                     (mountednode-node-id (mountedpresententry-root hb)))
+                  (= (mountedpresententry-pres-kind ha) (mountedpresententry-pres-kind hb))
+                  (equal (mountedpresententry-title ha) (mountedpresententry-title hb)))
+           (pres-stack-eq? (cdr a) (cdr b))
+           nil)))))
+
+  ;; Find existing MountedPresentEntry by screen-id.
+  (def- find-old-pres ((sid i64) (old-ps (list MountedPresentEntry))) -> (res/Option MountedPresentEntry)
+    (cond
+      ((null old-ps) (res/None))
+      ((= (mountedpresententry-screen-id (car old-ps)) sid)
+       (res/Some (car old-ps)))
+      (t (find-old-pres sid (cdr old-ps)))))
+
+  ;; Return true iff screen-id appears in next presentation stack.
+  (def- sid-in-next-pres? ((sid i64) (next-ps (list (tuple i64 lay/LayoutNode i64 str)))) -> bool
+    (cond
+      ((null next-ps) nil)
+      ((= (at (car next-ps) 0) sid) t)
+      (t (sid-in-next-pres? sid (cdr next-ps)))))
+
+  ;; Destroy all dismissed presentation screen subtrees.
+  (def- destroy-dismissed-pres ((old-ps (list MountedPresentEntry))
+                                (next-ps (list (tuple i64 lay/LayoutNode i64 str)))
+                                (acc DiffAcc)) -> DiffAcc
+    (if (null old-ps)
+      acc
+      (let ((e (car old-ps)))
+        (if (sid-in-next-pres? (mountedpresententry-screen-id e) next-ps)
+          (destroy-dismissed-pres (cdr old-ps) next-ps acc)
+          (destroy-dismissed-pres (cdr old-ps) next-ps
+                                  (destroy-subtree (mountedpresententry-root e) acc))))))
+
+  ;; Reconcile all presentation stack entries against old-ps.
+  (def- reconcile-pres-entries ((next-ps (list (tuple i64 lay/LayoutNode i64 str)))
+                                (old-ps (list MountedPresentEntry)) (is-reset bool)
+                                (edits (list (tuple i64 i64 str))) (acc DiffAcc)
+                                (acc-out (list MountedPresentEntry))) -> (pair (list MountedPresentEntry) DiffAcc)
+    (if (null next-ps)
+      (cons (reverse acc-out) acc)
+      (let* ((e (car next-ps))
+             (sid (at e 0))
+             (ln (at e 1))
+             (pk (at e 2))
+             (title (at e 3)))
+        (match (if is-reset (res/None) (find-old-pres sid old-ps))
+          ((res/Some oe)
+           (if (nodes-match? (mountedpresententry-root oe) ln)
+             (let ((res1 (diff-matched-node (mountedpresententry-root oe) ln edits acc)))
+               (reconcile-pres-entries (cdr next-ps) old-ps is-reset edits (cdr res1)
+                                       (cons (make-mountedpresententry sid (car res1) pk title) acc-out)))
+             (let* ((acc1 (destroy-subtree (mountedpresententry-root oe) acc))
+                    (res1 (mount-fresh-node ln nil acc1)))
+               (reconcile-pres-entries (cdr next-ps) old-ps is-reset edits (cdr res1)
+                                       (cons (make-mountedpresententry sid (car res1) pk title) acc-out)))))
+          ((res/None)
+           (let ((res1 (mount-fresh-node ln is-reset acc)))
+             (reconcile-pres-entries (cdr next-ps) old-ps is-reset edits (cdr res1)
+                                     (cons (make-mountedpresententry sid (car res1) pk title) acc-out))))))))
+
+  ;; Index operations by the node that determines their canonical traversal order.
+  (def- index-ops ((ops (list cod/BpOp)) (out (map i64 (list cod/BpOp)))) -> (map i64 (list cod/BpOp))
+    (if (null ops) out
+      (let* ((op (car ops))
+             (id (match op
+                   ((cod/BpInsertChild parent _ _) parent)
+                   ((cod/BpMoveChild parent _ _) parent)
+                   ((cod/BpRemoveChild _ child) child)
+                   ((cod/BpDestroy node) node)
+                   (_ 0))))
+        (index-ops (cdr ops) (put out id (cons op (get-or out id nil)))))))
+
+  ;; Walk one tree, emitting each node's own operations before or after its children.
+  (def- ordered-node-ops ((node MountedNode) (ops (map i64 (list cod/BpOp)))
+                          (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (let ((own (reverse (get-or ops (mountednode-node-id node) nil))))
+      (if pre
+        (ordered-child-ops (mountednode-children node) ops pre (append own acc))
+        (append own (ordered-child-ops (mountednode-children node) ops pre acc)))))
+
+  ;; Follow the actual child order, independent of ID assignment history.
+  (def- ordered-child-ops ((children (list MountedNode)) (ops (map i64 (list cod/BpOp)))
+                           (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (null children) acc
+      (ordered-child-ops (cdr children) ops pre (ordered-node-ops (car children) ops pre acc))))
+
+  ;; Visit presentation roots in stack order after the main root.
+  (def- ordered-pres-ops ((pres (list MountedPresentEntry)) (ops (map i64 (list cod/BpOp)))
+                          (pre bool) (acc (list cod/BpOp))) -> (list cod/BpOp)
+    (if (null pres) acc
+      (ordered-pres-ops (cdr pres) ops pre
+                        (ordered-node-ops (mountedpresententry-root (car pres)) ops pre acc))))
+
+  ;; Canonicalize a staged operation stream against its old or new tree.
+  (def- tree-ordered-ops ((root (res/Option MountedNode)) (pres (list MountedPresentEntry))
+                           (ops (list cod/BpOp)) (pre bool)) -> (list cod/BpOp)
+    (if (null ops) nil
+      (let* ((by-node (index-ops ops (map)))
+             (main (match root
+                     ((res/None) nil)
+                     ((res/Some node) (ordered-node-ops node by-node pre nil)))))
+        (reverse (ordered-pres-ops pres by-node pre main)))))
+
+  ;; Execute one full or incremental reconcile pass and encode AMBP v1.
+  (def- run-reconcile-pass ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                            (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                            (is-reset bool) (view-epoch i64) (frame-seq i64)
+                            (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result (tuple TreeSnapshot cod/AmbpPacket str bool) i64)
+    (let* ((acc0 (make-diffacc (if is-reset 1 (treesnapshot-next-node-id prev))
+                               nil nil nil nil nil nil))
+           (old-root (if is-reset (res/None) (treesnapshot-root prev)))
+           (old-pres (if is-reset nil (treesnapshot-present-stack prev)))
+           (root-res (match next-root
+                       ((res/None)
+                        (match old-root
+                          ((res/None) (cons (res/None) acc0))
+                          ((res/Some oroot) (cons (res/None) (destroy-subtree oroot acc0)))))
+                       ((res/Some nroot)
+                        (match old-root
+                          ((res/None)
+                           (let ((r1 (mount-fresh-node nroot is-reset acc0)))
+                             (cons (res/Some (car r1)) (cdr r1))))
+                          ((res/Some oroot)
+                           (if (nodes-match? oroot nroot)
+                             (let ((r1 (diff-matched-node oroot nroot edits acc0)))
+                               (cons (res/Some (car r1)) (cdr r1)))
+                             (let* ((acc1 (destroy-subtree oroot acc0))
+                                    (r1 (mount-fresh-node nroot nil acc1)))
+                               (cons (res/Some (car r1)) (cdr r1)))))))))
+           (mroot (car root-res))
+           (acc-r (cdr root-res))
+           (acc-pd (if is-reset acc-r (destroy-dismissed-pres old-pres next-pres acc-r)))
+           (pres-res (reconcile-pres-entries next-pres old-pres is-reset edits acc-pd nil))
+           (mpres (car pres-res))
+           (acc-f (cdr pres-res))
+           (old-rid (match old-root ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
+           (new-rid (match mroot ((res/None) 0) ((res/Some r) (mountednode-node-id r))))
+           (step1 (reverse (diffacc-creates acc-f)))
+           (root-op (if (or is-reset (not (= old-rid new-rid)))
+                      (list (cod/BpSetRoot new-rid))
+                      nil))
+           (pres-op (if (or is-reset (not (pres-stack-eq? old-pres mpres)))
+                      (list (cod/BpPresentStack (mounted-pres-to-bp mpres nil)))
+                      nil))
+           (step2 (append root-op pres-op))
+           (step3 (append (tree-ordered-ops old-root old-pres (diffacc-removes acc-f) nil)
+                          (tree-ordered-ops old-root old-pres (diffacc-destroys acc-f) nil)))
+           (step4 (tree-ordered-ops mroot mpres (diffacc-child-ops acc-f) t))
+           (sorted-nps (sort-nodepatches (diffacc-node-patches acc-f)))
+           (step5 (collect-step5-ops sorted-nps nil))
+           (step6 (collect-step6-ops sorted-nps nil))
+           (step7 (collect-step7-ops sorted-nps nil))
+           (all-ops (append step1 (append step2 (append step3 (append step4 (append step5 (append step6 step7)))))))
+           (flags (if is-reset (p/AMBP-FLAG-FULL-RESET) 0))
+           (pkt (cod/make-ambppacket flags view-epoch frame-seq all-ops))
+           (snap (make-treesnapshot mroot mpres (diffacc-next-id acc-f)
+                                    view-epoch frame-seq measure-env-gen)))
+      (match (cod/encode-ambp pkt)
+        ((res/Err e) (res/Err e))
+        ((res/Ok bs) (res/Ok (vec snap pkt bs (diffacc-needs-reset acc-f)))))))
+
+  ;; Reconcile next laid-out tree against prev with always-resettable check and auto-promotion.
+  (def reconcile-trees ((prev TreeSnapshot) (next-root (res/Option lay/LayoutNode))
+                        (next-pres (list (tuple i64 lay/LayoutNode i64 str)))
+                        (force-full-reset bool) (next-view-epoch i64)
+                        (measure-env-gen i64) (edits (list (tuple i64 i64 str)))) -> (res/Result ReconcileOutput i64)
+    (match (validate-layout-all next-root next-pres)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (if (>= next-view-epoch (p/AM-ROLLOVER-LIMIT))
+         (res/Err (p/AM-ERR-EPOCH-EXHAUSTED))
+         (match (run-reconcile-pass (empty-tree-snapshot) next-root next-pres
+                                    t next-view-epoch 1 measure-env-gen nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok reset-tup)
+            (let ((must-reset (or force-full-reset
+                                  (= (treesnapshot-view-epoch prev) 0)
+                                  (>= (+ (treesnapshot-frame-seq prev) 1) (p/AM-ROLLOVER-LIMIT))
+                                  (>= (treesnapshot-next-node-id prev) (p/AM-ROLLOVER-LIMIT)))))
+              (if must-reset
+                (res/Ok (make-reconcileoutput (at reset-tup 0) (at reset-tup 1)
+                                              (at reset-tup 2) t (+ next-view-epoch 1)))
+                (match (run-reconcile-pass prev next-root next-pres nil
+                                           (treesnapshot-view-epoch prev)
+                                           (+ (treesnapshot-frame-seq prev) 1)
+                                           measure-env-gen edits)
+                  ((res/Err e)
+                   (if (= e (p/AM-ERR-FRAME-LIMIT))
+                     (res/Ok (make-reconcileoutput (at reset-tup 0) (at reset-tup 1)
+                                                   (at reset-tup 2) t (+ next-view-epoch 1)))
+                     (res/Err e)))
+                  ((res/Ok inc-tup)
+                   (if (at inc-tup 3)
+                     (res/Ok (make-reconcileoutput (at reset-tup 0) (at reset-tup 1)
+                                                   (at reset-tup 2) t (+ next-view-epoch 1)))
+                     (res/Ok (make-reconcileoutput (at inc-tup 0) (at inc-tup 1)
+                                                   (at inc-tup 2) nil next-view-epoch)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct non-failing snapshot recovery reset (renumbers 1..N, zero layout)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convert a committed MountedNode back into a LayoutNode with rebased scroll_gen=0.
+  (def- mounted-to-recovery-layout ((mn MountedNode)) -> lay/LayoutNode
+    (let* ((is-tf (= (mountednode-kind mn) (p/AM-VIEW-TEXT-FIELD)))
+           (pi0 (if is-tf
+                  (filter-out-prop-i32 (mountednode-props-i32 mn) (p/AM-PROP-TEXT-REV) nil)
+                  (mountednode-props-i32 mn)))
+           (vn (ui/make-vnode (mountednode-kind mn) (mountednode-key mn)
+                              (ui/default-style) pi0 (mountednode-props-str mn)
+                              (mountednode-binds mn) nil (res/None) (res/None)))
+           (lw1 (match (mountednode-list-window mn)
+                  ((res/None) (res/None))
+                  ((res/Some lw)
+                   (res/Some (lay/make-listwindowinfo
+                               (lay/listwindowinfo-list-id lw)
+                               (lay/listwindowinfo-total-items lw)
+                               (lay/listwindowinfo-first-idx lw)
+                               (lay/listwindowinfo-end-idx lw)
+                               (lay/listwindowinfo-item-h-q4 lw)
+                               (lay/listwindowinfo-content-h-q4 lw)
+                               (lay/listwindowinfo-window-origin-y-q4 lw)
+                               (lay/listwindowinfo-restore-scroll-y-q4 lw)
+                               0
+                               (lay/listwindowinfo-jump-seq lw)
+                               (lay/listwindowinfo-max-scroll lw)
+                               nil
+                               0)))))
+           (kids (map-mounted-recovery (mountednode-children mn) nil)))
+      (lay/make-layoutnode vn (mountednode-frame mn) kids lw1 (mountednode-scroll-info mn))))
+
+  ;; Remove prop-id pid from PropI32 list.
+  (def- filter-out-prop-i32 ((ps (list ui/PropI32)) (pid i64) (acc (list ui/PropI32))) -> (list ui/PropI32)
+    (cond
+      ((null ps) (reverse acc))
+      ((= (ui/propi32-prop-id (car ps)) pid)
+       (filter-out-prop-i32 (cdr ps) pid acc))
+      (t (filter-out-prop-i32 (cdr ps) pid (cons (car ps) acc)))))
+
+  ;; Convert a list of MountedNodes into recovery LayoutNodes.
+  (def- map-mounted-recovery ((cs (list MountedNode)) (acc (list lay/LayoutNode))) -> (list lay/LayoutNode)
+    (if (null cs)
+      (reverse acc)
+      (map-mounted-recovery (cdr cs) (cons (mounted-to-recovery-layout (car cs)) acc))))
+
+  ;; Convert committed presentation entries into recovery layout tuples.
+  (def- map-pres-recovery ((ps (list MountedPresentEntry))
+                           (acc (list (tuple i64 lay/LayoutNode i64 str)))) -> (list (tuple i64 lay/LayoutNode i64 str))
+    (if (null ps)
+      (reverse acc)
+      (let ((e (car ps)))
+        (map-pres-recovery (cdr ps)
+                           (cons (vec (mountedpresententry-screen-id e)
+                                      (mounted-to-recovery-layout (mountedpresententry-root e))
+                                      (mountedpresententry-pres-kind e)
+                                      (mountedpresententry-title e))
+                                 acc)))))
+
+  ;; Emit direct FULL_RESET recovery patch from committed snapshot without running layout.
+  (def emit-recovery-reset-patch ((committed TreeSnapshot) (next-view-epoch i64)) -> (res/Result ReconcileOutput i64)
+    (if (>= next-view-epoch (p/AM-ROLLOVER-LIMIT))
+      (res/Err (p/AM-ERR-EPOCH-EXHAUSTED))
+      (let ((rroot (match (treesnapshot-root committed)
+                     ((res/None) (res/None))
+                     ((res/Some rn) (res/Some (mounted-to-recovery-layout rn)))))
+            (rpres (map-pres-recovery (treesnapshot-present-stack committed) nil)))
+        (match (run-reconcile-pass (empty-tree-snapshot) rroot rpres t
+                                   next-view-epoch 1 (treesnapshot-measure-env-gen committed) nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tup)
+           (res/Ok (make-reconcileoutput (at tup 0) (at tup 1) (at tup 2)
+                                         t (+ next-view-epoch 1)))))))))

@@ -36,6 +36,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Typed Variadic Rest Parameters (`&rest`)](#typed-variadic-rest-parameters-rest)
    - [Effect-Parameterized `struct`, `data` & `type` (`!e`)](#effect-parameterized-struct-data--type-e)
    - [Length-Indexed Vectors (`(vec T N)`)](#length-indexed-vectors-vec-t-n)
+   - [Lightweight Traits & Constrained Generics (`trait`, `impl`)](#lightweight-traits--constrained-generics-trait-impl)
    - [Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)](#renderer-and-formatter-mapping-alien-render-alien-fmt)
    - [Opt-In Strict Typing (`--strict-types`)](#opt-in-strict-typing---strict-types)
    - [Type Aliases (`type`)](#type-aliases-type)
@@ -201,7 +202,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5804) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys.aln#L5815) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -286,6 +287,7 @@ Type annotations are optional on `def`/`def-` parameters and return types (`-> T
 | Packed SIMD vectors | [`i64-vec`](api-reference.md#packed-i64-vec-7), [`f64-vec`](api-reference.md#native-scalar-f64--256-bit-avx2fma3-f64-vec-23), [`f32-vec`](api-reference.md#packed-8-wide-avx2-f32-vec-10), [`i32-vec`](api-reference.md#packed-8-wide-avx2-i32-vec-9), [`u8-vec`](api-reference.md#packed-32-wide-avx2-u8-vec-8) |
 | Length-indexed vectors | `(vec T N)`, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)` (statically known element count `N`) |
 | Effect-parameterized declarations | `(struct (Name tp ... !e) ...)`, `(data (Name tp ... !e) ...)`, `(type (Name tp ... !e) Target)`, applied as `(Name arg ... !io)` |
+| Traits & constrained generics | `(trait (Name a) ...)`, `(impl (Name Concrete) ...)`, constrained generic headers `(def (f (a Trait ...) ... !e) ...)` |
 | Affine unique handles | `!vec`, `(!vec T)`, `!map`, `(!map K V)`, `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec` |
 | Function types (gradual, pure, concrete, effect-poly) | `fn` (gradual), `(fn (A ...) R)` (2-argument, gradual effect), `(fn (A ...) R ())` / `(fn (A ...) R !pure)` (pure), `(fn (A ...) R !io)` / `(fn (A ...) R (!io !fs))` (concrete cap bound), `(fn (A ...) R !e)` (effect-polymorphic) |
 | User-defined, generic & alias types | Any `struct`/`data` name (including parametric `(Option a)`, `(Result ok err)`, `(Box a)`), nominal `(newtype ...)`, and `(type ...)` aliases |
@@ -315,6 +317,7 @@ Use this table as a mental translation (run `build/alien --file app.aln --render
 | `(vec T N)`, `(f64-vec N)` | `readonly T[] /* len=N */`, `Float64Array /* len=N */` | `[T; N]`, `[f64; N]` | `List AVal` (the length index is a static fact, not a value) |
 | `(struct (Router !e) ...)` applied as `(Router !io)` | `interface Router { ... }`, used as `Router` | `struct Router { ... }`, used as `Router` | Effect argument erased (it has no value representation) |
 | `(def (swap a b) ((p (pair a b))) -> (pair b a) ...)` | `function swap<A, B>(p: [A, B]): [B, A]` | `fn swap<A, B>(p: (A, B)) -> (B, A)` | Polymorphic extracted `def` over `AVal` |
+| `(trait (Ord a) ...)`, `(impl (Ord i64) ...)`, `(def (max-of (a Ord)) ...)` | `export interface Ord<A = unknown>`, `const Ord_i64: Ord<bigint>`, `function maxOf<A extends Ord>(...)` | `pub trait Ord { ... }`, `impl Ord for i64 { ... }`, `pub fn max_of<A: Ord + Clone>(...)` | Monomorphized concrete instances extracted directly (no dictionaries) |
 | `(fn (A B) R)` / `(fn (A) R !pure)` / `(fn (A) R !io)` | `(a0: A, a1: B) => R` (`/** @caps ... */`) | `impl Fn(A, B) -> R` (`// !caps: ...`) | Pure `fn` admitted; concrete impure `fn` fail-closed |
 | `(def (option-map a b !e) ((o (Option a)) (f (fn (a) b !e))) -> (Option b) !e ...)` | `/** @caps !e */ function optionMap<A, B>(o: Option<A>, f: ((a0: A) => B)): Option<B>` | `// !caps: !e fn option_map<A, B>(o: Option<A>, f: impl Fn(A) -> B) -> Option<B>` | Pure instantiation (`!e = ()`) validated cleanly |
 | `(type (Table v) (map str v))` | `type Table<V> = ReadonlyMap<string, V>` | `type Table<V> = HashMap<String, V>;` | Expanded capture-avoidingly before extraction |
@@ -775,6 +778,50 @@ A vector annotation may carry a literal, non-negative **length index** `N` after
 - **Verification**: `alien-verify` reads a parameter length index as an implicit `requires` and a `def` return length index as an implicit `ensures`, so `(def third ((v (vec i64 3))) -> i64 (vec-ref v 2))` discharges its bound with no handwritten contract. Float lanes carry no modelled length, so `(f64-vec N)` and `(f32-vec N)` fail closed under `alien-verify` (`Unmodelled float-lane length index`) even though the compiler accepts them; see [Verification & Security](verification-and-security.md#model-fidelity-policy).
 - **Nesting**: Length indexes compose, so `(vec (vec i64 2) 3)` is a 3-element vector of 2-element vectors.
 
+### Lightweight Traits & Constrained Generics (`trait`, `impl`)
+
+Alien supports lightweight compile-time traits (`trait`), concrete implementations (`impl`), and bounded generic function headers so generic code can call shared operations without runtime dispatch overhead:
+
+```lisp
+(trait (Ord a)
+  (cmp ((x a) (y a)) -> i64)
+  (eqv ((x a) (y a)) -> bool))
+
+(trait (Show b)
+  (shw ((v b)) -> str))
+
+(impl (Ord i64)
+  (def cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 (if (fx> x y) 1 0)))
+  (def eqv ((x i64) (y i64)) -> bool (fx= x y)))
+
+(impl (Show str)
+  (def shw ((v str)) -> str v))
+
+(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e
+  (if (fx> (cmp x y) 0) x y))
+```
+
+- **`trait` declarations**: `(trait (Name a) (method ((p T) ...) -> R) ...)` declares a named set of method headers over **one** type variable `a`. Each method header specifies its parameter list and return type and carries **no body**.
+- **`impl` blocks**: `(impl (Name ConcreteType) (def method ((p ConcreteType) ...) -> R body...) ...)` supplies implementations of the trait's methods for **one concrete type**. Members inside `impl` are ordinary `def` forms whose signatures match the trait's headers with the trait's type variable instantiated to `ConcreteType`.
+- **Constrained generic headers & composition with generics and effects**:
+  - Inside a generic function header `(def (name ...) ...)` or `(def- (name ...) ...)`, a list element `(tyvar Constraint ...)` constrains `tyvar` to satisfy every listed trait.
+  - Multiple constraints on one type variable are written together, such as `(a Eq Ord)`.
+  - Multiple constrained type variables, plain unconstrained type variables (`a`), and effect variables (`!e`) combine freely in the same header, as in `(def (max-of (a Ord) (b Show) !e) ((x a) (y a) (tag b)) -> a !e ...)`.
+  - Plain unconstrained generic parameters (`(def (id a) ((x a)) -> a x)`) and existing effect polymorphism (`!e`) remain unchanged.
+- **Static monomorphization & zero runtime overhead**:
+  - Trait dispatch is resolved completely at compile time by monomorphization.
+  - Each concrete instantiation of a constrained generic calls the matching `impl`'s function directly: there is no runtime dictionary, no vtable, and zero runtime dispatch overhead.
+  - Because traits exist only as compile-time constraints, **trait values are not first class**: a trait name cannot be used as a runtime value type, stored in a collection, or returned as an existential trait object.
+- **Constraint rules & what is rejected**:
+  - **Missing `impl`**: Calling a constrained generic at a concrete type with no `impl` for a required trait is a compile error.
+  - **Unknown trait**: Naming an undeclared trait in an `impl` header or a constraint list `(a Unknown)` is rejected statically.
+  - **Incomplete or mismatched `impl`**: Omitting a method declared by the trait, defining a method not declared by the trait, or mismatching the trait's method arity or parameter/return types for that concrete type is rejected.
+  - **Duplicate declarations**: Declaring the same `trait` name twice or providing two `impl` blocks for the same `(Trait ConcreteType)` pair is rejected.
+  - **Malformed forms**: A `trait` header with zero or more than one type variable, a `trait` method header carrying a body, an `impl` member that is not a `def` form, or a non-concrete type in an `impl` header is rejected.
+  - **First-class trait values**: Writing a trait name in a value-type position (parameter type, return type, `struct`/`data` field, or container element) instead of a constraint on a type variable is rejected.
+  - **Unconstrained method use**: Calling a trait method on a type variable that does not carry that trait constraint is rejected.
+- **Toolchain & verification support**: The whole toolchain handles `trait`, `impl`, and constrained generic headers, including `alien-fmt`, `alien-render` across all 8 targets (see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt)), and verification / Lean 4 extraction of monomorphized instances (see [Verification & Security](verification-and-security.md#2-mechanized-lean-4-extraction--alien---verify)).
+
 ### Renderer and Formatter Mapping (`alien-render`, `alien-fmt`)
 
 `alien-render` maps closed unions, typed actor handles, typed `&rest` parameters, effect-parameterized declarations, and length-indexed vectors across all 8 targets as follows:
@@ -793,7 +840,7 @@ Rust and Erlang have no variadic calls, so a call to a variadic function packs i
 
 Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a length-indexed vector to a native fixed-size array.
 
-`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them.
+`alien-fmt` formats all of these constructs idempotently and never folds or discovers macros out of them. For the 8-target `alien-render` mapping and `alien-fmt` guarantees covering `trait`, `impl`, and constrained generic headers, see [Compiler Internals: Toolchain Support for Traits & Constrained Generics](internals.md#toolchain-support-traits--constrained-generics-alien-render-alien-fmt).
 
 ### Opt-In Strict Typing (`--strict-types`)
 
@@ -1178,7 +1225,7 @@ See [API Reference: Standard Option & Result Libraries](api-reference.md#12-stan
 
 For coarse-grained fault isolation (unexpected traps, I/O failures, or untrusted sub-tasks):
 
-- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L10852); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
+- **Nestable [`xa-try`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)** (runtime entry [`rt_b_xa_try`](../src/xa_comp_mod.aln#L11049); see [Compiler Internals](internals.md#nestable-xa-try-runtime-internals)): `(xa-try thunk)` (`!try`) invokes a 0-arg thunk and returns `#(ok val)` or `#(err msg)`. `xa-try` is **nestable** on both compiled targets (x86-64 and AArch64) and in `alien-eval`:
   - Isolates `catch-return` barriers at every level (so `return-val` inside a `xa-try` thunk cannot escape to an outer `catch-return`).
   - Unwinds inner `with-arena` frames and `xa-jit-call` arenas cleanly while keeping enclosing arenas intact.
   - Preserves actor selective-receive stashes (`recv-match`) across unwinds without losing or duplicating stashed messages.
@@ -1458,7 +1505,7 @@ Alien maintains strict value and error parity across AOT (`-O1`, `-O2`, GC64K), 
 
 ### Embedded Stdlib Everywhere
 
-The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln) and [`src/xa_stdlib.aln`](../src/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334), and [`xa-std-f64-parse`](../src/xa_stdlib.aln#L753)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
+The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embed.aln) and [`src/xa_stdlib.aln`](../src/xa_stdlib.aln), including the 12 public stdlib functions: 6 persistent 32-way vector ops [`pvec-empty`](api-reference.md#persistent-32-way-vectors-pvec-embedded-stdlib), `pvecp`, `pvec-len`, `pvec-ref`, `pvec-set`, `pvec-push`, plus 6 safe lookup/parse helpers [`map-get-or`](api-reference.md#safe-container-lookups--pure-parse-embedded-stdlib-6), `get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`, alongside [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-sexp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`format-program`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15), [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528), and [`xa-std-f64-parse`](../src/xa_stdlib.aln#L821)) is present in **AOT, `--jit-aln`, and `xa-jit-sandbox`**.
 
 - **Immunity to user shadowing**: If a user program defines a function with the same name as a builtin (`reverse`, `get`, `cons`, `len`, `str`, `cat`, `<`, `vec`, `apply`, etc.), the compiler respells the embedded stdlib's internal call sites and value references to the real builtins so `map-keys`, `format-sexp`, `parse-lisp`, `format-program`, and `pvec-*` keep working reliably.
 - The self-test verifies every builtin in the compiler's builtin tables plus all public stdlib functions across AOT, `--jit-aln`, and sandbox (excluding `xa-jit-*` inside sandboxes, which can never hold `jit`).
@@ -1491,7 +1538,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 
 ### Tail Calls
 
-Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L7074) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
+Tail calls execute in constant stack space on both targets (x86-64 and AArch64), including `funcall`, `apply`, and functions with declared return types (`-> any`, `-> bool`, `-> i64`, `-> f64`, `-> str`, `-> sym`, `-> pair`, `-> list`, `-> vec`, `-> map`, `-> fn`, `-> slice`, `-> pid`, and packed SIMD vectors) via the O(1)-stack [`rt_tail_guard`](../src/xa_air_rt.aln#L7075) return-guard and multi-value truncation trampoline. Direct tail calls (including mutual recursion) to a known callee with the same declared return type, including `struct`, `data`/ADT, and `pvec` return types, also execute as direct O(1)-stack tail jumps.
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:
 > Inside a function declaring a `struct`, `data`/ADT, `pvec`, or multi-value `(values ...)` return type, an **indirect** tail call (`funcall`/`apply`) or a call to a callee that does not already enforce the same return guard runs the return check in the caller's frame rather than through `rt_tail_guard`, so unbounded indirect recursion returning a `struct`, ADT, or `pvec` can hit `LispError: Stack overflow`. Direct/mutual tail calls between functions with matching `struct`/`data`/`pvec` return types, and all tail calls in unannotated, `-> any`, `-> bool`, or built-in scalar/collection return functions, run in constant stack space.
@@ -1521,13 +1568,13 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 | `9` | `i64-vec` | By length, then element-wise numerically |
 | `10` | Other handles (PIDs, closures, futures, etc.) | Bytewise by printed form (`#<pid:0.1>`, `#<fn>`, `#<future>`) |
 | `11` | `f64-vec` | By length, then element-wise in IEEE order (`NaN` last; `0.0` and `-0.0` tie on equality) |
-| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L880) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
+| `12–14` | Packed `f32-vec` (`12`), `i32-vec` (`13`), `u8-vec` (`14`) | Classified after `f64-vec` in [`xa-std-kr`](../src/xa_stdlib.aln#L948) and compared by length, then element-wise (`f32-vec` in float order; `i32-vec`/`u8-vec` numerically) |
 
 > **Determinism tie exception**: Handles with identical printed forms, specifically two or more **closures** (`#<fn>`) or **futures** (`#<future>`), have no run-stable tie-breaker without running them, so multiple such keys in one map may appear in an unspecified relative order across runs. Likewise, because keys containing `NaN` are never `equal`, multiple distinct `NaN` keys may appear in any relative order (they print identically and are interchangeable). Every other key kind (including PIDs, `f64-vec`, `f32-vec`, `i32-vec`, and `u8-vec`) has a strict total order.
 
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1334) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2991)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod.aln#L2993)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

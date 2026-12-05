@@ -221,7 +221,7 @@
     (count-nls-range src (fx+ i 1) end (if (fx= (byte src i) 10) (fx+ cnt 1) cnt))))
 
 ;; ---------------------------------------------------------------------------
-;; Pure Comment Strippers for All 6 Languages
+;; Pure Comment Strippers for All 7 Languages
 ;; ---------------------------------------------------------------------------
 
 ;; Strip Alien ';' line comments while preserving double-quoted strings and |...| symbols.

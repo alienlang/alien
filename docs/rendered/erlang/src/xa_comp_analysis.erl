@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 2285 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 2430 fns, 0 structs | 0 effectful]
 % effects: pmap=2
 -module(alien_mod).
--export([make_xa_cmod/25, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_typ_vecn_len/1, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_type_is_unique_p/1, xa_vecn_parse/1, xa_vecn_int_lit_p/1, xa_vecn_check_len/2, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_builtin_type_name_p/1, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_parse_type_hdr/2, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_vecn_compat_p/2, xa_typ_compat_core_p/2, xa_typ_nil_ok_some_p/1, xa_typ_compat_p/2, xa_typ_compat_some_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2, xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_raw_i64_update_fields/4, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/10, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3, xa_mac_mk_progn/1, xa_mac_mk_and_loop/2, xa_mac_mk_and/1, xa_mac_has_true_p/1, xa_mac_mk_or_loop/2, xa_mac_mk_or/1, xa_mac_desugar_list_loop/2, xa_mac_desugar_list/1, xa_mac_pat_is_var_p/1, xa_mac_pat_has_vars_loop/1, xa_mac_pat_has_vars_p/1, xa_mac_pt_vec_items/4, xa_mac_pt_or_items/3, xa_mac_pt_quote/3, xa_mac_pt_eval/6, xa_mac_pt_compound/7, xa_mac_pt_compound_sym/7, xa_mac_pt_cont/5, xa_mac_pb_push_vec/4, xa_mac_pb_loop/5, xa_mac_pb_compound/8, xa_mac_pb_compound_sym/8, xa_mac_bind_simple/6, xa_mac_norm_top_else/1, xa_mac_split_match_clause/1, xa_mac_avl_subset_p/2, xa_mac_avl_set_eq_p/2, xa_mac_pat_var_sym_p/3, xa_mac_pat_flat_vars_loop/4, xa_mac_avl_vals_collect/3, xa_mac_avl_vals_stk/2, xa_mac_collect_ors_loop/2, xa_mac_check_or_alts_loop/4, xa_mac_check_one_or/3, xa_mac_check_or_list_loop/3, xa_mac_check_or_vars_pat/3, xa_mac_pat_has_or_vars_loop/3, xa_mac_pat_has_or_vars_p/3, xa_mac_pat_plug_or_alts/3, xa_mac_pat_plug_ctx/2, xa_mac_pat_find_or/3, xa_mac_pat_find_or_cont/3, xa_mac_pat_dist_ors/3, xa_mac_strs_to_syms/2, xa_mac_mk_nils/2, xa_mac_vec_pack_bnds/4, xa_mac_or_vals_loop/7, xa_mac_adt_or_tests/5, xa_mac_or_mv_slots/4, xa_mac_or_selected_arm/6, xa_mac_or_bind_once/11, xa_mac_pat_bind/6, xa_mac_match_clause_one/9, xa_mac_match_scls_loop/6, xa_mac_split_all_clauses/2, xa_mac_proper_list_p/1, xa_mac_adt_detect_pat/2, xa_mac_adt_detect/2, xa_mac_has_any_adt_pat/2, xa_mac_has_any_adt_p/2, xa_mac_has_any_adt_recv/2, xa_mac_adt_pat_in_list_p/2, xa_mac_adt_simple_fields_p/2, xa_mac_adt_norm_scls/2, xa_mac_adt_build_bnds/4, xa_mac_mat_is_wild_p/2, xa_mac_mat_row_wild_p/2, xa_mac_mat_any_wild_row_p/2, xa_mac_mat_mk_wilds/2, xa_mac_mat_replace_col/4, xa_mac_mat_flat_ors/2, xa_mac_mat_expand_col_alts/4, xa_mac_mat_expand_col_rows/3, xa_mac_mat_col_has_nonwild_p/3, xa_mac_mat_find_col/4, xa_mac_fn_tparam_p/2, xa_mac_mat_resolve/2, xa_mac_mat_targ_for/4, xa_mac_mat_subst_eval/4, xa_mac_mat_subst_cont/4, xa_mac_mat_field_domains/5, xa_mac_mat_spec_rows/6, xa_mac_mat_push_vmeta/8, xa_mac_mat_exhaust_loop/2, xa_mac_adt_ung_vrows/3, xa_mac_adt_ung_subs_rows/2, xa_mac_scrut_targs/3, xa_mac_adt_check_exhaust/6, xa_mac_adt_or_check2/9, xa_mac_adt_validate_scls/8, xa_mac_adt_pat_has_wild_loop/2, xa_mac_adt_split_wilds/3, xa_mac_adt_collect_sub_or/6, xa_mac_adt_collect_subs/3, xa_mac_adt_fields_eval/6, xa_mac_adt_fields_push/4, xa_mac_adt_fields_bnds/4, xa_mac_adt_fields_has_or_vars_p/2, xa_mac_adt_sub_one_flat/8, xa_mac_adt_sub_or_vals/6, xa_mac_adt_sub_disj_args/2, xa_mac_adt_sub_one/8, xa_mac_count_nodes_spine/4, xa_mac_count_nodes_lim/3, xa_mac_sbx_chk/2, xa_mac_adt_subchain_loop/5, xa_mac_adt_build_arms/7, xa_mac_pat_dup_push_or/5, xa_mac_pat_dup_loop/8, xa_mac_check_clause_dups/3, xa_mac_adt_or_multi_p/2, xa_mac_adt_needs_sequential_or_p/2, xa_mac_count_sym_loop/3, xa_mac_subst_sym_eval/4, xa_mac_subst_sym_cont/4, xa_mac_expand_match/4, xa_mac_rw_list/4, xa_mac_rw_clauses/4, xa_mac_rw_bnd_type_in/2, xa_mac_rw_bnd_unique_in/2, xa_mac_rw_let/5, xa_mac_rw_cond/5, xa_mac_parse_recv_raw/4, xa_mac_recv_to_clauses_loop/2, xa_mac_recv_to_clauses/1, xa_mac_adt_detect_recv/2, xa_mac_recv_split_after/2, xa_mac_recv_stash_expr/2, xa_mac_recv_guard_wrap/3, xa_mac_recv_has_guard_p/1, xa_mac_recv_pvars/3, xa_mac_recv_gen_caps/3, xa_mac_recv_cap_setqs/3, xa_mac_recv_acc_capbnds/2, xa_mac_recv_zip_bnds/3, xa_mac_recv_rebind_body/3, xa_mac_recv_build_dispatch_loop/3, xa_mac_recv_build_dispatch/4, xa_mac_recv_clauses_loop/10, xa_mac_expand_recv_match/3, xa_mac_par_validate_bnds/2, xa_mac_par_build_thunks/4, xa_mac_par_build_extracts/5, xa_mac_rw_par_let/4, xa_mac_rw_future/4, xa_mac_thread_bad_head_p/1, xa_chk_shape_thread_steps/1, xa_mac_thread_apply/2, xa_mac_thread_build/3, xa_mac_rw_thread/4, xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1, xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1, xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4, xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_priv_fail/3, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_own_metas/2, xa_ta_xif_expand_if/2, xa_expand_macros_body/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_prep_forms_opts/3, xa_prep_forms_with/2, xa_vecn_packed_head_p/1, xa_raw_type_has_param_loop/1, xa_raw_type_has_param_p/1, xa_raw_data_vars_has_param_p/1, xa_scan_pre_params_has_param_p/1, xa_scan_pre_defun_has_param_p/2, xa_scan_pre_mark_gen/1, xa_scan_pre_struct_meta/2, xa_data_vars_raw_types/2, xa_scan_pre_data_meta/2, xa_scan_pre_mark_user_std/2, xa_scan_pre_has_typed_p/1, xa_scan_pre_ho_loop/2, xa_scan_pre_add_syms/2, xa_scan_pre_push_lex/3, xa_scan_pre_push_case/3, xa_scan_pre_push_cond/3, xa_scan_pre_ho_let/7, xa_scan_pre_defun_ho/1, xa_scan_pre_mark_ho/1, xa_scan_pre_mark_ho_strong/1, xa_scan_pre_mark_let_ann/1, xa_scan_pre_st_put/3, xa_scan_pre_st_cons/3, xa_data_genfn_count/2, xa_scan_pre_metas_loop/5, xa_scan_pre_metas/2, xa_cflags_drop_strict/1, xa_scan_top_loop_if/3, xa_scan_top_loop/2, xa_scan_top_loop_pre/2, xa_scan_top_raw/2, xa_scan_cb_rewrite_top/1, xa_scan_cb_note/2, xa_scan_ffi_param_norms/2, xa_scan_extern_c/3, xa_scan_export_c/3, xa_scan_data_put_tags/3, xa_scan_export/3, xa_parse_typed_params_tp/8, xa_scan_record_fntype/5, xa_scan_record_rest/3, xa_rest_any_p/1, xa_scan_record_raw_fntype/5, xa_scan_record_fntparams/3, xa_parse_param_uniques/3, xa_scan_record_fnmeta/5, xa_cmod_declared_retcnt/2, xa_validate_fn_type_effs/2, xa_validate_tdecl_effs/2, xa_scan_record_fneff/4, xa_scan_record_ffi_raw_fntype/5, xa_scan_record_declared_retcnt/4, xa_scan_record_pending_contract/3, xa_contract_retcnt_defs/4, xa_wrap_pending_contracts_loop/6, xa_scan_finish_pending_contracts/1, xa_scan_record_raw_i64_fn/4, xa_scan_defun/4, xa_scan_defun_locflag/3, xa_scan_defun_update/7, xa_scan_defvar/3, xa_sym_set_add_list/2, xa_let_bind_names/2, xa_push_exprs_with/3, xa_push_let_rhss/3, xa_push_letstar/3, xa_push_cond_clauses/3, xa_free_vars_loop/4, xa_free_var_sym/6, xa_push_case_clauses/3, xa_free_var_form/7, xa_free_var_mvlet/6, xa_free_var_case/6, xa_free_var_let/6, xa_free_var_letstar/6, xa_free_var_lambda/6, xa_free_var_setq/6, xa_scan_mutcap_loop/3, xa_scan_mc_case/5, xa_scan_mc_case_cls/5, xa_scan_mc_setq/5, xa_scan_mc_lam/5, xa_add_names_to_set/2, xa_scan_mc_let/5, xa_scan_mc_letstar/5, xa_push_mc_rhss/2, xa_push_mc_rhss_safe/2, xa_scan_mc_cond/5, xa_intersect_sets/3, xa_avl_keys_stk/2, xa_analyze_fn_body_with/2, xa_param_names_list/2, xa_str_in_list_p/2, xa_op_required_cap/1, xa_caps_drop_jit/2, xa_cap_allowed_p/2, xa_split_comma_loop/5, xa_split_comma/1, xa_caps_to_strs/2, xa_parse_caps_spec/1, xa_sandbox_caps_spec/1, xa_macro_scratch_caps/0, xa_macro_scratch_caps_p/1, xa_cap_let_names/2, xa_cap_push_letstar/3, xa_cap_check_let/6, xa_cap_check_letstar/6, xa_cap_check_mvlet/6, xa_cap_check_lambda/6, xa_cap_check_form/8, xa_cap_check_loop/4, xa_cap_check_funs/4, xa_caps_from_deny_mask/1, xa_caps_eff_deny_mask/1, xa_check_caps_mod/1, xa_leaf_cond_push/2, xa_inline_compound_quote_p/1, xa_ref_scan_push_case/2, xa_ref_scan_loop/4, xa_ref_scan_let/5, xa_ref_scan_sym/5, xa_shake_bfs_loop/3, xa_shake_seed_names/4, xa_shake_collect_pub/3, xa_shake_filter_ord/3, xa_shake_mod_opts/3, xa_shake_mod/2, xa_shake_mod_pub/2, xa_shake_mod_finish/3, xa_static_fix_expr_p/3, xa_fp_std_hook_p/1, xa_fp_build_exp_set/2, xa_fp_can_seed_p/4, xa_fp_seed_locals/5, xa_fp_init_flags/3, xa_fp_pfix_has_p/2, xa_fp_arg_fix_p/3, xa_fp_merge_args/7, xa_fp_mark_escape/2, xa_fp_record_call/6, xa_fp_shadow_syms/2, xa_fp_seed_pfix/3, xa_fp_let_body_pfix/5, xa_fp_push_letstar/5, xa_fp_scan_loop/5, xa_fp_scan_let/7, xa_fp_scan_letstar/7, xa_fp_scan_mvlet/7, xa_fp_scan_lam/7, xa_fp_prepare_defuns_with/5, xa_fp_scan_defuns/4, xa_fp_finalize/3, xa_fp_run_pass/6, xa_infer_fixparams_with/2, xa_infer_fixparams/1, xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_f64_test_vars/5, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/5, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1, xa_gtyp_eff_sub_p/2, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_inv_eq_loop/2, xa_gtyp_inv_mode/1, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/4, xa_gtyp_inv_recheck_push/5, xa_gtyp_any_open_uv_p/2, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/2, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/2, xa_gtyp_vn_unindex/1, xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/5, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_chk_arg_pairs/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_lit_list_len/3, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_packed_vecn_ext/7, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_eval/3, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4, xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/5, xa_gtyp_eff_subst_one/4, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/3, xa_gtyp_push_eff_or_ors/3, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_work/4, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/4, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_eval_ho_bi/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_body_callees/7, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_call_graph/5, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_chk_defuns/9, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_parse_uint_str/3, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2, xa_euv_push_case/2, xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_push_letstar/4, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_zip_bnds/3, xa_o2_simplify_mvlet/3, xa_o2_wrap_body_exprs/1, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_try_cse_in/11, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_let_bnd_names/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_o2_sra_used_loop/2, xa_o2_sra_used_init/3, xa_o2_sra_fresh_sym/5, xa_o2_sra_mk_syms/8, xa_o2_rw_infer_typ/4, xa_o2_sra_all_typ_p/5, xa_o2_sra_tag_const_p/1, xa_o2_sra_rhs_spec/5, xa_o2_sra_valid_read_p/7, xa_o2_sra_push_check/5, xa_o2_sra_push_cond_chk/5, xa_o2_sra_push_case_chk/5, xa_o2_sra_letstar_chk/6, xa_o2_sra_check_loop/5, xa_o2_sra_repl_val/5, xa_o2_sra_rw_list/9, xa_o2_sra_rw_clauses/9, xa_o2_sra_rw_letstar/10, xa_o2_sra_rw_eval/9, xa_o2_sra_rw_cont/7, xa_o2_try_sra/11, xa_o2_rw_strict_fixnum_p/6, xa_o2_rw_elem_types_loop/5, xa_o2_rw_vec_elem_types/5, xa_o2_rw_bind_let_cvenv/8, xa_o2_rw_bind_let_tenv/5, xa_o2_rw_bind_let_sfenv/8, xa_o2_simplify_let_loop/12, xa_o2_simplify_letstar_loop/7, xa_o2_simplify_let_with/11, xa_o2_rw_list/9, xa_o2_rw_clauses/9, xa_o2_rw_let/10, xa_o2_rw_cond/10, xa_o2_rw_eval/9, xa_o2_rw_cont/5, xa_o2_ctor_param_idx/3, xa_o2_ctor_subst_eval/4, xa_o2_ctor_subst_list/4, xa_o2_ctor_subst_cont/4, xa_o2_quoted_sym_p/1, xa_o2_var_call1_p/3, xa_o2_vec_ref0_p/2, xa_o2_ctor_direct_elems_p/3, xa_o2_ctor_arg_match_p/8, xa_o2_ctor_args_ok_p/8, xa_o2_ctor_all_syms_unshad_p/2, xa_o2_ctor_syms_unshad_tenv_p/3, xa_o2_ctor_no_param_collide_p/2, xa_o2_ctor_body_hygienic_p/5, xa_o2_pred_tail_match_p/3, xa_o2_adt_acc_body_p/3, xa_o2_pred_body_p/3, xa_o2_ctor_local_immut_sym_p/3, xa_o2_ctor_ret_ok_p/9, xa_o2_ctor_field_proven_p/11, xa_o2_try_expand_ctor_call/7, xa_o2_rw_fixpt_pseed/10, xa_o2_rw_defuns_loop_mres/14, xa_o2_is_cdr_of_p/2, xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_cons_of_p/3, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/8, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/10, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_cap_guard/2, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4, xa_o2_f64abi_bind_params/4, xa_o2_f64abi_st_raw_f64_nf/2, xa_o2_f64abi_raw_acc_fn_info/4, xa_o2_f64abi_expr_typ/6, xa_o2_f64abi_fixexpr_p/7, xa_o2_f64abi_gpr_arg_ok_p/8, xa_o2_f64abi_push_exprs/2, xa_o2_f64abi_all_f64_loop/8, xa_o2_f64abi_all_f64_p/8, xa_o2_f64abi_nonraw_vec_p/3, xa_o2_f64abi_is_f64_expr_p/8, xa_o2_f64abi_gpr_bi_p/10, xa_o2_f64abi_push_all/6, xa_o2_f64abi_push_seq/6, xa_o2_f64abi_push_andor/5, xa_o2_f64abi_push_cond/7, xa_o2_f64abi_bind_let/11, xa_o2_f64abi_bind_letstar/9, xa_o2_f64abi_push_call_args/9, xa_o2_f64abi_body_loop/8, xa_o2_f64abi_fn_ok_p/6, xa_o2_f64abi_seed/5, xa_o2_f64abi_fixpt_step/9, xa_o2_f64abi_fixpt/6, xa_o2_attach_f64abi/1, xa_o2_mv_last_expr/1, xa_cond_is_default_p/2, xa_case_is_def_head_p/1, xa_o2_mv_push_cond/5, xa_o2_mv_push_case/6, xa_o2_single_ret_opaque_p/1, xa_o2_single_ret_call_target/6, xa_o2_single_ret_call/5, xa_o2_single_ret_push/4, xa_o2_single_ret_loop/3, xa_o2_function_single_ret_p/4, xa_cap_one_mask/1, xa_caps_to_mask_loop/2, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_add_cap/2, xa_fncap_cap_member_p/2, xa_fncap_union_caps/2, xa_fncap_split_dyn/3, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_st_new/1, xa_fncap_st_cap/2, xa_fncap_st_mask/2, xa_fncap_st_evars/2, xa_fncap_st_targ/2, xa_fncap_st_callee/2, xa_fncap_st_ind/1, xa_fncap_st_ind_tracked/1, xa_fncap_ind_join/2, xa_fncap_st_escbi/3, xa_fncap_st_escpv/3, xa_fncap_st_escfn/2, xa_fncap_st_esclam/3, xa_fncap_st_pmapfn/2, xa_fncap_st_pmaplam/3, xa_fncap_st_uniq_bit/2, xa_fncap_st_uniq/1, xa_fncap_rawt_fn_eff/1, xa_fncap_rawt_or_fn_eff/1, xa_fncap_init_bnd/3, xa_fncap_rawt_cont_eff/1, xa_fncap_bind_lam_params/2, xa_fncap_let_bnd_peff/2, xa_fncap_bind_let_bnds/3, xa_fncap_push_letstar_eff/4, xa_fncap_rawt_arg_eff/1, xa_fncap_rawt_arg_eff_list/2, xa_fncap_param_eff/2, xa_fncap_evars_all_in_p/2, xa_fncap_eff_params_loop/4, xa_fncap_callee_eff_params/2, xa_fncap_eff_param_at/2, xa_fncap_bnd_peff/2, xa_fncap_bnd_peff_any/2, xa_fncap_proj_bi_p/1, xa_fncap_fn_ret_evars_p/2, xa_fncap_eff_tracked_p/4, xa_fncap_noret/2, xa_fncap_ret_ctor_p/2, xa_fncap_let_bnd_val/4, xa_fncap_chk_evars_decl/4, xa_fncap_fmt_mask_loop/2, xa_fncap_fmt_mask/1, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_pure_worker_kind_p/1, xa_fncap_scan_pure_arg/7, xa_fncap_scan_par_vec/7, xa_fncap_scan_ho/7, xa_fncap_scan_eff_args/9, xa_fncap_expand_eff_args/7, xa_fncap_scan_eff_args_loop/9, xa_fncap_cont_kind/2, xa_fncap_container_ctor_p/2, xa_fncap_cont_items/2, xa_fncap_cont_split_loop/5, xa_fncap_cont_split/2, xa_fncap_all_eff_eps/4, xa_fncap_cb_target/4, xa_fncap_dyn_eff_params/4, xa_fncap_scan_ho_cb/8, xa_fncap_scan_call/7, xa_fncap_sym_in_list_p/2, xa_fncap_dup_bnd_p/3, xa_fncap_lam_has_eff_param_p/1, xa_fncap_direct_push_let_rhss/3, xa_fncap_direct_let_shadows_p/2, xa_fncap_direct_push_letstar/5, xa_fncap_direct_push_cond/3, xa_fncap_direct_push_case/3, xa_fncap_var_direct_loop/2, xa_fncap_scan_let_bnds/8, xa_fncap_scan_letstar_bnds/6, xa_fncap_values_comps/1, xa_fncap_push_values_loop/6, xa_fncap_push_values/4, xa_fncap_scan_loop/4, xa_fncap_targs_lams/2, xa_fncap_escbis_mask/3, xa_fncap_analyze_lam_work/15, xa_fncap_analyze_targs_loop/12, xa_fncap_analyze_lams/12, xa_fncap_has_unknown_ext_p/3, xa_fncap_collect_plams_loop/8, xa_fncap_push_body_loop/4, xa_fncap_push_body/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_init_info/9, xa_fncap_merge_deps/4, xa_fncap_targ_mask_work/5, xa_fncap_targs_has_dyn_p/1, xa_fncap_targs_has_poly_or_ind_p/5, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/5, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_step/6, xa_fncap_fp_loop/5, xa_fncap_chk_decl_allowed/3, xa_fncap_chk_inf_caps/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_any_dep_eff_p/6, xa_fncap_targs_has_poly_or_unk_p/4, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_esc_what/1, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_pelams_ind_p/1, xa_fncap_pmapfns_ind_p/3, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_int_in_list_p/2, xa_fncap_param_ind_loop/8, xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1]).
+-export([make_xa_cmod/25, xa_cmod_with_v/2, xa_cmod_xcmcode/1, xa_cmod_xcmcold/1, xa_cmod_xcmid/1, xa_cmod_xcmfuns/1, xa_cmod_xcmfunord/1, xa_cmod_xcmglobs/1, xa_cmod_xcmglobord/1, xa_cmod_xcmtops/1, xa_cmod_xcmlams/1, xa_cmod_xcmsyms/1, xa_cmod_xcmsymord/1, xa_cmod_xcmstrs/1, xa_cmod_xcmstrord/1, xa_cmod_xcmbigs/1, xa_cmod_xcmbigord/1, xa_cmod_xcmquos/1, xa_cmod_xcmdata/1, xa_cmod_xcminline/1, xa_cmod_xcmlocals/1, xa_cmod_xcmexports/1, xa_cmod_xcmfixparams/1, xa_cmod_xcmprof/1, xa_cmod_xcmobjpfx/1, xa_cmod_xcmpure/1, xa_cmod_xcmo2/1, xa_cmod_o2_p/1, xa_cmod_lintbl/1, xa_cmod_typtbl/1, xa_cmod_cflags/1, xa_cmod_contracts_p/1, xa_cmod_caps/1, xa_cmod_sandbox_p/1, xa_cmod_trace_fn/1, xa_trace_std_helper_p/1, xa_trace_matches_p/2, xa_nth_safe/2, xa_check_strict_notc_conflict/1, xa_cmod_retguard/1, xa_cmod_extra/1, xa_cmod_set_o2/2, xa_cmod_set_lintbl/2, xa_cmod_set_typtbl/2, xa_cmod_set_cflags/2, xa_cmod_set_extra/2, xa_cmod_utbl/1, xa_cmod_set_utbl/2, xa_cmod_fncaps/1, xa_cmod_set_fncaps/2, xa_cmod_ffi/1, xa_cmod_set_ffi/2, make_xa_fnctx/14, xa_fnctx_xfcfn/1, xa_fnctx_xfcbodylbl/1, xa_fnctx_xfcenv/1, xa_fnctx_xfcparlocs/1, xa_fnctx_xfcslot/1, xa_fnctx_xfcmaxslot/1, xa_fnctx_xfcboxed/1, xa_fnctx_xfccapt/1, xa_fnctx_xfcparams/1, xa_fnctx_xfcmut/1, xa_fnctx_xfcleaf/1, xa_fnctx_xfcfreeregs/1, xa_fnctx_xfcinlinedepth/1, xa_fnctx_xfcfix/1, xa_upd_assoc_get/2, xa_upd_parse_kvs/3, xa_upd_build_args/4, xa_cmod_fields_alist/0, xa_fnctx_fields_alist/0, xa_cmod_new/0, xa_cmod_next_id/1, xa_cmod_label/2, xa_cmod_emit/2, xa_cmod_emit_data/2, xa_cmod_intern_sym/2, xa_cmod_intern_str/2, xa_cmod_intern_big/2, xa_cmod_add_quote/2, xa_fixnum_fits/1, xa_builtin_info_a/1, xa_builtin_info_b/1, xa_builtin_info_c/1, xa_builtin_info_e/1, xa_builtin_info_fx/1, xa_builtin_info_f64/1, xa_builtin_info_f32/1, xa_builtin_info_ffi/1, xa_builtin_info_f/1, xa_builtin_info_m/1, xa_builtin_info_n/1, xa_builtin_info_p/1, xa_builtin_info_r/1, xa_builtin_info_st/1, xa_builtin_info_sy/1, xa_builtin_info_sl/1, xa_builtin_info_s/1, xa_builtin_info_v/1, xa_builtin_info_i32/1, xa_builtin_info_i/1, xa_builtin_info_u8/1, xa_builtin_info_u/1, xa_builtin_info_under/1, xa_builtin_info/1, xa_builtin_arity_range/2, xa_arity_error/3, xa_arity_check/3, xa_type_fbip_base_p/1, xa_vecn_packed_kind_p/1, xa_vecn_max_len/0, xa_vecn_len_ok_p/1, xa_vecn_packed_elem/1, xa_vecn_desc_pfx/1, xa_vecn_desc/2, xa_typ_vecn_kind/1, xa_typ_is_vecn_p/1, xa_typ_vecn_len/1, xa_gtyp_vn_p/1, xa_gtyp_mk_vn/3, xa_gtyp_mk_vn_k/4, xa_gtyp_vn_inferred_p/1, xa_type_is_unique_p/1, xa_vecn_parse/1, xa_vecn_int_lit_p/1, xa_vecn_check_len/2, xa_type_unique_base/1, xa_builtin_type_ctor_p/1, xa_builtin_type_name_p/1, xa_split_mod_prefix_loop/3, xa_split_mod_prefix/1, xa_str_list_to_avl/2, xa_proper_list_p/1, xa_parse_tparams_loop/4, xa_parse_tparams_ord_loop/5, xa_hdr_tparams_only/2, xa_hdr_effparams_only/2, xa_parse_type_hdr/2, xa_tr_cnames_ok_p/1, xa_tr_hdr_param_sym/2, xa_parse_fn_tparams_loop/6, xa_parse_fn_hdr/2, xa_fn_eff_list_syntax_p/1, xa_eff_token_name/1, xa_fn_eff_syntax_p/1, xa_parse_fn_type_eff_list/6, xa_parse_fn_type_eff/3, xa_lookup_tdecl_info/3, xa_or_nonnil_args/2, xa_or_nil_members_as_type/2, xa_all_tparams_has_p/3, xa_push_targs_tag/3, xa_ret_mentions_result_loop/1, xa_ret_mentions_result_p/1, xa_is_type_expr_loop/6, xa_norm_type_validate_loop/5, xa_norm_type_validate_core/7, xa_norm_type_val_in/5, xa_norm_opt_type_in/5, xa_norm_or_desc_p/1, xa_norm_or_trivial_p/1, xa_norm_desc_member_p/2, xa_norm_or_add/2, xa_norm_or_add_list/2, xa_norm_or_fin/2, xa_norm_or_members/6, xa_norm_or_type_in/5, xa_norm_type_in/5, xa_norm_sym_type/1, xa_typ_name/1, xa_typ_desc_name/1, xa_typ_name_join/2, xa_typ_is_struct_p/1, xa_typ_is_opt_p/1, xa_typ_opt_inner/1, xa_typ_is_tup_p/1, xa_typ_vecn_compat_p/2, xa_typ_compat_core_p/2, xa_typ_nil_ok_some_p/1, xa_typ_compat_p/2, xa_typ_compat_some_p/2, xa_typ_struct_rec/2, xa_typ_data_rec/2, xa_typ_struct_nf/2, xa_typ_all_f64_fields_loop/2, xa_typ_all_f64_fields_p/1, xa_typ_stypes_generic_p/2, xa_typ_struct_generic_p/2, xa_typ_struct_all_f64_p/2, xa_typ_all_i64_fields_loop/2, xa_typ_all_i64_fields_p/1, xa_typ_struct_all_i64_p/2, xa_typ_builtin_ret_fix/2, xa_typ_builtin_ret_bool/2, xa_typ_builtin_ret_str/2, xa_typ_builtin_ret/2, xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_raw_i64_update_fields/4, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/10, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3, xa_mac_mk_progn/1, xa_mac_mk_and_loop/2, xa_mac_mk_and/1, xa_mac_has_true_p/1, xa_mac_mk_or_loop/2, xa_mac_mk_or/1, xa_mac_desugar_list_loop/2, xa_mac_desugar_list/1, xa_mac_pat_is_var_p/1, xa_mac_pat_has_vars_loop/1, xa_mac_pat_has_vars_p/1, xa_mac_pt_vec_items/4, xa_mac_pt_or_items/3, xa_mac_pt_quote/3, xa_mac_pt_eval/6, xa_mac_pt_compound/7, xa_mac_pt_compound_sym/7, xa_mac_pt_cont/5, xa_mac_pb_push_vec/4, xa_mac_pb_loop/5, xa_mac_pb_compound/8, xa_mac_pb_compound_sym/8, xa_mac_bind_simple/6, xa_mac_norm_top_else/1, xa_mac_split_match_clause/1, xa_mac_avl_subset_p/2, xa_mac_avl_set_eq_p/2, xa_mac_pat_var_sym_p/3, xa_mac_pat_flat_vars_loop/4, xa_mac_avl_vals_collect/3, xa_mac_avl_vals_stk/2, xa_mac_collect_ors_loop/2, xa_mac_check_or_alts_loop/4, xa_mac_check_one_or/3, xa_mac_check_or_list_loop/3, xa_mac_check_or_vars_pat/3, xa_mac_pat_has_or_vars_loop/3, xa_mac_pat_has_or_vars_p/3, xa_mac_pat_plug_or_alts/3, xa_mac_pat_plug_ctx/2, xa_mac_pat_find_or/3, xa_mac_pat_find_or_cont/3, xa_mac_pat_dist_ors/3, xa_mac_strs_to_syms/2, xa_mac_mk_nils/2, xa_mac_vec_pack_bnds/4, xa_mac_or_vals_loop/7, xa_mac_adt_or_tests/5, xa_mac_or_mv_slots/4, xa_mac_or_selected_arm/6, xa_mac_or_bind_once/11, xa_mac_pat_bind/6, xa_mac_match_clause_one/9, xa_mac_match_scls_loop/6, xa_mac_split_all_clauses/2, xa_mac_proper_list_p/1, xa_mac_adt_detect_pat/2, xa_mac_adt_detect/2, xa_mac_has_any_adt_pat/2, xa_mac_has_any_adt_p/2, xa_mac_has_any_adt_recv/2, xa_mac_adt_pat_in_list_p/2, xa_mac_adt_simple_fields_p/2, xa_mac_adt_norm_scls/2, xa_mac_adt_build_bnds/4, xa_mac_mat_is_wild_p/2, xa_mac_mat_row_wild_p/2, xa_mac_mat_any_wild_row_p/2, xa_mac_mat_mk_wilds/2, xa_mac_mat_replace_col/4, xa_mac_mat_flat_ors/2, xa_mac_mat_expand_col_alts/4, xa_mac_mat_expand_col_rows/3, xa_mac_mat_col_has_nonwild_p/3, xa_mac_mat_find_col/4, xa_mac_fn_tparam_p/2, xa_mac_mat_resolve/2, xa_mac_mat_targ_for/4, xa_mac_mat_subst_eval/4, xa_mac_mat_subst_cont/4, xa_mac_mat_field_domains/5, xa_mac_mat_spec_rows/6, xa_mac_mat_push_vmeta/8, xa_mac_mat_exhaust_loop/2, xa_mac_adt_ung_vrows/3, xa_mac_adt_ung_subs_rows/2, xa_mac_scrut_targs/3, xa_mac_adt_check_exhaust/6, xa_mac_adt_or_check2/9, xa_mac_adt_validate_scls/8, xa_mac_adt_pat_has_wild_loop/2, xa_mac_adt_split_wilds/3, xa_mac_adt_collect_sub_or/6, xa_mac_adt_collect_subs/3, xa_mac_adt_fields_eval/6, xa_mac_adt_fields_push/4, xa_mac_adt_fields_bnds/4, xa_mac_adt_fields_has_or_vars_p/2, xa_mac_adt_sub_one_flat/8, xa_mac_adt_sub_or_vals/6, xa_mac_adt_sub_disj_args/2, xa_mac_adt_sub_one/8, xa_mac_count_nodes_spine/4, xa_mac_count_nodes_lim/3, xa_mac_sbx_chk/2, xa_mac_adt_subchain_loop/5, xa_mac_adt_build_arms/7, xa_mac_pat_dup_push_or/5, xa_mac_pat_dup_loop/8, xa_mac_check_clause_dups/3, xa_mac_adt_or_multi_p/2, xa_mac_adt_needs_sequential_or_p/2, xa_mac_count_sym_loop/3, xa_mac_subst_sym_eval/4, xa_mac_subst_sym_cont/4, xa_mac_expand_match/4, xa_mac_rw_list/4, xa_mac_rw_clauses/4, xa_mac_rw_bnd_type_in/2, xa_mac_rw_bnd_unique_in/2, xa_mac_rw_let/5, xa_mac_rw_cond/5, xa_mac_parse_recv_raw/4, xa_mac_recv_to_clauses_loop/2, xa_mac_recv_to_clauses/1, xa_mac_adt_detect_recv/2, xa_mac_recv_split_after/2, xa_mac_recv_stash_expr/2, xa_mac_recv_guard_wrap/3, xa_mac_recv_has_guard_p/1, xa_mac_recv_pvars/3, xa_mac_recv_gen_caps/3, xa_mac_recv_cap_setqs/3, xa_mac_recv_acc_capbnds/2, xa_mac_recv_zip_bnds/3, xa_mac_recv_rebind_body/3, xa_mac_recv_build_dispatch_loop/3, xa_mac_recv_build_dispatch/4, xa_mac_recv_clauses_loop/10, xa_mac_expand_recv_match/3, xa_mac_par_validate_bnds/2, xa_mac_par_build_thunks/4, xa_mac_par_build_extracts/5, xa_mac_rw_par_let/4, xa_mac_rw_future/4, xa_mac_thread_bad_head_p/1, xa_chk_shape_thread_steps/1, xa_mac_thread_apply/2, xa_mac_thread_build/3, xa_mac_rw_thread/4, xa_qq_const_p/1, xa_qq_const_val/1, xa_qq_mk_cons/2, xa_qq_one_arg_p/1, xa_qq_vec_to_list/3, xa_qq_vec_eval/3, xa_qq_eval/3, xa_qq_cont/2, xa_qq_splice_chk/1, xa_qq_expand_args/1, xa_mac_rw_qq/4, xa_mac_rw_eval/4, xa_mac_rw_cont/4, xa_mac_rw_param_preds/4, xa_mac_rw_ret_pred/4, xa_mac_param_names_avl/2, xa_mac_bnd_names_avl/2, xa_mac_pat_syms_avl/2, xa_mac_cls_pat_syms_avl/2, xa_mac_body_binders/2, xa_mac_typed_params/3, xa_mac_def_scope_stbl/3, xa_mac_top_count_new/4, xa_mac_top_next/7, xa_mac_expand_top_counted/6, xa_mac_expand_top_loop/4, xa_internal_op_name_p/1, xa_chk_licm_pfx_p/1, xa_chk_bad_bind_p/2, xa_chk_bad_val_sym_p/1, xa_mtp_shielded_bi_p/1, xa_chk_bad_op_head_opts/2, xa_chk_push_list/2, xa_chk_push_exprs/3, xa_chk_push_proper_list/2, xa_chk_push_proper_exprs/3, xa_chk_decl_loop/1, xa_chk_let_bnds/2, xa_chk_cond_cls/2, xa_chk_case_cls/2, xa_chk_pat_loop/1, xa_chk_match_cls/2, xa_chk_recv_cls/2, xa_chk_syms_or_exprs/3, xa_chk_param_list_p/1, xa_rest_marker_p/1, xa_rest_marker_idx/2, xa_rest_list_type_p/1, xa_chk_rest_type/1, xa_chk_rest_tail_type/1, xa_chk_rest_tail/1, xa_chk_typed_params/1, xa_chk_binder_name/1, xa_chk_dup_binders/4, xa_chk_dup_let_bnds/3, xa_chk_case_key_tag/1, xa_chk_case_keys/2, xa_chk_case_dups/2, xa_chk_dup_form/2, xa_chk_plen/2, xa_chk_shape_special_p/1, xa_chk_shape_let_bnds/2, xa_chk_shape_params/1, xa_chk_shape_lam_bind_params/1, xa_chk_shape_case_cls/2, xa_chk_shape_cond_cls/1, xa_chk_shape_match_cls/1, xa_chk_shape_form_b/3, xa_lam_ret_has_uniq_list_p/1, xa_lam_ret_has_uniq_p/1, xa_chk_shape_form_a/3, xa_chk_shape_form/2, xa_chk_internal_form/6, xa_chk_push_qq_list/3, xa_chk_push_qq_unq/2, xa_chk_push_qq_unq_raw/2, xa_chk_defmacro_params_bad/1, xa_chk_internal_form_b/6, xa_check_internal_loop/2, xa_check_no_internal_ops_opts/2, xa_check_no_internal_ops/1, xa_chk_int_syms_loop/2, xa_check_no_internal_syms_only_opts/2, xa_check_no_internal_syms_only/1, xa_sb_std_or_int_name_p/1, xa_sb_check_no_std_redef/1, xa_sb_check_proper_list/2, xa_sb_check_quoted_loop/2, xa_sb_check_quoted/3, xa_sb_check_qq_vec/7, xa_sb_check_qq_loop/4, xa_sb_push_list_checked/4, xa_sb_check_decl_loop/2, xa_sb_check_let_bnds/4, xa_sb_check_cond_cls/4, xa_sb_check_case_cls/4, xa_sb_push_pat_args/6, xa_sb_check_pat_loop/3, xa_sb_check_match_cls/5, xa_sb_check_recv_cls/5, xa_sb_check_lam_params/3, xa_sb_check_typed_params/3, xa_sb_check_data_vars/1, xa_sb_ast_form/7, xa_sb_ast_loop/3, xa_sb_validate_ast/1, xa_pure_push_items/4, xa_pure_param_names/2, xa_pure_push_param_preds/3, xa_pure_push_let/5, xa_pure_push_letstar/4, xa_pure_push_cond/3, xa_pure_push_case/3, xa_pure_push_match/4, xa_pure_top_skip_p/1, xa_pure_syntax_loop/1, xa_pure_typed_binder_p/1, xa_pure_id_chk_loop/1, xa_pure_id_chk/1, xa_chk_binder_uniq_loop/1, xa_chk_binder_not_values_loop/1, xa_chk_lam_hdr_types/1, xa_check_pure_syntax/1, xa_mod_alpha_p/1, xa_mod_rest_p/1, xa_mod_valid_seg_loop/3, xa_mod_valid_seg_p/1, xa_mod_valid_name_loop/5, xa_mod_valid_name_p/1, xa_mod_last_slash/3, xa_mod_has_forms_p/1, xa_mod_check_no_slash_sym/2, xa_mod_add_struct_defs/3, xa_mod_add_data_var_defs/3, xa_mod_add_data_vars/5, xa_mod_add_exports_loop/3, xa_mod_prescan_types/2, xa_mod_chk_type_name/2, xa_mod_sym_list_len/2, xa_mod_try_type_hdr/1, xa_mod_prescan_types_safe/2, xa_mod_prescan_exp_syms/2, xa_mod_prescan_mod_exports/2, xa_mod_filter_exp_types/4, xa_mod_prescan_mod_exptyps/2, xa_mod_scan_imp_opts/4, xa_mod_put_imp_tdecls/5, xa_mod_scan_imp_decls/3, xa_mod_scan_body/8, xa_mod_verify_exports/4, xa_mod_macro_names/2, xa_mod_collect_loop/7, xa_mod_parse_only_list/4, xa_mod_parse_imp_opts/6, xa_mod_bind_unqual_keys/7, xa_mod_avl_union/2, xa_mod_parse_deferred_imp_opts/4, xa_mod_process_import/7, xa_mod_is_exported_type_p/3, xa_mod_exported_type_arity/3, xa_mod_is_nullary_adt_p/2, xa_mod_is_adt_ctor_p/3, xa_mod_rw_sym/4, xa_mod_rw_type_list/4, xa_mod_rw_type_eval/4, xa_mod_rw_type_cont/4, xa_mod_rw_type/3, xa_mod_pat_eval/5, xa_mod_pat_list/4, xa_mod_pat_cont/4, xa_mod_rw_bnd_pair/4, xa_mod_rw_expr_list/4, xa_mod_lex_add_bnds/2, xa_mod_bnds_pair_list_p/1, xa_mod_proper_list_p/1, xa_mod_all_proper_pairs_p/1, xa_mfl_consume_p/1, xa_mfl_derive_p/1, xa_mfl_lookup_p/1, xa_mfl_memq/2, xa_mfl_name_in_p/2, xa_mfl_names_in_p/2, xa_mfl_quote_form_p/1, xa_mfl_definer_quote_p/1, xa_mfl_sub/4, xa_mfl_list/4, xa_mfl_call_form_p/1, xa_mfl_any_quote_p/1, xa_mfl_lookup_args_in/5, xa_mfl_lookup_args/4, xa_mfl_list_args/3, xa_mfl_qq_loop/4, xa_mfl_clauses/4, xa_mfl_body_clauses/4, xa_mfl_let_bnds/3, xa_mfl_call/7, xa_mfl_expr/4, xa_mfl_body_loop/3, xa_mfl_specs/2, xa_mfl_has_macro_p/1, xa_mfl_pass/3, xa_mfl_grow/2, xa_mfl_nodes/2, xa_mfl_fix/2, xa_mfl_module/1, xa_mtp_hole_p/1, xa_mtp_hole/3, xa_mtp_opaque/3, xa_mtp_sym/3, xa_mtp_bind/2, xa_mtp_rev_onto/2, xa_mtp_sub/5, xa_mtp_list_loop/6, xa_mtp_list/5, xa_mtp_params_ok/1, xa_mtp_type_sym/3, xa_mtp_type_eval/5, xa_mtp_type_cont/5, xa_mtp_type/4, xa_mtp_params_scope/2, xa_mtp_params_loop/6, xa_mtp_params/5, xa_mtp_lambda/5, xa_mtp_def_hdr_ok/1, xa_mtp_syms_p/1, xa_mtp_mentions_result_p/1, xa_mtp_ret_refined_p/3, xa_mtp_ret/5, xa_mtp_contracts_body/6, xa_mtp_def/5, xa_mtp_tparam_names/2, xa_mtp_bnds_ok/1, xa_mtp_bnds_loop/8, xa_mtp_let/5, xa_mtp_bind_form/5, xa_mtp_cond_cls/6, xa_mtp_case_cls/6, xa_mtp_pat_has_hole/1, xa_mtp_pat_syms/2, xa_mtp_match_cls/7, xa_mtp_call_head/3, xa_mtp_expr_tp/5, xa_mtp_expr/4, xa_mtp_def_names/2, xa_mod_tpl_root/3, xa_mod_rw_qq_vec/5, xa_mod_rw_qq_eval/5, xa_mod_rw_qq_cont/4, xa_mod_rw_csym/4, xa_mod_rw_expr_eval/4, xa_mod_rw_expr_cond/4, xa_mod_rw_expr_casecls/4, xa_mod_rw_expr_matchcls/5, xa_mod_rw_expr_cont/4, xa_mod_rw_expr/3, xa_mod_rw_exprs/3, xa_mod_rw_exprs_loop/4, xa_mod_param_lex_loop/2, xa_mod_rw_params_loop/4, xa_mod_rw_param_spec/3, xa_mod_rw_params/3, xa_mod_rw_contracts_body/4, xa_mod_rw_exprs_rev/4, xa_mod_all_types_env/1, xa_mod_collect_typs_unqual/4, xa_mod_type_arity/2, xa_mod_rw_ret_sig/3, xa_mod_rw_struct_fields/4, xa_mod_rw_data_vars/5, xa_mod_rw_top_hdr/2, xa_mod_env_with_tpset/2, xa_mod_rw_def_form/2, xa_mod_put_tdecls/3, xa_mod_mac_param_lex/2, xa_mod_env_mt/1, xa_mfl_copyset/3, xa_mod_rw_def_copy/2, xa_mod_rw_defmacro_form/2, xa_mod_rw_top_list/6, xa_mod_priv_keys_loop/4, xa_mod_build_privmap_loop/3, xa_mod_ac_inc/2, xa_mod_ac_inc_list/2, xa_mod_ac_consume/2, xa_mod_struct_field_keys/3, xa_mod_struct_gen_keys/2, xa_mod_data_field_keys/3, xa_mod_data_var_keys/2, xa_mod_data_gen_keys/2, xa_mod_put_exp_keys/3, xa_mod_build_authcounts/3, xa_mod_imp_only_set/2, xa_mod_imp_unqual_opts/3, xa_mod_imp_add_types/6, xa_mod_imp_types_step/3, xa_mod_top_decl_defs/4, xa_mod_valid_str_list_p/1, xa_mod_valid_typ_list_p/1, xa_mod_valid_meta_p/1, xa_mod_avl_from_strs/3, xa_mod_avl_from_typs/2, xa_mod_ifm_mods/2, xa_mod_seed_exptyps/3, xa_mod_exported_typ_pairs/4, xa_mod_exported_nullaries/4, xa_mod_exported_macs/3, xa_mod_mrec_to_meta/2, xa_mod_extract_metas_loop/4, xa_mod_unit_iface/2, xa_mod_localize_priv_defs/3, xa_mod_filter_pub_defs/4, xa_mod_any_key_prefix_p/3, xa_mod_any_vmeta_pub_p/3, xa_mod_filter_pub_metas/6, xa_mod_ifm_types/2, xa_expand_modules_if_opt/3, xa_expand_modules_if/2, xa_expand_modules_with_mods_opt/4, xa_expand_modules_with_types_opt/3, xa_expand_modules_with_types/2, xa_expand_modules/1, xa_mod_push_param_preds/2, xa_mod_push_clause_bodies/2, xa_mod_push_any/2, xa_mod_chk_expr_loop/1, xa_mod_chk_modbody/2, xa_mod_chk_top_push/2, xa_mod_chk_nested_modimp/1, xa_mod_priv_of_fn/1, xa_mod_priv_fail/3, xa_mod_chk_priv_quote/3, xa_mod_push_param_types/2, xa_mod_push_let_lhs_types/2, xa_mod_chk_priv_loop_ex/4, xa_mod_chk_priv_loop/3, xa_mod_chk_export_priv/2, xa_mod_chk_defun_priv_in_ex/4, xa_mod_chk_defun_priv_in/3, xa_mod_find_privmeta/5, xa_mod_chk_mtop_inner_def/1, xa_mod_xam_mangled_p/1, xa_mod_enforce_loop/6, xa_mod_enforce_privs_opts/2, xa_mod_chk_privs_pre/1, xa_mod_enforce_privs/1, xa_def_hdr_name/1, xa_ta_has_alias_p/2, xa_ta_collect_sd_loop/2, xa_ta_valid_tparams_p/2, xa_ta_valid_meta_p/1, xa_ta_seed_metas/3, xa_ta_collect_aliases/4, xa_ta_tpset_submap/2, xa_ta_bind_submap/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ta_exp_eval/7, xa_ta_exp_eval_at/7, xa_ta_exp_cont/5, xa_ta_type_lim/1, xa_ta_total_lim/1, xa_ta_chk_size/2, xa_ta_rw_type/5, xa_ta_check_target/3, xa_ta_validate_all/8, xa_ta_rw_expr_list/6, xa_ta_rw_expr_clauses/7, xa_ta_rw_bnd_lhs/5, xa_ta_rw_bnds_plain_p/1, xa_ta_rw_need_expr/4, xa_ta_rw_need_let/4, xa_ta_rw_expr_eval/6, xa_ta_rw_expr_cont/6, xa_ta_rw_params/6, xa_ta_rw_ret/5, xa_ta_rw_struct_fields/6, xa_ta_rw_data_vars/6, xa_ta_put_decls/4, xa_ta_rw_top_loop/6, xa_expand_type_aliases_if/2, xa_expand_type_aliases_lim/3, xa_ta_own_metas/2, xa_ta_xif_expand_if/2, xa_expand_macros_body/2, xa_expand_macros_lim/2, xa_expand_macros/1, xa_tr_depth_cap/0, xa_tr_mangle_ok_p/1, xa_tr_sanitize_loop/4, xa_tr_sanitize/1, xa_tr_impl_name/3, xa_tr_spec_sfx/2, xa_tr_spec_name/2, xa_tr_prim_type_p/1, xa_tr_tyname/1, xa_tr_ty_show/1, xa_tr_ty_key/1, xa_tr_has_bang_loop/1, xa_tr_has_bang_p/1, xa_tr_subst_tp/3, xa_tr_subst_tp1/3, xa_tr_subst_env/2, xa_tr_subst_one/2, xa_tr_norm_effs_loop/2, xa_tr_norm_effs/2, xa_tr_eff_member_p/2, xa_tr_eff_subset_p/2, xa_tr_eff_same_p/2, xa_tr_parse_param/3, xa_tr_parse_params/5, xa_tr_disp_idx/3, xa_tr_parse_method/3, xa_tr_parse_methods/6, xa_tr_add_methods/3, xa_tr_add_trait/2, xa_tr_add_fields/3, xa_tr_add_variants/3, xa_tr_hdr_disp/1, xa_tr_collect_types/2, xa_tr_collect_traits/2, xa_tr_type_disp/2, xa_tr_find_method/2, xa_tr_chk_params/8, xa_tr_lower_method/8, xa_tr_lower_methods/9, xa_tr_chk_complete/4, xa_tr_reg_impl_methods/4, xa_tr_lower_impl/2, xa_tr_cparam_list_p/1, xa_tr_cparam_hdr_p/1, xa_tr_def_name/1, xa_tr_reserved_name_p/1, xa_tr_reserved_def_p/1, xa_tr_chk_reserved/1, xa_tr_needs_p/1, xa_tr_ifm_needs_p/1, xa_tr_lower_loop/3, xa_tr_pass_a/2, xa_tr_meta_methods/2, xa_tr_meta_params/2, xa_tr_seed_params/2, xa_tr_trait_meta/2, xa_tr_impl_meta/3, xa_tr_impl_meta_methods/4, xa_tr_metas_loop/3, xa_tr_cons_meta/2, xa_tr_metas/1, xa_tr_decl_p/1, xa_tr_seed_trait/2, xa_tr_seed_methods/3, xa_tr_seed_impl/2, xa_tr_meta_str_p/1, xa_tr_valid_params_p/1, xa_tr_valid_effs_p/1, xa_tr_valid_methods_p/1, xa_tr_valid_impl_methods_p/1, xa_tr_valid_meta_p/1, xa_tr_seed_ctx/2, xa_tr_env_ty/2, xa_tr_env_has_p/2, xa_tr_params_env/2, xa_tr_pat_env/2, xa_tr_ty_args/2, xa_tr_bind_ty_args/3, xa_tr_vecref_head_p/1, xa_tr_vecref_var/1, xa_tr_case_tag_var/1, xa_tr_case_arm_env/3, xa_tr_name_low/1, xa_tr_rawvar_tys/2, xa_tr_meta_tps/2, xa_tr_add_vtags/5, xa_tr_collect_dmeta/2, xa_tr_rawvar_list/2, xa_tr_collect_dmetas/2, xa_tr_ty_head/1, xa_tr_common_field_ty/4, xa_tr_vtag_field/2, xa_tr_dv_field/3, xa_tr_adt_field_ty/3, xa_tr_join_ty/2, xa_tr_quote_ty/1, xa_tr_elem_ty/1, xa_tr_list_ty_p/1, xa_tr_all_ty_p/2, xa_tr_builtin_ty/2, xa_tr_call_ty/3, xa_tr_inst_ret/4, xa_tr_unify/4, xa_tr_unify1/4, xa_tr_unify_l/4, xa_tr_unify_params/4, xa_tr_cp_types/4, xa_tr_cp_names/4, xa_tr_chk_one_impl/3, xa_tr_chk_impls/3, xa_tr_bind_cps/3, xa_tr_cp_member_p/2, xa_tr_free_tps/3, xa_tr_syms/2, xa_tr_eff_syms/2, xa_tr_subst_params/3, xa_tr_enqueue/4, xa_tr_rw_args/7, xa_tr_rw_body/6, xa_tr_rw_bnds/8, xa_tr_rw_cls/8, xa_tr_rw_case_cls/7, xa_tr_rw_match_cls/6, xa_tr_chk_args/6, xa_tr_rw_method/6, xa_tr_rw_generic/5, xa_tr_ty_open_p/2, xa_tr_ty_open_loop/2, xa_tr_rw_call/6, xa_tr_rw_lambda/6, xa_tr_rw_form/8, xa_tr_rw_expr/5, xa_tr_cnames/4, xa_tr_hdr_cparams/3, xa_tr_chk_traits/4, xa_tr_chk_cparams/3, xa_tr_add_sig/2, xa_tr_collect_sigs/2, xa_tr_rw_def/4, xa_tr_make_spec/3, xa_tr_drain/3, xa_tr_rw_top/4, xa_tr_pass_b/2, xa_mac_seed_struct_meta/2, xa_mac_seed_data_meta/2, xa_mac_meta_tparams/1, xa_mac_seed_is_priv_p/2, xa_mac_seed_pub_vmeta/3, xa_mac_seed_data_meta_vis/3, xa_mac_seed_metas_loop/4, xa_mac_seed_metas/3, xa_expand_macros_seeded/2, xa_prep_std_name_p/1, xa_std_twin_name_p/1, xa_prep_std_private_names/2, xa_prep_first_private_def/2, xa_prep_def_head_p/1, xa_prep_user_std_defs/2, xa_prep_std_missing/2, xa_prep_first_std_def/1, xa_prep_shadow_names/2, xa_prep_delim_p/2, xa_prep_rename_loop/4, xa_prep_rename_all/2, xa_bi_alias_p/1, xa_bi_name/1, xa_extern_c_p/2, xa_prep_rename_sub_loop/5, xa_prep_std_forms/1, xa_prep_has_xa_def_p/1, xa_prep_check_reserved_std/1, xa_prep_embed_std/1, xa_nvl_has_vec_list/2, xa_nvl_has_vec/1, xa_nvl_push_vec_elems/4, xa_nvl_rev_kids/2, xa_nvl_pk3/6, xa_nvl_list_len/2, xa_nvl_list_tail/1, xa_nvl_pop_n/3, xa_nvl_f64_atom/2, xa_nvl_vec_mode/1, xa_nvl_modes/2, xa_nvl_visit_qq_pair/4, xa_nvl_visit_pair/4, xa_nvl_visit/4, xa_nvl_loop/2, xa_norm_vec_lits/1, xa_pub_std_name_p/1, xa_forms_use_std_p/1, xa_fe_flag_set/3, xa_fe_case_keys_has_vec/2, xa_fe_match_pats_has_vec/2, xa_chk_let_bnds_raw/2, xa_chk_cond_cls_raw/2, xa_chk_case_cls_raw/2, xa_fe_scan_expr/2, xa_fe_scan_defun/4, xa_fe_scan_form_b/6, xa_fe_scan_form/6, xa_nvl_forms_loop/3, xa_nvl_forms/1, xa_fe_scan_loop/2, xa_fe_scan_forms_opts/2, xa_prep_forms_opts/3, xa_prep_forms_with/2, xa_vecn_packed_head_p/1, xa_raw_type_has_param_loop/1, xa_raw_type_has_param_p/1, xa_raw_data_vars_has_param_p/1, xa_scan_pre_params_has_param_p/1, xa_scan_pre_defun_has_param_p/2, xa_scan_pre_mark_gen/1, xa_scan_pre_struct_meta/2, xa_data_vars_raw_types/2, xa_scan_pre_data_meta/2, xa_scan_pre_mark_user_std/2, xa_scan_pre_has_typed_p/1, xa_scan_pre_ho_loop/2, xa_scan_pre_add_syms/2, xa_scan_pre_push_lex/3, xa_scan_pre_push_case/3, xa_scan_pre_push_cond/3, xa_scan_pre_ho_let/7, xa_scan_pre_defun_ho/1, xa_scan_pre_mark_ho/1, xa_scan_pre_mark_ho_strong/1, xa_scan_pre_mark_let_ann/1, xa_scan_pre_st_put/3, xa_scan_pre_st_cons/3, xa_data_genfn_count/2, xa_scan_pre_metas_loop/5, xa_scan_pre_metas/2, xa_cflags_drop_strict/1, xa_scan_top_loop_if/3, xa_scan_top_loop/2, xa_scan_top_loop_pre/2, xa_scan_top_raw/2, xa_scan_cb_rewrite_top/1, xa_scan_cb_note/2, xa_scan_ffi_param_norms/2, xa_scan_extern_c/3, xa_scan_export_c/3, xa_scan_data_put_tags/3, xa_scan_export/3, xa_parse_typed_params_tp/8, xa_scan_record_fntype/5, xa_scan_record_rest/3, xa_rest_any_p/1, xa_scan_record_raw_fntype/5, xa_scan_record_fntparams/3, xa_parse_param_uniques/3, xa_scan_record_fnmeta/5, xa_cmod_declared_retcnt/2, xa_validate_fn_type_effs/2, xa_validate_tdecl_effs/2, xa_scan_record_fneff/4, xa_scan_record_ffi_raw_fntype/5, xa_scan_record_declared_retcnt/4, xa_scan_record_pending_contract/3, xa_contract_retcnt_defs/4, xa_wrap_pending_contracts_loop/6, xa_scan_finish_pending_contracts/1, xa_scan_record_raw_i64_fn/4, xa_scan_defun/4, xa_scan_defun_locflag/3, xa_scan_defun_update/7, xa_scan_defvar/3, xa_sym_set_add_list/2, xa_let_bind_names/2, xa_push_exprs_with/3, xa_push_let_rhss/3, xa_push_letstar/3, xa_push_cond_clauses/3, xa_free_vars_loop/4, xa_free_var_sym/6, xa_push_case_clauses/3, xa_free_var_form/7, xa_free_var_mvlet/6, xa_free_var_case/6, xa_free_var_let/6, xa_free_var_letstar/6, xa_free_var_lambda/6, xa_free_var_setq/6, xa_scan_mutcap_loop/3, xa_scan_mc_case/5, xa_scan_mc_case_cls/5, xa_scan_mc_setq/5, xa_scan_mc_lam/5, xa_add_names_to_set/2, xa_scan_mc_let/5, xa_scan_mc_letstar/5, xa_push_mc_rhss/2, xa_push_mc_rhss_safe/2, xa_scan_mc_cond/5, xa_intersect_sets/3, xa_avl_keys_stk/2, xa_analyze_fn_body_with/2, xa_param_names_list/2, xa_str_in_list_p/2, xa_op_required_cap/1, xa_caps_drop_jit/2, xa_cap_allowed_p/2, xa_split_comma_loop/5, xa_split_comma/1, xa_caps_to_strs/2, xa_parse_caps_spec/1, xa_sandbox_caps_spec/1, xa_macro_scratch_caps/0, xa_macro_scratch_caps_p/1, xa_cap_let_names/2, xa_cap_push_letstar/3, xa_cap_check_let/6, xa_cap_check_letstar/6, xa_cap_check_mvlet/6, xa_cap_check_lambda/6, xa_cap_check_form/8, xa_cap_check_loop/4, xa_cap_check_funs/4, xa_caps_from_deny_mask/1, xa_caps_eff_deny_mask/1, xa_check_caps_mod/1, xa_leaf_cond_push/2, xa_inline_compound_quote_p/1, xa_ref_scan_push_case/2, xa_ref_scan_loop/4, xa_ref_scan_let/5, xa_ref_scan_sym/5, xa_shake_bfs_loop/3, xa_shake_seed_names/4, xa_shake_collect_pub/3, xa_shake_filter_ord/3, xa_shake_mod_opts/3, xa_shake_mod/2, xa_shake_mod_pub/2, xa_shake_mod_finish/3, xa_static_fix_expr_p/3, xa_fp_std_hook_p/1, xa_fp_build_exp_set/2, xa_fp_can_seed_p/4, xa_fp_seed_locals/5, xa_fp_init_flags/3, xa_fp_pfix_has_p/2, xa_fp_arg_fix_p/3, xa_fp_merge_args/7, xa_fp_mark_escape/2, xa_fp_record_call/6, xa_fp_shadow_syms/2, xa_fp_seed_pfix/3, xa_fp_let_body_pfix/5, xa_fp_push_letstar/5, xa_fp_scan_loop/5, xa_fp_scan_let/7, xa_fp_scan_letstar/7, xa_fp_scan_mvlet/7, xa_fp_scan_lam/7, xa_fp_prepare_defuns_with/5, xa_fp_scan_defuns/4, xa_fp_finalize/3, xa_fp_run_pass/6, xa_infer_fixparams_with/2, xa_infer_fixparams/1, xa_typ_mk_zeros/2, xa_typ_last_expr/1, xa_typ_join2/2, xa_typ_quote_type/1, xa_typ_f64_push_tests/3, xa_typ_f64_test_vars/5, xa_typ_f64_refine/2, xa_struct_match_test_pair/1, xa_typ_struct_match_always_true_p/3, xa_typ_f64_test_env/4, xa_typ_env_get/2, xa_typ_env_bind_params/3, xa_gtyp_f64_refine/3, xa_gtyp_struct_match_always_true_p/4, xa_gtyp_f64_test_env/5, xa_typ_env_shadow/2, xa_typ_scan_mset_loop/2, xa_typ_cond_catch_all_p/3, xa_typ_never_nil_p/1, xa_typ_never_nil_all_p/1, xa_typ_cond_local_never_nil_p/4, xa_typ_cond_exprs/5, xa_typ_case_exprs/3, xa_typ_st_field/3, xa_typ_vec_struct_spec/3, xa_typ_vec_adt_spec/3, xa_typ_vec_chk_step/7, xa_typ_eval_vec/5, xa_typ_stypes_rec/2, xa_typ_vecset_struct/5, xa_typ_body_is_raw_i64_ref_p/1, xa_typ_body_is_raw_i64_ctor_p/1, xa_typ_stypes_has_ri64_ref_p/3, xa_typ_stypes_has_ri64_ctor_p/3, xa_typ_fn_is_raw_i64_p/3, xa_typ_st_field_for/3, xa_typ_eval_fn_ret/3, xa_typ_eval_call/5, xa_typ_eval_let/5, xa_typ_eval/4, xa_typ_cont/3, xa_typ_infer_val/3, xa_typ_merge_fp_flags/3, xa_typ_has_one_p/1, xa_typ_enrich_ptypes/3, xa_typ_flags_to_ptypes/2, xa_typ_sync_fix_loop/4, xa_typ_build_msets/3, xa_typ_infer_round/5, xa_typ_builtin_vec3_arg/3, xa_typ_builtin_arg_type/3, xa_typ_chk_push_seq/4, xa_typ_chk_let_bnds/5, xa_typ_chk_letstar_bnds/4, xa_typ_chk_test_only/4, xa_typ_chk_cond_cls/6, xa_typ_chk_case_cls/5, xa_typ_chk_push_all0/3, xa_typ_opt_defer_p/3, xa_typ_opt_like_p/1, xa_typ_chk_fn_args/5, xa_typ_non_num_p/1, xa_typ_non_num_all_p/1, xa_typ_non_pair_p/1, xa_typ_non_pair_all_p/1, xa_typ_unwrap_opt_str/1, xa_typ_null_else_env/3, xa_typ_pairp_env_loop/3, xa_typ_chk_bi_args/6, xa_typ_chk_ret/4, xa_typ_chk_call/7, xa_typ_chk_setq/5, xa_typ_chk_short_circuit/5, xa_typ_chk_loop/2, xa_gtyp_norm_base/1, xa_gtyp_mk_opt_k/2, xa_gtyp_mk_opt/1, xa_gtyp_or_member_p/2, xa_gtyp_or_add/2, xa_gtyp_or_add_list/2, xa_gtyp_mk_or_fin/2, xa_gtyp_or_lim/0, xa_gtyp_mk_or/1, xa_gtyp_or_nil_ok_p/1, xa_gtyp_or_non_vec_p/1, xa_gtyp_no_len_p/1, xa_gtyp_or_non_len_p/1, xa_gtyp_or_non_idx_p/1, xa_gtyp_or_p/1, xa_gtyp_mk_fn/3, xa_gtyp_fn_eff/1, xa_gtyp_fmt_eff_items/3, xa_gtyp_fmt_eff_join/2, xa_gtyp_fmt_eff/1, xa_gtyp_eff_term/2, xa_gtyp_subst_eff/2, xa_gtyp_subst_eff_loop/4, xa_gtyp_chk_eff_var_name/1, xa_gtyp_kind_err/4, xa_gtyp_chk_targ_kinds/3, xa_gtyp_raw_eval/4, xa_gtyp_raw_cont/4, xa_gtyp_skolem_tmap/2, xa_gtyp_raw_list/4, xa_gtyp_bind_tmap/3, xa_gtyp_fresh_tmap_loop/4, xa_gtyp_variant_bottom/3, xa_gtyp_variant_tmap/3, xa_gtyp_fresh_from_list/3, xa_gtyp_uvs_from_tmap/3, xa_gtyp_uv_key/1, xa_gtyp_deref/2, xa_gtyp_size_lim/0, xa_gtyp_size_chk/2, xa_gtyp_work_lim/1, xa_gtyp_size_n/4, xa_gtyp_make_state/9, xa_gtyp_charge/3, xa_gtyp_resolve_eval/3, xa_gtyp_resolve_ev/4, xa_gtyp_resolve_cont/4, xa_gtyp_resolve_list/3, xa_gtyp_fmt_eval/3, xa_gtyp_fmt_eval_n/4, xa_gtyp_fmt_cont_n/4, xa_gtyp_occurs_p/3, xa_gtyp_occurs_n/4, xa_gtyp_push_pairs/3, xa_gtyp_gradual_compat_p/2, xa_gtyp_het_compat_str_p/2, xa_gtyp_het_compat_g_p/3, xa_gtyp_mk_het_list/2, xa_gtyp_het_distinct/4, xa_gtyp_het_closed_p/3, xa_gtyp_het_list_elems_p/1, xa_gtyp_or_elem_type_p/2, xa_gtyp_het_or_elem_p/3, xa_gtyp_het_list_join/3, xa_gtyp_het_elems/1, xa_gtyp_evars_subset_p/2, xa_gtyp_evars_has_euv_p/1, xa_gtyp_eff_sub_p/2, xa_gtyp_push_one_to_all/3, xa_gtyp_push_all_to_one/3, xa_gtyp_vec_tp_p/1, xa_gtyp_vec_any_p/2, xa_gtyp_has_vec_tp_p/1, xa_gtyp_strip_vec_tp_ev/2, xa_gtyp_strip_vec_tp_cont/2, xa_gtyp_strip_vec_tp/1, xa_gtyp_unify_vn/5, xa_gtyp_vec_lit_len/1, xa_gtyp_unify_loop/2, xa_gtyp_unify_loop_n/3, xa_gtyp_unify_or_some/4, xa_gtyp_unify_or_all/4, xa_gtyp_unify_or_every/4, xa_gtyp_or_subset_p/2, xa_gtyp_or_set_eq_p/2, xa_gtyp_open_uv_p/1, xa_gtyp_inv_arg_ok_p/3, xa_gtyp_cov_arg_ok_p/3, xa_gtyp_inv_eq_loop/2, xa_gtyp_inv_mode/1, xa_gtyp_inv_arg_mode_ok_p/4, xa_gtyp_inv_args_ok_p/4, xa_gtyp_inv_recheck_push/5, xa_gtyp_any_open_uv_p/2, xa_gtyp_pid_split_p/3, xa_gtyp_unify_one/3, xa_gtyp_compat_one/3, xa_gtyp_join_eff/2, xa_gtyp_join_nil_with/2, xa_gtyp_param_sub_p/3, xa_gtyp_meet_param_list/4, xa_gtyp_vn_wide/1, xa_gtyp_join_vn/2, xa_gtyp_join_vn_other_elem/1, xa_gtyp_join_vn_one/2, xa_gtyp_vn_unindex/1, xa_gtyp_join_eval/6, xa_gtyp_join_cont/5, xa_gtyp_join2/3, xa_gtyp_join2_strict/4, xa_gtyp_env_rebind/4, xa_gtyp_env_put/3, xa_gtyp_env_put_alias/6, xa_gtyp_refine_alias_chain/6, xa_gtyp_env_bind_params/3, xa_gtyp_adt_of_tag_p/2, xa_gtyp_adt_tag_other_safe_p/1, xa_gtyp_adt_tag_member_loop/4, xa_gtyp_adt_tag_member/4, xa_gtyp_refine_adt_var/5, xa_gtyp_unshadowed_bi_p/3, xa_gtyp_tag_eq_pair/3, xa_gtyp_fn_arity_pos_p/2, xa_gtyp_builtin_head_p/3, xa_gtyp_member_kind/1, xa_gtyp_pred_kind_must_p/2, xa_gtyp_pred_kind_may_p/2, xa_gtyp_or_filter_may/3, xa_gtyp_or_filter_keep/3, xa_gtyp_narrow_or_pred/4, xa_gtyp_sp_member_must_p/2, xa_gtyp_sp_member_may_p/3, xa_gtyp_struct_boxed_p/2, xa_gtyp_or_filter_sp_may/4, xa_gtyp_or_filter_sp_keep/3, xa_gtyp_narrow_or_sp/5, xa_gtyp_narrow_struct_type/5, xa_gtyp_narrow_scalar_ok_p/2, xa_gtyp_vn_pred_match_p/2, xa_gtyp_narrow_pred_bn_p/1, xa_gtyp_narrow_pred_type/3, xa_gtyp_gen_pred_p/4, xa_gtyp_narrow_push/3, xa_gtyp_narrow_env_loop/4, xa_gtyp_if_then_env/4, xa_gtyp_if_else_env/4, xa_gtyp_case_arm_env/5, xa_gtyp_chk_arg_pairs/5, xa_gtyp_lit_ctor_expr_p/3, xa_gtyp_lit_elems_fit/3, xa_gtyp_lit_fit/6, xa_gtyp_lit_args/7, xa_gtyp_chk_bi_args/6, xa_gtyp_is_list_like_p/1, xa_gtyp_is_vec_like_p/1, xa_gtyp_join_list_loop/4, xa_gtyp_typed_pids_p/1, xa_gtyp_typed_pid_all_p/1, xa_gtyp_join_list/2, xa_gtyp_eval_vec_elems/2, xa_gtyp_erase_unbound_uvs/3, xa_gtyp_vec_fields_fit_loop/3, xa_gtyp_vec_fields_fit_p/3, xa_gtyp_eval_vec/5, xa_gtyp_eval_vecref_prim/2, xa_gtyp_put_inferred_map/4, xa_gtyp_is_pvec_type_p/1, xa_gtyp_packed_vec_str_p/1, xa_gtyp_scalar_str_p/1, xa_gtyp_vecn_decl_idx/2, xa_gtyp_chk_vecn_idx/4, xa_gtyp_packed_bi_kind/2, xa_gtyp_packed_kind_or_nil/1, xa_gtyp_packed_fromlist_kind/2, xa_gtyp_packed_keeplen_kind/2, xa_gtyp_packed_bi_p/2, xa_gtyp_lit_list_len/3, xa_gtyp_eval_packed_vecn/7, xa_gtyp_eval_packed_vecn_ext/7, xa_gtyp_type_has_eff_p/1, xa_gtyp_eff_nonempty_p/1, xa_gtyp_adt_slot_types/5, xa_gtyp_adt_slot_type/4, xa_gtyp_nonvec_known_p/1, xa_gtyp_nolen_known_p/1, xa_gtyp_noidx_known_p/1, xa_gtyp_gen_ctx_p/1, xa_gtyp_eval_vecref/6, xa_gtyp_eval_vecset_struct/9, xa_gtyp_slot_strict_fit_p/2, xa_gtyp_fits_all_slots/3, xa_gtyp_eval_vecset/5, xa_gtyp_quote_eval/3, xa_gtyp_quote_cont/3, xa_gtyp_all_nil_p/1, xa_gtyp_rawsig_untyped_p/1, xa_gtyp_own_uv_or_nil/2, xa_gtyp_eval_append_loop/3, xa_gtyp_eval_append/2, xa_gtyp_non_pair_loop/1, xa_gtyp_non_pair_any_p/1, xa_gtyp_non_pair_p/1, xa_gtyp_unwrap_opt_loop/3, xa_gtyp_opt_res/3, xa_gtyp_non_num_loop/1, xa_gtyp_non_num_all_p/1, xa_gtyp_non_num_p/1, xa_gtyp_chk_num_args/4, xa_gtyp_num_res_type/3, xa_gtyp_std_poly_p/1, xa_gtyp_getor_elem_any_p/4, xa_gtyp_chk_getor_def/6, xa_gtyp_tuple_getor_slot/5, xa_gtyp_eval_std_poly/6, xa_gtyp_lit_nil_p/1, xa_gtyp_all_pid_p/1, xa_gtyp_send_or_msg/4, xa_gtyp_eval_bi_poly/6, xa_gtyp_norm_list/2, xa_rest_fix_loop/4, xa_rest_fix_ptypes/3, xa_gtyp_fresh_uvs_cont/5, xa_gtyp_fresh_uvs_eval/5, xa_gtyp_inst_poly_cont/5, xa_gtyp_inst_poly_eval/5, xa_gtyp_has_uv_ge_p/3, xa_gtyp_curfn_untyped_p/1, xa_gtyp_widen_inf_opt_one/1, xa_gtyp_widen_inf_opt_list/2, xa_gtyp_widen_inf_opt/1, xa_gtyp_bind_val_type/6, xa_gtyp_env_lookup_inst/2, xa_gtyp_any_concrete_p/2, xa_gtyp_fn_has_concrete_p/2, xa_gtyp_fhit_untyped_p/1, xa_gtyp_all_zero_p/1, xa_gtyp_mk_nils/2, xa_gtyp_bi_arg_types/4, xa_gtyp_primary_type/2, xa_gtyp_primary_list/3, xa_gtyp_fn_cap_eff/2, xa_gtyp_inst_eff_vars/3, xa_gtyp_evars_any_in_p/2, xa_gtyp_subst_eff_vars_loop/5, xa_gtyp_eff_subst_one/4, xa_gtyp_rw_eff_eval/5, xa_gtyp_rw_eff_cont/5, xa_gtyp_rw_eff_list/5, xa_gtyp_bind_eff_evars_k/5, xa_gtyp_chk_eff_invariant/4, xa_gtyp_bind_eff_evars/4, xa_gtyp_push_type_pairs/3, xa_gtyp_eff_or_shape_p/2, xa_gtyp_push_eff_or/3, xa_gtyp_push_eff_or_ors/3, xa_gtyp_eff_vec_elems/1, xa_gtyp_eff_seq_tag_p/1, xa_gtyp_bind_eff_work/4, xa_gtyp_inst_eff_ptypes/3, xa_gtyp_unwrap_poly/1, xa_gtyp_lam_eff_ho_arg/8, xa_gtyp_rawt_has_evar_p/2, xa_gtyp_rawps_cover_efdecl_p/2, xa_gtyp_lam_eff_push_one_to_all/3, xa_gtyp_lam_eff_push_progn/3, xa_gtyp_lam_eff_ty_fold/5, xa_gtyp_lam_eff_poly_work/9, xa_gtyp_lam_eff_poly_args/10, xa_gtyp_lam_eff_par_vec/8, xa_gtyp_lam_eff_loop/6, xa_gtyp_lam_eff_body/4, xa_gtyp_validate_body_type/2, xa_gtyp_validate_binder_type/2, xa_gtyp_alloc_lam_params/6, xa_gtyp_bind_lam_expected/5, xa_gtyp_bind_mvlet_slots/5, xa_gtyp_bind_mvlet_any/4, xa_gtyp_bind_mvlet/5, xa_gtyp_raw_signature/2, xa_gtyp_fn_ref_type/3, xa_gtyp_chk_call_eff_allowed/3, xa_gtyp_call_fn_type/7, xa_gtyp_count_uv/4, xa_gtyp_clean_orphan_uvs/5, xa_gtyp_first_untyped_param/1, xa_gtyp_first_unconcrete_param/3, xa_gtyp_unwrap_opt/2, xa_gtyp_chk_strict_lam_args/4, xa_gtyp_refine_lambda_args/7, xa_gtyp_eval_ho_bi/7, xa_gtyp_apply_call/7, xa_gtyp_collect_uvs_loop/2, xa_gtyp_erase_uvset_eval/3, xa_gtyp_erase_uvset_cont/3, xa_gtyp_occ_bot_loop/4, xa_gtyp_occ_unknown/2, xa_gtyp_bot_qs/4, xa_gtyp_marker_tmap/2, xa_gtyp_tmap_names/1, xa_gtyp_fn_tparam_set/2, xa_gtyp_probe_body/9, xa_gtyp_tmap_merge/3, xa_gtyp_pres_qs/12, xa_gtyp_flags_round/9, xa_gtyp_flags_fix/9, xa_gtyp_flags_clear/2, xa_gtyp_flags_seed/2, xa_gtyp_flag_cands/6, xa_gtyp_call_ret_tmap/6, xa_gtyp_call_ret_bot/2, xa_gtyp_call_ret_pres/5, xa_gtyp_erase_call_uvs/2, xa_gtyp_par_vec_slots/3, xa_gtyp_vecset_strict_exps/3, xa_gtyp_apply_call_val/6, xa_gtyp_push_case_items/6, xa_gtyp_case_has_def_p/2, xa_gtyp_never_nil_p/1, xa_gtyp_never_nil_all_p/1, xa_gtyp_cond_local_never_nil_p/4, xa_gtyp_eval_cond/8, xa_gtyp_join_cond_arms/7, xa_gtyp_push_pairs_env_loop/3, xa_gtyp_push_pairs_env/2, xa_gtyp_short_circuit_items/6, xa_gtyp_tail_lambda_p/1, xa_gtyp_last_elt/1, xa_gtyp_push_clause_tails/2, xa_gtyp_eval_discard_args/5, xa_gtyp_eval_uniq/5, xa_gtyp_eval/5, xa_gtyp_cont/5, xa_gtyp_cont_at/5, xa_gtyp_chk_ret/5, xa_gtyp_chk_push_seq/4, xa_gtyp_chk_let_bnds/6, xa_gtyp_chk_test_only/4, xa_gtyp_chk_cond_cls/7, xa_gtyp_chk_push_tuple_elems/4, xa_gtyp_chk_case_cls/8, xa_gtyp_chk_loop/3, xa_gtyp_fn_exp_p/2, xa_gtyp_chk_push_all/4, xa_gtyp_widened_p/1, xa_gtyp_alpha_eq_loop/3, xa_gtyp_stale_p/3, xa_gtyp_infer_round/16, xa_gtyp_infer_one/12, xa_gtyp_body_callees/7, xa_gtyp_name_set/2, xa_gtyp_infer_names/5, xa_gtyp_call_graph/5, xa_gtyp_add_callers/3, xa_gtyp_rdeps_loop/3, xa_gtyp_name_set_exact/2, xa_gtyp_topo_loop/6, xa_gtyp_widen_deps/4, xa_gtyp_infer_fix/18, xa_gtyp_chk_defuns/9, xa_gtyp_index_raws/3, xa_gtyp_check_mod_lim/7, xa_gtyp_infer_mod/9, xa_typ_chk_defuns/5, xa_typ_st_has_only_ho_p/1, xa_typ_table_empty_p/1, xa_parse_uint_str/3, xa_inline_type_guard_base/3, xa_inline_type_guard_core/3, xa_inline_or_guard/4, xa_inline_norm_lam_type/3, xa_inline_type_guard_stmt/5, xa_wrap_lam_param_guards/4, xa_wrap_lam_mv_ret_loop/6, xa_lam_rt_tail_guard_kind/1, xa_wrap_lam_single_ret_guard/4, xa_wrap_lam_ret_guard/5, xa_strip_la_list/4, xa_strip_la_clauses/4, xa_strip_la_eval/4, xa_strip_la_cont/4, xa_rw_need_loop/4, xa_rw_need_push/3, xa_rw_need_step/5, xa_strip_la_need_expr/4, xa_strip_la_defuns/3, xa_strip_let_ann_mod/1, xa_strict_check_raw_type_loop/4, xa_strict_push_let_bnds/2, xa_strict_push_case_cls/2, xa_strict_push_cond_cls/2, xa_strict_check_body_loop/3, xa_strict_check_typed_binders/4, xa_strict_check_fn_params/4, xa_strict_check_fields/3, xa_strict_check_data_vars/3, xa_strict_check_user_types/2, xa_strict_check_user_taliases/2, xa_strict_check_defuns/3, xa_strict_check_mod/1, xa_infer_types_mod_opts/3, xa_typ_gtyp_run_or_defer/8, xa_infer_types_mod_core/4, xa_infer_types_mod/1, xa_xif_merge_extft_loop/2, xa_xif_merge_extft/2, xa_euv_push_case/2, xa_euv_sym_in_list_p/2, xa_euv_bnds_has_p/2, xa_euv_push_letstar/4, xa_euv_loop/2, xa_exprs_use_var_p/2, xa_o2_ord_push_letstar/3, xa_o2_collect_rhss/2, xa_o2_inline_banned_head_p/1, xa_o2_inline_ast_loop/6, xa_o2_cc_inc/2, xa_o2_cc_get/2, xa_o2_cc_scan/4, xa_o2_cc_defuns/3, xa_o2_is_var_p/2, xa_o2_slice_call_p/1, xa_o2_simple_imm_p/5, xa_o2_imm_name/1, xa_o2_any_shad_p/4, xa_o2_sc_add_one/2, xa_o2_sc_add_list/2, xa_o2_sc_all_syms_p/1, xa_o2_sc_let_bnds_ok_p/1, xa_o2_sc_seq_comb/2, xa_o2_sc_br_comb/2, xa_o2_sc_seq/11, xa_o2_sc_cond/8, xa_o2_sc_case_cls/10, xa_o2_sc_letstar/10, xa_o2_sc_consumer_p/5, xa_o2_sc_consumer/9, xa_o2_sc_eval/8, xa_o2_sc_form/9, xa_o2_sc_cont/6, xa_o2_srw_list/7, xa_o2_srw_clauses/7, xa_o2_srw_letstar/8, xa_o2_srw_eval/7, xa_o2_srw_consumer/8, xa_o2_srw_form/9, xa_o2_srw_cont/6, xa_o2_is_false_lit_p/1, xa_o2_pure_atom_p/1, xa_o2_pure_atom_lex_p/2, xa_o2_all_pure_lex_p/2, xa_o2_fixnum_lit_p/1, xa_o2_not_call_arg/2, xa_o2_is_true_lit_p/2, xa_o2_simplify_if/4, xa_o2_simplify_fx2/5, xa_o2_simplify_sra/5, xa_o2_const_atom_p/1, xa_o2_shadowed_p/2, xa_o2_bshad_put/2, xa_o2_bshad_names/2, xa_o2_bshad_bnds/2, xa_o2_bshad_fns/2, xa_o2_bshad_loop/2, xa_o2_slice_call_sh/3, xa_o2_simplify_slice_call/5, xa_o2_eq_sym_q/1, xa_o2_const_eq_key/2, xa_o2_simplify_eq/4, xa_o2_simplify_and_loop/3, xa_o2_simplify_and/2, xa_o2_simplify_or_loop/3, xa_o2_simplify_or/2, xa_o2_case_datum_key/1, xa_o2_case_datums_match/2, xa_o2_case_find_loop/2, xa_o2_simplify_case/4, xa_o2_simplify_call/3, xa_o2_simplify_call_core/3, xa_o2_zip_bnds/3, xa_o2_simplify_mvlet/3, xa_o2_wrap_body_exprs/1, xa_o2_let_other_binds_p/4, xa_o2_trapfree_op_p/2, xa_o2_trapfree_pure_p/2, xa_o2_funs_pure_raw_p/5, xa_o2_tf_typ_match_p/4, xa_o2_raw_i64_struct_p/2, xa_o2_raw_i64_ctor_body_p/3, xa_o2_sfenv_init_params/5, xa_o2_sfenv_shadow/2, xa_o2_sf_len_op_p/1, xa_o2_sf_fx_op_p/2, xa_o2_sf_small_int_bi_p/2, xa_o2_sf_cond_exprs/5, xa_o2_sf_eval/6, xa_o2_sf_cont/3, xa_o2_strict_fixnum_p/7, xa_o2_tf_args_match_p/8, xa_o2_tf_fx_op_p/2, xa_o2_tf_len_typ_p/2, xa_o2_tf_safe_bi_p/9, xa_o2_tf_all_fixnum_p/7, xa_o2_tf_cond_kw_p/4, xa_o2_tf_push_xs/5, xa_o2_tf_push_cond/7, xa_o2_tf_push_case/5, xa_o2_tf_bind_let/13, xa_o2_tf_push_letstar/10, xa_o2_tf_loop/8, xa_o2_tf_pure_in_p/6, xa_o2_cse_raw_struct_p/2, xa_o2_cse_boxed_struct_or_adt_p/2, xa_o2_ctx_hasraw_p/1, xa_o2_cse_bi1_p/1, xa_o2_cse_bi2_p/5, xa_o2_cse_op_ok_p/7, xa_o2_cse_args_info/7, xa_o2_cse_other_binds_p/4, xa_o2_cse_any_shad_p/2, xa_o2_cse_push_letstar/5, xa_o2_cse_occurs_loop/3, xa_o2_cse_rw_list/6, xa_o2_cse_rw_clauses/6, xa_o2_cse_rw_letstar/7, xa_o2_cse_rw_eval/6, xa_o2_cse_rw_form/8, xa_o2_cse_rw_cont/5, xa_o2_try_cse_in/11, xa_o2_copy_prop_rhs_p/6, xa_o2_special_head_p/1, xa_o2_copy_prop_sym_name/1, xa_o2_fn_uniq_names/4, xa_o2_uniq_param_names/3, xa_uq_wrap_p/1, xa_o2_uniq_bnds_add/2, xa_o2_uniq_binders_loop/2, xa_o2_uniq_sym_p/2, xa_o2_var_not_bound_loop/2, xa_o2_var_not_bound_in_p/2, xa_o2_subst_list/5, xa_o2_subst_clauses/5, xa_o2_subst_letstar/6, xa_o2_subst_eval/5, xa_o2_noncall_head_p/1, xa_o2_subst_form/7, xa_o2_subst_cont/4, xa_o2_subst_exprs/3, xa_o2_bnd_names_has_p/2, xa_o2_let_bnd_names/2, xa_o2_try_copy_prop_let/9, xa_o2_try_copy_prop_letstar/7, xa_o2_all_trapfree_pure_rhss_p/2, xa_o2_try_sink_slice/7, xa_o2_sra_used_loop/2, xa_o2_sra_used_init/3, xa_o2_sra_fresh_sym/5, xa_o2_sra_mk_syms/8, xa_o2_rw_infer_typ/4, xa_o2_sra_all_typ_p/5, xa_o2_sra_tag_const_p/1, xa_o2_sra_rhs_spec/5, xa_o2_sra_valid_read_p/7, xa_o2_sra_push_check/5, xa_o2_sra_push_cond_chk/5, xa_o2_sra_push_case_chk/5, xa_o2_sra_letstar_chk/6, xa_o2_sra_check_loop/5, xa_o2_sra_repl_val/5, xa_o2_sra_rw_list/9, xa_o2_sra_rw_clauses/9, xa_o2_sra_rw_letstar/10, xa_o2_sra_rw_eval/9, xa_o2_sra_rw_cont/7, xa_o2_try_sra/11, xa_o2_rw_strict_fixnum_p/6, xa_o2_rw_elem_types_loop/5, xa_o2_rw_vec_elem_types/5, xa_o2_rw_bind_let_cvenv/8, xa_o2_rw_bind_let_tenv/5, xa_o2_rw_bind_let_sfenv/8, xa_o2_simplify_let_loop/12, xa_o2_simplify_letstar_loop/7, xa_o2_simplify_let_with/11, xa_o2_rw_list/9, xa_o2_rw_clauses/9, xa_o2_rw_let/10, xa_o2_rw_cond/10, xa_o2_rw_eval/9, xa_o2_rw_cont/5, xa_o2_ctor_param_idx/3, xa_o2_ctor_subst_eval/4, xa_o2_ctor_subst_list/4, xa_o2_ctor_subst_cont/4, xa_o2_quoted_sym_p/1, xa_o2_var_call1_p/3, xa_o2_vec_ref0_p/2, xa_o2_ctor_direct_elems_p/3, xa_o2_ctor_arg_match_p/8, xa_o2_ctor_args_ok_p/8, xa_o2_ctor_all_syms_unshad_p/2, xa_o2_ctor_syms_unshad_tenv_p/3, xa_o2_ctor_no_param_collide_p/2, xa_o2_ctor_body_hygienic_p/5, xa_o2_pred_tail_match_p/3, xa_o2_adt_acc_body_p/3, xa_o2_pred_body_p/3, xa_o2_ctor_local_immut_sym_p/3, xa_o2_ctor_ret_ok_p/9, xa_o2_ctor_field_proven_p/11, xa_o2_try_expand_ctor_call/7, xa_o2_rw_fixpt_pseed/10, xa_o2_rw_defuns_loop_mres/14, xa_o2_is_cdr_of_p/2, xa_o2_lin_push_seq/5, xa_o2_lin_push_all_nontail/4, xa_o2_lin_push_cond/5, xa_o2_lin_push_case/5, xa_o2_lin_find_cdr_alias/4, xa_o2_lin_other_rhss/4, xa_o2_lin_let/5, xa_o2_lin_letstar/5, xa_o2_lin_self_arg_k/3, xa_o2_lin_push_other_args/6, xa_o2_lin_loop/5, xa_o2_lin_if/9, xa_o2_lin_safe_read_p/4, xa_o2_check_linear_body/6, xa_o2_lin_reads_unshadowed_p/1, xa_o2_lin_init_flags/11, xa_o2_body_mentions_tbl_loop/2, xa_o2_fbip_body_mask_loop/3, xa_o2_fresh_spine_p/3, xa_o2_lin_merge_ext/5, xa_o2_lin_record_call/6, xa_o2_lin_scan_loop/4, xa_o2_lin_scan_defuns/3, xa_o2_lin_ops_shadowed_p/1, xa_o2_lin_collect_names/3, xa_o2_lin_finalize/4, xa_o2_fresh_vec_p/3, xa_o2_vlin_push_seq/5, xa_o2_vlin_push_nontail/4, xa_o2_vlin_push_other_args/6, xa_o2_vlin_push_cond/5, xa_o2_vlin_push_case/5, xa_o2_vlin_let_bnds_ok_p/1, xa_o2_vlin_letstar_step/6, xa_o2_vlin_safe_read_push/6, xa_o2_vlin_self_arg_k/4, xa_o2_vlin_loop/6, xa_o2_check_vlin_body/7, xa_o2_vlin_init_flags/11, xa_o2_vlin_merge_ext/5, xa_o2_vlin_merge_self/7, xa_o2_vlin_record_call/7, xa_o2_vlin_scan_loop/4, xa_o2_vlin_scan_defuns/3, xa_lintbl_cons/1, xa_lintbl_vec/1, xa_lintbl_map/1, xa_lintbl_rev/1, xa_lintbl_noalloc/1, xa_lintbl_total/1, xa_lintbl_bce/1, xa_o2_vlin_finalize/4, xa_o2_fresh_map_p/3, xa_o2_mlin_push_seq/6, xa_o2_mlin_push_nontail/5, xa_o2_mlin_push_values/5, xa_o2_mlin_push_other_args/6, xa_o2_mlin_push_cond/6, xa_o2_mlin_push_case/6, xa_o2_mlin_letstar_step/7, xa_o2_mlin_safe_read_push/7, xa_o2_mlin_self_arg_k/4, xa_o2_mlin_loop/6, xa_o2_check_mlin_body/7, xa_o2_mlin_init_flags/11, xa_o2_mlin_merge_ext/5, xa_o2_mlin_merge_self/7, xa_o2_mlin_record_call/7, xa_o2_mlin_scan_loop/4, xa_o2_mlin_scan_defuns/3, xa_o2_mlin_finalize/4, xa_o2_rlin_ops_shadowed_p/1, xa_o2_rlin_push_seq/5, xa_o2_rlin_push_nontail/4, xa_o2_rlin_other_args/4, xa_o2_rlin_push_cond/5, xa_o2_rlin_push_case/5, xa_o2_rlin_letstar_step/6, xa_o2_rlin_cons_of_p/3, xa_o2_rlin_rev_of_p/3, xa_o2_rlin_values_split/5, xa_o2_rlin_safe_pred_p/4, xa_o2_rlin_loop/5, xa_o2_check_rlin_body/6, xa_o2_rlin_count_sym/3, xa_o2_rlin_init_flags/10, xa_o2_rlin_push3/4, xa_o2_rlin_push_rhss3/4, xa_o2_rlin_push_cond3/4, xa_o2_rlin_push_case3/4, xa_o2_rlin_scan_letstar/4, xa_o2_rlin_self_pass_p/3, xa_o2_rlin_merge_self/7, xa_o2_rlin_record_call/7, xa_o2_rlin_scan_loop/4, xa_o2_rlin_scan_defuns/3, xa_o2_has_raw_struct_loop/1, xa_o2_has_raw_struct_defuns/2, xa_o2_mod_has_raw_struct_p/1, xa_o2_noalloc_builtin1_p/1, xa_o2_noalloc_builtin2_p/3, xa_o2_noalloc_builtin_p/3, xa_o2_noalloc_push_cond/3, xa_o2_noalloc_push_case/3, xa_o2_noalloc_letstar_step/4, xa_o2_noalloc_body_loop/4, xa_o2_noalloc_body_ok_p/5, xa_o2_mres_build/3, xa_o2_noalloc_seed_with/6, xa_o2_noalloc_fixpt_step/7, xa_o2_noalloc_fixpt/4, xa_o2_compute_noalloc_with/3, xa_o2_total_seed_cands_with/9, xa_o2_total_candset_loop/2, xa_o2_total_cand_ok_p/6, xa_o2_total_prefilter/7, xa_o2_total_round_step/9, xa_o2_total_rounds/7, xa_o2_compute_totaltbl_with/2, xa_o2_ptypes_guard_free_p/1, xa_o2_total_guard_free/4, xa_o2_bce_ctr_typ_p/1, xa_o2_bce_len_op_typ/1, xa_o2_bce_ge0_len_op_p/1, xa_o2_bce_unshad_bi_p/3, xa_o2_bce_avl_true/2, xa_o2_bce_del_key/2, xa_o2_bce_env_shad/1, xa_o2_bce_env_tenv/1, xa_o2_bce_env_ge0/1, xa_o2_bce_env_lelen/1, xa_o2_bce_env_ltbnd/1, xa_o2_bce_env_maxk/1, xa_o2_bce_env_mk/6, xa_o2_bce_pred_typ/1, xa_o2_bce_add_ltbnd/3, xa_o2_bce_add_lelen/3, xa_o2_bce_add_maxk/3, xa_o2_bce_cmp_op/2, xa_o2_bce_fx_cmp_op_p/1, xa_o2_bce_known_fix_p/2, xa_o2_bce_len_call_var/4, xa_o2_bce_narrow_cmp_lt/7, xa_o2_bce_narrow_cmp_eq/6, xa_o2_bce_narrow_push/3, xa_o2_bce_narrow_loop/4, xa_o2_bce_narrow/5, xa_o2_bce_var_bounded_p/2, xa_o2_bce_ltbnd_bounded_p/2, xa_o2_bce_expr_bounded_p/4, xa_o2_bce_add_ge0_pair_p/5, xa_o2_bce_arg_ge0_p/4, xa_o2_bce_expr_lelen_pairs/4, xa_o2_bce_wrap_any_vars/2, xa_o2_bce_lelen_match_vk_p/4, xa_o2_bce_names_to_set/2, xa_o2_bce_filter_lelen_vals/3, xa_o2_bce_filter_ltbnd_vals/3, xa_o2_bce_purge_keys/5, xa_o2_bce_purge_targets_benv/2, xa_o2_bce_clear_names_benv/2, xa_o2_bce_shadow_names_benv/3, xa_o2_bce_bind_one_fact/7, xa_o2_bce_add_lelen_list/3, xa_o2_bce_count_bnd/3, xa_o2_bce_bind_let_facts/7, xa_o2_bce_self_pair_ok_p/5, xa_o2_bce_self_filter_lelen/5, xa_o2_bce_filter_ext_lelen/7, xa_o2_bce_self_lelen_ub_p/5, xa_o2_bce_has_pj_in_pairs_p/3, xa_o2_bce_self_step_ge0_p/7, xa_o2_bce_merge_self_ge0/8, xa_o2_bce_merge_ext_ge0/6, xa_o2_bce_mark_esc/2, xa_o2_bce_flags_all_zero_p/1, xa_o2_bce_record_call/10, xa_o2_bce_push_list/4, xa_o2_bce_push_andor/7, xa_o2_bce_push_cond/7, xa_o2_bce_push_case/4, xa_o2_bce_push_letstar/8, xa_o2_bce_scan_loop/9, xa_o2_bce_seed_lelen/8, xa_o2_bce_seed_lelen_k/7, xa_o2_bce_seed_ge0/5, xa_o2_bce_any_ge0_p/1, xa_o2_bce_init_cands_with/10, xa_o2_bce_seed_fn_lelen/3, xa_o2_bce_seed_fn_ge0/3, xa_o2_bce_fn_benv0/5, xa_o2_bce_scan_defuns_with/9, xa_o2_bce_run_pass_with/10, xa_o2_bce_changed_names/4, xa_o2_bce_fixpt_dirty_with/11, xa_o2_bce_fixpt_with/11, xa_o2_bce_collect_ge0/3, xa_o2_bce_collect_lelen/3, xa_o2_bce_finalize/4, xa_o2_compute_bcetbl_with/4, xa_o2_fbip_seed_all/13, xa_o2_fbip_union_cands/6, xa_o2_fbip_filter_callers/4, xa_o2_lintbl_fbip/8, xa_o2_lintbl_task/1, xa_o2_compute_lintbl_mres/7, xa_ast_depth_push_vec/4, xa_ast_depth_scan_list/4, xa_ast_depth_loop/2, xa_ast_exceeds_depth_p/2, xa_ast_equal_push_vec/4, xa_ast_equal_step/3, xa_ast_equal_p/2, xa_o2_rw_keep_frec_p/1, xa_o2_rw_build_stubs/3, xa_o2_precompute_noalloc_retcnts/5, xa_o2_rw_collect_items/5, xa_o2_rw_chunk_loop/13, xa_o2_rw_chunk_worker/1, xa_o2_split_names_loop/5, xa_o2_mk_rw_tasks_loop/13, xa_o2_apply_rw_updates_mres/5, xa_o2_merge_rw_vec_mres/7, xa_o2_rw_defuns_par_mres/14, xa_o2_transform_mod_mres_opts/3, xa_o2_str_in_list_p/2, xa_o2_param_mlin_p/3, xa_o2_param_rlin_p/3, xa_o2_pre_cap_guard/2, xa_o2_pre_let_bnds_ok_p/1, xa_o2_pre_push_letstar/4, xa_o2_pre_push_cond/5, xa_o2_pre_push_case/3, xa_o2_pre_special_call_p/2, xa_o2_pre_check_call/9, xa_o2_pre_loop/5, xa_o2_pre_check_defuns_with/5, xa_o2_pre_seed_ffi_externs/2, xa_o2_precheck_mod_with/2, xa_o2_f64abi_count_f64/4, xa_o2_f64abi_bind_params/4, xa_o2_f64abi_st_raw_f64_nf/2, xa_o2_f64abi_raw_acc_fn_info/4, xa_o2_f64abi_expr_typ/6, xa_o2_f64abi_fixexpr_p/7, xa_o2_f64abi_gpr_arg_ok_p/8, xa_o2_f64abi_push_exprs/2, xa_o2_f64abi_all_f64_loop/8, xa_o2_f64abi_all_f64_p/8, xa_o2_f64abi_nonraw_vec_p/3, xa_o2_f64abi_is_f64_expr_p/8, xa_o2_f64abi_gpr_bi_p/10, xa_o2_f64abi_push_all/6, xa_o2_f64abi_push_seq/6, xa_o2_f64abi_push_andor/5, xa_o2_f64abi_push_cond/7, xa_o2_f64abi_bind_let/11, xa_o2_f64abi_bind_letstar/9, xa_o2_f64abi_push_call_args/9, xa_o2_f64abi_body_loop/8, xa_o2_f64abi_fn_ok_p/6, xa_o2_f64abi_seed/5, xa_o2_f64abi_fixpt_step/9, xa_o2_f64abi_fixpt/6, xa_o2_attach_f64abi/1, xa_o2_mv_last_expr/1, xa_cond_is_default_p/2, xa_case_is_def_head_p/1, xa_o2_mv_push_cond/5, xa_o2_mv_push_case/6, xa_o2_single_ret_opaque_p/1, xa_o2_single_ret_call_target/6, xa_o2_single_ret_call/5, xa_o2_single_ret_push/4, xa_o2_single_ret_loop/3, xa_o2_function_single_ret_p/4, xa_cap_one_mask/1, xa_caps_to_mask_loop/2, xa_caps_to_mask/1, xa_mask_to_caps/1, xa_fncap_add_cap/2, xa_fncap_cap_member_p/2, xa_fncap_union_caps/2, xa_fncap_split_dyn/3, xa_fncap_ext_lookup/2, xa_fncap_push_cond/3, xa_fncap_push_case/3, xa_fncap_push_let_rhss/3, xa_fncap_push_letstar/3, xa_fncap_st_new/1, xa_fncap_st_cap/2, xa_fncap_st_mask/2, xa_fncap_st_evars/2, xa_fncap_st_targ/2, xa_fncap_st_callee/2, xa_fncap_st_ind/1, xa_fncap_st_ind_tracked/1, xa_fncap_ind_join/2, xa_fncap_st_escbi/3, xa_fncap_st_escpv/3, xa_fncap_st_escfn/2, xa_fncap_st_esclam/3, xa_fncap_st_pmapfn/2, xa_fncap_st_pmaplam/3, xa_fncap_st_uniq_bit/2, xa_fncap_st_uniq/1, xa_fncap_rawt_fn_eff/1, xa_fncap_rawt_or_fn_eff/1, xa_fncap_init_bnd/3, xa_fncap_rawt_cont_eff/1, xa_fncap_bind_lam_params/2, xa_fncap_let_bnd_peff/2, xa_fncap_bind_let_bnds/3, xa_fncap_push_letstar_eff/4, xa_fncap_rawt_arg_eff/1, xa_fncap_rawt_arg_eff_list/2, xa_fncap_param_eff/2, xa_fncap_evars_all_in_p/2, xa_fncap_eff_params_loop/4, xa_fncap_callee_eff_params/2, xa_fncap_eff_param_at/2, xa_fncap_bnd_peff/2, xa_fncap_bnd_peff_any/2, xa_fncap_proj_bi_p/1, xa_fncap_fn_ret_evars_p/2, xa_fncap_eff_tracked_p/4, xa_fncap_noret/2, xa_fncap_ret_ctor_p/2, xa_fncap_let_bnd_val/4, xa_fncap_chk_evars_decl/4, xa_fncap_fmt_mask_loop/2, xa_fncap_fmt_mask/1, xa_fncap_any_in_list_p/2, xa_fncap_ho_kind/1, xa_fncap_ho_req/1, xa_fncap_is_inline_lam_p/1, xa_fncap_pure_worker_kind_p/1, xa_fncap_scan_pure_arg/7, xa_fncap_scan_par_vec/7, xa_fncap_scan_ho/7, xa_fncap_scan_eff_args/9, xa_fncap_expand_eff_args/7, xa_fncap_scan_eff_args_loop/9, xa_fncap_cont_kind/2, xa_fncap_container_ctor_p/2, xa_fncap_cont_items/2, xa_fncap_cont_split_loop/5, xa_fncap_cont_split/2, xa_fncap_all_eff_eps/4, xa_fncap_cb_target/4, xa_fncap_dyn_eff_params/4, xa_fncap_scan_ho_cb/8, xa_fncap_scan_call/7, xa_fncap_sym_in_list_p/2, xa_fncap_dup_bnd_p/3, xa_fncap_lam_has_eff_param_p/1, xa_fncap_direct_push_let_rhss/3, xa_fncap_direct_let_shadows_p/2, xa_fncap_direct_push_letstar/5, xa_fncap_direct_push_cond/3, xa_fncap_direct_push_case/3, xa_fncap_var_direct_loop/2, xa_fncap_scan_let_bnds/8, xa_fncap_scan_letstar_bnds/6, xa_fncap_values_comps/1, xa_fncap_push_values_loop/6, xa_fncap_push_values/4, xa_fncap_scan_loop/4, xa_fncap_targs_lams/2, xa_fncap_escbis_mask/3, xa_fncap_analyze_lam_work/15, xa_fncap_analyze_targs_loop/12, xa_fncap_analyze_lams/12, xa_fncap_has_unknown_ext_p/3, xa_fncap_collect_plams_loop/8, xa_fncap_push_body_loop/4, xa_fncap_push_body/3, xa_fncap_scan_exprs/5, xa_fncap_rawt_evars/2, xa_fncap_init_info/9, xa_fncap_merge_deps/4, xa_fncap_targ_mask_work/5, xa_fncap_targs_has_dyn_p/1, xa_fncap_targs_has_poly_or_ind_p/5, xa_fncap_merge_targs/6, xa_fncap_check_targs_loop/8, xa_fncap_targs_dyn_ee_p/6, xa_fncap_targs_cont_ee_p/5, xa_fncap_any_cont_ee_p/5, xa_fncap_fp_step/6, xa_fncap_fp_loop/5, xa_fncap_chk_decl_allowed/3, xa_fncap_chk_inf_caps/5, xa_fncap_fn_mask/3, xa_fncap_unknown_ext_p/4, xa_fncap_fn_hasdyn_p/4, xa_fncap_check_pmapfns/5, xa_fncap_any_dep_eff_p/6, xa_fncap_targs_has_poly_or_unk_p/4, xa_fncap_lam_eff_p/6, xa_fncap_check_pelams/7, xa_fncap_esc_what/1, xa_fncap_check_escbis/5, xa_fncap_check_escfns/8, xa_fncap_check_elams/10, xa_fncap_deps_ext_dyneff_p/3, xa_fncap_pass1_loop/10, xa_fncap_pelams_ind_p/1, xa_fncap_pmapfns_ind_p/3, xa_fncap_check_pmap_ind/7, xa_fncap_param_idx_map/3, xa_fncap_int_in_list_p/2, xa_fncap_param_ind_loop/8, xa_fncap_init_cands/7, xa_fncap_s_push/4, xa_fncap_s_push_let_rhss/4, xa_fncap_s_push_letstar/4, xa_fncap_s_push_cond/4, xa_fncap_s_push_case/4, xa_fncap_pure_ho_arg_p/12, xa_fncap_cand_args_ok_p/12, xa_fncap_verify_sites_loop/9, xa_fncap_verify_all_fns/7, xa_fncap_safe_ind_info/7, xa_fncap_pass2_loop/7, xa_fncap_mark_targs_clo_ok/4, xa_fncap_mark_all_clo_ok/4, xa_check_fn_caps_mod/2, xa_uq_dead_has_p/2, xa_uq_dead_mark/2, xa_uq_dead_join/3, xa_uq_env_vars/1, xa_uq_env_ldepth/1, xa_uq_env_adepth/1, xa_uq_env_lamfloor/1, xa_uq_env_set_vars/2, xa_uq_bind_shared_list/5, xa_uq_bind_params/4, xa_uq_consume_any/4, xa_uq_consume_to_uniq/5, xa_uq_join_vals/2, xa_uq_ro_1arg_p/1, xa_uq_ro_2arg_p/1, xa_uq_fresh_prod_type/2, xa_uq_fresh_ro_p/2, xa_uq_upd_result_base/2, xa_uq_upd_target_idx/2, xa_uq_sym_readable_ent/4, xa_uq_any_nonnull_p/1, xa_uq_utbl_get/2, xa_uq_has_uniq_param_p/2, xa_uq_chk_fn_val/3, xa_uq_chk_quote_fn/3, xa_uq_eval_seq/6, xa_uq_eval/7, xa_uq_par_ref_form_p/1, xa_uq_eval_form/8, xa_uq_eval_let/7, xa_uq_eval_letstar/7, xa_uq_eval_if/6, xa_uq_eval_cond/9, xa_uq_eval_case/6, xa_uq_eval_case_cls/9, xa_uq_eval_andor/8, xa_uq_eval_setq/6, xa_uq_eval_fn_args/9, xa_uq_collect_ro_borrows/3, xa_uq_check_borrows/2, xa_uq_eval_ro_args_loop/6, xa_uq_eval_ro_args/6, xa_uq_eval_call/8, xa_uq_eval_upd/9, xa_uq_cont/5, xa_uq_cont2/7, xa_uq_cont3/7, xa_uq_cont4/7, xa_uq_bind_let_list/5, xa_uq_check_funs_loop/5, xa_uq_check_tops_loop/7, xa_uq_mask_to_pu/4, xa_uq_build_tbl_loop/4, xa_uq_build_tbl/3, xa_uq_utbl_any_nonnil_p/2, xa_uq_utbl_nonempty_p/1, xa_uq_ps_has_uniq_p/1, xa_uq_scan_exprs_p/1, xa_uq_scan_funs_uses_p/2, xa_check_unique_mod/1, xa_rstl_get/2, xa_rstl_k/1, xa_rstl_mask/2, xa_rstl_mask_binder/2, xa_rstl_mask_binders/2, xa_rstl_strip_loop/2, xa_rstl_strip_params/1, xa_rstl_lam_ridx/1, xa_rstl_pack/1, xa_rstl_split/3, xa_rstl_nths/4, xa_rstl_cdrs/2, xa_rstl_rebuild/2, xa_rstl_tail_proper_p/2, xa_rstl_apply_raise/0, xa_rstl_apply_guard/2, xa_rstl_apply_wide/4, xa_rstl_tmp_sym/1, xa_rstl_apply_bnds/3, xa_rstl_apply_names/3, xa_rstl_apply_err/3, xa_rstl_apply_narrow/5, xa_rstl_mk_apply/4, xa_rstl_mk_call/3, xa_rstl_escape_err/0, xa_rstl_list/3, xa_rstl_callee/3, xa_rstl_lambda/3, xa_nth_cdr_safe/2, xa_rstl_let/7, xa_rstl_uniq_inner/1, xa_rstl_init_ridx/1, xa_rstl_init/3, xa_rstl_bind_var/3, xa_rstl_case_cls/5, xa_rstl_cond_cls/5, xa_rstl_callee_k/2, xa_rstl_callee_shape/3, xa_rstl_thread_chk/2, xa_rstl_expr/3, xa_rstl_shadowed_p/2, xa_rstl_form/5, xa_rstl_cont/2, xa_rstl_body/2, xa_rstl_collect/3, xa_rstl_has_rest_loop/1, xa_rstl_has_rest_qq/3, xa_rstl_has_rest_case/2, xa_rstl_push_forms/2, xa_rstl_has_rest_spine/2, xa_rstl_datum_form_p/1, xa_rstl_any_lam_rest_p/3, xa_rstl_fn_loop/3, xa_rstl_mask_user_name/4, xa_rstl_mask_user_builtins/3, xa_rstl_lower_cmod/1]).
 -export_type([xa_comp_ana_str_list/0, xa_comp_ana_str_pair/0, xa_comp_ana_pair_list/2]).
 
 %% List of strings used in compiler-analysis symbol and binding passes.
@@ -225,13 +225,14 @@ xa_cmod_trace_fn(Mod) ->
         false -> nil
     end.
 
-%% Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"`
-%% (preventing recursive tracing when the tracer calls `xa-std-json-str` -> `xa-json-plain-*`).
+%% Returns t when `fname` is an internal embedded stdlib helper excluded from `--trace "*"` (preventing recursive
+%% tracing when the tracer calls `xa-std-json-str` -> `xa-json-*` escapers, or traced key sorts reach `xa-u32-cmp`).
 % -spec xa_trace_std_helper_p(string()) -> boolean().
 xa_trace_std_helper_p(Fname) ->
     N = al_len(Fname),
     (((N >= 7) andalso (al_sub(Fname, 0, 7) =:= "xa-std-")) orelse
-        ((N >= 14) andalso (al_sub(Fname, 0, 14) =:= "xa-json-plain-")) orelse
+        ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-json-")) orelse
+        ((N >= 7) andalso (al_sub(Fname, 0, 7) =:= "xa-u32-")) orelse
         ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-kcmp-")) orelse
         ((N >= 8) andalso (al_sub(Fname, 0, 8) =:= "xa-pvec-"))).
 
@@ -2125,12 +2126,43 @@ xa_parse_type_hdr(Hdr, Errpfx) ->
         end
     end.
 
+%% Tests whether a `(a Trait1 Trait2)` constraint list names only plain trait symbols.
+xa_tr_cnames_ok_p(Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Xs) andalso Xs =/= [])) of
+            true -> nil;
+            false -> case (is_atom(al_car(Xs)) andalso
+                al_null(al_null(al_car(Xs))) andalso
+                al_null(xa_sym_bang_p(al_car(Xs)))) of
+                true -> xa_tr_cnames_ok_p(al_cdr(Xs));
+                false -> nil
+            end
+        end
+    end.
+
+%% Unwraps a trait-constrained header parameter `(a Ord)` to its bare type-parameter symbol so every
+%% existing header consumer keeps seeing a plain parameter list; plain parameters pass through.
+xa_tr_hdr_param_sym(P, Nstr) ->
+    case al_null((is_list(P) andalso P =/= [])) of
+        true -> P;
+        false -> case (al_truthy(xa_proper_list_p(P)) andalso
+            is_atom(al_car(P)) andalso
+            al_null(al_null(al_car(P))) andalso
+            al_null(xa_sym_bang_p(al_car(P))) andalso
+            al_pairp(al_cdr(P)) andalso
+            al_truthy(xa_tr_cnames_ok_p(al_cdr(P)))) of
+            true -> al_car(P);
+            false -> error(("Type error: invalid type parameter " ++ (format_sexp(P) ++ (" in " ++ Nstr))))
+        end
+    end.
+
 %% Validates generic type parameters and `!e` effect parameters on a `def`/`defun` header, separating them into `(tparams effparams)`.
 xa_parse_fn_tparams_loop(Ps, Nstr, SeenTp, SeenEff, TpAcc, EffAcc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> [lists:reverse(TpAcc), lists:reverse(EffAcc)];
         false ->
-            P = al_car(Ps),
+            P = xa_tr_hdr_param_sym(al_car(Ps), Nstr),
             case al_null(is_atom(P)) of
                 true -> error(("Type error: invalid type parameter " ++ (al_str(P) ++ (" in " ++ Nstr))));
                 false ->
@@ -5108,6 +5140,8 @@ xa_mac_top_needs_p(Forms) ->
                     (Hn =:= "struct") orelse
                     (Hn =:= "data") orelse
                     (Hn =:= "type") orelse
+                    (Hn =:= "trait") orelse
+                    (Hn =:= "impl") orelse
                     (Hn =:= "__xa_type_meta") orelse
                     (Hn =:= "def") orelse
                     (Hn =:= "def-") orelse
@@ -11049,108 +11083,120 @@ xa_chk_internal_form_b(Hd, Hn, Args, Istop, Rem, AllowStash) ->
                 end;
                 false -> case al_truthy(xa_chk_bad_op_head_opts(Hn, AllowStash)) of
                     true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Hd)));
-                    false -> case ((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) of
-                        true -> case (is_list(Args) andalso Args =/= []) of
-                            true ->
-                                xa_check_internal_loop(
-                                    xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)),
-                                    AllowStash
-                                );
-                            false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
-                        end;
-                        false -> case (Hn =:= "cond") of
-                            true -> xa_check_internal_loop(xa_chk_cond_cls(Args, Rem), AllowStash);
-                            false -> case (Hn =:= "case") of
+                    false -> case (al_truthy(Istop) andalso (Hn =:= "trait")) of
+                        true -> _Dok = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                        xa_check_internal_loop(Rem, AllowStash);
+                        false -> case (al_truthy(Istop) andalso (Hn =:= "impl")) of
+                            true -> case (is_list(Args) andalso Args =/= []) of
+                                true ->
+                                    _Dok_1 = xa_chk_decl_loop([al_car(Args)]),
+                                    xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), true, Rem), AllowStash);
+                                false -> xa_check_internal_loop(Rem, AllowStash)
+                            end;
+                            false -> case ((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) of
                                 true -> case (is_list(Args) andalso Args =/= []) of
-                                    true -> xa_check_internal_loop(al_cons([al_car(Args)], xa_chk_case_cls(al_cdr(Args), Rem)), AllowStash);
+                                    true ->
+                                        xa_check_internal_loop(
+                                            xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)),
+                                            AllowStash
+                                        );
                                     false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
                                 end;
-                                false -> case (Hn =:= "match") of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                        true -> xa_check_internal_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), AllowStash);
-                                        false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
-                                    end;
-                                    false -> case (Hn =:= "recv-match") of
-                                        true -> xa_check_internal_loop(xa_chk_recv_cls(Args, Rem), AllowStash);
-                                        false -> case (Hn =:= "lambda") of
+                                false -> case (Hn =:= "cond") of
+                                    true -> xa_check_internal_loop(xa_chk_cond_cls(Args, Rem), AllowStash);
+                                    false -> case (Hn =:= "case") of
+                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                            true -> xa_check_internal_loop(al_cons([al_car(Args)], xa_chk_case_cls(al_cdr(Args), Rem)), AllowStash);
+                                            false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
+                                        end;
+                                        false -> case (Hn =:= "match") of
                                             true -> case (is_list(Args) andalso Args =/= []) of
-                                                true ->
-                                                    _Pok_1 = xa_chk_typed_params(al_car(Args)),
-                                                    Lh = xa_parse_lambda_hdr(Args),
-                                                    _Rok = case al_truthy(al_nth(2, Lh)) of
-                                                        true -> xa_chk_decl_loop([al_nth(3, Lh)]);
-                                                        false -> true
-                                                    end,
-                                                    xa_check_internal_loop(xa_chk_push_exprs(al_nth(4, Lh), nil, Rem), AllowStash);
+                                                true -> xa_check_internal_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), AllowStash);
                                                 false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
                                             end;
-                                            false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true ->
-                                                        _Pok_2 = xa_chk_typed_params(al_car(Args)),
-                                                        xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), AllowStash);
-                                                    false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
-                                                end;
-                                                false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
+                                            false -> case (Hn =:= "recv-match") of
+                                                true -> xa_check_internal_loop(xa_chk_recv_cls(Args, Rem), AllowStash);
+                                                false -> case (Hn =:= "lambda") of
                                                     true -> case (is_list(Args) andalso Args =/= []) of
                                                         true ->
-                                                            Vn = al_car(Args),
-                                                            case is_atom(Vn) of
+                                                            _Pok_1 = xa_chk_typed_params(al_car(Args)),
+                                                            Lh = xa_parse_lambda_hdr(Args),
+                                                            _Rok = case al_truthy(al_nth(2, Lh)) of
+                                                                true -> xa_chk_decl_loop([al_nth(3, Lh)]);
+                                                                false -> true
+                                                            end,
+                                                            xa_check_internal_loop(xa_chk_push_exprs(al_nth(4, Lh), nil, Rem), AllowStash);
+                                                        false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
+                                                    end;
+                                                    false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
+                                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                                            true ->
+                                                                _Pok_2 = xa_chk_typed_params(al_car(Args)),
+                                                                xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), AllowStash);
+                                                            false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
+                                                        end;
+                                                        false -> case ((Hn =:= "setq") orelse (Hn =:= "defvar")) of
+                                                            true -> case (is_list(Args) andalso Args =/= []) of
                                                                 true ->
-                                                                    case al_truthy(xa_chk_bad_bind_p(al_str(Vn), (Hn =:= "setq"))) of
-                                                                        true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Vn)));
-                                                                        false -> xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), AllowStash)
+                                                                    Vn = al_car(Args),
+                                                                    case is_atom(Vn) of
+                                                                        true ->
+                                                                            case al_truthy(xa_chk_bad_bind_p(al_str(Vn), (Hn =:= "setq"))) of
+                                                                                true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Vn)));
+                                                                                false -> xa_check_internal_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), AllowStash)
+                                                                            end;
+                                                                        false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
                                                                     end;
                                                                 false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
                                                             end;
-                                                        false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
-                                                    end;
-                                                    false -> case (al_truthy(Istop) andalso
-                                                        ((Hn =:= "defun") orelse (Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))) of
-                                                        true -> Fn = case (is_list(Args) andalso Args =/= []) of
-                                                            true -> xa_def_hdr_name(al_car(Args));
-                                                            false -> nil
-                                                        end,
-                                                        case ((not (Fn =:= nil orelse Fn =:= [])) andalso
-                                                            al_pairp(al_cdr(Args)) andalso
-                                                            al_truthy(xa_chk_param_list_p(al_nth(1, Args)))) of
-                                                            true ->
-                                                                _Fnok = case al_truthy(xa_chk_bad_bind_p(al_str(Fn), nil)) of
-                                                                    true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Fn)));
-                                                                    false -> true
+                                                            false -> case (al_truthy(Istop) andalso
+                                                                ((Hn =:= "defun") orelse (Hn =:= "def") orelse (Hn =:= "def-") orelse (Hn =:= "defun-local"))) of
+                                                                true -> Fn = case (is_list(Args) andalso Args =/= []) of
+                                                                    true -> xa_def_hdr_name(al_car(Args));
+                                                                    false -> nil
                                                                 end,
-                                                                _Hdok = case al_pairp(al_car(Args)) of
-                                                                    true -> xa_chk_decl_loop([al_car(Args)]);
-                                                                    false -> true
-                                                                end,
-                                                                _Pok_3 = xa_chk_typed_params(al_nth(1, Args)),
-                                                                Rest = al_cdr(al_cdr(Args)),
-                                                                case al_truthy(xa_defun_has_ret_p(Rest)) of
+                                                                case ((not (Fn =:= nil orelse Fn =:= [])) andalso
+                                                                    al_pairp(al_cdr(Args)) andalso
+                                                                    al_truthy(xa_chk_param_list_p(al_nth(1, Args)))) of
                                                                     true ->
-                                                                        _Rok_1 = xa_chk_decl_loop([al_nth(1, Rest)]),
-                                                                        xa_check_internal_loop(xa_chk_push_exprs(al_cdr(al_cdr(Rest)), nil, Rem), AllowStash);
-                                                                    false -> xa_check_internal_loop(xa_chk_push_exprs(Rest, nil, Rem), AllowStash)
+                                                                        _Fnok = case al_truthy(xa_chk_bad_bind_p(al_str(Fn), nil)) of
+                                                                            true -> error(("Forbidden internal compiler op in user code: " ++ al_str(Fn)));
+                                                                            false -> true
+                                                                        end,
+                                                                        _Hdok = case al_pairp(al_car(Args)) of
+                                                                            true -> xa_chk_decl_loop([al_car(Args)]);
+                                                                            false -> true
+                                                                        end,
+                                                                        _Pok_3 = xa_chk_typed_params(al_nth(1, Args)),
+                                                                        Rest = al_cdr(al_cdr(Args)),
+                                                                        case al_truthy(xa_defun_has_ret_p(Rest)) of
+                                                                            true ->
+                                                                                _Rok_1 = xa_chk_decl_loop([al_nth(1, Rest)]),
+                                                                                xa_check_internal_loop(xa_chk_push_exprs(al_cdr(al_cdr(Rest)), nil, Rem), AllowStash);
+                                                                            false -> xa_check_internal_loop(xa_chk_push_exprs(Rest, nil, Rem), AllowStash)
+                                                                        end;
+                                                                    false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
                                                                 end;
-                                                            false -> xa_check_internal_loop(xa_chk_push_exprs(Args, nil, Rem), AllowStash)
-                                                        end;
-                                                        false -> case (al_truthy(Istop) andalso
-                                                            ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data") orelse (Hn =:= "type"))) of
-                                                            true -> _Dok = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
-                                                            xa_check_internal_loop(Rem, AllowStash);
-                                                            false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
-                                                                true -> xa_check_internal_loop(xa_chk_syms_or_exprs(Args, nil, Rem), AllowStash);
-                                                                false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
-                                                                    true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                                false -> case (al_truthy(Istop) andalso
+                                                                    ((Hn =:= "defstruct") orelse (Hn =:= "struct") orelse (Hn =:= "data") orelse (Hn =:= "type"))) of
+                                                                    true -> _Dok_2 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
                                                                     xa_check_internal_loop(Rem, AllowStash);
-                                                                    false -> case (al_truthy(Istop) andalso
-                                                                        (Hn =:= "module") andalso
-                                                                        (is_list(Args) andalso Args =/= []) andalso
-                                                                        al_truthy(xa_proper_list_p(Args))) of
-                                                                        true -> xa_check_internal_loop(
-                                                                            al_cons([al_car(Args)], xa_chk_push_exprs(al_cdr(Args), true, Rem)),
-                                                                            AllowStash
-                                                                        );
-                                                                        false -> xa_check_internal_loop(xa_chk_push_proper_exprs(Args, nil, Rem), AllowStash)
+                                                                    false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
+                                                                        true -> xa_check_internal_loop(xa_chk_syms_or_exprs(Args, nil, Rem), AllowStash);
+                                                                        false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
+                                                                            true -> _Dok_3 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                                            xa_check_internal_loop(Rem, AllowStash);
+                                                                            false -> case (al_truthy(Istop) andalso
+                                                                                (Hn =:= "module") andalso
+                                                                                (is_list(Args) andalso Args =/= []) andalso
+                                                                                al_truthy(xa_proper_list_p(Args))) of
+                                                                                true -> xa_check_internal_loop(
+                                                                                    al_cons([al_car(Args)], xa_chk_push_exprs(al_cdr(Args), true, Rem)),
+                                                                                    AllowStash
+                                                                                );
+                                                                                false -> xa_check_internal_loop(xa_chk_push_proper_exprs(Args, nil, Rem), AllowStash)
+                                                                            end
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -16015,80 +16061,86 @@ xa_mod_rw_top_list(GlobalDecls, Partial, Forms, Env, Stk, Acc) ->
                                             false -> [Cp | al_cons(xa_mod_rw_def_form(F, Env), Acc)]
                                         end
                                     );
-                                    false -> case (Hn =:= "defmacro") of
-                                        true -> xa_mod_rw_top_list(
-                                            GlobalDecls,
-                                            Partial,
-                                            al_cdr(Forms),
-                                            Env,
-                                            Stk,
-                                            al_cons(xa_mod_rw_defmacro_form(F, Env), Acc)
-                                        );
-                                        false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
-                                            true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
-                                            _Pchk = case al_truthy(xa_proper_list_p(F)) of
-                                                true -> true;
-                                                false -> error("Struct error: malformed struct form")
-                                            end,
-                                            Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
-                                            Alltypmap = xa_mod_all_types_env(Env),
-                                            Alltyps = xa_mod_put_tdecls(
-                                                xa_avl_keys_stk([Alltypmap], nil),
-                                                Alltypmap,
-                                                xa_avl_put("__all_tparams", Tpset, GlobalDecls)
-                                            ),
-                                            Fields = xa_mac_struct_fields_in_with(F, Alltyps, Tpset),
-                                            Qname = case (Curmod =:= nil orelse Curmod =:= []) of
-                                                true -> al_nth(0, Hinfo);
-                                                false -> (Curmod ++ ("/" ++ al_nth(0, Hinfo)))
-                                            end,
-                                            _Fchk = xa_mac_validate_fields(Fields, "Struct error", Qname, nil),
-                                            Nhdr = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
-                                            Nfs = xa_mod_rw_struct_fields(Fields, Tpset, Env, nil),
-                                            xa_mod_rw_top_list(
+                                    false -> case ((Hn =:= "trait") orelse (Hn =:= "impl")) of
+                                        true -> case (Curmod =:= nil orelse Curmod =:= []) of
+                                            true -> xa_mod_rw_top_list(GlobalDecls, Partial, al_cdr(Forms), Env, Stk, al_cons(F, Acc));
+                                            false -> error("Trait error: trait and impl declarations must appear outside (module ...)")
+                                        end;
+                                        false -> case (Hn =:= "defmacro") of
+                                            true -> xa_mod_rw_top_list(
                                                 GlobalDecls,
                                                 Partial,
                                                 al_cdr(Forms),
                                                 Env,
                                                 Stk,
-                                                al_cons([al_car(F) | al_cons(Nhdr, Nfs)], Acc)
+                                                al_cons(xa_mod_rw_defmacro_form(F, Env), Acc)
                                             );
-                                            false -> case (Hn =:= "data") of
-                                                true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
-                                                Tpset_1 = xa_str_list_to_avl(al_nth(2, Hinfo_1), nil),
-                                                Nhdr_1 = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
-                                                Nvs = xa_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_1, Env, nil),
+                                            false -> case ((Hn =:= "struct") orelse (Hn =:= "defstruct")) of
+                                                true -> Hinfo = xa_parse_type_hdr(al_nth(1, F), "Struct error"),
+                                                _Pchk = case al_truthy(xa_proper_list_p(F)) of
+                                                    true -> true;
+                                                    false -> error("Struct error: malformed struct form")
+                                                end,
+                                                Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
+                                                Alltypmap = xa_mod_all_types_env(Env),
+                                                Alltyps = xa_mod_put_tdecls(
+                                                    xa_avl_keys_stk([Alltypmap], nil),
+                                                    Alltypmap,
+                                                    xa_avl_put("__all_tparams", Tpset, GlobalDecls)
+                                                ),
+                                                Fields = xa_mac_struct_fields_in_with(F, Alltyps, Tpset),
+                                                Qname = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                    true -> al_nth(0, Hinfo);
+                                                    false -> (Curmod ++ ("/" ++ al_nth(0, Hinfo)))
+                                                end,
+                                                _Fchk = xa_mac_validate_fields(Fields, "Struct error", Qname, nil),
+                                                Nhdr = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
+                                                Nfs = xa_mod_rw_struct_fields(Fields, Tpset, Env, nil),
                                                 xa_mod_rw_top_list(
                                                     GlobalDecls,
                                                     Partial,
                                                     al_cdr(Forms),
                                                     Env,
                                                     Stk,
-                                                    al_cons([data | al_cons(Nhdr_1, Nvs)], Acc)
+                                                    al_cons([al_car(F) | al_cons(Nhdr, Nfs)], Acc)
                                                 );
-                                                false -> case (Hn =:= "type") of
-                                                    true -> case (al_null(xa_proper_list_p(F)) orelse (not (xa_list_len(F) =:= 3))) of
-                                                        true -> error("Type error: expected (type Name Target)");
-                                                        false ->
-                                                            Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Type error"),
-                                                            Tpset_2 = xa_str_list_to_avl(al_nth(2, Hinfo_2), nil),
-                                                            Nhdr_2 = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
-                                                            Ntgt = xa_mod_rw_type(al_nth(2, F), Tpset_2, Env),
-                                                            xa_mod_rw_top_list(
-                                                                GlobalDecls,
-                                                                Partial,
-                                                                al_cdr(Forms),
-                                                                Env,
-                                                                Stk,
-                                                                al_cons([type, Nhdr_2, Ntgt], Acc)
-                                                            )
-                                                    end;
-                                                    false -> Nf = xa_mod_rw_expr(F, nil, Env),
-                                                    Outf = case (Curmod =:= nil orelse Curmod =:= []) of
-                                                        true -> Nf;
-                                                        false -> ['__xa_mod_top', Curmod, Nf]
-                                                    end,
-                                                    xa_mod_rw_top_list(GlobalDecls, Partial, al_cdr(Forms), Env, Stk, al_cons(Outf, Acc))
+                                                false -> case (Hn =:= "data") of
+                                                    true -> Hinfo_1 = xa_parse_type_hdr(al_nth(1, F), "Data error"),
+                                                    Tpset_1 = xa_str_list_to_avl(al_nth(2, Hinfo_1), nil),
+                                                    Nhdr_1 = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
+                                                    Nvs = xa_mod_rw_data_vars(al_cdr(al_cdr(F)), Curmod, Tpset_1, Env, nil),
+                                                    xa_mod_rw_top_list(
+                                                        GlobalDecls,
+                                                        Partial,
+                                                        al_cdr(Forms),
+                                                        Env,
+                                                        Stk,
+                                                        al_cons([data | al_cons(Nhdr_1, Nvs)], Acc)
+                                                    );
+                                                    false -> case (Hn =:= "type") of
+                                                        true -> case (al_null(xa_proper_list_p(F)) orelse (not (xa_list_len(F) =:= 3))) of
+                                                            true -> error("Type error: expected (type Name Target)");
+                                                            false ->
+                                                                Hinfo_2 = xa_parse_type_hdr(al_nth(1, F), "Type error"),
+                                                                Tpset_2 = xa_str_list_to_avl(al_nth(2, Hinfo_2), nil),
+                                                                Nhdr_2 = xa_mod_rw_top_hdr(al_nth(1, F), Curmod),
+                                                                Ntgt = xa_mod_rw_type(al_nth(2, F), Tpset_2, Env),
+                                                                xa_mod_rw_top_list(
+                                                                    GlobalDecls,
+                                                                    Partial,
+                                                                    al_cdr(Forms),
+                                                                    Env,
+                                                                    Stk,
+                                                                    al_cons([type, Nhdr_2, Ntgt], Acc)
+                                                                )
+                                                        end;
+                                                        false -> Nf = xa_mod_rw_expr(F, nil, Env),
+                                                        Outf = case (Curmod =:= nil orelse Curmod =:= []) of
+                                                            true -> Nf;
+                                                            false -> ['__xa_mod_top', Curmod, Nf]
+                                                        end,
+                                                        xa_mod_rw_top_list(GlobalDecls, Partial, al_cdr(Forms), Env, Stk, al_cons(Outf, Acc))
+                                                    end
                                                 end
                                             end
                                         end
@@ -18878,13 +18930,29 @@ xa_ta_xif_expand_if(Forms, Ifm) ->
 %% enforces privacy.
 xa_expand_macros_body(Forms0, Nodelim) ->
     _Pre = xa_mod_chk_privs_pre(Forms0),
-    Forms = xa_expand_type_aliases_lim(Forms0, nil, Nodelim),
+    Need = xa_tr_needs_p(Forms0),
+    Pa = case al_truthy(Need) of
+        true -> xa_tr_pass_a(Forms0, nil);
+        false -> nil
+    end,
+    Forms = xa_expand_type_aliases_lim(
+        case al_truthy(Need) of
+            true -> al_car(Pa);
+            false -> Forms0
+        end,
+        nil,
+        Nodelim
+    ),
     Stbl0 = xa_mac_collect_structs(Forms, nil),
     Stbl = case (Nodelim > 0) of
         true -> xa_avl_put("__sbx_nodelim", Nodelim, Stbl0);
         false -> Stbl0
     end,
-    Res = xa_mac_expand_top_loop(Forms, Stbl, al_cons(1, xa_mac_used_names(Forms, nil)), nil),
+    Res0 = xa_mac_expand_top_loop(Forms, Stbl, al_cons(1, xa_mac_used_names(Forms, nil)), nil),
+    Res = case al_truthy(Need) of
+        true -> xa_tr_pass_b(Res0, al_cdr(Pa));
+        false -> Res0
+    end,
     _Chk = case (Nodelim > 0) of
         true -> xa_mac_sbx_chk(Res, Stbl);
         false -> true
@@ -18901,6 +18969,2477 @@ xa_expand_macros_lim(Forms, Nodelim) ->
 %% Unbounded macro-expansion entry point used by whole-program AOT and JIT compilation.
 xa_expand_macros(Forms) ->
     xa_expand_macros_lim(Forms, 0).
+
+%% Caps the monomorphization chain so mutually instantiating constrained generics fail closed instead of
+%% specializing forever.
+xa_tr_depth_cap() ->
+    16.
+
+%% Tests whether a character code is ASCII lowercase or a digit, the only bytes a mangled name keeps.
+xa_tr_mangle_ok_p(C) ->
+    (((C >= 97) andalso (C =< 122)) orelse ((C >= 48) andalso (C =< 57))).
+
+%% Rewrites every character outside `[a-z0-9]` to `_` so the shared mangling contract stays deterministic.
+xa_tr_sanitize_loop(S, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_tr_sanitize_loop(
+                S,
+                (I + 1),
+                N,
+                (Acc ++ case al_truthy(xa_tr_mangle_ok_p(al_at(S, I))) of
+                    true -> al_sub(S, I, (I + 1));
+                    false -> "_"
+                end)
+            )
+    end.
+
+%% Lowercases a trait, type or method component and sanitizes it for use inside a generated name.
+xa_tr_sanitize(S) ->
+    Low = string:lowercase(S),
+    xa_tr_sanitize_loop(Low, 0, al_len(Low), "").
+
+%% Builds the impl helper name `__xat_impl_<trait>_<type>_<method>` of the shared naming contract.
+xa_tr_impl_name(Tr, Ty, M) ->
+    ("__xat_impl_" ++ (xa_tr_sanitize(Tr) ++ ("_" ++ (xa_tr_sanitize(Ty) ++ ("_" ++ xa_tr_sanitize(M)))))).
+
+%% Appends one `_<type>` component per concrete type argument of a monomorphized instance.
+xa_tr_spec_sfx(Tys, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> Acc;
+        false -> xa_tr_spec_sfx(al_cdr(Tys), (Acc ++ ("_" ++ xa_tr_sanitize(al_car(Tys)))))
+    end.
+
+%% Builds the specialization name `<fn>__xat_<type>...` of the shared naming contract.
+xa_tr_spec_name(Fn, Tys) ->
+    (string:lowercase(Fn) ++ ("__xat" ++ xa_tr_spec_sfx(Tys, ""))).
+
+%% Primitive types a trait may be implemented for, alongside named struct and ADT types.
+xa_tr_prim_type_p(S) ->
+    xa_str_in(S, ["i64", "f64", "str", "sym", "bool"]).
+
+%% Returns the lowercase name of a named type expression, or nil for compound and non-type shapes.
+xa_tr_tyname(Ty) ->
+    case (Ty =:= nil orelse Ty =:= []) of
+        true -> nil;
+        false -> case is_atom(Ty) of
+            true -> string:lowercase(al_str(Ty));
+            false -> nil
+        end
+    end.
+
+%% Renders a type expression for an error message or for structural type comparison.
+xa_tr_ty_show(Ty) ->
+    case (Ty =:= nil orelse Ty =:= []) of
+        true -> "?";
+        false -> case is_atom(Ty) of
+            true -> al_str(Ty);
+            false -> case is_list(Ty) of
+                true -> Ty;
+                false -> format_sexp(Ty)
+            end
+        end
+    end.
+
+%% Case-insensitive structural key of a type expression, the comparison used by every signature check.
+xa_tr_ty_key(Ty) ->
+    string:lowercase(xa_tr_ty_show(Ty)).
+
+%% Tests whether any `!`-prefixed uniqueness or effect token appears inside a type expression.
+xa_tr_has_bang_loop(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_tr_has_bang_loop(Rem);
+                false -> case is_atom(X) of
+                    true -> case al_truthy(xa_sym_bang_p(X)) of
+                        true -> true;
+                        false -> xa_tr_has_bang_loop(Rem)
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_tr_has_bang_loop([al_car(X) | al_cons(al_cdr(X), Rem)]);
+                        false -> xa_tr_has_bang_loop(Rem)
+                    end
+                end
+            end
+    end.
+
+%% Entry point of the `!unique` / `!effect` ban inside trait method parameter and return types.
+xa_tr_has_bang_p(X) ->
+    xa_tr_has_bang_loop([X]).
+
+%% Substitutes one type-parameter name with a concrete type inside a declared type expression.
+xa_tr_subst_tp(Ty, Tp, Tysym) ->
+    case (Ty =:= nil orelse Ty =:= []) of
+        true -> Ty;
+        false -> case is_atom(Ty) of
+            true -> case (string:lowercase(al_str(Ty)) =:= Tp) of
+                true -> Tysym;
+                false -> Ty
+            end;
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> al_cons(xa_tr_subst_tp1(al_car(Ty), Tp, Tysym), xa_tr_subst_tp1(al_cdr(Ty), Tp, Tysym));
+                false -> Ty
+            end
+        end
+    end.
+
+%% Indirection keeping `xa-tr-subst-tp` free of non-tail direct self-recursion.
+xa_tr_subst_tp1(Ty, Tp, Tysym) ->
+    xa_tr_subst_tp(Ty, Tp, Tysym).
+
+%% Substitutes a whole type-parameter environment inside a declared type expression.
+xa_tr_subst_env(Ty, Tyenv) ->
+    case (Ty =:= nil orelse Ty =:= []) of
+        true -> Ty;
+        false -> case is_atom(Ty) of
+            true -> Hit = xa_avl_get(string:lowercase(al_str(Ty)), Tyenv),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> Ty;
+                false -> al_cdr(Hit)
+            end;
+            false -> case (is_list(Ty) andalso Ty =/= []) of
+                true -> al_cons(xa_tr_subst_one(al_car(Ty), Tyenv), xa_tr_subst_one(al_cdr(Ty), Tyenv));
+                false -> Ty
+            end
+        end
+    end.
+
+%% Indirection keeping `xa-tr-subst-env` free of non-tail direct self-recursion.
+xa_tr_subst_one(Ty, Tyenv) ->
+    xa_tr_subst_env(Ty, Tyenv).
+
+%% Flattens a `(!io !fs)` capability list into lowercase names for order-insensitive comparison.
+xa_tr_norm_effs_loop(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (is_list(Xs) andalso Xs =/= []) of
+            true -> xa_tr_norm_effs_loop(al_cdr(Xs), al_cons(string:lowercase(al_str(al_car(Xs))), Acc));
+            false -> lists:reverse(Acc)
+        end
+    end.
+
+%% Normalizes the optional effect clause of a trait or impl method into a comparable name list.
+xa_tr_norm_effs(Has, Raw) ->
+    case (Has =:= nil orelse Has =:= []) of
+        true -> nil;
+        false -> case is_atom(Raw) of
+            true -> [string:lowercase(al_str(Raw))];
+            false -> xa_tr_norm_effs_loop(Raw, nil)
+        end
+    end.
+
+%% Tests membership of one effect name inside a normalized clause.
+xa_tr_eff_member_p(E, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (E =:= al_car(Xs)) of
+            true -> true;
+            false -> xa_tr_eff_member_p(E, al_cdr(Xs))
+        end
+    end.
+
+%% Tests that every effect of the first clause appears in the second.
+xa_tr_eff_subset_p(As, Bs) ->
+    case (As =:= nil orelse As =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_eff_member_p(al_car(As), Bs)) of
+            true -> xa_tr_eff_subset_p(al_cdr(As), Bs);
+            false -> nil
+        end
+    end.
+
+%% Compares two effect clauses as sets so declaration order never changes acceptance.
+xa_tr_eff_same_p(As, Bs) ->
+    case al_truthy(xa_tr_eff_subset_p(As, Bs)) of
+        true ->
+            xa_tr_eff_subset_p(Bs, As);
+        false -> nil
+    end.
+
+%% Validates one typed trait method parameter, returning `(name . type)`.
+xa_tr_parse_param(P, Mdisp, Tdisp) ->
+    case ((is_list(P) andalso P =/= []) andalso
+        al_truthy(xa_proper_list_p(P)) andalso
+        is_atom(al_car(P)) andalso
+        al_pairp(al_cdr(P)) andalso
+        al_null(al_cdr(al_cdr(P)))) of
+        true -> al_cons(string:lowercase(al_str(al_car(P))), al_nth(1, P));
+        false -> error(("Trait error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " requires typed parameters ((x a) ...)")))))
+    end.
+
+%% Collects and validates the typed parameter list of one trait method.
+xa_tr_parse_params(Ps, Mdisp, Tdisp, Seen, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> error(("Trait error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " has a malformed parameter list")))));
+            false -> Pr = xa_tr_parse_param(al_car(Ps), Mdisp, Tdisp),
+            _Dup = case al_truthy(xa_sb_has_p(al_car(Pr), Seen)) of
+                true -> error(("Trait error: duplicate parameter " ++ (al_car(Pr) ++ (" in method " ++ (Mdisp ++ (" of trait " ++ Tdisp))))));
+                false -> true
+            end,
+            xa_tr_parse_params(al_cdr(Ps), Mdisp, Tdisp, xa_avl_put(al_car(Pr), true, Seen), al_cons(Pr, Acc))
+        end
+    end.
+
+%% Index of the first parameter declared with the trait's own type parameter: the dispatch position.
+xa_tr_disp_idx(Ps, Tp, I) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> -1;
+        false -> case (xa_tr_tyname(al_cdr(al_car(Ps))) =:= Tp) of
+            true -> I;
+            false -> xa_tr_disp_idx(al_cdr(Ps), Tp, (I + 1))
+        end
+    end.
+
+%% Validates one trait method form into `(mlow mdisp params ret effs dispatch-index)`.
+xa_tr_parse_method(M, Tdisp, Tp) ->
+    _Sh = case ((is_list(M) andalso M =/= []) andalso
+        al_truthy(xa_proper_list_p(M)) andalso
+        is_atom(al_car(M)) andalso
+        al_pairp(al_cdr(M))) of
+        true -> true;
+        false -> error(("Trait error: malformed method in trait " ++ Tdisp))
+    end,
+    Mdisp = al_str(al_car(M)),
+    Mlow = string:lowercase(Mdisp),
+    Ps = al_nth(1, M),
+    Rest = al_cdr(al_cdr(M)),
+    _Ret = case ((is_list(Rest) andalso Rest =/= []) andalso
+        is_atom(al_car(Rest)) andalso
+        (al_str(al_car(Rest)) =:= "->") andalso
+        al_pairp(al_cdr(Rest))) of
+        true -> true;
+        false -> error(("Trait error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " must declare a return type")))))
+    end,
+    Ret = al_nth(1, Rest),
+    Effraw = al_cdr(al_cdr(Rest)),
+    _Eok = case ((Effraw =:= nil orelse Effraw =:= []) orelse al_null(al_cdr(Effraw))) of
+        true -> true;
+        false -> error(("Trait error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ " has a malformed effect clause")))))
+    end,
+    Has = (not (Effraw =:= nil orelse Effraw =:= [])),
+    Effs = xa_tr_norm_effs(
+        Has,
+        case al_truthy(Has) of
+            true -> al_car(Effraw);
+            false -> nil
+        end
+    ),
+    _Bang = case (al_truthy(xa_tr_has_bang_p(Ps)) orelse al_truthy(xa_tr_has_bang_p(Ret))) of
+        true -> error(("Trait error: uniqueness annotation ! is not supported in the signature of method " ++ (Mdisp ++ (" of trait " ++ Tdisp))));
+        false -> true
+    end,
+    Params = xa_tr_parse_params(Ps, Mdisp, Tdisp, nil, nil),
+    Idx = xa_tr_disp_idx(Params, Tp, 0),
+    _Idx = case (Idx < 0) of
+        true -> error(("Trait error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" must take a parameter of type " ++ Tp))))));
+        false -> true
+    end,
+    [Mlow, Mdisp, Params, Ret, Effs, Idx].
+
+%% Validates every method of one trait, rejecting duplicates and collisions with other traits in scope.
+xa_tr_parse_methods(Ms, Tdisp, Tp, Ctx, Seen, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_null((is_list(Ms) andalso Ms =/= [])) of
+            true -> error(("Trait error: malformed trait " ++ Tdisp));
+            false -> Rec = xa_tr_parse_method(al_car(Ms), Tdisp, Tp),
+            Mlow = al_nth(0, Rec),
+            _Dup = case al_truthy(xa_sb_has_p(Mlow, Seen)) of
+                true -> error(("Trait error: duplicate method " ++ (al_nth(1, Rec) ++ (" in trait " ++ Tdisp))));
+                false -> true
+            end,
+            Hit = xa_avl_get(("m:" ++ Mlow), Ctx),
+            _Col = case (Hit =:= nil orelse Hit =:= []) of
+                true -> true;
+                false -> error(("Trait error: method " ++ (al_nth(1, Rec) ++ (" of trait " ++ (Tdisp ++ (" collides with trait " ++ al_cdr(Hit)))))))
+            end,
+            xa_tr_parse_methods(al_cdr(Ms), Tdisp, Tp, Ctx, xa_avl_put(Mlow, true, Seen), al_cons(Rec, Acc))
+        end
+    end.
+
+%% Registers each method of a trait in the global method-to-trait index.
+xa_tr_add_methods(Recs, Tlow, Ctx) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Ctx;
+        false -> xa_tr_add_methods(al_cdr(Recs), Tlow, xa_avl_put(("m:" ++ al_nth(0, al_car(Recs))), Tlow, Ctx))
+    end.
+
+%% Validates one `(trait (Name a) (method ...) ...)` declaration into the shared trait table.
+xa_tr_add_trait(F, Ctx) ->
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_nth(1, F);
+        false -> nil
+    end,
+    _Sh = case (al_truthy(xa_proper_list_p(F)) andalso
+        (is_list(Hdr) andalso Hdr =/= []) andalso
+        al_truthy(xa_proper_list_p(Hdr)) andalso
+        is_atom(al_car(Hdr))) of
+        true -> true;
+        false -> error("Trait error: expected (trait (Name a) (method ((x a) ...) -> R) ...)")
+    end,
+    Disp = al_str(al_car(Hdr)),
+    Low = string:lowercase(Disp),
+    Tps = al_cdr(Hdr),
+    _Np = case ((is_list(Tps) andalso Tps =/= []) andalso al_null(al_cdr(Tps)) andalso is_atom(al_car(Tps))) of
+        true -> true;
+        false -> error(("Trait error: trait " ++ (Disp ++ " expects exactly 1 type parameter")))
+    end,
+    _Eff = case al_truthy(xa_sym_bang_p(al_car(Tps))) of
+        true -> error(("Trait error: effect parameters are not supported in the header of trait " ++ Disp));
+        false -> true
+    end,
+    Tpraw = al_str(al_car(Tps)),
+    Tp = string:lowercase(Tpraw),
+    _Tpok = case (al_truthy(xa_builtin_type_name_p(Tp)) orelse (string_find(Tpraw, "/", 0) >= 0)) of
+        true -> error(("Trait error: invalid type parameter " ++ (Tpraw ++ (" in trait " ++ Disp))));
+        false -> true
+    end,
+    _Nmok = case (al_truthy(xa_builtin_type_name_p(Low)) orelse (string_find(Disp, "/", 0) >= 0)) of
+        true -> error(("Trait error: invalid trait name " ++ Disp));
+        false -> true
+    end,
+    _Dup = case al_truthy(xa_sb_has_p(("t:" ++ Low), Ctx)) of
+        true -> error(("Trait error: duplicate trait " ++ Disp));
+        false -> true
+    end,
+    Ms = al_cdr(al_cdr(F)),
+    _M0 = case (is_list(Ms) andalso Ms =/= []) of
+        true -> true;
+        false -> error(("Trait error: trait " ++ (Disp ++ " declares no methods")))
+    end,
+    Recs = xa_tr_parse_methods(Ms, Disp, Tp, Ctx, nil, nil),
+    Ctx1 = xa_avl_put(("t:" ++ Low), [Disp, Tp, Recs], Ctx),
+    xa_tr_add_methods(Recs, Low, Ctx1).
+
+%% Records a struct or variant field accessor so monomorphization can infer the type it reads back.
+xa_tr_add_fields(Owner, Fields, Ctx) ->
+    case al_null((is_list(Fields) andalso Fields =/= [])) of
+        true -> Ctx;
+        false ->
+            Fl = al_car(Fields),
+            Fname = case is_atom(Fl) of
+                true -> string:lowercase(al_str(Fl));
+                false -> case ((is_list(Fl) andalso Fl =/= []) andalso is_atom(al_car(Fl))) of
+                    true -> string:lowercase(al_str(al_car(Fl)));
+                    false -> nil
+                end
+            end,
+            Fty = case ((is_list(Fl) andalso Fl =/= []) andalso al_pairp(al_cdr(Fl))) of
+                true -> al_nth(1, Fl);
+                false -> nil
+            end,
+            Ctx1 = case (Fname =:= nil orelse Fname =:= []) of
+                true -> Ctx;
+                false -> xa_avl_put(("acc:" ++ (Owner ++ ("-" ++ Fname))), Fty, Ctx)
+            end,
+            xa_tr_add_fields(Owner, al_cdr(Fields), Ctx1)
+    end.
+
+%% Records every ADT variant constructor and its accessors under the owning data type.
+xa_tr_add_variants(Tlow, Vars, Ctx) ->
+    case al_null((is_list(Vars) andalso Vars =/= [])) of
+        true -> Ctx;
+        false ->
+            V = al_car(Vars),
+            Vlow = case is_atom(V) of
+                true -> string:lowercase(al_str(V));
+                false -> case ((is_list(V) andalso V =/= []) andalso is_atom(al_car(V))) of
+                    true -> string:lowercase(al_str(al_car(V)));
+                    false -> nil
+                end
+            end,
+            Ctx1 = case (Vlow =:= nil orelse Vlow =:= []) of
+                true -> Ctx;
+                false -> xa_avl_put(("var:" ++ Vlow), Tlow, Ctx)
+            end,
+            Ctx2 = case (al_truthy(Vlow) andalso (is_list(V) andalso V =/= [])) of
+                true -> xa_tr_add_fields(Vlow, al_cdr(V), Ctx1);
+                false -> Ctx1
+            end,
+            xa_tr_add_variants(Tlow, al_cdr(Vars), Ctx2)
+    end.
+
+%% Display name of a user type header, or nil when the header is malformed.
+xa_tr_hdr_disp(Hdr) ->
+    case (Hdr =:= nil orelse Hdr =:= []) of
+        true -> nil;
+        false -> case is_atom(Hdr) of
+            true -> al_str(Hdr);
+            false -> case ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr))) of
+                true -> al_str(al_car(Hdr));
+                false -> nil
+            end
+        end
+    end.
+
+%% Collects every user type name, constructor and accessor a trait impl or type inference may name.
+xa_tr_collect_types(Forms, Ctx) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Ctx;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    Disp = xa_tr_hdr_disp(al_nth(1, F)),
+                    case (al_truthy(Disp) andalso ((Hn =:= "struct") orelse (Hn =:= "defstruct"))) of
+                        true -> Low = string:lowercase(Disp),
+                        C1 = xa_avl_put(("ty:" ++ Low), Disp, Ctx),
+                        C2 = xa_avl_put(("mk:make-" ++ Low), Low, C1),
+                        xa_tr_collect_types(al_cdr(Forms), xa_tr_add_fields(Low, al_cdr(al_cdr(F)), C2));
+                        false -> case (al_truthy(Disp) andalso (Hn =:= "data")) of
+                            true -> Low_1 = string:lowercase(Disp),
+                            C1_1 = xa_avl_put(("ty:" ++ Low_1), Disp, Ctx),
+                            xa_tr_collect_types(al_cdr(Forms), xa_tr_add_variants(Low_1, al_cdr(al_cdr(F)), C1_1));
+                            false -> case ((Hn =:= "__xa_struct_meta") andalso is_list(al_nth(1, F))) of
+                                true -> Low_2 = string:lowercase(al_nth(1, F)),
+                                xa_tr_collect_types(
+                                    al_cdr(Forms),
+                                    xa_avl_put(("mk:make-" ++ Low_2), Low_2, xa_avl_put(("ty:" ++ Low_2), Low_2, Ctx))
+                                );
+                                false -> case ((Hn =:= "__xa_data_meta") andalso is_list(al_nth(1, F))) of
+                                    true -> Low_3 = string:lowercase(al_nth(1, F)),
+                                    xa_tr_collect_types(al_cdr(Forms), xa_avl_put(("ty:" ++ Low_3), Low_3, Ctx));
+                                    false -> xa_tr_collect_types(al_cdr(Forms), Ctx)
+                                end
+                            end
+                        end
+                    end;
+                false -> xa_tr_collect_types(al_cdr(Forms), Ctx)
+            end
+    end.
+
+%% Collects and validates every `(trait ...)` declaration of the program.
+xa_tr_collect_traits(Forms, Ctx) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Ctx;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "trait")) of
+                true -> xa_tr_collect_traits(al_cdr(Forms), xa_tr_add_trait(F, Ctx));
+                false -> xa_tr_collect_traits(al_cdr(Forms), Ctx)
+            end
+    end.
+
+%% Display name of an impl target type, falling back to the lowercase name for primitives.
+xa_tr_type_disp(Tylow, Ctx) ->
+    Hit = case (Tylow =:= nil orelse Tylow =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("ty:" ++ Tylow), Ctx)
+    end,
+    case (Hit =:= nil orelse Hit =:= []) of
+        true ->
+            case (Tylow =:= nil orelse Tylow =:= []) of
+                true -> "?";
+                false -> Tylow
+            end;
+        false -> al_cdr(Hit)
+    end.
+
+%% Looks up one declared method of a trait by its lowercase name.
+xa_tr_find_method(Recs, Mlow) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> nil;
+        false -> case (al_nth(0, al_car(Recs)) =:= Mlow) of
+            true -> al_car(Recs);
+            false -> xa_tr_find_method(al_cdr(Recs), Mlow)
+        end
+    end.
+
+%% Validates that an impl method's declared parameters match the trait signature at the target type.
+xa_tr_chk_params(Ips, Tps, Tp, Tysym, Mdisp, Tdisp, Tydisp, I) ->
+    case ((Ips =:= nil orelse Ips =:= []) andalso (Tps =:= nil orelse Tps =:= [])) of
+        true -> true;
+        false -> case ((Ips =:= nil orelse Ips =:= []) orelse (Tps =:= nil orelse Tps =:= [])) of
+            true -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " has the wrong parameter count")))))));
+            false -> Ip = al_car(Ips),
+            Want = xa_tr_subst_tp(al_cdr(al_car(Tps)), Tp, Tysym),
+            _Sh = case ((is_list(Ip) andalso Ip =/= []) andalso
+                al_truthy(xa_proper_list_p(Ip)) andalso
+                is_atom(al_car(Ip)) andalso
+                al_pairp(al_cdr(Ip))) of
+                true -> true;
+                false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " requires typed parameters")))))))
+            end,
+            _Ty = case (xa_tr_ty_key(al_nth(1, Ip)) =:= xa_tr_ty_key(Want)) of
+                true -> true;
+                false -> error(("Impl error: parameter " ++ (al_str(al_car(Ip)) ++ (" of method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" must have type " ++ xa_tr_ty_show(Want)))))))))))
+            end,
+            xa_tr_chk_params(al_cdr(Ips), al_cdr(Tps), Tp, Tysym, Mdisp, Tdisp, Tydisp, (I + 1))
+        end
+    end.
+
+%% Lowers one impl method `def` to its mangled definition after checking it against the trait signature.
+xa_tr_lower_method(D, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen) ->
+    _Sh = case ((is_list(D) andalso D =/= []) andalso
+        is_atom(al_car(D)) andalso
+        al_truthy(xa_proper_list_p(D)) andalso
+        al_truthy(xa_str_in(string:lowercase(al_str(al_car(D))), ["def", "defun"])) andalso
+        al_pairp(al_cdr(D)) andalso
+        is_atom(al_nth(1, D)) andalso
+        al_pairp(al_cdr(al_cdr(D)))) of
+        true -> true;
+        false -> error(("Impl error: expected (def method ((x T) ...) -> R body) in impl of trait " ++ (Tdisp ++ (" for " ++ Tydisp))))
+    end,
+    Mdisp = al_str(al_nth(1, D)),
+    Mlow = string:lowercase(Mdisp),
+    Tp = al_nth(1, Trec),
+    Mrec = xa_tr_find_method(al_nth(2, Trec), Mlow),
+    _Known = case (Mrec =:= nil orelse Mrec =:= []) of
+        true -> error(("Impl error: trait " ++ (Tdisp ++ (" has no method " ++ Mdisp))));
+        false -> true
+    end,
+    _Dup = case al_truthy(xa_sb_has_p(Mlow, Seen)) of
+        true -> error(("Impl error: duplicate method " ++ (Mdisp ++ (" in impl of trait " ++ (Tdisp ++ (" for " ++ Tydisp))))));
+        false -> true
+    end,
+    Ips = al_nth(2, D),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(D)))),
+    Hasret = al_nth(0, Sig),
+    Rawret = al_nth(1, Sig),
+    Hascap = al_nth(2, Sig),
+    Rawcap = al_nth(3, Sig),
+    Body = al_nth(4, Sig),
+    _R = case al_truthy(Hasret) of
+        true -> true;
+        false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " must declare a return type")))))))
+    end,
+    _B = case (is_list(Body) andalso Body =/= []) of
+        true -> true;
+        false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " has no body")))))))
+    end,
+    _P = xa_tr_chk_params(Ips, al_nth(2, Mrec), Tp, Tysym, Mdisp, Tdisp, Tydisp, 0),
+    Want = xa_tr_subst_tp(al_nth(3, Mrec), Tp, Tysym),
+    _Rt = case (xa_tr_ty_key(Rawret) =:= xa_tr_ty_key(Want)) of
+        true -> true;
+        false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" must return " ++ xa_tr_ty_show(Want)))))))))
+    end,
+    _Ef = case al_truthy(xa_tr_eff_same_p(xa_tr_norm_effs(Hascap, Rawcap), al_nth(4, Mrec))) of
+        true -> true;
+        false -> error(("Impl error: method " ++ (Mdisp ++ (" of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " declares effects that differ from the trait")))))))
+    end,
+    Nm = al_sym(xa_tr_impl_name(Tlow, Tylow, Mlow)),
+    Tail = case al_truthy(Hascap) of
+        true -> al_cons(Rawcap, Body);
+        false -> Body
+    end,
+    [Mlow | [def | [Nm | [Ips | ['->' | al_cons(Rawret, Tail)]]]]].
+
+%% Lowers each method of one impl, returning `(lowered-defs . implemented-method-set)`.
+xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen, Acc) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> al_cons(lists:reverse(Acc), Seen);
+        false ->
+            R = xa_tr_lower_method(al_car(Ds), Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, Seen),
+            xa_tr_lower_methods(
+                al_cdr(Ds),
+                Trec,
+                Tlow,
+                Tdisp,
+                Tylow,
+                Tydisp,
+                Tysym,
+                xa_avl_put(al_car(R), true, Seen),
+                al_cons(al_cdr(R), Acc)
+            )
+    end.
+
+%% Fails closed when an impl leaves any declared trait method unimplemented.
+xa_tr_chk_complete(Recs, Seen, Tdisp, Tydisp) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sb_has_p(al_nth(0, al_car(Recs)), Seen)) of
+            true -> xa_tr_chk_complete(al_cdr(Recs), Seen, Tdisp, Tydisp);
+            false -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ (" is missing method " ++ al_nth(1, al_car(Recs))))))))
+        end
+    end.
+
+%% Registers each lowered impl method under its `(trait, type, method)` dispatch key.
+xa_tr_reg_impl_methods(Recs, Tlow, Tylow, Ctx) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> Ctx;
+        false ->
+            xa_tr_reg_impl_methods(
+                al_cdr(Recs),
+                Tlow,
+                Tylow,
+                xa_avl_put(
+                    ("im:" ++ (Tlow ++ ("|" ++ (Tylow ++ ("|" ++ al_nth(0, al_car(Recs))))))),
+                    xa_tr_impl_name(Tlow, Tylow, al_nth(0, al_car(Recs))),
+                    Ctx
+                )
+            )
+    end.
+
+%% Validates one `(impl (Trait Type) (def method ...) ...)` and returns `(lowered-defs . ctx)`.
+xa_tr_lower_impl(F, Ctx) ->
+    Hdr = case al_pairp(al_cdr(F)) of
+        true -> al_nth(1, F);
+        false -> nil
+    end,
+    _Sh = case (al_truthy(xa_proper_list_p(F)) andalso
+        (is_list(Hdr) andalso Hdr =/= []) andalso
+        al_truthy(xa_proper_list_p(Hdr)) andalso
+        is_atom(al_car(Hdr)) andalso
+        al_pairp(al_cdr(Hdr)) andalso
+        al_null(al_cdr(al_cdr(Hdr)))) of
+        true -> true;
+        false -> error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+    end,
+    Tdisp = al_str(al_car(Hdr)),
+    Tlow = string:lowercase(Tdisp),
+    Trhit = xa_avl_get(("t:" ++ Tlow), Ctx),
+    _Tk = case (Trhit =:= nil orelse Trhit =:= []) of
+        true -> error(("Impl error: unknown trait " ++ Tdisp));
+        false -> true
+    end,
+    Trec = al_cdr(Trhit),
+    Tysym = al_nth(1, Hdr),
+    Tydisp = xa_tr_ty_show(Tysym),
+    Tylow = xa_tr_tyname(Tysym),
+    Tyhit = case (Tylow =:= nil orelse Tylow =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("ty:" ++ Tylow), Ctx)
+    end,
+    _Tyk = case ((al_truthy(Tylow) andalso al_truthy(xa_tr_prim_type_p(Tylow))) orelse
+        (not (Tyhit =:= nil orelse Tyhit =:= []))) of
+        true -> true;
+        false -> error(("Impl error: invalid target type " ++ (Tydisp ++ (" for trait " ++ Tdisp))))
+    end,
+    Ikey = ("i:" ++ (Tlow ++ ("|" ++ Tylow))),
+    _Dup = case al_truthy(xa_sb_has_p(Ikey, Ctx)) of
+        true -> error(("Impl error: duplicate impl of trait " ++ (Tdisp ++ (" for " ++ Tydisp))));
+        false -> true
+    end,
+    Ds = al_cdr(al_cdr(F)),
+    _D0 = case (is_list(Ds) andalso Ds =/= []) of
+        true -> true;
+        false -> error(("Impl error: impl of trait " ++ (Tdisp ++ (" for " ++ (Tydisp ++ " has no methods")))))
+    end,
+    Lr = xa_tr_lower_methods(Ds, Trec, Tlow, Tdisp, Tylow, Tydisp, Tysym, nil, nil),
+    _Cc = xa_tr_chk_complete(al_nth(2, Trec), al_cdr(Lr), Tdisp, Tydisp),
+    Ctx1 = xa_avl_put(Ikey, Tydisp, Ctx),
+    al_cons(al_car(Lr), xa_tr_reg_impl_methods(al_nth(2, Trec), Tlow, Tylow, Ctx1)).
+
+%% Tests whether any header parameter carries a `(a Trait ...)` constraint list.
+xa_tr_cparam_list_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> nil;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case al_pairp(al_car(Ps)) of
+                true -> true;
+                false -> xa_tr_cparam_list_p(al_cdr(Ps))
+            end
+        end
+    end.
+
+%% Tests whether a `def` header declares at least one trait-constrained type parameter.
+xa_tr_cparam_hdr_p(Hdr) ->
+    case ((is_list(Hdr) andalso Hdr =/= []) andalso al_truthy(xa_proper_list_p(Hdr))) of
+        true -> xa_tr_cparam_list_p(al_cdr(Hdr));
+        false -> nil
+    end.
+
+%% Lowercase name a `def`/`def-`/`defun`/`defun-local` header declares, or nil for a malformed header; both the
+%% plain `(def f ...)` and the generic `(def (f a) ...)` spellings are accepted without validating them yet.
+xa_tr_def_name(F) ->
+    Nm = xa_def_hdr_name(al_nth(1, F)),
+    case ((Nm =:= nil orelse Nm =:= []) orelse al_null(is_atom(Nm))) of
+        true -> nil;
+        false -> string:lowercase(al_str(Nm))
+    end.
+
+%% Tests whether a definition name intrudes on the `__xat_` namespace the trait lowering owns (impl helpers
+%% `__xat_impl_<trait>_<type>_<method>` and specializations `<fn>__xat_<type>...`).
+xa_tr_reserved_name_p(Nm) ->
+    case (Nm =:= nil orelse Nm =:= []) of
+        true -> nil;
+        false -> (string_find(Nm, "__xat_", 0) >= 0)
+    end.
+
+%% Tests whether a top-level form is a definition taking a reserved `__xat_` name.
+xa_tr_reserved_def_p(F) ->
+    case (is_list(F) andalso F =/= []) of
+        true ->
+            case is_atom(al_car(F)) of
+                true ->
+                    case al_pairp(al_cdr(F)) of
+                        true ->
+                            case al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), ["def", "def-", "defun", "defun-local"])) of
+                                true ->
+                                    xa_tr_reserved_name_p(xa_tr_def_name(F));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Fails closed before the trait passes lower anything when user source defines a `__xat_` name: such a
+%% definition would otherwise silently take the place of a generated impl helper or specialization. Only
+%% definitions are rejected, so a program may still call a generated name by the shared naming contract.
+xa_tr_chk_reserved(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_tr_reserved_def_p(al_car(Forms))) of
+            true -> error(("Trait error: forbidden internal compiler name " ++ (xa_tr_def_name(al_car(Forms)) ++ ": the __xat_ prefix is reserved for trait lowering")));
+            false -> xa_tr_chk_reserved(al_cdr(Forms))
+        end
+    end.
+
+%% Whole-program gate: both trait passes are skipped unless the program uses the feature at all. A definition
+%% taking a reserved `__xat_` name counts, so Pass A reaches it and rejects it even in a trait-free program.
+xa_tr_needs_p(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> nil;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case ((Hn =:= "trait") orelse (Hn =:= "impl")) of
+                        true -> true;
+                        false -> case (al_truthy(xa_str_in(Hn, ["def", "def-", "defun", "defun-local"])) andalso
+                            (al_truthy(xa_tr_cparam_hdr_p(al_nth(1, F))) orelse
+                                al_truthy(xa_tr_reserved_name_p(xa_tr_def_name(F))))) of
+                            true -> true;
+                            false -> xa_tr_needs_p(al_cdr(Forms))
+                        end
+                    end;
+                false -> xa_tr_needs_p(al_cdr(Forms))
+            end
+    end.
+
+%% Separate-compilation gate: a unit with no trait syntax of its own still needs both passes when a sibling's
+%% XIF1 preamble carries trait or impl metadata, which is the only way its trait-method calls resolve.
+xa_tr_ifm_needs_p(Ifm) ->
+    case (Ifm =:= nil orelse Ifm =:= []) of
+        true -> nil;
+        false ->
+            F = al_car(Ifm),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), ["__xa_trait_meta", "__xa_impl_meta"]))) of
+                true -> true;
+                false -> xa_tr_ifm_needs_p(al_cdr(Ifm))
+            end
+    end.
+
+%% Rewrites the program, dropping trait declarations and replacing each impl with its lowered methods.
+xa_tr_lower_loop(Forms, Ctx, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> al_cons(lists:reverse(Acc), Ctx);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "trait") of
+                        true -> xa_tr_lower_loop(al_cdr(Forms), Ctx, Acc);
+                        false -> case (Hn =:= "impl") of
+                            true -> R = xa_tr_lower_impl(F, Ctx),
+                            xa_tr_lower_loop(al_cdr(Forms), al_cdr(R), xa_append_fast(lists:reverse(al_car(R)), Acc));
+                            false -> xa_tr_lower_loop(al_cdr(Forms), Ctx, al_cons(F, Acc))
+                        end
+                    end;
+                false -> xa_tr_lower_loop(al_cdr(Forms), Ctx, al_cons(F, Acc))
+            end
+    end.
+
+%% Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+xa_tr_pass_a(Forms, Seedctx) ->
+    _Rsv = xa_tr_chk_reserved(Forms),
+    xa_tr_lower_loop(Forms, xa_tr_collect_traits(Forms, xa_tr_collect_types(Forms, Seedctx)), nil).
+
+%% Renders one trait method as its metadata tuple `(<method> ((<param> <type>) ...) <ret> (<effect> ...))`.
+xa_tr_meta_methods(Recs, Acc) ->
+    case (Recs =:= nil orelse Recs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            R = al_car(Recs),
+            xa_tr_meta_methods(
+                al_cdr(Recs),
+                al_cons([al_nth(1, R), xa_tr_meta_params(al_nth(2, R), nil), al_nth(3, R), al_nth(4, R)], Acc)
+            )
+    end.
+
+%% Renders a trait method's parameters as `(<name> <type>)` lists, the one shape the XIF1 line protocol, the
+%% linker's validator and `xa-tr-seed-params` all agree on (the trait table's own `(name . type)` pairs never
+%% cross a unit boundary).
+xa_tr_meta_params(Ps, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_meta_params(al_cdr(Ps), al_cons([al_car(al_car(Ps)), al_cdr(al_car(Ps))], Acc))
+    end.
+
+%% Rebuilds the `(name . type)` parameter pairs of a seeded trait method from its metadata tuple.
+xa_tr_seed_params(Ps, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_seed_params(al_cdr(Ps), al_cons(al_cons(al_nth(0, al_car(Ps)), al_nth(1, al_car(Ps))), Acc))
+    end.
+
+%% Metadata record of one trait the unit declares itself, read back from the validated trait table.
+xa_tr_trait_meta(Tlow, Ctx) ->
+    Hit = xa_avl_get(("t:" ++ Tlow), Ctx),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> nil;
+        false ->
+            V = al_cdr(Hit),
+            ['__xa_trait_meta', Tlow, al_nth(0, V), al_nth(1, V), xa_tr_meta_methods(al_nth(2, V), nil)]
+    end.
+
+%% Metadata record of one impl the unit provides, naming each method it defines under the shared mangling
+%% contract. It is read from the impl block itself, never from the trait table, so a unit that implements a
+%% trait another unit declares still publishes its impl in its own isolated interface pass.
+xa_tr_impl_meta(F, Tlow, Tylow) ->
+    Ms = case (Tylow =:= nil orelse Tylow =:= []) of
+        true -> nil;
+        false -> xa_tr_impl_meta_methods(al_cdr(al_cdr(F)), Tlow, Tylow, nil)
+    end,
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> nil;
+        false -> ['__xa_impl_meta', Tlow, Tylow, Ms]
+    end.
+
+%% Collects the `(<method> <mangled>)` pairs of the methods one impl block defines.
+xa_tr_impl_meta_methods(Ds, Tlow, Tylow, Acc) ->
+    case al_null((is_list(Ds) andalso Ds =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            D = al_car(Ds),
+            Nm = case ((is_list(D) andalso D =/= []) andalso
+                is_atom(al_car(D)) andalso
+                al_pairp(al_cdr(D)) andalso
+                is_atom(al_nth(1, D)) andalso
+                al_truthy(xa_str_in(string:lowercase(al_str(al_car(D))), ["def", "defun"]))) of
+                true -> string:lowercase(al_str(al_nth(1, D)));
+                false -> nil
+            end,
+            xa_tr_impl_meta_methods(
+                al_cdr(Ds),
+                Tlow,
+                Tylow,
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Acc;
+                    false -> al_cons([Nm, xa_tr_impl_name(Tlow, Tylow, Nm)], Acc)
+                end
+            )
+    end.
+
+%% Walks the unit's own top level, emitting one metadata record per `trait` and per `impl` it declares. A trait
+%% or impl seeded from a sibling's interface is deliberately not re-emitted: exactly one unit owns each, which
+%% is what lets the linker reject a duplicate across units.
+xa_tr_metas_loop(Forms, Ctx, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    Hdr = al_nth(1, F),
+                    Hok = ((is_list(Hdr) andalso Hdr =/= []) andalso is_atom(al_car(Hdr))),
+                    Tlow = case al_truthy(Hok) of
+                        true -> string:lowercase(al_str(al_car(Hdr)));
+                        false -> nil
+                    end,
+                    case ((Hn =:= "trait") andalso al_truthy(Hok)) of
+                        true -> xa_tr_metas_loop(al_cdr(Forms), Ctx, xa_tr_cons_meta(xa_tr_trait_meta(Tlow, Ctx), Acc));
+                        false -> case ((Hn =:= "impl") andalso al_truthy(Hok) andalso al_pairp(al_cdr(Hdr))) of
+                            true -> xa_tr_metas_loop(
+                                al_cdr(Forms),
+                                Ctx,
+                                xa_tr_cons_meta(xa_tr_impl_meta(F, Tlow, xa_tr_tyname(al_nth(1, Hdr))), Acc)
+                            );
+                            false -> xa_tr_metas_loop(al_cdr(Forms), Ctx, Acc)
+                        end
+                    end;
+                false -> xa_tr_metas_loop(al_cdr(Forms), Ctx, Acc)
+            end
+    end.
+
+%% Accumulates one metadata record, dropping the nil a malformed declaration yields (the unit's own compile
+%% reports it; interface derivation never turns a diagnostic into a crash).
+xa_tr_cons_meta(M, Acc) ->
+    case (M =:= nil orelse M =:= []) of
+        true -> Acc;
+        false -> al_cons(M, Acc)
+    end.
+
+%% Exposes a unit's own trait and impl metadata for cross-unit seeding, nil for the common unit that declares
+%% neither. `xa-xao-iface` emits each record as an XIF1 `M` line.
+xa_tr_metas(Forms) ->
+    case al_null(xa_tr_decl_p(Forms)) of
+        true -> nil;
+        false -> xa_tr_metas_loop(Forms, xa_tr_collect_traits(Forms, nil), nil)
+    end.
+
+%% Cheap gate: does the unit declare any `trait` or `impl` of its own?
+xa_tr_decl_p(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Forms)) andalso
+            is_atom(al_car(al_car(Forms))) andalso
+            al_pairp(al_cdr(al_car(Forms))) andalso
+            al_truthy(xa_str_in(string:lowercase(al_str(al_car(al_car(Forms)))), ["trait", "impl"]))) of
+            true -> true;
+            false -> xa_tr_decl_p(al_cdr(Forms))
+        end
+    end.
+
+%% Rebuilds the trait table of a sibling unit from its `__xa_trait_meta` records.
+xa_tr_seed_trait(F, Ctx) ->
+    Tlow = al_nth(1, F),
+    Recs = xa_tr_seed_methods(al_nth(4, F), al_nth(3, F), nil),
+    Ctx1 = xa_avl_put(("t:" ++ Tlow), [al_nth(2, F), al_nth(3, F), Recs], Ctx),
+    xa_tr_add_methods(Recs, Tlow, Ctx1).
+
+%% Rebuilds the method records of a seeded trait, recomputing each dispatch index.
+xa_tr_seed_methods(Ms, Tp, Acc) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            M = al_car(Ms),
+            Ps = xa_tr_seed_params(al_nth(1, M), nil),
+            xa_tr_seed_methods(
+                al_cdr(Ms),
+                Tp,
+                al_cons([
+                    string:lowercase(al_nth(0, M)),
+                    al_nth(0, M),
+                    Ps,
+                    al_nth(2, M),
+                    al_nth(3, M),
+                    xa_tr_disp_idx(Ps, Tp, 0)
+                ], Acc)
+            )
+    end.
+
+%% Registers one seeded `__xa_impl_meta` record so its methods dispatch like a local impl.
+xa_tr_seed_impl(F, Ctx) ->
+    Trhit = xa_avl_get(("t:" ++ al_nth(1, F)), Ctx),
+    case (Trhit =:= nil orelse Trhit =:= []) of
+        true -> Ctx;
+        false ->
+            xa_tr_reg_impl_methods(
+                al_nth(2, al_cdr(Trhit)),
+                al_nth(1, F),
+                al_nth(2, F),
+                xa_avl_put(("i:" ++ (al_nth(1, F) ++ ("|" ++ al_nth(2, F)))), al_nth(2, F), Ctx)
+            )
+    end.
+
+%% Tests whether a metadata slot holds a non-empty string, the shape every name slot of a trait or impl record
+%% must take before it may seed this unit's trait table.
+xa_tr_meta_str_p(X) ->
+    (is_list(X) andalso (al_len(X) > 0)).
+
+%% Validates the `(("<param>" <type>) ...)` parameter list of one seeded trait method.
+xa_tr_valid_params_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Ps)) andalso
+                al_truthy(xa_proper_list_p(al_car(Ps))) andalso
+                (xa_list_len(al_car(Ps)) =:= 2) andalso
+                al_truthy(xa_tr_meta_str_p(al_car(al_car(Ps))))) of
+                true -> xa_tr_valid_params_p(al_cdr(Ps));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates the effect clause of one seeded trait method: a list of lowercase effect names.
+xa_tr_valid_effs_p(Es) ->
+    case (Es =:= nil orelse Es =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Es) andalso Es =/= [])) of
+            true -> nil;
+            false -> case al_truthy(xa_tr_meta_str_p(al_car(Es))) of
+                true -> xa_tr_valid_effs_p(al_cdr(Es));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates the method list of a seeded `__xa_trait_meta` record.
+xa_tr_valid_methods_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ms) andalso Ms =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Ms)) andalso
+                al_truthy(xa_proper_list_p(al_car(Ms))) andalso
+                (xa_list_len(al_car(Ms)) =:= 4) andalso
+                al_truthy(xa_tr_meta_str_p(al_nth(0, al_car(Ms)))) andalso
+                al_truthy(xa_tr_valid_params_p(al_nth(1, al_car(Ms)))) andalso
+                (not al_null(al_nth(2, al_car(Ms)))) andalso
+                al_truthy(xa_tr_valid_effs_p(al_nth(3, al_car(Ms))))) of
+                true -> xa_tr_valid_methods_p(al_cdr(Ms));
+                false -> nil
+            end
+        end
+    end.
+
+%% Validates the `(("<method>" "<mangled>") ...)` list of a seeded `__xa_impl_meta` record.
+xa_tr_valid_impl_methods_p(Ms) ->
+    case (Ms =:= nil orelse Ms =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ms) andalso Ms =/= [])) of
+            true -> nil;
+            false -> case (al_pairp(al_car(Ms)) andalso
+                al_truthy(xa_proper_list_p(al_car(Ms))) andalso
+                (xa_list_len(al_car(Ms)) =:= 2) andalso
+                al_truthy(xa_tr_meta_str_p(al_nth(0, al_car(Ms)))) andalso
+                al_truthy(xa_tr_meta_str_p(al_nth(1, al_car(Ms))))) of
+                true -> xa_tr_valid_impl_methods_p(al_cdr(Ms));
+                false -> nil
+            end
+        end
+    end.
+
+%% Tests whether a sibling unit's interface record is a well-formed trait or impl record; `xa-xao-chk-ifitems`
+%% fails closed on anything else, so `xa-tr-seed-ctx` only ever walks shapes it can trust. The checks mirror
+%% `xal-xif-valid-meta-p` in `tools/xa_xao_linker.aln` exactly, so both ends accept the same records.
+xa_tr_valid_meta_p(M) ->
+    H = string:lowercase(al_str(al_car(M))),
+    case (H =:= "__xa_trait_meta") of
+        true -> case al_truthy(xa_proper_list_p(M)) of
+            true ->
+                case (xa_list_len(M) =:= 5) of
+                    true ->
+                        case al_truthy(xa_tr_meta_str_p(al_nth(1, M))) of
+                            true ->
+                                case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
+                                    true ->
+                                        case al_truthy(xa_tr_meta_str_p(al_nth(3, M))) of
+                                            true ->
+                                                case al_pairp(al_nth(4, M)) of
+                                                    true ->
+                                                        case al_truthy(xa_proper_list_p(al_nth(4, M))) of
+                                                            true ->
+                                                                xa_tr_valid_methods_p(al_nth(4, M));
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end;
+            false -> nil
+        end;
+        false -> case (H =:= "__xa_impl_meta") of
+            true -> case al_truthy(xa_proper_list_p(M)) of
+                true ->
+                    case (xa_list_len(M) =:= 4) of
+                        true ->
+                            case al_truthy(xa_tr_meta_str_p(al_nth(1, M))) of
+                                true ->
+                                    case al_truthy(xa_tr_meta_str_p(al_nth(2, M))) of
+                                        true ->
+                                            case al_pairp(al_nth(3, M)) of
+                                                true ->
+                                                    case al_truthy(xa_proper_list_p(al_nth(3, M))) of
+                                                        true ->
+                                                            xa_tr_valid_impl_methods_p(al_nth(3, M));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+            false -> nil
+        end
+    end.
+
+%% Seeds the trait table from a sibling unit's interface metadata before Pass A validates this unit.
+xa_tr_seed_ctx(Forms, Ctx) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Ctx;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (Hn =:= "__xa_trait_meta") of
+                        true -> xa_tr_seed_ctx(al_cdr(Forms), xa_tr_seed_trait(F, Ctx));
+                        false -> case (Hn =:= "__xa_impl_meta") of
+                            true -> xa_tr_seed_ctx(al_cdr(Forms), xa_tr_seed_impl(F, Ctx));
+                            false -> xa_tr_seed_ctx(al_cdr(Forms), Ctx)
+                        end
+                    end;
+                false -> xa_tr_seed_ctx(al_cdr(Forms), Ctx)
+            end
+    end.
+
+%% Returns the recorded gradual type of a local binding, or nil when it is unknown.
+xa_tr_env_ty(Nm, Env) ->
+    Hit = xa_avl_get(Nm, Env),
+    case (Hit =:= nil orelse Hit =:= []) of
+        true -> nil;
+        false -> al_cdr(Hit)
+    end.
+
+%% Tests whether a name is bound by an enclosing parameter, `let` or `lambda` binder, which shadows
+%% both trait methods and constrained generics in head position.
+xa_tr_env_has_p(Nm, Env) ->
+    (not al_null(xa_avl_get(Nm, Env))).
+
+%% Binds every parameter of a definition or lambda to its declared type for call-site inference.
+xa_tr_params_env(Ps, Env) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> Env;
+        false ->
+            P = al_car(Ps),
+            Nm = case is_atom(P) of
+                true -> string:lowercase(al_str(P));
+                false -> case ((is_list(P) andalso P =/= []) andalso is_atom(al_car(P))) of
+                    true -> string:lowercase(al_str(al_car(P)));
+                    false -> nil
+                end
+            end,
+            Ty = case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                true -> al_nth(1, P);
+                false -> nil
+            end,
+            xa_tr_params_env(
+                al_cdr(Ps),
+                case (Nm =:= nil orelse Nm =:= []) of
+                    true -> Env;
+                    false -> xa_avl_put(Nm, Ty, Env)
+                end
+            )
+    end.
+
+%% Binds every symbol of a `match` pattern as an unknown local so pattern binders shadow trait methods.
+xa_tr_pat_env(Stk, Env) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> Env;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_tr_pat_env(Rem, Env);
+                false -> case is_atom(X) of
+                    true -> xa_tr_pat_env(Rem, xa_avl_put(string:lowercase(al_str(X)), nil, Env));
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_tr_pat_env([al_car(X) | al_cons(al_cdr(X), Rem)], Env);
+                        false -> xa_tr_pat_env(Rem, Env)
+                    end
+                end
+            end
+    end.
+
+%% Type arguments a scrutinee type supplies to its own declared type parameters: `(Box i64)` at owner `box`
+%% yields `(i64)`, a bare `Box` or an unrelated type yields nil, leaving every parameter unbound.
+xa_tr_ty_args(Ty, Owner) ->
+    case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xa_proper_list_p(Ty)) andalso
+        is_atom(al_car(Ty)) andalso
+        (string:lowercase(al_str(al_car(Ty))) =:= Owner)) of
+        true -> al_cdr(Ty);
+        false -> nil
+    end.
+
+%% Binds a user type's declared parameters to the scrutinee's type arguments, stopping at the shorter list.
+xa_tr_bind_ty_args(Tps, Tys, Acc) ->
+    case (al_null((is_list(Tps) andalso Tps =/= [])) orelse al_null((is_list(Tys) andalso Tys =/= []))) of
+        true -> Acc;
+        false -> xa_tr_bind_ty_args(al_cdr(Tps), al_cdr(Tys), xa_avl_put(al_car(Tps), al_car(Tys), Acc))
+    end.
+
+%% Tests whether a call head reads a vector slot, the shape the ADT `match` expansion emits for a field.
+xa_tr_vecref_head_p(Hn) ->
+    xa_str_in(Hn, ["vec-ref", "__xa_b_vec-ref"]).
+
+%% Lowercase name of the variable a constant-index vector read targets, or nil for any other expression.
+xa_tr_vecref_var(E) ->
+    case ((is_list(E) andalso E =/= []) andalso
+        is_atom(al_car(E)) andalso
+        al_truthy(xa_proper_list_p(E)) andalso
+        al_truthy(xa_tr_vecref_head_p(string:lowercase(al_str(al_car(E))))) andalso
+        al_pairp(al_cdr(E)) andalso
+        is_atom(al_nth(1, E)) andalso
+        (not al_null(al_nth(1, E))) andalso
+        al_pairp(al_cdr(al_cdr(E))) andalso
+        is_number(al_nth(2, E)) andalso
+        al_null(is_float(al_nth(2, E)))) of
+        true -> string:lowercase(al_str(al_nth(1, E)));
+        false -> nil
+    end.
+
+%% Scrutinee variable of the tag-extraction expression the ADT `match` expansion puts in `case` key position
+%% (`(if (and (vecp v) ...) (vec-ref v 0) -1)`), or nil for an ordinary `case`.
+xa_tr_case_tag_var(E) ->
+    case ((is_list(E) andalso E =/= []) andalso
+        is_atom(al_car(E)) andalso
+        (string:lowercase(al_str(al_car(E))) =:= "if") andalso
+        al_pairp(al_cdr(E)) andalso
+        al_pairp(al_cdr(al_cdr(E)))) of
+        true ->
+            V = xa_tr_vecref_var(al_nth(2, E)),
+            case (al_truthy(V) andalso (al_nth(2, al_nth(2, E)) =:= 0)) of
+                true -> V;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Extends a `case` arm's environment with the single ADT tag it selects, under a key no source name can take.
+xa_tr_case_arm_env(Sv, Keys, Env) ->
+    case (al_truthy(Sv) andalso
+        (is_list(Keys) andalso Keys =/= []) andalso
+        al_truthy(xa_proper_list_p(Keys)) andalso
+        is_number(al_car(Keys)) andalso
+        al_null(is_float(al_car(Keys))) andalso
+        al_null(al_cdr(Keys))) of
+        true -> xa_avl_put((" ?tag:" ++ Sv), al_car(Keys), Env);
+        false -> Env
+    end.
+
+%% Lowercase name of a metadata entry's variant, which arrives as a string or a symbol.
+xa_tr_name_low(X) ->
+    case (X =:= nil orelse X =:= []) of
+        true -> nil;
+        false -> case is_list(X) of
+            true -> string:lowercase(X);
+            false -> case is_atom(X) of
+                true -> string:lowercase(al_str(X));
+                false -> nil
+            end
+        end
+    end.
+
+%% Declared field types of one variant of an expanded `__xa_data_meta`, by variant name.
+xa_tr_rawvar_tys(Vname, Rvs) ->
+    case al_null((is_list(Rvs) andalso Rvs =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Rvs)) andalso (xa_tr_name_low(al_car(al_car(Rvs))) =:= Vname)) of
+            true -> al_cdr(al_car(Rvs));
+            false -> xa_tr_rawvar_tys(Vname, al_cdr(Rvs))
+        end
+    end.
+
+%% Normalizes a metadata type-parameter list into lowercase names.
+xa_tr_meta_tps(Xs, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_meta_tps(al_cdr(Xs), al_cons(xa_tr_name_low(al_car(Xs)), Acc))
+    end.
+
+%% Records `(owner tparams field-types)` under each variant's runtime tag.
+xa_tr_add_vtags(Vm, Rvs, Owner, Tps, Ctx) ->
+    case al_null((is_list(Vm) andalso Vm =/= [])) of
+        true -> Ctx;
+        false ->
+            Ve = al_car(Vm),
+            Vname = case (is_list(Ve) andalso Ve =/= []) of
+                true -> xa_tr_name_low(al_nth(0, Ve));
+                false -> nil
+            end,
+            Tag = case ((is_list(Ve) andalso Ve =/= []) andalso
+                al_pairp(al_cdr(Ve)) andalso
+                is_number(al_nth(1, Ve)) andalso
+                al_null(is_float(al_nth(1, Ve)))) of
+                true -> al_nth(1, Ve);
+                false -> nil
+            end,
+            xa_tr_add_vtags(
+                al_cdr(Vm),
+                Rvs,
+                Owner,
+                Tps,
+                case ((Vname =:= nil orelse Vname =:= []) orelse (Tag =:= nil orelse Tag =:= [])) of
+                    true -> Ctx;
+                    false -> xa_avl_put(("vtag:" ++ al_str(Tag)), [Owner, Tps, xa_tr_rawvar_tys(Vname, Rvs)], Ctx)
+                end
+            )
+    end.
+
+%% Indexes one expanded `__xa_data_meta` by variant tag, the only handle Pass B has on a lowered ADT pattern,
+%% and by owning type so a field read the arm's tag does not cover can still resolve when every variant
+%% declares the same type there (always so for the single-variant ADTs a nested pattern leaves untagged).
+xa_tr_collect_dmeta(F, Ctx) ->
+    Owner = xa_tr_name_low(al_nth(1, F)),
+    Tps = xa_tr_meta_tps(
+        case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F)))))) of
+            true -> al_nth(5, F);
+            false -> nil
+        end,
+        nil
+    ),
+    Rvs = case al_pairp(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(al_cdr(F))))))) of
+        true -> al_nth(6, F);
+        false -> nil
+    end,
+    case (Owner =:= nil orelse Owner =:= []) of
+        true -> Ctx;
+        false ->
+            xa_tr_add_vtags(
+                al_nth(3, F),
+                Rvs,
+                Owner,
+                Tps,
+                xa_avl_put(("dv:" ++ Owner), [Tps, xa_tr_rawvar_list(Rvs, nil)], Ctx)
+            )
+    end.
+
+%% Field-type lists of every variant of an expanded `__xa_data_meta`, in declaration order.
+xa_tr_rawvar_list(Rvs, Acc) ->
+    case al_null((is_list(Rvs) andalso Rvs =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            xa_tr_rawvar_list(
+                al_cdr(Rvs),
+                al_cons(case al_pairp(al_car(Rvs)) of
+                    true -> al_cdr(al_car(Rvs));
+                    false -> nil
+                end, Acc)
+            )
+    end.
+
+%% Collects every expanded ADT's variant tags before Pass B rewrites the program.
+xa_tr_collect_dmetas(Forms, Ctx) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Ctx;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                is_list(al_nth(1, F)) andalso
+                (string:lowercase(al_str(al_car(F))) =:= "__xa_data_meta") andalso
+                al_pairp(al_cdr(al_cdr(al_cdr(F))))) of
+                true -> xa_tr_collect_dmetas(al_cdr(Forms), xa_tr_collect_dmeta(F, Ctx));
+                false -> xa_tr_collect_dmetas(al_cdr(Forms), Ctx)
+            end
+    end.
+
+%% Lowercase head name of a type expression: `box` for both `Box` and `(Box i64)`.
+xa_tr_ty_head(Ty) ->
+    case (Ty =:= nil orelse Ty =:= []) of
+        true -> nil;
+        false -> case is_atom(Ty) of
+            true -> string:lowercase(al_str(Ty));
+            false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty)))) of
+                true -> string:lowercase(al_str(al_car(Ty)));
+                false -> nil
+            end
+        end
+    end.
+
+%% Field type every variant declares at index `i`, or nil when one lacks that field or they disagree.
+xa_tr_common_field_ty(Vs, I, Cur, First) ->
+    case al_null((is_list(Vs) andalso Vs =/= [])) of
+        true -> case al_truthy(First) of
+            true -> nil;
+            false -> Cur
+        end;
+        false -> Fty = xa_nth_safe(I, al_car(Vs)),
+        case (Fty =:= nil orelse Fty =:= []) of
+            true -> nil;
+            false -> case ((First =:= nil orelse First =:= []) andalso al_null((xa_tr_ty_key(Fty) =:= xa_tr_ty_key(Cur)))) of
+                true -> nil;
+                false -> xa_tr_common_field_ty(al_cdr(Vs), I, Fty, nil)
+            end
+        end
+    end.
+
+%% `(owner tparams field-type)` of the field at index `i` of the variant the arm's tag selected.
+xa_tr_vtag_field(Vt, I) ->
+    Fty = xa_nth_safe(I, al_nth(2, Vt)),
+    case (Fty =:= nil orelse Fty =:= []) of
+        true -> nil;
+        false -> [al_nth(0, Vt), al_nth(1, Vt), Fty]
+    end.
+
+%% The same, resolved from the scrutinee's own ADT type when every variant agrees at index `i`.
+xa_tr_dv_field(Owner, I, Ctx) ->
+    H = case (Owner =:= nil orelse Owner =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("dv:" ++ Owner), Ctx)
+    end,
+    case (H =:= nil orelse H =:= []) of
+        true -> nil;
+        false ->
+            Fty = xa_tr_common_field_ty(al_nth(1, al_cdr(H)), I, nil, true),
+            case (Fty =:= nil orelse Fty =:= []) of
+                true -> nil;
+                false -> [Owner, al_nth(0, al_cdr(H)), Fty]
+            end
+    end.
+
+%% Type of the ADT field a lowered `match` arm reads with `(vec-ref <scrutinee> <k>)`: the arm's tag names the
+%% variant and the scrutinee's own type supplies its type arguments. nil whenever the shape, the variant or
+%% the instantiation is unknown, which leaves the binding untyped exactly as before.
+xa_tr_adt_field_ty(E, Env, Ctx) ->
+    V = xa_tr_vecref_var(E),
+    I = case (V =:= nil orelse V =:= []) of
+        true -> -1;
+        false -> (al_nth(2, E) - 1)
+    end,
+    case (I < 0) of
+        true -> nil;
+        false ->
+            Vty = xa_tr_env_ty(V, Env),
+            Th = xa_avl_get((" ?tag:" ++ V), Env),
+            Vt = case (Th =:= nil orelse Th =:= []) of
+                true -> nil;
+                false -> xa_avl_get(("vtag:" ++ al_str(al_cdr(Th))), Ctx)
+            end,
+            Fr = case (Vt =:= nil orelse Vt =:= []) of
+                true -> xa_tr_dv_field(xa_tr_ty_head(Vty), I, Ctx);
+                false -> xa_tr_vtag_field(al_cdr(Vt), I)
+            end,
+            case (Fr =:= nil orelse Fr =:= []) of
+                true -> nil;
+                false ->
+                    Tps = al_nth(1, Fr),
+                    S = xa_tr_subst_env(al_nth(2, Fr), xa_tr_bind_ty_args(Tps, xa_tr_ty_args(Vty, al_nth(0, Fr)), nil)),
+                    case al_truthy(xa_tr_ty_open_p(S, xa_str_list_to_avl(Tps, nil))) of
+                        true -> nil;
+                        false -> S
+                    end
+            end
+    end.
+
+%% Joins the result types of two branches: identical types survive, anything else widens to unknown.
+xa_tr_join_ty(A, B) ->
+    case (A =:= nil orelse A =:= []) of
+        true -> nil;
+        false -> case (B =:= nil orelse B =:= []) of
+            true -> nil;
+            false -> case (xa_tr_ty_key(A) =:= xa_tr_ty_key(B)) of
+                true -> A;
+                false -> nil
+            end
+        end
+    end.
+
+%% Type of a quoted datum, so dispatch resolves on quoted literal arguments too.
+xa_tr_quote_ty(Args) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> nil;
+        false ->
+            Q = al_car(Args),
+            case (Q =:= nil orelse Q =:= []) of
+                true -> nil;
+                false -> case is_list(Q) of
+                    true -> str;
+                    false -> case is_float(Q) of
+                        true -> f64;
+                        false -> case is_number(Q) of
+                            true -> case al_truthy(xa_fixnum_fits(Q)) of
+                                true -> i64;
+                                false -> nil
+                            end;
+                            false -> case is_atom(Q) of
+                                true -> sym;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Element type of a `(list T)` / `(vec T)` container, used to see through `car`.
+xa_tr_elem_ty(Ty) ->
+    case ((is_list(Ty) andalso Ty =/= []) andalso
+        al_truthy(xa_proper_list_p(Ty)) andalso
+        is_atom(al_car(Ty)) andalso
+        al_truthy(xa_str_in(string:lowercase(al_str(al_car(Ty))), ["list", "vec", "pvec"])) andalso
+        (xa_list_len(Ty) =:= 2)) of
+        true -> al_nth(1, Ty);
+        false -> nil
+    end.
+
+%% Tests whether a type expression is a `(list T)` spine that `cdr` preserves.
+xa_tr_list_ty_p(Ty) ->
+    ((is_list(Ty) andalso Ty =/= []) andalso
+        is_atom(al_car(Ty)) andalso
+        (string:lowercase(al_str(al_car(Ty))) =:= "list")).
+
+%% Tests whether every type of a list equals `want`, used by the numeric builtin rules.
+xa_tr_all_ty_p(Tys, Want) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> true;
+        false -> case (al_truthy(al_car(Tys)) andalso (xa_tr_ty_key(al_car(Tys)) =:= Want)) of
+            true -> xa_tr_all_ty_p(al_cdr(Tys), Want);
+            false -> nil
+        end
+    end.
+
+%% Conservative result types of the builtins monomorphization must see through to resolve dispatch.
+xa_tr_builtin_ty(Hn, Tys) ->
+    case al_truthy(xa_str_in(Hn, ["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"])) of
+        true -> i64;
+        false -> case al_truthy(xa_str_in(Hn, ["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"])) of
+            true -> str;
+            false -> case (Hn =:= "sym") of
+                true -> sym;
+                false -> case al_truthy(xa_str_in(
+                    Hn,
+                    ["null", "pairp", "vecp", "mapp", "numberp", "stringp", "symbolp", "f64p", "not", "equal", "eq", "<", ">", "<=", ">=", "=", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64="]
+                )) of
+                    true -> bool;
+                    false -> case al_truthy(xa_str_in(Hn, ["f64+", "f64-", "f64*", "f64/", "float"])) of
+                        true -> f64;
+                        false -> case al_truthy(xa_str_in(Hn, ["+", "-", "*"])) of
+                            true -> case al_truthy(xa_tr_all_ty_p(Tys, "i64")) of
+                                true -> i64;
+                                false -> case al_truthy(xa_tr_all_ty_p(Tys, "f64")) of
+                                    true -> f64;
+                                    false -> nil
+                                end
+                            end;
+                            false -> nil
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Result type of an ordinary call: a declared return type, a constructor, an accessor or a builtin. A plain
+%% generic's open return type (an ADT accessor's `a`) is instantiated from the argument types at this call
+%% site, so reading a field of a `(Box i64)` yields `i64` and a trait method can dispatch on it.
+xa_tr_call_ty(Hn, Tys, Ctx) ->
+    Fh = xa_avl_get(("f:" ++ Hn), Ctx),
+    Mk = xa_avl_get(("mk:" ++ Hn), Ctx),
+    Vr = xa_avl_get(("var:" ++ Hn), Ctx),
+    Ac = xa_avl_get(("acc:" ++ Hn), Ctx),
+    case (not (Fh =:= nil orelse Fh =:= [])) of
+        true -> Rec = al_cdr(Fh),
+        case al_null(al_nth(2, Rec)) of
+            true -> al_nth(1, Rec);
+            false -> xa_tr_inst_ret(al_nth(3, Rec), al_nth(0, Rec), Tys, al_nth(2, Rec))
+        end;
+        false -> case (not (Mk =:= nil orelse Mk =:= [])) of
+            true -> al_sym(al_cdr(Mk));
+            false -> case (not (Vr =:= nil orelse Vr =:= [])) of
+                true -> al_sym(al_cdr(Vr));
+                false -> case (not (Ac =:= nil orelse Ac =:= [])) of
+                    true -> al_cdr(Ac);
+                    false -> case ((Hn =:= "car") andalso (is_list(Tys) andalso Tys =/= [])) of
+                        true -> xa_tr_elem_ty(al_car(Tys));
+                        false -> case ((Hn =:= "cdr") andalso (is_list(Tys) andalso Tys =/= [])) of
+                            true -> case al_truthy(xa_tr_list_ty_p(al_car(Tys))) of
+                                true -> al_car(Tys);
+                                false -> nil
+                            end;
+                            false -> xa_tr_builtin_ty(Hn, Tys)
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Instantiates a generic function's declared return type from one call site's argument types; nil when the
+%% result still mentions an unbound type parameter, exactly as an unannotated return does.
+xa_tr_inst_ret(Rawret, Ps, Tys, Tpset) ->
+    case (Rawret =:= nil orelse Rawret =:= []) of
+        true -> nil;
+        false ->
+            S = xa_tr_subst_env(Rawret, xa_tr_unify_params(Ps, Tys, Tpset, nil)),
+            case al_truthy(xa_tr_ty_open_p(S, Tpset)) of
+                true -> nil;
+                false -> S
+            end
+    end.
+
+%% Binds a type parameter to the first concrete argument type that reaches its declared position.
+xa_tr_unify(Pat, Ty, Tpset, Tyenv) ->
+    case (Pat =:= nil orelse Pat =:= []) of
+        true -> Tyenv;
+        false -> case (Ty =:= nil orelse Ty =:= []) of
+            true -> Tyenv;
+            false -> case is_atom(Pat) of
+                true -> S = string:lowercase(al_str(Pat)),
+                case (al_truthy(xa_sb_has_p(S, Tpset)) andalso al_null(xa_avl_get(S, Tyenv))) of
+                    true -> xa_avl_put(S, Ty, Tyenv);
+                    false -> Tyenv
+                end;
+                false -> case ((is_list(Pat) andalso Pat =/= []) andalso (is_list(Ty) andalso Ty =/= [])) of
+                    true -> xa_tr_unify_l(al_cdr(Pat), al_cdr(Ty), Tpset, xa_tr_unify1(al_car(Pat), al_car(Ty), Tpset, Tyenv));
+                    false -> Tyenv
+                end
+            end
+        end
+    end.
+
+%% Indirection keeping `xa-tr-unify` free of non-tail direct self-recursion.
+xa_tr_unify1(Pat, Ty, Tpset, Tyenv) ->
+    xa_tr_unify(Pat, Ty, Tpset, Tyenv).
+
+%% Unifies the tails of two type expressions position by position.
+xa_tr_unify_l(Ps, Ts, Tpset, Tyenv) ->
+    case ((is_list(Ps) andalso Ps =/= []) andalso (is_list(Ts) andalso Ts =/= [])) of
+        true -> xa_tr_unify_l(al_cdr(Ps), al_cdr(Ts), Tpset, xa_tr_unify1(al_car(Ps), al_car(Ts), Tpset, Tyenv));
+        false -> Tyenv
+    end.
+
+%% Unifies every declared parameter type of a constrained generic with its inferred argument type.
+xa_tr_unify_params(Ps, Tys, Tpset, Tyenv) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> Tyenv;
+        false ->
+            Pty = case (al_pairp(al_car(Ps)) andalso al_pairp(al_cdr(al_car(Ps)))) of
+                true -> al_nth(1, al_car(Ps));
+                false -> nil
+            end,
+            Aty = case (is_list(Tys) andalso Tys =/= []) of
+                true -> al_car(Tys);
+                false -> nil
+            end,
+            xa_tr_unify_params(
+                al_cdr(Ps),
+                case (is_list(Tys) andalso Tys =/= []) of
+                    true -> al_cdr(Tys);
+                    false -> nil
+                end,
+                Tpset,
+                xa_tr_unify(Pty, Aty, Tpset, Tyenv)
+            )
+    end.
+
+%% Resolves each constrained type parameter to the concrete type the call site inferred.
+xa_tr_cp_types(Cps, Tyenv, Fname, Acc) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = al_car(al_car(Cps)),
+            Hit = xa_avl_get(Nm, Tyenv),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> error(("Type error: cannot infer type argument " ++ (Nm ++ (" of constrained generic " ++ Fname))));
+                false -> xa_tr_cp_types(al_cdr(Cps), Tyenv, Fname, al_cons(al_cdr(Hit), Acc))
+            end
+    end.
+
+%% Rejects a type argument that is not a named type, the only shape a trait may be implemented for.
+xa_tr_cp_names(Tys, Cps, Fname, Acc) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Nm = xa_tr_tyname(al_car(Tys)),
+            case (Nm =:= nil orelse Nm =:= []) of
+                true -> error(("Type error: type " ++ (xa_tr_ty_show(al_car(Tys)) ++ (" cannot instantiate type parameter " ++ (al_car(al_car(Cps)) ++ (" of " ++ Fname))))));
+                false -> xa_tr_cp_names(al_cdr(Tys), al_cdr(Cps), Fname, al_cons(Nm, Acc))
+            end
+    end.
+
+%% Enforces every trait constraint of one type parameter against the registered impls.
+xa_tr_chk_one_impl(Traits, Tylow, Ctx) ->
+    case (Traits =:= nil orelse Traits =:= []) of
+        true -> true;
+        false ->
+            Tlow = string:lowercase(al_car(Traits)),
+            case al_truthy(xa_sb_has_p(("i:" ++ (Tlow ++ ("|" ++ Tylow))), Ctx)) of
+                true -> xa_tr_chk_one_impl(al_cdr(Traits), Tylow, Ctx);
+                false -> error(("Type error: type " ++ (xa_tr_type_disp(Tylow, Ctx) ++ (" does not implement trait " ++ al_car(Traits)))))
+            end
+    end.
+
+%% Enforces the trait constraints of every type parameter of one instantiation.
+xa_tr_chk_impls(Cps, Names, Ctx) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> true;
+        false ->
+            _C = xa_tr_chk_one_impl(al_cdr(al_car(Cps)), al_car(Names), Ctx),
+            xa_tr_chk_impls(al_cdr(Cps), al_cdr(Names), Ctx)
+    end.
+
+%% Binds the constrained type parameters of a specialization to their concrete type arguments.
+xa_tr_bind_cps(Cps, Tys, Tyenv) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> Tyenv;
+        false -> xa_tr_bind_cps(al_cdr(Cps), al_cdr(Tys), xa_avl_put(al_car(al_car(Cps)), al_car(Tys), Tyenv))
+    end.
+
+%% Tests whether one type parameter carries a trait constraint on this generic.
+xa_tr_cp_member_p(Nm, Cps) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> nil;
+        false -> case (Nm =:= al_car(al_car(Cps))) of
+            true -> true;
+            false -> xa_tr_cp_member_p(Nm, al_cdr(Cps))
+        end
+    end.
+
+%% Keeps the unconstrained type parameters of a generic, which survive into the specialized header.
+xa_tr_free_tps(Alltp, Cps, Acc) ->
+    case (Alltp =:= nil orelse Alltp =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(xa_tr_cp_member_p(al_car(Alltp), Cps)) of
+            true -> xa_tr_free_tps(al_cdr(Alltp), Cps, Acc);
+            false -> xa_tr_free_tps(al_cdr(Alltp), Cps, al_cons(al_car(Alltp), Acc))
+        end
+    end.
+
+%% Converts a list of type-parameter names back into header symbols.
+xa_tr_syms(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_syms(al_cdr(Xs), al_cons(al_sym(al_car(Xs)), Acc))
+    end.
+
+%% Converts effect-parameter names back into `!e` header symbols, so a specialization re-declares every effect
+%% parameter its inherited capability spec still mentions.
+xa_tr_eff_syms(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> xa_tr_eff_syms(al_cdr(Xs), al_cons(al_sym(("!" ++ al_car(Xs))), Acc))
+    end.
+
+%% Substitutes the concrete type arguments into the declared parameter list of a specialization.
+xa_tr_subst_params(Ps, Tyenv, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false ->
+            P = al_car(Ps),
+            xa_tr_subst_params(
+                al_cdr(Ps),
+                Tyenv,
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P) | al_cons(xa_tr_subst_env(al_nth(1, P), Tyenv), al_cdr(al_cdr(P)))];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% Queues one monomorphized instance, failing closed past the specialization depth cap.
+xa_tr_enqueue(Fnlow, Spec, Tyargs, St) ->
+    case al_truthy(xa_sb_has_p(("s:" ++ Spec), al_nth(0, St))) of
+        true -> St;
+        false ->
+            D = (al_nth(2, St) + 1),
+            case (D > xa_tr_depth_cap()) of
+                true -> error(("Type error: trait specialization depth exceeded while instantiating " ++ Fnlow));
+                false ->
+                    [
+                        xa_avl_put(("s:" ++ Spec), true, al_nth(0, St)),
+                        al_cons([Fnlow, Spec, Tyargs, D], al_nth(1, St)),
+                        al_nth(2, St)
+                    ]
+            end
+    end.
+
+%% Rewrites a list of argument expressions, returning `(arguments types state)`.
+xa_tr_rw_args(Xs, Env, Tps, Ctx, St, Acc, Tacc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> [lists:reverse(Acc), lists:reverse(Tacc), St];
+        false ->
+            R = xa_tr_rw_expr(al_car(Xs), Env, Tps, Ctx, St),
+            xa_tr_rw_args(
+                al_cdr(Xs),
+                Env,
+                Tps,
+                Ctx,
+                al_nth(2, R),
+                al_cons(al_nth(0, R), Acc),
+                al_cons(al_nth(1, R), Tacc)
+            )
+    end.
+
+%% Rewrites a body form list, returning `(forms type-of-last state)`.
+xa_tr_rw_body(Xs, Env, Tps, Ctx, St, Acc) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> [lists:reverse(Acc), nil, St];
+        false ->
+            R = xa_tr_rw_expr(al_car(Xs), Env, Tps, Ctx, St),
+            case al_pairp(al_cdr(Xs)) of
+                true -> xa_tr_rw_body(al_cdr(Xs), Env, Tps, Ctx, al_nth(2, R), al_cons(al_nth(0, R), Acc));
+                false -> [lists:reverse(al_cons(al_nth(0, R), Acc)), al_nth(1, R), al_nth(2, R)]
+            end
+    end.
+
+%% Rewrites `let` / `let*` / `par-let` bindings, extending the inference environment as it goes.
+xa_tr_rw_bnds(Bnds, Ienv, Benv, Seq, Tps, Ctx, St, Acc) ->
+    case al_null((is_list(Bnds) andalso Bnds =/= [])) of
+        true -> [lists:reverse(Acc), Benv, St];
+        false ->
+            B = al_car(Bnds),
+            V = case (is_list(B) andalso B =/= []) of
+                true -> al_car(B);
+                false -> B
+            end,
+            Init = case ((is_list(B) andalso B =/= []) andalso al_pairp(al_cdr(B))) of
+                true -> al_nth(1, B);
+                false -> nil
+            end,
+            Nm = case is_atom(V) of
+                true -> string:lowercase(al_str(V));
+                false -> case ((is_list(V) andalso V =/= []) andalso is_atom(al_car(V))) of
+                    true -> string:lowercase(al_str(al_car(V)));
+                    false -> nil
+                end
+            end,
+            Dty = case al_null((is_list(V) andalso V =/= [])) of
+                true -> nil;
+                false -> case al_pairp(al_cdr(V)) of
+                    true -> al_nth(1, V);
+                    false -> case al_null(al_cdr(V)) of
+                        true -> nil;
+                        false -> al_cdr(V)
+                    end
+                end
+            end,
+            R = xa_tr_rw_expr(Init, Ienv, Tps, Ctx, St),
+            Ity = case al_null(al_nth(1, R)) of
+                true -> xa_tr_adt_field_ty(Init, Ienv, Ctx);
+                false -> al_nth(1, R)
+            end,
+            Ty = case (Dty =:= nil orelse Dty =:= []) of
+                true -> Ity;
+                false -> Dty
+            end,
+            Benv2 = case (Nm =:= nil orelse Nm =:= []) of
+                true -> Benv;
+                false -> xa_avl_put(Nm, Ty, Benv)
+            end,
+            Nb = case (is_list(B) andalso B =/= []) of
+                true -> [V | al_cons(al_nth(0, R), al_cdr(al_cdr(B)))];
+                false -> B
+            end,
+            xa_tr_rw_bnds(
+                al_cdr(Bnds),
+                case al_truthy(Seq) of
+                    true -> Benv2;
+                    false -> Ienv
+                end,
+                Benv2,
+                Seq,
+                Tps,
+                Ctx,
+                al_nth(2, R),
+                al_cons(Nb, Acc)
+            )
+    end.
+
+%% Rewrites `cond` clauses, joining the result types of every arm.
+xa_tr_rw_cls(Cls, Env, Tps, Ctx, St, Acc, Ty, First) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> [lists:reverse(Acc), Ty, St];
+        false ->
+            C = al_car(Cls),
+            R = xa_tr_rw_body(
+                case (is_list(C) andalso C =/= []) of
+                    true -> C;
+                    false -> nil
+                end,
+                Env,
+                Tps,
+                Ctx,
+                St,
+                nil
+            ),
+            xa_tr_rw_cls(
+                al_cdr(Cls),
+                Env,
+                Tps,
+                Ctx,
+                al_nth(2, R),
+                al_cons(case (is_list(C) andalso C =/= []) of
+                    true -> al_nth(0, R);
+                    false -> C
+                end, Acc),
+                case al_truthy(First) of
+                    true -> al_nth(1, R);
+                    false -> xa_tr_join_ty(Ty, al_nth(1, R))
+                end,
+                nil
+            )
+    end.
+
+%% Rewrites `case` clause bodies while leaving the key datums of each clause intact; `sv` names the scrutinee
+%% variable when this `case` is a lowered ADT `match`, so each arm knows the variant its tag selects.
+xa_tr_rw_case_cls(Cls, Sv, Env, Tps, Ctx, St, Acc) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> [lists:reverse(Acc), St];
+        false ->
+            C = al_car(Cls),
+            Benv = case (is_list(C) andalso C =/= []) of
+                true -> xa_tr_case_arm_env(Sv, al_car(C), Env);
+                false -> Env
+            end,
+            R = xa_tr_rw_body(
+                case (is_list(C) andalso C =/= []) of
+                    true -> al_cdr(C);
+                    false -> nil
+                end,
+                Benv,
+                Tps,
+                Ctx,
+                St,
+                nil
+            ),
+            xa_tr_rw_case_cls(
+                al_cdr(Cls),
+                Sv,
+                Env,
+                Tps,
+                Ctx,
+                al_nth(2, R),
+                al_cons(case (is_list(C) andalso C =/= []) of
+                    true -> al_cons(al_car(C), al_nth(0, R));
+                    false -> C
+                end, Acc)
+            )
+    end.
+
+%% Rewrites `match` clause bodies with every pattern binder bound as an unknown local.
+xa_tr_rw_match_cls(Cls, Env, Tps, Ctx, St, Acc) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> [lists:reverse(Acc), St];
+        false ->
+            C = al_car(Cls),
+            Benv = case (is_list(C) andalso C =/= []) of
+                true -> xa_tr_pat_env([al_car(C)], Env);
+                false -> Env
+            end,
+            R = xa_tr_rw_body(
+                case (is_list(C) andalso C =/= []) of
+                    true -> al_cdr(C);
+                    false -> nil
+                end,
+                Benv,
+                Tps,
+                Ctx,
+                St,
+                nil
+            ),
+            xa_tr_rw_match_cls(
+                al_cdr(Cls),
+                Env,
+                Tps,
+                Ctx,
+                al_nth(2, R),
+                al_cons(case (is_list(C) andalso C =/= []) of
+                    true -> al_cons(al_car(C), al_nth(0, R));
+                    false -> C
+                end, Acc)
+            )
+    end.
+
+%% Checks every argument of a resolved trait method call against the instantiated signature.
+xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, I) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false ->
+            Want = xa_tr_subst_tp(al_cdr(al_car(Ps)), Tp, Dty),
+            Got = case (is_list(Tys) andalso Tys =/= []) of
+                true -> al_car(Tys);
+                false -> nil
+            end,
+            case ((Got =:= nil orelse Got =:= []) orelse
+                (xa_tr_ty_key(Want) =:= "any") orelse
+                (xa_tr_ty_key(Got) =:= xa_tr_ty_key(Want))) of
+                true ->
+                    xa_tr_chk_args(
+                        al_cdr(Ps),
+                        case (is_list(Tys) andalso Tys =/= []) of
+                            true -> al_cdr(Tys);
+                            false -> nil
+                        end,
+                        Tp,
+                        Dty,
+                        Mdisp,
+                        (I + 1)
+                    );
+                false -> error(("Type error: argument " ++ (al_str((I + 1)) ++ (" of trait method " ++ (Mdisp ++ (" expects " ++ (xa_tr_ty_show(Want) ++ (" but got " ++ xa_tr_ty_show(Got)))))))))
+            end
+    end.
+
+%% Resolves a concrete trait-method call directly to its impl helper, with zero runtime dispatch.
+xa_tr_rw_method(Hn, Args, Tys, Tps, Ctx, St) ->
+    Tlow = al_cdr(xa_avl_get(("m:" ++ Hn), Ctx)),
+    Trec = al_cdr(xa_avl_get(("t:" ++ Tlow), Ctx)),
+    Tdisp = al_nth(0, Trec),
+    Tp = al_nth(1, Trec),
+    Mrec = xa_tr_find_method(al_nth(2, Trec), Hn),
+    Ps = al_nth(2, Mrec),
+    Mdisp = al_nth(1, Mrec),
+    _Ar = case (xa_list_len(Args) =:= xa_list_len(Ps)) of
+        true -> true;
+        false -> error(("Type error: trait method " ++ (Mdisp ++ (" expects " ++ (al_str(xa_list_len(Ps)) ++ " arguments")))))
+    end,
+    Dty = al_nth(al_nth(5, Mrec), Tys),
+    Dname = xa_tr_tyname(Dty),
+    _U = case (Dty =:= nil orelse Dty =:= []) of
+        true -> error(("Type error: cannot infer the receiver type of trait method " ++ Mdisp));
+        false -> true
+    end,
+    _Tv = case (al_truthy(Dname) andalso al_truthy(xa_sb_has_p(Dname, Tps))) of
+        true -> error(("Type error: type parameter " ++ (Dname ++ (" lacks required trait constraint " ++ Tdisp))));
+        false -> true
+    end,
+    Impl = case (Dname =:= nil orelse Dname =:= []) of
+        true -> nil;
+        false -> xa_avl_get(("im:" ++ (Tlow ++ ("|" ++ (Dname ++ ("|" ++ Hn))))), Ctx)
+    end,
+    _Im = case (Impl =:= nil orelse Impl =:= []) of
+        true ->
+            error(("Type error: type " ++ (case (Dname =:= nil orelse Dname =:= []) of
+    true -> xa_tr_ty_show(Dty);
+    false -> xa_tr_type_disp(Dname, Ctx)
+end ++ (" does not implement trait " ++ Tdisp))));
+        false -> true
+    end,
+    _Ck = xa_tr_chk_args(Ps, Tys, Tp, Dty, Mdisp, 0),
+    [al_cons(al_sym(al_cdr(Impl)), Args), xa_tr_subst_tp(al_nth(3, Mrec), Tp, Dty), St].
+
+%% Rewrites a call of a constrained generic to its monomorphized instance, queueing the instance.
+xa_tr_rw_generic(Hn, Args, Tys, Ctx, St) ->
+    G = al_cdr(xa_avl_get(("g:" ++ Hn), Ctx)),
+    Ps = al_nth(2, G),
+    Cps = al_nth(8, G),
+    Tpset = al_nth(9, G),
+    _Ar = case (xa_list_len(Args) =:= xa_list_len(Ps)) of
+        true -> true;
+        false -> error(("Type error: constrained generic " ++ (Hn ++ (" expects " ++ (al_str(xa_list_len(Ps)) ++ " arguments")))))
+    end,
+    Tyenv = xa_tr_unify_params(Ps, Tys, Tpset, nil),
+    Tyargs = xa_tr_cp_types(Cps, Tyenv, Hn, nil),
+    Names = xa_tr_cp_names(Tyargs, Cps, Hn, nil),
+    _Im = xa_tr_chk_impls(Cps, Names, Ctx),
+    Spec = xa_tr_spec_name(Hn, Names),
+    St1 = xa_tr_enqueue(Hn, Spec, Tyargs, St),
+    Rty = case al_truthy(al_nth(3, G)) of
+        true -> xa_tr_subst_env(al_nth(4, G), Tyenv);
+        false -> nil
+    end,
+    [
+        al_cons(al_sym(Spec), Args),
+        case al_truthy(xa_tr_ty_open_p(Rty, Tpset)) of
+            true -> nil;
+            false -> Rty
+        end,
+        St1
+    ].
+
+%% Tests whether a substituted type still mentions an unbound type parameter, making it unusable.
+xa_tr_ty_open_p(Ty, Tpset) ->
+    xa_tr_ty_open_loop([Ty], Tpset).
+
+%% Explicit-stack scan for leftover type parameters inside a substituted type expression.
+xa_tr_ty_open_loop(Stk, Tpset) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (X =:= nil orelse X =:= []) of
+                true -> xa_tr_ty_open_loop(Rem, Tpset);
+                false -> case is_atom(X) of
+                    true -> case al_truthy(xa_sb_has_p(string:lowercase(al_str(X)), Tpset)) of
+                        true -> true;
+                        false -> xa_tr_ty_open_loop(Rem, Tpset)
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_tr_ty_open_loop([al_car(X) | al_cons(al_cdr(X), Rem)], Tpset);
+                        false -> xa_tr_ty_open_loop(Rem, Tpset)
+                    end
+                end
+            end
+    end.
+
+%% Rewrites one call form, resolving trait methods and constrained generics by their argument types.
+xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St) ->
+    R = xa_tr_rw_args(al_cdr(E), Env, Tps, Ctx, St, nil, nil),
+    case al_truthy(xa_tr_env_has_p(Hn, Env)) of
+        true -> [al_cons(al_car(E), al_nth(0, R)), nil, al_nth(2, R)];
+        false -> case al_truthy(xa_sb_has_p(("m:" ++ Hn), Ctx)) of
+            true -> xa_tr_rw_method(Hn, al_nth(0, R), al_nth(1, R), Tps, Ctx, al_nth(2, R));
+            false -> case al_truthy(xa_sb_has_p(("g:" ++ Hn), Ctx)) of
+                true -> xa_tr_rw_generic(Hn, al_nth(0, R), al_nth(1, R), Ctx, al_nth(2, R));
+                false -> [al_cons(al_car(E), al_nth(0, R)), xa_tr_call_ty(Hn, al_nth(1, R), Ctx), al_nth(2, R)]
+            end
+        end
+    end.
+
+%% Rewrites a `lambda`, binding its parameters before walking the body.
+xa_tr_rw_lambda(Hd, Args, Env, Tps, Ctx, St) ->
+    Lh = xa_parse_lambda_hdr(Args),
+    Benv = xa_tr_params_env(al_nth(0, Lh), Env),
+    R = xa_tr_rw_body(al_nth(4, Lh), Benv, Tps, Ctx, St, nil),
+    Pfx = case al_truthy(al_nth(2, Lh)) of
+        true -> [Hd, al_nth(0, Lh), '->', al_nth(3, Lh)];
+        false -> [Hd, al_nth(0, Lh)]
+    end,
+    [xa_append_fast(Pfx, al_nth(0, R)), nil, al_nth(2, R)].
+
+%% Rewrites one compound form, dispatching the binding forms before ordinary calls.
+xa_tr_rw_form(Hd, Hn, Args, E, Env, Tps, Ctx, St) ->
+    case al_truthy(xa_str_in(Hn, ["quote", "__xa_vec_lit"])) of
+        true -> [
+            E,
+            case (Hn =:= "quote") of
+                true -> xa_tr_quote_ty(Args);
+                false -> vec
+            end,
+            St
+        ];
+        false -> case al_truthy(xa_str_in(Hn, ["let", "let*", "par-let"])) of
+            true -> Seq = (Hn =:= "let*"),
+            Rb = xa_tr_rw_bnds(al_car(Args), Env, Env, Seq, Tps, Ctx, St, nil),
+            R = xa_tr_rw_body(al_cdr(Args), al_nth(1, Rb), Tps, Ctx, al_nth(2, Rb), nil),
+            [[Hd | al_cons(al_nth(0, Rb), al_nth(0, R))], al_nth(1, R), al_nth(2, R)];
+            false -> case (Hn =:= "lambda") of
+                true -> xa_tr_rw_lambda(Hd, Args, Env, Tps, Ctx, St);
+                false -> case al_truthy(xa_str_in(Hn, ["mv-let", "bind"])) of
+                    true -> Benv = xa_tr_pat_env([al_car(Args)], Env),
+                    R_1 = xa_tr_rw_body(al_cdr(Args), Benv, Tps, Ctx, St, nil),
+                    [[Hd | al_cons(al_car(Args), al_nth(0, R_1))], nil, al_nth(2, R_1)];
+                    false -> case (Hn =:= "if") of
+                        true -> R_2 = xa_tr_rw_args(Args, Env, Tps, Ctx, St, nil, nil),
+                        [
+                            al_cons(Hd, al_nth(0, R_2)),
+                            case (xa_list_len(Args) =:= 3) of
+                                true -> xa_tr_join_ty(al_nth(1, al_nth(1, R_2)), al_nth(2, al_nth(1, R_2)));
+                                false -> nil
+                            end,
+                            al_nth(2, R_2)
+                        ];
+                        false -> case (Hn =:= "cond") of
+                            true -> R_3 = xa_tr_rw_cls(Args, Env, Tps, Ctx, St, nil, nil, true),
+                            [al_cons(Hd, al_nth(0, R_3)), al_nth(1, R_3), al_nth(2, R_3)];
+                            false -> case (Hn =:= "case") of
+                                true -> Rk = xa_tr_rw_expr(al_car(Args), Env, Tps, Ctx, St),
+                                R_4 = xa_tr_rw_case_cls(al_cdr(Args), xa_tr_case_tag_var(al_car(Args)), Env, Tps, Ctx, al_nth(2, Rk), nil),
+                                [[Hd | al_cons(al_nth(0, Rk), al_nth(0, R_4))], nil, al_nth(1, R_4)];
+                                false -> case (Hn =:= "match") of
+                                    true -> Rk_1 = xa_tr_rw_expr(al_car(Args), Env, Tps, Ctx, St),
+                                    R_5 = xa_tr_rw_match_cls(al_cdr(Args), Env, Tps, Ctx, al_nth(2, Rk_1), nil),
+                                    [[Hd | al_cons(al_nth(0, Rk_1), al_nth(0, R_5))], nil, al_nth(1, R_5)];
+                                    false -> case (Hn =:= "recv-match") of
+                                        true -> R_6 = xa_tr_rw_match_cls(Args, Env, Tps, Ctx, St, nil),
+                                        [al_cons(Hd, al_nth(0, R_6)), nil, al_nth(1, R_6)];
+                                        false -> case al_truthy(xa_str_in(Hn, ["progn", "with-arena", "catch-return"])) of
+                                            true -> R_7 = xa_tr_rw_body(Args, Env, Tps, Ctx, St, nil),
+                                            [al_cons(Hd, al_nth(0, R_7)), al_nth(1, R_7), al_nth(2, R_7)];
+                                            false -> case (Hn =:= "__xa_uniq") of
+                                                true -> R_8 = xa_tr_rw_args(Args, Env, Tps, Ctx, St, nil, nil),
+                                                Q = xa_nth_safe(2, Args),
+                                                [
+                                                    al_cons(Hd, al_nth(0, R_8)),
+                                                    case ((is_list(Q) andalso Q =/= []) andalso
+                                                        is_atom(al_car(Q)) andalso
+                                                        (al_str(al_car(Q)) =:= "quote") andalso
+                                                        al_pairp(al_cdr(Q))) of
+                                                        true -> al_nth(1, Q);
+                                                        false -> xa_nth_safe(1, al_nth(1, R_8))
+                                                    end,
+                                                    al_nth(2, R_8)
+                                                ];
+                                                false -> xa_tr_rw_call(Hn, E, Env, Tps, Ctx, St)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Rewrites one expression, returning `(expression inferred-type state)`.
+xa_tr_rw_expr(E, Env, Tps, Ctx, St) ->
+    case (E =:= nil orelse E =:= []) of
+        true -> [E, nil, St];
+        false -> case is_list(E) of
+            true -> [E, str, St];
+            false -> case is_float(E) of
+                true -> [E, f64, St];
+                false -> case is_number(E) of
+                    true -> [
+                        E,
+                        case al_truthy(xa_fixnum_fits(E)) of
+                            true -> i64;
+                            false -> nil
+                        end,
+                        St
+                    ];
+                    false -> case is_atom(E) of
+                        true -> S = string:lowercase(al_str(E)),
+                        [
+                            E,
+                            case (S =:= "t") of
+                                true -> bool;
+                                false -> xa_tr_env_ty(S, Env)
+                            end,
+                            St
+                        ];
+                        false -> case al_null((is_list(E) andalso E =/= [])) of
+                            true -> [E, nil, St];
+                            false -> case al_null(is_atom(al_car(E))) of
+                                true -> R = xa_tr_rw_args(E, Env, Tps, Ctx, St, nil, nil),
+                                [al_nth(0, R), nil, al_nth(2, R)];
+                                false -> xa_tr_rw_form(al_car(E), string:lowercase(al_str(al_car(E))), al_cdr(E), E, Env, Tps, Ctx, St)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Validates a `(a Trait ...)` constraint list and returns its trait names.
+xa_tr_cnames(Xs, Fname, Nm, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            is_atom(al_car(Xs)) andalso
+            al_null(al_null(al_car(Xs)))) of
+            true -> xa_tr_cnames(al_cdr(Xs), Fname, Nm, al_cons(al_str(al_car(Xs)), Acc));
+            false -> error(("Type error: invalid trait constraint on type parameter " ++ (Nm ++ (" of " ++ Fname))))
+        end
+    end.
+
+%% Collects the trait-constrained type parameters of one `def` header in declaration order.
+xa_tr_hdr_cparams(Ps, Fname, Acc) ->
+    case al_null((is_list(Ps) andalso Ps =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case al_pairp(al_car(Ps)) of
+            true -> xa_tr_hdr_cparams(
+                al_cdr(Ps),
+                Fname,
+                al_cons(al_cons(string:lowercase(al_str(al_car(al_car(Ps)))), xa_tr_cnames(al_cdr(al_car(Ps)), Fname, al_str(al_car(al_car(Ps))), nil)), Acc)
+            );
+            false -> xa_tr_hdr_cparams(al_cdr(Ps), Fname, Acc)
+        end
+    end.
+
+%% Fails closed when a constraint names a trait the program never declared.
+xa_tr_chk_traits(Traits, Nm, Fname, Ctx) ->
+    case (Traits =:= nil orelse Traits =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sb_has_p(("t:" ++ string:lowercase(al_car(Traits))), Ctx)) of
+            true -> xa_tr_chk_traits(al_cdr(Traits), Nm, Fname, Ctx);
+            false -> error(("Type error: unknown trait " ++ (al_car(Traits) ++ (" in constraint on type parameter " ++ (Nm ++ (" of " ++ Fname))))))
+        end
+    end.
+
+%% Validates every constraint of one constrained generic header.
+xa_tr_chk_cparams(Cps, Fname, Ctx) ->
+    case (Cps =:= nil orelse Cps =:= []) of
+        true -> true;
+        false ->
+            _C = xa_tr_chk_traits(al_cdr(al_car(Cps)), al_car(al_car(Cps)), Fname, Ctx),
+            xa_tr_chk_cparams(al_cdr(Cps), Fname, Ctx)
+    end.
+
+%% Records one definition as either a constrained generic template or a plain callable signature. Slot 11 keeps
+%% the header's effect parameters, which `xa-parse-fn-hdr` reports apart from the type parameters of slot 10 and
+%% which every specialization must re-declare for its own `!e` capability spec to parse.
+xa_tr_add_sig(F, Ctx) ->
+    Hdr = al_nth(1, F),
+    Hi = xa_parse_fn_hdr(Hdr, "Function error"),
+    Fname = al_nth(0, Hi),
+    Alltp = al_nth(2, Hi),
+    Eps = al_nth(3, Hi),
+    Tpset = xa_str_list_to_avl(Alltp, nil),
+    Cps = case (is_list(Hdr) andalso Hdr =/= []) of
+        true -> xa_tr_hdr_cparams(al_cdr(Hdr), Fname, nil);
+        false -> nil
+    end,
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    Ret = case al_truthy(al_nth(0, Sig)) of
+        true -> al_nth(1, Sig);
+        false -> nil
+    end,
+    case (Cps =:= nil orelse Cps =:= []) of
+        true ->
+            xa_avl_put(
+                ("f:" ++ Fname),
+                [
+                    al_nth(2, F),
+                    case al_truthy(xa_tr_ty_open_p(Ret, Tpset)) of
+                        true -> nil;
+                        false -> Ret
+                    end,
+                    Tpset,
+                    Ret
+                ],
+                Ctx
+            );
+        false ->
+            _C = xa_tr_chk_cparams(Cps, Fname, Ctx),
+            xa_avl_put(
+                ("g:" ++ Fname),
+                [
+                    al_car(F),
+                    Hdr,
+                    al_nth(2, F),
+                    al_nth(0, Sig),
+                    al_nth(1, Sig),
+                    al_nth(2, Sig),
+                    al_nth(3, Sig),
+                    al_nth(4, Sig),
+                    Cps,
+                    Tpset,
+                    Alltp,
+                    Eps
+                ],
+                Ctx
+            )
+    end.
+
+%% Collects every definition signature of the expanded program before monomorphization runs.
+xa_tr_collect_sigs(Forms, Ctx) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> Ctx;
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso
+                is_atom(al_car(F)) andalso
+                al_pairp(al_cdr(F)) andalso
+                al_pairp(al_cdr(al_cdr(F))) andalso
+                al_truthy(xa_str_in(string:lowercase(al_str(al_car(F))), ["defun", "defun-local", "def", "def-"]))) of
+                true -> xa_tr_collect_sigs(al_cdr(Forms), xa_tr_add_sig(F, Ctx));
+                false -> xa_tr_collect_sigs(al_cdr(Forms), Ctx)
+            end
+    end.
+
+%% Rewrites the body of one ordinary definition under its parameter environment.
+xa_tr_rw_def(F, Hi, Ctx, St) ->
+    Ps = al_nth(2, F),
+    Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(F)))),
+    R = xa_tr_rw_body(
+        al_nth(4, Sig),
+        xa_tr_params_env(Ps, nil),
+        xa_str_list_to_avl(al_nth(2, Hi), nil),
+        Ctx,
+        St,
+        nil
+    ),
+    Tail = case al_truthy(al_nth(2, Sig)) of
+        true -> al_cons(al_nth(3, Sig), al_nth(0, R));
+        false -> al_nth(0, R)
+    end,
+    Full = case al_truthy(al_nth(0, Sig)) of
+        true -> ['->' | al_cons(al_nth(1, Sig), Tail)];
+        false -> Tail
+    end,
+    [[al_car(F) | [al_nth(1, F) | al_cons(Ps, Full)]], al_nth(2, R)].
+
+%% Builds one monomorphized instance of a constrained generic, rewriting its body at the bound types. The
+%% specialized header keeps the unconstrained type parameters and every effect parameter of the template, so a
+%% `!e` capability spec carried over from the template still names a declared effect variable.
+xa_tr_make_spec(It, Ctx, St) ->
+    Fnlow = al_nth(0, It),
+    G = al_cdr(xa_avl_get(("g:" ++ Fnlow), Ctx)),
+    Cps = al_nth(8, G),
+    Tyenv = xa_tr_bind_cps(Cps, al_nth(2, It), nil),
+    Rest = xa_tr_free_tps(al_nth(10, G), Cps, nil),
+    Hps = xa_append_fast(xa_tr_syms(Rest, nil), xa_tr_eff_syms(al_nth(11, G), nil)),
+    Nps = xa_tr_subst_params(al_nth(2, G), Tyenv, nil),
+    Nhdr = case (Hps =:= nil orelse Hps =:= []) of
+        true -> al_sym(al_nth(1, It));
+        false -> al_cons(al_sym(al_nth(1, It)), Hps)
+    end,
+    R = xa_tr_rw_body(
+        al_nth(7, G),
+        xa_tr_params_env(Nps, nil),
+        xa_str_list_to_avl(Rest, nil),
+        Ctx,
+        [al_nth(0, St), al_nth(1, St), al_nth(3, It)],
+        nil
+    ),
+    Tail = case al_truthy(al_nth(5, G)) of
+        true -> al_cons(al_nth(6, G), al_nth(0, R));
+        false -> al_nth(0, R)
+    end,
+    Full = case al_truthy(al_nth(3, G)) of
+        true -> ['->' | al_cons(xa_tr_subst_env(al_nth(4, G), Tyenv), Tail)];
+        false -> Tail
+    end,
+    St2 = al_nth(2, R),
+    [[al_nth(0, G) | [Nhdr | al_cons(Nps, Full)]] | [al_nth(0, St2), al_nth(1, St2), al_nth(2, St)]].
+
+%% Drains the specialization worklist, emitting each instance and queueing the ones it reaches.
+xa_tr_drain(St, Ctx, Acc) ->
+    case al_null(al_nth(1, St)) of
+        true -> al_cons(lists:reverse(Acc), St);
+        false ->
+            It = al_car(al_nth(1, St)),
+            R = xa_tr_make_spec(It, Ctx, [al_nth(0, St), al_cdr(al_nth(1, St)), al_nth(2, St)]),
+            xa_tr_drain(al_cdr(R), Ctx, al_cons(al_car(R), Acc))
+    end.
+
+%% Walks the top level, dropping constrained generic templates and rewriting every other definition.
+xa_tr_rw_top(Forms, Ctx, St, Acc) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> [lists:reverse(Acc), St];
+        false ->
+            F = al_car(Forms),
+            case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso al_pairp(al_cdr(F))) of
+                true ->
+                    Hn = string:lowercase(al_str(al_car(F))),
+                    case (al_truthy(xa_str_in(Hn, ["defun", "defun-local", "def", "def-"])) andalso
+                        al_pairp(al_cdr(al_cdr(F)))) of
+                        true -> Hi = xa_parse_fn_hdr(al_nth(1, F), "Function error"),
+                        case al_truthy(xa_sb_has_p(("g:" ++ al_nth(0, Hi)), Ctx)) of
+                            true -> xa_tr_rw_top(al_cdr(Forms), Ctx, St, Acc);
+                            false ->
+                                R = xa_tr_rw_def(F, Hi, Ctx, St),
+                                xa_tr_rw_top(al_cdr(Forms), Ctx, al_nth(1, R), al_cons(al_nth(0, R), Acc))
+                        end;
+                        false -> case al_truthy(xa_str_in(
+                            Hn,
+                            ["export", "extern-c", "export-c", "defmacro", "__xa_mod_priv_meta", "__xa_type_meta", "__xa_struct_meta", "__xa_data_meta"]
+                        )) of
+                            true -> xa_tr_rw_top(al_cdr(Forms), Ctx, St, al_cons(F, Acc));
+                            false -> case ((Hn =:= "__xa_mod_top") andalso al_pairp(al_cdr(al_cdr(F)))) of
+                                true -> R_1 = xa_tr_rw_expr(al_nth(2, F), nil, nil, Ctx, St),
+                                xa_tr_rw_top(
+                                    al_cdr(Forms),
+                                    Ctx,
+                                    al_nth(2, R_1),
+                                    al_cons(['__xa_mod_top', al_nth(1, F), al_nth(0, R_1)], Acc)
+                                );
+                                false -> R_2 = xa_tr_rw_expr(F, nil, nil, Ctx, St),
+                                xa_tr_rw_top(al_cdr(Forms), Ctx, al_nth(2, R_2), al_cons(al_nth(0, R_2), Acc))
+                            end
+                        end
+                    end;
+                false -> xa_tr_rw_top(al_cdr(Forms), Ctx, St, al_cons(F, Acc))
+            end
+    end.
+
+%% Pass B entry point: direct dispatch plus every reachable monomorphized instance, appended in order.
+xa_tr_pass_b(Forms, Ctx0) ->
+    Ctx = xa_tr_collect_sigs(Forms, xa_tr_collect_dmetas(Forms, Ctx0)),
+    R = xa_tr_rw_top(Forms, Ctx, [nil, nil, 0], nil),
+    D = xa_tr_drain(al_nth(1, R), Ctx, nil),
+    xa_append_fast(al_nth(0, R), al_car(D)).
 
 %% Seeds the macro table with a sibling module's `__xa_struct_meta` declaration for separate `.xao` compilation.
 xa_mac_seed_struct_meta(F, Stbl) ->
@@ -19106,10 +21645,28 @@ xa_mac_seed_metas(Ms, Stbl, Alltp) ->
 xa_expand_macros_seeded(Forms0, Ifm) ->
     case (Ifm =:= nil orelse Ifm =:= []) of
         true -> xa_expand_macros(Forms0);
-        false -> case (al_null(xa_mac_top_needs_p(Forms0)) andalso al_null(xa_ta_has_alias_p(Forms0, Ifm))) of
+        false -> case (al_null(xa_mac_top_needs_p(Forms0)) andalso
+            al_null(xa_ta_has_alias_p(Forms0, Ifm)) andalso
+            al_null(xa_tr_needs_p(Forms0)) andalso
+            al_null(xa_tr_ifm_needs_p(Ifm))) of
             true -> Forms0;
             false -> _Pre = xa_mod_chk_privs_pre(Forms0),
-            Forms = xa_expand_type_aliases_if(Forms0, Ifm),
+            Need = case xa_tr_needs_p(Forms0) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xa_tr_ifm_needs_p(Ifm)
+            end,
+            Pa = case al_truthy(Need) of
+                true -> xa_tr_pass_a(Forms0, xa_tr_seed_ctx(Ifm, nil));
+                false -> nil
+            end,
+            Forms = xa_expand_type_aliases_if(
+                case al_truthy(Need) of
+                    true -> al_car(Pa);
+                    false -> Forms0
+                end,
+                Ifm
+            ),
             Seed = xa_mac_seed_metas(Ifm, nil, nil),
             Alltp = begin
                 H = xa_avl_get("__all_tparams", Seed),
@@ -19120,8 +21677,12 @@ xa_expand_macros_seeded(Forms0, Ifm) ->
             end,
             St1 = xa_mac_collect_hdrs(Forms, Seed, Alltp),
             Stbl = xa_mac_collect_bodies(Forms, St1),
+            Res0 = xa_mac_expand_top_loop(Forms, Stbl, al_cons(1, xa_mac_used_names(Forms, nil)), nil),
             xa_mod_enforce_privs_opts(
-                xa_mac_expand_top_loop(Forms, Stbl, al_cons(1, xa_mac_used_names(Forms, nil)), nil),
+                case al_truthy(Need) of
+                    true -> xa_tr_pass_b(Res0, al_cdr(Pa));
+                    false -> Res0
+                end,
                 nil
             )
         end
@@ -20184,106 +22745,125 @@ xa_fe_scan_form_b(Hd, Hn, Args, Istop, Rem, Flags) ->
                                                 case ((F1_5 band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
                                             ),
                                             xa_fe_scan_loop(Rem, F2_2);
-                                            false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
-                                                true -> F1_6 = xa_fe_flag_set(
-                                                    Flags,
-                                                    1,
-                                                    case ((Flags band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
-                                                ),
-                                                xa_fe_scan_loop(xa_chk_syms_or_exprs(Args, nil, Rem), F1_6);
-                                                false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
-                                                    true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
-                                                    xa_fe_scan_loop(Rem, Flags);
-                                                    false -> case (al_truthy(Istop) andalso
-                                                        ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-"))) of
-                                                        true -> xa_fe_scan_defun(Hn, Args, Rem, Flags);
-                                                        false -> case ((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) of
-                                                            true -> case (is_list(Args) andalso Args =/= []) of
-                                                                true ->
-                                                                    F1_7 = xa_fe_flag_set(
-                                                                        Flags,
-                                                                        4,
-                                                                        case (Hn =:= "par-let") of
-                                                                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                                                            _ ->
-                                                                                xa_mac_bnds_typed_p(al_car(Args))
-                                                                        end
-                                                                    ),
-                                                                    F2_3 = xa_fe_flag_set(
-                                                                        F1_7,
-                                                                        1,
-                                                                        case ((F1_7 band 1) =:= 0) of true -> xa_nvl_has_vec(al_car(Args)); false -> nil end
-                                                                    ),
-                                                                    xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)), F2_3);
-                                                                false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 4, (Hn =:= "par-let")))
-                                                            end;
-                                                            false -> case (Hn =:= "cond") of
-                                                                true -> xa_fe_scan_loop(xa_chk_cond_cls(Args, Rem), Flags);
-                                                                false -> case (Hn =:= "case") of
+                                            false -> case (al_truthy(Istop) andalso (Hn =:= "trait")) of
+                                                true -> _Dok_1 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                F1_6 = xa_fe_flag_set(Flags, 4, true),
+                                                xa_fe_scan_loop(Rem, F1_6);
+                                                false -> case (al_truthy(Istop) andalso (Hn =:= "impl")) of
+                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                        true ->
+                                                            _Dok_2 = xa_chk_decl_loop([al_car(Args)]),
+                                                            F1_7 = xa_fe_flag_set(Flags, 4, true),
+                                                            F2_3 = xa_fe_flag_set(
+                                                                F1_7,
+                                                                1,
+                                                                case ((F1_7 band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
+                                                            ),
+                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), true, Rem), F2_3);
+                                                        false -> error("Impl error: expected (impl (Trait Type) (def method ((x T) ...) -> R body) ...)")
+                                                    end;
+                                                    false -> case (al_truthy(Istop) andalso (Hn =:= "export")) of
+                                                        true -> F1_8 = xa_fe_flag_set(
+                                                            Flags,
+                                                            1,
+                                                            case ((Flags band 1) =:= 0) of true -> xa_nvl_has_vec(Args); false -> nil end
+                                                        ),
+                                                        xa_fe_scan_loop(xa_chk_syms_or_exprs(Args, nil, Rem), F1_8);
+                                                        false -> case (al_truthy(Istop) andalso ((Hn =:= "extern-c") orelse (Hn =:= "export-c"))) of
+                                                            true -> _Dok_3 = xa_chk_decl_loop(xa_chk_push_list(Args, nil)),
+                                                            xa_fe_scan_loop(Rem, Flags);
+                                                            false -> case (al_truthy(Istop) andalso
+                                                                ((Hn =:= "defun") orelse (Hn =:= "defun-local") orelse (Hn =:= "def") orelse (Hn =:= "def-"))) of
+                                                                true -> xa_fe_scan_defun(Hn, Args, Rem, Flags);
+                                                                false -> case ((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) of
                                                                     true -> case (is_list(Args) andalso Args =/= []) of
                                                                         true ->
-                                                                            F1_8 = xa_fe_case_keys_has_vec(al_cdr(Args), Flags),
-                                                                            xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_case_cls(al_cdr(Args), Rem)), F1_8);
-                                                                        false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), Flags)
+                                                                            F1_9 = xa_fe_flag_set(
+                                                                                Flags,
+                                                                                4,
+                                                                                case (Hn =:= "par-let") of
+                                                                                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                                                    _ ->
+                                                                                        xa_mac_bnds_typed_p(al_car(Args))
+                                                                                end
+                                                                            ),
+                                                                            F2_4 = xa_fe_flag_set(
+                                                                                F1_9,
+                                                                                1,
+                                                                                case ((F1_9 band 1) =:= 0) of true -> xa_nvl_has_vec(al_car(Args)); false -> nil end
+                                                                            ),
+                                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, xa_chk_let_bnds(al_car(Args), Rem)), F2_4);
+                                                                        false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 4, (Hn =:= "par-let")))
                                                                     end;
-                                                                    false -> case (Hn =:= "match") of
-                                                                        true -> F1_9 = xa_fe_flag_set(Flags, 4, true),
-                                                                        case (is_list(Args) andalso Args =/= []) of
-                                                                            true ->
-                                                                                F2_4 = xa_fe_match_pats_has_vec(al_cdr(Args), F1_9),
-                                                                                xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), F2_4);
-                                                                            false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_9)
-                                                                        end;
-                                                                        false -> case (Hn =:= "recv-match") of
-                                                                            true -> _Th1 = true,
-                                                                            _Th2 = xa_fe_flag_set(Flags, 4, _Th1),
-                                                                            _Th3 = xa_fe_match_pats_has_vec(Args, _Th2),
-                                                                            xa_fe_scan_loop(xa_chk_recv_cls(Args, Rem), _Th3);
-                                                                            false -> case (Hn =:= "lambda") of
-                                                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                                                    false -> case (Hn =:= "cond") of
+                                                                        true -> xa_fe_scan_loop(xa_chk_cond_cls(Args, Rem), Flags);
+                                                                        false -> case (Hn =:= "case") of
+                                                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                                                true ->
+                                                                                    F1_10 = xa_fe_case_keys_has_vec(al_cdr(Args), Flags),
+                                                                                    xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_case_cls(al_cdr(Args), Rem)), F1_10);
+                                                                                false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), Flags)
+                                                                            end;
+                                                                            false -> case (Hn =:= "match") of
+                                                                                true -> F1_11 = xa_fe_flag_set(Flags, 4, true),
+                                                                                case (is_list(Args) andalso Args =/= []) of
                                                                                     true ->
-                                                                                        _Idok = xa_pure_id_chk(al_car(Args)),
-                                                                                        _Pok_1 = xa_chk_typed_params(al_car(Args)),
-                                                                                        Lh = xa_parse_lambda_hdr(Args),
-                                                                                        _Rok = case al_truthy(al_nth(2, Lh)) of
-                                                                                            true -> xa_chk_decl_loop([al_nth(3, Lh)]);
-                                                                                            false -> true
-                                                                                        end,
-                                                                                        F1_10 = xa_fe_flag_set(
-                                                                                            Flags,
-                                                                                            1,
-                                                                                            case ((Flags band 1) =:= 0) of
-                                                                                                true ->
-                                                                                                    xa_nvl_has_vec([al_nth(0, Lh), al_nth(3, Lh)]);
-                                                                                                false -> nil
-                                                                                            end
-                                                                                        ),
-                                                                                        xa_fe_scan_loop(xa_chk_push_exprs(al_nth(4, Lh), nil, Rem), F1_10);
-                                                                                    false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), Flags)
+                                                                                        F2_5 = xa_fe_match_pats_has_vec(al_cdr(Args), F1_11),
+                                                                                        xa_fe_scan_loop(al_cons([al_car(Args)], xa_chk_match_cls(al_cdr(Args), Rem)), F2_5);
+                                                                                    false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_11)
                                                                                 end;
-                                                                                false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
-                                                                                    true -> F1_11 = xa_fe_flag_set(Flags, 4, (Hn =:= "bind")),
-                                                                                    case (is_list(Args) andalso Args =/= []) of
-                                                                                        true ->
-                                                                                            _Idok_1 = xa_pure_id_chk(al_car(Args)),
-                                                                                            _Pok_2 = xa_chk_typed_params(al_car(Args)),
-                                                                                            F2_5 = xa_fe_flag_set(
-                                                                                                F1_11,
-                                                                                                1,
-                                                                                                case ((F1_11 band 1) =:= 0) of true -> xa_nvl_has_vec([al_car(Args)]); false -> nil end
-                                                                                            ),
-                                                                                            xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), F2_5);
-                                                                                        false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_11)
-                                                                                    end;
-                                                                                    false -> case ((Hn =:= "future") orelse
-                                                                                        (Hn =:= "->>") orelse
-                                                                                        (Hn =:= "unquote") orelse
-                                                                                        (Hn =:= "unquote-splicing") orelse
-                                                                                        ((Hn =:= "map") andalso al_truthy(xa_mac_even_len_p(Args)))) of
-                                                                                        true -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 4, true));
-                                                                                        false -> case (Hn =:= "with-arena") of
-                                                                                            true -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 8, true));
-                                                                                            false -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), Flags)
+                                                                                false -> case (Hn =:= "recv-match") of
+                                                                                    true -> _Th1 = true,
+                                                                                    _Th2 = xa_fe_flag_set(Flags, 4, _Th1),
+                                                                                    _Th3 = xa_fe_match_pats_has_vec(Args, _Th2),
+                                                                                    xa_fe_scan_loop(xa_chk_recv_cls(Args, Rem), _Th3);
+                                                                                    false -> case (Hn =:= "lambda") of
+                                                                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                                                                            true ->
+                                                                                                _Idok = xa_pure_id_chk(al_car(Args)),
+                                                                                                _Pok_1 = xa_chk_typed_params(al_car(Args)),
+                                                                                                Lh = xa_parse_lambda_hdr(Args),
+                                                                                                _Rok = case al_truthy(al_nth(2, Lh)) of
+                                                                                                    true -> xa_chk_decl_loop([al_nth(3, Lh)]);
+                                                                                                    false -> true
+                                                                                                end,
+                                                                                                F1_12 = xa_fe_flag_set(
+                                                                                                    Flags,
+                                                                                                    1,
+                                                                                                    case ((Flags band 1) =:= 0) of
+                                                                                                        true ->
+                                                                                                            xa_nvl_has_vec([al_nth(0, Lh), al_nth(3, Lh)]);
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                ),
+                                                                                                xa_fe_scan_loop(xa_chk_push_exprs(al_nth(4, Lh), nil, Rem), F1_12);
+                                                                                            false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), Flags)
+                                                                                        end;
+                                                                                        false -> case ((Hn =:= "mv-let") orelse (Hn =:= "bind")) of
+                                                                                            true -> F1_13 = xa_fe_flag_set(Flags, 4, (Hn =:= "bind")),
+                                                                                            case (is_list(Args) andalso Args =/= []) of
+                                                                                                true ->
+                                                                                                    _Idok_1 = xa_pure_id_chk(al_car(Args)),
+                                                                                                    _Pok_2 = xa_chk_typed_params(al_car(Args)),
+                                                                                                    F2_6 = xa_fe_flag_set(
+                                                                                                        F1_13,
+                                                                                                        1,
+                                                                                                        case ((F1_13 band 1) =:= 0) of true -> xa_nvl_has_vec([al_car(Args)]); false -> nil end
+                                                                                                    ),
+                                                                                                    xa_fe_scan_loop(xa_chk_push_exprs(al_cdr(Args), nil, Rem), F2_6);
+                                                                                                false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), F1_13)
+                                                                                            end;
+                                                                                            false -> case ((Hn =:= "future") orelse
+                                                                                                (Hn =:= "->>") orelse
+                                                                                                (Hn =:= "unquote") orelse
+                                                                                                (Hn =:= "unquote-splicing") orelse
+                                                                                                ((Hn =:= "map") andalso al_truthy(xa_mac_even_len_p(Args)))) of
+                                                                                                true -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 4, true));
+                                                                                                false -> case (Hn =:= "with-arena") of
+                                                                                                    true -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), xa_fe_flag_set(Flags, 8, true));
+                                                                                                    false -> xa_fe_scan_loop(xa_chk_push_proper_exprs(Args, nil, Rem), Flags)
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -20397,7 +22977,7 @@ xa_fe_scan_loop(Stk, Flags) ->
                                     true -> error(("Malformed " ++ (al_str(Hd) ++ ": improper argument list")));
                                     false -> xa_fe_scan_loop(xa_chk_push_exprs(Args, nil, Rem), Flags)
                                 end;
-                                AlCase_2 when AlCase_2 =:= quote; AlCase_2 =:= quasiquote; AlCase_2 =:= defmacro; AlCase_2 =:= defvar; AlCase_2 =:= setq; AlCase_2 =:= while; AlCase_2 =:= module; AlCase_2 =:= import; AlCase_2 =:= defstruct; AlCase_2 =:= struct; AlCase_2 =:= data; AlCase_2 =:= type; AlCase_2 =:= export; AlCase_2 =:= defun; AlCase_2 =:= 'defun-local'; AlCase_2 =:= def; AlCase_2 =:= 'def-'; AlCase_2 =:= 'let'; AlCase_2 =:= 'par-let'; AlCase_2 =:= 'let*'; AlCase_2 =:= 'cond'; AlCase_2 =:= 'case'; AlCase_2 =:= match; AlCase_2 =:= 'recv-match'; AlCase_2 =:= lambda; AlCase_2 =:= 'mv-let'; AlCase_2 =:= bind; AlCase_2 =:= future; AlCase_2 =:= '->>'; AlCase_2 =:= unquote; AlCase_2 =:= 'unquote-splicing'; AlCase_2 =:= map; AlCase_2 =:= 'with-arena'; AlCase_2 =:= 'return-val' -> xa_fe_scan_form(Hd, al_str(Hd), Args, Istop, Rem, Flags);
+                                AlCase_2 when AlCase_2 =:= quote; AlCase_2 =:= quasiquote; AlCase_2 =:= defmacro; AlCase_2 =:= defvar; AlCase_2 =:= setq; AlCase_2 =:= while; AlCase_2 =:= module; AlCase_2 =:= import; AlCase_2 =:= defstruct; AlCase_2 =:= struct; AlCase_2 =:= data; AlCase_2 =:= type; AlCase_2 =:= export; AlCase_2 =:= defun; AlCase_2 =:= 'defun-local'; AlCase_2 =:= def; AlCase_2 =:= 'def-'; AlCase_2 =:= trait; AlCase_2 =:= impl; AlCase_2 =:= 'let'; AlCase_2 =:= 'par-let'; AlCase_2 =:= 'let*'; AlCase_2 =:= 'cond'; AlCase_2 =:= 'case'; AlCase_2 =:= match; AlCase_2 =:= 'recv-match'; AlCase_2 =:= lambda; AlCase_2 =:= 'mv-let'; AlCase_2 =:= bind; AlCase_2 =:= future; AlCase_2 =:= '->>'; AlCase_2 =:= unquote; AlCase_2 =:= 'unquote-splicing'; AlCase_2 =:= map; AlCase_2 =:= 'with-arena'; AlCase_2 =:= 'return-val' -> xa_fe_scan_form(Hd, al_str(Hd), Args, Istop, Rem, Flags);
                                 _ -> Raw = al_str(Hd),
                                 N_1 = al_len(Raw),
                                 case ((N_1 > 0) andalso

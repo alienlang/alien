@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -437,9 +437,23 @@ pub fn xa_std_format_program(forms: Val) -> Val {
     }
 }
 
-/// Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+/// Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer.
 pub fn xa_std_is_ws(cc: Val) -> Val {
-    ((cc == 32) || ((cc == 9) || ((cc == 10) || (cc == 13))))
+    ((cc == 32) || ((cc == 10) || ((cc == 9) || (cc == 13))))
+}
+
+/// Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant).
+pub fn xa_std_skip_ws(s: String, idx: i64, n: i64) -> i64 {
+    if (idx >= n) {
+        idx
+    } else {
+        let cc = al_at(s, idx);
+        if ((cc == 32) || (cc == 10) || (cc == 9) || (cc == 13)) {
+            xa_std_skip_ws(s, al_wrap((idx + 1)), n)
+        } else {
+            idx
+        }
+    }
 }
 
 /// Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
@@ -458,12 +472,25 @@ pub fn xa_std_skip_comment(s: Val, idx: Val, n: Val) -> Val {
     }
 }
 
-/// Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
-pub fn xa_std_scan_atom(s: Val, idx: Val, n: Val) -> Val {
-    if ((idx >= n) || al_truthy(xa_std_is_delim(al_at(s, idx)))) {
+/// Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test.
+pub fn xa_std_scan_atom(s: String, idx: i64, n: i64) -> i64 {
+    if (idx >= n) {
         idx
     } else {
-        xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        let cc = al_at(s, idx);
+        if (cc > 96) {
+            xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        } else if (cc >= 60) {
+            if (cc == 96) {
+                idx
+            } else {
+                xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+            }
+        } else if (((576482214255011328 >> (cc & 63)) & 1) == 0) {
+            xa_std_scan_atom(s, al_wrap((idx + 1)), n)
+        } else {
+            idx
+        }
     }
 }
 
@@ -663,16 +690,40 @@ pub fn xa_std_fl_lit_p(s: Val) -> Val {
     }
 }
 
-/// Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+/// Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit.
+pub fn xa_std_parse_fixnum(s: String, idx: i64, end: i64, acc: i64) -> i64 {
+    if (idx >= end) {
+        acc
+    } else {
+        let d = al_wrap((al_at(s, idx) - 48));
+        if ((d >= 0) && (d <= 9)) {
+            xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, al_wrap((al_wrap((acc * 10)) + d)))
+        } else {
+            -1
+        }
+    }
+}
+
+/// Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums.
 pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
     let n = al_wrap((end - idx));
-    if ((n == 1) && (cc == 46)) {
-        xa_std_dot_marker()
-    } else if ((n == 1) && ((cc == 116) || (cc == 84))) {
-        true
-    } else {
-        let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
-        if ((cc == 45) || ((cc == 43) || ((cc >= 48) && (cc <= 57)))) {
+    if ((cc >= 48) && (cc <= 57)) {
+        if (n == 1) {
+            al_wrap((cc - 48))
+        } else if (n <= 18) {
+            let v = xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, al_wrap((cc - 48)));
+            if (v >= 0) {
+                v
+            } else {
+                let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                if al_truthy(xa_std_fl_lit_p(text)) {
+                    xa_std_f64_parse(text)
+                } else {
+                    string_to_symbol(text)
+                }
+            }
+        } else {
+            let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             if al_truthy(xa_std_is_int_str(text)) {
                 (text as i64)
             } else if al_truthy(xa_std_fl_lit_p(text)) {
@@ -680,11 +731,57 @@ pub fn xa_std_parse_atom(s: Val, idx: Val, end: Val, cc: Val) -> Val {
             } else {
                 string_to_symbol(text)
             }
-        } else if ((n == 3) && ((cc == 110) || (cc == 78)) && (string_downcase(text) == "nil")) {
-            None
-        } else {
-            string_to_symbol(text)
         }
+    } else if (cc == 45) {
+        if (n == 1) {
+            sym("-")
+        } else if (n <= 19) {
+            let v = xa_std_parse_fixnum(s, al_wrap((idx + 1)), end, 0);
+            if (v >= 0) {
+                al_wrap((0 - v))
+            } else {
+                let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+                if al_truthy(xa_std_fl_lit_p(text)) {
+                    xa_std_f64_parse(text)
+                } else {
+                    string_to_symbol(text)
+                }
+            }
+        } else {
+            let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if al_truthy(xa_std_is_int_str(text)) {
+                (text as i64)
+            } else if al_truthy(xa_std_fl_lit_p(text)) {
+                xa_std_f64_parse(text)
+            } else {
+                string_to_symbol(text)
+            }
+        }
+    } else if ((n == 1) && ((cc == 116) || (cc == 84))) {
+        true
+    } else if ((n == 3) &&
+        ((cc == 110) || (cc == 78)) &&
+        al_truthy({
+            let c1 = al_at(s, al_wrap((idx + 1)));
+            let c2 = al_at(s, al_wrap((idx + 2)));
+            (((c1 == 105) || (c1 == 73)) && ((c2 == 108) || (c2 == 76)))
+        })) {
+        None
+    } else if (cc == 43) {
+        if (n == 1) {
+            sym("+")
+        } else {
+            let text = (&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+            if al_truthy(xa_std_fl_lit_p(text)) {
+                xa_std_f64_parse(text)
+            } else {
+                string_to_symbol(text)
+            }
+        }
+    } else if ((n == 1) && (cc == 46)) {
+        xa_std_dot_marker()
+    } else {
+        string_to_symbol((&s[idx..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     }
 }
 
@@ -767,12 +864,16 @@ pub fn xa_std_close_vec(items: Vec<Val>) -> Val {
     apply(vec, xa_std_fix_dots(items, None))
 }
 
-/// Constructs the active frame's value after its delimiter and prefixes have been checked.
+/// Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels.
 pub fn xa_std_close_frame(kind: i64, items: Vec<Val>) -> Val {
-    if (kind == 2) {
-        xa_std_close_vec(items)
-    } else {
+    if (kind == 1) {
+        reverse(items)
+    } else if (kind == 2) {
+        apply(vec, reverse(items))
+    } else if (kind == 5) {
         xa_std_close_list(items)
+    } else {
+        xa_std_close_vec(items)
     }
 }
 
@@ -785,9 +886,9 @@ pub fn xa_std_parse_end(items: Val, pfx: Val, parents: Val) -> (Symbol, Val) {
     }
 }
 
-/// Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+/// Wraps pending prefixes and adds a non-dot value to the current frame.
 pub fn xa_std_attach(val: Val, s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
-    let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(xa_std_undot(val), pfx) });
+    let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(val, pfx) });
     xa_std_parse_loop(s, idx, n, cons(v, items), None, kind, parents)
 }
 
@@ -797,7 +898,7 @@ pub fn xa_std_parse_rparen(s: String, idx: i64, n: i64, items: Val, pfx: Val, ki
         xa_std_tok_loop(s, idx, n, "Unexpected ')'")
     } else if (!pfx.is_none()) {
         xa_std_tok_loop(s, idx, n, "Dangling quote before ')'")
-    } else if ((kind == 2) && al_truthy(xa_std_dot_penult_p(items))) {
+    } else if ((kind == 6) && al_truthy(xa_std_dot_penult_p(items))) {
         xa_std_tok_loop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
     } else {
         let val = xa_std_close_frame(kind, items);
@@ -817,16 +918,19 @@ pub fn xa_std_parse_delimited(s: String, idx: i64, n: i64, items: Val, pfx: Val,
     }
 }
 
-/// Reads directly into reversed frame elements instead of building and then walking a token list.
+/// Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind: i64, parents: Val) -> (Symbol, Val) {
-    if (idx >= n) {
-        xa_std_parse_end(items, pfx, parents)
+    let idx_2 = xa_std_skip_ws(s, idx, n);
+    if (idx_2 >= n) {
+        if (parents.is_none() && pfx.is_none() && (kind == 0)) {
+            vec![sym("ok"), reverse(items)]
+        } else {
+            xa_std_parse_end(items, pfx, parents)
+        }
     } else {
-        let cc = al_at(s, idx);
-        let next = al_wrap((idx + 1));
-        if al_truthy(xa_std_is_ws(cc)) {
-            xa_std_parse_loop(s, next, n, items, pfx, kind, parents)
-        } else if (cc == 40) {
+        let cc = al_at(s, idx_2);
+        let next = al_wrap((idx_2 + 1));
+        if (cc == 40) {
             xa_std_parse_loop(s, next, n, None, None, 1, cons(cons(cons(kind, items), pfx), parents))
         } else if (cc == 41) {
             xa_std_parse_rparen(s, next, n, items, pfx, kind, parents)
@@ -848,9 +952,17 @@ pub fn xa_std_parse_loop(s: String, idx: i64, n: i64, items: Val, pfx: Val, kind
             xa_std_parse_delimited(s, next, n, items, pfx, kind, parents, cc)
         } else {
             let end = xa_std_scan_atom(s, next, n);
-            let val = xa_std_parse_atom(s, idx, end, cc);
-            let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(xa_std_undot(val), pfx) });
-            xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
+            if ((end == next) && (cc == 46)) {
+                if pfx.is_none() {
+                    xa_std_parse_loop(s, end, n, cons(xa_std_dot_marker(), items), None, (kind | 4), parents)
+                } else {
+                    xa_std_parse_loop(s, end, n, cons(xa_std_wrap_quotes(sym("."), pfx), items), None, kind, parents)
+                }
+            } else {
+                let val = xa_std_parse_atom(s, idx_2, end, cc);
+                let v = (if pfx.is_none() { val } else { xa_std_wrap_quotes(val, pfx) });
+                xa_std_parse_loop(s, end, n, cons(v, items), None, kind, parents)
+            }
         }
     }
 }
@@ -2053,6 +2165,191 @@ pub fn xa_std_sort_str_keys(a: Val, b: Val, c: Val, d: Val, r4: Val) -> Val {
     }
 }
 
+/// Compares two pairs directly with eq and string fast paths before falling back to the iterative worklist.
+pub fn xa_std_cmp_pair(a: Val, b: Val) -> Val {
+    if al_eq(a, b) {
+        0
+    } else {
+        let ah = head(a);
+        let bh = head(b);
+        if al_eq(ah, bh) {
+            let at = tail(a);
+            let bt = tail(b);
+            if al_eq(at, bt) {
+                0
+            } else if (stringp(at) && stringp(bt)) {
+                xa_std_cmp_str(at, bt)
+            } else {
+                xa_std_kcmp_loop(cons(cons(at, bt), None))
+            }
+        } else if (stringp(ah) && stringp(bh)) {
+            let c = xa_std_cmp_str(ah, bh);
+            if (c == 0) {
+                xa_std_kcmp_loop(cons(cons(tail(a), tail(b)), None))
+            } else {
+                c
+            }
+        } else {
+            xa_std_kcmp_loop(cons(cons(ah, bh), cons(cons(tail(a), tail(b)), None)))
+        }
+    }
+}
+
+/// Compares equal-length vectors from index i with eq and string fast paths, falling back to the iterative worklist.
+pub fn xa_std_cmp_vec_at(a: Val, b: Val, i: Val, n: Val) -> Val {
+    if (i >= n) {
+        0
+    } else {
+        let av = al_vec_ref(a, i);
+        let bv = al_vec_ref(b, i);
+        let next = al_wrap((i + 1));
+        if al_eq(av, bv) {
+            xa_std_cmp_vec_at(a, b, next, n)
+        } else if (stringp(av) && stringp(bv)) {
+            let c = xa_std_cmp_str(av, bv);
+            if (c == 0) {
+                xa_std_cmp_vec_at(a, b, next, n)
+            } else {
+                c
+            }
+        } else {
+            xa_std_kcmp_loop(xa_std_push_elems(a, b, al_wrap((n - 1)), None))
+        }
+    }
+}
+
+/// Compares two vectors directly by length then elements without rank decoration overhead.
+pub fn xa_std_cmp_vec(a: Val, b: Val) -> Val {
+    if al_eq(a, b) {
+        0
+    } else {
+        let la = a.len();
+        let lb = b.len();
+        if (la < lb) {
+            -1
+        } else if (la > lb) {
+            1
+        } else {
+            xa_std_cmp_vec_at(a, b, 0, la)
+        }
+    }
+}
+
+/// Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run.
+pub fn xa_std_rms_merge(r: Val, a: Val, b: Val, acc: Val, dir: Val) -> Val {
+    if a.is_none() {
+        xa_std_ms_rev_onto(b, acc)
+    } else if b.is_none() {
+        xa_std_ms_rev_onto(a, acc)
+    } else if al_truthy({
+        let c = (if (r == 5) { xa_std_cmp_pair(head(a), head(b)) } else { (if (r == 6) { xa_std_cmp_vec(head(a), head(b)) } else { (if (r == 0) { xa_std_cmp_num(head(a), head(b)) } else { xa_std_cmp_f64(head(a), head(b)) }) }) });
+        if (dir == 1) {
+            (c <= 0)
+        } else {
+            (c >= 0)
+        }
+    }) {
+        xa_std_rms_merge(r, tail(a), b, cons(head(a), acc), dir)
+    } else {
+        xa_std_rms_merge(r, a, tail(b), cons(head(b), acc), dir)
+    }
+}
+
+/// Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass.
+pub fn xa_std_rms_pass(r: Val, runs: Val, dir: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        acc
+    } else if tail(runs).is_none() {
+        cons(reverse(head(runs)), acc)
+    } else {
+        xa_std_rms_pass(r, tail(tail(runs)), dir, cons(xa_std_rms_merge(r, head(runs), head(tail(runs)), None, dir), acc))
+    }
+}
+
+/// Alternates bottom-up merge passes over same-rank runs until one ascending list remains.
+pub fn xa_std_rms_loop(r: Val, runs: Val, dir: Val) -> Val {
+    if tail(runs).is_none() {
+        if (dir == 1) {
+            head(runs)
+        } else {
+            reverse(head(runs))
+        }
+    } else {
+        xa_std_rms_loop(r, xa_std_rms_pass(r, runs, dir, None), al_wrap((0 - dir)))
+    }
+}
+
+/// Pairs raw keys into descending 2-element runs to skip pass 1 of undecorated same-rank merge sort.
+pub fn xa_std_rms_pairs(r: Val, ks: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let a = head(ks);
+        let t1 = tail(ks);
+        if t1.is_none() {
+            cons(ks, acc)
+        } else {
+            let b = head(t1);
+            let c = (if (r == 5) { xa_std_cmp_pair(a, b) } else { (if (r == 6) { xa_std_cmp_vec(a, b) } else { (if (r == 0) { xa_std_cmp_num(a, b) } else { xa_std_cmp_f64(a, b) }) }) });
+            xa_std_rms_pairs(r, tail(t1), cons((if (c <= 0) { vec![b, a] } else { vec![a, b] }), acc))
+        }
+    }
+}
+
+/// Sorts a homogeneous same-rank bucket without allocating decoration tuples.
+pub fn xa_std_sort_rank(r: Val, ks: Val) -> Val {
+    if (ks.is_none() || tail(ks).is_none()) {
+        ks
+    } else {
+        xa_std_rms_loop(r, xa_std_rms_pairs(r, ks, None), -1)
+    }
+}
+
+/// Concatenates two sorted rank buckets without copying when either side is empty.
+pub fn xa_std_cat_bucket(a: Val, b: Val) -> Val {
+    if a.is_none() {
+        b
+    } else if b.is_none() {
+        a
+    } else {
+        append(a, b)
+    }
+}
+
+/// Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them.
+pub fn xa_std_bucket_loop(ks: Val, b0: Val, b1: Val, b2: Val, b3: Val, b4: Val, b5: Val, b6: Val, b7: Val) -> Val {
+    if ks.is_none() {
+        let __th_1 = (if (b7.is_none() || tail(b7).is_none()) { b7 } else { xa_std_sort_decorated(b7) });
+        let __th_2 = xa_std_cat_bucket(xa_std_sort_rank(6, b6), __th_1);
+        let __th_3 = xa_std_cat_bucket(xa_std_sort_rank(5, b5), __th_2);
+        let __th_4 = xa_std_cat_bucket(b4, __th_3);
+        let __th_5 = xa_std_cat_bucket((if (b3.is_none() || tail(b3).is_none()) { b3 } else { xa_std_sort_decorated(b3) }), __th_4);
+        let __th_6 = xa_std_cat_bucket(xa_std_sort_keys(b2), __th_5);
+        let __th_7 = xa_std_cat_bucket(xa_std_sort_rank(1, b1), __th_6);
+        xa_std_cat_bucket(xa_std_sort_rank(0, b0), __th_7)
+    } else {
+        let k = head(ks);
+        let rest = tail(ks);
+        if stringp(k) {
+            xa_std_bucket_loop(rest, b0, b1, cons(k, b2), b3, b4, b5, b6, b7)
+        } else if numberp(k) {
+            xa_std_bucket_loop(rest, cons(k, b0), b1, b2, b3, b4, b5, b6, b7)
+        } else if symbolp(k) {
+            xa_std_bucket_loop(rest, b0, b1, b2, cons(k, b3), b4, b5, b6, b7)
+        } else if pairp(k) {
+            xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, cons(k, b5), b6, b7)
+        } else if vecp(k) {
+            xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, b5, cons(k, b6), b7)
+        } else if k.is_none() {
+            xa_std_bucket_loop(rest, b0, b1, b2, b3, cons(k, b4), b5, b6, b7)
+        } else if f64p(k) {
+            xa_std_bucket_loop(rest, b0, cons(k, b1), b2, b3, b4, b5, b6, b7)
+        } else {
+            xa_std_bucket_loop(rest, b0, b1, b2, b3, b4, b5, b6, cons(k, b7))
+        }
+    }
+}
+
 /// Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 pub fn xa_std_sort_keys(ks: Val) -> Val {
     if ks.is_none() {
@@ -2074,7 +2371,7 @@ pub fn xa_std_sort_keys(ks: Val) -> Val {
                     if (stringp(a) && stringp(b) && stringp(c)) {
                         xa_std_sort3_str(a, b, c, ks)
                     } else {
-                        xa_std_sort_decorated(ks)
+                        xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                     }
                 } else {
                     let d = head(t3);
@@ -2083,12 +2380,12 @@ pub fn xa_std_sort_keys(ks: Val) -> Val {
                         if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
                             xa_std_sort4_str(a, b, c, d)
                         } else {
-                            xa_std_sort_decorated(ks)
+                            xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                         }
                     } else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && al_truthy(xa_std_all_str_p(t4))) {
                         xa_std_sort_str_keys(a, b, c, d, t4)
                     } else {
-                        xa_std_sort_decorated(ks)
+                        xa_std_bucket_loop(ks, None, None, None, None, None, None, None, None)
                     }
                 }
             }

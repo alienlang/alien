@@ -1,0 +1,205 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Sweep bytes-scan-atom, bytes-skip-ws and bytes-find-byte over 0..4096-byte strings against byte-loop references:
+;; a special byte at every lane and block edge, NUL and high bytes inside atoms, whitespace runs, clamped starts.
+
+;; True for the reader's atom delimiters, the bytes bytes-scan-atom stops at.
+(def- r15s-delim-p ((b i64)) -> bool
+  (or (= b 9) (= b 10) (= b 13) (= b 32) (= b 34) (= b 39) (= b 40) (= b 41) (= b 44) (= b 59) (= b 96)))
+
+;; True for the whitespace bytes bytes-skip-ws consumes.
+(def- r15s-ws-p ((b i64)) -> bool
+  (or (= b 9) (= b 10) (= b 13) (= b 32)))
+
+;; Filler byte at index i: never a delimiter or whitespace, but including the scanners' word-level false
+;; candidates (NUL, VT, SOH, '!', '*', '+', 0x80, 0xFF) so every fast path must re-check what it finds.
+(def- r15s-fill ((i i64)) -> i64
+  (let ((k (mod i 16)))
+    (cond
+      ((= k 3) 0)
+      ((= k 5) 42)
+      ((= k 7) 43)
+      ((= k 9) 128)
+      ((= k 11) 255)
+      ((= k 12) 33)
+      ((= k 13) 11)
+      ((= k 14) 1)
+      (t (+ 97 k)))))
+
+;; Prepend the filler bytes of indices [0, i] to acc, last index first.
+(def- r15s-fill-loop ((i i64) acc)
+  (if (< i 0)
+    acc
+    (r15s-fill-loop (- i 1) (cons (bytes-byte (r15s-fill i)) acc))))
+
+;; The n-byte filler string.
+(def- r15s-filler ((n i64)) -> str
+  (bytes-concat (r15s-fill-loop (- n 1) nil)))
+
+;; Replace byte p of s with b.
+(def- r15s-with ((s str) (p i64) (b i64)) -> str
+  (cat (sub s 0 p) (bytes-byte b) (sub s (+ p 1) (len s))))
+
+;; Reference atom scan from i over s[0, n).
+(def- r15s-ref-atom ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((>= i n) n)
+    ((r15s-delim-p (byte s i)) i)
+    (t (r15s-ref-atom s (+ i 1) n))))
+
+;; Reference whitespace skip from i over s[0, n).
+(def- r15s-ref-ws ((s str) (i i64) (n i64)) -> i64
+  (cond
+    ((>= i n) n)
+    ((r15s-ws-p (byte s i)) (r15s-ref-ws s (+ i 1) n))
+    (t i)))
+
+;; Reference byte search from i over s[0, n), -1 when absent.
+(def- r15s-ref-find ((s str) (i i64) (n i64) (b i64)) -> i64
+  (cond
+    ((>= i n) -1)
+    ((= (byte s i) b) i)
+    (t (r15s-ref-find s (+ i 1) n b))))
+
+;; Clamp a start index the way the scanners do: a negative start reads from 0.
+(def- r15s-clamp ((i i64)) -> i64
+  (if (< i 0) 0 i))
+
+;; nil when got equals want, else a description of the failing check.
+(def- r15s-chk ((tag str) (got i64) (want i64)) -> any
+  (if (= got want) nil (cat tag " got=" (str got) " want=" (str want))))
+
+;; Check all three scanners on s from start st (any integer) against the references.
+(def- r15s-check-at ((tag str) (s str) (st i64) (b i64)) -> any
+  (let* ((n (len s))
+         (c (r15s-clamp st)))
+    (or (r15s-chk (cat tag " atom@" (str st)) (bytes-scan-atom s st) (r15s-ref-atom s c n))
+        (r15s-chk (cat tag " ws@" (str st)) (bytes-skip-ws s st) (r15s-ref-ws s c n))
+        (r15s-chk (cat tag " find@" (str st)) (bytes-find-byte s st b) (r15s-ref-find s c n b)))))
+
+;; Check one special byte b placed at p in the filler of length n, from several starts around p (fewer on long
+;; strings, where every reference scan walks thousands of bytes).
+(def- r15s-check-one ((base str) (p i64) (b i64)) -> any
+  (let* ((n (len base))
+         (s (r15s-with base p b))
+         (tag (cat "n=" (str n) " p=" (str p) " b=" (str b))))
+    (or (r15s-check-at tag s 0 b)
+        (r15s-check-at tag s p b)
+        (r15s-check-at tag s (+ p 1) b)
+        (r15s-check-at tag s n b)
+        (if (> n 100)
+          nil
+          (or (r15s-check-at tag s 1 b)
+              (r15s-check-at tag s (- p 7) b)
+              (r15s-check-at tag s -3 b)
+              (r15s-check-at tag s (+ n 9) b))))))
+
+;; Special bytes: every delimiter and whitespace byte plus non-delimiters next to the scanners' class edges.
+(def- r15s-specials ()
+  (list 9 10 13 32 34 39 40 41 44 59 96 0 1 8 11 12 14 31 33 35 42 43 45 58 60 95 97 127 128 172 173 200 254 255))
+
+;; The reduced special set swept on long strings: one byte per scanner class.
+(def- r15s-specials-long ()
+  (list 9 10 32 40 59 96 0 42 128 255))
+
+;; Try every special byte at position p.
+(def- r15s-sweep-bytes ((base str) (p i64) bs) -> any
+  (if (null bs)
+    nil
+    (or (r15s-check-one base p (car bs)) (r15s-sweep-bytes base p (cdr bs)))))
+
+;; Try every listed position that lies inside the filler of length n.
+(def- r15s-sweep-pos ((base str) ps) -> any
+  (cond
+    ((null ps) nil)
+    ((or (< (car ps) 0) (>= (car ps) (len base))) (r15s-sweep-pos base (cdr ps)))
+    (t (or (r15s-sweep-bytes base (car ps) (if (> (len base) 100) (r15s-specials-long) (r15s-specials)))
+           (r15s-sweep-pos base (cdr ps))))))
+
+;; Positions at lane, word and SIMD block edges plus the final bytes (a sparser set on long strings).
+(def- r15s-positions ((n i64))
+  (if (> n 100)
+    (list 0 1 7 8 15 16 31 32 63 64 127 128 144 2047 (- n 2) (- n 1))
+    (list 0 1 2 6 7 8 9 14 15 16 17 23 24 31 32 33 47 48 63 64 65 95 96 (- n 2) (- n 1))))
+
+;; Sweep the filler lengths, then probe filler-only strings for whole-string scans.
+(def- r15s-sweep-lens (ns) -> any
+  (if (null ns)
+    nil
+    (let* ((n (car ns))
+           (base (r15s-filler n)))
+      (or (r15s-check-at (cat "filler n=" (str n)) base 0 97)
+          (r15s-check-at (cat "filler n=" (str n)) base 1 0)
+          (r15s-check-at (cat "filler n=" (str n)) base -1 255)
+          (r15s-sweep-pos base (r15s-positions n))
+          (r15s-sweep-lens (cdr ns))))))
+
+;; Whitespace byte k of a run in one of four patterns: spaces, newline then spaces, cycling ws, tabs and CRs.
+(def- r15s-ws-byte ((pat i64) (k i64)) -> i64
+  (cond
+    ((= pat 0) 32)
+    ((= pat 1) (if (= k 0) 10 32))
+    ((= pat 2) (let ((m (mod k 4))) (cond ((= m 0) 32) ((= m 1) 9) ((= m 2) 10) (t 13))))
+    (t (if (= (mod k 3) 0) 9 13))))
+
+;; Prepend run bytes [0, k] of pattern pat to acc, last first.
+(def- r15s-run-loop ((pat i64) (k i64) acc)
+  (if (< k 0)
+    acc
+    (r15s-run-loop pat (- k 1) (cons (bytes-byte (r15s-ws-byte pat k)) acc))))
+
+;; Check a whitespace run of length k (pattern pat) at offset off, followed by an atom and a delimiter.
+(def- r15s-check-run ((pat i64) (k i64) (off i64)) -> any
+  (let* ((s (cat (sub "abcdefghijklmnopqrstuvwxyz" 0 off) (bytes-concat (r15s-run-loop pat (- k 1) nil)) "x+*" (bytes-byte 0)
+                 "yz)"))
+         (tag (cat "run pat=" (str pat) " k=" (str k) " off=" (str off))))
+    (or (r15s-check-at tag s off 120)
+        (r15s-check-at tag s (+ off 1) 41)
+        (r15s-check-at tag s (+ off k) 0))))
+
+;; Sweep run lengths 0..max for one pattern and offset.
+(def- r15s-sweep-runs ((pat i64) (k i64) (kmax i64) (off i64)) -> any
+  (if (> k kmax)
+    nil
+    (or (r15s-check-run pat k off) (r15s-sweep-runs pat (+ k 1) kmax off))))
+
+;; Sweep all run patterns at two alignments, long enough to reach the 32-byte vector loops.
+(def- r15s-sweep-all-runs ((pat i64)) -> any
+  (if (> pat 3)
+    nil
+    (or (r15s-sweep-runs pat 0 80 0) (r15s-sweep-runs pat 0 40 5) (r15s-sweep-all-runs (+ pat 1)))))
+
+;; Check an atom of k filler bytes ended by each delimiter in ds, from both its first and second byte.
+(def- r15s-check-atoms ((k i64) ds) -> any
+  (if (null ds)
+    nil
+    (let* ((s (cat (r15s-filler k) (bytes-byte (car ds)) "tail"))
+           (tag (cat "atom k=" (str k) " d=" (str (car ds)))))
+      (or (r15s-check-at tag s 0 (car ds))
+          (r15s-check-at tag s 1 (car ds))
+          (r15s-check-atoms k (cdr ds))))))
+
+;; Sweep atom lengths 0..max against every delimiter.
+(def- r15s-sweep-atoms ((k i64) (kmax i64)) -> any
+  (if (> k kmax)
+    nil
+    (or (r15s-check-atoms k (list 9 10 13 32 34 39 40 41 44 59 96)) (r15s-sweep-atoms (+ k 1) kmax))))
+
+;; Byte arguments are reduced modulo 256 and empty strings scan to 0.
+(def- r15s-edges () -> any
+  (let ((s (cat "ab" (bytes-byte 0) "cd" (bytes-byte 255) "ef")))
+    (or (r15s-chk "find 256" (bytes-find-byte s 0 256) 2)
+        (r15s-chk "find 511" (bytes-find-byte s 0 511) 5)
+        (r15s-chk "find past" (bytes-find-byte s 7 97) -1)
+        (r15s-chk "empty atom" (bytes-scan-atom "" 0) 0)
+        (r15s-chk "empty ws" (bytes-skip-ws "" 3) 0)
+        (r15s-chk "empty find" (bytes-find-byte "" 0 0) -1)
+        (r15s-chk "nul is atom" (bytes-scan-atom s 0) (len s))
+        (r15s-chk "nul is not ws" (bytes-skip-ws s 2) 2))))
+
+;; Run every sweep; print t, or the first failing check.
+(def main ()
+  (let ((e (or (r15s-edges)
+               (r15s-sweep-lens (list 1 2 7 8 9 15 16 17 31 32 33 63 64 65 150 4096))
+               (r15s-sweep-all-runs 0)
+               (r15s-sweep-atoms 0 70))))
+    (if (null e) t e)))

@@ -809,8 +809,129 @@
       (xa-acr-p-proc-fns (cdr fns) user-fns preempt-p poll-inst
         (cons (nth 0 r) acc) (fx+ n-fns 1) (fx+ n-rw (nth 1 r)) (fx+ n-polls (nth 2 r))))))
 
+;;; ============================================================================
+;;; 4b. Order-Preserving Parallel Groups (pmap-vec)
+;;; ============================================================================
+;;; Every parallel ACR phase splits its work list into CONTIGUOUS groups, runs them through pmap-vec (whose pool
+;;; hands tasks out in index order) and concatenates the group results in group order. The output is therefore
+;;; exactly the sequential output, and because pmap-vec re-raises the trap of the lowest failing task index, a
+;;; failure reports the same first failing item the sequential loop stops at.
+
+;; Minimum function count before an ACR phase pays for the worker pool; smaller modules stay sequential.
+(def xa-acr-pg-min-fns () 48)
+
+;; Target number of weight-balanced groups per phase: enough to balance the 8 pool threads while staying
+;; below pmap-vec's 126-task direct dispatch limit (a group-split pass yields at most 2x + 1 groups).
+(def xa-acr-pg-ntasks () 48)
+
+;; Pair every AIR function with its size weight (2 + instruction count per block) in order: (witems . total).
+(def xa-acr-pg-weigh-fns (fns acc tot)
+  (if (null fns)
+    (cons (reverse acc) tot)
+    (let ((w (xa-air-hfn-weight (car fns))))
+      (xa-acr-pg-weigh-fns (cdr fns) (cons (cons w (car fns)) acc) (fx+ tot w)))))
+
+;; Split weighted items into contiguous groups in order: a group closes once it reaches cap, and an item that would
+;; push a non-empty group past cap opens a new group, so heavy items run alone. Returns the groups in order.
+(def xa-acr-pg-group-loop (witems cap cur cur-w acc)
+  (if (null witems)
+    (reverse (if (null cur) acc (cons (reverse cur) acc)))
+    (let* ((w (car (car witems)))
+           (it (cdr (car witems)))
+           (nw (fx+ cur-w w)))
+      (cond
+        ((and (not (null cur)) (fx> nw cap))
+         (if (fx>= w cap)
+           (xa-acr-pg-group-loop (cdr witems) cap nil 0 (cons (list it) (cons (reverse cur) acc)))
+           (xa-acr-pg-group-loop (cdr witems) cap (list it) w (cons (reverse cur) acc))))
+        ((fx>= nw cap)
+         (xa-acr-pg-group-loop (cdr witems) cap nil 0 (cons (reverse (cons it cur)) acc)))
+        (t (xa-acr-pg-group-loop (cdr witems) cap (cons it cur) nw acc))))))
+
+;; Group cap for a total weight: total / ntasks, at least 1.
+(def xa-acr-pg-cap (tot ntasks)
+  (let ((c (fx/ tot ntasks)))
+    (if (fx< c 1) 1 c)))
+
+;; Partition AIR functions into contiguous weight-balanced groups for ordered pmap-vec dispatch.
+(def xa-acr-pg-fn-groups (fns ntasks)
+  (let ((wr (xa-acr-pg-weigh-fns fns nil 0)))
+    (xa-acr-pg-group-loop (car wr) (xa-acr-pg-cap (cdr wr) ntasks) nil 0 nil)))
+
+;; True when a function list is large enough for a parallel ACR phase.
+(def xa-acr-pg-p (fns)
+  (fx>= (xa-list-len fns) (xa-acr-pg-min-fns)))
+
+;; pmap-vec worker: audit, rewrite and poll one contiguous group of functions; returns (fns n-fns n-rw n-polls).
+(def- xa-acr-p-proc-chunk (task)
+  (xa-acr-p-proc-fns (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) nil 0 0 0))
+
+;; Build the proc-chunk task vector (group user-fns preempt-p poll-inst), one task per group in order.
+(def- xa-acr-p-mk-proc-tasks (groups user-fns preempt-p poll-inst acc)
+  (if (null groups)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-acr-p-mk-proc-tasks (cdr groups) user-fns preempt-p poll-inst
+      (cons (list (car groups) user-fns preempt-p poll-inst) acc))))
+
+;; Concatenate proc-chunk results in group order and sum their function, rewrite and poll counts.
+(def- xa-acr-p-merge-proc (res-vec i n acc-rev n-fns n-rw n-polls)
+  (if (fx>= i n)
+    (list (reverse acc-rev) n-fns n-rw n-polls)
+    (let ((r (at res-vec i)))
+      (xa-acr-p-merge-proc res-vec (fx+ i 1) n (xa-rev-prepend (nth 0 r) acc-rev)
+        (fx+ n-fns (nth 1 r)) (fx+ n-rw (nth 2 r)) (fx+ n-polls (nth 3 r))))))
+
+;; xa-acr-p-proc-fns over contiguous weight-balanced groups in parallel: the same functions, counts and first error.
+(def- xa-acr-p-proc-fns-par (fns user-fns preempt-p poll-inst)
+  (if (not (xa-acr-pg-p fns))
+    (xa-acr-p-proc-fns fns user-fns preempt-p poll-inst nil 0 0 0)
+    (let* ((tasks (xa-acr-p-mk-proc-tasks (xa-acr-pg-fn-groups fns (xa-acr-pg-ntasks)) user-fns preempt-p poll-inst nil))
+           (res-vec (pmap-vec xa-acr-p-proc-chunk tasks)))
+      (xa-acr-p-merge-proc res-vec 0 (vec-len res-vec) nil 0 0 0))))
+
+;; pmap-vec worker: verify one contiguous group of AIR functions against the shared module context, returning
+;; the reversed diagnostic accumulator xa-air-v-verify-funcs-loop builds.
+(def- xa-acr-verify-chunk (task)
+  (xa-air-v-verify-funcs-loop (nth 0 task) (nth 1 task) (nth 2 task) (nth 3 task) (nth 4 task) nil))
+
+;; Build the verify-chunk task vector (group mod-attrs fn-map data-map allow-priv-p) in group order.
+(def- xa-acr-mk-verify-tasks (groups mod-attrs fn-map data-map allow-priv-p acc)
+  (if (null groups)
+    (xa-air-list-to-vec (reverse acc))
+    (xa-acr-mk-verify-tasks (cdr groups) mod-attrs fn-map data-map allow-priv-p
+      (cons (list (car groups) mod-attrs fn-map data-map allow-priv-p) acc))))
+
+;; Stack the reversed per-group accumulators onto acc in group order, as the sequential loop would.
+(def- xa-acr-verify-merge (res-vec i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-acr-verify-merge res-vec (fx+ i 1) n (xa-append-fast (at res-vec i) acc))))
+
+;; Parallel twin of xa-air-verify-mod-opts: the same module-level data, name and entry-alias checks, then every
+;; function verified in contiguous parallel groups, returning the identical (ok-p errors) result in order.
+(def xa-acr-verify-mod-par (mod allow-priv-p)
+  (let ((funcs (xa-air-mod-funcs mod)))
+    (if (not (xa-acr-pg-p funcs))
+      (xa-air-verify-mod-opts mod allow-priv-p)
+      (let* ((mod-attrs (xa-air-mod-attrs mod))
+             (ep (if (and (null allow-priv-p) (xa-air-v-has-attr-p mod-attrs "privileged"))
+                   (list (cat "[AIR verify] " (cat (str (xa-air-mod-name mod)) ": Module declares privileged attr without allow-privileged-p")))
+                   nil))
+             (mod-priv-p (and allow-priv-p (xa-air-v-has-attr-p mod-attrs "privileged")))
+             (dm-res (xa-air-v-build-data-map-opts (xa-air-mod-data mod) (map) mod-priv-p ep))
+             (data-map (car dm-res))
+             (fm-res (xa-air-v-build-fn-map funcs (map) (cdr dm-res)))
+             (fn-map (car fm-res))
+             (e1b (xa-air-v-check-all-entry-aliases funcs fn-map (map) (cdr fm-res)))
+             (tasks (xa-acr-mk-verify-tasks (xa-acr-pg-fn-groups funcs (xa-acr-pg-ntasks))
+                      mod-attrs fn-map data-map allow-priv-p nil))
+             (res-vec (pmap-vec xa-acr-verify-chunk tasks))
+             (errs (reverse (xa-acr-verify-merge res-vec 0 (vec-len res-vec) e1b))))
+        (list (null errs) errs)))))
+
 ;; Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
 ;; insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+;; Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 (def xa-acr-audit-and-rewrite-mod (lmod cmod0b bclo-refs0 preempt-p)
   (let* ((_d0 (xa-acr-p-audit-sexp-stk (list (xa-air-mod-data lmod)) "lmod-data"))
          (_d1 (if (null cmod0b)
@@ -823,14 +944,242 @@
          (fns0 (xa-air-mod-funcs lmod))
          (user-fns (xa-acr-p-fn-name-set fns0 (map)))
          (poll-inst (xa-acr-p-mk-poll-inst))
-         (pr (xa-acr-p-proc-fns fns0 user-fns preempt-p poll-inst nil 0 0 0))
+         (pr (xa-acr-p-proc-fns-par fns0 user-fns preempt-p poll-inst))
          (fns1 (xa-air-l-fix-effects-opts (nth 0 pr) nil))
          (lmod-new (xa-air-mk-mod (xa-air-mod-name lmod) (xa-air-mod-data lmod)
                      fns1 (xa-air-mod-attrs lmod)))
-         (ver (xa-air-verify-mod-opts lmod-new nil)))
+         (ver (xa-acr-verify-mod-par lmod-new nil)))
     (if (null (nth 0 ver))
       (error (cat "acr-pass: AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
       (list lmod-new bclo-new (list (nth 1 pr) (nth 2 pr) (nth 3 pr))))))
+
+;;; ============================================================================
+;;; 4c. ACR Front Half: Stage 1 + JIT Check + Audit/Rewrite (Fused Parallel Fast Path)
+;;; ============================================================================
+;;; The canonical front half is the stock M4b stage 1 (xa-air-m4b-stage1-user), the JIT-host rejection and
+;;; xa-acr-audit-and-rewrite-mod, run in that order. Stock stage 1 optimizes 8 equal-count def chunks on 8 pool
+;;; threads, so the chunk holding the largest library functions bounds it, and the audit then copies every rewritten
+;;; function back out of the pool a second time.
+;;;
+;;; The fast path keeps the same 8 chunks and lowers them in order (so every chunk keeps its data-label base, lambda
+;;; names and lowering order), then runs one fused pool pass over weight-balanced contiguous groups of each chunk's
+;;; functions, heaviest first: AIR-H opt -> H2L -> AIR-L opt (the stock per-function pipeline), the stage-1 JIT and
+;;; builtin-closure scans of the optimized function, and the ACR audit/rewrite/poll of that function. Results are put
+;;; back in canonical order, the scans merge in first-use order, and the module-level steps (closure records, JIT
+;;; check, data audits, effect fixpoint, verification) follow in the canonical order, so a successful fast path
+;;; returns exactly the canonical result. Any error anywhere in the fast path replays the canonical front half from
+;;; the same prepared module, so every diagnostic is exactly the canonical one.
+
+;; Lower the 8 stage-1 def chunks in order on this thread, as xa-air-m4b-par-vhl-chunk lowers each chunk, raising
+;; a chunk's lowering error; returns a list of (hfuncs chunk-data data-kinds) in chunk order.
+(def- xa-acr-fr-lower-chunks (tasks i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((task (at tasks i))
+           (st0 (xa-air-l-mk-st (nth 2 task) (map) nil (nth 0 task)))
+           (st0a (xa-air-l-st-set-opts st0 (nth 4 task) nil nil (nth 3 task)))
+           (lr (xa-air-l-lower-defs-loop (nth 1 task) st0a nil)))
+      (if (xa-air-err-p lr)
+        (error (cdr lr))
+        (let ((chunk-data (cdr (cdr lr))))
+          (xa-acr-fr-lower-chunks tasks (fx+ i 1) n
+            (cons (list (car (cdr lr)) chunk-data (xa-air-h2l-build-data-kinds chunk-data (map))) acc)))))))
+
+;; Concatenate every chunk's lowered functions in chunk order.
+(def- xa-acr-fr-all-hfns (chunks acc-rev)
+  (if (null chunks)
+    (reverse acc-rev)
+    (xa-acr-fr-all-hfns (cdr chunks) (xa-rev-prepend (nth 0 (car chunks)) acc-rev))))
+
+;; Concatenate every chunk's AIR data in chunk order (the stage-1 module data).
+(def- xa-acr-fr-all-data (chunks acc-rev)
+  (if (null chunks)
+    (reverse acc-rev)
+    (xa-acr-fr-all-data (cdr chunks) (xa-rev-prepend (nth 1 (car chunks)) acc-rev))))
+
+;; Total size weight of one function group.
+(def- xa-acr-fr-group-weight (fns acc)
+  (if (null fns)
+    acc
+    (xa-acr-fr-group-weight (cdr fns) (fx+ acc (xa-air-hfn-weight (car fns))))))
+
+;; Push (weight . (canonical-index . task)) for every group of one chunk; returns (next-index . acc).
+(def- xa-acr-fr-push-groups (groups dk ctx idx acc)
+  (if (null groups)
+    (cons idx acc)
+    (xa-acr-fr-push-groups (cdr groups) dk ctx (fx+ idx 1)
+      (cons (cons (xa-acr-fr-group-weight (car groups) 0) (cons idx (cons (car groups) (cons dk ctx)))) acc))))
+
+;; Build the weighted fused-pass tasks of all chunks in canonical (chunk, group) order.
+(def- xa-acr-fr-mk-tasks (chunks cap ctx idx acc)
+  (if (null chunks)
+    (reverse acc)
+    (let* ((c (car chunks))
+           (groups (xa-acr-pg-group-loop (car (xa-acr-pg-weigh-fns (nth 0 c) nil 0)) cap nil 0 nil))
+           (r (xa-acr-fr-push-groups groups (nth 2 c) ctx idx acc)))
+      (xa-acr-fr-mk-tasks (cdr chunks) cap ctx (car r) (cdr r)))))
+
+;; Name set of the fused pass, built before the functions are optimized: every function name maps to t, or to its
+;; hook triple when its base name is a hook stub. It equals the xa-acr-p-fn-name-set map of the canonical path
+;; whenever every stub passes xa-acr-p-check-hook-stub, which xa-acr-fr-check-stubs applies in the pool.
+(def- xa-acr-fr-name-set (fns acc)
+  (if (null fns)
+    acc
+    (let* ((nm (xa-air-fn-name (car fns)))
+           (hk (xa-acr-p-hook-info nm)))
+      (xa-acr-fr-name-set (cdr fns) (xa-sb-put nm (if (null hk) t hk) acc)))))
+
+;; Apply xa-acr-p-check-hook-stub to every optimized, not yet rewritten function of a group that user-fns maps to a
+;; hook triple (the same function form xa-acr-p-fn-name-set checks on the canonical path); raises on a bad stub.
+(def- xa-acr-fr-check-stubs (fns user-fns)
+  (cond
+    ((null fns) t)
+    ((pairp (xa-sb-get-val (xa-air-fn-name (car fns)) user-fns))
+     (let ((_ok (xa-acr-p-check-hook-stub (car fns) (xa-sb-get-val (xa-air-fn-name (car fns)) user-fns))))
+       (xa-acr-fr-check-stubs (cdr fns) user-fns)))
+    (t (xa-acr-fr-check-stubs (cdr fns) user-fns))))
+
+;; pmap-vec worker of the fused pass over one group (fns data-kinds user-fns preempt-p poll-inst bclo-tbl): stock
+;; AIR-H opt -> H2L -> AIR-L opt, the stage-1 JIT/builtin-closure scans of the optimized functions, the hook-stub
+;; checks, then the ACR audit/rewrite/poll. Returns (rewritten-fns n-fns n-rw n-polls jit-p bclo-refs-in-first-use-order).
+(def- xa-acr-fr-chunk (task)
+  (let* ((lfns (xa-air-par-vhl-list (nth 0 task) (nth 1 task) nil nil))
+         (jit-p (or (xa-air-rt-any-jit-fn-p lfns)
+                    (xa-air-rt-any-jit-ref-p (xa-air-rt-shake-scan-mod-fns lfns nil))))
+         (br (xa-air-rt-collect-fns-bclos lfns (nth 5 task) (map) nil))
+         (_stubs (xa-acr-fr-check-stubs lfns (nth 2 task)))
+         (pr (xa-acr-p-proc-fns lfns (nth 2 task) (nth 3 task) (nth 4 task) nil 0 0 0)))
+    (list (nth 0 pr) (nth 1 pr) (nth 2 pr) (nth 3 pr) jit-p (reverse (cdr br)))))
+
+;; Strip weights and canonical indices from LPT-sorted tasks: (task-vec . canonical-index-list).
+(def- xa-acr-fr-unzip (sorted tasks-rev idxs-rev)
+  (if (null sorted)
+    (cons (xa-air-list-to-vec (reverse tasks-rev)) (reverse idxs-rev))
+    (let ((it (cdr (car sorted))))
+      (xa-acr-fr-unzip (cdr sorted) (cons (cdr it) tasks-rev) (cons (car it) idxs-rev)))))
+
+;; Index pool results by canonical task index.
+(def- xa-acr-fr-index-res (res-vec p idxs m)
+  (if (null idxs)
+    m
+    (xa-acr-fr-index-res res-vec (fx+ p 1) (cdr idxs) (xa-sb-put (car idxs) (at res-vec p) m))))
+
+;; Add the builtin-closure labels of one group (in first-use order) to the running first-use set.
+(def- xa-acr-fr-merge-refs (refs seen acc)
+  (cond
+    ((null refs) (cons seen acc))
+    ((xa-sb-has-p (car refs) seen) (xa-acr-fr-merge-refs (cdr refs) seen acc))
+    (t (xa-acr-fr-merge-refs (cdr refs) (xa-sb-put (car refs) t seen) (cons (car refs) acc)))))
+
+;; Fold group results in canonical order: (rewritten-fns n-fns n-rw n-polls jit-p bclo-seen bclo-acc-rev).
+(def- xa-acr-fr-fold (rm i n acc-rev n-fns n-rw n-polls jit-p seen bacc)
+  (if (fx>= i n)
+    (list (reverse acc-rev) n-fns n-rw n-polls jit-p seen bacc)
+    (let* ((r (xa-sb-get-val i rm))
+           (mr (xa-acr-fr-merge-refs (nth 5 r) seen bacc)))
+      (xa-acr-fr-fold rm (fx+ i 1) n (xa-rev-prepend (nth 0 r) acc-rev)
+        (fx+ n-fns (nth 1 r)) (fx+ n-rw (nth 2 r)) (fx+ n-polls (nth 3 r)) (or jit-p (nth 4 r))
+        (car mr) (cdr mr)))))
+
+;; Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
+;; xa-acr-front answers by replaying the canonical front half.
+(def- xa-acr-fr-fast (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)
+  (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+    (if (xa-air-err-p sr)
+      (error (cdr sr))
+      (let* ((defs (nth 1 (cdr sr)))
+             (n-defs (xa-list-len defs))
+             (tasks (xa-air-split-chunks-loop defs 0 8 (/ n-defs 8) (mod n-defs 8) 0 1000000 (nth 0 (cdr sr)) top-fn
+                      (xa-air-l-cmod-pure-clo-p cmod0 t) nil nil nil))
+             (chunks (xa-acr-fr-lower-chunks tasks 0 (vec-len tasks) nil))
+             (hfns (xa-acr-fr-all-hfns chunks nil))
+             (mod-data (xa-acr-fr-all-data chunks nil))
+             (bclo-tbl (xa-air-rt-bclo-table))
+             (ctx (list (xa-acr-fr-name-set hfns (map)) preempt-p (xa-acr-p-mk-poll-inst) bclo-tbl))
+             (cap (xa-acr-pg-cap (cdr (xa-acr-pg-weigh-fns hfns nil 0)) (xa-acr-pg-ntasks)))
+             (wtasks (xa-acr-fr-mk-tasks chunks cap ctx 0 nil))
+             (uz (xa-acr-fr-unzip (xa-air-wsort-desc wtasks) nil nil))
+             (res-vec (pmap-vec xa-acr-fr-chunk (car uz)))
+             (fr (xa-acr-fr-fold (xa-acr-fr-index-res res-vec 0 (cdr uz) (map)) 0 (vec-len res-vec) nil 0 0 0 nil
+                   (map) nil))
+             (lfns (nth 0 fr))
+             (fn-lbl-map (xa-air-reg-lifted-lams-loop lfns fn-lbl-map0 0))
+             (cmod0b (xa-air-emit-lam-clos lfns fn-lbl-map top-fn cmod0))
+             (data-map (xa-air-build-data-map-loop mod-data (map)))
+             (b1 (xa-air-rt-scan-sexp-bclos mod-data bclo-tbl (nth 5 fr) (nth 6 fr))))
+        (if (or (nth 4 fr) (xa-air-rt-any-jit-ref-p (cdr b1)))
+          (error jit-msg)
+          (let* ((b2 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmdata cmod0b) bclo-tbl (car b1) (cdr b1)))
+                 (b3 (xa-air-rt-scan-sexp-bclos (xa-cmod-xcmquos cmod0b) bclo-tbl (car b2) (cdr b2)))
+                 (_d0 (xa-acr-p-audit-sexp-stk (list mod-data) "lmod-data"))
+                 (_d1 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmdata cmod0b)) "cmod-data"))
+                 (_d2 (xa-acr-p-audit-sexp-stk (list (xa-cmod-xcmquos cmod0b)) "cmod-quotes"))
+                 (bclo-new (xa-acr-p-filter-bclo-refs (reverse (cdr b3)) nil))
+                 (lmod1 (xa-air-mk-mod "module" mod-data (xa-air-l-fix-effects-opts lfns nil) (list "target-independent")))
+                 (ver (xa-acr-verify-mod-par lmod1 nil)))
+            (if (null (nth 0 ver))
+              (error (cat "acr-pass: AIR verification failed: " (xa-be-x64-join-errs (nth 1 ver))))
+              (list top-fn fn-lbl-map cmod0b data-map lmod1 bclo-new (list (nth 1 fr) (nth 2 fr) (nth 3 fr))))))))))
+
+;; Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
+;; 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
+;; xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+(def- xa-acr-fr-seq (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg)
+  (let* ((res-pr
+           (if par-p
+             (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
+               (if (xa-air-err-p sr)
+                 (error (cdr sr))
+                 (let* ((fn-sigs (nth 0 (cdr sr)))
+                        (defs (nth 1 (cdr sr)))
+                        (pure-clo (xa-air-l-cmod-pure-clo-p cmod0 t))
+                        (n-defs (xa-list-len defs))
+                        (nworkers 8)
+                        (qd (/ n-defs nworkers))
+                        (rd (mod n-defs nworkers))
+                        (tasks (xa-air-split-chunks-loop defs 0 nworkers qd rd 0 1000000 fn-sigs top-fn pure-clo nil nil nil))
+                        (res-vec (pmap-vec xa-air-m4b-par-vhl-chunk tasks))
+                        (mpr (xa-air-merge-lower-chunks res-vec 0 nil nil))
+                        (lfuncs (car mpr))
+                        (mod-data (cdr mpr))
+                        (fn-lbl-map (xa-air-reg-lifted-lams-loop lfuncs fn-lbl-map0 0))
+                        (cmod0b (xa-air-emit-lam-clos lfuncs fn-lbl-map top-fn cmod0))
+                        (data-map (xa-air-build-data-map-loop mod-data (map)))
+                        (lmod (xa-air-mk-mod "module" mod-data lfuncs (list "target-independent"))))
+                   (list fn-lbl-map cmod0b data-map lmod))))
+             (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
+                    (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
+                    (hfuncs0 (xa-air-mod-funcs hmod))
+                    (mod-data (xa-air-mod-data hmod))
+                    (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs0 fn-lbl-map0 0))
+                    (cmod0b (xa-air-emit-lam-clos hfuncs0 fn-lbl-map top-fn cmod0))
+                    (data-map (xa-air-build-data-map-loop mod-data (map)))
+                    (lmod (xa-air-opt-compile-hmod nil hmod)))
+               (list fn-lbl-map cmod0b data-map lmod))))
+         (fn-lbl-map (nth 0 res-pr))
+         (cmod0b (nth 1 res-pr))
+         (lmod (nth 3 res-pr)))
+    (if (xa-air-rt-mod-uses-jit-p lmod)
+      (error jit-msg)
+      (let ((pass-res (xa-acr-audit-and-rewrite-mod lmod cmod0b (xa-air-rt-collect-bclo-refs lmod cmod0b) preempt-p)))
+        (list top-fn fn-lbl-map cmod0b (nth 2 res-pr) (nth 0 pass-res) (nth 1 pass-res) (nth 2 pass-res))))))
+
+;; ACR front half shared by the x86-64 and AArch64 pipelines: prepare the user module once (as stock stage 1 does),
+;; then take the fused parallel fast path for parallel-size programs, replaying the canonical front half on any
+;; fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+(def xa-acr-front (forms o2-p preempt-p jit-msg) (!jit !io !try)
+  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
+         (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
+         (sb (xa-cmod-sandbox-p cmod0))
+         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160))))
+    (if (not par-p)
+      (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 nil preempt-p jit-msg)
+      (let ((r (xa-try (lambda () (xa-acr-fr-fast cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)))))
+        (if (eq (at r 0) 'ok)
+          (at r 1)
+          (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 t preempt-p jit-msg))))))
 
 ;;; ============================================================================
 ;;; 5. Post-RA x86-64 Machine CFG Preemption Verifier
@@ -1424,6 +1773,41 @@
 (def- xa-acr-st-assert (cond-p msg)
   (if cond-p t (error (cat "acr-pass-selftest FAILED: " msg))))
 
+;; Cons n trivial filler definitions (st-fill-<i>) onto acc, so a selftest module reaches the parallel size of the
+;; fused front half.
+(def- xa-acr-st-fill-forms (i n acc)
+  (if (fx>= i n)
+    acc
+    (xa-acr-st-fill-forms (fx+ i 1) n
+      (cons (list 'def (string-to-symbol (cat "st-fill-" (number-to-string i))) (list 'x) (list 'fx+ 'x i)) acc))))
+
+;; Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
+(def- xa-acr-st-front-run (forms o2-p fast-p) (!jit !io !try)
+  (let* ((cmod0 (xa-air-prep-cmod-opts forms "all" t nil t o2-p nil nil t))
+         (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod0) 0))
+         (lm (xa-air-build-fn-lbl-map cmod0 top-fn)))
+    (if fast-p
+      (xa-acr-fr-fast cmod0 top-fn lm t "acr-st: jit")
+      (xa-acr-fr-seq cmod0 top-fn lm t t "acr-st: jit"))))
+
+;; Assert that the fused fast path returns exactly the canonical front half (-O1 and -O2) on a parallel-size module
+;; with a hook stub, and that a malformed stub there fails the fast path and draws the canonical rejection.
+(def- xa-acr-st-front-fast-path () (!jit !io !try)
+  (let* ((good (xa-acr-st-fill-forms 0 180
+                 '((def __acr_rt_link (p) (!actors) (let ((s (self))) (eq p s)))
+                   (def do-link (p) (!actors) (__acr_rt_link p)))))
+         (bad (xa-acr-st-fill-forms 0 180
+                '((def __acr_rt_link (p) (eq p p))
+                  (def do-link (p) (!actors) (__acr_rt_link p)))))
+         (fast-bad (xa-try (lambda () (xa-acr-st-front-run bad nil t))))
+         (front-bad (xa-try (lambda () (xa-acr-front bad nil t "acr-st: jit")))))
+    (xa-acr-st-assert (equal (xa-acr-st-front-run good nil t) (xa-acr-st-front-run good nil nil))
+      "fused front half differs from the canonical front half (-O1)")
+    (xa-acr-st-assert (equal (xa-acr-st-front-run good t t) (xa-acr-st-front-run good t nil))
+      "fused front half differs from the canonical front half (-O2)")
+    (xa-acr-st-assert (eq (at fast-bad 0) 'err) "fused front half accepted a malformed hook stub")
+    (xa-acr-st-expect-msg "front-fast-path-bad-stub" front-bad "must declare !actors")))
+
 ;; Check that no stock actor rt_clo_* label remains in bclo-refs.
 (def- xa-acr-st-no-stock-actor-bclos (refs)
   (cond
@@ -1753,6 +2137,9 @@
         (xa-acr-st-expect-cfg-err-jt "jtbl-missing-table" "jt_missing" jt-ok-ir
           (xa-sb-put "xjtbl_9" (list "xjta_b_3") (map)))
         (xa-acr-st-assert (eq (car jt-ok) t) "exact jump-table wiring rejected a valid dispatch"))
+      ;; The fused front half returns exactly the canonical front half on a parallel-size module and rejects a
+      ;; malformed hook stub there with the canonical message.
+      (xa-acr-st-front-fast-path)
       (cat "acr-pass-selftest ok: funcs=" (str (car cv))
         " rewrites=" (str (nth 1 stats))
         " polls=" (str (nth 2 stats))
