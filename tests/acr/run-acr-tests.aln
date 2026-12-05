@@ -695,6 +695,7 @@
                                     "t_hunt_acr_w3"
                                     "t_r15_acr_h2_tls_https_sec"
                                     "t_r15_acr_readfile_pipe_fifo"
+                                    "t_r16_acr_remset_detach_and_w4g"
                                     "t_hunt_acr_cluster"
                                     "t_hunt_acr_libs_w2"
                                     "t_r23_wss_ping_flood"
