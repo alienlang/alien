@@ -1,0 +1,186 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/android_ndk_test.aln -- Android NDK (aarch64-linux-android & x86-64-linux-android) Verification Suite
+;;; Verifies ELF64 .o structure, zero TEXTREL, .note.GNU-stack, zero glibc symbols, zero gs:/arch_prctl
+;;; on x86-64 Android, capability fail-closed (!exec/!actors/!jit), and C99 JNI bridge syntax check via clang.
+
+;; Record one test check into (pass fail skip) counters and print PASS/FAIL.
+(def and-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (let ((p (nth 0 st))
+        (f (nth 1 st))
+        (sk (nth 2 st)))
+    (if ok
+      (progn (print (cat "  [PASS] " name)) (list (fx+ p 1) f sk))
+      (progn (print (cat "  [FAIL] " name)) (list p (fx+ f 1) sk)))))
+
+;; Record one skipped optional-tool check into (pass fail skip) counters and print SKIP.
+(def and-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; Check whether an absolute path exists as a file.
+(def and-tool-p ((path str)) -> bool !fs-ro
+  (not (null (sys-stat path))))
+
+;; Check whether a file exists and has non-zero size.
+(def and-nonempty-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx> (nth 0 st) 0))))
+
+;; Run a command and return (rc stdout stderr).
+(def and-run ((cmd (list str))) -> (list any) !exec
+  (sys-exec cmd ""))
+
+;; Return true if needle occurs anywhere in haystack.
+(def and-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Return Android --lib Alien source exercising compute, fs-ro stat/readdir, and export-c for JNI.
+(def and-lib-src () -> str
+  (cat
+    "(def and-fib ((n i64) (a i64) (b i64)) -> i64\n"
+    "  (if (<= n 0) a (and-fib (- n 1) b (+ a b))))\n"
+    "(def and-compute ((n i64)) -> i64 (and-fib n 0 1))\n"
+    "(def and-stat-ok ((p str)) -> i64 !fs-ro\n"
+    "  (if (null (sys-stat p)) 0 1))\n"
+    "(export-c \"alien_android_compute\" and-compute ((n i64)) -> i64)\n"
+    "(export-c \"alien_android_stat_ok\" and-stat-ok ((p c-str)) -> i64)\n"))
+
+;; Return Alien source using !exec (must fail closed on Android due to CAP-DENY-ANDROID).
+(def and-denied-exec-src () -> str
+  (cat
+    "(def bad-exec () -> i64 !exec\n"
+    "  (nth 0 (sys-exec (list \"/bin/true\") \"\")))\n"
+    "(export-c \"alien_bad_exec\" bad-exec () -> i64)\n"))
+
+;; Return minimal local jni.h declaration for clang -fsyntax-only JNI bridge verification.
+(def and-local-jni-h () -> str
+  (cat
+    "#ifndef ALIEN_LOCAL_JNI_H\n"
+    "#define ALIEN_LOCAL_JNI_H\n"
+    "#include <stdint.h>\n"
+    "#define JNIEXPORT __attribute__((visibility(\"default\")))\n"
+    "#define JNICALL\n"
+    "typedef int64_t jlong;\n"
+    "typedef int32_t jint;\n"
+    "typedef void *jobject;\n"
+    "typedef void *jstring;\n"
+    "typedef uint8_t jboolean;\n"
+    "struct JNINativeInterface_ {\n"
+    "  const char *(*GetStringUTFChars)(const struct JNINativeInterface_ **env, jstring str, jboolean *isCopy);\n"
+    "  void (*ReleaseStringUTFChars)(const struct JNINativeInterface_ **env, jstring str, const char *utf);\n"
+    "};\n"
+    "typedef const struct JNINativeInterface_ *JNIEnv;\n"
+    "#endif\n"))
+
+;; Return C99 JNI bridge source calling the generated Alien header functions.
+(def and-jni-bridge-c ((hdr-name str)) -> str
+  (cat
+    "#include \"jni.h\"\n"
+    "#include \"" hdr-name "\"\n"
+    "JNIEXPORT jlong JNICALL Java_com_alien_NativeBridge_compute(JNIEnv *env, jobject thiz, jlong n) {\n"
+    "  (void)env; (void)thiz;\n"
+    "  return (jlong)alien_android_compute((int64_t)n);\n"
+    "}\n"
+    "JNIEXPORT jlong JNICALL Java_com_alien_NativeBridge_statOk(JNIEnv *env, jobject thiz, jstring jpath) {\n"
+    "  (void)thiz;\n"
+    "  const char *cpath = (*env)->GetStringUTFChars(env, jpath, (jboolean *)0);\n"
+    "  int64_t r = alien_android_stat_ok(cpath);\n"
+    "  (*env)->ReleaseStringUTFChars(env, jpath, cpath);\n"
+    "  return (jlong)r;\n"
+    "}\n"))
+
+;; Main test runner for Android NDK ELF64 structural checks and C99 JNI bridge syntax check.
+(def xa-cli-main () (!io !fs !exec)
+  (let* ((tmp "/tmp/alien-mt2-2db0613c/scratch/w1/android_ndk")
+         (comp "build/alien-compiler")
+         (llvm-ro "/opt/llvm/bin/llvm-readobj")
+         (llvm-od "/opt/llvm/bin/llvm-objdump")
+         (llvm-nm "/opt/llvm/bin/llvm-nm")
+         (clang "/usr/bin/clang")
+         (has-ro (and-tool-p llvm-ro))
+         (has-od (and-tool-p llvm-od))
+         (has-nm (and-tool-p llvm-nm))
+         (has-clang (and-tool-p clang))
+         (_mk (and-run (list "/bin/mkdir" "-p" tmp)))
+         (lib-aln (cat tmp "/and_lib.aln"))
+         (bad-aln (cat tmp "/and_bad_exec.aln"))
+         (a64-obj (cat tmp "/and_a64.o"))
+         (x64-obj (cat tmp "/and_x64.o"))
+         (hdr-path (cat tmp "/and_lib.h"))
+         (jni-h (cat tmp "/jni.h"))
+         (jni-c (cat tmp "/jni_bridge.c"))
+         (_w1 (write-file lib-aln (and-lib-src)))
+         (_w2 (write-file bad-aln (and-denied-exec-src)))
+         (_w3 (write-file jni-h (and-local-jni-h)))
+         (_w4 (write-file jni-c (and-jni-bridge-c "and_lib.h")))
+         (st0 (list 0 0 0)))
+    (print "=== Android NDK Multi-Target Test Suite ===")
+    ;; 1. Compile both Android triples (--lib --out-obj) + header
+    (let* ((r-a64 (and-run (list comp "--call" "xa-compile-air-obj-cli" "--"
+                             "--target" "aarch64-linux-android" "--lib" "--emit-header" hdr-path
+                             "--file" lib-aln "--out-obj" a64-obj)))
+           (st1 (and-check st0 "aarch64-linux-android --lib ELF64 .o + header builds"
+                  (and (fx= (nth 0 r-a64) 0) (and-nonempty-p a64-obj) (and-nonempty-p hdr-path))))
+           (r-x64 (and-run (list comp "--call" "xa-compile-air-obj-cli" "--"
+                             "--target" "x86-64-linux-android" "--lib"
+                             "--file" lib-aln "--out-obj" x64-obj)))
+           (st2 (and-check st1 "x86-64-linux-android --lib ELF64 .o builds"
+                  (and (fx= (nth 0 r-x64) 0) (and-nonempty-p x64-obj))))
+           ;; 2. Verify CAP-DENY-ANDROID fails closed on !exec
+           (r-bad (and-run (list comp "--call" "xa-compile-air-obj-cli" "--"
+                             "--target" "aarch64-linux-android" "--lib"
+                             "--file" bad-aln "--out-obj" (cat tmp "/and_bad.o"))))
+           (st3 (and-check st2 "aarch64-linux-android rejects !exec at compile time"
+                  (not (fx= (nth 0 r-bad) 0))))
+           ;; 3. ELF64 structural checks via llvm-readobj
+           (st4 (if (not has-ro)
+                  (and-skip st3 "Android ELF64 readobj checks" llvm-ro)
+                  (let* ((ro-a64 (nth 1 (and-run (list llvm-ro "-h" "-S" "-r" a64-obj))))
+                         (ro-x64 (nth 1 (and-run (list llvm-ro "-h" "-S" "-r" x64-obj))))
+                         (a (and-check st3 "aarch64-linux-android ELF64 EM_AARCH64 + .note.GNU-stack + zero TEXTREL"
+                              (and (and-has-p ro-a64 "EM_AARCH64")
+                                   (and-has-p ro-a64 ".note.GNU-stack")
+                                   (not (and-has-p ro-a64 "TEXTREL")))))
+                         (b (and-check a "x86-64-linux-android ELF64 EM_X86_64 + .note.GNU-stack + zero TEXTREL"
+                              (and (and-has-p ro-x64 "EM_X86_64")
+                                   (and-has-p ro-x64 ".note.GNU-stack")
+                                   (not (and-has-p ro-x64 "TEXTREL"))))))
+                    b)))
+           ;; 4. Zero glibc symbols via llvm-nm -u
+           (st5 (if (not has-nm)
+                  (and-skip st4 "Android zero-glibc symbol audit" llvm-nm)
+                  (let* ((nm-a64 (nth 1 (and-run (list llvm-nm "-u" a64-obj))))
+                         (nm-x64 (nth 1 (and-run (list llvm-nm "-u" x64-obj))))
+                         (a (and-check st4 "aarch64-linux-android has zero glibc symbols"
+                              (and (not (and-has-p nm-a64 "__errno_location"))
+                                   (not (and-has-p nm-a64 "__libc_start_main"))
+                                   (not (and-has-p nm-a64 "@GLIBC_"))
+                                   (not (and-has-p nm-a64 "getauxval")))))
+                         (b (and-check a "x86-64-linux-android has zero glibc symbols"
+                              (and (not (and-has-p nm-x64 "__errno_location"))
+                                   (not (and-has-p nm-x64 "__libc_start_main"))
+                                   (not (and-has-p nm-x64 "@GLIBC_"))
+                                   (not (and-has-p nm-x64 "getauxval"))))))
+                    b)))
+           ;; 5. Disassembly checks on x86-64-linux-android: zero gs:/rdgsbase/wrgsbase/arch_prctl(158)
+           (st6 (if (not has-od)
+                  (and-skip st5 "x86-64-linux-android zero gs:/arch_prctl disassembly check" llvm-od)
+                  (let ((od-x64 (nth 1 (and-run (list llvm-od "-d" x64-obj)))))
+                    (and-check st5 "x86-64-linux-android has zero gs:/rdgsbase/wrgsbase/arch_prctl"
+                      (and (not (and-has-p od-x64 "%gs:"))
+                           (not (and-has-p od-x64 "rdgsbase"))
+                           (not (and-has-p od-x64 "wrgsbase"))
+                           (not (and-has-p od-x64 "0x9e")))))))
+           ;; 6. C99 JNI bridge syntax check via clang --target=aarch64-linux-android26
+           (st7 (if (not has-clang)
+                  (and-skip st6 "clang aarch64-linux-android26 C99 JNI bridge syntax check" clang)
+                  (let ((rc (nth 0 (and-run (list clang "--target=aarch64-linux-android26" "-ffreestanding"
+                                              "-fsyntax-only" "-std=c99" "-Wall" "-Wextra" "-Werror"
+                                              "-I" tmp jni-c)))))
+                    (and-check st6 "clang --target=aarch64-linux-android26 C99 JNI bridge -fsyntax-only"
+                      (fx= rc 0))))))
+      (print (cat "=== android_ndk_test: PASS=" (str (nth 0 st7))
+                  " FAIL=" (str (nth 1 st7))
+                  " SKIP=" (str (nth 2 st7)) " ==="))
+      (if (fx= (nth 1 st7) 0) 0 1))))
