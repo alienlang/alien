@@ -55,7 +55,8 @@ typedef enum {
     POP_EW_CHAIN,
     /* CR1-W3 end */
     POP_KERNEL_LAUNCH,
-    POP_CPU_FUSED
+    POP_CPU_FUSED,
+    POP_PAGED_ATTN_APPEND
 } RtPlanOpKind;
 
 typedef enum {
@@ -155,6 +156,7 @@ struct RtCompiledPlan {
     int *expire_head;
     int *expire_next;
     RtPlanOp *ops;
+    bool has_paged_append;
     /* CUDA Graph auto-capture/replay state (torch.compile reduce-overhead parallel).
      * cgraph_enable is set at PLAN_CREATE when the plan is CUDA-safe and
      * ALIEN_ML_PLAN_CGRAPH != "0"; cg_disabled is sticky-set on any capture failure
@@ -508,7 +510,7 @@ static bool rt_plan_is_cgraph_safe(const RtCompiledPlan *pl) {
             || k == POP_QGEMM || k == POP_GEMM_EPI ||
             k == POP_LAYERNORM_FWD || k == POP_LAYERNORM_BWD || k == POP_EW_CHAIN
             /* CR1-W3 end */
-            || k == POP_CPU_FUSED) return false;
+            || k == POP_CPU_FUSED || k == POP_PAGED_ATTN_APPEND) return false;
         if (k == POP_KERNEL_LAUNCH) {
             if (!op->klaunch) return false;
             if (op->klaunch->checked) return false;
@@ -1207,6 +1209,44 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
     }
     /* CR1-W2 end */
     /* CR1-W3 begin */
+    /* Single-query CPU decode: append K/V to the supplied page, then attend over the prefix. */
+    if (strcmp(v, "PAGED_ATTN_APPEND") == 0) {
+        if (st->is_cuda || ntoks != 15) {
+            snprintf(errbuf, errsz, "bad CPU plan PAGED_ATTN_APPEND");
+            return false;
+        }
+        for (int i = 0; i < 8; ++i)
+            if (!rt_plan_parse_ref(toks[1 + i], n_inputs, cur_op, last_use, &op->refs[i], errbuf, errsz))
+                return false;
+        const RtPlanRef *kp = &op->refs[3], *vp = &op->refs[4];
+        if (kp->kind == REF_REG || vp->kind == REF_REG ||
+            (kp->kind == vp->kind && (kp->kind == REF_INPUT ? kp->idx == vp->idx : kp->handle == vp->handle))) {
+            snprintf(errbuf, errsz, "PAGED_ATTN_APPEND requires distinct input or resident pools");
+            return false;
+        }
+        for (int i = 0; i < 5; ++i) {
+            if (!rt_parse_i64(toks[9 + i], &op->dims[i]) || op->dims[i] < 1) {
+                snprintf(errbuf, errsz, "bad PAGED_ATTN_APPEND geometry");
+                return false;
+            }
+        }
+        int64_t bs = op->dims[3], extent;
+        if (op->dims[0] % op->dims[1] || bs > 64 || (bs & (bs - 1)) ||
+            __builtin_mul_overflow(op->dims[2], bs, &extent) ||
+            __builtin_mul_overflow(op->dims[0], op->dims[4], &extent) ||
+            __builtin_mul_overflow(op->dims[1], op->dims[4], &extent)) {
+            snprintf(errbuf, errsz, "invalid PAGED_ATTN_APPEND head or page geometry");
+            return false;
+        }
+        AlienArg scale;
+        if (!rt_parse_scalar_val(DT_F32, toks[14], &scale) || !(scale.val.f32 > 0) || !isfinite(scale.val.f32)) {
+            snprintf(errbuf, errsz, "bad PAGED_ATTN_APPEND scale");
+            return false;
+        }
+        op->fparams[0] = scale.val.f32;
+        op->kind = POP_PAGED_ATTN_APPEND;
+        return true;
+    }
     if (strcmp(v, "QGEMM") == 0) {
         if (ntoks != 8 || strlen(toks[1]) >= sizeof(op->sub_op) ||
             !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
@@ -1490,6 +1530,7 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
             strcpy(errcode, "ERR_PARSE");
             return false;
         }
+        if (ops[i].kind == POP_PAGED_ATTN_APPEND) pl->has_paged_append = true;
         /* CR1-W2 begin */
         ops[i].run_count_ptr = &pl->run_count;
         /* CR1-W2 end */
@@ -2219,6 +2260,41 @@ static bool rt_plan_exec_op(RtState *st, const RtPlanOp *op,
                                           out_h, errcode, errbuf, errsz);
         }
         /* CR1-W2 end */
+        case POP_PAGED_ATTN_APPEND: {
+            RtSlot *s[8];
+            for (int i = 0; i < 8; ++i) {
+                s[i] = rt_plan_resolve_slot(st, &op->refs[i], reg_h, in_slots);
+                if (!s[i] || s[i]->is_cuda)
+                    return rt_op_err(errcode, errbuf, errsz, "BAD_HANDLE", "invalid CPU decode ref");
+            }
+            RtSlot *kp = s[3], *vp = s[4], *bt = s[5], *sl = s[6], *sm = s[7];
+            int64_t nh = op->dims[0], nk = op->dims[1], width = op->dims[2];
+            int64_t bs = op->dims[3], hd = op->dims[4], nq, capacity;
+            if (s[0] == kp || s[0] == vp || nh % nk != 0 || __builtin_mul_overflow(width, bs, &capacity) ||
+                __builtin_mul_overflow(nh, hd, &nq) || s[0]->dtype != DT_F32 || s[0]->numel != nq ||
+                bt->dtype != DT_I32 || bt->numel != width || sl->dtype != DT_I32 || sl->numel != 1 ||
+                sm->dtype != DT_I32 || sm->numel != 2)
+                return rt_op_err(errcode, errbuf, errsz, "BAD_SHAPE", "invalid paged decode geometry");
+            const int32_t *table = bt->host_ptr, *slot = sm->host_ptr;
+            int64_t pos = (int64_t)*(const int32_t *)sl->host_ptr - 1;
+            if (pos < 0 || pos / bs >= width || table[pos / bs] != slot[0] || pos % bs != slot[1])
+                return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "decode write slot does not match context");
+            for (int64_t i = 0; i <= pos / bs; ++i) {
+                if (table[i] < 0 || table[i] >= kp->kv_meta.num_blocks)
+                    return rt_op_err(errcode, errbuf, errsz, "BAD_ARGS", "decode page outside the KV pool");
+            }
+            uint64_t h[4];
+            for (int i = 0; i < 4; ++i) h[i] = rt_make_handle((int)(s[i + 1] - st->slots), s[i + 1]->gen);
+            uint64_t slot_h = rt_make_handle((int)(sm - st->slots), sm->gen);
+            if (!rt_op_kv_pool_apply(st, h[2], h[3], 0, 0, h[0], h[1], slot_h, 1, errcode, errbuf, errsz))
+                return false;
+            /* On a later failure PLAN_RUN must not silently report an unmodified KV cache. */
+            if (mutated_ext) *mutated_ext = true;
+            int32_t one = 1;
+            RtSlot ql = {.dtype = DT_I32, .numel = 1, .host_ptr = &one};
+            return rt_op_paged_attn(st, s[0], kp, vp, bt, &ql, sl, 1, nh, nk, width, 1,
+                                    (float)op->fparams[0], out_h, errcode, errbuf, errsz);
+        }
         /* CR1-W3 begin */
         case POP_QGEMM: {
             RtSlot *sa = rt_plan_resolve_slot(st, &op->refs[0], reg_h, in_slots);
@@ -2399,6 +2475,40 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         if (!rt_parse_u64(toks[5 + i], &h) || !(in_slots[i] = rt_lookup_handle(st, h))) {
             send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid PLAN_RUN input handle");
             return;
+        }
+    }
+    /* Reject stale weights and incompatible pools before any layer can write KV. */
+    if (pl->has_paged_append) {
+        if (!rt_plan_ref_handles_live(st, pl)) {
+            send_err(fd, req_id, 0, "ERR_STALE_HANDLE", "invalid resident decode handle");
+            return;
+        }
+        /* One page address space per decode plan, with disjoint layer storage. */
+        int64_t blocks = 0;
+        uint64_t seen[(RT_MAX_SLOTS + 63) / 64] = {0};
+        for (int i = 0; i < pl->n_ops; ++i) {
+            RtPlanOp *op = &pl->ops[i];
+            if (op->kind != POP_PAGED_ATTN_APPEND) continue;
+            RtSlot *kp = rt_plan_resolve_slot(st, &op->refs[3], NULL, in_slots);
+            RtSlot *vp = rt_plan_resolve_slot(st, &op->refs[4], NULL, in_slots);
+            if (!kp || !vp || kp == vp || !kp->is_kv_pool || !vp->is_kv_pool ||
+                kp->dtype != DT_F32 || vp->dtype != DT_F32 || kp->is_cuda || vp->is_cuda ||
+                kp->kv_meta.num_blocks != vp->kv_meta.num_blocks || (blocks && kp->kv_meta.num_blocks != blocks) ||
+                kp->kv_meta.block_size != op->dims[3] || vp->kv_meta.block_size != op->dims[3] ||
+                kp->kv_meta.head_dim != op->dims[4] || vp->kv_meta.head_dim != op->dims[4] ||
+                kp->kv_meta.n_kv_heads != op->dims[1] || vp->kv_meta.n_kv_heads != op->dims[1]) {
+                send_err(fd, req_id, i, "BAD_SHAPE", "invalid paged decode pools");
+                return;
+            }
+            blocks = kp->kv_meta.num_blocks;
+            size_t k = (size_t)(kp - st->slots), v = (size_t)(vp - st->slots);
+            uint64_t kb = UINT64_C(1) << (k % 64), vb = UINT64_C(1) << (v % 64);
+            if ((seen[k / 64] & kb) || (seen[v / 64] & vb)) {
+                send_err(fd, req_id, i, "BAD_SHAPE", "paged decode pools cannot alias other layers");
+                return;
+            }
+            seen[k / 64] |= kb;
+            seen[v / 64] |= vb;
         }
     }
     uint64_t nd = 0;
