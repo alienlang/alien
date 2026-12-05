@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (44 documented top-level modules: 38 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, MessagePack, XML, CIDR, JSONPath, YAML, URI, Protocol Buffers, DNS, and GraphQL modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (45 documented top-level modules: 39 data, protocol, confinement, testing, text, codec, archive, cryptography, WebAssembly, SAT, database, webauth, TOML, CSV, template, glob, CBOR, MessagePack, XML, CIDR, JSONPath, YAML, URI, Protocol Buffers, DNS, GraphQL, and ASN.1 modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -160,6 +160,16 @@ Pure, zero-dependency RFC-verified cryptography suite (imports only `result`):
   - `x25519`, `x25519-base`: Curve25519 Montgomery ladder in 15-limb radix-2^17 `GF(2^255 - 19)` arithmetic with exact scalar clamping, bit-255 masking of `u`, non-canonical `u` reduction, and constant-time rejection of all-zero low-order shared secrets via `(res/Err "crypto: low-order point")`.
   - `ed25519-public-key`, `ed25519-sign`, `ed25519-verify`: deterministic Ed25519 signing with masked fixed-window base-point multiplication, and strict verification enforcing canonical `S < L`, canonical `R`/`A` decoding, and small-order point rejection.
 - **Tests**: `tests/exp_crypto_test.aln` runs all official FIPS 180-4, RFC 4231, RFC 5869, RFC 6070, RFC 8439, RFC 7748 (including the 1,000-iteration test and low-order points), and RFC 8032 (vectors 1..5 plus malleability and torsion checks) in `./tests/run_exp_pkg_test.aln crypto` across `-O1`, `-O2`, GC64K, and AArch64 `-O2` (`qemu-aarch64`); the same section runs `tests/exp_crypto_mem_test.aln` (3 MiB through every hex and Base64 codec with peak RSS growth under 256 MiB) in the four native modes.
+
+### `exp.asn1` ([`asn1.aln`](asn1.aln))
+
+Pure DER, PEM, and X.509/SPKI inspection (`--caps none --strict-types`, no external dependencies). Fallible operations return `result/Option`.
+
+- `der-decode` / `der-encode` read and emit one canonical TLV. Use `asn1-primitive` and `asn1-constructed` with class 0 through 3, or `der-integer` and `der-oid` for exact conversions. `asn1-opts` defaults to 16 MiB, 128 levels, and 200,000 expanded nodes (hard byte cap: 64 MiB). Use `'fields` via `asn1opts-with-set-order` when all universal tag 17 values in a schema are tag-ordered SETs; the default is byte-ordered SET OF. The generic codec cannot verify application schema constraints or the contents of implicit non-universal primitive tags. UTCTime and GeneralizedTime require Z and whole seconds. Universal TIME supports HMS/date-time and duration forms, not all specialized time subtypes; legacy ISO 2022 strings retain their raw bytes. Numeric conversion helpers have separate work limits (1,024 octets for INTEGER, 64 octets per OID arc).
+- `pem-decode` requires exactly one matching block; `pem-decode-all` returns a bundle in wire order. `pem-label` and `pem-bytes` project a block. `pem-encode` emits 64-column canonical Base64 with LF endings. The strict reader rejects prose, mismatched labels, and nonzero pad bits.
+- `x509-parse`, `x509-parse-pem`, and `spki-parse` inspect fields, not signature validity, trust, or hostname authorization. DN attributes are ordered lists per key; times are UTC `YYYYMMDDhhmmssZ`; KeyUsage uses bit 0 for `digitalSignature`. Duplicate extensions, unsupported critical extensions, and malformed supported extensions are rejected.
+
+Run `./tests/run_exp_pkg_test.aln asn1` for conformance and native latency/size gates.
 
 ### `exp.webauth` ([`webauth.aln`](webauth.aln))
 
