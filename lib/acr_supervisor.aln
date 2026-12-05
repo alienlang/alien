@@ -364,6 +364,25 @@
                             (max-restarts i64) (max-seconds i64)) -> (pid SupCtl) (!io !actors !e)
     (spawn (lambda () (sup-entry parent strategy child-specs max-restarts max-seconds)) nil))
 
+  ;; Verify that a dynamically supplied typed child spec is a ChildSpec built by acr-child-spec.
+  ;; make-ChildSpec is module-private and acr-child-spec guards its start thunk as a function.
+  (def- (sup-typed-spec-p a) ((spec0 a)) -> bool
+    (let ((spec (if (fx= 0 1) 'spec spec0)))
+      (ChildSpec-p spec)))
+
+  ;; Walk a typed child-spec list dynamically so malformed elements or dotted tails fail synchronously.
+  (def- (sup-check-typed-specs-loop a) ((specs0 a)) -> bool
+    (let ((specs (if (fx= 0 1) 'specs specs0)))
+      (cond
+        ((null specs) t)
+        ((not (pairp specs)) (error "supervisor: typed child specs must be a proper list"))
+        ((sup-typed-spec-p (car specs)) (sup-check-typed-specs-loop (cdr specs)))
+        (t (error "supervisor: typed child spec must be a ChildSpec created by acr-child-spec")))))
+
+  ;; Reject a malformed typed child-spec list in the caller before spawning the supervisor or children.
+  (def- (sup-check-typed-specs i r !e) ((specs (list (ChildSpec i r !e)))) -> bool
+    (sup-check-typed-specs-loop specs))
+
   ;; Build a typed child spec for start-supervisor-typed from an id and a nullary entry thunk.
   ;; Taking !e here is what stops a pure caller from smuggling in an effectful child.
   (def (acr-child-spec i r !e) ((id i) (start (fn () r !e))) -> (ChildSpec i r !e) !e
@@ -375,6 +394,7 @@
                                              (max-restarts i64) (max-seconds i64)) -> (pid SupCtl)
                                             (!io !actors !e)
     (sup-check-intensity max-restarts max-seconds)
+    (sup-check-typed-specs child-specs)
     (sup-check-typed-ids child-specs nil)
     (sup-start (self) (sup-check-strategy strategy) child-specs max-restarts max-seconds))
 
