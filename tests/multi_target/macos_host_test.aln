@@ -435,7 +435,7 @@
   (cat "set -eu; d=$(mktemp -d /tmp/mh-cache.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
        "export MH_CACHE_DIR=$d; unset ALIEN_NO_DERIVED_CACHE ALIEN_SCRIPT_NO_CACHE; "
        "cat > \"$d/probe.mk\" <<'EOF'\n" (mh-cache-makefile) "EOF\n"
-       "probe() { make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 NO_CACHE=0 \"$@\"; }; "
+       "probe() { make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 DARWIN_CC=/usr/bin/true NO_CACHE=0 \"$@\"; }; "
        "probe mh-cache-probe; key=$(probe mh-cache-key); [ ${#key} = 64 ]; "
        "other_link=$(probe mh-cache-key DARWIN_LINK='cc -different-link'); [ \"$key\" != \"$other_link\" ]; "
        "other_compile=$(probe mh-cache-key DARWIN_OBJ_CLI='--different-compile'); [ \"$key\" != \"$other_compile\" ]"))
@@ -456,32 +456,71 @@
     (if ok nil (print-err (cat (nth 1 r) (nth 2 r))))
     (mh-check st name ok)))
 
-;; bwrap argv for a Linux sandbox laid out like macOS: no /proc, /System/.../SystemVersion.plist, /tmp -> private/tmp,
-;; /var -> private/var, /etc -> private/etc, the BSD tool stubs of tests/multi_target/bsd_userland over GNU stat, mv,
-;; chmod, realpath, dd and sha256sum, the repo at /Users/dev/repo (cwd) and the scratch dir at /Users/dev/t.
+;; Exercise cold/warm XAO, reaping, output alias guards and both CLI flags without executing the Linux ELF.
+(def- mh-xao-shell () -> str
+  (cat "set -eu; d=$(mktemp -d /tmp/mh-xao.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
+       "mkdir \"$d/key\"; export ALIEN_XAO_KEY_FILE=$d/key/secret; "
+       "printf '(def xa-cli-main () 0)\\n' > \"$d/main.aln\"; printf '%s\\n' \"$d/main.aln\" > \"$d/list\"; "
+       "link() { build/alien-link --compiler build/alien-compiler --manifest \"$d/list\" --workers 1 --json --cache-dir \"$1\" --out-elf \"$2\"; }; "
+       "reject() { if link \"$1\" \"$2\" > \"$d/error\" 2>&1; then echo \"unexpected success: $1 $2\" >&2; exit 1; fi; grep -qi \"$3\" \"$d/error\" || { cat \"$d/error\" >&2; return 1; }; }; "
+       "link \"$d/./missing/../cache\" \"$d/new/out\" > \"$d/cold\" || { cat \"$d/cold\"; exit 1; }; [ -s \"$d/new/out\" ]; "
+       "[ \"$(stat -f %Mp%Lp \"$d/cache\")\" = 0700 ]; [ \"$(stat -f %Mp%Lp:%l \"$ALIEN_XAO_KEY_FILE\")\" = 0600:1 ]; "
+       "touch -t 200001010000 \"$d/cache/.tmp_old\"; touch \"$d/cache/_plan_v1.bin\" \"$d/cache/_plan_v1.bin.mac\"; "
+       "link \"$d/cache\" \"$d/warm\" > \"$d/hits\"; grep -q '\"user_hits\": 1' \"$d/hits\"; cmp -s \"$d/new/out\" \"$d/warm\"; "
+       "[ ! -e \"$d/cache/.tmp_old\" ] && [ ! -e \"$d/cache/_plan_v1.bin\" ] && [ ! -e \"$d/cache/_plan_v1.bin.mac\" ]; "
+       "ln -s \"$d/cache\" \"$d/alias\"; reject \"$d/alias\" \"$d/bad\" 'cache'; "
+       "reject \"$d/cache\" \"$d/alias/out\" 'aliases'; reject \"$d/cache\" \"$ALIEN_XAO_KEY_FILE\" 'aliases'; "
+       "printf '(module mh_fixture (export ret) (def ret () -> i64 0))\\n' > \"$d/mh_fixture.aln\"; "
+       "printf '(import mh_fixture :as dep)\\n(def xa-cli-main () (dep/ret))\\n' > \"$d/import.aln\"; "
+       "build/alien --target x86-64-linux --lib-dir \"$d\" --xao-cache \"$d/explicit\" --file \"$d/import.aln\" --bin \"$d/cli\"; "
+       "build/alien --target x86-64-linux --lib-dir \"$d\" --auto-xao --file \"$d/import.aln\" --bin \"$d/auto\"; "
+       "cmp -s \"$d/cli\" \"$d/auto\"; set -- \"$d/.alien_xao_cache\"/_bundle_*.aln; [ -f \"$1\" ]; "
+       "if [ \"${MH_EMULATED_BSD:-0}\" = 1 ]; then "
+       "mkdir -m 0770 \"$d/group\"; link \"$d/group/cache\" \"$d/group-ok\" > /dev/null; "
+       "MH_DSCL_CASE=implicit link \"$d/group/cache\" \"$d/group-implicit\" > /dev/null; "
+       "for MH_DSCL_CASE in member primary nested error; do export MH_DSCL_CASE; reject \"$d/group/cache\" \"$d/bad\" 'cache'; done; fi"))
+
+;; Exercise the real Make render-stamp setup without the renderer's Linux UUID dependency.
+(def- mh-render-stamps-shell () -> str
+  (cat "set -eu; d=$(mktemp -d /tmp/mh-render.XXXXXX); trap 'rm -rf -- \"$d\"' EXIT; "
+       "cat > \"$d/probe.mk\" <<'EOF'\n"
+       "mh-render:\n\t@set -eu; $(CACHE_PORTABLE_SH); $(darwin-render-stamps); "
+       "[ \"$$(stat -f %Mp%Lp \"$$rst\")\" = 0700 ]; case $$rst in /private/*) ;; *) exit 1;; esac\nEOF\n"
+       "make --no-print-directory -f Makefile -f \"$d/probe.mk\" HOST_OS=Darwin HOST_ARCH=arm64 BUILD_CACHE_DIR=\"$d/cache\" mh-render; "
+       "[ -d \"$d/cache/render-stamps\" ]"))
+
+;; Expose only the permitted host commands, leaving room for BSD-only tools absent from the Linux /usr/bin.
+(def- mh-emu-tools ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names) acc
+    (let ((nm (car names)))
+      (mh-emu-tools (cdr names) (append acc (list "--symlink" (cat "/host-bin/" nm) (cat "/usr/bin/" nm)))))))
+
+;; Build the bwrap macOS layout with no procfs, Apple root aliases, and a BSD-only executable surface.
 (def mh-emu-argv ((bw str) (repo str) (tdir str)) -> (list str)
-  (append (list bw "--unshare-pid" "--die-with-parent" "--ro-bind" "/usr" "/usr" "--ro-bind" "/usr/bin" "/bin"
+  (append (list bw "--unshare-pid" "--die-with-parent" "--ro-bind" "/usr" "/usr" "--ro-bind" "/usr/bin" "/host-bin"
+                "--tmpfs" "/usr/bin" "--symlink" "usr/bin" "/bin"
                 "--symlink" "usr/lib64" "/lib64" "--symlink" "usr/lib" "/lib" "--dev" "/dev"
                 "--dir" "/private/tmp" "--dir" "/private/var/folders/zz/T" "--symlink" "private/tmp" "/tmp"
                 "--symlink" "private/var" "/var" "--ro-bind" "/etc" "/private/etc" "--symlink" "private/etc" "/etc"
                 "--dir" "/System/Library/CoreServices" "--ro-bind" (cat tdir "/SystemVersion.plist")
                 "/System/Library/CoreServices/SystemVersion.plist")
-          (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd") nil)
-          (list "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/usr/bin/sha256sum"
-                "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/bin/sha256sum"
+          (mh-emu-tools (list "sh" "bash" "awk" "cat" "cmp" "cp" "cut" "dirname" "env" "git" "grep" "head" "id" "ln" "ls" "make"
+                              "mkdir" "mktemp" "od" "perl" "readlink" "rm" "rmdir" "sed" "shasum" "sort" "tail" "touch" "tr" "true" "uname" "wc") nil)
+          (mh-emu-stub-args repo (list "stat" "mv" "chmod" "realpath" "dd" "find") nil)
+          (list "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/dscl") "/usr/bin/dscl"
+                "--ro-bind" (cat repo "/tests/multi_target/bsd_userland/sha256sum") "/usr/bin/sha256sum"
                 "--dir" "/Users/dev" "--bind" repo "/Users/dev/repo" "--ro-bind" tdir "/Users/dev/t"
                 "--setenv" "HOME" "/Users/dev" "--setenv" "TMPDIR" "/var/folders/zz/T/" "--setenv" "PATH" "/usr/bin:/bin"
                 "--unsetenv" "ALIEN_SCRIPT_CACHE" "--chdir" "/Users/dev/repo" "/bin/sh" "-c")))
 
-;; bwrap binds placing each BSD stub over /usr/bin/<tool> and /bin/<tool>, with the GNU tool kept at /opt/gnu/<tool>.
+;; Bind each BSD stub to /usr/bin (also /bin), with its backing GNU binary kept at /opt/gnu.
 (def mh-emu-stub-args ((repo str) (tools (list str)) (acc (list str))) -> (list str)
   (if (null tools)
     acc
     (let ((t0 (car tools))
           (stub (cat repo "/tests/multi_target/bsd_userland/" (car tools))))
       (mh-emu-stub-args repo (cdr tools)
-        (append acc (list "--ro-bind" (cat "/usr/bin/" t0) (cat "/opt/gnu/" t0) "--ro-bind" stub (cat "/usr/bin/" t0)
-                          "--ro-bind" stub (cat "/bin/" t0)))))))
+        (append acc (list "--ro-bind" (cat "/usr/bin/" t0) (cat "/opt/gnu/" t0) "--ro-bind" stub (cat "/usr/bin/" t0)))))))
 
 ;; Run one shell script inside the macOS-layout sandbox, returning (rc stdout stderr).
 (def mh-emu-run ((argv (list str)) (script str)) -> (list any) !exec
@@ -530,10 +569,18 @@
                               (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
                                 (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
                                   (mh-cache-shell)))))
+                  (st-xao (mh-cache-result st-cache "BSD XAO: cold/warm ELF, cache/key guards, private-group checks and CLI flags"
+                            (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
+                              (cat "set -eu; ! command -v getent; chmod 1777 /private/tmp; export MH_EMULATED_BSD=1; " (mh-xao-shell)))))
+                  (st-render (if (not (sh/exec-p "/usr/bin/make"))
+                               (mh-skip st-xao "BSD render-src stamp setup" "make not found")
+                               (mh-cache-result st-xao "BSD render-src: physical private stamp directory through /tmp"
+                                 (mh-emu-run (append (list bw "--unshare-user" "--uid" "0" "--gid" "0") (cdr argv))
+                                   (mh-render-stamps-shell)))))
                   (r5 (mh-emu-run argv (cat "printf '(def f () (let ((a 1)) (let ((b 2)) (+ a b))))\\n' > /tmp/g.aln && "
                                             "chmod 640 /tmp/g.aln && build/alien-fmt -i /tmp/g.aln >/dev/null && "
                                             "grep -q 'let\\*' /tmp/g.aln && [ \"$(stat -f %Mp%Lp /tmp/g.aln)\" = 0640 ] && echo FMT_OK"))))
-             (mh-check st-cache "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
+             (mh-check st-render "MAC-LIVE-3: alien-fmt -i under BSD stat/mv/chmod keeps the file mode"
                (mh-has-p (nth 1 r5) "FMT_OK")))))))))
 
 ;; Number of non-overlapping occurrences of needle in s from pos.
@@ -556,11 +603,13 @@
          (st2 (mh-check st1 "MAC-LIVE-2: a user symlink under /tmp is still refused"
                 (mh-has-p (nth 2 r-u) "refusing symlinked --link-exe path")))
          (r-a (mh-run (list "/bin/sh" "-c" (mh-warm-shell) "_" d hello "MACOS_HOST_HELLO")))
-         (st3 (mh-cache-result st2 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r-a)))
+         (st3 (mh-cache-result st2 "BSD alien-run: warm /tmp cache reuses binary (inode:ctime), mode 0700" r-a))
+         (st4 (mh-cache-result st3 "Native BSD XAO: cold/warm ELF, cache/key guards and CLI flags"
+                (mh-run (list "/bin/sh" "-c" (mh-xao-shell))))))
     (sh/rm-rf d)
     (if (null (sh/which "make"))
-      (mh-skip st3 "BSD Make cache" "make not found")
-      (mh-cache-result st3 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
+      (mh-skip st4 "BSD Make cache" "make not found")
+      (mh-cache-result st4 "BSD Make cache: SHA-256, modes, symlink refusal and build flags"
         (mh-run (list "/bin/sh" "-c" (mh-cache-shell)))))))
 
 ;; Linux + qemu-aarch64 heavy check: the dispatcher-enabled compiler built as an AArch64 ELF emits the same Mach-O
