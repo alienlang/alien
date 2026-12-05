@@ -1,11 +1,15 @@
 /* -------------------------------------------------------------------------
- * Apple Silicon Metal GPU backend implementation for Alien-ML.
+ * Standalone Apple Silicon Metal GPU backend implementation for Alien-ML
+ * (not yet wired into alien_ml_rt.c daemon RPC dispatch; RtMetalCtx is
+ * single-threaded and pooled buffers returned by rt_metal_alloc are
+ * uninitialized).
  *
- * Compiles cleanly on macOS arm64/x86_64 with:
+ * Compiles cleanly on macOS arm64 with:
  *   clang -fobjc-arc -framework Metal -framework Foundation -Wall -Wextra -Werror
- * and also compiles cleanly without -fobjc-arc (MRC).
- * On non-Apple platforms, compiles cleanly as an unavailable stub returning
- * RT_METAL_ERR_UNAVAILABLE (-1).
+ * and also compiles cleanly without -fobjc-arc (MRC). Enforces 32-lane SIMD
+ * width and >= 256 threads per threadgroup at init (failing closed on
+ * non-32-lane GPUs). On non-Apple platforms, compiles cleanly as an
+ * unavailable stub returning RT_METAL_ERR_UNAVAILABLE (-1).
  * ------------------------------------------------------------------------- */
 
 #define RT_METAL_NO_INLINE_STUBS 1
@@ -274,31 +278,43 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
         ctx->device_cf  = RT_MTL_RETAIN_PTR(dev);
         ctx->queue_cf   = RT_MTL_RETAIN_PTR(queue);
         ctx->library_cf = RT_MTL_RETAIN_PTR(lib);
-        ctx->max_buffer_bytes = (uint64_t)dev.maxBufferLength;
-        ctx->unified_memory = dev.hasUnifiedMemory ? true : false;
-        const char *dname = dev.name.UTF8String;
+        /* Ownership transferred into ctx under MRC; release local references now so
+         * every subsequent error path only needs rt_metal_destroy(ctx). */
+#if !RT_MTL_IS_ARC
+        [lib release];
+        [queue release];
+        [dev release];
+#endif
+        id<MTLDevice> cdev = RT_MTL_BORROW_DEV(ctx->device_cf);
+        id<MTLLibrary> clib = RT_MTL_BORROW_LIB(ctx->library_cf);
+        ctx->max_buffer_bytes = (uint64_t)cdev.maxBufferLength;
+        ctx->unified_memory = cdev.hasUnifiedMemory ? true : false;
+        const char *dname = cdev.name.UTF8String;
         snprintf(ctx->device_name, sizeof(ctx->device_name), "%s", dname ? dname : "Apple Metal GPU");
 
-        id<MTLBuffer> dummy = [dev newBufferWithLength:RT_METAL_MIN_ALLOC_BYTES
-                                               options:MTLResourceStorageModeShared];
+        id<MTLBuffer> dummy = [cdev newBufferWithLength:RT_METAL_MIN_ALLOC_BYTES
+                                                options:MTLResourceStorageModeShared];
         if (dummy == nil) {
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "Failed to allocate Metal dummy buffer");
             rt_metal_destroy(ctx);
             return RT_METAL_ERR_OOM;
         }
         ctx->dummy_buf_cf = RT_MTL_RETAIN_PTR(dummy);
+#if !RT_MTL_IS_ARC
+        [dummy release];
+#endif
 
         for (int i = 0; i < RT_METAL_KERNEL_COUNT; ++i) {
             const char *kname = rt_metal_kernel_name(i);
             NSString *ns_name = [NSString stringWithUTF8String:kname];
-            id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
+            id<MTLFunction> fn = [clib newFunctionWithName:ns_name];
             if (fn == nil) {
                 if (errbuf && errsz > 0) snprintf(errbuf, errsz, "Missing MSL function: %s", kname);
                 rt_metal_destroy(ctx);
                 return RT_METAL_ERR_COMPILE;
             }
             NSError *perr = nil;
-            id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&perr];
+            id<MTLComputePipelineState> pso = [cdev newComputePipelineStateWithFunction:fn error:&perr];
 #if !RT_MTL_IS_ARC
             [fn release];
 #endif
@@ -308,18 +324,27 @@ RtMetalStatus rt_metal_init(RtMetalCtx **out_ctx, char *errbuf, size_t errsz) {
                 rt_metal_destroy(ctx);
                 return RT_METAL_ERR_COMPILE;
             }
+            /* Shaders assume 32-lane simdgroups and up to 256-thread threadgroups. Fail closed
+             * on non-32-lane or narrow-TG GPUs instead of silently corrupting reductions. */
+            if (pso.threadExecutionWidth != 32u || pso.maxTotalThreadsPerThreadgroup < 256u) {
+                if (errbuf && errsz > 0) {
+                    snprintf(errbuf, errsz,
+                             "Metal GPU unsupported for %s (simdWidth=%lu maxTG=%lu, require 32 and >=256)",
+                             kname, (unsigned long)pso.threadExecutionWidth,
+                             (unsigned long)pso.maxTotalThreadsPerThreadgroup);
+                }
+#if !RT_MTL_IS_ARC
+                [pso release];
+#endif
+                rt_metal_destroy(ctx);
+                return RT_METAL_ERR_UNAVAILABLE;
+            }
             ctx->pipelines_cf[i] = RT_MTL_RETAIN_PTR(pso);
 #if !RT_MTL_IS_ARC
             [pso release];
 #endif
         }
 
-#if !RT_MTL_IS_ARC
-        [dummy release];
-        [lib release];
-        [queue release];
-        [dev release];
-#endif
         *out_ctx = ctx;
         return RT_METAL_OK;
     }
@@ -556,7 +581,8 @@ static RtMetalStatus rt_metal_gemm_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
         [enc setBuffer:RT_MTL_BORROW_BUF(sc->buf_cf) offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         MTLSize tg = MTLSizeMake(16, 16, 1);
-        MTLSize grid = MTLSizeMake((N + 15u) / 16u, (M + 15u) / 16u, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 16u + 1u),
+                                   (NSUInteger)((M - 1u) / 16u + 1u), 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -613,7 +639,7 @@ static RtMetalStatus rt_metal_gemv_impl(RtMetalCtx *ctx, int kidx, size_t elem_b
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         /* 4 simdgroups (128 threads) per threadgroup -> 4 output rows per TG. */
         MTLSize tg = MTLSizeMake(128, 1, 1);
-        MTLSize grid = MTLSizeMake((N + 3u) / 4u, 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -669,7 +695,7 @@ RtMetalStatus rt_metal_q8_0_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, ui
         [enc setBuffer:RT_MTL_BORROW_BUF(sy->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         MTLSize tg = MTLSizeMake(128, 1, 1);
-        MTLSize grid = MTLSizeMake((N + 3u) / 4u, 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -719,7 +745,7 @@ RtMetalStatus rt_metal_q4_g32_gemv(RtMetalCtx *ctx, uint64_t h_a, uint64_t h_w, 
         [enc setBuffer:RT_MTL_BORROW_BUF(sy->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         MTLSize tg = MTLSizeMake(128, 1, 1);
-        MTLSize grid = MTLSizeMake((N + 3u) / 4u, 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((N - 1u) / 4u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -803,7 +829,7 @@ RtMetalStatus rt_metal_rope_f32(RtMetalCtx *ctx, uint64_t h_x, uint64_t h_cos, u
         [enc setBuffer:RT_MTL_BORROW_BUF(sy->buf_cf) offset:0 atIndex:3];
         [enc setBytes:&p length:sizeof(p) atIndex:4];
         MTLSize tg = MTLSizeMake(256, 1, 1);
-        MTLSize grid = MTLSizeMake((NSUInteger)((total + 255u) / 256u), 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((total - 1u) / 256u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
@@ -922,7 +948,7 @@ RtMetalStatus rt_metal_swiglu_f32(RtMetalCtx *ctx, uint64_t h_gate, uint64_t h_u
         [enc setBuffer:RT_MTL_BORROW_BUF(so->buf_cf) offset:0 atIndex:2];
         [enc setBytes:&p length:sizeof(p) atIndex:3];
         MTLSize tg = MTLSizeMake(256, 1, 1);
-        MTLSize grid = MTLSizeMake((n + 255u) / 256u, 1, 1);
+        MTLSize grid = MTLSizeMake((NSUInteger)((n - 1u) / 256u + 1u), 1, 1);
         [enc dispatchThreadgroups:grid threadsPerThreadgroup:tg];
         [enc endEncoding];
         return rt_metal_commit_and_wait(ctx, cmd);
