@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 78 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 83 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -44,19 +44,6 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
-function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
-}
-function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
-  if (typeof a === "bigint" && typeof b === "bigint") {
-    if (b === 0n) throw new Error("division by zero");
-    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
-  }
-  if (typeof a === "number" && typeof b === "number") return a / b;
-  throw new TypeError("Cannot mix integer and float operands");
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -332,72 +319,99 @@ export function xaObjMapNumDrelocs(rels: unknown, textM: unknown, dataM: unknown
   }
 }
 
-/** Emit little-endian unsigned 16-bit integer bytes onto reversed byte accumulator. */
+/** Start a stream of packed strings as (pending byte count, reversed chunks, reversed flat blocks). */
+export function xaObjElfStream(): unknown {
+  return [0n, null, null];
+}
+
+/** Close the pending block so only flat strings survive beyond the 4 KiB window. */
+export function xaObjElfCloseBlock(chunks: unknown, blocks: unknown): unknown {
+  if ((chunks === null)) {
+    return blocks;
+  } else {
+    return cons(bytesConcat(reverse(chunks)), blocks);
+  }
+}
+
+/** Append a packed field, keeping strings of at least 4 KiB as standalone blocks without copying. */
+export function xaObjElfPush(s: unknown, acc: unknown): unknown {
+  const n = al_len(s);
+  const used = head(acc);
+  const chunks = head(tail(acc));
+  const blocks = nth(2n, acc);
+  if ((n >= 4096n)) {
+    return [0n, null, cons(s, xaObjElfCloseBlock(chunks, blocks))];
+  } else if ((al_wrap((used + n)) > 4096n)) {
+    return [n, [s], xaObjElfCloseBlock(chunks, blocks)];
+  } else {
+    return [al_wrap((used + n)), cons(s, chunks), blocks];
+  }
+}
+
+/** Flatten a completed stream in file order, including the partial last block. */
+export function xaObjElfFinish(acc: unknown): unknown {
+  return bytesConcat(reverse(xaObjElfCloseBlock(head(tail(acc)), nth(2n, acc))));
+}
+
+/** Append an unsigned 8-bit field to the stream. */
+export function xaObjElfPushU8(v: unknown, acc: unknown): unknown {
+  return xaObjElfPush(bytesByte((v & 255n)), acc);
+}
+
+/** Append a little-endian 16-bit field to the stream. */
 export function xaObjElfPushU16(v: unknown, acc: unknown): unknown {
-  return cons(((v >> 8n) & 255n), cons((v & 255n), acc));
+  return xaObjElfPush(al_sub((bytesU32((v & 65535n))), 0n, 2n), acc);
 }
 
-/** Emit little-endian unsigned 32-bit integer bytes onto reversed byte accumulator. */
+/** Append a little-endian 32-bit field to the stream. */
 export function xaObjElfPushU32(v: unknown, acc: unknown): unknown {
-  const __th_1 = acc;
-  const __th_2 = cons((v & 255n), __th_1);
-  const __th_3 = cons(((v >> 8n) & 255n), __th_2);
-  const __th_4 = cons(((v >> 16n) & 255n), __th_3);
-  return cons(((v >> 24n) & 255n), __th_4);
+  return xaObjElfPush(bytesU32((v & 4294967295n)), acc);
 }
 
-/** Emit little-endian 64-bit integer (signed or unsigned, including negative addends) onto reversed byte accumulator. */
+/** Append a little-endian 64-bit field, including two's-complement relocation addends. */
 export function xaObjElfPushU64(v: unknown, acc: unknown): unknown {
-  if (((v >= 0n) && (v <= 1152921504606846975n))) {
-    const lo = (v & 4294967295n);
-    const hi = (v >> 32n);
-    return xaObjElfPushU32(hi, xaObjElfPushU32(lo, acc));
-  } else {
-    const u = ((v < 0n) ? (v + 18446744073709551616n) : v);
-    const lo = al_mod(u, 4294967296n);
-    const hi = al_mod(al_div((u - lo), 4294967296n), 4294967296n);
-    return xaObjElfPushU32(hi, xaObjElfPushU32(lo, acc));
-  }
+  const u = (
+    ((v >= -1152921504606846976n) && (v <= 1152921504606846975n))
+      ? v
+      : al_mod(v, 18446744073709551616n)
+  );
+  return xaObjElfPush(bytesU64(u), acc);
 }
 
-/** Emit n zero bytes onto reversed byte accumulator. */
-export function xaObjElfPushZeros(n: unknown, acc: unknown): unknown {
-  if ((n <= 0n)) {
-    return acc;
-  } else {
-    return xaObjElfPushZeros(al_wrap((n - 1n)), cons(0n, acc));
-  }
+/** Return zero padding for an ELF alignment of at most 16 bytes. */
+export function xaObjElfZeros(n: unknown): unknown {
+  return al_sub((bytesConcat([bytesU64(0n), bytesU64(0n)])), 0n, n);
 }
 
-/** Push ASCII/raw bytes of string s onto reversed byte accumulator, optionally followed by a NUL terminator. */
-export function xaObjElfPushStrLoop(s: unknown, i: unknown, n: unknown, acc: unknown): unknown {
-  if ((i >= n)) {
-    return acc;
-  } else {
-    return xaObjElfPushStrLoop(s, al_wrap((i + 1n)), n, cons(al_at(s, i), acc));
-  }
-}
-
-/** Push string bytes with a trailing NUL byte onto reversed byte accumulator. */
+/** Append string bytes with their ELF string-table terminator. */
 export function xaObjElfPushCstr(s: unknown, acc: unknown): unknown {
-  return cons(0n, xaObjElfPushStrLoop(s, 0n, al_len(s), acc));
+  return xaObjElfPushU8(0n, xaObjElfPush(s, acc));
 }
 
-/** Push a byte list in forward order onto reversed byte accumulator. */
-export function xaObjElfPushBytesList(xs: unknown, acc: unknown): unknown {
+/** Pack four payload byte integers per chunk, matching the Mach-O block emitter. */
+export function xaObjElfPack4(a: unknown, b: unknown, c: unknown, d: unknown): unknown {
+  return bytesU32(((a & 255n) | (al_wrap(((b & 255n) << 8n)) | (al_wrap(((c & 255n) << 16n)) | al_wrap(((d & 255n) << 24n))))));
+}
+
+/** Pack a list directly into flat blocks without copying the source list. */
+export function xaObjElfListStream(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
-    return acc;
+    return xaObjElfFinish(acc);
+  } else if (((!(tail(xs) === null)) && (!(tail(tail(xs)) === null)) && (!(tail(tail(tail(xs))) === null)))) {
+    return xaObjElfListStream(tail(tail(tail(tail(xs)))), xaObjElfPush(xaObjElfPack4(head(xs), head(tail(xs)), head(tail(tail(xs))), head(tail(tail(tail(xs))))), acc));
   } else {
-    return xaObjElfPushBytesList(tail(xs), cons((head(xs) & 255n), acc));
+    return xaObjElfListStream(tail(xs), xaObjElfPushU8(head(xs), acc));
   }
 }
 
-/** Normalize raw section payload (list of byte ints, binary string, or vec) into a reversed byte accumulator. */
-export function xaObjElfPushVecLoop(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
+/** Pack vector bytes directly, without first building a byte list. */
+export function xaObjElfVecStream(v: unknown, i: unknown, n: unknown, acc: unknown): unknown {
   if ((i >= n)) {
-    return acc;
+    return xaObjElfFinish(acc);
+  } else if ((al_wrap((i + 4n)) <= n)) {
+    return xaObjElfVecStream(v, al_wrap((i + 4n)), n, xaObjElfPush(xaObjElfPack4(al_at(v, i), al_at(v, al_wrap((i + 1n))), al_at(v, al_wrap((i + 2n))), al_at(v, al_wrap((i + 3n)))), acc));
   } else {
-    return xaObjElfPushVecLoop(v, al_wrap((i + 1n)), n, cons((al_vec_ref(v, i) & 255n), acc));
+    return xaObjElfVecStream(v, al_wrap((i + 1n)), n, xaObjElfPushU8(al_at(v, i), acc));
   }
 }
 
@@ -416,16 +430,16 @@ export function xaObjElfPayloadLen(p: unknown): unknown {
   }
 }
 
-/** Append a section payload (list, string, or vec) onto reversed byte accumulator. */
-export function xaObjElfPushPayload(p: unknown, acc: unknown): unknown {
+/** Reuse binary strings and flatten list or vector payloads in bounded blocks. */
+export function xaObjElfPayloadStr(p: unknown): unknown {
   if ((p === null)) {
-    return acc;
-  } else if (pairp(p)) {
-    return xaObjElfPushBytesList(p, acc);
+    return "";
   } else if (stringp(p)) {
-    return xaObjElfPushStrLoop(p, 0n, al_len(p), acc);
+    return p;
+  } else if (pairp(p)) {
+    return xaObjElfListStream(p, xaObjElfStream());
   } else if (vecp(p)) {
-    return xaObjElfPushVecLoop(p, 0n, al_len(p), acc);
+    return xaObjElfVecStream(p, 0n, al_len(p), xaObjElfStream());
   } else {
     throw new Error("xa-obj-elf-emit: unsupported section payload");
   }
@@ -547,34 +561,32 @@ export function xaObjElfCheckExts(exts: unknown, gseen: unknown): unknown {
   }
 }
 
-/** Intern a symbol name into the .strtab builder state (off-map . (next-off . rev-bytes)). */
+/** Intern a symbol name into the .strtab builder state (off-map next-off stream). */
 export function xaObjElfStrtabAdd(s: unknown, st: unknown): unknown {
   const om = head(st);
   const hit = om.get(s);
   if ((!(hit === null))) {
     return cons(hit, st);
   } else {
-    const rest = tail(st);
-    const off = head(rest);
-    const rbytes = tail(rest);
-    const nbytes = xaObjElfPushCstr(s, rbytes);
+    const off = head(tail(st));
+    const stream = xaObjElfPushCstr(s, nth(2n, st));
     const noff = al_wrap((off + al_wrap((al_len(s) + 1n))));
-    return cons(off, cons(mapPut(om, s, off), cons(noff, nbytes)));
+    return cons(off, [mapPut(om, s, off), noff, stream]);
   }
 }
 
-/** Encode one 24-byte Elf64_Sym entry onto reversed byte accumulator. */
+/** Encode one 24-byte Elf64_Sym entry into the symbol stream. */
 export function xaObjElfPushSym(stName: unknown, stInfo: unknown, stOther: unknown, stShndx: unknown, stValue: unknown, stSize: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = xaObjElfPushU32(stName, __th_1);
-  const __th_3 = cons((stInfo & 255n), __th_2);
-  const __th_4 = cons((stOther & 255n), __th_3);
+  const __th_3 = xaObjElfPushU8(stInfo, __th_2);
+  const __th_4 = xaObjElfPushU8(stOther, __th_3);
   const __th_5 = xaObjElfPushU16(stShndx, __th_4);
   const __th_6 = xaObjElfPushU64(stValue, __th_5);
   return xaObjElfPushU64(stSize, __th_6);
 }
 
-/** Append local or global defined symbols to .symtab and .strtab, returning (rev-sym-bytes . strtab-st). */
+/** Append defined symbols to .symtab and .strtab, returning the symbol stream followed by the string-table state. */
 export function xaObjElfEmitDefSyms(defs: unknown, bind: unknown, symAcc: unknown, strSt: unknown): unknown {
   if ((defs === null)) {
     return cons(symAcc, strSt);
@@ -604,7 +616,7 @@ export function xaObjElfEmitExtSyms(exts: unknown, idx: unknown, extIdxM: unknow
   }
 }
 
-/** Encode one 24-byte Elf64_Rela entry onto reversed byte accumulator. */
+/** Encode one 24-byte Elf64_Rela entry into the relocation stream. */
 export function xaObjElfPushRela(rOff: unknown, symIdx: unknown, rType: unknown, rAddend: unknown, acc: unknown): unknown {
   const rInfo = ((symIdx * 4294967296n) + rType);
   const __th_1 = acc;
@@ -647,7 +659,7 @@ export function xaObjElfResolveExt(sname: unknown, extIdxM: unknown): unknown {
   }
 }
 
-/** Encode one x86-64 .text relocation record onto reversed .rela.text byte accumulator. */
+/** Validate and append one x86-64 .text relocation to the .rela.text stream. */
 export function xaObjElfEmitX64Treloc(r: unknown, textSz: unknown, localM: unknown, extIdxM: unknown, acc: unknown): unknown {
   const off = xaObjTrOff(r);
   const kind = xaObjTrKind(r);
@@ -687,7 +699,7 @@ export function xaObjElfEmitX64Treloc(r: unknown, textSz: unknown, localM: unkno
   }
 }
 
-/** Encode one AArch64 .text relocation record onto reversed .rela.text byte accumulator. */
+/** Validate and append one AArch64 .text relocation to the .rela.text stream. */
 export function xaObjElfEmitA64Treloc(r: unknown, textSz: unknown, localM: unknown, extIdxM: unknown, acc: unknown): unknown {
   const off = xaObjTrOff(r);
   const kind = xaObjTrKind(r);
@@ -748,7 +760,7 @@ export function xaObjElfEmitA64Treloc(r: unknown, textSz: unknown, localM: unkno
   }
 }
 
-/** Encode all .text relocations into reversed .rela.text byte list. */
+/** Stream all .text relocations in input order. */
 export function xaObjElfEmitTrelocs(trelocs: unknown, isX64: unknown, textSz: unknown, localM: unknown, extIdxM: unknown, acc: unknown): unknown {
   if ((trelocs === null)) {
     return acc;
@@ -762,7 +774,7 @@ export function xaObjElfEmitTrelocs(trelocs: unknown, isX64: unknown, textSz: un
   }
 }
 
-/** Encode all .data 64-bit pointer relocations into reversed .rela.data byte list. */
+/** Stream all .data pointer relocations in input order. */
 export function xaObjElfEmitDrelocs(drelocs: unknown, rtype: unknown, dataSz: unknown, localM: unknown, extIdxM: unknown, acc: unknown): unknown {
   if ((drelocs === null)) {
     return acc;
@@ -788,34 +800,28 @@ export function xaObjElfEmitDrelocs(drelocs: unknown, rtype: unknown, dataSz: un
   }
 }
 
-/** Encode the 64-byte Elf64_Ehdr for ET_REL onto reversed byte accumulator. */
+/** Encode the 64-byte ET_REL header, including the ELF64 little-endian identification. */
 export function xaObjElfPushEhdr(eMachine: unknown, shoff: unknown, shnum: unknown, shstrndx: unknown, acc: unknown): unknown {
   const __th_1 = acc;
-  const __th_2 = cons(127n, __th_1);
-  const __th_3 = cons(69n, __th_2);
-  const __th_4 = cons(76n, __th_3);
-  const __th_5 = cons(70n, __th_4);
-  const __th_6 = cons(2n, __th_5);
-  const __th_7 = cons(1n, __th_6);
-  const __th_8 = cons(1n, __th_7);
-  const __th_9 = cons(0n, __th_8);
-  const __th_10 = xaObjElfPushZeros(8n, __th_9);
-  const __th_11 = xaObjElfPushU16(1n, __th_10);
-  const __th_12 = xaObjElfPushU16(eMachine, __th_11);
-  const __th_13 = xaObjElfPushU32(1n, __th_12);
-  const __th_14 = xaObjElfPushU64(0n, __th_13);
-  const __th_15 = xaObjElfPushU64(0n, __th_14);
-  const __th_16 = xaObjElfPushU64(shoff, __th_15);
-  const __th_17 = xaObjElfPushU32(0n, __th_16);
-  const __th_18 = xaObjElfPushU16(64n, __th_17);
-  const __th_19 = xaObjElfPushU16(0n, __th_18);
-  const __th_20 = xaObjElfPushU16(0n, __th_19);
-  const __th_21 = xaObjElfPushU16(64n, __th_20);
-  const __th_22 = xaObjElfPushU16(shnum, __th_21);
-  return xaObjElfPushU16(shstrndx, __th_22);
+  const __th_2 = xaObjElfPushU32(1179403647n, __th_1);
+  const __th_3 = xaObjElfPushU32(65794n, __th_2);
+  const __th_4 = xaObjElfPush(xaObjElfZeros(8n), __th_3);
+  const __th_5 = xaObjElfPushU16(1n, __th_4);
+  const __th_6 = xaObjElfPushU16(eMachine, __th_5);
+  const __th_7 = xaObjElfPushU32(1n, __th_6);
+  const __th_8 = xaObjElfPushU64(0n, __th_7);
+  const __th_9 = xaObjElfPushU64(0n, __th_8);
+  const __th_10 = xaObjElfPushU64(shoff, __th_9);
+  const __th_11 = xaObjElfPushU32(0n, __th_10);
+  const __th_12 = xaObjElfPushU16(64n, __th_11);
+  const __th_13 = xaObjElfPushU16(0n, __th_12);
+  const __th_14 = xaObjElfPushU16(0n, __th_13);
+  const __th_15 = xaObjElfPushU16(64n, __th_14);
+  const __th_16 = xaObjElfPushU16(shnum, __th_15);
+  return xaObjElfPushU16(shstrndx, __th_16);
 }
 
-/** Encode one 64-byte Elf64_Shdr entry onto reversed byte accumulator. */
+/** Encode one 64-byte Elf64_Shdr entry into the section header stream. */
 export function xaObjElfPushShdr(shName: unknown, shType: unknown, shFlags: unknown, shAddr: unknown, shOff: unknown, shSize: unknown, shLink: unknown, shInfo: unknown, shAlign: unknown, shEntsz: unknown, acc: unknown): unknown {
   const __th_1 = acc;
   const __th_2 = xaObjElfPushU32(shName, __th_1);
@@ -861,7 +867,7 @@ export function xaObjElfFilterLocals(defs: unknown, gseen: unknown, acc: unknown
   }
 }
 
-/** Emit a standard ELF64 relocatable object (ET_REL) byte list from an ObjBundle (x86-64 or AArch64). */
+/** Emit a flat ELF64 relocatable object string from an x86-64 or AArch64 ObjBundle. */
 export function xaObjElfEmit(bundle: unknown): unknown {
   const arch = xaObjBArch(bundle);
   const isX64 = al_equal(arch, "x86-64");
@@ -884,9 +890,9 @@ export function xaObjElfEmit(bundle: unknown): unknown {
   const gseen = xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, new Map());
   const __2 = xaObjElfCheckExts(extSyms, gseen);
   const emitLocals = xaObjElfFilterLocals(localDefs, gseen, null);
-  const strSt0 = cons(new Map(), cons(1n, [0n]));
+  const strSt0 = [new Map(), 1n, xaObjElfPushU8(0n, xaObjElfStream())];
   const sym0 = (() => {
-    const __th_1 = null;
+    const __th_1 = xaObjElfStream();
     const __th_2 = xaObjElfPushSym(0n, 0n, 0n, 0n, 0n, 0n, __th_1);
     const __th_3 = xaObjElfPushSym(0n, 3n, 0n, 1n, 0n, 0n, __th_2);
     const __th_4 = xaObjElfPushSym(0n, 3n, 0n, 2n, 0n, 0n, __th_3);
@@ -898,29 +904,30 @@ export function xaObjElfEmit(bundle: unknown): unknown {
   const extStart = al_wrap((firstGlobal + xaListLen(globalDefs)));
   const extR = xaObjElfEmitExtSyms(extSyms, extStart, new Map(), head(globR), tail(globR));
   const extIdxM = nth(0n, extR);
-  const symBytes = reverse(nth(1n, extR));
+  const symBytes = xaObjElfFinish(nth(1n, extR));
   const strStFinal = nth(2n, extR);
-  const strSz = head(tail(strStFinal));
-  const strBytes = reverse(tail(tail(strStFinal)));
-  const symSz = xaListLen(symBytes);
-  const rtBytes = reverse(xaObjElfEmitTrelocs(xaObjBTrelocs(bundle), isX64, textSz, localM, extIdxM, null));
-  const rdBytes = reverse(xaObjElfEmitDrelocs(xaObjBDrelocs(bundle), (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, null));
-  const rtSz = xaListLen(rtBytes);
-  const rdSz = xaListLen(rdBytes);
-  const shstrRev = (() => {
-    const __th_1 = [0n];
-    const __th_2 = xaObjElfPushCstr(".text", __th_1);
-    const __th_3 = xaObjElfPushCstr(".data", __th_2);
-    const __th_4 = xaObjElfPushCstr(".bss", __th_3);
-    const __th_5 = xaObjElfPushCstr(".rela.text", __th_4);
-    const __th_6 = xaObjElfPushCstr(".rela.data", __th_5);
-    const __th_7 = xaObjElfPushCstr(".symtab", __th_6);
-    const __th_8 = xaObjElfPushCstr(".strtab", __th_7);
-    const __th_9 = xaObjElfPushCstr(".shstrtab", __th_8);
-    return xaObjElfPushCstr(".note.GNU-stack", __th_9);
+  const strBytes = xaObjElfFinish(nth(2n, strStFinal));
+  const strSz = al_len(strBytes);
+  const symSz = al_len(symBytes);
+  const rtBytes = xaObjElfFinish(xaObjElfEmitTrelocs(xaObjBTrelocs(bundle), isX64, textSz, localM, extIdxM, xaObjElfStream()));
+  const rdBytes = xaObjElfFinish(xaObjElfEmitDrelocs(xaObjBDrelocs(bundle), (al_truthy(isX64) ? 1n : 257n), dataSz, localM, extIdxM, xaObjElfStream()));
+  const rtSz = al_len(rtBytes);
+  const rdSz = al_len(rdBytes);
+  const shstrBytes = (() => {
+    const __th_1 = xaObjElfStream();
+    const __th_2 = xaObjElfPushU8(0n, __th_1);
+    const __th_3 = xaObjElfPushCstr(".text", __th_2);
+    const __th_4 = xaObjElfPushCstr(".data", __th_3);
+    const __th_5 = xaObjElfPushCstr(".bss", __th_4);
+    const __th_6 = xaObjElfPushCstr(".rela.text", __th_5);
+    const __th_7 = xaObjElfPushCstr(".rela.data", __th_6);
+    const __th_8 = xaObjElfPushCstr(".symtab", __th_7);
+    const __th_9 = xaObjElfPushCstr(".strtab", __th_8);
+    const __th_10 = xaObjElfPushCstr(".shstrtab", __th_9);
+    const __th_11 = xaObjElfPushCstr(".note.GNU-stack", __th_10);
+    return xaObjElfFinish(__th_11);
   })();
-  const shstrBytes = reverse(shstrRev);
-  const shstrSz = xaListLen(shstrBytes);
+  const shstrSz = al_len(shstrBytes);
   const textOff = 64n;
   const dataOff = xaObjElfAlign(al_wrap((textOff + textSz)), 16n);
   const padText = al_wrap((dataOff - al_wrap((textOff + textSz))));
@@ -935,31 +942,36 @@ export function xaObjElfEmit(bundle: unknown): unknown {
   const gnustackOff = al_wrap((shstrOff + shstrSz));
   const shdrOff = xaObjElfAlign(gnustackOff, 8n);
   const padShdr = al_wrap((shdrOff - gnustackOff));
-  const outRev = (() => {
-    const __th_1 = null;
-    const __th_2 = xaObjElfPushEhdr(eMachine, shdrOff, 10n, 8n, __th_1);
-    const __th_3 = xaObjElfPushPayload(textP, __th_2);
-    const __th_4 = xaObjElfPushZeros(padText, __th_3);
-    const __th_5 = xaObjElfPushPayload(dataP, __th_4);
-    const __th_6 = xaObjElfPushZeros(padRt, __th_5);
-    const __th_7 = xaObjElfPushBytesList(rtBytes, __th_6);
-    const __th_8 = xaObjElfPushBytesList(rdBytes, __th_7);
-    const __th_9 = xaObjElfPushBytesList(symBytes, __th_8);
-    const __th_10 = xaObjElfPushBytesList(strBytes, __th_9);
-    const __th_11 = xaObjElfPushBytesList(shstrBytes, __th_10);
-    const __th_12 = xaObjElfPushZeros(padShdr, __th_11);
-    const __th_13 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_12);
-    const __th_14 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 16n, 0n, __th_13);
-    const __th_15 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_14);
-    const __th_16 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_15);
-    const __th_17 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_16);
-    const __th_18 = xaObjElfPushShdr(29n, 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_17);
-    const __th_19 = xaObjElfPushShdr(40n, 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_18);
-    const __th_20 = xaObjElfPushShdr(48n, 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_19);
-    const __th_21 = xaObjElfPushShdr(56n, 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_20);
-    return xaObjElfPushShdr(66n, 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_21);
+  const ehdr = xaObjElfFinish(xaObjElfPushEhdr(eMachine, shdrOff, 10n, 8n, xaObjElfStream()));
+  const shdr = (() => {
+    const __th_1 = xaObjElfStream();
+    const __th_2 = xaObjElfPushShdr(0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, __th_1);
+    const __th_3 = xaObjElfPushShdr(1n, 1n, 6n, 0n, textOff, textSz, 0n, 0n, 16n, 0n, __th_2);
+    const __th_4 = xaObjElfPushShdr(7n, 1n, 3n, 0n, dataOff, dataSz, 0n, 0n, 16n, 0n, __th_3);
+    const __th_5 = xaObjElfPushShdr(13n, 8n, 3n, 0n, bssOff, bssSz, 0n, 0n, 16n, 0n, __th_4);
+    const __th_6 = xaObjElfPushShdr(18n, 4n, 64n, 0n, rtOff, rtSz, 6n, 1n, 8n, 24n, __th_5);
+    const __th_7 = xaObjElfPushShdr(29n, 4n, 64n, 0n, rdOff, rdSz, 6n, 2n, 8n, 24n, __th_6);
+    const __th_8 = xaObjElfPushShdr(40n, 2n, 0n, 0n, symOff, symSz, 7n, firstGlobal, 8n, 24n, __th_7);
+    const __th_9 = xaObjElfPushShdr(48n, 3n, 0n, 0n, strOff, strSz, 0n, 0n, 1n, 0n, __th_8);
+    const __th_10 = xaObjElfPushShdr(56n, 3n, 0n, 0n, shstrOff, shstrSz, 0n, 0n, 1n, 0n, __th_9);
+    return xaObjElfPushShdr(66n, 1n, 0n, 0n, gnustackOff, 0n, 0n, 0n, 1n, 0n, __th_10);
   })();
-  return reverse(outRev);
+  return bytesConcat(
+    [
+      ehdr,
+      xaObjElfPayloadStr(textP),
+      xaObjElfZeros(padText),
+      xaObjElfPayloadStr(dataP),
+      xaObjElfZeros(padRt),
+      rtBytes,
+      rdBytes,
+      symBytes,
+      strBytes,
+      shstrBytes,
+      xaObjElfZeros(padShdr),
+      xaObjElfFinish(shdr)
+    ]
+  );
 }
 
 /** Convert a list of byte integers (0..255) into a list of 1-byte strings for bytes-concat. */

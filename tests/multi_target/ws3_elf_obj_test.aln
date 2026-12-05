@@ -1,5 +1,6 @@
 ;;; tests/multi_target/ws3_elf_obj_test.aln -- WS-3 ELF64 ET_REL, x86-64 call.ext/call.ext.raw & C-export trampoline tests
-;;; Stage-0 compliant. Append to src/xa_compiler_all.aln and run via --call ws3-run-all.
+;;; Append to src/xa_compiler_all.aln and run natively via --call ws3-run-all.
+;;; Stage-0 relocation regression: stage0_vm <concatenated.aln> '(ws3-test-elf-relocs)'.
 
 ;; Assert predicate ok with descriptive label, failing closed with an error if nil.
 (def ws3-assert (name ok)
@@ -87,6 +88,46 @@
           '(195) nil 2147483648 nil nil nil nil nil))))
   t)
 
+;; Build ordered .text relocations with distinct addends so block reordering is detectable.
+(def ws3-rela-text-fixture (n acc)
+  (if (fx= n 0)
+    acc
+    (ws3-rela-text-fixture (fx- n 1) (cons (xa-obj-mk-treloc 0 'x64-pc32 'data "slot" n 4) acc))))
+
+;; Decode a little-endian field known to fit in a fixnum, using Stage-0 byte access.
+(def ws3-read-le (elf off n acc)
+  (if (fx= n 0)
+    acc
+    (ws3-read-le elf off (fx- n 1) (fx+ (fxshl acc 8) (byte elf (fx+ off (fx- n 1)))))))
+
+;; Read the section header's offset or size field independently of the emitter's layout code.
+(def ws3-rela-field (elf section field)
+  (ws3-read-le elf (fx+ (ws3-read-le elf 40 8 0) (fx+ (fx* section 64) field)) 8 0))
+
+;; Check empty and non-empty relocation streams, including a record that straddles the 4 KiB boundary.
+(def ws3-test-elf-relocs ()
+  (let* ((text (vec 0 1 254 255))
+         (data (bytes-u64 506097522914230528))
+         (defs (list (xa-obj-mk-sym "slot" 'data 0 8 'obj)))
+         (empty (xa-obj-elf-emit (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0 text data 0 nil nil defs nil nil)))
+         (elf (xa-obj-elf-emit (xa-obj-mk-bundle "x86-64" "linux" "elf64" nil "" 0 0 text data 0
+                (ws3-rela-text-fixture 172 nil) (list (xa-obj-mk-dreloc 0 'data "slot" -5)) defs nil nil)))
+         (rt (ws3-rela-field elf 4 24))
+         (rd (ws3-rela-field elf 5 24))
+         (data-off (ws3-rela-field elf 2 24)))
+    (ws3-assert "flat ELF64" (and (stringp elf) (equal (sub elf 0 4) (bytes-u32 1179403647))))
+    (ws3-assert "empty RELA tables" (and (fx= (ws3-rela-field empty 4 32) 0) (fx= (ws3-rela-field empty 5 32) 0)))
+    (ws3-assert "RELA table sizes" (and (fx= (ws3-rela-field elf 4 32) 4128) (fx= (ws3-rela-field elf 5 32) 24)))
+    (ws3-assert ".rela.text first" (equal (sub elf rt (fx+ rt 24))
+                                           (cat (bytes-u64 0) (bytes-u64 8589934594) (bytes-u64 -3))))
+    (ws3-assert ".rela.text block boundary" (and (fx= (ws3-read-le elf (fx+ rt 4096) 8 0) 167)
+                                                (fx= (ws3-read-le elf (fx+ rt 4120) 8 0) 168)))
+    (ws3-assert ".rela.data record" (equal (sub elf rd (fx+ rd 24))
+                                           (cat (bytes-u64 0) (bytes-u64 8589934593) (bytes-u64 -5))))
+    (ws3-assert "unchanged payloads" (and (equal (sub elf 64 68) (bytes-u32 4294836480))
+                                          (equal (sub elf data-off (fx+ data-off 8)) data)))
+    "ws3_relocs_ok"))
+
 ;; Emit a synthetic AArch64 ELF64 ET_REL object exercising all AArch64 relocation kinds and write it to path.
 (def ws3-emit-a64-test-obj (path) !fs-rw
   (let* ((text-bs '(0 0 0 148    ;; bl ext_fn   (0: a64-call26)
@@ -121,8 +162,8 @@
          (b (xa-obj-mk-bundle "aarch64" "linux" "elf64" t "" 0 0
               text-bs data-bs 64 trelocs drelocs locals globals exts))
          (elf (xa-obj-elf-emit b)))
-    (ws3-assert "a64-elf-magic" (equal (list (nth 0 elf) (nth 1 elf) (nth 2 elf) (nth 3 elf)) '(127 69 76 70)))
-    (ws3-assert "a64-e-machine" (fx= (nth 18 elf) 183))
+    (ws3-assert "a64-elf-magic" (equal (sub elf 0 4) (bytes-u32 1179403647)))
+    (ws3-assert "a64-e-machine" (fx= (byte elf 18) 183))
     (xa-obj-write-file path elf)
     t))
 
@@ -293,8 +334,8 @@
                    (list "c_host_callback")
                    (list (cons 'lib-p t) (cons 'lib-pfx "ws3_"))))
          (elf (xa-obj-elf-emit bundle)))
-    (ws3-assert "x64-elf-magic" (equal (list (nth 0 elf) (nth 1 elf) (nth 2 elf) (nth 3 elf)) '(127 69 76 70)))
-    (ws3-assert "x64-e-machine" (fx= (nth 18 elf) 62))
+    (ws3-assert "x64-elf-magic" (equal (sub elf 0 4) (bytes-u32 1179403647)))
+    (ws3-assert "x64-e-machine" (fx= (byte elf 18) 62))
     (xa-obj-write-file path elf)
     t))
 
@@ -304,14 +345,18 @@
     (sys-mkdir d)
     d))
 
-;; Run all WS-3 unit, fail-closed, AIR lowering, trampoline, and ELF64 .o emission tests.
-(def ws3-run-all () (!io !fs-rw !try)
+;; Run the WS-3 tests and emit the two object fixtures in the caller's scratch directory.
+(def ws3-run-all-in (dir) (!io !fs-rw !try)
+  (ws3-test-elf-relocs)
   (ws3-test-gsbase-enc)
   (ws3-test-elf-fail-closed)
   (ws3-test-air-call-ext)
   (ws3-test-export-tramp-ir)
-  (let ((dir (ws3-tmp-dir)))
-    (ws3-emit-a64-test-obj (cat dir "/ws3_a64.o"))
-    (ws3-emit-x64-link-obj (cat dir "/ws3_x64.o")))
+  (ws3-emit-a64-test-obj (cat dir "/ws3_a64.o"))
+  (ws3-emit-x64-link-obj (cat dir "/ws3_x64.o"))
   (print "WS-3_TESTS_OK")
   0)
+
+;; Run WS-3 with a fresh scratch directory when no path is supplied.
+(def ws3-run-all () (!io !fs-rw !try)
+  (ws3-run-all-in (ws3-tmp-dir)))
