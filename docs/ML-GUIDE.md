@@ -66,7 +66,7 @@ intermediate export.
 
 Call `columnar-read-batch!` with an absolute row cursor. Advance by the returned
 row count, not the requested size: physical groups and Parquet's 65,536-row
-decode windows can produce a short batch. A zero-row batch is EOF. Release
+ceiling can produce a short batch. A zero-row batch is EOF. Release
 batches with `columnar-free-batch!` or in a daemon epoch, then close the reader
 with `columnar-close!`. [`exp.ml.trainer`](../lib/exp/ml/trainer.aln)'s
 `columnar-dataloader-open` wraps this sequence for train/eval and resumes from
@@ -77,9 +77,9 @@ Snappy) and uncompressed Arrow IPC V4/V5 files or streams without dictionaries.
 Supported projections use signed numeric or byte/string leaves, including
 one-level lists for CSR. Unsigned leaves and null scalar values or list items
 are not projectable. Null lists with empty spans produce empty bags. Large
-Parquet row groups are read in bounded windows; see the runtime client module
-for page, batch, and memory limits. Do not modify input files while a reader is
-open.
+Parquet row groups are read in windows, with byte-limited prefetch for lists
+and strings. See the runtime client module for page, batch, and memory limits.
+Do not modify input files while a reader is open.
 
 ## Architecture at a Glance: PyTorch + Triton + NCCL vs. Alien-ML
 
