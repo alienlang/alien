@@ -86,22 +86,22 @@ Compile-time trait declarations, concrete implementations, and bounded generic f
 
 ## 1. 1-Token Type-Directed Polymorphic Operations
 
-These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3586) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
+These **12** 1-token defaults are statically specialized when operand types are known (eliminating dispatch overhead and enabling guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3904) reuse on `!T` unique handles) and fall back to dynamic dispatch on `any`.
 
 | Op | Signature | Cap | Supported Types & Behavior |
 |---|---|---|---|
 | [`len`](../src/xa_air_rt.aln#L5934) | `(len x)` | `pure` | Length / count of `str`, `vec`, `struct`, `data`, `map`, `slice`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list` (`nil` -> `0`). |
 | [`at`](../src/xa_air_rt.aln#L5947) | `(at coll idx)` | `pure` | Indexed element read on `str` (byte code), `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `slice` (byte code), `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`, `pair`/`list`. Accepts negative indices on `vec`, `tuple`, and `str`. On `(tuple T1 ... TN)` with a constant integer index `k` (including negative `k`), types the result as `Tk` and rejects out-of-bounds indices at compile time. Statically rejected on `(pvec T)` (use `pvec-ref` or `pvec-get-or`). |
-| [`put`](../src/xa_air_rt.aln#L5959) | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3586) reuse. Statically rejected on `(pvec T)` (use `pvec-set`). |
+| [`put`](../src/xa_air_rt.aln#L5959) | `(put coll k v)` | `pure` | Functional update returning a new collection for `map`, `vec`, `(tuple T1 T2 ...)`, `struct`, `data`, `i64-vec`, `f64-vec`, `f32-vec`, `i32-vec`, `u8-vec`. On `(tuple T1 ... TN)` with a constant integer index `k`, checks `v` against `Tk`, rejects out-of-bounds indices statically, and preserves the tuple type. On an affine unique `!T` handle, can use guarded in-place [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L3904) reuse. Statically rejected on `(pvec T)` (use `pvec-set`). |
 | [`str`](../src/xa_air_rt.aln#L5658) | `(str x)` | `pure` | Convert `str` (identity), `i64`/BigInt, `f64` (shortest Ryu decimal), `sym` (raw unescaped name), `slice`, or any compound value (`format-sexp`) to string. |
 | [`sym`](../src/xa_air_rt.aln#L5651) | `(sym x)` | `pure` | Intern `sym` (identity), `str`, or `slice` into a symbol (ASCII-only lowercase folding). |
 | [`int`](../src/xa_air_rt.aln#L5717) | `(int x)` | `pure` | Convert `i64`/BigInt (identity), `f64` (`f64->int`), or `str` (lenient integer parse) to exact integer. |
 | [`cat`](../src/xa_air_rt.aln#L5053) | `(cat s ...)` | `pure` | Concatenate 0 or more strings (unbounded via `apply`). |
 | [`sub`](../src/xa_air_rt.aln#L5347) | `(sub s start end)` | `pure` | Byte substring `[start, end)` of string `s`. |
 | [`byte`](../src/xa_air_rt.aln#L4910) | `(byte s idx)` | `pure` | Unsigned byte value (`0..255`) at byte offset `idx` in string `s` without allocating a 1-char string. |
-| [`get`](../src/xa_air_rt_w1_data.aln#L2330) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
-| [`has`](../src/xa_air_rt_w1_data.aln#L2405) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
-| [`del`](../src/xa_air_rt_w1_data.aln#L3729) | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
+| [`get`](../src/xa_air_rt_w1_data.aln#L2376) | `(get m key)` | `pure` | HAMT map lookup returning value or `nil`. |
+| [`has`](../src/xa_air_rt_w1_data.aln#L2456) | `(has m key)` | `pure` | HAMT map membership test returning `t` or `nil`, even when the stored value is `nil`. |
+| [`del`](../src/xa_air_rt_w1_data.aln#L4047) | `(del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `!map`). |
 
 **Arithmetic & comparison overloading on `f64`**:
 - `+`, `-`, `*` (2+ operands), binary `/`, `<`, `>`, and `=` overload directly to unboxed native `f64` arithmetic (`f64+`, `f64-`, `f64*`, `f64/`, `f64<`, `f64>`, `f64=`) when operands are statically typed `f64`, and also accept boxed `f64` operands dynamically at runtime with identical IEEE semantics.
@@ -232,16 +232,16 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 | Op | Signature | Cap | Description |
 |---|---|---|---|
 | [`map`](../src/xa_air_lower.aln#L3378) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). As a first-class value (`(apply map kvs)`, `(funcall map k v)`, or an argument to a higher-order function) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
-| [`make-map`](../src/xa_air_rt_w1_data.aln#L2224) | `(make-map)` | `pure` | Construct an empty HAMT map. |
-| [`map-get`](../src/xa_air_rt_w1_data.aln#L2330) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
-| [`map-put`](../src/xa_air_rt_w1_data.aln#L3226) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
-| [`map-has`](../src/xa_air_rt_w1_data.aln#L2405) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). |
-| [`map-del`](../src/xa_air_rt_w1_data.aln#L3729) | `(map-del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `(!map K V)`; explicit equivalent of `del`). |
-| [`map-len`](../src/xa_air_rt_w1_data.aln#L2235) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (explicit equivalent of `len`). |
-| [`map-keys`](../src/xa_air_rt_w1_data.aln#L4434) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528); 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
-| [`map-from-pairs`](../src/xa_air_rt_w1_data.aln#L4458) | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
-| [`map-merge`](../src/xa_air_rt_w1_data.aln#L4488) | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
-| [`mapp`](../src/xa_air_rt_w1_data.aln#L2228) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
+| [`make-map`](../src/xa_air_rt_w1_data.aln#L2256) | `(make-map)` | `pure` | Construct an empty HAMT map. |
+| [`map-get`](../src/xa_air_rt_w1_data.aln#L2376) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). |
+| [`map-put`](../src/xa_air_rt_w1_data.aln#L3537) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP on `(!map K V)`; explicit equivalent of `put`). |
+| [`map-has`](../src/xa_air_rt_w1_data.aln#L2456) | `(map-has m key)` | `pure` | HAMT membership test returning `t` or `nil`, even when the stored value is `nil` (explicit equivalent of `has`). |
+| [`map-del`](../src/xa_air_rt_w1_data.aln#L4047) | `(map-del m key)` | `pure` | Functional HAMT key removal (in-place FBIP on `(!map K V)`; explicit equivalent of `del`). |
+| [`map-len`](../src/xa_air_rt_w1_data.aln#L2267) | `(map-len m)` | `pure` | Number of entries in HAMT map `m` (explicit equivalent of `len`). |
+| [`map-keys`](../src/xa_air_rt_w1_data.aln#L4752) | `(map-keys m)` | `pure` | Return all keys in **canonical deterministic order** (`O(n log n)` via [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528); 4 fuel/key in sandbox). See [Canonical `map-keys` Order](language-guide.md#canonical-map-keys-order). |
+| [`map-from-pairs`](../src/xa_air_rt_w1_data.aln#L4776) | `(map-from-pairs ps)` | `pure` | Build a map from a list of `(k . v)` pairs (last duplicate key wins). |
+| [`map-merge`](../src/xa_air_rt_w1_data.aln#L4806) | `(map-merge m1 m2)` | `pure` | Merge two maps (right operand `m2` wins on key collisions). |
+| [`mapp`](../src/xa_air_rt_w1_data.aln#L2260) | `(mapp x)` | `pure` | `t` iff `x` is a HAMT map. |
 
 ### Persistent 32-Way Vectors (`pvec*`, Embedded Stdlib)
 
@@ -275,20 +275,20 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`slice`](../src/xa_air_rt_w1_data.aln#L4618) | `(slice s start end)` | `pure` | Zero-copy byte view `[start, end)` into string `s`. |
-| [`slicep`](../src/xa_air_rt_w1_data.aln#L4655) | `(slicep x)` | `pure` | `t` iff `x` is a slice. |
-| [`slice-len`](../src/xa_air_rt_w1_data.aln#L4662) | `(slice-len sl)` | `pure` | Byte length of slice `sl`. |
-| [`slice-ref`](../src/xa_air_rt_w1_data.aln#L4671) | `(slice-ref sl i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` in `sl`. |
-| [`slice-to-string`](../src/xa_air_rt_w1_data.aln#L4758) | `(slice-to-string sl)` | `pure` | Materialize slice `sl` into a new string. |
-| [`slice-to-symbol`](../src/xa_air_rt_w1_data.aln#L4785) | `(slice-to-symbol sl)` | `pure` | Intern slice `sl` directly as a symbol without intermediate string allocation. |
-| [`slice-eq`](../src/xa_air_rt_w1_data.aln#L4694) | `(slice-eq a b)` | `pure` | Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments). |
+| [`slice`](../src/xa_air_rt_w1_data.aln#L4936) | `(slice s start end)` | `pure` | Zero-copy byte view `[start, end)` into string `s`. |
+| [`slicep`](../src/xa_air_rt_w1_data.aln#L4973) | `(slicep x)` | `pure` | `t` iff `x` is a slice. |
+| [`slice-len`](../src/xa_air_rt_w1_data.aln#L4980) | `(slice-len sl)` | `pure` | Byte length of slice `sl`. |
+| [`slice-ref`](../src/xa_air_rt_w1_data.aln#L4989) | `(slice-ref sl i)` | `pure` | Unsigned byte value (`0..255`) at offset `i` in `sl`. |
+| [`slice-to-string`](../src/xa_air_rt_w1_data.aln#L5076) | `(slice-to-string sl)` | `pure` | Materialize slice `sl` into a new string. |
+| [`slice-to-symbol`](../src/xa_air_rt_w1_data.aln#L5103) | `(slice-to-symbol sl)` | `pure` | Intern slice `sl` directly as a symbol without intermediate string allocation. |
+| [`slice-eq`](../src/xa_air_rt_w1_data.aln#L5012) | `(slice-eq a b)` | `pure` | Bytewise equality between slice/string `a` and `b` (strictly checks input types and raises `Expected string` on invalid arguments). |
 
 ### Zero-Allocation String Helpers
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`string-eq-at`](../src/xa_air_rt_w1_data.aln#L4915) | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`. |
-| [`string-find`](../src/xa_air_rt_w1_data.aln#L5310) | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
+| [`string-eq-at`](../src/xa_air_rt_w1_data.aln#L5233) | `(string-eq-at s offset lit)` | `pure` | `t` iff string `s` matches `lit` starting at byte `offset`; negative or out-of-range offsets (including BigInts) return `nil`. |
+| [`string-find`](../src/xa_air_rt_w1_data.aln#L5628) | `(string-find s needle start)` | `pure` | Byte index of first occurrence of `needle` in `s` at or after `start`, or `-1` if not found. |
 | [`string-join`](../src/xa_air_rt.aln#L5159) | `(string-join xs sep)` | `pure` | Join list of strings `xs` separated by `sep` (strictly requires a proper list of strings and a string separator). |
 
 ---
@@ -297,19 +297,19 @@ Zero-copy views into immutable strings (escape-eliminated in `-O2` when non-esca
 
 Every packed vector name also takes an optional literal length, `(f64-vec N)`, `(i64-vec N)`, `(f32-vec N)`, `(i32-vec N)`, `(u8-vec N)`, annotating a statically known element count without changing the representation or the available operations (see [Language Guide: Length-Indexed Vectors](language-guide.md#length-indexed-vectors-vec-t-n)).
 
-All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5520) in-place updates on affine unique `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with SSE2 fallbacks on x86-64 (128-bit NEON on AArch64), and reductions over `>= 128 KB` vectors (`f64-vec-sum`/`-dot`, `f32-vec-sum`/`-dot`) use a fixed **4-chunk summation order**, so results are deterministic across core counts and the sandbox.
+All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*`](../src/xa_air_rt_w1_data.aln#L5838) in-place updates on affine unique `!i64-vec`, `!f64-vec`, `!f32-vec`, `!i32-vec`, `!u8-vec`). Runtime CPUID+XGETBV gates 256-bit AVX2+FMA3 kernels with SSE2 fallbacks on x86-64 (128-bit NEON on AArch64), and reductions over `>= 128 KB` vectors (`f64-vec-sum`/`-dot`, `f32-vec-sum`/`-dot`) use a fixed **4-chunk summation order**, so results are deterministic across core counts and the sandbox.
 
 ### Packed `i64-vec` (`7`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`i64-vec-make`](../src/xa_air_rt_w1_data.aln#L5388) | `(i64-vec-make n fill)` | `pure` | Allocate a packed `n`-element signed 64-bit vector initialized to `fill`. |
-| [`i64-vec-from-list`](../src/xa_air_rt_w1_data.aln#L5428) | `(i64-vec-from-list xs)` | `pure` | Build a packed `i64-vec` from a list of integers. |
-| [`i64-vecp`](../src/xa_air_rt_w1_data.aln#L5359) | `(i64-vecp x)` | `pure` | `t` iff `x` is an `i64-vec`. |
-| [`i64-vec-len`](../src/xa_air_rt_w1_data.aln#L5365) | `(i64-vec-len v)` | `pure` | Number of elements in `v`. |
-| [`i64-vec-ref`](../src/xa_air_rt_w1_data.aln#L5454) | `(i64-vec-ref v i)` | `pure` | Element at index `i` as an exact integer. |
-| [`i64-vec-set`](../src/xa_air_rt_w1_data.aln#L5486) | `(i64-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!i64-vec`). |
-| [`i64-vec-sum`](../src/xa_air_rt_w1_data.aln#L5575) | `(i64-vec-sum v)` | `pure` | Sum of all elements in `v`. |
+| [`i64-vec-make`](../src/xa_air_rt_w1_data.aln#L5706) | `(i64-vec-make n fill)` | `pure` | Allocate a packed `n`-element signed 64-bit vector initialized to `fill`. |
+| [`i64-vec-from-list`](../src/xa_air_rt_w1_data.aln#L5746) | `(i64-vec-from-list xs)` | `pure` | Build a packed `i64-vec` from a list of integers. |
+| [`i64-vecp`](../src/xa_air_rt_w1_data.aln#L5677) | `(i64-vecp x)` | `pure` | `t` iff `x` is an `i64-vec`. |
+| [`i64-vec-len`](../src/xa_air_rt_w1_data.aln#L5683) | `(i64-vec-len v)` | `pure` | Number of elements in `v`. |
+| [`i64-vec-ref`](../src/xa_air_rt_w1_data.aln#L5772) | `(i64-vec-ref v i)` | `pure` | Element at index `i` as an exact integer. |
+| [`i64-vec-set`](../src/xa_air_rt_w1_data.aln#L5804) | `(i64-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!i64-vec`). |
+| [`i64-vec-sum`](../src/xa_air_rt_w1_data.aln#L5893) | `(i64-vec-sum v)` | `pure` | Sum of all elements in `v`. |
 
 ### Native Scalar `f64` & 256-Bit AVX2+FMA3 `f64-vec` (`23`)
 
@@ -335,17 +335,17 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64-vec-from-list`](../src/xa_air_rt_w1_data.aln#L5604) | `(f64-vec-from-list xs)` | `pure` | Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`). |
-| [`f64-vecp`](../src/xa_air_rt_w1_data.aln#L5589) | `(f64-vecp x)` | `pure` | `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string). |
-| [`f64-vec-len`](../src/xa_air_rt_w1_data.aln#L5595) | `(f64-vec-len v)` | `pure` | Number of `f64` lanes in `v`. |
-| [`f64-vec-ref`](../src/xa_air_rt_w1_data.aln#L5630) | `(f64-vec-ref v i)` | `pure` | Read lane `i` as `f64`. |
-| [`f64-vec-set`](../src/xa_air_rt_w1_data.aln#L5658) | `(f64-vec-set v i val)` | `pure` | Functional update at lane `i` (`val` may be `f64` or integer; in-place FBIP on `!f64-vec`). |
-| [`f64-vec-dot`](../src/xa_air_rt_w1_data.aln#L6103) | `(f64-vec-dot a b)` | `pure` | 4×-unrolled AVX2+FMA3 dot product returning `f64`. |
-| [`f64-vec-add`](../src/xa_air_rt_w1_data.aln#L5991) | `(f64-vec-add a b)` | `pure` | Element-wise `a[i] + b[i]` returning a new `f64-vec`. |
-| [`f64-vec-mul`](../src/xa_air_rt_w1_data.aln#L6041) | `(f64-vec-mul a b)` | `pure` | Element-wise `a[i] * b[i]` returning a new `f64-vec`. |
-| [`f64-vec-scale`](../src/xa_air_rt_w1_data.aln#L6088) | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer). |
-| [`f64-vec-sum`](../src/xa_air_rt_w1_data.aln#L5937) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64`. |
-| [`f64-vec-axpy`](../src/xa_air_rt_w1_data.aln#L6163) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). |
+| [`f64-vec-from-list`](../src/xa_air_rt_w1_data.aln#L5922) | `(f64-vec-from-list xs)` | `pure` | Build an `f64-vec` from a list of `f64` or integers (integers converted to `f64`). |
+| [`f64-vecp`](../src/xa_air_rt_w1_data.aln#L5907) | `(f64-vecp x)` | `pure` | `t` iff `x` is an `f64-vec` (distinct header subtag; prints `#<f64-vec:N>`, never a string). |
+| [`f64-vec-len`](../src/xa_air_rt_w1_data.aln#L5913) | `(f64-vec-len v)` | `pure` | Number of `f64` lanes in `v`. |
+| [`f64-vec-ref`](../src/xa_air_rt_w1_data.aln#L5948) | `(f64-vec-ref v i)` | `pure` | Read lane `i` as `f64`. |
+| [`f64-vec-set`](../src/xa_air_rt_w1_data.aln#L5976) | `(f64-vec-set v i val)` | `pure` | Functional update at lane `i` (`val` may be `f64` or integer; in-place FBIP on `!f64-vec`). |
+| [`f64-vec-dot`](../src/xa_air_rt_w1_data.aln#L6421) | `(f64-vec-dot a b)` | `pure` | 4×-unrolled AVX2+FMA3 dot product returning `f64`. |
+| [`f64-vec-add`](../src/xa_air_rt_w1_data.aln#L6309) | `(f64-vec-add a b)` | `pure` | Element-wise `a[i] + b[i]` returning a new `f64-vec`. |
+| [`f64-vec-mul`](../src/xa_air_rt_w1_data.aln#L6359) | `(f64-vec-mul a b)` | `pure` | Element-wise `a[i] * b[i]` returning a new `f64-vec`. |
+| [`f64-vec-scale`](../src/xa_air_rt_w1_data.aln#L6406) | `(f64-vec-scale v s)` | `pure` | Scale every lane by `s` (**`s` must be `f64`**, not integer). |
+| [`f64-vec-sum`](../src/xa_air_rt_w1_data.aln#L6255) | `(f64-vec-sum v)` | `pure` | Sum of all lanes returning `f64`. |
+| [`f64-vec-axpy`](../src/xa_air_rt_w1_data.aln#L6481) | `(f64-vec-axpy a x y)` | `pure` | Compute `a * x + y` via 4× AVX2+FMA3 (**`a` must be `f64`**; FBIP in-place in `-O2`). |
 
 > **Coercion & numerical rules for `f64-vec`**:
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
@@ -357,44 +357,44 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f32-vec-make`](../src/xa_air_rt_w1_data.aln#L6239) | `(f32-vec-make n fill)` | `pure` | Allocate an `n`-lane IEEE `f32` vector initialized to `fill`. |
-| [`f32-vec-from-list`](../src/xa_air_rt_w1_data.aln#L6286) | `(f32-vec-from-list xs)` | `pure` | Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`). |
-| [`f32-vecp`](../src/xa_air_rt_w1_data.aln#L6209) | `(f32-vecp x)` | `pure` | `t` iff `x` is an `f32-vec`. |
-| [`f32-vec-len`](../src/xa_air_rt_w1_data.aln#L6215) | `(f32-vec-len v)` | `pure` | Number of `f32` lanes in `v`. |
-| [`f32-vec-ref`](../src/xa_air_rt_w1_data.aln#L6313) | `(f32-vec-ref v i)` | `pure` | Read lane `i` widened to `f64`. |
-| [`f32-vec-set`](../src/xa_air_rt_w1_data.aln#L6341) | `(f32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!f32-vec`). |
-| [`f32-vec-add`](../src/xa_air_rt_w1_data.aln#L6648) | `(f32-vec-add a b)` | `pure` | Element-wise IEEE `f32` addition (`inf` on `f32` overflow). |
-| [`f32-vec-scale`](../src/xa_air_rt_w1_data.aln#L6697) | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
-| [`f32-vec-dot`](../src/xa_air_rt_w1_data.aln#L6714) | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
-| [`f32-vec-sum`](../src/xa_air_rt_w1_data.aln#L6596) | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
+| [`f32-vec-make`](../src/xa_air_rt_w1_data.aln#L6557) | `(f32-vec-make n fill)` | `pure` | Allocate an `n`-lane IEEE `f32` vector initialized to `fill`. |
+| [`f32-vec-from-list`](../src/xa_air_rt_w1_data.aln#L6604) | `(f32-vec-from-list xs)` | `pure` | Build an `f32-vec` from a list of `f64`/numeric values (narrowed to `f32`). |
+| [`f32-vecp`](../src/xa_air_rt_w1_data.aln#L6527) | `(f32-vecp x)` | `pure` | `t` iff `x` is an `f32-vec`. |
+| [`f32-vec-len`](../src/xa_air_rt_w1_data.aln#L6533) | `(f32-vec-len v)` | `pure` | Number of `f32` lanes in `v`. |
+| [`f32-vec-ref`](../src/xa_air_rt_w1_data.aln#L6631) | `(f32-vec-ref v i)` | `pure` | Read lane `i` widened to `f64`. |
+| [`f32-vec-set`](../src/xa_air_rt_w1_data.aln#L6659) | `(f32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!f32-vec`). |
+| [`f32-vec-add`](../src/xa_air_rt_w1_data.aln#L6966) | `(f32-vec-add a b)` | `pure` | Element-wise IEEE `f32` addition (`inf` on `f32` overflow). |
+| [`f32-vec-scale`](../src/xa_air_rt_w1_data.aln#L7015) | `(f32-vec-scale v s)` | `pure` | Element-wise IEEE `f32` scaling (`inf` on `f32` overflow). |
+| [`f32-vec-dot`](../src/xa_air_rt_w1_data.aln#L7032) | `(f32-vec-dot a b)` | `pure` | Dot product returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path (AVX2, scalar tail, SSE2 fallback). |
+| [`f32-vec-sum`](../src/xa_air_rt_w1_data.aln#L6914) | `(f32-vec-sum v)` | `pure` | Sum returning `f64`: **widens every element to `f64` and accumulates in `f64`** on every path. |
 
 ### Packed 8-Wide AVX2 `i32-vec` (`9`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`i32-vec-make`](../src/xa_air_rt_w1_data.aln#L6769) | `(i32-vec-make n fill)` | `pure` | Allocate an `n`-lane signed 32-bit vector initialized to `fill`. |
-| [`i32-vec-from-list`](../src/xa_air_rt_w1_data.aln#L6814) | `(i32-vec-from-list xs)` | `pure` | Build an `i32-vec` from a list of integers. |
-| [`i32-vecp`](../src/xa_air_rt_w1_data.aln#L6739) | `(i32-vecp x)` | `pure` | `t` iff `x` is an `i32-vec`. |
-| [`i32-vec-len`](../src/xa_air_rt_w1_data.aln#L6745) | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
-| [`i32-vec-ref`](../src/xa_air_rt_w1_data.aln#L6841) | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
-| [`i32-vec-set`](../src/xa_air_rt_w1_data.aln#L6868) | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
-| [`i32-vec-add`](../src/xa_air_rt_w1_data.aln#L7004) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
-| [`i32-vec-dot`](../src/xa_air_rt_w1_data.aln#L7075) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
-| [`i32-vec-sum`](../src/xa_air_rt_w1_data.aln#L6972) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-make`](../src/xa_air_rt_w1_data.aln#L7087) | `(i32-vec-make n fill)` | `pure` | Allocate an `n`-lane signed 32-bit vector initialized to `fill`. |
+| [`i32-vec-from-list`](../src/xa_air_rt_w1_data.aln#L7132) | `(i32-vec-from-list xs)` | `pure` | Build an `i32-vec` from a list of integers. |
+| [`i32-vecp`](../src/xa_air_rt_w1_data.aln#L7057) | `(i32-vecp x)` | `pure` | `t` iff `x` is an `i32-vec`. |
+| [`i32-vec-len`](../src/xa_air_rt_w1_data.aln#L7063) | `(i32-vec-len v)` | `pure` | Number of `i32` lanes in `v`. |
+| [`i32-vec-ref`](../src/xa_air_rt_w1_data.aln#L7159) | `(i32-vec-ref v i)` | `pure` | Read lane `i` as a signed integer. |
+| [`i32-vec-set`](../src/xa_air_rt_w1_data.aln#L7186) | `(i32-vec-set v i val)` | `pure` | Functional update at lane `i` (in-place FBIP on `!i32-vec`). |
+| [`i32-vec-add`](../src/xa_air_rt_w1_data.aln#L7322) | `(i32-vec-add a b)` | `pure` | Element-wise addition **wrapping 32-bit lanes modulo `2^32`**. |
+| [`i32-vec-dot`](../src/xa_air_rt_w1_data.aln#L7393) | `(i32-vec-dot a b)` | `pure` | Dot product returning an **exact arbitrary-precision integer**. |
+| [`i32-vec-sum`](../src/xa_air_rt_w1_data.aln#L7290) | `(i32-vec-sum v)` | `pure` | Sum of all lanes returning an **exact arbitrary-precision integer**. |
 
 ### Packed 32-Wide AVX2 `u8-vec` (`9`)
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`u8-vec-make`](../src/xa_air_rt_w1_data.aln#L7121) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
-| [`u8-vec-from-list`](../src/xa_air_rt_w1_data.aln#L7170) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
-| [`u8-vecp`](../src/xa_air_rt_w1_data.aln#L7092) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
-| [`u8-vec-len`](../src/xa_air_rt_w1_data.aln#L7098) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
-| [`u8-vec-ref`](../src/xa_air_rt_w1_data.aln#L7197) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
-| [`u8-vec-set`](../src/xa_air_rt_w1_data.aln#L7224) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
+| [`u8-vec-make`](../src/xa_air_rt_w1_data.aln#L7439) | `(u8-vec-make n fill)` | `pure` | Allocate an `n`-byte unsigned vector initialized to `fill` (`0..255`). |
+| [`u8-vec-from-list`](../src/xa_air_rt_w1_data.aln#L7488) | `(u8-vec-from-list xs)` | `pure` | Build a `u8-vec` from a list of byte integers. |
+| [`u8-vecp`](../src/xa_air_rt_w1_data.aln#L7410) | `(u8-vecp x)` | `pure` | `t` iff `x` is a `u8-vec`. |
+| [`u8-vec-len`](../src/xa_air_rt_w1_data.aln#L7416) | `(u8-vec-len v)` | `pure` | Number of bytes in `v`. |
+| [`u8-vec-ref`](../src/xa_air_rt_w1_data.aln#L7515) | `(u8-vec-ref v i)` | `pure` | Read unsigned byte (`0..255`) at index `i`. |
+| [`u8-vec-set`](../src/xa_air_rt_w1_data.aln#L7542) | `(u8-vec-set v i val)` | `pure` | Functional update at index `i` (in-place FBIP on `!u8-vec`). |
 | `u8-vec-copy-str` | `(u8-vec-copy-str v offset s)` | `pure` | Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written. |
-| [`u8-vec-find`](../src/xa_air_rt_w1_data.aln#L7369) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
-| [`u8-vec-sum`](../src/xa_air_rt_w1_data.aln#L7356) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
+| [`u8-vec-find`](../src/xa_air_rt_w1_data.aln#L7687) | `(u8-vec-find v byte start)` | `pure` | 32-wide AVX2 (`vpcmpeqb`/`vpmovmskb`) scan for `byte` from `start`, or `-1` if absent. |
+| [`u8-vec-sum`](../src/xa_air_rt_w1_data.aln#L7674) | `(u8-vec-sum v)` | `pure` | Exact sum of all bytes in `v`. |
 
 ---
 
@@ -404,19 +404,19 @@ Strings in Alien are arbitrary immutable byte sequences. The `bytes-*` operation
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-skip-ws`](../src/xa_air_rt_w1_data.aln#L7741) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
-| [`bytes-scan-atom`](../src/xa_air_rt_w1_data.aln#L7844) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
-| [`bytes-find-byte`](../src/xa_air_rt_w1_data.aln#L7723) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
+| [`bytes-skip-ws`](../src/xa_air_rt_w1_data.aln#L8085) | `(bytes-skip-ws s idx)` | `pure` | Advance `idx` past ASCII whitespace (inline fast path in `-O2`). |
+| [`bytes-scan-atom`](../src/xa_air_rt_w1_data.aln#L8204) | `(bytes-scan-atom s idx)` | `pure` | Scan from `idx` to the next S-expression delimiter byte using SSE2/L1-LUT. |
+| [`bytes-find-byte`](../src/xa_air_rt_w1_data.aln#L8041) | `(bytes-find-byte s idx byte)` | `pure` | Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`. |
 | `bytes-find-non-ascii` | `(bytes-find-non-ascii s idx)` | `pure` | Return the first byte index at or after `idx` with the high bit set, or `len(s)` if absent. Requires `0 <= idx <= len(s)`. |
-| [`bytes-byte`](../src/xa_air_rt_w1_data.aln#L7420) | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
-| [`bytes-u32`](../src/xa_air_rt_w1_data.aln#L7438) | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
-| [`bytes-u64`](../src/xa_air_rt_w1_data.aln#L7464) | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
-| [`bytes-u32-at`](../src/xa_air_rt_w1_data.aln#L7520) | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
-| [`bytes-u64-at`](../src/xa_air_rt_w1_data.aln#L7531) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
-| [`bytes-i64-at`](../src/xa_air_rt_w1_data.aln#L7544) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
-| [`bytes-concat`](../src/xa_air_rt_w1_data.aln#L7480) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
-| [`bytes-patch-u32`](../src/xa_air_rt_w1_data.aln#L7595) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
-| [`bytes-write-file`](../src/xa_air_rt_w1_data.aln#L8402) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+| [`bytes-byte`](../src/xa_air_rt_w1_data.aln#L7738) | `(bytes-byte n)` | `pure` | Encode the low 8 bits of an exact integer as a 1-byte string. |
+| [`bytes-u32`](../src/xa_air_rt_w1_data.aln#L7756) | `(bytes-u32 n)` | `pure` | Encode the low 32 bits of an exact integer as a 4-byte little-endian string. |
+| [`bytes-u64`](../src/xa_air_rt_w1_data.aln#L7782) | `(bytes-u64 n)` | `pure` | Encode the low 64 bits of an exact integer as an 8-byte little-endian string. |
+| [`bytes-u32-at`](../src/xa_air_rt_w1_data.aln#L7838) | `(bytes-u32-at s idx)` | `pure` | Decode unsigned 32-bit little-endian integer at byte offset `idx`. |
+| [`bytes-u64-at`](../src/xa_air_rt_w1_data.aln#L7849) | `(bytes-u64-at s idx)` | `pure` | Decode unsigned 64-bit little-endian integer at byte offset `idx`. |
+| [`bytes-i64-at`](../src/xa_air_rt_w1_data.aln#L7862) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx`. |
+| [`bytes-concat`](../src/xa_air_rt_w1_data.aln#L7798) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
+| [`bytes-patch-u32`](../src/xa_air_rt_w1_data.aln#L7913) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
+| [`bytes-write-file`](../src/xa_air_rt_w1_data.aln#L8807) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
 
 ---
 
@@ -426,8 +426,8 @@ Both primitives are implemented in Alien-S runtime IR, verified in `make test` a
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`sha256`](../src/xa_air_rt_w1_data.aln#L8600) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
-| [`hmac-sha256`](../src/xa_air_rt_w1_data.aln#L8809) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
+| [`sha256`](../src/xa_air_rt_w1_data.aln#L9005) | `(sha256 s)` | `pure` | Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`. |
+| [`hmac-sha256`](../src/xa_air_rt_w1_data.aln#L9214) | `(hmac-sha256 key msg)` | `pure` | Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`. |
 
 ---
 
