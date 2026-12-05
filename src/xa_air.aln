@@ -7775,7 +7775,10 @@
          (has-attr-eff (car aeres))
          (attr-eff (cdr aeres))
          (extra-cap (xa-air-v-op-extra-cap info))
-         (e0 (if (and (null priv-p) (not (fx= (fxand op-flags 1024) 0)))
+         (ffi-i2p-p (and (equal opstr "l.i64.to.ptr")
+                         (let ((ca (xa-air-v-get-attr attrs "cap")))
+                           (and (not (null ca)) (equal (str (cdr ca)) "ffi")))))
+         (e0 (if (and (null priv-p) (null ffi-i2p-p) (not (fx= (fxand op-flags 1024) 0)))
                (xa-air-v-push-err errs fn-name blk-name src
                  (cat "Privileged op " (cat opstr " requires privileged module")))
                errs))
