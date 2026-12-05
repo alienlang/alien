@@ -147,21 +147,52 @@ fn corpus() -> Vec<(&'static str, &'static str, Option<Range>)> {
     ]
 }
 
+// JSON string literal for dump files (reuses the reference crate's own escaper).
+fn jstr(s: &str) -> String {
+    let mut out = String::new();
+    wire::json_string(&mut out, s);
+    out
+}
+
+fn median(xs: &mut Vec<f64>) -> f64 {
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let n = xs.len();
+    if n == 0 {
+        0.0
+    } else if n % 2 == 1 {
+        xs[n / 2]
+    } else {
+        (xs[n / 2 - 1] + xs[n / 2]) / 2.0
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut docs_dir: Option<PathBuf> = None;
+    let mut dump_dir: Option<PathBuf> = None;
+    let mut expect_docs: Option<usize> = None;
     let mut bench_iters: usize = 5;
     let mut i = 1;
     while i < args.len() {
         if args[i] == "--docs-dir" && i + 1 < args.len() {
             docs_dir = Some(PathBuf::from(&args[i + 1]));
             i += 2;
+        } else if args[i] == "--dump-expected" && i + 1 < args.len() {
+            dump_dir = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
+        } else if args[i] == "--expect-docs" && i + 1 < args.len() {
+            expect_docs = Some(args[i + 1].parse().expect("--expect-docs N"));
+            i += 2;
         } else if args[i] == "--iters" && i + 1 < args.len() {
-            bench_iters = args[i + 1].parse().unwrap_or(5);
+            bench_iters = args[i + 1].parse::<usize>().unwrap_or(5).max(1);
             i += 2;
         } else {
-            i += 1;
+            eprintln!("[FAIL] unknown or incomplete argument: {}", args[i]);
+            std::process::exit(2);
         }
+    }
+    if let Some(d) = &dump_dir {
+        fs::create_dir_all(d).expect("create --dump-expected dir");
     }
 
     let init_rc = unsafe { alien_lib_init() };
@@ -222,72 +253,110 @@ fn main() {
         }
     }
     println!("CORPUS_PASS={pass} CORPUS_FAIL={fail}");
+    if let Some(d) = &dump_dir {
+        let mut out = String::new();
+        for (name, src, rev) in &cases {
+            let rev_s = match rev {
+                Some(r) => format!("[{},{}]", r.start, r.end),
+                None => "null".to_string(),
+            };
+            out.push_str(&format!(
+                "{{\"name\":{},\"src\":{},\"rev\":{},\"exp\":{}}}\n",
+                jstr(name),
+                jstr(src),
+                rev_s,
+                jstr(&wire::style(src, *rev))
+            ));
+        }
+        fs::write(d.join("corpus.jsonl"), out).expect("write corpus.jsonl");
+    }
 
     let mut doc_pass = 0usize;
     let mut doc_fail = 0usize;
-    let mut total_rust_us = 0.0f64;
-    let mut total_alien_us = 0.0f64;
     let mut doc_count = 0usize;
+    let mut rust_list: Vec<f64> = vec![];
+    let mut alien_list: Vec<f64> = vec![];
+    let mut ratios: Vec<f64> = vec![];
 
     if let Some(dir) = docs_dir {
-        if dir.is_dir() {
-            let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
-                .unwrap()
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
-                .collect();
-            entries.sort();
-            for path in entries {
-                let name = path.file_name().unwrap().to_string_lossy().to_string();
-                let src = fs::read_to_string(&path).unwrap();
-                match diff_case(&name, &src, None) {
-                    Ok(()) => {
-                        doc_pass += 1;
-                        // Benchmark smaller/medium docs with bench_iters, >= 512 KiB with 1 iter.
-                        let iters = if src.len() >= 512 * 1024 { 1 } else { bench_iters };
+        if !dir.is_dir() {
+            eprintln!("[FAIL] --docs-dir {} is not a directory", dir.display());
+            std::process::exit(1);
+        }
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+            .collect();
+        entries.sort();
+        for path in entries {
+            doc_count += 1;
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            let src = fs::read_to_string(&path).unwrap();
+            if let Some(d) = &dump_dir {
+                fs::write(d.join(format!("{name}.json")), wire::style(&src, None)).expect("write expected doc json");
+            }
+            match diff_case(&name, &src, None) {
+                Ok(()) => {
+                    doc_pass += 1;
+                    // Every document gets the same iteration count; Rust and Alien runs alternate so host
+                    // load drifts hit both sides, and the per-document time is the median iteration.
+                    let mut rs: Vec<f64> = vec![];
+                    let mut al: Vec<f64> = vec![];
+                    for _ in 0..bench_iters {
                         let t0 = Instant::now();
-                        for _ in 0..iters {
-                            let _ = std::hint::black_box(wire::style(&src, None));
-                        }
-                        let rust_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
-
+                        let _ = std::hint::black_box(wire::style(&src, None));
+                        rs.push(t0.elapsed().as_secs_f64() * 1e6);
                         let t1 = Instant::now();
-                        for _ in 0..iters {
-                            let _ = std::hint::black_box(call_alien(&src, None));
-                        }
-                        let alien_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
-
-                        total_rust_us += rust_us;
-                        total_alien_us += alien_us;
-                        doc_count += 1;
-                        println!(
-                            "DOC {name} bytes={} rust_us={:.1} alien_us={:.1} ratio={:.2}x",
-                            src.len(),
-                            rust_us,
-                            alien_us,
-                            if rust_us > 0.0 { alien_us / rust_us } else { 0.0 }
-                        );
+                        let _ = std::hint::black_box(call_alien(&src, None));
+                        al.push(t1.elapsed().as_secs_f64() * 1e6);
                     }
-                    Err(e) => {
-                        eprintln!("[FAIL] {e}");
-                        doc_fail += 1;
-                    }
+                    let rust_us = median(&mut rs);
+                    let alien_us = median(&mut al);
+                    let ratio = if rust_us > 0.0 { alien_us / rust_us } else { 0.0 };
+                    rust_list.push(rust_us);
+                    alien_list.push(alien_us);
+                    ratios.push(ratio);
+                    println!(
+                        "DOC {name} bytes={} rust_us={:.1} alien_us={:.1} ratio={:.2}x",
+                        src.len(),
+                        rust_us,
+                        alien_us,
+                        ratio
+                    );
+                }
+                Err(e) => {
+                    eprintln!("[FAIL] {e}");
+                    doc_fail += 1;
                 }
             }
         }
     }
 
-    let mean_rust = if doc_count > 0 { total_rust_us / (doc_count as f64) } else { 0.0 };
-    let mean_alien = if doc_count > 0 { total_alien_us / (doc_count as f64) } else { 0.0 };
+    let n = rust_list.len() as f64;
+    let mean_rust = if n > 0.0 { rust_list.iter().sum::<f64>() / n } else { 0.0 };
+    let mean_alien = if n > 0.0 { alien_list.iter().sum::<f64>() / n } else { 0.0 };
+    let mean_ratio = if n > 0.0 { ratios.iter().sum::<f64>() / n } else { 0.0 };
+    let median_ratio = median(&mut ratios.clone());
+    let slower = ratios.iter().filter(|r| **r > 1.0).count();
     println!(
-        "DOCS_PASS={doc_pass} DOCS_FAIL={doc_fail} MEAN_RUST_US={mean_rust:.1} MEAN_ALIEN_US={mean_alien:.1}"
+        "DOCS_PASS={doc_pass} DOCS_FAIL={doc_fail} MEAN_RUST_US={mean_rust:.1} MEAN_ALIEN_US={mean_alien:.1} RATIO_OF_MEANS={:.2}x MEAN_RATIO={mean_ratio:.2}x MEDIAN_RATIO={median_ratio:.2}x ALIEN_SLOWER_DOCS={slower}/{} ITERS={bench_iters}",
+        if mean_rust > 0.0 { mean_alien / mean_rust } else { 0.0 },
+        ratios.len()
     );
+    let mut docs_bad = false;
+    if let Some(want) = expect_docs {
+        if doc_count != want || doc_pass != want {
+            eprintln!("[FAIL] expected {want} documents to pass, found {doc_count} documents with {doc_pass} passing");
+            docs_bad = true;
+        }
+    }
 
     unsafe {
         alien_lib_shutdown();
     }
 
-    if fail > 0 || doc_fail > 0 {
+    if fail > 0 || doc_fail > 0 || docs_bad {
         std::process::exit(1);
     }
 }
