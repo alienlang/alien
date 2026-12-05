@@ -49,6 +49,8 @@
   (import acr_proto :as pb)
   (import acr_supervisor :as sup)
   (import result)
+  (import acr_grpc_codec :as gc)
+  (import acr_grpc_tls :as gt)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Standard gRPC Status Codes
@@ -329,12 +331,6 @@
     (rx-progress i64)
     (watchers (map (pid GsWatchMsg) bool)))
 
-  ;; Validated request header block: err is "" when well-formed.
-  (struct GsReqHdrs
-    (err str)
-    (pseudo (map str str))
-    (headers (map str str)))
-
   ;; Result of applying a SETTINGS payload: err is 0 or an HTTP/2 error code.
   (struct (GsSet !e)
     (err i64)
@@ -346,319 +342,42 @@
     (progressed bool))
 
   ;; ---------------------------------------------------------------------------
-  ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status Mapping
+  ;; 4. Pure Helpers: Bytes, Percent-Encoding, Base64, Timeouts, Status (acr_grpc_codec)
   ;; ---------------------------------------------------------------------------
-
-  ;; Smaller of two integers.
-  (def- imin ((a i64) (b i64)) -> i64
-    (if (fx< a b) a b))
-
-  ;; Convert a monotonic deadline to a receive timeout without expiring early.
-  (def- ms-until ((deadline i64) (now i64)) -> i64
-    (if (fx<= deadline now) 0 (ceil-div (fx- deadline now) 1000000)))
-
-  ;; Emit a flat concatenation of octets, most significant first, for fixed-width wire fields.
-  (defmacro grpc-be-bytes (value width)
-    (let ((octets (lambda (self i acc)
-                    (if (= i width) acc
-                      (let ((v (if (= i 0) value (list 'fxshr value (* i 8)))))
-                        (self self (+ i 1) (cons (list 'bytes-byte (list 'fxand v 255)) acc)))))))
-      (cons 'cat (octets octets 0 nil))))
-
-  ;; Encode v as 4 big-endian bytes.
-  (def- u32-be ((v i64)) -> str (grpc-be-bytes v 4))
-
-  ;; Encode v as 2 big-endian bytes.
-  (def- u16-be ((v i64)) -> str (grpc-be-bytes v 2))
-
-  ;; Read a big-endian 16-bit integer at off.
-  (def- rd-u16 ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
-
-  ;; Read a big-endian 32-bit integer at off.
-  (def- rd-u32 ((s str) (off i64)) -> i64
-    (fxor (fxshl (byte s off) 24)
-          (fxor (fxshl (byte s (fx+ off 1)) 16)
-                (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
-
-  ;; True when s begins with prefix.
-  (def- starts-with ((s str) (prefix str)) -> bool
-    (and (fx>= (len s) (len prefix)) (equal (sub s 0 (len prefix)) prefix)))
-
-  ;; True when s ends with suffix.
-  (def- ends-with ((s str) (suffix str)) -> bool
-    (let ((n (len s)) (k (len suffix)))
-      (and (fx>= n k) (equal (sub s (fx- n k) n) suffix))))
-
-  ;; Upper-case hexadecimal digit for a nibble.
-  (def- hex-char ((n i64)) -> str
-    (sub "0123456789ABCDEF" n (fx+ n 1)))
-
-  ;; Value of an ASCII hexadecimal digit, or -1.
-  (def- hex-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
-      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
-      ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
-      (t -1)))
-
-  ;; Percent-encode bytes outside printable ASCII and '%' (gRPC grpc-message encoding), plus a leading
-  ;; or trailing space, which RFC 9113 Section 8.2.1 forbids at the edges of a field value.
-  (def- pct-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((c (byte s i)))
-        (pct-enc-loop s (fx+ i 1) n
-          (cons (if (or (fx< c 32) (fx> c 126) (fx= c 37) (and (fx= c 32) (or (fx= i 0) (fx= i (fx- n 1)))))
-                  (cat "%" (hex-char (fxshr c 4)) (hex-char (fxand c 15)))
-                  (sub s i (fx+ i 1)))
-                acc)))))
 
   ;; Percent-encode a status message for the grpc-message header.
   (def grpc-pct-encode ((s str)) -> str
-    (pct-enc-loop s 0 (len s) nil))
-
-  ;; Decode %XX escapes; malformed escapes are kept verbatim as the gRPC spec requires.
-  (def- pct-dec-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let ((c (byte s i)))
-        (if (and (fx= c 37) (fx< (fx+ i 2) n)
-                 (fx>= (hex-val (byte s (fx+ i 1))) 0) (fx>= (hex-val (byte s (fx+ i 2))) 0))
-          (pct-dec-loop s (fx+ i 3) n
-            (cons (bytes-byte (fxor (fxshl (hex-val (byte s (fx+ i 1))) 4) (hex-val (byte s (fx+ i 2))))) acc))
-          (pct-dec-loop s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+    (gc/grpc-pct-encode s))
 
   ;; Decode a percent-encoded grpc-message value.
   (def grpc-pct-decode ((s str)) -> str
-    (pct-dec-loop s 0 (len s) nil))
-
-  ;; The standard Base64 alphabet.
-  (def- b64-alpha () -> str
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
-
-  ;; One Base64 output character for a 6-bit value.
-  (def- b64-char ((v i64)) -> str
-    (sub (b64-alpha) v (fx+ v 1)))
-
-  ;; Padded Base64 encoding, three input bytes per step.
-  (def- b64-enc-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (bytes-concat (reverse acc))
-      (let* ((r (fx- n i))
-             (b0 (byte s i))
-             (b1 (if (fx> r 1) (byte s (fx+ i 1)) 0))
-             (b2 (if (fx> r 2) (byte s (fx+ i 2)) 0))
-             (chunk (cat (b64-char (fxshr b0 2)) (b64-char (fxor (fxshl (fxand b0 3) 4) (fxshr b1 4)))
-                         (if (fx> r 1) (b64-char (fxor (fxshl (fxand b1 15) 2) (fxshr b2 6))) "=")
-                         (if (fx> r 2) (b64-char (fxand b2 63)) "="))))
-        (b64-enc-loop s (fx+ i 3) n (cons chunk acc)))))
+    (gc/grpc-pct-decode s))
 
   ;; Base64-encode binary metadata ("-bin" header values).
   (def grpc-base64-encode ((s str)) -> str
-    (b64-enc-loop s 0 (len s) nil))
-
-  ;; Value of a standard RFC 4648 Base64 character, or -1.
-  (def- b64-val ((c i64)) -> i64
-    (cond
-      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
-      ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
-      ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
-      ((fx= c 43) 62)
-      ((fx= c 47) 63)
-      (t -1)))
-
-  ;; Decode Base64 sextets from i, accumulating bits; nil on any invalid character.
-  (def- b64-dec-loop ((s str) (i i64) (n i64) (bits i64) (nbits i64) (acc (list str))) -> (? str)
-    (if (fx>= i n)
-      (if (or (fx>= nbits 6) (not (fx= (fxand bits (fx- (fxshl 1 nbits) 1)) 0)))
-        nil
-        (bytes-concat (reverse acc)))
-      (let ((v (b64-val (byte s i))))
-        (if (fx< v 0)
-          nil
-          (let ((b (fxand (fxor (fxshl bits 6) v) 4095))
-                (nb (fx+ nbits 6)))
-            (if (fx>= nb 8)
-              (b64-dec-loop s (fx+ i 1) n b (fx- nb 8)
-                (cons (bytes-byte (fxand (fxshr b (fx- nb 8)) 255)) acc))
-              (b64-dec-loop s (fx+ i 1) n b nb acc)))))))
-
-  ;; Strip trailing '=' padding (at most two) before decoding.
-  (def- b64-unpadded-len ((s str) (n i64) (k i64)) -> i64
-    (if (and (fx> n 0) (fx< k 2) (fx= (byte s (fx- n 1)) 61))
-      (b64-unpadded-len s (fx- n 1) (fx+ k 1))
-      n))
+    (gc/grpc-base64-encode s))
 
   ;; Decode padded or unpadded Base64 (gRPC binary metadata); nil when malformed.
   (def grpc-base64-decode ((s str)) -> (? str)
-    (let* ((n (b64-unpadded-len s (len s) 0))
-           (r (fxmod n 4))
-           (pad (fx- (len s) n)))
-      (if (or (fx= r 1) (and (fx> pad 0) (or (fx< r 2) (not (fx= pad (fx- 4 r))))))
-        nil
-        (b64-dec-loop s 0 n 0 0 nil))))
-
-  ;; Parse decimal digits s[i..n) into an integer; -1 when any byte is not a digit.
-  (def- parse-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let ((c (byte s i)))
-        (if (and (fx>= c 48) (fx<= c 57))
-          (parse-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
-          -1))))
-
-  ;; Ceiling division for non-negative operands.
-  (def- ceil-div ((a i64) (b i64)) -> i64
-    (fx/ (fx+ a (fx- b 1)) b))
-
-  ;; Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
-  ;; rounding sub-millisecond units up; -1 when malformed.
-  (def grpc-parse-timeout ((s str)) -> i64
-    (let ((n (len s)))
-      (if (or (fx< n 2) (fx> n 9))
-        -1
-        (let ((v (parse-digits s 0 (fx- n 1) 0))
-              (unit (byte s (fx- n 1))))
-          (cond
-            ((fx< v 0) -1)
-            ((fx= unit 72) (fx* v 3600000))
-            ((fx= unit 77) (fx* v 60000))
-            ((fx= unit 83) (fx* v 1000))
-            ((fx= unit 109) v)
-            ((fx= unit 117) (ceil-div v 1000))
-            ((fx= unit 110) (ceil-div v 1000000))
-            (t -1))))))
-
-  ;; Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large); a non-positive
-  ;; one is "0m" and seconds round up without overflowing, so the value is always 1..8 digits plus a unit.
-  (def grpc-format-timeout ((ms i64)) -> str
-    (cond
-      ((fx<= ms 0) "0m")
-      ((fx<= ms 99999999) (cat (str ms) "m"))
-      (t (cat (str (imin (fx+ (fx/ ms 1000) (if (fx= (fxmod ms 1000) 0) 0 1)) 99999999)) "S"))))
-
-  ;; Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
-  (def grpc-http-status-to-code ((status i64)) -> i64
-    (cond
-      ((fx= status 400) 13)
-      ((fx= status 401) 16)
-      ((fx= status 403) 7)
-      ((fx= status 404) 12)
-      ((or (fx= status 429) (fx= status 502) (fx= status 503) (fx= status 504)) 14)
-      (t 2)))
-
-  ;; True for a valid lowercase metadata name byte: a-z, 0-9, '-', '_', '.'.
-  (def- md-name-byte-ok ((c i64)) -> bool
-    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57))
-        (fx= c 45) (fx= c 95) (fx= c 46)))
-
-  ;; Check every byte of a metadata name from i.
-  (def- md-name-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((md-name-byte-ok (byte s i)) (md-name-loop s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True for a non-empty, lowercase gRPC metadata name.
-  (def- md-name-ok ((s str)) -> bool
-    (and (fx> (len s) 0) (md-name-loop s 0 (len s))))
-
-  ;; Check every byte of an ASCII metadata value from i (printable ASCII and space only).
-  (def- md-value-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((and (fx>= (byte s i) 32) (fx<= (byte s i) 126)) (md-value-loop s (fx+ i 1) n))
-      (t nil)))
-
-  ;; True for a printable-ASCII metadata value.
-  (def- md-value-ok ((s str)) -> bool
-    (md-value-loop s 0 (len s)))
-
-  ;; Names an application may never set as custom metadata (transport and gRPC-reserved headers).
-  (def- md-reserved ((k str)) -> bool
-    (or (starts-with k "grpc-") (equal k "content-type") (equal k "te") (equal k "user-agent")
-        (equal k "host") (equal k "connection") (equal k "keep-alive") (equal k "proxy-connection")
-        (equal k "transfer-encoding") (equal k "upgrade") (equal k "content-length")))
-
-  ;; Encode custom metadata into wire header pairs: names are lowercased, reserved or invalid names
-  ;; are dropped, "-bin" values are Base64-encoded, and other values have surrounding SP/HTAB trimmed
-  ;; (RFC 9113 Section 8.2.1 forbids them on the wire) and must be printable ASCII.
-  (def- md-to-wire ((md (map str str)) (keys (list str)) (acc (list (pair str str)))) -> (list (pair str str))
-    (if (null keys)
-      (reverse acc)
-      (let* ((k0 (car keys))
-             (k (string-downcase k0))
-             (v0 (get md k0))
-             (start (md-left v0 0 (len v0)))
-             (v (if (ends-with k "-bin") v0 (sub v0 start (md-right v0 start (len v0))))))
-        (cond
-          ((or (not (md-name-ok k)) (md-reserved k)) (md-to-wire md (cdr keys) acc))
-          ((ends-with k "-bin") (md-to-wire md (cdr keys) (cons (cons k (grpc-base64-encode v)) acc)))
-          ((md-value-ok v) (md-to-wire md (cdr keys) (cons (cons k v) acc)))
-          (t (md-to-wire md (cdr keys) acc))))))
-
-  ;; Trim HTTP optional whitespace from the left of one metadata value.
-  (def- md-left ((s str) (i i64) (end i64)) -> i64
-    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
-      (md-left s (fx+ i 1) end) i))
-
-  ;; Trim HTTP optional whitespace from the right of one metadata value.
-  (def- md-right ((s str) (start i64) (end i64)) -> i64
-    (if (and (fx< start end) (or (fx= (byte s (fx- end 1)) 32) (fx= (byte s (fx- end 1)) 9)))
-      (md-right s start (fx- end 1)) end))
-
-  ;; Decode each comma-separated binary metadata occurrence; nil if any occurrence is malformed.
-  (def- md-bin-decode ((s str) (i i64) (acc (list str))) -> (list str)
-    (let* ((comma (bytes-find-byte s i 44))
-           (end (if (fx< comma 0) (len s) comma))
-           (start (md-left s i end))
-           (v (grpc-base64-decode (sub s start (md-right s start end)))))
-      (cond
-        ((null v) nil)
-        ((fx< comma 0) (reverse (cons v acc)))
-        (t (md-bin-decode s (fx+ comma 1) (cons v acc))))))
-
-  ;; Use a key that cannot occur on the wire to retain repeated binary values alongside the first.
-  (def- md-bin-key ((k str)) -> str
-    (cat ":grpc-bin:" k))
+    (gc/grpc-base64-decode s))
 
   ;; Read all decoded occurrences of a binary metadata key, in wire order.
   ;; The ordinary metadata lookup still returns the first occurrence for compatibility.
   (def grpc-binary-metadata-values ((md (map str str)) (k str)) -> (list str)
-    (let ((multi (md-bin-key k)))
-      (cond
-        ((has md multi) (md-bin-decode (get md multi) 0 nil))
-        ((and (ends-with k "-bin") (has md k)) (list (get md k)))
-        (t nil))))
+    (gc/grpc-binary-metadata-values md k))
 
-  ;; Decode binary metadata, retaining repeated occurrences and dropping malformed values.
-  (def- md-from-wire ((hdrs (map str str)) (keys (list str)) (acc (map str str))) -> (map str str)
-    (if (null keys)
-      acc
-      (let* ((k (car keys))
-             (v (get hdrs k)))
-        (if (ends-with k "-bin")
-          (let ((ds (md-bin-decode v 0 nil)))
-            (md-from-wire hdrs (cdr keys)
-              (cond
-                ((null ds) acc)
-                ((null (cdr ds)) (put acc k (car ds)))
-                (t (put (put acc k (car ds)) (md-bin-key k) v)))))
-          (md-from-wire hdrs (cdr keys) (put acc k v))))))
+  ;; Parse a grpc-timeout value (1..8 ASCII digits plus unit H, M, S, m, u or n) into milliseconds,
+  ;; rounding sub-millisecond units up; -1 when malformed.
+  (def grpc-parse-timeout ((s str)) -> i64
+    (gc/grpc-parse-timeout s))
 
-  ;; Decode all "-bin" values of a header map.
-  (def- md-decode ((hdrs (map str str))) -> (map str str)
-    (md-from-wire hdrs (map-keys hdrs) (map)))
+  ;; Format a millisecond deadline as grpc-timeout ("250m", or whole seconds when too large).
+  (def grpc-format-timeout ((ms i64)) -> str
+    (gc/grpc-format-timeout ms))
 
-  ;; Convert a list of header pairs into a map (later duplicates overwrite earlier ones).
-  (def- pairs-to-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
-    (if (null ps) acc (pairs-to-map (cdr ps) (put acc (car (car ps)) (cdr (car ps))))))
-
-  ;; True when a content-type names the gRPC protocol ("application/grpc", "+proto", ";params").
-  (def- grpc-content-type-p ((ct str)) -> bool
-    (let ((c (string-downcase ct)))
-      (or (equal c "application/grpc") (starts-with c "application/grpc+") (starts-with c "application/grpc;"))))
+  ;; Map a non-200 HTTP status to a gRPC code (gRPC HTTP-to-gRPC status mapping).
+  (def grpc-http-status-to-code ((status i64)) -> i64
+    (gc/grpc-http-status-to-code status))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Public Builders
@@ -728,7 +447,7 @@
       (clamp-opt (grpcserveropts-max-recv o) 4194304 1 (grpc-max-message))
       (clamp-opt (grpcserveropts-max-send o) 4194304 1 (grpc-max-message))
       (clamp-opt (grpcserveropts-max-streams o) 100 1 2147483647)
-      (if (fx> (grpcserveropts-max-handler-ms o) 0) (imin (grpcserveropts-max-handler-ms o) 1000000000) 0)
+      (if (fx> (grpcserveropts-max-handler-ms o) 0) (gc/imin (grpcserveropts-max-handler-ms o) 1000000000) 0)
       (clamp-opt (grpcserveropts-acceptors o) 4 1 256)
       (clamp-opt (grpcserveropts-handshake-ms o) 10000 1 86400000)
       (clamp-opt (grpcserveropts-idle-ms o) 15000 1 86400000)))
@@ -736,85 +455,31 @@
   ;; ---------------------------------------------------------------------------
   ;; 6. TLS 1.3 ALPN h2 Transport Adapter (split sending / receiving TLS state)
   ;; ---------------------------------------------------------------------------
-  ;; A single TLS application direction; each actor owns only its own record keys and sequence.
-  (struct GrpcTlsDir (secret str) (key str) (iv str) (seq-hi i64) (seq-lo i64))
-
-  ;; Create an I/O deadline once, not once per record or TCP wait.
-  (def- tls-until ((ms i64)) -> i64 !io
-    (if (fx< ms 0) -1 (fx+ (net/acr-monotonic-ns) (fx* (imin ms 86400000) 1000000))))
-
-  ;; Get the remaining budget for a record-layer socket operation.
-  (def- tls-left ((until i64)) -> i64 !io
-    (if (fx< until 0) -1 (ms-until until (net/acr-monotonic-ns))))
-
-  ;; Reserve the final record number to detect exhaustion before nonce reuse.
-  (def- tls-dir-live ((d GrpcTlsDir)) -> bool
-    (not (and (fx= (grpctlsdir-seq-hi d) 4294967295) (fx= (grpctlsdir-seq-lo d) 4294967295))))
-
-  ;; Advance after exactly one successfully authenticated or transmitted record.
-  (def- tls-dir-next ((d GrpcTlsDir)) -> GrpcTlsDir
-    (let ((lo (fx+ (grpctlsdir-seq-lo d) 1)))
-      (if (fx> lo 4294967295)
-        (grpctlsdir-with-seq-hi (grpctlsdir-with-seq-lo d 0) (fx+ (grpctlsdir-seq-hi d) 1))
-        (grpctlsdir-with-seq-lo d lo))))
-
-  ;; KeyUpdate installs the next traffic secret and restarts this direction at sequence zero.
-  (def- tls-dir-rotate ((d GrpcTlsDir)) -> GrpcTlsDir
-    (let ((sec (tls/hkdf-expand-label (grpctlsdir-secret d) "traffic upd" "" 32)))
-      (make-grpctlsdir sec (tls/hkdf-expand-label sec "key" "" (len (grpctlsdir-key d)))
-        (tls/hkdf-expand-label sec "iv" "" 12) 0 0)))
-
-  ;; XOR the TLS static IV and padded sequence number, both exactly twelve bytes.
-  (def- tls-nonce-xor ((iv str) (seq str) (i i64) (acc (list str))) -> str
-    (if (fx< i 0) (bytes-concat acc)
-      (tls-nonce-xor iv seq (fx- i 1) (cons (bytes-byte (fxxor (byte iv i) (byte seq i))) acc))))
-
-  ;; Derive the nonce from the current direction's record sequence.
-  (def- tls-dir-nonce ((d GrpcTlsDir)) -> str
-    (tls-nonce-xor (grpctlsdir-iv d) (cat (u32-be 0) (u32-be (grpctlsdir-seq-hi d)) (u32-be (grpctlsdir-seq-lo d))) 11 nil))
-
-  ;; Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD.
-  (def- tls-record-write ((fd i64) (d GrpcTlsDir) (typ i64) (body str) (until i64)) -> bool !io
-    (if (not (tls-dir-live d)) nil
-      (let* ((key (grpctlsdir-key d))
-             (nonce (tls-dir-nonce d))
-             (header (cat (bytes-byte 23) (u16-be 771) (u16-be (fx+ (len body) 17))))
-             (inner (cat body (bytes-byte typ)))
-             (wire (cat header (if (fx= (len key) 16) (tls/aes128-gcm-encrypt key nonce header inner)
-                                (tls/aead-encrypt key nonce header inner))))
-             (left (tls-left until)))
-        (and (not (fx= left 0)) (equal (net/acr-tcp-write-opt fd wire left) (len wire))))))
-
-  ;; Emit one KeyUpdate under the old key; return the next write epoch only on success.
-  (def- tls-write-update ((fd i64) (d GrpcTlsDir) (request bool) (until i64)) -> (? GrpcTlsDir) !io
-    (if (tls-record-write fd d 22 (cat (bytes-byte 24) (u32-be (if request 257 256))) until)
-      (tls-dir-rotate d) nil))
-
   ;; Give each authenticated requested KeyUpdate priority over the next application record.
-  (def- tls-write-owed ((fd i64) (d GrpcTlsDir) (until i64)) -> (? GrpcTlsDir) (!io !actors)
+  (def- tls-write-owed ((fd i64) (d gt/GrpcTlsDir) (until i64)) -> (? gt/GrpcTlsDir) (!io !actors)
     (recv-match
       ((GrpcTlsPeerUpdated)
-       (let ((next (tls-write-update fd d nil until)))
+       (let ((next (gt/tls-write-update fd d nil until)))
          (if (null next) nil (tls-write-owed fd next until))))
       ((:after 0) d)))
 
   ;; Chunk a transport write into TLS records, sharing the same deadline throughout.
-  (def- tls-write-data ((fd i64) (d GrpcTlsDir) (data str) (off i64) (until i64)) -> (? GrpcTlsDir) (!io !actors)
+  (def- tls-write-data ((fd i64) (d gt/GrpcTlsDir) (data str) (off i64) (until i64)) -> (? gt/GrpcTlsDir) (!io !actors)
     (if (fx= off (len data)) d
-      (let* ((end (imin (len data) (fx+ off 16384)))
+      (let* ((end (gc/imin (len data) (fx+ off 16384)))
              (ready (tls-write-owed fd d until)))
-        (if (and (not (null ready)) (tls-record-write fd ready 23 (sub data off end) until))
-          (tls-write-data fd (tls-dir-next ready) data end until) nil))))
+        (if (and (not (null ready)) (gt/tls-record-write fd ready 23 (sub data off end) until))
+          (tls-write-data fd (gt/tls-dir-next ready) data end until) nil))))
 
   ;; Serialize all writes and close_notify. A failed or partial record write closes the socket
   ;; without attempting another encrypted record at that record number.
-  (def- tls-writer-loop ((fd i64) (d (? GrpcTlsDir)) (closed bool)) -> sym (!io !actors !try)
+  (def- tls-writer-loop ((fd i64) (d (? gt/GrpcTlsDir)) (closed bool)) -> sym (!io !actors !try)
     (let ((me (self)))
       (recv-match
         ((h2/H2TrWrite reply data ms)
-         (let* ((next (if (null d) nil (tls-write-data fd d data 0 (tls-until ms))))
+         (let* ((next (if (null d) nil (tls-write-data fd d data 0 (gt/tls-until ms))))
                 (done (if (or (null d) (not (null next))) closed (net/acr-tcp-close fd))))
-           (if (grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
+           (if (gt/grpc-send reply (h2/H2TrWriteRes me (if (null next) nil (len data))))
              (tls-writer-loop fd next done)
              (progn (if (null next) nil (net/acr-tcp-close fd)) 'reply-failed))))
         ((GrpcTlsKeyUpdate request)
@@ -822,139 +487,85 @@
         ((GrpcTlsPeerUpdated)
          (tls-writer-update fd d closed nil))
         ((h2/H2TrRead reply _ _)
-         (grpc-send reply (h2/H2TrReadRes me nil))
+         (gt/grpc-send reply (h2/H2TrReadRes me nil))
          (tls-writer-loop fd d closed))
         ((h2/H2TrClose reply)
          (let ((done (if (null d) closed
-                       (progn (tls-record-write fd d 21 (u16-be 256) (tls-until 500)) (net/acr-tcp-close fd)))))
-           (grpc-send reply (h2/H2TrCloseRes me done))
+                       (progn (gt/tls-record-write fd d 21 (gc/u16-be 256) (gt/tls-until 500)) (net/acr-tcp-close fd)))))
+           (gt/grpc-send reply (h2/H2TrCloseRes me done))
            (if done 'closed (error "TLS socket close unconfirmed"))))
         (_ (tls-writer-loop fd d closed)))))
 
   ;; An explicit or peer-requested update follows the same failure-to-close rule as application writes.
-  (def- tls-writer-update ((fd i64) (d (? GrpcTlsDir)) (closed bool) (request bool)) -> sym (!io !actors !try)
+  (def- tls-writer-update ((fd i64) (d (? gt/GrpcTlsDir)) (closed bool) (request bool)) -> sym (!io !actors !try)
     (if (null d) (tls-writer-loop fd nil closed)
-      (let ((next (tls-write-update fd d request (tls-until 1500))))
+      (let ((next (gt/tls-write-update fd d request (gt/tls-until 1500))))
         (tls-writer-loop fd next (if (null next) (net/acr-tcp-close fd) nil)))))
-
-  ;; Read exact record bytes under one absolute deadline, even if bytes arrive a little at a time.
-  (def- tls-read-exact ((fd i64) (n i64) (until i64) (acc (list str))) -> (? str) !io
-    (if (fx= n 0) (bytes-concat (reverse acc))
-      (let* ((left (tls-left until))
-             (c (if (fx= left 0) nil (net/acr-tcp-read-opt fd n left))))
-        (if (or (null c) (fx= (len c) 0)) nil
-          (tls-read-exact fd (fx- n (len c)) until (cons c acc))))))
-
-  ;; Remove authenticated padding and reject invalid inner types or oversized content.
-  (def- tls-inner ((s str) (i i64)) -> (? (pair i64 str))
-    (if (fx< i 0) nil
-      (let ((typ (byte s i)))
-        (cond
-          ((fx= typ 0) (tls-inner s (fx- i 1)))
-          ((and (fx<= i 16384) (or (fx= typ 23) (and (fx> i 0) (or (fx= typ 21) (fx= typ 22)))))
-           (cons typ (sub s 0 i)))
-          (t nil)))))
-
-  ;; Authenticate exactly one encrypted application-epoch record, keeping its type visible.
-  (def- tls-record-read ((fd i64) (d GrpcTlsDir) (until i64)) -> (? (pair i64 str)) !io
-    (let ((header (if (tls-dir-live d) (tls-read-exact fd 5 until nil) nil)))
-      (if (or (null header) (not (fx= (byte header 0) 23)) (not (fx= (rd-u16 header 1) 771))) nil
-        (let* ((n (rd-u16 header 3))
-               (wire (if (and (fx>= n 17) (fx<= n 16640)) (tls-read-exact fd n until nil) nil))
-               (key (grpctlsdir-key d))
-               (nonce (tls-dir-nonce d))
-               (inner (cond
-                        ((null wire) nil)
-                        ((fx= (len key) 16) (tls/aes128-gcm-decrypt key nonce header wire))
-                        (t (tls/aead-decrypt key nonce header wire)))))
-          (if (null inner) nil (tls-inner inner (fx- (len inner) 1)))))))
-
-  ;; Skip length-prefixed NewSessionTicket extensions, rejecting any truncated extension.
-  (def- tls-ticket-extensions ((msg str) (off i64) (end i64)) -> bool
-    (cond
-      ((fx= off end) t)
-      ((fx> (fx+ off 4) end) nil)
-      (t (tls-ticket-extensions msg (fx+ (fx+ off 4) (rd-u16 msg (fx+ off 2))) end))))
-
-  ;; Tickets are deliberately not cached, but must still have well-formed vectors.
-  (def- tls-ticket-ok ((msg str)) -> bool
-    (let ((end (len msg)))
-      (and (fx>= end 17)
-           (let ((ticket (fx+ 13 (byte msg 12))))
-             (and (fx<= (fx+ ticket 2) end)
-                  (let* ((n (rd-u16 msg ticket))
-                         (ext (fx+ (fx+ ticket 2) n)))
-                    (and (fx> n 0) (fx<= (fx+ ext 2) end)
-                         (fx= (fx+ (fx+ ext 2) (rd-u16 msg ext)) end)
-                         (tls-ticket-extensions msg (fx+ ext 2) end))))))))
-
-  ;; A bounded in-progress post-handshake message, with fragments held newest first.
-  (struct GrpcTlsPost (parts (list str)) (have i64) (need i64))
 
   ;; Consume post-handshake messages in order. KeyUpdate changes read epochs immediately and
   ;; queues exactly one write notification for each update_requested, never for an unrequested update.
-  (def- tls-post-read ((d GrpcTlsDir) (body str) (off i64) (p GrpcTlsPost) (client bool) (writer (pid GrpcTlsCtl)))
-      -> (? (pair GrpcTlsDir GrpcTlsPost)) (!actors !try)
+  (def- tls-post-read ((d gt/GrpcTlsDir) (body str) (off i64) (p gt/GrpcTlsPost) (client bool) (writer (pid GrpcTlsCtl)))
+      -> (? (pair gt/GrpcTlsDir gt/GrpcTlsPost)) (!actors !try)
     (if (fx= off (len body)) (cons d p)
-      (let* ((have (grpctlspost-have p))
-             (need (grpctlspost-need p))
-             (n (imin (fx- need have) (fx- (len body) off)))
+      (let* ((have (gt/grpctlspost-have p))
+             (need (gt/grpctlspost-need p))
+             (n (gc/imin (fx- need have) (fx- (len body) off)))
              (end (fx+ off n))
-             (parts (cons (sub body off end) (grpctlspost-parts p)))
+             (parts (cons (sub body off end) (gt/grpctlspost-parts p)))
              (total (fx+ have n)))
         (cond
-          ((fx< total need) (cons d (make-grpctlspost parts total need)))
+          ((fx< total need) (cons d (gt/make-grpctlspost parts total need)))
           ((fx= need 4)
            (let* ((hdr (bytes-concat (reverse parts)))
                   (typ (byte hdr 0))
-                  (size (fx+ 4 (fxand (rd-u32 hdr 0) 16777215))))
+                  (size (fx+ 4 (fxand (gc/rd-u32 hdr 0) 16777215))))
              (if (or (and client (fx= typ 4) (fx>= size 17) (fx<= size 131850)) (and (fx= typ 24) (fx= size 5)))
-               (tls-post-read d body end (make-grpctlspost (list hdr) 4 size) client writer) nil)))
+               (tls-post-read d body end (gt/make-grpctlspost (list hdr) 4 size) client writer) nil)))
           (t
            (let ((msg (bytes-concat (reverse parts)))
-                 (empty (make-grpctlspost nil 0 4)))
+                 (empty (gt/make-grpctlspost nil 0 4)))
              (if (fx= (byte msg 0) 4)
-               (if (tls-ticket-ok msg) (tls-post-read d body end empty client writer) nil)
+               (if (gt/tls-ticket-ok msg) (tls-post-read d body end empty client writer) nil)
                (let ((request (byte msg 4)))
                  (if (and (fx= end (len body)) (fx<= request 1)
-                          (or (fx= request 0) (grpc-send writer (GrpcTlsPeerUpdated))))
-                   (cons (tls-dir-rotate d) empty) nil)))))))))
+                          (or (fx= request 0) (gt/grpc-send writer (GrpcTlsPeerUpdated))))
+                   (cons (gt/tls-dir-rotate d) empty) nil)))))))))
 
   ;; Read through post-handshake records while reporting updates immediately, even without HTTP/2 data.
-  (def- tls-read-data ((fd i64) (d GrpcTlsDir) (client bool) (writer (pid GrpcTlsCtl)) (until i64)
-                       (p GrpcTlsPost) (budget i64)) -> (? (pair GrpcTlsDir str)) (!io !actors !try)
-    (let ((r (if (fx> budget 0) (tls-record-read fd d until) nil)))
+  (def- tls-read-data ((fd i64) (d gt/GrpcTlsDir) (client bool) (writer (pid GrpcTlsCtl)) (until i64)
+                       (p gt/GrpcTlsPost) (budget i64)) -> (? (pair gt/GrpcTlsDir str)) (!io !actors !try)
+    (let ((r (if (fx> budget 0) (gt/tls-record-read fd d until) nil)))
       (if (null r) nil
-        (let ((next (tls-dir-next d))
+        (let ((next (gt/tls-dir-next d))
               (typ (car r))
               (body (cdr r)))
           (cond
             ((fx= typ 22)
              (let ((up (tls-post-read next body 0 p client writer)))
                (if (null up) nil (tls-read-data fd (car up) client writer until (cdr up) (fx- budget 1)))))
-            ((not (fx= (grpctlspost-have p) 0)) nil)
+            ((not (fx= (gt/grpctlspost-have p) 0)) nil)
             ((and (fx= typ 23) (fx> (len body) 0)) (cons next body))
             ((fx= typ 23) (tls-read-data fd next client writer until p (fx- budget 1)))
-            ((equal body (u16-be 256)) (cons next ""))
+            ((equal body (gc/u16-be 256)) (cons next ""))
             (t nil))))))
 
   ;; Read for the H2 consumer; terminal reads end the actor, which the consumer can monitor.
-  (def- tls-reader-loop ((fd i64) (d GrpcTlsDir) (buf str) (client bool) (writer (pid GrpcTlsCtl)))
+  (def- tls-reader-loop ((fd i64) (d gt/GrpcTlsDir) (buf str) (client bool) (writer (pid GrpcTlsCtl)))
       -> sym (!io !actors !try)
     (let ((me (self)))
       (recv-match
         ((h2/H2TrRead reply max-bytes ms)
          (let ((r (if (fx> (len buf) 0) (cons d buf)
-                    (tls-read-data fd d client writer (tls-until ms) (make-grpctlspost nil 0 4) 32))))
+                    (tls-read-data fd d client writer (gt/tls-until ms) (gt/make-grpctlspost nil 0 4) 32))))
            (if (or (null r) (fx= (len (cdr r)) 0))
-             (progn (grpc-send reply (h2/H2TrReadRes me (if (null r) nil ""))) 'input-ended)
+             (progn (gt/grpc-send reply (h2/H2TrReadRes me (if (null r) nil ""))) 'input-ended)
              (let* ((data (cdr r))
                     (n (len data))
-                    (take (if (fx> max-bytes 0) (imin n max-bytes) n)))
-               (if (grpc-send reply (h2/H2TrReadRes me (sub data 0 take)))
+                    (take (if (fx> max-bytes 0) (gc/imin n max-bytes) n)))
+               (if (gt/grpc-send reply (h2/H2TrReadRes me (sub data 0 take)))
                  (tls-reader-loop fd (car r) (sub data take n) client writer) 'reply-failed)))))
-        ((h2/H2TrClose reply) (grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
-        ((h2/H2TrWrite reply _ _) (grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf client writer))
+        ((h2/H2TrClose reply) (gt/grpc-send reply (h2/H2TrCloseRes me t)) 'closed)
+        ((h2/H2TrWrite reply _ _) (gt/grpc-send reply (h2/H2TrWriteRes me nil)) (tls-reader-loop fd d buf client writer))
         (_ (tls-reader-loop fd d buf client writer)))))
 
   ;; Split a handshaken connection into disjoint read/write state. TLSConnection carries two Word64
@@ -962,8 +573,8 @@
   (def- tls-split ((conn tls/TLSConnection)) -> (pair h2/H2Transport (pid GrpcTlsCtl)) (!io !actors !try)
     (match conn
       ((tls/TLSConnection fd client ck ci sk si cq sq cs ss _)
-       (let* ((c (make-grpctlsdir cs ck ci (at cq 1) (at cq 2)))
-              (s (make-grpctlsdir ss sk si (at sq 1) (at sq 2)))
+       (let* ((c (gt/make-grpctlsdir cs ck ci (at cq 1) (at cq 2)))
+              (s (gt/make-grpctlsdir ss sk si (at sq 1) (at sq 2)))
               (out (if client c s))
               (in (if client s c))
               (wp (spawn (lambda () (tls-writer-loop fd out nil)) nil))
@@ -1010,67 +621,14 @@
     t)
 
   ;; ---------------------------------------------------------------------------
-  ;; 7. Server Transport I/O (TCP or actor-backed transport)
-  ;; ---------------------------------------------------------------------------
-
-  ;; Monitor an actor-backed transport's reader so a blocked read wakes if it exits.
-  (def- tr-watch ((tr h2/H2Transport)) -> bool !actors
-    (match tr
-      ((h2/H2ActorTransport reader _w) (monitor reader) t)
-      (_ nil)))
-
-  ;; Read up to max-bytes from tr waiting indefinitely; "" on EOF and nil on error.
-  (def- tr-read ((tr h2/H2Transport) (max-bytes i64)) -> (? str) (!io !actors)
-    (match tr
-      ((h2/H2TcpTransport fd) (net/acr-tcp-read-opt fd max-bytes -1))
-      ((h2/H2ActorTransport reader _w)
-       (let (((me (pid h2/H2TransportReply)) (self)))
-         (send reader (h2/H2TrRead me max-bytes -1))
-         (recv-match
-           ((h2/H2TrReadRes from data) :when (equal from reader) data)
-           ((list 'down p _) :when (equal p reader) nil))))))
-
-  ;; Write all bytes under one budget, treating a full writer mailbox as a transport failure.
-  (def- tr-write-all ((tr h2/H2Transport) (data str) (tmo i64)) -> bool (!io !actors !try)
-    (match tr
-      ((h2/H2TcpTransport fd)
-       (let ((w (net/acr-tcp-write-opt fd data tmo)))
-         (and (not (null w)) (fx>= w (len data)))))
-      ((h2/H2ActorTransport _r writer)
-       (let (((me (pid h2/H2TransportReply)) (self)))
-         (and (grpc-send writer (h2/H2TrWrite me data tmo))
-              (let ((w (recv-match
-                         ((h2/H2TrWriteRes from wrote) :when (equal from writer) wrote)
-                         ((:after tmo) nil))))
-                (and (not (null w)) (fx>= w (len data)))))))))
-
-  ;; Close the transport and report success only when its socket closure is confirmed.
-  (def- tr-close ((tr h2/H2Transport)) -> bool (!io !actors !try)
-    (match tr
-      ((h2/H2TcpTransport fd) (net/acr-tcp-close fd))
-      ((h2/H2ActorTransport reader writer)
-       (let* (((me (pid h2/H2TransportReply)) (self))
-              (ok (and (grpc-send writer (h2/H2TrClose me))
-                       (recv-match
-                         ((h2/H2TrCloseRes from res) :when (equal from writer) res)
-                         ((:after 5000) nil)))))
-         (grpc-send reader (h2/H2TrClose me))
-         ok))))
-
-  ;; ---------------------------------------------------------------------------
   ;; 8. Server Frame Reader Actor
   ;; ---------------------------------------------------------------------------
 
-  ;; Catch mailbox-full errors on control paths that must still release ownership.
-  (def- (grpc-send m) ((to (pid m)) (msg m)) -> bool (!actors !try)
-    (let ((r (xa-try (lambda () -> bool (progn (send to msg) t)))))
-      (and (vecp r) (eq (at r 0) 'ok))))
-
   ;; Decode frames, preserving the stream ID of a zero WINDOW_UPDATE for scoped validation.
   (def- gs-decode-frame ((buf str)) -> h2/H2FrameDecodeRes
-    (if (and (fx>= (len buf) 13) (fx= (byte buf 0) 0) (fx= (rd-u16 buf 1) 4) (fx= (byte buf 3) 8)
-             (fx= (fxand (rd-u32 buf 9) 2147483647) 0))
-      (h2/H2FrameOk (h2/make-h2frame 8 (byte buf 4) (fxand (rd-u32 buf 5) 2147483647) (sub buf 9 13))
+    (if (and (fx>= (len buf) 13) (fx= (byte buf 0) 0) (fx= (gc/rd-u16 buf 1) 4) (fx= (byte buf 3) 8)
+             (fx= (fxand (gc/rd-u32 buf 9) 2147483647) 0))
+      (h2/H2FrameOk (h2/make-h2frame 8 (byte buf 4) (fxand (gc/rd-u32 buf 5) 2147483647) (sub buf 9 13))
         (sub buf 13 (len buf)))
       (h2/acr-h2-decode-frame buf 16384)))
 
@@ -1082,13 +640,13 @@
 
   ;; Forward EOF or a protocol error, with an out-of-band teardown on mailbox failure.
   (def- gs-reader-end ((coord (pid GsMsg)) (code i64) (detail str)) -> sym (!actors !try)
-    (if (grpc-send coord (GsInEnd code detail)) 'input-ended (gs-reader-abort coord)))
+    (if (gt/grpc-send coord (GsInEnd code detail)) 'input-ended (gs-reader-abort coord)))
 
   ;; Deliver one frame at a time, aborting when the coordinator cannot keep up.
   (def- gs-reader-loop ((tr h2/H2Transport) (buf str) (coord (pid GsMsg))) -> sym (!io !actors !try)
     (match (gs-decode-frame buf)
       ((h2/H2FrameOk frame rest)
-       (if (not (grpc-send coord (GsInFrame frame (net/acr-monotonic-ns))))
+       (if (not (gt/grpc-send coord (GsInFrame frame (net/acr-monotonic-ns))))
          (gs-reader-abort coord)
          (recv-match
            ((GsReadNext) (gs-reader-loop tr rest coord))
@@ -1096,7 +654,7 @@
            ((:after 20000) (gs-reader-abort coord)))))
       ((h2/H2FrameErr code detail) (gs-reader-end coord code detail))
       ((h2/H2FrameNeedMore)
-       (let ((chunk (tr-read tr 65536)))
+       (let ((chunk (gt/tr-read tr 65536)))
          (if (or (null chunk) (fx= (len chunk) 0))
            (gs-reader-end coord 0 "eof")
            (gs-reader-loop tr (cat buf chunk) coord))))))
@@ -1104,14 +662,14 @@
   ;; Read and verify the 24-byte client connection preface, failing fast on the first mismatching byte.
   (def- gs-reader-preface ((tr h2/H2Transport) (buf str) (coord (pid GsMsg))) -> sym (!io !actors !try)
     (let* ((pre (h2/acr-h2-preface))
-           (n (imin (len buf) 24)))
+           (n (gc/imin (len buf) 24)))
       (cond
         ((not (equal (sub buf 0 n) (sub pre 0 n)))
          (gs-reader-end coord 1 "invalid connection preface"))
         ((fx>= (len buf) 24)
          (gs-reader-loop tr (sub buf 24 (len buf)) coord))
         (t
-         (let ((chunk (tr-read tr 65536)))
+         (let ((chunk (gt/tr-read tr 65536)))
            (if (or (null chunk) (fx= (len chunk) 0))
              (gs-reader-end coord 0 "eof")
              (gs-reader-preface tr (cat buf chunk) coord)))))))
@@ -1137,7 +695,7 @@
   (def- gs-header-frames ((sid i64) (block str) (off i64) (max-frame i64) (es bool) (first bool)
                           (acc (list str))) -> str
     (let* ((n (len block))
-           (take (imin (fx- n off) max-frame))
+           (take (gc/imin (fx- n off) max-frame))
            (last (fx>= (fx+ off take) n))
            (flags (fxor (if (and first es) 1 0) (if last 4 0)))
            (frame (h2/acr-h2-encode-frame (if first 1 9) flags sid (sub block off (fx+ off take))))
@@ -1154,7 +712,7 @@
 
   ;; Validated custom trailer pairs from handler metadata (same rules as client metadata).
   (def- gs-custom-pairs ((md (map str str))) -> (list (pair str str))
-    (md-to-wire md (map-keys md) nil))
+    (gc/md-to-wire md (map-keys md) nil))
 
   ;; Trailer pairs carrying grpc-status, an optional percent-encoded grpc-message, and custom metadata.
   (def- gs-status-pairs ((status i64) (message str) (md (map str str))) -> (list (pair str str))
@@ -1223,8 +781,8 @@
         (let* ((head (car out))
                (off (gsstream-out-off s))
                (rem (fx- (len head) off))
-               (avail (imin (imin (gsconn-conn-send-win st) (gsstream-send-win s))
-                            (imin (imin (gsconn-peer-max-frame st) (gs-data-frame-max)) rem))))
+               (avail (gc/imin (gc/imin (gsconn-conn-send-win st) (gsstream-send-win s))
+                            (gc/imin (gc/imin (gsconn-peer-max-frame st) (gs-data-frame-max)) rem))))
           (if (fx<= avail 0)
             (make-gspass st nil)
             (let* ((noff (fx+ off avail))
@@ -1383,7 +941,7 @@
 
   ;; Discard acknowledgements from earlier emits without extending the current wait.
   (def- gs-await-emit ((coord (pid GsMsg)) (sid i64) (token i64) (until i64)) -> bool (!io !actors)
-    (let ((left (ms-until until (net/acr-monotonic-ns))))
+    (let ((left (gc/ms-until until (net/acr-monotonic-ns))))
       (if (fx= left 0) (progn (send coord (GsEmitCancel sid token)) nil)
         (recv-match
           ((GsAckOk tok ok) :when (fx= tok token) ok)
@@ -1426,7 +984,7 @@
       ((GsWatchCancel) (gs-kill-handler hp))
       ((list 'down p _) :when (equal p coord) (gs-kill-handler hp))
       ((list 'down p _) :when (equal p hp)
-       (if (grpc-send coord (GsFinish sid 2 "handler crashed" "" nil (map))) nil (sup/exit-actor coord 'kill))
+       (if (gt/grpc-send coord (GsFinish sid 2 "handler crashed" "" nil (map))) nil (sup/exit-actor coord 'kill))
        'crashed)))
 
   ;; Spawn a watcher that spawns, monitors and supervises the handler actor for stream sid.
@@ -1449,7 +1007,7 @@
   ;; Handler metadata: request headers with "-bin" values decoded, client-sent grpc-peer-cert-bin
   ;; removed, and the verified mTLS client certificate (DER) added under grpc-peer-cert-bin.
   (def- (gs-handler-md !e) ((st (GsConn !e)) (hdrs (map str str))) -> (map str str) !e
-    (let ((md (md-decode (del (del hdrs "grpc-peer-cert-bin") "grpc-peer-cert"))))
+    (let ((md (gc/md-decode (del (del hdrs "grpc-peer-cert-bin") "grpc-peer-cert"))))
       (if (fx= (len (gsconn-peer-cert st)) 0) md (put md "grpc-peer-cert-bin" (gsconn-peer-cert st)))))
 
   ;; Calculate one RPC deadline from the first HEADERS, including the configured server cap.
@@ -1459,7 +1017,7 @@
            (tmo (if (has hdrs "grpc-timeout") (grpc-parse-timeout (get hdrs "grpc-timeout")) -1))
            (eff0 (cond
                    ((fx< tmo 0) (if (fx> cap 0) cap -1))
-                   ((fx> cap 0) (imin cap tmo))
+                   ((fx> cap 0) (gc/imin cap tmo))
                    (t tmo)))
            (eff (if (fx> eff0 1000000000) 1000000000 eff0)))
       (if (fx< eff 0) 0 (fx+ at-ns (fx* eff 1000000)))))
@@ -1514,102 +1072,20 @@
   ;; 11. Server Connection Engine: Request Headers & Frames
   ;; ---------------------------------------------------------------------------
 
-  ;; Connection-specific header names forbidden in HTTP/2 (RFC 9113 Section 8.2.2).
-  (def- conn-specific-p ((k str)) -> bool
-    (or (equal k "connection") (equal k "keep-alive") (equal k "proxy-connection")
-        (equal k "transfer-encoding") (equal k "upgrade")))
-
-  ;; True when a header value holds no NUL, CR or LF byte.
-  (def- hv-ok-loop ((v str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((c (byte v i))) (or (fx= c 0) (fx= c 10) (fx= c 13))) nil)
-      (t (hv-ok-loop v (fx+ i 1) n))))
-
-  ;; True for ASCII SP or HTAB.
-  (def- ws-byte-p ((c i64)) -> bool
-    (or (fx= c 32) (fx= c 9)))
-
-  ;; RFC 9113 Section 8.2.1 field value check: no NUL, CR or LF anywhere and no leading or trailing
-  ;; SP or HTAB.
-  (def- hv-ok ((v str)) -> bool
-    (let ((n (len v)))
-      (and (hv-ok-loop v 0 n)
-           (or (fx= n 0) (not (or (ws-byte-p (byte v 0)) (ws-byte-p (byte v (fx- n 1)))))))))
-
-  ;; True when a header name holds no uppercase, control, space, DEL, non-ASCII or colon byte.
-  (def- hn-ok-loop ((k str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((let ((c (byte k i))) (or (fx<= c 32) (fx>= c 127) (and (fx>= c 65) (fx<= c 90)) (fx= c 58))) nil)
-      (t (hn-ok-loop k (fx+ i 1) n))))
-
-  ;; A failed header validation result carrying detail d.
-  (def- make-gsreqhdrs-err ((ps (map str str)) (hs (map str str)) (d str)) -> GsReqHdrs
-    (make-gsreqhdrs d ps hs))
-
-  ;; Join each field once, in wire order, keeping cookies' distinct HTTP/2 separator.
-  (def- gs-join-hdrs ((frags (map str (list str))) (ks (list str)) (out (map str str))) -> (map str str)
-    (if (null ks)
-      out
-      (let* ((k (car ks))
-             (parts (get frags k)))
-        (gs-join-hdrs frags (cdr ks) (put out k (bytes-concat (reverse parts)))))))
-
-  ;; Validate decoded fields in wire order; hold duplicates as fragments until the entire list is valid.
-  (def- gs-parse-hdrs ((pairs (list (pair str str))) (trailers-p bool) (seen-reg bool) (r GsReqHdrs)
-                      (frags (map str (list str)))) -> GsReqHdrs
-    (if (null pairs)
-      (gsreqhdrs-with-headers r (if trailers-p (map) (gs-join-hdrs frags (map-keys frags) (map))))
-      (let* ((k (car (car pairs)))
-             (v (cdr (car pairs)))
-             (ps (gsreqhdrs-pseudo r))
-             (hs (gsreqhdrs-headers r)))
-        (cond
-          ((fx= (len k) 0) (make-gsreqhdrs-err ps hs "empty header name"))
-          ((not (hv-ok v)) (make-gsreqhdrs-err ps hs "invalid header value"))
-          ((fx= (byte k 0) 58)
-           (cond
-             (trailers-p (make-gsreqhdrs-err ps hs "pseudo-header in trailers"))
-             (seen-reg (make-gsreqhdrs-err ps hs "pseudo-header after regular header"))
-             ((not (or (equal k ":method") (equal k ":scheme") (equal k ":path") (equal k ":authority")))
-              (make-gsreqhdrs-err ps hs (cat "unknown pseudo-header " k)))
-             ((has ps k) (make-gsreqhdrs-err ps hs (cat "duplicate pseudo-header " k)))
-             (t (gs-parse-hdrs (cdr pairs) trailers-p nil (gsreqhdrs-with-pseudo r (put ps k v)) frags))))
-          ((not (hn-ok-loop k 0 (len k))) (make-gsreqhdrs-err ps hs "invalid header name"))
-          ((conn-specific-p k) (make-gsreqhdrs-err ps hs (cat "connection-specific header " k)))
-          ((and (equal k "te") (not (equal v "trailers"))) (make-gsreqhdrs-err ps hs "te other than trailers"))
-          (t
-           (let* ((prev (get-or frags k nil))
-                  (parts (if (null prev) (list v) (cons v (cons (if (equal k "cookie") "; " ", ") prev)))))
-             (gs-parse-hdrs (cdr pairs) trailers-p t r (if trailers-p frags (put frags k parts)))))))))
-
-  ;; Check required request pseudo-headers after parsing (RFC 9113 Section 8.3.1).
-  (def- gs-req-hdrs ((pairs (list (pair str str)))) -> GsReqHdrs
-    (let* ((r (gs-parse-hdrs pairs nil nil (make-gsreqhdrs "" (map) (map)) (map)))
-           (ps (gsreqhdrs-pseudo r)))
-      (cond
-        ((not (equal (gsreqhdrs-err r) "")) r)
-        ((not (and (has ps ":method") (has ps ":scheme") (has ps ":path")))
-         (gsreqhdrs-with-err r "missing required pseudo-header"))
-        ((or (fx= (len (get ps ":method")) 0) (fx= (len (get ps ":scheme")) 0) (fx= (len (get ps ":path")) 0))
-         (gsreqhdrs-with-err r "empty required pseudo-header"))
-        (t r))))
-
   ;; Open a validated new stream: answer HTTP and gRPC protocol errors at once, otherwise record it
   ;; (dispatching immediately when the HEADERS already ended the stream).
   (def- (gs-open-stream !e) ((st (GsConn !e)) (sid i64) (pairs (list (pair str str))) (es bool) (at-ns i64))
       -> (GsConn !e) (!io !actors !e !try)
-    (let* ((r (gs-req-hdrs pairs))
-           (ps (gsreqhdrs-pseudo r))
-           (hs (gsreqhdrs-headers r))
+    (let* ((r (gc/gs-req-hdrs pairs))
+           (ps (gc/gsreqhdrs-pseudo r))
+           (hs (gc/gsreqhdrs-headers r))
            (path (get-or ps ":path" ""))
            (tmo-s (get-or hs "grpc-timeout" ""))
            (enc (get-or hs "grpc-encoding" "identity")))
       (cond
-        ((not (equal (gsreqhdrs-err r) "")) (gs-push st (h2/acr-h2-frame-rst-stream sid 1)))
+        ((not (equal (gc/gsreqhdrs-err r) "")) (gs-push st (h2/acr-h2-frame-rst-stream sid 1)))
         ((not (equal (get ps ":method") "POST")) (gs-reject-http st sid es 405))
-        ((not (grpc-content-type-p (get-or hs "content-type" ""))) (gs-reject-http st sid es 415))
+        ((not (gc/grpc-content-type-p (get-or hs "content-type" ""))) (gs-reject-http st sid es 415))
         ((not (equal (get-or hs "te" "") "trailers")) (gs-reject st sid es 13 "te: trailers required"))
         ((not (equal enc "identity"))
          (gs-reject st sid es 12 (cat "unsupported grpc-encoding " enc)))
@@ -1626,52 +1102,10 @@
              (es (gs-dispatch st1 sid s))
              (t st1)))))))
 
-  ;; Skip a length-prefixed HPACK literal without decoding its string bytes.
-  (def- gs-hpack-skip-str ((block str) (pos i64)) -> i64
-    (match (h2/acr-h2-hpack-int-decode block pos 7)
-      ((h2/HpackIntErr _) -1)
-      ((h2/HpackIntOk size start)
-       (if (fx> size (fx- (len block) start)) -1 (fx+ start size)))))
-
-  ;; Locate the end of a literal field; indexed fields and size updates end at the prefix integer.
-  (def- gs-hpack-field-end ((block str) (pos i64) (prefix i64)) -> i64
-    (match (h2/acr-h2-hpack-int-decode block pos prefix)
-      ((h2/HpackIntErr _) -1)
-      ((h2/HpackIntOk idx next)
-       (if (or (fx= prefix 7) (fx= prefix 5)) next
-         (let ((val (if (fx= idx 0) (gs-hpack-skip-str block next) next)))
-           (if (fx< val 0) -1 (gs-hpack-skip-str block val)))))))
-
-  ;; Decode one representation at a time, charging RFC 7541 field sizes and bounding leading dynamic
-  ;; table size updates before retaining any pair. On overflow close the connection.
-  (def- gs-hpack-decode ((ctx h2/HpackCtx) (block str) (pos i64) (size i64) (count i64) (upds i64)
-                         (acc (list (pair str str)))) -> h2/HpackDecodeRes
-    (if (fx= pos (len block))
-      (h2/HpackOk (reverse acc) ctx)
-      (let* ((b (byte block pos))
-             (prefix (cond ((fx>= b 128) 7) ((fx>= b 64) 6) ((fx>= b 32) 5) (t 4)))
-             (next (gs-hpack-field-end block pos prefix)))
-        (cond
-          ((fx< next 0) (h2/HpackErr "truncated HPACK representation"))
-          ((and (fx= prefix 5) (fx> count 0)) (h2/HpackErr "HPACK size update after header field"))
-          ((and (fx= prefix 5) (fx>= upds 32)) (h2/HpackErr "too many HPACK dynamic table size updates"))
-          ((and (not (fx= prefix 5)) (fx>= count 128)) (h2/HpackErr "too many decoded header fields"))
-          (t
-           (match (h2/acr-h2-hpack-decode ctx (sub block pos next))
-             ((h2/HpackErr detail) (h2/HpackErr detail))
-             ((h2/HpackOk fields ctx1)
-              (if (null fields)
-                (gs-hpack-decode ctx1 block next size count (fx+ upds 1) acc)
-                (let* ((p (car fields))
-                       (total (fx+ size (fx+ 32 (fx+ (len (car p)) (len (cdr p)))))))
-                  (if (fx> total 65536)
-                    (h2/HpackErr "decoded header list exceeds 64 KiB")
-                    (gs-hpack-decode ctx1 block next total (fx+ count 1) upds (cons p acc))))))))))))
-
   ;; Decode before admitting the stream, since all header blocks share a dynamic table.
   (def- (gs-finish-headers !e) ((st (GsConn !e)) (sid i64) (block str) (es bool) (at-ns i64))
       -> (? (GsConn !e)) (!io !actors !e !try)
-    (match (gs-hpack-decode (gsconn-dec st) block 0 0 0 0 nil)
+    (match (gc/gs-hpack-decode (gsconn-dec st) block 0 0 0 0 nil)
       ((h2/HpackErr detail) (gs-fatal st 9 detail))
       ((h2/HpackOk pairs dec1)
        (let* ((st1 (gsconn-with-dec st dec1))
@@ -1682,7 +1116,7 @@
               (cond
                 ((gsstream-remote-closed s) (gs-reset st1 sid 5))
                 ((not es) (gs-reset st1 sid 1))
-                ((not (equal (gsreqhdrs-err (gs-parse-hdrs pairs t nil (make-gsreqhdrs "" (map) (map)) (map))) ""))
+                ((not (equal (gc/gsreqhdrs-err (gc/gs-parse-hdrs pairs t nil (gc/make-gsreqhdrs "" (map) (map)) (map))) ""))
                  (gs-reset st1 sid 1))
                 (t
                  (let ((s1 (gsstream-with-remote-closed s t)))
@@ -1698,34 +1132,16 @@
                  (gs-push st2 (h2/acr-h2-frame-rst-stream sid 7)))
                 (t (gs-open-stream st2 sid pairs es at-ns))))))))))
 
-  ;; Strip PADDED and PRIORITY fields from a validated HEADERS payload.
-  (def- strip-headers ((flags i64) (payload str)) -> str
-    (let* ((padded (not (fx= (fxand flags 8) 0)))
-           (prio (not (fx= (fxand flags 32) 0)))
-           (pad (if padded (byte payload 0) 0))
-           (start (fx+ (if padded 1 0) (if prio 5 0))))
-      (sub payload start (fx- (len payload) pad))))
-
-  ;; Strip PADDED bytes from a validated DATA payload.
-  (def- strip-data ((flags i64) (payload str)) -> str
-    (if (fx= (fxand flags 8) 0)
-      payload
-      (sub payload 1 (fx- (len payload) (byte payload 0)))))
-
   ;; Handle HEADERS: start a CONTINUATION sequence or finish the block now.
   (def- (gs-on-headers !e) ((st (GsConn !e)) (frame h2/H2Frame) (at-ns i64)) -> (? (GsConn !e)) (!io !actors !e !try)
     (let* ((flags (h2/h2frame-flags frame))
            (sid (h2/h2frame-stream-id frame))
            (es (not (fx= (fxand flags 1) 0)))
-           (block (strip-headers flags (h2/h2frame-payload frame))))
+           (block (gc/strip-headers flags (h2/h2frame-payload frame))))
       (if (fx= (fxand flags 4) 0)
         (gsconn-with-cont-at
           (gsconn-with-cont-es (gsconn-with-cont-chunks (gsconn-with-cont-sid st sid) (list block)) es) at-ns)
         (gs-finish-headers st sid block es at-ns))))
-
-  ;; Sum of fragment lengths.
-  (def- chunks-len ((xs (list str)) (acc i64)) -> i64
-    (if (null xs) acc (chunks-len (cdr xs) (fx+ acc (len (car xs))))))
 
   ;; Handle a frame while a header block is open: only CONTINUATION on the same stream is legal, and
   ;; blocks over 64 frames or 256 KiB are refused (ENHANCE_YOUR_CALM).
@@ -1735,7 +1151,7 @@
         (gs-fatal st 1 "expected CONTINUATION")
         (let ((chunks (cons (h2/h2frame-payload frame) (gsconn-cont-chunks st))))
           (cond
-            ((or (fx> (len chunks) 64) (fx> (chunks-len chunks 0) 262144))
+            ((or (fx> (len chunks) 64) (fx> (gc/chunks-len chunks 0) 262144))
              (gs-fatal st 11 "header block too large"))
             ((fx= (fxand (h2/h2frame-flags frame) 4) 0)
              (gsconn-with-cont-chunks st chunks))
@@ -1788,7 +1204,7 @@
             ((fx< (fx- (gsstream-recv-win (get ss sid)) n) 0) (gs-reset st0 sid 3))
             (t
              (let* ((s (get ss sid))
-                    (data (strip-data flags payload))
+                    (data (gc/strip-data flags payload))
                     (total (fx+ (gsstream-recv-bytes s) (len data))))
                (if (fx> total (fx+ (grpcserveropts-max-recv (gsconn-opts st0)) 5))
                  (gs-reject st0 sid es 8 "request exceeds max receive message size")
@@ -1818,8 +1234,8 @@
   (def- (gs-settings-loop !e) ((st (GsConn !e)) (p str) (off i64)) -> (GsSet !e) !e
     (if (fx>= off (len p))
       (make-gsset 0 st)
-      (let ((id (rd-u16 p off))
-            (v (rd-u32 p (fx+ off 2)))
+      (let ((id (gc/rd-u16 p off))
+            (v (gc/rd-u32 p (fx+ off 2)))
             (next (fx+ off 6)))
         (cond
           ((fx= id 1) (gs-settings-loop (gsconn-with-enc st (h2/acr-h2-hpack-set-proto-max (gsconn-enc st) v)) p next))
@@ -1893,7 +1309,7 @@
         ((fx= ftype 6)
          (if (fx= (fxand flags 1) 0) (gs-push st (h2/acr-h2-frame-ping payload t)) st))
         ((fx= ftype 7) (gsconn-with-goaway-in st t))
-        ((fx= ftype 8) (gs-on-window-update st sid (fxand (rd-u32 payload 0) 2147483647)))
+        ((fx= ftype 8) (gs-on-window-update st sid (fxand (gc/rd-u32 payload 0) 2147483647)))
         ((fx= ftype 9) (gs-fatal st 1 "unexpected CONTINUATION"))
         (t st))))
 
@@ -1920,8 +1336,8 @@
   (def- gs-write-loop ((tr h2/H2Transport) (data str) (off i64) (ms i64)) -> bool (!io !actors !try)
     (if (fx>= off (len data))
       t
-      (let ((end (imin (len data) (fx+ off (gs-write-chunk)))))
-        (and (tr-write-all tr (sub data off end) ms) (gs-write-loop tr data end ms)))))
+      (let ((end (gc/imin (len data) (fx+ off (gs-write-chunk)))))
+        (and (gt/tr-write-all tr (sub data off end) ms) (gs-write-loop tr data end ms)))))
 
   ;; Flush the output buffer under budget ms (at least 1).
   (def- (gs-write-out-ms !e) ((st (GsConn !e)) (ms i64)) -> bool (!io !actors !try !e)
@@ -1932,12 +1348,12 @@
   ;; per-chunk connection write budget.
   (def- (gs-write-out !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
     (gs-write-out-ms st (if (gsconn-got-settings st) (gs-write-ms)
-                          (ms-until (gsconn-preface-until st) (net/acr-monotonic-ns)))))
+                          (gc/ms-until (gsconn-preface-until st) (net/acr-monotonic-ns)))))
 
   ;; Tear the connection down: cancel handlers and close the transport exactly once.
   (def- (gs-shutdown !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
     (gs-cancel-all st (map-keys (gsconn-streams st)))
-    (tr-close (gsconn-tr st)))
+    (gt/tr-close (gsconn-tr st)))
 
   ;; Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
   ;; reason the connection is going away), and tear down (always nil).
@@ -1980,8 +1396,8 @@
     (if (null keys) until
       (let* ((s (get streams (car keys)))
              (d (gsstream-deadline s))
-             (u1 (if (fx> d 0) (imin until d) until))
-             (u2 (if (gs-awaiting-p s) (imin u1 (fx+ (gsstream-rx-at s) idle-ns)) u1)))
+             (u1 (if (fx> d 0) (gc/imin until d) until))
+             (u2 (if (gs-awaiting-p s) (gc/imin u1 (fx+ (gsstream-rx-at s) idle-ns)) u1)))
         (gs-next-deadline streams (cdr keys) u2 idle-ns))))
 
   ;; True when some stream's handler is still running: the connection then never counts as idle.
@@ -2020,7 +1436,7 @@
            (idle-at (fx+ (gsconn-progress-at s) idle-ns))
            (base-until (if init (gsconn-preface-until s) idle-at))
            (until (if (gs-sendable-p s (map-keys ss)) now
-                    (gs-next-deadline ss (map-keys ss) (if in-cont (imin base-until cont-until) base-until)
+                    (gs-next-deadline ss (map-keys ss) (if in-cont (gc/imin base-until cont-until) base-until)
                       idle-ns))))
       (cond
         ((and init (fx>= now (gsconn-preface-until s))) (gs-shutdown s) 'preface-timeout)
@@ -2031,7 +1447,7 @@
          (let* ((s1 (gsconn-with-wbuf s nil))
                 (r (recv-match
                      ((GsInFrame frame at-ns)
-                      (if (grpc-send reader (GsReadNext))
+                      (if (gt/grpc-send reader (GsReadNext))
                         (gs-on-frame (gs-check-deadlines s1) frame at-ns)
                         (progn (gs-shutdown s1) nil)))
                      ((GsInEnd code detail)
@@ -2044,7 +1460,7 @@
                      ((GsFinish sid status message payload unary md)
                       (gs-on-finish (gs-check-deadlines s1) sid status message payload unary md))
                      ((GsStop) (gs-fatal s1 0 "server shutdown"))
-                     ((:after (ms-until until (net/acr-monotonic-ns))) s1))))
+                     ((:after (gc/ms-until until (net/acr-monotonic-ns))) s1))))
            (cond
              ((null r) 'closed)
              ((and (gsconn-goaway-in r) (fx= (len (gsconn-streams r)) 0))
@@ -2059,7 +1475,7 @@
     (let* (((me (pid GsMsg)) (self))
            (now (net/acr-monotonic-ns))
            (until (fx+ now 2000000000))
-           ((reader (pid GsReadAck)) (spawn (lambda () (monitor me) (tr-watch tr) (gs-reader-preface tr "" me)) nil))
+           ((reader (pid GsReadAck)) (spawn (lambda () (monitor me) (gt/tr-watch tr) (gs-reader-preface tr "" me)) nil))
            (init (cat (h2/acr-h2-frame-settings
                         (list (cons 3 (grpcserveropts-max-streams opts)) (cons 4 (gs-stream-window)) (cons 6 65536)))
                       (h2/acr-h2-frame-window-update 0 (fx- (gs-conn-window) 65535))))
@@ -2092,7 +1508,7 @@
   (def- gs-stop-conns ((ks (list (pid GsMsg)))) -> bool (!actors !try)
     (if (null ks) t
       (progn
-        (if (grpc-send (car ks) (GsStop)) nil (sup/exit-actor (car ks) 'kill))
+        (if (gt/grpc-send (car ks) (GsStop)) nil (sup/exit-actor (car ks) 'kill))
         (gs-stop-conns (cdr ks)))))
 
   ;; Forget a coordinator that went down; one that did not exit normally may not have closed its
@@ -2101,7 +1517,7 @@
     (if (not (has conns p))
       conns
       (let ((tr (get conns p)))
-        (if (eq reason 'normal) nil (spawn (lambda () (tr-close tr)) nil))
+        (if (eq reason 'normal) nil (spawn (lambda () (gt/tr-close tr)) nil))
         (del conns p))))
 
   ;; Drain after stop: refuse late-accepted transports and wait (bounded by deadline-ns) until every
@@ -2113,7 +1529,7 @@
         done
         (recv-match
           ((GsMgrAccept _ _ acceptor deadline)
-           (grpc-send acceptor (GsAcceptAcked deadline nil))
+           (gt/grpc-send acceptor (GsAcceptAcked deadline nil))
            (gs-mgr-drain m deadline-ns))
           ((GsMgrAcceptorDone) (gs-mgr-drain (gsmgr-with-loops m (fx- (gsmgr-loops m) 1)) deadline-ns))
           ((list 'down p reason) (gs-mgr-drain (gsmgr-with-conns m (gs-conn-down (gsmgr-conns m) p reason)) deadline-ns))
@@ -2125,7 +1541,7 @@
       -> (GsMgr !e) (!io !actors !e !try)
     (cond
       ((or (not (fx< (net/acr-monotonic-ns) deadline)) (fx>= (len (gsmgr-conns m)) (gs-conn-cap)))
-       (grpc-send acceptor (GsAcceptAcked deadline nil))
+       (gt/grpc-send acceptor (GsAcceptAcked deadline nil))
        m)
       (t
        (let* ((dispatch (gsmgr-routes-dispatch m))
@@ -2134,8 +1550,8 @@
               ((c (pid GsMsg)) (spawn (lambda () (gs-conn-run tr dispatch paths opts pc)) nil)))
          (monitor c)
          (cond
-           ((grpc-send acceptor (GsAcceptAcked deadline t)) nil)
-           ((grpc-send c (GsStop)) nil)
+           ((gt/grpc-send acceptor (GsAcceptAcked deadline t)) nil)
+           ((gt/grpc-send c (GsStop)) nil)
            (t (sup/exit-actor c 'kill)))
          (gsmgr-with-conns m (put (gsmgr-conns m) c tr))))))
 
@@ -2150,7 +1566,7 @@
        (gs-stop-conns (map-keys (gsmgr-conns m)))
        (let ((ok (gs-mgr-drain m
                    (fx+ (net/acr-monotonic-ns) (fx* (fx+ (grpcserveropts-handshake-ms (gsmgr-opts m)) 3000) 1000000)))))
-         (grpc-send reply-to (GsMgrStopped ok))
+         (gt/grpc-send reply-to (GsMgrStopped ok))
          'stopped))))
 
   ;; Most TLS handshakes in flight at once, matching the live-connection cap; sockets accepted beyond
@@ -2166,7 +1582,7 @@
       -> sym (!io !fs-ro !actors !try)
     (let ((link (tls-link (tls/acr-tls-accept-fd-opts fd cfg tmo)))
           ((me (pid GsAcceptAck)) (self)))
-      (grpc-send lp (GsHsDone me))
+      (gt/grpc-send lp (GsHsDone me))
       (if (null link)
         'failed
         (progn (gs-handoff mgr (grpctlslink-transport link) (grpctlslink-peer-cert link)) 'accepted))))
@@ -2187,7 +1603,7 @@
 
   ;; Wait (bounded by until) for cancelled handshake actors to report or exit.
   (def- gs-hs-drain ((hs GsHs) (until i64)) -> bool (!io !actors)
-    (let ((left (ms-until until (net/acr-monotonic-ns))))
+    (let ((left (gc/ms-until until (net/acr-monotonic-ns))))
       (if (or (fx= (len hs) 0) (fx= left 0))
         (fx= (len hs) 0)
         (recv-match
@@ -2213,7 +1629,7 @@
         ((null (net/acr-tcp-read-opt lfd 0 0))
          (gs-hs-cancel hs1 (map-keys hs1))
          (gs-hs-drain hs1 (fx+ (net/acr-monotonic-ns) 2000000000))
-         (grpc-send mgr (GsMgrAcceptorDone))
+         (gt/grpc-send mgr (GsMgrAcceptorDone))
          'stopped)
         (t
          (recv-match ((:after 20) nil))
@@ -2224,12 +1640,12 @@
   ;; owner: either a coordinator owns tr, or this acceptor closes it.
   (def- gs-handoff ((mgr (pid GsMgrMsg)) (tr h2/H2Transport) (pc str)) -> bool (!io !actors !try)
     (let ((deadline (fx+ (net/acr-monotonic-ns) 1000000000)))
-      (if (and (grpc-send mgr (GsMgrAccept tr pc (self) deadline))
+      (if (and (gt/grpc-send mgr (GsMgrAccept tr pc (self) deadline))
                (recv-match
                  ((GsAcceptAcked d owned) :when (fx= d deadline) owned)
                  ((list 'down p _) :when (equal p mgr) nil)))
         t
-        (progn (tr-close tr) nil))))
+        (progn (gt/tr-close tr) nil))))
 
   ;; Cleartext h2c accept loop: hand each accepted socket to the manager until the listener closes.
   (def- gs-tcp-accept-loop ((lfd i64) (mgr (pid GsMgrMsg))) -> sym (!io !actors !try)
@@ -2239,7 +1655,7 @@
          (gs-handoff mgr (h2/H2TcpTransport fd) "")
          (gs-tcp-accept-loop lfd mgr))
         ((null (net/acr-tcp-read-opt lfd 0 0))
-         (grpc-send mgr (GsMgrAcceptorDone))
+         (gt/grpc-send mgr (GsMgrAcceptorDone))
          'stopped)
         (t
          (recv-match ((:after 20) nil))
@@ -2287,7 +1703,7 @@
       (cond
         ((not (has topts 'timeout-ms)) dflt)
         ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
-        (t (parse-digits s 0 (len s) 0)))))
+        (t (gc/parse-digits s 0 (len s) 0)))))
 
   ;; Start a TLS 1.3 ALPN h2 gRPC server: cert-der and key (32-byte Ed25519 seed or P-256 scalar per
   ;; 'key-kind) plus acr-tls-accept-opts options ('cipher-pref, 'client-ca-pem, 'require-client-cert for
@@ -2383,12 +1799,12 @@
   (def- call-headers ((md (map str str)) (timeout-ms i64)) -> (map str str)
     (let* ((base (map "content-type" "application/grpc" "te" "trailers" "user-agent" "alien-grpc/1.0"))
            (b1 (if (fx> timeout-ms 0) (put base "grpc-timeout" (grpc-format-timeout timeout-ms)) base)))
-      (pairs-to-map (md-to-wire md (map-keys md) nil) b1)))
+      (gc/pairs-to-map (gc/md-to-wire md (map-keys md) nil) b1)))
 
   ;; Parse a grpc-status value: a decimal code, or -1 when malformed.
   (def- parse-status ((s str)) -> i64
     (if (or (fx= (len s) 0) (fx> (len s) 2)) -1
-      (let ((v (parse-digits s 0 (len s) 0)))
+      (let ((v (gc/parse-digits s 0 (len s) 0)))
         (if (fx> v 16) -1 v))))
 
   ;; Build a failed response for paths that have neither messages nor response metadata.
@@ -2400,8 +1816,8 @@
   (def- interpret ((res h2/H2Result)) -> GrpcStreamResponse
     (match res
       ((h2/H2Ok status hdrs body _sid trl)
-       (let* ((headers (md-decode hdrs))
-              (trailers (md-decode trl))
+       (let* ((headers (gc/md-decode hdrs))
+              (trailers (gc/md-decode trl))
               (src (if (and (fx= (len trl) 0) (fx= (len body) 0)) hdrs trl))
               (code (parse-status (get-or src "grpc-status" "")))
               (msg (grpc-pct-decode (get-or src "grpc-message" ""))))
@@ -2409,7 +1825,7 @@
            ((and (not (fx= status 200)) (or (fx< code 0) (fx= code 0)))
             (make-grpcstreamresponse (grpc-http-status-to-code status) (cat "HTTP status " (str status)) nil
               headers trailers))
-           ((and (not (grpc-content-type-p (get-or hdrs "content-type" "")))
+           ((and (not (gc/grpc-content-type-p (get-or hdrs "content-type" "")))
                  (or (fx< code 0) (fx= code 0)))
             (make-grpcstreamresponse 2 "invalid response content-type" nil headers trailers))
            ((fx< code 0)
@@ -2450,11 +1866,11 @@
   ;; deadline and grpc-call-raw can always collect its exit.
   (def- call-h2 ((client h2/H2Client) (path str) (body str) (md (map str str)) (timeout-p bool) (until i64))
       -> h2/H2Result (!io !actors)
-    (let ((left (ms-until until (net/acr-monotonic-ns))))
+    (let ((left (gc/ms-until until (net/acr-monotonic-ns))))
       (if (fx= left 0) (h2/H2Err "request timeout")
         (let* ((handle (h2/acr-h2-request-async-within client "POST" path (call-headers md (if timeout-p left 0)) body
                          left))
-               (remaining (ms-until until (net/acr-monotonic-ns)))
+               (remaining (gc/ms-until until (net/acr-monotonic-ns)))
                (r (if (fx= remaining 0) (h2/H2Err "request timeout") (h2/acr-h2-await handle remaining)))
                (sid (h2/h2streamhandle-stream-id handle)))
           (match r
@@ -2502,7 +1918,7 @@
       ((GrpcCallDone from r) :when (equal from proxy) (call-reap proxy) r)
       ((list 'down p reason) :when (equal p proxy)
        (if (eq reason 'normal) (h2/H2Err "request timeout") (h2/H2Err "request proxy failed")))
-      ((:after (ms-until until (net/acr-monotonic-ns))) (call-wind-down proxy))))
+      ((:after (gc/ms-until until (net/acr-monotonic-ns))) (call-wind-down proxy))))
 
   ;; Count admission and response time against one deadline in a monitored proxy actor, which absorbs every late H2
   ;; reply and replies at most once, before the deadline. The caller's mailbox is left exactly as it was: the proxy's
@@ -2512,12 +1928,12 @@
       -> GrpcStreamResponse (!io !actors)
     (if (not (grpc-path-ok path))
       (grpc-stream-error 3 "invalid grpc request path")
-      (let* ((wait (if (fx> timeout-ms 0) (imin timeout-ms 86400000) 3600000))
+      (let* ((wait (if (fx> timeout-ms 0) (gc/imin timeout-ms 86400000) 3600000))
              (until (fx+ (net/acr-monotonic-ns) (fx* wait 1000000)))
              ((me (pid GrpcCallReply)) (self))
              ((proxy (pid GrpcCallReply)) (spawn (lambda ()
                (let ((r (call-h2 (grpcclient-h2 c) path body md (fx> timeout-ms 0) until)))
-                 (if (fx> (ms-until until (net/acr-monotonic-ns)) 0) (send me (GrpcCallDone (self) r)) nil)
+                 (if (fx> (gc/ms-until until (net/acr-monotonic-ns)) 0) (send me (GrpcCallDone (self) r)) nil)
                  'done)) nil)))
         (monitor proxy)
         (interpret (call-await proxy until)))))
@@ -2554,9 +1970,9 @@
     (match (grpcclient-transport c)
       ((h2/H2TcpTransport _fd) (h2/acr-h2-close (grpcclient-h2 c)))
       ((h2/H2ActorTransport _ writer)
-       (let ((until (tls-until 5000)))
+       (let ((until (gt/tls-until 5000)))
          (monitor writer)
          (let ((ok (h2/acr-h2-close (grpcclient-h2 c))))
            (recv-match
              ((list 'down p reason) :when (equal p writer) (and ok (eq reason 'normal)))
-             ((:after (tls-left until)) nil))))))))
+             ((:after (gt/tls-left until)) nil))))))))

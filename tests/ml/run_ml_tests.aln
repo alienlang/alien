@@ -1,9 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/run_ml_tests.aln -- Standalone opt-in test runner for lib/exp/ml/ suites
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|cli|verify [--cert <path>]|cuda] (default: all)
-;;;   m0..m11  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/ml/run_ml_tests.aln [section] (default: all; see --help)
+;;;   m0..m12  Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)
 ;;;   verify  Turnkey Full-Stack Verification Certificate (native + Lean 4 0-sorry + M8/M9 suites -> JSON cert)
 ;;;   cuda    One-command live physical NVIDIA GPU silicon certification (m6_cuda_cert_test --require-gpu)
+;;;   m13     CPU static-plan and scale benchmark smokes across -O1, -O2, GC64K
 
 (import exp.str :as s)
 (import exp.sh :as sh)
@@ -798,7 +799,7 @@
        "      \"M10_PURE_CAPS_NONE_OK\"\n"
        "      (error \"m10 pure probe failed\"))))\n"))
 
-;; Run the M10 suite: --caps none purity probe plus all M10 RecSys, training, fused CPU/infer perf, Flash-HSTU, serving, SHM, formal, and GPU-plan suites.
+;; Run the M10 suite: --caps none purity probe plus all M10 RecSys, training, fused CPU/infer perf, AVX-512 ISA-subset build, Flash-HSTU, serving, SHM, formal, and GPU-plan suites.
 (def run-m10 (repo-dir alien tmp-dir tally) (!io !fs !fs-ro !exec !try)
   (let* ((probe-path (sh/path-join tmp-dir "m10_pure_probe.aln"))
          (wr (sh/write-atomic probe-path (m10-pure-probe-src) 384))
@@ -833,6 +834,8 @@
         nil "M10_CPU_GEMM_SDPA_R16_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_infer_qgemm_r16_test" "tests/ml/m10_infer_qgemm_r16_test.aln"
         nil "M10_INFER_QGEMM_R16_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "m10_isa_subset_build_test" "tests/ml/m10_isa_subset_build_test.aln"
+        nil "M10_ISA_SUBSET_BUILD_PASSED" (list 'o2))
       (run-modes repo-dir alien "m10_sdpa_inf_scale_trap_test" "tests/ml/m10_sdpa_inf_scale_trap_test.aln"
         nil "M10_SDPA_INF_SCALE_TRAP_PASSED" (list 'o1))
       (run-modes repo-dir alien "m10_fast_lowering_test" "tests/ml/m10_fast_lowering_test.aln"
@@ -1344,6 +1347,18 @@
     (run-marker-check repo "ML benchmark CLI" (list "build/alien-run" "tests/ml/run_bench_test.aln") nil
       "ML_BENCH_CLI_ALL_PASSED" checked)))
 
+;; Runs M13 on its own or after the existing all-suite dispatch, without coupling it to M12.
+(def- run-selected-section ((repo-dir str) (alien str) (tmp-dir str) (section str))
+  -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let ((tally (if (equal section "m13") (tally-init) (run-section repo-dir alien tmp-dir section))))
+    (if (or (equal section "m13") (equal section "all"))
+      (->> tally
+        (run-modes repo-dir alien "m13_static_plan_decode_train_test" "tests/ml/m13_static_plan_decode_train_test.aln"
+          nil "[PASS] active_handles == 0; all known plan IDs released" (ml-modes))
+        (run-modes repo-dir alien "m13_llm_scale_bench_smoke_test" "tests/ml/m13_llm_scale_bench_smoke_test.aln"
+          nil "M13_LLM_SCALE_SMOKE_OK" (ml-modes)))
+      tally)))
+
 ;; Run the requested ML test section, returning the (pass fail skip) tally triple.
 (def run-section (repo-dir alien tmp-dir section) (!io !fs !fs-ro !exec !try)
   (cond
@@ -1427,11 +1442,11 @@
 
 ;; Print CLI usage string to stdout or stderr.
 (def usage-str () -> str
-  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|cli|verify [--cert <path>]|cuda]")
+  "usage: tests/ml/run_ml_tests.aln [all|m0|m1a|m1b|m2a|m2b|m3a|m3b|m4|m5|m6|m7|m8|m8_llama|m9|m10|m11|m12|m13|cli|verify [--cert <path>]|cuda]")
 
 ;; Parse CLI arguments into (vec kind section cert-path), where kind is 'help, 'run, or 'err.
 (def parse-cli-args (args)
-  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "cli" "cuda")))
+  (let ((valid-sections (list "all" "m0" "m1a" "m1b" "m2a" "m2b" "m3a" "m3b" "m4" "m5" "m6" "m7" "m8" "m8_llama" "m9" "m10" "m11" "m12" "m13" "cli" "cuda")))
     (cond
       ((null args) (vec 'run "all" ""))
       ((or (equal (car args) "-h") (equal (car args) "--help")) (vec 'help "" ""))
@@ -1459,10 +1474,11 @@
       ((eq kind 'help)
        (progn
          (print (usage-str))
-         (print "  m0..m11   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
+         (print "  m0..m12   Milestone suites (pure --caps none probes + tests across -O1, -O2, GC64K)")
          (print "  m8_llama  Llama-3/Qwen architecture & LoRA suite (--run xa-cli-main across -O1, -O2, GC64K)")
          (print "  verify    Turnkey Full-Stack Verification Certificate [--cert <path>] (7 formal modules, M8+M9 suites)")
          (print "  cuda      Live physical NVIDIA GPU silicon certification (--require-gpu)")
+         (print "  m13       CPU static-plan and scale benchmark smokes across -O1, -O2, GC64K")
          0))
       ((eq kind 'err)
        (progn
@@ -1488,7 +1504,7 @@
                           (tr (xa-try (lambda ()
                                         (if (equal section "verify")
                                           (run-verify repo-dir alien cert-path)
-                                          (run-section repo-dir alien tmp-dir section)))))
+                                          (run-selected-section repo-dir alien tmp-dir section)))))
                           (_rm (sh/rm-rf tmp-dir)))
                      (if (not (eq (at tr 0) 'ok))
                        (progn

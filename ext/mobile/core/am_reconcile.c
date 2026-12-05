@@ -905,7 +905,7 @@ int am_reconcile_emit(AmApp *app) {
     /* always-resettable pre-check */
     if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
     AmPw w;
-    am_pw_begin(&w, NULL, AM_PATCH_BUF_BYTES, true);
+    am_pw_begin(&w, NULL, app->cfg.patch_buf_bytes, true);
     if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
     if (w.overflow) return AM_ERR_FRAME_LIMIT;
 
@@ -915,7 +915,7 @@ int am_reconcile_emit(AmApp *app) {
         if (need_reset) {
             full = true;
         } else {
-            am_pw_begin(&w, app->patch_buf, AM_PATCH_BUF_BYTES, false);
+            am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
             if ((rc = rec_emit(&R, &w, false)) != AM_OK) return rc;
             if (w.overflow) full = true;
         }
@@ -923,7 +923,7 @@ int am_reconcile_emit(AmApp *app) {
     if (full) {
         if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
         if ((rc = rec_finalize(&R, true, &need_reset)) != AM_OK) return rc;
-        am_pw_begin(&w, app->patch_buf, AM_PATCH_BUF_BYTES, false);
+        am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
         if ((rc = rec_emit(&R, &w, true)) != AM_OK) return rc;
         if (w.overflow) return AM_ERR_FRAME_LIMIT;
         t->staged_view_epoch = app->next_view_epoch;
@@ -983,7 +983,7 @@ int am_reconcile_recovery(AmApp *app) {
     if (rc != AM_OK) return rc;
     R.nh->next_node_id = ra.next;
     AmPw w;
-    am_pw_begin(&w, app->patch_buf, AM_PATCH_BUF_BYTES, false);
+    am_pw_begin(&w, app->patch_buf, app->cfg.patch_buf_bytes, false);
     int64_t saved_work = app->ctx.work;
     app->ctx.work = INT64_C(1) << 40; /* recovery is unmetered: guaranteed to fit */
     rc = rec_emit(&R, &w, true);

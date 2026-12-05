@@ -73,6 +73,10 @@ TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, the four curly/indent targets, then one module per
 # standalone backend, the self-test suite and finally the tools/xa_render.aln CLI driver.
 RENDER_MODULES := $(addprefix tools/render/xa_render_,core.aln py_js_ts_rust_expr.aln py_js_ts_rust_forms.aln compact.aln go.aln erl.aln cpp.aln selftest.aln) tools/xa_render.aln
+# alien-air-eval source shards, in concatenation order: values/arithmetic core, memory + parser + runtime helpers,
+# runtime-call/SIMD evaluation, instruction dispatch and step loop, the self-test suite, then the tools/xa_air_eval.aln
+# CLI driver.
+AIR_EVAL_MODULES := $(addprefix tools/air_eval/xa_air_eval_,core.aln mem.aln exec.aln builtins.aln selftest.aln) tools/xa_air_eval.aln
 
 # Shell helpers for the build/XAO caches (expanded at the top of each cache recipe).
 #  cache_mark DIR FRESH: atomically drop the ownership marker .alien-cache-marker (mode 600 whatever the caller's umask,
@@ -357,7 +361,22 @@ build/alien-link: tools/xa_xao_linker.aln $(compiler-prereq) | build
 build/alien-eval: tools/xa_eval_ext.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-eval)
 
-build/alien-air-eval: tools/xa_air_eval.aln $(compiler-prereq) | build
+# alien-air-eval is split across tools/air_eval/*.aln shards plus the tools/xa_air_eval.aln driver (last: every macro
+# a shard uses is defined above it). They are concatenated in AIR_EVAL_MODULES order, with one newline between shards,
+# into the gitignored build/xa_air_eval_all.aln, which is the first prerequisite so the tool cache key covers all shards.
+build/xa_air_eval_all.aln: $(AIR_EVAL_MODULES) Makefile | build
+	@set -eu; tmp=$$(mktemp build/.xa_air_eval_all.XXXXXX); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	trap 'exit 1' HUP INT TERM; \
+	first=1; for module in $(AIR_EVAL_MODULES); do \
+		if [ "$$first" = 0 ]; then printf '\n'; fi; \
+		cat -- "$$module"; first=0; \
+	done > "$$tmp"; \
+	if [ "$$(tail -c 1 "$$tmp" | wc -l)" -eq 0 ]; then printf '\n' >> "$$tmp"; fi; \
+	chmod 644 "$$tmp"; \
+	if ! cmp -s "$$tmp" "$@"; then mv -f -- "$$tmp" "$@"; fi
+
+build/alien-air-eval: build/xa_air_eval_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 build/alien-opt: tools/xa_opt.aln $(compiler-prereq) | build

@@ -82,6 +82,7 @@ static inline uint64_t am_jni_current_tid(void)   { return (uint64_t)(uintptr_t)
 #endif
 
 #include "am_aot_rt.h"
+#include "am_runtime.h"
 
 /* ========================================================================= */
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
@@ -632,12 +633,10 @@ static jbyteArray finish_staged_response_into(JNIEnv *env, AmApp *app, int rc,
 /* JNI Exports: com.alien.mobile.AlienJniBridge (All 12 §5.2 Methods)        */
 /* ========================================================================= */
 
-/* 1. nativeCreate */
-JNIEXPORT jlong JNICALL
-Java_com_alien_mobile_AlienJniBridge_nativeCreate(JNIEnv *env, jclass cls, jint hostPolicyMask) {
-    (void)env;
-    (void)cls;
-    AmApp *app = am_app_create((uint32_t)hostPolicyMask);
+/* Install a freshly created AmApp into the handle table under the slot mutex.
+ * Returns the opaque handle, or 0 when app is NULL or no slot is free (in the
+ * latter case app is destroyed before returning). */
+static jlong jni_install_app(AmApp *app) {
     if (app == NULL) {
         return 0;
     }
@@ -665,6 +664,40 @@ Java_com_alien_mobile_AlienJniBridge_nativeCreate(JNIEnv *env, jclass cls, jint 
         am_app_destroy(app);
     }
     return handle;
+}
+
+/* feat-compact-slab: translate a Java tier enum (0 = MAX, 1 = COMPACT,
+ * 2 = FEED) to the corresponding preset. Any other value falls back to
+ * MAX for forward-compatibility with future tiers. */
+static const AmSlabConfig *jni_tier_to_cfg(jint tier) {
+    switch (tier) {
+        case 1:
+            return &AM_SLAB_COMPACT;
+        case 2:
+            return &AM_SLAB_FEED;
+        default:
+            return &AM_SLAB_MAX;
+    }
+}
+
+/* 1. nativeCreate */
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCreate(JNIEnv *env, jclass cls, jint hostPolicyMask) {
+    (void)env;
+    (void)cls;
+    return jni_install_app(am_app_create((uint32_t)hostPolicyMask));
+}
+
+/* 1b. nativeCreateWithTier (feat-compact-slab). Backward-compatible extension:
+ * tier 0 (or any unknown value) behaves identically to nativeCreate. Tiers
+ * 1 (COMPACT) and 2 (FEED) allocate the smaller slab. */
+JNIEXPORT jlong JNICALL
+Java_com_alien_mobile_AlienJniBridge_nativeCreateWithTier(JNIEnv *env, jclass cls,
+                                                          jint hostPolicyMask, jint tier) {
+    (void)env;
+    (void)cls;
+    return jni_install_app(am_app_create_with_config((uint32_t)hostPolicyMask,
+                                                     jni_tier_to_cfg(tier)));
 }
 
 /* 2. nativeLoadBytecode */
