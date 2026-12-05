@@ -1250,7 +1250,7 @@ xa_acr_rt_core_routines() ->
                                 ],
                                 [store, i64, ['i64->ptr', mslot], 0, nxt],
                                 [store, i64, ['i64->ptr', mslot], 8, ['-', [load, i64, ['i64->ptr', mslot], 8], 1]],
-                                [call, "rt_acr_madvise", s0, slot_sz, 4],
+                                ['call-void', "rt_acr_madvise_inward", s0, ['+', s0, slot_sz]],
                                 ['call-void', "rt_spin_lock", lk],
                                 ['call-void', "rt_acr_slab_cold_push_locked", s0],
                                 ['call-void', "rt_spin_unlock", lk]
@@ -1289,7 +1289,7 @@ xa_acr_rt_core_routines() ->
                                 [
                                     'let',
                                     [[nxt, i64, [load, i64, ['i64->ptr', cur], 112]], [s0, i64, ['-', ['-', cur, ssz], 2560]]],
-                                    [call, "rt_acr_madvise", s0, slot_sz, 4],
+                                    ['call-void', "rt_acr_madvise_inward", s0, ['+', s0, slot_sz]],
                                     [
                                         'if',
                                         ['<', cnt, 32],
@@ -1510,6 +1510,40 @@ xa_acr_rt_core_routines() ->
                 'let',
                 [[a, i64, ['and', ['+', lo, ['-', pg, 1]], ['-', 0, pg]]], [b, i64, ['and', hi, ['-', 0, pg]]]],
                 ['if', ['u<', a, b], [call, "rt_acr_madvise", a, ['-', b, a], 4]],
+                [ret]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_madvise_inward",
+            [[lo, i64], [hi, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let',
+                [[pg, i64, 0]],
+                [
+                    impl,
+                    [apple, ['set!', pg, 16384]],
+                    [
+                        portable,
+                        [
+                            progn,
+                            ['set!', pg, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0]],
+                            [
+                                'if',
+                                ['==', pg, 0],
+                                [
+                                    progn,
+                                    ['set!', pg, [call, "rt_acr_probe_pagesz"]],
+                                    ['if', ['!=', pg, 0], ['store-rel', i64, ['i64->ptr', ['sym-addr', "acr_tc_pgsz"]], 0, pg]]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                ['call-void', "rt_acr_madvise_pages", lo, hi, pg],
                 [ret]
             ]
         ],
@@ -8808,7 +8842,7 @@ xa_acr_rt_abi_routines() ->
                                         [progn, ['call-void', "rt_w2p_msg_free", tok], [ret, 0]]
                                     ],
                                     [memcpy, ['i64->ptr', pg], ['i64->ptr', a], len],
-                                    [call, "rt_acr_madvise", a, len, 4]
+                                    ['call-void', "rt_acr_madvise_inward", a, b]
                                 ]
                             ],
                             [memcpy, ['i64->ptr', ['+', tok, 64]], ['i64->ptr', obj], h],
@@ -9774,6 +9808,7 @@ xa_acr_rt_expected_sigs() ->
             ["rt_acr_tc_get", nil, ["i64"]],
             ["rt_acr_tc_alloc", nil, ["i64"]],
             ["rt_acr_madvise_pages", ["i64", "i64", "i64"], nil],
+            ["rt_acr_madvise_inward", ["i64", "i64"], nil],
             ["rt_acr_tc_drop_cold_pages", ["i64"], nil],
             ["rt_acr_tc_put", ["i64"], nil],
             ["rt_acr_tc_fresh", nil, ["i64"]],
