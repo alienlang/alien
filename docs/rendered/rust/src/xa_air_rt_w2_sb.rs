@@ -25,6 +25,7 @@ pub fn xa_air_rt_w2s_data() -> Val {
         vec![sym("data"), "rt_d_w2s_ok", "string", "ok"],
         vec![sym("data"), "rt_d_w2s_err", "string", "err"],
         vec![sym("data"), "rt_d_w2s_jit_comp", "string", "xa-jit-compile"],
+        vec![sym("data"), "rt_d_w2s_jit_dem", "string", "xa-jit-compile-demand"],
         vec![sym("data"), "rt_d_w2s_jit_sb", "string", "xa-jit-compile-sandbox"],
         vec![sym("data"), "rt_d_w2s_msg_sb_fuel", "string", "Sandbox fuel limit exceeded"],
         vec![sym("data"), "rt_d_w2s_msg_sb_mem", "string", "Sandbox memory limit exceeded"],
@@ -4507,7 +4508,6 @@ pub fn xa_air_rt_w2s_jev_routines() -> Val {
                                     vec![sym("=="), sym("sub"), 88],
                                     vec![sym("=="), sym("sub"), 136],
                                     vec![sym("=="), sym("sub"), 184],
-                                    vec![sym("=="), sym("sub"), 208],
                                     vec![sym("=="), sym("sub"), 216],
                                     vec![sym("=="), sym("sub"), 248]
                                 ],
@@ -5756,7 +5756,8 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                             8,
                             vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_jit_comp"]], 2], 16]
                         ]
-                    ]
+                    ],
+                    vec![sym("dem_clo"), sym("val"), vec![sym("i64->val"), 0]]
                 ],
                 vec![
                     sym("if"),
@@ -5765,6 +5766,20 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                         sym("progn"),
                         vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "rt_d_w2s_msg_nojit"]],
                         vec![sym("ret"), vec![None]]
+                    ]
+                ],
+                vec![
+                    sym("if"),
+                    vec![sym("!="), sym("call_name_cstr"), 0],
+                    vec![
+                        sym("set!"),
+                        sym("dem_clo"),
+                        vec![
+                            sym("call"),
+                            "rt_find_export",
+                            vec![sym("sym-addr"), "xa_exports_table"],
+                            vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), vec![sym("data"), "rt_d_w2s_jit_dem"]], 2], 16]
+                        ]
                     ]
                 ],
                 vec![
@@ -5898,27 +5913,66 @@ pub fn xa_air_rt_w2s_sb_routines() -> Val {
                         sym("let*"),
                         vec![
                             vec![sym("symalist"), sym("val"), vec![sym("call"), "rt_build_jit_symalist"]],
+                            vec![sym("pkg"), sym("val"), vec![None]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("val->i64"), sym("dem_clo")], 0],
                             vec![
-                                sym("cargs"),
-                                sym("val"),
+                                sym("set!"),
+                                sym("pkg"),
                                 vec![
                                     sym("call"),
-                                    "rt_b_cons",
-                                    sym("forms"),
+                                    "rt_apply_list",
+                                    sym("dem_clo"),
                                     vec![
                                         sym("call"),
                                         "rt_b_cons",
-                                        sym("symalist"),
+                                        sym("forms"),
                                         vec![
                                             sym("call"),
                                             "rt_b_cons",
-                                            vec![sym("i64->val"), vec![sym("shl"), sym("jit_buf"), 3]],
-                                            vec![None]
+                                            sym("symalist"),
+                                            vec![
+                                                sym("call"),
+                                                "rt_b_cons",
+                                                vec![sym("i64->val"), vec![sym("shl"), sym("jit_buf"), 3]],
+                                                vec![
+                                                    sym("call"),
+                                                    "rt_b_cons",
+                                                    vec![sym("call"), "rt_w1s_str_from_cstr", sym("call_name_cstr")],
+                                                    vec![None]
+                                                ]
+                                            ]
                                         ]
                                     ]
                                 ]
                             ],
-                            vec![sym("pkg"), sym("val"), vec![sym("call"), "rt_apply_list", sym("comp_clo"), sym("cargs")]]
+                            vec![
+                                sym("set!"),
+                                sym("pkg"),
+                                vec![
+                                    sym("call"),
+                                    "rt_apply_list",
+                                    sym("comp_clo"),
+                                    vec![
+                                        sym("call"),
+                                        "rt_b_cons",
+                                        sym("forms"),
+                                        vec![
+                                            sym("call"),
+                                            "rt_b_cons",
+                                            sym("symalist"),
+                                            vec![
+                                                sym("call"),
+                                                "rt_b_cons",
+                                                vec![sym("i64->val"), vec![sym("shl"), sym("jit_buf"), 3]],
+                                                vec![None]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
                         ],
                         vec![
                             sym("let-mv"),

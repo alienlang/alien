@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 2429 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 2458 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -940,14 +940,6 @@ function xaBuiltinInfoB(name) {
     return [2n, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"];
   } else if (al_equal(name, "bytes-find-byte")) {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
-  } else if (al_equal(name, "bytes-find-byte-in")) {
-    return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
-  } else if (al_equal(name, "bytes-find-json-special")) {
-    return [3n, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
-  } else if (al_equal(name, "bytes-skip-json-ws")) {
-    return [3n, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
-  } else if (al_equal(name, "bytes-span-eq")) {
-    return [3n, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
   } else if (al_equal(name, "bytes-i64-at")) {
     return [2n, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
   } else {
@@ -1140,28 +1132,6 @@ function xaBuiltinInfoFfi(name) {
     return [2n, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"];
   } else if (al_equal(name, "ffi-write-f64")) {
     return [3n, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"];
-  } else if (al_equal(name, "ffi-alloc-buf")) {
-    return [1n, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"];
-  } else if (al_equal(name, "ffi-free-buf")) {
-    return [2n, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"];
-  } else if (al_equal(name, "ffi-read-u8")) {
-    return [2n, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"];
-  } else if (al_equal(name, "ffi-write-u8")) {
-    return [3n, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"];
-  } else if (al_equal(name, "ffi-memcpy")) {
-    return [3n, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"];
-  } else if (al_equal(name, "ffi-memset")) {
-    return [3n, "rt_ffi_memset", "rt_clo_ffi_memset"];
-  } else if (al_equal(name, "ffi-read-f64-vec")) {
-    return [2n, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"];
-  } else if (al_equal(name, "ffi-read-f64-vec-into!")) {
-    return [3n, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"];
-  } else if (al_equal(name, "ffi-write-f64-vec")) {
-    return [3n, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"];
-  } else if (al_equal(name, "ffi-read-i64-vec")) {
-    return [2n, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"];
-  } else if (al_equal(name, "ffi-write-i64-vec")) {
-    return [3n, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"];
   } else {
     return null;
   }
@@ -1333,25 +1303,7 @@ function xaBuiltinInfoR(name) {
 
 /** Builtin table partition (`st*`): string inspection, search, join, and conversion primitives. */
 function xaBuiltinInfoSt(name) {
-  if (al_equal(name, "strbuf-new")) {
-    return [1n, "rt_b_strbuf_new", "rt_clo_strbuf_new"];
-  } else if (al_equal(name, "strbufp")) {
-    return [1n, "rt_b_strbufp", "rt_clo_strbufp"];
-  } else if (al_equal(name, "strbuf-len")) {
-    return [1n, "rt_b_strbuf_len", "rt_clo_strbuf_len"];
-  } else if (al_equal(name, "strbuf-push-byte!")) {
-    return [2n, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"];
-  } else if (al_equal(name, "strbuf-push-str!")) {
-    return [2n, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"];
-  } else if (al_equal(name, "strbuf-push-slice!")) {
-    return [4n, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"];
-  } else if (al_equal(name, "strbuf-push-i64!")) {
-    return [2n, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"];
-  } else if (al_equal(name, "strbuf-to-str")) {
-    return [1n, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"];
-  } else if (al_equal(name, "strbuf-clear!")) {
-    return [1n, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"];
-  } else if (al_equal(name, "str")) {
+  if (al_equal(name, "str")) {
     return [1n, "rt_b_str", "rt_clo_str"];
   } else if (al_equal(name, "stringp")) {
     return [1n, "rt_b_stringp", "rt_clo_stringp"];
@@ -1408,16 +1360,6 @@ function xaBuiltinInfoSy(name) {
     return [1n, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
   } else if (al_equal(name, "sys-exec")) {
     return [2n, "rt_b_sys_exec", "rt_clo_sys_exec"];
-  } else if (al_equal(name, "sys-fd-read-ptr")) {
-    return [3n, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"];
-  } else if (al_equal(name, "sys-fd-read-exact-ptr")) {
-    return [3n, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"];
-  } else if (al_equal(name, "sys-fd-write-ptr")) {
-    return [3n, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"];
-  } else if (al_equal(name, "sys-fd-read-bytes")) {
-    return [2n, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"];
-  } else if (al_equal(name, "sys-fd-write-bytes")) {
-    return [4n, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"];
   } else {
     return null;
   }
@@ -1881,17 +1823,14 @@ function xaArityCheck(name, rng, argc) {
 /** Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates. */
 function xaTypeFbipBaseP(s) {
   return (
-    al_equal(s, "strbuf") ||
+    al_equal(s, "vec") ||
     (
-      al_equal(s, "vec") ||
+      al_equal(s, "map") ||
       (
-        al_equal(s, "map") ||
+        al_equal(s, "i64-vec") ||
         (
-          al_equal(s, "i64-vec") ||
-          (
-            al_equal(s, "f64-vec") ||
-            (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
-          )
+          al_equal(s, "f64-vec") ||
+          (al_equal(s, "f32-vec") || (al_equal(s, "i32-vec") || al_equal(s, "u8-vec")))
         )
       )
     )
@@ -2159,7 +2098,7 @@ function xaBuiltinTypeCtorP(s) {
 
 /** Recognizes reserved built-in type names so generic declarations reject them as type parameter names. */
 function xaBuiltinTypeNameP(s) {
-  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
+  return xaStrIn(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or");
 }
 
 /** Tail-recursive scan locating the final `/` in a qualified name to separate module prefix from local name. */
@@ -3204,8 +3143,6 @@ function xaNormSymType(s) {
     return "sym";
   } else if (al_equal(s, "slice")) {
     return "slice";
-  } else if (al_equal(s, "strbuf")) {
-    return "strbuf";
   } else if ((al_equal(s, "f64-vec") ||
     al_equal(s, "i64-vec") ||
     al_equal(s, "f32-vec") ||
@@ -3561,25 +3498,19 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64", "ffi-read-u8"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "ffi-ptr-add", "ffi-read-i64"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 3n)) {
-    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes", "bytes-find-json-special", "bytes-skip-json-ws", "sys-fd-read-ptr", "sys-fd-read-exact-ptr", "sys-fd-write-ptr", "ffi-memcpy", "ffi-memset", "ffi-write-f64-vec", "ffi-write-i64-vec"))) {
-      return 1n;
-    } else {
-      return 0n;
-    }
-  } else if (al_equal(argc, 4n)) {
-    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes"))) {
+    if (al_truthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes"))) {
       return 1n;
     } else {
       return 0n;
@@ -3591,10 +3522,8 @@ function xaTypBuiltinRetFix(hname, argc) {
 
 /** Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity. */
 function xaTypBuiltinRetBool(hname, argc) {
-  if ((al_equal(argc, 3n) && al_equal(hname, "bytes-span-eq"))) {
-    return "bool";
-  } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
+  if (al_equal(argc, 1n)) {
+    if (al_truthy(xaStrIn(hname, "null", "not", "pairp", "numberp", "stringp", "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"))) {
       return "bool";
     } else {
       return 0n;
@@ -3615,7 +3544,7 @@ function xaTypBuiltinRetStr(hname, argc) {
   if (al_truthy(xaStrIn(hname, "string-append", "cat"))) {
     return "str";
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file", "strbuf-to-str"))) {
+    if (al_truthy(xaStrIn(hname, "string-downcase", "number-to-string", "sha256", "symbol-to-string", "slice-to-string", "f64->str", "bytes-concat", "str", "mmap-file"))) {
       return "str";
     } else {
       return 0n;
@@ -3650,9 +3579,6 @@ function xaTypBuiltinRet(hname, argc) {
       const sr = xaTypBuiltinRetStr(hname, argc);
       if ((!(al_equal(sr, 0n)))) {
         return sr;
-      } else if (((al_equal(argc, 1n) && al_truthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
-        al_truthy(xaStrbufUpdateP(hname, argc)))) {
-        return "strbuf";
       } else if (((al_equal(argc, 1n) &&
           al_truthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
         (al_equal(argc, 2n) &&
@@ -3660,9 +3586,7 @@ function xaTypBuiltinRet(hname, argc) {
         return "f64";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f64-vec-from-list")) ||
         (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-f64-vec")) ||
-        (al_equal(argc, 3n) &&
-          al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!"))))) {
+        (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set"))))) {
         return "f64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "f32-vec-from-list")) ||
         (al_equal(argc, 2n) &&
@@ -3671,7 +3595,6 @@ function xaTypBuiltinRet(hname, argc) {
         return "f32-vec";
       } else if (((al_equal(argc, 2n) && al_equal(hname, "i64-vec-make")) ||
         (al_equal(argc, 1n) && al_equal(hname, "i64-vec-from-list")) ||
-        (al_equal(argc, 2n) && al_equal(hname, "ffi-read-i64-vec")) ||
         (al_equal(argc, 3n) && al_equal(hname, "i64-vec-set")))) {
         return "i64-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "i32-vec-from-list")) ||
@@ -3679,8 +3602,7 @@ function xaTypBuiltinRet(hname, argc) {
         (al_equal(argc, 3n) && al_equal(hname, "i32-vec-set")))) {
         return "i32-vec";
       } else if (((al_equal(argc, 1n) && al_equal(hname, "u8-vec-from-list")) ||
-        (al_equal(argc, 2n) &&
-          al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
+        (al_equal(argc, 2n) && al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
         (al_equal(argc, 3n) && al_equal(hname, "u8-vec-set")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {
@@ -23458,18 +23380,7 @@ function xaOpRequiredCap(hname0) {
           al_equal(nm, "ffi-read-i64") ||
           al_equal(nm, "ffi-write-i64") ||
           al_equal(nm, "ffi-read-f64") ||
-          al_equal(nm, "ffi-write-f64") ||
-          al_equal(nm, "ffi-alloc-buf") ||
-          al_equal(nm, "ffi-free-buf") ||
-          al_equal(nm, "ffi-read-u8") ||
-          al_equal(nm, "ffi-write-u8") ||
-          al_equal(nm, "ffi-memcpy") ||
-          al_equal(nm, "ffi-memset") ||
-          al_equal(nm, "ffi-read-f64-vec") ||
-          al_equal(nm, "ffi-read-f64-vec-into!") ||
-          al_equal(nm, "ffi-write-f64-vec") ||
-          al_equal(nm, "ffi-read-i64-vec") ||
-          al_equal(nm, "ffi-write-i64-vec"))) {
+          al_equal(nm, "ffi-write-f64"))) {
           return "ffi";
         } else {
           return null;
@@ -23524,15 +23435,8 @@ function xaOpRequiredCap(hname0) {
       }
       case 115n:
       {
-        if ((al_equal(nm, "sys-argv") ||
-          al_equal(nm, "sys-time-ns") ||
-          al_equal(nm, "sys-fd-read-bytes") ||
-          al_equal(nm, "sys-fd-write-bytes"))) {
+        if ((al_equal(nm, "sys-argv") || al_equal(nm, "sys-time-ns"))) {
           return "io";
-        } else if ((al_equal(nm, "sys-fd-read-ptr") ||
-          al_equal(nm, "sys-fd-read-exact-ptr") ||
-          al_equal(nm, "sys-fd-write-ptr"))) {
-          return "io+ffi";
         } else if ((al_equal(nm, "sys-stat") ||
           al_equal(nm, "sys-readdir") ||
           al_equal(nm, "sys-lstat") ||
@@ -23625,8 +23529,6 @@ function xaCapAllowedP(reqcap, allowedList) {
     return al_or(xaStrInListP("fs", allowedList), () => xaStrInListP("fs-rw", allowedList));
   } else if (al_equal(reqcap, "fs-rw")) {
     return xaStrInListP("fs", allowedList);
-  } else if (al_equal(reqcap, "io+ffi")) {
-    return (al_truthy(xaStrInListP("io", allowedList)) ? xaStrInListP("ffi", allowedList) : null);
   } else {
     return (
       al_equal(reqcap, "fs")
@@ -23937,11 +23839,17 @@ function xaCapsFromDenyMask(denyMask) {
 }
 
 /**
- * Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
- * `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
+ * Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+ * not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+ * (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
  */
 function xaCapsEffDenyMask(mod) {
-  return xaTgtCapsDeny(xaCmodTargetDesc(mod));
+  const denyMask = xaTgtCapsDeny(xaCmodTargetDesc(mod));
+  if (al_truthy(xaCmodOutObjP(mod))) {
+    return denyMask;
+  } else {
+    return (denyMask | 512n);
+  }
 }
 
 /**
@@ -25977,18 +25885,6 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
   }
 }
 
-/** Recognize the arity of each strbuf append for typing and ownership transfer. */
-function xaStrbufUpdateP(hn, argc) {
-  return al_or(
-    (
-      al_equal(argc, 2n)
-        ? xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
-        : null
-    ),
-    () => (al_equal(argc, 4n) && al_equal(hn, "strbuf-push-slice!"))
-  );
-}
-
 /** Filters builtin signatures by initial byte before checking arity and argument position. */
 function xaTypBuiltinArgType(hn, argc, idx) {
   if ((al_len(hn) === 0n)) {
@@ -26077,34 +25973,7 @@ function xaTypBuiltinArgType(hn, argc, idx) {
       case 115n:
       case 116n:
       {
-        if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
-          return 1n;
-        } else if ((al_equal(argc, 1n) && al_truthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!")))) {
-          return "strbuf";
-        } else if (al_truthy(xaStrbufUpdateP(hn, argc))) {
-          if (al_equal(idx, 0n)) {
-            return "strbuf";
-          } else if (al_equal(hn, "strbuf-push-i64!")) {
-            return 0n;
-          } else if ((al_equal(idx, 1n) && al_truthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!")))) {
-            return "str";
-          } else {
-            return 1n;
-          }
-        } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
-          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
-          if (al_equal(idx, 0n)) {
-            return "str";
-          } else {
-            return 1n;
-          }
-        } else if ((al_equal(argc, 3n) && al_equal(hn, "bytes-span-eq"))) {
-          if (al_equal(idx, 1n)) {
-            return 1n;
-          } else {
-            return "str";
-          }
-        } else if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
+        if ((al_truthy(xaStrIn(hn, "string-append", "cat")) ||
           (al_equal(argc, 2n) && al_equal(hn, "hmac-sha256")) ||
           (al_equal(argc, 1n) &&
             al_truthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp"))))) {
@@ -28184,6 +28053,112 @@ function xaGtypEffSubP(eff1, eff2) {
 }
 
 /**
+ * True when an effect record pins a DEFINITE effect (a capability set, `!pure` or a rigid effect variable) rather
+ * than `!dyn`, which already admits every effect, or an instantiated call-site placeholder still to be bound.
+ */
+function xaGtypEffDefiniteP(ef) {
+  return (
+    pairp(ef) &&
+    (
+      al_equal(head(ef), "eff") &&
+      (al_equal((nth(1n, ef) & 256n), 0n) && al_bool((xaGtypEvarsHasEuvP(nth(2n, ef)) === null)))
+    )
+  );
+}
+
+/**
+ * True when type `t0` (bound unification variables followed through `subst`) makes a definite effect claim in a
+ * POSITIVE position: a nominal effect argument (`(Router !pure)`) or a function type's effect (`(fn (i64) i64 !e)`)
+ * that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
+ * effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
+ * A function's own parameters are negative: they only constrain what the holder passes in. Effects are erased at
+ * runtime, so no value of unknown type may be cast to such a type: a `(Router !pure)` forged from `any` would let an
+ * effect-tracked call through it run its real effect uncharged.
+ */
+function xaGtypEffClaimP(stk, subst, n) {
+  return xaGtypEffClaimPolP(xaGtypClaimPushPol(stk, true, null), subst, n);
+}
+
+/** Pushes each type of `xs` onto worklist `rem` as a `(type . positive-p)` item of polarity `pol`. */
+function xaGtypClaimPushPol(xs, pol, rem) {
+  if ((pairp(xs) === null)) {
+    return rem;
+  } else {
+    return xaGtypClaimPushPol(tail(xs), pol, cons(cons(head(xs), pol), rem));
+  }
+}
+
+/** Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity. */
+function xaGtypEffClaimPolP(stk, subst, n) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const it = head(stk);
+    const t0 = xaGtypDeref(head(it), subst);
+    const pos = tail(it);
+    const rem = tail(stk);
+    if ((n > (4n * xaGtypSizeLim()))) {
+      return true;
+    } else if ((pairp(t0) === null)) {
+      return xaGtypEffClaimPolP(rem, subst, (n + 1n));
+    } else if (al_equal(head(t0), "eff")) {
+      if ((al_truthy(pos) && al_truthy(xaGtypEffDefiniteP(t0)))) {
+        return true;
+      } else {
+        return xaGtypEffClaimPolP(rem, subst, (n + 1n));
+      }
+    } else if (al_equal(head(t0), "fn")) {
+      if ((al_truthy(pos) && al_truthy(xaGtypEffDefiniteP(xaGtypFnEff(t0))))) {
+        return true;
+      } else {
+        return xaGtypEffClaimPolP(cons(cons(nth(2n, t0), pos), xaGtypClaimPushPol(nth(1n, t0), al_bool((!al_truthy(pos))), rem)), subst, (n + 1n));
+      }
+    } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
+      return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(2n, t0), pos, rem), subst, (n + 1n));
+    } else if (al_equal(head(t0), "h")) {
+      const lits = xaNthSafe(2n, t0);
+      return xaGtypEffClaimPolP((pairp(lits) ? xaGtypClaimPushPol(lits, pos, rem) : rem), subst, (n + 1n));
+    } else if ((al_equal(head(t0), "or") || al_equal(head(t0), "values"))) {
+      return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(1n, t0), pos, rem), subst, (n + 1n));
+    } else if (al_equal(head(t0), "?")) {
+      return xaGtypEffClaimPolP(cons(cons(nth(1n, t0), pos), rem), subst, (n + 1n));
+    } else if (al_equal(head(t0), "u")) {
+      return xaGtypEffClaimPolP(cons(cons(nth(1n, t0), pos), cons(cons(nth(2n, t0), pos), rem)), subst, (n + 1n));
+    } else if (al_equal(head(t0), "vn")) {
+      return xaGtypEffClaimPolP(cons(cons(nth(2n, t0), pos), rem), subst, (n + 1n));
+    } else {
+      return xaGtypEffClaimPolP(rem, subst, (n + 1n));
+    }
+  }
+}
+
+/**
+ * Binds the unbound unification variable `t2` (already dereferenced) to `any` when actual `t1` meets it with an
+ * unknown type, as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`. A variable that absorbed
+ * an unknown value is `any` from then on, exactly as one meeting a heterogeneous slot is: binding it later to
+ * `(Router !pure)` would let every value it types, the unknown one included, pass for a pure router.
+ */
+function xaGtypAbsorbUnk(t1, t2, subst) {
+  if (((t1 === null) && pairp(t2) && al_equal(head(t2), "uv"))) {
+    return xaAvlPut(xaGtypUvKey(nth(1n, t2)), null, subst);
+  } else {
+    return subst;
+  }
+}
+
+/**
+ * True when an unknown actual (`any`, or the bare `fn` / container name standing for every instance) may NOT be
+ * cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
+ */
+function xaGtypEffCastBadP(t2, subst) {
+  return (
+    (!(t2 === null))
+      ? ((!(al_equal(t2, "__err__"))) ? xaGtypEffClaimP([t2], subst, 0n) : null)
+      : null
+  );
+}
+
+/**
  * Pushes `(src . target_i)` pairs for every expected slot in `ys`, so one actual element type is checked
  * against each slot of a wider expected tuple (`(vec T N)` widening to an N-slot tuple).
  */
@@ -28510,7 +28485,8 @@ function xaGtypUnifyLoop(stk, subst) {
 
 /**
  * Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`); a uv
- * unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type.
+ * unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type. Gradual
+ * `any`, bare `fn` and bare container names stay compatible with everything except a definite effect claim.
  */
 function xaGtypUnifyLoopN(stk, subst, n0) {
   if ((stk === null)) {
@@ -28528,6 +28504,18 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
       } else {
         return cons(null, subst);
       }
+    } else if (((t1 === null) &&
+      pairp(t2) &&
+      (!(al_equal(head(t2), "eff"))) &&
+      al_truthy(xaGtypEffCastBadP(t2, subst)))) {
+      return cons(null, subst);
+    } else if (((t2 === null) &&
+      pairp(t1) &&
+      al_equal(head(t1), "eff") &&
+      (xaGtypEvarsHasEuvP(nth(2n, t1)) === null))) {
+      return cons(null, subst);
+    } else if (((t1 === null) && pairp(t2) && al_equal(head(t2), "uv"))) {
+      return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnk(t1, t2, subst), n);
     } else if (((t1 === null) || (t2 === null) || al_equal(t1, "__err__") || al_equal(t2, "__err__"))) {
       return xaGtypUnifyLoopN(rem, subst, n);
     } else if ((pairp(t1) && al_equal(head(t1), "uv"))) {
@@ -28691,7 +28679,7 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
         return cons(null, subst);
       }
     } else if ((stringp(t1) && pairp(t2) && (al_equal(head(t2), "g") || al_equal(head(t2), "m")))) {
-      if (al_truthy(xaGtypGradualCompatP(t2, t1))) {
+      if ((al_truthy(xaGtypGradualCompatP(t2, t1)) && (xaGtypEffCastBadP(t2, subst) === null))) {
         return xaGtypUnifyLoopN(rem, subst, n);
       } else {
         return cons(null, subst);
@@ -28703,7 +28691,11 @@ function xaGtypUnifyLoopN(stk, subst, n0) {
     } else if ((pairp(t1) && al_equal(head(t1), "fn") && al_equal(t2, "fn"))) {
       return xaGtypUnifyLoopN(rem, subst, n);
     } else if ((al_equal(t1, "fn") && pairp(t2) && al_equal(head(t2), "fn"))) {
-      return xaGtypUnifyLoopN(rem, subst, n);
+      if (al_truthy(xaGtypEffCastBadP(t2, subst))) {
+        return cons(null, subst);
+      } else {
+        return xaGtypUnifyLoopN(rem, subst, n);
+      }
     } else if ((pairp(t1) && al_equal(head(t1), "fn") && pairp(t2) && al_equal(head(t2), "fn"))) {
       if ((al_equal(xaListLen(nth(1n, t1)), xaListLen(nth(1n, t2))) &&
         al_truthy(xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2))))) {
@@ -29051,10 +29043,17 @@ function xaGtypPidSplitP(d1, d2, subst) {
   );
 }
 
-/** Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`. */
+/**
+ * Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
+ * an unknown actual only fails against an expected type making a definite effect claim (`xa-gtyp-eff-cast-bad-p`),
+ * and binds an open expected variable it meets to `any` (`xa-gtyp-absorb-unk`).
+ */
 function xaGtypUnifyOne(t1, t2, dyn) {
-  if (((t1 === null) ||
-    (t2 === null) ||
+  if (((t1 === null) && al_truthy(xaGtypEffCastBadP(t2, head(dyn))))) {
+    return cons(null, dyn);
+  } else if ((t1 === null)) {
+    return cons(true, cons(xaGtypAbsorbUnk(t1, xaGtypDeref(t2, head(dyn)), head(dyn)), tail(dyn)));
+  } else if (((t2 === null) ||
     al_equal(t1, "__err__") ||
     al_equal(t2, "__err__") ||
     (stringp(t1) && al_equal(t1, t2)))) {
@@ -29311,6 +29310,10 @@ function xaGtypJoinEval(t1, t2, kstk, dyn, n, strictP) {
   if (al_equal(d1, "__err__")) {
     return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
   } else if (al_equal(d2, "__err__")) {
+    return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
+  } else if (((d1 === null) && pairp(d2) && al_equal(head(d2), "eff"))) {
+    return xaGtypJoinCont(d2, kstk, dyn, n1, strictP);
+  } else if (((d2 === null) && pairp(d1) && al_equal(head(d1), "eff"))) {
     return xaGtypJoinCont(d1, kstk, dyn, n1, strictP);
   } else if (((d1 === null) || (d2 === null))) {
     return xaGtypJoinCont(null, kstk, dyn, n1, strictP);
@@ -29821,8 +29824,6 @@ function xaGtypPredKindMustP(bn, k) {
     return al_equal(k, "sym");
   } else if (al_equal(bn, "slicep")) {
     return al_equal(k, "slice");
-  } else if (al_equal(bn, "strbufp")) {
-    return al_equal(k, "strbuf");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -30054,19 +30055,15 @@ function xaGtypVnPredMatchP(bn, inner) {
  * the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
  */
 function xaGtypNarrowPredBnP(bn) {
-  return (
-    al_equal(bn, "strbufp")
-      ? true
-      : al_or(
-        xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
-        () => al_or(
-          xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
-          () => al_or(
-            xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-            () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
-          )
-        )
+  return al_or(
+    xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+    () => al_or(
+      xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+      () => al_or(
+        xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
+        () => xaStrIn(bn, "vecp", "__xa_plain_vec_p")
       )
+    )
   );
 }
 
@@ -30095,7 +30092,6 @@ function xaGtypNarrowPredType(bn, cur, truth) {
         (al_equal(bn, "numberp") && al_equal(inner, "i64")) ||
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
-        (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (pairp(inner) && al_equal(head(inner), "g") && al_equal(nth(1n, inner), "pid")))) ||
@@ -30167,12 +30163,6 @@ function xaGtypNarrowPredType(bn, cur, truth) {
   } else if (al_equal(bn, "slicep")) {
     if (al_truthy(xaGtypNarrowScalarOkP(inner, "slice"))) {
       return cons(true, "slice");
-    } else {
-      return cons(true, "__err__");
-    }
-  } else if (al_equal(bn, "strbufp")) {
-    if (al_truthy(xaGtypNarrowScalarOkP(inner, "strbuf"))) {
-      return cons(true, "strbuf");
     } else {
       return cons(true, "__err__");
     }
@@ -30644,7 +30634,9 @@ function xaGtypCaseArmEnv(scrut, cl, env, state, dyn) {
 
 /**
  * Unifies actual call argument types against expected parameter types during generic checking, raising capability
- * errors on function sub-effect mismatches and type errors on all other mismatches.
+ * errors on function sub-effect mismatches and type errors on all other mismatches. A gradual `any` argument skips
+ * the check unless the parameter makes a definite effect claim (`xa-gtyp-eff-cast-bad-p`), which it never satisfies;
+ * an open parameter variable it meets becomes `any` (`xa-gtyp-absorb-unk`).
  */
 function xaGtypChkArgPairs(hn, args, exps, state, dyn) {
   if (((args === null) || (exps === null))) {
@@ -30652,8 +30644,12 @@ function xaGtypChkArgPairs(hn, args, exps, state, dyn) {
   } else {
     const ta = head(args);
     const tk = head(exps);
-    if (((ta === null) || (tk === null))) {
-      return xaGtypChkArgPairs(hn, tail(args), tail(exps), state, dyn);
+    if (((tk === null) || ((ta === null) && (xaGtypEffCastBadP(tk, head(dyn)) === null)))) {
+      return xaGtypChkArgPairs(hn, tail(args), tail(exps), state, (
+        (ta === null)
+          ? cons(xaGtypAbsorbUnk(ta, xaGtypDeref(tk, head(dyn)), head(dyn)), tail(dyn))
+          : dyn
+      ));
     } else {
       const ur = xaGtypCompatOne(ta, tk, dyn);
       if (al_truthy(head(ur))) {
@@ -33507,41 +33503,74 @@ function xaGtypEvarsAnyInP(evs, fneff) {
   }
 }
 
-/** Substitutes each rigid effect variable in `evs` using `emap` (`'dyn` or unbound yields `nil` for dynamic/unconstrained). */
-function xaGtypSubstEffVarsLoop(evs, fneff, emap, mask, outevs) {
+/**
+ * Substitutes each rigid effect variable in `evs` using `emap`. A variable bound to an UNKNOWN effect stands for
+ * `!dyn` (bit 256): always for `'ndyn` (an argument of unknown type met it where nothing but this checker
+ * accounts for it, such as the nominal `!e` of `(Router !e)`) and, for a nominal effect argument of a TYPE
+ * (`nomty`), for `'dyn` too, so an unknown effect never reads back as a definite one a later `(Router !pure)`
+ * could claim. An unbound variable (no argument mentions it, or the argument was the `nil` literal) and any
+ * other `'dyn` binding (whose callable the capability pass's typed-effect argument checks account for)
+ * contribute nothing; when nothing else remains (`open`) the result is `nil`, the unconstrained effect.
+ */
+function xaGtypSubstEffVarsLoop(evs, fneff, emap, mask, outevs, nomty, open) {
   if ((evs === null)) {
-    return ["eff", mask, outevs];
+    if ((al_truthy(open) && al_equal(mask, 0n) && (outevs === null))) {
+      return null;
+    } else {
+      return ["eff", mask, outevs];
+    }
   } else {
     const ev = head(evs);
     if ((stringp(ev) && al_truthy(xaStrInListP(ev, fneff)))) {
       const hit = xaAvlGet(ev, emap);
-      if (((hit === null) || al_eq(tail(hit), sym("dyn")))) {
-        return null;
+      const hv = ((hit === null) ? null : tail(hit));
+      if ((al_eq(hv, sym("ndyn")) || (al_truthy(nomty) && al_eq(hv, sym("dyn"))))) {
+        return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, (mask | 256n), outevs, nomty, open);
+      } else if (((hv === null) || al_eq(hv, sym("dyn")))) {
+        return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, mask, outevs, nomty, true);
       } else {
-        const he = tail(hit);
-        return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, (mask | nth(1n, he)), xaFncapUnionCaps(nth(2n, he), outevs));
+        return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, (mask | nth(1n, hv)), xaFncapUnionCaps(nth(2n, hv), outevs), nomty, open);
       }
     } else {
-      return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, mask, ((stringp(ev) && al_truthy(xaStrInListP(ev, outevs))) ? outevs : cons(ev, outevs)));
+      return xaGtypSubstEffVarsLoop(tail(evs), fneff, emap, mask, ((stringp(ev) && al_truthy(xaStrInListP(ev, outevs))) ? outevs : cons(ev, outevs)), nomty, open);
     }
   }
 }
 
-/** Rewrites one `("eff" mask evars)` record under `mode` (`'inst`, `'erase`, or `'subst` via `emap`). */
-function xaGtypEffSubstOne(ef, fneff, emap, mode) {
+/** Drops the effect variables of `fneff` from `evs`, keeping every other entry in order. */
+function xaGtypEvarsMinus(evs, fneff, acc) {
+  if ((evs === null)) {
+    return reverse(acc);
+  } else if ((stringp(head(evs)) && al_truthy(xaStrInListP(head(evs), fneff)))) {
+    return xaGtypEvarsMinus(tail(evs), fneff, acc);
+  } else {
+    return xaGtypEvarsMinus(tail(evs), fneff, cons(head(evs), acc));
+  }
+}
+
+/**
+ * Rewrites one `("eff" mask evars)` record under `mode`: `'inst` (call-site placeholders), `'erase` (a
+ * first-class reference, which no call instantiates), `'subst` (a call's charge via `emap`) or `'substt` (an
+ * instantiated TYPE via `emap`). `nomp` marks a nominal effect argument (`!e` of `(Router !e)`) rather than a
+ * function type's effect slot: erasing one, or substituting a `'dyn` binding into one, yields `!dyn` instead of
+ * the unconstrained `nil`, which would let the value pass for `(Router !pure)` and charge nothing.
+ */
+function xaGtypEffSubstOne(ef, fneff, emap, mode, nomp) {
   if (((ef === null) || (fneff === null))) {
     return ef;
   } else if (al_eq(mode, sym("inst"))) {
     return ["eff", nth(1n, ef), xaGtypInstEffVars(nth(2n, ef), fneff, null)];
   } else if (al_eq(mode, sym("erase"))) {
-    if (al_truthy(xaGtypEvarsAnyInP(nth(2n, ef), fneff))) {
-      return null;
-    } else {
+    if ((xaGtypEvarsAnyInP(nth(2n, ef), fneff) === null)) {
       return ef;
+    } else if (al_truthy(nomp)) {
+      return ["eff", (nth(1n, ef) | 256n), xaGtypEvarsMinus(nth(2n, ef), fneff, null)];
+    } else {
+      return null;
     }
   } else {
     if (al_truthy(xaGtypEvarsAnyInP(nth(2n, ef), fneff))) {
-      return xaGtypSubstEffVarsLoop(nth(2n, ef), fneff, emap, nth(1n, ef), null);
+      return xaGtypSubstEffVarsLoop(nth(2n, ef), fneff, emap, nth(1n, ef), null, (al_truthy(nomp) ? al_eq(mode, sym("substt")) : null), null);
     } else {
       return ef;
     }
@@ -33557,7 +33586,7 @@ function xaGtypRwEffEval(ty, fneff, emap, mode, kstk) {
     if (al_equal(tg, "fn")) {
       const ps = nth(1n, ty);
       const rt = nth(2n, ty);
-      const ef = xaGtypEffSubstOne(xaGtypFnEff(ty), fneff, emap, mode);
+      const ef = xaGtypEffSubstOne(xaGtypFnEff(ty), fneff, emap, mode, null);
       if ((ps === null)) {
         return xaGtypRwEffEval(rt, fneff, emap, mode, cons([1n, null, ef], kstk));
       } else {
@@ -33591,7 +33620,7 @@ function xaGtypRwEffEval(ty, fneff, emap, mode, kstk) {
     } else if (al_equal(tg, "u")) {
       return xaGtypRwEffEval(nth(1n, ty), fneff, emap, mode, cons([6n, nth(2n, ty)], kstk));
     } else if (al_equal(tg, "eff")) {
-      return xaGtypRwEffCont(xaGtypEffSubstOne(ty, fneff, emap, mode), fneff, emap, mode, kstk);
+      return xaGtypRwEffCont(xaGtypEffSubstOne(ty, fneff, emap, mode, true), fneff, emap, mode, kstk);
     } else if (al_equal(tg, "vn")) {
       return xaGtypRwEffEval(nth(2n, ty), fneff, emap, mode, cons([8n, nth(1n, ty), nth(3n, ty), xaNthSafe(4n, ty)], kstk));
     } else {
@@ -33684,7 +33713,7 @@ function xaGtypBindEffEvarsK(pevs, aef, fneff, emap, invp) {
     if ((stringp(ev) && al_truthy(xaStrInListP(ev, fneff)))) {
       const hit = xaAvlGet(ev, emap);
       const _ic = xaGtypChkEffInvariant(ev, hit, aef, invp);
-      const nval = ((aef === null) ? sym("dyn") : ((hit === null) ? aef : (al_eq(tail(hit), sym("dyn")) ? sym("dyn") : ["eff", (nth(1n, tail(hit)) | nth(1n, aef)), xaFncapUnionCaps(nth(2n, aef), nth(2n, tail(hit)))])));
+      const nval = (((!(hit === null)) && al_eq(tail(hit), sym("ndyn"))) ? sym("ndyn") : ((aef === null) ? sym("dyn") : ((hit === null) ? aef : (al_eq(tail(hit), sym("dyn")) ? sym("dyn") : ["eff", (nth(1n, tail(hit)) | nth(1n, aef)), xaFncapUnionCaps(nth(2n, aef), nth(2n, tail(hit)))]))));
       return xaGtypBindEffEvarsK(tail(pevs), aef, fneff, xaAvlPut(ev, nval, emap), invp);
     } else {
       return xaGtypBindEffEvarsK(tail(pevs), aef, fneff, emap, invp);
@@ -33700,6 +33729,7 @@ function xaGtypChkEffInvariant(ev, hit, aef, invp) {
   if (((!(invp === null)) &&
     (!(hit === null)) &&
     (!(al_eq(tail(hit), sym("dyn")))) &&
+    (!(al_eq(tail(hit), sym("ndyn")))) &&
     (!(aef === null)) &&
     (al_equal(xaGtypFmtEff(tail(hit)), xaGtypFmtEff(aef)) === null))) {
     throw new Error(("Type error: effect argument !" + (ev + (" of an invariant type is bound to both " + (xaGtypFmtEff(tail(hit)) + (" and " + xaGtypFmtEff(aef)))))));
@@ -33786,7 +33816,180 @@ function xaGtypEffSeqTagP(nm) {
   return xaStrIn(nm, "vec", "list", "pvec", "tuple");
 }
 
-/** Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg types. */
+/**
+ * Marks every effect variable of `fneff` in `evs` as bound to an UNKNOWN effect `val` (`'dyn` or `'ndyn`, see
+ * `xa-gtyp-subst-eff-vars-loop`); `'ndyn` absorbs every other binding and `'dyn` absorbs all but `'ndyn`.
+ */
+function xaGtypBindEffMark(evs, fneff, emap, val) {
+  if ((evs === null)) {
+    return emap;
+  } else {
+    const ev = head(evs);
+    if ((stringp(ev) && al_truthy(xaStrInListP(ev, fneff)))) {
+      const hit = xaAvlGet(ev, emap);
+      return xaGtypBindEffMark(tail(evs), fneff, (((!(hit === null)) && al_eq(tail(hit), sym("ndyn"))) ? emap : xaAvlPut(ev, val, emap)), val);
+    } else {
+      return xaGtypBindEffMark(tail(evs), fneff, emap, val);
+    }
+  }
+}
+
+/**
+ * Splits the effect variables a worklist of parameter types mentions into `(fnevs . nomevs)`: those in a
+ * function type's own effect slot, where the capability pass checks every callable passed for the effect it
+ * instantiates, and those passed as a NOMINAL effect argument (`!e` of `(Router !e)`), which nothing but this
+ * checker accounts for. Parameter types are finite trees with no unification variable followed, so the walk ends.
+ */
+function xaGtypTypeEvarsSplit(stk, fnevs, nomevs) {
+  if ((stk === null)) {
+    return cons(fnevs, nomevs);
+  } else {
+    const t0 = head(stk);
+    const rem = tail(stk);
+    if ((pairp(t0) === null)) {
+      return xaGtypTypeEvarsSplit(rem, fnevs, nomevs);
+    } else if (al_equal(head(t0), "eff")) {
+      return xaGtypTypeEvarsSplit(rem, fnevs, xaFncapUnionCaps(nth(2n, t0), nomevs));
+    } else if (al_equal(head(t0), "fn")) {
+      const ef = xaGtypFnEff(t0);
+      const r1 = cons(nth(2n, t0), xaRevPrepend(nth(1n, t0), rem));
+      return xaGtypTypeEvarsSplit(r1, (pairp(ef) ? xaFncapUnionCaps(nth(2n, ef), fnevs) : fnevs), nomevs);
+    } else if ((al_equal(head(t0), "g") || al_equal(head(t0), "m"))) {
+      const lits = xaNthSafe(3n, t0);
+      return xaGtypTypeEvarsSplit(xaRevPrepend(nth(2n, t0), (pairp(lits) ? xaRevPrepend(lits, rem) : rem)), fnevs, nomevs);
+    } else if (al_equal(head(t0), "h")) {
+      const lits = xaNthSafe(2n, t0);
+      return xaGtypTypeEvarsSplit((pairp(lits) ? xaRevPrepend(lits, rem) : rem), fnevs, nomevs);
+    } else if ((al_equal(head(t0), "or") || al_equal(head(t0), "values"))) {
+      return xaGtypTypeEvarsSplit(xaRevPrepend(nth(1n, t0), rem), fnevs, nomevs);
+    } else if (al_equal(head(t0), "?")) {
+      return xaGtypTypeEvarsSplit(cons(nth(1n, t0), rem), fnevs, nomevs);
+    } else if (al_equal(head(t0), "u")) {
+      return xaGtypTypeEvarsSplit(cons(nth(1n, t0), cons(nth(2n, t0), rem)), fnevs, nomevs);
+    } else if (al_equal(head(t0), "vn")) {
+      return xaGtypTypeEvarsSplit(cons(nth(2n, t0), rem), fnevs, nomevs);
+    } else {
+      return xaGtypTypeEvarsSplit(rem, fnevs, nomevs);
+    }
+  }
+}
+
+/**
+ * Binds every effect variable of `fneff` the parameter-type worklist `pts` mentions to an unknown effect, as an
+ * argument of unknown type demands: `'dyn` in a callback's own effect slot, `'ndyn` everywhere else.
+ */
+function xaGtypBindEffUnknown(pts, fneff, emap) {
+  const sp = xaGtypTypeEvarsSplit(pts, null, null);
+  return xaGtypBindEffMark(tail(sp), fneff, xaGtypBindEffMark(head(sp), fneff, emap, sym("dyn")), sym("ndyn"));
+}
+
+/**
+ * Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
+ * them, so no argument can bind them.
+ */
+function xaGtypRetOnlyEvars(rawps, fneff) {
+  if ((fneff === null)) {
+    return null;
+  } else {
+    return xaGtypEvarsMinus(fneff, xaFncapRawtEvars(rawps, null), null);
+  }
+}
+
+/**
+ * The `("eff" mask nil)` record of `fn`'s own inferred capabilities when it has return-only effect variables
+ * and some capability, else nil. Every callable `fn`'s body builds into its result is charged to `fn`, so those
+ * capabilities bound what a callback typed with such a variable can do; a function with none keeps the variable
+ * polymorphic, as the phantom effect argument of a generated constructor (`make-Phantom`) needs.
+ */
+function xaGtypRetOnlyEff(fn, rawps, fneff, st0) {
+  if ((xaGtypRetOnlyEvars(rawps, fneff) === null)) {
+    return null;
+  } else {
+    const ce = xaGtypFnCapEff(fn, st0);
+    const m = (pairp(ce) ? nth(1n, ce) : 0n);
+    if ((numberp(m) && (!(al_equal(m, 0n))))) {
+      return ["eff", m, null];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Binds each effect variable of `evs` the call left unbound in `emap` to `eff`. */
+function xaGtypBindRoLoop(evs, eff, emap) {
+  if ((evs === null)) {
+    return emap;
+  } else if ((!(xaAvlGet(head(evs), emap) === null))) {
+    return xaGtypBindRoLoop(tail(evs), eff, emap);
+  } else {
+    return xaGtypBindRoLoop(tail(evs), eff, xaAvlPut(head(evs), eff, emap));
+  }
+}
+
+/**
+ * Binds the return-only effect variables of a call to `hn` to `hn`'s own capabilities (`xa-gtyp-ret-only-eff`),
+ * so `(specs ls)` of `(def (specs !e) ((ls (list i64))) -> (list (ChildSpec sym sym !e)) (!io !actors !e) ...)`
+ * reads back as `(list (ChildSpec sym sym (!io !actors)))`, never as a polymorphic result passing for `!pure`.
+ */
+function xaGtypBindRetOnly(hn, rawps, fneff, st0, emap) {
+  const eff = xaGtypRetOnlyEff(hn, rawps, fneff, st0);
+  if ((eff === null)) {
+    return emap;
+  } else {
+    return xaGtypBindRoLoop(xaGtypRetOnlyEvars(rawps, fneff), eff, emap);
+  }
+}
+
+/**
+ * Extends the skolem type map of `fn`'s body check so each return-only effect variable reads as `fn`'s own
+ * capabilities (`xa-gtyp-ret-only-eff`), exactly what every call site binds it to.
+ */
+function xaGtypRetOnlyTmap(fn, rawps, st0, tmap) {
+  const fneff = ((st0 === null) ? null : xaSbGetVal((" ?gfneff:" + fn), st0));
+  const eff = xaGtypRetOnlyEff(fn, rawps, fneff, st0);
+  if ((eff === null)) {
+    return tmap;
+  } else {
+    return xaGtypRoTmapLoop(xaGtypRetOnlyEvars(rawps, fneff), eff, tmap);
+  }
+}
+
+/** Maps the effect token `!ev` of each `ev` in `evs` to `eff` in `tmap`. */
+function xaGtypRoTmapLoop(evs, eff, tmap) {
+  if ((evs === null)) {
+    return tmap;
+  } else {
+    return xaGtypRoTmapLoop(tail(evs), eff, xaAvlPut(("!" + head(evs)), eff, tmap));
+  }
+}
+
+/**
+ * True when actual type `at` says nothing about the effects the structured parameter type `pt` carries: gradual
+ * `any`, an unbound unification variable, the heterogeneous-slot marker, a heterogeneous literal that records no
+ * element types, or a bare container name standing for any instance of `pt`. A `(Router !e)` parameter met by
+ * such an argument cannot bind `!e`; leaving it unbound would charge nothing for the callbacks inside.
+ */
+function xaGtypEffAtUnknownP(pt, at) {
+  if ((at === null)) {
+    return true;
+  } else if (al_equal(at, "__het__")) {
+    return true;
+  } else if (stringp(at)) {
+    return ((al_equal(head(pt), "g") || al_equal(head(pt), "m")) ? xaGtypGradualCompatP(pt, at) : null);
+  } else if (al_equal(head(at), "uv")) {
+    return true;
+  } else if (al_equal(head(at), "h")) {
+    return al_bool((xaGtypHetElems(at) === null));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
+ * types. An argument of unknown type binds the variables it meets to an unknown effect (`xa-gtyp-bind-eff-unknown`),
+ * and so does an actual effect that still holds a call-site placeholder; the `nil` literal binds nothing.
+ */
 function xaGtypBindEffWork(stk, fneff, subst, emap) {
   if ((stk === null)) {
     return emap;
@@ -33795,25 +33998,35 @@ function xaGtypBindEffWork(stk, fneff, subst, emap) {
     const rem = tail(stk);
     const pt = head(pr);
     const at = xaGtypDeref(tail(pr), subst);
-    if (((pt === null) || (pairp(pt) === null))) {
+    if (((pt === null) || (pairp(pt) === null) || al_equal(at, "nil") || al_equal(at, "__err__"))) {
       return xaGtypBindEffWork(rem, fneff, subst, emap);
     } else {
       const tg = head(pt);
-      if (al_equal(tg, "fn")) {
+      if (((xaStrIn(tg, "eff", "fn", "?", "or") === null) && al_truthy(xaGtypEffAtUnknownP(pt, at)))) {
+        return xaGtypBindEffWork(rem, fneff, subst, xaGtypBindEffUnknown([pt], fneff, emap));
+      } else if ((pairp(at) && al_equal(head(at), "u"))) {
+        return xaGtypBindEffWork(cons(cons(pt, nth(1n, at)), cons(cons(pt, nth(2n, at)), rem)), fneff, subst, emap);
+      } else if (((!(al_equal(tg, "or"))) && al_truthy(xaGtypOrP(at)))) {
+        return xaGtypBindEffWork(xaGtypPushOneToAll(pt, nth(1n, at), rem), fneff, subst, emap);
+      } else if (((!(al_equal(tg, "?"))) && pairp(at) && al_equal(head(at), "?"))) {
+        return xaGtypBindEffWork(cons(cons(pt, nth(1n, at)), rem), fneff, subst, emap);
+      } else if (al_equal(tg, "fn")) {
         const pef = xaGtypFnEff(pt);
         const atfn = (pairp(at) && al_equal(head(at), "fn"));
-        const aef = (al_truthy(atfn) ? xaGtypFnEff(at) : null);
+        const aef0 = (al_truthy(atfn) ? xaGtypFnEff(at) : null);
+        const aef = ((pairp(aef0) && al_truthy(xaGtypEvarsHasEuvP(nth(2n, aef0)))) ? null : aef0);
         const emap1 = (
           ((!(pef === null)) && al_truthy(xaGtypEvarsAnyInP(nth(2n, pef), fneff)))
             ? xaGtypBindEffEvars(nth(2n, pef), aef, fneff, emap)
             : emap
         );
+        const emap2 = (al_truthy(atfn) ? emap1 : xaGtypBindEffUnknown(cons(nth(2n, pt), nth(1n, pt)), fneff, emap1));
         const s1 = (
           al_truthy(atfn)
             ? xaGtypPushTypePairs(nth(1n, pt), nth(1n, at), cons(cons(nth(2n, pt), nth(2n, at)), rem))
             : rem
         );
-        return xaGtypBindEffWork(s1, fneff, subst, emap1);
+        return xaGtypBindEffWork(s1, fneff, subst, emap2);
       } else if (al_equal(tg, "?")) {
         if ((pairp(at) && al_equal(head(at), "?"))) {
           return xaGtypBindEffWork(cons(cons(nth(1n, pt), nth(1n, at)), rem), fneff, subst, emap);
@@ -33868,13 +34081,9 @@ function xaGtypBindEffWork(stk, fneff, subst, emap) {
         const es = xaGtypEffVecElems(at);
         return xaGtypBindEffWork(((es === null) ? rem : xaGtypPushOneToAll(nth(2n, pt), es, rem)), fneff, subst, emap);
       } else if (al_equal(tg, "eff")) {
-        return xaGtypBindEffWork(rem, fneff, subst, (
-          al_truthy(xaGtypEvarsAnyInP(nth(2n, pt), fneff))
-            ? xaGtypBindEffEvarsK(nth(2n, pt), ((pairp(at) && al_equal(head(at), "eff")) ? at : null), fneff, emap, true)
-            : emap
-        ));
+        return xaGtypBindEffWork(rem, fneff, subst, (((at === null) || (xaGtypEvarsAnyInP(nth(2n, pt), fneff) === null)) ? emap : ((pairp(at) && al_equal(head(at), "eff") && (xaGtypEvarsHasEuvP(nth(2n, at)) === null)) ? xaGtypBindEffEvarsK(nth(2n, pt), at, fneff, emap, true) : xaGtypBindEffMark(nth(2n, pt), fneff, emap, sym("ndyn")))));
       } else {
-        return xaGtypBindEffWork(rem, fneff, subst, emap);
+        return xaGtypBindEffWork(rem, fneff, subst, xaGtypBindEffUnknown([pt], fneff, emap));
       }
     }
   }
@@ -34032,7 +34241,7 @@ function xaGtypLamEffTyFold(stk, efdecl, subst, mask, evs) {
     } else if ((pairp(vt) && al_equal(head(vt), "u"))) {
       return xaGtypLamEffTyFold(cons(cons(rawp, nth(1n, vt)), cons(cons(rawp, nth(2n, vt)), rem)), efdecl, subst, mask, evs);
     } else if ((!(xaEffTokenName(rawp) === null))) {
-      if ((pairp(vt) && al_equal(head(vt), "eff"))) {
+      if ((pairp(vt) && al_equal(head(vt), "eff") && (xaGtypEvarsHasEuvP(nth(2n, vt)) === null))) {
         return xaGtypLamEffTyFold(rem, efdecl, subst, (mask | nth(1n, vt)), xaFncapUnionCaps(nth(2n, vt), evs));
       } else {
         return null;
@@ -34659,10 +34868,11 @@ function xaGtypBindMvletSlots(vars, ts, env, state, dyn) {
 }
 
 /**
- * Binds `mv-let`/`bind` variables when the producer type is unknown (`any`/`"__err__"`/`"uv"`), validating any
- * explicit annotations and binding unannotated variables to `nil`.
+ * Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
+ * any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
+ * annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
  */
-function xaGtypBindMvletAny(vars, env, state, dyn) {
+function xaGtypBindMvletAny(vars, prod, env, state, dyn) {
   if ((vars === null)) {
     return cons(env, dyn);
   } else {
@@ -34673,9 +34883,14 @@ function xaGtypBindMvletAny(vars, env, state, dyn) {
       const rawt = nth(1n, v);
       const _v = xaGtypValidateBinderType(rawt, state);
       const declt = xaGtypRawEval(rawt, al_vec_ref(state, 7n), st0, null);
-      return xaGtypBindMvletAny(tail(vars), xaGtypEnvPut(nm, declt, env), state, dyn);
+      const _c = (
+        ((!(al_equal(prod, "__err__"))) && al_truthy(xaGtypEffCastBadP(declt, head(dyn))))
+          ? (() => { throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": bind/mv-let binder " + (nm + (" expected " + (xaGtypFmtEval(declt, head(dyn), null) + ", got any"))))))); })()
+          : true
+      );
+      return xaGtypBindMvletAny(tail(vars), prod, xaGtypEnvPut(nm, declt, env), state, dyn);
     } else {
-      return xaGtypBindMvletAny(tail(vars), xaGtypEnvPut(nm, null, env), state, dyn);
+      return xaGtypBindMvletAny(tail(vars), prod, xaGtypEnvPut(nm, null, env), state, dyn);
     }
   }
 }
@@ -34703,7 +34918,7 @@ function xaGtypBindMvlet(vars, pt, env, state, dyn) {
     if ((al_equal(nvars, 1n) && pairp(dpt) && al_equal(head(dpt), "uv") && pairp(head(vars)))) {
       return xaGtypBindMvletSlots(vars, [dpt], env, state, dyn);
     } else {
-      return xaGtypBindMvletAny(vars, env, state, dyn);
+      return xaGtypBindMvletAny(vars, dpt, env, state, dyn);
     }
   } else if (al_equal(nvars, 1n)) {
     return xaGtypBindMvletSlots(vars, [dpt], env, state, dyn);
@@ -34744,7 +34959,7 @@ function xaGtypFnRefType(nm, state, dyn) {
     const gid1 = tail(fr);
     const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);
     const iptypes = ((fneff === null) ? iptypes0 : xaGtypInstEffPtypes(iptypes0, fneff, null));
-    const feff1 = ((fneff === null) ? feff : xaGtypEffSubstOne(feff, fneff, null, sym("erase")));
+    const feff1 = ((fneff === null) ? feff : xaGtypEffSubstOne(feff, fneff, null, sym("erase"), null));
     if ((!(rawret === null))) {
       const iret0 = xaGtypRawEval(rawret, tmap1, st0, null);
       const iret = ((fneff === null) ? iret0 : xaGtypRwEffEval(iret0, fneff, null, sym("erase"), null));
@@ -34838,6 +35053,20 @@ function xaGtypChkCallEffAllowed(callee, feff, state) {
 }
 
 /**
+ * Effect parameters of the function being checked. They are rigid inside its body, so a call through a callback
+ * typed with one is charged that very variable instead of instantiating it from the call's own arguments (which
+ * would let `(funcall (R2-h x) pure-router)` read `x`'s `!e` as `!pure`).
+ */
+function xaGtypScopeEvars(state) {
+  const st0 = al_vec_ref(state, 3n);
+  if ((st0 === null)) {
+    return null;
+  } else {
+    return xaSbGetVal((" ?gfneff:" + al_vec_ref(state, 0n)), st0);
+  }
+}
+
+/**
  * Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
  * arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
  * `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments.
@@ -34856,7 +35085,7 @@ function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
     if ((!(al_equal(want, got)))) {
       throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": call to " + (callee + (" expects " + (String(want) + ((al_equal(want, 1n) ? " argument, got " : " arguments, got ") + String(got)))))))));
     } else {
-      const evs = ((feff === null) ? null : nth(2n, feff));
+      const evs = xaGtypEvarsMinus(((feff === null) ? null : nth(2n, feff)), xaGtypScopeEvars(state), null);
       const hasEv = pairp(evs);
       const fps1 = (al_truthy(hasEv) ? xaGtypInstEffPtypes(fps, evs, null) : fps);
       const la = xaGtypLitArgs(args_orig, arg_vals, fps1, env, state, dyn, null);
@@ -34868,9 +35097,9 @@ function xaGtypCallFnType(callee, ftype, arg_vals, args_orig, env, state, dyn) {
           ? xaGtypBindEffWork(xaGtypPushTypePairs(fps, arg_vals, null), evs, head(dyn2), null)
           : null
       );
-      const feff2 = ((emap === null) ? feff : xaGtypEffSubstOne(feff, evs, emap, sym("subst")));
+      const feff2 = ((emap === null) ? feff : xaGtypEffSubstOne(feff, evs, emap, sym("subst"), null));
       const _efok = xaGtypChkCallEffAllowed(callee, feff2, state);
-      const fret2 = ((emap === null) ? fret : xaGtypRwEffEval(fret, evs, emap, sym("subst"), null));
+      const fret2 = ((emap === null) ? fret : xaGtypRwEffEval(fret, evs, emap, sym("substt"), null));
       return cons(xaGtypResolveEval(fret2, head(dyn2), null), dyn2);
     }
   } else if ((pairp(ft) && al_equal(head(ft), "uv"))) {
@@ -35086,6 +35315,62 @@ function xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn) 
 }
 
 /**
+ * Rejects a parallel worker (a `pmap`/`pmap-vec`/`pfold` callable, a `par-let` thunk or a `future` body) whose type
+ * `wt` carries a definite effect other than `!pure`. Workers run on other threads with no capability at all, so an
+ * effect a worker body performs, such as the instantiated `!io` of `(dispatch r x)` on an `(Router !io)`, is an
+ * error rather than a charge on the enclosing function. An unknown effect is left to the capability pass.
+ */
+function xaGtypChkWorkerPure(hn, wt, state, dyn) {
+  const ft = xaGtypDeref(wt, head(dyn));
+  return xaGtypChkWorkerEff(hn, ((pairp(ft) && al_equal(head(ft), "fn")) ? xaGtypFnEff(ft) : null), state);
+}
+
+/** `xa-gtyp-chk-worker-pure` for a worker whose static effect `ef` is already known (`nil` when unknown). */
+function xaGtypChkWorkerEff(hn, ef, state) {
+  if ((pairp(ef) &&
+    al_equal(head(ef), "eff") &&
+    ((!(al_equal(nth(1n, ef), 0n))) || (!(nth(2n, ef) === null))))) {
+    throw new Error(("Capability error in " + (al_vec_ref(state, 0n) + (": parallel worker of " + (hn + (" must be pure, got effect " + xaGtypFmtEff(ef)))))));
+  } else {
+    return true;
+  }
+}
+
+/** Applies `xa-gtyp-chk-worker-pure` to every worker type in `wts`. */
+function xaGtypChkWorkersPure(hn, wts, state, dyn) {
+  if ((wts === null)) {
+    return true;
+  } else {
+    const _w = xaGtypChkWorkerPure(hn, head(wts), state, dyn);
+    return xaGtypChkWorkersPure(hn, tail(wts), state, dyn);
+  }
+}
+
+/**
+ * `(list T)` when `(apply vec lst)` spreads a list `lst` of element type `T` into the unshadowed `vec` builtin, else
+ * nil. The vector holds exactly the list's elements, so it is typed `(vec T)` rather than `any`, which a binding
+ * such as `((entries (vec (Route v w !e))) (apply vec routes))` could not accept for its definite effect claim.
+ */
+function xaGtypApplyVecElem(args_orig, arg_vals, env, state, subst) {
+  if ((pairp(args_orig) &&
+    symbolp(head(args_orig)) &&
+    al_equal(xaBiName(String(head(args_orig))), "vec") &&
+    al_truthy(xaGtypBuiltinHeadP(String(head(args_orig)), env, state)))) {
+    const lt = xaGtypDeref(nth(1n, arg_vals), subst);
+    if ((pairp(lt) &&
+      al_equal(head(lt), "g") &&
+      al_equal(nth(1n, lt), "list") &&
+      al_equal(xaListLen(nth(2n, lt)), 1n))) {
+      return [xaGtypResolveEval(head(nth(2n, lt)), subst, null)];
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
  * Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
  * `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
  * `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
@@ -35095,6 +35380,10 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
   if ((al_equal(hn, "funcall") && pairp(arg_vals))) {
     const _sl0 = (pairp(args_orig) ? xaGtypChkStrictLamArgs([head(args_orig)], null, state, dyn) : true);
     return xaGtypCallFnType("funcall", head(arg_vals), tail(arg_vals), (pairp(args_orig) ? tail(args_orig) : null), env, state, dyn);
+  } else if ((al_equal(hn, "apply") &&
+    al_equal(argc, 2n) &&
+    (!(xaGtypApplyVecElem(args_orig, arg_vals, env, state, head(dyn)) === null)))) {
+    return cons(["g", "vec", [head(xaGtypApplyVecElem(args_orig, arg_vals, env, state, head(dyn)))]], dyn);
   } else if ((al_equal(hn, "apply") &&
     pairp(arg_vals) &&
     al_truthy((() => {
@@ -35115,6 +35404,7 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
     const dyn2 = xaGtypChkArgPairs(hn, arg_vals, [fexp, cexp], state, dyn1);
     const _sl = xaGtypChkStrictLamArgs(args_orig, [fexp, cexp], state, dyn2);
     const dyn3 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, [fexp, cexp], env, state, dyn2);
+    const _wp = xaGtypChkWorkerPure(hn, head(arg_vals), state, dyn3);
     const rb = xaGtypResolveEval(ub, head(dyn3), null);
     if (((rb === null) || (xaGtypOwnUvOrNil(rb, (gid + 1n)) === null))) {
       return cons(ctor, dyn3);
@@ -35150,6 +35440,7 @@ function xaGtypEvalHoBi(hn, argc, args_orig, arg_vals, env, state, dyn) {
     const dyn2 = xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1);
     const _sl = xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2);
     const dyn3 = xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2);
+    const _wp = xaGtypChkWorkersPure(hn, [nth(0n, arg_vals), nth(1n, arg_vals)], state, dyn3);
     const tinit0 = xaGtypResolveEval(uacc, head(dyn3), null);
     const tinit = xaGtypOwnUvOrNil(tinit0, (gid + 2n));
     const tret0 = xaGtypResolveEval(uret, head(dyn3), null);
@@ -35670,6 +35961,7 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
     al_truthy(xaGtypFnArityPosP(head(arg_vals), dyn)))) {
     throw new Error(("Type error in " + (al_vec_ref(state, 0n) + (": xa-try expects a 0-argument thunk, got " + (String(xaListLen(nth(1n, xaGtypDeref(head(arg_vals), head(dyn))))) + "-arg function")))));
   } else if (al_equal(hn, "__xa_par_vec")) {
+    const _wp = xaGtypChkWorkersPure("par-let", arg_vals, state, dyn);
     return cons(xaGtypParVecSlots(arg_vals, head(dyn), null), dyn);
   } else if (al_equal(hn, "__xa_par_run")) {
     return cons((pairp(arg_vals) ? xaGtypDeref(head(arg_vals), head(dyn)) : "vec"), dyn);
@@ -35693,6 +35985,7 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
     }
   } else if (al_equal(hn, "__xa_future")) {
     const t0 = (pairp(arg_vals) ? xaGtypDeref(head(arg_vals), head(dyn)) : null);
+    const _wp = xaGtypChkWorkerPure("future", t0, state, dyn);
     if ((pairp(t0) && al_equal(head(t0), "fn"))) {
       return cons(["g", "future", [xaGtypPrimaryType(nth(2n, t0), head(dyn))]], dyn);
     } else {
@@ -35770,17 +36063,17 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
           const emap = (
             (fneff === null)
               ? null
-              : xaGtypBindEffWork(xaGtypPushTypePairs(iptypes0, arg_vals, null), fneff, head(dyn2), null)
+              : xaGtypBindRetOnly(hn, rawps, fneff, st0, xaGtypBindEffWork(xaGtypPushTypePairs(iptypes0, arg_vals, null), fneff, head(dyn2), null))
           );
           const _effok = (
             (fneff === null)
               ? true
-              : xaGtypChkCallEffAllowed(hn, xaGtypEffSubstOne(xaGtypFnCapEff(hn, st0), fneff, emap, sym("subst")), state)
+              : xaGtypChkCallEffAllowed(hn, xaGtypEffSubstOne(xaGtypFnCapEff(hn, st0), fneff, emap, sym("subst"), null), state)
           );
           if ((!(rawret === null))) {
             const rtmap = xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, head(dyn2), grtbl);
             const iret0 = xaGtypRawEval(rawret, rtmap, st0, null);
-            const iret = ((fneff === null) ? iret0 : xaGtypRwEffEval(iret0, fneff, emap, sym("subst"), null));
+            const iret = ((fneff === null) ? iret0 : xaGtypRwEffEval(iret0, fneff, emap, sym("substt"), null));
             const r0 = xaGtypResolveEval(iret, head(dyn2), null);
             return cons(xaGtypEraseCallUvs(r0, cons(iret, iptypes)), dyn2);
           } else if (al_truthy(xaGtypWidenedP(grhit))) {
@@ -35792,7 +36085,7 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
             const iret = (
               (fneff === null)
                 ? nth(0n, ufr)
-                : xaGtypRwEffEval(nth(0n, ufr), fneff, emap, sym("subst"), null)
+                : xaGtypRwEffEval(nth(0n, ufr), fneff, emap, sym("substt"), null)
             );
             const r0 = xaGtypResolveEval(iret, head(dyn3), null);
             return cons(xaGtypEraseCallUvs(r0, [iret]), dyn3);
@@ -36316,6 +36609,7 @@ function xaGtypEval(expr, env, kstk, state, dyn) {
         case sym("future"):
         {
           if (pairp(args)) {
+            const _wp = xaGtypChkWorkerEff("future", xaGtypLamEffBody([head(args)], env, state, head(dyn)), state);
             return xaGtypEval(head(args), env, cons([15n, env], kstk), state, dyn);
           } else {
             return xaGtypCont("future", env, kstk, state, dyn);
@@ -36632,7 +36926,7 @@ function xaGtypContAt(val, env, kstk, state, dyn) {
         const vnm = al_vec_ref(fr, 1n);
         const vexp = al_vec_ref(fr, 2n);
         const oenv = al_vec_ref(fr, 3n);
-        if (((val === null) || al_equal(val, "__err__"))) {
+        if ((al_equal(val, "__err__") || ((val === null) && (xaGtypEffCastBadP(vexp, head(dyn)) === null)))) {
           return xaGtypCont(val, oenv, rem, state, dyn);
         } else {
           const ur = xaGtypCompatOne(val, vexp, dyn);
@@ -37382,7 +37676,7 @@ function xaGtypChkDefuns(names, funs, ft2, st0, hasGen, msets, grtbl, wlim, w) {
       const rawps = ((ghit === null) ? null : head(ghit));
       const rawret = ((ghit === null) ? null : tail(ghit));
       const fntps = (al_truthy(hasGen) ? xaSbGetVal((" ?gfntp:" + fn), st0) : null);
-      const sktmap = ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null));
+      const sktmap = xaGtypRetOnlyTmap(fn, rawps, st0, ((fntps === null) ? null : xaGtypSkolemTmap(fntps, null)));
       const fhit = xaSbGetVal(fn, ft2);
       const ptypes0 = (
         (ghit === null)
@@ -37586,8 +37880,6 @@ function xaInlineTypeGuardBase(vsym, pt, st0) {
     return [sym("__xa_b_mapp"), vsym];
   } else if (al_equal(pt, "slice")) {
     return [sym("__xa_b_slicep"), vsym];
-  } else if (al_equal(pt, "strbuf")) {
-    return [sym("__xa_b_strbufp"), vsym];
   } else if (al_equal(pt, "pid")) {
     return [sym("__xa_b_pidp"), vsym];
   } else if (al_equal(pt, "future")) {
@@ -50961,7 +51253,7 @@ function xaO2FunctionSingleRetP(callee, funs, globs, retcnts) {
  * `actors`=32, `jit`=64, `try`=128, `dyn`=256, `ffi`=512).
  */
 function xaCapOneMask(c) {
-  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), "io+ffi"(513n), t(0n));
+  return xaStrCase(c, "io"(1n), "fs-ro"(2n), "fs-rw"(4n), "fs"(6n), "net"(8n), "exec"(16n), "actors"(32n), "jit"(64n), "try"(128n), "dyn"(256n), "ffi"(512n), t(0n));
 }
 
 /** Folds a list of capability names into a combined capability bitmask. */
@@ -51512,11 +51804,12 @@ function xaFncapInitBnd(params, rawps, acc) {
 
 /**
  * Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
- * (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none.
+ * (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
+ * other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
  */
 function xaFncapRawtContEff(rawt) {
   const pe = xaFncapRawtArgEff(rawt);
-  if ((pairp(pe) && (!(nth(2n, pe) === null)))) {
+  if ((pairp(pe) && (!(nth(2n, pe) === null)) && al_truthy(xaFncapRawtCallsEffP([rawt])))) {
     return ["eff", nth(1n, pe), nth(2n, pe), "cont"];
   } else {
     return null;
@@ -51756,12 +52049,121 @@ function xaFncapProjBiP(bn) {
 }
 
 /**
- * True when module function `fn` publishes an effect variable in its declared return type, so whatever it
- * returns carries that effect for the typechecker (a generated `Router-routes` field accessor, say).
+ * True when module function `fn` publishes an effect variable in its declared return type, EVERY such variable
+ * also occurs in one of its parameter types, and every callable slot of that return type is an effect-annotated
+ * function type (`xa-fncap-rawt-calls-eff-p`), so whatever a projection reads out of the result carries an effect
+ * the call site binds from an argument (a generated `Router-routes` field accessor, say). A return effect variable
+ * no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
+ * and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
+ * call through the result effect-tracked.
  */
 function xaFncapFnRetEvarsP(fn, stypes) {
   const ghit = ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes));
-  return (al_bool((!(ghit === null))) && al_bool((!(xaFncapRawtEvars([tail(ghit)], null) === null))));
+  if ((ghit === null)) {
+    return null;
+  } else {
+    const revs = xaFncapRawtEvars([tail(ghit)], null);
+    return (
+      (!(revs === null))
+        ? (
+          al_truthy(xaFncapEvarsAllInP(revs, xaFncapRawtEvars(head(ghit), null)))
+            ? xaFncapRawtCallsEffP([tail(ghit)])
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when every component of the raw types in worklist `stk` that can hold a callable is a function type with an
+ * explicit effect annotation. Scalars qualify; `any`, a bare `fn`, an effect-less `(fn (A) R)`, a bare container
+ * name, a type parameter and a nominal type do not, since a call through such a slot charges no known effect.
+ */
+function xaFncapRawtCallsEffP(stk) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (numberp(x)) {
+      return xaFncapRawtCallsEffP(rem);
+    } else if (symbolp(x)) {
+      if (al_truthy(xaFncapRawtScalarP(stringDowncase(String(x))))) {
+        return xaFncapRawtCallsEffP(rem);
+      } else {
+        return null;
+      }
+    } else if (((pairp(x) === null) || (xaProperListP(x) === null) || (symbolp(head(x)) === null))) {
+      return null;
+    } else {
+      const hs = stringDowncase(String(head(x)));
+      if (al_equal(hs, "fn")) {
+        if ((xaFncapRawtFnEff(x) === null)) {
+          return null;
+        } else {
+          return xaFncapRawtCallsEffP(rem);
+        }
+      } else if (al_truthy(xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future"))) {
+        return xaFncapRawtCallsEffP(xaRevPrepend(tail(x), rem));
+      } else if (al_truthy(xaFncapRawtScalarP(hs))) {
+        return xaFncapRawtCallsEffP(rem);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors). */
+function xaFncapRawtScalarP(s) {
+  return al_or(
+    xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+    () => xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+  );
+}
+
+/**
+ * Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
+ * `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
+ * cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+ */
+function xaFncapRawtNomEvars(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (symbolp(x)) {
+      const ev = xaEffTokenName(x);
+      return xaFncapRawtNomEvars(rem, (stringp(ev) ? xaFncapAddCap(ev, acc) : acc));
+    } else if (((pairp(x) === null) || (xaProperListP(x) === null))) {
+      return xaFncapRawtNomEvars(rem, acc);
+    } else if ((symbolp(head(x)) && al_equal(stringDowncase(String(head(x))), "fn"))) {
+      const ps = xaNthSafe(1n, x);
+      const r1 = cons(xaNthSafe(2n, x), rem);
+      return xaFncapRawtNomEvars((al_truthy(xaProperListP(ps)) ? xaRevPrepend(ps, r1) : r1), acc);
+    } else {
+      return xaFncapRawtNomEvars(xaRevPrepend(tail(x), rem), acc);
+    }
+  }
+}
+
+/**
+ * True when module function `fn` declares an effect variable that one of its parameters takes as a nominal
+ * effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
+ * the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
+ * dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
+ */
+function xaFncapFnNomEvarsP(fn, stypes) {
+  const ghit = ((stypes === null) ? null : xaSbGetVal((" ?gfn:" + fn), stypes));
+  return (
+    al_bool((!(ghit === null))) &&
+    (
+      al_bool((!(xaSbGetVal((" ?fneffdecl:" + fn), stypes) === null))) &&
+      al_bool((!(xaFncapRawtNomEvars(head(ghit), null) === null)))
+    )
+  );
 }
 
 /**
@@ -52108,7 +52510,7 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
     } else if ((symbolp(targ) && (xaSbHasP(String(targ), bnd) === null))) {
       const tn = String(targ);
       if (al_truthy(xaSbHasP(tn, funs))) {
-        return xaFncapScanLoop(sr, funs, xaFncapStCallee(st0, tn), effctx);
+        return xaFncapScanLoop(sr, funs, xaFncapStCallee((al_truthy(xaFncapFnNomEvarsP(tn, nth(0n, effctx))) ? xaFncapStInd(st0) : st0), tn), effctx);
       } else {
         const extP = xaExternCP(tn, nth(0n, effctx));
         const rc = (al_truthy(extP) ? "ffi" : xaOpRequiredCap(tn));
@@ -52143,7 +52545,9 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
       return xaFncapScanLoop(xaPushExprsWith(nbnd, sr, lbody), funs, st2, effctx);
     } else {
       return xaFncapScanLoop(cons(cons(targ, nbd), sr), funs, (
-        (al_equal(kind, 3n) && al_truthy(xaFncapEffTrackedP(targ, bnd, xaNthSafe(0n, effctx), 0n)))
+        (al_equal(kind, 3n) &&
+          (xaNthSafe(3n, effctx) === null) &&
+          al_truthy(xaFncapEffTrackedP(targ, bnd, xaNthSafe(0n, effctx), 0n)))
           ? xaFncapStIndTracked(st0)
           : xaFncapStInd(st0)
       ), effctx);
@@ -52155,9 +52559,9 @@ function xaFncapScanHo(kind, args, bnd, rem, funs, st, effctx) {
  * Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
  * container constructor in an effect-checked position first so its elements are checked one by one.
  */
-function xaFncapScanEffArgs(callee, args, idx, eps, bnd, funs, stypes, st, sr) {
+function xaFncapScanEffArgs(callee, args, idx, eps, bnd, funs, stypes, notc, st, sr) {
   const ex = xaFncapExpandEffArgs(args, idx, eps, bnd, null, null, idx);
-  return xaFncapScanEffArgsLoop(callee, head(ex), idx, tail(ex), bnd, funs, stypes, st, sr);
+  return xaFncapScanEffArgsLoop(callee, head(ex), idx, tail(ex), bnd, funs, stypes, notc, st, sr);
 }
 
 /**
@@ -52186,20 +52590,20 @@ function xaFncapExpandEffArgs(args, idx, eps, bnd, aacc, eacc, nidx) {
 }
 
 /** Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal */
-function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, st, sr) {
+function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, notc, st, sr) {
   if ((args === null)) {
     return cons(st, sr);
   } else {
     const a = head(args);
     const pe = xaFncapEffParamAt(idx, eps);
     if ((pe === null)) {
-      return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, st, cons(cons(a, bnd), sr));
+      return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st, cons(cons(a, bnd), sr));
     } else {
       const emask = nth(1n, pe);
       const eevars = nth(2n, pe);
       const ecnt = xaNthSafe(3n, pe);
       if (((a === null) || numberp(a) || stringp(a))) {
-        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, st, sr);
+        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st, sr);
       } else if (al_truthy(xaFncapIsInlineLamP(a))) {
         const lh = xaParseLambdaHdr(tail(a));
         const _lhok = xaChkLamHdrTypes(lh);
@@ -52211,14 +52615,14 @@ function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, st, s
             : st1
         );
         const st3 = xaFncapStTarg(st2, [callee, emask, eevars, sym("lam"), [nbnd, nth(4n, lh)], ecnt]);
-        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, st3, sr);
+        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st3, sr);
       } else if ((symbolp(a) && (!(xaFncapBndPeff(String(a), bnd) === null)))) {
         const st1 = xaFncapStTarg(st, [callee, emask, eevars, sym("peff"), xaFncapBndPeff(String(a), bnd), ecnt]);
-        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, st1, sr);
+        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, st1, sr);
       } else if ((symbolp(a) && (xaSbHasP(String(a), bnd) === null))) {
         const sn = String(a);
         if (al_truthy(xaSbHasP(sn, funs))) {
-          return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, ((!(xaFncapCalleeEffParams(sn, stypes) === null)) ? xaFncapStTarg(xaFncapStCallee(xaFncapStInd(st), sn), [callee, emask, eevars, sym("dyn"), null, ecnt]) : (((!(stypes === null)) && (!(xaSbGetVal((" ?fneffdecl:" + sn), stypes) === null))) ? xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]) : xaFncapStTarg(st, [callee, emask, eevars, sym("fn"), sn, ecnt]))), sr);
+          return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, ((!(xaFncapCalleeEffParams(sn, stypes) === null)) ? xaFncapStTarg(xaFncapStCallee(xaFncapStInd(st), sn), [callee, emask, eevars, sym("dyn"), null, ecnt]) : (((!(stypes === null)) && (!(xaSbGetVal((" ?fneffdecl:" + sn), stypes) === null))) ? xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]) : xaFncapStTarg(st, [callee, emask, eevars, sym("fn"), sn, ecnt]))), sr);
         } else if ((!(xaBuiltinInfo(xaBiName(sn)) === null))) {
           const extP = xaExternCP(sn, stypes);
           const rc = (al_truthy(extP) ? "ffi" : xaOpRequiredCap(sn));
@@ -52231,15 +52635,19 @@ function xaFncapScanEffArgsLoop(callee, args, idx, eps, bnd, funs, stypes, st, s
             al_equal(thk, 7n))) {
             throw new Error(("Capability error: " + (sn + " cannot be used as first-class value (worker purity requires direct call)")));
           } else if ((!(thk === null))) {
-            return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, xaFncapStTarg(xaFncapStMask(xaFncapStInd(st), bm), [callee, emask, eevars, sym("dyn"), null, ecnt]), sr);
+            return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, xaFncapStTarg(xaFncapStMask(xaFncapStInd(st), bm), [callee, emask, eevars, sym("dyn"), null, ecnt]), sr);
           } else {
-            return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, xaFncapStTarg(st, [callee, emask, eevars, sym("bi"), cons(sn, bm), ecnt]), sr);
+            return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, xaFncapStTarg(st, [callee, emask, eevars, sym("bi"), cons(sn, bm), ecnt]), sr);
           }
         } else {
-          return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]), cons(cons(a, bnd), sr));
+          return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]), cons(cons(a, bnd), sr));
         }
       } else {
-        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, xaFncapStTarg(xaFncapStInd(st), [callee, emask, eevars, sym("dyn"), null, ecnt]), cons(cons(a, bnd), sr));
+        return xaFncapScanEffArgsLoop(callee, tail(args), (idx + 1n), eps, bnd, funs, stypes, notc, xaFncapStTarg((
+          ((notc === null) && al_truthy(xaFncapEffTrackedP(a, bnd, stypes, 0n)))
+            ? xaFncapStIndTracked(st)
+            : xaFncapStInd(st)
+        ), [callee, emask, eevars, sym("dyn"), null, ecnt]), cons(cons(a, bnd), sr));
       }
     }
   }
@@ -52395,9 +52803,10 @@ function xaFncapScanHoCb(bn, cbt, args, bnd, rem, funs, st, effctx) {
   const abnd = xaFncapNoret(bnd, effctx);
   const npos = (al_equal(bn, "funcall") ? nrest : ((al_equal(bn, "apply") && (nrest > 0n)) ? (nrest - 1n) : 0n));
   const td = xaTakeDrop(rest, npos, null);
-  const pr = xaFncapScanEffArgs(tn, head(td), 0n, eps, abnd, funs, nth(0n, effctx), xaFncapStCallee(st, tn), xaPushExprsWith(abnd, rem, tail(td)));
+  const pr = xaFncapScanEffArgs(tn, head(td), 0n, eps, abnd, funs, nth(0n, effctx), xaNthSafe(3n, effctx), xaFncapStCallee(st, tn), xaPushExprsWith(abnd, rem, tail(td)));
   const st1 = (al_equal(bn, "funcall") ? head(pr) : xaFncapDynEffParams(tn, eps, npos, head(pr)));
-  return xaFncapScanLoop(tail(pr), funs, st1, effctx);
+  const st2 = (al_truthy(xaFncapFnNomEvarsP(tn, nth(0n, effctx))) ? xaFncapStInd(st1) : st1);
+  return xaFncapScanLoop(tail(pr), funs, st2, effctx);
 }
 
 /**
@@ -52444,7 +52853,7 @@ function xaFncapScanCall(hn, args, bnd, rem, funs, st, effctx) {
         if ((eps === null)) {
           return xaFncapScanLoop(s1, funs, st1, effctx);
         } else {
-          const pr = xaFncapScanEffArgs(hn, args, 0n, eps, abnd, funs, nth(0n, effctx), st1, rem);
+          const pr = xaFncapScanEffArgs(hn, args, 0n, eps, abnd, funs, nth(0n, effctx), xaNthSafe(3n, effctx), st1, rem);
           return xaFncapScanLoop(tail(pr), funs, head(pr), effctx);
         }
       } else {
@@ -53108,8 +53517,9 @@ function xaFncapAnalyzeLamWork(work, funs, caps, ind, effesc, callist, escfns, p
 }
 
 /**
- * Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records), propagating
- * worker-purity targets, indirection, `hasu`, and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
+ * Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
+ * container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
+ * and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
  */
 function xaFncapAnalyzeTargsLoop(todo, funs, effctx, ind, effesc, escfns, pmapfns, pmaplams, escbis, hasu, esclams, acc) {
   if ((todo === null)) {
@@ -53120,7 +53530,7 @@ function xaFncapAnalyzeTargsLoop(todo, funs, effctx, ind, effesc, escfns, pmapfn
     if (al_eq(kind, sym("lam"))) {
       const lr = xaFncapAnalyzeLamWork([nth(4n, ta)], funs, 0n, null, null, null, null, null, null, null, 0n, null, null, null, effctx);
       const ntodo = xaAppendFast(nth(9n, lr), tail(todo));
-      const nta = [nth(0n, ta), nth(1n, ta), nth(2n, ta), sym("lamrec"), lr];
+      const nta = [nth(0n, ta), nth(1n, ta), nth(2n, ta), sym("lamrec"), lr, xaNthSafe(5n, ta)];
       return xaFncapAnalyzeTargsLoop(ntodo, funs, effctx, (al_truthy(ind) ? ind : nth(1n, lr)), (al_truthy(effesc) ? effesc : nth(2n, lr)), xaFncapUnionCaps(nth(4n, lr), escfns), xaFncapUnionCaps(nth(5n, lr), pmapfns), xaAppendFast(nth(6n, lr), pmaplams), xaFncapUnionCaps(nth(7n, lr), escbis), (hasu | nth(8n, lr)), xaAppendFast(nth(11n, lr), esclams), cons(nta, acc));
     } else {
       return xaFncapAnalyzeTargsLoop(tail(todo), funs, effctx, ind, effesc, escfns, pmapfns, pmaplams, escbis, hasu, esclams, cons(ta, acc));
@@ -53521,24 +53931,65 @@ function xaFncapTargsDynEeP(targs, funs, fncaps, info, globs, stypes) {
 }
 
 /**
- * Tests whether any typed-effect call-site argument admitted an EFFECTFUL (or effect-unknown) callable into
- * a container expanded at an effect-checked parameter. That container is the shape effects launder through:
- * the callee may hand it on to an `any`-typed or otherwise untyped slot, where an unaccounted dynamic call
- * invokes the closure inside it with no effect charged. Marking the module `has-ee` forces every such
- * unaccounted dynamic call to declare `!dyn`, while an effect-tracked one stays legal.
+ * Tests whether any typed-effect call-site argument admitted an EFFECTFUL (or effect-unknown) callable where it
+ * becomes a first-class value the callee hands back: a container expanded at an effect-checked parameter, or a
+ * parameter whose effect variable the callee publishes in its declared return type, so the callable may come
+ * back out through the return value (a generated constructor such as `make-Router` or `HBox` always does, and
+ * so does `(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)`). Either way the closure can reach
+ * an `any`-typed or otherwise untyped slot, where an unaccounted dynamic call invokes it with no effect charged.
+ * Marking the module `has-ee` forces every such unaccounted dynamic call to declare `!dyn` (and every parallel
+ * worker to stay free of dynamic calls), while an effect-tracked one stays legal. `encl` names the function whose
+ * arguments `targs` are (nil at top level): a merely polymorphic argument it re-publishes is left to its callers.
  */
-function xaFncapTargsContEeP(targs, funs, info, globs, stypes) {
+function xaFncapTargsContEeP(targs, encl, funs, info, globs, stypes) {
   if ((targs === null)) {
     return null;
   } else {
     const ta = head(targs);
-    if (((!(xaNthSafe(5n, ta) === null)) &&
+    const cont = al_bool((!(xaNthSafe(5n, ta) === null)));
+    if (((al_truthy(cont) || al_truthy(xaFncapRetPubsEvarsP(nth(0n, ta), nth(2n, ta), stypes))) &&
       ((!(al_equal(xaFncapTargMaskWork([ta], info, globs, stypes, 0n), 0n))) ||
-        al_truthy(xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs))))) {
+        (al_truthy(xaFncapTargsHasPolyOrUnkP([ta], funs, info, globs)) &&
+          (al_truthy(cont) || (xaFncapTargRepubP(ta, encl, funs, info, globs, stypes) === null)))))) {
       return true;
     } else {
-      return xaFncapTargsContEeP(tail(targs), funs, info, globs, stypes);
+      return xaFncapTargsContEeP(tail(targs), encl, funs, info, globs, stypes);
     }
+  }
+}
+
+/**
+ * True when a polymorphic typed-effect argument `ta` carries only effect variables (a parameter's own `!e`, or
+ * those a lambda calls through) that the enclosing function `encl` publishes in its declared return type, as
+ * `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
+ * with a value whose type names those variables, so every caller instantiating them with an effectful callable
+ * is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
+ */
+function xaFncapTargRepubP(ta, encl, funs, info, globs, stypes) {
+  const kind = nth(3n, ta);
+  const aval = nth(4n, ta);
+  const evs = (al_eq(kind, sym("peff")) ? nth(2n, aval) : ((al_eq(kind, sym("lamrec")) &&
+    (xaFncapTargsHasPolyOrUnkP(nth(9n, aval), funs, info, globs) === null)) ? nth(10n, aval) : null));
+  const ghit = (((encl === null) || (stypes === null)) ? null : xaSbGetVal((" ?gfn:" + encl), stypes));
+  return (
+    al_bool((!(evs === null))) &&
+    (
+      al_bool((!(ghit === null))) &&
+      al_bool((xaGtypEvarsMinus(evs, xaFncapRawtEvars([tail(ghit)], null), null) === null))
+    )
+  );
+}
+
+/**
+ * True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
+ * parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
+ */
+function xaFncapRetPubsEvarsP(callee, evs, stypes) {
+  if (((evs === null) || (stypes === null))) {
+    return null;
+  } else {
+    const ghit = xaSbGetVal((" ?gfn:" + callee), stypes);
+    return ((!(ghit === null)) ? xaFncapAnyInListP(evs, xaFncapRawtEvars([tail(ghit)], null)) : null);
   }
 }
 
@@ -53548,7 +53999,8 @@ function xaFncapAnyContEeP(names, funs, info, globs, stypes) {
     return null;
   } else {
     const rec = xaSbGetVal(head(names), info);
-    if (((!(rec === null)) && al_truthy(xaFncapTargsContEeP(nth(10n, rec), funs, info, globs, stypes)))) {
+    if (((!(rec === null)) &&
+      al_truthy(xaFncapTargsContEeP(nth(10n, rec), head(names), funs, info, globs, stypes)))) {
       return true;
     } else {
       return xaFncapAnyContEeP(tail(names), funs, info, globs, stypes);
@@ -53946,20 +54398,55 @@ function xaFncapPass1Loop(names, fncaps, funs, info, globs, stypes, checkModP, a
   }
 }
 
-/** Checks whether any parallel-worker lambda performs an indirect/dynamic closure call. */
-function xaFncapPelamsIndP(pelams) {
+/**
+ * Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
+ * it calls (`xa-fncap-deps-poly-or-ind-p`).
+ */
+function xaFncapPelamsIndP(pelams, info, stypes) {
   if ((pelams === null)) {
     return null;
   } else if (al_truthy(nth(1n, head(pelams)))) {
     return true;
+  } else if (al_truthy(xaFncapDepsPolyOrIndP(nth(3n, head(pelams)), info, stypes))) {
+    return true;
   } else {
-    return xaFncapPelamsIndP(tail(pelams));
+    return xaFncapPelamsIndP(tail(pelams), info, stypes);
   }
 }
 
 /**
- * Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call; a worker
- * with effect-typed callback parameters counts too, since its arguments (list elements, fold accumulators) are unchecked.
+ * True when one of the direct callees `deps` of a parallel worker is effect-polymorphic (` ?fneffdecl:`), so its
+ * effect at the call depends on arguments this pass cannot see (`(dispatch r x)` on an `(Router !io)`), or makes an
+ * effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
+ * callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
+ * callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
+ */
+function xaFncapDepsPolyOrIndP(deps, info, stypes) {
+  if ((deps === null)) {
+    return null;
+  } else if (al_truthy(xaFncapDepPolyOrIndP(head(deps), info, stypes))) {
+    return true;
+  } else {
+    return xaFncapDepsPolyOrIndP(tail(deps), info, stypes);
+  }
+}
+
+/** One callee of `xa-fncap-deps-poly-or-ind-p`. */
+function xaFncapDepPolyOrIndP(d, info, stypes) {
+  const irec = xaSbGetVal(d, info);
+  return (
+    (al_bool((!(irec === null))) && al_eq(nth(1n, irec), sym("tracked"))) ||
+    (
+      al_bool((!(stypes === null))) &&
+      al_bool((!(xaSbGetVal((" ?fneffdecl:" + d), stypes) === null)))
+    )
+  );
+}
+
+/**
+ * Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
+ * or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
+ * too, since its arguments (list elements, fold accumulators) are unchecked.
  */
 function xaFncapPmapfnsIndP(pmapfns, info, stypes) {
   if ((pmapfns === null)) {
@@ -53968,6 +54455,7 @@ function xaFncapPmapfnsIndP(pmapfns, info, stypes) {
     const pfn = head(pmapfns);
     const irec = xaSbGetVal(pfn, info);
     if ((((!(irec === null)) && al_truthy(nth(1n, irec))) ||
+      ((!(irec === null)) && al_truthy(xaFncapDepsPolyOrIndP(nth(2n, irec), info, stypes))) ||
       ((!(stypes === null)) && (!(xaSbGetVal((" ?fneffdecl:" + pfn), stypes) === null))) ||
       (!(xaFncapCalleeEffParams(pfn, stypes) === null)))) {
       return true;
@@ -53982,7 +54470,7 @@ function xaFncapCheckPmapInd(fn, pmapfns, pelams, info, stypes, hasEe, hasPi) {
   if (((pmapfns === null) && (pelams === null))) {
     return hasPi;
   } else {
-    const lInd = xaFncapPelamsIndP(pelams);
+    const lInd = xaFncapPelamsIndP(pelams, info, stypes);
     const fInd = xaFncapPmapfnsIndP(pmapfns, info, stypes);
     if ((al_truthy(lInd) && al_truthy(hasEe))) {
       throw new Error("Capability error: pmap worker lambda cannot perform dynamic closure call when module has escaping effectful closures");
@@ -54642,7 +55130,7 @@ function xaCheckFnCapsMod(mod, checkModP) {
         () => al_or(
           xaFncapDepsExtDyneffP(nth(2n, trec), info1, globs0),
           () => al_or(
-            xaFncapTargsContEeP(nth(10n, trec), funs, info1, globs0, stypes),
+            xaFncapTargsContEeP(nth(10n, trec), null, funs, info1, globs0, stypes),
             () => xaFncapAnyContEeP(names, funs, info1, globs0, stypes)
           )
         )
@@ -54852,7 +55340,7 @@ function xaUqJoinVals(v1, v2) {
 
 /** Unary read-only builtins (predicates, lengths, sums) that borrow a `!T` argument without consuming ownership. */
 function xaUqRo1argP(hn) {
-  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "strbuf-len", "strbuf-to-str", "strbufp", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
+  return xaStrIn(hn, "null", "not", "pairp", "symbolp", "stringp", "numberp", "functionp", "futurep", "vecp", "pvecp", "__xa_plain_vec_p", "mapp", "pidp", "slicep", "f64p", "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "len", "length", "vec-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "map-len", "map-keys", "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum");
 }
 
 /**
@@ -54868,9 +55356,7 @@ function xaUqRo2argP(hn) {
  * to their `!T` base type.
  */
 function xaUqFreshProdType(hn, argc) {
-  if ((al_equal(argc, 1n) && al_equal(hn, "strbuf-new"))) {
-    return "strbuf";
-  } else if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
+  if (al_truthy(xaStrIn(hn, "vec", "__xa_par_vec"))) {
     return "vec";
   } else if ((al_truthy(xaStrIn(hn, "make-map", "map")) && al_equal(argc, 0n))) {
     return "map";
@@ -54910,9 +55396,7 @@ function xaUqFreshRoP(hn, argc) {
 function xaUqUpdResultBase(hn, vbase) {
   if (al_equal(hn, "i64-vec-set")) {
     return "i64-vec";
-  } else if ((al_equal(hn, "f64-vec-set") ||
-    al_equal(hn, "f64-vec-axpy") ||
-    al_equal(hn, "ffi-read-f64-vec-into!"))) {
+  } else if ((al_equal(hn, "f64-vec-set") || al_equal(hn, "f64-vec-axpy"))) {
     return "f64-vec";
   } else if (al_equal(hn, "f32-vec-set")) {
     return "f32-vec";
@@ -54934,9 +55418,7 @@ function xaUqUpdResultBase(hn, vbase) {
  * `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
  */
 function xaUqUpdTargetIdx(hn, argc) {
-  if ((al_truthy(xaStrbufUpdateP(hn, argc)) || (al_equal(argc, 1n) && al_equal(hn, "strbuf-clear!")))) {
-    return 0n;
-  } else if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
+  if ((al_equal(argc, 3n) && al_equal(hn, "f64-vec-axpy"))) {
     return 2n;
   } else if (((al_equal(argc, 3n) &&
       (al_equal(hn, "put") ||
@@ -54946,8 +55428,7 @@ function xaUqUpdTargetIdx(hn, argc) {
         al_equal(hn, "f32-vec-set") ||
         al_equal(hn, "i32-vec-set") ||
         al_equal(hn, "u8-vec-set") ||
-        al_equal(hn, "map-put") ||
-        al_equal(hn, "ffi-read-f64-vec-into!"))) ||
+        al_equal(hn, "map-put"))) ||
     (al_equal(argc, 2n) && (al_equal(hn, "map-del") || al_equal(hn, "del"))))) {
     return 0n;
   } else {

@@ -1,9 +1,10 @@
-// [Alien pure view (rust) | 842 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 858 fns, 0 structs | 4 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -873,7 +874,6 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_send") ||
                 (rt_name == "rt_b_sys_rename") ||
                 (rt_name == "rt_b_sys_exec") ||
-                (rt_name == "rt_b_sys_fd_read_bytes") ||
                 (rt_name == "rt_b_slice_ref") ||
                 (rt_name == "rt_b_slice_eq")) {
                 2
@@ -881,13 +881,8 @@ pub fn xa_be_x64_rt_fixed_arity_b(rt_name: Val) -> Val {
                 (rt_name == "rt_b_string_eq_at") ||
                 (rt_name == "rt_b_string_find") ||
                 (rt_name == "rt_b_slice") ||
-                (rt_name == "rt_b_shm_ring_call") ||
-                (rt_name == "rt_b_sys_fd_read_ptr") ||
-                (rt_name == "rt_b_sys_fd_read_exact_ptr") ||
-                (rt_name == "rt_b_sys_fd_write_ptr")) {
+                (rt_name == "rt_b_shm_ring_call")) {
                 3
-            } else if (rt_name == "rt_b_sys_fd_write_bytes") {
-                4
             } else if ((rt_name == "rt_b_sys_argv") ||
                 (rt_name == "rt_b_sys_time_ns") ||
                 (rt_name == "rt_b_sys_getcwd") ||
@@ -1020,11 +1015,8 @@ pub fn xa_be_x64_rt_fixed_arity_2(rt_name: Val) -> Val {
                 (rt_name == "rt_f64_box") ||
                 (rt_name == "rt_f64_box_slow") ||
                 (rt_name == "rt_f64_to_str_raw") ||
-                (rt_name == "rt_fbip_reverse") ||
-                (rt_name == "rt_ffi_alloc_buf")) {
+                (rt_name == "rt_fbip_reverse")) {
                 1
-            } else if (rt_name == "rt_ffi_free_buf") {
-                2
             } else if ((rt_name == "rt_fbip_vec_set") || (rt_name == "rt_fbip_map_put")) {
                 3
             } else {
@@ -8232,8 +8224,6 @@ pub fn xa_be_x64_emit_v_binop(opstr: Val, d0_xloc: Val, args: Val, valtbl: Val, 
         xa_be_x64_emit_xmm_binop_ex(99, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "f64", None, true)
     } else if ((opstr == "v.mul") && (ety == "f64") && (lanes == 2)) {
         xa_be_x64_emit_xmm_binop_ex(100, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "f64", None, true)
-    } else if ((opstr == "v.add") && (ety == "i8") && (lanes == 16)) {
-        xa_be_x64_emit_xmm_binop_ex(179, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else if ((opstr == "v.cmpeq") && (ety == "i8") && (lanes == 16)) {
         xa_be_x64_emit_xmm_binop_ex(82, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st, "i64", None, true)
     } else {
@@ -8957,8 +8947,6 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
                 169
             } else if (ety == "i32") {
                 154
-            } else if (ety == "i8") {
-                179
             } else {
                 None
             }
@@ -13709,8 +13697,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 179) || (op == 146) || (op == 147) || (op == 149)) {
-            cons(concat("opcode out of range 0..179 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 178) || (op == 146) || (op == 147) || (op == 149)) {
+            cons(concat("opcode out of range 0..178 at #", idx.to_string()), errs)
         } else if ((op == 177) || (op == 178)) {
             if al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) {
                 errs
@@ -13875,8 +13863,7 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             (op == 168) ||
             (op == 169) ||
             (op == 170) ||
-            (op == 173) ||
-            (op == 179)) {
+            (op == 173)) {
             if (al_truthy(xa_be_x64_chk_reg_p(nth(1, ins))) && al_truthy(xa_be_x64_chk_reg_p(nth(2, ins)))) {
                 errs
             } else {
@@ -16651,7 +16638,7 @@ pub fn xa_be_x64_lv_step(ins: Val, live: Val, lbl_to_bid: Val, live_in_m: Val, c
         96 | 98 | 107 | 115 | 122 | 128 | 151 => {
             (live | al_wrap((1 << (head(tail(ins)) & 63))))
         }
-        82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 => {
+        82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 => {
             live
         }
         _ => {
@@ -16673,7 +16660,7 @@ pub fn xa_be_x64_lv_body_ud(rev_body: Val, u: Val, k: Val, call_arity_m: Val) ->
             5 | 6 => {
                 cons((u | al_wrap((k << 17))), rev_body)
             }
-            0 | 51 | 75 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 => {
+            0 | 51 | 75 | 150 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 94 | 99 | 100 | 101 | 102 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 => {
                 xa_be_x64_lv_body_ud(rem, u, k, call_arity_m)
             }
             9 => {
@@ -18954,7 +18941,7 @@ pub fn xa_be_x64_lea_cse(xs: Val, ref_: Val, lm: Val, acc: Val) -> Val {
             xa_be_x64_lea_cse(r1, ref_, (if lm.is_none() { lm } else { xa_be_x64_lcse_kill(lm, nth(2, ins), None) }), cons(ins, acc))
         } else if al_truthy({
             match op {
-                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 => {
+                79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 92 | 94 | 95 | 97 | 99 | 100 | 101 | 102 | 105 | 106 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 116 | 117 | 118 | 119 | 121 | 123 | 124 | 125 | 126 | 127 | 129 | 130 | 131 | 133 | 134 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 => {
                     true
                 }
                 _ => {
@@ -19868,7 +19855,7 @@ pub fn xa_be_x64_rcs_mask_sr(xs: Val, off_m: Val, acc: Val) -> Val {
 pub fn xa_be_x64_rcs_def_mask(ins: Val, lbl_to_bid: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 3 | 5 | 6 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 51 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 => {
+        0 | 3 | 5 | 6 | 10 | 13 | 17 | 18 | 20 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 51 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 => {
             0
         }
         7 | 8 => {
@@ -20006,7 +19993,7 @@ pub fn xa_be_x64_rcs_r(r: Val, remap_m: Val) -> Val {
 pub fn xa_be_x64_rcs_subst_ins(ins: Val, remap_m: Val) -> Val {
     let op = head(ins);
     match op {
-        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 | 179 => {
+        0 | 5 | 6 | 7 | 8 | 9 | 20 | 21 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 | 68 | 75 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 99 | 100 | 101 | 102 | 103 | 104 | 105 | 108 | 109 | 110 | 112 | 113 | 116 | 117 | 118 | 119 | 123 | 124 | 125 | 129 | 130 | 131 | 133 | 150 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 172 | 173 | 174 | 175 | 176 => {
             ins
         }
         1 => {
@@ -24522,6 +24509,56 @@ pub fn xa_be_x64_jit_collect_irs_lbls(irs: Val, tbl: Val) -> Val {
     }
 }
 
+/// Add to `need` every string label that a label-referencing opcode in the normalized list `insts` names and the unit
+/// does not define: `jmp`/`jmps`/`call`/`mov-ripr`/`quad-label` keep it in slot 1, `jcc`/`jccs`/`lea-rip`/`mov-rrip`
+/// in slot 2 (exactly the forms `xa-be-x64-jit-rw-ins` and `xa-be-x64-jit-rewrite-data` resolve against the host).
+pub fn xa_be_x64_jit_need_lbls(insts: Val, local_lbls: Val, need: Val) -> Val {
+    if insts.is_none() {
+        need
+    } else {
+        let ins = head(insts);
+        let lbl = {
+            match head(ins) {
+                7 | 8 | 9 | 17 | 47 => {
+                    nth(1, ins)
+                }
+                5 | 6 | 15 | 16 => {
+                    nth(2, ins)
+                }
+                _ => {
+                    None
+                }
+            }
+        };
+        xa_be_x64_jit_need_lbls(tail(insts), local_lbls, if (stringp(lbl) && (!local_lbls.contains_key(lbl)) && (!need.contains_key(lbl))) {
+            map_put(need, lbl, true)
+        } else {
+            need
+        })
+    }
+}
+
+/// Collect the external labels referenced by every normalized function IR in `irs`.
+pub fn xa_be_x64_jit_need_irs(irs: Val, local_lbls: Val, need: Val) -> Val {
+    if irs.is_none() {
+        need
+    } else {
+        xa_be_x64_jit_need_irs(tail(irs), local_lbls, xa_be_x64_jit_need_lbls(head(irs), local_lbls, need))
+    }
+}
+
+/// Bind the host symbols a unit references to their `rt_jit_symtab` addresses in one pass over the alist. Only names in
+/// `need` are inserted (a later duplicate wins, as in a full-table build), so a unit pays one hash probe per host
+/// symbol instead of two full 1,100+ entry map builds; the result is both the external table and the assembler seed.
+pub fn xa_be_x64_jit_ext_need(symalist: Val, need: Val, tbl: Val) -> Val {
+    if symalist.is_none() {
+        tbl
+    } else {
+        let ent = head(symalist);
+        xa_be_x64_jit_ext_need(tail(symalist), need, (if need.contains_key(head(ent)) { map_put(tbl, head(ent), tail(ent)) } else { tbl }))
+    }
+}
+
 /// Normalize every function IR in `irs` to numeric opcodes, preserving order.
 pub fn xa_be_x64_jit_norm_irs(irs: Val, acc: Val) -> Val {
     if irs.is_none() {
@@ -24710,7 +24747,9 @@ pub fn xa_be_x64_jit_stream_irs(irs: Val, jc: Val, next_id: Val, ven_map: Val, v
 }
 
 /// Link user, init, and top-level IR plus data into a W^X JIT package at `jitvbase`: user functions precede
-/// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it.
+/// `xa_init_program` (the backtrace symbolization bound), top-level code and far veneers follow it. The host-symbol
+/// table holds only the externals the unit references (per call, so nothing is shared or stale across threads or
+/// units); it doubles as the assembler seed since no referenced external is a unit-local label.
 pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, symalist: Val, jitvbase: Val) -> Val {
     let u_n = xa_be_x64_jit_norm_irs(u_irs, None);
     let init_n = xa_norm_insts(init_ir);
@@ -24723,9 +24762,20 @@ pub fn xa_be_x64_emit_jit(u_irs: Val, init_ir: Val, top_irs: Val, udata: Val, sy
         let __th_4 = xa_be_x64_jit_collect_irs_lbls(top_n, __th_3);
         xa_be_x64_jit_collect_lbls(udata_n, __th_4)
     };
-    let ext_tbl = xa_be_x64_jit_ext_tbl(symalist, HashMap::new());
+    let need = {
+        let __th_1 = HashMap::new();
+        let __th_2 = xa_be_x64_jit_need_irs(u_n, local_lbls, __th_1);
+        let __th_3 = xa_be_x64_jit_need_lbls(init_n, local_lbls, __th_2);
+        let __th_4 = xa_be_x64_jit_need_irs(top_n, local_lbls, __th_3);
+        xa_be_x64_jit_need_lbls(udata_n, local_lbls, __th_4)
+    };
+    let ext_tbl = if (need.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_be_x64_jit_ext_need(symalist, need, HashMap::new())
+    };
     let jc = vec![local_lbls, ext_tbl, jitvbase];
-    let sst0 = xa_stream_new(0, xa_be_x64_jit_seed_tbl(symalist, local_lbls, None));
+    let sst0 = xa_stream_new(0, ext_tbl);
     let r1 = xa_be_x64_jit_stream_irs(u_n, jc, 0, HashMap::new(), None, sst0);
     let r2 = xa_be_x64_jit_stream_irs(vec![init_n], jc, nth(1, r1), nth(2, r1), nth(3, r1), nth(0, r1));
     let r3 = xa_be_x64_jit_stream_irs(top_n, jc, nth(1, r2), nth(2, r2), nth(3, r2), nth(0, r2));
@@ -24779,9 +24829,9 @@ pub fn xa_be_x64_jit_init_program_ir(cmod: Val, top_fn: Val, fn_lbl_map: Val) ->
     cons(smod3, xa_peephole_for_mod(reverse(b7), smod3))
 }
 
-/// Compile AIR-L functions to peepholed x86-64 IR lists (`o2-peep-p`: the AOT O2 peephole used for non-sandbox
-/// user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
-pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
+/// Compile AIR-L functions to peepholed x86-64 IR lists one after another (`o2-peep-p`: the AOT O2 peephole used for
+/// non-sandbox user code, else the module peephole), threading cmod intern tables; returns (irs . cmod).
+pub fn xa_be_x64_jit_compile_irs_seq(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(reverse(acc), cmod)
     } else {
@@ -24793,8 +24843,289 @@ pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
             let cmod1 = xa_be_x64_cmod_reset_hot(nth(1, payload));
             let ir = nth(0, payload);
             let opt = (if al_truthy(o2_peep_p) { xa_peephole_o2(ir) } else { xa_peephole_for_mod(ir, cmod1) });
-            xa_be_x64_jit_compile_irs(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
+            xa_be_x64_jit_compile_irs_seq(tail(funcs), fn_lbl_map, data_map, cmod1, fast_ra_p, check_p, o2_peep_p, target, cons(opt, acc))
         }
+    }
+}
+
+/// Label-id span reserved for each parallel JIT codegen chunk (chunk k counts up from `id0 + (k+1) * span`), so worker
+/// labels never collide; a chunk that would outgrow it fails closed in `xa-be-x64-jit-par-merge`.
+pub fn xa_be_x64_jit_par_span() -> Val {
+    10000000
+}
+
+/// Worker cmod for one chunk: the fork-time module (its intern maps resolve what earlier code interned) with empty code,
+/// cold code, intern order lists, quotes and data, and the chunk's private label-id base.
+pub fn xa_be_x64_jit_par_cmod(mod_: Val, base_id: Val) -> Val {
+    let v = tail(tail(tail(mod_)));
+    cons(
+        None,
+        cons(
+            None,
+            cons(
+                base_id,
+                map_put(map_put(map_put(map_put(map_put(v, 7, None), 9, None), 11, None), 12, None), 13, None)
+            )
+        )
+    )
+}
+
+/// `pmap-vec` worker: compile one contiguous chunk of functions in order, exactly as the sequential loop would from the
+/// fork-time module; returns #(irs symord strord bigord quos data cold base-id final-id), the lists holding only
+/// what the chunk added (newest first).
+pub fn xa_be_x64_jit_par_chunk(task: Val) -> Val {
+    let r = xa_be_x64_jit_compile_irs_seq(al_at(task, 1), al_at(task, 3), al_at(task, 4), al_at(task, 2), al_at(task, 5), al_at(task, 6), al_at(task, 7), xa_air_ra_target_x64(), None);
+    let cm = tail(r);
+    vec![
+        head(r),
+        xa_cmod_xcmsymord(cm),
+        xa_cmod_xcmstrord(cm),
+        xa_cmod_xcmbigord(cm),
+        xa_cmod_xcmquos(cm),
+        xa_cmod_xcmdata(cm),
+        xa_cmod_xcmcold(cm),
+        al_at(task, 0),
+        xa_cmod_xcmid(cm)
+    ]
+}
+
+/// Build the contiguous, order-preserving chunk tasks from the chunk lists of `xa-be-x64-jit-par-split`.
+pub fn xa_be_x64_jit_par_tasks(chunks: Val, k: Val, id0: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, acc: Val) -> Val {
+    if chunks.is_none() {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let base = al_wrap((id0 + al_wrap((al_wrap((k + 1)) * xa_be_x64_jit_par_span()))));
+        xa_be_x64_jit_par_tasks(tail(chunks), al_wrap((k + 1)), id0, cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, cons(
+            vec![
+                base,
+                head(chunks),
+                xa_be_x64_jit_par_cmod(cmod, base),
+                fn_lbl_map,
+                data_map,
+                fast_ra_p,
+                check_p,
+                o2_peep_p
+            ],
+            acc
+        ))
+    }
+}
+
+/// Codegen cost proxy of one AIR-L function: its instruction count plus one per block.
+pub fn xa_be_x64_jit_fn_weight_loop(blks: Val, i: Val, n: Val, acc: Val) -> Val {
+    if (i >= n) {
+        acc
+    } else {
+        xa_be_x64_jit_fn_weight_loop(blks, al_wrap((i + 1)), n, al_wrap((acc + al_wrap((1 + xa_air_v_ninsts(xa_air_blk_insts(xa_air_v_blk_at(blks, i))))))))
+    }
+}
+
+/// Weights of `funcs` in order.
+pub fn xa_be_x64_jit_fn_weights(funcs: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        reverse(acc)
+    } else {
+        let blks = xa_air_fn_blocks(head(funcs));
+        xa_be_x64_jit_fn_weights(tail(funcs), cons(xa_be_x64_jit_fn_weight_loop(blks, 0, xa_air_v_nblks(blks), 0), acc))
+    }
+}
+
+/// Index of the first chunk boundary `j*wt/k` (j <= k) that cumulative weight `c` has not reached.
+pub fn xa_be_x64_jit_par_next_j(c: Val, k: Val, wt: Val, j: Val) -> Val {
+    if ((j < k) && (al_wrap((c * k)) >= al_wrap((j * wt)))) {
+        xa_be_x64_jit_par_next_j(c, k, wt, al_wrap((j + 1)))
+    } else {
+        j
+    }
+}
+
+/// Cut `funcs` (weights `ws`, total `wt`) into at most `k` contiguous non-empty chunks of about `wt/k` weight each,
+/// closing a chunk once the running weight `c` passes the next boundary; deterministic in the input alone.
+pub fn xa_be_x64_jit_par_split(funcs: Val, ws: Val, k: Val, wt: Val, c: Val, j: Val, cur: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        reverse((if cur.is_none() { acc } else { cons(reverse(cur), acc) }))
+    } else {
+        let c1 = al_wrap((c + head(ws)));
+        let cur1 = cons(head(funcs), cur);
+        if ((j < k) && (al_wrap((c1 * k)) >= al_wrap((j * wt)))) {
+            xa_be_x64_jit_par_split(tail(funcs), tail(ws), k, wt, c1, xa_be_x64_jit_par_next_j(c1, k, wt, j), None, cons(reverse(cur1), acc))
+        } else {
+            xa_be_x64_jit_par_split(tail(funcs), tail(ws), k, wt, c1, j, cur1, acc)
+        }
+    }
+}
+
+/// Sum of a weight list.
+pub fn xa_be_x64_jit_sum(ws: Val, acc: Val) -> Val {
+    if ws.is_none() {
+        acc
+    } else {
+        xa_be_x64_jit_sum(tail(ws), al_wrap((acc + head(ws))))
+    }
+}
+
+/// Fold one chunk's new intern entries (`fwd`, oldest first) into the module table `tbl` and order list `mord`: a key
+/// that an earlier chunk already interned keeps the module's id, and the chunk's label (`pfx` + id) for it is mapped to
+/// the module label in `ren`, exactly the dedup a sequential compile performs; returns (tbl mord ren).
+pub fn xa_be_x64_jit_par_merge_ord(fwd: Val, pfx: Val, mod_: Val, tbl: Val, mord: Val, ren: Val) -> Val {
+    if fwd.is_none() {
+        vec![tbl, mord, ren]
+    } else {
+        let it = head(fwd);
+        let hit = xa_sb_get_val(tail(it), tbl);
+        if hit.is_none() {
+            xa_be_x64_jit_par_merge_ord(tail(fwd), pfx, mod_, xa_sb_put(tail(it), head(it), tbl), cons(it, mord), ren)
+        } else {
+            xa_be_x64_jit_par_merge_ord(tail(fwd), pfx, mod_, tbl, mord, map_put(ren, xa_obj_sym(pfx, head(it), mod_), xa_obj_sym(pfx, hit, mod_)))
+        }
+    }
+}
+
+/// The renamed label operand of one IR instruction (label-bearing opcodes as in `xa-be-x64-jit-need-lbls`, symbolic or
+/// numeric), or nil when it carries no label from `ren`.
+pub fn xa_be_x64_jit_par_ren_lbl(ins: Val, ren: Val) -> Val {
+    let op = (if numberp(head(ins)) { head(ins) } else { xa_op_id(head(ins)) });
+    match op {
+        7 | 8 | 9 | 17 | 47 => {
+            ren.get(nth(1, ins))
+        }
+        5 | 6 | 15 | 16 => {
+            ren.get(nth(2, ins))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// True when some instruction of `insts` references a label renamed in `ren`.
+pub fn xa_be_x64_jit_par_ren_hit_p(insts: Val, ren: Val) -> Val {
+    if insts.is_none() {
+        None
+    } else if (xa_be_x64_jit_par_ren_lbl(head(insts), ren)).is_none() {
+        xa_be_x64_jit_par_ren_hit_p(tail(insts), ren)
+    } else {
+        true
+    }
+}
+
+/// Rewrite the label operands of `insts` through `ren` (renamed instructions come out in numeric-opcode form).
+pub fn xa_be_x64_jit_par_ren_insts(insts: Val, ren: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(acc)
+    } else {
+        let ins = head(insts);
+        let nl = xa_be_x64_jit_par_ren_lbl(ins, ren);
+        let op = (if numberp(head(ins)) { head(ins) } else { xa_op_id(head(ins)) });
+        xa_be_x64_jit_par_ren_insts(tail(insts), ren, cons(
+            (if nl.is_none() { ins } else { (if al_truthy({
+                match op {
+                    7 | 8 | 9 | 17 | 47 => {
+                        true
+                    }
+                    _ => {
+                        None
+                    }
+                }
+            }) { cons(op, cons(nl, tail(tail(ins)))) } else { cons(op, cons(nth(1, ins), cons(nl, tail(tail(tail(ins)))))) }) }),
+            acc
+        ))
+    }
+}
+
+/// Apply `ren` to each function IR of a chunk, copying only the IRs that reference a renamed label.
+pub fn xa_be_x64_jit_par_ren_irs(irs: Val, ren: Val, acc: Val) -> Val {
+    if irs.is_none() {
+        reverse(acc)
+    } else {
+        xa_be_x64_jit_par_ren_irs(tail(irs), ren, cons(
+            if al_truthy(xa_be_x64_jit_par_ren_hit_p(head(irs), ren)) {
+                xa_be_x64_jit_par_ren_insts(head(irs), ren, None)
+            } else {
+                head(irs)
+            },
+            acc
+        ))
+    }
+}
+
+/// Merge chunk results in chunk order into the fork-time module `mod`: intern entries are deduplicated and renamed as
+/// above, quotes, data and cold code are prepended chunk by chunk, so the module and every IR match what the
+/// sequential loop produces up to label names; returns (irs . cmod) with the id counter past every chunk's span.
+pub fn xa_be_x64_jit_par_merge(res_vec: Val, idx: Val, mod_: Val, syms: Val, symord: Val, strs: Val, strord: Val, bigs: Val, bigord: Val, quos: Val, data: Val, cold: Val, irs_rev: Val) -> Val {
+    if (idx >= res_vec.len()) {
+        let v = tail(tail(tail(mod_)));
+        cons(
+            reverse(irs_rev),
+            cons(
+                None,
+                cons(
+                    cold,
+                    cons(
+                        al_wrap((xa_cmod_xcmid(mod_) + al_wrap((al_wrap((idx + 1)) * xa_be_x64_jit_par_span())))),
+                        map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(v, 6, syms), 7, symord), 8, strs), 9, strord), 10, bigs), 11, bigord), 12, quos), 13, data)
+                    )
+                )
+            )
+        )
+    } else {
+        let res = al_at(res_vec, idx);
+        if (al_at(res, 8) >= al_wrap((al_at(res, 7) + xa_be_x64_jit_par_span()))) {
+            panic!("{}", "x86-64 JIT parallel codegen: chunk label-id span exhausted");
+        } else {
+            let ms = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 1)), "xsym_", mod_, syms, symord, HashMap::new());
+            let mt = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 2)), "xstr_", mod_, strs, strord, nth(2, ms));
+            let mb = xa_be_x64_jit_par_merge_ord(reverse(al_at(res, 3)), "xbig_", mod_, bigs, bigord, nth(2, mt));
+            let ren = nth(2, mb);
+            let dup_p = (ren.len() > 0);
+            let cirs = if al_truthy(dup_p) {
+                xa_be_x64_jit_par_ren_irs(al_at(res, 0), ren, None)
+            } else {
+                al_at(res, 0)
+            };
+            let cdata = if al_truthy(dup_p) {
+                xa_be_x64_jit_par_ren_insts(al_at(res, 5), ren, None)
+            } else {
+                al_at(res, 5)
+            };
+            xa_be_x64_jit_par_merge(res_vec, al_wrap((idx + 1)), mod_, nth(0, ms), nth(1, ms), nth(0, mt), nth(1, mt), nth(0, mb), nth(1, mb), xa_append_fast(al_at(res, 4), quos), xa_append_fast(cdata, data), xa_append_fast(al_at(res, 6), cold), xa_rev_prepend(cirs, irs_rev))
+        }
+    }
+}
+
+/// Compile `n` (>= the parallel threshold) non-sandbox functions as up to `k` weight-balanced contiguous chunks over
+/// `pmap-vec` (the pool claims chunks dynamically; the runtime runs them inline inside an `xa-jit-call`, a sandbox or a
+/// non-main thread), then merge them deterministically.
+pub fn xa_be_x64_jit_par_compile_irs(funcs: Val, n: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val) -> Val {
+    let ws = xa_be_x64_jit_fn_weights(funcs, None);
+    let k = xa_be_x64_jit_par_nchunks(n);
+    let chunks = xa_be_x64_jit_par_split(funcs, ws, k, xa_be_x64_jit_sum(ws, 0), 0, 1, None, None);
+    let tasks = xa_be_x64_jit_par_tasks(chunks, 0, xa_cmod_xcmid(cmod), cmod, fn_lbl_map, data_map, fast_ra_p, check_p, o2_peep_p, None);
+    let res_vec = pmap_vec(xa_be_x64_jit_par_chunk, tasks);
+    xa_be_x64_jit_par_merge(res_vec, 0, cmod, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod), xa_cmod_xcmcold(cmod), None)
+}
+
+/// Chunk count for `n` functions: about three functions per chunk, between 8 and 24, so the 8-thread pool can balance.
+pub fn xa_be_x64_jit_par_nchunks(n: Val) -> Val {
+    let k = al_wrap(al_div(n, 3));
+    if (k < 8) {
+        8
+    } else if (k > 24) {
+        24
+    } else {
+        k
+    }
+}
+
+/// Compile AIR-L functions to peepholed x86-64 IR lists, returning (irs . cmod). From 24 functions, non-sandbox units
+/// fan out over parallel chunk workers whose deterministic merge yields the sequential loop's IRs and module tables up
+/// to label names (so the linked package bytes are identical); sandbox units and smaller lists stay sequential.
+pub fn xa_be_x64_jit_compile_irs(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, fast_ra_p: Val, check_p: Val, o2_peep_p: Val, target: Val, acc: Val) -> Val {
+    let n = (if (acc.is_none() && xa_cmod_sandbox_p(cmod).is_none()) { xa_list_len(funcs) } else { 0 });
+    if (n >= 24) {
+        xa_be_x64_jit_par_compile_irs(funcs, n, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p)
+    } else {
+        xa_be_x64_jit_compile_irs_seq(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, o2_peep_p, target, acc)
     }
 }
 
@@ -24824,10 +25155,11 @@ pub fn xa_be_x64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
     xa_be_x64_emit_jit(head(upr), tail(ipr), head(tpr), xa_build_user_data(head(ipr)), symalist, jitvbase)
 }
 
-/// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
-/// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+/// Run the x86-64 JIT front end over raw Alien forms on the whole program (user macros, std prelude, scan, &rest
+/// lowering, export uniqueness, function caps, uniqueness, shake, fixparams and type inference), so every checked
+/// error is raised before any codegen; returns `(cmod . uforms)` with the user-macro-expanded forms.
 // !caps: (!jit !io !try)
-pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
+pub fn xa_be_x64_jit_frontend(forms: Val) -> Val {
     let uforms = xa_expand_user_macros(forms);
     let mforms = xa_prep_forms_with(
         uforms,
@@ -24846,7 +25178,14 @@ pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
     let mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None);
     let mod1f = xa_infer_fixparams(mod1s);
     let mod1ty = xa_infer_types_mod(mod1f);
-    xa_be_x64_compile_jit_from_cmod(mod1ty, symalist, jitvbase)
+    cons(mod1ty, uforms)
+}
+
+/// Compile raw Alien forms (user macros, std prelude, scan, shake, fixparam and type inference) into an x86-64
+/// AIR W^X JIT package linked against the host runtime symbols in `symalist`.
+// !caps: (!jit !io !try)
+pub fn xa_be_x64_compile_jit(forms: Val, symalist: Val, jitvbase: Val) -> Val {
+    xa_be_x64_compile_jit_from_cmod(head(xa_be_x64_jit_frontend(forms)), symalist, jitvbase)
 }
 
 /// Hardened sandbox front end (AST shape/cost budget, purity, no defmacro, no std redefinition, static caps) that
@@ -28865,107 +29204,8 @@ pub fn xa_be_x64_tramp_emit_gs_restore(lprctl: Val, ldone: Val, acc: Val) -> Val
     cons(vec![0, ldone], __th_13)
 }
 
-/// Count GPR and FPR argument slots required by an export-c parameter list, returning (ngpr . nfpr).
-pub fn xa_be_x64_tramp_count_args(params: Val, gi: Val, fi: Val) -> Val {
-    if params.is_none() {
-        cons(gi, fi)
-    } else {
-        let p = head(params);
-        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
-        if ((fty == "f64") || (fty == "f32")) {
-            xa_be_x64_tramp_count_args(tail(params), gi, al_wrap((fi + 1)))
-        } else {
-            xa_be_x64_tramp_count_args(tail(params), al_wrap((gi + 1)), fi)
-        }
-    }
-}
-
-/// Save only the incoming C GPR argument registers (0..ngpr-1) into [rsp + 0..40].
-pub fn xa_be_x64_tramp_save_gprs(i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        acc
-    } else {
-        let reg = nth(i, vec![7, 6, 2, 1, 8, 9]);
-        xa_be_x64_tramp_save_gprs(al_wrap((i + 1)), n, cons(vec![3, 4, al_wrap((i * 8)), reg], acc))
-    }
-}
-
-/// Save only the incoming C XMM argument registers (0..nfpr-1) into [rsp + 48..104].
-pub fn xa_be_x64_tramp_save_fprs(i: Val, n: Val, acc: Val) -> Val {
-    if (i >= n) {
-        acc
-    } else {
-        xa_be_x64_tramp_save_fprs(al_wrap((i + 1)), n, cons(vec![96, 4, al_wrap((48 + al_wrap((i * 8)))), i], acc))
-    }
-}
-
-/// Emit leaf-pure argument range checks without modifying any C argument register; jump to lslow on overflow.
-pub fn xa_be_x64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val) -> Val {
-    if params.is_none() {
-        acc
-    } else {
-        let p = head(params);
-        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
-        let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
-        if (fty == "i64") {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![1, 0, reg], __th_1);
-            let __th_3 = cons(vec![34, 0, 3], __th_2);
-            let __th_4 = cons(vec![36, 0, 3], __th_3);
-            let __th_5 = cons(vec![22, 0, reg], __th_4);
-            let __th_6 = cons(vec![5, "ne", lslow], __th_5);
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_6)
-        } else if ((fty == "u64") || (fty == "c-ptr")) {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![1, 0, reg], __th_1);
-            let __th_3 = cons(vec![35, 0, 60], __th_2);
-            let __th_4 = cons(vec![28, 0, 0], __th_3);
-            let __th_5 = cons(vec![5, "ne", lslow], __th_4);
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_5)
-        } else {
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
-        }
-    }
-}
-
-/// Tag validated leaf-pure C scalar arguments in-place in SysV GPRs (rdi..r9).
-pub fn xa_be_x64_tramp_leaf_tag_args(params: Val, gi: Val, acc: Val) -> Val {
-    if params.is_none() {
-        acc
-    } else {
-        let p = head(params);
-        let fty = (if pairp(p) { tail(p).to_string() } else { p.to_string() });
-        let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
-        if ((fty == "i64") || (fty == "u64") || (fty == "c-ptr")) {
-            xa_be_x64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), cons(vec![34, reg, 3], acc))
-        } else if (fty == "i32") {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![145, 32, reg, reg], __th_1);
-            let __th_3 = cons(vec![34, reg, 3], __th_2);
-            xa_be_x64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_3)
-        } else if (fty == "u32") {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![56, reg, reg], __th_1);
-            let __th_3 = cons(vec![34, reg, 3], __th_2);
-            xa_be_x64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_3)
-        } else if (fty == "bool") {
-            let __th_1 = acc;
-            let __th_2 = cons(vec![141, reg], __th_1);
-            let __th_3 = cons(vec![28, reg, reg], __th_2);
-            let __th_4 = cons(vec![4, 11, 7], __th_3);
-            let __th_5 = cons(vec![16, 10, "rt_val_t"], __th_4);
-            let __th_6 = cons(vec![76, "ne", 11, 10], __th_5);
-            let __th_7 = cons(vec![1, reg, 11], __th_6);
-            xa_be_x64_tramp_leaf_tag_args(tail(params), al_wrap((gi + 1)), __th_7)
-        } else {
-            panic!("{}", concat("xa-be-x64-tramp-leaf-tag-args: unsupported type: ", fty));
-        }
-    }
-}
-
-/// Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8],
-/// inlining the 61-bit fixnum fast path for i64/u64/c-ptr arguments.
-pub fn xa_be_x64_tramp_marshal_args(params: Val, idx: Val, gi: Val, fi: Val, outer_off: Val, c_sym: Val, acc: Val) -> Val {
+/// Emit argument marshaling from C-side save block [outer_c_rsp + ...] into counted GC slots [rbp - 16 - idx*8].
+pub fn xa_be_x64_tramp_marshal_args(params: Val, idx: Val, gi: Val, fi: Val, outer_off: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
@@ -28974,47 +29214,31 @@ pub fn xa_be_x64_tramp_marshal_args(params: Val, idx: Val, gi: Val, fi: Val, out
         let gc_off = al_wrap((-16 - al_wrap((idx * 8))));
         let a0 = cons(vec![2, 10, 5, outer_off], acc);
         if (fty == "i64") {
-            let l_dn = concat(".Ltramp_ai64_", concat(c_sym, concat("_", idx.to_string())));
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, al_wrap((gi * 8))], __th_1);
-            let __th_3 = cons(vec![1, 0, 7], __th_2);
-            let __th_4 = cons(vec![34, 0, 3], __th_3);
-            let __th_5 = cons(vec![1, 11, 0], __th_4);
-            let __th_6 = cons(vec![36, 11, 3], __th_5);
-            let __th_7 = cons(vec![22, 7, 11], __th_6);
-            let __th_8 = cons(vec![5, "e", l_dn], __th_7);
-            let __th_9 = cons(vec![9, "rt_ffi_i64_to_val"], __th_8);
-            let __th_10 = cons(vec![0, l_dn], __th_9);
-            let __th_11 = cons(vec![3, 5, gc_off, 0], __th_10);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_11)
+            let __th_3 = cons(vec![9, "rt_ffi_i64_to_val"], __th_2);
+            let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_4)
         } else if ((fty == "u64") || (fty == "c-ptr")) {
-            let l_dn = concat(".Ltramp_au64_", concat(c_sym, concat("_", idx.to_string())));
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, al_wrap((gi * 8))], __th_1);
-            let __th_3 = cons(vec![1, 11, 7], __th_2);
-            let __th_4 = cons(vec![35, 11, 60], __th_3);
-            let __th_5 = cons(vec![1, 0, 7], __th_4);
-            let __th_6 = cons(vec![34, 0, 3], __th_5);
-            let __th_7 = cons(vec![28, 11, 11], __th_6);
-            let __th_8 = cons(vec![5, "e", l_dn], __th_7);
-            let __th_9 = cons(vec![9, "rt_ffi_u64_to_val"], __th_8);
-            let __th_10 = cons(vec![0, l_dn], __th_9);
-            let __th_11 = cons(vec![3, 5, gc_off, 0], __th_10);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_11)
+            let __th_3 = cons(vec![9, "rt_ffi_u64_to_val"], __th_2);
+            let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_4)
         } else if (fty == "i32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 0, 10, al_wrap((gi * 8))], __th_1);
             let __th_3 = cons(vec![145, 32, 0, 0], __th_2);
             let __th_4 = cons(vec![34, 0, 3], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_5)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_5)
         } else if (fty == "u32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 0, 10, al_wrap((gi * 8))], __th_1);
             let __th_3 = cons(vec![56, 0, 0], __th_2);
             let __th_4 = cons(vec![34, 0, 3], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_5)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_5)
         } else if (fty == "bool") {
             let __th_1 = a0;
             let __th_2 = cons(vec![38, 0, 10, al_wrap((gi * 8))], __th_1);
@@ -29023,26 +29247,26 @@ pub fn xa_be_x64_tramp_marshal_args(params: Val, idx: Val, gi: Val, fi: Val, out
             let __th_5 = cons(vec![16, 10, "rt_val_t"], __th_4);
             let __th_6 = cons(vec![76, "ne", 11, 10], __th_5);
             let __th_7 = cons(vec![3, 5, gc_off, 11], __th_6);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_7)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_7)
         } else if (fty == "f64") {
             let __th_1 = a0;
             let __th_2 = cons(vec![95, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_box_f64"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, c_sym, __th_4)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, __th_4)
         } else if (fty == "f32") {
             let __th_1 = a0;
             let __th_2 = cons(vec![114, 0, 10, al_wrap((48 + al_wrap((fi * 8))))], __th_1);
             let __th_3 = cons(vec![116, 0, 0], __th_2);
             let __th_4 = cons(vec![9, "rt_ffi_box_f64"], __th_3);
             let __th_5 = cons(vec![3, 5, gc_off, 0], __th_4);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, c_sym, __th_5)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gi, al_wrap((fi + 1)), outer_off, __th_5)
         } else if (fty == "c-str") {
             let __th_1 = a0;
             let __th_2 = cons(vec![2, 7, 10, al_wrap((gi * 8))], __th_1);
             let __th_3 = cons(vec![9, "rt_ffi_cstr_to_val"], __th_2);
             let __th_4 = cons(vec![3, 5, gc_off, 0], __th_3);
-            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, c_sym, __th_4)
+            xa_be_x64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gi + 1)), fi, outer_off, __th_4)
         } else {
             panic!("{}", concat("xa-be-x64-emit-export-c-tramp: unsupported FFI param type: ", fty));
         }
@@ -29072,47 +29296,22 @@ pub fn xa_be_x64_tramp_load_alien_args(idx: Val, n: Val, acc: Val) -> Val {
     }
 }
 
-/// Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0],
-/// inlining the fixnum fast path for i64/u64/c-ptr returns.
-pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, acc: Val) -> Val {
+/// Emit return-value unmarshaling from GC slot [rbp - 16] into C-side save slot [outer_c_rsp + 0].
+pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, acc: Val) -> Val {
     if (ret_ty == "void") {
         acc
     } else if (ret_ty == "i64") {
-        let l_sl = concat(".Ltramp_ri64s_", c_sym);
-        let l_dn = concat(".Ltramp_ri64d_", c_sym);
         let __th_1 = acc;
         let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![1, 11, 7], __th_2);
-        let __th_4 = cons(vec![4, 10, 7], __th_3);
-        let __th_5 = cons(vec![28, 11, 10], __th_4);
-        let __th_6 = cons(vec![5, "ne", l_sl], __th_5);
-        let __th_7 = cons(vec![1, 0, 7], __th_6);
-        let __th_8 = cons(vec![36, 0, 3], __th_7);
-        let __th_9 = cons(vec![7, l_dn], __th_8);
-        let __th_10 = cons(vec![0, l_sl], __th_9);
-        let __th_11 = cons(vec![9, "rt_ffi_val_to_i64"], __th_10);
-        let __th_12 = cons(vec![0, l_dn], __th_11);
-        let __th_13 = cons(vec![2, 10, 5, outer_off], __th_12);
-        cons(vec![3, 10, 0, 0], __th_13)
+        let __th_3 = cons(vec![9, "rt_ffi_val_to_i64"], __th_2);
+        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
+        cons(vec![3, 10, 0, 0], __th_4)
     } else if ((ret_ty == "u64") || (ret_ty == "c-ptr")) {
-        let l_sl = concat(".Ltramp_ru64s_", c_sym);
-        let l_dn = concat(".Ltramp_ru64d_", c_sym);
         let __th_1 = acc;
         let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
-        let __th_3 = cons(vec![1, 11, 7], __th_2);
-        let __th_4 = cons(vec![4, 10, 7], __th_3);
-        let __th_5 = cons(vec![28, 11, 10], __th_4);
-        let __th_6 = cons(vec![5, "ne", l_sl], __th_5);
-        let __th_7 = cons(vec![10, 7, 0], __th_6);
-        let __th_8 = cons(vec![5, "l", l_sl], __th_7);
-        let __th_9 = cons(vec![1, 0, 7], __th_8);
-        let __th_10 = cons(vec![36, 0, 3], __th_9);
-        let __th_11 = cons(vec![7, l_dn], __th_10);
-        let __th_12 = cons(vec![0, l_sl], __th_11);
-        let __th_13 = cons(vec![9, "rt_ffi_val_to_u64"], __th_12);
-        let __th_14 = cons(vec![0, l_dn], __th_13);
-        let __th_15 = cons(vec![2, 10, 5, outer_off], __th_14);
-        cons(vec![3, 10, 0, 0], __th_15)
+        let __th_3 = cons(vec![9, "rt_ffi_val_to_u64"], __th_2);
+        let __th_4 = cons(vec![2, 10, 5, outer_off], __th_3);
+        cons(vec![3, 10, 0, 0], __th_4)
     } else if (ret_ty == "i32") {
         let __th_1 = acc;
         let __th_2 = cons(vec![2, 7, 5, -16], __th_1);
@@ -29151,9 +29350,8 @@ pub fn xa_be_x64_tramp_unmarshal_ret(ret_ty: Val, outer_off: Val, c_sym: Val, ac
     }
 }
 
-/// Emit x86-64 C-ABI export trampoline IR with optional TC-free leaf-pure fast path (leaf-lbl),
-/// non-reentrant fast path (TC[70040]==0 && TC[70072]==0), and inline TC[70064] cleanup guard.
-pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, alien_fn_lbl: Val, leaf_lbl: Val) -> Val {
+/// Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
+pub fn xa_be_x64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, alien_fn_lbl: Val) -> Val {
     let c_sym = xa_ffi_exp_c_sym(export_decl);
     let alien_fn = if stringp(alien_fn_lbl) {
         alien_fn_lbl
@@ -29163,9 +29361,6 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
     let params = xa_ffi_exp_params(export_decl);
     let ret_ty = xa_ffi_exp_ret(export_decl).to_string();
     let nparams = xa_list_len(params);
-    let arg_cnts = xa_be_x64_tramp_count_args(params, 0, 0);
-    let ngpr = head(arg_cnts);
-    let nfpr = tail(arg_cnts);
     let m_slots = (if (nparams > 0) { nparams } else { 1 });
     let base_off = al_wrap((-16 - al_wrap((m_slots * 8))));
     let outer_off = al_wrap((base_off - 120));
@@ -29173,21 +29368,8 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
     let frame_sz = (if ((raw_frame & 15) == 0) { raw_frame } else { al_wrap((raw_frame + 8)) });
     let fp_ret_p = ((ret_ty == "f64") || (ret_ty == "f32"));
     let tc_offs = vec![208, 63392, 320, 504, 344, 352, 360, 376, 384, 392, 65496, 200, 216, 224, 70064];
-    let l_slow = concat(".Ltramp_slow_", c_sym);
     let l_fail = concat(".Ltramp_fail_", c_sym);
-    let l_reent_in = concat(".Ltramp_rin_", c_sym);
-    let l_body = concat(".Ltramp_body_", c_sym);
-    let l_clr_f = concat(".Ltramp_clrf_", c_sym);
-    let l_clr_r = concat(".Ltramp_clrr_", c_sym);
-    let l_cln_f = concat(".Ltramp_clnf_", c_sym);
-    let l_cln_r = concat(".Ltramp_clnr_", c_sym);
-    let l_clr_exf = concat(".Ltramp_cexf_", c_sym);
-    let l_clr_exr = concat(".Ltramp_cexr_", c_sym);
-    let l_reent_ex = concat(".Ltramp_rex_", c_sym);
-    let l_epi_ok = concat(".Ltramp_epok_", c_sym);
-    let l_catch_f = concat(".Ltramp_catf_", c_sym);
-    let l_catch_r = concat(".Ltramp_catr_", c_sym);
-    let l_epi_er = concat(".Ltramp_eper_", c_sym);
+    let l_catch = concat(".Ltramp_catch_", c_sym);
     let l_pr_ok = concat(".Ltramp_prok_", c_sym);
     let l_dn_ok = concat(".Ltramp_dnok_", c_sym);
     let l_pr_er = concat(".Ltramp_prer_", c_sym);
@@ -29195,44 +29377,31 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
     let l_cb_zero = concat(".Ltramp_cbz_", c_sym);
     let l_cb_chk = concat(".Ltramp_cbc_", c_sym);
     let l_cb_push = concat(".Ltramp_cbp_", c_sym);
-    let a_leaf = if stringp(leaf_lbl) {
-        {
-            let lf0 = {
-                let __th_1 = vec![vec![0, c_sym]];
-                let __th_2 = cons(vec![16, 11, "rt_lib_init_state"], __th_1);
-                let __th_3 = cons(vec![10, 11, 1], __th_2);
-                let __th_4 = cons(vec![5, "ne", l_slow], __th_3);
-                let __th_5 = cons(vec![16, 11, "rt_lib_err_active"], __th_4);
-                let __th_6 = cons(vec![28, 11, 11], __th_5);
-                cons(vec![5, "ne", l_slow], __th_6)
-            };
-            let lf1 = xa_be_x64_tramp_leaf_chk_args(params, 0, l_slow, lf0);
-            let lf2 = xa_be_x64_tramp_leaf_tag_args(params, 0, lf1);
-            let lf3 = cons(vec![9, leaf_lbl], lf2);
-            let lf4 = (if (ret_ty == "void") { lf3 } else { (if (ret_ty == "i64") { cons(vec![36, 0, 3], lf3) } else { (if (ret_ty == "bool") { {
-                let __th_1 = lf3;
-                let __th_2 = cons(vec![10, 0, 7], __th_1);
-                let __th_3 = cons(vec![140, "ne", 0], __th_2);
-                cons(vec![141, 0], __th_3)
-            } } else { lf3 }) }) });
-            cons(vec![0, l_slow], cons(vec![21], lf4))
-        }
-    } else {
-        vec![vec![0, c_sym]]
-    };
-    let a0_pre = {
-        let __th_1 = a_leaf;
-        let __th_2 = cons(vec![18, 3], __th_1);
-        let __th_3 = cons(vec![18, 5], __th_2);
-        let __th_4 = cons(vec![18, 12], __th_3);
-        let __th_5 = cons(vec![18, 13], __th_4);
-        let __th_6 = cons(vec![18, 14], __th_5);
-        let __th_7 = cons(vec![18, 15], __th_6);
-        cons(vec![12, 4, 152], __th_7)
-    };
-    let a0_g = xa_be_x64_tramp_save_gprs(0, (if (ngpr > 6) { 6 } else { ngpr }), a0_pre);
-    let a0_f = xa_be_x64_tramp_save_fprs(0, (if (nfpr > 8) { 8 } else { nfpr }), a0_g);
-    let a0 = cons(vec![9, "rt_lib_enter"], a0_f);
+    let a0 = vec![
+        vec![9, "rt_lib_enter"],
+        vec![96, 4, 104, 7],
+        vec![96, 4, 96, 6],
+        vec![96, 4, 88, 5],
+        vec![96, 4, 80, 4],
+        vec![96, 4, 72, 3],
+        vec![96, 4, 64, 2],
+        vec![96, 4, 56, 1],
+        vec![96, 4, 48, 0],
+        vec![3, 4, 40, 9],
+        vec![3, 4, 32, 8],
+        vec![3, 4, 24, 1],
+        vec![3, 4, 16, 2],
+        vec![3, 4, 8, 6],
+        vec![3, 4, 0, 7],
+        vec![12, 4, 152],
+        vec![18, 15],
+        vec![18, 14],
+        vec![18, 13],
+        vec![18, 12],
+        vec![18, 5],
+        vec![18, 3],
+        vec![0, c_sym]
+    ];
     let a1 = {
         let __th_1 = a0;
         let __th_2 = cons(vec![10, 0, 0], __th_1);
@@ -29244,170 +29413,83 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
         let __th_8 = cons(vec![71, 70032, 2], __th_7);
         let __th_9 = cons(vec![70, 12, 70016], __th_8);
         let __th_10 = cons(vec![70, 13, 70024], __th_9);
-        let __th_11 = cons(vec![4, 3, 7], __th_10);
-        let __th_12 = cons(vec![4, 14, 7], __th_11);
-        let __th_13 = cons(vec![4, 15, 7], __th_12);
-        let __th_14 = cons(vec![1, 10, 4], __th_13);
-        let __th_15 = cons(vec![20, 0], __th_14);
-        let __th_16 = cons(vec![1, 5, 4], __th_15);
-        let __th_17 = cons(vec![20, m_slots], __th_16);
-        let __th_18 = cons(vec![12, 4, frame_sz], __th_17);
-        cons(vec![3, 5, outer_off, 10], __th_18)
+        let __th_11 = cons(vec![70, 11, 70040], __th_10);
+        let __th_12 = cons(vec![11, 11, 1], __th_11);
+        let __th_13 = cons(vec![71, 70040, 11], __th_12);
+        let __th_14 = cons(vec![4, 3, 7], __th_13);
+        let __th_15 = cons(vec![4, 14, 7], __th_14);
+        let __th_16 = cons(vec![4, 15, 7], __th_15);
+        let __th_17 = cons(vec![1, 10, 4], __th_16);
+        let __th_18 = cons(vec![20, 0], __th_17);
+        let __th_19 = cons(vec![1, 5, 4], __th_18);
+        let __th_20 = cons(vec![20, m_slots], __th_19);
+        let __th_21 = cons(vec![12, 4, frame_sz], __th_20);
+        cons(vec![3, 5, outer_off, 10], __th_21)
     };
     let a2 = xa_be_x64_tramp_nil_slots(0, m_slots, a1);
-    let a3 = {
-        let __th_1 = a2;
-        let __th_2 = cons(vec![70, 11, 70040], __th_1);
-        let __th_3 = cons(vec![70, 1, 70072], __th_2);
-        let __th_4 = cons(vec![25, 11, 1], __th_3);
-        let __th_5 = cons(vec![28, 11, 11], __th_4);
-        let __th_6 = cons(vec![5, "ne", l_reent_in], __th_5);
-        let __th_7 = cons(vec![142, 10, 136, 0], __th_6);
-        let __th_8 = cons(vec![150, 70040, 1], __th_7);
-        let __th_9 = cons(vec![70, 11, 70048], __th_8);
-        let __th_10 = cons(vec![28, 11, 11], __th_9);
-        let __th_11 = cons(vec![5, "e", l_clr_f], __th_10);
-        let __th_12 = cons(vec![9, "rt_ffi_clear_last_err"], __th_11);
-        let __th_13 = cons(vec![0, l_clr_f], __th_12);
-        let __th_14 = cons(vec![70, 11, 320], __th_13);
-        let __th_15 = cons(vec![3, 5, al_wrap((base_off - 16)), 11], __th_14);
-        let __th_16 = cons(vec![70, 11, 504], __th_15);
-        let __th_17 = cons(vec![3, 5, al_wrap((base_off - 24)), 11], __th_16);
-        let __th_18 = cons(vec![70, 11, 65496], __th_17);
-        let __th_19 = cons(vec![3, 5, al_wrap((base_off - 80)), 11], __th_18);
-        let __th_20 = cons(vec![70, 11, 216], __th_19);
-        let __th_21 = cons(vec![3, 5, al_wrap((base_off - 96)), 11], __th_20);
-        let __th_22 = cons(vec![71, 344, 5], __th_21);
-        let __th_23 = cons(vec![71, 352, 4], __th_22);
-        let __th_24 = cons(vec![15, 11, l_catch_f], __th_23);
-        let __th_25 = cons(vec![71, 360, 11], __th_24);
-        let __th_26 = cons(vec![70, 2, 0], __th_25);
-        let __th_27 = cons(vec![11, 2, 8704], __th_26);
-        let __th_28 = cons(vec![142, 2, 0, 0], __th_27);
-        let __th_29 = cons(vec![3, 2, 8, 5], __th_28);
-        let __th_30 = cons(vec![3, 2, 16, 4], __th_29);
-        let __th_31 = cons(vec![15, 0, "rt_bad_ret"], __th_30);
-        let __th_32 = cons(vec![3, 2, 24, 0], __th_31);
-        let __th_33 = cons(vec![71, 208, 2], __th_32);
-        let __th_34 = cons(vec![7, l_body], __th_33);
-        let __th_35 = cons(vec![0, l_reent_in], __th_34);
-        let __th_36 = cons(vec![142, 10, 136, 1], __th_35);
-        let __th_37 = cons(vec![70, 11, 70040], __th_36);
-        let __th_38 = cons(vec![11, 11, 1], __th_37);
-        cons(vec![71, 70040, 11], __th_38)
-    };
-    let a3r = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a3);
+    let a3 = xa_be_x64_tramp_save_tc(tc_offs, 0, base_off, a2);
     let a4 = {
-        let __th_1 = a3r;
+        let __th_1 = a3;
         let __th_2 = cons(vec![150, 63392, 0], __th_1);
         let __th_3 = cons(vec![150, 320, 3], __th_2);
         let __th_4 = cons(vec![150, 200, 0], __th_3);
         let __th_5 = cons(vec![150, 224, 0], __th_4);
-        let __th_6 = cons(vec![70, 11, 70048], __th_5);
-        let __th_7 = cons(vec![28, 11, 11], __th_6);
-        let __th_8 = cons(vec![5, "e", l_clr_r], __th_7);
-        let __th_9 = cons(vec![9, "rt_ffi_clear_last_err"], __th_8);
-        let __th_10 = cons(vec![0, l_clr_r], __th_9);
-        let __th_11 = cons(vec![71, 344, 5], __th_10);
-        let __th_12 = cons(vec![71, 352, 4], __th_11);
-        let __th_13 = cons(vec![15, 11, l_catch_r], __th_12);
-        let __th_14 = cons(vec![71, 360, 11], __th_13);
-        let __th_15 = cons(vec![70, 1, 208], __th_14);
-        let __th_16 = cons(vec![10, 1, 0], __th_15);
-        let __th_17 = cons(vec![5, "e", l_cb_zero], __th_16);
-        let __th_18 = cons(vec![14, 2, 1, 32], __th_17);
-        let __th_19 = cons(vec![70, 0, 0], __th_18);
-        let __th_20 = cons(vec![11, 0, 63392], __th_19);
-        let __th_21 = cons(vec![22, 2, 0], __th_20);
-        let __th_22 = cons(vec![5, "ne", l_cb_chk], __th_21);
-        let __th_23 = cons(vec![70, 2, 0], __th_22);
-        let __th_24 = cons(vec![11, 2, 66624], __th_23);
-        let __th_25 = cons(vec![7, l_cb_push], __th_24);
-        let __th_26 = cons(vec![0, l_cb_chk], __th_25);
-        let __th_27 = cons(vec![70, 0, 0], __th_26);
-        let __th_28 = cons(vec![11, 0, 69632], __th_27);
-        let __th_29 = cons(vec![22, 2, 0], __th_28);
-        let __th_30 = cons(vec![5, "ae", "rt_err_catch_depth"], __th_29);
-        let __th_31 = cons(vec![7, l_cb_push], __th_30);
-        let __th_32 = cons(vec![0, l_cb_zero], __th_31);
-        let __th_33 = cons(vec![70, 2, 0], __th_32);
-        let __th_34 = cons(vec![11, 2, 8704], __th_33);
-        let __th_35 = cons(vec![0, l_cb_push], __th_34);
-        let __th_36 = cons(vec![3, 2, 0, 1], __th_35);
-        let __th_37 = cons(vec![3, 2, 8, 5], __th_36);
-        let __th_38 = cons(vec![3, 2, 16, 4], __th_37);
-        let __th_39 = cons(vec![15, 0, "rt_bad_ret"], __th_38);
-        let __th_40 = cons(vec![3, 2, 24, 0], __th_39);
-        let __th_41 = cons(vec![71, 208, 2], __th_40);
-        cons(vec![0, l_body], __th_41)
+        let __th_6 = cons(vec![150, 70048, 0], __th_5);
+        let __th_7 = cons(vec![71, 344, 5], __th_6);
+        let __th_8 = cons(vec![71, 352, 4], __th_7);
+        let __th_9 = cons(vec![15, 11, l_catch], __th_8);
+        let __th_10 = cons(vec![71, 360, 11], __th_9);
+        let __th_11 = cons(vec![70, 1, 208], __th_10);
+        let __th_12 = cons(vec![10, 1, 0], __th_11);
+        let __th_13 = cons(vec![5, "e", l_cb_zero], __th_12);
+        let __th_14 = cons(vec![14, 2, 1, 32], __th_13);
+        let __th_15 = cons(vec![70, 0, 0], __th_14);
+        let __th_16 = cons(vec![11, 0, 63392], __th_15);
+        let __th_17 = cons(vec![22, 2, 0], __th_16);
+        let __th_18 = cons(vec![5, "ne", l_cb_chk], __th_17);
+        let __th_19 = cons(vec![70, 2, 0], __th_18);
+        let __th_20 = cons(vec![11, 2, 66624], __th_19);
+        let __th_21 = cons(vec![7, l_cb_push], __th_20);
+        let __th_22 = cons(vec![0, l_cb_chk], __th_21);
+        let __th_23 = cons(vec![70, 0, 0], __th_22);
+        let __th_24 = cons(vec![11, 0, 69632], __th_23);
+        let __th_25 = cons(vec![22, 2, 0], __th_24);
+        let __th_26 = cons(vec![5, "ae", "rt_err_catch_depth"], __th_25);
+        let __th_27 = cons(vec![7, l_cb_push], __th_26);
+        let __th_28 = cons(vec![0, l_cb_zero], __th_27);
+        let __th_29 = cons(vec![70, 2, 0], __th_28);
+        let __th_30 = cons(vec![11, 2, 8704], __th_29);
+        let __th_31 = cons(vec![0, l_cb_push], __th_30);
+        let __th_32 = cons(vec![3, 2, 0, 1], __th_31);
+        let __th_33 = cons(vec![3, 2, 8, 5], __th_32);
+        let __th_34 = cons(vec![3, 2, 16, 4], __th_33);
+        let __th_35 = cons(vec![15, 0, "rt_bad_ret"], __th_34);
+        let __th_36 = cons(vec![3, 2, 24, 0], __th_35);
+        cons(vec![71, 208, 2], __th_36)
     };
-    let a5 = xa_be_x64_tramp_marshal_args(params, 0, 0, 0, outer_off, c_sym, a4);
+    let a5 = xa_be_x64_tramp_marshal_args(params, 0, 0, 0, outer_off, a4);
     let a6 = xa_be_x64_tramp_load_alien_args(0, nparams, a5);
     let a7 = {
         let __th_1 = a6;
         let __th_2 = cons(vec![9, alien_fn], __th_1);
         cons(vec![3, 5, -16, 0], __th_2)
     };
-    let a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, c_sym, a7);
+    let a8 = xa_be_x64_tramp_unmarshal_ret(ret_ty, outer_off, a7);
     let a9 = {
         let __th_1 = a8;
-        let __th_2 = cons(vec![2, 10, 5, outer_off], __th_1);
-        let __th_3 = cons(vec![2, 11, 10, 136], __th_2);
-        let __th_4 = cons(vec![28, 11, 11], __th_3);
-        let __th_5 = cons(vec![5, "ne", l_reent_ex], __th_4);
-        let __th_6 = cons(vec![70, 11, 70064], __th_5);
-        let __th_7 = cons(vec![28, 11, 11], __th_6);
-        let __th_8 = cons(vec![5, "e", l_cln_f], __th_7);
-        let __th_9 = cons(vec![163, 7, 7], __th_8);
-        let __th_10 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_9);
-        let __th_11 = cons(vec![0, l_cln_f], __th_10);
-        let __th_12 = cons(vec![70, 11, 70048], __th_11);
-        let __th_13 = cons(vec![28, 11, 11], __th_12);
-        let __th_14 = cons(vec![5, "e", l_clr_exf], __th_13);
-        let __th_15 = cons(vec![9, "rt_ffi_clear_last_err"], __th_14);
-        let __th_16 = cons(vec![0, l_clr_exf], __th_15);
-        let __th_17 = cons(vec![150, 208, 0], __th_16);
-        cons(vec![150, 224, 0], __th_17)
+        let __th_2 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_1);
+        cons(vec![9, "rt_ffi_cleanup_unwind"], __th_2)
     };
-    let a9b = (if (nparams > 6) { cons(vec![150, 200, 0], a9) } else { a9 });
-    let a9c = {
-        let __th_1 = a9b;
-        let __th_2 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_1);
-        let __th_3 = cons(vec![71, 320, 11], __th_2);
-        let __th_4 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_3);
-        let __th_5 = cons(vec![71, 504, 11], __th_4);
-        let __th_6 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_5);
-        let __th_7 = cons(vec![71, 65496, 11], __th_6);
-        let __th_8 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_7);
-        let __th_9 = cons(vec![71, 216, 11], __th_8);
-        let __th_10 = cons(vec![71, 70016, 12], __th_9);
-        let __th_11 = cons(vec![71, 70024, 13], __th_10);
-        let __th_12 = cons(vec![150, 70040, 0], __th_11);
-        let __th_13 = cons(vec![2, 10, 5, outer_off], __th_12);
-        let __th_14 = cons(vec![7, l_epi_ok], __th_13);
-        let __th_15 = cons(vec![0, l_reent_ex], __th_14);
-        let __th_16 = cons(vec![2, 7, 5, al_wrap((base_off - 112))], __th_15);
-        let __th_17 = cons(vec![70, 11, 70064], __th_16);
-        let __th_18 = cons(vec![22, 11, 7], __th_17);
-        let __th_19 = cons(vec![5, "e", l_cln_r], __th_18);
-        let __th_20 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_19);
-        cons(vec![0, l_cln_r], __th_20)
-    };
-    let a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9c);
+    let a10 = xa_be_x64_tramp_restore_tc(tc_offs, 0, base_off, a9);
     let a11 = {
         let __th_1 = a10;
-        let __th_2 = cons(vec![70, 11, 70048], __th_1);
-        let __th_3 = cons(vec![28, 11, 11], __th_2);
-        let __th_4 = cons(vec![5, "e", l_clr_exr], __th_3);
-        let __th_5 = cons(vec![9, "rt_ffi_clear_last_err"], __th_4);
-        let __th_6 = cons(vec![0, l_clr_exr], __th_5);
-        let __th_7 = cons(vec![71, 70016, 12], __th_6);
-        let __th_8 = cons(vec![71, 70024, 13], __th_7);
-        let __th_9 = cons(vec![70, 11, 70040], __th_8);
-        let __th_10 = cons(vec![12, 11, 1], __th_9);
-        let __th_11 = cons(vec![71, 70040, 11], __th_10);
-        let __th_12 = cons(vec![2, 10, 5, outer_off], __th_11);
-        cons(vec![0, l_epi_ok], __th_12)
+        let __th_2 = cons(vec![150, 70048, 0], __th_1);
+        let __th_3 = cons(vec![71, 70016, 12], __th_2);
+        let __th_4 = cons(vec![71, 70024, 13], __th_3);
+        let __th_5 = cons(vec![70, 11, 70040], __th_4);
+        let __th_6 = cons(vec![12, 11, 1], __th_5);
+        let __th_7 = cons(vec![71, 70040, 11], __th_6);
+        cons(vec![2, 10, 5, outer_off], __th_7)
     };
     let a12 = xa_be_x64_tramp_emit_gs_restore(l_pr_ok, l_dn_ok, a11);
     let a13 = (if (ret_ty == "void") { a12 } else { (if (ret_ty == "f64") { cons(vec![95, 0, 10, 0], a12) } else { (if (ret_ty == "f32") { cons(vec![114, 0, 10, 0], a12) } else { cons(vec![2, 0, 10, 0], a12) }) }) });
@@ -29423,40 +29505,9 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
         let __th_9 = cons(vec![19, 3], __th_8);
         cons(vec![21], __th_9)
     };
-    let a15f = {
-        let __th_1 = a14;
-        let __th_2 = cons(vec![0, l_catch_f], __th_1);
-        let __th_3 = cons(vec![4, 3, 7], __th_2);
-        let __th_4 = cons(vec![4, 14, 7], __th_3);
-        let __th_5 = cons(vec![4, 15, 7], __th_4);
-        let __th_6 = cons(vec![1, 7, 0], __th_5);
-        let __th_7 = cons(vec![9, "rt_ffi_set_last_err_val"], __th_6);
-        let __th_8 = cons(vec![2, 7, 5, al_wrap((base_off - 80))], __th_7);
-        let __th_9 = cons(vec![4, 6, 1], __th_8);
-        let __th_10 = cons(vec![9, "rt_arena_unwind_to_depth"], __th_9);
-        let __th_11 = cons(vec![163, 7, 7], __th_10);
-        let __th_12 = cons(vec![9, "rt_ffi_cleanup_unwind"], __th_11);
-        let __th_13 = cons(vec![150, 208, 0], __th_12);
-        let __th_14 = cons(vec![150, 63392, 0], __th_13);
-        let __th_15 = cons(vec![150, 200, 0], __th_14);
-        let __th_16 = cons(vec![150, 224, 0], __th_15);
-        let __th_17 = cons(vec![2, 11, 5, al_wrap((base_off - 16))], __th_16);
-        let __th_18 = cons(vec![71, 320, 11], __th_17);
-        let __th_19 = cons(vec![2, 11, 5, al_wrap((base_off - 24))], __th_18);
-        let __th_20 = cons(vec![71, 504, 11], __th_19);
-        let __th_21 = cons(vec![2, 11, 5, al_wrap((base_off - 80))], __th_20);
-        let __th_22 = cons(vec![71, 65496, 11], __th_21);
-        let __th_23 = cons(vec![2, 11, 5, al_wrap((base_off - 96))], __th_22);
-        let __th_24 = cons(vec![71, 216, 11], __th_23);
-        let __th_25 = cons(vec![71, 70016, 12], __th_24);
-        let __th_26 = cons(vec![71, 70024, 13], __th_25);
-        let __th_27 = cons(vec![150, 70040, 0], __th_26);
-        let __th_28 = cons(vec![2, 10, 5, outer_off], __th_27);
-        cons(vec![7, l_epi_er], __th_28)
-    };
     let a15 = {
-        let __th_1 = a15f;
-        let __th_2 = cons(vec![0, l_catch_r], __th_1);
+        let __th_1 = a14;
+        let __th_2 = cons(vec![0, l_catch], __th_1);
         let __th_3 = cons(vec![4, 3, 7], __th_2);
         let __th_4 = cons(vec![4, 14, 7], __th_3);
         let __th_5 = cons(vec![4, 15, 7], __th_4);
@@ -29477,8 +29528,7 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
         let __th_5 = cons(vec![70, 11, 70040], __th_4);
         let __th_6 = cons(vec![12, 11, 1], __th_5);
         let __th_7 = cons(vec![71, 70040, 11], __th_6);
-        let __th_8 = cons(vec![2, 10, 5, outer_off], __th_7);
-        cons(vec![0, l_epi_er], __th_8)
+        cons(vec![2, 10, 5, outer_off], __th_7)
     };
     let a18 = xa_be_x64_tramp_emit_gs_restore(l_pr_er, l_dn_er, a17);
     let a19 = {
@@ -29521,11 +29571,6 @@ pub fn xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl: Val, lib_pfx: Val, al
     reverse(a23)
 }
 
-/// Emit x86-64 C-ABI export trampoline IR for one export-c declaration targeting resolved AIR label alien-fn-lbl.
-pub fn xa_be_x64_emit_export_c_tramp_lbl(export_decl: Val, lib_pfx: Val, alien_fn_lbl: Val) -> Val {
-    xa_be_x64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, alien_fn_lbl, None)
-}
-
 /// Emit x86-64 C-ABI export trampoline IR for one export-c declaration per §§5.3-5.4.
 pub fn xa_be_x64_emit_export_c_tramp(export_decl: Val, lib_pfx: Val) -> Val {
     xa_be_x64_emit_export_c_tramp_lbl(export_decl, lib_pfx, xa_ffi_exp_alien_fn(export_decl).to_string())
@@ -29549,18 +29594,9 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers(lib_pfx: Val) -> Val {
         vec![0, "rt_lib_enter"],
         vec![18, 3],
         vec![12, 4, 16],
-        vec![16, 0, "rt_lib_init_state"],
-        vec![10, 0, 1],
-        vec![5, "ne", ".Lrt_lib_enter_slow"],
-        vec![16, 7, "rt_lib_tc_key"],
-        vec![9, "pthread_getspecific"],
-        vec![10, 0, 0],
-        vec![5, "ne", ".Lrt_lib_enter_got"],
-        vec![0, ".Lrt_lib_enter_slow"],
         vec![9, "rt_lib_attach_tc"],
         vec![10, 0, 0],
         vec![5, "e", ".Lrt_lib_enter_fail"],
-        vec![0, ".Lrt_lib_enter_got"],
         vec![1, 3, 0],
         vec![16, 11, "rt_has_fsgsbase"],
         vec![10, 11, 0],

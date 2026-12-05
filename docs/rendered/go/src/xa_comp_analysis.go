@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2429 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2458 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -1046,14 +1046,6 @@ func xaBuiltinInfoB(name any) any {
 		return []any{2, "rt_b_bytes_scan_atom", "rt_clo_bytes_scan_atom"}
 	} else if alEqual(name, "bytes-find-byte") {
 		return []any{3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"}
-	} else if alEqual(name, "bytes-find-byte-in") {
-		return []any{4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"}
-	} else if alEqual(name, "bytes-find-json-special") {
-		return []any{3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"}
-	} else if alEqual(name, "bytes-skip-json-ws") {
-		return []any{3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"}
-	} else if alEqual(name, "bytes-span-eq") {
-		return []any{3, "rt_b_string_eq_at", "rt_clo_string_eq_at"}
 	} else if alEqual(name, "bytes-i64-at") {
 		return []any{2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"}
 	} else {
@@ -1246,28 +1238,6 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{2, "rt_ffi_read_f64", "rt_clo_ffi_read_f64"}
 	} else if alEqual(name, "ffi-write-f64") {
 		return []any{3, "rt_ffi_write_f64", "rt_clo_ffi_write_f64"}
-	} else if alEqual(name, "ffi-alloc-buf") {
-		return []any{1, "rt_ffi_alloc_buf", "rt_clo_ffi_alloc_buf"}
-	} else if alEqual(name, "ffi-free-buf") {
-		return []any{2, "rt_ffi_free_buf", "rt_clo_ffi_free_buf"}
-	} else if alEqual(name, "ffi-read-u8") {
-		return []any{2, "rt_ffi_read_u8", "rt_clo_ffi_read_u8"}
-	} else if alEqual(name, "ffi-write-u8") {
-		return []any{3, "rt_ffi_write_u8", "rt_clo_ffi_write_u8"}
-	} else if alEqual(name, "ffi-memcpy") {
-		return []any{3, "rt_ffi_memcpy", "rt_clo_ffi_memcpy"}
-	} else if alEqual(name, "ffi-memset") {
-		return []any{3, "rt_ffi_memset", "rt_clo_ffi_memset"}
-	} else if alEqual(name, "ffi-read-f64-vec") {
-		return []any{2, "rt_ffi_read_f64_vec", "rt_clo_ffi_read_f64_vec"}
-	} else if alEqual(name, "ffi-read-f64-vec-into!") {
-		return []any{3, "rt_ffi_read_f64_vec_into", "rt_clo_ffi_read_f64_vec_into"}
-	} else if alEqual(name, "ffi-write-f64-vec") {
-		return []any{3, "rt_ffi_write_f64_vec", "rt_clo_ffi_write_f64_vec"}
-	} else if alEqual(name, "ffi-read-i64-vec") {
-		return []any{2, "rt_ffi_read_i64_vec", "rt_clo_ffi_read_i64_vec"}
-	} else if alEqual(name, "ffi-write-i64-vec") {
-		return []any{3, "rt_ffi_write_i64_vec", "rt_clo_ffi_write_i64_vec"}
 	} else {
 		return nil
 	}
@@ -1426,25 +1396,7 @@ func xaBuiltinInfoR(name any) any {
 
 // Builtin table partition (`st*`): string inspection, search, join, and conversion primitives.
 func xaBuiltinInfoSt(name any) any {
-	if alEqual(name, "strbuf-new") {
-		return []any{1, "rt_b_strbuf_new", "rt_clo_strbuf_new"}
-	} else if alEqual(name, "strbufp") {
-		return []any{1, "rt_b_strbufp", "rt_clo_strbufp"}
-	} else if alEqual(name, "strbuf-len") {
-		return []any{1, "rt_b_strbuf_len", "rt_clo_strbuf_len"}
-	} else if alEqual(name, "strbuf-push-byte!") {
-		return []any{2, "rt_b_strbuf_push_byte", "rt_clo_strbuf_push_byte"}
-	} else if alEqual(name, "strbuf-push-str!") {
-		return []any{2, "rt_b_strbuf_push_str", "rt_clo_strbuf_push_str"}
-	} else if alEqual(name, "strbuf-push-slice!") {
-		return []any{4, "rt_b_strbuf_push_slice", "rt_clo_strbuf_push_slice"}
-	} else if alEqual(name, "strbuf-push-i64!") {
-		return []any{2, "rt_b_strbuf_push_i64", "rt_clo_strbuf_push_i64"}
-	} else if alEqual(name, "strbuf-to-str") {
-		return []any{1, "rt_b_strbuf_to_str", "rt_clo_strbuf_to_str"}
-	} else if alEqual(name, "strbuf-clear!") {
-		return []any{1, "rt_b_strbuf_clear", "rt_clo_strbuf_clear"}
-	} else if alEqual(name, "str") {
+	if alEqual(name, "str") {
 		return []any{1, "rt_b_str", "rt_clo_str"}
 	} else if alEqual(name, "stringp") {
 		return []any{1, "rt_b_stringp", "rt_clo_stringp"}
@@ -1501,16 +1453,6 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{1, "rt_b_sys_readdir", "rt_clo_sys_readdir"}
 	} else if alEqual(name, "sys-exec") {
 		return []any{2, "rt_b_sys_exec", "rt_clo_sys_exec"}
-	} else if alEqual(name, "sys-fd-read-ptr") {
-		return []any{3, "rt_b_sys_fd_read_ptr", "rt_clo_sys_fd_read_ptr"}
-	} else if alEqual(name, "sys-fd-read-exact-ptr") {
-		return []any{3, "rt_b_sys_fd_read_exact_ptr", "rt_clo_sys_fd_read_exact_ptr"}
-	} else if alEqual(name, "sys-fd-write-ptr") {
-		return []any{3, "rt_b_sys_fd_write_ptr", "rt_clo_sys_fd_write_ptr"}
-	} else if alEqual(name, "sys-fd-read-bytes") {
-		return []any{2, "rt_b_sys_fd_read_bytes", "rt_clo_sys_fd_read_bytes"}
-	} else if alEqual(name, "sys-fd-write-bytes") {
-		return []any{4, "rt_b_sys_fd_write_bytes", "rt_clo_sys_fd_write_bytes"}
 	} else {
 		return nil
 	}
@@ -1909,8 +1851,7 @@ func xaArityCheck(name any, rng any, argc any) any {
 
 // Recognizes container base types eligible for `!T` affine uniqueness ownership and FBIP in-place updates.
 func xaTypeFbipBaseP(s any) any {
-	return (alEqual(s, "strbuf") ||
-		alEqual(s, "vec") ||
+	return (alEqual(s, "vec") ||
 		alEqual(s, "map") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f64-vec") ||
@@ -2162,7 +2103,6 @@ func xaBuiltinTypeNameP(s any) any {
 		"sym",
 		"symbol",
 		"slice",
-		"strbuf",
 		"f64-vec",
 		"i64-vec",
 		"f32-vec",
@@ -3405,8 +3345,6 @@ func xaNormSymType(s any) any {
 		return "sym"
 	} else if alEqual(s, "slice") {
 		return "slice"
-	} else if alEqual(s, "strbuf") {
-		return "strbuf"
 	} else if (alEqual(s, "f64-vec") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -3795,8 +3733,6 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"i32-vec-len",
 			"u8-vec-len",
 			"u8-vec-sum",
-			"strbuf-len",
-			"ffi-alloc-buf",
 		)) {
 			return 1
 		} else {
@@ -3824,35 +3760,13 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"u8-vec-ref",
 			"ffi-ptr-add",
 			"ffi-read-i64",
-			"ffi-read-u8",
 		)) {
 			return 1
 		} else {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(
-			hname,
-			"string-find",
-			"bytes-find-byte",
-			"u8-vec-find",
-			"ffi-write-bytes",
-			"bytes-find-json-special",
-			"bytes-skip-json-ws",
-			"sys-fd-read-ptr",
-			"sys-fd-read-exact-ptr",
-			"sys-fd-write-ptr",
-			"ffi-memcpy",
-			"ffi-memset",
-			"ffi-write-f64-vec",
-			"ffi-write-i64-vec",
-		)) {
-			return 1
-		} else {
-			return 0
-		}
-	} else if alEqual(argc, 4) {
-		if alTruthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes")) {
+		if alTruthy(xaStrIn(hname, "string-find", "bytes-find-byte", "u8-vec-find", "ffi-write-bytes")) {
 			return 1
 		} else {
 			return 0
@@ -3864,9 +3778,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
-	if (alEqual(argc, 3) && alEqual(hname, "bytes-span-eq")) {
-		return "bool"
-	} else if alEqual(argc, 1) {
+	if alEqual(argc, 1) {
 		if alTruthy(xaStrIn(
 			hname,
 			"null",
@@ -3886,7 +3798,6 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"f32-vecp",
 			"i32-vecp",
 			"u8-vecp",
-			"strbufp",
 			"functionp",
 			"futurep",
 			"unix-close",
@@ -3945,7 +3856,6 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 			"bytes-concat",
 			"str",
 			"mmap-file",
-			"strbuf-to-str",
 		)) {
 			return "str"
 		} else {
@@ -3981,9 +3891,6 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			sr := xaTypBuiltinRetStr(hname, argc)
 			if (!(alEqual(sr, 0))) {
 				return sr
-			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
-				alTruthy(xaStrbufUpdateP(hname, argc))) {
-				return "strbuf"
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"))) ||
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(
@@ -4001,9 +3908,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f64"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f64-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f64-vec-add", "f64-vec-mul", "f64-vec-scale"))) ||
-				(alEqual(argc, 2) && alEqual(hname, "ffi-read-f64-vec")) ||
-				(alEqual(argc, 3) &&
-					alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set", "ffi-read-f64-vec-into!")))) {
+				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "f64-vec-axpy", "f64-vec-set")))) {
 				return "f64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "f32-vec-from-list")) ||
 				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "f32-vec-make", "f32-vec-add", "f32-vec-scale"))) ||
@@ -4011,7 +3916,6 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				return "f32-vec"
 			} else if ((alEqual(argc, 2) && alEqual(hname, "i64-vec-make")) ||
 				(alEqual(argc, 1) && alEqual(hname, "i64-vec-from-list")) ||
-				(alEqual(argc, 2) && alEqual(hname, "ffi-read-i64-vec")) ||
 				(alEqual(argc, 3) && alEqual(hname, "i64-vec-set"))) {
 				return "i64-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "i32-vec-from-list")) ||
@@ -4019,8 +3923,7 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 3) && alEqual(hname, "i32-vec-set"))) {
 				return "i32-vec"
 			} else if ((alEqual(argc, 1) && alEqual(hname, "u8-vec-from-list")) ||
-				(alEqual(argc, 2) &&
-					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
+				(alEqual(argc, 2) && alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes"))) ||
 				(alEqual(argc, 3) && alEqual(hname, "u8-vec-set"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {
@@ -24833,18 +24736,7 @@ func xaOpRequiredCap(hname0 any) any {
 				alEqual(nm, "ffi-read-i64") ||
 				alEqual(nm, "ffi-write-i64") ||
 				alEqual(nm, "ffi-read-f64") ||
-				alEqual(nm, "ffi-write-f64") ||
-				alEqual(nm, "ffi-alloc-buf") ||
-				alEqual(nm, "ffi-free-buf") ||
-				alEqual(nm, "ffi-read-u8") ||
-				alEqual(nm, "ffi-write-u8") ||
-				alEqual(nm, "ffi-memcpy") ||
-				alEqual(nm, "ffi-memset") ||
-				alEqual(nm, "ffi-read-f64-vec") ||
-				alEqual(nm, "ffi-read-f64-vec-into!") ||
-				alEqual(nm, "ffi-write-f64-vec") ||
-				alEqual(nm, "ffi-read-i64-vec") ||
-				alEqual(nm, "ffi-write-i64-vec")) {
+				alEqual(nm, "ffi-write-f64")) {
 				return "ffi"
 			} else {
 				return nil
@@ -24889,15 +24781,8 @@ func xaOpRequiredCap(hname0 any) any {
 				return nil
 			}
 		case 115:
-			if (alEqual(nm, "sys-argv") ||
-				alEqual(nm, "sys-time-ns") ||
-				alEqual(nm, "sys-fd-read-bytes") ||
-				alEqual(nm, "sys-fd-write-bytes")) {
+			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
 				return "io"
-			} else if (alEqual(nm, "sys-fd-read-ptr") ||
-				alEqual(nm, "sys-fd-read-exact-ptr") ||
-				alEqual(nm, "sys-fd-write-ptr")) {
-				return "io+ffi"
 			} else if (alEqual(nm, "sys-stat") ||
 				alEqual(nm, "sys-readdir") ||
 				alEqual(nm, "sys-lstat") ||
@@ -24977,8 +24862,6 @@ func xaCapAllowedP(reqcap string, allowedList XaCompAnaStrList) bool {
 		return alOr(xaStrInListP("fs", allowedList), func() any { return xaStrInListP("fs-rw", allowedList) })
 	} else if alEqual(reqcap, "fs-rw") {
 		return xaStrInListP("fs", allowedList)
-	} else if alEqual(reqcap, "io+ffi") {
-		return alAnd(xaStrInListP("io", allowedList), func() any { return xaStrInListP("ffi", allowedList) })
 	} else {
 		return alAnd(
 			alEqual(reqcap, "fs"),
@@ -25294,10 +25177,16 @@ func xaCapsFromDenyMask(denyMask any) any {
 	return xaMaskToCaps((1023 & (1023 ^ denyMask)))
 }
 
-// Return the target-level capability deny mask enforced on mod. Static zero-libc ELF builds allow PAL-backed
-// `!ffi` raw-buffer/FD builtins (while `extern-c` / `export-c` remain strictly gated on `--out-obj` / `--lib`).
+// Return the capability deny mask enforced on mod: the target's mask, plus ffi (bit 9, 512) for every build that is
+// not a relocatable --out-obj (static ELF binaries contain no C ABI). `fxor` is Alien's bitwise inclusive OR
+// (`fxxor` is exclusive OR), so bit 9 is set whether or not the target already denies it.
 func xaCapsEffDenyMask(mod any) any {
-	return xaTgtCapsDeny(xaCmodTargetDesc(mod))
+	denyMask := xaTgtCapsDeny(xaCmodTargetDesc(mod))
+	if alTruthy(xaCmodOutObjP(mod)) {
+		return denyMask
+	} else {
+		return (denyMask | 512)
+	}
 }
 
 // Module-level static `--caps`, target-denied capability, and FFI validation gate. Target denial walks every function
@@ -27444,21 +27333,6 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 	}
 }
 
-// Recognize the arity of each strbuf append for typing and ownership transfer.
-func xaStrbufUpdateP(hn any, argc any) any {
-	return alOr(
-		alAnd(
-			alEqual(argc, 2),
-			func() any {
-				return xaStrIn(hn, "strbuf-push-byte!", "strbuf-push-str!", "strbuf-push-i64!")
-			},
-		),
-		func() any {
-			return (alEqual(argc, 4) && alEqual(hn, "strbuf-push-slice!"))
-		},
-	)
-}
-
 // Filters builtin signatures by initial byte before checking arity and argument position.
 func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 	if (alLen(hn) == 0) {
@@ -27552,34 +27426,7 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 				return ty
 			}
 		case 98, 99, 104, 110, 115, 116:
-			if (alEqual(argc, 1) && alEqual(hn, "strbuf-new")) {
-				return 1
-			} else if (alEqual(argc, 1) && alTruthy(xaStrIn(hn, "strbuf-to-str", "strbuf-len", "strbuf-clear!"))) {
-				return "strbuf"
-			} else if alTruthy(xaStrbufUpdateP(hn, argc)) {
-				if alEqual(idx, 0) {
-					return "strbuf"
-				} else if alEqual(hn, "strbuf-push-i64!") {
-					return 0
-				} else if (alEqual(idx, 1) && alTruthy(xaStrIn(hn, "strbuf-push-str!", "strbuf-push-slice!"))) {
-					return "str"
-				} else {
-					return 1
-				}
-			} else if ((alEqual(argc, 4) && alEqual(hn, "bytes-find-byte-in")) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
-				if alEqual(idx, 0) {
-					return "str"
-				} else {
-					return 1
-				}
-			} else if (alEqual(argc, 3) && alEqual(hn, "bytes-span-eq")) {
-				if alEqual(idx, 1) {
-					return 1
-				} else {
-					return "str"
-				}
-			} else if (alTruthy(xaStrIn(hn, "string-append", "cat")) ||
+			if (alTruthy(xaStrIn(hn, "string-append", "cat")) ||
 				(alEqual(argc, 2) && alEqual(hn, "hmac-sha256")) ||
 				(alEqual(argc, 1) &&
 					alTruthy(xaStrIn(hn, "string-length", "string-downcase", "string-to-symbol", "sha256", "try-parse-lisp")))) {
@@ -29747,6 +29594,114 @@ func xaGtypEffSubP(eff1 any, eff2 any) any {
 	}
 }
 
+// True when an effect record pins a DEFINITE effect (a capability set, `!pure` or a rigid effect variable) rather
+// than `!dyn`, which already admits every effect, or an instantiated call-site placeholder still to be bound.
+func xaGtypEffDefiniteP(ef any) any {
+	return (pairp(ef) &&
+		alEqual(alHead(ef), "eff") &&
+		alEqual((nth(1, ef) & 256), 0) &&
+		(xaGtypEvarsHasEuvP(nth(2, ef)) == nil))
+}
+
+// True when type `t0` (bound unification variables followed through `subst`) makes a definite effect claim in a
+// POSITIVE position: a nominal effect argument (`(Router !pure)`) or a function type's effect (`(fn (i64) i64 !e)`)
+// that is `xa-gtyp-eff-definite-p`, wherever the holder reads a value of the type (the type itself, a function's
+// effect and result, a container's elements) or receives one back through a callback (a parameter of a parameter).
+// A function's own parameters are negative: they only constrain what the holder passes in. Effects are erased at
+// runtime, so no value of unknown type may be cast to such a type: a `(Router !pure)` forged from `any` would let an
+// effect-tracked call through it run its real effect uncharged.
+func xaGtypEffClaimP(stk any, subst any, n any) any {
+	return xaGtypEffClaimPolP(xaGtypClaimPushPol(stk, true, nil), subst, n)
+}
+
+// Pushes each type of `xs` onto worklist `rem` as a `(type . positive-p)` item of polarity `pol`.
+func xaGtypClaimPushPol(xs any, pol any, rem any) any {
+	if (pairp(xs) == nil) {
+		return rem
+	} else {
+		return xaGtypClaimPushPol(alTail(xs), pol, alCons(alCons(alHead(xs), pol), rem))
+	}
+}
+
+// Worker of `xa-gtyp-eff-claim-p` over `(type . positive-p)` items; a function type's parameters flip polarity.
+func xaGtypEffClaimPolP(stk any, subst any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else {
+		it := alHead(stk)
+		t0 := xaGtypDeref(alHead(it), subst)
+		pos := alTail(it)
+		rem := alTail(stk)
+		if (n > (4 * xaGtypSizeLim())) {
+			return true
+		} else if (pairp(t0) == nil) {
+			return xaGtypEffClaimPolP(rem, subst, (n + 1))
+		} else if alEqual(alHead(t0), "eff") {
+			if (alTruthy(pos) && alTruthy(xaGtypEffDefiniteP(t0))) {
+				return true
+			} else {
+				return xaGtypEffClaimPolP(rem, subst, (n + 1))
+			}
+		} else if alEqual(alHead(t0), "fn") {
+			if (alTruthy(pos) && alTruthy(xaGtypEffDefiniteP(xaGtypFnEff(t0)))) {
+				return true
+			} else {
+				return xaGtypEffClaimPolP(
+					alCons(alCons(nth(2, t0), pos), xaGtypClaimPushPol(nth(1, t0), (!alTruthy(pos)), rem)),
+					subst,
+					(n + 1),
+				)
+			}
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(2, t0), pos, rem), subst, (n + 1))
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypEffClaimPolP(
+				func() any { if pairp(lits) { return xaGtypClaimPushPol(lits, pos, rem) }; return rem }(),
+				subst,
+				(n + 1),
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypEffClaimPolP(xaGtypClaimPushPol(nth(1, t0), pos, rem), subst, (n + 1))
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypEffClaimPolP(alCons(alCons(nth(1, t0), pos), rem), subst, (n + 1))
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypEffClaimPolP(
+				alCons(alCons(nth(1, t0), pos), alCons(alCons(nth(2, t0), pos), rem)),
+				subst,
+				(n + 1),
+			)
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypEffClaimPolP(alCons(alCons(nth(2, t0), pos), rem), subst, (n + 1))
+		} else {
+			return xaGtypEffClaimPolP(rem, subst, (n + 1))
+		}
+	}
+}
+
+// Binds the unbound unification variable `t2` (already dereferenced) to `any` when actual `t1` meets it with an
+// unknown type, as when `(g x)` passes an `any` to the open parameter of `(lambda (y) y)`. A variable that absorbed
+// an unknown value is `any` from then on, exactly as one meeting a heterogeneous slot is: binding it later to
+// `(Router !pure)` would let every value it types, the unknown one included, pass for a pure router.
+func xaGtypAbsorbUnk(t1 any, t2 any, subst any) any {
+	if ((t1 == nil) && pairp(t2) && alEqual(alHead(t2), "uv")) {
+		return xaAvlPut(xaGtypUvKey(nth(1, t2)), nil, subst)
+	} else {
+		return subst
+	}
+}
+
+// True when an unknown actual (`any`, or the bare `fn` / container name standing for every instance) may NOT be
+// cast to expected type `t2` because `t2` makes a definite effect claim (`xa-gtyp-eff-claim-p`).
+func xaGtypEffCastBadP(t2 any, subst any) any {
+	return alAnd(
+		(!(t2 == nil)),
+		func() any {
+			return alAnd((!(alEqual(t2, "__err__"))), func() any { return xaGtypEffClaimP([]any{t2}, subst, 0) })
+		},
+	)
+}
+
 // Pushes `(src . target_i)` pairs for every expected slot in `ys`, so one actual element type is checked
 // against each slot of a wider expected tuple (`(vec T N)` widening to an N-slot tuple).
 func xaGtypPushOneToAll(src any, ys any, stk any) any {
@@ -30078,7 +30033,8 @@ func xaGtypUnifyLoop(stk any, subst any) any {
 }
 
 // Worker of `xa-gtyp-unify-loop` threading the processed-pair count `n` (bounded by 4x `xa-gtyp-size-lim`); a uv
-// unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type.
+// unified with a heterogeneous slot `"__het__"` binds to `any`, so the marker never escapes as a type. Gradual
+// `any`, bare `fn` and bare container names stay compatible with everything except a definite effect claim.
 func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 	if (stk == nil) {
 		return alCons(true, subst)
@@ -30095,6 +30051,18 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 			} else {
 				return alCons(nil, subst)
 			}
+		} else if ((t1 == nil) &&
+			pairp(t2) &&
+			(!(alEqual(alHead(t2), "eff"))) &&
+			alTruthy(xaGtypEffCastBadP(t2, subst))) {
+			return alCons(nil, subst)
+		} else if ((t2 == nil) &&
+			pairp(t1) &&
+			alEqual(alHead(t1), "eff") &&
+			(xaGtypEvarsHasEuvP(nth(2, t1)) == nil)) {
+			return alCons(nil, subst)
+		} else if ((t1 == nil) && pairp(t2) && alEqual(alHead(t2), "uv")) {
+			return xaGtypUnifyLoopN(rem, xaGtypAbsorbUnk(t1, t2, subst), n)
 		} else if ((t1 == nil) || (t2 == nil) || alEqual(t1, "__err__") || alEqual(t2, "__err__")) {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (pairp(t1) && alEqual(alHead(t1), "uv")) {
@@ -30258,7 +30226,7 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 				return alCons(nil, subst)
 			}
 		} else if (stringp(t1) && pairp(t2) && (alEqual(alHead(t2), "g") || alEqual(alHead(t2), "m"))) {
-			if alTruthy(xaGtypGradualCompatP(t2, t1)) {
+			if (alTruthy(xaGtypGradualCompatP(t2, t1)) && (xaGtypEffCastBadP(t2, subst) == nil)) {
 				return xaGtypUnifyLoopN(rem, subst, n)
 			} else {
 				return alCons(nil, subst)
@@ -30270,7 +30238,11 @@ func xaGtypUnifyLoopN(stk any, subst any, n0 any) any {
 		} else if (pairp(t1) && alEqual(alHead(t1), "fn") && alEqual(t2, "fn")) {
 			return xaGtypUnifyLoopN(rem, subst, n)
 		} else if (alEqual(t1, "fn") && pairp(t2) && alEqual(alHead(t2), "fn")) {
-			return xaGtypUnifyLoopN(rem, subst, n)
+			if alTruthy(xaGtypEffCastBadP(t2, subst)) {
+				return alCons(nil, subst)
+			} else {
+				return xaGtypUnifyLoopN(rem, subst, n)
+			}
 		} else if (pairp(t1) && alEqual(alHead(t1), "fn") && pairp(t2) && alEqual(alHead(t2), "fn")) {
 			if (alEqual(xaListLen(nth(1, t1)), xaListLen(nth(1, t2))) &&
 				alTruthy(xaGtypEffSubP(xaGtypFnEff(t1), xaGtypFnEff(t2)))) {
@@ -30614,10 +30586,15 @@ func xaGtypPidSplitP(d1 any, d2 any, subst any) any {
 		(xaGtypInvEqLoop([]any{alCons(d1, d2)}, subst) == nil))
 }
 
-// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`.
+// Unifies two generic type terms (`t1` actual against `t2` expected) against `(subst . next-uid)` and returns `(ok . updated-dyn)`;
+// an unknown actual only fails against an expected type making a definite effect claim (`xa-gtyp-eff-cast-bad-p`),
+// and binds an open expected variable it meets to `any` (`xa-gtyp-absorb-unk`).
 func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
-	if ((t1 == nil) ||
-		(t2 == nil) ||
+	if ((t1 == nil) && alTruthy(xaGtypEffCastBadP(t2, alHead(dyn)))) {
+		return alCons(nil, dyn)
+	} else if (t1 == nil) {
+		return alCons(true, alCons(xaGtypAbsorbUnk(t1, xaGtypDeref(t2, alHead(dyn)), alHead(dyn)), alTail(dyn)))
+	} else if ((t2 == nil) ||
 		alEqual(t1, "__err__") ||
 		alEqual(t2, "__err__") ||
 		(stringp(t1) && alEqual(t1, t2))) {
@@ -30871,6 +30848,10 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 	if alEqual(d1, "__err__") {
 		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
 	} else if alEqual(d2, "__err__") {
+		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
+	} else if ((d1 == nil) && pairp(d2) && alEqual(alHead(d2), "eff")) {
+		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
+	} else if ((d2 == nil) && pairp(d1) && alEqual(alHead(d1), "eff")) {
 		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
 	} else if ((d1 == nil) || (d2 == nil)) {
 		return xaGtypJoinCont(nil, kstk, dyn, n1, strictP)
@@ -31460,8 +31441,6 @@ func xaGtypPredKindMustP(bn any, k any) any {
 		return alEqual(k, "sym")
 	} else if alEqual(bn, "slicep") {
 		return alEqual(k, "slice")
-	} else if alEqual(bn, "strbufp") {
-		return alEqual(k, "strbuf")
 	} else if alEqual(bn, "pidp") {
 		return alEqual(k, "pid")
 	} else if alEqual(bn, "pairp") {
@@ -31692,20 +31671,15 @@ func xaGtypVnPredMatchP(bn any, inner any) any {
 // the argument's type and must never narrow it (least of all to the bottom type `"__err__"`).
 func xaGtypNarrowPredBnP(bn any) any {
 	return alOr(
-		alEqual(bn, "strbufp"),
+		xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
 		func() any {
 			return alOr(
-				xaStrIn(bn, "stringp", "f64p", "numberp", "symbolp", "slicep", "pidp"),
+				xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
 				func() any {
 					return alOr(
-						xaStrIn(bn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"),
+						xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
 						func() any {
-							return alOr(
-								xaStrIn(bn, "pvecp", "mapp", "pairp", "functionp", "futurep"),
-								func() any {
-									return xaStrIn(bn, "vecp", "__xa_plain_vec_p")
-								},
-							)
+							return xaStrIn(bn, "vecp", "__xa_plain_vec_p")
 						},
 					)
 				},
@@ -31737,7 +31711,6 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 				(alEqual(bn, "numberp") && alEqual(inner, "i64")) ||
 				(alEqual(bn, "symbolp") && alEqual(inner, "sym")) ||
 				(alEqual(bn, "slicep") && alEqual(inner, "slice")) ||
-				(alEqual(bn, "strbufp") && alEqual(inner, "strbuf")) ||
 				(alEqual(bn, "pidp") &&
 					(alEqual(inner, "pid") ||
 						(pairp(inner) && alEqual(alHead(inner), "g") && alEqual(nth(1, inner), "pid")))) ||
@@ -31809,12 +31782,6 @@ func xaGtypNarrowPredType(bn any, cur any, truth any) any {
 	} else if alEqual(bn, "slicep") {
 		if alTruthy(xaGtypNarrowScalarOkP(inner, "slice")) {
 			return alCons(true, "slice")
-		} else {
-			return alCons(true, "__err__")
-		}
-	} else if alEqual(bn, "strbufp") {
-		if alTruthy(xaGtypNarrowScalarOkP(inner, "strbuf")) {
-			return alCons(true, "strbuf")
 		} else {
 			return alCons(true, "__err__")
 		}
@@ -32261,15 +32228,23 @@ func xaGtypCaseArmEnv(scrut any, cl any, env any, state any, dyn any) any {
 }
 
 // Unifies actual call argument types against expected parameter types during generic checking, raising capability
-// errors on function sub-effect mismatches and type errors on all other mismatches.
+// errors on function sub-effect mismatches and type errors on all other mismatches. A gradual `any` argument skips
+// the check unless the parameter makes a definite effect claim (`xa-gtyp-eff-cast-bad-p`), which it never satisfies;
+// an open parameter variable it meets becomes `any` (`xa-gtyp-absorb-unk`).
 func xaGtypChkArgPairs(hn any, args any, exps any, state any, dyn any) any {
 	if ((args == nil) || (exps == nil)) {
 		return dyn
 	} else {
 		ta := alHead(args)
 		tk := alHead(exps)
-		if ((ta == nil) || (tk == nil)) {
-			return xaGtypChkArgPairs(hn, alTail(args), alTail(exps), state, dyn)
+		if ((tk == nil) || ((ta == nil) && (xaGtypEffCastBadP(tk, alHead(dyn)) == nil))) {
+			return xaGtypChkArgPairs(
+				hn,
+				alTail(args),
+				alTail(exps),
+				state,
+				func() any { if (ta == nil) { return alCons(xaGtypAbsorbUnk(ta, xaGtypDeref(tk, alHead(dyn)), alHead(dyn)), alTail(dyn)) }; return dyn }(),
+			)
 		} else {
 			ur := xaGtypCompatOne(ta, tk, dyn)
 			if alTruthy(alHead(ur)) {
@@ -35261,24 +35236,38 @@ func xaGtypEvarsAnyInP(evs any, fneff any) any {
 	}
 }
 
-// Substitutes each rigid effect variable in `evs` using `emap` (`'dyn` or unbound yields `nil` for dynamic/unconstrained).
-func xaGtypSubstEffVarsLoop(evs any, fneff any, emap any, mask any, outevs any) any {
+// Substitutes each rigid effect variable in `evs` using `emap`. A variable bound to an UNKNOWN effect stands for
+// `!dyn` (bit 256): always for `'ndyn` (an argument of unknown type met it where nothing but this checker
+// accounts for it, such as the nominal `!e` of `(Router !e)`) and, for a nominal effect argument of a TYPE
+// (`nomty`), for `'dyn` too, so an unknown effect never reads back as a definite one a later `(Router !pure)`
+// could claim. An unbound variable (no argument mentions it, or the argument was the `nil` literal) and any
+// other `'dyn` binding (whose callable the capability pass's typed-effect argument checks account for)
+// contribute nothing; when nothing else remains (`open`) the result is `nil`, the unconstrained effect.
+func xaGtypSubstEffVarsLoop(evs any, fneff any, emap any, mask any, outevs any, nomty any, open any) any {
 	if (evs == nil) {
-		return []any{"eff", mask, outevs}
+		if (alTruthy(open) && alEqual(mask, 0) && (outevs == nil)) {
+			return nil
+		} else {
+			return []any{"eff", mask, outevs}
+		}
 	} else {
 		ev := alHead(evs)
 		if (stringp(ev) && alTruthy(xaStrInListP(ev, fneff))) {
 			hit := xaAvlGet(ev, emap)
-			if ((hit == nil) || alEq(alTail(hit), alSym("dyn"))) {
-				return nil
+			hv := func() any { if (hit == nil) { return nil }; return alTail(hit) }()
+			if (alEq(hv, alSym("ndyn")) || (alTruthy(nomty) && alEq(hv, alSym("dyn")))) {
+				return xaGtypSubstEffVarsLoop(alTail(evs), fneff, emap, (mask | 256), outevs, nomty, open)
+			} else if ((hv == nil) || alEq(hv, alSym("dyn"))) {
+				return xaGtypSubstEffVarsLoop(alTail(evs), fneff, emap, mask, outevs, nomty, true)
 			} else {
-				he := alTail(hit)
 				return xaGtypSubstEffVarsLoop(
 					alTail(evs),
 					fneff,
 					emap,
-					(mask | nth(1, he)),
-					xaFncapUnionCaps(nth(2, he), outevs),
+					(mask | nth(1, hv)),
+					xaFncapUnionCaps(nth(2, hv), outevs),
+					nomty,
+					open,
 				)
 			}
 		} else {
@@ -35288,26 +35277,53 @@ func xaGtypSubstEffVarsLoop(evs any, fneff any, emap any, mask any, outevs any) 
 				emap,
 				mask,
 				func() any { if (stringp(ev) && alTruthy(xaStrInListP(ev, outevs))) { return outevs }; return alCons(ev, outevs) }(),
+				nomty,
+				open,
 			)
 		}
 	}
 }
 
-// Rewrites one `("eff" mask evars)` record under `mode` (`'inst`, `'erase`, or `'subst` via `emap`).
-func xaGtypEffSubstOne(ef any, fneff any, emap any, mode any) any {
+// Drops the effect variables of `fneff` from `evs`, keeping every other entry in order.
+func xaGtypEvarsMinus(evs any, fneff any, acc any) any {
+	if (evs == nil) {
+		return reverse(acc)
+	} else if (stringp(alHead(evs)) && alTruthy(xaStrInListP(alHead(evs), fneff))) {
+		return xaGtypEvarsMinus(alTail(evs), fneff, acc)
+	} else {
+		return xaGtypEvarsMinus(alTail(evs), fneff, alCons(alHead(evs), acc))
+	}
+}
+
+// Rewrites one `("eff" mask evars)` record under `mode`: `'inst` (call-site placeholders), `'erase` (a
+// first-class reference, which no call instantiates), `'subst` (a call's charge via `emap`) or `'substt` (an
+// instantiated TYPE via `emap`). `nomp` marks a nominal effect argument (`!e` of `(Router !e)`) rather than a
+// function type's effect slot: erasing one, or substituting a `'dyn` binding into one, yields `!dyn` instead of
+// the unconstrained `nil`, which would let the value pass for `(Router !pure)` and charge nothing.
+func xaGtypEffSubstOne(ef any, fneff any, emap any, mode any, nomp any) any {
 	if ((ef == nil) || (fneff == nil)) {
 		return ef
 	} else if alEq(mode, alSym("inst")) {
 		return []any{"eff", nth(1, ef), xaGtypInstEffVars(nth(2, ef), fneff, nil)}
 	} else if alEq(mode, alSym("erase")) {
-		if alTruthy(xaGtypEvarsAnyInP(nth(2, ef), fneff)) {
-			return nil
-		} else {
+		if (xaGtypEvarsAnyInP(nth(2, ef), fneff) == nil) {
 			return ef
+		} else if alTruthy(nomp) {
+			return []any{"eff", (nth(1, ef) | 256), xaGtypEvarsMinus(nth(2, ef), fneff, nil)}
+		} else {
+			return nil
 		}
 	} else {
 		if alTruthy(xaGtypEvarsAnyInP(nth(2, ef), fneff)) {
-			return xaGtypSubstEffVarsLoop(nth(2, ef), fneff, emap, nth(1, ef), nil)
+			return xaGtypSubstEffVarsLoop(
+				nth(2, ef),
+				fneff,
+				emap,
+				nth(1, ef),
+				nil,
+				alAnd(nomp, func() any { return alEq(mode, alSym("substt")) }),
+				nil,
+			)
 		} else {
 			return ef
 		}
@@ -35323,7 +35339,7 @@ func xaGtypRwEffEval(ty any, fneff any, emap any, mode any, kstk any) any {
 		if alEqual(tg, "fn") {
 			ps := nth(1, ty)
 			rt := nth(2, ty)
-			ef := xaGtypEffSubstOne(xaGtypFnEff(ty), fneff, emap, mode)
+			ef := xaGtypEffSubstOne(xaGtypFnEff(ty), fneff, emap, mode, nil)
 			if (ps == nil) {
 				return xaGtypRwEffEval(rt, fneff, emap, mode, alCons([]any{1, nil, ef}, kstk))
 			} else {
@@ -35363,7 +35379,7 @@ func xaGtypRwEffEval(ty any, fneff any, emap any, mode any, kstk any) any {
 		} else if alEqual(tg, "u") {
 			return xaGtypRwEffEval(nth(1, ty), fneff, emap, mode, alCons([]any{6, nth(2, ty)}, kstk))
 		} else if alEqual(tg, "eff") {
-			return xaGtypRwEffCont(xaGtypEffSubstOne(ty, fneff, emap, mode), fneff, emap, mode, kstk)
+			return xaGtypRwEffCont(xaGtypEffSubstOne(ty, fneff, emap, mode, true), fneff, emap, mode, kstk)
 		} else if alEqual(tg, "vn") {
 			return xaGtypRwEffEval(
 				nth(2, ty),
@@ -35505,7 +35521,9 @@ func xaGtypBindEffEvarsK(pevs any, aef any, fneff any, emap any, invp any) any {
 			hit := xaAvlGet(ev, emap)
 			_ic := xaGtypChkEffInvariant(ev, hit, aef, invp)
 			nval := func() any {
-				if (aef == nil) {
+				if ((!(hit == nil)) && alEq(alTail(hit), alSym("ndyn"))) {
+					return alSym("ndyn")
+				} else if (aef == nil) {
 					return alSym("dyn")
 				} else if (hit == nil) {
 					return aef
@@ -35532,6 +35550,7 @@ func xaGtypChkEffInvariant(ev any, hit any, aef any, invp any) any {
 	if ((!(invp == nil)) &&
 		(!(hit == nil)) &&
 		(!(alEq(alTail(hit), alSym("dyn")))) &&
+		(!(alEq(alTail(hit), alSym("ndyn")))) &&
 		(!(aef == nil)) &&
 		(alEqual(xaGtypFmtEff(alTail(hit)), xaGtypFmtEff(aef)) == nil)) {
 		panic(alCat("Type error: effect argument !", alCat(ev, alCat(" of an invariant type is bound to both ", alCat(xaGtypFmtEff(alTail(hit)), alCat(" and ", xaGtypFmtEff(aef)))))))
@@ -35606,7 +35625,192 @@ func xaGtypEffSeqTagP(nm any) any {
 	return xaStrIn(nm, "vec", "list", "pvec", "tuple")
 }
 
-// Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg types.
+// Marks every effect variable of `fneff` in `evs` as bound to an UNKNOWN effect `val` (`'dyn` or `'ndyn`, see
+// `xa-gtyp-subst-eff-vars-loop`); `'ndyn` absorbs every other binding and `'dyn` absorbs all but `'ndyn`.
+func xaGtypBindEffMark(evs any, fneff any, emap any, val any) any {
+	if (evs == nil) {
+		return emap
+	} else {
+		ev := alHead(evs)
+		if (stringp(ev) && alTruthy(xaStrInListP(ev, fneff))) {
+			hit := xaAvlGet(ev, emap)
+			return xaGtypBindEffMark(
+				alTail(evs),
+				fneff,
+				func() any { if ((!(hit == nil)) && alEq(alTail(hit), alSym("ndyn"))) { return emap }; return xaAvlPut(ev, val, emap) }(),
+				val,
+			)
+		} else {
+			return xaGtypBindEffMark(alTail(evs), fneff, emap, val)
+		}
+	}
+}
+
+// Splits the effect variables a worklist of parameter types mentions into `(fnevs . nomevs)`: those in a
+// function type's own effect slot, where the capability pass checks every callable passed for the effect it
+// instantiates, and those passed as a NOMINAL effect argument (`!e` of `(Router !e)`), which nothing but this
+// checker accounts for. Parameter types are finite trees with no unification variable followed, so the walk ends.
+func xaGtypTypeEvarsSplit(stk any, fnevs any, nomevs any) any {
+	if (stk == nil) {
+		return alCons(fnevs, nomevs)
+	} else {
+		t0 := alHead(stk)
+		rem := alTail(stk)
+		if (pairp(t0) == nil) {
+			return xaGtypTypeEvarsSplit(rem, fnevs, nomevs)
+		} else if alEqual(alHead(t0), "eff") {
+			return xaGtypTypeEvarsSplit(rem, fnevs, xaFncapUnionCaps(nth(2, t0), nomevs))
+		} else if alEqual(alHead(t0), "fn") {
+			ef := xaGtypFnEff(t0)
+			r1 := alCons(nth(2, t0), xaRevPrepend(nth(1, t0), rem))
+			return xaGtypTypeEvarsSplit(
+				r1,
+				func() any { if pairp(ef) { return xaFncapUnionCaps(nth(2, ef), fnevs) }; return fnevs }(),
+				nomevs,
+			)
+		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
+			lits := xaNthSafe(3, t0)
+			return xaGtypTypeEvarsSplit(
+				xaRevPrepend(
+					nth(2, t0),
+					func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				),
+				fnevs,
+				nomevs,
+			)
+		} else if alEqual(alHead(t0), "h") {
+			lits := xaNthSafe(2, t0)
+			return xaGtypTypeEvarsSplit(
+				func() any { if pairp(lits) { return xaRevPrepend(lits, rem) }; return rem }(),
+				fnevs,
+				nomevs,
+			)
+		} else if (alEqual(alHead(t0), "or") || alEqual(alHead(t0), "values")) {
+			return xaGtypTypeEvarsSplit(xaRevPrepend(nth(1, t0), rem), fnevs, nomevs)
+		} else if alEqual(alHead(t0), "?") {
+			return xaGtypTypeEvarsSplit(alCons(nth(1, t0), rem), fnevs, nomevs)
+		} else if alEqual(alHead(t0), "u") {
+			return xaGtypTypeEvarsSplit(alCons(nth(1, t0), alCons(nth(2, t0), rem)), fnevs, nomevs)
+		} else if alEqual(alHead(t0), "vn") {
+			return xaGtypTypeEvarsSplit(alCons(nth(2, t0), rem), fnevs, nomevs)
+		} else {
+			return xaGtypTypeEvarsSplit(rem, fnevs, nomevs)
+		}
+	}
+}
+
+// Binds every effect variable of `fneff` the parameter-type worklist `pts` mentions to an unknown effect, as an
+// argument of unknown type demands: `'dyn` in a callback's own effect slot, `'ndyn` everywhere else.
+func xaGtypBindEffUnknown(pts any, fneff any, emap any) any {
+	sp := xaGtypTypeEvarsSplit(pts, nil, nil)
+	return xaGtypBindEffMark(
+		alTail(sp),
+		fneff,
+		xaGtypBindEffMark(alHead(sp), fneff, emap, alSym("dyn")),
+		alSym("ndyn"),
+	)
+}
+
+// Effect variables of `fneff` that no raw parameter type in `rawps` mentions: only the return type publishes
+// them, so no argument can bind them.
+func xaGtypRetOnlyEvars(rawps any, fneff any) any {
+	if (fneff == nil) {
+		return nil
+	} else {
+		return xaGtypEvarsMinus(fneff, xaFncapRawtEvars(rawps, nil), nil)
+	}
+}
+
+// The `("eff" mask nil)` record of `fn`'s own inferred capabilities when it has return-only effect variables
+// and some capability, else nil. Every callable `fn`'s body builds into its result is charged to `fn`, so those
+// capabilities bound what a callback typed with such a variable can do; a function with none keeps the variable
+// polymorphic, as the phantom effect argument of a generated constructor (`make-Phantom`) needs.
+func xaGtypRetOnlyEff(fn any, rawps any, fneff any, st0 any) any {
+	if (xaGtypRetOnlyEvars(rawps, fneff) == nil) {
+		return nil
+	} else {
+		ce := xaGtypFnCapEff(fn, st0)
+		m := func() any { if pairp(ce) { return nth(1, ce) }; return 0 }()
+		if (numberp(m) && (!(alEqual(m, 0)))) {
+			return []any{"eff", m, nil}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Binds each effect variable of `evs` the call left unbound in `emap` to `eff`.
+func xaGtypBindRoLoop(evs any, eff any, emap any) any {
+	if (evs == nil) {
+		return emap
+	} else if (!(xaAvlGet(alHead(evs), emap) == nil)) {
+		return xaGtypBindRoLoop(alTail(evs), eff, emap)
+	} else {
+		return xaGtypBindRoLoop(alTail(evs), eff, xaAvlPut(alHead(evs), eff, emap))
+	}
+}
+
+// Binds the return-only effect variables of a call to `hn` to `hn`'s own capabilities (`xa-gtyp-ret-only-eff`),
+// so `(specs ls)` of `(def (specs !e) ((ls (list i64))) -> (list (ChildSpec sym sym !e)) (!io !actors !e) ...)`
+// reads back as `(list (ChildSpec sym sym (!io !actors)))`, never as a polymorphic result passing for `!pure`.
+func xaGtypBindRetOnly(hn any, rawps any, fneff any, st0 any, emap any) any {
+	eff := xaGtypRetOnlyEff(hn, rawps, fneff, st0)
+	if (eff == nil) {
+		return emap
+	} else {
+		return xaGtypBindRoLoop(xaGtypRetOnlyEvars(rawps, fneff), eff, emap)
+	}
+}
+
+// Extends the skolem type map of `fn`'s body check so each return-only effect variable reads as `fn`'s own
+// capabilities (`xa-gtyp-ret-only-eff`), exactly what every call site binds it to.
+func xaGtypRetOnlyTmap(fn any, rawps any, st0 any, tmap any) any {
+	fneff := func() any { if (st0 == nil) { return nil }; return xaSbGetVal(alCat(" ?gfneff:", fn), st0) }()
+	eff := xaGtypRetOnlyEff(fn, rawps, fneff, st0)
+	if (eff == nil) {
+		return tmap
+	} else {
+		return xaGtypRoTmapLoop(xaGtypRetOnlyEvars(rawps, fneff), eff, tmap)
+	}
+}
+
+// Maps the effect token `!ev` of each `ev` in `evs` to `eff` in `tmap`.
+func xaGtypRoTmapLoop(evs any, eff any, tmap any) any {
+	if (evs == nil) {
+		return tmap
+	} else {
+		return xaGtypRoTmapLoop(alTail(evs), eff, xaAvlPut(alCat("!", alHead(evs)), eff, tmap))
+	}
+}
+
+// True when actual type `at` says nothing about the effects the structured parameter type `pt` carries: gradual
+// `any`, an unbound unification variable, the heterogeneous-slot marker, a heterogeneous literal that records no
+// element types, or a bare container name standing for any instance of `pt`. A `(Router !e)` parameter met by
+// such an argument cannot bind `!e`; leaving it unbound would charge nothing for the callbacks inside.
+func xaGtypEffAtUnknownP(pt any, at any) any {
+	if (at == nil) {
+		return true
+	} else if alEqual(at, "__het__") {
+		return true
+	} else if stringp(at) {
+		return alAnd(
+			(alEqual(alHead(pt), "g") || alEqual(alHead(pt), "m")),
+			func() any {
+				return xaGtypGradualCompatP(pt, at)
+			},
+		)
+	} else if alEqual(alHead(at), "uv") {
+		return true
+	} else if alEqual(alHead(at), "h") {
+		return (xaGtypHetElems(at) == nil)
+	} else {
+		return nil
+	}
+}
+
+// Explicit-worklist matcher binding callee effect parameters `fneff` from instantiated param types and actual arg
+// types. An argument of unknown type binds the variables it meets to an unknown effect (`xa-gtyp-bind-eff-unknown`),
+// and so does an actual effect that still holds a call-site placeholder; the `nil` literal binds nothing.
 func xaGtypBindEffWork(stk any, fneff any, subst any, emap any) any {
 	if (stk == nil) {
 		return emap
@@ -35615,17 +35819,32 @@ func xaGtypBindEffWork(stk any, fneff any, subst any, emap any) any {
 		rem := alTail(stk)
 		pt := alHead(pr)
 		at := xaGtypDeref(alTail(pr), subst)
-		if ((pt == nil) || (pairp(pt) == nil)) {
+		if ((pt == nil) || (pairp(pt) == nil) || alEqual(at, "nil") || alEqual(at, "__err__")) {
 			return xaGtypBindEffWork(rem, fneff, subst, emap)
 		} else {
 			tg := alHead(pt)
-			if alEqual(tg, "fn") {
+			if ((xaStrIn(tg, "eff", "fn", "?", "or") == nil) && alTruthy(xaGtypEffAtUnknownP(pt, at))) {
+				return xaGtypBindEffWork(rem, fneff, subst, xaGtypBindEffUnknown([]any{pt}, fneff, emap))
+			} else if (pairp(at) && alEqual(alHead(at), "u")) {
+				return xaGtypBindEffWork(
+					alCons(alCons(pt, nth(1, at)), alCons(alCons(pt, nth(2, at)), rem)),
+					fneff,
+					subst,
+					emap,
+				)
+			} else if ((!(alEqual(tg, "or"))) && alTruthy(xaGtypOrP(at))) {
+				return xaGtypBindEffWork(xaGtypPushOneToAll(pt, nth(1, at), rem), fneff, subst, emap)
+			} else if ((!(alEqual(tg, "?"))) && pairp(at) && alEqual(alHead(at), "?")) {
+				return xaGtypBindEffWork(alCons(alCons(pt, nth(1, at)), rem), fneff, subst, emap)
+			} else if alEqual(tg, "fn") {
 				pef := xaGtypFnEff(pt)
 				atfn := (pairp(at) && alEqual(alHead(at), "fn"))
-				aef := func() any { if alTruthy(atfn) { return xaGtypFnEff(at) }; return nil }()
+				aef0 := func() any { if alTruthy(atfn) { return xaGtypFnEff(at) }; return nil }()
+				aef := func() any { if (pairp(aef0) && alTruthy(xaGtypEvarsHasEuvP(nth(2, aef0)))) { return nil }; return aef0 }()
 				emap1 := func() any { if ((!(pef == nil)) && alTruthy(xaGtypEvarsAnyInP(nth(2, pef), fneff))) { return xaGtypBindEffEvars(nth(2, pef), aef, fneff, emap) }; return emap }()
+				emap2 := func() any { if alTruthy(atfn) { return emap1 }; return xaGtypBindEffUnknown(alCons(nth(2, pt), nth(1, pt)), fneff, emap1) }()
 				s1 := func() any { if alTruthy(atfn) { return xaGtypPushTypePairs(nth(1, pt), nth(1, at), alCons(alCons(nth(2, pt), nth(2, at)), rem)) }; return rem }()
-				return xaGtypBindEffWork(s1, fneff, subst, emap1)
+				return xaGtypBindEffWork(s1, fneff, subst, emap2)
 			} else if alEqual(tg, "?") {
 				if (pairp(at) && alEqual(alHead(at), "?")) {
 					return xaGtypBindEffWork(alCons(alCons(nth(1, pt), nth(1, at)), rem), fneff, subst, emap)
@@ -35714,21 +35933,17 @@ func xaGtypBindEffWork(stk any, fneff any, subst any, emap any) any {
 					fneff,
 					subst,
 					func() any {
-						if alTruthy(xaGtypEvarsAnyInP(nth(2, pt), fneff)) {
-							return xaGtypBindEffEvarsK(
-								nth(2, pt),
-								func() any { if (pairp(at) && alEqual(alHead(at), "eff")) { return at }; return nil }(),
-								fneff,
-								emap,
-								true,
-							)
-						} else {
+						if ((at == nil) || (xaGtypEvarsAnyInP(nth(2, pt), fneff) == nil)) {
 							return emap
+						} else if (pairp(at) && alEqual(alHead(at), "eff") && (xaGtypEvarsHasEuvP(nth(2, at)) == nil)) {
+							return xaGtypBindEffEvarsK(nth(2, pt), at, fneff, emap, true)
+						} else {
+							return xaGtypBindEffMark(nth(2, pt), fneff, emap, alSym("ndyn"))
 						}
 					}(),
 				)
 			} else {
-				return xaGtypBindEffWork(rem, fneff, subst, emap)
+				return xaGtypBindEffWork(rem, fneff, subst, xaGtypBindEffUnknown([]any{pt}, fneff, emap))
 			}
 		}
 	}
@@ -35890,7 +36105,7 @@ func xaGtypLamEffTyFold(stk any, efdecl any, subst any, mask any, evs any) any {
 				evs,
 			)
 		} else if (!(xaEffTokenName(rawp) == nil)) {
-			if (pairp(vt) && alEqual(alHead(vt), "eff")) {
+			if (pairp(vt) && alEqual(alHead(vt), "eff") && (xaGtypEvarsHasEuvP(nth(2, vt)) == nil)) {
 				return xaGtypLamEffTyFold(rem, efdecl, subst, (mask | nth(1, vt)), xaFncapUnionCaps(nth(2, vt), evs))
 			} else {
 				return nil
@@ -36723,9 +36938,10 @@ func xaGtypBindMvletSlots(vars any, ts any, env any, state any, dyn any) any {
 	}
 }
 
-// Binds `mv-let`/`bind` variables when the producer type is unknown (`any`/`"__err__"`/`"uv"`), validating any
-// explicit annotations and binding unannotated variables to `nil`.
-func xaGtypBindMvletAny(vars any, env any, state any, dyn any) any {
+// Binds `mv-let`/`bind` variables when the producer type `prod` is unknown (`any`/`"__err__"`/`"uv"`), validating
+// any explicit annotations and binding unannotated variables to `nil`. Effects are erased at runtime, so a binder
+// annotated with a definite effect claim (`(r (Router !pure))`) never accepts a producer of unknown type.
+func xaGtypBindMvletAny(vars any, prod any, env any, state any, dyn any) any {
 	if (vars == nil) {
 		return alCons(env, dyn)
 	} else {
@@ -36736,9 +36952,10 @@ func xaGtypBindMvletAny(vars any, env any, state any, dyn any) any {
 			rawt := nth(1, v)
 			_v := xaGtypValidateBinderType(rawt, state)
 			declt := xaGtypRawEval(rawt, alVecRef(state, 7), st0, nil)
-			return xaGtypBindMvletAny(alTail(vars), xaGtypEnvPut(nm, declt, env), state, dyn)
+			_c := func() any { if ((!(alEqual(prod, "__err__"))) && alTruthy(xaGtypEffCastBadP(declt, alHead(dyn)))) { return func() any { panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": bind/mv-let binder ", alCat(nm, alCat(" expected ", alCat(xaGtypFmtEval(declt, alHead(dyn), nil), ", got any"))))))) }() }; return true }()
+			return xaGtypBindMvletAny(alTail(vars), prod, xaGtypEnvPut(nm, declt, env), state, dyn)
 		} else {
-			return xaGtypBindMvletAny(alTail(vars), xaGtypEnvPut(nm, nil, env), state, dyn)
+			return xaGtypBindMvletAny(alTail(vars), prod, xaGtypEnvPut(nm, nil, env), state, dyn)
 		}
 	}
 }
@@ -36764,7 +36981,7 @@ func xaGtypBindMvlet(vars any, pt any, env any, state any, dyn any) any {
 		if (alEqual(nvars, 1) && pairp(dpt) && alEqual(alHead(dpt), "uv") && pairp(alHead(vars))) {
 			return xaGtypBindMvletSlots(vars, []any{dpt}, env, state, dyn)
 		} else {
-			return xaGtypBindMvletAny(vars, env, state, dyn)
+			return xaGtypBindMvletAny(vars, dpt, env, state, dyn)
 		}
 	} else if alEqual(nvars, 1) {
 		return xaGtypBindMvletSlots(vars, []any{dpt}, env, state, dyn)
@@ -36805,7 +37022,7 @@ func xaGtypFnRefType(nm any, state any, dyn any) any {
 		gid1 := alTail(fr)
 		iptypes0 := xaGtypRawList(rawps, tmap1, st0, nil)
 		iptypes := func() any { if (fneff == nil) { return iptypes0 }; return xaGtypInstEffPtypes(iptypes0, fneff, nil) }()
-		feff1 := func() any { if (fneff == nil) { return feff }; return xaGtypEffSubstOne(feff, fneff, nil, alSym("erase")) }()
+		feff1 := func() any { if (fneff == nil) { return feff }; return xaGtypEffSubstOne(feff, fneff, nil, alSym("erase"), nil) }()
 		if (!(rawret == nil)) {
 			iret0 := xaGtypRawEval(rawret, tmap1, st0, nil)
 			iret := func() any { if (fneff == nil) { return iret0 }; return xaGtypRwEffEval(iret0, fneff, nil, alSym("erase"), nil) }()
@@ -36887,6 +37104,18 @@ func xaGtypChkCallEffAllowed(callee any, feff any, state any) any {
 	}
 }
 
+// Effect parameters of the function being checked. They are rigid inside its body, so a call through a callback
+// typed with one is charged that very variable instead of instantiating it from the call's own arguments (which
+// would let `(funcall (R2-h x) pure-router)` read `x`'s `!e` as `!pure`).
+func xaGtypScopeEvars(state any) any {
+	st0 := alVecRef(state, 3)
+	if (st0 == nil) {
+		return nil
+	} else {
+		return xaSbGetVal(alCat(" ?gfneff:", alVecRef(state, 0)), st0)
+	}
+}
+
 // Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 // arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
 // `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments.
@@ -36904,7 +37133,11 @@ func xaGtypCallFnType(callee any, ftype any, arg_vals any, args_orig any, env an
 		if (!(alEqual(want, got))) {
 			panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": call to ", alCat(callee, alCat(" expects ", alCat(alStr(want), alCat(func() any { if alEqual(want, 1) { return " argument, got " }; return " arguments, got " }(), alStr(got)))))))))
 		} else {
-			evs := func() any { if (feff == nil) { return nil }; return nth(2, feff) }()
+			evs := xaGtypEvarsMinus(
+				func() any { if (feff == nil) { return nil }; return nth(2, feff) }(),
+				xaGtypScopeEvars(state),
+				nil,
+			)
 			hasEv := pairp(evs)
 			fps1 := func() any { if alTruthy(hasEv) { return xaGtypInstEffPtypes(fps, evs, nil) }; return fps }()
 			la := xaGtypLitArgs(args_orig, arg_vals, fps1, env, state, dyn, nil)
@@ -36912,9 +37145,9 @@ func xaGtypCallFnType(callee any, ftype any, arg_vals any, args_orig any, env an
 			_sl := xaGtypChkStrictLamArgs(args_orig, fps1, state, dyn1)
 			dyn2 := xaGtypRefineLambdaArgs(callee, args_orig, arg_vals, fps1, env, state, dyn1)
 			emap := func() any { if alTruthy(hasEv) { return xaGtypBindEffWork(xaGtypPushTypePairs(fps, arg_vals, nil), evs, alHead(dyn2), nil) }; return nil }()
-			feff2 := func() any { if (emap == nil) { return feff }; return xaGtypEffSubstOne(feff, evs, emap, alSym("subst")) }()
+			feff2 := func() any { if (emap == nil) { return feff }; return xaGtypEffSubstOne(feff, evs, emap, alSym("subst"), nil) }()
 			_efok := xaGtypChkCallEffAllowed(callee, feff2, state)
-			fret2 := func() any { if (emap == nil) { return fret }; return xaGtypRwEffEval(fret, evs, emap, alSym("subst"), nil) }()
+			fret2 := func() any { if (emap == nil) { return fret }; return xaGtypRwEffEval(fret, evs, emap, alSym("substt"), nil) }()
 			return alCons(xaGtypResolveEval(fret2, alHead(dyn2), nil), dyn2)
 		}
 	} else if (pairp(ft) && alEqual(alHead(ft), "uv")) {
@@ -37155,6 +37388,62 @@ func xaGtypRefineLambdaArgs(hn any, args_orig any, arg_vals any, exps any, env a
 	}
 }
 
+// Rejects a parallel worker (a `pmap`/`pmap-vec`/`pfold` callable, a `par-let` thunk or a `future` body) whose type
+// `wt` carries a definite effect other than `!pure`. Workers run on other threads with no capability at all, so an
+// effect a worker body performs, such as the instantiated `!io` of `(dispatch r x)` on an `(Router !io)`, is an
+// error rather than a charge on the enclosing function. An unknown effect is left to the capability pass.
+func xaGtypChkWorkerPure(hn any, wt any, state any, dyn any) any {
+	ft := xaGtypDeref(wt, alHead(dyn))
+	return xaGtypChkWorkerEff(
+		hn,
+		func() any { if (pairp(ft) && alEqual(alHead(ft), "fn")) { return xaGtypFnEff(ft) }; return nil }(),
+		state,
+	)
+}
+
+// `xa-gtyp-chk-worker-pure` for a worker whose static effect `ef` is already known (`nil` when unknown).
+func xaGtypChkWorkerEff(hn any, ef any, state any) any {
+	if (pairp(ef) &&
+		alEqual(alHead(ef), "eff") &&
+		((!(alEqual(nth(1, ef), 0))) || (!(nth(2, ef) == nil)))) {
+		panic(alCat("Capability error in ", alCat(alVecRef(state, 0), alCat(": parallel worker of ", alCat(hn, alCat(" must be pure, got effect ", xaGtypFmtEff(ef)))))))
+	} else {
+		return true
+	}
+}
+
+// Applies `xa-gtyp-chk-worker-pure` to every worker type in `wts`.
+func xaGtypChkWorkersPure(hn any, wts any, state any, dyn any) any {
+	if (wts == nil) {
+		return true
+	} else {
+		_w := xaGtypChkWorkerPure(hn, alHead(wts), state, dyn)
+		return xaGtypChkWorkersPure(hn, alTail(wts), state, dyn)
+	}
+}
+
+// `(list T)` when `(apply vec lst)` spreads a list `lst` of element type `T` into the unshadowed `vec` builtin, else
+// nil. The vector holds exactly the list's elements, so it is typed `(vec T)` rather than `any`, which a binding
+// such as `((entries (vec (Route v w !e))) (apply vec routes))` could not accept for its definite effect claim.
+func xaGtypApplyVecElem(args_orig any, arg_vals any, env any, state any, subst any) any {
+	if (pairp(args_orig) &&
+		symbolp(alHead(args_orig)) &&
+		alEqual(xaBiName(alStr(alHead(args_orig))), "vec") &&
+		alTruthy(xaGtypBuiltinHeadP(alStr(alHead(args_orig)), env, state))) {
+		lt := xaGtypDeref(nth(1, arg_vals), subst)
+		if (pairp(lt) &&
+			alEqual(alHead(lt), "g") &&
+			alEqual(nth(1, lt), "list") &&
+			alEqual(xaListLen(nth(2, lt)), 1)) {
+			return []any{xaGtypResolveEval(alHead(nth(2, lt)), subst, nil)}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
 // `pmap`, `pfold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
 // `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
@@ -37171,6 +37460,14 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 			state,
 			dyn,
 		)
+	} else if (alEqual(hn, "apply") &&
+		alEqual(argc, 2) &&
+		(!(xaGtypApplyVecElem(args_orig, arg_vals, env, state, alHead(dyn)) == nil))) {
+		return alCons([]any{
+			"g",
+			"vec",
+			[]any{alHead(xaGtypApplyVecElem(args_orig, arg_vals, env, state, alHead(dyn)))},
+		}, dyn)
 	} else if (alEqual(hn, "apply") &&
 		pairp(arg_vals) &&
 		alTruthy(func() any {
@@ -37191,6 +37488,7 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, []any{fexp, cexp}, state, dyn1)
 		_sl := xaGtypChkStrictLamArgs(args_orig, []any{fexp, cexp}, state, dyn2)
 		dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, []any{fexp, cexp}, env, state, dyn2)
+		_wp := xaGtypChkWorkerPure(hn, alHead(arg_vals), state, dyn3)
 		rb := xaGtypResolveEval(ub, alHead(dyn3), nil)
 		if ((rb == nil) || (xaGtypOwnUvOrNil(rb, (gid + 1)) == nil)) {
 			return alCons(ctor, dyn3)
@@ -37244,6 +37542,7 @@ func xaGtypEvalHoBi(hn any, argc any, args_orig any, arg_vals any, env any, stat
 		dyn2 := xaGtypChkArgPairs(hn, arg_vals, exps, state, dyn1)
 		_sl := xaGtypChkStrictLamArgs(args_orig, exps, state, dyn2)
 		dyn3 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, exps, env, state, dyn2)
+		_wp := xaGtypChkWorkersPure(hn, []any{nth(0, arg_vals), nth(1, arg_vals)}, state, dyn3)
 		tinit0 := xaGtypResolveEval(uacc, alHead(dyn3), nil)
 		tinit := xaGtypOwnUvOrNil(tinit0, (gid + 2))
 		tret0 := xaGtypResolveEval(uret, alHead(dyn3), nil)
@@ -37838,6 +38137,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 		alTruthy(xaGtypFnArityPosP(alHead(arg_vals), dyn))) {
 		panic(alCat("Type error in ", alCat(alVecRef(state, 0), alCat(": xa-try expects a 0-argument thunk, got ", alCat(alStr(xaListLen(nth(1, xaGtypDeref(alHead(arg_vals), alHead(dyn))))), "-arg function")))))
 	} else if alEqual(hn, "__xa_par_vec") {
+		_wp := xaGtypChkWorkersPure("par-let", arg_vals, state, dyn)
 		return alCons(xaGtypParVecSlots(arg_vals, alHead(dyn), nil), dyn)
 	} else if alEqual(hn, "__xa_par_run") {
 		return alCons(func() any { if pairp(arg_vals) { return xaGtypDeref(alHead(arg_vals), alHead(dyn)) }; return "vec" }(), dyn)
@@ -37859,6 +38159,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 		}
 	} else if alEqual(hn, "__xa_future") {
 		t0 := func() any { if pairp(arg_vals) { return xaGtypDeref(alHead(arg_vals), alHead(dyn)) }; return nil }()
+		_wp := xaGtypChkWorkerPure("future", t0, state, dyn)
 		if (pairp(t0) && alEqual(alHead(t0), "fn")) {
 			return alCons([]any{"g", "future", []any{xaGtypPrimaryType(nth(2, t0), alHead(dyn))}}, dyn)
 		} else {
@@ -37941,14 +38242,26 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 					dyn2a := xaGtypChkArgPairs(hn, alHead(la), iptypes, state, alTail(la))
 					_sl := xaGtypChkStrictLamArgs(args_orig, iptypes, state, dyn2a)
 					dyn2 := xaGtypRefineLambdaArgs(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
-					emap := func() any { if (fneff == nil) { return nil }; return xaGtypBindEffWork(xaGtypPushTypePairs(iptypes0, arg_vals, nil), fneff, alHead(dyn2), nil) }()
+					emap := func() any {
+						if (fneff == nil) {
+							return nil
+						} else {
+							return xaGtypBindRetOnly(
+								hn,
+								rawps,
+								fneff,
+								st0,
+								xaGtypBindEffWork(xaGtypPushTypePairs(iptypes0, arg_vals, nil), fneff, alHead(dyn2), nil),
+							)
+						}
+					}()
 					_effok := func() any {
 						if (fneff == nil) {
 							return true
 						} else {
 							return xaGtypChkCallEffAllowed(
 								hn,
-								xaGtypEffSubstOne(xaGtypFnCapEff(hn, st0), fneff, emap, alSym("subst")),
+								xaGtypEffSubstOne(xaGtypFnCapEff(hn, st0), fneff, emap, alSym("subst"), nil),
 								state,
 							)
 						}
@@ -37956,7 +38269,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 					if (!(rawret == nil)) {
 						rtmap := xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, alHead(dyn2), grtbl)
 						iret0 := xaGtypRawEval(rawret, rtmap, st0, nil)
-						iret := func() any { if (fneff == nil) { return iret0 }; return xaGtypRwEffEval(iret0, fneff, emap, alSym("subst"), nil) }()
+						iret := func() any { if (fneff == nil) { return iret0 }; return xaGtypRwEffEval(iret0, fneff, emap, alSym("substt"), nil) }()
 						r0 := xaGtypResolveEval(iret, alHead(dyn2), nil)
 						return alCons(xaGtypEraseCallUvs(r0, alCons(iret, iptypes)), dyn2)
 					} else if alTruthy(xaGtypWidenedP(grhit)) {
@@ -37965,7 +38278,7 @@ func xaGtypApplyCallVal(hn any, args_orig any, arg_vals0 any, env any, state any
 						rtmap := xaGtypCallRetTmap(hn, tmap1, iptypes, arg_vals, alHead(dyn2), grtbl)
 						ufr := xaGtypFreshUvsEval(grhit, rtmap, nil, nil, alTail(dyn2))
 						dyn3 := alCons(alHead(dyn2), nth(2, ufr))
-						iret := func() any { if (fneff == nil) { return nth(0, ufr) }; return xaGtypRwEffEval(nth(0, ufr), fneff, emap, alSym("subst"), nil) }()
+						iret := func() any { if (fneff == nil) { return nth(0, ufr) }; return xaGtypRwEffEval(nth(0, ufr), fneff, emap, alSym("substt"), nil) }()
 						r0 := xaGtypResolveEval(iret, alHead(dyn3), nil)
 						return alCons(xaGtypEraseCallUvs(r0, []any{iret}), dyn3)
 					} else if (alTruthy(isinf) && alEqual(hn, curfn)) {
@@ -38532,6 +38845,11 @@ func xaGtypEval(expr any, env any, kstk any, state any, dyn any) any {
 				}
 			case alSym("future"):
 				if pairp(args) {
+					_wp := xaGtypChkWorkerEff(
+						"future",
+						xaGtypLamEffBody([]any{alHead(args)}, env, state, alHead(dyn)),
+						state,
+					)
 					return xaGtypEval(alHead(args), env, alCons([]any{15, env}, kstk), state, dyn)
 				} else {
 					return xaGtypCont("future", env, kstk, state, dyn)
@@ -38907,7 +39225,7 @@ func xaGtypContAt(val any, env any, kstk any, state any, dyn any) any {
 			vnm := alVecRef(fr, 1)
 			vexp := alVecRef(fr, 2)
 			oenv := alVecRef(fr, 3)
-			if ((val == nil) || alEqual(val, "__err__")) {
+			if (alEqual(val, "__err__") || ((val == nil) && (xaGtypEffCastBadP(vexp, alHead(dyn)) == nil))) {
 				return xaGtypCont(val, oenv, rem, state, dyn)
 			} else {
 				ur := xaGtypCompatOne(val, vexp, dyn)
@@ -39893,7 +40211,12 @@ func xaGtypChkDefuns(names any, funs any, ft2 any, st0 any, hasGen any, msets an
 			rawps := func() any { if (ghit == nil) { return nil }; return alHead(ghit) }()
 			rawret := func() any { if (ghit == nil) { return nil }; return alTail(ghit) }()
 			fntps := func() any { if alTruthy(hasGen) { return xaSbGetVal(alCat(" ?gfntp:", fn), st0) }; return nil }()
-			sktmap := func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }()
+			sktmap := xaGtypRetOnlyTmap(
+				fn,
+				rawps,
+				st0,
+				func() any { if (fntps == nil) { return nil }; return xaGtypSkolemTmap(fntps, nil) }(),
+			)
 			fhit := xaSbGetVal(fn, ft2)
 			ptypes0 := func() any { if (ghit == nil) { return func() any { if (fhit == nil) { return nil }; return xaGtypNormList(alHead(fhit), nil) }() }; return xaGtypRawList(rawps, sktmap, st0, nil) }()
 			ptypes := xaRestFixPtypes(fn, st0, ptypes0)
@@ -40170,8 +40493,6 @@ func xaInlineTypeGuardBase(vsym any, pt any, st0 any) any {
 		return []any{alSym("__xa_b_mapp"), vsym}
 	} else if alEqual(pt, "slice") {
 		return []any{alSym("__xa_b_slicep"), vsym}
-	} else if alEqual(pt, "strbuf") {
-		return []any{alSym("__xa_b_strbufp"), vsym}
 	} else if alEqual(pt, "pid") {
 		return []any{alSym("__xa_b_pidp"), vsym}
 	} else if alEqual(pt, "future") {
@@ -56507,7 +56828,6 @@ func xaCapOneMask(c any) any {
 		"try"(128),
 		"dyn"(256),
 		"ffi"(512),
-		"io+ffi"(513),
 		t(0),
 	)
 }
@@ -57053,10 +57373,11 @@ func xaFncapInitBnd(params any, rawps any, acc any) any {
 }
 
 // Effect spec of a parameter whose effect-polymorphic callbacks sit inside a container type
-// (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none.
+// (`(list (fn (A) R !e))`, `(map K (fn (A) R !e))`), tagged `"cont"`, or `nil` when it carries none or when any
+// other slot of it could hold an unannotated callable (`xa-fncap-rawt-calls-eff-p`), which a projection could read.
 func xaFncapRawtContEff(rawt any) any {
 	pe := xaFncapRawtArgEff(rawt)
-	if (pairp(pe) && (!(nth(2, pe) == nil))) {
+	if (pairp(pe) && (!(nth(2, pe) == nil)) && alTruthy(xaFncapRawtCallsEffP([]any{rawt}))) {
 		return []any{"eff", nth(1, pe), nth(2, pe), "cont"}
 	} else {
 		return nil
@@ -57312,11 +57633,120 @@ func xaFncapProjBiP(bn any) any {
 	)
 }
 
-// True when module function `fn` publishes an effect variable in its declared return type, so whatever it
-// returns carries that effect for the typechecker (a generated `Router-routes` field accessor, say).
+// True when module function `fn` publishes an effect variable in its declared return type, EVERY such variable
+// also occurs in one of its parameter types, and every callable slot of that return type is an effect-annotated
+// function type (`xa-fncap-rawt-calls-eff-p`), so whatever a projection reads out of the result carries an effect
+// the call site binds from an argument (a generated `Router-routes` field accessor, say). A return effect variable
+// no parameter mentions is bound by nothing at a call site (`(def (get-h !e) ((r any)) -> (fn (map) map !e) ...)`),
+// and an `any` or effect-less slot (`(pair (fn (i64) i64 !e) any)`) charges no effect, so neither makes a dynamic
+// call through the result effect-tracked.
 func xaFncapFnRetEvarsP(fn any, stypes any) any {
 	ghit := func() any { if (stypes == nil) { return nil }; return xaSbGetVal(alCat(" ?gfn:", fn), stypes) }()
-	return ((!(ghit == nil)) && (!(xaFncapRawtEvars([]any{alTail(ghit)}, nil) == nil)))
+	if (ghit == nil) {
+		return nil
+	} else {
+		revs := xaFncapRawtEvars([]any{alTail(ghit)}, nil)
+		return alAnd(
+			(!(revs == nil)),
+			func() any {
+				return alAnd(
+					xaFncapEvarsAllInP(revs, xaFncapRawtEvars(alHead(ghit), nil)),
+					func() any {
+						return xaFncapRawtCallsEffP([]any{alTail(ghit)})
+					},
+				)
+			},
+		)
+	}
+}
+
+// True when every component of the raw types in worklist `stk` that can hold a callable is a function type with an
+// explicit effect annotation. Scalars qualify; `any`, a bare `fn`, an effect-less `(fn (A) R)`, a bare container
+// name, a type parameter and a nominal type do not, since a call through such a slot charges no known effect.
+func xaFncapRawtCallsEffP(stk any) any {
+	if (stk == nil) {
+		return true
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if numberp(x) {
+			return xaFncapRawtCallsEffP(rem)
+		} else if symbolp(x) {
+			if alTruthy(xaFncapRawtScalarP(stringDowncase(alStr(x)))) {
+				return xaFncapRawtCallsEffP(rem)
+			} else {
+				return nil
+			}
+		} else if ((pairp(x) == nil) || (xaProperListP(x) == nil) || (symbolp(alHead(x)) == nil)) {
+			return nil
+		} else {
+			hs := stringDowncase(alStr(alHead(x)))
+			if alEqual(hs, "fn") {
+				if (xaFncapRawtFnEff(x) == nil) {
+					return nil
+				} else {
+					return xaFncapRawtCallsEffP(rem)
+				}
+			} else if alTruthy(xaStrIn(hs, "list", "vec", "pvec", "pair", "tuple", "?", "or", "values", "map", "future")) {
+				return xaFncapRawtCallsEffP(xaRevPrepend(alTail(x), rem))
+			} else if alTruthy(xaFncapRawtScalarP(hs)) {
+				return xaFncapRawtCallsEffP(rem)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Base type names whose values are never callable (numbers, strings, symbols, actor handles, packed vectors).
+func xaFncapRawtScalarP(s any) any {
+	return alOr(
+		xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid"),
+		func() any {
+			return xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec")
+		},
+	)
+}
+
+// Collects the effect variables a worklist of raw types passes as NOMINAL effect arguments (the `!e` of
+// `(r (Router !e))`). A function type's own effect slot is skipped: the typed-effect argument checks already
+// cover a callback passed there, while nothing outside the type checker sees a nominal argument.
+func xaFncapRawtNomEvars(stk any, acc any) any {
+	if (stk == nil) {
+		return acc
+	} else {
+		x := alHead(stk)
+		rem := alTail(stk)
+		if symbolp(x) {
+			ev := xaEffTokenName(x)
+			return xaFncapRawtNomEvars(
+				rem,
+				func() any { if stringp(ev) { return xaFncapAddCap(ev, acc) }; return acc }(),
+			)
+		} else if ((pairp(x) == nil) || (xaProperListP(x) == nil)) {
+			return xaFncapRawtNomEvars(rem, acc)
+		} else if (symbolp(alHead(x)) && alEqual(stringDowncase(alStr(alHead(x))), "fn")) {
+			ps := xaNthSafe(1, x)
+			r1 := alCons(xaNthSafe(2, x), rem)
+			return xaFncapRawtNomEvars(
+				func() any { if alTruthy(xaProperListP(ps)) { return xaRevPrepend(ps, r1) }; return r1 }(),
+				acc,
+			)
+		} else {
+			return xaFncapRawtNomEvars(xaRevPrepend(alTail(x), rem), acc)
+		}
+	}
+}
+
+// True when module function `fn` declares an effect variable that one of its parameters takes as a nominal
+// effect argument (`(r (Router !e))`). Only a DIRECT call lets the type checker instantiate that variable from
+// the argument and charge the caller for it, so a `funcall`/`apply`/`spawn` naming `fn` is an unaccounted
+// dynamic call (`(funcall dispatch io-router req)` would otherwise run the `!io` handler uncharged).
+func xaFncapFnNomEvarsP(fn any, stypes any) any {
+	ghit := func() any { if (stypes == nil) { return nil }; return xaSbGetVal(alCat(" ?gfn:", fn), stypes) }()
+	return ((!(ghit == nil)) &&
+		(!(xaSbGetVal(alCat(" ?fneffdecl:", fn), stypes) == nil)) &&
+		(!(xaFncapRawtNomEvars(alHead(ghit), nil) == nil)))
 }
 
 // Tests whether a dynamic call target expression is EFFECT-TRACKED: an effect-annotated binding, a
@@ -57642,7 +58072,15 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 		} else if (symbolp(targ) && (xaSbHasP(alStr(targ), bnd) == nil)) {
 			tn := alStr(targ)
 			if alTruthy(xaSbHasP(tn, funs)) {
-				return xaFncapScanLoop(sr, funs, xaFncapStCallee(st0, tn), effctx)
+				return xaFncapScanLoop(
+					sr,
+					funs,
+					xaFncapStCallee(
+						func() any { if alTruthy(xaFncapFnNomEvarsP(tn, nth(0, effctx))) { return xaFncapStInd(st0) }; return st0 }(),
+						tn,
+					),
+					effctx,
+				)
 			} else {
 				extP := xaExternCP(tn, nth(0, effctx))
 				rc := func() any { if alTruthy(extP) { return "ffi" }; return xaOpRequiredCap(tn) }()
@@ -57675,7 +58113,15 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 			return xaFncapScanLoop(
 				alCons(alCons(targ, nbd), sr),
 				funs,
-				func() any { if (alEqual(kind, 3) && alTruthy(xaFncapEffTrackedP(targ, bnd, xaNthSafe(0, effctx), 0))) { return xaFncapStIndTracked(st0) }; return xaFncapStInd(st0) }(),
+				func() any {
+					if (alEqual(kind, 3) &&
+						(xaNthSafe(3, effctx) == nil) &&
+						alTruthy(xaFncapEffTrackedP(targ, bnd, xaNthSafe(0, effctx), 0))) {
+						return xaFncapStIndTracked(st0)
+					} else {
+						return xaFncapStInd(st0)
+					}
+				}(),
 				effctx,
 			)
 		}
@@ -57684,9 +58130,9 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 
 // Checks direct call arguments against a callee's effect-annotated parameters, expanding an inline
 // container constructor in an effect-checked position first so its elements are checked one by one.
-func xaFncapScanEffArgs(callee any, args any, idx any, eps any, bnd any, funs any, stypes any, st any, sr any) any {
+func xaFncapScanEffArgs(callee any, args any, idx any, eps any, bnd any, funs any, stypes any, notc any, st any, sr any) any {
 	ex := xaFncapExpandEffArgs(args, idx, eps, bnd, nil, nil, idx)
-	return xaFncapScanEffArgsLoop(callee, alHead(ex), idx, alTail(ex), bnd, funs, stypes, st, sr)
+	return xaFncapScanEffArgsLoop(callee, alHead(ex), idx, alTail(ex), bnd, funs, stypes, notc, st, sr)
 }
 
 // Expands an inline container constructor sitting in an effect-checked argument position into its own
@@ -57729,7 +58175,7 @@ func xaFncapExpandEffArgs(args any, idx any, eps any, bnd any, aacc any, eacc an
 }
 
 // Worker of `xa-fncap-scan-eff-args` partitioning already-expanded call arguments into `targs` vs normal
-func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, funs any, stypes any, st any, sr any) any {
+func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, funs any, stypes any, notc any, st any, sr any) any {
 	if (args == nil) {
 		return alCons(st, sr)
 	} else {
@@ -57744,6 +58190,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 				bnd,
 				funs,
 				stypes,
+				notc,
 				st,
 				alCons(alCons(a, bnd), sr),
 			)
@@ -57752,7 +58199,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 			eevars := nth(2, pe)
 			ecnt := xaNthSafe(3, pe)
 			if ((a == nil) || numberp(a) || stringp(a)) {
-				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, st, sr)
+				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, notc, st, sr)
 			} else if alTruthy(xaFncapIsInlineLamP(a)) {
 				lh := xaParseLambdaHdr(alTail(a))
 				_lhok := xaChkLamHdrTypes(lh)
@@ -57760,13 +58207,13 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 				st1 := func() any { if alTruthy(xaUqPsHasUniqP(nth(0, lh))) { return xaFncapStUniq(st) }; return st }()
 				st2 := func() any { if (alTruthy(xaPureTypedBinderP(nth(0, lh))) || alTruthy(nth(2, lh))) { return xaFncapStUniqBit(st1, 2) }; return st1 }()
 				st3 := xaFncapStTarg(st2, []any{callee, emask, eevars, alSym("lam"), []any{nbnd, nth(4, lh)}, ecnt})
-				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, st3, sr)
+				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, notc, st3, sr)
 			} else if (symbolp(a) && (!(xaFncapBndPeff(alStr(a), bnd) == nil))) {
 				st1 := xaFncapStTarg(
 					st,
 					[]any{callee, emask, eevars, alSym("peff"), xaFncapBndPeff(alStr(a), bnd), ecnt},
 				)
-				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, st1, sr)
+				return xaFncapScanEffArgsLoop(callee, alTail(args), (idx + 1), eps, bnd, funs, stypes, notc, st1, sr)
 			} else if (symbolp(a) && (xaSbHasP(alStr(a), bnd) == nil)) {
 				sn := alStr(a)
 				if alTruthy(xaSbHasP(sn, funs)) {
@@ -57778,6 +58225,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 						bnd,
 						funs,
 						stypes,
+						notc,
 						func() any {
 							if (!(xaFncapCalleeEffParams(sn, stypes) == nil)) {
 								return xaFncapStTarg(
@@ -57808,6 +58256,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 							bnd,
 							funs,
 							stypes,
+							notc,
 							xaFncapStTarg(
 								xaFncapStMask(xaFncapStInd(st), bm),
 								[]any{callee, emask, eevars, alSym("dyn"), nil, ecnt},
@@ -57823,6 +58272,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 							bnd,
 							funs,
 							stypes,
+							notc,
 							xaFncapStTarg(st, []any{callee, emask, eevars, alSym("bi"), alCons(sn, bm), ecnt}),
 							sr,
 						)
@@ -57836,6 +58286,7 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 						bnd,
 						funs,
 						stypes,
+						notc,
 						xaFncapStTarg(xaFncapStInd(st), []any{callee, emask, eevars, alSym("dyn"), nil, ecnt}),
 						alCons(alCons(a, bnd), sr),
 					)
@@ -57849,7 +58300,11 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 					bnd,
 					funs,
 					stypes,
-					xaFncapStTarg(xaFncapStInd(st), []any{callee, emask, eevars, alSym("dyn"), nil, ecnt}),
+					notc,
+					xaFncapStTarg(
+						func() any { if ((notc == nil) && alTruthy(xaFncapEffTrackedP(a, bnd, stypes, 0))) { return xaFncapStIndTracked(st) }; return xaFncapStInd(st) }(),
+						[]any{callee, emask, eevars, alSym("dyn"), nil, ecnt},
+					),
 					alCons(alCons(a, bnd), sr),
 				)
 			}
@@ -58029,11 +58484,13 @@ func xaFncapScanHoCb(bn any, cbt any, args any, bnd any, rem any, funs any, st a
 		abnd,
 		funs,
 		nth(0, effctx),
+		xaNthSafe(3, effctx),
 		xaFncapStCallee(st, tn),
 		xaPushExprsWith(abnd, rem, alTail(td)),
 	)
 	st1 := func() any { if alEqual(bn, "funcall") { return alHead(pr) }; return xaFncapDynEffParams(tn, eps, npos, alHead(pr)) }()
-	return xaFncapScanLoop(alTail(pr), funs, st1, effctx)
+	st2 := func() any { if alTruthy(xaFncapFnNomEvarsP(tn, nth(0, effctx))) { return xaFncapStInd(st1) }; return st1 }()
+	return xaFncapScanLoop(alTail(pr), funs, st2, effctx)
 }
 
 // Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
@@ -58078,7 +58535,7 @@ func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effct
 				if (eps == nil) {
 					return xaFncapScanLoop(s1, funs, st1, effctx)
 				} else {
-					pr := xaFncapScanEffArgs(hn, args, 0, eps, abnd, funs, nth(0, effctx), st1, rem)
+					pr := xaFncapScanEffArgs(hn, args, 0, eps, abnd, funs, nth(0, effctx), xaNthSafe(3, effctx), st1, rem)
 					return xaFncapScanLoop(alTail(pr), funs, alHead(pr), effctx)
 				}
 			} else {
@@ -58749,8 +59206,9 @@ func xaFncapAnalyzeLamWork(work any, funs any, caps any, ind any, effesc any, ca
 	}
 }
 
-// Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records), propagating
-// worker-purity targets, indirection, `hasu`, and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
+// Analyzes all typed-effect call-site arguments (`'lam` entries scanned into `'lamrec` records that keep slot 5, the
+// container-expansion flag `xa-fncap-targs-cont-ee-p` reads), propagating worker-purity targets, indirection, `hasu`,
+// and nested escaping closures/fns/builtins while keeping outer callbacks out of `esclams`.
 func xaFncapAnalyzeTargsLoop(todo any, funs any, effctx any, ind any, effesc any, escfns any, pmapfns any, pmaplams any, escbis any, hasu any, esclams any, acc any) any {
 	if (todo == nil) {
 		return []any{ind, pmapfns, pmaplams, hasu, reverse(acc), effesc, escfns, escbis, esclams}
@@ -58776,7 +59234,7 @@ func xaFncapAnalyzeTargsLoop(todo any, funs any, effctx any, ind any, effesc any
 				effctx,
 			)
 			ntodo := xaAppendFast(nth(9, lr), alTail(todo))
-			nta := []any{nth(0, ta), nth(1, ta), nth(2, ta), alSym("lamrec"), lr}
+			nta := []any{nth(0, ta), nth(1, ta), nth(2, ta), alSym("lamrec"), lr, xaNthSafe(5, ta)}
 			return xaFncapAnalyzeTargsLoop(
 				ntodo,
 				funs,
@@ -59272,23 +59730,69 @@ func xaFncapTargsDynEeP(targs any, funs any, fncaps any, info any, globs any, st
 	}
 }
 
-// Tests whether any typed-effect call-site argument admitted an EFFECTFUL (or effect-unknown) callable into
-// a container expanded at an effect-checked parameter. That container is the shape effects launder through:
-// the callee may hand it on to an `any`-typed or otherwise untyped slot, where an unaccounted dynamic call
-// invokes the closure inside it with no effect charged. Marking the module `has-ee` forces every such
-// unaccounted dynamic call to declare `!dyn`, while an effect-tracked one stays legal.
-func xaFncapTargsContEeP(targs any, funs any, info any, globs any, stypes any) any {
+// Tests whether any typed-effect call-site argument admitted an EFFECTFUL (or effect-unknown) callable where it
+// becomes a first-class value the callee hands back: a container expanded at an effect-checked parameter, or a
+// parameter whose effect variable the callee publishes in its declared return type, so the callable may come
+// back out through the return value (a generated constructor such as `make-Router` or `HBox` always does, and
+// so does `(def (wrap !e) ((f (fn (i64) i64 !e))) -> (fn (i64) i64 !e) !e f)`). Either way the closure can reach
+// an `any`-typed or otherwise untyped slot, where an unaccounted dynamic call invokes it with no effect charged.
+// Marking the module `has-ee` forces every such unaccounted dynamic call to declare `!dyn` (and every parallel
+// worker to stay free of dynamic calls), while an effect-tracked one stays legal. `encl` names the function whose
+// arguments `targs` are (nil at top level): a merely polymorphic argument it re-publishes is left to its callers.
+func xaFncapTargsContEeP(targs any, encl any, funs any, info any, globs any, stypes any) any {
 	if (targs == nil) {
 		return nil
 	} else {
 		ta := alHead(targs)
-		if ((!(xaNthSafe(5, ta) == nil)) &&
+		cont := (!(xaNthSafe(5, ta) == nil))
+		if ((alTruthy(cont) || alTruthy(xaFncapRetPubsEvarsP(nth(0, ta), nth(2, ta), stypes))) &&
 			((!(alEqual(xaFncapTargMaskWork([]any{ta}, info, globs, stypes, 0), 0))) ||
-				alTruthy(xaFncapTargsHasPolyOrUnkP([]any{ta}, funs, info, globs)))) {
+				(alTruthy(xaFncapTargsHasPolyOrUnkP([]any{ta}, funs, info, globs)) &&
+					(alTruthy(cont) || (xaFncapTargRepubP(ta, encl, funs, info, globs, stypes) == nil))))) {
 			return true
 		} else {
-			return xaFncapTargsContEeP(alTail(targs), funs, info, globs, stypes)
+			return xaFncapTargsContEeP(alTail(targs), encl, funs, info, globs, stypes)
 		}
+	}
+}
+
+// True when a polymorphic typed-effect argument `ta` carries only effect variables (a parameter's own `!e`, or
+// those a lambda calls through) that the enclosing function `encl` publishes in its declared return type, as
+// `(acr-child-spec id start)` does passing `start` on to `make-ChildSpec`. The callable then leaves `encl` only
+// with a value whose type names those variables, so every caller instantiating them with an effectful callable
+// is itself marked by `xa-fncap-targs-cont-ee-p`, the same rule that lets `encl` return such a value at all.
+func xaFncapTargRepubP(ta any, encl any, funs any, info any, globs any, stypes any) any {
+	kind := nth(3, ta)
+	aval := nth(4, ta)
+	evs := func() any {
+		if alEq(kind, alSym("peff")) {
+			return nth(2, aval)
+		} else if (alEq(kind, alSym("lamrec")) &&
+			(xaFncapTargsHasPolyOrUnkP(nth(9, aval), funs, info, globs) == nil)) {
+			return nth(10, aval)
+		} else {
+			return nil
+		}
+	}()
+	ghit := func() any { if ((encl == nil) || (stypes == nil)) { return nil }; return xaSbGetVal(alCat(" ?gfn:", encl), stypes) }()
+	return ((!(evs == nil)) &&
+		(!(ghit == nil)) &&
+		(xaGtypEvarsMinus(evs, xaFncapRawtEvars([]any{alTail(ghit)}, nil), nil) == nil))
+}
+
+// True when `callee`'s declared return type mentions one of the effect variables `evs` that a typed-effect
+// parameter of it carries, so a callable passed at that parameter may be returned or built into the result.
+func xaFncapRetPubsEvarsP(callee any, evs any, stypes any) any {
+	if ((evs == nil) || (stypes == nil)) {
+		return nil
+	} else {
+		ghit := xaSbGetVal(alCat(" ?gfn:", callee), stypes)
+		return alAnd(
+			(!(ghit == nil)),
+			func() any {
+				return xaFncapAnyInListP(evs, xaFncapRawtEvars([]any{alTail(ghit)}, nil))
+			},
+		)
 	}
 }
 
@@ -59298,7 +59802,8 @@ func xaFncapAnyContEeP(names any, funs any, info any, globs any, stypes any) any
 		return nil
 	} else {
 		rec := xaSbGetVal(alHead(names), info)
-		if ((!(rec == nil)) && alTruthy(xaFncapTargsContEeP(nth(10, rec), funs, info, globs, stypes))) {
+		if ((!(rec == nil)) &&
+			alTruthy(xaFncapTargsContEeP(nth(10, rec), alHead(names), funs, info, globs, stypes))) {
 			return true
 		} else {
 			return xaFncapAnyContEeP(alTail(names), funs, info, globs, stypes)
@@ -59709,19 +60214,45 @@ func xaFncapPass1Loop(names any, fncaps any, funs any, info any, globs any, styp
 	}
 }
 
-// Checks whether any parallel-worker lambda performs an indirect/dynamic closure call.
-func xaFncapPelamsIndP(pelams any) any {
+// Checks whether any parallel-worker lambda performs an indirect/dynamic closure call, directly or through a callee
+// it calls (`xa-fncap-deps-poly-or-ind-p`).
+func xaFncapPelamsIndP(pelams any, info any, stypes any) any {
 	if (pelams == nil) {
 		return nil
 	} else if alTruthy(nth(1, alHead(pelams))) {
 		return true
+	} else if alTruthy(xaFncapDepsPolyOrIndP(nth(3, alHead(pelams)), info, stypes)) {
+		return true
 	} else {
-		return xaFncapPelamsIndP(alTail(pelams))
+		return xaFncapPelamsIndP(alTail(pelams), info, stypes)
 	}
 }
 
-// Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call; a worker
-// with effect-typed callback parameters counts too, since its arguments (list elements, fold accumulators) are unchecked.
+// True when one of the direct callees `deps` of a parallel worker is effect-polymorphic (` ?fneffdecl:`), so its
+// effect at the call depends on arguments this pass cannot see (`(dispatch r x)` on an `(Router !io)`), or makes an
+// effect-tracked dynamic call of its own (`ind` = `'tracked`), whose callback the type checker charges only to that
+// callee's caller. Once effectful closures escape, either can run one inside the worker, which must stay pure. A
+// callee with an untracked dynamic call is left to pass 2, which requires `!dyn` of it (and so purity checks reject it).
+func xaFncapDepsPolyOrIndP(deps any, info any, stypes any) any {
+	if (deps == nil) {
+		return nil
+	} else if alTruthy(xaFncapDepPolyOrIndP(alHead(deps), info, stypes)) {
+		return true
+	} else {
+		return xaFncapDepsPolyOrIndP(alTail(deps), info, stypes)
+	}
+}
+
+// One callee of `xa-fncap-deps-poly-or-ind-p`.
+func xaFncapDepPolyOrIndP(d any, info any, stypes any) any {
+	irec := xaSbGetVal(d, info)
+	return (((!(irec == nil)) && alEq(nth(1, irec), alSym("tracked"))) ||
+		((!(stypes == nil)) && (!(xaSbGetVal(alCat(" ?fneffdecl:", d), stypes) == nil))))
+}
+
+// Checks whether any parallel-worker target function performs an indirect/dynamic or effect-polymorphic call, itself
+// or through a direct callee (`xa-fncap-deps-poly-or-ind-p`); a worker with effect-typed callback parameters counts
+// too, since its arguments (list elements, fold accumulators) are unchecked.
 func xaFncapPmapfnsIndP(pmapfns any, info any, stypes any) any {
 	if (pmapfns == nil) {
 		return nil
@@ -59729,6 +60260,7 @@ func xaFncapPmapfnsIndP(pmapfns any, info any, stypes any) any {
 		pfn := alHead(pmapfns)
 		irec := xaSbGetVal(pfn, info)
 		if (((!(irec == nil)) && alTruthy(nth(1, irec))) ||
+			((!(irec == nil)) && alTruthy(xaFncapDepsPolyOrIndP(nth(2, irec), info, stypes))) ||
 			((!(stypes == nil)) && (!(xaSbGetVal(alCat(" ?fneffdecl:", pfn), stypes) == nil))) ||
 			(!(xaFncapCalleeEffParams(pfn, stypes) == nil))) {
 			return true
@@ -59743,7 +60275,7 @@ func xaFncapCheckPmapInd(fn any, pmapfns any, pelams any, info any, stypes any, 
 	if ((pmapfns == nil) && (pelams == nil)) {
 		return hasPi
 	} else {
-		lInd := xaFncapPelamsIndP(pelams)
+		lInd := xaFncapPelamsIndP(pelams, info, stypes)
 		fInd := xaFncapPmapfnsIndP(pmapfns, info, stypes)
 		if (alTruthy(lInd) && alTruthy(hasEe)) {
 			panic("Capability error: pmap worker lambda cannot perform dynamic closure call when module has escaping effectful closures")
@@ -60671,7 +61203,7 @@ func xaCheckFnCapsMod(mod any, checkModP any) any {
 						xaFncapDepsExtDyneffP(nth(2, trec), info1, globs0),
 						func() any {
 							return alOr(
-								xaFncapTargsContEeP(nth(10, trec), funs, info1, globs0, stypes),
+								xaFncapTargsContEeP(nth(10, trec), nil, funs, info1, globs0, stypes),
 								func() any {
 									return xaFncapAnyContEeP(names, funs, info1, globs0, stypes)
 								},
@@ -60905,9 +61437,6 @@ func xaUqRo1argP(hn any) any {
 		"u8-vec-len",
 		"map-len",
 		"map-keys",
-		"strbuf-len",
-		"strbuf-to-str",
-		"strbufp",
 		"i64-vec-sum",
 		"f64-vec-sum",
 		"f32-vec-sum",
@@ -60946,9 +61475,7 @@ func xaUqRo2argP(hn any) any {
 // Maps fresh-allocating container constructors (`vec`, `make-map`, `*-vec-make`/`from-list`/`add`/`scale`)
 // to their `!T` base type.
 func xaUqFreshProdType(hn any, argc any) any {
-	if (alEqual(argc, 1) && alEqual(hn, "strbuf-new")) {
-		return "strbuf"
-	} else if alTruthy(xaStrIn(hn, "vec", "__xa_par_vec")) {
+	if alTruthy(xaStrIn(hn, "vec", "__xa_par_vec")) {
 		return "vec"
 	} else if (alTruthy(xaStrIn(hn, "make-map", "map")) && alEqual(argc, 0)) {
 		return "map"
@@ -60995,9 +61522,7 @@ func xaUqFreshRoP(hn any, argc any) any {
 func xaUqUpdResultBase(hn any, vbase any) any {
 	if alEqual(hn, "i64-vec-set") {
 		return "i64-vec"
-	} else if (alEqual(hn, "f64-vec-set") ||
-		alEqual(hn, "f64-vec-axpy") ||
-		alEqual(hn, "ffi-read-f64-vec-into!")) {
+	} else if (alEqual(hn, "f64-vec-set") || alEqual(hn, "f64-vec-axpy")) {
 		return "f64-vec"
 	} else if alEqual(hn, "f32-vec-set") {
 		return "f32-vec"
@@ -61017,9 +61542,7 @@ func xaUqUpdResultBase(hn any, vbase any) any {
 // Returns the argument index of the consumed container target for an in-place updater (`2` for
 // `f64-vec-axpy`, `0` for `*-set`/`put`/`del`, else `-1`).
 func xaUqUpdTargetIdx(hn any, argc any) any {
-	if (alTruthy(xaStrbufUpdateP(hn, argc)) || (alEqual(argc, 1) && alEqual(hn, "strbuf-clear!"))) {
-		return 0
-	} else if (alEqual(argc, 3) && alEqual(hn, "f64-vec-axpy")) {
+	if (alEqual(argc, 3) && alEqual(hn, "f64-vec-axpy")) {
 		return 2
 	} else if ((alEqual(argc, 3) &&
 			(alEqual(hn, "put") ||
@@ -61029,8 +61552,7 @@ func xaUqUpdTargetIdx(hn any, argc any) any {
 				alEqual(hn, "f32-vec-set") ||
 				alEqual(hn, "i32-vec-set") ||
 				alEqual(hn, "u8-vec-set") ||
-				alEqual(hn, "map-put") ||
-				alEqual(hn, "ffi-read-f64-vec-into!"))) ||
+				alEqual(hn, "map-put"))) ||
 		(alEqual(argc, 2) && (alEqual(hn, "map-del") || alEqual(hn, "del")))) {
 		return 0
 	} else {
