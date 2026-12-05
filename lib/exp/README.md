@@ -1,6 +1,6 @@
 # Alien Experimental Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (17 top-level modules: 11 data, protocol, confinement, testing and text modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in experimental package tier** (18 top-level modules: 12 data, protocol, confinement, testing, text and codec modules below plus 6 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md), in addition to the `exp.ml.*` extension described below).
 
 ## Core Invariants
 
@@ -127,6 +127,17 @@ Pure, zero-dependency regular expressions with a linear-time guarantee: a parser
   - `regex-split` and `regex-split-n` (at most n splits; n <= 0 means all): `(regex-split re s) -> (list str)`, the pieces between matches as Python `re.split` returns them without captured groups.
   - `regex-escape`: `(regex-escape s) -> str`, a pattern that matches s literally.
 - **Tests**: `tests/exp_regex_test.aln` (every construct, capture semantics, empty matches, NUL and high bytes, malformed patterns) and `tests/exp_regex_redos_test.aln` run in `./tests/run_exp_pkg_test.aln regex` at `-O1`, `-O2` and GC64K, plus an AArch64 `-O2` run under `qemu-aarch64` (`[SKIP]` without it). The engine was also checked against Python `re` on tens of thousands of random patterns and subjects.
+
+### `exp.deflate` (`lib/exp/deflate.aln`)
+Zero-dependency RFC 1951 DEFLATE, RFC 1950 zlib and RFC 1952 gzip codec:
+- **Capabilities**: Pure, `--caps none --strict-types` compatible (imports only `result`).
+- **Checksums**: `crc32` / `crc32-update` (IEEE 802.3, reflected polynomial `0xEDB88320`, 256-entry table, slicing-by-4 from 2 KiB of input) and `adler32` / `adler32-update` (RFC 1950, both sums reduced every 5552 bytes). The `-update` forms continue a running value, like zlib's `crc32(crc, buf)`.
+- **Decoders**: `deflate-decompress`, `zlib-decompress` and `gzip-decompress`, plus `-limit` variants taking `max-out-bytes`, return `(Ok bytes)` or `(Err msg)` and never raise. They decode all three block types (stored with `LEN == ~NLEN`, fixed, dynamic with code length repeats 16/17/18) through canonical tables that reject oversubscribed and incomplete code sets (a lone 1-bit code and an empty distance set are accepted, as in zlib), and reject length codes 286/287, distance codes 30/31, distances before the start of output, truncated input and bytes after the end of the stream.
+- **Decompression bombs**: every write is checked against `max-out-bytes` before it happens (default `16 MiB`, `default-max-out-bytes`; a negative cap acts as 0 and one above the runtime's 64 MiB string limit as 64 MiB), failing with `(Err "deflate: output exceeds limit")`. Output is built from 4 KiB pages, so memory follows the bytes actually produced: a 100 MiB bomb fails at a 64 KiB cap in about 1 ms.
+- **zlib framing**: CM = 8, CINFO <= 7, FCHECK, FDICT = 0 (preset dictionaries are rejected), Adler-32 trailer, no trailing bytes.
+- **gzip framing**: magic `1f 8b`, CM = 8, reserved FLG bits clear, FEXTRA/FNAME/FCOMMENT skipped, FHCRC verified, CRC-32 and ISIZE checked per member. Concatenated members are decoded and joined (RFC 1952 section 2.2) under one shared cap; empty input, trailing garbage and zero padding are rejected.
+- **Encoders**: `deflate-compress`, `zlib-compress` and `gzip-compress` (level 6), plus `-level` variants (0 stores, 1..3 greedy, 4..9 lazy matching with zlib's good/lazy/nice/chain table; a negative level means 6, above 9 means 9). A hash-chain LZ77 matcher over the 32 KiB window feeds blocks that are emitted as the smallest of stored, fixed and dynamic Huffman (length-limited codes, run-length coded headers); ratios are on par with zlib at the same level (Alien source 3.7x, JSON 3.7x, English prose 2.8x, repetitive data over 900x). `gzip-compress-opts` adds FNAME, FCOMMENT, FEXTRA, MTIME and FHCRC (`GzipOpts`). Inputs up to 64 MiB minus 6 KiB always fit the output string.
+- **Tests**: `./tests/run_exp_pkg_test.aln deflate` runs `tests/exp_deflate_test.aln` (-O1, -O2, GC64K and AArch64), the ratio checks on real files and the bomb timing check `tests/exp_deflate_bomb_time.aln`.
 
 ## Scripting Extensions (`SCRIPTING.md`)
 

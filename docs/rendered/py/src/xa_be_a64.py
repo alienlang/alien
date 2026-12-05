@@ -26723,6 +26723,8 @@ def xa_be_a64_rt_data_pal(apple_p):
             [sym("u64"), 0],
             [sym("lbl"), "rt_lib_init_state"],
             [sym("u64"), 0],
+            [sym("lbl"), "rt_lib_err_active"],
+            [sym("u64"), 0],
             [sym("lbl"), "rt_lib_init_owner"],
             [sym("u64"), 0],
             [sym("lbl"), "rt_lib_tc_count"],

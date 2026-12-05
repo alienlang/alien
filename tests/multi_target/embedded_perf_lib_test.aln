@@ -2,7 +2,7 @@
 ;;; Linux C-ABI regression. Set EMBEDDED_PERF_SCRATCH to an empty writable directory.
 (import exp.sh :as sh)
 
-;; Observe both resident and virtual memory so leaking untouched reservation pages also fails the test.
+;; Check for resident or virtual memory growth after warming up the stock 4 MiB library nursery.
 (def- harness () -> str
   (cat "#include <pthread.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
        "extern int alien_lib_init(void), alien_lib_shutdown(void), alien_lib_thread_detach(void);\n"

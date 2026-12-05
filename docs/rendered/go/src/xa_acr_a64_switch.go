@@ -423,7 +423,7 @@ func xaAcrA64ClearPairs(reg any, n any, tail any) any {
 // local
 func xaAcrA64ClearIr() any {
 	__th_1 := []any{[]any{alSym("ret")}}
-	__th_2 := xaAcrA64ClearPairs(1, 7, __th_1)
+	__th_2 := xaAcrA64ClearPairs(1, 8, __th_1)
 	__th_3 := alCons([]any{alSym("add-i12"), 1, 0, 30}, __th_2)
 	__th_4 := alCons([]any{alSym("str-x"), 31, 1, 160}, __th_3)
 	__th_5 := xaAcrA64ClearPairs(1, 10, __th_4)
