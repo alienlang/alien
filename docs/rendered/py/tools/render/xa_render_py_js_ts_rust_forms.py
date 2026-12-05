@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 224 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 200 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -50,6 +50,32 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
     return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
+
+# Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
+# local
+def xar_pjtr_m_fmt_fields(fs, ts, dflt: str, pfx: str, sfx: str, jsep: str, acc: XarStrlist) -> str:
+    if (fs is None):
+        if al_num_eq(al_len(jsep), 0):
+            return bytes_concat(reverse(acc))
+        else:
+            return string_join(reverse(acc), jsep)
+    else:
+        ty = (dflt if (head(ts) is None) else head(ts))
+        return xar_pjtr_m_fmt_fields(tail(fs), tail(ts), dflt, pfx, sfx, jsep, cons((pfx + head(fs) + ": " + ty + sfx), acc))
+
+# Emit rendered trait method signatures for Python, JS, TS, or Rust.
+# local
+def xar_pjtr_m_trait_methods(ms, tyvar: str, env, stbl_tp, lang: str, kw, acc: XarStrlist) -> str:
+    if (ms is None):
+        return bytes_concat(reverse(acc))
+    else:
+        d = head(ms)
+        nm, ps, rt = xar_trait_method_sig(d, env, stbl_tp, lang, kw)
+        line = (("    def " + nm + "(self" + ("" if al_num_eq(al_len(ps), 0) else (", " + ps)) + ")" + ("" if (rt is None) else (" -> " + rt)) + ": ...\n") if al_equal(lang, "py") else ((" * @property {(" + ps + ") => " + ("any" if (rt is None) else rt) + "} " + nm + "\n") if al_equal(lang, "js") else (("  " + nm + "(" + ps + "): " + ("unknown" if (rt is None) else rt) + ";\n") if al_equal(lang, "ts") else (
+            lambda sized:
+                ("    fn " + nm + "(" + ps + ") -> " + ("Val" if (rt is None) else rt) + sized + ";\n")
+        )((" where Self: Sized" if al_truthy(xar_trait_method_needs_sized_p(d, tyvar)) else "")))))
+        return xar_pjtr_m_trait_methods(tail(ms), tyvar, env, stbl_tp, lang, kw, cons(line, acc))
 
 # Emit a rendered expression as a void statement, a `result = ...` contract binding, or a function
 # return expression.
@@ -1054,12 +1080,6 @@ def xar_bind_typed_params_rest(ps, is_macro, env, stbl, lang, acc_n, acc_t, acc_
     else:
         return (reverse(acc_n), reverse(acc_t), None, reverse(acc_p), reverse(acc_u), env)
 
-# Bind function parameters in lexical scope while collecting rendered types, parameter refinement
-# predicates, and `!unique` notes (discarding the variadic `&rest` flag).
-def xar_bind_typed_params_ex(ps, env, stbl, lang, acc_n, acc_t, acc_p, acc_u):
-    nms, tys, _hr, preqs, uniqs, env2 = xar_bind_typed_params_rest(ps, None, env, stbl, lang, acc_n, acc_t, acc_p, acc_u)
-    return (nms, tys, preqs, uniqs, env2)
-
 # Bind function parameters and return `(values param-names param-types has-rest new-env)` without
 # refinement or uniqueness lists (non-macro).
 def xar_bind_typed_params_loop(ps, env, stbl, lang, acc_n, acc_t):
@@ -1083,10 +1103,6 @@ def xar_fmt_py_params_ex(pnames, ptypes, has_rest, acc):
         pfx = ("*" if (al_truthy(has_rest) and (tail(pnames) is None)) else "")
         entry = ((pfx + nm) if (ty is None) else (pfx + nm + ": " + ty))
         return xar_fmt_py_params_ex(tail(pnames), tail(ptypes), has_rest, cons(entry, acc))
-
-# Format Python function parameters without a variadic rest parameter.
-def xar_fmt_py_params(pnames, ptypes, acc):
-    return xar_fmt_py_params_ex(pnames, ptypes, None, acc)
 
 # Format JavaScript function parameters, emitting `...name` for a trailing `&rest` parameter.
 def xar_fmt_js_params(pnames, has_rest, acc):
@@ -1138,10 +1154,6 @@ def xar_fmt_rust_params_ex(pnames, ptypes, has_rest, acc):
         is_rest = (al_bool((tail(pnames) is None)) if al_truthy(has_rest) else None)
         rt = ("Val" if (ty is None) else (("Vec<" + ty + ">") if al_truthy(is_rest) else ty))
         return xar_fmt_rust_params_ex(tail(pnames), tail(ptypes), has_rest, cons((nm + ": " + rt), acc))
-
-# Format Rust function parameters, defaulting untyped parameters to `Val`.
-def xar_fmt_rust_params(pnames, ptypes, acc):
-    return xar_fmt_rust_params_ex(pnames, ptypes, None, acc)
 
 # Extend a function's lexical scope with `result -> result` so `(ensures ...)` postconditions
 # reference the captured return value.
@@ -1516,10 +1528,6 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
 def xar_render_defun_env(form, is_local, env0, stbl, lang):
     return xar_render_defun_env_ex(form, is_local, None, env0, stbl, lang)
 
-# Render a top-level function definition using a fresh scope environment built from the symbol table.
-def xar_render_defun(form, is_local, stbl, lang):
-    return xar_render_defun_env(form, is_local, xar_env_empty_s(lang, stbl), stbl, lang)
-
 # Sanitize struct/variant field names and render their optional gradual types within the active
 # scope.
 def xar_prep_struct_fields_in(fields, env, stbl, lang, kw, acc_n, acc_t):
@@ -1530,11 +1538,6 @@ def xar_prep_struct_fields_in(fields, env, stbl, lang, kw, acc_n, acc_t):
         fnm = xar_sanitize_ident(str(fsym), lang, kw)
         fty = (xar_render_type_in(ty, lang, kw, env, stbl) if al_truthy(has_ty) else None)
         return xar_prep_struct_fields_in(tail(fields), env, stbl, lang, kw, cons(fnm, acc_n), cons(fty, acc_t))
-
-# Sanitize struct/variant field names and render their optional types without an enclosing module
-# scope.
-def xar_prep_struct_fields(fields, stbl, lang, kw, acc_n, acc_t):
-    return xar_prep_struct_fields_in(fields, None, stbl, lang, kw, acc_n, acc_t)
 
 # Convert generic type-parameter names into keyword-safe PascalCase identifiers (e.g. `a` -> `A`).
 def xar_pascal_tparams(tparams, kw, acc):
@@ -1556,7 +1559,11 @@ def xar_render_defstruct_env(form, env, stbl, lang):
     fields = xar_struct_fields_ctx(form, stbl_tp, ({} if (tpset is None) else tpset), xar_env_to_mod_ctx(env))
     fnames, ftypes = xar_prep_struct_fields_in(fields, env, stbl_tp, lang, kw, None, None)
     if al_equal(lang, "py"):
-        flines = ("    pass\n" if (fnames is None) else xar_py_struct_fields(fnames, ftypes, None))
+        flines = (
+            "    pass\n"
+            if (fnames is None)
+            else xar_pjtr_m_fmt_fields(fnames, ftypes, "object", "    ", "\n", "", None)
+        )
         return ("@dataclass(frozen=True)\nclass " + cname + tgen_py + ":\n" + flines + "\n")
     elif al_equal(lang, "js"):
         tmpl = ("" if (tvars is None) else ("/** @template " + string_join(tvars, ", ") + " */\n"))
@@ -1564,20 +1571,11 @@ def xar_render_defstruct_env(form, env, stbl, lang):
         assigns = xar_js_struct_assigns(fnames, None)
         return (tmpl + "class " + cname + " {\n  constructor(" + args + ") {\n" + assigns + "    Object.freeze(this);\n  }\n}\n\n")
     elif al_equal(lang, "ts"):
-        flines = xar_ts_struct_fields(fnames, ftypes, None)
+        flines = xar_pjtr_m_fmt_fields(fnames, ftypes, "unknown", "  readonly ", ";\n", "", None)
         return ("export interface " + cname + tgen_br + " {\n" + flines + "}\n\n")
     else:
-        flines = xar_rust_struct_fields(fnames, ftypes, None)
+        flines = xar_pjtr_m_fmt_fields(fnames, ftypes, "Val", "    pub ", ",\n", "", None)
         return ("pub struct " + cname + tgen_br + " {\n" + flines + "}\n\n" + xar_rust_struct_ctor(sname_raw, cname, tgen_br, fnames, ftypes, env, kw))
-
-# Format `name: Type` parameters for a Rust struct constructor, defaulting untyped fields to `Val`
-# exactly as the struct's own fields do.
-def xar_rust_ctor_params(fs, ts, acc):
-    if (fs is None):
-        return string_join(reverse(acc), ", ")
-    else:
-        ty = ("Val" if (head(ts) is None) else head(ts))
-        return xar_rust_ctor_params(tail(fs), tail(ts), cons((head(fs) + ": " + ty), acc))
 
 # Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered
 # `(make-X ...)` calls resolve, skipping it when the program defines that function itself.
@@ -1586,11 +1584,7 @@ def xar_rust_struct_ctor(sname_raw, cname, tgen, fnames, ftypes, env, kw):
     if (not (xar_env_rmap(env).get(make_raw) is None)):
         return ""
     else:
-        return ("pub fn " + xar_sanitize_ident(make_raw, "rust", kw) + tgen + "(" + xar_rust_ctor_params(fnames, ftypes, None) + ") -> " + cname + tgen + " {\n" + "    " + cname + " {" + ("" if (fnames is None) else (" " + string_join(fnames, ", ") + " ")) + "}\n}\n\n")
-
-# Render a top-level struct declaration using an empty scope environment backed by the symbol table.
-def xar_render_defstruct(form, stbl, lang):
-    return xar_render_defstruct_env(form, xar_env_empty_s(lang, stbl), stbl, lang)
+        return ("pub fn " + xar_sanitize_ident(make_raw, "rust", kw) + tgen + "(" + xar_pjtr_m_fmt_fields(fnames, ftypes, "Val", "", "", ", ", None) + ") -> " + cname + tgen + " {\n" + "    " + cname + " {" + ("" if (fnames is None) else (" " + string_join(fnames, ", ") + " ")) + "}\n}\n\n")
 
 # Scoped symbol table and rendered spelling of a trait's type variable: inside a Rust trait it is
 # `Self`, every other target binds it to a PascalCase type parameter. Keep top-level `(fn ...)`
@@ -1613,47 +1607,12 @@ def xar_trait_dflt_ty(lang: str) -> str:
     else:
         return "any"
 
-# Format the `name: Type` parameter list shared by Python, TypeScript, Rust and the JSDoc arrow form.
-def xar_trait_params_str(pn, pt, dflt: str, acc: XarStrlist) -> str:
-    if (pn is None):
-        return string_join(reverse(acc), ", ")
-    else:
-        return xar_trait_params_str(tail(pn), tail(pt), dflt, cons((head(pn) + ": " + (dflt if (head(pt) is None) else head(pt))), acc))
-
 # Render one trait method header into `(values name params-str ret-str)` under the trait's scoped
 # type variable, so every target formats the same resolved signature.
 def xar_trait_method_sig(d, env, stbl_tp, lang, kw):
     mraw, params, has_ret, ret = xar_trait_method_parts(d)
     pn, pt = xar_prep_struct_fields_in(params, env, stbl_tp, lang, kw, None, None)
-    return (xar_sanitize_ident(mraw, lang, kw), xar_trait_params_str(pn, pt, xar_trait_dflt_ty(lang), None), (xar_render_type_in(ret, lang, kw, env, stbl_tp) if al_truthy(has_ret) else None))
-
-# Emit the trait method stubs of a `Protocol` class, which keep the declared types visible to type
-# checkers while the real work stays in each impl.
-def xar_trait_py_methods(ms, env, stbl_tp, kw, acc: XarStrlist) -> str:
-    if (ms is None):
-        return bytes_concat(reverse(acc))
-    else:
-        nm, ps, rt = xar_trait_method_sig(head(ms), env, stbl_tp, "py", kw)
-        return xar_trait_py_methods(tail(ms), env, stbl_tp, kw, cons(
-            ("    def " + nm + "(self" + ("" if al_num_eq(al_len(ps), 0) else (", " + ps)) + ")" + ("" if (rt is None) else (" -> " + rt)) + ": ...\n"),
-            acc
-        ))
-
-# Emit one `@property` JSDoc line per trait method, the JavaScript view of a trait's method set.
-def xar_trait_js_methods(ms, env, stbl_tp, kw, acc: XarStrlist) -> str:
-    if (ms is None):
-        return bytes_concat(reverse(acc))
-    else:
-        nm, ps, rt = xar_trait_method_sig(head(ms), env, stbl_tp, "js", kw)
-        return xar_trait_js_methods(tail(ms), env, stbl_tp, kw, cons((" * @property {(" + ps + ") => " + ("any" if (rt is None) else rt) + "} " + nm + "\n"), acc))
-
-# Emit the TypeScript interface members of a trait.
-def xar_trait_ts_methods(ms, env, stbl_tp, kw, acc: XarStrlist) -> str:
-    if (ms is None):
-        return bytes_concat(reverse(acc))
-    else:
-        nm, ps, rt = xar_trait_method_sig(head(ms), env, stbl_tp, "ts", kw)
-        return xar_trait_ts_methods(tail(ms), env, stbl_tp, kw, cons(("  " + nm + "(" + ps + "): " + ("unknown" if (rt is None) else rt) + ";\n"), acc))
+    return (xar_sanitize_ident(mraw, lang, kw), xar_pjtr_m_fmt_fields(pn, pt, xar_trait_dflt_ty(lang), "", "", ", ", None), (xar_render_type_in(ret, lang, kw, env, stbl_tp) if al_truthy(has_ret) else None))
 
 # Check whether any expression in a proper list mentions `tyvar` inside a compound type.
 def xar_ty_list_mentions_sym_p(xs, tyvar: str) -> bool:
@@ -1716,17 +1675,6 @@ def xar_trait_method_needs_sized_p(d, tyvar: str) -> bool:
             xar_params_mention_sym_nested_p(params, tyvar),
             lambda: (xar_ty_mentions_sym_nested_p(ret, tyvar, True) if al_truthy(has_ret) else None)
         )
-
-# Emit the Rust trait items as associated functions over `Self`, the shape that keeps each impl
-# body's own parameter names intact and makes `A::m(..)` calls type-check under a bound.
-def xar_trait_rust_methods(ms, tyvar: str, env, stbl_tp, kw, acc: XarStrlist) -> str:
-    if (ms is None):
-        return bytes_concat(reverse(acc))
-    else:
-        d = head(ms)
-        nm, ps, rt = xar_trait_method_sig(d, env, stbl_tp, "rust", kw)
-        sized = (" where Self: Sized" if al_truthy(xar_trait_method_needs_sized_p(d, tyvar)) else "")
-        return xar_trait_rust_methods(tail(ms), tyvar, env, stbl_tp, kw, cons(("    fn " + nm + "(" + ps + ") -> " + ("Val" if (rt is None) else rt) + sized + ";\n"), acc))
 
 # One-line note repeated on every rendered trait so a reviewer sees that dispatch is resolved at
 # compile time and costs nothing at run time.
@@ -1810,15 +1758,14 @@ def xar_render_trait_env(f, env, stbl, lang):
     ms = xar_trait_methods(f)
     note = xar_sanitize_comment(xar_trait_note(tname), True)
     stbl_tp, tv = xar_trait_tp_stbl(tyvar, lang, kw, stbl)
+    body = xar_pjtr_m_trait_methods(ms, tyvar, env, stbl_tp, lang, kw, None)
     if al_equal(lang, "py"):
-        body = xar_trait_py_methods(ms, env, stbl_tp, kw, None)
         return ("# " + note + "\n" + "class " + tname + ("" if al_equal(tv, "") else ("[" + tv + "]")) + "(Protocol):\n" + ("    pass\n" if al_num_eq(al_len(body), 0) else body) + "\n")
     elif al_equal(lang, "js"):
-        return ("/**\n * " + note + "\n" + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + xar_trait_js_methods(ms, env, stbl_tp, kw, None) + " */\n\n")
+        return ("/**\n * " + note + "\n" + ("" if al_equal(tv, "") else (" * @template " + tv + "\n")) + " * @typedef {Object} " + tname + "\n" + body + " */\n\n")
     elif al_equal(lang, "ts"):
-        return ("/** " + note + " */\n" + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + " {\n" + xar_trait_ts_methods(ms, env, stbl_tp, kw, None) + "}\n\n")
+        return ("/** " + note + " */\n" + "export interface " + tname + ("" if al_equal(tv, "") else ("<" + tv + " = unknown>")) + " {\n" + body + "}\n\n")
     else:
-        body = xar_trait_rust_methods(ms, tyvar, env, stbl_tp, kw, None)
         return ("// " + note + "\n" + "pub trait " + tname + " {\n" + body + "}\n\n")
 
 # Identifier-safe label of an impl's concrete type (`i64`, `point`, `list_i64`), the stem that keeps
@@ -2173,24 +2120,22 @@ def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, t
     vraws = (None if (tkey is None) else stbl.get(("__adt_vraws_" + tkey)))
     is_struct = (al_bool((not (tkey is None))) and al_bool((("__is_struct_" + tkey) in stbl)))
     if al_equal(lang, "py"):
-        if al_equal(tlab, "bool"):
-            return ("(" + vn + " is None or isinstance(" + vn + ", bool))")
-        elif al_equal(tlab, "i64"):
-            return ("isinstance(" + vn + ", int) and not isinstance(" + vn + ", bool)")
-        elif al_equal(tlab, "f64"):
-            return ("isinstance(" + vn + ", float)")
-        elif al_equal(tlab, "str"):
-            return ("isinstance(" + vn + ", str)")
-        elif al_equal(tlab, "sym"):
-            return ("isinstance(" + vn + ", _AlSym)")
-        elif (al_equal(tlab, "f64-vec") or al_equal(tlab, "f32-vec")):
+        if al_truthy(xar_pjtr_m_str_in(tlab, "bool", "i64", "f64", "str", "sym", "map")):
+            return xar_pjtr_m_str_case(
+                tlab,
+                "bool"(("(" + vn + " is None or isinstance(" + vn + ", bool))")),
+                "i64"(("isinstance(" + vn + ", int) and not isinstance(" + vn + ", bool)")),
+                "f64"(("isinstance(" + vn + ", float)")),
+                "str"(("isinstance(" + vn + ", str)")),
+                "sym"(("isinstance(" + vn + ", _AlSym)")),
+                else_(("isinstance(" + vn + ", dict)"))
+            )
+        elif al_truthy(xar_pjtr_m_str_in(tlab, "f64-vec", "f32-vec")):
             return xar_py_elem_guard(xar_impl_len_guard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, "f64")
-        elif (al_equal(tlab, "i64-vec") or al_equal(tlab, "i32-vec") or al_equal(tlab, "u8-vec")):
+        elif al_truthy(xar_pjtr_m_str_in(tlab, "i64-vec", "i32-vec", "u8-vec")):
             return xar_py_elem_guard(xar_impl_len_guard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, "i64")
-        elif (al_equal(tlab, "list") or al_equal(tlab, "vec") or al_equal(tlab, "pvec")):
+        elif al_truthy(xar_pjtr_m_str_in(tlab, "list", "vec", "pvec")):
             return xar_py_elem_guard(xar_impl_len_guard(("isinstance(" + vn + ", list)"), vn, vlen, "py"), vn, elem)
-        elif al_equal(tlab, "map"):
-            return ("isinstance(" + vn + ", dict)")
         elif (not (vraws is None)):
             tmod = xar_tkey_mod(tkey, stbl)
             cls = xar_py_adt_variant_names(vraws, tmod, env, stbl, kw, None)
@@ -2204,31 +2149,27 @@ def xar_impl_type_test_ex(tlab: str, vlen: int, elem: str, vn: str, lang: str, t
             return ("isinstance(" + vn + ", " + tystr + ")")
         else:
             return ""
-    elif al_equal(tlab, "bool"):
-        return ("(" + vn + " === null || typeof " + vn + " === \"boolean\")")
-    elif al_equal(tlab, "i64"):
-        return ("typeof " + vn + " === \"bigint\"")
-    elif al_equal(tlab, "f64"):
-        return ("typeof " + vn + " === \"number\"")
-    elif al_equal(tlab, "str"):
-        return ("typeof " + vn + " === \"string\"")
-    elif al_equal(tlab, "sym"):
-        return ("typeof " + vn + " === \"symbol\"")
-    elif al_equal(tlab, "f64-vec"):
-        return xar_impl_len_guard((vn + " instanceof Float64Array"), vn, vlen, lang)
-    elif al_equal(tlab, "f32-vec"):
-        return xar_impl_len_guard((vn + " instanceof Float32Array"), vn, vlen, lang)
-    elif al_equal(tlab, "i32-vec"):
-        return xar_impl_len_guard((vn + " instanceof Int32Array"), vn, vlen, lang)
-    elif al_equal(tlab, "u8-vec"):
-        return xar_impl_len_guard((vn + " instanceof Uint8Array"), vn, vlen, lang)
-    elif (al_equal(tlab, "i64-vec") or
-        al_equal(tlab, "list") or
-        al_equal(tlab, "vec") or
-        al_equal(tlab, "pvec")):
+    elif al_truthy(xar_pjtr_m_str_in(tlab, "bool", "i64", "f64", "str", "sym", "map")):
+        return xar_pjtr_m_str_case(
+            tlab,
+            "bool"(("(" + vn + " === null || typeof " + vn + " === \"boolean\")")),
+            "i64"(("typeof " + vn + " === \"bigint\"")),
+            "f64"(("typeof " + vn + " === \"number\"")),
+            "str"(("typeof " + vn + " === \"string\"")),
+            "sym"(("typeof " + vn + " === \"symbol\"")),
+            else_((vn + " instanceof Map"))
+        )
+    elif al_truthy(xar_pjtr_m_str_in(tlab, "f64-vec", "f32-vec", "i32-vec", "u8-vec")):
+        ct = xar_pjtr_m_str_case(
+            tlab,
+            "f64-vec"("Float64Array"),
+            "f32-vec"("Float32Array"),
+            "i32-vec"("Int32Array"),
+            else_("Uint8Array")
+        )
+        return xar_impl_len_guard((vn + " instanceof " + ct), vn, vlen, lang)
+    elif al_truthy(xar_pjtr_m_str_in(tlab, "i64-vec", "list", "vec", "pvec")):
         return xar_impl_len_guard(("Array.isArray(" + vn + ")"), vn, vlen, lang)
-    elif al_equal(tlab, "map"):
-        return (vn + " instanceof Map")
     elif (not (vraws is None)):
         tmod = xar_tkey_mod(tkey, stbl)
         dtag = al_map_get_or(stbl, ("__adt_dtag_" + tkey), "tag")
@@ -2502,7 +2443,7 @@ def xar_rust_generic_forwarder(mlow: str, decl, tf, tlow: str, env, stbl, kw) ->
     return ("// " + xar_sanitize_comment(
         ("Alien resolves trait method " + mlow + " statically; this view forwards through the trait bound."),
         True
-    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + ">(" + xar_trait_params_str(pn, pt, "Val", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl_tp) if al_truthy(has_ret) else "Val") + " {\n    " + tv + "::" + nm + "(" + string_join(pn, ", ") + ")\n}\n\n")
+    ) + "\n" + "pub fn " + nm + "<" + tv + ": " + tname + ">(" + xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl_tp) if al_truthy(has_ret) else "Val") + " {\n    " + tv + "::" + nm + "(" + string_join(pn, ", ") + ")\n}\n\n")
 
 # Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
 # per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
@@ -2527,7 +2468,7 @@ def xar_rust_concrete_forwarder(mlow: str, impl, env, stbl, kw) -> str:
     return ("// " + xar_sanitize_comment(
         ("Alien resolves trait method " + mlow + " statically; this view forwards to the single impl."),
         True
-    ) + "\n" + "pub fn " + nm + "(" + xar_trait_params_str(pn, pt, "Val", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl) if al_truthy(has_ret) else "Val") + " {\n    " + target + "(" + string_join(pn, ", ") + ")\n}\n\n")
+    ) + "\n" + "pub fn " + nm + "(" + xar_pjtr_m_fmt_fields(pn, pt, "Val", "", "", ", ", None) + ") -> " + (xar_render_type_in(ret, "rust", kw, env, stbl) if al_truthy(has_ret) else "Val") + " {\n    " + target + "(" + string_join(pn, ", ") + ")\n}\n\n")
 
 # Monomorphic Rust forwarders for one trait, emitted beside its last impl.
 def xar_rust_trait_forwarders(tlow: str, env, stbl) -> str:
@@ -2580,37 +2521,12 @@ def xar_render_impl_env(f, env, stbl, lang):
     else:
         return ("// " + note + " (trait " + tname + " not declared in this unit)\n" + xar_render_impl_bodies(renamed, env, stbl, "rust", None) + fwd)
 
-# Format typed Python dataclass field lines, defaulting untyped fields to `object`.
-def xar_py_struct_fields(fs, ts, acc):
-    if (fs is None):
-        return bytes_concat(reverse(acc))
-    else:
-        ty = ("object" if (head(ts) is None) else head(ts))
-        return xar_py_struct_fields(tail(fs), tail(ts), cons(("    " + head(fs) + ": " + ty + "\n"), acc))
-
 # Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 def xar_js_struct_assigns(fs, acc):
     if (fs is None):
         return bytes_concat(reverse(acc))
     else:
         return xar_js_struct_assigns(tail(fs), cons(("    this." + head(fs) + " = " + head(fs) + ";\n"), acc))
-
-# Format `readonly field: Type;` interface members for TypeScript structs, defaulting untyped fields
-# to `unknown`.
-def xar_ts_struct_fields(fs, ts, acc):
-    if (fs is None):
-        return bytes_concat(reverse(acc))
-    else:
-        ty = ("unknown" if (head(ts) is None) else head(ts))
-        return xar_ts_struct_fields(tail(fs), tail(ts), cons(("  readonly " + head(fs) + ": " + ty + ";\n"), acc))
-
-# Format `pub field: Type,` struct fields for Rust, defaulting untyped fields to `Val`.
-def xar_rust_struct_fields(fs, ts, acc):
-    if (fs is None):
-        return bytes_concat(reverse(acc))
-    else:
-        ty = ("Val" if (head(ts) is None) else head(ts))
-        return xar_rust_struct_fields(tail(fs), tail(ts), cons(("    pub " + head(fs) + ": " + ty + ",\n"), acc))
 
 # Render an `(export ...)` form as a sanitized target-language comment listing exported symbols.
 def xar_render_export(args, lang):
@@ -2651,27 +2567,6 @@ def xar_prep_data_fields_in(fields, env, stbl, lang, kw, tlow, acc_n, acc_t, acc
         rty = (("Box<" + base_r + ">") if al_truthy(is_self) else base_r)
         return xar_prep_data_fields_in(tail(fields), env, stbl, lang, kw, tlow, cons(fnm, acc_n), cons(fty, acc_t), cons(rty, acc_rt))
 
-# Prepare ADT variant fields without an enclosing module scope.
-def xar_prep_data_fields(fields, stbl, lang, kw, tlow, acc_n, acc_t, acc_rt):
-    return xar_prep_data_fields_in(fields, None, stbl, lang, kw, tlow, acc_n, acc_t, acc_rt)
-
-# Format TypeScript variant payload fields (`field: Type; ...`) inside a tagged-union object type.
-def xar_ts_data_fields(fs, ts, acc):
-    if (fs is None):
-        return string_join(reverse(acc), "; ")
-    else:
-        ty = ("unknown" if (head(ts) is None) else head(ts))
-        return xar_ts_data_fields(tail(fs), tail(ts), cons((head(fs) + ": " + ty), acc))
-
-# Format JS JSDoc `@typedef` variant payload fields (`field: Type, ...`), defaulting untyped fields
-# to `*`.
-def xar_js_data_fields(fs, ts, acc):
-    if (fs is None):
-        return string_join(reverse(acc), ", ")
-    else:
-        ty = ("*" if (head(ts) is None) else head(ts))
-        return xar_js_data_fields(tail(fs), tail(ts), cons((head(fs) + ": " + ty), acc))
-
 # Emit a JSDoc `/** ... */` signature comment for a JS ADT variant constructor function.
 def xar_js_data_jsdoc(fs, ts, ret_ty, tvars, acc):
     if (fs is None):
@@ -2706,13 +2601,13 @@ def xar_render_data_py_in(variants, env, tname, tlow, tvars, stbl, kw, acc_cls, 
         cname = xar_lookup_pascal_in(vraw, env, stbl, kw, "py")
         fields = (tail(v) if pairp(v) else None)
         fnames, ftypes, _rtypes = xar_prep_data_fields_in(fields, env, stbl, "py", kw, tlow, None, None, None)
-        flines = ("    pass\n" if (fnames is None) else xar_py_struct_fields(fnames, ftypes, None))
+        flines = (
+            "    pass\n"
+            if (fnames is None)
+            else xar_pjtr_m_fmt_fields(fnames, ftypes, "object", "    ", "\n", "", None)
+        )
         cls = ("@dataclass(frozen=True)\nclass " + cname + cls_gen + ":\n" + flines + "\n")
         return xar_render_data_py_in(tail(variants), env, tname, tlow, tvars, stbl, kw, cons(cls, acc_cls), cons((cname + alias_gen), acc_nm))
-
-# Top-level wrapper rendering an ADT to Python dataclasses and union alias without a module scope.
-def xar_render_data_py(variants, tname, tlow, tvars, stbl, kw, acc_cls, acc_nm):
-    return xar_render_data_py_in(variants, None, tname, tlow, tvars, stbl, kw, acc_cls, acc_nm)
 
 # Render an ADT as a `#[derive(Debug, Clone, PartialEq)] pub enum` with `Box<T>` on recursive fields.
 def xar_render_data_rust_in(variants, env, tname, tlow, tvars, stbl, kw, acc):
@@ -2732,10 +2627,6 @@ def xar_render_data_rust_in(variants, env, tname, tlow, tvars, stbl, kw, acc):
         )
         return xar_render_data_rust_in(tail(variants), env, tname, tlow, tvars, stbl, kw, cons(line, acc))
 
-# Top-level wrapper rendering an ADT to a Rust enum without a module scope.
-def xar_render_data_rust(variants, tname, tlow, tvars, stbl, kw, acc):
-    return xar_render_data_rust_in(variants, None, tname, tlow, tvars, stbl, kw, acc)
-
 # Render an ADT as a discriminated TypeScript union type plus exported constructor functions using
 # the collision-free tag.
 def xar_render_data_ts_in(variants, env, tname, tlow, tvars, stbl, kw, dtag, acc_ty, acc_fn):
@@ -2752,7 +2643,7 @@ def xar_render_data_ts_in(variants, env, tname, tlow, tvars, stbl, kw, dtag, acc
         vty = (
             ("{ " + dtag + ": \"" + cname + "\" }")
             if (fnames is None)
-            else ("{ " + dtag + ": \"" + cname + "\"; " + xar_ts_data_fields(fnames, ftypes, None) + " }")
+            else ("{ " + dtag + ": \"" + cname + "\"; " + xar_pjtr_m_fmt_fields(fnames, ftypes, "unknown", "", "", "; ", None) + " }")
         )
         fparams = xar_fmt_ts_params(fnames, ftypes, None)
         ret_obj = (
@@ -2762,10 +2653,6 @@ def xar_render_data_ts_in(variants, env, tname, tlow, tvars, stbl, kw, dtag, acc
         )
         fn = ("export function " + cname + tgen + "(" + fparams + "): " + tname + tgen + " { return " + ret_obj + "; }\n")
         return xar_render_data_ts_in(tail(variants), env, tname, tlow, tvars, stbl, kw, dtag, cons(vty, acc_ty), cons(fn, acc_fn))
-
-# Top-level wrapper rendering an ADT to TypeScript without a module scope.
-def xar_render_data_ts(variants, tname, tlow, tvars, stbl, kw, dtag, acc_ty, acc_fn):
-    return xar_render_data_ts_in(variants, None, tname, tlow, tvars, stbl, kw, dtag, acc_ty, acc_fn)
 
 # Render an ADT as a JSDoc `@typedef` tagged union plus constructor functions using the
 # collision-free discriminant tag.
@@ -2784,7 +2671,7 @@ def xar_render_data_js_in(variants, env, tname, tlow, tvars, stbl, kw, dtag, acc
         vty = (
             ("{ " + dtag + ": \"" + cname + "\" }")
             if (fnames is None)
-            else ("{ " + dtag + ": \"" + cname + "\", " + xar_js_data_fields(fnames, ftypes, None) + " }")
+            else ("{ " + dtag + ": \"" + cname + "\", " + xar_pjtr_m_fmt_fields(fnames, ftypes, "*", "", "", ", ", None) + " }")
         )
         jsdoc = xar_js_data_jsdoc(fnames, ftypes, ret_t, tvars, None)
         fparams = string_join(fnames, ", ")
@@ -2795,10 +2682,6 @@ def xar_render_data_js_in(variants, env, tname, tlow, tvars, stbl, kw, dtag, acc
         )
         fn = (jsdoc + "function " + cname + "(" + fparams + ") { return " + ret_obj + "; }\n")
         return xar_render_data_js_in(tail(variants), env, tname, tlow, tvars, stbl, kw, dtag, cons(vty, acc_ty), cons(fn, acc_fn))
-
-# Top-level wrapper rendering an ADT to JavaScript without a module scope.
-def xar_render_data_js(variants, tname, tlow, tvars, stbl, kw, dtag, acc_ty, acc_fn):
-    return xar_render_data_js_in(variants, None, tname, tlow, tvars, stbl, kw, dtag, acc_ty, acc_fn)
 
 # Dispatch a `(data ...)` ADT declaration to Python, JS, TS, or Rust using its precomputed
 # discriminant tag and type params.
@@ -2822,10 +2705,6 @@ def xar_render_data_env(form, env, stbl, lang):
         return xar_render_data_ts_in(variants, env, tname, tlow, tvars, stbl_tp, kw, dtag, None, None)
     else:
         return xar_render_data_rust_in(variants, env, tname, tlow, tvars, stbl_tp, kw, None)
-
-# Top-level wrapper rendering a `(data ...)` declaration using a fresh scope environment.
-def xar_render_data(form, stbl, lang):
-    return xar_render_data_env(form, xar_env_empty_s(lang, stbl), stbl, lang)
 
 # Render a `(type Alias Target)` or generic `(type (Alias tp1 ...) Target)` alias declaration across
 # Python (PEP 695), JS (JSDoc `@typedef`), TypeScript (`export type`), and Rust (`pub type`).
@@ -3032,10 +2911,6 @@ def xar_render_import_in(args, lang, stbl):
                     return ("use " + mp + " as " + xar_sanitize_ident(str(alias), "rust", kw) + ";\n\n")
                 else:
                     return ("use " + mp + "::*;\n\n")
-
-# Render an `(import ...)` form without an inline-module symbol table.
-def xar_render_import(args, lang):
-    return xar_render_import_in(args, lang, None)
 
 # Wrap a rendered module body in nested `pub mod seg { ... }` blocks for dotted module paths in Rust.
 def xar_wrap_rust_mods(segs, body, kw):
@@ -3841,10 +3716,6 @@ def xar_render_top_form_env(f, env, stbl, lang, annotate, docmap, doc_pfx, idx):
     else:
         return (xar_render_stmts([f], "void", 0, env, stbl, lang, None) + "\n")
 
-# Render a single top-level form using a fresh scope environment backed by the symbol table.
-def xar_render_top_form(f, stbl, lang):
-    return xar_render_top_form_env(f, xar_env_empty_s(lang, stbl), stbl, lang, None, {}, "", 0)
-
 # Render a sequence of top-level or module forms while threading `(import ...)` scope updates,
 # TypeScript ES import hoisting/deduplication, Rust top-level statement wrapping, and `--annotate`.
 def xar_render_top_loop_env_full(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, seen, rust_tops, acc):
@@ -3913,8 +3784,4 @@ def xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_p
 # `--annotate` comments.
 def xar_render_top_loop_env(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, acc):
     return xar_render_top_loop_env_seen(forms, stbl, lang, annotate, env, docmap, doc_pfx, idx, {}, acc)
-
-# Render a program's top-level forms after seeding top-level definition names into the initial scope.
-def xar_render_top_loop(forms, stbl, lang, annotate, acc):
-    return xar_render_top_loop_env(forms, stbl, lang, annotate, xar_env_seed_top_defs(forms, xar_env_empty_s(lang, stbl), lang), {}, "", 0, acc)
 

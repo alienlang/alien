@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 22 structs | 81 effectful]
+# [Alien pure view (python) | 129 fns, 22 structs | 82 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -1471,6 +1471,20 @@ class AcrReload__RegState(Generic[S, Q, R, K, X]):
     next_seq: int
     committed: list[Pid[str]]
 
+# Emit a synchronous registry gen-call extracting one ReloadRegResp variant, returning default on nil/other.
+# macro
+def acr_reload__reg_rpc(reg, msg_form, timeout_expr, default, pat, expr):
+    return [
+        sym("let"),
+        [[sym("__resp"), [sym("otp/gen-call"), reg, msg_form, timeout_expr]]],
+        [
+            sym("if"),
+            [sym("null"), sym("__resp")],
+            default,
+            [sym("match"), sym("__resp"), [pat, expr], [sym("_"), default]]
+        ]
+    ]
+
 # Append a timestamped audit entry to the registry state.
 # local
 # !caps: !io
@@ -1615,20 +1629,14 @@ def acr_reload__reg_record_audit[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, 
     resp = otp.gen_call(reg, AcrReload__RegRecordAudit(action, from_vsn, to_vsn, outcome, detail), 5000)
     return al_bool((not (resp is None)))
 
-# Register an immutable version identity. Reusing a version name would invalidate saved entries.
-# The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
-# needs no dynamic dispatch.
+# Spawn a behavior actor for spec and register it under action/detail, stopping the actor on rejection.
+# local
 # !caps: (!io !actors !try !e)
-def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> res.Result[str, str]:
+def acr_reload__reg_install_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpecE[S, Q, R, K, X], xao: AcrReload__XaoInfo | None, action: str, detail: str) -> res.Result[str, str]:
     vsn = acr_reload__versionspece_version(spec)
     mpid = acr_reload__spawn_mod_actor(spec)
-    ent = acr_reload__make_regmodentry(
-        vsn,
-        mpid,
-        acr_reload__versionspece_metadata(spec),
-        acr_reload__versionspece_xao_info(spec)
-    )
-    resp = otp.gen_call(reg, AcrReload__RegRegister(ent, sym("register"), "registered"), 5000)
+    ent = acr_reload__make_regmodentry(vsn, mpid, acr_reload__versionspece_metadata(spec), xao)
+    resp = otp.gen_call(reg, AcrReload__RegRegister(ent, action, detail), 5000)
     if (resp is None):
         send(mpid, AcrReload__ModStop())
         return res.err("registry call failed")
@@ -1643,6 +1651,13 @@ def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadReg
                 send(mpid, AcrReload__ModStop())
                 return res.err("unexpected registry reply")
 
+# Register an immutable version identity. Reusing a version name would invalidate saved entries.
+# The spec's !e instantiation carries the callbacks' capabilities to this caller, so installing them
+# needs no dynamic dispatch.
+# !caps: (!io !actors !try !e)
+def acr_reload__reload_register_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], spec: AcrReload__VersionSpecE[S, Q, R, K, X]) -> res.Result[str, str]:
+    return acr_reload__reg_install_version(reg, spec, acr_reload__versionspece_xao_info(spec), sym("register"), "registered")
+
 # Verify the compiled artifact manifest/checksum alongside the registered in-process behavior.
 # This neither loads the XAO's code nor proves that the behavior was built from the artifact.
 # !caps: (!io !fs-ro !actors !try !e)
@@ -1653,78 +1668,37 @@ def acr_reload__reload_load_xao_version[S, Q, R, K, X](reg: AcrReload__ReloadReg
         acr_reload__reg_record_audit(reg, sym("load-xao"), acr_reload__reload_current_version(reg), vsn, sym("rejected"), reason)
         return res.err(reason)
     elif False:
-        mpid = acr_reload__spawn_mod_actor(spec)
-        ent = acr_reload__make_regmodentry(vsn, mpid, acr_reload__versionspece_metadata(spec), info)
         detail = ("manifest-only (behavior registered separately): xao=" + acr_reload__xaoinfo_obj_id(info) + " sha256=" + acr_reload__xaoinfo_sha256_hex(info))
-        resp = otp.gen_call(reg, AcrReload__RegRegister(ent, sym("load-xao"), detail), 5000)
-        if (resp is None):
-            send(mpid, AcrReload__ModStop())
-            return res.err("registry call failed")
+        __xar_m_2 = acr_reload__reg_install_version(reg, spec, info, sym("load-xao"), detail)
+        if False:
+            return res.ok(info)
+        elif False:
+            return res.err(e)
         else:
-            match resp:
-                case AcrReload__RegOk(_):
-                    return res.ok(info)
-                case AcrReload__RegErr(reason):
-                    send(mpid, AcrReload__ModStop())
-                    return res.err(reason)
-                case _:
-                    send(mpid, AcrReload__ModStop())
-                    return res.err("unexpected registry reply")
+            return None
     else:
         return None
 
 # Look up a registered module entry by version symbol, returning nil if absent.
 # !caps: (!io !actors)
 def acr_reload__reload_get_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], vsn: str) -> AcrReload__RegModEntry[S, Q, R, K, X] | None:
-    resp = otp.gen_call(reg, AcrReload__RegGetEntry(vsn), 5000)
-    if (resp is None):
-        return None
-    else:
-        match resp:
-            case AcrReload__RegEntry(ent):
-                return ent
-            case _:
-                return None
+    return acr_reload__reg_rpc(reg, AcrReload__RegGetEntry(vsn), 5000, None, AcrReload__RegEntry(ent), ent)
 
 # Query the registry's current active version symbol.
 # !caps: (!io !actors)
 def acr_reload__reload_current_version[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X]) -> str | None:
-    resp = otp.gen_call(reg, AcrReload__RegGetCurrent(), 5000)
-    if (resp is None):
-        return None
-    else:
-        match resp:
-            case AcrReload__RegCurrent(vsn):
-                return vsn
-            case _:
-                return None
+    return acr_reload__reg_rpc(reg, AcrReload__RegGetCurrent(), 5000, None, AcrReload__RegCurrent(vsn), vsn)
 
 # Return the chronological audit history of all registry and reload events.
 # !caps: (!io !actors)
 def acr_reload__reload_history[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X]) -> list[AcrReload__ReloadAuditEntry]:
-    resp = otp.gen_call(reg, AcrReload__RegGetHistory(), 5000)
-    if (resp is None):
-        return None
-    else:
-        match resp:
-            case AcrReload__RegHistory(entries):
-                return entries
-            case _:
-                return None
+    return acr_reload__reg_rpc(reg, AcrReload__RegGetHistory(), 5000, None, AcrReload__RegHistory(entries), entries)
 
 # Read the entry using only the remaining shared transition budget.
 # local
 # !caps: (!io !actors)
 def acr_reload__reg_get_before[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], vsn: str, deadline: int) -> AcrReload__RegModEntry[S, Q, R, K, X] | None:
-    answer = otp.gen_call(reg, AcrReload__RegGetEntry(vsn), acr_reload__remaining_ms(deadline))
-    if (answer is None):
-        return None
-    else:
-        match answer:
-            case AcrReload__RegEntry(ent):
-                return ent
-            case _:
-                return None
+    return acr_reload__reg_rpc(reg, AcrReload__RegGetEntry(vsn), acr_reload__remaining_ms(deadline), None, AcrReload__RegEntry(ent), ent)
 
 # Recover the fleet decision, keeping absence distinct from a failed registry query.
 # local
@@ -1858,56 +1832,63 @@ def acr_reload__srv_make_status[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, 
         acr_reload__srvstate_divergences(st)
     )
 
+# Emit a make-SrvState expression replacing only the specified (:field expr) pairs on st.
+# macro
+def acr_reload__upd_srvstate(st, *updates):
+    fields = [
+        cons(sym(":reg"), sym("srvstate-reg")),
+        cons(sym(":entry"), sym("srvstate-entry")),
+        cons(sym(":app"), sym("srvstate-app")),
+        cons(sym(":lease"), sym("srvstate-lease")),
+        cons(sym(":queue"), sym("srvstate-queue")),
+        cons(sym(":snap"), sym("srvstate-snap")),
+        cons(sym(":ups"), sym("srvstate-ups")),
+        cons(sym(":downs"), sym("srvstate-downs")),
+        cons(sym(":rollbacks"), sym("srvstate-rollbacks")),
+        cons(sym(":last-error"), sym("srvstate-last-error")),
+        cons(sym(":divergences"), sym("srvstate-divergences"))
+    ]
+    find_u = (lambda self, f, acc_fn, us: ([acc_fn, st] if (us is None) else (head(tail(head(us))) if al_eq(head(head(us)), f) else self(self, f, acc_fn, tail(us)))))
+    args = (lambda self, fs, acc: (
+        reverse(acc)
+        if (fs is None)
+        else self(self, tail(fs), cons(find_u(find_u, head(head(fs)), tail(head(fs)), updates), acc))
+    ))
+    return cons(sym("make-srvstate"), args(args, fields, None))
+
+# Emit a synchronous server RPC via srv-rpc (using __from in msg-form), returning default on nil/mismatch.
+# macro
+def acr_reload__srv_call_rpc(srv, msg_form, deadline_expr, default, pat, expr):
+    return [
+        sym("let"),
+        [
+            [
+                sym("__reply"),
+                [sym("srv-rpc"), srv, [sym("lambda"), [sym("__from")], [sym("send"), srv, msg_form]], deadline_expr]
+            ]
+        ],
+        [
+            sym("if"),
+            [sym("null"), sym("__reply")],
+            default,
+            [sym("match"), sym("__reply"), [pat, expr], [sym("_"), default]]
+        ]
+    ]
+
 # Change only the lease and queue, preserving the exact committed application state.
 # local
 def acr_reload__srv_flow[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], lease: AcrReload__Lease | None, qu: AcrReload__ReloadQueue[Q, R, K]) -> AcrReload__SrvState[S, Q, R, K, X]:
-    return acr_reload__make_srvstate(
-        acr_reload__srvstate_reg(st),
-        acr_reload__srvstate_entry(st),
-        acr_reload__srvstate_app(st),
-        lease,
-        qu,
-        acr_reload__srvstate_snap(st),
-        acr_reload__srvstate_ups(st),
-        acr_reload__srvstate_downs(st),
-        acr_reload__srvstate_rollbacks(st),
-        acr_reload__srvstate_last_error(st),
-        acr_reload__srvstate_divergences(st)
-    )
+    return acr_reload__upd_srvstate(st, _lease(lease), _queue(qu))
 
 # Commit application state or update the rollback shadow without changing queue order.
 # local
 def acr_reload__srv_app[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], app: S, snap: AcrReload__RollbackSnap[S, Q, R, K, X] | None, err: str) -> AcrReload__SrvState[S, Q, R, K, X]:
-    return acr_reload__make_srvstate(
-        acr_reload__srvstate_reg(st),
-        acr_reload__srvstate_entry(st),
-        app,
-        acr_reload__srvstate_lease(st),
-        acr_reload__srvstate_queue(st),
-        snap,
-        acr_reload__srvstate_ups(st),
-        acr_reload__srvstate_downs(st),
-        acr_reload__srvstate_rollbacks(st),
-        err,
-        acr_reload__srvstate_divergences(st)
-    )
+    return acr_reload__upd_srvstate(st, _app(app), _snap(snap), _last_error(err))
 
 # Count one canary request the old version could not replay and record why as the last error.
 # local
 def acr_reload__srv_diverged[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], why: str) -> AcrReload__SrvState[S, Q, R, K, X]:
-    return acr_reload__make_srvstate(
-        acr_reload__srvstate_reg(st),
-        acr_reload__srvstate_entry(st),
-        acr_reload__srvstate_app(st),
-        acr_reload__srvstate_lease(st),
-        acr_reload__srvstate_queue(st),
-        acr_reload__srvstate_snap(st),
-        acr_reload__srvstate_ups(st),
-        acr_reload__srvstate_downs(st),
-        acr_reload__srvstate_rollbacks(st),
-        ("canary shadow diverged: " + why),
-        al_wrap((acr_reload__srvstate_divergences(st) + 1))
-    )
+    return acr_reload__upd_srvstate(st, _last_error(("canary shadow diverged: " + why)), _divergences(al_wrap((acr_reload__srvstate_divergences(st) + 1))))
 
 # Send from a long-lived server without letting a failed send (a message nested past the wire
 # encoder's depth limit, a full mailbox) raise and kill it: t when the runtime took the message, nil
@@ -2057,19 +2038,7 @@ def acr_reload__srv_restore[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X
     if (owner is None):
         acr_reload__srv_reg_cast(reg, AcrReload__RegSetCurrent(vsn, 0))
     acr_reload__reg_audit_async(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason)
-    return acr_reload__make_srvstate(
-        reg,
-        old,
-        app,
-        acr_reload__srvstate_lease(st),
-        acr_reload__srvstate_queue(st),
-        saved,
-        acr_reload__srvstate_ups(st),
-        acr_reload__srvstate_downs(st),
-        al_wrap((acr_reload__srvstate_rollbacks(st) + 1)),
-        reason,
-        acr_reload__srvstate_divergences(st)
-    )
+    return acr_reload__upd_srvstate(st, _entry(old), _app(app), _snap(saved), _rollbacks(al_wrap((acr_reload__srvstate_rollbacks(st) + 1))), _last_error(reason))
 
 # Replay an operation the new version already served on the old version, advancing the rollback
 # shadow. The replay is diagnostic only: when the old version cannot handle it, the divergence is
@@ -2187,19 +2156,7 @@ def acr_reload__srv_accept[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X]
 def acr_reload__srv_transition_error[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], vsn: str, reason: str) -> tuple[AcrReload__SrvState[S, Q, R, K, X], res.Result[str, str]]:
     acr_reload__reg_audit_async(acr_reload__srvstate_reg(st), sym("rollback"), acr_reload__regmodentry_version(acr_reload__srvstate_entry(st)), vsn, sym("rolled-back"), reason)
     return cons(
-        acr_reload__make_srvstate(
-            acr_reload__srvstate_reg(st),
-            acr_reload__srvstate_entry(st),
-            acr_reload__srvstate_app(st),
-            acr_reload__srvstate_lease(st),
-            acr_reload__srvstate_queue(st),
-            acr_reload__srvstate_snap(st),
-            acr_reload__srvstate_ups(st),
-            acr_reload__srvstate_downs(st),
-            al_wrap((acr_reload__srvstate_rollbacks(st) + 1)),
-            reason,
-            acr_reload__srvstate_divergences(st)
-        ),
+        acr_reload__upd_srvstate(st, _rollbacks(al_wrap((acr_reload__srvstate_rollbacks(st) + 1))), _last_error(reason)),
         res.err(reason)
     )
 
@@ -2241,19 +2198,7 @@ def acr_reload__srv_run_transition[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, 
                     return acr_reload__srv_transition_error(st, target, why)
                 elif False:
                     snap = acr_reload__make_rollbacksnap(old, app, app, acr_reload__deadline_in(canary_ms), None)
-                    next = acr_reload__make_srvstate(
-                        reg,
-                        ent,
-                        migrated,
-                        lease,
-                        acr_reload__srvstate_queue(st),
-                        snap,
-                        al_wrap((acr_reload__srvstate_ups(st) + (0 if al_truthy(down) else 1))),
-                        al_wrap((acr_reload__srvstate_downs(st) + (1 if al_truthy(down) else 0))),
-                        acr_reload__srvstate_rollbacks(st),
-                        "",
-                        acr_reload__srvstate_divergences(st)
-                    )
+                    next = acr_reload__upd_srvstate(st, _entry(ent), _app(migrated), _snap(snap), _ups(al_wrap((acr_reload__srvstate_ups(st) + (0 if al_truthy(down) else 1)))), _downs(al_wrap((acr_reload__srvstate_downs(st) + (1 if al_truthy(down) else 0)))), _last_error(""))
                     if al_num_eq(acr_reload__remaining_ms(limit), 0):
                         return acr_reload__srv_transition_error(st, target, "reload: upgrade deadline expired")
                     else:
@@ -2592,16 +2537,8 @@ def acr_reload__reload_cast[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R,
 def acr_reload__request_upgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], vsn: str, extra: X, timeout_ms: int, canary: int, owner: Pid[str] | None, down: bool) -> res.Result[str, str]:
     deadline = acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000))
     window = acr_reload__bounded_ms(canary, 0)
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvUpgrade(0, from_, vsn, extra, deadline, window, owner, down))), al_wrap((deadline + 100000000)))
-    err = "reload: upgrade reply timed out or server unavailable"
-    if (reply is None):
-        return res.err(err)
-    else:
-        match reply:
-            case AcrReload__SrvUpgradeReply(_, outcome):
-                return outcome
-            case _:
-                return res.err(err)
+    err = res.err("reload: upgrade reply timed out or server unavailable")
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvUpgrade(0, __from, vsn, extra, deadline, window, owner, down), al_wrap((deadline + 100000000)), err, AcrReload__SrvUpgradeReply(_, outcome), outcome)
 
 # Migrate and health-check under one caller deadline, optionally protecting canary writes.
 # !caps: (!io !actors !try)
@@ -2619,15 +2556,7 @@ def acr_reload__reload_downgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, 
 def acr_reload__request_suspend[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int, lease_ms: int, owner: Pid[str] | None, hold: bool) -> bool:
     deadline = acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000))
     lease = acr_reload__deadline_in(lease_ms)
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvSuspend(0, from_, deadline, lease, owner, hold))), deadline)
-    if (reply is None):
-        return None
-    else:
-        match reply:
-            case AcrReload__SrvBoolReply(_, ok):
-                return ok
-            case _:
-                return None
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvSuspend(0, __from, deadline, lease, owner, hold), deadline, None, AcrReload__SrvBoolReply(_, ok), ok)
 
 # Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
 # !caps: (!io !actors !try)
@@ -2647,15 +2576,7 @@ def acr_reload__reload_suspend[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q,
 # local
 # !caps: (!io !actors !try)
 def acr_reload__request_resume[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int, owner: Pid[str] | None, commit: bool) -> bool:
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvResume(0, from_, owner, commit))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
-    if (reply is None):
-        return None
-    else:
-        match reply:
-            case AcrReload__SrvBoolReply(_, ok):
-                return ok
-            case _:
-                return None
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvResume(0, __from, owner, commit), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)), None, AcrReload__SrvBoolReply(_, ok), ok)
 
 # Resume pending work in FIFO order without waiting for handlers to finish.
 # !caps: (!io !actors !try)
@@ -2665,28 +2586,12 @@ def acr_reload__reload_resume[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, 
 # Query committed live status, or return nil if the server does not respond.
 # !caps: (!io !actors !try)
 def acr_reload__reload_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> AcrReload__ReloadStatus | None:
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvGetStatus(0, from_))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
-    if (reply is None):
-        return None
-    else:
-        match reply:
-            case AcrReload__SrvStatusReply(_, st):
-                return st
-            case _:
-                return None
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvGetStatus(0, __from), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)), None, AcrReload__SrvStatusReply(_, st), st)
 
 # Stop at the next FIFO control opportunity, even when business traffic is suspended.
 # !caps: (!io !actors !try)
 def acr_reload__reload_server_stop[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> bool:
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvStop(0, from_))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
-    if (reply is None):
-        return None
-    else:
-        match reply:
-            case AcrReload__SrvStopped(_):
-                return True
-            case _:
-                return None
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvStop(0, __from), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)), None, AcrReload__SrvStopped(_), True)
 
 # Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
 # local
@@ -2838,15 +2743,7 @@ def acr_reload__fleet_migrate[S, Q, R, K, X](items: list[AcrReload__FleetItem[S,
 # local
 # !caps: (!io !actors !try)
 def acr_reload__request_fleet_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], owner: Pid[str], timeout: int) -> AcrReload__ReloadStatus | None:
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvGetFleetStatus(0, from_, owner))), acr_reload__deadline_in(timeout))
-    if (reply is None):
-        return None
-    else:
-        match reply:
-            case AcrReload__SrvStatusReply(_, st):
-                return st
-            case _:
-                return None
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvGetFleetStatus(0, __from, owner), acr_reload__deadline_in(timeout), None, AcrReload__SrvStatusReply(_, st), st)
 
 # Check every held worker and reject missing status or uncommitted versions before publication.
 # local
@@ -2866,15 +2763,7 @@ def acr_reload__fleet_ready[S, Q, R, K, X](items: list[AcrReload__FleetItem[S, Q
 # local
 # !caps: (!io !actors !try)
 def acr_reload__request_restore[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], owner: Pid[str], timeout: int) -> str:
-    reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvRestoreSnapshot(0, from_, owner))), acr_reload__deadline_in(timeout))
-    if (reply is None):
-        return sym("restore-failed")
-    else:
-        match reply:
-            case AcrReload__SrvRestored(_, outcome):
-                return outcome
-            case _:
-                return sym("restore-failed")
+    return acr_reload__srv_call_rpc(srv, AcrReload__SrvRestoreSnapshot(0, __from, owner), acr_reload__deadline_in(timeout), sym("restore-failed"), AcrReload__SrvRestored(_, outcome), outcome)
 
 # Verify restore and resume independently, and report unavailable versions explicitly as nil.
 # local

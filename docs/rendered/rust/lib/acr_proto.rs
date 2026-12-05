@@ -156,19 +156,42 @@ pub mod acr_proto {
         }
     }
 
+    /// Emit a little-endian word of at most five varint bytes. Fold from the top byte down
+    /// to keep the existing hot path's XOR association and register use.
+    // macro
+    pub fn varint_word(value: Val, first: Val, width: Val, terminal: Val) -> Val {
+        let last = (width - 1);
+        let fold = (|self_, i, acc| {
+            if (i < 0) {
+                acc
+            } else {
+                let shift = (7 * (first + i));
+                let bits = (if (shift == 0) { value } else { vec![sym("fxshr"), value, shift] });
+                let group = if (al_truthy(terminal) && (i == last)) {
+                    bits
+                } else {
+                    vec![sym("fxor"), vec![sym("fxand"), bits, 127], 128]
+                };
+                let part = (if (i == 0) { group } else { vec![sym("fxshl"), group, (8 * i)] });
+                self_(self_, (i - 1), (if (i == last) { part } else { vec![sym("fxor"), part, acc] }))
+            }
+        });
+        fold(fold, last, None)
+    }
+
     /// Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
     // local
     fn encode_varint_pos(n: i64) -> String {
         if (n < 128) {
             bytes_byte(n)
         } else if (n < 16384) {
-            (&(bytes_u32((((n & 127) | 128) | al_wrap(((n >> 7) << 8)))))[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            (&(bytes_u32(varint_word(n, 0, 2, true)))[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else if (n < 2097152) {
-            (&(bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | al_wrap(((n >> 14) << 16))))))[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            (&(bytes_u32(varint_word(n, 0, 3, true)))[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else if (n < 268435456) {
-            bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((n >> 21) << 24))))))
+            bytes_u32(varint_word(n, 0, 4, true))
         } else if (n < 34359738368) {
-            (&(bytes_u64((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | (al_wrap(((((n >> 21) & 127) | 128) << 24)) | al_wrap(((n >> 28) << 32))))))))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+            (&(bytes_u64(varint_word(n, 0, 5, true)))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
         } else {
             encode_varint_pos_loop(n, None)
         }
@@ -177,9 +200,9 @@ pub mod acr_proto {
     /// Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
     // local
     fn encode_varint_neg(n: i64) -> String {
-        let w0 = (((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((((n >> 21) & 127) | 128) << 24)))));
-        let w1 = ((((n >> 28) & 127) | 128) | (al_wrap(((((n >> 35) & 127) | 128) << 8)) | (al_wrap(((((n >> 42) & 127) | 128) << 16)) | al_wrap(((((n >> 49) & 127) | 128) << 24)))));
-        concat(bytes_u32(w0), bytes_u32(w1), bytes_byte((((n >> 56) & 127) | 128)), bytes_byte(1))
+        let w0 = varint_word(n, 0, 4, None);
+        let w1 = varint_word(n, 4, 4, None);
+        concat(bytes_u32(w0), bytes_u32(w1), bytes_byte(varint_word(n, 8, 1, None)), bytes_byte(1))
     }
 
     /// Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
@@ -785,27 +808,15 @@ pub mod acr_proto {
         }
     }
 
+    /// Emit a packed field encoder body, validating the field number before eliding an empty payload.
+    // macro
+    pub fn packed_field(num: Val, xs: Val, payload_expr: Val) -> Val {
+        vec![sym("match"), vec![sym("proto-encode-tag"), num, 2], vec![vec![sym("err"), sym("e")], vec![sym("err"), sym("e")]], vec![vec![sym("ok"), sym("tag")], vec![sym("if"), vec![sym("null"), xs], vec![sym("ok"), ""], vec![sym("match"), payload_expr, vec![vec![sym("err"), sym("e")], vec![sym("err"), sym("e")]], vec![vec![sym("ok"), sym("payload")], vec![sym("ok"), vec![sym("cat"), sym("tag"), vec![sym("encode-varint-pos"), vec![sym("len"), sym("payload")]], sym("payload")]]]]]]]
+    }
+
     /// Encode a packed repeated varint field with field number num (always validating num).
     pub fn proto_encode_packed_varint(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        let __xar_m = proto_encode_tag(num, 2);
-        if false {
-            err(e)
-        } else if false {
-            if xs.is_none() {
-                ok("")
-            } else {
-                let __xar_m_2 = pack_varints(xs, 0, 0, None);
-                if false {
-                    err(e)
-                } else if false {
-                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        packed_field(num, xs, pack_varints(xs, 0, 0, None))
     }
 
     /// Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
@@ -871,25 +882,7 @@ pub mod acr_proto {
 
     /// Encode a packed repeated sint64 field with field number num (always validating num).
     pub fn proto_encode_packed_sint64(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        let __xar_m = proto_encode_tag(num, 2);
-        if false {
-            err(e)
-        } else if false {
-            if xs.is_none() {
-                ok("")
-            } else {
-                let __xar_m_2 = pack_sint64s(xs, 0, 0, None);
-                if false {
-                    err(e)
-                } else if false {
-                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        packed_field(num, xs, pack_sint64s(xs, 0, 0, None))
     }
 
     /// Decode packed repeated sint64 values from a length-delimited byte slice.
@@ -934,25 +927,7 @@ pub mod acr_proto {
 
     /// Encode a packed repeated fixed32 field with field number num (always validating num).
     pub fn proto_encode_packed_fixed32(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        let __xar_m = proto_encode_tag(num, 2);
-        if false {
-            err(e)
-        } else if false {
-            if xs.is_none() {
-                ok("")
-            } else {
-                let __xar_m_2 = pack_fixed32s(xs, 0, None);
-                if false {
-                    err(e)
-                } else if false {
-                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        packed_field(num, xs, pack_fixed32s(xs, 0, None))
     }
 
     /// Decode packed repeated fixed32 values from a length-delimited byte slice.
@@ -999,25 +974,7 @@ pub mod acr_proto {
 
     /// Encode a packed repeated fixed64 field with field number num (always validating num).
     pub fn proto_encode_packed_fixed64(num: i64, xs: Vec<i64>) -> Result<String, String> {
-        let __xar_m = proto_encode_tag(num, 2);
-        if false {
-            err(e)
-        } else if false {
-            if xs.is_none() {
-                ok("")
-            } else {
-                let __xar_m_2 = pack_fixed64s(xs, 0, None);
-                if false {
-                    err(e)
-                } else if false {
-                    ok(concat(tag, encode_varint_pos(payload.len()), payload))
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        }
+        packed_field(num, xs, pack_fixed64s(xs, 0, None))
     }
 
     /// Decode packed repeated fixed64 values from a length-delimited byte slice.

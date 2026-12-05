@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 185 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -73,6 +73,56 @@ def al_list_head_or(xs, d):  # head of list or default when empty
     return d if len(xs) == 0 else xs[0]
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
+# Return true when `x` equals any of the given string literals (evaluating `x` once).
+# macro
+def xar_pjtr_m_str_in(x, *strs):
+    go = (lambda self, v, xs, acc: (
+        reverse(acc)
+        if (xs is None)
+        else self(self, v, tail(xs), cons([sym("equal"), v, head(xs)], acc))
+    ))
+    return [sym("let"), [[sym("x#"), x]], [sym("or"), *(go(go, sym("x#"), strs, None))]]
+
+# Dispatch string `x` against `((s1 s2 ...) body...)`, `(s body...)`, or `(else body...)` clauses.
+# macro
+def xar_pjtr_m_str_case(x, *clauses):
+    mk_test = (lambda self, v, ks, acc: (
+        (lambda rs: (head(rs) if (tail(rs) is None) else [sym("or"), *rs]))(reverse(acc))
+        if (ks is None)
+        else self(self, v, tail(ks), cons([sym("equal"), v, head(ks)], acc))
+    ))
+    go = (lambda self, v, cls, acc: (
+        reverse(acc)
+        if (cls is None)
+        else (
+            lambda cl:
+                (
+                    lambda k:
+                        (
+                            lambda body:
+                                (
+                                    lambda tst:
+                                        self(self, v, tail(cls), cons([tst, *body], acc))
+                                )((True if al_eq(k, sym("else")) else (mk_test(mk_test, v, k, None) if pairp(k) else [sym("equal"), v, k])))
+                        )(tail(cl))
+                )(head(cl))
+        )(head(cls))
+    ))
+    return [sym("let"), [[sym("x#"), x]], [sym("cond"), *(go(go, sym("x#"), clauses, None))]]
+
+# Concatenate prelude snippets for each `(key code-expr)` whose `key` is present in `used`.
+# macro
+def xar_pjtr_m_prelude(used, *pairs):
+    go = (lambda self, u, ps, acc: (
+        reverse(acc)
+        if (ps is None)
+        else (
+            lambda p:
+                self(self, u, tail(ps), cons([sym("if"), [sym("has"), u, head(p)], head(tail(p)), ""], acc))
+        )(head(ps))
+    ))
+    return [sym("let"), [[sym("u#"), used]], [sym("cat"), *(go(go, sym("u#"), pairs, None))]]
+
 # Render Alien `nil` as `null` in JS/TS and `None` in Python/Rust.
 def xar_lit_nil(lang):
     if al_truthy(xar_str_eq2(lang, "js", "ts")):
@@ -109,69 +159,7 @@ def xar_render_int_lit(q, lang):
 
 # Identify Alien primitive heads guaranteed to yield booleans (`t`/`nil`) so `and`/`or` rendering can emit native boolean operators safely.
 def xar_bool_head_p(hn):
-    n = al_len(hn)
-    if al_num_eq(n, 0):
-        return None
-    else:
-        __xar_case_k = al_at(hn, 0)
-        if al_equal(__xar_case_k, 60):
-            return (al_equal(hn, "<") or al_equal(hn, "<="))
-        elif al_equal(__xar_case_k, 62):
-            return (al_equal(hn, ">") or al_equal(hn, ">="))
-        elif al_equal(__xar_case_k, 61):
-            return al_equal(hn, "=")
-        elif al_equal(__xar_case_k, 102):
-            return (
-                al_equal(hn, "fx<") or
-                (
-                    al_equal(hn, "fx<=") or
-                    (
-                        al_equal(hn, "fx>") or
-                        (
-                            al_equal(hn, "fx>=") or
-                            (
-                                al_equal(hn, "fx=") or
-                                (
-                                    al_equal(hn, "f64<") or
-                                    (
-                                        al_equal(hn, "f64>") or
-                                        (
-                                            al_equal(hn, "f64<=") or
-                                            (
-                                                al_equal(hn, "f64>=") or
-                                                (
-                                                    al_equal(hn, "f64=") or
-                                                    (al_equal(hn, "f64p") or (al_equal(hn, "f64-vecp") or al_equal(hn, "f32-vecp")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        elif al_equal(__xar_case_k, 101):
-            return (al_equal(hn, "eq") or al_equal(hn, "equal"))
-        elif al_equal(__xar_case_k, 110):
-            return (al_equal(hn, "null") or (al_equal(hn, "not") or al_equal(hn, "numberp")))
-        elif al_equal(__xar_case_k, 112):
-            return al_equal(hn, "pairp")
-        elif al_equal(__xar_case_k, 115):
-            return (al_equal(hn, "symbolp") or al_equal(hn, "stringp"))
-        elif al_equal(__xar_case_k, 118):
-            return al_equal(hn, "vecp")
-        elif al_equal(__xar_case_k, 109):
-            return (al_equal(hn, "mapp") or al_equal(hn, "map-has"))
-        elif al_equal(__xar_case_k, 104):
-            return al_equal(hn, "has")
-        elif al_equal(__xar_case_k, 105):
-            return (al_equal(hn, "i64-vecp") or al_equal(hn, "i32-vecp"))
-        elif al_equal(__xar_case_k, 117):
-            return al_equal(hn, "u8-vecp")
-        else:
-            return None
+    return xar_pjtr_m_str_in(hn, "<", "<=", ">", ">=", "=", "fx<", "fx<=", "fx>", "fx>=", "fx=", "f64<", "f64>", "f64<=", "f64>=", "f64=", "f64p", "f64-vecp", "f32-vecp", "eq", "equal", "null", "not", "numberp", "pairp", "symbolp", "stringp", "vecp", "mapp", "map-has", "has", "i64-vecp", "i32-vecp", "u8-vecp")
 
 # True when EXPR statically yields t/nil only (so host truthiness is faithful).
 def xar_static_bool_p(expr, env):
@@ -221,70 +209,30 @@ def xar_render_cond_list(xs, env, stbl, lang, acc):
     else:
         return xar_render_cond_list(tail(xs), env, stbl, lang, cons(xar_render_cond(head(xs), env, stbl, lang), acc))
 
+# Return true when `hn` is a numeric/fixnum/f64 comparison operator.
 def xar_cmp_head_p(hn):
-    return (
-        al_equal(hn, "=") or
-        (
-            al_equal(hn, "fx=") or
-            (
-                al_equal(hn, "f64=") or
-                (
-                    al_equal(hn, "<") or
-                    (
-                        al_equal(hn, "fx<") or
-                        (
-                            al_equal(hn, "f64<") or
-                            (
-                                al_equal(hn, "<=") or
-                                (
-                                    al_equal(hn, "fx<=") or
-                                    (
-                                        al_equal(hn, "f64<=") or
-                                        (
-                                            al_equal(hn, ">") or
-                                            (
-                                                al_equal(hn, "fx>") or
-                                                (
-                                                    al_equal(hn, "f64>") or
-                                                    (al_equal(hn, ">=") or (al_equal(hn, "fx>=") or al_equal(hn, "f64>=")))
-                                                )
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return xar_pjtr_m_str_in(hn, "=", "fx=", "f64=", "<", "fx<", "f64<", "<=", "fx<=", "f64<=", ">", "fx>", "f64>", ">=", "fx>=", "f64>=")
 
+# Wrap a native boolean expression in `al_bool(...)` for Python/JS/TS so Alien predicates yield `True`/`None` or `true`/`null`.
 def xar_wrap_al_bool(s, lang):
     if (al_equal(lang, "py") or al_truthy(xar_str_eq2(lang, "js", "ts"))):
         return ("al_bool(" + s + ")")
     else:
         return s
 
+# Return true when `(hn ...)` with arity `n` renders directly as a host boolean expression.
 def xar_raw_bool_call_p(hn, n):
-    return (
-        True
-        if (al_equal(hn, "not") and al_num_eq(n, 1))
-        else (
-            True
-            if (al_equal(hn, "null") and al_num_eq(n, 1))
-            else al_or(
-                (al_bool(al_num_eq(n, 2)) if al_truthy(xar_str_eq2(hn, "map-has", "has")) else None),
-                lambda: (
-                    True
-                    if ((al_equal(hn, "i64-vecp") or
-                            al_equal(hn, "f64-vecp") or
-                            al_equal(hn, "f32-vecp") or
-                            al_equal(hn, "i32-vecp") or
-                            al_equal(hn, "u8-vecp")) and
-                        al_num_eq(n, 1))
-                    else (al_bool((n >= 2)) if al_truthy(xar_cmp_head_p(hn)) else None)
-                )
+    return al_or(
+        (al_bool(al_num_eq(n, 1)) if al_truthy(xar_str_eq2(hn, "not", "null")) else None),
+        lambda: al_or(
+            (al_bool(al_num_eq(n, 2)) if al_truthy(xar_str_eq2(hn, "map-has", "has")) else None),
+            lambda: al_or(
+                (
+                    al_bool(al_num_eq(n, 1))
+                    if al_truthy(xar_pjtr_m_str_in(hn, "i64-vecp", "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp"))
+                    else None
+                ),
+                lambda: (al_bool((n >= 2)) if al_truthy(xar_cmp_head_p(hn)) else None)
             )
         )
     )
@@ -490,10 +438,7 @@ def xar_fx_wrap(s):
 # Identify fixnum arithmetic/shift ops (`fx+`, `fx-`, `fx*`, `fx/`, `fxshl`) whose result must wrap
 # to signed 61-bit range.
 def xar_fx_wrap_op_p(hn):
-    return (
-        al_equal(hn, "fx+") or
-        (al_equal(hn, "fx-") or (al_equal(hn, "fx*") or (al_equal(hn, "fx/") or al_equal(hn, "fxshl"))))
-    )
+    return xar_pjtr_m_str_in(hn, "fx+", "fx-", "fx*", "fx/", "fxshl")
 
 # Master list of `al_*` semantics helpers and `sym` whose calls trigger conditional prelude emission
 # and identifier reservation.
@@ -533,75 +478,7 @@ def xar_helpers_used_loop(hs, body, acc):
 # Emit Python implementations of the referenced `al_*` and `sym` helpers preserving Alien truthiness,
 # byte strings, and 61-bit wrap.
 def xar_prelude_py(used):
-    return ((
-        ("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" + "    __slots__ = (\"name\",)\n" + "    def __init__(self, name): self.name = name\n" + "    def __repr__(self): return self.name\n" + "_al_syms = {}\n" + "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")
-        if ("sym" in used)
-        else ""
-    ) + (
-        "def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"
-        if ("al_truthy" in used)
-        else ""
-    ) + (
-        "def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"
-        if ("al_bool" in used)
-        else ""
-    ) + (
-        "def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"
-        if ("al_num_eq" in used)
-        else ""
-    ) + (
-        "def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"
-        if ("al_or" in used)
-        else ""
-    ) + (
-        ("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" + "    if a is b: return True\n" + "    if (a is None or a is False) and (b is None or b is False): return True\n" + "    return True if (type(a) is int and type(b) is int and a == b) else None\n")
-        if ("al_eq" in used)
-        else ""
-    ) + (
-        ("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" + "    if a is b: return True\n" + "    if (a is None or a is False) and (b is None or b is False): return True\n" + "    if type(a) is not type(b): return None\n" + "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" + "    if isinstance(a, dict):\n" + "        if len(a) != len(b): return None\n" + "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" + "        for k, v in a.items():\n" + "            hit = bm.get((type(k), k))\n" + "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" + "        return True\n" + "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" + "    return True if a == b else None\n")
-        if ("al_equal" in used)
-        else ""
-    ) + (
-        ("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" + "    if type(a) is int and type(b) is int: return a // b\n" + "    if type(a) is float and type(b) is float:\n" + "        if b == 0.0:\n" + "            if a == 0.0 or a != a: return float(\"nan\")\n" + "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" + "        return a / b\n" + "    raise TypeError(\"Cannot mix integer and float operands\")\n")
-        if ("al_div" in used)
-        else ""
-    ) + (
-        ("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" + "    if type(x) is int: return x\n" + "    if type(x) is float:\n" + "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" + "        return int(x)\n" + "    if type(x) is str:\n" + "        i, n = 0, len(x)\n" + "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" + "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" + "        k = j\n" + "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" + "        return int(x[i:k]) if k > j else 0\n" + "    raise TypeError(\"int: unsupported operand\")\n")
-        if ("al_int" in used)
-        else ""
-    ) + (
-        ("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" + "    if v is None: return None\n" + "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")
-        if ("al_at" in used)
-        else ""
-    ) + (
-        ("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" + "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")
-        if ("al_len" in used)
-        else ""
-    ) + (
-        ("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" + "    if not isinstance(s, str): return s[i:j]\n" + "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")
-        if ("al_sub" in used)
-        else ""
-    ) + (
-        "def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"
-        if ("al_vec_ref" in used)
-        else ""
-    ) + (
-        ("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" + "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" + "    return m[k] if k in m else d\n")
-        if ("al_map_get_or" in used)
-        else ""
-    ) + (
-        ("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" + "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" + "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" + "    k = i + len(v) if i < 0 else i\n" + "    return v[k] if 0 <= k < len(v) else d\n")
-        if ("al_vec_get_or" in used)
-        else ""
-    ) + (
-        ("def al_list_head_or(xs, d):  # head of list or default when empty\n" + "    if xs is None: return d\n" + "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" + "    return d if len(xs) == 0 else xs[0]\n")
-        if ("al_list_head_or" in used)
-        else ""
-    ) + (
-        "def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"
-        if ("al_wrap" in used)
-        else ""
-    ))
+    return xar_pjtr_m_prelude(used, "sym"(("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n" + "    __slots__ = (\"name\",)\n" + "    def __init__(self, name): self.name = name\n" + "    def __repr__(self): return self.name\n" + "_al_syms = {}\n" + "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")), "al_truthy"("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"), "al_bool"("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"), "al_num_eq"("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"), "al_or"("def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand\n"), "al_eq"(("def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None\n" + "    if a is b: return True\n" + "    if (a is None or a is False) and (b is None or b is False): return True\n" + "    return True if (type(a) is int and type(b) is int and a == b) else None\n")), "al_equal"(("def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None\n" + "    if a is b: return True\n" + "    if (a is None or a is False) and (b is None or b is False): return True\n" + "    if type(a) is not type(b): return None\n" + "    if isinstance(a, (list, tuple)): return True if len(a) == len(b) and all(al_equal(x, y) is True for x, y in zip(a, b)) else None\n" + "    if isinstance(a, dict):\n" + "        if len(a) != len(b): return None\n" + "        bm = {(type(bk), bk): (bk, bv) for bk, bv in b.items()}\n" + "        for k, v in a.items():\n" + "            hit = bm.get((type(k), k))\n" + "            if hit is None or al_equal(k, hit[0]) is not True or al_equal(v, hit[1]) is not True: return None\n" + "        return True\n" + "    if hasattr(a, \"__dataclass_fields__\"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None\n" + "    return True if a == b else None\n")), "al_div"(("def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error\n" + "    if type(a) is int and type(b) is int: return a // b\n" + "    if type(a) is float and type(b) is float:\n" + "        if b == 0.0:\n" + "            if a == 0.0 or a != a: return float(\"nan\")\n" + "            return float(\"-inf\") if ((a < 0.0) != (str(b) == \"-0.0\")) else float(\"inf\")\n" + "        return a / b\n" + "    raise TypeError(\"Cannot mix integer and float operands\")\n")), "al_int"(("def al_int(x):  # int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; \"12abc\" -> 12, \"abc\" -> 0)\n" + "    if type(x) is int: return x\n" + "    if type(x) is float:\n" + "        if x != x or x == float(\"inf\") or x == float(\"-inf\"): raise ValueError(\"int of a non-finite float\")\n" + "        return int(x)\n" + "    if type(x) is str:\n" + "        i, n = 0, len(x)\n" + "        while i < n and x[i] in \" \\t\\n\\r\": i += 1\n" + "        j = i + 1 if i < n and x[i] in \"+-\" else i\n" + "        k = j\n" + "        while k < n and \"0\" <= x[k] <= \"9\": k += 1\n" + "        return int(x[i:k]) if k > j else 0\n" + "    raise TypeError(\"int: unsupported operand\")\n")), "al_at"(("def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)\n" + "    if v is None: return None\n" + "    return v.encode(\"utf-8\", \"surrogateescape\")[i] if isinstance(v, str) else v[i]\n")), "al_len"(("def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count\n" + "    return len(v.encode(\"utf-8\", \"surrogateescape\")) if isinstance(v, str) else len(v)\n")), "al_sub"(("def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes\n" + "    if not isinstance(s, str): return s[i:j]\n" + "    return s.encode(\"utf-8\", \"surrogateescape\")[i:j].decode(\"utf-8\", \"surrogateescape\")\n")), "al_vec_ref"("def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error\n"), "al_map_get_or"(("def al_map_get_or(m, k, d):  # preserves nil values when key is present\n" + "    if not isinstance(m, dict): raise TypeError(\"map-get-or: expected map\")\n" + "    return m[k] if k in m else d\n")), "al_vec_get_or"(("def al_vec_get_or(v, i, d):  # negative i counts from the end; out of range returns default\n" + "    if not isinstance(v, list): raise TypeError(\"vec-get-or: expected vec\")\n" + "    if type(i) is not int: raise TypeError(\"index must be an integer\")\n" + "    k = i + len(v) if i < 0 else i\n" + "    return v[k] if 0 <= k < len(v) else d\n")), "al_list_head_or"(("def al_list_head_or(xs, d):  # head of list or default when empty\n" + "    if xs is None: return d\n" + "    if not isinstance(xs, (list, tuple)): raise TypeError(\"list-head-or: expected list\")\n" + "    return d if len(xs) == 0 else xs[0]\n")), "al_wrap"("def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits\n"))
 
 # Emit JS or TypeScript implementations of the referenced `al_*` and `sym` helpers (BigInt
 # arithmetic, UTF-8 byte strings, structural `equal`).
@@ -782,26 +659,11 @@ def xar_wrap_recv(s):
 def xar_f64_lit(x, lang):
     t0 = str(x)
     if (not al_num_eq(x, x)):
-        if al_equal(lang, "py"):
-            return "float('nan')"
-        elif al_equal(lang, "rust"):
-            return "f64::NAN"
-        else:
-            return "NaN"
+        return xar_lang_case(lang, "float('nan')", "NaN", "f64::NAN")
     elif al_equal(t0, "inf"):
-        if al_equal(lang, "py"):
-            return "float('inf')"
-        elif al_equal(lang, "rust"):
-            return "f64::INFINITY"
-        else:
-            return "Infinity"
+        return xar_lang_case(lang, "float('inf')", "Infinity", "f64::INFINITY")
     elif al_equal(t0, "-inf"):
-        if al_equal(lang, "py"):
-            return "(-float('inf'))"
-        elif al_equal(lang, "rust"):
-            return "f64::NEG_INFINITY"
-        else:
-            return "(-Infinity)"
+        return xar_lang_case(lang, "(-float('inf'))", "(-Infinity)", "f64::NEG_INFINITY")
     else:
         return t0
 
@@ -960,60 +822,7 @@ def xar_render_expr_list(xs, env, stbl, lang, acc):
 # Map arithmetic, bitwise, comparison, and boolean builtins to their target-language infix operator
 # token.
 def xar_infix_op(hn, lang):
-    if (al_equal(hn, "+") or al_equal(hn, "fx+") or al_equal(hn, "f64+")):
-        return "+"
-    elif (al_equal(hn, "-") or al_equal(hn, "fx-") or al_equal(hn, "f64-")):
-        return "-"
-    elif (al_equal(hn, "*") or al_equal(hn, "fx*") or al_equal(hn, "f64*")):
-        return "*"
-    elif al_truthy(xar_str_eq2(hn, "/", "fx/")):
-        if al_equal(lang, "py"):
-            return "//"
-        else:
-            return "/"
-    elif al_equal(hn, "f64/"):
-        return "/"
-    elif al_truthy(xar_str_eq2(hn, "mod", "fxmod")):
-        return "%"
-    elif al_equal(hn, "fxand"):
-        return "&"
-    elif al_equal(hn, "fxor"):
-        return "|"
-    elif al_equal(hn, "fxxor"):
-        return "^"
-    elif al_equal(hn, "fxshl"):
-        return "<<"
-    elif al_equal(hn, "fxshr"):
-        return ">>"
-    elif (al_equal(hn, "<") or al_equal(hn, "fx<") or al_equal(hn, "f64<")):
-        return "<"
-    elif (al_equal(hn, "<=") or al_equal(hn, "fx<=") or al_equal(hn, "f64<=")):
-        return "<="
-    elif (al_equal(hn, ">") or al_equal(hn, "fx>") or al_equal(hn, "f64>")):
-        return ">"
-    elif (al_equal(hn, ">=") or al_equal(hn, "fx>=") or al_equal(hn, "f64>=")):
-        return ">="
-    elif (al_equal(hn, "=") or
-        al_equal(hn, "fx=") or
-        al_equal(hn, "f64=") or
-        al_equal(hn, "eq") or
-        al_equal(hn, "equal")):
-        if al_truthy(xar_str_eq2(lang, "js", "ts")):
-            return "==="
-        else:
-            return "=="
-    elif al_equal(hn, "and"):
-        if al_equal(lang, "py"):
-            return "and"
-        else:
-            return "&&"
-    elif al_equal(hn, "or"):
-        if al_equal(lang, "py"):
-            return "or"
-        else:
-            return "||"
-    else:
-        return None
+    return xar_pjtr_m_str_case(hn, ("+"("fx+", "f64+"))("+"), ("-"("fx-", "f64-"))("-"), ("*"("fx*", "f64*"))("*"), "/"("fx/")(("//" if al_equal(lang, "py") else "/")), "f64/"("/"), "mod"("fxmod")("%"), "fxand"("&"), "fxor"("|"), "fxxor"("^"), "fxshl"("<<"), "fxshr"(">>"), ("<"("fx<", "f64<"))("<"), ("<="("fx<=", "f64<="))("<="), (">"("fx>", "f64>"))(">"), (">="("fx>=", "f64>="))(">="), ("="("fx=", "f64=", "eq", "equal"))(("===" if al_truthy(xar_str_eq2(lang, "js", "ts")) else "==")), "and"(("and" if al_equal(lang, "py") else "&&")), "or"(("or" if al_equal(lang, "py") else "||")), else_(None))
 
 # Render an infix operator expression and apply 61-bit `al_wrap` when the head is a wrapping fixnum
 # op.
@@ -1037,32 +846,12 @@ def xar_render_infix_raw(hn, args, env, stbl, lang):
     op = xar_infix_op(hn, lang)
     n = xar_proper_list_len(args)
     if al_num_eq(n, 0):
-        if al_truthy(xar_str_eq2(hn, "+", "fx+")):
-            return xar_render_int_lit(0, lang)
-        elif al_equal(hn, "f64+"):
-            return "0.0"
-        elif al_truthy(xar_str_eq2(hn, "*", "fx*")):
-            return xar_render_int_lit(1, lang)
-        elif al_equal(hn, "f64*"):
-            return "1.0"
-        elif al_equal(hn, "and"):
-            return xar_lit_true(lang)
-        elif al_equal(hn, "or"):
-            return xar_lit_nil(lang)
-        else:
-            return (xar_sanitize_ident(hn, lang, xar_env_kw(env)) + "()")
+        return xar_pjtr_m_str_case(hn, "+"("fx+")(xar_render_int_lit(0, lang)), "f64+"("0.0"), "*"("fx*")(xar_render_int_lit(1, lang)), "f64*"("1.0"), "and"(xar_lit_true(lang)), "or"(xar_lit_nil(lang)), else_((xar_sanitize_ident(hn, lang, xar_env_kw(env)) + "()")))
     elif al_num_eq(n, 1):
         a0 = xar_render_expr(head(args), env, stbl, lang)
-        if (al_equal(hn, "-") or al_equal(hn, "fx-") or al_equal(hn, "f64-")):
+        if al_truthy(xar_pjtr_m_str_in(hn, "-", "fx-", "f64-")):
             return ("(-" + xar_wrap_recv(a0) + ")")
-        elif (al_equal(hn, "+") or
-            al_equal(hn, "fx+") or
-            al_equal(hn, "f64+") or
-            al_equal(hn, "*") or
-            al_equal(hn, "fx*") or
-            al_equal(hn, "f64*") or
-            al_equal(hn, "and") or
-            al_equal(hn, "or")):
+        elif al_truthy(xar_pjtr_m_str_in(hn, "+", "fx+", "f64+", "*", "fx*", "f64*", "and", "or")):
             return a0
         else:
             return (xar_sanitize_ident(hn, lang, xar_env_kw(env)) + "(" + a0 + ")")
@@ -1077,8 +866,7 @@ def xar_render_infix_raw(hn, args, env, stbl, lang):
         )
         return ("(" + a0 + " " + op + " " + rhs + ")")
     else:
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return ("(" + string_join(vals, (" " + op + " ")) + ")")
+        return ("(" + string_join(xar_render_expr_list(args, env, stbl, lang, None), (" " + op + " ")) + ")")
 
 # Lower a value-position `(cond ...)` into nested host ternary/if-expressions with Alien truthiness.
 def xar_render_cond_expr_loop(clauses, env, stbl, lang):
@@ -1367,14 +1155,7 @@ def xar_render_compound_expr(expr, env, stbl, lang):
     hd = head(expr)
     args = tail(expr)
     hn = str(hd)
-    if (al_equal(hn, "let") or
-        al_equal(hn, "par-let") or
-        al_equal(hn, "let*") or
-        al_equal(hn, "mv-let") or
-        al_equal(hn, "bind") or
-        al_equal(hn, "case") or
-        al_equal(hn, "match") or
-        al_equal(hn, "recv-match")):
+    if al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")):
         if al_truthy(xar_str_eq2(lang, "js", "ts")):
             bstr = xar_render_stmts([expr], "ret", 1, env, stbl, lang, None)
             return ("(() => {\n" + bstr + "})()")
@@ -1740,6 +1521,11 @@ def xar_py_float_vals(args, vals, acc):
         v = head(vals)
         return xar_py_float_vals(tail(args), tail(vals), cons((v if f64p(a) else ("float(" + v + ")")), acc))
 
+# Render `fn(arg1, arg2, ...)` from an Alien argument list.
+# local
+def xar_pjtr_m_call_list(fn: str, args, env, stbl, lang) -> str:
+    return (fn + "(" + string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ") + ")")
+
 # Dispatch any symbol-headed S-expression through local shadowing, builtins, typed arrays, compound
 # forms, ADT constructors, or user calls.
 def xar_render_builtin_expr(expr, env, stbl, lang):
@@ -1773,22 +1559,21 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     elif al_equal(hn, "->>"):
         return xar_render_expr(xar_desugar_thread(args, env), env, stbl, lang)
     elif al_equal(hn, "__xa_vec_lit"):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
+        inner = string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ")
         if al_equal(lang, "rust"):
-            return ("vec![" + string_join(vals, ", ") + "]")
+            return ("vec![" + inner + "]")
         else:
-            return ("[" + string_join(vals, ", ") + "]")
+            return ("[" + inner + "]")
     elif al_truthy(xar_str_eq2(hn, "and", "or")):
         return xar_render_andor(hn, args, env, stbl, lang)
     elif (al_equal(hn, "eq") and al_num_eq(n, 2)):
-        return ("al_eq(" + string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ") + ")")
+        return xar_pjtr_m_call_list("al_eq", args, env, stbl, lang)
     elif (al_equal(hn, "equal") and
         al_num_eq(n, 2) and
         (al_equal(lang, "py") or al_truthy(xar_str_eq2(lang, "js", "ts")))):
-        return ("al_equal(" + string_join(xar_render_expr_list(args, env, stbl, lang, None), ", ") + ")")
+        return xar_pjtr_m_call_list("al_equal", args, env, stbl, lang)
     elif (al_equal(hn, "f64/") and al_equal(lang, "py") and (n >= 2)):
-        vals0 = xar_render_expr_list(args, env, stbl, lang, None)
-        vals = xar_py_float_vals(args, vals0, None)
+        vals = xar_py_float_vals(args, xar_render_expr_list(args, env, stbl, lang, None), None)
         return xar_render_helper_fold("al_div", tail(vals), head(vals))
     elif (al_equal(hn, "/") and (n >= 2)):
         vals = xar_render_expr_list(args, env, stbl, lang, None)
@@ -1804,17 +1589,8 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     elif al_truthy(xar_infix_op(hn, lang)):
         return xar_render_infix(hn, args, env, stbl, lang)
     elif (al_equal(hn, "if") and (n >= 2)):
-        c = xar_render_cond(head(args), env, stbl, lang)
-        th = xar_render_expr(head(tail(args)), env, stbl, lang)
-        el = (xar_render_expr(head(tail(tail(args))), env, stbl, lang) if (n >= 3) else xar_lit_nil(lang))
-        return xar_fmt_cond_expr(c, th, el, lang)
-    elif ((al_equal(hn, "vec-ref") or
-            al_equal(hn, "at") or
-            al_equal(hn, "i64-vec-ref") or
-            al_equal(hn, "f64-vec-ref") or
-            al_equal(hn, "f32-vec-ref") or
-            al_equal(hn, "i32-vec-ref") or
-            al_equal(hn, "u8-vec-ref")) and
+        return xar_fmt_cond_expr(xar_render_cond(head(args), env, stbl, lang), xar_render_expr(head(tail(args)), env, stbl, lang), (xar_render_expr(head(tail(tail(args))), env, stbl, lang) if (n >= 3) else xar_lit_nil(lang)), lang)
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "vec-ref", "at", "i64-vec-ref", "f64-vec-ref", "f32-vec-ref", "i32-vec-ref", "u8-vec-ref")) and
         al_num_eq(n, 2)):
         v0 = xar_render_expr(head(args), env, stbl, lang)
         i = xar_render_expr(head(tail(args)), env, stbl, lang)
@@ -1829,120 +1605,77 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return (xar_wrap_recv(v0) + "[" + i + "]")
         else:
             return ("al_vec_ref(" + v0 + ", " + i + ")")
-    elif ((al_equal(hn, "i64-vec-make") or
-            al_equal(hn, "f32-vec-make") or
-            al_equal(hn, "i32-vec-make") or
-            al_equal(hn, "u8-vec-make")) and
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-make", "f32-vec-make", "i32-vec-make", "u8-vec-make")) and
         al_num_eq(n, 2)):
         cnt = xar_render_expr(head(args), env, stbl, lang)
         fill = xar_render_expr(head(tail(args)), env, stbl, lang)
-        js_ctor = ("Float32Array" if al_equal(hn, "f32-vec-make") else ("Int32Array" if al_equal(hn, "i32-vec-make") else ("Uint8Array" if al_equal(hn, "u8-vec-make") else None)))
-        if al_equal(lang, "py"):
-            return ("([" + fill + "] * " + xar_wrap_recv(cnt) + ")")
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            if (js_ctor is None):
-                return ("new Array(al_idx(" + cnt + ")).fill(" + fill + ")")
-            else:
-                return ("new " + js_ctor + "(al_idx(" + cnt + ")).fill(" + (
+        js_ctor = xar_pjtr_m_str_case(hn, "f32-vec-make"("Float32Array"), "i32-vec-make"("Int32Array"), "u8-vec-make"("Uint8Array"), else_(None))
+        return xar_lang_case(
+            lang,
+            ("([" + fill + "] * " + xar_wrap_recv(cnt) + ")"),
+            (
+                ("new Array(al_idx(" + cnt + ")).fill(" + fill + ")")
+                if (js_ctor is None)
+                else ("new " + js_ctor + "(al_idx(" + cnt + ")).fill(" + (
                     ("Number(" + fill + ")")
-                    if (al_equal(hn, "u8-vec-make") or al_equal(hn, "i32-vec-make"))
+                    if al_truthy(xar_str_eq2(hn, "u8-vec-make", "i32-vec-make"))
                     else fill
                 ) + ")")
-        else:
-            return ("vec![" + fill + "; (" + cnt + ") as usize]")
-    elif ((al_equal(hn, "i64-vec-from-list") or
-            al_equal(hn, "f64-vec-from-list") or
-            al_equal(hn, "f32-vec-from-list") or
-            al_equal(hn, "i32-vec-from-list") or
-            al_equal(hn, "u8-vec-from-list")) and
+            ),
+            ("vec![" + fill + "; (" + cnt + ") as usize]")
+        )
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-from-list", "f64-vec-from-list", "f32-vec-from-list", "i32-vec-from-list", "u8-vec-from-list")) and
         al_num_eq(n, 1)):
         xs = xar_render_expr(head(args), env, stbl, lang)
-        js_ctor = ("Float64Array" if al_equal(hn, "f64-vec-from-list") else ("Float32Array" if al_equal(hn, "f32-vec-from-list") else ("Int32Array" if al_equal(hn, "i32-vec-from-list") else ("Uint8Array" if al_equal(hn, "u8-vec-from-list") else None))))
-        if al_equal(lang, "py"):
-            if al_equal(hn, "f64-vec-from-list"):
-                return ("[float(_x) for _x in " + xs + "]")
-            else:
-                return ("list(" + xs + ")")
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            if (js_ctor is None):
-                return ("[..." + xs + "]")
-            elif (al_equal(hn, "f64-vec-from-list") or
-                al_equal(hn, "u8-vec-from-list") or
-                al_equal(hn, "i32-vec-from-list")):
-                return (js_ctor + ".from(" + xs + ", Number)")
-            else:
-                return ("new " + js_ctor + "(" + xs + ")")
-        else:
-            return (xar_wrap_recv(xs) + ".clone()")
-    elif ((al_equal(hn, "i64-vec-sum") or
-            al_equal(hn, "f64-vec-sum") or
-            al_equal(hn, "f32-vec-sum") or
-            al_equal(hn, "i32-vec-sum") or
-            al_equal(hn, "u8-vec-sum")) and
+        js_ctor = xar_pjtr_m_str_case(hn, "f64-vec-from-list"("Float64Array"), "f32-vec-from-list"("Float32Array"), "i32-vec-from-list"("Int32Array"), "u8-vec-from-list"("Uint8Array"), else_(None))
+        return xar_lang_case(
+            lang,
+            (
+                ("[float(_x) for _x in " + xs + "]")
+                if al_equal(hn, "f64-vec-from-list")
+                else ("list(" + xs + ")")
+            ),
+            (("[..." + xs + "]") if (js_ctor is None) else ((js_ctor + ".from(" + xs + ", Number)") if al_truthy(xar_pjtr_m_str_in(hn, "f64-vec-from-list", "u8-vec-from-list", "i32-vec-from-list")) else ("new " + js_ctor + "(" + xs + ")"))),
+            (xar_wrap_recv(xs) + ".clone()")
+        )
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "i64-vec-sum", "f64-vec-sum", "f32-vec-sum", "i32-vec-sum", "u8-vec-sum")) and
         al_num_eq(n, 1)):
         v = xar_render_expr(head(args), env, stbl, lang)
-        if al_equal(lang, "py"):
-            return ("sum(" + v + ")")
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            if al_equal(hn, "i64-vec-sum"):
-                return (xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0n)")
-            elif (al_equal(hn, "i32-vec-sum") or al_equal(hn, "u8-vec-sum")):
-                return (xar_wrap_recv(v) + ".reduce((a, b) => a + BigInt(b), 0n)")
-            else:
-                return (xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0)")
-        else:
-            return (xar_wrap_recv(v) + ".iter().sum()")
+        return xar_lang_case(
+            lang,
+            ("sum(" + v + ")"),
+            ((xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0n)") if al_equal(hn, "i64-vec-sum") else ((xar_wrap_recv(v) + ".reduce((a, b) => a + BigInt(b), 0n)") if al_truthy(xar_str_eq2(hn, "i32-vec-sum", "u8-vec-sum")) else (xar_wrap_recv(v) + ".reduce((a, b) => a + b, 0)"))),
+            (xar_wrap_recv(v) + ".iter().sum()")
+        )
     elif (al_truthy(xar_str_eq2(hn, "map-get", "get")) and al_num_eq(n, 2)):
-        m = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang))
-        k = xar_render_expr(head(tail(args)), env, stbl, lang)
-        return (m + ".get(" + k + ")")
+        return (xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang)) + ".get(" + xar_render_expr(head(tail(args)), env, stbl, lang) + ")")
     elif (al_truthy(xar_str_eq2(hn, "map-get-or", "get-or")) and al_num_eq(n, 3)):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return ("al_map_get_or(" + string_join(vals, ", ") + ")")
+        return xar_pjtr_m_call_list("al_map_get_or", args, env, stbl, lang)
     elif (al_truthy(xar_str_eq2(hn, "vec-get-or", "pvec-get-or")) and al_num_eq(n, 3)):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return ("al_vec_get_or(" + string_join(vals, ", ") + ")")
+        return xar_pjtr_m_call_list("al_vec_get_or", args, env, stbl, lang)
     elif (al_equal(hn, "list-head-or") and al_num_eq(n, 2)):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return ("al_list_head_or(" + string_join(vals, ", ") + ")")
+        return xar_pjtr_m_call_list("al_list_head_or", args, env, stbl, lang)
     elif (al_truthy(xar_str_eq2(hn, "map-put", "put")) and al_num_eq(n, 3)):
-        fn = xar_env_lookup_str("map-put", env, lang)
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return (fn + "(" + string_join(vals, ", ") + ")")
+        return xar_pjtr_m_call_list(xar_env_lookup_str("map-put", env, lang), args, env, stbl, lang)
     elif (al_truthy(xar_str_eq2(hn, "map-del", "del")) and al_num_eq(n, 2)):
-        fn = xar_env_lookup_str("map-del", env, lang)
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return (fn + "(" + string_join(vals, ", ") + ")")
-    elif ((al_equal(hn, "slice") or al_equal(hn, "substring") or al_equal(hn, "sub")) and
-        al_num_eq(n, 3)):
+        return xar_pjtr_m_call_list(xar_env_lookup_str("map-del", env, lang), args, env, stbl, lang)
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "slice", "substring", "sub")) and al_num_eq(n, 3)):
         s = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang))
         i = xar_render_expr(head(tail(args)), env, stbl, lang)
         j = xar_render_expr(head(tail(tail(args))), env, stbl, lang)
-        if (al_equal(lang, "py") or al_equal(lang, "js") or al_equal(lang, "ts")):
-            return ("al_sub(" + s + ", " + i + ", " + j + ")")
-        else:
+        if al_equal(lang, "rust"):
             return ("(&" + s + "[" + i + ".." + j + "] /* approximate: byte-string sub, panics off a UTF-8 boundary */)")
+        else:
+            return ("al_sub(" + s + ", " + i + ", " + j + ")")
     elif (al_truthy(xar_str_eq2(hn, "char-code-at", "byte")) and al_num_eq(n, 2)):
-        s = xar_render_expr(head(args), env, stbl, lang)
-        i = xar_render_expr(head(tail(args)), env, stbl, lang)
-        return ("al_at(" + s + ", " + i + ")")
-    elif ((al_equal(hn, "string-length") or
-            al_equal(hn, "vec-len") or
-            al_equal(hn, "map-len") or
-            al_equal(hn, "length") or
-            al_equal(hn, "slice-len") or
-            al_equal(hn, "i64-vec-len") or
-            al_equal(hn, "f64-vec-len") or
-            al_equal(hn, "f32-vec-len") or
-            al_equal(hn, "i32-vec-len") or
-            al_equal(hn, "u8-vec-len") or
-            al_equal(hn, "len")) and
+        return ("al_at(" + xar_render_expr(head(args), env, stbl, lang) + ", " + xar_render_expr(head(tail(args)), env, stbl, lang) + ")")
+    elif (al_truthy(xar_pjtr_m_str_in(hn, "string-length", "vec-len", "map-len", "length", "slice-len", "i64-vec-len", "f64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "len")) and
         al_num_eq(n, 1)):
         x = xar_render_expr(head(args), env, stbl, lang)
-        if (al_equal(lang, "py") or al_equal(lang, "js") or al_equal(lang, "ts")):
-            return ("al_len(" + x + ")")
-        else:
+        if al_equal(lang, "rust"):
             return (xar_wrap_recv(x) + ".len()")
+        else:
+            return ("al_len(" + x + ")")
     elif al_truthy(xar_str_eq2(hn, "string-append", "cat")):
         vals = xar_render_expr_list(args, env, stbl, lang, None)
         if al_equal(lang, "rust"):
@@ -1955,22 +1688,15 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return ("(" + string_join(vals, " + ") + ")")
     elif (al_equal(hn, "str") and al_num_eq(n, 1)):
         x = xar_render_expr(head(args), env, stbl, lang)
-        if al_equal(lang, "py"):
-            return ("str(" + x + ")")
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            return ("al_str(" + x + ")")
-        else:
-            return (xar_wrap_recv(x) + ".to_string()")
+        return xar_lang_case(lang, ("str(" + x + ")"), ("al_str(" + x + ")"), (xar_wrap_recv(x) + ".to_string()"))
     elif (al_truthy(xar_str_eq2(hn, "string-to-symbol", "sym")) and al_num_eq(n, 1)):
-        fn = xar_env_lookup_str("string-to-symbol", env, lang)
-        x = xar_render_expr(head(args), env, stbl, lang)
-        return (fn + "(" + x + ")")
+        return (xar_env_lookup_str("string-to-symbol", env, lang) + "(" + xar_render_expr(head(args), env, stbl, lang) + ")")
     elif (al_equal(hn, "int") and al_num_eq(n, 1)):
         x = xar_render_expr(head(args), env, stbl, lang)
-        if (al_equal(lang, "py") or al_truthy(xar_str_eq2(lang, "js", "ts"))):
-            return ("al_int(" + x + ")")
-        else:
+        if al_equal(lang, "rust"):
             return ("(" + xar_wrap_recv(x) + " as i64)")
+        else:
+            return ("al_int(" + x + ")")
     elif (al_equal(hn, "car") and al_num_eq(n, 1)):
         return ("head(" + xar_render_expr(head(args), env, stbl, lang) + ")")
     elif (al_equal(hn, "cdr") and al_num_eq(n, 1)):
@@ -1982,22 +1708,16 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     elif (al_equal(hn, "list") and al_num_eq(n, 0)):
         return xar_lit_nil(lang)
     elif al_truthy(xar_str_eq2(hn, "list", "vec")):
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
         return xar_fmt_delim(
             ("vec![" if al_equal(lang, "rust") else "["),
             "]",
-            vals,
+            xar_render_expr_list(args, env, stbl, lang, None),
             xar_lang_unit(lang),
             None,
             100
         )
     elif (al_equal(hn, "make-map") and al_num_eq(n, 0)):
-        if al_equal(lang, "py"):
-            return "{}"
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            return "new Map()"
-        else:
-            return "Map::new()"
+        return xar_lang_case(lang, "{}", "new Map()", "Map::new()")
     elif al_equal(hn, "map"):
         return xar_render_map_expr(args, env, stbl, lang)
     elif (al_equal(hn, "funcall") and (n >= 1)):
@@ -2012,12 +1732,12 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
     elif (al_equal(hn, "apply") and al_num_eq(n, 2)):
         f = xar_wrap_recv(xar_render_expr(head(args), env, stbl, lang))
         a = xar_render_expr(head(tail(args)), env, stbl, lang)
-        if al_equal(lang, "py"):
-            return (f + "(*" + xar_wrap_recv(a) + ")")
-        elif al_truthy(xar_str_eq2(lang, "js", "ts")):
-            return (f + "(..." + xar_wrap_recv(a) + ")")
-        else:
-            return ("apply(" + f + ", " + a + ")")
+        return xar_lang_case(
+            lang,
+            (f + "(*" + xar_wrap_recv(a) + ")"),
+            (f + "(..." + xar_wrap_recv(a) + ")"),
+            ("apply(" + f + ", " + a + ")")
+        )
     elif al_equal(hn, "values"):
         vals = xar_render_expr_list(args, env, stbl, lang, None)
         if al_num_eq(xar_proper_list_len(vals), 1):
@@ -2026,45 +1746,10 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
             return ("[" + string_join(vals, ", ") + "]")
         else:
             return ("(" + string_join(vals, ", ") + ")")
-    elif (al_equal(hn, "let") or
-        al_equal(hn, "par-let") or
-        al_equal(hn, "let*") or
-        al_equal(hn, "mv-let") or
-        al_equal(hn, "bind") or
-        al_equal(hn, "progn") or
-        al_equal(hn, "with-arena") or
-        al_equal(hn, "cond") or
-        al_equal(hn, "case") or
-        al_equal(hn, "match") or
-        al_equal(hn, "recv-match") or
-        al_equal(hn, "lambda") or
-        al_equal(hn, "error") or
-        al_equal(hn, "catch-return") or
-        al_equal(hn, "return-val")):
+    elif al_truthy(xar_pjtr_m_str_in(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val")):
         return xar_render_compound_expr(expr, env, stbl, lang)
-    elif (al_equal(hn, "mmap-file") or
-        al_equal(hn, "f64-vec-axpy") or
-        al_equal(hn, "f64-vec-set") or
-        al_equal(hn, "f32-vec-set") or
-        al_equal(hn, "f32-vec-dot") or
-        al_equal(hn, "f32-vec-add") or
-        al_equal(hn, "f32-vec-scale") or
-        al_equal(hn, "i32-vec-set") or
-        al_equal(hn, "i32-vec-add") or
-        al_equal(hn, "i32-vec-dot") or
-        al_equal(hn, "u8-vec-set") or
-        al_equal(hn, "u8-vec-find") or
-        al_equal(hn, "xa-jit-sandbox-stats") or
-        al_equal(hn, "xa-jit-sandbox-isolated") or
-        al_equal(hn, "unix-listen") or
-        al_equal(hn, "unix-accept") or
-        al_equal(hn, "unix-connect") or
-        al_equal(hn, "unix-read-line") or
-        al_equal(hn, "unix-write") or
-        al_equal(hn, "unix-close")):
-        fn = xar_env_lookup_str(hn, env, lang)
-        vals = xar_render_expr_list(args, env, stbl, lang, None)
-        return (fn + "(" + string_join(vals, ", ") + ")")
+    elif al_truthy(xar_pjtr_m_str_in(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close")):
+        return xar_pjtr_m_call_list(xar_env_lookup_str(hn, env, lang), args, env, stbl, lang)
     elif al_truthy(xar_adt_ctor_head_p(hn, env, stbl)):
         adt_key, base_key, vmem, tmod = xar_resolve_adt_var(hn, env, stbl)
         kw = xar_env_kw(env)
@@ -2251,10 +1936,6 @@ def xar_adt_zero_field_in_p(pat, env, stbl):
     else:
         return None
 
-# Test whether a bare symbol is a top-level 0-field ADT variant.
-def xar_adt_zero_field_p(pat, stbl):
-    return xar_adt_zero_field_in_p(pat, None, stbl)
-
 # Resolve a struct or ADT variant name to its canonical symbol-table key across module aliases,
 # current module, and imports.
 def xar_stbl_resolve_key(hn, env, stbl):
@@ -2314,14 +1995,6 @@ def xar_stbl_get_field_tys_in(hn, env, stbl):
     else:
         return stbl.get(("__ftys_" + string_downcase(k)))
 
-# Top-level convenience check testing whether a struct or variant name exists in the symbol table.
-def xar_stbl_has_p(hn, stbl):
-    return xar_stbl_has_in_p(hn, None, stbl)
-
-# Top-level convenience lookup returning a struct or variant's field names from the symbol table.
-def xar_stbl_get_fields(hn, stbl):
-    return xar_stbl_get_fields_in(hn, None, stbl)
-
 # Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 # builtin forms, and indirect calls.
 def xar_render_expr(expr, env, stbl, lang):
@@ -2373,101 +2046,218 @@ def xar_render_expr(expr, env, stbl, lang):
 # Expression-mode helper for (match ...) in Python
 # Compile an Alien match pattern into an inline Python boolean test expression for expression-mode
 # `(match ...)`.
-def xar_pat_expr_cond_in(pat, scrut, env, stbl):
+# Compile an Alien match pattern into a host boolean condition expression for Py, JS/TS, or Rust.
+# local
+def xar_pjtr_m_pat_cond_in(pat, scrut, env, stbl, lang):
+    is_py = al_equal(lang, "py")
+    is_rs = al_equal(lang, "rust")
+    t_lit = ("True" if al_truthy(is_py) else "true")
+    f_lit = ("False" if al_truthy(is_py) else "false")
+    eq_op = (" == " if (al_truthy(is_py) or al_truthy(is_rs)) else " === ")
+    nil_chk = (("(" + scrut + " is None)") if al_truthy(is_py) else ((xar_wrap_recv(scrut) + ".is_none()") if al_truthy(is_rs) else ("(" + scrut + " === null)")))
+    true_chk = (("(" + scrut + " is True)") if al_truthy(is_py) else (("(" + scrut + " == true)") if al_truthy(is_rs) else ("(" + scrut + " === true)")))
     if (pat is None):
-        return ("(" + scrut + " is None)")
+        return nil_chk
     elif al_eq(pat, True):
-        return ("(" + scrut + " is True)")
+        return true_chk
     elif (numberp(pat) or f64p(pat)):
-        return ("al_equal(" + scrut + ", " + xar_num_lit(pat, "py") + ")")
+        if al_truthy(is_py):
+            return ("al_equal(" + scrut + ", " + xar_num_lit(pat, "py") + ")")
+        else:
+            return ("(" + scrut + eq_op + xar_num_lit(pat, lang) + ")")
     elif stringp(pat):
-        return ("(" + scrut + " == " + xar_escape_str(pat) + ")")
+        return ("(" + scrut + eq_op + xar_escape_str(pat) + ")")
     elif symbolp(pat):
         nm = str(pat)
         if al_equal(nm, "nil"):
-            return ("(" + scrut + " is None)")
+            return nil_chk
         elif al_equal(nm, "t"):
-            return ("(" + scrut + " is True)")
+            return true_chk
         elif al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)):
-            return ("isinstance(" + scrut + ", " + xar_lookup_pascal_in(nm, env, stbl, xar_stbl_kw(stbl, "py"), "py") + ")")
+            return xar_pjtr_m_pat_struct_in(nm, None, None, scrut, env, stbl, lang)
         else:
-            return "True"
+            return t_lit
     elif (not pairp(pat)):
-        return "True"
+        return t_lit
     elif (symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
-        return ("al_equal(" + scrut + ", " + xar_render_quote(head(tail(pat)), "py") + ")")
+        qv = head(tail(pat))
+        if al_truthy(is_py):
+            return ("al_equal(" + scrut + ", " + xar_render_quote(qv, "py") + ")")
+        elif ((not al_truthy(is_rs)) and (pairp(qv) or vecp(qv))):
+            return ("(al_equal(" + scrut + ", " + xar_render_quote(qv, lang) + ") === true)")
+        else:
+            return ("(" + scrut + eq_op + xar_render_quote(qv, lang) + ")")
     elif (symbolp(head(pat)) and al_eq(head(pat), sym("__xa_vec_lit"))):
-        return ("al_equal(" + scrut + ", " + xar_render_quote(pat, "py") + ")")
+        if al_truthy(is_py):
+            return ("al_equal(" + scrut + ", " + xar_render_quote(pat, "py") + ")")
+        elif al_truthy(is_rs):
+            return ("(" + scrut + " == " + xar_render_quote(pat, "rust") + ")")
+        else:
+            return ("(al_equal(" + scrut + ", " + xar_render_quote(pat, lang) + ") === true)")
     elif symbolp(head(pat)):
         hn = str(head(pat))
         args = tail(pat)
         if al_equal(hn, "or"):
-            return xar_pat_or_cond_in(args, scrut, env, stbl, None)
+            return xar_pjtr_m_pat_or_in(args, scrut, env, stbl, lang, None)
         elif al_equal(hn, "cons"):
             if al_num_eq(xar_proper_list_len(args), 2):
-                return ("(is_pair(" + scrut + ") and " + xar_pat_expr_cond_in(head(args), ("head(" + scrut + ")"), env, stbl) + " and " + xar_pat_expr_cond_in(head(tail(args)), ("tail(" + scrut + ")"), env, stbl) + ")")
+                return xar_pjtr_m_pat_pair_in(scrut, xar_pjtr_m_pat_cond_in(head(args), ("head(" + scrut + ")"), env, stbl, lang), xar_pjtr_m_pat_cond_in(head(tail(args)), ("tail(" + scrut + ")"), env, stbl, lang), lang)
             else:
-                return "False"
+                return f_lit
         elif al_equal(hn, "list"):
-            return xar_pat_list_cond_in(args, scrut, env, stbl)
+            return xar_pjtr_m_pat_list_in(args, scrut, env, stbl, lang)
         elif al_equal(hn, "vec"):
-            return xar_pat_vec_cond_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
+            return xar_pjtr_m_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, lang, None)
         elif al_truthy(xar_stbl_has_in_p(hn, env, stbl)):
-            sname = xar_lookup_pascal_in(hn, env, stbl, xar_stbl_kw(stbl, "py"), "py")
-            return xar_pat_struct_cond_in(sname, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
+            return xar_pjtr_m_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl, lang)
         else:
-            return "False"
+            return f_lit
     else:
-        return "False"
+        return f_lit
 
-# Convenience wrapper compiling a Python expression-mode pattern test with no active module scope.
-def xar_pat_expr_cond(pat, scrut, stbl):
-    return xar_pat_expr_cond_in(pat, scrut, None, stbl)
+# Combine `is_pair`/`isPair` with head and tail sub-conditions for Py, JS/TS, or Rust.
+# local
+def xar_pjtr_m_pat_pair_in(scrut, c0, c1, lang):
+    return xar_lang_case(
+        lang,
+        ("(is_pair(" + scrut + ") and " + c0 + " and " + c1 + ")"),
+        ("(isPair(" + scrut + ") && " + c0 + " && " + c1 + ")"),
+        xar_rust_and_parts(xar_rust_keep_nontrivial([("is_pair(" + scrut + ")"), c0, c1], None))
+    )
 
-# Combine sub-pattern tests of an `(or p1 p2 ...)` match pattern into a Python disjunction.
-def xar_pat_or_cond_in(pats, scrut, env, stbl, acc):
+# Combine sub-pattern tests of an `(or ...)` pattern into a host disjunction.
+# local
+def xar_pjtr_m_pat_or_in(pats, scrut, env, stbl, lang, acc):
     if (pats is None):
         if (acc is None):
-            return "False"
+            if al_equal(lang, "py"):
+                return "False"
+            else:
+                return "false"
         else:
-            return ("(" + string_join(reverse(acc), " or ") + ")")
+            return ("(" + string_join(reverse(acc), (" or " if al_equal(lang, "py") else " || ")) + ")")
     else:
-        return xar_pat_or_cond_in(tail(pats), scrut, env, stbl, cons(xar_pat_expr_cond_in(head(pats), scrut, env, stbl), acc))
+        return xar_pjtr_m_pat_or_in(tail(pats), scrut, env, stbl, lang, cons(xar_pjtr_m_pat_cond_in(head(pats), scrut, env, stbl, lang), acc))
 
-# Compile a `(list p1 ...)` pattern into nested Python `is_pair`/`head`/`tail` checks ending with `is
-# None`.
-def xar_pat_list_cond_in(pats, scrut, env, stbl):
+# Compile a `(list ...)` pattern into nested pair checks terminated by nil check.
+# local
+def xar_pjtr_m_pat_list_in(pats, scrut, env, stbl, lang):
     if (pats is None):
-        return ("(" + scrut + " is None)")
+        return xar_lang_case(
+            lang,
+            ("(" + scrut + " is None)"),
+            ("(" + scrut + " === null)"),
+            (xar_wrap_recv(scrut) + ".is_none()")
+        )
     else:
-        return ("(is_pair(" + scrut + ") and " + xar_pat_expr_cond_in(head(pats), ("head(" + scrut + ")"), env, stbl) + " and " + xar_pat_list_cond_in(tail(pats), ("tail(" + scrut + ")"), env, stbl) + ")")
+        return xar_pjtr_m_pat_pair_in(scrut, xar_pjtr_m_pat_cond_in(head(pats), ("head(" + scrut + ")"), env, stbl, lang), xar_pjtr_m_pat_list_in(tail(pats), ("tail(" + scrut + ")"), env, stbl, lang), lang)
 
-# Compile a `(vec p1 ...)` pattern into a Python `isinstance(..., list)` + length + element test
-# conjunction.
-def xar_pat_vec_cond_in(pats, idx, n, scrut, env, stbl, acc):
+# Compile a `(vec ...)` pattern into a host vector/array type + length + per-index conjunction.
+# local
+def xar_pjtr_m_pat_vec_in(pats, idx, n, scrut, env, stbl, lang, acc):
     if (pats is None):
-        hdr = ("isinstance(" + scrut + ", list) and len(" + scrut + ") == " + str(n))
-        return ("(" + string_join(cons(hdr, reverse(acc)), " and ") + ")")
+        hdr = xar_lang_case(
+            lang,
+            ("isinstance(" + scrut + ", list) and len(" + scrut + ") == " + str(n)),
+            ("Array.isArray(" + scrut + ") && " + scrut + ".length === " + str(n)),
+            ("is_vec(" + scrut + ") && " + xar_wrap_recv(scrut) + ".len() == " + str(n))
+        )
+        rev = reverse(acc)
+        subs = (xar_rust_keep_nontrivial(rev, None) if al_equal(lang, "rust") else rev)
+        sep = (" and " if al_equal(lang, "py") else " && ")
+        return ("(" + string_join(cons(hdr, subs), sep) + ")")
     else:
-        return xar_pat_vec_cond_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(xar_pat_expr_cond_in(head(pats), (scrut + "[" + str(idx) + "]"), env, stbl), acc))
+        return xar_pjtr_m_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, lang, cons(xar_pjtr_m_pat_cond_in(head(pats), (scrut + "[" + str(idx) + "]"), env, stbl, lang), acc))
 
-# Build Python attribute sub-tests for each non-wildcard field pattern of a struct/variant match.
-def xar_pat_struct_fields_cond_in(fields, args, scrut, env, stbl, acc):
+# Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match.
+# local
+def xar_pjtr_m_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, acc):
     if ((fields is None) or (args is None)):
         return reverse(acc)
     else:
-        f = xar_sanitize_ident(str(head(fields)), "py", xar_stbl_kw(stbl, "py"))
-        sub = xar_pat_expr_cond_in(head(args), (scrut + "." + f), env, stbl)
-        return xar_pat_struct_fields_cond_in(tail(fields), tail(args), scrut, env, stbl, (acc if al_equal(sub, "True") else cons(sub, acc)))
+        f = xar_sanitize_ident(str(head(fields)), lang, xar_stbl_kw(stbl, lang))
+        sub = xar_pjtr_m_pat_cond_in(head(args), (scrut + "." + f), env, stbl, lang)
+        t_lit = ("True" if al_equal(lang, "py") else "true")
+        return xar_pjtr_m_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, lang, (acc if al_equal(sub, t_lit) else cons(sub, acc)))
 
-# Combine a Python `isinstance(scrut, Class)` check with all field sub-pattern checks.
-def xar_pat_struct_cond_in(sname, fields, args, scrut, env, stbl):
-    hdr = ("isinstance(" + scrut + ", " + sname + ")")
-    subs = xar_pat_struct_fields_cond_in(fields, args, scrut, env, stbl, None)
+# Compile a struct or ADT variant test with all non-trivial field sub-conditions.
+# local
+def xar_pjtr_m_pat_struct_in(hn, fields, args, scrut, env, stbl, lang):
+    kw = xar_stbl_kw(stbl, lang)
+    hdr = xar_lang_case(
+        lang,
+        ("isinstance(" + scrut + ", " + xar_lookup_pascal_in(hn, env, stbl, kw, "py") + ")"),
+        (
+            lambda adt_key, _bk, vmem, tmod:
+                (
+                    (
+                        lambda tlow:
+                            (
+                                lambda dkey:
+                                    (
+                                        lambda dt:
+                                            (
+                                                lambda dtag:
+                                                    (
+                                                        lambda tag_s:
+                                                            ("(" + scrut + " !== null && typeof " + scrut + " === \"object\" && " + scrut + "." + dtag + " === " + xar_escape_str(tag_s) + ")")
+                                                    )((
+                                                            (
+                                                                lambda qlow:
+                                                                    (
+                                                                        lambda hit:
+                                                                            (
+                                                                                lambda base:
+                                                                                    xar_fix_ident_head(base, kw)
+                                                                            )((xar_pascal_loop(vmem, 0, al_len(vmem), True, None) if (hit is None) else hit))
+                                                                    )((None if (stbl is None) else stbl.get(("__pascal_" + qlow))))
+                                                            )((string_downcase(vmem) if (tmod is None) else (tmod + "/" + string_downcase(vmem))))
+                                                            if al_equal(lang, "ts")
+                                                            else xar_lookup_pascal_in(hn, env, stbl, kw, lang)
+                                                        ))
+                                            )(("tag" if (dt is None) else dt))
+                                    )(stbl.get(("__adt_dtag_" + dkey)))
+                            )((tlow if (tmod is None) else (tmod + "/" + tlow)))
+                    )(stbl.get(adt_key))
+                    if (not (adt_key is None))
+                    else ("isStruct(" + scrut + ", " + xar_escape_str(xar_lookup_pascal_in(hn, env, stbl, kw, lang)) + ")")
+                )
+        )(*(xar_resolve_adt_var(hn, env, stbl))),
+        (
+            lambda adt_key, _bk, _m, tmod:
+                (
+                    (
+                        lambda enum_raw:
+                            (
+                                lambda enum_key:
+                                    (
+                                        lambda vname:
+                                            (
+                                                lambda ename:
+                                                    (
+                                                        ("matches!(" + scrut + ", " + ename + "::" + vname + ")")
+                                                        if (fields is None)
+                                                        else ("matches!(" + scrut + ", " + ename + "::" + vname + "(..))")
+                                                    )
+                                            )(xar_lookup_pascal_in(enum_key, env, stbl, kw, "rust"))
+                                    )(xar_lookup_pascal_in(hn, env, stbl, kw, "rust"))
+                            )((enum_raw if (tmod is None) else (tmod + "/" + enum_raw)))
+                    )(stbl.get(adt_key))
+                    if (not (adt_key is None))
+                    else ("is_struct(" + scrut + ", " + xar_escape_str(xar_lookup_pascal_in(hn, env, stbl, kw, "rust")) + ")")
+                )
+        )(*(xar_resolve_adt_var(hn, env, stbl)))
+    )
+    subs = xar_pjtr_m_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, None)
+    sep = (" and " if al_equal(lang, "py") else " && ")
     if (subs is None):
         return hdr
     else:
-        return ("(" + string_join(cons(hdr, subs), " and ") + ")")
+        return ("(" + string_join(cons(hdr, subs), sep) + ")")
+
+# Compile an Alien match pattern into a Python boolean condition expression.
+def xar_pat_expr_cond_in(pat, scrut, env, stbl):
+    return xar_pjtr_m_pat_cond_in(pat, scrut, env, stbl, "py")
 
 # Extract `(var-sym . access-expr)` bindings from a pattern for expression-mode `match` or `if`-chain
 # lowering.
@@ -2755,10 +2545,6 @@ def xar_match_adt_in_p(clauses, env, stbl):
             return True
         else:
             return xar_match_adt_in_p(tail(clauses), env, stbl)
-
-# Top-level wrapper checking whether a `match` clause list matches on ADT variants.
-def xar_match_adt_p(clauses, stbl):
-    return xar_match_adt_in_p(clauses, None, stbl)
 
 def xar_py_wrap_pat_guard(bnds, guard, env, stbl):
     if (bnds is None):
@@ -3229,145 +3015,7 @@ def xar_render_py_match_clauses(clauses, mode, lvl, env, stbl, is_adt, acc):
             return xar_render_py_match_clauses(rem, mode, lvl, env, stbl, is_adt, cons(bstr, cons(hdr, acc)))
 
 # JS/TS/Py-fallback `match` via clean if/else if/else chain
-# Compile an Alien match pattern into a JS/TS/Rust-fallback boolean condition expression against the
-# scrutinee.
-def xar_js_pat_cond_in(pat, scrut, env, stbl, lang):
-    if (pat is None):
-        return ("(" + scrut + " === null)")
-    elif al_eq(pat, True):
-        return ("(" + scrut + " === true)")
-    elif (numberp(pat) or f64p(pat)):
-        return ("(" + scrut + " === " + xar_num_lit(pat, lang) + ")")
-    elif stringp(pat):
-        return ("(" + scrut + " === " + xar_escape_str(pat) + ")")
-    elif symbolp(pat):
-        nm = str(pat)
-        if al_equal(nm, "nil"):
-            return ("(" + scrut + " === null)")
-        elif al_equal(nm, "t"):
-            return ("(" + scrut + " === true)")
-        elif al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)):
-            return xar_js_pat_struct_in(nm, None, None, scrut, env, stbl, lang)
-        else:
-            return "true"
-    elif (not pairp(pat)):
-        return "true"
-    elif (symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
-        qv = head(tail(pat))
-        if (pairp(qv) or vecp(qv)):
-            return ("(al_equal(" + scrut + ", " + xar_render_quote(qv, lang) + ") === true)")
-        else:
-            return ("(" + scrut + " === " + xar_render_quote(qv, lang) + ")")
-    elif (symbolp(head(pat)) and al_eq(head(pat), sym("__xa_vec_lit"))):
-        return ("(al_equal(" + scrut + ", " + xar_render_quote(pat, lang) + ") === true)")
-    elif symbolp(head(pat)):
-        hn = str(head(pat))
-        args = tail(pat)
-        if al_equal(hn, "or"):
-            return xar_js_pat_or_in(args, scrut, env, stbl, lang, None)
-        elif al_equal(hn, "cons"):
-            if al_num_eq(xar_proper_list_len(args), 2):
-                return ("(isPair(" + scrut + ") && " + xar_js_pat_cond_in(head(args), ("head(" + scrut + ")"), env, stbl, lang) + " && " + xar_js_pat_cond_in(head(tail(args)), ("tail(" + scrut + ")"), env, stbl, lang) + ")")
-            else:
-                return "false"
-        elif al_equal(hn, "list"):
-            return xar_js_pat_list_in(args, scrut, env, stbl, lang)
-        elif al_equal(hn, "vec"):
-            return xar_js_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, lang, None)
-        elif al_truthy(xar_stbl_has_in_p(hn, env, stbl)):
-            return xar_js_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl, lang)
-        else:
-            return "false"
-    else:
-        return "false"
-
-# Convenience wrapper compiling a JS/TS pattern condition without an active module scope.
-def xar_js_pat_cond(pat, scrut, stbl, lang):
-    return xar_js_pat_cond_in(pat, scrut, None, stbl, lang)
-
-# Combine sub-pattern tests of an `(or ...)` pattern into a `||` disjunction for `if`-chain lowering.
-def xar_js_pat_or_in(pats, scrut, env, stbl, lang, acc):
-    if (pats is None):
-        if (acc is None):
-            return "false"
-        else:
-            return ("(" + string_join(reverse(acc), " || ") + ")")
-    else:
-        return xar_js_pat_or_in(tail(pats), scrut, env, stbl, lang, cons(xar_js_pat_cond_in(head(pats), scrut, env, stbl, lang), acc))
-
-# Compile a `(list ...)` pattern into nested `isPair`/`head`/`tail` checks terminated by `=== null`.
-def xar_js_pat_list_in(pats, scrut, env, stbl, lang):
-    if (pats is None):
-        return ("(" + scrut + " === null)")
-    else:
-        return ("(isPair(" + scrut + ") && " + xar_js_pat_cond_in(head(pats), ("head(" + scrut + ")"), env, stbl, lang) + " && " + xar_js_pat_list_in(tail(pats), ("tail(" + scrut + ")"), env, stbl, lang) + ")")
-
-# Compile a `(vec ...)` pattern into an `Array.isArray` + exact-length + per-index check conjunction.
-def xar_js_pat_vec_in(pats, idx, n, scrut, env, stbl, lang, acc):
-    if (pats is None):
-        hdr = ("Array.isArray(" + scrut + ") && " + scrut + ".length === " + str(n))
-        return ("(" + string_join(cons(hdr, reverse(acc)), " && ") + ")")
-    else:
-        return xar_js_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, lang, cons(xar_js_pat_cond_in(head(pats), (scrut + "[" + str(idx) + "]"), env, stbl, lang), acc))
-
-# Build field-access sub-conditions for every non-trivial field pattern of a struct or ADT match in
-# JS/TS.
-def xar_js_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, acc):
-    if ((fields is None) or (args is None)):
-        return reverse(acc)
-    else:
-        f = xar_sanitize_ident(str(head(fields)), lang, xar_stbl_kw(stbl, lang))
-        sub = xar_js_pat_cond_in(head(args), (scrut + "." + f), env, stbl, lang)
-        return xar_js_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, lang, (acc if al_equal(sub, "true") else cons(sub, acc)))
-
-# Compile a struct or ADT variant test using the collision-free discriminant tag for ADTs or
-# `isStruct(...)` for structs.
-def xar_js_pat_struct_in(hn, fields, args, scrut, env, stbl, lang):
-    adt_key, _bk, vmem, tmod = xar_resolve_adt_var(hn, env, stbl)
-    kw = xar_stbl_kw(stbl, lang)
-    hdr = (
-        (
-            lambda tlow:
-                (
-                    lambda dkey:
-                        (
-                            lambda dt:
-                                (
-                                    lambda dtag:
-                                        (
-                                            lambda tag_s:
-                                                ("(" + scrut + " !== null && typeof " + scrut + " === \"object\" && " + scrut + "." + dtag + " === " + xar_escape_str(tag_s) + ")")
-                                        )((
-                                                (
-                                                    lambda qlow:
-                                                        (
-                                                            lambda hit:
-                                                                (
-                                                                    lambda base:
-                                                                        xar_fix_ident_head(base, kw)
-                                                                )((xar_pascal_loop(vmem, 0, al_len(vmem), True, None) if (hit is None) else hit))
-                                                        )((None if (stbl is None) else stbl.get(("__pascal_" + qlow))))
-                                                )((string_downcase(vmem) if (tmod is None) else (tmod + "/" + string_downcase(vmem))))
-                                                if al_equal(lang, "ts")
-                                                else xar_lookup_pascal_in(hn, env, stbl, kw, lang)
-                                            ))
-                                )(("tag" if (dt is None) else dt))
-                        )(stbl.get(("__adt_dtag_" + dkey)))
-                )((tlow if (tmod is None) else (tmod + "/" + tlow)))
-        )(stbl.get(adt_key))
-        if (not (adt_key is None))
-        else (
-            lambda sname:
-                ("isStruct(" + scrut + ", " + xar_escape_str(sname) + ")")
-        )(xar_lookup_pascal_in(hn, env, stbl, kw, lang))
-    )
-    subs = xar_js_pat_struct_fields_in(fields, args, scrut, env, stbl, lang, None)
-    if (subs is None):
-        return hdr
-    else:
-        return ("(" + string_join(cons(hdr, subs), " && ") + ")")
-
-# Dedicated Rust predicate renderer for non-ADT `if`-chain match fallback (never emits JS syntax!)
+# Join non-empty Rust boolean conjunction parts with ` && ` (or `"true"` when empty).
 def xar_rust_and_parts(parts):
     if (parts is None):
         return "true"
@@ -3376,127 +3024,12 @@ def xar_rust_and_parts(parts):
     else:
         return ("(" + string_join(parts, " && ") + ")")
 
+# Filter out trivial `"true"` conditions from a Rust conjunction list.
 def xar_rust_keep_nontrivial(xs, acc):
     if (xs is None):
         return reverse(acc)
     else:
         return xar_rust_keep_nontrivial(tail(xs), (acc if al_equal(head(xs), "true") else cons(head(xs), acc)))
-
-def xar_rust_pat_cond_in(pat, scrut, env, stbl):
-    if (pat is None):
-        return (xar_wrap_recv(scrut) + ".is_none()")
-    elif al_eq(pat, True):
-        return ("(" + scrut + " == true)")
-    elif (numberp(pat) or f64p(pat)):
-        return ("(" + scrut + " == " + xar_num_lit(pat, "rust") + ")")
-    elif stringp(pat):
-        return ("(" + scrut + " == " + xar_escape_str(pat) + ")")
-    elif symbolp(pat):
-        nm = str(pat)
-        if al_equal(nm, "nil"):
-            return (xar_wrap_recv(scrut) + ".is_none()")
-        elif al_equal(nm, "t"):
-            return ("(" + scrut + " == true)")
-        elif al_truthy(xar_adt_zero_field_in_p(pat, env, stbl)):
-            return xar_rust_pat_struct_in(nm, None, None, scrut, env, stbl)
-        else:
-            return "true"
-    elif (not pairp(pat)):
-        return "true"
-    elif (symbolp(head(pat)) and al_eq(head(pat), sym("quote"))):
-        return ("(" + scrut + " == " + xar_render_quote(head(tail(pat)), "rust") + ")")
-    elif (symbolp(head(pat)) and al_eq(head(pat), sym("__xa_vec_lit"))):
-        return ("(" + scrut + " == " + xar_render_quote(pat, "rust") + ")")
-    elif symbolp(head(pat)):
-        hn = str(head(pat))
-        args = tail(pat)
-        if al_equal(hn, "or"):
-            return xar_rust_pat_or_in(args, scrut, env, stbl, None)
-        elif al_equal(hn, "cons"):
-            if al_num_eq(xar_proper_list_len(args), 2):
-                c0 = xar_rust_pat_cond_in(head(args), ("head(" + scrut + ")"), env, stbl)
-                c1 = xar_rust_pat_cond_in(head(tail(args)), ("tail(" + scrut + ")"), env, stbl)
-                ps = xar_rust_keep_nontrivial([("is_pair(" + scrut + ")"), c0, c1], None)
-                return xar_rust_and_parts(ps)
-            else:
-                return "false"
-        elif al_equal(hn, "list"):
-            return xar_rust_pat_list_in(args, scrut, env, stbl)
-        elif al_equal(hn, "vec"):
-            return xar_rust_pat_vec_in(args, 0, xar_proper_list_len(args), scrut, env, stbl, None)
-        elif al_truthy(xar_stbl_has_in_p(hn, env, stbl)):
-            return xar_rust_pat_struct_in(hn, xar_stbl_get_fields_in(hn, env, stbl), args, scrut, env, stbl)
-        else:
-            return "false"
-    else:
-        return "false"
-
-def xar_rust_pat_or_in(pats, scrut, env, stbl, acc):
-    if (pats is None):
-        if (acc is None):
-            return "false"
-        else:
-            return ("(" + string_join(reverse(acc), " || ") + ")")
-    else:
-        return xar_rust_pat_or_in(tail(pats), scrut, env, stbl, cons(xar_rust_pat_cond_in(head(pats), scrut, env, stbl), acc))
-
-def xar_rust_pat_list_in(pats, scrut, env, stbl):
-    if (pats is None):
-        return (xar_wrap_recv(scrut) + ".is_none()")
-    else:
-        c0 = xar_rust_pat_cond_in(head(pats), ("head(" + scrut + ")"), env, stbl)
-        c1 = xar_rust_pat_list_in(tail(pats), ("tail(" + scrut + ")"), env, stbl)
-        ps = xar_rust_keep_nontrivial([("is_pair(" + scrut + ")"), c0, c1], None)
-        return xar_rust_and_parts(ps)
-
-def xar_rust_pat_vec_in(pats, idx, n, scrut, env, stbl, acc):
-    if (pats is None):
-        hdr = ("is_vec(" + scrut + ") && " + xar_wrap_recv(scrut) + ".len() == " + str(n))
-        subs = xar_rust_keep_nontrivial(reverse(acc), None)
-        return ("(" + string_join(cons(hdr, subs), " && ") + ")")
-    else:
-        return xar_rust_pat_vec_in(tail(pats), al_wrap((idx + 1)), n, scrut, env, stbl, cons(xar_rust_pat_cond_in(head(pats), (scrut + "[" + str(idx) + "]"), env, stbl), acc))
-
-def xar_rust_pat_struct_fields_in(fields, args, scrut, env, stbl, acc):
-    if ((fields is None) or (args is None)):
-        return reverse(acc)
-    else:
-        f = xar_sanitize_ident(str(head(fields)), "rust", xar_stbl_kw(stbl, "rust"))
-        sub = xar_rust_pat_cond_in(head(args), (scrut + "." + f), env, stbl)
-        return xar_rust_pat_struct_fields_in(tail(fields), tail(args), scrut, env, stbl, (acc if al_equal(sub, "true") else cons(sub, acc)))
-
-def xar_rust_pat_struct_in(hn, fields, args, scrut, env, stbl):
-    adt_key, _bk, _m, tmod = xar_resolve_adt_var(hn, env, stbl)
-    kw = xar_stbl_kw(stbl, "rust")
-    hdr = (
-        (
-            lambda enum_raw:
-                (
-                    lambda enum_key:
-                        (
-                            lambda vname:
-                                (
-                                    lambda ename:
-                                        (
-                                            ("matches!(" + scrut + ", " + ename + "::" + vname + ")")
-                                            if (fields is None)
-                                            else ("matches!(" + scrut + ", " + ename + "::" + vname + "(..))")
-                                        )
-                                )(xar_lookup_pascal_in(enum_key, env, stbl, kw, "rust"))
-                        )(xar_lookup_pascal_in(hn, env, stbl, kw, "rust"))
-                )((enum_raw if (tmod is None) else (tmod + "/" + enum_raw)))
-        )(stbl.get(adt_key))
-        if (not (adt_key is None))
-        else (
-            lambda sname:
-                ("is_struct(" + scrut + ", " + xar_escape_str(sname) + ")")
-        )(xar_lookup_pascal_in(hn, env, stbl, kw, "rust"))
-    )
-    subs = xar_rust_pat_struct_fields_in(fields, args, scrut, env, stbl, None)
-    if (subs is None):
-        return hdr
-    else:
-        return ("(" + string_join(cons(hdr, subs), " && ") + ")")
 
 # Emit local variable binding statements (`nm = expr` / `const nm = expr` / `let nm = expr`) for a
 # matched branch's extracted fields.
@@ -3537,18 +3070,15 @@ def xar_render_guard_with_binds(guard, bnds, env2, stbl, lang):
         else:
             return ("(|" + string_join(pnames, ", ") + "| " + gstr + ")(" + string_join(accs, ", ") + ")")
 
+# Compile an `if`-chain pattern condition for any target language (returning true literal on wildcards).
 def xar_if_pat_cond(pat, scrut, env, stbl, lang, is_wild):
     if al_truthy(is_wild):
         if al_equal(lang, "py"):
             return "True"
         else:
             return "true"
-    elif al_equal(lang, "py"):
-        return xar_pat_expr_cond_in(pat, scrut, env, stbl)
-    elif al_equal(lang, "rust"):
-        return xar_rust_pat_cond_in(pat, scrut, env, stbl)
     else:
-        return xar_js_pat_cond_in(pat, scrut, env, stbl, lang)
+        return xar_pjtr_m_pat_cond_in(pat, scrut, env, stbl, lang)
 
 def xar_render_if_match_or_guarded(scrut, alts, guard, body, rem, mode, lvl, env, stbl, lang, first, is_adt, prev_conds, acc):
     if (alts is None):
