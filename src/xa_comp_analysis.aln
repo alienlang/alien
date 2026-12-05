@@ -12150,6 +12150,13 @@
 (def xa-bi-name (hname)
   (if (xa-bi-alias-p hname) (sub hname 7 (len hname)) hname))
 
+;; True when `nm` is bound by a top-level `(extern-c ...)` of this module (` ?extern_c:<name>` in the struct table
+;; `st`). Lowering resolves such a name before any builtin of the same name (xa-air-l-plan-call-opts), as a call and
+;; as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
+;; builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
+(def xa-extern-c-p (nm st)
+  (and (not (null st)) (xa-sb-has-p (cat " ?extern_c:" nm) st)))
+
 ;; Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
 (def xa-prep-rename-sub-loop (txt pat rep pos acc)
   (let ((p (string-find txt pat pos)))
@@ -14350,74 +14357,74 @@
       (xa-cap-push-letstar (cdr bnds) nbnd (cons item stk)))))
 
 ;; Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins.
-(def xa-cap-check-let (args bnd rem allowed fnname)
+(def xa-cap-check-let (args bnd rem allowed exts fnname)
   (if (null (pairp args))
-    (xa-cap-check-loop rem allowed fnname)
+    (xa-cap-check-loop rem allowed exts fnname)
     (let* ((bnds (car args))
            (body (cdr args))
            (s1 (xa-push-let-rhss bnds bnd rem))
            (bnames (xa-cap-let-names bnds nil))
            (nbnd (xa-sym-set-add-list bnames bnd))
            (s2 (xa-push-exprs-with nbnd s1 body)))
-      (xa-cap-check-loop s2 allowed fnname))))
+      (xa-cap-check-loop s2 allowed exts fnname))))
 
 ;; Static `--caps` checker step for `let*` propagating lexical shadowing across sequential bindings.
-(def xa-cap-check-letstar (args bnd rem allowed fnname)
+(def xa-cap-check-letstar (args bnd rem allowed exts fnname)
   (if (null (pairp args))
-    (xa-cap-check-loop rem allowed fnname)
+    (xa-cap-check-loop rem allowed exts fnname)
     (let* ((bnds (car args))
            (body (cdr args))
            (res (xa-cap-push-letstar bnds bnd rem))
            (nbnd (car res))
            (s1 (cdr res))
            (s2 (xa-push-exprs-with nbnd s1 body)))
-      (xa-cap-check-loop s2 allowed fnname))))
+      (xa-cap-check-loop s2 allowed exts fnname))))
 
 ;; Static `--caps` checker step for `mv-let`, shadowing bound variables inside the body.
-(def xa-cap-check-mvlet (args bnd rem allowed fnname)
+(def xa-cap-check-mvlet (args bnd rem allowed exts fnname)
   (if (or (null (pairp args)) (null (pairp (cdr args))))
-    (xa-cap-check-loop rem allowed fnname)
+    (xa-cap-check-loop rem allowed exts fnname)
     (let* ((vars (xa-pure-param-names (car args) nil))
            (prod (nth 1 args))
            (body (cdr (cdr args)))
            (s1 (cons (cons prod bnd) rem))
            (nbnd (xa-sym-set-add-list vars bnd))
            (s2 (xa-push-exprs-with nbnd s1 body)))
-      (xa-cap-check-loop s2 allowed fnname))))
+      (xa-cap-check-loop s2 allowed exts fnname))))
 
 ;; Static `--caps` checker step for `lambda`, shadowing parameter names inside the body.
-(def xa-cap-check-lambda (args bnd rem allowed fnname)
+(def xa-cap-check-lambda (args bnd rem allowed exts fnname)
   (if (null (pairp args))
-    (xa-cap-check-loop rem allowed fnname)
+    (xa-cap-check-loop rem allowed exts fnname)
     (let* ((lh (xa-parse-lambda-hdr args))
            (ps (nth 1 lh))
            (body (nth 4 lh))
            (nbnd (xa-sym-set-add-list ps bnd))
            (s1 (xa-push-exprs-with nbnd rem body)))
-      (xa-cap-check-loop s1 allowed fnname))))
+      (xa-cap-check-loop s1 allowed exts fnname))))
 
 ;; Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references.
-(def xa-cap-check-form (hd hname args bnd rem allowed fnname)
+(def xa-cap-check-form (hd hname args bnd rem allowed exts fnname)
   (cond
     ((or (equal hname "quote") (equal hname "__xa_vec_lit"))
-     (xa-cap-check-loop rem allowed fnname))
-    ((equal hname "let") (xa-cap-check-let args bnd rem allowed fnname))
-    ((equal hname "let*") (xa-cap-check-letstar args bnd rem allowed fnname))
-    ((equal hname "mv-let") (xa-cap-check-mvlet args bnd rem allowed fnname))
-    ((equal hname "lambda") (xa-cap-check-lambda args bnd rem allowed fnname))
+     (xa-cap-check-loop rem allowed exts fnname))
+    ((equal hname "let") (xa-cap-check-let args bnd rem allowed exts fnname))
+    ((equal hname "let*") (xa-cap-check-letstar args bnd rem allowed exts fnname))
+    ((equal hname "mv-let") (xa-cap-check-mvlet args bnd rem allowed exts fnname))
+    ((equal hname "lambda") (xa-cap-check-lambda args bnd rem allowed exts fnname))
     ((equal hname "cond")
-     (xa-cap-check-loop (xa-push-cond-clauses args bnd rem) allowed fnname))
+     (xa-cap-check-loop (xa-push-cond-clauses args bnd rem) allowed exts fnname))
     ((equal hname "case")
      (if (null (pairp args))
-       (xa-cap-check-loop rem allowed fnname)
+       (xa-cap-check-loop rem allowed exts fnname)
        (let ((s1 (cons (cons (car args) bnd) rem)))
-         (xa-cap-check-loop (xa-push-case-clauses (cdr args) bnd s1) allowed fnname))))
+         (xa-cap-check-loop (xa-push-case-clauses (cdr args) bnd s1) allowed exts fnname))))
     ((equal hname "__xa_setq")
      (if (pairp (cdr args))
-       (xa-cap-check-loop (cons (cons (nth 1 args) bnd) rem) allowed fnname)
-       (xa-cap-check-loop rem allowed fnname)))
+       (xa-cap-check-loop (cons (cons (nth 1 args) bnd) rem) allowed exts fnname)
+       (xa-cap-check-loop rem allowed exts fnname)))
     ((equal hname "__xa_uniq")
-     (xa-cap-check-loop (xa-push-exprs-with bnd rem (if (pairp (cdr args)) (list (nth 1 args)) nil)) allowed fnname))
+     (xa-cap-check-loop (xa-push-exprs-with bnd rem (if (pairp (cdr args)) (list (nth 1 args)) nil)) allowed exts fnname))
     ((or (equal hname "if")
        (equal hname "and")
        (equal hname "or")
@@ -14427,13 +14434,15 @@
        (equal hname "return-val")
        (equal hname "values")
        (equal hname "with-arena"))
-     (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed fnname))
+     (xa-cap-check-loop (xa-push-exprs-with bnd rem args) allowed exts fnname))
     (t
      (let ((s1 (xa-push-exprs-with bnd rem args)))
-       (xa-cap-check-loop (cons (cons hd bnd) s1) allowed fnname)))))
+       (xa-cap-check-loop (cons (cons hd bnd) s1) allowed exts fnname)))))
 
 ;; Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability.
-(def xa-cap-check-loop (stk allowed fnname)
+;; A name bound by an `(extern-c ...)` of this module (`exts`) is a foreign function, not the builtin it shadows, so
+;; it carries no builtin capability here: `xa-check-caps-mod` already gates every `extern-c` module on `ffi`.
+(def xa-cap-check-loop (stk allowed exts fnname)
   (if (null stk)
     t
     (let* ((top (car stk))
@@ -14443,35 +14452,35 @@
       (cond
         ((symbolp expr)
          (let ((nm (str expr)))
-           (if (null (xa-sb-has-p nm bnd))
+           (if (and (null (xa-sb-has-p nm bnd)) (null (xa-extern-c-p nm exts)))
              (let ((rc (xa-op-required-cap nm)))
                (if (and (not (null rc)) (null (xa-cap-allowed-p rc allowed)))
                  (error (cat "Capability error in " (cat fnname (cat ": " (cat nm (cat " requires capability " rc))))))
-                 (xa-cap-check-loop rem allowed fnname)))
-             (xa-cap-check-loop rem allowed fnname))))
-        ((null (pairp expr)) (xa-cap-check-loop rem allowed fnname))
+                 (xa-cap-check-loop rem allowed exts fnname)))
+             (xa-cap-check-loop rem allowed exts fnname))))
+        ((null (pairp expr)) (xa-cap-check-loop rem allowed exts fnname))
         (t
          (let* ((hd (car expr))
                 (args (cdr expr)))
            (if (symbolp hd)
-             (xa-cap-check-form hd (str hd) args bnd rem allowed fnname)
-             (xa-cap-check-loop (xa-push-exprs-with bnd rem expr) allowed fnname))))))))
+             (xa-cap-check-form hd (str hd) args bnd rem allowed exts fnname)
+             (xa-cap-check-loop (xa-push-exprs-with bnd rem expr) allowed exts fnname))))))))
 
 ;; Runs static `--caps` verification across every compiled function body in the module.
-(def xa-cap-check-funs (names funs allowed)
+(def xa-cap-check-funs (names funs allowed exts)
   (if (null names)
     t
     (let* ((fname (car names))
            (hit (xa-sb-get fname funs)))
       (if (null hit)
-        (xa-cap-check-funs (cdr names) funs allowed)
+        (xa-cap-check-funs (cdr names) funs allowed exts)
         (let* ((frec (cdr hit))
                (params (nth 2 frec))
                (body (nth 3 frec))
                (bnd0 (xa-sym-set-add-list params nil))
                (stk0 (xa-push-exprs-with bnd0 nil body))
-               (ok (xa-cap-check-loop stk0 allowed fname)))
-          (if ok (xa-cap-check-funs (cdr names) funs allowed) nil))))))
+               (ok (xa-cap-check-loop stk0 allowed exts fname)))
+          (if ok (xa-cap-check-funs (cdr names) funs allowed exts) nil))))))
 
 ;; Compute an allowlist of all non-denied capabilities from a target `deny-mask` (10-bit mask 0..1023).
 (def xa-caps-from-deny-mask (deny-mask)
@@ -14483,12 +14492,14 @@
          (td (xa-cmod-target-desc mod))
          (deny-mask (xa-tgt-caps-deny td))
          (out-obj-p (xa-cmod-out-obj-p mod))
+         (tt0 (xa-cmod-typtbl mod))
+         (exts (if (null tt0) nil (car (cdr tt0))))
          (eff-deny (if out-obj-p deny-mask (fxor deny-mask 512)))
          (_tok (if (fx= eff-deny 0)
                  t
                  (let* ((tallow (xa-caps-from-deny-mask eff-deny))
-                        (_t1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) tallow))
-                        (_t2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) tallow "<top-level>")))
+                        (_t1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) tallow exts))
+                        (_t2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) tallow exts "<top-level>")))
                    t)))
          (cspec (xa-cmod-caps mod)))
     (if (null cspec)
@@ -14503,8 +14514,8 @@
           ((and has-exts (null (xa-cap-allowed-p "ffi" allowed)))
            (error "Capability error: extern-c requires capability ffi"))
           (t
-           (let* ((ok1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) allowed))
-                  (ok2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) allowed "<top-level>")))
+           (let* ((ok1 (xa-cap-check-funs (xa-cmod-xcmfunord mod) (xa-cmod-xcmfuns mod) allowed exts))
+                  (ok2 (xa-cap-check-loop (xa-push-exprs-with nil nil (xa-cmod-xcmtops mod)) allowed exts "<top-level>")))
              (if (and ok1 ok2) mod mod))))))))
 
 ;; Pushes all test and body forms of `cond` clauses onto a flat analysis stack.
@@ -21307,7 +21318,7 @@
 
 ;; Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
 ;; `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
-;; `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+;; `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
 (def xa-gtyp-lam-eff-ho-arg (targ shad env state subst rem mask evs)
   (cond
     ((xa-fncap-is-inline-lam-p targ)
@@ -21332,7 +21343,8 @@
             nil
             (let ((fe (xa-gtyp-fn-cap-eff tn (vec-ref state 3))))
               (if (null fe) nil (list rem (fxor mask (nth 1 fe)) evs)))))
-         ((not (null (xa-builtin-info (xa-bi-name tn))))
+         ((and (null (xa-extern-c-p tn (vec-ref state 3)))
+               (not (null (xa-builtin-info (xa-bi-name tn)))))
           (let* ((bn (xa-bi-name tn))
                  (thk (xa-fncap-ho-kind bn)))
             (if (not (null thk))
@@ -21524,7 +21536,9 @@
                  (let* ((ahn (str (car arg)))
                         (abn (xa-bi-name ahn)))
                    (cond
-                     ((or (xa-sb-has-p ahn shad) (xa-sb-has-p ahn (vec-ref state 1))) nil)
+                     ((or (xa-sb-has-p ahn shad) (xa-sb-has-p ahn (vec-ref state 1)) (not (null (xa-avl-get ahn (car env))))
+                          (xa-extern-c-p ahn (vec-ref state 3)))
+                      nil)
                      ((equal abn "list")
                       (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
                         efdecl shad env state subst rem mask evs))
@@ -21542,7 +21556,8 @@
                 ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)))
                  (let* ((ahn (str (car arg)))
                         (abn (xa-bi-name ahn)))
-                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "vec"))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "vec"))
                      (xa-gtyp-lam-eff-poly-work (xa-gtyp-lam-eff-push-one-to-all (car as) (cdr arg) srem)
                        efdecl shad env state subst rem mask evs)
                      nil)))
@@ -21555,7 +21570,8 @@
                 ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) 2))
                  (let* ((ahn (str (car arg)))
                         (abn (xa-bi-name ahn)))
-                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "cons"))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "cons"))
                      (xa-gtyp-lam-eff-poly-work
                        (cons (cons (nth 0 as) (nth 1 arg)) (cons (cons (nth 1 as) (nth 2 arg)) srem))
                        efdecl shad env state subst rem mask evs)
@@ -21569,7 +21585,8 @@
                 ((and (pairp arg) (xa-proper-list-p arg) (symbolp (car arg)) (equal (xa-list-len (cdr arg)) (xa-list-len as)))
                  (let* ((ahn (str (car arg)))
                         (abn (xa-bi-name ahn)))
-                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (equal abn "vec"))
+                   (if (and (null (xa-sb-has-p ahn shad)) (null (xa-sb-has-p ahn (vec-ref state 1))) (null (xa-avl-get ahn (car env)))
+                            (null (xa-extern-c-p ahn (vec-ref state 3))) (equal abn "vec"))
                      (xa-gtyp-lam-eff-poly-work (xa-gtyp-push-type-pairs as (cdr arg) srem)
                        efdecl shad env state subst rem mask evs)
                      nil)))
@@ -21669,6 +21686,11 @@
                           nil
                           (let ((pr (xa-gtyp-lam-eff-poly-args args rawps efdecl shad env state subst rem (fxor mask (nth 1 fe)) evs)))
                             (if (null pr) nil (xa-gtyp-lam-eff-loop (nth 0 pr) env state subst (nth 1 pr) (nth 2 pr))))))))))
+                ;; Lowering resolves an `extern-c` binding before any builtin it shadows (`print`, `xa-try`, `fx+`):
+                ;; its call is a foreign call, `!ffi`, never the builtin's capability or higher-order rule.
+                ((xa-extern-c-p hn (vec-ref state 3))
+                 (xa-gtyp-lam-eff-loop (xa-push-exprs-with shad rem args) env state subst
+                   (fxor mask (xa-cap-one-mask "ffi")) evs))
                 (t
                  (let* ((bn (xa-bi-name hn))
                         (rc (xa-op-required-cap bn))
@@ -33908,16 +33930,17 @@
     (equal kind 6)
     (equal kind 7)))
 
-;; Validates a worker argument passed to a parallel form, rejecting effectful builtins and recording user
-;; fns/lambdas for purity checks.
-(def xa-fncap-scan-pure-arg (targ kind bnd funs st sr)
+;; Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
+;; functions (`stypes`) and recording user fns/lambdas for purity checks.
+(def xa-fncap-scan-pure-arg (targ kind bnd funs stypes st sr)
   (cond
     ((and (symbolp targ) (null (xa-sb-has-p (str targ) bnd)))
      (let ((tn (str targ)))
        (if (xa-sb-has-p tn funs)
          (cons (xa-fncap-st-pmapfn st tn) sr)
-         (let* ((rc (xa-op-required-cap tn))
-                (thk (xa-fncap-ho-kind tn)))
+         (let* ((ext-p (xa-extern-c-p tn stypes))
+                (rc (if ext-p "ffi" (xa-op-required-cap tn)))
+                (thk (if ext-p nil (xa-fncap-ho-kind tn))))
            (cond
              ((not (null rc))
               (error (if (equal kind 2)
@@ -33949,11 +33972,11 @@
      (cons (xa-fncap-st-pmaplam st bnd (list (list 'funcall nil))) (cons (cons targ bnd) sr)))))
 
 ;; Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-(def xa-fncap-scan-par-vec (elems kind bnd funs st sr)
+(def xa-fncap-scan-par-vec (elems kind bnd funs stypes st sr)
   (if (null elems)
     (cons st sr)
-    (let ((res (xa-fncap-scan-pure-arg (car elems) kind bnd funs st sr)))
-      (xa-fncap-scan-par-vec (cdr elems) kind bnd funs (car res) (cdr res)))))
+    (let ((res (xa-fncap-scan-pure-arg (car elems) kind bnd funs stypes st sr)))
+      (xa-fncap-scan-par-vec (cdr elems) kind bnd funs stypes (car res) (cdr res)))))
 
 ;; Analyzes higher-order calls (`spawn`, `xa-try`, `funcall`/`apply`, `pmap*`, `pfold`, `par-let`, `future`)
 ;; for caps, indirection, and worker purity.
@@ -33971,21 +33994,21 @@
                (pairp a0)
                (symbolp (car a0))
                (equal (str (car a0)) "__xa_par_vec"))
-           (let ((pr (xa-fncap-scan-par-vec (cdr a0) kind bnd funs st0 rem)))
+           (let ((pr (xa-fncap-scan-par-vec (cdr a0) kind bnd funs (nth 0 effctx) st0 rem)))
              (xa-fncap-scan-loop (cdr pr) funs (car pr) effctx))
            (xa-fncap-scan-loop (xa-push-exprs-with nbd rem args) funs (xa-fncap-st-pmaplam st0 bnd (list (list 'funcall nil))) effctx))))
       ((equal kind 5)
        (let ((rest1 (cdr args)))
          (if (pairp rest1)
            (let* ((sr0 (xa-push-exprs-with nbd rem (cdr rest1)))
-                  (p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs st0 sr0))
-                  (p1 (xa-fncap-scan-pure-arg (car rest1) kind bnd funs (car p0) (cdr p0))))
+                  (p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs (nth 0 effctx) st0 sr0))
+                  (p1 (xa-fncap-scan-pure-arg (car rest1) kind bnd funs (nth 0 effctx) (car p0) (cdr p0))))
              (xa-fncap-scan-loop (cdr p1) funs (car p1) effctx))
-           (let ((p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs st0 rem)))
+           (let ((p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs (nth 0 effctx) st0 rem)))
              (xa-fncap-scan-loop (cdr p0) funs (car p0) effctx)))))
       ((xa-fncap-pure-worker-kind-p kind)
        (let* ((sr0 (xa-push-exprs-with nbd rem (cdr args)))
-              (p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs st0 sr0)))
+              (p0 (xa-fncap-scan-pure-arg (car args) kind bnd funs (nth 0 effctx) st0 sr0)))
          (xa-fncap-scan-loop (cdr p0) funs (car p0) effctx)))
       (t
        (let* ((targ (car args))
@@ -33999,14 +34022,17 @@
             (let ((tn (str targ)))
               (if (xa-sb-has-p tn funs)
                 (xa-fncap-scan-loop sr funs (xa-fncap-st-callee st0 tn) effctx)
-                (let* ((rc (xa-op-required-cap tn))
-                       (thk (xa-fncap-ho-kind tn)))
+                ;; An `extern-c` binding passed to a higher-order form is a foreign function, never the builtin it
+                ;; shadows: it needs `!ffi`, and the call through it is indirect.
+                (let* ((ext-p (xa-extern-c-p tn (nth 0 effctx)))
+                       (rc (if ext-p "ffi" (xa-op-required-cap tn)))
+                       (thk (if ext-p nil (xa-fncap-ho-kind tn))))
                   (cond
                     ((not (null rc))
                      (if (equal thk 2)
                        (error "Capability error: indirect pmap call cannot verify worker purity")
                        (let* ((st1 (xa-fncap-st-cap st0 rc))
-                              (st2 (if (not (null thk)) (xa-fncap-st-ind st1) st1)))
+                              (st2 (if (or ext-p (not (null thk))) (xa-fncap-st-ind st1) st1)))
                          (xa-fncap-scan-loop sr funs st2 effctx))))
                     ((or (equal thk 4)
                        (equal thk 5)
@@ -34098,8 +34124,11 @@
                       (t (xa-fncap-st-targ st (list callee emask eevars 'fn sn ecnt))))
                     sr))
                  ((not (null (xa-builtin-info (xa-bi-name sn))))
-                  (let* ((rc (xa-op-required-cap sn))
-                         (thk (xa-fncap-ho-kind sn))
+                  ;; An `extern-c` binding passed as a typed-effect callback is a foreign function (`!ffi`), never
+                  ;; the builtin it shadows, so the declared parameter effect must admit `ffi`.
+                  (let* ((ext-p (xa-extern-c-p sn stypes))
+                         (rc (if ext-p "ffi" (xa-op-required-cap sn)))
+                         (thk (if ext-p nil (xa-fncap-ho-kind sn)))
                          (bm (if (null rc) 0 (xa-cap-one-mask rc))))
                     (cond
                       ((or (equal thk 2) (equal thk 4) (equal thk 5) (equal thk 6) (equal thk 7))
@@ -34227,13 +34256,15 @@
     (xa-fncap-scan-loop (cdr pr) funs st1 effctx)))
 
 ;; Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
-;; higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks), builtins, and bad `xa-try` thunks.
+;; `extern-c` calls (`!ffi`), higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks),
+;; builtins, and bad `xa-try` thunks.
 (def xa-fncap-scan-call (hn args bnd rem funs st effctx)
   (let* ((abnd (if (xa-fncap-ret-ctor-p hn bnd) bnd (xa-fncap-noret bnd effctx)))
          (s1 (xa-push-exprs-with abnd rem args)))
     (cond
       ((and (or (equal hn "__xa_b_xa-try")
-                (and (equal hn "xa-try") (null (xa-sb-has-p hn bnd)) (null (xa-sb-get-val hn funs))))
+                (and (equal hn "xa-try") (null (xa-sb-has-p hn bnd)) (null (xa-sb-get-val hn funs))
+                     (null (xa-extern-c-p hn (nth 0 effctx)))))
             (pairp args) (null (cdr args)) (xa-fncap-is-inline-lam-p (car args))
             (pairp (car (cdr (car args)))))
        (error (cat "Type error: xa-try expects a 0-argument thunk, got "
@@ -34252,6 +34283,10 @@
            ((eq (cdr (xa-avl-get hn bnd)) 'local-lam)
             (xa-fncap-scan-loop s1 funs st effctx))
            (t (xa-fncap-scan-loop s1 funs (xa-fncap-st-ind st) effctx)))))
+      ;; Lowering resolves an `extern-c` binding before any builtin it shadows (`print`, `xa-try`, `fx+`): its call
+      ;; is a foreign call, `!ffi` with plain arguments, never the builtin's capability or higher-order rule.
+      ((xa-extern-c-p hn (nth 0 effctx))
+       (xa-fncap-scan-loop s1 funs (xa-fncap-st-cap st "ffi") effctx))
       (t
        (let ((frec (xa-sb-get-val hn funs)))
          (if (not (null frec))
@@ -34276,13 +34311,8 @@
                                     (symbolp (car args))
                                     (not (null (xa-fncap-bnd-peff (str (car args)) bnd))))
                              rem
-                             s1))
-                       (rc (or (xa-op-required-cap hn)
-                               (if (and (not (null (nth 0 effctx)))
-                                        (xa-sb-has-p (cat " ?extern_c:" hn) (nth 0 effctx)))
-                                 "ffi"
-                                 nil))))
-                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st rc) effctx)))))))))))
+                             s1)))
+                  (xa-fncap-scan-loop s2 funs (xa-fncap-st-cap st (xa-op-required-cap hn)) effctx)))))))))))
 
 ;; Tests whether symbol name `nm` appears in a list of binding symbols `syms`.
 (def xa-fncap-sym-in-list-p (nm syms)
@@ -34539,7 +34569,9 @@
                        (or (equal nm "__xa_par_run") (equal nm "__xa_future")))
                    (eq expr 'pmap) (eq expr 'pmap-vec) (eq expr 'pfold))
                (error (cat "Capability error: " (cat nm " cannot be used as first-class value (worker purity requires direct call)")))
-               (let ((rc (xa-op-required-cap nm)))
+               ;; An `extern-c` binding escaping as a first-class value is a foreign function, not the builtin it
+               ;; shadows: it needs `!ffi` and, like any escaping effectful value, `!dyn`.
+               (let ((rc (if (xa-extern-c-p nm (nth 0 effctx)) "ffi" (xa-op-required-cap nm))))
                  (cond
                    ((not (null rc))
                     (xa-fncap-scan-loop rem funs (xa-fncap-st-escbi st nm rc) effctx))
@@ -34651,12 +34683,13 @@
     (let ((ta (car targs)))
       (xa-fncap-targs-lams (cdr targs) (if (eq (nth 3 ta) 'lam) (cons (nth 4 ta) acc) acc)))))
 
-;; Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`.
-(def xa-fncap-escbis-mask (escbis mask)
+;; Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
+;; a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+(def xa-fncap-escbis-mask (escbis stypes mask)
   (if (null escbis)
     mask
-    (let ((rc (xa-op-required-cap (car escbis))))
-      (xa-fncap-escbis-mask (cdr escbis) (if (null rc) mask (fxor mask (xa-cap-one-mask rc)))))))
+    (let ((rc (if (xa-extern-c-p (car escbis) stypes) "ffi" (xa-op-required-cap (car escbis)))))
+      (xa-fncap-escbis-mask (cdr escbis) stypes (if (null rc) mask (fxor mask (xa-cap-one-mask rc)))))))
 
 ;; Explicit-worklist analyzer computing transitive caps, indirection, escaping/worker refs, nested typed-effect
 ;; args, invoked effect variables, and nested escaping lambdas of an escaping or worker lambda.
@@ -34810,7 +34843,7 @@
                    (xa-fncap-ind-join (nth 0 tr)
                      (xa-fncap-ind-join (nth 0 pr)
                        (if (xa-fncap-has-unknown-ext-p prop0 funs globs) t nil))))))
-             (caps0 (fxor (xa-fncap-escbis-mask (nth 7 tr) 0) (fxor (nth 0 er) (nth 0 st0))))
+             (caps0 (fxor (xa-fncap-escbis-mask (nth 7 tr) (nth 0 effctx) 0) (fxor (nth 0 er) (nth 0 st0))))
              (all-pfns (xa-fncap-union-caps (nth 1 tr) (xa-fncap-union-caps (nth 1 pr) (xa-fncap-union-caps (nth 4 er) (nth 7 st0)))))
              (hasu (fxor (nth 10 st0) (fxor (nth 6 er) (fxor (nth 3 tr) (nth 3 pr))))))
         (list caps0 own-ind prop0 all-effesc all-escfns (nth 7 er) all-pfns (nth 2 pr) all-escbis hasu all-targs)))))
@@ -35387,7 +35420,8 @@
                                     ((and (xa-sb-has-p tn funs) (null (xa-fncap-unknown-ext-p tn funs info globs))
                                           (or (null stypes) (null (xa-sb-get-val (cat " ?fneffdecl:" tn) stypes))))
                                      (xa-fncap-param-ind-loop s1 pmap pset funs info globs stypes pidxs))
-                                    ((and (not (null (xa-builtin-info (xa-bi-name tn)))) (null (xa-fncap-ho-kind tn)))
+                                    ((and (not (null (xa-builtin-info (xa-bi-name tn)))) (null (xa-fncap-ho-kind tn))
+                                          (null (xa-extern-c-p tn stypes)))
                                      (xa-fncap-param-ind-loop s1 pmap pset funs info globs stypes pidxs))
                                     (t 'bad))))
                                ((xa-fncap-is-inline-lam-p t0)
@@ -35509,6 +35543,7 @@
              (null (nth 1 arec))
              (null (xa-fncap-callee-eff-params anm stypes))))
          (and (not (null (xa-builtin-info (xa-bi-name anm))))
+           (null (xa-extern-c-p anm stypes))
            (null (xa-op-required-cap anm))
            (null (xa-fncap-ho-kind anm))))))
     (t nil)))

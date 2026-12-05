@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 2281 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 2282 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 package alien
 
@@ -19387,6 +19387,14 @@ func xaBiName(hname any) any {
 	}
 }
 
+// True when `nm` is bound by a top-level `(extern-c ...)` of this module (` ?extern_c:<name>` in the struct table
+// `st`). Lowering resolves such a name before any builtin of the same name (xa-air-l-plan-call-opts), as a call and
+// as a value, so every effect, capability and purity check must read it as a foreign function (`!ffi`), never as the
+// builtin it shadows. A `__xa_b_` alias is never an `extern-c` name, so it keeps the builtin, exactly as in lowering.
+func xaExternCP(nm any, st any) any {
+	return alAnd((!(st == nil)), func() any { return xaSbHasP(alCat(" ?extern_c:", nm), st) })
+}
+
 // Literal substring replacement loop used to rewrite `(apply vec ` to `(apply __xa_b_vec ` in embedded stdlib text.
 func xaPrepRenameSubLoop(txt any, pat any, rep any, pos any, acc any) any {
 	p := stringFind(txt, pat, pos)
@@ -22580,9 +22588,9 @@ func xaCapPushLetstar(bnds any, bnd any, stk any) any {
 }
 
 // Static `--caps` checker step for `let`: checks RHSs in outer scope and body with bound names shadowing builtins.
-func xaCapCheckLet(args any, bnd any, rem any, allowed any, fnname any) any {
+func xaCapCheckLet(args any, bnd any, rem any, allowed any, exts any, fnname any) any {
 	if (pairp(args) == nil) {
-		return xaCapCheckLoop(rem, allowed, fnname)
+		return xaCapCheckLoop(rem, allowed, exts, fnname)
 	} else {
 		bnds := alHead(args)
 		body := alTail(args)
@@ -22590,14 +22598,14 @@ func xaCapCheckLet(args any, bnd any, rem any, allowed any, fnname any) any {
 		bnames := xaCapLetNames(bnds, nil)
 		nbnd := xaSymSetAddList(bnames, bnd)
 		s2 := xaPushExprsWith(nbnd, s1, body)
-		return xaCapCheckLoop(s2, allowed, fnname)
+		return xaCapCheckLoop(s2, allowed, exts, fnname)
 	}
 }
 
 // Static `--caps` checker step for `let*` propagating lexical shadowing across sequential bindings.
-func xaCapCheckLetstar(args any, bnd any, rem any, allowed any, fnname any) any {
+func xaCapCheckLetstar(args any, bnd any, rem any, allowed any, exts any, fnname any) any {
 	if (pairp(args) == nil) {
-		return xaCapCheckLoop(rem, allowed, fnname)
+		return xaCapCheckLoop(rem, allowed, exts, fnname)
 	} else {
 		bnds := alHead(args)
 		body := alTail(args)
@@ -22605,14 +22613,14 @@ func xaCapCheckLetstar(args any, bnd any, rem any, allowed any, fnname any) any 
 		nbnd := alHead(res)
 		s1 := alTail(res)
 		s2 := xaPushExprsWith(nbnd, s1, body)
-		return xaCapCheckLoop(s2, allowed, fnname)
+		return xaCapCheckLoop(s2, allowed, exts, fnname)
 	}
 }
 
 // Static `--caps` checker step for `mv-let`, shadowing bound variables inside the body.
-func xaCapCheckMvlet(args any, bnd any, rem any, allowed any, fnname any) any {
+func xaCapCheckMvlet(args any, bnd any, rem any, allowed any, exts any, fnname any) any {
 	if ((pairp(args) == nil) || (pairp(alTail(args)) == nil)) {
-		return xaCapCheckLoop(rem, allowed, fnname)
+		return xaCapCheckLoop(rem, allowed, exts, fnname)
 	} else {
 		vars := xaPureParamNames(alHead(args), nil)
 		prod := nth(1, args)
@@ -22620,50 +22628,50 @@ func xaCapCheckMvlet(args any, bnd any, rem any, allowed any, fnname any) any {
 		s1 := alCons(alCons(prod, bnd), rem)
 		nbnd := xaSymSetAddList(vars, bnd)
 		s2 := xaPushExprsWith(nbnd, s1, body)
-		return xaCapCheckLoop(s2, allowed, fnname)
+		return xaCapCheckLoop(s2, allowed, exts, fnname)
 	}
 }
 
 // Static `--caps` checker step for `lambda`, shadowing parameter names inside the body.
-func xaCapCheckLambda(args any, bnd any, rem any, allowed any, fnname any) any {
+func xaCapCheckLambda(args any, bnd any, rem any, allowed any, exts any, fnname any) any {
 	if (pairp(args) == nil) {
-		return xaCapCheckLoop(rem, allowed, fnname)
+		return xaCapCheckLoop(rem, allowed, exts, fnname)
 	} else {
 		lh := xaParseLambdaHdr(args)
 		ps := nth(1, lh)
 		body := nth(4, lh)
 		nbnd := xaSymSetAddList(ps, bnd)
 		s1 := xaPushExprsWith(nbnd, rem, body)
-		return xaCapCheckLoop(s1, allowed, fnname)
+		return xaCapCheckLoop(s1, allowed, exts, fnname)
 	}
 }
 
 // Per-special-form dispatcher for static `--caps` verification; checks call heads as value/op references.
-func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, fnname any) any {
+func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, exts any, fnname any) any {
 	if (alEqual(hname, "quote") || alEqual(hname, "__xa_vec_lit")) {
-		return xaCapCheckLoop(rem, allowed, fnname)
+		return xaCapCheckLoop(rem, allowed, exts, fnname)
 	} else if alEqual(hname, "let") {
-		return xaCapCheckLet(args, bnd, rem, allowed, fnname)
+		return xaCapCheckLet(args, bnd, rem, allowed, exts, fnname)
 	} else if alEqual(hname, "let*") {
-		return xaCapCheckLetstar(args, bnd, rem, allowed, fnname)
+		return xaCapCheckLetstar(args, bnd, rem, allowed, exts, fnname)
 	} else if alEqual(hname, "mv-let") {
-		return xaCapCheckMvlet(args, bnd, rem, allowed, fnname)
+		return xaCapCheckMvlet(args, bnd, rem, allowed, exts, fnname)
 	} else if alEqual(hname, "lambda") {
-		return xaCapCheckLambda(args, bnd, rem, allowed, fnname)
+		return xaCapCheckLambda(args, bnd, rem, allowed, exts, fnname)
 	} else if alEqual(hname, "cond") {
-		return xaCapCheckLoop(xaPushCondClauses(args, bnd, rem), allowed, fnname)
+		return xaCapCheckLoop(xaPushCondClauses(args, bnd, rem), allowed, exts, fnname)
 	} else if alEqual(hname, "case") {
 		if (pairp(args) == nil) {
-			return xaCapCheckLoop(rem, allowed, fnname)
+			return xaCapCheckLoop(rem, allowed, exts, fnname)
 		} else {
 			s1 := alCons(alCons(alHead(args), bnd), rem)
-			return xaCapCheckLoop(xaPushCaseClauses(alTail(args), bnd, s1), allowed, fnname)
+			return xaCapCheckLoop(xaPushCaseClauses(alTail(args), bnd, s1), allowed, exts, fnname)
 		}
 	} else if alEqual(hname, "__xa_setq") {
 		if pairp(alTail(args)) {
-			return xaCapCheckLoop(alCons(alCons(nth(1, args), bnd), rem), allowed, fnname)
+			return xaCapCheckLoop(alCons(alCons(nth(1, args), bnd), rem), allowed, exts, fnname)
 		} else {
-			return xaCapCheckLoop(rem, allowed, fnname)
+			return xaCapCheckLoop(rem, allowed, exts, fnname)
 		}
 	} else if alEqual(hname, "__xa_uniq") {
 		return xaCapCheckLoop(
@@ -22673,6 +22681,7 @@ func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, 
 				func() any { if pairp(alTail(args)) { return []any{nth(1, args)} }; return nil }(),
 			),
 			allowed,
+			exts,
 			fnname,
 		)
 	} else if (alEqual(hname, "if") ||
@@ -22684,15 +22693,17 @@ func xaCapCheckForm(hd any, hname any, args any, bnd any, rem any, allowed any, 
 		alEqual(hname, "return-val") ||
 		alEqual(hname, "values") ||
 		alEqual(hname, "with-arena")) {
-		return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, fnname)
+		return xaCapCheckLoop(xaPushExprsWith(bnd, rem, args), allowed, exts, fnname)
 	} else {
 		s1 := xaPushExprsWith(bnd, rem, args)
-		return xaCapCheckLoop(alCons(alCons(hd, bnd), s1), allowed, fnname)
+		return xaCapCheckLoop(alCons(alCons(hd, bnd), s1), allowed, exts, fnname)
 	}
 }
 
 // Explicit-stack static `--caps` verifier rejecting any unshadowed reference to a builtin lacking its capability.
-func xaCapCheckLoop(stk any, allowed any, fnname any) any {
+// A name bound by an `(extern-c ...)` of this module (`exts`) is a foreign function, not the builtin it shadows, so
+// it carries no builtin capability here: `xa-check-caps-mod` already gates every `extern-c` module on `ffi`.
+func xaCapCheckLoop(stk any, allowed any, exts any, fnname any) any {
 	if (stk == nil) {
 		return true
 	} else {
@@ -22702,48 +22713,48 @@ func xaCapCheckLoop(stk any, allowed any, fnname any) any {
 		bnd := alTail(top)
 		if symbolp(expr) {
 			nm := alStr(expr)
-			if (xaSbHasP(nm, bnd) == nil) {
+			if ((xaSbHasP(nm, bnd) == nil) && (xaExternCP(nm, exts) == nil)) {
 				rc := xaOpRequiredCap(nm)
 				if ((!(rc == nil)) && (xaCapAllowedP(rc, allowed) == nil)) {
 					panic(alCat("Capability error in ", alCat(fnname, alCat(": ", alCat(nm, alCat(" requires capability ", rc))))))
 				} else {
-					return xaCapCheckLoop(rem, allowed, fnname)
+					return xaCapCheckLoop(rem, allowed, exts, fnname)
 				}
 			} else {
-				return xaCapCheckLoop(rem, allowed, fnname)
+				return xaCapCheckLoop(rem, allowed, exts, fnname)
 			}
 		} else if (pairp(expr) == nil) {
-			return xaCapCheckLoop(rem, allowed, fnname)
+			return xaCapCheckLoop(rem, allowed, exts, fnname)
 		} else {
 			hd := alHead(expr)
 			args := alTail(expr)
 			if symbolp(hd) {
-				return xaCapCheckForm(hd, alStr(hd), args, bnd, rem, allowed, fnname)
+				return xaCapCheckForm(hd, alStr(hd), args, bnd, rem, allowed, exts, fnname)
 			} else {
-				return xaCapCheckLoop(xaPushExprsWith(bnd, rem, expr), allowed, fnname)
+				return xaCapCheckLoop(xaPushExprsWith(bnd, rem, expr), allowed, exts, fnname)
 			}
 		}
 	}
 }
 
 // Runs static `--caps` verification across every compiled function body in the module.
-func xaCapCheckFuns(names any, funs any, allowed any) any {
+func xaCapCheckFuns(names any, funs any, allowed any, exts any) any {
 	if (names == nil) {
 		return true
 	} else {
 		fname := alHead(names)
 		hit := xaSbGet(fname, funs)
 		if (hit == nil) {
-			return xaCapCheckFuns(alTail(names), funs, allowed)
+			return xaCapCheckFuns(alTail(names), funs, allowed, exts)
 		} else {
 			frec := alTail(hit)
 			params := nth(2, frec)
 			body := nth(3, frec)
 			bnd0 := xaSymSetAddList(params, nil)
 			stk0 := xaPushExprsWith(bnd0, nil, body)
-			ok := xaCapCheckLoop(stk0, allowed, fname)
+			ok := xaCapCheckLoop(stk0, allowed, exts, fname)
 			if alTruthy(ok) {
-				return xaCapCheckFuns(alTail(names), funs, allowed)
+				return xaCapCheckFuns(alTail(names), funs, allowed, exts)
 			} else {
 				return nil
 			}
@@ -22762,14 +22773,16 @@ func xaCheckCapsMod(mod any) any {
 	td := xaCmodTargetDesc(mod)
 	denyMask := xaTgtCapsDeny(td)
 	outObjP := xaCmodOutObjP(mod)
+	tt0 := xaCmodTyptbl(mod)
+	exts := func() any { if (tt0 == nil) { return nil }; return alHead(alTail(tt0)) }()
 	effDeny := func() any { if alTruthy(outObjP) { return denyMask }; return (denyMask | 512) }()
 	_tok := func() any {
 		if (effDeny == 0) {
 			return true
 		} else {
 			tallow := xaCapsFromDenyMask(effDeny)
-			_t1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow)
-			_t2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), tallow, "<top-level>")
+			_t1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), tallow, exts)
+			_t2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), tallow, exts, "<top-level>")
 			return true
 		}
 	}()
@@ -22786,8 +22799,8 @@ func xaCheckCapsMod(mod any) any {
 		} else if (alTruthy(hasExts) && (xaCapAllowedP("ffi", allowed) == nil)) {
 			panic("Capability error: extern-c requires capability ffi")
 		} else {
-			ok1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed)
-			ok2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), allowed, "<top-level>")
+			ok1 := xaCapCheckFuns(xaCmodXcmfunord(mod), xaCmodXcmfuns(mod), allowed, exts)
+			ok2 := xaCapCheckLoop(xaPushExprsWith(nil, nil, xaCmodXcmtops(mod)), allowed, exts, "<top-level>")
 			if (alTruthy(ok1) && alTruthy(ok2)) {
 				return mod
 			} else {
@@ -33148,7 +33161,7 @@ func xaGtypUnwrapPoly(vt any) any {
 
 // Analyzes a callable argument executed by a higher-order form (`xa-try`, `spawn`, `pmap*`, `pfold`, `__xa_future`,
 // `__xa_par_run`, `funcall`/`apply`, or an effect-polymorphic callee) inside a lambda body, returning
-// `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown.
+// `(list nstk nmask nevs)` or `nil` when the callee is dynamic/unknown (an `extern-c` name is never a builtin).
 func xaGtypLamEffHoArg(targ any, shad any, env any, state any, subst any, rem any, mask any, evs any) any {
 	if alTruthy(xaFncapIsInlineLamP(targ)) {
 		lh := xaParseLambdaHdr(alTail(targ))
@@ -33182,7 +33195,7 @@ func xaGtypLamEffHoArg(targ any, shad any, env any, state any, subst any, rem an
 					return []any{rem, (mask | nth(1, fe)), evs}
 				}
 			}
-		} else if (!(xaBuiltinInfo(xaBiName(tn)) == nil)) {
+		} else if ((xaExternCP(tn, alVecRef(state, 3)) == nil) && (!(xaBuiltinInfo(xaBiName(tn)) == nil))) {
 			bn := xaBiName(tn)
 			thk := xaFncapHoKind(bn)
 			if (!(thk == nil)) {
@@ -33531,7 +33544,10 @@ func xaGtypLamEffPolyWork(stk any, efdecl any, shad any, env any, state any, sub
 				} else if (pairp(arg) && alTruthy(xaProperListP(arg)) && symbolp(alHead(arg))) {
 					ahn := alStr(alHead(arg))
 					abn := xaBiName(ahn)
-					if (alTruthy(xaSbHasP(ahn, shad)) || alTruthy(xaSbHasP(ahn, alVecRef(state, 1)))) {
+					if (alTruthy(xaSbHasP(ahn, shad)) ||
+						alTruthy(xaSbHasP(ahn, alVecRef(state, 1))) ||
+						(!(xaAvlGet(ahn, alHead(env)) == nil)) ||
+						alTruthy(xaExternCP(ahn, alVecRef(state, 3)))) {
 						return nil
 					} else if alEqual(abn, "list") {
 						return xaGtypLamEffPolyWork(
@@ -33576,6 +33592,8 @@ func xaGtypLamEffPolyWork(stk any, efdecl any, shad any, env any, state any, sub
 					abn := xaBiName(ahn)
 					if ((xaSbHasP(ahn, shad) == nil) &&
 						(xaSbHasP(ahn, alVecRef(state, 1)) == nil) &&
+						(xaAvlGet(ahn, alHead(env)) == nil) &&
+						(xaExternCP(ahn, alVecRef(state, 3)) == nil) &&
 						alEqual(abn, "vec")) {
 						return xaGtypLamEffPolyWork(
 							xaGtypLamEffPushOneToAll(alHead(as), alTail(arg), srem),
@@ -33610,6 +33628,8 @@ func xaGtypLamEffPolyWork(stk any, efdecl any, shad any, env any, state any, sub
 					abn := xaBiName(ahn)
 					if ((xaSbHasP(ahn, shad) == nil) &&
 						(xaSbHasP(ahn, alVecRef(state, 1)) == nil) &&
+						(xaAvlGet(ahn, alHead(env)) == nil) &&
+						(xaExternCP(ahn, alVecRef(state, 3)) == nil) &&
 						alEqual(abn, "cons")) {
 						return xaGtypLamEffPolyWork(
 							alCons(alCons(nth(0, as), nth(1, arg)), alCons(alCons(nth(1, as), nth(2, arg)), srem)),
@@ -33644,6 +33664,8 @@ func xaGtypLamEffPolyWork(stk any, efdecl any, shad any, env any, state any, sub
 					abn := xaBiName(ahn)
 					if ((xaSbHasP(ahn, shad) == nil) &&
 						(xaSbHasP(ahn, alVecRef(state, 1)) == nil) &&
+						(xaAvlGet(ahn, alHead(env)) == nil) &&
+						(xaExternCP(ahn, alVecRef(state, 3)) == nil) &&
 						alEqual(abn, "vec")) {
 						return xaGtypLamEffPolyWork(
 							xaGtypPushTypePairs(as, alTail(arg), srem),
@@ -33851,6 +33873,15 @@ func xaGtypLamEffLoop(stk any, env any, state any, subst any, mask any, evs any)
 							}
 						}
 					}
+				} else if alTruthy(xaExternCP(hn, alVecRef(state, 3))) {
+					return xaGtypLamEffLoop(
+						xaPushExprsWith(shad, rem, args),
+						env,
+						state,
+						subst,
+						(mask | xaCapOneMask("ffi")),
+						evs,
+					)
 				} else {
 					bn := xaBiName(hn)
 					rc := xaOpRequiredCap(bn)
@@ -54909,16 +54940,17 @@ func xaFncapPureWorkerKindP(kind any) any {
 		alEqual(kind, 7))
 }
 
-// Validates a worker argument passed to a parallel form, rejecting effectful builtins and recording user
-// fns/lambdas for purity checks.
-func xaFncapScanPureArg(targ any, kind any, bnd any, funs any, st any, sr any) any {
+// Validates a worker argument passed to a parallel form, rejecting effectful builtins and `extern-c` foreign
+// functions (`stypes`) and recording user fns/lambdas for purity checks.
+func xaFncapScanPureArg(targ any, kind any, bnd any, funs any, stypes any, st any, sr any) any {
 	if (symbolp(targ) && (xaSbHasP(alStr(targ), bnd) == nil)) {
 		tn := alStr(targ)
 		if alTruthy(xaSbHasP(tn, funs)) {
 			return alCons(xaFncapStPmapfn(st, tn), sr)
 		} else {
-			rc := xaOpRequiredCap(tn)
-			thk := xaFncapHoKind(tn)
+			extP := xaExternCP(tn, stypes)
+			rc := func() any { if alTruthy(extP) { return "ffi" }; return xaOpRequiredCap(tn) }()
+			thk := func() any { if alTruthy(extP) { return nil }; return xaFncapHoKind(tn) }()
 			if (!(rc == nil)) {
 				panic(func() any { if alEqual(kind, 2) { return "Capability error: pmap worker function must be pure" }; return "Capability error: worker function must be pure" }())
 			} else if (alEqual(thk, 4) || alEqual(thk, 5) || alEqual(thk, 6) || alEqual(thk, 7)) {
@@ -54952,12 +54984,12 @@ func xaFncapScanPureArg(targ any, kind any, bnd any, funs any, st any, sr any) a
 }
 
 // Scans every thunk inside `(__xa_par_vec ...)` for `par-let` worker purity.
-func xaFncapScanParVec(elems any, kind any, bnd any, funs any, st any, sr any) any {
+func xaFncapScanParVec(elems any, kind any, bnd any, funs any, stypes any, st any, sr any) any {
 	if (elems == nil) {
 		return alCons(st, sr)
 	} else {
-		res := xaFncapScanPureArg(alHead(elems), kind, bnd, funs, st, sr)
-		return xaFncapScanParVec(alTail(elems), kind, bnd, funs, alHead(res), alTail(res))
+		res := xaFncapScanPureArg(alHead(elems), kind, bnd, funs, stypes, st, sr)
+		return xaFncapScanParVec(alTail(elems), kind, bnd, funs, stypes, alHead(res), alTail(res))
 	}
 }
 
@@ -54983,7 +55015,7 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 			pairp(a0) &&
 			symbolp(alHead(a0)) &&
 			alEqual(alStr(alHead(a0)), "__xa_par_vec")) {
-			pr := xaFncapScanParVec(alTail(a0), kind, bnd, funs, st0, rem)
+			pr := xaFncapScanParVec(alTail(a0), kind, bnd, funs, nth(0, effctx), st0, rem)
 			return xaFncapScanLoop(alTail(pr), funs, alHead(pr), effctx)
 		} else {
 			return xaFncapScanLoop(
@@ -54997,16 +55029,16 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 		rest1 := alTail(args)
 		if pairp(rest1) {
 			sr0 := xaPushExprsWith(nbd, rem, alTail(rest1))
-			p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, st0, sr0)
-			p1 := xaFncapScanPureArg(alHead(rest1), kind, bnd, funs, alHead(p0), alTail(p0))
+			p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, nth(0, effctx), st0, sr0)
+			p1 := xaFncapScanPureArg(alHead(rest1), kind, bnd, funs, nth(0, effctx), alHead(p0), alTail(p0))
 			return xaFncapScanLoop(alTail(p1), funs, alHead(p1), effctx)
 		} else {
-			p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, st0, rem)
+			p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, nth(0, effctx), st0, rem)
 			return xaFncapScanLoop(alTail(p0), funs, alHead(p0), effctx)
 		}
 	} else if alTruthy(xaFncapPureWorkerKindP(kind)) {
 		sr0 := xaPushExprsWith(nbd, rem, alTail(args))
-		p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, st0, sr0)
+		p0 := xaFncapScanPureArg(alHead(args), kind, bnd, funs, nth(0, effctx), st0, sr0)
 		return xaFncapScanLoop(alTail(p0), funs, alHead(p0), effctx)
 	} else {
 		targ := alHead(args)
@@ -55020,14 +55052,15 @@ func xaFncapScanHo(kind any, args any, bnd any, rem any, funs any, st any, effct
 			if alTruthy(xaSbHasP(tn, funs)) {
 				return xaFncapScanLoop(sr, funs, xaFncapStCallee(st0, tn), effctx)
 			} else {
-				rc := xaOpRequiredCap(tn)
-				thk := xaFncapHoKind(tn)
+				extP := xaExternCP(tn, nth(0, effctx))
+				rc := func() any { if alTruthy(extP) { return "ffi" }; return xaOpRequiredCap(tn) }()
+				thk := func() any { if alTruthy(extP) { return nil }; return xaFncapHoKind(tn) }()
 				if (!(rc == nil)) {
 					if alEqual(thk, 2) {
 						panic("Capability error: indirect pmap call cannot verify worker purity")
 					} else {
 						st1 := xaFncapStCap(st0, rc)
-						st2 := func() any { if (!(thk == nil)) { return xaFncapStInd(st1) }; return st1 }()
+						st2 := func() any { if (alTruthy(extP) || (!(thk == nil))) { return xaFncapStInd(st1) }; return st1 }()
 						return xaFncapScanLoop(sr, funs, st2, effctx)
 					}
 				} else if (alEqual(thk, 4) || alEqual(thk, 5) || alEqual(thk, 6) || alEqual(thk, 7)) {
@@ -55168,8 +55201,9 @@ func xaFncapScanEffArgsLoop(callee any, args any, idx any, eps any, bnd any, fun
 						sr,
 					)
 				} else if (!(xaBuiltinInfo(xaBiName(sn)) == nil)) {
-					rc := xaOpRequiredCap(sn)
-					thk := xaFncapHoKind(sn)
+					extP := xaExternCP(sn, stypes)
+					rc := func() any { if alTruthy(extP) { return "ffi" }; return xaOpRequiredCap(sn) }()
+					thk := func() any { if alTruthy(extP) { return nil }; return xaFncapHoKind(sn) }()
 					bm := func() any { if (rc == nil) { return 0 }; return xaCapOneMask(rc) }()
 					if (alEqual(thk, 2) || alEqual(thk, 4) || alEqual(thk, 5) || alEqual(thk, 6) || alEqual(thk, 7)) {
 						panic(alCat("Capability error: ", alCat(sn, " cannot be used as first-class value (worker purity requires direct call)")))
@@ -55411,12 +55445,16 @@ func xaFncapScanHoCb(bn any, cbt any, args any, bnd any, rem any, funs any, st a
 }
 
 // Dispatches capability scanning for direct user calls, effect-annotated parameter calls, local closure calls (`ind`),
-// higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks), builtins, and bad `xa-try` thunks.
+// `extern-c` calls (`!ffi`), higher-order ops (typed-callback `funcall`/`apply`/`spawn` targets get call checks),
+// builtins, and bad `xa-try` thunks.
 func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effctx any) any {
 	abnd := func() any { if alTruthy(xaFncapRetCtorP(hn, bnd)) { return bnd }; return xaFncapNoret(bnd, effctx) }()
 	s1 := xaPushExprsWith(abnd, rem, args)
 	if ((alEqual(hn, "__xa_b_xa-try") ||
-			(alEqual(hn, "xa-try") && (xaSbHasP(hn, bnd) == nil) && (xaSbGetVal(hn, funs) == nil))) &&
+			(alEqual(hn, "xa-try") &&
+				(xaSbHasP(hn, bnd) == nil) &&
+				(xaSbGetVal(hn, funs) == nil) &&
+				(xaExternCP(hn, nth(0, effctx)) == nil))) &&
 		pairp(args) &&
 		(alTail(args) == nil) &&
 		alTruthy(xaFncapIsInlineLamP(alHead(args))) &&
@@ -55437,6 +55475,8 @@ func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effct
 		} else {
 			return xaFncapScanLoop(s1, funs, xaFncapStInd(st), effctx)
 		}
+	} else if alTruthy(xaExternCP(hn, nth(0, effctx))) {
+		return xaFncapScanLoop(s1, funs, xaFncapStCap(st, "ffi"), effctx)
 	} else {
 		frec := xaSbGetVal(hn, funs)
 		if (!(frec == nil)) {
@@ -55481,13 +55521,7 @@ func xaFncapScanCall(hn any, args any, bnd any, rem any, funs any, st any, effct
 						return s1
 					}
 				}()
-				rc := alOr(
-					xaOpRequiredCap(hn),
-					func() any {
-						return func() any { if ((!(nth(0, effctx) == nil)) && alTruthy(xaSbHasP(alCat(" ?extern_c:", hn), nth(0, effctx)))) { return "ffi" }; return nil }()
-					},
-				)
-				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, rc), effctx)
+				return xaFncapScanLoop(s2, funs, xaFncapStCap(st, xaOpRequiredCap(hn)), effctx)
 			}
 		}
 	}
@@ -55913,7 +55947,7 @@ func xaFncapScanLoop(stk any, funs any, st any, effctx any) any {
 					alEq(expr, alSym("pfold"))) {
 					panic(alCat("Capability error: ", alCat(nm, " cannot be used as first-class value (worker purity requires direct call)")))
 				} else {
-					rc := xaOpRequiredCap(nm)
+					rc := func() any { if alTruthy(xaExternCP(nm, nth(0, effctx))) { return "ffi" }; return xaOpRequiredCap(nm) }()
 					if (!(rc == nil)) {
 						return xaFncapScanLoop(rem, funs, xaFncapStEscbi(st, nm, rc), effctx)
 					} else if alTruthy(xaSbHasP(nm, funs)) {
@@ -56063,14 +56097,16 @@ func xaFncapTargsLams(targs any, acc any) any {
 	}
 }
 
-// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`.
-func xaFncapEscbisMask(escbis any, mask any) any {
+// Bitwise-ORs required capability masks of escaping effectful builtins from typed-effect callbacks into `mask`;
+// a name an `(extern-c ...)` of the module binds (`stypes`) is a foreign function, charged `!ffi`.
+func xaFncapEscbisMask(escbis any, stypes any, mask any) any {
 	if (escbis == nil) {
 		return mask
 	} else {
-		rc := xaOpRequiredCap(alHead(escbis))
+		rc := func() any { if alTruthy(xaExternCP(alHead(escbis), stypes)) { return "ffi" }; return xaOpRequiredCap(alHead(escbis)) }()
 		return xaFncapEscbisMask(
 			alTail(escbis),
+			stypes,
 			func() any { if (rc == nil) { return mask }; return (mask | xaCapOneMask(rc)) }(),
 		)
 	}
@@ -56345,7 +56381,7 @@ func xaFncapScanExprs(exprs any, bnd0 any, funs any, globs any, effctx any) any 
 				),
 			),
 		)
-		caps0 := (xaFncapEscbisMask(nth(7, tr), 0) | (nth(0, er) | nth(0, st0)))
+		caps0 := (xaFncapEscbisMask(nth(7, tr), nth(0, effctx), 0) | (nth(0, er) | nth(0, st0)))
 		allPfns := xaFncapUnionCaps(
 			nth(1, tr),
 			xaFncapUnionCaps(nth(1, pr), xaFncapUnionCaps(nth(4, er), nth(7, st0))),
@@ -57350,7 +57386,9 @@ func xaFncapParamIndLoop(stk any, pmap any, pset any, funs any, info any, globs 
 										(xaFncapUnknownExtP(tn, funs, info, globs) == nil) &&
 										((stypes == nil) || (xaSbGetVal(alCat(" ?fneffdecl:", tn), stypes) == nil))) {
 										return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
-									} else if ((!(xaBuiltinInfo(xaBiName(tn)) == nil)) && (xaFncapHoKind(tn) == nil)) {
+									} else if ((!(xaBuiltinInfo(xaBiName(tn)) == nil)) &&
+										(xaFncapHoKind(tn) == nil) &&
+										(xaExternCP(tn, stypes) == nil)) {
 										return xaFncapParamIndLoop(s1, pmap, pset, funs, info, globs, stypes, pidxs)
 									} else {
 										return alSym("bad")
@@ -57574,6 +57612,7 @@ func xaFncapPureHoArgP(arg any, sh any, allLex any, curFn any, curPmap any, targ
 				(xaFncapCalleeEffParams(anm, stypes) == nil))
 		} else {
 			return ((!(xaBuiltinInfo(xaBiName(anm)) == nil)) &&
+				(xaExternCP(anm, stypes) == nil) &&
 				(xaOpRequiredCap(anm) == nil) &&
 				(xaFncapHoKind(anm) == nil))
 		}
