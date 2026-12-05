@@ -1,0 +1,23 @@
+{
+  "platform": "Android 15 Cuttlefish (SDK 35, 720x1280 @ 320dpi)",
+  "alien": {
+    "rc": 0,
+    "compile_ambc_ms": 18.12,
+    "device_apply_ms": 4.63,
+    "edit_to_patch_ms": 22.75,
+    "adb_push_broadcast_ms": 254.79,
+    "total_over_adb_ms": 272.91,
+    "ambc_bytes": 1991,
+    "state_preserved": true
+  },
+  "native": {
+    "javac_ms": 1065.1,
+    "d8_ms": 1371.6,
+    "apk_sign_ms": 754.7,
+    "build_only_ms": 3191.4,
+    "adb_install_ms": 321.7,
+    "cold_launch_ms": 1171.2,
+    "total_ms": 4684.3,
+    "state_preserved": false
+  }
+}
