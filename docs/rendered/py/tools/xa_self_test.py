@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 654 fns, 0 structs | 317 effectful]
+# [Alien pure view (python) | 660 fns, 0 structs | 317 effectful]
 # effects: sys-exec=118, spawn=14, io=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1108,25 +1108,49 @@ def xat_eff_param_valid_p(nm):
             al_equal(suf, "u8-vec"))))
 
 # Validate that a generic header tail is a proper list of distinct non-reserved type (and optionally effect) parameters.
-def xat_tparams_valid_p(tps, seen, allow_eff):
+# Validate a generic header's type-parameter list: plain names, `!eff` variables when enabled, and Wave-T9C
+# `(a Trait ...)` trait-constraint entries when `allow-con` is set (never on struct/data/type headers).
+def xat_tparams_valid_p(tps, seen, allow_eff, allow_con):
     if (tps is None):
         return True
+    elif (pairp(tps) and pairp(head(tps)) and al_truthy(allow_con)):
+        ent = head(tps)
+        if ((xat_proper_list_p(ent) is None) or
+            (pairp(tail(ent)) is None) or
+            (xat_syms_nonempty_p(ent) is None)):
+            return None
+        else:
+            nm = string_downcase(str(head(ent)))
+            if (al_equal(nm, "t") or (nm in seen) or al_num_eq(al_at(nm, 0), 33)):
+                return None
+            else:
+                return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff, allow_con)
     elif (pairp(tps) and (not (head(tps) is None)) and symbolp(head(tps))):
         nm = string_downcase(str(head(tps)))
         if (al_equal(nm, "t") or (nm in seen)):
             return None
         elif ((al_len(nm) > 0) and al_num_eq(al_at(nm, 0), 33)):
             if (al_truthy(allow_eff) and al_truthy(xat_eff_param_valid_p(nm))):
-                return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff)
+                return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff, allow_con)
             else:
                 return None
         else:
-            return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff)
+            return xat_tparams_valid_p(tail(tps), map_put(seen, nm, True), allow_eff, allow_con)
     else:
         return None
 
-# Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars when enabled.
-def xat_hdr_sym(hdr, allow_eff):
+# Check that every element of a list is a non-nil symbol (a trait-constraint entry carries only names).
+def xat_syms_nonempty_p(xs):
+    if (xs is None):
+        return True
+    elif (pairp(xs) and (not (head(xs) is None)) and symbolp(head(xs))):
+        return xat_syms_nonempty_p(tail(xs))
+    else:
+        return None
+
+# Extract the defined symbol from a plain `name` or generic `(name tp1 ...)` header, allowing `!eff` vars and
+# trait constraints when enabled.
+def xat_hdr_sym(hdr, allow_eff, allow_con):
     if ((not (hdr is None)) and symbolp(hdr) and (not al_equal(string_downcase(str(hdr)), "t"))):
         return hdr
     elif (pairp(hdr) and
@@ -1134,30 +1158,27 @@ def xat_hdr_sym(hdr, allow_eff):
         symbolp(head(hdr)) and
         (not al_equal(string_downcase(str(head(hdr))), "t")) and
         pairp(tail(hdr)) and
-        al_truthy(xat_tparams_valid_p(tail(hdr), {}, allow_eff))):
+        al_truthy(xat_tparams_valid_p(tail(hdr), {}, allow_eff, allow_con))):
         return head(hdr)
     else:
         return None
 
-# Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters.
+# Extract the defined symbol from a `def`/`defun` header, allowing valid `!`-prefixed effect parameters and
+# Wave-T9C `(a Trait ...)` constrained type parameters.
 def xat_def_hdr_sym(hdr):
-    return xat_hdr_sym(hdr, True)
+    return xat_hdr_sym(hdr, True, True)
 
-# Extract the defined symbol from a `type`/`struct`/`data` header, allowing Wave-T9B `!e` effect parameters
-# (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p).
+# Extract the defined symbol from a `type`/`struct`/`data`/`trait` header, allowing Wave-T9B `!e` effect parameters
+# (concrete capability and uniqueness sigils stay rejected by xat-eff-param-valid-p; constraints are def-only).
 def xat_type_hdr_sym(hdr):
-    return xat_hdr_sym(hdr, True)
+    return xat_hdr_sym(hdr, True, None)
 
 # Collect type-parameter names from a generic `(name tp1 ...)` header into a lookup map for struct-field disambiguation.
 def xat_hdr_tparams_map_loop(tps, acc):
     if (pairp(tps) is None):
         return acc
     else:
-        return xat_hdr_tparams_map_loop(tail(tps), (
-            map_put(acc, string_downcase(str(head(tps))), True)
-            if ((not (head(tps) is None)) and symbolp(head(tps)))
-            else acc
-        ))
+        return xat_hdr_tparams_map_loop(tail(tps), (map_put(acc, string_downcase(str(head(tps))), True) if ((not (head(tps) is None)) and symbolp(head(tps))) else (map_put(acc, string_downcase(str(head(head(tps)))), True) if (pairp(head(tps)) and (not (head(head(tps)) is None)) and symbolp(head(head(tps)))) else acc)))
 
 # Build a lookup map of generic type parameters declared on a struct header, or an empty map for plain headers.
 def xat_hdr_tparams_map(hdr):
@@ -1473,6 +1494,19 @@ def xat_defun_body(f):
     )
     return xat_strip_contracts(xat_strip_cap(body0))
 
+# Register each Wave-T9C trait method signature `(m ((x a) ...) -> T)` as a callable name with its arity, so
+# calls that dispatch through the trait are neither unbound nor mis-arity in the static audit.
+def xat_add_trait_methods(sigs, arities, names):
+    if (pairp(sigs) is None):
+        return (arities, names)
+    else:
+        sg = head(sigs)
+        if (pairp(sg) and (not (head(sg) is None)) and symbolp(head(sg)) and pairp(tail(sg))):
+            ar, _var = xat_params_fixed_arity(head(tail(sg)), 0)
+            return xat_add_trait_methods(tail(sigs), map_put(arities, str(head(sg)), ar), cons(str(head(sg)), names))
+        else:
+            return xat_add_trait_methods(tail(sigs), arities, names)
+
 # Collect declared arities and symbol names for all top-level functions and structs in the compiler source.
 def xat_collect_arities_loop(forms, arities, names, tdecls):
     if (pairp(forms) is None):
@@ -1490,6 +1524,12 @@ def xat_collect_arities_loop(forms, arities, names, tdecls):
                     return xat_collect_arities_loop(tail(forms), a2, cons(nm, names), tdecls)
                 else:
                     return xat_collect_arities_loop(tail(forms), arities, names, tdecls)
+            elif (al_eq(head(f), sym("trait")) and
+                pairp(tail(f)) and
+                pairp(tail(tail(f))) and
+                (not (xat_type_hdr_sym(head(tail(f))) is None))):
+                a1, n1 = xat_add_trait_methods(tail(tail(f)), arities, names)
+                return xat_collect_arities_loop(tail(forms), a1, n1, tdecls)
             elif (al_truthy(xat_is_struct_head(head(f))) and pairp(tail(f))):
                 hsym = xat_type_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
@@ -1526,6 +1566,12 @@ def xat_collect_type_names_loop(forms, acc):
                 else:
                     return xat_collect_type_names_loop(tail(forms), acc)
             elif (al_truthy(xat_is_struct_head(head(f))) and pairp(tail(f))):
+                hsym = xat_type_hdr_sym(head(tail(f)))
+                if (not (hsym is None)):
+                    return xat_collect_type_names_loop(tail(forms), cons(string_downcase(str(hsym)), acc))
+                else:
+                    return xat_collect_type_names_loop(tail(forms), acc)
+            elif (al_eq(head(f), sym("trait")) and pairp(tail(f))):
                 hsym = xat_type_hdr_sym(head(tail(f)))
                 if (not (hsym is None)):
                     return xat_collect_type_names_loop(tail(forms), cons(string_downcase(str(hsym)), acc))
@@ -1978,10 +2024,92 @@ def xat_static_audit_loop(forms, arities, builtins, specials, issues):
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
                 else:
                     return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("data:bad_hdr", issues))
+            elif al_eq(head(f), sym("trait")):
+                if (pairp(tail(f)) and
+                    pairp(head(tail(f))) and
+                    (not (xat_type_hdr_sym(head(tail(f))) is None)) and
+                    pairp(tail(tail(f))) and
+                    al_truthy(xat_trait_sigs_ok_p(tail(tail(f))))):
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+                else:
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("trait:bad_hdr", issues))
+            elif al_eq(head(f), sym("impl")):
+                if (pairp(tail(f)) and
+                    pairp(head(tail(f))) and
+                    al_num_eq(xat_list_len(head(tail(f))), 2) and
+                    (not (head(head(tail(f))) is None)) and
+                    symbolp(head(head(tail(f)))) and
+                    (not (head(tail(head(tail(f)))) is None)) and
+                    symbolp(head(tail(head(tail(f))))) and
+                    pairp(tail(tail(f)))):
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, xat_audit_impl_clauses(tail(tail(f)), arities, builtins, specials, issues))
+                else:
+                    return xat_static_audit_loop(tail(forms), arities, builtins, specials, cons("impl:bad_hdr", issues))
             else:
                 return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
         else:
             return xat_static_audit_loop(tail(forms), arities, builtins, specials, issues)
+
+# Audit the method clauses of a Wave-T9C impl declaration exactly like top-level defs: typed parameters bind the
+# body scope, bodies must be proper lists, and every callee must be a known definition or builtin.
+def xat_audit_impl_clauses(cls, arities, builtins, specials, issues):
+    if (pairp(cls) is None):
+        return issues
+    else:
+        f = head(cls)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_truthy(xat_is_defun_head(head(f))) and
+            pairp(tail(f)) and
+            pairp(tail(tail(f))) and
+            pairp(tail(tail(tail(f)))) and
+            (not (xat_def_hdr_sym(head(tail(f))) is None))):
+            fn = str(xat_def_hdr_sym(head(tail(f))))
+            b0, iss0 = xat_audit_params(nth(2, f), {}, fn, issues)
+            body = xat_defun_body(f)
+            iss0b = (iss0 if al_truthy(xat_proper_list_p(body)) else cons((fn + ":bad_body"), iss0))
+            stk = xat_push_same_bound(body, b0, None)
+            return xat_audit_impl_clauses(tail(cls), arities, builtins, specials, xat_audit_walk(fn, stk, arities, builtins, specials, iss0b))
+        else:
+            return xat_audit_impl_clauses(tail(cls), arities, builtins, specials, cons("impl:bad_method", issues))
+
+# Validate the `(m ((x a) ...) -> T [!eff])` shape of every trait method signature.
+def xat_trait_sigs_ok_p(sigs):
+    if (sigs is None):
+        return True
+    elif (not pairp(sigs)):
+        return None
+    else:
+        sg = head(sigs)
+        return (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (xat_trait_sigs_ok_p(tail(sigs)) if (xat_list_len(sg) >= 4) else None)
+                                    if pairp(head(tail(sg)))
+                                    else None
+                                )
+                                if al_truthy(xat_proper_list_p(head(tail(sg))))
+                                else None
+                            )
+                            if pairp(tail(sg))
+                            else None
+                        )
+                        if symbolp(head(sg))
+                        else None
+                    )
+                    if (not (head(sg) is None))
+                    else None
+                )
+                if al_truthy(xat_proper_list_p(sg))
+                else None
+            )
+            if pairp(sg)
+            else None
+        )
 
 # Entry point for the Phase 0 static-analysis audit over all parsed compiler forms.
 def xat_static_audit(forms, arities):
@@ -2111,12 +2239,36 @@ def xat_tr_walk(fn, stk):
                     return xat_tr_walk(fn, xat_tr_push_all(args, None, rem))
 
 # Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant.
+# Audit the method clauses of an impl declaration for direct non-tail self-recursion, like any top-level def.
+def xat_tr_impl_clauses(cls, bad):
+    if (pairp(cls) is None):
+        return bad
+    else:
+        f = head(cls)
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_truthy(xat_is_defun_head(head(f))) and
+            pairp(tail(f)) and
+            (not (xat_def_hdr_sym(head(tail(f))) is None))):
+            fn = str(xat_def_hdr_sym(head(tail(f))))
+            body = xat_defun_body(f)
+            return xat_tr_impl_clauses(tail(cls), (cons(fn, bad) if al_truthy(xat_tr_walk(fn, xat_tr_push_seq(body, True, None))) else bad))
+        else:
+            return xat_tr_impl_clauses(tail(cls), bad)
+
+# Collect all compiler functions that violate the 100% self-tail-recursion Stage-0 invariant, impl methods included.
 def xat_audit_tail_rec_loop(forms, bad):
     if (forms is None):
         return reverse(bad)
     else:
         f = head(forms)
-        if (pairp(f) and symbolp(head(f)) and al_truthy(xat_is_defun_head(head(f))) and pairp(tail(f))):
+        if (pairp(f) and
+            symbolp(head(f)) and
+            al_eq(head(f), sym("impl")) and
+            pairp(tail(f)) and
+            pairp(tail(tail(f)))):
+            return xat_audit_tail_rec_loop(tail(forms), xat_tr_impl_clauses(tail(tail(f)), bad))
+        elif (pairp(f) and symbolp(head(f)) and al_truthy(xat_is_defun_head(head(f))) and pairp(tail(f))):
             hsym = xat_def_hdr_sym(head(tail(f)))
             if (hsym is None):
                 return xat_audit_tail_rec_loop(tail(forms), bad)
@@ -2586,6 +2738,53 @@ def xat_phase0_t9b_selfcheck():
     else:
         return None
 
+# Verify the Phase 0 auditor handles Wave-T9C forms (trait declarations, impl method clauses, and
+# trait-constrained generic def headers) while still catching body bugs, non-tail impl recursion, and
+# malformed trait/impl declarations.
+def xat_phase0_t9c_selfcheck():
+    ok_src = ("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" + "(trait (xa-t9c-show b) (xa-t9c-shw ((x b)) -> str))\n" + "(impl (xa-t9c-ord i64)\n" + "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (if (fx< x y) -1 1)))\n" + "(impl (xa-t9c-show sym)\n" + "  (def xa-t9c-shw ((x sym)) -> str (str x)))\n" + "(def (xa-t9c-max (a xa-t9c-ord) (b xa-t9c-show) !e) ((x a) (y a) (tg b)) -> str !e\n" + "  (cat (xa-t9c-shw tg) (str (if (fx> (xa-t9c-cmp x y) 0) x y))))\n")
+    ok_forms = xa_std_parse_lisp(ok_src)
+    ok_tnames = xat_collect_type_names_loop(ok_forms, None)
+    ok_tdecls = xat_map_put_list({}, ok_tnames)
+    bad_body_forms = xa_std_parse_lisp(("(trait (xa-t9c-ord a) (xa-t9c-cmp ((x a) (y a)) -> i64))\n" + "(impl (xa-t9c-ord i64)\n" + "  (def xa-t9c-cmp ((x i64) (y i64)) -> i64 (fx+ x qq)))\n" + "(def xa-t9c-call ((x i64)) -> i64 (xa-t9c-cmp x))\n"))
+    bad_tr_forms = xa_std_parse_lisp(("(trait (xa-t9c-num a) (xa-t9c-dbl ((x a)) -> a))\n" + "(impl (xa-t9c-num i64)\n" + "  (def xa-t9c-dbl ((x i64)) -> i64 (if (fx= x 0) 0 (fx+ 1 (xa-t9c-dbl (fx- x 1))))))\n"))
+    bad_decl_forms = xa_std_parse_lisp(("(trait xa-t9c-flat (xa-t9c-m ((x a)) -> i64))\n" + "(impl xa-t9c-ord (def xa-t9c-m ((x i64)) -> i64 1))\n"))
+    ok_ar, ok_names = xat_collect_arities_loop(ok_forms, {}, None, ok_tdecls)
+    bad_ar, _bn = xat_collect_arities_loop(bad_body_forms, {}, None, {})
+    bad_decl_ar, _dn = xat_collect_arities_loop(bad_decl_forms, {}, None, {})
+    ok_iss = xat_static_audit(ok_forms, ok_ar)
+    ok_tr = xat_audit_tail_rec(ok_forms)
+    ok_ns = xat_append_list(xat_check_ns_loop(ok_names, None), xat_check_type_ns_loop(ok_tnames, None))
+    bad_iss = xat_static_audit(bad_body_forms, bad_ar)
+    bad_tr = xat_audit_tail_rec(bad_tr_forms)
+    bad_decl_iss = xat_static_audit(bad_decl_forms, bad_decl_ar)
+    if (not (ok_iss is None)):
+        return ("t9c positive static issues: " + string_join(ok_iss, ", "))
+    elif (not (ok_tr is None)):
+        return ("t9c positive false non-tail: " + head(ok_tr))
+    elif (not (ok_ns is None)):
+        return ("t9c positive false ns: " + head(ok_ns))
+    elif (member("xa-t9c-ord", ok_tnames) is None):
+        return "t9c dropped a trait declaration type name"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9c-cmp", -1), 2)):
+        return "t9c miscounted the declared arity of a trait method"
+    elif (not al_num_eq(al_map_get_or(ok_ar, "xa-t9c-max", -1), 3)):
+        return "t9c miscounted the arity of a trait-constrained generic def"
+    elif (member("xa-t9c-cmp", ok_names) is None):
+        return "t9c dropped a trait method from the namespace audit"
+    elif (member("xa-t9c-cmp:unbound:qq", bad_iss) is None):
+        return "t9c missed an unbound variable in an impl method body"
+    elif (member("xa-t9c-call:arity:xa-t9c-cmp", bad_iss) is None):
+        return "t9c missed an under-applied call to a trait method"
+    elif (member("xa-t9c-dbl", bad_tr) is None):
+        return "t9c missed non-tail direct self-recursion in an impl method body"
+    elif (member("trait:bad_hdr", bad_decl_iss) is None):
+        return "t9c accepted a trait declaration without a (Name a) header"
+    elif (member("impl:bad_hdr", bad_decl_iss) is None):
+        return "t9c accepted an impl declaration without a (Trait Type) header"
+    else:
+        return None
+
 # Phase 0: verify 29-module assembly, embedded-stdlib parity, static/tail-rec/namespace audits, objdump self-check, and 0 src/tools collisions.
 # !caps: (!io !fs-ro !exec)
 def xat_run_phase0(cfg):
@@ -2656,13 +2855,15 @@ def xat_run_phase0(cfg):
                     t7_sc = xat_phase0_t7_selfcheck()
                     t9a_sc = xat_phase0_t9a_selfcheck()
                     t9b_sc = xat_phase0_t9b_selfcheck()
+                    t9c_sc = xat_phase0_t9c_selfcheck()
                     obj_err = (
                         None
                         if (al_truthy(dups) or
                             al_truthy(w12_sc) or
                             al_truthy(t7_sc) or
                             al_truthy(t9a_sc) or
-                            al_truthy(t9b_sc))
+                            al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc))
                         else xat_objdump_selfcheck()
                     )
                     embed_err = (
@@ -2672,6 +2873,7 @@ def xat_run_phase0(cfg):
                             al_truthy(t7_sc) or
                             al_truthy(t9a_sc) or
                             al_truthy(t9b_sc) or
+                            al_truthy(t9c_sc) or
                             al_truthy(obj_err))
                         else xat_check_std_embed_parity(dir)
                     )
@@ -2686,6 +2888,8 @@ def xat_run_phase0(cfg):
                         return ("Phase 0 Wave T9A auditor self-check: " + t9a_sc)
                     elif (not (t9b_sc is None)):
                         return ("Phase 0 Wave T9B auditor self-check: " + t9b_sc)
+                    elif (not (t9c_sc is None)):
+                        return ("Phase 0 Wave T9C auditor self-check: " + t9c_sc)
                     elif al_truthy(obj_err):
                         return ("Phase 0 objdump sanity self-check: " + obj_err)
                     elif al_truthy(embed_err):

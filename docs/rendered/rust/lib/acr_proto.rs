@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 83 fns, 4 structs | 0 effectful]
+// [Alien pure view (rust) | 87 fns, 4 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -97,23 +97,22 @@ pub mod acr_proto {
         GrpcFrame { compressed, payload }
     }
 
+    /// Encode byte value b (0..255) as a 1-byte string.
+    // local
+    fn byte_str(b: i64) -> String {
+        bytes_byte(b)
+    }
+
     /// Mask an integer to its unsigned 32-bit representation (0 .. 4294967295).
     // local
     fn u32(x: i64) -> i64 {
         (x & 4294967295)
     }
 
-    /// Encode an unsigned 32-bit integer as 4 big-endian bytes.
+    /// Encode an unsigned 32-bit integer as 4 big-endian bytes in one allocation via bytes-u32.
     // local
     fn encode_u32_be(v: i64) -> String {
-        bytes_concat(
-            vec![
-                bytes_byte(((v >> 24) & 255)),
-                bytes_byte(((v >> 16) & 255)),
-                bytes_byte(((v >> 8) & 255)),
-                bytes_byte((v & 255))
-            ]
-        )
+        bytes_u32((((v >> 24) & 255) | (al_wrap((((v >> 16) & 255) << 8)) | (al_wrap((((v >> 8) & 255) << 16)) | al_wrap(((v & 255) << 24))))))
     }
 
     /// Decode an unsigned 32-bit big-endian integer starting at pos (caller ensures pos+4 <= len).
@@ -125,7 +124,7 @@ pub mod acr_proto {
     /// Decode an unsigned 32-bit little-endian integer starting at pos (caller ensures pos+4 <= len).
     // local
     fn decode_u32_le(s: String, pos: i64) -> i64 {
-        (al_at(s, pos) | (al_wrap((al_at(s, al_wrap((pos + 1))) << 8)) | (al_wrap((al_at(s, al_wrap((pos + 2))) << 16)) | al_wrap((al_at(s, al_wrap((pos + 3))) << 24)))))
+        bytes_u32_at(s, pos)
     }
 
     /// Convert a signed 61-bit Alien i64 into a full 64-bit two's-complement ProtoU64.
@@ -147,31 +146,64 @@ pub mod acr_proto {
         }
     }
 
-    /// Shift a 64-bit unsigned (hi, lo) right logically by 7 bits.
+    /// Encode a non-negative 61-bit integer (> 34359738367) into base-128 varint bytes.
     // local
-    fn u64_shr7(hi: i64, lo: i64) -> ProtoU64 {
-        let new_lo = u32(((lo >> 7) | al_wrap(((hi & 127) << 25))));
-        let new_hi = (hi >> 7);
-        make_protou64(new_hi, new_lo)
+    fn encode_varint_pos_loop(n: i64, acc: Vec<String>) -> String {
+        if (n < 128) {
+            bytes_concat(reverse(cons(byte_str(n), acc)))
+        } else {
+            encode_varint_pos_loop((n >> 7), cons(byte_str(((n & 127) | 128)), acc))
+        }
     }
 
-    /// Encode a 64-bit unsigned (hi, lo) into reversed base-128 varint byte chunks.
+    /// Fast-path base-128 varint encoder for non-negative 61-bit integers (1-2 allocations for 1..5 bytes).
+    // local
+    fn encode_varint_pos(n: i64) -> String {
+        if (n < 128) {
+            bytes_byte(n)
+        } else if (n < 16384) {
+            (&(bytes_u32((((n & 127) | 128) | al_wrap(((n >> 7) << 8)))))[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else if (n < 2097152) {
+            (&(bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | al_wrap(((n >> 14) << 16))))))[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else if (n < 268435456) {
+            bytes_u32((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((n >> 21) << 24))))))
+        } else if (n < 34359738368) {
+            (&(bytes_u64((((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | (al_wrap(((((n >> 21) & 127) | 128) << 24)) | al_wrap(((n >> 28) << 32))))))))[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            encode_varint_pos_loop(n, None)
+        }
+    }
+
+    /// Encode a negative 61-bit signed integer as a canonical 10-byte 64-bit two's-complement varint.
+    // local
+    fn encode_varint_neg(n: i64) -> String {
+        let w0 = (((n & 127) | 128) | (al_wrap(((((n >> 7) & 127) | 128) << 8)) | (al_wrap(((((n >> 14) & 127) | 128) << 16)) | al_wrap(((((n >> 21) & 127) | 128) << 24)))));
+        let w1 = ((((n >> 28) & 127) | 128) | (al_wrap(((((n >> 35) & 127) | 128) << 8)) | (al_wrap(((((n >> 42) & 127) | 128) << 16)) | al_wrap(((((n >> 49) & 127) | 128) << 24)))));
+        concat(bytes_u32(w0), bytes_u32(w1), bytes_byte((((n >> 56) & 127) | 128)), bytes_byte(1))
+    }
+
+    /// Encode a 64-bit unsigned (hi, lo) with hi > 0 into base-128 varint bytes without ProtoU64 allocs.
     // local
     fn encode_varint_u64_loop(hi: i64, lo: i64, acc: Vec<String>) -> String {
         let chunk = (lo & 127);
-        let next = u64_shr7(hi, lo);
-        let nhi = protou64_hi(next);
-        let nlo = protou64_lo(next);
+        let nlo = u32(((lo >> 7) | al_wrap(((hi & 127) << 25))));
+        let nhi = (hi >> 7);
         if ((nhi == 0) && (nlo == 0)) {
-            bytes_concat(reverse(cons(bytes_byte(chunk), acc)))
+            bytes_concat(reverse(cons(byte_str(chunk), acc)))
         } else {
-            encode_varint_u64_loop(nhi, nlo, cons(bytes_byte((chunk | 128)), acc))
+            encode_varint_u64_loop(nhi, nlo, cons(byte_str((chunk | 128)), acc))
         }
     }
 
     /// Encode a full 64-bit ProtoU64 as a canonical Protobuf base-128 varint (1 to 10 bytes).
     pub fn proto_encode_varint_u64(v: ProtoU64) -> String {
-        encode_varint_u64_loop(u32(protou64_hi(v)), u32(protou64_lo(v)), None)
+        let hi = u32(protou64_hi(v));
+        let lo = u32(protou64_lo(v));
+        if (hi == 0) {
+            encode_varint_pos(lo)
+        } else {
+            encode_varint_u64_loop(hi, lo, None)
+        }
     }
 
     /// Decode a base-128 varint into ProtoU64, enforcing the 10-byte and 64-bit overflow bounds.
@@ -184,7 +216,7 @@ pub mod acr_proto {
         } else {
             let b = al_at(buf, pos);
             let payload = (b & 127);
-            let cont = (!((b & 128) == 0));
+            let cont = (b >= 128);
             if ((idx == 9) && (payload > 1)) {
                 err("varint: 10th byte overflows 64-bit unsigned range")
             } else {
@@ -202,34 +234,97 @@ pub mod acr_proto {
 
     /// Decode a Protobuf base-128 varint starting at pos into (Ok (cons ProtoU64 next-pos)).
     pub fn proto_decode_varint_u64(buf: String, pos: i64) -> Result<(ProtoU64, i64), String> {
+        let n = buf.len();
         if (pos < 0) {
             err("varint: negative offset")
+        } else if (pos >= n) {
+            err("varint: truncated input")
         } else {
-            decode_varint_u64_loop(buf, buf.len(), pos, 0, 0, 0)
+            let b0 = al_at(buf, pos);
+            if (b0 < 128) {
+                ok(cons(make_protou64(0, b0), al_wrap((pos + 1))))
+            } else {
+                let p1 = al_wrap((pos + 1));
+                if (p1 >= n) {
+                    err("varint: truncated input")
+                } else {
+                    let b1 = al_at(buf, p1);
+                    if (b1 < 128) {
+                        ok(cons(make_protou64(0, ((b0 & 127) | al_wrap((b1 << 7)))), al_wrap((pos + 2))))
+                    } else {
+                        decode_varint_u64_loop(buf, n, pos, 0, 0, 0)
+                    }
+                }
+            }
         }
     }
 
     /// Encode a signed 61-bit i64 as a Protobuf varint (negative values use 10-byte two's complement).
     pub fn proto_encode_varint(n: i64) -> String {
-        proto_encode_varint_u64(proto_i64_to_u64(n))
+        if (n >= 0) {
+            encode_varint_pos(n)
+        } else {
+            encode_varint_neg(n)
+        }
     }
 
-    /// Decode a Protobuf varint starting at pos into a signed 61-bit i64.
-    pub fn proto_decode_varint(buf: String, pos: i64) -> Result<(i64, i64), String> {
-        let __xar_m = proto_decode_varint_u64(buf, pos);
-        if false {
-            err(e)
-        } else if false {
-            let __xar_m_2 = proto_u64_to_i64(head(p));
+    /// Fast-path varint decoder for 3..8-byte non-negative values (up to 56 bits), falling back to
+    /// proto-decode-varint-u64 on 9..10-byte varints.
+    // local
+    fn decode_varint_i64_loop(buf: String, n: i64, pos: i64, shift: i64, acc: i64, start: i64) -> Result<(i64, i64), String> {
+        if (pos >= n) {
+            err("varint: truncated input")
+        } else if (shift >= 56) {
+            let __xar_m = proto_decode_varint_u64(buf, start);
             if false {
                 err(e)
             } else if false {
-                ok(cons(v, tail(p)))
+                let __xar_m_2 = proto_u64_to_i64(head(p));
+                if false {
+                    err(e)
+                } else if false {
+                    ok(cons(v, tail(p)))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         } else {
-            None
+            let b = al_at(buf, pos);
+            let val = (acc | al_wrap(((b & 127) << (shift & 63))));
+            if (b < 128) {
+                ok(cons(val, al_wrap((pos + 1))))
+            } else {
+                decode_varint_i64_loop(buf, n, al_wrap((pos + 1)), al_wrap((shift + 7)), val, start)
+            }
+        }
+    }
+
+    /// Decode a Protobuf varint starting at pos into a signed 61-bit i64.
+    pub fn proto_decode_varint(buf: String, pos: i64) -> Result<(i64, i64), String> {
+        let n = buf.len();
+        if (pos < 0) {
+            err("varint: negative offset")
+        } else if (pos >= n) {
+            err("varint: truncated input")
+        } else {
+            let b0 = al_at(buf, pos);
+            if (b0 < 128) {
+                ok(cons(b0, al_wrap((pos + 1))))
+            } else {
+                let p1 = al_wrap((pos + 1));
+                if (p1 >= n) {
+                    err("varint: truncated input")
+                } else {
+                    let b1 = al_at(buf, p1);
+                    if (b1 < 128) {
+                        ok(cons(((b0 & 127) | al_wrap((b1 << 7))), al_wrap((pos + 2))))
+                    } else {
+                        decode_varint_i64_loop(buf, n, al_wrap((pos + 2)), 14, ((b0 & 127) | al_wrap(((b1 & 127) << 7))), pos)
+                    }
+                }
+            }
         }
     }
 
@@ -255,25 +350,46 @@ pub mod acr_proto {
 
     /// Encode a signed 61-bit integer using Protobuf sint64 ZigZag varint encoding.
     pub fn proto_encode_sint64(n: i64) -> String {
-        proto_encode_varint_u64(proto_zigzag_encode_u64(proto_i64_to_u64(n)))
+        if ((n >= -288230376151711744) && (n < 288230376151711744)) {
+            encode_varint_pos((if (n < 0) { al_wrap((al_wrap((-2 * n)) - 1)) } else { al_wrap((n << 1)) }))
+        } else {
+            proto_encode_varint_u64(proto_zigzag_encode_u64(proto_i64_to_u64(n)))
+        }
     }
 
     /// Decode a Protobuf sint64 ZigZag varint starting at pos into a signed 61-bit i64.
     pub fn proto_decode_sint64(buf: String, pos: i64) -> Result<(i64, i64), String> {
-        let __xar_m = proto_decode_varint_u64(buf, pos);
-        if false {
-            err(e)
-        } else if false {
-            let __xar_m_2 = proto_u64_to_i64(proto_zigzag_decode_u64(head(p)));
-            if false {
-                err(e)
-            } else if false {
-                ok(cons(v, tail(p)))
-            } else {
-                None
-            }
+        let n = buf.len();
+        if (pos < 0) {
+            err("varint: negative offset")
+        } else if (pos >= n) {
+            err("varint: truncated input")
         } else {
-            None
+            let b0 = al_at(buf, pos);
+            if (b0 < 128) {
+                ok(
+                    cons(
+                        (if ((b0 & 1) == 1) { al_wrap((0 - al_wrap(((b0 >> 1) + 1)))) } else { (b0 >> 1) }),
+                        al_wrap((pos + 1))
+                    )
+                )
+            } else {
+                let __xar_m = proto_decode_varint_u64(buf, pos);
+                if false {
+                    err(e)
+                } else if false {
+                    let __xar_m_2 = proto_u64_to_i64(proto_zigzag_decode_u64(head(p)));
+                    if false {
+                        err(e)
+                    } else if false {
+                        ok(cons(v, tail(p)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -334,7 +450,7 @@ pub mod acr_proto {
 
     /// Encode a signed 61-bit i64 as 8 little-endian bytes (Protobuf fixed64/sfixed64).
     pub fn proto_encode_fixed64(v: i64) -> String {
-        proto_encode_fixed64_u64(proto_i64_to_u64(v))
+        bytes_u64(v)
     }
 
     /// Decode 8 little-endian bytes starting at pos into a signed 61-bit i64.
@@ -356,6 +472,12 @@ pub mod acr_proto {
         }
     }
 
+    /// Encode a validated field tag `(field-num << 3) | wire-type` directly without Result wrapping.
+    // local
+    fn encode_tag_raw(field_num: i64, wire_type: i64) -> String {
+        encode_varint_pos((al_wrap((field_num << 3)) | wire_type))
+    }
+
     /// Encode a Protobuf field tag `(field-num << 3) | wire-type` as a varint, failing closed on a field
     /// number outside 1..PB-MAX-FIELD-NUM or a wire type other than 0, 1, 2, or 5 (groups are unsupported).
     pub fn proto_encode_tag(field_num: i64, wire_type: i64) -> Result<String, String> {
@@ -364,20 +486,17 @@ pub mod acr_proto {
         } else if (!((wire_type == 0) || (wire_type == 1) || (wire_type == 2) || (wire_type == 5))) {
             err("tag: wire type must be 0, 1, 2, or 5")
         } else {
-            ok(proto_encode_varint((al_wrap((field_num << 3)) | wire_type)))
+            ok(encode_tag_raw(field_num, wire_type))
         }
     }
 
-    /// Prefix an encoded field value with a validated tag, propagating any tag error.
+    /// Prefix an encoded field value with a validated tag without intermediate Result allocation.
     // local
     fn tagged(num: i64, wire_type: i64, payload: String) -> Result<String, String> {
-        let __xar_m = proto_encode_tag(num, wire_type);
-        if false {
-            err(e)
-        } else if false {
-            ok(concat(tag, payload))
+        if ((num < 1) || (num > 536870911)) {
+            err("tag: field number out of valid range 1..536870911")
         } else {
-            None
+            ok(concat(encode_tag_raw(num, wire_type), payload))
         }
     }
 
@@ -432,9 +551,23 @@ pub mod acr_proto {
         }
     }
 
-    /// Encode a varint field (int32/int64/uint32/uint64/enum) with field number num.
+    /// Encode a varint field (int32/int64/uint32/uint64/enum) with field number num, packing
+    /// 1-byte tag + 1..3-byte positive varints into a single bytes-u32 write.
     pub fn proto_field_varint(num: i64, n: i64) -> Result<String, String> {
-        tagged(num, 0, proto_encode_varint(n))
+        if ((num < 1) || (num > 536870911)) {
+            err("tag: field number out of valid range 1..536870911")
+        } else if ((num <= 15) && (n >= 0) && (n < 2097152)) {
+            let tag = al_wrap((num << 3));
+            if (n < 128) {
+                ok((&(bytes_u32((tag | al_wrap((n << 8)))))[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else if (n < 16384) {
+                ok((&(bytes_u32((tag | (al_wrap((((n & 127) | 128) << 8)) | al_wrap(((n >> 7) << 16))))))[0..3] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            } else {
+                ok(bytes_u32((tag | (al_wrap((((n & 127) | 128) << 8)) | (al_wrap(((((n >> 7) & 127) | 128) << 16)) | al_wrap(((n >> 14) << 24)))))))
+            }
+        } else {
+            ok(concat(encode_tag_raw(num, 0), proto_encode_varint(n)))
+        }
     }
 
     /// Encode a full 64-bit unsigned varint field with field number num.
@@ -449,17 +582,17 @@ pub mod acr_proto {
 
     /// Encode a boolean field with field number num.
     pub fn proto_field_bool(num: i64, b: bool) -> Result<String, String> {
-        tagged(num, 0, proto_encode_varint((if al_truthy(b) { 1 } else { 0 })))
+        tagged(num, 0, bytes_byte((if al_truthy(b) { 1 } else { 0 })))
     }
 
     /// Encode a fixed32/sfixed32 field with field number num.
     pub fn proto_field_fixed32(num: i64, n: i64) -> Result<String, String> {
-        tagged(num, 5, proto_encode_fixed32(n))
+        tagged(num, 5, bytes_u32(u32(n)))
     }
 
     /// Encode a fixed64/sfixed64 field from a 61-bit i64 with field number num.
     pub fn proto_field_fixed64(num: i64, n: i64) -> Result<String, String> {
-        tagged(num, 1, proto_encode_fixed64(n))
+        tagged(num, 1, bytes_u64(n))
     }
 
     /// Encode a full 64-bit fixed64 field from ProtoU64 with field number num.
@@ -469,10 +602,13 @@ pub mod acr_proto {
 
     /// Encode a length-delimited bytes field, failing closed above the 16 MiB PB-MAX-LEN decode bound.
     pub fn proto_field_bytes(num: i64, data: String) -> Result<String, String> {
-        if (data.len() > 16777216) {
+        let n = data.len();
+        if (n > 16777216) {
             err("proto: length-delimited field exceeds 16 MiB bound")
+        } else if ((num < 1) || (num > 536870911)) {
+            err("tag: field number out of valid range 1..536870911")
         } else {
-            tagged(num, 2, concat(proto_encode_varint(data.len()), data))
+            ok(concat(encode_tag_raw(num, 2), encode_varint_pos(n), data))
         }
     }
 
@@ -486,39 +622,36 @@ pub mod acr_proto {
         proto_field_bytes(num, msg_bytes)
     }
 
-    /// Encode a single ProtoField record back to Protobuf wire bytes.
-    // local
-    fn encode_one_field(f: ProtoField) -> Result<String, String> {
-        let num = protofield_num(f);
-        match protofield_val(f) {
-            acr_proto::ProtoVal::PbVarint(u) => {
-                proto_field_varint_u64(num, u)
-            }
-            acr_proto::ProtoVal::PbFixed64(u) => {
-                proto_field_fixed64_u64(num, u)
-            }
-            acr_proto::ProtoVal::PbBytes(bs) => {
-                proto_field_bytes(num, bs)
-            }
-            acr_proto::ProtoVal::PbFixed32(v) => {
-                proto_field_fixed32(num, v)
-            }
-        }
-    }
-
-    /// Encode a list of ProtoField records into a concatenated Protobuf message byte string.
+    /// Encode a list of ProtoField records into a flat chunk list for single-pass bytes-concat.
     // local
     fn encode_fields_loop(fs: Vec<ProtoField>, acc: Vec<String>) -> Result<String, String> {
         if fs.is_none() {
             ok(bytes_concat(reverse(acc)))
         } else {
-            let __xar_m = encode_one_field(head(fs));
-            if false {
-                err(e)
-            } else if false {
-                encode_fields_loop(tail(fs), cons(s, acc))
+            let f = head(fs);
+            let num = protofield_num(f);
+            if ((num < 1) || (num > 536870911)) {
+                err("tag: field number out of valid range 1..536870911")
             } else {
-                None
+                match protofield_val(f) {
+                    acr_proto::ProtoVal::PbVarint(u) => {
+                        encode_fields_loop(tail(fs), cons(proto_encode_varint_u64(u), cons(encode_tag_raw(num, 0), acc)))
+                    }
+                    acr_proto::ProtoVal::PbFixed64(u) => {
+                        encode_fields_loop(tail(fs), cons(proto_encode_fixed64_u64(u), cons(encode_tag_raw(num, 1), acc)))
+                    }
+                    acr_proto::ProtoVal::PbBytes(bs) => {
+                        let blen = bs.len();
+                        if (blen > 16777216) {
+                            err("proto: length-delimited field exceeds 16 MiB bound")
+                        } else {
+                            encode_fields_loop(tail(fs), cons(bs, cons(encode_varint_pos(blen), cons(encode_tag_raw(num, 2), acc))))
+                        }
+                    }
+                    acr_proto::ProtoVal::PbFixed32(v) => {
+                        encode_fields_loop(tail(fs), cons(bytes_u32(u32(v)), cons(encode_tag_raw(num, 5), acc)))
+                    }
+                }
             }
         }
     }
@@ -547,7 +680,7 @@ pub mod acr_proto {
         }
     }
 
-    /// Decode packed repeated varints from a length-delimited byte slice.
+    /// Decode packed repeated varints from a length-delimited byte slice with 1-2 byte fast path.
     // local
     fn unpack_varints(data: String, n: i64, pos: i64, count: i64, acc: Vec<i64>) -> Result<Vec<i64>, String> {
         if (pos == n) {
@@ -555,13 +688,28 @@ pub mod acr_proto {
         } else if (count >= 1048576) {
             err("packed: exceeds maximum element count")
         } else {
-            let __xar_m = proto_decode_varint(data, pos);
-            if false {
-                err(e)
-            } else if false {
-                unpack_varints(data, n, tail(p), al_wrap((count + 1)), cons(head(p), acc))
+            let b0 = al_at(data, pos);
+            if (b0 < 128) {
+                unpack_varints(data, n, al_wrap((pos + 1)), al_wrap((count + 1)), cons(b0, acc))
             } else {
-                None
+                let p1 = al_wrap((pos + 1));
+                if (p1 >= n) {
+                    err("varint: truncated input")
+                } else {
+                    let b1 = al_at(data, p1);
+                    if (b1 < 128) {
+                        unpack_varints(data, n, al_wrap((pos + 2)), al_wrap((count + 1)), cons(((b0 & 127) | al_wrap((b1 << 7))), acc))
+                    } else {
+                        let __xar_m = proto_decode_varint(data, pos);
+                        if false {
+                            err(e)
+                        } else if false {
+                            unpack_varints(data, n, tail(p), al_wrap((count + 1)), cons(head(p), acc))
+                        } else {
+                            None
+                        }
+                    }
+                }
             }
         }
     }
@@ -760,71 +908,114 @@ pub mod acr_proto {
         }
     }
 
-    /// Decode one field value given field number and wire type starting at pos.
+    /// Decode one field value given validated field number and wire type and tail-continue msg loop.
     // local
-    fn decode_field_val(buf: String, n: i64, pos: i64, fnum: i64, wtype: i64) -> Result<(ProtoField, i64), String> {
+    fn decode_field_and_continue(buf: String, n: i64, pos: i64, fnum: i64, wtype: i64, count: i64, acc: Vec<ProtoField>) -> Result<Vec<ProtoField>, String> {
         if (wtype == 0) {
-            let __xar_m = proto_decode_varint_u64(buf, pos);
-            if false {
-                err(e)
-            } else if false {
-                ok(cons(make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(head(p))), tail(p)))
+            if (pos >= n) {
+                err("varint: truncated input")
             } else {
-                None
+                let b0 = al_at(buf, pos);
+                if (b0 < 128) {
+                    decode_msg_loop(buf, n, al_wrap((pos + 1)), al_wrap((count + 1)), cons(make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(make_protou64(0, b0))), acc))
+                } else {
+                    let p1 = al_wrap((pos + 1));
+                    if (p1 >= n) {
+                        err("varint: truncated input")
+                    } else {
+                        let b1 = al_at(buf, p1);
+                        if (b1 < 128) {
+                            decode_msg_loop(buf, n, al_wrap((pos + 2)), al_wrap((count + 1)), cons(
+                                make_protofield(
+                                    fnum,
+                                    0,
+                                    acr_proto::ProtoVal::PbVarint(make_protou64(0, ((b0 & 127) | al_wrap((b1 << 7)))))
+                                ),
+                                acc
+                            ))
+                        } else {
+                            let __xar_m = proto_decode_varint_u64(buf, pos);
+                            if false {
+                                err(e)
+                            } else if false {
+                                decode_msg_loop(buf, n, tail(p), al_wrap((count + 1)), cons(make_protofield(fnum, 0, acr_proto::ProtoVal::PbVarint(head(p))), acc))
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                }
             }
         } else if (wtype == 1) {
-            let __xar_m = proto_decode_fixed64_u64(buf, pos);
-            if false {
-                err(e)
-            } else if false {
-                ok(cons(make_protofield(fnum, 1, acr_proto::ProtoVal::PbFixed64(head(p))), tail(p)))
+            if (!(al_truthy(span_ok(pos, 8, n)))) {
+                err("fixed64: truncated input")
             } else {
-                None
+                let lo = bytes_u32_at(buf, pos);
+                let hi = bytes_u32_at(buf, al_wrap((pos + 4)));
+                decode_msg_loop(buf, n, al_wrap((pos + 8)), al_wrap((count + 1)), cons(make_protofield(fnum, 1, acr_proto::ProtoVal::PbFixed64(make_protou64(hi, lo))), acc))
             }
         } else if (wtype == 2) {
-            let __xar_m = proto_decode_varint_u64(buf, pos);
-            if false {
-                err(e)
-            } else if false {
-                let u = head(p);
-                let start = tail(p);
-                if ((!(protou64_hi(u) == 0)) || (protou64_lo(u) > 16777216)) {
-                    err("proto: length-delimited field exceeds 16 MiB bound")
-                } else {
-                    let end = al_wrap((start + protou64_lo(u)));
+            if (pos >= n) {
+                err("varint: truncated input")
+            } else {
+                let b0 = al_at(buf, pos);
+                if (b0 < 128) {
+                    let start = al_wrap((pos + 1));
+                    let end = al_wrap((start + b0));
                     if (end > n) {
                         err("proto: truncated length-delimited field")
                     } else {
-                        ok(
-                            cons(
-                                make_protofield(
-                                    fnum,
-                                    2,
-                                    acr_proto::ProtoVal::PbBytes((&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
-                                ),
-                                end
-                            )
-                        )
+                        decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(
+                            make_protofield(
+                                fnum,
+                                2,
+                                acr_proto::ProtoVal::PbBytes((&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                            ),
+                            acc
+                        ))
+                    }
+                } else {
+                    let __xar_m = proto_decode_varint_u64(buf, pos);
+                    if false {
+                        err(e)
+                    } else if false {
+                        let u = head(p);
+                        let start = tail(p);
+                        if ((!(protou64_hi(u) == 0)) || (protou64_lo(u) > 16777216)) {
+                            err("proto: length-delimited field exceeds 16 MiB bound")
+                        } else {
+                            let end = al_wrap((start + protou64_lo(u)));
+                            if (end > n) {
+                                err("proto: truncated length-delimited field")
+                            } else {
+                                decode_msg_loop(buf, n, end, al_wrap((count + 1)), cons(
+                                    make_protofield(
+                                        fnum,
+                                        2,
+                                        acr_proto::ProtoVal::PbBytes((&buf[start..end] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+                                    ),
+                                    acc
+                                ))
+                            }
+                        }
+                    } else {
+                        None
                     }
                 }
-            } else {
-                None
             }
         } else if (wtype == 5) {
-            let __xar_m = proto_decode_fixed32(buf, pos);
-            if false {
-                err(e)
-            } else if false {
-                ok(cons(make_protofield(fnum, 5, acr_proto::ProtoVal::PbFixed32(head(p))), tail(p)))
+            if (!(al_truthy(span_ok(pos, 4, n)))) {
+                err("fixed32: truncated input")
             } else {
-                None
+                decode_msg_loop(buf, n, al_wrap((pos + 4)), al_wrap((count + 1)), cons(make_protofield(fnum, 5, acr_proto::ProtoVal::PbFixed32(bytes_u32_at(buf, pos))), acc))
             }
         } else {
             err("proto: unsupported wire type")
         }
     }
 
-    /// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS.
+    /// Iteratively decode all fields in a Protobuf message buffer up to PB-MAX-FIELDS, fast-pathing
+    /// single-byte tags (field numbers 1..15) with zero intermediate tag/Result allocations.
     // local
     fn decode_msg_loop(buf: String, n: i64, pos: i64, count: i64, acc: Vec<ProtoField>) -> Result<Vec<ProtoField>, String> {
         if (pos == n) {
@@ -832,23 +1023,28 @@ pub mod acr_proto {
         } else if (count >= 1048576) {
             err("proto: exceeds maximum field count")
         } else {
-            let __xar_m = proto_decode_tag(buf, pos);
-            if false {
-                err(e)
-            } else if false {
-                let fnum = head(head(tp));
-                let wtype = tail(head(tp));
-                let vpos = tail(tp);
-                let __xar_m_2 = decode_field_val(buf, n, vpos, fnum, wtype);
+            let tb = al_at(buf, pos);
+            if (tb < 128) {
+                let fnum = (tb >> 3);
+                let wtype = (tb & 7);
+                if (fnum < 1) {
+                    err("tag: field number out of valid range 1..536870911")
+                } else if ((wtype == 3) || (wtype == 4)) {
+                    err("tag: deprecated group wire types 3 and 4 are unsupported")
+                } else if ((!(wtype == 0)) && (!(wtype == 1)) && (!(wtype == 2)) && (!(wtype == 5))) {
+                    err("tag: invalid wire type")
+                } else {
+                    decode_field_and_continue(buf, n, al_wrap((pos + 1)), fnum, wtype, count, acc)
+                }
+            } else {
+                let __xar_m = proto_decode_tag(buf, pos);
                 if false {
                     err(e)
                 } else if false {
-                    decode_msg_loop(buf, n, tail(fp), al_wrap((count + 1)), cons(head(fp), acc))
+                    decode_field_and_continue(buf, n, tail(tp), head(head(tp)), tail(head(tp)), count, acc)
                 } else {
                     None
                 }
-            } else {
-                None
             }
         }
     }
@@ -909,7 +1105,7 @@ pub mod acr_proto {
         if (n > 16777216) {
             err("grpc: payload exceeds 16 MiB bound")
         } else {
-            ok(bytes_concat(vec![bytes_byte((if al_truthy(compressed) { 1 } else { 0 })), encode_u32_be(n), payload]))
+            ok(concat(bytes_byte((if al_truthy(compressed) { 1 } else { 0 })), encode_u32_be(n), payload))
         }
     }
 

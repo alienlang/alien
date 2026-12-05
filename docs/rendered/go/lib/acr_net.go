@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 55 effectful]
+// [Alien pure view (go) | 106 fns, 0 structs | 55 effectful]
 package acr_net
 
 // Alien semantics helpers used below
@@ -135,6 +135,9 @@ type UdpDatagram = struct{ Head string; Tail struct{ Head string; Tail []int64 }
 
 // Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
 type ParsePosVal = struct{ Head int64; Tail int64 }
+
+// Parsed RFC-1035 DNS answer section pairing next byte offset with resolved IP strings.
+type DnsAnswersRes = struct{ Head int64; Tail []string }
 
 // Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
 type DnsParsedResp = struct{ Head AlSym; Tail []string }
@@ -551,6 +554,80 @@ func acrUdpClose(fd int64) bool {
 	return __acr_rt_udp_close(fd)
 }
 
+// Scan dotted-decimal IPv4 octets in s[pos..end) without allocating intermediate pairs.
+// local
+func ipv4LitScan(s string, pos int64, end int64, oct int64, acc int64, nd int64) bool {
+	if (pos >= end) {
+		return ((oct == 3) && (nd > 0))
+	} else {
+		c := alAt(s, pos)
+		if ((c >= 48) && (c <= 57)) {
+			nv := alWrap((alWrap((acc * 10)) + alWrap((c - 48))))
+			if ((nv > 255) || (nd >= 3)) {
+				return nil
+			} else {
+				return ipv4LitScan(s, alWrap((pos + 1)), end, oct, nv, alWrap((nd + 1)))
+			}
+		} else if ((c == 46) && (nd > 0) && (oct < 3)) {
+			return ipv4LitScan(s, alWrap((pos + 1)), end, alWrap((oct + 1)), 0, 0)
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return t iff s[start..end) is a valid dotted-decimal IPv4 literal without allocating substrings.
+// local
+func ipv4LitRangeP(s string, start int64, end int64) bool {
+	n := alWrap((end - start))
+	if ((n < 7) || (n > 15)) {
+		return nil
+	} else {
+		return ipv4LitScan(s, start, end, 0, 0, 0)
+	}
+}
+
+// Return t iff already-validated IPv4 literal s has no leading zeros in any octet (already canonical).
+// local
+func ipv4CanonicalP(s string, pos int64, n int64, atStart bool) bool {
+	if (pos >= n) {
+		return true
+	} else {
+		c := alAt(s, pos)
+		if (c == 46) {
+			return ipv4CanonicalP(s, alWrap((pos + 1)), n, true)
+		} else if (alTruthy(atStart) &&
+			(c == 48) &&
+			(alWrap((pos + 1)) < n) &&
+			(!(alAt(s, alWrap((pos + 1))) == 46))) {
+			return nil
+		} else {
+			return ipv4CanonicalP(s, alWrap((pos + 1)), n, nil)
+		}
+	}
+}
+
+// Return t iff s contains any ASCII uppercase letter A..Z.
+// local
+func dnsHasUpperP(s string, pos int64, n int64) bool {
+	if (pos >= n) {
+		return nil
+	} else {
+		c := alAt(s, pos)
+		if ((c >= 65) && (c <= 90)) {
+			return true
+		} else {
+			return dnsHasUpperP(s, alWrap((pos + 1)), n)
+		}
+	}
+}
+
+// Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
+// local
+func ipv4LiteralP(s string) bool {
+	return ipv4LitRangeP(s, 0, alLen(s))
+}
+
 // Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
 // local
 func ipv4ParseOct(s string, pos int64, n int64, acc int64, nd int64) *ParsePosVal {
@@ -577,67 +654,38 @@ func ipv4ParseOct(s string, pos int64, n int64, acc int64, nd int64) *ParsePosVa
 	}
 }
 
-// Check whether s[pos..n) consists of rem remaining dotted-decimal IPv4 octets.
-// local
-func ipv4LitLoop(s string, pos int64, n int64, oct int64) bool {
-	r := ipv4ParseOct(s, pos, n, 0, 0)
-	if (r == nil) {
-		return nil
-	} else {
-		npos := alHead(r)
-		if (oct == 3) {
-			return (npos == n)
-		} else if ((npos < n) && (alAt(s, npos) == 46)) {
-			return ipv4LitLoop(s, alWrap((npos + 1)), n, alWrap((oct + 1)))
-		} else {
-			return nil
-		}
-	}
-}
-
-// Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
-// local
-func ipv4LiteralP(s string) bool {
-	n := alLen(s)
-	if ((n < 7) || (n > 15)) {
-		return nil
-	} else {
-		return ipv4LitLoop(s, 0, n, 0)
-	}
-}
-
 // Return t iff byte c is an ASCII hexadecimal digit.
 // local
 func hexDigitP(c int64) bool {
 	return (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102)) || ((c >= 65) && (c <= 70)))
 }
 
-// Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
+// Scan 1..4 ASCII hex digits in s[pos..end), returning the next byte offset or -1 if invalid.
 // local
-func ipv6ScanHex(s string, pos int64, n int64, nd int64) *ParsePosVal {
-	if (pos >= n) {
+func ipv6ScanHexEnd(s string, pos int64, end int64, nd int64) int64 {
+	if (pos >= end) {
 		if (nd > 0) {
-			return alCons(pos, nd)
+			return pos
 		} else {
-			panic("non-exhaustive")
+			return -1
 		}
 	} else if alTruthy(hexDigitP(alAt(s, pos))) {
 		if (nd >= 4) {
-			return nil
+			return -1
 		} else {
-			return ipv6ScanHex(s, alWrap((pos + 1)), n, alWrap((nd + 1)))
+			return ipv6ScanHexEnd(s, alWrap((pos + 1)), end, alWrap((nd + 1)))
 		}
 	} else if (nd > 0) {
-		return alCons(pos, nd)
+		return pos
 	} else {
-		return nil
+		return -1
 	}
 }
 
-// Validate IPv6 groups starting at pos with ng groups seen and has-dc tracking "::".
+// Validate IPv6 groups in s[pos..end) with ng groups seen and has-dc tracking "::", zero allocations.
 // local
-func ipv6LitLoop(s string, pos int64, n int64, ng int64, hasDc bool) bool {
-	if (pos >= n) {
+func ipv6LitLoop(s string, pos int64, end int64, ng int64, hasDc bool) bool {
+	if (pos >= end) {
 		if alTruthy(hasDc) {
 			return (ng < 8)
 		} else {
@@ -646,66 +694,69 @@ func ipv6LitLoop(s string, pos int64, n int64, ng int64, hasDc bool) bool {
 	} else if (ng >= 8) {
 		return nil
 	} else {
-		r := ipv6ScanHex(s, pos, n, 0)
-		if (r == nil) {
+		npos := ipv6ScanHexEnd(s, pos, end, 0)
+		if (npos < 0) {
 			return nil
-		} else {
-			npos := alHead(r)
-			if ((npos < n) && (alAt(s, npos) == 46)) {
-				return alAnd(
-					alOr((ng > 0), func() any { return hasDc }),
-					func() any {
-						return alAnd(
-							(ng <= 6),
-							func() any {
-								return alAnd(
-									ipv4LiteralP(alSub(s, pos, n)),
-									func() any {
-										return func() any { if alTruthy(hasDc) { return (alWrap((ng + 2)) < 8) }; return (alWrap((ng + 2)) == 8) }()
-									},
-								)
-							},
-						)
-					},
-				)
-			} else if (npos == n) {
-				if alTruthy(hasDc) {
-					return (alWrap((ng + 1)) < 8)
-				} else {
-					return (alWrap((ng + 1)) == 8)
-				}
-			} else if (!(alAt(s, npos) == 58)) {
-				return nil
-			} else if (alWrap((npos + 1)) == n) {
-				return nil
-			} else if (alAt(s, alWrap((npos + 1))) == 58) {
-				if alTruthy(hasDc) {
-					return nil
-				} else {
-					return ipv6LitLoop(s, alWrap((npos + 2)), n, alWrap((ng + 1)), true)
-				}
+		} else if ((npos < end) && (alAt(s, npos) == 46)) {
+			return alAnd(
+				alOr((ng > 0), func() any { return hasDc }),
+				func() any {
+					return alAnd(
+						(ng <= 6),
+						func() any {
+							return alAnd(
+								ipv4LitRangeP(s, pos, end),
+								func() any {
+									return func() any { if alTruthy(hasDc) { return (alWrap((ng + 2)) < 8) }; return (alWrap((ng + 2)) == 8) }()
+								},
+							)
+						},
+					)
+				},
+			)
+		} else if (npos == end) {
+			if alTruthy(hasDc) {
+				return (alWrap((ng + 1)) < 8)
 			} else {
-				return ipv6LitLoop(s, alWrap((npos + 1)), n, alWrap((ng + 1)), hasDc)
+				return (alWrap((ng + 1)) == 8)
 			}
+		} else if (!(alAt(s, npos) == 58)) {
+			return nil
+		} else if (alWrap((npos + 1)) == end) {
+			return nil
+		} else if (alAt(s, alWrap((npos + 1))) == 58) {
+			if alTruthy(hasDc) {
+				return nil
+			} else {
+				return ipv6LitLoop(s, alWrap((npos + 2)), end, alWrap((ng + 1)), true)
+			}
+		} else {
+			return ipv6LitLoop(s, alWrap((npos + 1)), end, alWrap((ng + 1)), hasDc)
 		}
+	}
+}
+
+// Return t iff s[start..end) is a valid IPv6 literal without allocating substrings.
+// local
+func ipv6LitRangeP(s string, start int64, end int64) bool {
+	n := alWrap((end - start))
+	if ((n < 2) || (n > 45)) {
+		return nil
+	} else if (alAt(s, start) == 58) {
+		if (alAt(s, alWrap((start + 1))) == 58) {
+			return ipv6LitLoop(s, alWrap((start + 2)), end, 0, true)
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		return ipv6LitLoop(s, start, end, 0, nil)
 	}
 }
 
 // Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped).
 // local
 func ipv6LiteralP(s string) bool {
-	n := alLen(s)
-	if ((n < 2) || (n > 45)) {
-		return nil
-	} else if (alAt(s, 0) == 58) {
-		if (alAt(s, 1) == 58) {
-			return ipv6LitLoop(s, 2, n, 0, true)
-		} else {
-			panic("non-exhaustive")
-		}
-	} else {
-		return ipv6LitLoop(s, 0, n, 0, nil)
-	}
+	return ipv6LitRangeP(s, 0, alLen(s))
 }
 
 // Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
@@ -782,18 +833,6 @@ func dnsStripComment(s string, pos int64, end int64, semiP bool) int64 {
 	}
 }
 
-// Split s[pos..end) on horizontal whitespace into a list of non-empty tokens.
-// local
-func dnsSplitWs(s string, pos int64, end int64, acc []string) []string {
-	p0 := dnsSkipWs(s, pos, end)
-	if (p0 >= end) {
-		return reverse(acc)
-	} else {
-		p1 := dnsScanTok(s, p0, end)
-		return dnsSplitWs(s, p1, end, alCons(alSub(s, p0, p1), acc))
-	}
-}
-
 // Find the next newline byte (10) in s[pos..n), returning n if none.
 // local
 func dnsFindNl(s string, pos int64, n int64) int64 {
@@ -817,36 +856,64 @@ func dnsStrMemP(x string, xs []string) bool {
 	}
 }
 
-// Return t iff any hostname token in names matches target-lc case-insensitively.
+// Return t iff s[pos..pos+tlen) equals already-lowercased target-lc ASCII case-insensitively.
 // local
-func dnsHostMatchP(targetLc string, names []string) bool {
-	if (names == nil) {
-		return nil
-	} else if alEqual(targetLc, stringDowncase(alHead(names))) {
+func dnsAsciiEqLcP(s string, pos int64, targetLc string, ti int64, tlen int64) bool {
+	if (ti >= tlen) {
 		return true
 	} else {
-		return dnsHostMatchP(targetLc, alTail(names))
+		c0 := alAt(s, alWrap((pos + ti)))
+		c := func() any { if ((c0 >= 65) && (c0 <= 90)) { return alWrap((c0 + 32)) }; return c0 }()
+		if (c == alAt(targetLc, ti)) {
+			return dnsAsciiEqLcP(s, pos, targetLc, alWrap((ti + 1)), tlen)
+		} else {
+			panic("non-exhaustive")
+		}
 	}
 }
 
-// Scan /etc/hosts lines collecting all IP addresses matching target-lc.
+// Scan whitespace-separated hostname tokens in txt[pos..lim) for an ASCII case-insensitive match to target-lc.
 // local
-func dnsHostsLoop(txt string, pos int64, n int64, targetLc string, acc []string) []string {
+func dnsHostsLineMatchP(txt string, pos int64, lim int64, targetLc string, tlen int64) bool {
+	p0 := dnsSkipWs(txt, pos, lim)
+	if (p0 >= lim) {
+		return nil
+	} else {
+		p1 := dnsScanTok(txt, p0, lim)
+		if ((alWrap((p1 - p0)) == tlen) && alTruthy(dnsAsciiEqLcP(txt, p0, targetLc, 0, tlen))) {
+			return true
+		} else {
+			return dnsHostsLineMatchP(txt, p1, lim, targetLc, tlen)
+		}
+	}
+}
+
+// Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines.
+// local
+func dnsHostsLoop(txt string, pos int64, n int64, targetLc string, tlen int64, acc []string) []string {
 	if (pos >= n) {
 		return reverse(acc)
 	} else {
 		nl := dnsFindNl(txt, pos, n)
 		lim := dnsStripComment(txt, pos, nl, nil)
-		toks := dnsSplitWs(txt, pos, lim, nil)
 		nextPos := func() any { if (nl < n) { return alWrap((nl + 1)) }; return n }()
-		if (pairp(toks) &&
-			pairp(alTail(toks)) &&
-			(alTruthy(ipv4LiteralP(alHead(toks))) || alTruthy(ipv6LiteralP(alHead(toks)))) &&
-			alTruthy(dnsHostMatchP(targetLc, alTail(toks))) &&
-			(!(alTruthy(dnsStrMemP(alHead(toks), acc))))) {
-			return dnsHostsLoop(txt, nextPos, n, targetLc, alCons(alHead(toks), acc))
+		ip0 := dnsSkipWs(txt, pos, lim)
+		if (ip0 >= lim) {
+			return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc)
 		} else {
-			return dnsHostsLoop(txt, nextPos, n, targetLc, acc)
+			ip1 := dnsScanTok(txt, ip0, lim)
+			if ((ip1 < lim) &&
+				alTruthy(dnsHostsLineMatchP(txt, ip1, lim, targetLc, tlen)) &&
+				(alTruthy(ipv4LitRangeP(txt, ip0, ip1)) || alTruthy(ipv6LitRangeP(txt, ip0, ip1)))) {
+				ip := alSub(txt, ip0, ip1)
+				if alTruthy(dnsStrMemP(ip, acc)) {
+					return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc)
+				} else {
+					return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, alCons(ip, acc))
+				}
+			} else {
+				return dnsHostsLoop(txt, nextPos, n, targetLc, tlen, acc)
+			}
 		}
 	}
 }
@@ -859,11 +926,13 @@ func dnsLookupHosts(host string) []string {
 	if (alLen(txt) == 0) {
 		return nil
 	} else {
-		return dnsHostsLoop(txt, 0, alLen(txt), stringDowncase(host), nil)
+		hlen := alLen(host)
+		lc := func() any { if alTruthy(dnsHasUpperP(host, 0, hlen)) { return stringDowncase(host) }; return host }()
+		return dnsHostsLoop(txt, 0, alLen(txt), lc, hlen, nil)
 	}
 }
 
-// Scan /etc/resolv.conf lines collecting valid nameserver IP strings.
+// Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines.
 // local
 func dnsResolvLoop(txt string, pos int64, n int64, acc []string) []string {
 	if (pos >= n) {
@@ -871,16 +940,32 @@ func dnsResolvLoop(txt string, pos int64, n int64, acc []string) []string {
 	} else {
 		nl := dnsFindNl(txt, pos, n)
 		lim := dnsStripComment(txt, pos, nl, true)
-		toks := dnsSplitWs(txt, pos, lim, nil)
 		nextPos := func() any { if (nl < n) { return alWrap((nl + 1)) }; return n }()
-		if (pairp(toks) &&
-			pairp(alTail(toks)) &&
-			alEqual(alHead(toks), "nameserver") &&
-			(alTruthy(ipv4LiteralP(nth(1, toks))) || alTruthy(ipv6LiteralP(nth(1, toks)))) &&
-			(!(alTruthy(dnsStrMemP(nth(1, toks), acc))))) {
-			return dnsResolvLoop(txt, nextPos, n, alCons(nth(1, toks), acc))
-		} else {
+		k0 := dnsSkipWs(txt, pos, lim)
+		if (k0 >= lim) {
 			return dnsResolvLoop(txt, nextPos, n, acc)
+		} else {
+			k1 := dnsScanTok(txt, k0, lim)
+			if ((alWrap((k1 - k0)) == 10) && alTruthy(stringEqAt(txt, k0, "nameserver"))) {
+				v0 := dnsSkipWs(txt, k1, lim)
+				if (v0 >= lim) {
+					return dnsResolvLoop(txt, nextPos, n, acc)
+				} else {
+					v1 := dnsScanTok(txt, v0, lim)
+					if (alTruthy(ipv4LitRangeP(txt, v0, v1)) || alTruthy(ipv6LitRangeP(txt, v0, v1))) {
+						ip := alSub(txt, v0, v1)
+						if alTruthy(dnsStrMemP(ip, acc)) {
+							return dnsResolvLoop(txt, nextPos, n, acc)
+						} else {
+							return dnsResolvLoop(txt, nextPos, n, alCons(ip, acc))
+						}
+					} else {
+						return dnsResolvLoop(txt, nextPos, n, acc)
+					}
+				}
+			} else {
+				return dnsResolvLoop(txt, nextPos, n, acc)
+			}
 		}
 	}
 }
@@ -897,19 +982,28 @@ func dnsParseResolvConf() []string {
 	}
 }
 
-// Encode an unsigned 16-bit integer as a 2-byte big-endian string.
-// local
-func dnsU16Bytes(v int64) string {
-	return bytesConcat([]any{bytesByte((alShr(v, 8) & 255)), bytesByte((v & 255))})
-}
-
 // Read an unsigned 16-bit big-endian integer from pkt at byte offset off.
 // local
 func dnsReadU16(pkt string, off int64) int64 {
 	return (alWrap(alShl(alAt(pkt, off), 8)) | alAt(pkt, alWrap((off + 1))))
 }
 
-// Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
+// Return t iff s[pos..end) contains no NUL, ASCII control characters, whitespace, or DEL.
+// local
+func dnsBytesCleanP(s string, pos int64, end int64) bool {
+	if (pos >= end) {
+		return true
+	} else {
+		c := alAt(s, pos)
+		if ((c <= 32) || (c == 127)) {
+			return nil
+		} else {
+			return dnsBytesCleanP(s, alWrap((pos + 1)), end)
+		}
+	}
+}
+
+// Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes.
 // local
 func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 	if (pos >= n) {
@@ -919,7 +1013,7 @@ func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 		dot := func() any { if ((dot0 >= 0) && (dot0 < n)) { return dot0 }; return -1 }()
 		end := func() any { if (dot < 0) { return n }; return dot }()
 		llen := alWrap((end - pos))
-		if ((llen <= 0) || (llen > 63)) {
+		if ((llen <= 0) || (llen > 63) || (!(alTruthy(dnsBytesCleanP(s, pos, end))))) {
 			return nil
 		} else {
 			acc1 := alCons(alSub(s, pos, end), alCons(bytesByte(llen), acc))
@@ -932,7 +1026,7 @@ func dnsEncodeLabels(s string, pos int64, n int64, acc []string) *string {
 	}
 }
 
-// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
+// Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes.
 // local
 func dnsEncodeQname(host string) *string {
 	n0 := alLen(host)
@@ -944,51 +1038,43 @@ func dnsEncodeQname(host string) *string {
 	}
 }
 
-// Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
+// Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname.
 // local
-func dnsBuildQuery(txid int64, host string, qtype int64) *string {
-	qname := dnsEncodeQname(host)
-	if (qname == nil) {
-		return nil
-	} else {
-		return bytesConcat(
-			[]any{
-				dnsU16Bytes(txid),
-				dnsU16Bytes(256),
-				dnsU16Bytes(1),
-				dnsU16Bytes(0),
-				dnsU16Bytes(0),
-				dnsU16Bytes(0),
-				qname,
-				dnsU16Bytes(qtype),
-				dnsU16Bytes(1),
-			},
-		)
-	}
+func dnsBuildQueryQname(txid int64, qname string, qtype int64) string {
+	hdr0 := bytesU32(((alShr(txid, 8) & 255) | (alWrap(alShl((txid & 255), 8)) | 65536)))
+	hdr1 := bytesU64(256)
+	tail := bytesU32(((alShr(qtype, 8) & 255) | (alWrap(alShl((qtype & 255), 8)) | 16777216)))
+	return alCat(hdr0, hdr1, qname, tail)
 }
 
-// Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
+// Validate a DNS name chain at off with segment lower bound base, cumulative wire length nlen <= 255,
+// and strictly backward compression pointers (12 <= ptr < base, max 16 hops) preventing loops and forward jumps.
 // local
-func dnsValidateName(pkt string, off int64, plen int64, jumps int64) bool {
+func dnsValidateName(pkt string, off int64, base int64, plen int64, nlen int64, jumps int64) bool {
 	if ((off < 12) || (off >= plen) || (jumps > 16)) {
 		return nil
 	} else {
 		b := alAt(pkt, off)
 		if (b == 0) {
-			return true
+			return (alWrap((nlen + 1)) <= 255)
 		} else if ((b & 192) == 192) {
 			if (alWrap((off + 1)) >= plen) {
 				return nil
 			} else {
 				ptr := (alWrap(alShl((b & 63), 8)) | alAt(pkt, alWrap((off + 1))))
-				return dnsValidateName(pkt, ptr, plen, alWrap((jumps + 1)))
+				if ((ptr < 12) || (ptr >= base)) {
+					return nil
+				} else {
+					return dnsValidateName(pkt, ptr, ptr, plen, nlen, alWrap((jumps + 1)))
+				}
 			}
 		} else if ((b & 192) == 0) {
+			nlen1 := alWrap((alWrap((nlen + 1)) + b))
 			next := alWrap((alWrap((off + 1)) + b))
-			if (next > plen) {
+			if ((nlen1 > 254) || (next >= plen)) {
 				return nil
 			} else {
-				return dnsValidateName(pkt, next, plen, jumps)
+				return dnsValidateName(pkt, next, base, plen, nlen1, jumps)
 			}
 		} else {
 			return nil
@@ -996,32 +1082,40 @@ func dnsValidateName(pkt string, off int64, plen int64, jumps int64) bool {
 	}
 }
 
-// Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
+// Skip an RFC-1035 domain name starting at off (segment start base, cumulative wire length nlen <= 255),
+// rejecting forward/header/looping compression pointers and truncated labels. Returns next offset or -1.
 // local
-func dnsSkipName(pkt string, off int64, plen int64, jumps int64) int64 {
-	if ((off < 12) || (off >= plen) || (jumps > 16)) {
+func dnsSkipName(pkt string, off int64, base int64, plen int64, nlen int64) int64 {
+	if ((off < 12) || (off >= plen)) {
 		return -1
 	} else {
 		b := alAt(pkt, off)
 		if (b == 0) {
-			return alWrap((off + 1))
+			if (alWrap((nlen + 1)) <= 255) {
+				return alWrap((off + 1))
+			} else {
+				return -1
+			}
 		} else if ((b & 192) == 192) {
 			if (alWrap((off + 1)) >= plen) {
 				return -1
 			} else {
 				ptr := (alWrap(alShl((b & 63), 8)) | alAt(pkt, alWrap((off + 1))))
-				if alTruthy(dnsValidateName(pkt, ptr, plen, alWrap((jumps + 1)))) {
+				if ((ptr < 12) || (ptr >= base)) {
+					return -1
+				} else if alTruthy(dnsValidateName(pkt, ptr, ptr, plen, nlen, 1)) {
 					return alWrap((off + 2))
 				} else {
 					return -1
 				}
 			}
 		} else if ((b & 192) == 0) {
+			nlen1 := alWrap((alWrap((nlen + 1)) + b))
 			next := alWrap((alWrap((off + 1)) + b))
-			if (next > plen) {
+			if ((nlen1 > 254) || (next >= plen)) {
 				return -1
 			} else {
-				return dnsSkipName(pkt, next, plen, jumps)
+				return dnsSkipName(pkt, next, base, plen, nlen1)
 			}
 		} else {
 			return -1
@@ -1029,17 +1123,54 @@ func dnsSkipName(pkt string, off int64, plen int64, jumps int64) int64 {
 	}
 }
 
-// Skip rem DNS question entries starting at off, returning next offset or -1 on error.
+// Compare rem label bytes in pkt[po..) and qname[qo..) ASCII case-insensitively.
 // local
-func dnsSkipQuestions(pkt string, off int64, plen int64, rem int64) int64 {
+func dnsLabelEqCiP(pkt string, po int64, qname string, qo int64, rem int64) bool {
 	if (rem <= 0) {
-		return off
+		return true
 	} else {
-		off1 := dnsSkipName(pkt, off, plen, 0)
-		if ((off1 < 0) || (alWrap((off1 + 4)) > plen)) {
+		a0 := alAt(pkt, po)
+		b0 := alAt(qname, qo)
+		a := func() any { if ((a0 >= 65) && (a0 <= 90)) { return alWrap((a0 + 32)) }; return a0 }()
+		b := func() any { if ((b0 >= 65) && (b0 <= 90)) { return alWrap((b0 + 32)) }; return b0 }()
+		if (a == b) {
+			return dnsLabelEqCiP(pkt, alWrap((po + 1)), qname, alWrap((qo + 1)), alWrap((rem - 1)))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// Verify that the uncompressed Question QNAME at pkt[off..plen) matches wire qname case-insensitively.
+// Returns the byte offset immediately after the Question QNAME, or -1 on mismatch or truncation.
+// local
+func dnsMatchQname(pkt string, off int64, plen int64, qname string, qoff int64, qlen int64) int64 {
+	if ((qoff >= qlen) || (off >= plen)) {
+		return -1
+	} else {
+		qb := alAt(qname, qoff)
+		pb := alAt(pkt, off)
+		if (!(qb == pb)) {
+			return -1
+		} else if (qb == 0) {
+			if (alWrap((qoff + 1)) == qlen) {
+				return alWrap((off + 1))
+			} else {
+				return -1
+			}
+		} else if ((alWrap((alWrap((qoff + 1)) + qb)) > qlen) || (alWrap((alWrap((off + 1)) + pb)) >= plen)) {
+			return -1
+		} else if (!(alTruthy(dnsLabelEqCiP(pkt, alWrap((off + 1)), qname, alWrap((qoff + 1)), qb)))) {
 			return -1
 		} else {
-			return dnsSkipQuestions(pkt, alWrap((off1 + 4)), plen, alWrap((rem - 1)))
+			return dnsMatchQname(
+				pkt,
+				alWrap((alWrap((off + 1)) + pb)),
+				plen,
+				qname,
+				alWrap((alWrap((qoff + 1)) + qb)),
+				qlen,
+			)
 		}
 	}
 }
@@ -1050,19 +1181,44 @@ func dnsFmtIpv4Rdata(pkt string, off int64) string {
 	return alCat(alStr(alAt(pkt, off)), ".", alStr(alAt(pkt, alWrap((off + 1)))), ".", alStr(alAt(pkt, alWrap((off + 2)))), ".", alStr(alAt(pkt, alWrap((off + 3)))))
 }
 
-// Format a 16-bit integer v in lowercase hexadecimal without leading zeros.
+// Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
 // local
-func dnsHex16Loop(v int64, sh int64, started bool, acc []string) string {
-	if (sh < 0) {
-		return bytesConcat(reverse(acc))
+func dnsHexNib(nib int64) int64 {
+	if (nib < 10) {
+		return alWrap((48 + nib))
 	} else {
-		nib := (alShr(v, sh) & 15)
-		if ((!(nib == 0)) || alTruthy(started) || (sh == 0)) {
-			ch := func() any { if (nib < 10) { return alWrap((48 + nib)) }; return alWrap((87 + nib)) }()
-			return dnsHex16Loop(v, alWrap((sh - 4)), true, alCons(bytesByte(ch), acc))
+		return alWrap((87 + nib))
+	}
+}
+
+// Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice.
+// local
+func dnsHex16(v int64) string {
+	if (v < 16) {
+		return bytesByte(dnsHexNib(v))
+	} else {
+		c0 := dnsHexNib((alShr(v, 12) & 15))
+		c1 := dnsHexNib((alShr(v, 8) & 15))
+		c2 := dnsHexNib((alShr(v, 4) & 15))
+		c3 := dnsHexNib((v & 15))
+		w4 := bytesU32((c0 | (alWrap(alShl(c1, 8)) | (alWrap(alShl(c2, 16)) | alWrap(alShl(c3, 24))))))
+		if (v >= 4096) {
+			return w4
+		} else if (v >= 256) {
+			return alSub(w4, 1, 4)
 		} else {
-			return dnsHex16Loop(v, alWrap((sh - 4)), nil, acc)
+			return alSub(w4, 2, 4)
 		}
+	}
+}
+
+// Drop k leading elements from a list of 16-bit words.
+// local
+func dnsDropWords(ws []int64, k int64) []int64 {
+	if ((k <= 0) || (ws == nil)) {
+		return ws
+	} else {
+		return dnsDropWords(alTail(ws), alWrap((k - 1)))
 	}
 }
 
@@ -1103,18 +1259,18 @@ func dnsIpv6BestRun(ws []int64, i int64, curPos int64, curLen int64, bestPos int
 	}
 }
 
-// Emit canonical RFC-5952 IPv6 text chunks from 8 16-bit groups.
+// Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i.
 // local
 func dnsFmtIpv6Loop(ws []int64, i int64, bpos int64, blen int64, acc []string) string {
-	if (i >= 8) {
+	if ((i >= 8) || (ws == nil)) {
 		return bytesConcat(reverse(acc))
 	} else if ((blen >= 2) && (i == bpos)) {
-		return dnsFmtIpv6Loop(ws, alWrap((i + blen)), bpos, blen, alCons("::", acc))
+		return dnsFmtIpv6Loop(dnsDropWords(ws, blen), alWrap((i + blen)), bpos, blen, alCons("::", acc))
 	} else {
-		sep := func() any { if ((i > 0) && (!((blen >= 2) && (i == alWrap((bpos + blen)))))) { return ":" }; return "" }()
-		grp := dnsHex16Loop(nth(i, ws), 12, nil, nil)
-		acc1 := func() any { if (alLen(sep) > 0) { return alCons(grp, alCons(sep, acc)) }; return alCons(grp, acc) }()
-		return dnsFmtIpv6Loop(ws, alWrap((i + 1)), bpos, blen, acc1)
+		needSep := ((i > 0) && (!((blen >= 2) && (i == alWrap((bpos + blen))))))
+		grp := dnsHex16(alHead(ws))
+		acc1 := func() any { if alTruthy(needSep) { return alCons(grp, alCons(":", acc)) }; return alCons(grp, acc) }()
+		return dnsFmtIpv6Loop(alTail(ws), alWrap((i + 1)), bpos, blen, acc1)
 	}
 }
 
@@ -1126,14 +1282,35 @@ func dnsFmtIpv6Rdata(pkt string, off int64) string {
 	return dnsFmtIpv6Loop(ws, 0, alHead(br), alTail(br), nil)
 }
 
-// Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
-// Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
+// Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error.
 // local
-func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int64, acc []string) []string {
+func dnsSkipRrs(pkt string, off int64, plen int64, rem int64) int64 {
 	if (rem <= 0) {
-		return reverse(acc)
+		return off
 	} else {
-		off1 := dnsSkipName(pkt, off, plen, 0)
+		off1 := dnsSkipName(pkt, off, off, plen, 0)
+		if ((off1 < 0) || (alWrap((off1 + 10)) > plen)) {
+			return -1
+		} else {
+			rdlen := dnsReadU16(pkt, alWrap((off1 + 8)))
+			next := alWrap((alWrap((off1 + 10)) + rdlen))
+			if (next > plen) {
+				return -1
+			} else {
+				return dnsSkipRrs(pkt, next, plen, alWrap((rem - 1)))
+			}
+		}
+	}
+}
+
+// Parse rem DNS answer RRs starting at off, returning (cons next-off ips) or nil on any malformed RR.
+// Rejects truncated RRs, bad names, and IN A / AAAA records with invalid RDLENGTH.
+// local
+func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int64, acc []string) *DnsAnswersRes {
+	if (rem <= 0) {
+		return alCons(off, reverse(acc))
+	} else {
+		off1 := dnsSkipName(pkt, off, off, plen, 0)
 		if ((off1 < 0) || (alWrap((off1 + 10)) > plen)) {
 			return nil
 		} else {
@@ -1144,16 +1321,20 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 			next := alWrap((rdata + rdlen))
 			if (next > plen) {
 				return nil
+			} else if ((rclass == 1) && (rtype == 1) && (!(rdlen == 4))) {
+				return nil
+			} else if ((rclass == 1) && (rtype == 28) && (!(rdlen == 16))) {
+				return nil
 			} else {
 				acc1 := func() any {
-					if ((rclass == 1) && (rtype == 1) && (rdlen == 4) && ((wantQtype == 0) || (wantQtype == 1))) {
+					if ((rclass == 1) && (rtype == 1) && ((wantQtype == 0) || (wantQtype == 1))) {
 						ip := dnsFmtIpv4Rdata(pkt, rdata)
 						if alTruthy(dnsStrMemP(ip, acc)) {
 							return acc
 						} else {
 							return alCons(ip, acc)
 						}
-					} else if ((rclass == 1) && (rtype == 28) && (rdlen == 16) && ((wantQtype == 0) || (wantQtype == 28))) {
+					} else if ((rclass == 1) && (rtype == 28) && ((wantQtype == 0) || (wantQtype == 28))) {
 						ip := dnsFmtIpv6Rdata(pkt, rdata)
 						if alTruthy(dnsStrMemP(ip, acc)) {
 							return acc
@@ -1171,9 +1352,10 @@ func dnsParseAnswers(pkt string, off int64, plen int64, rem int64, wantQtype int
 }
 
 // Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
-// Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
+// Rejects non-zero OPCODE/RCODE, TC=1, QDCOUNT > 1, mismatched questions, impossible header counts,
+// and truncated or malformed Answer, Authority, or Additional RRs.
 // local
-func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) *DnsParsedResp {
+func dnsParseResponse(pkt string, expectedTxid int64, expectedQname string, wantQtype int64) *DnsParsedResp {
 	plen := alLen(pkt)
 	if (plen < 12) {
 		return nil
@@ -1182,16 +1364,45 @@ func dnsParseResponse(pkt string, expectedTxid int64, wantQtype int64) *DnsParse
 		flags := dnsReadU16(pkt, 2)
 		if ((!(txid == expectedTxid)) || ((flags & 32768) == 0)) {
 			return nil
-		} else if ((!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
+		} else if ((!((flags & 30720) == 0)) || (!((flags & 15) == 0)) || (!((flags & 512) == 0))) {
 			return alCons(alSym("ok"), nil)
 		} else {
 			qdcount := dnsReadU16(pkt, 4)
 			ancount := dnsReadU16(pkt, 6)
-			aoff := dnsSkipQuestions(pkt, 12, plen, qdcount)
-			if (aoff < 0) {
+			nscount := dnsReadU16(pkt, 8)
+			arcount := dnsReadU16(pkt, 10)
+			aoff := func() any {
+				if (qdcount == 0) {
+					return 12
+				} else if (qdcount == 1) {
+					qend := dnsMatchQname(pkt, 12, plen, expectedQname, 0, alLen(expectedQname))
+					if ((qend < 0) || (alWrap((qend + 4)) > plen)) {
+						return -1
+					} else {
+						qtype := dnsReadU16(pkt, qend)
+						qclass := dnsReadU16(pkt, alWrap((qend + 2)))
+						if ((qclass == 1) && ((wantQtype == 0) || (qtype == wantQtype))) {
+							return alWrap((qend + 4))
+						} else {
+							return -1
+						}
+					}
+				} else {
+					return -1
+				}
+			}()
+			totalRrs := alWrap((ancount + alWrap((nscount + arcount))))
+			if ((aoff < 0) || (alWrap((totalRrs * 11)) > alWrap((plen - aoff)))) {
 				return alCons(alSym("ok"), nil)
 			} else {
-				return alCons(alSym("ok"), dnsParseAnswers(pkt, aoff, plen, ancount, wantQtype, nil))
+				ans := dnsParseAnswers(pkt, aoff, plen, ancount, wantQtype, nil)
+				if (ans == nil) {
+					return alCons(alSym("ok"), nil)
+				} else if (dnsSkipRrs(pkt, alHead(ans), plen, alWrap((nscount + arcount))) < 0) {
+					return alCons(alSym("ok"), nil)
+				} else {
+					return alCons(alSym("ok"), alTail(ans))
+				}
 			}
 		}
 	}
@@ -1259,47 +1470,50 @@ func dnsParseIpv6Groups(s string, pos int64, n int64, inTail bool, head []int64,
 	if (pos >= n) {
 		return alCons(head, tail)
 	} else {
-		r := ipv6ScanHex(s, pos, n, 0)
-		if (r == nil) {
+		npos := ipv6ScanHexEnd(s, pos, n, 0)
+		if (npos < 0) {
 			return alCons(head, tail)
-		} else {
-			npos := alHead(r)
-			if ((npos < n) && (alAt(s, npos) == 46)) {
-				ws := dnsParseIpv4Words(s, pos, n)
-				w0 := nth(0, ws)
-				w1 := nth(1, ws)
-				if alTruthy(inTail) {
-					return alCons(head, alCons(w1, alCons(w0, tail)))
-				} else {
-					return alCons(alCons(w1, alCons(w0, head)), tail)
-				}
+		} else if ((npos < n) && (alAt(s, npos) == 46)) {
+			ws := dnsParseIpv4Words(s, pos, n)
+			w0 := nth(0, ws)
+			w1 := nth(1, ws)
+			if alTruthy(inTail) {
+				return alCons(head, alCons(w1, alCons(w0, tail)))
 			} else {
-				w := dnsParseHexVal(s, pos, npos, 0)
-				head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
-				tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
-				if (npos >= n) {
-					return alCons(head1, tail1)
-				} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
-					return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
-				} else {
-					return dnsParseIpv6Groups(s, alWrap((npos + 1)), n, inTail, head1, tail1)
-				}
+				return alCons(alCons(w1, alCons(w0, head)), tail)
+			}
+		} else {
+			w := dnsParseHexVal(s, pos, npos, 0)
+			head1 := func() any { if alTruthy(inTail) { return head }; return alCons(w, head) }()
+			tail1 := func() any { if alTruthy(inTail) { return alCons(w, tail) }; return tail }()
+			if (npos >= n) {
+				return alCons(head1, tail1)
+			} else if ((alWrap((npos + 1)) < n) && (alAt(s, alWrap((npos + 1))) == 58)) {
+				return dnsParseIpv6Groups(s, alWrap((npos + 2)), n, true, head1, tail1)
+			} else {
+				return dnsParseIpv6Groups(s, alWrap((npos + 1)), n, inTail, head1, tail1)
 			}
 		}
 	}
 }
 
-// Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
-// replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
-// lowercase form for IPv6. Non-literals are returned unchanged.
+// Canonicalize a validated nameserver literal into rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 form
+// without re-validating or allocating when already canonical (e.g. "127.0.0.1", "::1", "::").
 // local
-func dnsCanonicalIp(ip string) string {
+func dnsCanonicalIp(ip string, isV4 bool, isV6 bool) string {
 	if alEqual(ip, "localhost") {
 		return "127.0.0.1"
-	} else if alTruthy(ipv4LiteralP(ip)) {
-		os := ipv4Octets(ip, 0, alLen(ip), nil)
-		return alCat(alStr(nth(0, os)), ".", alStr(nth(1, os)), ".", alStr(nth(2, os)), ".", alStr(nth(3, os)))
-	} else if (!alTruthy(ipv6LiteralP(ip))) {
+	} else if alTruthy(isV4) {
+		n := alLen(ip)
+		if alTruthy(ipv4CanonicalP(ip, 0, n, true)) {
+			return ip
+		} else {
+			os := ipv4Octets(ip, 0, n, nil)
+			return alCat(alStr(nth(0, os)), ".", alStr(nth(1, os)), ".", alStr(nth(2, os)), ".", alStr(nth(3, os)))
+		}
+	} else if (!alTruthy(isV6)) {
+		return ip
+	} else if (alEqual(ip, "::1") || alEqual(ip, "::")) {
 		return ip
 	} else {
 		n := alLen(ip)
@@ -1314,14 +1528,27 @@ func dnsCanonicalIp(ip string) string {
 	}
 }
 
+// Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums.
+// local
+func dnsClampTimeout(timeoutMs int64, defaultMs int64) int64 {
+	if (timeoutMs <= 0) {
+		return defaultMs
+	} else if (timeoutMs > 86400000) {
+		return 86400000
+	} else {
+		return timeoutMs
+	}
+}
+
 // Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-// Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+// Accepts only datagrams from server-ip:server-port; counts skips-left only on bad packets from
+// the queried server so spoofed traffic from unrelated ports cannot abort the query early.
 // local
 // !caps: !io
-func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort int64, deadlineNs int64) []string {
+func dnsRecvLoop(fd int64, txid int64, qname string, qtype int64, serverIp string, serverPort int64, deadlineNs int64, skipsLeft int64) []string {
 	now := sysTimeNs()
 	remNs := alWrap((deadlineNs - now))
-	if (remNs <= 0) {
+	if ((remNs <= 0) || (skipsLeft <= 0)) {
 		return nil
 	} else {
 		remMs0 := alWrap(alDiv(alWrap((remNs + 999999)), 1000000))
@@ -1333,13 +1560,13 @@ func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort 
 			peerIp := nth(1, rec)
 			peerPort := nth(2, rec)
 			if ((!(alEqual(peerIp, serverIp))) || (!(peerPort == serverPort))) {
-				return dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs)
+				return dnsRecvLoop(fd, txid, qname, qtype, serverIp, serverPort, deadlineNs, skipsLeft)
 			} else {
-				parsed := dnsParseResponse(alHead(rec), txid, qtype)
+				parsed := dnsParseResponse(alHead(rec), txid, qname, qtype)
 				if pairp(parsed) {
 					return alTail(parsed)
 				} else {
-					return dnsRecvLoop(fd, txid, qtype, serverIp, serverPort, deadlineNs)
+					return dnsRecvLoop(fd, txid, qname, qtype, serverIp, serverPort, deadlineNs, alWrap((skipsLeft - 1)))
 				}
 			}
 		}
@@ -1347,53 +1574,102 @@ func dnsRecvLoop(fd int64, txid int64, qtype int64, serverIp string, serverPort 
 }
 
 // Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
-// Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+// Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/malformed input or response.
 // !caps: !io
 func acrDnsQueryServer(host string, serverIp string, serverPort int64, qtype int64, timeoutMs int64) []string {
-	tmo := func() any { if (timeoutMs <= 0) { return 2000 }; return timeoutMs }()
-	now := sysTimeNs()
-	txid0 := (alShr(now, 4) & 65535)
-	txid := func() any { if (txid0 == 0) { return 1 }; return txid0 }()
-	pkt := dnsBuildQuery(txid, host, qtype)
-	if (pkt == nil) {
+	if ((serverPort < 1) || (serverPort > 65535) || (qtype < 0) || (qtype > 65535)) {
 		return nil
 	} else {
-		canonSrv := dnsCanonicalIp(serverIp)
-		bindHost := func() any { if alTruthy(ipv6LiteralP(serverIp)) { return "::" }; return "0.0.0.0" }()
-		bp := acrUdpBindOpt(bindHost, 0)
-		if (bp == nil) {
+		isV4 := ipv4LiteralP(serverIp)
+		isV6 := func() any { if alTruthy(isV4) { return nil }; return ipv6LiteralP(serverIp) }()
+		srvOk := alOr(
+			isV4,
+			func() any {
+				return alOr(isV6, func() any { return alEqual(serverIp, "localhost") })
+			},
+		)
+		if (!alTruthy(srvOk)) {
 			return nil
 		} else {
-			fd := alHead(bp)
-			sent := acrUdpSendToOpt(fd, serverIp, serverPort, pkt, tmo)
-			if (sent == nil) {
-				acrUdpClose(fd)
+			qname := dnsEncodeQname(host)
+			if (qname == nil) {
 				return nil
 			} else {
-				res := dnsRecvLoop(
-					fd,
-					txid,
-					qtype,
-					canonSrv,
-					serverPort,
-					alWrap((sysTimeNs() + alWrap((tmo * 1000000)))),
-				)
-				acrUdpClose(fd)
-				return res
+				tmo := dnsClampTimeout(timeoutMs, 2000)
+				now := sysTimeNs()
+				txid0 := ((alShr(now, 4) | alShr(now, 20)) & 65535)
+				txid := func() any { if (txid0 == 0) { return 1 }; return txid0 }()
+				pkt := dnsBuildQueryQname(txid, qname, qtype)
+				canonSrv := dnsCanonicalIp(serverIp, isV4, isV6)
+				bindHost := func() any { if alTruthy(isV6) { return "::" }; return "0.0.0.0" }()
+				bp := acrUdpBindOpt(bindHost, 0)
+				if (bp == nil) {
+					return nil
+				} else {
+					fd := alHead(bp)
+					sent := acrUdpSendToOpt(fd, canonSrv, serverPort, pkt, tmo)
+					if ((sent == nil) || (!(sent == alLen(pkt)))) {
+						acrUdpClose(fd)
+						return nil
+					} else {
+						res := dnsRecvLoop(
+							fd,
+							txid,
+							qname,
+							qtype,
+							canonSrv,
+							serverPort,
+							alWrap((sysTimeNs() + alWrap((tmo * 1000000)))),
+							256,
+						)
+						acrUdpClose(fd)
+						return res
+					}
+				}
 			}
 		}
 	}
 }
 
-// Append elements of ys not already in xs (preserving order).
+// Collect elements of ys not present in xs or acc (in reverse order).
+// local
+func dnsMergeFilter(xs []string, ys []string, acc []string) []string {
+	if (ys == nil) {
+		return reverse(acc)
+	} else if (alTruthy(dnsStrMemP(alHead(ys), xs)) || alTruthy(dnsStrMemP(alHead(ys), acc))) {
+		return dnsMergeFilter(xs, alTail(ys), acc)
+	} else {
+		return dnsMergeFilter(xs, alTail(ys), alCons(alHead(ys), acc))
+	}
+}
+
+// Append elements of ys not already in xs (preserving order in linear time).
 // local
 func dnsMergeIps(xs []string, ys []string) []string {
 	if (ys == nil) {
 		return xs
-	} else if alTruthy(dnsStrMemP(alHead(ys), xs)) {
-		return dnsMergeIps(xs, alTail(ys))
+	} else if (xs == nil) {
+		return dnsMergeFilter(nil, ys, nil)
 	} else {
-		return dnsMergeIps(append(xs, []any{alHead(ys)}), alTail(ys))
+		extra := dnsMergeFilter(xs, ys, nil)
+		if (extra == nil) {
+			return xs
+		} else {
+			return append(xs, extra)
+		}
+	}
+}
+
+// Split remaining budget rem-ns evenly across slots without overflowing 61-bit fixnums.
+// local
+func dnsSlotTimeoutMs(remNs int64, slots int64) int64 {
+	remMs := alWrap(alDiv(alWrap((remNs + 999999)), 1000000))
+	s := func() any { if (slots < 1) { return 1 }; return slots }()
+	per := alWrap(alDiv(alWrap((remMs + alWrap((s - 1)))), s))
+	if (per < 1) {
+		return 1
+	} else {
+		return per
 	}
 }
 
@@ -1411,21 +1687,12 @@ func dnsTryServers(host string, servers []string, deadlineNs int64) []string {
 		} else {
 			nsrv := alLen(servers)
 			slots4 := alWrap((nsrv * 2))
-			perMs0 := alWrap(alDiv(alWrap((remNs + alWrap((alWrap((slots4 * 1000000)) - 1)))), alWrap((slots4 * 1000000))))
-			perMs := func() any { if (perMs0 < 1) { return 1 }; return perMs0 }()
+			perMs := dnsSlotTimeoutMs(remNs, slots4)
 			srv := alHead(servers)
 			ips4 := acrDnsQueryServer(host, srv, 53, 1, perMs)
 			rem2Ns := alWrap((deadlineNs - sysTimeNs()))
 			slots6 := alWrap((slots4 - 1))
-			ips6 := func() any {
-				if (rem2Ns > 0) {
-					m2 := alWrap(alDiv(alWrap((rem2Ns + alWrap((alWrap((slots6 * 1000000)) - 1)))), alWrap((slots6 * 1000000))))
-					t2 := func() any { if (m2 < 1) { return 1 }; return m2 }()
-					return acrDnsQueryServer(host, srv, 53, 28, t2)
-				} else {
-					return nil
-				}
-			}()
+			ips6 := func() any { if (rem2Ns > 0) { return acrDnsQueryServer(host, srv, 53, 28, dnsSlotTimeoutMs(rem2Ns, slots6)) }; return nil }()
 			merged := dnsMergeIps(ips4, ips6)
 			if pairp(merged) {
 				return merged
@@ -1440,7 +1707,10 @@ func dnsTryServers(host string, servers []string, deadlineNs int64) []string {
 // Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
 // !caps: (!io !fs-ro !try)
 func acrDnsResolve(host string, timeoutMs int64) []string {
-	if (alTruthy(ipv4LiteralP(host)) || alTruthy(ipv6LiteralP(host))) {
+	hlen := alLen(host)
+	if ((hlen <= 0) || (hlen > 254) || (!(alTruthy(dnsBytesCleanP(host, 0, hlen))))) {
+		return nil
+	} else if (alTruthy(ipv4LiteralP(host)) || alTruthy(ipv6LiteralP(host))) {
 		return []any{host}
 	} else {
 		fromHosts := dnsLookupHosts(host)
@@ -1451,7 +1721,7 @@ func acrDnsResolve(host string, timeoutMs int64) []string {
 			if (servers == nil) {
 				return nil
 			} else {
-				tmo := func() any { if (timeoutMs <= 0) { return 3000 }; return timeoutMs }()
+				tmo := dnsClampTimeout(timeoutMs, 3000)
 				return dnsTryServers(host, servers, alWrap((sysTimeNs() + alWrap((tmo * 1000000)))))
 			}
 		}

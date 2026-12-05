@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -561,9 +561,23 @@ func xaStdFormatProgram(forms any) any {
 	}
 }
 
-// Recognizes ASCII whitespace bytes (space, tab, LF, CR) for the Lisp tokenizer.
+// Recognizes ASCII whitespace bytes (space, LF, tab, CR) for the Lisp tokenizer.
 func xaStdIsWs(cc any) any {
-	return (alEqual(cc, 32) || alEqual(cc, 9) || alEqual(cc, 10) || alEqual(cc, 13))
+	return ((cc == 32) || (cc == 10) || (cc == 9) || (cc == 13))
+}
+
+// Advances past contiguous ASCII whitespace in a tight 3-argument loop (Stage-0 compliant).
+func xaStdSkipWs(s string, idx int64, n int64) int64 {
+	if (idx >= n) {
+		return idx
+	} else {
+		cc := alAt(s, idx)
+		if ((cc == 32) || (cc == 10) || (cc == 9) || (cc == 13)) {
+			return xaStdSkipWs(s, alWrap((idx + 1)), n)
+		} else {
+			return idx
+		}
+	}
 }
 
 // Recognizes whitespace and punctuation that terminate a bare atom. The mask marks bytes
@@ -582,12 +596,25 @@ func xaStdSkipComment(s any, idx any, n any) any {
 	}
 }
 
-// Scans from after a bare atom's first byte to its delimiter or EOF, without allocating byte strings.
-func xaStdScanAtom(s any, idx any, n any) any {
-	if ((idx >= n) || alTruthy(xaStdIsDelim(alAt(s, idx)))) {
+// Scans from after a bare atom's first byte to its delimiter or EOF, with inlined delimiter test.
+func xaStdScanAtom(s string, idx int64, n int64) int64 {
+	if (idx >= n) {
 		return idx
 	} else {
-		return xaStdScanAtom(s, alWrap((idx + 1)), n)
+		cc := alAt(s, idx)
+		if (cc > 96) {
+			return xaStdScanAtom(s, alWrap((idx + 1)), n)
+		} else if (cc >= 60) {
+			if (cc == 96) {
+				return idx
+			} else {
+				return xaStdScanAtom(s, alWrap((idx + 1)), n)
+			}
+		} else if ((alShr(576482214255011328, cc) & 1) == 0) {
+			return xaStdScanAtom(s, alWrap((idx + 1)), n)
+		} else {
+			return idx
+		}
 	}
 }
 
@@ -782,16 +809,40 @@ func xaStdFlLitP(s any) any {
 	}
 }
 
-// Converts an atom span without allocating lowercase copies or testing number syntax on symbols.
+// Folds up to 18 ASCII decimal digits directly from s[idx..end) without slicing; returns -1 on any non-digit.
+func xaStdParseFixnum(s string, idx int64, end int64, acc int64) int64 {
+	if (idx >= end) {
+		return acc
+	} else {
+		d := alWrap((alAt(s, idx) - 48))
+		if ((d >= 0) && (d <= 9)) {
+			return xaStdParseFixnum(s, alWrap((idx + 1)), end, alWrap((alWrap((acc * 10)) + d)))
+		} else {
+			return -1
+		}
+	}
+}
+
+// Converts an atom span with zero heap allocation for t, nil, +, -, and <=18-digit fixnums.
 func xaStdParseAtom(s any, idx any, end any, cc any) any {
 	n := alWrap((end - idx))
-	if ((n == 1) && (cc == 46)) {
-		return xaStdDotMarker()
-	} else if ((n == 1) && ((cc == 116) || (cc == 84))) {
-		return true
-	} else {
-		text := alSub(s, idx, end)
-		if ((cc == 45) || (cc == 43) || ((cc >= 48) && (cc <= 57))) {
+	if ((cc >= 48) && (cc <= 57)) {
+		if (n == 1) {
+			return alWrap((cc - 48))
+		} else if (n <= 18) {
+			v := xaStdParseFixnum(s, alWrap((idx + 1)), end, alWrap((cc - 48)))
+			if (v >= 0) {
+				return v
+			} else {
+				text := alSub(s, idx, end)
+				if alTruthy(xaStdFlLitP(text)) {
+					return xaStdF64Parse(text)
+				} else {
+					return alSym(text)
+				}
+			}
+		} else {
+			text := alSub(s, idx, end)
 			if alTruthy(xaStdIsIntStr(text)) {
 				return alInt(text)
 			} else if alTruthy(xaStdFlLitP(text)) {
@@ -799,11 +850,57 @@ func xaStdParseAtom(s any, idx any, end any, cc any) any {
 			} else {
 				return alSym(text)
 			}
-		} else if ((n == 3) && ((cc == 110) || (cc == 78)) && alEqual(stringDowncase(text), "nil")) {
-			return nil
-		} else {
-			return alSym(text)
 		}
+	} else if (cc == 45) {
+		if (n == 1) {
+			return alSym("-")
+		} else if (n <= 19) {
+			v := xaStdParseFixnum(s, alWrap((idx + 1)), end, 0)
+			if (v >= 0) {
+				return alWrap((0 - v))
+			} else {
+				text := alSub(s, idx, end)
+				if alTruthy(xaStdFlLitP(text)) {
+					return xaStdF64Parse(text)
+				} else {
+					return alSym(text)
+				}
+			}
+		} else {
+			text := alSub(s, idx, end)
+			if alTruthy(xaStdIsIntStr(text)) {
+				return alInt(text)
+			} else if alTruthy(xaStdFlLitP(text)) {
+				return xaStdF64Parse(text)
+			} else {
+				return alSym(text)
+			}
+		}
+	} else if ((n == 1) && ((cc == 116) || (cc == 84))) {
+		return true
+	} else if ((n == 3) &&
+		((cc == 110) || (cc == 78)) &&
+		alTruthy(func() any {
+			c1 := alAt(s, alWrap((idx + 1)))
+			c2 := alAt(s, alWrap((idx + 2)))
+			return (((c1 == 105) || (c1 == 73)) && ((c2 == 108) || (c2 == 76)))
+		}())) {
+		return nil
+	} else if (cc == 43) {
+		if (n == 1) {
+			return alSym("+")
+		} else {
+			text := alSub(s, idx, end)
+			if alTruthy(xaStdFlLitP(text)) {
+				return xaStdF64Parse(text)
+			} else {
+				return alSym(text)
+			}
+		}
+	} else if ((n == 1) && (cc == 46)) {
+		return xaStdDotMarker()
+	} else {
+		return alSym(alSub(s, idx, end))
 	}
 }
 
@@ -888,12 +985,16 @@ func xaStdCloseVec(items []any) any {
 	return alApply(vec, xaStdFixDots(items, nil))
 }
 
-// Constructs the active frame's value after its delimiter and prefixes have been checked.
+// Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels.
 func xaStdCloseFrame(kind int64, items []any) any {
-	if (kind == 2) {
-		return xaStdCloseVec(items)
-	} else {
+	if (kind == 1) {
+		return reverse(items)
+	} else if (kind == 2) {
+		return alApply(vec, reverse(items))
+	} else if (kind == 5) {
 		return xaStdCloseList(items)
+	} else {
+		return xaStdCloseVec(items)
 	}
 }
 
@@ -906,9 +1007,9 @@ func xaStdParseEnd(items any, pfx any, parents any) []any {
 	}
 }
 
-// Wraps pending prefixes (neutralizing a quoted dot) and adds the value to the current frame.
+// Wraps pending prefixes and adds a non-dot value to the current frame.
 func xaStdAttach(val any, s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
-	v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(xaStdUndot(val), pfx) }()
+	v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(val, pfx) }()
 	return xaStdParseLoop(s, idx, n, alCons(v, items), nil, kind, parents)
 }
 
@@ -918,7 +1019,7 @@ func xaStdParseRparen(s string, idx int64, n int64, items any, pfx any, kind int
 		return xaStdTokLoop(s, idx, n, "Unexpected ')'")
 	} else if (!(pfx == nil)) {
 		return xaStdTokLoop(s, idx, n, "Dangling quote before ')'")
-	} else if ((kind == 2) && alTruthy(xaStdDotPenultP(items))) {
+	} else if ((kind == 6) && alTruthy(xaStdDotPenultP(items))) {
 		return xaStdTokLoop(s, idx, n, "Dotted pair syntax not allowed inside vector literal")
 	} else {
 		val := xaStdCloseFrame(kind, items)
@@ -947,16 +1048,19 @@ func xaStdParseDelimited(s string, idx int64, n int64, items any, pfx any, kind 
 	}
 }
 
-// Reads directly into reversed frame elements instead of building and then walking a token list.
+// Reads directly into reversed frame elements; bit 2 of kind marks frames containing a bare '.' sentinel.
 func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64, parents any) []any {
-	if (idx >= n) {
-		return xaStdParseEnd(items, pfx, parents)
+	idx_2 := xaStdSkipWs(s, idx, n)
+	if (idx_2 >= n) {
+		if ((parents == nil) && (pfx == nil) && (kind == 0)) {
+			return []any{alSym("ok"), reverse(items)}
+		} else {
+			return xaStdParseEnd(items, pfx, parents)
+		}
 	} else {
-		cc := alAt(s, idx)
-		next := alWrap((idx + 1))
-		if alTruthy(xaStdIsWs(cc)) {
-			return xaStdParseLoop(s, next, n, items, pfx, kind, parents)
-		} else if (cc == 40) {
+		cc := alAt(s, idx_2)
+		next := alWrap((idx_2 + 1))
+		if (cc == 40) {
 			return xaStdParseLoop(s, next, n, nil, nil, 1, alCons(alCons(alCons(kind, items), pfx), parents))
 		} else if (cc == 41) {
 			return xaStdParseRparen(s, next, n, items, pfx, kind, parents)
@@ -994,9 +1098,17 @@ func xaStdParseLoop(s string, idx int64, n int64, items any, pfx any, kind int64
 			return xaStdParseDelimited(s, next, n, items, pfx, kind, parents, cc)
 		} else {
 			end := xaStdScanAtom(s, next, n)
-			val := xaStdParseAtom(s, idx, end, cc)
-			v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(xaStdUndot(val), pfx) }()
-			return xaStdParseLoop(s, end, n, alCons(v, items), nil, kind, parents)
+			if ((end == next) && (cc == 46)) {
+				if (pfx == nil) {
+					return xaStdParseLoop(s, end, n, alCons(xaStdDotMarker(), items), nil, (kind | 4), parents)
+				} else {
+					return xaStdParseLoop(s, end, n, alCons(xaStdWrapQuotes(alSym("."), pfx), items), nil, kind, parents)
+				}
+			} else {
+				val := xaStdParseAtom(s, idx_2, end, cc)
+				v := func() any { if (pfx == nil) { return val }; return xaStdWrapQuotes(val, pfx) }()
+				return xaStdParseLoop(s, end, n, alCons(v, items), nil, kind, parents)
+			}
 		}
 	}
 }
@@ -2258,6 +2370,223 @@ func xaStdSortStrKeys(a any, b any, c any, d any, r4 any) any {
 	}
 }
 
+// Compares two pairs directly with eq and string fast paths before falling back to the iterative worklist.
+func xaStdCmpPair(a any, b any) any {
+	if alEq(a, b) {
+		return 0
+	} else {
+		ah := alHead(a)
+		bh := alHead(b)
+		if alEq(ah, bh) {
+			at := alTail(a)
+			bt := alTail(b)
+			if alEq(at, bt) {
+				return 0
+			} else if (stringp(at) && stringp(bt)) {
+				return xaStdCmpStr(at, bt)
+			} else {
+				return xaStdKcmpLoop(alCons(alCons(at, bt), nil))
+			}
+		} else if (stringp(ah) && stringp(bh)) {
+			c := xaStdCmpStr(ah, bh)
+			if (c == 0) {
+				return xaStdKcmpLoop(alCons(alCons(alTail(a), alTail(b)), nil))
+			} else {
+				return c
+			}
+		} else {
+			return xaStdKcmpLoop(alCons(alCons(ah, bh), alCons(alCons(alTail(a), alTail(b)), nil)))
+		}
+	}
+}
+
+// Compares equal-length vectors from index i with eq and string fast paths, falling back to the iterative worklist.
+func xaStdCmpVecAt(a any, b any, i any, n any) any {
+	if (i >= n) {
+		return 0
+	} else {
+		av := alVecRef(a, i)
+		bv := alVecRef(b, i)
+		next := alWrap((i + 1))
+		if alEq(av, bv) {
+			return xaStdCmpVecAt(a, b, next, n)
+		} else if (stringp(av) && stringp(bv)) {
+			c := xaStdCmpStr(av, bv)
+			if (c == 0) {
+				return xaStdCmpVecAt(a, b, next, n)
+			} else {
+				return c
+			}
+		} else {
+			return xaStdKcmpLoop(xaStdPushElems(a, b, alWrap((n - 1)), nil))
+		}
+	}
+}
+
+// Compares two vectors directly by length then elements without rank decoration overhead.
+func xaStdCmpVec(a any, b any) any {
+	if alEq(a, b) {
+		return 0
+	} else {
+		la := alLen(a)
+		lb := alLen(b)
+		if (la < lb) {
+			return -1
+		} else if (la > lb) {
+			return 1
+		} else {
+			return xaStdCmpVecAt(a, b, 0, la)
+		}
+	}
+}
+
+// Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run.
+func xaStdRmsMerge(r any, a any, b any, acc any, dir any) any {
+	if (a == nil) {
+		return xaStdMsRevOnto(b, acc)
+	} else if (b == nil) {
+		return xaStdMsRevOnto(a, acc)
+	} else if alTruthy(func() any {
+		c := func() any {
+			if (r == 5) {
+				return xaStdCmpPair(alHead(a), alHead(b))
+			} else if (r == 6) {
+				return xaStdCmpVec(alHead(a), alHead(b))
+			} else if (r == 0) {
+				return xaStdCmpNum(alHead(a), alHead(b))
+			} else {
+				return xaStdCmpF64(alHead(a), alHead(b))
+			}
+		}()
+		if (dir == 1) {
+			return (c <= 0)
+		} else {
+			return (c >= 0)
+		}
+	}()) {
+		return xaStdRmsMerge(r, alTail(a), b, alCons(alHead(a), acc), dir)
+	} else {
+		return xaStdRmsMerge(r, a, alTail(b), alCons(alHead(b), acc), dir)
+	}
+}
+
+// Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass.
+func xaStdRmsPass(r any, runs any, dir any, acc any) any {
+	if (runs == nil) {
+		return acc
+	} else if (alTail(runs) == nil) {
+		return alCons(reverse(alHead(runs)), acc)
+	} else {
+		return xaStdRmsPass(
+			r,
+			alTail(alTail(runs)),
+			dir,
+			alCons(xaStdRmsMerge(r, alHead(runs), alHead(alTail(runs)), nil, dir), acc),
+		)
+	}
+}
+
+// Alternates bottom-up merge passes over same-rank runs until one ascending list remains.
+func xaStdRmsLoop(r any, runs any, dir any) any {
+	if (alTail(runs) == nil) {
+		if (dir == 1) {
+			return alHead(runs)
+		} else {
+			return reverse(alHead(runs))
+		}
+	} else {
+		return xaStdRmsLoop(r, xaStdRmsPass(r, runs, dir, nil), alWrap((0 - dir)))
+	}
+}
+
+// Pairs raw keys into descending 2-element runs to skip pass 1 of undecorated same-rank merge sort.
+func xaStdRmsPairs(r any, ks any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		a := alHead(ks)
+		t1 := alTail(ks)
+		if (t1 == nil) {
+			return alCons(ks, acc)
+		} else {
+			b := alHead(t1)
+			c := func() any {
+				if (r == 5) {
+					return xaStdCmpPair(a, b)
+				} else if (r == 6) {
+					return xaStdCmpVec(a, b)
+				} else if (r == 0) {
+					return xaStdCmpNum(a, b)
+				} else {
+					return xaStdCmpF64(a, b)
+				}
+			}()
+			return xaStdRmsPairs(
+				r,
+				alTail(t1),
+				alCons(func() any { if (c <= 0) { return []any{b, a} }; return []any{a, b} }(), acc),
+			)
+		}
+	}
+}
+
+// Sorts a homogeneous same-rank bucket without allocating decoration tuples.
+func xaStdSortRank(r any, ks any) any {
+	if ((ks == nil) || (alTail(ks) == nil)) {
+		return ks
+	} else {
+		return xaStdRmsLoop(r, xaStdRmsPairs(r, ks, nil), -1)
+	}
+}
+
+// Concatenates two sorted rank buckets without copying when either side is empty.
+func xaStdCatBucket(a any, b any) any {
+	if (a == nil) {
+		return b
+	} else if (b == nil) {
+		return a
+	} else {
+		return append(a, b)
+	}
+}
+
+// Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them.
+func xaStdBucketLoop(ks any, b0 any, b1 any, b2 any, b3 any, b4 any, b5 any, b6 any, b7 any) any {
+	if (ks == nil) {
+		__th_1 := func() any { if ((b7 == nil) || (alTail(b7) == nil)) { return b7 }; return xaStdSortDecorated(b7) }()
+		__th_2 := xaStdCatBucket(xaStdSortRank(6, b6), __th_1)
+		__th_3 := xaStdCatBucket(xaStdSortRank(5, b5), __th_2)
+		__th_4 := xaStdCatBucket(b4, __th_3)
+		__th_5 := xaStdCatBucket(
+			func() any { if ((b3 == nil) || (alTail(b3) == nil)) { return b3 }; return xaStdSortDecorated(b3) }(),
+			__th_4,
+		)
+		__th_6 := xaStdCatBucket(xaStdSortKeys(b2), __th_5)
+		__th_7 := xaStdCatBucket(xaStdSortRank(1, b1), __th_6)
+		return xaStdCatBucket(xaStdSortRank(0, b0), __th_7)
+	} else {
+		k := alHead(ks)
+		rest := alTail(ks)
+		if stringp(k) {
+			return xaStdBucketLoop(rest, b0, b1, alCons(k, b2), b3, b4, b5, b6, b7)
+		} else if numberp(k) {
+			return xaStdBucketLoop(rest, alCons(k, b0), b1, b2, b3, b4, b5, b6, b7)
+		} else if symbolp(k) {
+			return xaStdBucketLoop(rest, b0, b1, b2, alCons(k, b3), b4, b5, b6, b7)
+		} else if pairp(k) {
+			return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, alCons(k, b5), b6, b7)
+		} else if vecp(k) {
+			return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, b5, alCons(k, b6), b7)
+		} else if (k == nil) {
+			return xaStdBucketLoop(rest, b0, b1, b2, b3, alCons(k, b4), b5, b6, b7)
+		} else if f64p(k) {
+			return xaStdBucketLoop(rest, b0, alCons(k, b1), b2, b3, b4, b5, b6, b7)
+		} else {
+			return xaStdBucketLoop(rest, b0, b1, b2, b3, b4, b5, b6, alCons(k, b7))
+		}
+	}
+}
+
 // Runtime hook (xfn___xa_sort_keys) sorting raw HAMT map-keys into deterministic canonical order.
 func xaStdSortKeys(ks any) any {
 	if (ks == nil) {
@@ -2279,7 +2608,7 @@ func xaStdSortKeys(ks any) any {
 					if (stringp(a) && stringp(b) && stringp(c)) {
 						return xaStdSort3Str(a, b, c, ks)
 					} else {
-						return xaStdSortDecorated(ks)
+						return xaStdBucketLoop(ks, nil, nil, nil, nil, nil, nil, nil, nil)
 					}
 				} else {
 					d := alHead(t3)
@@ -2288,12 +2617,12 @@ func xaStdSortKeys(ks any) any {
 						if (stringp(a) && stringp(b) && stringp(c) && stringp(d)) {
 							return xaStdSort4Str(a, b, c, d)
 						} else {
-							return xaStdSortDecorated(ks)
+							return xaStdBucketLoop(ks, nil, nil, nil, nil, nil, nil, nil, nil)
 						}
 					} else if (stringp(a) && stringp(b) && stringp(c) && stringp(d) && alTruthy(xaStdAllStrP(t4))) {
 						return xaStdSortStrKeys(a, b, c, d, t4)
 					} else {
-						return xaStdSortDecorated(ks)
+						return xaStdBucketLoop(ks, nil, nil, nil, nil, nil, nil, nil, nil)
 					}
 				}
 			}

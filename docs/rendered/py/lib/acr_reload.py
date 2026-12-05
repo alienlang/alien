@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 105 fns, 22 structs | 69 effectful]
+# [Alien pure view (python) | 125 fns, 22 structs | 76 effectful]
 # effects: spawn=5
 from __future__ import annotations
 from dataclasses import dataclass
@@ -59,7 +59,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_reload
 
-# export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
+# export: xaoinfo, xaoinfo-format, xaoinfo-obj-id, xaoinfo-arch, xaoinfo-flags, xaoinfo-text-len, xaoinfo-gdata-len, xaoinfo-cdata-len, xaoinfo-sha256-hex, xaoinfo-byte-len, reload-sha256-hex, reload-validate-xao-bytes, reload-validate-xao-file, reload-build-xao7-bytes, versionspec, versionspec-version, versionspec-metadata, versionspec-xao-info, make-version-spec, regmodentry, regmodentry-version, regmodentry-metadata, regmodentry-xao-info, reloadauditentry, reloadauditentry-seq, reloadauditentry-timestamp-ns, reloadauditentry-action, reloadauditentry-from-vsn, reloadauditentry-to-vsn, reloadauditentry-outcome, reloadauditentry-detail, reloadstatus, reloadstatus-version, reloadstatus-suspended, reloadstatus-queued-count, reloadstatus-upgrade-count, reloadstatus-downgrade-count, reloadstatus-rollback-count, reloadstatus-canary-active, reloadstatus-last-error, reloadstatus-shadow-divergences, fleetupgradereport, fleetupgradereport-strategy, fleetupgradereport-target-vsn, fleetupgradereport-upgraded-count, fleetupgradereport-rolled-back-count, fleetupgradereport-completed, fleetupgradereport-committed, fleetupgradereport-error, fleetupgradereport-workers, fleetworkeroutcome, fleetworkeroutcome-version, fleetworkeroutcome-upgrade, fleetworkeroutcome-rollback, fleetworkeroutcome-resume, fleetworkeroutcome-error, modactormsg, modactorpid, reloadregreq, reloadregresp, reloadregpid, reload-registry-start, reload-register-version, reload-load-xao-version, reload-get-version, reload-current-version, reload-history, reload-registry-stop, reloadsrvmsg, reloadsrvreply, reloadsrvpid, srvcall, srvcallreply, srvcallfailed, srvupgrade, srvupgradereply, srvsuspend, srvresume, srvboolreply, srvgetstatus, srvstatusreply, srvstop, srvstopped, reload-server-start, reload-call, reload-call-result, reload-cast, reload-upgrade, reload-downgrade, reload-suspend, reload-suspend-lease, reload-resume, reload-status, reload-server-stop, reload-fleet-start, reload-fleet-upgrade, reload-fleet-stop
 
 import result as res
 
@@ -209,6 +209,187 @@ def acr_reload__xao7_sum_sections(raw: str, idx: int, acc: int) -> int:
         else:
             return acr_reload__xao7_sum_sections(raw, al_wrap((idx + 1)), al_wrap((acc + v)))
 
+# Walk packed [u32 off, u32 len, name] definitions exactly to end. Every offset must lie in
+# [0, sec-len] below the linker's 29-bit local-reloc limit, and a data section must be non-empty.
+# local
+def acr_reload__xao7_defs_ok(bin: str, pos: int, end: int, sec_len: int, data: bool) -> bool:
+    if al_num_eq(pos, end):
+        return True
+    elif (al_wrap((pos + 8)) > end):
+        return None
+    else:
+        off = bytes_u32_at(bin, pos)
+        slen = bytes_u32_at(bin, al_wrap((pos + 4)))
+        return (
+            (
+                (
+                    (
+                        acr_reload__xao7_defs_ok(bin, al_wrap((al_wrap((pos + 8)) + slen)), end, sec_len, data)
+                        if (slen <= al_wrap((end - al_wrap((pos + 8)))))
+                        else None
+                    )
+                    if (not (al_truthy(data) and al_num_eq(sec_len, 0)))
+                    else None
+                )
+                if (off < 536870912)
+                else None
+            )
+            if (off <= sec_len)
+            else None
+        )
+
+# Count the packed [u32 len, bytes] relocation symbol names that exactly fill [pos, end), or -1.
+# local
+def acr_reload__xao7_syms_count(bin: str, pos: int, end: int, n: int) -> int:
+    if al_num_eq(pos, end):
+        return n
+    elif (al_wrap((pos + 4)) > end):
+        return -1
+    else:
+        slen = bytes_u32_at(bin, pos)
+        if (slen > al_wrap((end - al_wrap((pos + 4))))):
+            return -1
+        else:
+            return acr_reload__xao7_syms_count(bin, al_wrap((al_wrap((pos + 4)) + slen)), end, al_wrap((n + 1)))
+
+# A relocation target is a symbol-table index or a local code 0x80000000 | sec << 29 | off whose
+# offset stays inside that section (lens holds the text, gdata, mdata and cdata lengths).
+# local
+def acr_reload__xao7_target_ok(target: int, nsyms: int, lens: list[int]) -> bool:
+    if al_num_eq((target & 2147483648), 0):
+        return al_bool((target < nsyms))
+    else:
+        return al_bool(((target & 536870911) <= al_at(lens, ((target >> 29) & 3))))
+
+# Walk 8-byte [u32 site, u32 target] records. The patched field must fit its section: cdata (mode 0)
+# 8 bytes, x86-64 text (mode 1) 4, AArch64 text (mode 2) a word-aligned 4 except kind-3 ABS64 (8).
+# local
+def acr_reload__xao7_rels_ok(bin: str, pos: int, end: int, sec_len: int, mode: int, nsyms: int, lens: list[int]) -> bool:
+    if (pos >= end):
+        return al_bool(al_num_eq(pos, end))
+    else:
+        site = bytes_u32_at(bin, pos)
+        a64 = al_bool(al_num_eq(mode, 2))
+        kind = ((site >> 29) if al_truthy(a64) else 0)
+        off = ((site & 536870911) if al_truthy(a64) else site)
+        need = (8 if (al_num_eq(mode, 0) or al_num_eq(kind, 3)) else 4)
+        return (
+            (
+                (
+                    (
+                        acr_reload__xao7_rels_ok(bin, al_wrap((pos + 8)), end, sec_len, mode, nsyms, lens)
+                        if al_truthy(acr_reload__xao7_target_ok(bytes_u32_at(bin, al_wrap((pos + 4))), nsyms, lens))
+                        else None
+                    )
+                    if (al_wrap((off + need)) <= sec_len)
+                    else None
+                )
+                if ((not al_truthy(a64)) or al_num_eq(kind, 3) or al_num_eq((off & 3), 0))
+                else None
+            )
+            if (kind <= 3)
+            else None
+        )
+
+# Walk packed exports: a [u32 len, name] function, a 16-byte closure and an 8-byte cstring field
+# (local .cdata offset or external name, as in BTBL), then a u32 arity, exactly filling [pos, end).
+# local
+def acr_reload__xao7_exports_ok(bin: str, pos: int, end: int, clen: int) -> bool:
+    if al_num_eq(pos, end):
+        return True
+    elif (al_wrap((pos + 4)) > end):
+        return None
+    else:
+        slen = bytes_u32_at(bin, pos)
+        if (slen > al_wrap((end - al_wrap((pos + 4))))):
+            return None
+        else:
+            p1 = acr_reload__xao_btbl_field_end(bin, al_wrap((al_wrap((pos + 4)) + slen)), end, clen, 16)
+            p2 = (-1 if (p1 < 0) else acr_reload__xao_btbl_field_end(bin, p1, end, clen, 8))
+            return (
+                (
+                    acr_reload__xao7_exports_ok(bin, al_wrap((p2 + 4)), end, clen)
+                    if (al_wrap((p2 + 4)) <= end)
+                    else None
+                )
+                if (p2 >= 0)
+                else None
+            )
+
+# Walk packed [u32 len, name, u64 value] uniqueness or capability entries exactly filling [pos, end).
+# local
+def acr_reload__xao7_u64map_ok(bin: str, pos: int, end: int) -> bool:
+    if al_num_eq(pos, end):
+        return True
+    elif (al_wrap((pos + 12)) > end):
+        return None
+    else:
+        slen = bytes_u32_at(bin, pos)
+        return (
+            acr_reload__xao7_u64map_ok(bin, al_wrap((al_wrap((pos + 12)) + slen)), end)
+            if (slen <= al_wrap((end - al_wrap((pos + 12)))))
+            else None
+        )
+
+# Validate the internal framing the linker parses after decoding: definition tables, relocation
+# tables (sites and targets), relocation symbols, exports, and the uniqueness/capability tables.
+# local
+def acr_reload__xao7_tables_ok(raw: str, pos: list[int], lens: list[int], is_a64: bool) -> bool:
+    nsyms = acr_reload__xao7_syms_count(raw, al_at(pos, 12), al_at(pos, 13), 0)
+    return (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                acr_reload__xao7_u64map_ok(raw, al_at(pos, 17), al_at(pos, 18))
+                                                if al_truthy(acr_reload__xao7_u64map_ok(raw, al_at(pos, 16), al_at(pos, 17)))
+                                                else None
+                                            )
+                                            if al_truthy(acr_reload__xao7_u64map_ok(raw, al_at(pos, 15), al_at(pos, 16)))
+                                            else None
+                                        )
+                                        if al_truthy(acr_reload__xao7_exports_ok(raw, al_at(pos, 13), al_at(pos, 14), al_at(lens, 3)))
+                                        else None
+                                    )
+                                    if al_truthy(acr_reload__xao7_rels_ok(raw, al_at(pos, 11), al_at(pos, 12), al_at(lens, 3), 0, nsyms, lens))
+                                    else None
+                                )
+                                if al_truthy(acr_reload__xao7_rels_ok(raw, al_at(pos, 10), al_at(pos, 11), al_at(lens, 0), (2 if al_truthy(is_a64) else 1), nsyms, lens))
+                                else None
+                            )
+                            if (nsyms >= 0)
+                            else None
+                        )
+                        if al_truthy(acr_reload__xao7_defs_ok(raw, al_at(pos, 14), al_at(pos, 15), al_at(lens, 3), True))
+                        else None
+                    )
+                    if al_truthy(acr_reload__xao7_defs_ok(raw, al_at(pos, 9), al_at(pos, 10), al_at(lens, 3), True))
+                    else None
+                )
+                if al_truthy(acr_reload__xao7_defs_ok(raw, al_at(pos, 8), al_at(pos, 9), al_at(lens, 2), True))
+                else None
+            )
+            if al_truthy(acr_reload__xao7_defs_ok(raw, al_at(pos, 7), al_at(pos, 8), al_at(lens, 1), True))
+            else None
+        )
+        if al_truthy(acr_reload__xao7_defs_ok(raw, al_at(pos, 6), al_at(pos, 7), al_at(lens, 0), None))
+        else None
+    )
+
+# Start offsets of the 20 XAO7 sections (plus the payload end), accumulated from the header lengths.
+# local
+def acr_reload__xao7_positions(raw: str, idx: int, p: int, acc: list[int]) -> list[int]:
+    if (idx > 20):
+        return list(reverse(acc))
+    else:
+        return acr_reload__xao7_positions(raw, al_wrap((idx + 1)), (al_wrap((p + bytes_u32_at(raw, al_wrap((8 + al_wrap((idx * 4))))))) if (idx < 20) else p), cons(p, acc))
+
 # Validate a binary XAO7 (.xao2) payload against header, alignment, framing, and arch rules.
 # local
 def acr_reload__validate_xao7_bytes(raw: str, actual_sha: str, expected_arch: str | None) -> res.Result[AcrReload__XaoInfo, str]:
@@ -233,26 +414,17 @@ def acr_reload__validate_xao7_bytes(raw: str, actual_sha: str, expected_arch: st
             l_gb = bytes_u32_at(raw, 20)
             l_mb = bytes_u32_at(raw, 24)
             l_cb = bytes_u32_at(raw, 28)
-            l_td = bytes_u32_at(raw, 32)
-            l_gd = bytes_u32_at(raw, 36)
-            l_md = bytes_u32_at(raw, 40)
-            l_cd = bytes_u32_at(raw, 44)
             l_tr = bytes_u32_at(raw, 48)
             l_cr = bytes_u32_at(raw, 52)
-            l_rs = bytes_u32_at(raw, 56)
-            l_ex = bytes_u32_at(raw, 60)
-            l_xc = bytes_u32_at(raw, 64)
-            l_ue = bytes_u32_at(raw, 68)
-            l_uc = bytes_u32_at(raw, 72)
-            l_ce = bytes_u32_at(raw, 76)
-            l_cc = bytes_u32_at(raw, 80)
-            l_bt = bytes_u32_at(raw, 84)
             ute_raw = bytes_u32_at(raw, 88)
             has_ute = al_bool((not al_num_eq(ute_raw, 4294967295)))
-            p_cc = al_wrap((92 + al_wrap((l_id + al_wrap((l_in + al_wrap((l_tb + al_wrap((l_gb + al_wrap((l_mb + al_wrap((l_cb + al_wrap((l_td + al_wrap((l_gd + al_wrap((l_md + al_wrap((l_cd + al_wrap((l_tr + al_wrap((l_cr + al_wrap((l_rs + al_wrap((l_ex + al_wrap((l_xc + al_wrap((l_ue + al_wrap((l_uc + l_ce))))))))))))))))))))))))))))))))))))
-            p_bt = al_wrap((p_cc + l_cc))
+            pos = acr_reload__xao7_positions(raw, 0, 92, None)
+            p_cc = al_at(pos, 18)
+            p_bt = al_at(pos, 19)
             if al_num_eq(l_id, 0):
                 return res.err("xao7: empty obj_id")
+            elif (not al_eq(al_bool(al_num_eq((flags & 2), 0)), al_bool(al_num_eq(l_in, 0)))):
+                return res.err("xao7: init flag does not match init_sym length")
             elif (al_truthy(is_a64) and (not al_num_eq((l_tb & 3), 0))):
                 return res.err("xao7: AArch64 .text length is not 4-byte aligned")
             elif ((not al_num_eq((l_tr & 7), 0)) or (not al_num_eq((l_cr & 7), 0))):
@@ -264,6 +436,8 @@ def acr_reload__validate_xao7_bytes(raw: str, actual_sha: str, expected_arch: st
                 return res.err("xao7: malformed cchk capability section")
             elif (not al_truthy(acr_reload__xao_validate_btbl(raw, p_bt, n, l_cb))):
                 return res.err("xao7: malformed btbl section")
+            elif (not al_truthy(acr_reload__xao7_tables_ok(raw, pos, list([l_tb, l_gb, l_mb, l_cb]), is_a64))):
+                return res.err("xao7: malformed definition, relocation, symbol, export or table section")
             elif ((not (expected_arch is None)) and (not al_eq(arch, expected_arch))):
                 return res.err(("xao7: arch mismatch (got " + str(arch) + ", expected " + str(expected_arch) + ")"))
             else:
@@ -428,7 +602,7 @@ def acr_reload__xao1_metadata_ok(tag: str, n: int, a: str, b: str, args: list[st
             (
                 (
                     (
-                        al_bool((acr_reload__parse_nonneg_dec(nth(3, args), 0, 0, 1152921504606846975) >= 0))
+                        al_bool((acr_reload__parse_nonneg_dec(nth(3, args), 0, 0, 1000000000000000) >= 0))
                         if al_truthy(acr_reload__xao1_name_ok(nth(2, args), 0))
                         else None
                     )
@@ -476,6 +650,33 @@ def acr_reload__xao1_ref_offset(name: str, sizes: dict[str, int]) -> int:
             return acr_reload__parse_nonneg_dec(name, 7, 0, 268435456)
     else:
         return al_map_get_or(sizes, ("CDATA_DEF:" + name), -2)
+
+# Key of a directive or definition name that may appear only once, since the linker silently keeps
+# the last copy (INIT, flags, any *_DEF symbol, case-folded UNIQ/CAP names); nil when it may repeat.
+# local
+def acr_reload__xao1_once_key(tag: str, a: str) -> str | None:
+    if (al_equal(tag, "INIT") or al_equal(tag, "EFF_ESCAPE") or al_equal(tag, "PURE_IND_CALL")):
+        return tag
+    elif (al_equal(tag, "TEXT_DEF") or
+        al_equal(tag, "GDATA_DEF") or
+        al_equal(tag, "CDATA_DEF") or
+        al_equal(tag, "MDATA_DEF")):
+        return ("DEF:" + a)
+    elif (al_equal(tag, "UNIQ_EXPORT") or
+        al_equal(tag, "UNIQ_CHECKED") or
+        al_equal(tag, "CAP_EXPORT") or
+        al_equal(tag, "CAP_CHECKED")):
+        return (tag + ":" + string_downcase(a))
+    else:
+        return None
+
+# Record a once-only key in the scan table.
+# local
+def acr_reload__xao1_mark(sizes: dict[str, int], key: str | None) -> dict[str, int]:
+    if (key is None):
+        return sizes
+    else:
+        return map_put(sizes, key, 1)
 
 # Check deferred section offset bounds and relocation/architecture consistency.
 # local
@@ -568,10 +769,10 @@ def acr_reload__scan_xao1_lines(raw: str, pos: int, id: str, arch: str | None, s
                     return res.err("xao1: duplicate or malformed ARCH")
                 elif al_equal(a, "aarch64"):
                     return acr_reload__scan_xao1_lines(raw, next, id, sym("aarch64"), sizes, bounds, None, sha, expected)
-                elif (al_equal(a, "x86_64") or al_equal(a, "x86-64")):
+                elif al_equal(a, "x86_64"):
                     return acr_reload__scan_xao1_lines(raw, next, id, sym("x86-64"), sizes, bounds, None, sha, expected)
                 else:
-                    return res.err("xao1: unknown ARCH")
+                    return res.err("xao1: unknown ARCH (the linker accepts aarch64 or x86_64)")
             elif (al_equal(tag, "TEXT_LEN") or
                 al_equal(tag, "GDATA_LEN") or
                 al_equal(tag, "CDATA_LEN") or
@@ -597,13 +798,16 @@ def acr_reload__scan_xao1_lines(raw: str, pos: int, id: str, arch: str | None, s
                     return acr_reload__scan_xao1_lines(raw, next, id, arch, map_put(sizes, tag, (h >> 1)), bounds, None, sha, expected)
             else:
                 bound = (acr_reload__xao1_bound(tag, a, b) if al_num_eq(argc, 2) else None)
-                if al_truthy(bound):
+                once = acr_reload__xao1_once_key(tag, a)
+                if ((not (once is None)) and (once in sizes)):
+                    return res.err(("xao1: duplicate " + tag + " " + a))
+                elif al_truthy(bound):
                     table = (
                         map_put(sizes, ("CDATA_DEF:" + a), acr_reload__xao1bound_offset(bound))
                         if al_equal(tag, "CDATA_DEF")
                         else sizes
                     )
-                    return acr_reload__scan_xao1_lines(raw, next, id, arch, table, cons(bound, bounds), None, sha, expected)
+                    return acr_reload__scan_xao1_lines(raw, next, id, arch, acr_reload__xao1_mark(table, once), cons(bound, bounds), None, sha, expected)
                 elif al_truthy(acr_reload__xao1_metadata_ok(tag, argc, a, b, args)):
                     export = al_equal(tag, "EXPORT")
                     checked = (
@@ -623,7 +827,7 @@ def acr_reload__scan_xao1_lines(raw: str, pos: int, id: str, arch: str | None, s
                         if (al_truthy(export) or al_equal(tag, "BTBL"))
                         else bounds
                     )
-                    return acr_reload__scan_xao1_lines(raw, next, id, arch, sizes, checked, None, sha, expected)
+                    return acr_reload__scan_xao1_lines(raw, next, id, arch, acr_reload__xao1_mark(sizes, once), checked, None, sha, expected)
                 else:
                     return res.err(("xao1: unknown or malformed directive " + tag))
 
@@ -763,6 +967,7 @@ class AcrReload__ReloadStatus:
     rollback_count: int
     canary_active: bool
     last_error: str
+    shadow_divergences: int
 
 # Per-worker result in input order, including unconfirmed status/restore/resume.
 @dataclass(frozen=True)
@@ -839,7 +1044,8 @@ class AcrReload__SrvRpcDone(Generic[R]):
 
 AcrReload__ReloadSrvReply = AcrReload__SrvCallReply[R] | AcrReload__SrvCallFailed[R] | AcrReload__SrvUpgradeReply[R] | AcrReload__SrvBoolReply[R] | AcrReload__SrvStatusReply[R] | AcrReload__SrvRestored[R] | AcrReload__SrvStopped[R] | AcrReload__SrvRpcDone[R]
 
-# A worker returns exactly one typed value or a failure before exiting.
+# A worker returns exactly one typed value or a failure before exiting. WorkRefused is produced
+# only by the server itself, when an operation could not be forwarded and no user code ran.
 @dataclass(frozen=True)
 class AcrReload__WorkCall(Generic[S, R]):
     state: S
@@ -853,7 +1059,11 @@ class AcrReload__WorkState(Generic[S, R]):
 class AcrReload__WorkHealth(Generic[S, R]):
     pass
 
-AcrReload__WorkValue = AcrReload__WorkCall[S, R] | AcrReload__WorkState[S, R] | AcrReload__WorkHealth[S, R]
+@dataclass(frozen=True)
+class AcrReload__WorkRefused(Generic[S, R]):
+    reason: str
+
+AcrReload__WorkValue = AcrReload__WorkCall[S, R] | AcrReload__WorkState[S, R] | AcrReload__WorkHealth[S, R] | AcrReload__WorkRefused[S, R]
 
 # Mailbox commands carry absolute monotonic deadlines on mutations that can arrive late.
 @dataclass(frozen=True)
@@ -1065,10 +1275,37 @@ def acr_reload__run_work[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K,
             else:
                 return res.ok(AcrReload__WorkState(hook(failed, old, live)))
 
-# Park until the server has the pid and monitors it. Late workers never enter user code.
+# Run the operation once the server sent 'run, unless its exit was already queued, and report back.
+# local
+# !caps: (!io !actors !try)
+def acr_reload__work_run[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
+    __xar_msg = recv_timeout(0)  # recv-match
+    if __xar_msg is None:
+        if (acr_reload__remaining_ms(deadline) > 0):
+            tr = xa_try((lambda : acr_reload__run_work(spec, op)))
+            send(
+                to,
+                AcrReload__SrvWorkDone(
+                    ref,
+                    (al_at(tr, 1) if al_eq(al_at(tr, 0), sym("ok")) else res.err(acr_reload__try_err_str(tr)))
+                )
+            )
+        return sym("done")
+    else:
+        __xar_m = __xar_msg[1]
+        match __xar_m:
+            case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, to)):
+                return sym("dead")
+
+# Park until the server has the pid and monitors it; late workers never enter user code. The worker
+# links the server before parking, trapping exits only while parked, so a server that is already dead
+# (noproc) or dies before sending 'run ends it at once instead of leaving it parked until the deadline;
+# once running, the untrapped link kills it with its server.
 # local
 # !caps: (!io !actors !try)
 def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> str:
+    sup.trap_exit(True)
+    sup.link(to)
     __xar_msg = recv_timeout(acr_reload__remaining_ms(deadline))  # recv-match
     if __xar_msg is None:
         return sym("expired")
@@ -1076,17 +1313,28 @@ def acr_reload__work_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K
         __xar_m = __xar_msg[1]
         match __xar_m:
             case _xa_m0 if _xa_m0 == sym("run"):
-                sup.link(to)
-                if (acr_reload__remaining_ms(deadline) > 0):
-                    tr = xa_try((lambda : acr_reload__run_work(spec, op)))
-                    send(
-                        to,
-                        AcrReload__SrvWorkDone(
-                            ref,
-                            (al_at(tr, 1) if al_eq(al_at(tr, 0), sym("ok")) else res.err(acr_reload__try_err_str(tr)))
-                        )
-                    )
-                return sym("done")
+                sup.trap_exit(None)
+                return acr_reload__work_run(spec, op, to, ref, deadline)
+            case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, to)):
+                return sym("dead")
+
+# Spawn one parked worker and announce it, killing it when the announcement raises (a dead server is
+# caught by the worker's own link); a failed spawn or send never escapes, since every server of this
+# version shares the dispatcher.
+# local
+# !caps: (!io !actors !try)
+def acr_reload__mod_dispatch[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X], op: AcrReload__WorkOp[S, Q, K, X], to: AcrReload__ReloadSrvPid[S, Q, R, K, X], ref: int, deadline: int) -> bool:
+    r = xa_try(
+        (lambda : (
+            lambda worker:
+                (
+                    True
+                    if al_truthy(acr_reload__srv_send(to, AcrReload__SrvWorkStarted(ref, worker)))
+                    else sup.exit_actor(worker, sym("kill"))
+                )
+        )(spawn((lambda : acr_reload__work_loop(spec, op, to, ref, deadline)), None)))
+    )
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
 # Dispatch without invoking user code or waiting for another server's worker.
 # local
@@ -1096,22 +1344,20 @@ def acr_reload__mod_actor_loop[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q,
     match __xar_msg:
         case AcrReload__ModWork(ref, to, deadline, op):
             if (acr_reload__remaining_ms(deadline) > 0):
-                worker: Pid[str] = spawn((lambda : acr_reload__work_loop(spec, op, to, ref, deadline)), None)
-                if al_truthy(send(to, AcrReload__SrvWorkStarted(ref, worker))):
-                    True
-                else:
-                    sup.exit_actor(worker, sym("kill"))
+                acr_reload__mod_dispatch(spec, op, to, ref, deadline)
             return acr_reload__mod_actor_loop(spec)
         case AcrReload__ModStop():
             return sym("stopped")
         case _:
             return acr_reload__mod_actor_loop(spec)
 
-# Spawn a dispatch-only actor encapsulating a registered version's compiled functions.
+# Spawn a dispatch-only actor encapsulating a registered version's compiled functions. It traps exits:
+# servers link it while they dispatch, and a server killed mid-dispatch must not take the shared
+# dispatcher (and with it every other server on the version) down; the exit notices are discarded.
 # local
 # !caps: (!io !actors !try)
 def acr_reload__spawn_mod_actor[S, Q, R, K, X](spec: AcrReload__VersionSpec[S, Q, R, K, X]) -> AcrReload__ModActorPid[S, Q, R, K, X]:
-    return spawn((lambda : acr_reload__mod_actor_loop(spec)), None)
+    return spawn((lambda : (sup.trap_exit(True), acr_reload__mod_actor_loop(spec))[-1]), None)
 
 # Synchronous request protocol for the versioned code registry GenServer.
 @dataclass(frozen=True)
@@ -1318,9 +1564,10 @@ def acr_reload__reg_publish[S, Q, R, K, X](st: AcrReload__RegState[S, Q, R, K, X
 
 # Send local audit events without waiting on the registry from inside the server loop.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__reg_audit_async[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], action: str, from_: str | None, to: str, outcome: str, detail: str) -> bool:
-    return otp.gen_cast(reg, AcrReload__RegRecordAudit(action, from_, to, outcome, detail))
+    r = xa_try((lambda : otp.gen_cast(reg, AcrReload__RegRecordAudit(action, from_, to, outcome, detail))))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
 # Apply fire-and-forget registry messages through the same state transition as calls.
 # local
@@ -1535,6 +1782,7 @@ class AcrReload__SrvState(Generic[S, Q, R, K, X]):
     downs: int
     rollbacks: int
     last_error: str
+    divergences: int
 
 # Check whether this lease currently holds business traffic.
 # local
@@ -1579,7 +1827,8 @@ def acr_reload__srv_make_status[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, 
         acr_reload__srvstate_downs(st),
         acr_reload__srvstate_rollbacks(st),
         acr_reload__srv_canary_active(st),
-        acr_reload__srvstate_last_error(st)
+        acr_reload__srvstate_last_error(st),
+        acr_reload__srvstate_divergences(st)
     )
 
 # Change only the lease and queue, preserving the exact committed application state.
@@ -1595,7 +1844,8 @@ def acr_reload__srv_flow[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], 
         acr_reload__srvstate_ups(st),
         acr_reload__srvstate_downs(st),
         acr_reload__srvstate_rollbacks(st),
-        acr_reload__srvstate_last_error(st)
+        acr_reload__srvstate_last_error(st),
+        acr_reload__srvstate_divergences(st)
     )
 
 # Commit application state or update the rollback shadow without changing queue order.
@@ -1611,19 +1861,53 @@ def acr_reload__srv_app[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], a
         acr_reload__srvstate_ups(st),
         acr_reload__srvstate_downs(st),
         acr_reload__srvstate_rollbacks(st),
-        err
+        err,
+        acr_reload__srvstate_divergences(st)
     )
+
+# Count one canary request the old version could not replay and record why as the last error.
+# local
+def acr_reload__srv_diverged[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], why: str) -> AcrReload__SrvState[S, Q, R, K, X]:
+    return acr_reload__make_srvstate(
+        acr_reload__srvstate_reg(st),
+        acr_reload__srvstate_entry(st),
+        acr_reload__srvstate_app(st),
+        acr_reload__srvstate_lease(st),
+        acr_reload__srvstate_queue(st),
+        acr_reload__srvstate_snap(st),
+        acr_reload__srvstate_ups(st),
+        acr_reload__srvstate_downs(st),
+        acr_reload__srvstate_rollbacks(st),
+        ("canary shadow diverged: " + why),
+        al_wrap((acr_reload__srvstate_divergences(st) + 1))
+    )
+
+# Send from a long-lived server without letting a failed send (a message nested past the wire
+# encoder's depth limit, a full mailbox) raise and kill it: t when the runtime took the message, nil
+# when the send raised. A send to a dead pid is taken and dropped; links detect dead peers instead.
+# local
+# !caps: (!actors !try)
+def acr_reload__srv_send[M](p: Pid[M], msg: M) -> bool:
+    r = xa_try((lambda : send(p, msg)))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
+
+# Fire-and-forget registry update that can never raise inside the server loop.
+# local
+# !caps: (!actors !try)
+def acr_reload__srv_reg_cast[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], msg: AcrReload__ReloadRegReq[S, Q, R, K, X]) -> bool:
+    r = xa_try((lambda : otp.gen_cast(reg, msg)))
+    return (vecp(r) and al_eq(al_at(r, 0), sym("ok")))
 
 # Reject overflow explicitly for calls; fire-and-forget casts may be dropped and leave a status error.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__srv_enqueue[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], item: AcrReload__ReloadPending[Q, R, K]) -> AcrReload__SrvState[S, Q, R, K, X]:
     qu = acr_reload__srvstate_queue(st)
     if (acr_reload__reloadqueue_count(qu) >= 4096):
         err = "reload: suspended queue full"
         match item:
             case AcrReload__PendCall(ref, from_, _):
-                send(from_, AcrReload__SrvCallFailed(ref, err))
+                acr_reload__srv_send(from_, AcrReload__SrvCallFailed(ref, err))
             case _:
                 None
         return acr_reload__srv_app(st, acr_reload__srvstate_app(st), acr_reload__srvstate_snap(st), err)
@@ -1636,7 +1920,7 @@ def acr_reload__srv_enqueue[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X
 
 # The worker is monitored only once and is always killed on timeout.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_await_work[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], ref: int, worker: Pid[str], deadline: int, phase: str, status_ok: bool) -> res.Result[AcrReload__WorkValue[S, R], str]:
     ms = acr_reload__remaining_ms(deadline)
     timeout = (phase + " timed out")
@@ -1661,12 +1945,12 @@ def acr_reload__srv_await_work[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K
                             case AcrReload__SrvWorkDone(got, outcome) if al_num_eq(got, ref):
                                 return outcome
                 case AcrReload__SrvGetStatus(ticket, from_) if al_truthy(status_ok):
-                    send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
+                    acr_reload__srv_send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
                     return acr_reload__srv_await_work(st, ref, worker, deadline, phase, status_ok)
 
 # Watch the dispatcher through a removable link until its parked worker has been announced.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_await_worker[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], ref: int, mp: AcrReload__ModActorPid[S, Q, R, K, X], deadline: int, status_ok: bool) -> Pid[str] | None:
     ms = acr_reload__remaining_ms(deadline)
     if al_num_eq(ms, 0):
@@ -1683,12 +1967,13 @@ def acr_reload__srv_await_worker[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R,
                 case [_xa_m0, p, _] if (_xa_m0 == sym("exit") and al_equal(p, mp)):
                     return None
                 case AcrReload__SrvGetStatus(ticket, from_) if al_truthy(status_ok):
-                    send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
+                    acr_reload__srv_send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
                     return acr_reload__srv_await_worker(st, ref, mp, deadline, status_ok)
 
-# Leave all business and mutating control traffic in the native FIFO mailbox during work.
+# Leave all business and mutating control traffic in the native FIFO mailbox during work. An operation
+# the runtime cannot forward (its payload nested past the wire depth limit) is WorkRefused: no user code ran.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_work[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], ent: AcrReload__RegModEntry[S, Q, R, K, X], ref: int, op: AcrReload__WorkOp[S, Q, K, X], deadline: int, phase: str, status_ok: bool) -> res.Result[AcrReload__WorkValue[S, R], str]:
     if al_num_eq(acr_reload__remaining_ms(deadline), 0):
         return res.err((phase + " timed out"))
@@ -1696,13 +1981,13 @@ def acr_reload__srv_work[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], 
         me: AcrReload__ReloadSrvPid[S, Q, R, K, X] = self()
         mp = acr_reload__regmodentry_mod_pid(ent)
         _watch = sup.link(mp)
-        worker = (
-            acr_reload__srv_await_worker(st, ref, mp, deadline, status_ok)
-            if al_truthy(send(mp, AcrReload__ModWork(ref, me, deadline, op)))
-            else None
-        )
+        sent = xa_try((lambda : send(mp, AcrReload__ModWork(ref, me, deadline, op))))
+        refused = al_bool((not (vecp(sent) and al_eq(al_at(sent, 0), sym("ok")))))
+        worker = (None if al_truthy(refused) else acr_reload__srv_await_worker(st, ref, mp, deadline, status_ok))
         sup.unlink(mp)
-        if (worker is None):
+        if al_truthy(refused):
+            return res.ok(AcrReload__WorkRefused((phase + " request not deliverable: " + acr_reload__try_err_str(sent))))
+        elif (worker is None):
             return res.err((phase + (" timed out" if al_num_eq(acr_reload__remaining_ms(deadline), 0) else " module unavailable")))
         elif al_num_eq(acr_reload__remaining_ms(deadline), 0):
             sup.exit_actor(worker, sym("kill"))
@@ -1717,21 +2002,18 @@ def acr_reload__srv_work[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], 
             else:
                 return outcome
 
-# Snapshot restoration never runs code-change. A local rollback hook sees the CURRENT live
-# state and must preserve its writes; without a successful hook, use the pre-ack replay shadow.
+# Snapshot restoration never runs code-change. The failed version's rollback hook, when it has one,
+# sees the CURRENT live state and must preserve its writes (local and fleet restores alike); without
+# a successful hook the pre-ack replay shadow is restored.
 # local
-# !caps: (!io !actors)
-def acr_reload__srv_restore[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], snap: AcrReload__RollbackSnap[S, Q, R, K, X], ref: int, reason: str, use_hook: bool) -> AcrReload__SrvState[S, Q, R, K, X]:
+# !caps: (!io !actors !try)
+def acr_reload__srv_restore[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], snap: AcrReload__RollbackSnap[S, Q, R, K, X], ref: int, reason: str) -> AcrReload__SrvState[S, Q, R, K, X]:
     ent = acr_reload__srvstate_entry(st)
     old = acr_reload__rollbacksnap_old_entry(snap)
     failed = acr_reload__regmodentry_version(ent)
     vsn = acr_reload__regmodentry_version(old)
     fallback = acr_reload__rollbacksnap_replayed_state(snap)
-    app = (
-        (lambda __xar_m: (v if False else fallback))(acr_reload__srv_work(st, ent, ref, AcrReload__DoRollback(failed, vsn, acr_reload__srvstate_app(st)), acr_reload__deadline_in(2000), "rollback hook", True))
-        if al_truthy(use_hook)
-        else fallback
-    )
+    app = (lambda __xar_m: (v if False else fallback))(acr_reload__srv_work(st, ent, ref, AcrReload__DoRollback(failed, vsn, acr_reload__srvstate_app(st)), acr_reload__deadline_in(2000), "rollback hook", True))
     reg = acr_reload__srvstate_reg(st)
     owner = acr_reload__srv_owner(st)
     saved = (
@@ -1746,7 +2028,7 @@ def acr_reload__srv_restore[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X
         )
     )
     if (owner is None):
-        otp.gen_cast(reg, AcrReload__RegSetCurrent(vsn, 0))
+        acr_reload__srv_reg_cast(reg, AcrReload__RegSetCurrent(vsn, 0))
     acr_reload__reg_audit_async(reg, sym("rollback"), failed, vsn, sym("rolled-back"), reason)
     return acr_reload__make_srvstate(
         reg,
@@ -1758,14 +2040,58 @@ def acr_reload__srv_restore[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X
         acr_reload__srvstate_ups(st),
         acr_reload__srvstate_downs(st),
         al_wrap((acr_reload__srvstate_rollbacks(st) + 1)),
-        reason
+        reason,
+        acr_reload__srvstate_divergences(st)
     )
 
-# Run on the new behavior, and replay each successful pure operation on the old behavior
-# before acknowledging it. If replay fails, neither state is committed. This bounds storage
-# and ensures a throwing/timed-out rollback hook cannot discard acknowledged writes.
+# Replay an operation the new version already served on the old version, advancing the rollback
+# shadow. The replay is diagnostic only: when the old version cannot handle it, the divergence is
+# reported (second) and the shadow keeps its last replayed state.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
+def acr_reload__srv_shadow[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], snap: AcrReload__RollbackSnap[S, Q, R, K, X], item: AcrReload__ReloadPending[Q, R, K], ref: int, deadline: int) -> tuple[AcrReload__RollbackSnap[S, Q, R, K, X], str | None]:
+    old_app = acr_reload__rollbacksnap_replayed_state(snap)
+    old_op = (lambda __xar_m: (
+        (lambda req: AcrReload__DoCall(old_app, req))(__xar_m.req)
+        if isinstance(__xar_m, AcrReload__PendCall)
+        else (
+            (lambda msg: AcrReload__DoCast(old_app, msg))(__xar_m.msg)
+            if isinstance(__xar_m, AcrReload__PendCast)
+            else None
+        )
+    ))(item)
+    shadow = acr_reload__srv_work(st, acr_reload__rollbacksnap_old_entry(snap), ref, old_op, deadline, "canary replay", None)
+    __xar_m = shadow
+    if False:
+        return cons(acr_reload__srv_replayed(snap, v), None)
+    elif False:
+        return cons(acr_reload__srv_replayed(snap, v), None)
+    elif False:
+        return cons(snap, why)
+    elif False:
+        return cons(snap, "unexpected replay reply")
+    elif False:
+        return cons(snap, why)
+    else:
+        return None
+
+# Advance the old-schema shadow state, keeping the snapshot's entry, base state and canary window.
+# local
+def acr_reload__srv_replayed[S, Q, R, K, X](snap: AcrReload__RollbackSnap[S, Q, R, K, X], replayed: S) -> AcrReload__RollbackSnap[S, Q, R, K, X]:
+    return acr_reload__make_rollbacksnap(
+        acr_reload__rollbacksnap_old_entry(snap),
+        acr_reload__rollbacksnap_old_state(snap),
+        replayed,
+        acr_reload__rollbacksnap_canary_deadline(snap),
+        None
+    )
+
+# Run on the new behavior, then replay each successful operation on the old behavior before
+# acknowledging it, so a throwing or timed-out rollback hook cannot discard acknowledged writes.
+# A handler failure during the canary rolls back and retries on the old version; an operation that
+# could not be forwarded is rejected without a rollback (the new version never saw it).
+# local
+# !caps: (!io !actors !try)
 def acr_reload__srv_business[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], item: AcrReload__ReloadPending[Q, R, K], ref: int, retry: bool) -> AcrReload__SrvState[S, Q, R, K, X]:
     ent = acr_reload__srvstate_entry(st)
     app = acr_reload__srvstate_app(st)
@@ -1784,41 +2110,17 @@ def acr_reload__srv_business[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, 
     result = acr_reload__srv_work(st, ent, ref, op, deadline, "handler", None)
     __xar_m = result
     if False:
+        return acr_reload__srv_reject(st, item, why)
+    elif False:
         if (al_truthy(retry) and al_truthy(canary) and (not (snap is None))):
-            return acr_reload__srv_business(acr_reload__srv_restore(st, snap, al_wrap((ref + 1)), ("canary-crash: " + reason), al_bool((acr_reload__srv_owner(st) is None))), item, al_wrap((ref + 2)), None)
+            return acr_reload__srv_business(acr_reload__srv_restore(st, snap, al_wrap((ref + 1)), ("canary-crash: " + reason)), item, al_wrap((ref + 2)), None)
         else:
             return acr_reload__srv_reject(st, item, reason)
     elif False:
         if (al_truthy(canary) and (not (snap is None))):
-            old_app = acr_reload__rollbacksnap_replayed_state(snap)
-            old_op = (lambda __xar_m_2: (
-                (lambda req: AcrReload__DoCall(old_app, req))(__xar_m_2.req)
-                if isinstance(__xar_m_2, AcrReload__PendCall)
-                else (
-                    (lambda msg: AcrReload__DoCast(old_app, msg))(__xar_m_2.msg)
-                    if isinstance(__xar_m_2, AcrReload__PendCast)
-                    else None
-                )
-            ))(item)
-            shadow = acr_reload__srv_work(st, acr_reload__rollbacksnap_old_entry(snap), al_wrap((ref + 1)), old_op, deadline, "canary replay", None)
-            __xar_m_2 = shadow
-            if False:
-                return acr_reload__srv_reject(st, item, reason)
-            elif False:
-                old_new = (lambda __xar_m_3: (
-                    (lambda v: v)(__xar_m_3.state)
-                    if isinstance(__xar_m_3, AcrReload__WorkCall)
-                    else ((lambda v: v)(__xar_m_3.state) if isinstance(__xar_m_3, AcrReload__WorkState) else old_app)
-                ))(old_value)
-                return acr_reload__srv_accept(st, item, value, acr_reload__make_rollbacksnap(
-                    acr_reload__rollbacksnap_old_entry(snap),
-                    acr_reload__rollbacksnap_old_state(snap),
-                    old_new,
-                    acr_reload__rollbacksnap_canary_deadline(snap),
-                    None
-                ))
-            else:
-                return None
+            sh = acr_reload__srv_shadow(st, snap, item, al_wrap((ref + 1)), deadline)
+            why = tail(sh)
+            return acr_reload__srv_accept((st if (why is None) else acr_reload__srv_diverged(st, why)), item, value, head(sh))
         else:
             return acr_reload__srv_accept(st, item, value, snap)
     else:
@@ -1826,24 +2128,24 @@ def acr_reload__srv_business[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, 
 
 # Report a rejected operation without changing either application state.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__srv_reject[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], item: AcrReload__ReloadPending[Q, R, K], reason: str) -> AcrReload__SrvState[S, Q, R, K, X]:
     match item:
         case AcrReload__PendCall(ref, from_, _):
-            send(from_, AcrReload__SrvCallFailed(ref, reason))
+            acr_reload__srv_send(from_, AcrReload__SrvCallFailed(ref, reason))
         case _:
             None
     return acr_reload__srv_app(st, acr_reload__srvstate_app(st), acr_reload__srvstate_snap(st), reason)
 
 # Publish the result only after both new and rollback states have been computed.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__srv_accept[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], item: AcrReload__ReloadPending[Q, R, K], value: AcrReload__WorkValue[S, R], snap: AcrReload__RollbackSnap[S, Q, R, K, X] | None) -> AcrReload__SrvState[S, Q, R, K, X]:
     match value:
         case AcrReload__WorkCall(app, answer):
             match item:
                 case AcrReload__PendCall(ref, from_, _):
-                    send(from_, AcrReload__SrvCallReply(ref, answer))
+                    acr_reload__srv_send(from_, AcrReload__SrvCallReply(ref, answer))
                 case _:
                     None
             return acr_reload__srv_app(st, app, snap, acr_reload__srvstate_last_error(st))
@@ -1854,7 +2156,7 @@ def acr_reload__srv_accept[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X]
 
 # Keep the original state on failed validation and record the reason without blocking the server.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__srv_transition_error[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], vsn: str, reason: str) -> tuple[AcrReload__SrvState[S, Q, R, K, X], res.Result[str, str]]:
     acr_reload__reg_audit_async(acr_reload__srvstate_reg(st), sym("rollback"), acr_reload__regmodentry_version(acr_reload__srvstate_entry(st)), vsn, sym("rolled-back"), reason)
     return cons(
@@ -1868,14 +2170,15 @@ def acr_reload__srv_transition_error[S, Q, R, K, X](st: AcrReload__SrvState[S, Q
             acr_reload__srvstate_ups(st),
             acr_reload__srvstate_downs(st),
             al_wrap((acr_reload__srvstate_rollbacks(st) + 1)),
-            reason
+            reason,
+            acr_reload__srvstate_divergences(st)
         ),
         res.err(reason)
     )
 
 # Registry lookup, migration and health check all share the caller's absolute deadline.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_run_transition[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], target: str, extra: X, deadline: int, canary_ms: int, owner: Pid[str] | None, down: bool, ref: int) -> tuple[AcrReload__SrvState[S, Q, R, K, X], res.Result[str, str]]:
     lease = acr_reload__srvstate_lease(st)
     limit = (
@@ -1900,11 +2203,15 @@ def acr_reload__srv_run_transition[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, 
         else:
             __xar_m = acr_reload__srv_work(st, ent, ref, AcrReload__DoChange(old_vsn, app, extra), limit, "code-change", None)
             if False:
+                return cons(st, res.err(why))
+            elif False:
                 return acr_reload__srv_transition_error(st, target, err)
             elif False:
                 __xar_m_2 = acr_reload__srv_work(st, ent, al_wrap((ref + 1)), AcrReload__DoHealth(migrated), limit, "health-check", None)
                 if False:
                     return acr_reload__srv_transition_error(st, target, err)
+                elif False:
+                    return acr_reload__srv_transition_error(st, target, why)
                 elif False:
                     snap = acr_reload__make_rollbacksnap(old, app, app, acr_reload__deadline_in(canary_ms), None)
                     next = acr_reload__make_srvstate(
@@ -1917,13 +2224,14 @@ def acr_reload__srv_run_transition[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, 
                         al_wrap((acr_reload__srvstate_ups(st) + (0 if al_truthy(down) else 1))),
                         al_wrap((acr_reload__srvstate_downs(st) + (1 if al_truthy(down) else 0))),
                         acr_reload__srvstate_rollbacks(st),
-                        ""
+                        "",
+                        acr_reload__srvstate_divergences(st)
                     )
                     if al_num_eq(acr_reload__remaining_ms(limit), 0):
                         return acr_reload__srv_transition_error(st, target, "reload: upgrade deadline expired")
                     else:
                         if (owner is None):
-                            otp.gen_cast(reg, AcrReload__RegSetCurrent(target, 0))
+                            acr_reload__srv_reg_cast(reg, AcrReload__RegSetCurrent(target, 0))
                         acr_reload__reg_audit_async(reg, (sym("downgrade") if al_truthy(down) else sym("upgrade")), old_vsn, target, sym("ok"), "transition committed")
                         return cons(next, res.ok(target))
                 else:
@@ -1933,39 +2241,58 @@ def acr_reload__srv_run_transition[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, 
 
 # A single self-tick drains one pending item, then yields to FIFO mailbox controls.
 # local
-# !caps: !actors
+# !caps: (!actors !try)
 def acr_reload__srv_kick[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X]) -> bool:
     if (al_truthy(acr_reload__srv_held(st)) or
         al_num_eq(acr_reload__reloadqueue_count(acr_reload__srvstate_queue(st)), 0)):
         return None
     else:
         me: AcrReload__ReloadSrvPid[S, Q, R, K, X] = self()
-        return send(me, AcrReload__SrvDrain())
+        return acr_reload__srv_send(me, AcrReload__SrvDrain())
 
-# Expired transactions restore the old snapshot and release the queue without a coordinator.
+# With the fleet decision unconfirmed (registry unreachable), keep holding the staged version and its
+# snapshot and re-check after a short re-lease: guessing either way could split the fleet's versions.
 # local
-# !caps: (!io !actors)
+# !caps: !io
+def acr_reload__srv_hold_unconfirmed[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], lease: AcrReload__Lease) -> AcrReload__SrvState[S, Q, R, K, X]:
+    return acr_reload__srv_app(acr_reload__srv_flow(st, acr_reload__make_lease(
+        acr_reload__lease_owner(lease),
+        acr_reload__deadline_in(1000),
+        acr_reload__lease_hold(lease)
+    ), acr_reload__srvstate_queue(st)), acr_reload__srvstate_app(st), acr_reload__srvstate_snap(st), "reload: fleet decision unconfirmed; holding staged version")
+
+# An expired fleet lease restores the old snapshot only on a definitive 'aborted decision, keeps the
+# staged version on 'committed, and keeps holding while the registry answer is 'unknown.
+# local
+# !caps: (!io !actors !try)
 def acr_reload__srv_expire[S, Q, R, K, X](st: AcrReload__SrvState[S, Q, R, K, X], ref: int) -> AcrReload__SrvState[S, Q, R, K, X]:
     lease = acr_reload__srvstate_lease(st)
     snap = acr_reload__srvstate_snap(st)
     if (al_truthy(lease) and al_num_eq(acr_reload__remaining_ms(acr_reload__lease_deadline(lease)), 0)):
         owner = acr_reload__lease_owner(lease)
-        old = (
-            acr_reload__srv_restore(st, snap, ref, "fleet lease expired", None)
+        decision = (
+            acr_reload__reg_fleet_decision(acr_reload__srvstate_reg(st), owner)
             if (al_truthy(owner) and
                 al_truthy(snap) and
-                (not al_truthy(acr_reload__rollbacksnap_restored(snap))) and
-                (not al_eq(acr_reload__reg_fleet_decision(acr_reload__srvstate_reg(st), owner), sym("committed"))))
-            else st
+                (not al_truthy(acr_reload__rollbacksnap_restored(snap))))
+            else sym("released")
         )
-        released = acr_reload__srv_flow(old, None, acr_reload__srvstate_queue(old))
-        next = (
-            acr_reload__srv_app(released, acr_reload__srvstate_app(old), None, acr_reload__srvstate_last_error(old))
-            if al_truthy(acr_reload__lease_owner(lease))
-            else released
-        )
-        acr_reload__srv_kick(next)
-        return next
+        if al_eq(decision, sym("unknown")):
+            return acr_reload__srv_hold_unconfirmed(st, lease)
+        else:
+            old = (
+                acr_reload__srv_restore(st, snap, ref, "fleet lease expired")
+                if (al_truthy(snap) and al_eq(decision, sym("aborted")))
+                else st
+            )
+            released = acr_reload__srv_flow(old, None, acr_reload__srvstate_queue(old))
+            next = (
+                acr_reload__srv_app(released, acr_reload__srvstate_app(old), None, acr_reload__srvstate_last_error(old))
+                if al_truthy(owner)
+                else released
+            )
+            acr_reload__srv_kick(next)
+            return next
     elif (al_truthy(snap) and
         (acr_reload__srv_owner(st) is None) and
         (not al_truthy(acr_reload__srv_canary_active(st)))):
@@ -2004,7 +2331,7 @@ def acr_reload__srv_next_msg[S, Q, R, K, X](lease: AcrReload__Lease | None) -> A
 # Receive all public messages in order; only isolated worker completions use selective receive.
 # Each turn reserves eight monotonic correlation ids, including for shadow and retry workers.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X], ref: int) -> str:
     st = acr_reload__srv_expire(st0, ref)
     next = al_wrap((ref + 8))
@@ -2046,7 +2373,7 @@ def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X],
                     return acr_reload__srv_loop(after, next)
             case AcrReload__SrvUpgrade(ticket, from_, target, extra, deadline, canary, owner, down):
                 tr = acr_reload__srv_run_transition(st, target, extra, deadline, canary, owner, down, al_wrap((ref + 1)))
-                send(from_, AcrReload__SrvUpgradeReply(ticket, tail(tr)))
+                acr_reload__srv_send(from_, AcrReload__SrvUpgradeReply(ticket, tail(tr)))
                 return acr_reload__srv_loop(head(tr), next)
             case AcrReload__SrvSuspend(ticket, from_, deadline, expires, owner, new_hold):
                 ok = (
@@ -2066,7 +2393,7 @@ def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X],
                     if al_truthy(ok)
                     else st
                 )
-                send(from_, AcrReload__SrvBoolReply(ticket, ok))
+                acr_reload__srv_send(from_, AcrReload__SrvBoolReply(ticket, ok))
                 if (al_truthy(ok) and al_truthy(hold) and (not al_truthy(new_hold))):
                     acr_reload__srv_kick(after)
                 return acr_reload__srv_loop(after, next)
@@ -2075,11 +2402,11 @@ def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X],
                 belongs = al_equal(owner, acr_reload__srv_owner(st))
                 outcome = (sym("restore-failed") if (not al_truthy(belongs)) else (sym("unchanged") if (snap is None) else (sym("already-restored") if al_truthy(acr_reload__rollbacksnap_restored(snap)) else sym("restored"))))
                 after = (
-                    acr_reload__srv_restore(st, snap, al_wrap((ref + 1)), "fleet aborted", None)
+                    acr_reload__srv_restore(st, snap, al_wrap((ref + 1)), "fleet aborted")
                     if (al_truthy(snap) and al_eq(outcome, sym("restored")))
                     else st
                 )
-                send(from_, AcrReload__SrvRestored(ticket, outcome))
+                acr_reload__srv_send(from_, AcrReload__SrvRestored(ticket, outcome))
                 return acr_reload__srv_loop(after, next)
             case AcrReload__SrvResume(ticket, from_, owner, commit):
                 snap = acr_reload__srvstate_snap(st)
@@ -2102,21 +2429,21 @@ def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X],
                     else st
                 )
                 after = (acr_reload__srv_flow(base, None, qu) if al_truthy(ok) else st)
-                send(from_, AcrReload__SrvBoolReply(ticket, ok))
+                acr_reload__srv_send(from_, AcrReload__SrvBoolReply(ticket, ok))
                 if (al_truthy(ok) and al_truthy(hold)):
                     acr_reload__srv_kick(after)
                 return acr_reload__srv_loop(after, next)
             case AcrReload__SrvGetStatus(ticket, from_):
-                send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
+                acr_reload__srv_send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
                 return acr_reload__srv_loop(st, next)
             case AcrReload__SrvGetFleetStatus(ticket, from_, owner):
                 if al_equal(owner, acr_reload__srv_owner(st)):
-                    send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
+                    acr_reload__srv_send(from_, AcrReload__SrvStatusReply(ticket, acr_reload__srv_make_status(st)))
                 else:
-                    send(from_, AcrReload__SrvBoolReply(ticket, None))
+                    acr_reload__srv_send(from_, AcrReload__SrvBoolReply(ticket, None))
                 return acr_reload__srv_loop(st, next)
             case AcrReload__SrvStop(ticket, from_):
-                send(from_, AcrReload__SrvStopped(ticket))
+                acr_reload__srv_send(from_, AcrReload__SrvStopped(ticket))
                 return sym("stopped")
             case AcrReload__SrvWorkStarted(_, worker):
                 sup.exit_actor(worker, sym("kill"))
@@ -2125,26 +2452,28 @@ def acr_reload__srv_loop[S, Q, R, K, X](st0: AcrReload__SrvState[S, Q, R, K, X],
                 return acr_reload__srv_loop(st, next)
 
 # Start a server using the registered version and an empty bounded queue.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_server_start[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], init_vsn: str, app: S) -> res.Result[AcrReload__ReloadSrvPid[S, Q, R, K, X], str]:
     ent = acr_reload__reload_get_version(reg, init_vsn)
     if (ent is None):
         return res.err(("reload-server-start: unknown version " + str(init_vsn)))
     else:
         qu: AcrReload__ReloadQueue[Q, R, K] = acr_reload__make_reloadqueue(None, None, 0)
-        st = acr_reload__make_srvstate(reg, ent, app, None, qu, None, 0, 0, 0, "")
+        st = acr_reload__make_srvstate(reg, ent, app, None, qu, None, 0, 0, 0, "", 0)
         srv: AcrReload__ReloadSrvPid[S, Q, R, K, X] = spawn((lambda : (sup.trap_exit(True), acr_reload__srv_loop(st, 1))[-1]), None)
         return res.ok(srv)
 
 # A one-shot proxy watches the server through a removable link, absorbs late replies and
-# identifies itself to the caller by pid, so concurrent actors never share a clock-based ref.
+# identifies itself to the caller by pid, so concurrent actors never share a clock-based ref. A request
+# the runtime cannot send (nested past the wire depth limit) is answered at once with SrvCallFailed.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_rpc_proxy[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], request: Callable[[Pid[AcrReload__ReloadSrvReply[R]]], bool], caller: Pid[AcrReload__ReloadSrvReply[R]], deadline: int) -> str:
     sup.trap_exit(True)
     sup.link(srv)
     me: Pid[AcrReload__ReloadSrvReply[R]] = self()
     tag: Pid[str] = self()
+    sent = xa_try((lambda : request(me)))
     answer = (
         (
             lambda __xar_msg:
@@ -2161,8 +2490,8 @@ def acr_reload__srv_rpc_proxy[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, 
                     )(__xar_msg[1])
                 )
         )(recv_timeout(acr_reload__remaining_ms(deadline)))
-        if al_truthy(request(me))
-        else None
+        if (vecp(sent) and al_eq(al_at(sent, 0), sym("ok")))
+        else AcrReload__SrvCallFailed(0, ("reload: request not deliverable: " + acr_reload__try_err_str(sent)))
     )
     sup.unlink(srv)
     send(caller, AcrReload__SrvRpcDone(tag, answer))
@@ -2188,17 +2517,20 @@ def acr_reload__srv_await_rpc[R](proxy: Pid[str], deadline: int) -> AcrReload__R
 
 # Use a small bounded grace for scheduling the proxy's final reply.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__srv_rpc[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], request: Callable[[Pid[AcrReload__ReloadSrvReply[R]]], bool], deadline: int) -> AcrReload__ReloadSrvReply[R] | None:
     me: Pid[AcrReload__ReloadSrvReply[R]] = self()
     proxy: Pid[str] = spawn((lambda : acr_reload__srv_rpc_proxy(srv, request, me, deadline)), None)
     return acr_reload__srv_await_rpc(proxy, al_wrap((deadline + 100000000)))
 
-# Return the failure reason (including queue overflow) rather than conflating errors with nil.
-# !caps: (!io !actors)
+# Return the failure reason (including queue overflow) rather than conflating errors with nil. A zero
+# timeout can never observe a reply, so it fails at once without sending (no unobserved state change).
+# !caps: (!io !actors !try)
 def acr_reload__reload_call_result[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], req: Q, timeout_ms: int) -> res.Result[R, str]:
     if (timeout_ms < 0):
         return res.err("reload: call timeout must be non-negative")
+    elif al_num_eq(timeout_ms, 0):
+        return res.err("reload: call timed out (zero timeout; request not sent)")
     else:
         reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvCall(0, from_, req))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 0)))
         err = "reload: call timed out or server unavailable"
@@ -2214,7 +2546,7 @@ def acr_reload__reload_call_result[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S
                     return res.err(err)
 
 # Preserve the optional-value call API, rejecting negative timeouts without sending anything.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_call[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], req: Q, timeout_ms: int) -> R | None:
     __xar_m = acr_reload__reload_call_result(srv, req, timeout_ms)
     if False:
@@ -2229,7 +2561,7 @@ def acr_reload__reload_cast[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R,
 
 # Use the deadline computed before enqueue for both the server and its caller.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__request_upgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], vsn: str, extra: X, timeout_ms: int, canary: int, owner: Pid[str] | None, down: bool) -> res.Result[str, str]:
     deadline = acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000))
     window = acr_reload__bounded_ms(canary, 0)
@@ -2245,18 +2577,18 @@ def acr_reload__request_upgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q
                 return res.err(err)
 
 # Migrate and health-check under one caller deadline, optionally protecting canary writes.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_upgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], vsn: str, extra: X, timeout_ms: int, canary_ms: int) -> res.Result[str, str]:
     return acr_reload__request_upgrade(srv, vsn, extra, timeout_ms, canary_ms, None, None)
 
 # Explicit downgrade deliberately runs the target code-change, unlike snapshot restoration.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_downgrade[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], vsn: str, extra: X, timeout_ms: int) -> res.Result[str, str]:
     return acr_reload__request_upgrade(srv, vsn, extra, timeout_ms, 0, None, True)
 
 # Reserve or suspend only while this request's deadline and requested lease are still live.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__request_suspend[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int, lease_ms: int, owner: Pid[str] | None, hold: bool) -> bool:
     deadline = acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000))
     lease = acr_reload__deadline_in(lease_ms)
@@ -2271,7 +2603,7 @@ def acr_reload__request_suspend[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q
                 return None
 
 # Buffer business traffic until explicitly resumed or the positive suspend lease elapses.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_suspend_lease[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int, lease_ms: int) -> bool:
     return (
         acr_reload__request_suspend(srv, timeout_ms, acr_reload__bounded_ms(lease_ms, 30000), None, True)
@@ -2280,13 +2612,13 @@ def acr_reload__reload_suspend_lease[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid
     )
 
 # Default suspension leases expire after 30 seconds; an abandoned controller cannot wedge the server.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_suspend[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> bool:
     return acr_reload__reload_suspend_lease(srv, timeout_ms, 30000)
 
 # End a reservation only for its owner and never release an unrestored abort snapshot.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__request_resume[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int, owner: Pid[str] | None, commit: bool) -> bool:
     reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvResume(0, from_, owner, commit))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
     if (reply is None):
@@ -2299,12 +2631,12 @@ def acr_reload__request_resume[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q,
                 return None
 
 # Resume pending work in FIFO order without waiting for handlers to finish.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_resume[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> bool:
     return acr_reload__request_resume(srv, timeout_ms, None, None)
 
 # Query committed live status, or return nil if the server does not respond.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> AcrReload__ReloadStatus | None:
     reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvGetStatus(0, from_))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
     if (reply is None):
@@ -2317,7 +2649,7 @@ def acr_reload__reload_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, 
                 return None
 
 # Stop at the next FIFO control opportunity, even when business traffic is suspended.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_server_stop[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], timeout_ms: int) -> bool:
     reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvStop(0, from_))), acr_reload__deadline_in(acr_reload__bounded_ms(timeout_ms, 5000)))
     if (reply is None):
@@ -2329,23 +2661,35 @@ def acr_reload__reload_server_stop[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S
             case _:
                 return None
 
-# Spawn n hot-upgradeable worker actors initialized at init-vsn.
+# Kill servers started by a fleet start that failed part-way, so no orphan keeps running.
 # local
-# !caps: (!io !actors)
+# !caps: !actors
+def acr_reload__fleet_kill_all[S, Q, R, K, X](srvs: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]]) -> bool:
+    if (srvs is None):
+        return True
+    else:
+        sup.exit_actor(head(srvs), sym("kill"))
+        return acr_reload__fleet_kill_all(tail(srvs))
+
+# Spawn n hot-upgradeable worker actors initialized at init-vsn; on a failure, the servers already
+# started are killed before the error is returned.
+# local
+# !caps: (!io !actors !try)
 def acr_reload__fleet_start_loop[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], init_vsn: str, init_state: S, rem: int, acc: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]]) -> res.Result[list[AcrReload__ReloadSrvPid[S, Q, R, K, X]], str]:
     if (rem <= 0):
         return res.ok(reverse(acc))
     else:
         __xar_m = acr_reload__reload_server_start(reg, init_vsn, init_state)
         if False:
+            acr_reload__fleet_kill_all(acc)
             return res.err(e)
         elif False:
             return acr_reload__fleet_start_loop(reg, init_vsn, init_state, al_wrap((rem - 1)), cons(srv, acc))
         else:
             return None
 
-# Start a managed fleet of count hot-upgradeable worker actors on init-vsn.
-# !caps: (!io !actors)
+# Start a managed fleet of count hot-upgradeable worker actors on init-vsn (all or none).
+# !caps: (!io !actors !try)
 def acr_reload__reload_fleet_start[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S, Q, R, K, X], init_vsn: str, init_state: S, count: int) -> res.Result[list[AcrReload__ReloadSrvPid[S, Q, R, K, X]], str]:
     if (count <= 0):
         return res.err("reload-fleet-start: count must be positive")
@@ -2353,7 +2697,7 @@ def acr_reload__reload_fleet_start[S, Q, R, K, X](reg: AcrReload__ReloadRegPid[S
         return acr_reload__fleet_start_loop(reg, init_vsn, init_state, count, None)
 
 # Stop all worker actors in a fleet.
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__reload_fleet_stop[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]], timeout_ms: int) -> bool:
     if (workers is None):
         return True
@@ -2369,9 +2713,19 @@ class AcrReload__FleetItem(Generic[S, Q, R, K, X]):
     upgrade: str
     error: str
 
+# True when some pid occurs twice in the worker list.
+# local
+def acr_reload__fleet_dup_p[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]]) -> bool:
+    if (workers is None):
+        return None
+    elif al_truthy(member(head(workers), tail(workers))):
+        return True
+    else:
+        return acr_reload__fleet_dup_p(tail(workers))
+
 # Reserve and query every worker before starting migration; nil status is a failure, not a skip.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__fleet_reserve[S, Q, R, K, X](workers: list[AcrReload__ReloadSrvPid[S, Q, R, K, X]], owner: Pid[str], timeout: int, lease_ms: int, probe_first: bool, blocked: bool, rev: list[AcrReload__FleetItem[S, Q, R, K, X]]) -> list[AcrReload__FleetItem[S, Q, R, K, X]]:
     if (workers is None):
         return reverse(rev)
@@ -2455,7 +2809,7 @@ def acr_reload__fleet_migrate[S, Q, R, K, X](items: list[AcrReload__FleetItem[S,
 
 # Ensure the held worker still belongs to this transaction when checking its version.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__request_fleet_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], owner: Pid[str], timeout: int) -> AcrReload__ReloadStatus | None:
     reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvGetFleetStatus(0, from_, owner))), acr_reload__deadline_in(timeout))
     if (reply is None):
@@ -2469,7 +2823,7 @@ def acr_reload__request_fleet_status[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid
 
 # Check every held worker and reject missing status or uncommitted versions before publication.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__fleet_ready[S, Q, R, K, X](items: list[AcrReload__FleetItem[S, Q, R, K, X]], owner: Pid[str], target: str, timeout: int, rev: list[AcrReload__FleetItem[S, Q, R, K, X]]) -> list[AcrReload__FleetItem[S, Q, R, K, X]]:
     if (items is None):
         return reverse(rev)
@@ -2483,7 +2837,7 @@ def acr_reload__fleet_ready[S, Q, R, K, X](items: list[AcrReload__FleetItem[S, Q
 
 # Ask the worker to restore its own saved entry and state, and distinguish failure from no-op.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__request_restore[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q, R, K, X], owner: Pid[str], timeout: int) -> str:
     reply = acr_reload__srv_rpc(srv, (lambda from_: send(srv, AcrReload__SrvRestoreSnapshot(0, from_, owner))), acr_reload__deadline_in(timeout))
     if (reply is None):
@@ -2497,7 +2851,7 @@ def acr_reload__request_restore[S, Q, R, K, X](srv: AcrReload__ReloadSrvPid[S, Q
 
 # Verify restore and resume independently, and report unavailable versions explicitly as nil.
 # local
-# !caps: (!io !actors)
+# !caps: (!io !actors !try)
 def acr_reload__fleet_finish[S, Q, R, K, X](items: list[AcrReload__FleetItem[S, Q, R, K, X]], owner: Pid[str], timeout: int, decision: str, rev: list[AcrReload__FleetWorkerOutcome]) -> list[AcrReload__FleetWorkerOutcome]:
     if (items is None):
         return reverse(rev)
@@ -2553,6 +2907,8 @@ def acr_reload__reload_fleet_upgrade[S, Q, R, K, X](reg: AcrReload__ReloadRegPid
         return res.err("reload-fleet-upgrade: empty worker fleet")
     elif (not (al_eq(strategy, sym("atomic")) or al_eq(strategy, sym("canary")))):
         return res.err("reload-fleet-upgrade: unknown strategy")
+    elif al_truthy(acr_reload__fleet_dup_p(workers)):
+        return res.err("reload-fleet-upgrade: duplicate worker pid")
     else:
         owner: Pid[str] = spawn((lambda : sym("fleet-token")), None)
         timeout = (5000 if (timeout_ms <= 0) else acr_reload__bounded_ms(timeout_ms, 5000))

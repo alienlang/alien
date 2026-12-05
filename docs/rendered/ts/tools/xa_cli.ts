@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 550 fns, 0 structs | 209 effectful]
+// [Alien pure view (ts) | 553 fns, 0 structs | 209 effectful]
 // effects: sys-exec=64, io=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -8693,11 +8693,18 @@ export function xacHdrResultTparamP(hdr: unknown): boolean {
   return (pairp(hdr) ? xacSymListHasResultP(tail(hdr)) : null);
 }
 
-/** Scan a (possibly improper) list for a symbol spelled `result` in any letter case. */
+/**
+ * Scan a (possibly improper) list for a symbol spelled `result` in any letter case, looking inside Wave-T9C
+ * `(a Trait ...)` constraint entries so a constrained type parameter named `result` is still seen.
+ */
 export function xacSymListHasResultP(xs: unknown): boolean {
   if ((!pairp(xs))) {
     return null;
   } else if ((symbolp(head(xs)) && al_equal(stringDowncase(String(head(xs))), "result"))) {
+    return true;
+  } else if ((pairp(head(xs)) &&
+    symbolp(head(head(xs))) &&
+    al_equal(stringDowncase(String(head(head(xs)))), "result"))) {
     return true;
   } else {
     return xacSymListHasResultP(tail(xs));
@@ -8760,6 +8767,29 @@ export function xacDefunHasEnsuresP(f: unknown): boolean {
   return xacDefunHasEnsuresWith(f, new Map());
 }
 
+/**
+ * Test whether a top-level form is a Wave-T9C `(impl (Trait Type) (def m ...) ...)` declaration whose method
+ * clauses hold ordinary def bodies the contract and spec scanners must still see.
+ */
+export function xacIsImplFormP(f: unknown): boolean {
+  return (
+    pairp(f) &&
+    (
+      symbolp(head(f)) &&
+      (al_equal(stringDowncase(String(head(f))), "impl") && (pairp(tail(f)) && pairp(head(tail(f)))))
+    )
+  );
+}
+
+/** Method clauses of an impl declaration (its def forms), or nil for any other form. */
+export function xacImplClauses(f: unknown): unknown {
+  if (al_truthy(xacIsImplFormP(f))) {
+    return tail(tail(f));
+  } else {
+    return null;
+  }
+}
+
 /** Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping. */
 export function xacCountContractsLoop(forms: readonly unknown[], acc: bigint, curMod: unknown, baseTmap: XacStrIntMap, tmap: XacStrIntMap, mexps: XacOpts, mtyps: XacModTypeMap): bigint {
   if ((forms === null)) {
@@ -8780,6 +8810,9 @@ export function xacCountContractsLoop(forms: readonly unknown[], acc: bigint, cu
     } else if ((pairp(f) && al_eq(head(f), sym("import")))) {
       const nt = xacApplyImpTypes(f, curMod, tmap, mexps, mtyps);
       return xacCountContractsLoop(rem, acc, curMod, baseTmap, nt, mexps, mtyps);
+    } else if (al_truthy(xacIsImplFormP(f))) {
+      const subCnt = xacCountContractsLoop(xacImplClauses(f), 0n, curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountContractsLoop(rem, (acc + subCnt), curMod, baseTmap, tmap, mexps, mtyps);
     } else {
       return xacCountContractsLoop(rem, (al_truthy(xacDefunHasEnsuresWith(f, tmap)) ? (acc + 1n) : acc), curMod, baseTmap, tmap, mexps, mtyps);
     }
@@ -9331,6 +9364,9 @@ export function xacCountNativeLoop(forms: readonly unknown[], sAcc: bigint, lAcc
       return xacCountNativeLoop(rem, sAcc, lAcc, curMod, baseTmap, nt, mexps, mtyps);
     } else if (al_truthy(xacIsLawFormP(f))) {
       return xacCountNativeLoop(rem, sAcc, (lAcc + 1n), curMod, baseTmap, tmap, mexps, mtyps);
+    } else if (al_truthy(xacIsImplFormP(f))) {
+      const sub = xacCountNativeLoop(xacImplClauses(f), 0n, 0n, curMod, baseTmap, tmap, mexps, mtyps);
+      return xacCountNativeLoop(rem, (sAcc + head(sub)), (lAcc + tail(sub)), curMod, baseTmap, tmap, mexps, mtyps);
     } else {
       return xacCountNativeLoop(rem, (al_truthy(xacDefunHasAnyContractWith(f, tmap)) ? (sAcc + 1n) : sAcc), lAcc, curMod, baseTmap, tmap, mexps, mtyps);
     }
@@ -9618,7 +9654,20 @@ export function xacLeanScanLoop(s: string, i: bigint, n: bigint, thm: bigint, th
   }
 }
 
-/** Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts. */
+/**
+ * A `<fn>_spec` theorem name: the extracted proof of a declared user contract. Such a theorem is never a
+ * synthetic helper, whatever namespace its function lives in.
+ */
+export function xacSpecSuffixP(tname: string): boolean {
+  return ((al_len(tname) >= 6n) ? xacStrEndsWithP(tname, "_spec") : null);
+}
+
+/**
+ * Identify built-in extracted Lean 4 prelude helper theorems, and the synthetic Wave-T9C `__xat_*`
+ * monomorphized trait helpers, excluded from user theorem counts. A `*_spec` theorem is excluded from that
+ * exclusion: `__xat_impl_<trait>_<ty>_<method>_spec` proves a contract the user declared on a trait impl
+ * method, so dropping it would let the proof-count gate pass a program whose contract was never proved.
+ */
 export function xacPreludeThmP(tname: string): boolean {
   return (
     al_equal(tname, "aTruth_aBool")
@@ -9628,31 +9677,38 @@ export function xacPreludeThmP(tname: string): boolean {
           ? true
           : al_or(
             xacStrStartsWithP(tname, "__xal_vlen_"),
-            () => (
-              al_equal(tname, "aMapGetList_remove_ne") ||
+            () => al_or(
               (
-                al_equal(tname, "aMapGetOrList_remove_ne") ||
+                al_truthy(xacStrStartsWithP(tname, "__xat_"))
+                  ? al_bool((!al_truthy(xacSpecSuffixP(tname))))
+                  : null
+              ),
+              () => (
+                al_equal(tname, "aMapGetList_remove_ne") ||
                 (
-                  al_equal(tname, "aMapAnyDataTagCmp_sym") ||
+                  al_equal(tname, "aMapGetOrList_remove_ne") ||
                   (
-                    al_equal(tname, "aMapAnyDataTagCmp_str") ||
+                    al_equal(tname, "aMapAnyDataTagCmp_sym") ||
                     (
-                      al_equal(tname, "aMapAnyDataTagCmp_nil") ||
+                      al_equal(tname, "aMapAnyDataTagCmp_str") ||
                       (
-                        al_equal(tname, "aMapHasList_put_eq") ||
+                        al_equal(tname, "aMapAnyDataTagCmp_nil") ||
                         (
-                          al_equal(tname, "aMapHasList_put_ne") ||
+                          al_equal(tname, "aMapHasList_put_eq") ||
                           (
-                            al_equal(tname, "aMapHasList_remove_eq") ||
+                            al_equal(tname, "aMapHasList_put_ne") ||
                             (
-                              al_equal(tname, "aMapHasList_remove_ne") ||
+                              al_equal(tname, "aMapHasList_remove_eq") ||
                               (
-                                al_equal(tname, "aI64VecLenTyped_set") ||
+                                al_equal(tname, "aMapHasList_remove_ne") ||
                                 (
-                                  al_equal(tname, "aI32VecLenTyped_set") ||
+                                  al_equal(tname, "aI64VecLenTyped_set") ||
                                   (
-                                    al_equal(tname, "aU8VecLenTyped_set") ||
-                                    (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                                    al_equal(tname, "aI32VecLenTyped_set") ||
+                                    (
+                                      al_equal(tname, "aU8VecLenTyped_set") ||
+                                      (al_equal(tname, "aF32VecLenTyped_set") || al_equal(tname, "aF32VecLenTyped_scale"))
+                                    )
                                   )
                                 )
                               )
@@ -9672,14 +9728,7 @@ export function xacPreludeThmP(tname: string): boolean {
 
 /** Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'. */
 export function xacSpecThmP(tname: string): boolean {
-  const n = al_len(tname);
-  return (
-    al_bool((n >= 6n)) &&
-    (
-      al_bool((!al_truthy(xacPreludeThmP(tname)))) &&
-      al_equal(al_sub(tname, al_wrap((n - 5n)), n), "_spec")
-    )
-  );
+  return (al_truthy(xacSpecSuffixP(tname)) ? al_bool((!al_truthy(xacPreludeThmP(tname)))) : null);
 }
 
 /** Count extracted user *_spec contract theorems in a scanned Lean 4 file. */

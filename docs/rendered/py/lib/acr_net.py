@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 55 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 55 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -50,6 +50,9 @@ type AcrNet__UdpDatagram = tuple[str, tuple[str, list[int]]]
 
 # Numeric scanner result pairing next byte offset (or run start) with parsed value (or run length).
 type AcrNet__ParsePosVal = tuple[int, int]
+
+# Parsed RFC-1035 DNS answer section pairing next byte offset with resolved IP strings.
+type AcrNet__DnsAnswersRes = tuple[int, list[str]]
 
 # Parsed RFC-1035 DNS response pairing status symbol 'ok with resolved IP strings.
 type AcrNet__DnsParsedResp = tuple[str, list[str]]
@@ -416,6 +419,67 @@ def acr_net__acr_udp_recv_from[R](fd: int, max_bytes: int, timeout_ms: int) -> R
 def acr_net__acr_udp_close(fd: int) -> bool:
     return acr_net____acr_rt_udp_close(fd)
 
+# Scan dotted-decimal IPv4 octets in s[pos..end) without allocating intermediate pairs.
+# local
+def acr_net__ipv4_lit_scan(s: str, pos: int, end: int, oct: int, acc: int, nd: int) -> bool:
+    if (pos >= end):
+        return (al_bool(al_num_eq(oct, 3)) and al_bool((nd > 0)))
+    else:
+        c = al_at(s, pos)
+        if ((c >= 48) and (c <= 57)):
+            nv = al_wrap((al_wrap((acc * 10)) + al_wrap((c - 48))))
+            if ((nv > 255) or (nd >= 3)):
+                return None
+            else:
+                return acr_net__ipv4_lit_scan(s, al_wrap((pos + 1)), end, oct, nv, al_wrap((nd + 1)))
+        elif (al_num_eq(c, 46) and (nd > 0) and (oct < 3)):
+            return acr_net__ipv4_lit_scan(s, al_wrap((pos + 1)), end, al_wrap((oct + 1)), 0, 0)
+        else:
+            return None
+
+# Return t iff s[start..end) is a valid dotted-decimal IPv4 literal without allocating substrings.
+# local
+def acr_net__ipv4_lit_range_p(s: str, start: int, end: int) -> bool:
+    n = al_wrap((end - start))
+    if ((n < 7) or (n > 15)):
+        return None
+    else:
+        return acr_net__ipv4_lit_scan(s, start, end, 0, 0, 0)
+
+# Return t iff already-validated IPv4 literal s has no leading zeros in any octet (already canonical).
+# local
+def acr_net__ipv4_canonical_p(s: str, pos: int, n: int, at_start: bool) -> bool:
+    if (pos >= n):
+        return True
+    else:
+        c = al_at(s, pos)
+        if al_num_eq(c, 46):
+            return acr_net__ipv4_canonical_p(s, al_wrap((pos + 1)), n, True)
+        elif (al_truthy(at_start) and
+            al_num_eq(c, 48) and
+            (al_wrap((pos + 1)) < n) and
+            (not al_num_eq(al_at(s, al_wrap((pos + 1))), 46))):
+            return None
+        else:
+            return acr_net__ipv4_canonical_p(s, al_wrap((pos + 1)), n, None)
+
+# Return t iff s contains any ASCII uppercase letter A..Z.
+# local
+def acr_net__dns_has_upper_p(s: str, pos: int, n: int) -> bool:
+    if (pos >= n):
+        return None
+    else:
+        c = al_at(s, pos)
+        if ((c >= 65) and (c <= 90)):
+            return True
+        else:
+            return acr_net__dns_has_upper_p(s, al_wrap((pos + 1)), n)
+
+# Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
+# local
+def acr_net__ipv4_literal_p(s: str) -> bool:
+    return acr_net__ipv4_lit_range_p(s, 0, al_len(s))
+
 # Parse one decimal IPv4 octet starting at pos, returning (cons next-pos val) or nil.
 # local
 def acr_net__ipv4_parse_oct(s: str, pos: int, n: int, acc: int, nd: int) -> AcrNet__ParsePosVal | None:
@@ -437,30 +501,6 @@ def acr_net__ipv4_parse_oct(s: str, pos: int, n: int, acc: int, nd: int) -> AcrN
         else:
             return None
 
-# Check whether s[pos..n) consists of rem remaining dotted-decimal IPv4 octets.
-# local
-def acr_net__ipv4_lit_loop(s: str, pos: int, n: int, oct: int) -> bool:
-    r = acr_net__ipv4_parse_oct(s, pos, n, 0, 0)
-    if (r is None):
-        return None
-    else:
-        npos = head(r)
-        if al_num_eq(oct, 3):
-            return al_bool(al_num_eq(npos, n))
-        elif ((npos < n) and al_num_eq(al_at(s, npos), 46)):
-            return acr_net__ipv4_lit_loop(s, al_wrap((npos + 1)), n, al_wrap((oct + 1)))
-        else:
-            return None
-
-# Return t iff s is a valid dotted-decimal IPv4 literal (e.g. "127.0.0.1").
-# local
-def acr_net__ipv4_literal_p(s: str) -> bool:
-    n = al_len(s)
-    if ((n < 7) or (n > 15)):
-        return None
-    else:
-        return acr_net__ipv4_lit_loop(s, 0, n, 0)
-
 # Return t iff byte c is an ASCII hexadecimal digit.
 # local
 def acr_net__hex_digit_p(c: int) -> bool:
@@ -469,28 +509,28 @@ def acr_net__hex_digit_p(c: int) -> bool:
         ((al_bool((c >= 97)) and al_bool((c <= 102))) or (al_bool((c >= 65)) and al_bool((c <= 70))))
     )
 
-# Scan 1..4 hex digits starting at pos, returning (cons next-pos count) or nil if > 4 digits.
+# Scan 1..4 ASCII hex digits in s[pos..end), returning the next byte offset or -1 if invalid.
 # local
-def acr_net__ipv6_scan_hex(s: str, pos: int, n: int, nd: int) -> AcrNet__ParsePosVal | None:
-    if (pos >= n):
+def acr_net__ipv6_scan_hex_end(s: str, pos: int, end: int, nd: int) -> int:
+    if (pos >= end):
         if (nd > 0):
-            return cons(pos, nd)
+            return pos
         else:
-            return None
+            return -1
     elif al_truthy(acr_net__hex_digit_p(al_at(s, pos))):
         if (nd >= 4):
-            return None
+            return -1
         else:
-            return acr_net__ipv6_scan_hex(s, al_wrap((pos + 1)), n, al_wrap((nd + 1)))
+            return acr_net__ipv6_scan_hex_end(s, al_wrap((pos + 1)), end, al_wrap((nd + 1)))
     elif (nd > 0):
-        return cons(pos, nd)
+        return pos
     else:
-        return None
+        return -1
 
-# Validate IPv6 groups starting at pos with ng groups seen and has-dc tracking "::".
+# Validate IPv6 groups in s[pos..end) with ng groups seen and has-dc tracking "::", zero allocations.
 # local
-def acr_net__ipv6_lit_loop(s: str, pos: int, n: int, ng: int, has_dc: bool) -> bool:
-    if (pos >= n):
+def acr_net__ipv6_lit_loop(s: str, pos: int, end: int, ng: int, has_dc: bool) -> bool:
+    if (pos >= end):
         if al_truthy(has_dc):
             return al_bool((ng < 8))
         else:
@@ -498,59 +538,62 @@ def acr_net__ipv6_lit_loop(s: str, pos: int, n: int, ng: int, has_dc: bool) -> b
     elif (ng >= 8):
         return None
     else:
-        r = acr_net__ipv6_scan_hex(s, pos, n, 0)
-        if (r is None):
+        npos = acr_net__ipv6_scan_hex_end(s, pos, end, 0)
+        if (npos < 0):
             return None
-        else:
-            npos = head(r)
-            if ((npos < n) and al_num_eq(al_at(s, npos), 46)):
-                return (
+        elif ((npos < end) and al_num_eq(al_at(s, npos), 46)):
+            return (
+                (
                     (
                         (
-                            (
-                                al_bool((al_wrap((ng + 2)) < 8))
-                                if al_truthy(has_dc)
-                                else al_bool(al_num_eq(al_wrap((ng + 2)), 8))
-                            )
-                            if al_truthy(acr_net__ipv4_literal_p(al_sub(s, pos, n)))
-                            else None
+                            al_bool((al_wrap((ng + 2)) < 8))
+                            if al_truthy(has_dc)
+                            else al_bool(al_num_eq(al_wrap((ng + 2)), 8))
                         )
-                        if (ng <= 6)
+                        if al_truthy(acr_net__ipv4_lit_range_p(s, pos, end))
                         else None
                     )
-                    if al_truthy((True if (ng > 0) else has_dc))
+                    if (ng <= 6)
                     else None
                 )
-            elif al_num_eq(npos, n):
-                if al_truthy(has_dc):
-                    return al_bool((al_wrap((ng + 1)) < 8))
-                else:
-                    return al_bool(al_num_eq(al_wrap((ng + 1)), 8))
-            elif (not al_num_eq(al_at(s, npos), 58)):
-                return None
-            elif al_num_eq(al_wrap((npos + 1)), n):
-                return None
-            elif al_num_eq(al_at(s, al_wrap((npos + 1))), 58):
-                if al_truthy(has_dc):
-                    return None
-                else:
-                    return acr_net__ipv6_lit_loop(s, al_wrap((npos + 2)), n, al_wrap((ng + 1)), True)
+                if al_truthy((True if (ng > 0) else has_dc))
+                else None
+            )
+        elif al_num_eq(npos, end):
+            if al_truthy(has_dc):
+                return al_bool((al_wrap((ng + 1)) < 8))
             else:
-                return acr_net__ipv6_lit_loop(s, al_wrap((npos + 1)), n, al_wrap((ng + 1)), has_dc)
+                return al_bool(al_num_eq(al_wrap((ng + 1)), 8))
+        elif (not al_num_eq(al_at(s, npos), 58)):
+            return None
+        elif al_num_eq(al_wrap((npos + 1)), end):
+            return None
+        elif al_num_eq(al_at(s, al_wrap((npos + 1))), 58):
+            if al_truthy(has_dc):
+                return None
+            else:
+                return acr_net__ipv6_lit_loop(s, al_wrap((npos + 2)), end, al_wrap((ng + 1)), True)
+        else:
+            return acr_net__ipv6_lit_loop(s, al_wrap((npos + 1)), end, al_wrap((ng + 1)), has_dc)
+
+# Return t iff s[start..end) is a valid IPv6 literal without allocating substrings.
+# local
+def acr_net__ipv6_lit_range_p(s: str, start: int, end: int) -> bool:
+    n = al_wrap((end - start))
+    if ((n < 2) or (n > 45)):
+        return None
+    elif al_num_eq(al_at(s, start), 58):
+        if al_num_eq(al_at(s, al_wrap((start + 1))), 58):
+            return acr_net__ipv6_lit_loop(s, al_wrap((start + 2)), end, 0, True)
+        else:
+            return None
+    else:
+        return acr_net__ipv6_lit_loop(s, start, end, 0, None)
 
 # Return t iff s is a valid IPv6 literal (full, compressed ::, or IPv4-mapped).
 # local
 def acr_net__ipv6_literal_p(s: str) -> bool:
-    n = al_len(s)
-    if ((n < 2) or (n > 45)):
-        return None
-    elif al_num_eq(al_at(s, 0), 58):
-        if al_num_eq(al_at(s, 1), 58):
-            return acr_net__ipv6_lit_loop(s, 2, n, 0, True)
-        else:
-            return None
-    else:
-        return acr_net__ipv6_lit_loop(s, 0, n, 0, None)
+    return acr_net__ipv6_lit_range_p(s, 0, al_len(s))
 
 # Collect the decimal octet values of a validated dotted-decimal IPv4 literal s[pos..n).
 # local
@@ -609,16 +652,6 @@ def acr_net__dns_strip_comment(s: str, pos: int, end: int, semi_p: bool) -> int:
         else:
             return acr_net__dns_strip_comment(s, al_wrap((pos + 1)), end, semi_p)
 
-# Split s[pos..end) on horizontal whitespace into a list of non-empty tokens.
-# local
-def acr_net__dns_split_ws(s: str, pos: int, end: int, acc: list[str]) -> list[str]:
-    p0 = acr_net__dns_skip_ws(s, pos, end)
-    if (p0 >= end):
-        return reverse(acc)
-    else:
-        p1 = acr_net__dns_scan_tok(s, p0, end)
-        return acr_net__dns_split_ws(s, p1, end, cons(al_sub(s, p0, p1), acc))
-
 # Find the next newline byte (10) in s[pos..n), returning n if none.
 # local
 def acr_net__dns_find_nl(s: str, pos: int, n: int) -> int:
@@ -638,35 +671,58 @@ def acr_net__dns_str_mem_p(x: str, xs: list[str]) -> bool:
     else:
         return acr_net__dns_str_mem_p(x, tail(xs))
 
-# Return t iff any hostname token in names matches target-lc case-insensitively.
+# Return t iff s[pos..pos+tlen) equals already-lowercased target-lc ASCII case-insensitively.
 # local
-def acr_net__dns_host_match_p(target_lc: str, names: list[str]) -> bool:
-    if (names is None):
-        return None
-    elif al_equal(target_lc, string_downcase(head(names))):
+def acr_net__dns_ascii_eq_lc_p(s: str, pos: int, target_lc: str, ti: int, tlen: int) -> bool:
+    if (ti >= tlen):
         return True
     else:
-        return acr_net__dns_host_match_p(target_lc, tail(names))
+        c0 = al_at(s, al_wrap((pos + ti)))
+        c = (al_wrap((c0 + 32)) if ((c0 >= 65) and (c0 <= 90)) else c0)
+        if al_num_eq(c, al_at(target_lc, ti)):
+            return acr_net__dns_ascii_eq_lc_p(s, pos, target_lc, al_wrap((ti + 1)), tlen)
+        else:
+            return None
 
-# Scan /etc/hosts lines collecting all IP addresses matching target-lc.
+# Scan whitespace-separated hostname tokens in txt[pos..lim) for an ASCII case-insensitive match to target-lc.
 # local
-def acr_net__dns_hosts_loop(txt: str, pos: int, n: int, target_lc: str, acc: list[str]) -> list[str]:
+def acr_net__dns_hosts_line_match_p(txt: str, pos: int, lim: int, target_lc: str, tlen: int) -> bool:
+    p0 = acr_net__dns_skip_ws(txt, pos, lim)
+    if (p0 >= lim):
+        return None
+    else:
+        p1 = acr_net__dns_scan_tok(txt, p0, lim)
+        if (al_num_eq(al_wrap((p1 - p0)), tlen) and
+            al_truthy(acr_net__dns_ascii_eq_lc_p(txt, p0, target_lc, 0, tlen))):
+            return True
+        else:
+            return acr_net__dns_hosts_line_match_p(txt, p1, lim, target_lc, tlen)
+
+# Scan /etc/hosts lines collecting all IP addresses matching target-lc without allocating on skipped lines.
+# local
+def acr_net__dns_hosts_loop(txt: str, pos: int, n: int, target_lc: str, tlen: int, acc: list[str]) -> list[str]:
     if (pos >= n):
         return reverse(acc)
     else:
         nl = acr_net__dns_find_nl(txt, pos, n)
         lim = acr_net__dns_strip_comment(txt, pos, nl, None)
-        toks = acr_net__dns_split_ws(txt, pos, lim, None)
         next_pos = (al_wrap((nl + 1)) if (nl < n) else n)
-        if (pairp(toks) and
-            pairp(tail(toks)) and
-            (al_truthy(acr_net__ipv4_literal_p(head(toks))) or
-                al_truthy(acr_net__ipv6_literal_p(head(toks)))) and
-            al_truthy(acr_net__dns_host_match_p(target_lc, tail(toks))) and
-            (not al_truthy(acr_net__dns_str_mem_p(head(toks), acc)))):
-            return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, cons(head(toks), acc))
+        ip0 = acr_net__dns_skip_ws(txt, pos, lim)
+        if (ip0 >= lim):
+            return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
         else:
-            return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, acc)
+            ip1 = acr_net__dns_scan_tok(txt, ip0, lim)
+            if ((ip1 < lim) and
+                al_truthy(acr_net__dns_hosts_line_match_p(txt, ip1, lim, target_lc, tlen)) and
+                (al_truthy(acr_net__ipv4_lit_range_p(txt, ip0, ip1)) or
+                    al_truthy(acr_net__ipv6_lit_range_p(txt, ip0, ip1)))):
+                ip = al_sub(txt, ip0, ip1)
+                if al_truthy(acr_net__dns_str_mem_p(ip, acc)):
+                    return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
+                else:
+                    return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, tlen, cons(ip, acc))
+            else:
+                return acr_net__dns_hosts_loop(txt, next_pos, n, target_lc, tlen, acc)
 
 # Look up host in /etc/hosts via ACR dirty read-file, returning matching IP strings or nil.
 # local
@@ -676,9 +732,11 @@ def acr_net__dns_lookup_hosts(host: str) -> list[str]:
     if al_num_eq(al_len(txt), 0):
         return None
     else:
-        return acr_net__dns_hosts_loop(txt, 0, al_len(txt), string_downcase(host), None)
+        hlen = al_len(host)
+        lc = (string_downcase(host) if al_truthy(acr_net__dns_has_upper_p(host, 0, hlen)) else host)
+        return acr_net__dns_hosts_loop(txt, 0, al_len(txt), lc, hlen, None)
 
-# Scan /etc/resolv.conf lines collecting valid nameserver IP strings.
+# Scan /etc/resolv.conf lines collecting valid nameserver IP strings without allocating on skipped lines.
 # local
 def acr_net__dns_resolv_loop(txt: str, pos: int, n: int, acc: list[str]) -> list[str]:
     if (pos >= n):
@@ -686,17 +744,29 @@ def acr_net__dns_resolv_loop(txt: str, pos: int, n: int, acc: list[str]) -> list
     else:
         nl = acr_net__dns_find_nl(txt, pos, n)
         lim = acr_net__dns_strip_comment(txt, pos, nl, True)
-        toks = acr_net__dns_split_ws(txt, pos, lim, None)
         next_pos = (al_wrap((nl + 1)) if (nl < n) else n)
-        if (pairp(toks) and
-            pairp(tail(toks)) and
-            al_equal(head(toks), "nameserver") and
-            (al_truthy(acr_net__ipv4_literal_p(nth(1, toks))) or
-                al_truthy(acr_net__ipv6_literal_p(nth(1, toks)))) and
-            (not al_truthy(acr_net__dns_str_mem_p(nth(1, toks), acc)))):
-            return acr_net__dns_resolv_loop(txt, next_pos, n, cons(nth(1, toks), acc))
-        else:
+        k0 = acr_net__dns_skip_ws(txt, pos, lim)
+        if (k0 >= lim):
             return acr_net__dns_resolv_loop(txt, next_pos, n, acc)
+        else:
+            k1 = acr_net__dns_scan_tok(txt, k0, lim)
+            if (al_num_eq(al_wrap((k1 - k0)), 10) and al_truthy(string_eq_at(txt, k0, "nameserver"))):
+                v0 = acr_net__dns_skip_ws(txt, k1, lim)
+                if (v0 >= lim):
+                    return acr_net__dns_resolv_loop(txt, next_pos, n, acc)
+                else:
+                    v1 = acr_net__dns_scan_tok(txt, v0, lim)
+                    if (al_truthy(acr_net__ipv4_lit_range_p(txt, v0, v1)) or
+                        al_truthy(acr_net__ipv6_lit_range_p(txt, v0, v1))):
+                        ip = al_sub(txt, v0, v1)
+                        if al_truthy(acr_net__dns_str_mem_p(ip, acc)):
+                            return acr_net__dns_resolv_loop(txt, next_pos, n, acc)
+                        else:
+                            return acr_net__dns_resolv_loop(txt, next_pos, n, cons(ip, acc))
+                    else:
+                        return acr_net__dns_resolv_loop(txt, next_pos, n, acc)
+            else:
+                return acr_net__dns_resolv_loop(txt, next_pos, n, acc)
 
 # Parse nameserver IPs from /etc/resolv.conf via ACR dirty read-file.
 # local
@@ -708,17 +778,24 @@ def acr_net__dns_parse_resolv_conf() -> list[str]:
     else:
         return acr_net__dns_resolv_loop(txt, 0, al_len(txt), None)
 
-# Encode an unsigned 16-bit integer as a 2-byte big-endian string.
-# local
-def acr_net__dns_u16_bytes(v: int) -> str:
-    return bytes_concat([bytes_byte(((v >> 8) & 255)), bytes_byte((v & 255))])
-
 # Read an unsigned 16-bit big-endian integer from pkt at byte offset off.
 # local
 def acr_net__dns_read_u16(pkt: str, off: int) -> int:
     return (al_wrap((al_at(pkt, off) << 8)) | al_at(pkt, al_wrap((off + 1))))
 
-# Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks.
+# Return t iff s[pos..end) contains no NUL, ASCII control characters, whitespace, or DEL.
+# local
+def acr_net__dns_bytes_clean_p(s: str, pos: int, end: int) -> bool:
+    if (pos >= end):
+        return True
+    else:
+        c = al_at(s, pos)
+        if ((c <= 32) or al_num_eq(c, 127)):
+            return None
+        else:
+            return acr_net__dns_bytes_clean_p(s, al_wrap((pos + 1)), end)
+
+# Encode dot-separated hostname labels into RFC-1035 wire QNAME chunks, rejecting empty or control bytes.
 # local
 def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str | None:
     if (pos >= n):
@@ -728,7 +805,7 @@ def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str 
         dot = (dot0 if ((dot0 >= 0) and (dot0 < n)) else -1)
         end = (n if (dot < 0) else dot)
         llen = al_wrap((end - pos))
-        if ((llen <= 0) or (llen > 63)):
+        if ((llen <= 0) or (llen > 63) or (not al_truthy(acr_net__dns_bytes_clean_p(s, pos, end)))):
             return None
         else:
             acc1 = cons(al_sub(s, pos, end), cons(bytes_byte(llen), acc))
@@ -737,7 +814,7 @@ def acr_net__dns_encode_labels(s: str, pos: int, n: int, acc: list[str]) -> str 
             else:
                 return acr_net__dns_encode_labels(s, al_wrap((dot + 1)), n, acc1)
 
-# Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname or empty labels.
+# Encode host into an RFC-1035 wire QNAME, returning nil on invalid hostname, empty labels, or control bytes.
 # local
 def acr_net__dns_encode_qname(host: str) -> str | None:
     n0 = al_len(host)
@@ -747,107 +824,153 @@ def acr_net__dns_encode_qname(host: str) -> str | None:
     else:
         return acr_net__dns_encode_labels(host, 0, n, None)
 
-# Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1).
+# Build a complete RFC-1035 standard recursive DNS query packet (RD=1, QDCOUNT=1) from an encoded qname.
 # local
-def acr_net__dns_build_query(txid: int, host: str, qtype: int) -> str | None:
-    qname = acr_net__dns_encode_qname(host)
-    if (qname is None):
-        return None
-    else:
-        return bytes_concat(
-            [
-                acr_net__dns_u16_bytes(txid),
-                acr_net__dns_u16_bytes(256),
-                acr_net__dns_u16_bytes(1),
-                acr_net__dns_u16_bytes(0),
-                acr_net__dns_u16_bytes(0),
-                acr_net__dns_u16_bytes(0),
-                qname,
-                acr_net__dns_u16_bytes(qtype),
-                acr_net__dns_u16_bytes(1)
-            ]
-        )
+def acr_net__dns_build_query_qname(txid: int, qname: str, qtype: int) -> str:
+    hdr0 = bytes_u32((((txid >> 8) & 255) | (al_wrap(((txid & 255) << 8)) | 65536)))
+    hdr1 = bytes_u64(256)
+    tail_2 = bytes_u32((((qtype >> 8) & 255) | (al_wrap(((qtype & 255) << 8)) | 16777216)))
+    return (hdr0 + hdr1 + qname + tail_2)
 
-# Validate a DNS name chain at off (>= 12, outside header) with bounded compression jumps (max 16).
+# Validate a DNS name chain at off with segment lower bound base, cumulative wire length nlen <= 255,
+# and strictly backward compression pointers (12 <= ptr < base, max 16 hops) preventing loops and forward jumps.
 # local
-def acr_net__dns_validate_name(pkt: str, off: int, plen: int, jumps: int) -> bool:
+def acr_net__dns_validate_name(pkt: str, off: int, base: int, plen: int, nlen: int, jumps: int) -> bool:
     if ((off < 12) or (off >= plen) or (jumps > 16)):
         return None
     else:
         b = al_at(pkt, off)
         if al_num_eq(b, 0):
-            return True
+            return al_bool((al_wrap((nlen + 1)) <= 255))
         elif al_num_eq((b & 192), 192):
             if (al_wrap((off + 1)) >= plen):
                 return None
             else:
                 ptr = (al_wrap(((b & 63) << 8)) | al_at(pkt, al_wrap((off + 1))))
-                return acr_net__dns_validate_name(pkt, ptr, plen, al_wrap((jumps + 1)))
+                if ((ptr < 12) or (ptr >= base)):
+                    return None
+                else:
+                    return acr_net__dns_validate_name(pkt, ptr, ptr, plen, nlen, al_wrap((jumps + 1)))
         elif al_num_eq((b & 192), 0):
+            nlen1 = al_wrap((al_wrap((nlen + 1)) + b))
             next = al_wrap((al_wrap((off + 1)) + b))
-            if (next > plen):
+            if ((nlen1 > 254) or (next >= plen)):
                 return None
             else:
-                return acr_net__dns_validate_name(pkt, next, plen, jumps)
+                return acr_net__dns_validate_name(pkt, next, base, plen, nlen1, jumps)
         else:
             return None
 
-# Skip an RFC-1035 domain name (handling 0xC0 compression pointers safely), returning next offset or -1.
+# Skip an RFC-1035 domain name starting at off (segment start base, cumulative wire length nlen <= 255),
+# rejecting forward/header/looping compression pointers and truncated labels. Returns next offset or -1.
 # local
-def acr_net__dns_skip_name(pkt: str, off: int, plen: int, jumps: int) -> int:
-    if ((off < 12) or (off >= plen) or (jumps > 16)):
+def acr_net__dns_skip_name(pkt: str, off: int, base: int, plen: int, nlen: int) -> int:
+    if ((off < 12) or (off >= plen)):
         return -1
     else:
         b = al_at(pkt, off)
         if al_num_eq(b, 0):
-            return al_wrap((off + 1))
+            if (al_wrap((nlen + 1)) <= 255):
+                return al_wrap((off + 1))
+            else:
+                return -1
         elif al_num_eq((b & 192), 192):
             if (al_wrap((off + 1)) >= plen):
                 return -1
             else:
                 ptr = (al_wrap(((b & 63) << 8)) | al_at(pkt, al_wrap((off + 1))))
-                if al_truthy(acr_net__dns_validate_name(pkt, ptr, plen, al_wrap((jumps + 1)))):
+                if ((ptr < 12) or (ptr >= base)):
+                    return -1
+                elif al_truthy(acr_net__dns_validate_name(pkt, ptr, ptr, plen, nlen, 1)):
                     return al_wrap((off + 2))
                 else:
                     return -1
         elif al_num_eq((b & 192), 0):
+            nlen1 = al_wrap((al_wrap((nlen + 1)) + b))
             next = al_wrap((al_wrap((off + 1)) + b))
-            if (next > plen):
+            if ((nlen1 > 254) or (next >= plen)):
                 return -1
             else:
-                return acr_net__dns_skip_name(pkt, next, plen, jumps)
+                return acr_net__dns_skip_name(pkt, next, base, plen, nlen1)
         else:
             return -1
 
-# Skip rem DNS question entries starting at off, returning next offset or -1 on error.
+# Compare rem label bytes in pkt[po..) and qname[qo..) ASCII case-insensitively.
 # local
-def acr_net__dns_skip_questions(pkt: str, off: int, plen: int, rem: int) -> int:
+def acr_net__dns_label_eq_ci_p(pkt: str, po: int, qname: str, qo: int, rem: int) -> bool:
     if (rem <= 0):
-        return off
+        return True
     else:
-        off1 = acr_net__dns_skip_name(pkt, off, plen, 0)
-        if ((off1 < 0) or (al_wrap((off1 + 4)) > plen)):
+        a0 = al_at(pkt, po)
+        b0 = al_at(qname, qo)
+        a = (al_wrap((a0 + 32)) if ((a0 >= 65) and (a0 <= 90)) else a0)
+        b = (al_wrap((b0 + 32)) if ((b0 >= 65) and (b0 <= 90)) else b0)
+        if al_num_eq(a, b):
+            return acr_net__dns_label_eq_ci_p(pkt, al_wrap((po + 1)), qname, al_wrap((qo + 1)), al_wrap((rem - 1)))
+        else:
+            return None
+
+# Verify that the uncompressed Question QNAME at pkt[off..plen) matches wire qname case-insensitively.
+# Returns the byte offset immediately after the Question QNAME, or -1 on mismatch or truncation.
+# local
+def acr_net__dns_match_qname(pkt: str, off: int, plen: int, qname: str, qoff: int, qlen: int) -> int:
+    if ((qoff >= qlen) or (off >= plen)):
+        return -1
+    else:
+        qb = al_at(qname, qoff)
+        pb = al_at(pkt, off)
+        if (not al_num_eq(qb, pb)):
+            return -1
+        elif al_num_eq(qb, 0):
+            if al_num_eq(al_wrap((qoff + 1)), qlen):
+                return al_wrap((off + 1))
+            else:
+                return -1
+        elif ((al_wrap((al_wrap((qoff + 1)) + qb)) > qlen) or (al_wrap((al_wrap((off + 1)) + pb)) >= plen)):
+            return -1
+        elif (not al_truthy(acr_net__dns_label_eq_ci_p(pkt, al_wrap((off + 1)), qname, al_wrap((qoff + 1)), qb))):
             return -1
         else:
-            return acr_net__dns_skip_questions(pkt, al_wrap((off1 + 4)), plen, al_wrap((rem - 1)))
+            return acr_net__dns_match_qname(pkt, al_wrap((al_wrap((off + 1)) + pb)), plen, qname, al_wrap((al_wrap((qoff + 1)) + qb)), qlen)
 
 # Format 4 bytes of A-record RDATA at pkt[off..off+4) as dotted-decimal IPv4 string.
 # local
 def acr_net__dns_fmt_ipv4_rdata(pkt: str, off: int) -> str:
     return (str(al_at(pkt, off)) + "." + str(al_at(pkt, al_wrap((off + 1)))) + "." + str(al_at(pkt, al_wrap((off + 2)))) + "." + str(al_at(pkt, al_wrap((off + 3)))))
 
-# Format a 16-bit integer v in lowercase hexadecimal without leading zeros.
+# Map a 4-bit nibble 0..15 to its lowercase ASCII hex byte code.
 # local
-def acr_net__dns_hex16_loop(v: int, sh: int, started: bool, acc: list[str]) -> str:
-    if (sh < 0):
-        return bytes_concat(reverse(acc))
+def acr_net__dns_hex_nib(nib: int) -> int:
+    if (nib < 10):
+        return al_wrap((48 + nib))
     else:
-        nib = ((v >> (sh & 63)) & 15)
-        if ((not al_num_eq(nib, 0)) or al_truthy(started) or al_num_eq(sh, 0)):
-            ch = (al_wrap((48 + nib)) if (nib < 10) else al_wrap((87 + nib)))
-            return acr_net__dns_hex16_loop(v, al_wrap((sh - 4)), True, cons(bytes_byte(ch), acc))
+        return al_wrap((87 + nib))
+
+# Format a 16-bit integer v in lowercase hexadecimal without leading zeros using at most one slice.
+# local
+def acr_net__dns_hex16(v: int) -> str:
+    if (v < 16):
+        return bytes_byte(acr_net__dns_hex_nib(v))
+    else:
+        c0 = acr_net__dns_hex_nib(((v >> 12) & 15))
+        c1 = acr_net__dns_hex_nib(((v >> 8) & 15))
+        c2 = acr_net__dns_hex_nib(((v >> 4) & 15))
+        c3 = acr_net__dns_hex_nib((v & 15))
+        w4 = bytes_u32((c0 | (al_wrap((c1 << 8)) | (al_wrap((c2 << 16)) | al_wrap((c3 << 24))))))
+        if (v >= 4096):
+            return w4
+        elif (v >= 256):
+            return al_sub(w4, 1, 4)
         else:
-            return acr_net__dns_hex16_loop(v, al_wrap((sh - 4)), None, acc)
+            return al_sub(w4, 2, 4)
+
+# Drop k leading elements from a list of 16-bit words.
+# local
+def acr_net__dns_drop_words(ws: list[int], k: int) -> list[int]:
+    if ((k <= 0) or (ws is None)):
+        return ws
+    else:
+        return acr_net__dns_drop_words(tail(ws), al_wrap((k - 1)))
 
 # Extract the 8 big-endian 16-bit groups of an AAAA record at pkt[off..off+16).
 # local
@@ -870,18 +993,18 @@ def acr_net__dns_ipv6_best_run(ws: list[int], i: int, cur_pos: int, cur_len: int
     else:
         return acr_net__dns_ipv6_best_run(tail(ws), al_wrap((i + 1)), -1, 0, best_pos, best_len)
 
-# Emit canonical RFC-5952 IPv6 text chunks from 8 16-bit groups.
+# Emit canonical RFC-5952 IPv6 text chunks from remaining 16-bit groups starting at index i.
 # local
 def acr_net__dns_fmt_ipv6_loop(ws: list[int], i: int, bpos: int, blen: int, acc: list[str]) -> str:
-    if (i >= 8):
+    if ((i >= 8) or (ws is None)):
         return bytes_concat(reverse(acc))
     elif ((blen >= 2) and al_num_eq(i, bpos)):
-        return acr_net__dns_fmt_ipv6_loop(ws, al_wrap((i + blen)), bpos, blen, cons("::", acc))
+        return acr_net__dns_fmt_ipv6_loop(acr_net__dns_drop_words(ws, blen), al_wrap((i + blen)), bpos, blen, cons("::", acc))
     else:
-        sep = (":" if ((i > 0) and (not ((blen >= 2) and al_num_eq(i, al_wrap((bpos + blen)))))) else "")
-        grp = acr_net__dns_hex16_loop(nth(i, ws), 12, None, None)
-        acc1 = (cons(grp, cons(sep, acc)) if (al_len(sep) > 0) else cons(grp, acc))
-        return acr_net__dns_fmt_ipv6_loop(ws, al_wrap((i + 1)), bpos, blen, acc1)
+        need_sep = (al_bool((i > 0)) and al_bool((not ((blen >= 2) and al_num_eq(i, al_wrap((bpos + blen)))))))
+        grp = acr_net__dns_hex16(head(ws))
+        acc1 = (cons(grp, cons(":", acc)) if al_truthy(need_sep) else cons(grp, acc))
+        return acr_net__dns_fmt_ipv6_loop(tail(ws), al_wrap((i + 1)), bpos, blen, acc1)
 
 # Format 16 bytes of AAAA-record RDATA at pkt[off..off+16) as a canonical IPv6 string.
 # local
@@ -890,14 +1013,31 @@ def acr_net__dns_fmt_ipv6_rdata(pkt: str, off: int) -> str:
     br = acr_net__dns_ipv6_best_run(ws, 0, -1, 0, -1, 0)
     return acr_net__dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
 
-# Parse rem DNS answer RRs starting at off, collecting matching A/AAAA IP strings.
-# Rejects the whole response (returns nil) if any answer RR is truncated or malformed.
+# Skip and validate rem Authority/Additional RRs starting at off, returning next offset or -1 on error.
 # local
-def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qtype: int, acc: list[str]) -> list[str]:
+def acr_net__dns_skip_rrs(pkt: str, off: int, plen: int, rem: int) -> int:
     if (rem <= 0):
-        return reverse(acc)
+        return off
     else:
-        off1 = acr_net__dns_skip_name(pkt, off, plen, 0)
+        off1 = acr_net__dns_skip_name(pkt, off, off, plen, 0)
+        if ((off1 < 0) or (al_wrap((off1 + 10)) > plen)):
+            return -1
+        else:
+            rdlen = acr_net__dns_read_u16(pkt, al_wrap((off1 + 8)))
+            next = al_wrap((al_wrap((off1 + 10)) + rdlen))
+            if (next > plen):
+                return -1
+            else:
+                return acr_net__dns_skip_rrs(pkt, next, plen, al_wrap((rem - 1)))
+
+# Parse rem DNS answer RRs starting at off, returning (cons next-off ips) or nil on any malformed RR.
+# Rejects truncated RRs, bad names, and IN A / AAAA records with invalid RDLENGTH.
+# local
+def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qtype: int, acc: list[str]) -> AcrNet__DnsAnswersRes | None:
+    if (rem <= 0):
+        return cons(off, reverse(acc))
+    else:
+        off1 = acr_net__dns_skip_name(pkt, off, off, plen, 0)
         if ((off1 < 0) or (al_wrap((off1 + 10)) > plen)):
             return None
         else:
@@ -908,26 +1048,29 @@ def acr_net__dns_parse_answers(pkt: str, off: int, plen: int, rem: int, want_qty
             next = al_wrap((rdata + rdlen))
             if (next > plen):
                 return None
+            elif (al_num_eq(rclass, 1) and al_num_eq(rtype, 1) and (not al_num_eq(rdlen, 4))):
+                return None
+            elif (al_num_eq(rclass, 1) and al_num_eq(rtype, 28) and (not al_num_eq(rdlen, 16))):
+                return None
             else:
                 acc1 = ((
                     lambda ip:
                         (acc if al_truthy(acr_net__dns_str_mem_p(ip, acc)) else cons(ip, acc))
                 )(acr_net__dns_fmt_ipv4_rdata(pkt, rdata)) if (al_num_eq(rclass, 1) and
                     al_num_eq(rtype, 1) and
-                    al_num_eq(rdlen, 4) and
                     (al_num_eq(want_qtype, 0) or al_num_eq(want_qtype, 1))) else ((
                     lambda ip:
                         (acc if al_truthy(acr_net__dns_str_mem_p(ip, acc)) else cons(ip, acc))
                 )(acr_net__dns_fmt_ipv6_rdata(pkt, rdata)) if (al_num_eq(rclass, 1) and
                     al_num_eq(rtype, 28) and
-                    al_num_eq(rdlen, 16) and
                     (al_num_eq(want_qtype, 0) or al_num_eq(want_qtype, 28))) else acc))
                 return acr_net__dns_parse_answers(pkt, next, plen, al_wrap((rem - 1)), want_qtype, acc1)
 
 # Parse an RFC-1035 DNS response packet, returning (cons 'ok ips) on matching txid or nil on mismatch.
-# Rejects truncated (TC=1) and error (RCODE != 0) packets with empty result.
+# Rejects non-zero OPCODE/RCODE, TC=1, QDCOUNT > 1, mismatched questions, impossible header counts,
+# and truncated or malformed Answer, Authority, or Additional RRs.
 # local
-def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int) -> AcrNet__DnsParsedResp | None:
+def acr_net__dns_parse_response(pkt: str, expected_txid: int, expected_qname: str, want_qtype: int) -> AcrNet__DnsParsedResp | None:
     plen = al_len(pkt)
     if (plen < 12):
         return None
@@ -936,16 +1079,41 @@ def acr_net__dns_parse_response(pkt: str, expected_txid: int, want_qtype: int) -
         flags = acr_net__dns_read_u16(pkt, 2)
         if ((not al_num_eq(txid, expected_txid)) or al_num_eq((flags & 32768), 0)):
             return None
-        elif ((not al_num_eq((flags & 15), 0)) or (not al_num_eq((flags & 512), 0))):
+        elif ((not al_num_eq((flags & 30720), 0)) or
+            (not al_num_eq((flags & 15), 0)) or
+            (not al_num_eq((flags & 512), 0))):
             return cons(sym("ok"), None)
         else:
             qdcount = acr_net__dns_read_u16(pkt, 4)
             ancount = acr_net__dns_read_u16(pkt, 6)
-            aoff = acr_net__dns_skip_questions(pkt, 12, plen, qdcount)
-            if (aoff < 0):
+            nscount = acr_net__dns_read_u16(pkt, 8)
+            arcount = acr_net__dns_read_u16(pkt, 10)
+            aoff = (12 if al_num_eq(qdcount, 0) else ((
+                lambda qend:
+                    (
+                        -1
+                        if ((qend < 0) or (al_wrap((qend + 4)) > plen))
+                        else (
+                            lambda qtype, qclass:
+                                (
+                                    al_wrap((qend + 4))
+                                    if (al_num_eq(qclass, 1) and (al_num_eq(want_qtype, 0) or al_num_eq(qtype, want_qtype)))
+                                    else -1
+                                )
+                        )(acr_net__dns_read_u16(pkt, qend), acr_net__dns_read_u16(pkt, al_wrap((qend + 2))))
+                    )
+            )(acr_net__dns_match_qname(pkt, 12, plen, expected_qname, 0, al_len(expected_qname))) if al_num_eq(qdcount, 1) else -1))
+            total_rrs = al_wrap((ancount + al_wrap((nscount + arcount))))
+            if ((aoff < 0) or (al_wrap((total_rrs * 11)) > al_wrap((plen - aoff)))):
                 return cons(sym("ok"), None)
             else:
-                return cons(sym("ok"), acr_net__dns_parse_answers(pkt, aoff, plen, ancount, want_qtype, None))
+                ans = acr_net__dns_parse_answers(pkt, aoff, plen, ancount, want_qtype, None)
+                if (ans is None):
+                    return cons(sym("ok"), None)
+                elif (acr_net__dns_skip_rrs(pkt, head(ans), plen, al_wrap((nscount + arcount))) < 0):
+                    return cons(sym("ok"), None)
+                else:
+                    return cons(sym("ok"), tail(ans))
 
 # Parse one hexadecimal value in s[pos..end) into an i64.
 # local
@@ -992,41 +1160,44 @@ def acr_net__dns_parse_ipv6_groups(s: str, pos: int, n: int, in_tail: bool, head
     if (pos >= n):
         return cons(head_2, tail_2)
     else:
-        r = acr_net__ipv6_scan_hex(s, pos, n, 0)
-        if (r is None):
+        npos = acr_net__ipv6_scan_hex_end(s, pos, n, 0)
+        if (npos < 0):
             return cons(head_2, tail_2)
-        else:
-            npos = head(r)
-            if ((npos < n) and al_num_eq(al_at(s, npos), 46)):
-                ws = acr_net__dns_parse_ipv4_words(s, pos, n)
-                w0 = nth(0, ws)
-                w1 = nth(1, ws)
-                if al_truthy(in_tail):
-                    return cons(head_2, cons(w1, cons(w0, tail_2)))
-                else:
-                    return cons(cons(w1, cons(w0, head_2)), tail_2)
+        elif ((npos < n) and al_num_eq(al_at(s, npos), 46)):
+            ws = acr_net__dns_parse_ipv4_words(s, pos, n)
+            w0 = nth(0, ws)
+            w1 = nth(1, ws)
+            if al_truthy(in_tail):
+                return cons(head_2, cons(w1, cons(w0, tail_2)))
             else:
-                w = acr_net__dns_parse_hex_val(s, pos, npos, 0)
-                head1 = (head_2 if al_truthy(in_tail) else cons(w, head_2))
-                tail1 = (cons(w, tail_2) if al_truthy(in_tail) else tail_2)
-                if (npos >= n):
-                    return cons(head1, tail1)
-                elif ((al_wrap((npos + 1)) < n) and al_num_eq(al_at(s, al_wrap((npos + 1))), 58)):
-                    return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, True, head1, tail1)
-                else:
-                    return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
+                return cons(cons(w1, cons(w0, head_2)), tail_2)
+        else:
+            w = acr_net__dns_parse_hex_val(s, pos, npos, 0)
+            head1 = (head_2 if al_truthy(in_tail) else cons(w, head_2))
+            tail1 = (cons(w, tail_2) if al_truthy(in_tail) else tail_2)
+            if (npos >= n):
+                return cons(head1, tail1)
+            elif ((al_wrap((npos + 1)) < n) and al_num_eq(al_at(s, al_wrap((npos + 1))), 58)):
+                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 2)), n, True, head1, tail1)
+            else:
+                return acr_net__dns_parse_ipv6_groups(s, al_wrap((npos + 1)), n, in_tail, head1, tail1)
 
-# Canonicalize a nameserver literal into the text rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 report for its
-# replies: dotted decimal without leading zeros for IPv4 ("localhost" as 127.0.0.1) and RFC-5952
-# lowercase form for IPv6. Non-literals are returned unchanged.
+# Canonicalize a validated nameserver literal into rt_acr_fmt_ipv4 / rt_acr_fmt_ipv6 form
+# without re-validating or allocating when already canonical (e.g. "127.0.0.1", "::1", "::").
 # local
-def acr_net__dns_canonical_ip(ip: str) -> str:
+def acr_net__dns_canonical_ip(ip: str, is_v4: bool, is_v6: bool) -> str:
     if al_equal(ip, "localhost"):
         return "127.0.0.1"
-    elif al_truthy(acr_net__ipv4_literal_p(ip)):
-        os = acr_net__ipv4_octets(ip, 0, al_len(ip), None)
-        return (str(nth(0, os)) + "." + str(nth(1, os)) + "." + str(nth(2, os)) + "." + str(nth(3, os)))
-    elif (not al_truthy(acr_net__ipv6_literal_p(ip))):
+    elif al_truthy(is_v4):
+        n = al_len(ip)
+        if al_truthy(acr_net__ipv4_canonical_p(ip, 0, n, True)):
+            return ip
+        else:
+            os = acr_net__ipv4_octets(ip, 0, n, None)
+            return (str(nth(0, os)) + "." + str(nth(1, os)) + "." + str(nth(2, os)) + "." + str(nth(3, os)))
+    elif (not al_truthy(is_v6)):
+        return ip
+    elif (al_equal(ip, "::1") or al_equal(ip, "::")):
         return ip
     else:
         n = al_len(ip)
@@ -1046,14 +1217,25 @@ def acr_net__dns_canonical_ip(ip: str) -> str:
         br = acr_net__dns_ipv6_best_run(ws, 0, -1, 0, -1, 0)
         return acr_net__dns_fmt_ipv6_loop(ws, 0, head(br), tail(br), None)
 
+# Clamp a positive millisecond timeout to [1, 86400000] (24h) so ns conversion never overflows 61-bit fixnums.
+# local
+def acr_net__dns_clamp_timeout(timeout_ms: int, default_ms: int) -> int:
+    if (timeout_ms <= 0):
+        return default_ms
+    elif (timeout_ms > 86400000):
+        return 86400000
+    else:
+        return timeout_ms
+
 # Receive loop on UDP fd waiting for a matching DNS response before deadline-ns.
-# Accepts only datagrams whose peer equals server-ip (already canonicalized) and server-port.
+# Accepts only datagrams from server-ip:server-port; counts skips-left only on bad packets from
+# the queried server so spoofed traffic from unrelated ports cannot abort the query early.
 # local
 # !caps: !io
-def acr_net__dns_recv_loop(fd: int, txid: int, qtype: int, server_ip: str, server_port: int, deadline_ns: int) -> list[str]:
+def acr_net__dns_recv_loop(fd: int, txid: int, qname: str, qtype: int, server_ip: str, server_port: int, deadline_ns: int, skips_left: int) -> list[str]:
     now = sys_time_ns()
     rem_ns = al_wrap((deadline_ns - now))
-    if (rem_ns <= 0):
+    if ((rem_ns <= 0) or (skips_left <= 0)):
         return None
     else:
         rem_ms0 = al_wrap((al_wrap((rem_ns + 999999)) // 1000000))
@@ -1065,51 +1247,91 @@ def acr_net__dns_recv_loop(fd: int, txid: int, qtype: int, server_ip: str, serve
             peer_ip = nth(1, rec)
             peer_port = nth(2, rec)
             if ((not al_equal(peer_ip, server_ip)) or (not al_num_eq(peer_port, server_port))):
-                return acr_net__dns_recv_loop(fd, txid, qtype, server_ip, server_port, deadline_ns)
+                return acr_net__dns_recv_loop(fd, txid, qname, qtype, server_ip, server_port, deadline_ns, skips_left)
             else:
-                parsed = acr_net__dns_parse_response(head(rec), txid, qtype)
+                parsed = acr_net__dns_parse_response(head(rec), txid, qname, qtype)
                 if pairp(parsed):
                     return tail(parsed)
                 else:
-                    return acr_net__dns_recv_loop(fd, txid, qtype, server_ip, server_port, deadline_ns)
+                    return acr_net__dns_recv_loop(fd, txid, qname, qtype, server_ip, server_port, deadline_ns, al_wrap((skips_left - 1)))
 
 # Send one non-blocking RFC-1035 DNS query (qtype 1=A, 28=AAAA) to server-ip:server-port over UDP.
-# Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/error.
+# Returns a list of resolved IP strings, or nil on timeout/NXDOMAIN/malformed input or response.
 # !caps: !io
 def acr_net__acr_dns_query_server(host: str, server_ip: str, server_port: int, qtype: int, timeout_ms: int) -> list[str]:
-    tmo = (2000 if (timeout_ms <= 0) else timeout_ms)
-    now = sys_time_ns()
-    txid0 = ((now >> 4) & 65535)
-    txid = (1 if al_num_eq(txid0, 0) else txid0)
-    pkt = acr_net__dns_build_query(txid, host, qtype)
-    if (pkt is None):
+    if ((server_port < 1) or (server_port > 65535) or (qtype < 0) or (qtype > 65535)):
         return None
     else:
-        canon_srv = acr_net__dns_canonical_ip(server_ip)
-        bind_host = ("::" if al_truthy(acr_net__ipv6_literal_p(server_ip)) else "0.0.0.0")
-        bp = acr_net__acr_udp_bind_opt(bind_host, 0)
-        if (bp is None):
+        is_v4 = acr_net__ipv4_literal_p(server_ip)
+        is_v6 = (None if al_truthy(is_v4) else acr_net__ipv6_literal_p(server_ip))
+        srv_ok = (
+            is_v4
+            if al_truthy(is_v4)
+            else (is_v6 if al_truthy(is_v6) else al_equal(server_ip, "localhost"))
+        )
+        if (not al_truthy(srv_ok)):
             return None
         else:
-            fd = head(bp)
-            sent = acr_net__acr_udp_send_to_opt(fd, server_ip, server_port, pkt, tmo)
-            if (sent is None):
-                acr_net__acr_udp_close(fd)
+            qname = acr_net__dns_encode_qname(host)
+            if (qname is None):
                 return None
             else:
-                res = acr_net__dns_recv_loop(fd, txid, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))))
-                acr_net__acr_udp_close(fd)
-                return res
+                tmo = acr_net__dns_clamp_timeout(timeout_ms, 2000)
+                now = sys_time_ns()
+                txid0 = (((now >> 4) | (now >> 20)) & 65535)
+                txid = (1 if al_num_eq(txid0, 0) else txid0)
+                pkt = acr_net__dns_build_query_qname(txid, qname, qtype)
+                canon_srv = acr_net__dns_canonical_ip(server_ip, is_v4, is_v6)
+                bind_host = ("::" if al_truthy(is_v6) else "0.0.0.0")
+                bp = acr_net__acr_udp_bind_opt(bind_host, 0)
+                if (bp is None):
+                    return None
+                else:
+                    fd = head(bp)
+                    sent = acr_net__acr_udp_send_to_opt(fd, canon_srv, server_port, pkt, tmo)
+                    if ((sent is None) or (not al_num_eq(sent, al_len(pkt)))):
+                        acr_net__acr_udp_close(fd)
+                        return None
+                    else:
+                        res = acr_net__dns_recv_loop(fd, txid, qname, qtype, canon_srv, server_port, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))), 256)
+                        acr_net__acr_udp_close(fd)
+                        return res
 
-# Append elements of ys not already in xs (preserving order).
+# Collect elements of ys not present in xs or acc (in reverse order).
+# local
+def acr_net__dns_merge_filter(xs: list[str], ys: list[str], acc: list[str]) -> list[str]:
+    if (ys is None):
+        return reverse(acc)
+    elif (al_truthy(acr_net__dns_str_mem_p(head(ys), xs)) or
+        al_truthy(acr_net__dns_str_mem_p(head(ys), acc))):
+        return acr_net__dns_merge_filter(xs, tail(ys), acc)
+    else:
+        return acr_net__dns_merge_filter(xs, tail(ys), cons(head(ys), acc))
+
+# Append elements of ys not already in xs (preserving order in linear time).
 # local
 def acr_net__dns_merge_ips(xs: list[str], ys: list[str]) -> list[str]:
     if (ys is None):
         return xs
-    elif al_truthy(acr_net__dns_str_mem_p(head(ys), xs)):
-        return acr_net__dns_merge_ips(xs, tail(ys))
+    elif (xs is None):
+        return acr_net__dns_merge_filter(None, ys, None)
     else:
-        return acr_net__dns_merge_ips(append(xs, [head(ys)]), tail(ys))
+        extra = acr_net__dns_merge_filter(xs, ys, None)
+        if (extra is None):
+            return xs
+        else:
+            return append(xs, extra)
+
+# Split remaining budget rem-ns evenly across slots without overflowing 61-bit fixnums.
+# local
+def acr_net__dns_slot_timeout_ms(rem_ns: int, slots: int) -> int:
+    rem_ms = al_wrap((al_wrap((rem_ns + 999999)) // 1000000))
+    s = (1 if (slots < 1) else slots)
+    per = al_wrap((al_wrap((rem_ms + al_wrap((s - 1)))) // s))
+    if (per < 1):
+        return 1
+    else:
+        return per
 
 # Query a list of /etc/resolv.conf nameservers for A and AAAA records until one succeeds,
 # splitting the remaining timeout budget across all remaining servers so failover can proceed.
@@ -1125,17 +1347,13 @@ def acr_net__dns_try_servers(host: str, servers: list[str], deadline_ns: int) ->
         else:
             nsrv = al_len(servers)
             slots4 = al_wrap((nsrv * 2))
-            per_ms0 = al_wrap((al_wrap((rem_ns + al_wrap((al_wrap((slots4 * 1000000)) - 1)))) // al_wrap((slots4 * 1000000))))
-            per_ms = (1 if (per_ms0 < 1) else per_ms0)
+            per_ms = acr_net__dns_slot_timeout_ms(rem_ns, slots4)
             srv = head(servers)
             ips4 = acr_net__acr_dns_query_server(host, srv, 53, 1, per_ms)
             rem2_ns = al_wrap((deadline_ns - sys_time_ns()))
             slots6 = al_wrap((slots4 - 1))
             ips6 = (
-                (
-                    lambda m2:
-                        (lambda t2: acr_net__acr_dns_query_server(host, srv, 53, 28, t2))((1 if (m2 < 1) else m2))
-                )(al_wrap((al_wrap((rem2_ns + al_wrap((al_wrap((slots6 * 1000000)) - 1)))) // al_wrap((slots6 * 1000000)))))
+                acr_net__acr_dns_query_server(host, srv, 53, 28, acr_net__dns_slot_timeout_ms(rem2_ns, slots6))
                 if (rem2_ns > 0)
                 else None
             )
@@ -1149,7 +1367,10 @@ def acr_net__dns_try_servers(host: str, servers: list[str], deadline_ns: int) ->
 # Checks: (1) direct IPv4/IPv6 literal, (2) /etc/hosts, (3) RFC-1035 UDP queries to /etc/resolv.conf.
 # !caps: (!io !fs-ro !try)
 def acr_net__acr_dns_resolve(host: str, timeout_ms: int) -> list[str]:
-    if (al_truthy(acr_net__ipv4_literal_p(host)) or al_truthy(acr_net__ipv6_literal_p(host))):
+    hlen = al_len(host)
+    if ((hlen <= 0) or (hlen > 254) or (not al_truthy(acr_net__dns_bytes_clean_p(host, 0, hlen)))):
+        return None
+    elif (al_truthy(acr_net__ipv4_literal_p(host)) or al_truthy(acr_net__ipv6_literal_p(host))):
         return [host]
     else:
         from_hosts = acr_net__dns_lookup_hosts(host)
@@ -1160,7 +1381,7 @@ def acr_net__acr_dns_resolve(host: str, timeout_ms: int) -> list[str]:
             if (servers is None):
                 return None
             else:
-                tmo = (3000 if (timeout_ms <= 0) else timeout_ms)
+                tmo = acr_net__dns_clamp_timeout(timeout_ms, 3000)
                 return acr_net__dns_try_servers(host, servers, al_wrap((sys_time_ns() + al_wrap((tmo * 1000000)))))
 
 # Zero-copy transfer spec #(op path a b head): __acr_rt_tcp_sendfile takes op 1 (write head, then

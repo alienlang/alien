@@ -10,6 +10,7 @@
   (import exp.ml.tensor :as ten)
   (import exp.ml.ops :as ops)
   (import exp.ml.autograd :as ag)
+  (import exp.ml.pytree_keys :as keys)
   (export SgdState make-sgdstate sgdstate-p sgdstate-step sgdstate-bufs
           AdamState make-adamstate adamstate-p adamstate-step adamstate-m adamstate-v
           sgd-init sgd-step
@@ -39,6 +40,14 @@
       ((pairp xs) (proper-list-p (cdr xs)))
       (t nil)))
 
+  ;; Returns t iff two tensor shape lists have identical dimensions.
+  (def- shape-eq-p ((a (list i64)) (b (list i64))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      ((fx= (car a) (car b)) (shape-eq-p (cdr a) (cdr b)))
+      (t nil)))
+
   ;; Returns a PyTree of zero tensors matching the shape and dtype of each leaf in params.
   (def- zeros-like-tree ((params any)) -> any
     (ag/tree-map (lambda ((p ten/Tensor)) -> ten/Tensor
@@ -54,7 +63,7 @@
     (let ((pdt (ten/tensor-dtype p))
           (gdt (ten/tensor-dtype g)))
       (cond
-        ((not (equal (ten/tensor-shape p) (ten/tensor-shape g)))
+        ((not (shape-eq-p (ten/tensor-shape p) (ten/tensor-shape g)))
          (error "optim: parameter and gradient shapes do not match"))
         ((eq pdt gdt) g)
         ((and (float-dtype-p pdt) (float-dtype-p gdt)) (ops/t-cast g pdt))
@@ -66,55 +75,148 @@
       x
       (ops/t-cast x dt)))
 
-  ;; Returns prebuilt f32 scalar tensor if dt is f32, else constructs a scalar tensor of dtype dt.
-  (def- scalar-for-dtype ((dt sym) (f32-t ten/Tensor) (val f64)) -> ten/Tensor
-    (if (eq dt 'f32) f32-t (ten/tensor-full '() dt val)))
+  ;; Builds a validated same-shape unary op Tensor directly without redundant shape checks.
+  (def- un-op ((op sym) (dt sym) (sh (list i64)) (x ten/Tensor)) -> ten/Tensor
+    (ten/make-op-tensor op dt sh (list x) '()))
 
-  ;; Widens gradients before squaring so half- and single-precision values do not overflow or underflow.
+  ;; Builds a validated same-shape binary op Tensor directly without redundant broadcast checks.
+  (def- bin-op ((op sym) (dt sym) (sh (list i64)) (a ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+    (ten/make-op-tensor op dt sh (list a b) '()))
+
+  ;; Widens a gradient to f64 so half- and single-precision squaring/scaling do not overflow or underflow.
   (def- wide-grad ((g ten/Tensor)) -> ten/Tensor
     (if (float-dtype-p (ten/tensor-dtype g))
       (cast-if-needed g 'f64)
       (error "global-grad-norm: gradients must have floating-point dtype")))
 
-  ;; Uses an f64 norm if any gradient is f64, and at least f32 otherwise.
-  (def- norm-dtype ((leaves (list ten/Tensor))) -> sym
+  ;; Looks up or creates an expanded view of a rank-0 scalar tensor for shape sh, cached by shape.
+  (def- get-expanded-scalar ((s ten/Tensor) (sh (list i64)) (cache any)) -> (pair ten/Tensor any)
     (cond
-      ((null leaves) 'f32)
-      ((eq (ten/tensor-dtype (car leaves)) 'f64) 'f64)
-      (t (norm-dtype (cdr leaves)))))
+      ((null sh) (cons s cache))
+      ((has cache sh) (cons (get cache sh) cache))
+      (t
+       (let ((ex (ten/t-expand s sh)))
+         (cons ex (put cache sh ex))))))
 
-  ;; Finds the largest absolute entry for f64 norm scaling, ignoring empty leaves after dtype validation.
-  (def- max-abs-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor)) -> ten/Tensor
-    (if (null leaves)
+  ;; String-only maps already have the same ordering as their type-prefixed PyTree labels.
+  (def- all-string-keys-p ((ks (list any))) -> bool
+    (or (null ks) (and (stringp (car ks)) (all-string-keys-p (cdr ks)))))
+
+  ;; Extracts original keys while keeping the heterogeneous PyTree order.
+  (def- clip-entry-keys ((entries (list (pair str any))) (acc (list any))) -> (list any)
+    (if (null entries) (reverse acc)
+      (clip-entry-keys (cdr entries) (cons (cdr (car entries)) acc))))
+
+  ;; Keeps heterogeneous maps in the same traversal order as public PyTree operations.
+  (def- clip-map-keys ((m map)) -> (list any)
+    (let ((ks (map-keys m)))
+      (if (all-string-keys-p ks) ks (clip-entry-keys (keys/pytree-map-entries m) nil))))
+
+  ;; Collects widened f64 gradient leaves in canonical order from a map, tracking whether any leaf is f64.
+  (def- collect-wide-map ((m any) (ks (list any)) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
+    (if (null ks)
+      (cons has-f64 acc)
+      (let ((r (collect-wide-leaves (get m (car ks)) has-f64 acc)))
+        (collect-wide-map m (cdr ks) (car r) (cdr r)))))
+
+  ;; Collects widened f64 gradient leaves in index order from a vector, tracking whether any leaf is f64.
+  (def- collect-wide-vec ((v any) (i i64) (n i64) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
+    (if (fx>= i n)
+      (cons has-f64 acc)
+      (let ((r (collect-wide-leaves (at v i) has-f64 acc)))
+        (collect-wide-vec v (fx+ i 1) n (car r) (cdr r)))))
+
+  ;; Collects widened f64 gradient leaves in order from a proper list, tracking whether any leaf is f64.
+  (def- collect-wide-list ((xs (list any)) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
+    (if (null xs)
+      (cons has-f64 acc)
+      (let ((r (collect-wide-leaves (car xs) has-f64 acc)))
+        (collect-wide-list (cdr xs) (car r) (cdr r)))))
+
+  ;; Single-pass path-free PyTree leaf collector returning (has-f64 . reversed-f64-leaves).
+  (def- collect-wide-leaves ((x any) (has-f64 bool) (acc (list ten/Tensor))) -> (pair bool (list ten/Tensor))
+    (cond
+      ((ten/tensor-p x)
+       (let ((dt (ten/tensor-dtype x)))
+         (if (float-dtype-p dt)
+           (cons (or has-f64 (eq dt 'f64)) (cons (cast-if-needed x 'f64) acc))
+           (error "global-grad-norm: gradients must have floating-point dtype"))))
+      ((null x) (cons has-f64 acc))
+      ((mapp x) (collect-wide-map x (clip-map-keys x) has-f64 acc))
+      ((vecp x) (collect-wide-vec x 0 (len x) has-f64 acc))
+      ((pairp x)
+       (if (proper-list-p x)
+         (collect-wide-list x has-f64 acc)
+         (let ((r1 (collect-wide-leaves (car x) has-f64 acc)))
+           (collect-wide-leaves (cdr x) (car r1) (cdr r1)))))
+      (t (cons has-f64 acc))))
+
+  ;; Finds the largest absolute entry across widened f64 leaves, returning nil if all leaves are empty.
+  (def- max-abs-wide ((wgs (list ten/Tensor)) (acc (? ten/Tensor))) -> (? ten/Tensor)
+    (if (null wgs)
       acc
-      (let ((g (wide-grad (car leaves))))
-        (max-abs-leaves (cdr leaves)
-          (if (fx= (ten/tensor-numel g) 0)
-            acc
-            (ops/t-max acc (ops/t-reduce-max (ops/t-abs g) nil nil)))))))
+      (let ((g (car wgs)))
+        (if (fx= (ten/tensor-numel g) 0)
+          (max-abs-wide (cdr wgs) acc)
+          (let* ((sh (ten/tensor-shape g))
+                 (ab (un-op 'abs 'f64 sh g))
+                 (m (ten/make-op-tensor 'reduce-max 'f64 '() (list ab) (list nil nil))))
+            (max-abs-wide (cdr wgs)
+              (if (null acc) m (bin-op 'max 'f64 '() acc m))))))))
 
-  ;; Sums f64 squares, optionally after scaling away extremes that could overflow or underflow.
-  (def- sum-sq-leaves ((leaves (list ten/Tensor)) (acc ten/Tensor) (scale (? ten/Tensor))) -> ten/Tensor
-    (if (null leaves)
+  ;; Uses native f64 accumulation only for unscaled f32 leaves, where widening needs no exponent guard.
+  (def- maybe-fuse-sum-sq ((out ten/Tensor) (x ten/Tensor) (scale (? ten/Tensor))) -> ten/Tensor
+    (let ((node (ten/tensor-node x)))
+      (if (and (null scale) (null (ten/tensor-storage x))
+               (pairp node) (eq (car node) 'op) (eq (cadr node) 'cast))
+        (let ((src (car (at node 2))))
+          (if (eq (ten/tensor-dtype src) 'f32)
+            (ops/with-cpu-fusion out 'sum-sq-f64 (list src) nil) out))
+        out)))
+
+  ;; Sums f64 squares across widened leaves, optionally dividing by a cached scalar scale; nil if all empty.
+  (def- sum-sq-wide ((wgs (list ten/Tensor)) (acc (? ten/Tensor)) (scale (? ten/Tensor)) (sc-cache any)) -> (? ten/Tensor)
+    (if (null wgs)
       acc
-      (let* ((g (wide-grad (car leaves)))
-             (x (if (null scale) g (ops/t-div g scale)))
-             (sq (ops/t-sum (ops/t-mul x x) nil nil)))
-        (sum-sq-leaves (cdr leaves) (ops/t-add acc sq) scale))))
+      (let ((g (car wgs)))
+        (if (fx= (ten/tensor-numel g) 0)
+          (sum-sq-wide (cdr wgs) acc scale sc-cache)
+          (let* ((sh (ten/tensor-shape g))
+                 (x-c (if (null scale)
+                        (cons g sc-cache)
+                        (let ((sr (get-expanded-scalar scale sh sc-cache)))
+                          (cons (bin-op 'div 'f64 sh g (car sr)) (cdr sr)))))
+                 (x (car x-c))
+                 (c1 (cdr x-c))
+                 (sq-elem (bin-op 'mul 'f64 sh x x))
+                 (sq (maybe-fuse-sum-sq (ten/make-op-tensor 'sum 'f64 '() (list sq-elem) (list nil nil)) g scale))
+                 (acc1 (if (null acc) sq (bin-op 'add 'f64 '() acc sq))))
+            (sum-sq-wide (cdr wgs) acc1 scale c1))))))
 
-  ;; Computes the norm in f64; only f64 leaves need max-absolute-value scaling before squaring.
-  (def- wide-norm ((leaves (list ten/Tensor)) (dt sym)) -> ten/Tensor
-    (let ((zero (ten/tensor-scalar-f64 0.0)))
-      (if (eq dt 'f64)
-        (let* ((peak (max-abs-leaves leaves zero))
-               (one (ten/tensor-scalar-f64 1.0))
-               (inf (ten/tensor-scalar-f64 (num/f64-inf)))
-               ;; Keep NaN/Inf propagation and avoid division by zero in a zero tree.
-               (scale (ops/t-where (ops/t-gt peak zero)
-                        (ops/t-where (ops/t-lt peak inf) peak one)
-                        one)))
-          (ops/t-mul scale (ops/t-sqrt (sum-sq-leaves leaves zero scale))))
-        (ops/t-sqrt (sum-sq-leaves leaves zero nil)))))
+  ;; Computes the f64 scalar L2 norm from widened f64 leaves; only f64 trees need max-abs scaling.
+  (def- wide-norm-from-wgs ((wgs (list ten/Tensor)) (has-f64 bool)) -> ten/Tensor
+    (cond
+      ((null wgs) (ten/tensor-full '() 'f64 0.0))
+      (has-f64
+       (let ((peak (max-abs-wide wgs nil)))
+         (if (null peak)
+           (ten/tensor-full '() 'f64 0.0)
+           (let* ((zero (ten/tensor-full '() 'f64 0.0))
+                  (one (ten/tensor-full '() 'f64 1.0))
+                  (inf (ten/tensor-full '() 'f64 (num/f64-inf)))
+                  ;; Keep NaN/Inf propagation and avoid division by zero in a zero tree.
+                  (scale (ops/t-where (ops/t-gt peak zero)
+                           (ops/t-where (ops/t-lt peak inf) peak one)
+                           one))
+                  (ssq (sum-sq-wide wgs nil scale (map))))
+             (if (null ssq)
+               (ten/tensor-full '() 'f64 0.0)
+               (bin-op 'mul 'f64 '() scale (un-op 'sqrt 'f64 '() ssq)))))))
+      (t
+       (let ((ssq (sum-sq-wide wgs nil nil (map))))
+         (if (null ssq)
+           (ten/tensor-full '() 'f64 0.0)
+           (un-op 'sqrt 'f64 '() ssq))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Single-pass SGD optimizer
@@ -124,35 +226,77 @@
   (def sgd-init ((params any)) -> SgdState
     (make-sgdstate 0 (zeros-like-tree params)))
 
-  ;; Updates one SGD parameter leaf and its optional momentum buffer in a single pass.
-  (def- sgd-leaf ((p ten/Tensor) (g ten/Tensor) (b ten/Tensor)
-                  (step i64) (lr f64) (momentum f64) (wd f64)
-                  (t-lr ten/Tensor) (t-mom ten/Tensor) (t-wd ten/Tensor)) -> (pair ten/Tensor ten/Tensor)
+  ;; Bundled SGD step configuration shared across the single-pass PyTree walk.
+  (struct SgdConfig
+    (step i64)
+    (lr f64)
+    (momentum f64)
+    (wd f64)
+    (save-mom bool)
+    (read-mom bool)
+    (has-wd bool))
+
+  ;; Holds the expanded scalar views for one SGD leaf dtype and shape.
+  (struct SgdShapeScalars
+    (t-lr ten/Tensor)
+    (t-mom ten/Tensor)
+    (t-wd ten/Tensor))
+
+  ;; Return bundle for single-pass SGD PyTree walk threading the shape-scalar cache.
+  (struct SgdWalkRes
+    (p any)
+    (b any)
+    (cache any))
+
+  ;; Constructs the same scalar view that binary broadcasting would use.
+  (def- scalar-view ((dt sym) (sh (list i64)) (v f64)) -> ten/Tensor
+    (let ((scalar (ten/tensor-full nil dt v)))
+      (if (null sh) scalar (ten/t-expand scalar sh))))
+
+  ;; Looks up or constructs SGD constant tensors matching (dt . sh).
+  (def- get-sgd-shape-scalars ((dt sym) (sh (list i64)) (cfg SgdConfig) (cache any)) -> (pair SgdShapeScalars any)
+    (let ((key (cons dt sh)))
+      (if (has cache key)
+        (cons (get cache key) cache)
+        (let* ((t-lr (scalar-view dt sh (sgdconfig-lr cfg)))
+               (t-mom (if (sgdconfig-read-mom cfg) (scalar-view dt sh (sgdconfig-momentum cfg)) t-lr))
+               (t-wd (if (sgdconfig-has-wd cfg) (scalar-view dt sh (sgdconfig-wd cfg)) t-lr))
+               (ss (make-sgdshapescalars t-lr t-mom t-wd)))
+          (cons ss (put cache key ss))))))
+
+  ;; Updates one SGD parameter leaf and its optional momentum buffer using cached scalar views.
+  (def- sgd-leaf ((p ten/Tensor) (g ten/Tensor) (b ten/Tensor) (cfg SgdConfig) (cache any)) -> SgdWalkRes
     (let* ((ag (cast-grad-to-param p g))
            (pdt (ten/tensor-dtype p))
-           (eff-g (if (f64= wd 0.0)
-                    ag
-                    (ops/t-add ag (ops/t-mul (scalar-for-dtype pdt t-wd wd) p))))
+           (sh (ten/tensor-shape p))
+           (sr (get-sgd-shape-scalars pdt sh cfg cache))
+           (ss (car sr))
+           (cache1 (cdr sr))
+           (eff-g (if (sgdconfig-has-wd cfg)
+                    (bin-op 'add pdt sh ag (bin-op 'mul pdt sh (sgdshapescalars-t-wd ss) p))
+                    ag))
            (nb (cond
-                 ((f64= momentum 0.0) b)
-                 ((fx= step 0) eff-g)
+                 ((not (sgdconfig-save-mom cfg)) b)
+                 ((fx= (sgdconfig-step cfg) 0) eff-g)
                  (t
-                  (let* ((gdt (ten/tensor-dtype eff-g))
-                         (b1 (cast-if-needed b gdt)))
-                    (ops/t-add (ops/t-mul (scalar-for-dtype gdt t-mom momentum) b1) eff-g)))))
-           (upd (if (f64= momentum 0.0) eff-g nb))
+                  (let ((b1 (cast-if-needed b pdt)))
+                    (if (shape-eq-p (ten/tensor-shape b1) sh)
+                      (bin-op 'add pdt sh (bin-op 'mul pdt sh (sgdshapescalars-t-mom ss) b1) eff-g)
+                      (ops/t-add (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-momentum cfg)) b1) eff-g))))))
+           (upd (if (sgdconfig-save-mom cfg) nb eff-g))
            (u1 (cast-if-needed upd pdt))
-           (np (ops/t-sub p (ops/t-mul (scalar-for-dtype pdt t-lr lr) u1))))
-      (cons np nb)))
+           (np (if (shape-eq-p (ten/tensor-shape u1) sh)
+                 (bin-op 'sub pdt sh p (bin-op 'mul pdt sh (sgdshapescalars-t-lr ss) u1))
+                 (ops/t-sub p (ops/t-mul (ten/tensor-full '() pdt (sgdconfig-lr cfg)) u1)))))
+      (make-sgdwalkres np nb cache1)))
 
   ;; Walks map entries for SGD in a single pass using affine !map accumulators.
-  (def- sgd-map-loop ((ks (list any)) (pm any) (gm any) (bm any) (save-mom bool) (read-mom bool)
-                      (step i64) (lr f64) (momentum f64) (wd f64)
-                      (t-lr ten/Tensor) (t-mom ten/Tensor) (t-wd ten/Tensor)
-                      (np (!map any any)) (nb (!map any any))) -> (pair any any)
+  (def- sgd-map-loop ((ks (list any)) (pm any) (gm any) (bm any) (cfg SgdConfig) (cache any)
+                      (np (!map any any)) (nb (!map any any))) -> SgdWalkRes
     (if (null ks)
-      (cons np (if save-mom nb bm))
-      (let ((k (car ks)))
+      (make-sgdwalkres np (if (sgdconfig-save-mom cfg) nb bm) cache)
+      (let ((k (car ks))
+            (read-mom (sgdconfig-read-mom cfg)))
         (cond
           ((not (has gm k)) (error "tree-map2: map key mismatch"))
           ((and read-mom (not (has bm k))) (error "tree-map2: map key mismatch"))
@@ -160,85 +304,86 @@
            (let* ((pv (get pm k))
                   (gv (get gm k))
                   (bv (if read-mom (get bm k) pv))
-                  (res (sgd-walk pv gv bv save-mom read-mom step lr momentum wd t-lr t-mom t-wd)))
-             (sgd-map-loop (cdr ks) pm gm bm save-mom read-mom step lr momentum wd t-lr t-mom t-wd
-                           (put np k (car res))
-                           (if save-mom (put nb k (cdr res)) nb))))))))
+                  (res (sgd-walk pv gv bv cfg cache)))
+             (sgd-map-loop (cdr ks) pm gm bm cfg (sgdwalkres-cache res)
+                           (put np k (sgdwalkres-p res))
+                           (if (sgdconfig-save-mom cfg) (put nb k (sgdwalkres-b res)) nb))))))))
 
   ;; Walks vector slots for SGD in a single pass.
-  (def- sgd-vec-loop ((pv any) (gv any) (bv any) (i i64) (n i64) (save-mom bool) (read-mom bool)
-                      (step i64) (lr f64) (momentum f64) (wd f64)
-                      (t-lr ten/Tensor) (t-mom ten/Tensor) (t-wd ten/Tensor)
-                      (p-acc (list any)) (b-acc (list any))) -> (pair any any)
+  (def- sgd-vec-loop ((pv any) (gv any) (bv any) (i i64) (n i64) (cfg SgdConfig) (cache any)
+                      (p-acc (list any)) (b-acc (list any))) -> SgdWalkRes
     (if (fx>= i n)
-      (cons (apply vec (reverse p-acc)) (if save-mom (apply vec (reverse b-acc)) bv))
+      (make-sgdwalkres (apply vec (reverse p-acc))
+                       (if (sgdconfig-save-mom cfg) (apply vec (reverse b-acc)) bv)
+                       cache)
       (let* ((pe (at pv i))
              (ge (at gv i))
-             (be (if read-mom (at bv i) pe))
-             (res (sgd-walk pe ge be save-mom read-mom step lr momentum wd t-lr t-mom t-wd)))
-        (sgd-vec-loop pv gv bv (fx+ i 1) n save-mom read-mom step lr momentum wd t-lr t-mom t-wd
-                      (cons (car res) p-acc) (if save-mom (cons (cdr res) b-acc) b-acc)))))
+             (be (if (sgdconfig-read-mom cfg) (at bv i) pe))
+             (res (sgd-walk pe ge be cfg cache)))
+        (sgd-vec-loop pv gv bv (fx+ i 1) n cfg (sgdwalkres-cache res)
+                      (cons (sgdwalkres-p res) p-acc)
+                      (if (sgdconfig-save-mom cfg) (cons (sgdwalkres-b res) b-acc) b-acc)))))
 
   ;; Walks proper list elements for SGD in a single pass.
-  (def- sgd-list-loop ((pl (list any)) (gl (list any)) (bl (list any)) (save-mom bool) (read-mom bool)
-                       (step i64) (lr f64) (momentum f64) (wd f64)
-                       (t-lr ten/Tensor) (t-mom ten/Tensor) (t-wd ten/Tensor)
-                       (p-acc (list any)) (b-acc (list any))) -> (pair any any)
-    (cond
-      ((and (null pl) (null gl) (or (not read-mom) (null bl)))
-       (cons (reverse p-acc) (if save-mom (reverse b-acc) nil)))
-      ((or (null pl) (null gl) (and read-mom (null bl)))
-       (error "tree-map2: list length mismatch"))
-      (t
-       (let* ((pe (car pl))
-              (ge (car gl))
-              (be (if read-mom (car bl) pe))
-              (res (sgd-walk pe ge be save-mom read-mom step lr momentum wd t-lr t-mom t-wd)))
-         (sgd-list-loop (cdr pl) (cdr gl) (if read-mom (cdr bl) nil) save-mom read-mom
-                        step lr momentum wd t-lr t-mom t-wd
-                        (cons (car res) p-acc) (if save-mom (cons (cdr res) b-acc) b-acc))))))
+  (def- sgd-list-loop ((pl (list any)) (gl (list any)) (bl (list any)) (cfg SgdConfig) (cache any)
+                       (p-acc (list any)) (b-acc (list any))) -> SgdWalkRes
+    (let ((read-mom (sgdconfig-read-mom cfg)))
+      (cond
+        ((and (null pl) (null gl) (or (not read-mom) (null bl)))
+         (make-sgdwalkres (reverse p-acc) (if (sgdconfig-save-mom cfg) (reverse b-acc) nil) cache))
+        ((or (null pl) (null gl) (and read-mom (null bl)))
+         (error "tree-map2: list length mismatch"))
+        (t
+         (let* ((pe (car pl))
+                (ge (car gl))
+                (be (if read-mom (car bl) pe))
+                (res (sgd-walk pe ge be cfg cache)))
+           (sgd-list-loop (cdr pl) (cdr gl) (if read-mom (cdr bl) nil) cfg (sgdwalkres-cache res)
+                          (cons (sgdwalkres-p res) p-acc)
+                          (if (sgdconfig-save-mom cfg) (cons (sgdwalkres-b res) b-acc) b-acc)))))))
 
-  ;; Single-pass PyTree walker computing (new-params . new-bufs) for SGD.
-  (def- sgd-walk ((p any) (g any) (b any) (save-mom bool) (read-mom bool)
-                  (step i64) (lr f64) (momentum f64) (wd f64)
-                  (t-lr ten/Tensor) (t-mom ten/Tensor) (t-wd ten/Tensor)) -> (pair any any)
-    (cond
-      ((and (ten/tensor-p p) (ten/tensor-p g) (or (not read-mom) (ten/tensor-p b)))
-       (sgd-leaf p g (if read-mom b p) step lr momentum wd t-lr t-mom t-wd))
-      ((and (null p) (null g) (or (not read-mom) (null b)))
-       (cons nil nil))
-      ((and (mapp p) (mapp g) (or (not read-mom) (mapp b)))
-       (if (or (not (fx= (map-len p) (map-len g)))
-               (and read-mom (not (fx= (map-len p) (map-len b)))))
-         (error "tree-map2: map size mismatch")
-         (let (((np (!map any any)) (make-map))
-               ((nb (!map any any)) (make-map)))
-           (sgd-map-loop (map-keys p) p g b save-mom read-mom step lr momentum wd t-lr t-mom t-wd np nb))))
-      ((and (vecp p) (vecp g) (or (not read-mom) (vecp b)))
-       (let ((np (len p)))
-         (if (or (not (fx= np (len g))) (and read-mom (not (fx= np (len b)))))
-           (error "tree-map2: vector length mismatch")
-           (sgd-vec-loop p g b 0 np save-mom read-mom step lr momentum wd t-lr t-mom t-wd nil nil))))
-      ((and (pairp p) (pairp g) (or (not read-mom) (pairp b)))
-       (let* ((pp (proper-list-p p))
-              (gp (proper-list-p g))
-              (bp (if read-mom (proper-list-p b) pp)))
-         (cond
-           ((and pp gp bp)
-            (sgd-list-loop p g b save-mom read-mom step lr momentum wd t-lr t-mom t-wd nil nil))
-           ((and (not pp) (not gp) (not bp))
-            (let* ((r1 (sgd-walk (car p) (car g) (if read-mom (car b) (car p)) save-mom read-mom step lr momentum wd t-lr t-mom t-wd))
-                   (r2 (sgd-walk (cdr p) (cdr g) (if read-mom (cdr b) (cdr p)) save-mom read-mom step lr momentum wd t-lr t-mom t-wd)))
-              (cons (cons (car r1) (car r2)) (if save-mom (cons (cdr r1) (cdr r2)) b))))
-           (t (error "tree-map2: list vs pair mismatch")))))
-      ((or (ten/tensor-p p) (ten/tensor-p g) (and read-mom (ten/tensor-p b))
-           (mapp p) (mapp g) (and read-mom (mapp b))
-           (vecp p) (vecp g) (and read-mom (vecp b))
-           (pairp p) (pairp g) (and read-mom (pairp b)))
-       (error "tree-map2: structural mismatch"))
-      ((or (not (equal p g)) (and read-mom (not (equal p b))))
-       (error "tree-map2: non-tensor leaf mismatch"))
-      (t (cons p b))))
+  ;; Single-pass PyTree walker computing (new-params, new-bufs, cache) for SGD.
+  (def- sgd-walk ((p any) (g any) (b any) (cfg SgdConfig) (cache any)) -> SgdWalkRes
+    (let ((read-mom (sgdconfig-read-mom cfg)))
+      (cond
+        ((and (ten/tensor-p p) (ten/tensor-p g) (or (not read-mom) (ten/tensor-p b)))
+         (sgd-leaf p g (if read-mom b p) cfg cache))
+        ((and (null p) (null g) (or (not read-mom) (null b)))
+         (make-sgdwalkres nil nil cache))
+        ((and (mapp p) (mapp g) (or (not read-mom) (mapp b)))
+         (if (or (not (fx= (map-len p) (map-len g)))
+                 (and read-mom (not (fx= (map-len p) (map-len b)))))
+           (error "tree-map2: map size mismatch")
+           (let (((np (!map any any)) (make-map))
+                 ((nb (!map any any)) (make-map)))
+             (sgd-map-loop (map-keys p) p g b cfg cache np nb))))
+        ((and (vecp p) (vecp g) (or (not read-mom) (vecp b)))
+         (let ((np (len p)))
+           (if (or (not (fx= np (len g))) (and read-mom (not (fx= np (len b)))))
+             (error "tree-map2: vector length mismatch")
+             (sgd-vec-loop p g b 0 np cfg cache nil nil))))
+        ((and (pairp p) (pairp g) (or (not read-mom) (pairp b)))
+         (let* ((pp (proper-list-p p))
+                (gp (proper-list-p g))
+                (bp (if read-mom (proper-list-p b) pp)))
+           (cond
+             ((and pp gp bp)
+              (sgd-list-loop p g b cfg cache nil nil))
+             ((and (not pp) (not gp) (not bp))
+              (let* ((r1 (sgd-walk (car p) (car g) (if read-mom (car b) (car p)) cfg cache))
+                     (r2 (sgd-walk (cdr p) (cdr g) (if read-mom (cdr b) (cdr p)) cfg (sgdwalkres-cache r1))))
+                (make-sgdwalkres (cons (sgdwalkres-p r1) (sgdwalkres-p r2))
+                                 (if (sgdconfig-save-mom cfg) (cons (sgdwalkres-b r1) (sgdwalkres-b r2)) b)
+                                 (sgdwalkres-cache r2))))
+             (t (error "tree-map2: list vs pair mismatch")))))
+        ((or (ten/tensor-p p) (ten/tensor-p g) (and read-mom (ten/tensor-p b))
+             (mapp p) (mapp g) (and read-mom (mapp b))
+             (vecp p) (vecp g) (and read-mom (vecp b))
+             (pairp p) (pairp g) (and read-mom (pairp b)))
+         (error "tree-map2: structural mismatch"))
+        ((or (not (equal p g)) (and read-mom (not (equal p b))))
+         (error "tree-map2: non-tensor leaf mismatch"))
+        (t (make-sgdwalkres p (if (sgdconfig-save-mom cfg) p b) cache)))))
 
   ;; Performs one SGD update with optional momentum and L2 weight decay, returning (new-params . new-state).
   (def sgd-step ((params any) (grads any) (state SgdState) (lr f64) (momentum f64) (weight-decay f64)) -> (pair any SgdState)
@@ -256,12 +401,10 @@
                 (bufs (sgdstate-bufs state))
                 (save-mom (not (f64= momentum 0.0)))
                 (read-mom (and save-mom (not (fx= step 0))))
-                (t-lr (ten/tensor-full '() 'f32 lr))
-                (t-mom (if read-mom (ten/tensor-full '() 'f32 momentum) t-lr))
-                (t-wd (if (f64= weight-decay 0.0) t-lr (ten/tensor-full '() 'f32 weight-decay)))
-                (res (sgd-walk params grads bufs save-mom read-mom step lr momentum weight-decay t-lr t-mom t-wd))
-                (new-params (car res))
-                (new-bufs (if save-mom (cdr res) bufs)))
+                (cfg (make-sgdconfig step lr momentum weight-decay save-mom read-mom (not (f64= weight-decay 0.0))))
+                (res (sgd-walk params grads bufs cfg (map)))
+                (new-params (sgdwalkres-p res))
+                (new-bufs (if save-mom (sgdwalkres-b res) bufs)))
            (cons new-params (make-sgdstate step1 new-bufs)))))))
 
   ;; ---------------------------------------------------------------------------
@@ -275,11 +418,13 @@
 
   ;; Validates the gradient and aligns it to the moment dtype without first rounding to half.
   (def- adam-grad ((p ten/Tensor) (g ten/Tensor)) -> ten/Tensor
-    (if (and (float-dtype-p (ten/tensor-dtype p)) (float-dtype-p (ten/tensor-dtype g)))
-      (if (equal (ten/tensor-shape p) (ten/tensor-shape g))
-        (cast-if-needed g (adam-accum-dtype p))
-        (error "optim: parameter and gradient shapes do not match"))
-      (cast-grad-to-param p g)))
+    (let ((pdt (ten/tensor-dtype p))
+          (gdt (ten/tensor-dtype g)))
+      (if (and (float-dtype-p pdt) (float-dtype-p gdt))
+        (if (shape-eq-p (ten/tensor-shape p) (ten/tensor-shape g))
+          (cast-if-needed g (if (or (eq pdt 'f16) (eq pdt 'bf16)) 'f32 pdt))
+          (error "optim: parameter and gradient shapes do not match"))
+        (cast-grad-to-param p g))))
 
   ;; Initializes zero first and second moments using the accumulation dtype of each parameter.
   (def adamw-init ((params any)) -> AdamState
@@ -289,7 +434,7 @@
                      params)))
       (make-adamstate 0 moments moments)))
 
-  ;; Bundled precomputed scalar hyperparameters for a single AdamW step (zero per-leaf allocation).
+  ;; Holds host f64 hyperparameters before each moment dtype's portable rounding.
   (struct AdamScalars
     (beta1 f64)
     (one-m-b1 f64)
@@ -299,82 +444,157 @@
     (bc2 f64)
     (eps f64)
     (lr f64)
-    (decay f64)
+    (decay f64))
+
+  ;; Caches the portable hyperparameter tensors per moment dtype and leaf shape.
+  (struct AdamShapeScalars
     (t-b1 ten/Tensor)
     (t-1mb1 ten/Tensor)
     (t-b2 ten/Tensor)
     (t-1mb2 ten/Tensor)
+    (t-eps ten/Tensor)
+    (t-step ten/Tensor)
     (t-bc1 ten/Tensor)
     (t-sqrt-bc2 ten/Tensor)
-    (t-eps ten/Tensor)
-    (t-lr ten/Tensor)
     (t-decay ten/Tensor))
 
-  ;; Updates one AdamW leaf (p, g, m, v) into (vec new-p new-m new-v) with exact op-graph parity.
-  (def- adamw-leaf ((p ten/Tensor) (g ten/Tensor) (m ten/Tensor) (v ten/Tensor) (sc AdamScalars)) -> vec
+  ;; Return bundle for single-pass AdamW PyTree walk threading the shape-scalar cache.
+  (struct AdamWalkRes
+    (p any)
+    (m any)
+    (v any)
+    (cache any))
+
+  ;; Shares scalar views among compatible leaves rather than constructing them per op.
+  (def- get-adam-shape-scalars ((dt sym) (sh (list i64)) (sc AdamScalars) (cache any)) -> (pair AdamShapeScalars any)
+    (let ((key (cons dt sh)))
+      (if (has cache key)
+        (cons (get cache key) cache)
+        (let* ((t-b1 (scalar-view dt sh (adamscalars-beta1 sc)))
+               (t-1mb1 (scalar-view dt sh (adamscalars-one-m-b1 sc)))
+               (t-b2 (scalar-view dt sh (adamscalars-beta2 sc)))
+               (t-1mb2 (scalar-view dt sh (adamscalars-one-m-b2 sc)))
+               (t-eps (scalar-view dt sh (adamscalars-eps sc)))
+               (t-step (scalar-view dt sh (adamscalars-lr sc)))
+               (t-bc1 (scalar-view dt sh (adamscalars-bc1 sc)))
+               (sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (adamscalars-bc2 sc))))
+               (t-sqrt-bc2 (if (null sh) sqrt-bc2 (ten/t-expand sqrt-bc2 sh)))
+               (t-decay (scalar-view dt sh (adamscalars-decay sc)))
+               (ss (make-adamshapescalars t-b1 t-1mb1 t-b2 t-1mb2 t-eps t-step t-bc1 t-sqrt-bc2 t-decay)))
+          (cons ss (put cache key ss))))))
+
+  ;; Keeps extreme hyperparameters on the portable path to retain its error and nonfinite behavior.
+  (def- f32-adam-param-scalars-p ((sc AdamScalars)) -> bool
+    (and (f64> (num/f32-round (adamscalars-bc1 sc)) 0.0)
+         (f64> (num/f32-round (adamscalars-bc2 sc)) 0.0)
+         (f64> (num/f32-round (adamscalars-eps sc)) 0.0)
+         (num/f64-finite-p (num/f32-round (adamscalars-eps sc)))
+         (num/f64-finite-p (num/f32-round (adamscalars-lr sc)))
+         (num/f64-finite-p (num/f32-round (adamscalars-decay sc)))))
+
+  ;; Updates a leaf with cached hyperparameters, retaining per-op rounding and bias-correction order.
+  (def- adamw-leaf ((p ten/Tensor) (g ten/Tensor) (m ten/Tensor) (v ten/Tensor) (sc AdamScalars) (cache any)) -> AdamWalkRes
     (let* ((ag (adam-grad p g))
            (dt (ten/tensor-dtype ag))
+           (sh (ten/tensor-shape p))
            (m0 (cast-if-needed m dt))
-           (v0 (cast-if-needed v dt))
-           (m1 (ops/t-add (ops/t-mul (scalar-for-dtype dt (adamscalars-t-b1 sc) (adamscalars-beta1 sc)) m0)
-                          (ops/t-mul (scalar-for-dtype dt (adamscalars-t-1mb1 sc) (adamscalars-one-m-b1 sc)) ag)))
-           ;; Scale before squaring and apply bias correction after sqrt, as on main.
-           (scaled-g (ops/t-mul (scalar-for-dtype dt (adamscalars-t-1mb2 sc) (adamscalars-one-m-b2 sc)) ag))
-           (v1 (ops/t-add (ops/t-mul (scalar-for-dtype dt (adamscalars-t-b2 sc) (adamscalars-beta2 sc)) v0)
-                          (ops/t-mul scaled-g ag)))
-           (m-hat (ops/t-div m1 (scalar-for-dtype dt (adamscalars-t-bc1 sc) (adamscalars-bc1 sc))))
-           (sqrt-bc2 (if (eq dt 'f32) (adamscalars-t-sqrt-bc2 sc) (ops/t-sqrt (ten/tensor-full '() dt (adamscalars-bc2 sc)))))
-           (sqrt-v-hat (ops/t-div (ops/t-sqrt v1) sqrt-bc2))
-           (denom (ops/t-add sqrt-v-hat (scalar-for-dtype dt (adamscalars-t-eps sc) (adamscalars-eps sc))))
-           (delta (ops/t-mul (scalar-for-dtype dt (adamscalars-t-lr sc) (adamscalars-lr sc)) (ops/t-div m-hat denom)))
-           (p1 (cast-if-needed p dt))
-           (np (cast-if-needed (ops/t-sub (ops/t-mul p1 (scalar-for-dtype dt (adamscalars-t-decay sc) (adamscalars-decay sc))) delta)
-                               (ten/tensor-dtype p))))
-      (vec np m1 v1)))
+           (v0 (cast-if-needed v dt)))
+      (if (and (float-dtype-p dt)
+               (shape-eq-p (ten/tensor-shape m0) sh)
+               (shape-eq-p (ten/tensor-shape v0) sh))
+        (let* ((sr (get-adam-shape-scalars dt sh sc cache))
+               (ss (car sr))
+               (cache1 (cdr sr))
+               (m1-portable (bin-op 'add dt sh
+                              (bin-op 'mul dt sh (adamshapescalars-t-b1 ss) m0)
+                              (bin-op 'mul dt sh (adamshapescalars-t-1mb1 ss) ag)))
+               ;; Scale before squaring to prevent overflow for large gradients.
+               (scaled-g (bin-op 'mul dt sh (adamshapescalars-t-1mb2 ss) ag))
+               (v1-portable (bin-op 'add dt sh
+                              (bin-op 'mul dt sh (adamshapescalars-t-b2 ss) v0)
+                              (bin-op 'mul dt sh scaled-g ag)))
+               (fuse (and (eq dt 'f32) (fx> (ten/tensor-numel p) 0)))
+               (m1 (if fuse (ops/with-cpu-fusion m1-portable 'adamw-m (list m0 ag nil)
+                              (list 0.0 (adamscalars-beta1 sc))) m1-portable))
+               (v1 (if fuse (ops/with-cpu-fusion v1-portable 'adamw-v (list v0 ag nil)
+                              (list 0.0 (adamscalars-beta2 sc))) v1-portable))
+               (m-hat (bin-op 'div dt sh m1 (adamshapescalars-t-bc1 ss)))
+               (sv-hat (bin-op 'div dt sh (un-op 'sqrt dt sh v1) (adamshapescalars-t-sqrt-bc2 ss)))
+               (denom (bin-op 'add dt sh sv-hat (adamshapescalars-t-eps ss)))
+               (ratio (bin-op 'div dt sh m-hat denom))
+               (delta (bin-op 'mul dt sh (adamshapescalars-t-step ss) ratio))
+               (p1 (cast-if-needed p dt))
+               (p-dec (bin-op 'mul dt sh p1 (adamshapescalars-t-decay ss)))
+               (updated (bin-op 'sub dt sh p-dec delta))
+               (new-p (if (and fuse (f32-adam-param-scalars-p sc))
+                        (ops/with-cpu-fusion updated 'adamw-param (list p1 m1 v1)
+                          (list (adamscalars-lr sc) (adamscalars-bc1 sc) (adamscalars-bc2 sc)
+                                (adamscalars-eps sc) (adamscalars-decay sc)))
+                        updated)))
+          (make-adamwalkres (cast-if-needed new-p (ten/tensor-dtype p)) m1 v1 cache1))
+        ;; Fallback for mismatched/broadcastable moment shapes or non-float dtypes (preserves ops/t-* semantics).
+        (let* ((m1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (adamscalars-beta1 sc)) m0)
+                              (ops/t-mul (ten/tensor-full '() dt (adamscalars-one-m-b1 sc)) ag)))
+               (scaled-g (ops/t-mul (ten/tensor-full '() dt (adamscalars-one-m-b2 sc)) ag))
+               (v1 (ops/t-add (ops/t-mul (ten/tensor-full '() dt (adamscalars-beta2 sc)) v0)
+                              (ops/t-mul scaled-g ag)))
+               (m-hat (ops/t-div m1 (ten/tensor-full '() dt (adamscalars-bc1 sc))))
+               (sqrt-bc2 (ops/t-sqrt (ten/tensor-full nil dt (adamscalars-bc2 sc))))
+               (sqrt-v-hat (ops/t-div (ops/t-sqrt v1) sqrt-bc2))
+               (denom (ops/t-add sqrt-v-hat (ten/tensor-full '() dt (adamscalars-eps sc))))
+               (delta (ops/t-mul (ten/tensor-full '() dt (adamscalars-lr sc)) (ops/t-div m-hat denom)))
+               (p1 (cast-if-needed p dt))
+               (p-dec (ops/t-mul p1 (ten/tensor-full '() dt (adamscalars-decay sc))))
+               (np (cast-if-needed (ops/t-sub p-dec delta) (ten/tensor-dtype p))))
+          (make-adamwalkres np m1 v1 cache)))))
 
   ;; Walks map entries for AdamW in a single pass using 3 affine !map accumulators.
-  (def- adamw-map-loop ((ks (list any)) (pm any) (gm any) (mm any) (vm any) (sc AdamScalars)
-                        (np (!map any any)) (nm (!map any any)) (nv (!map any any))) -> vec
+  (def- adamw-map-loop ((ks (list any)) (pm any) (gm any) (mm any) (vm any) (sc AdamScalars) (cache any)
+                        (np (!map any any)) (nm (!map any any)) (nv (!map any any))) -> AdamWalkRes
     (if (null ks)
-      (vec np nm nv)
+      (make-adamwalkres np nm nv cache)
       (let ((k (car ks)))
         (if (or (not (has gm k)) (not (has mm k)) (not (has vm k)))
           (error "tree-map2: map key mismatch")
-          (let ((res (adamw-walk (get pm k) (get gm k) (get mm k) (get vm k) sc)))
-            (adamw-map-loop (cdr ks) pm gm mm vm sc
-                            (put np k (at res 0))
-                            (put nm k (at res 1))
-                            (put nv k (at res 2))))))))
+          (let ((res (adamw-walk (get pm k) (get gm k) (get mm k) (get vm k) sc cache)))
+            (adamw-map-loop (cdr ks) pm gm mm vm sc (adamwalkres-cache res)
+                            (put np k (adamwalkres-p res))
+                            (put nm k (adamwalkres-m res))
+                            (put nv k (adamwalkres-v res))))))))
 
   ;; Walks vector slots for AdamW in a single pass.
-  (def- adamw-vec-loop ((pv any) (gv any) (mv any) (vv any) (i i64) (n i64) (sc AdamScalars)
-                        (p-acc (list any)) (m-acc (list any)) (v-acc (list any))) -> vec
+  (def- adamw-vec-loop ((pv any) (gv any) (mv any) (vv any) (i i64) (n i64) (sc AdamScalars) (cache any)
+                        (p-acc (list any)) (m-acc (list any)) (v-acc (list any))) -> AdamWalkRes
     (if (fx>= i n)
-      (vec (apply vec (reverse p-acc)) (apply vec (reverse m-acc)) (apply vec (reverse v-acc)))
-      (let ((res (adamw-walk (at pv i) (at gv i) (at mv i) (at vv i) sc)))
-        (adamw-vec-loop pv gv mv vv (fx+ i 1) n sc
-                        (cons (at res 0) p-acc) (cons (at res 1) m-acc) (cons (at res 2) v-acc)))))
+      (make-adamwalkres (apply vec (reverse p-acc)) (apply vec (reverse m-acc)) (apply vec (reverse v-acc)) cache)
+      (let ((res (adamw-walk (at pv i) (at gv i) (at mv i) (at vv i) sc cache)))
+        (adamw-vec-loop pv gv mv vv (fx+ i 1) n sc (adamwalkres-cache res)
+                        (cons (adamwalkres-p res) p-acc)
+                        (cons (adamwalkres-m res) m-acc)
+                        (cons (adamwalkres-v res) v-acc)))))
 
   ;; Walks proper list elements for AdamW in a single pass.
-  (def- adamw-list-loop ((pl (list any)) (gl (list any)) (ml (list any)) (vl (list any)) (sc AdamScalars)
-                         (p-acc (list any)) (m-acc (list any)) (v-acc (list any))) -> vec
+  (def- adamw-list-loop ((pl (list any)) (gl (list any)) (ml (list any)) (vl (list any)) (sc AdamScalars) (cache any)
+                         (p-acc (list any)) (m-acc (list any)) (v-acc (list any))) -> AdamWalkRes
     (cond
       ((and (null pl) (null gl) (null ml) (null vl))
-       (vec (reverse p-acc) (reverse m-acc) (reverse v-acc)))
+       (make-adamwalkres (reverse p-acc) (reverse m-acc) (reverse v-acc) cache))
       ((or (null pl) (null gl) (null ml) (null vl))
        (error "tree-map2: list length mismatch"))
       (t
-       (let ((res (adamw-walk (car pl) (car gl) (car ml) (car vl) sc)))
-         (adamw-list-loop (cdr pl) (cdr gl) (cdr ml) (cdr vl) sc
-                          (cons (at res 0) p-acc) (cons (at res 1) m-acc) (cons (at res 2) v-acc))))))
+       (let ((res (adamw-walk (car pl) (car gl) (car ml) (car vl) sc cache)))
+         (adamw-list-loop (cdr pl) (cdr gl) (cdr ml) (cdr vl) sc (adamwalkres-cache res)
+                          (cons (adamwalkres-p res) p-acc)
+                          (cons (adamwalkres-m res) m-acc)
+                          (cons (adamwalkres-v res) v-acc))))))
 
-  ;; Single-pass 4-way PyTree walker computing (vec new-params new-m new-v) for AdamW.
-  (def- adamw-walk ((p any) (g any) (m any) (v any) (sc AdamScalars)) -> vec
+  ;; Single-pass 4-way PyTree walker computing (new-params, new-m, new-v, cache) for AdamW.
+  (def- adamw-walk ((p any) (g any) (m any) (v any) (sc AdamScalars) (cache any)) -> AdamWalkRes
     (cond
       ((and (ten/tensor-p p) (ten/tensor-p g) (ten/tensor-p m) (ten/tensor-p v))
-       (adamw-leaf p g m v sc))
+       (adamw-leaf p g m v sc cache))
       ((and (null p) (null g) (null m) (null v))
-       (vec nil nil nil))
+       (make-adamwalkres nil nil nil cache))
       ((and (mapp p) (mapp g) (mapp m) (mapp v))
        (let ((n (map-len p)))
          (if (or (not (fx= n (map-len g))) (not (fx= n (map-len m))) (not (fx= n (map-len v))))
@@ -382,12 +602,12 @@
            (let (((np (!map any any)) (make-map))
                  ((nm (!map any any)) (make-map))
                  ((nv (!map any any)) (make-map)))
-             (adamw-map-loop (map-keys p) p g m v sc np nm nv)))))
+             (adamw-map-loop (map-keys p) p g m v sc cache np nm nv)))))
       ((and (vecp p) (vecp g) (vecp m) (vecp v))
        (let ((n (len p)))
          (if (or (not (fx= n (len g))) (not (fx= n (len m))) (not (fx= n (len v))))
            (error "tree-map2: vector length mismatch")
-           (adamw-vec-loop p g m v 0 n sc nil nil nil))))
+           (adamw-vec-loop p g m v 0 n sc cache nil nil nil))))
       ((and (pairp p) (pairp g) (pairp m) (pairp v))
        (let* ((pp (proper-list-p p))
               (gp (proper-list-p g))
@@ -395,13 +615,14 @@
               (vp (proper-list-p v)))
          (cond
            ((and pp gp mp vp)
-            (adamw-list-loop p g m v sc nil nil nil))
+            (adamw-list-loop p g m v sc cache nil nil nil))
            ((and (not pp) (not gp) (not mp) (not vp))
-            (let* ((r1 (adamw-walk (car p) (car g) (car m) (car v) sc))
-                   (r2 (adamw-walk (cdr p) (cdr g) (cdr m) (cdr v) sc)))
-              (vec (cons (at r1 0) (at r2 0))
-                   (cons (at r1 1) (at r2 1))
-                   (cons (at r1 2) (at r2 2)))))
+            (let* ((r1 (adamw-walk (car p) (car g) (car m) (car v) sc cache))
+                   (r2 (adamw-walk (cdr p) (cdr g) (cdr m) (cdr v) sc (adamwalkres-cache r1))))
+              (make-adamwalkres (cons (adamwalkres-p r1) (adamwalkres-p r2))
+                                (cons (adamwalkres-m r1) (adamwalkres-m r2))
+                                (cons (adamwalkres-v r1) (adamwalkres-v r2))
+                                (adamwalkres-cache r2))))
            (t (error "tree-map2: list vs pair mismatch")))))
       ((or (ten/tensor-p p) (ten/tensor-p g) (ten/tensor-p m) (ten/tensor-p v)
            (mapp p) (mapp g) (mapp m) (mapp v)
@@ -410,7 +631,7 @@
        (error "tree-map2: structural mismatch"))
       ((or (not (equal p g)) (not (equal p m)) (not (equal p v)))
        (error "tree-map2: non-tensor leaf mismatch"))
-      (t (vec p m v))))
+      (t (make-adamwalkres p m v cache))))
 
   ;; Performs one AdamW update with decoupled weight decay, returning (new-params . new-state).
   (def adamw-step ((params any) (grads any) (state AdamState) (lr f64) (beta1 f64) (beta2 f64) (eps f64) (weight-decay f64)) -> (pair any AdamState)
@@ -434,19 +655,10 @@
                 (one-m-b1 (f64- 1.0 beta1))
                 (one-m-b2 (f64- 1.0 beta2))
                 (decay (f64- 1.0 (f64* lr weight-decay)))
-                (sc (make-adamscalars
-                      beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay
-                      (ten/tensor-full '() 'f32 beta1)
-                      (ten/tensor-full '() 'f32 one-m-b1)
-                      (ten/tensor-full '() 'f32 beta2)
-                      (ten/tensor-full '() 'f32 one-m-b2)
-                      (ten/tensor-full '() 'f32 bc1)
-                      (ops/t-sqrt (ten/tensor-full '() 'f32 bc2))
-                      (ten/tensor-full '() 'f32 eps)
-                      (ten/tensor-full '() 'f32 lr)
-                      (ten/tensor-full '() 'f32 decay)))
-                (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc)))
-           (cons (at res 0) (make-adamstate step1 (at res 1) (at res 2))))))))
+                (sc (make-adamscalars beta1 one-m-b1 beta2 one-m-b2 bc1 bc2 eps lr decay))
+                (res (adamw-walk params grads (adamstate-m state) (adamstate-v state) sc (map))))
+           (cons (adamwalkres-p res)
+                 (make-adamstate step1 (adamwalkres-m res) (adamwalkres-v res))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Learning rate schedule
@@ -476,35 +688,99 @@
   ;; Gradient norm and clipping
   ;; ---------------------------------------------------------------------------
 
-  ;; Computes a stable global L2 norm; returns f64 if any leaf is f64, otherwise f32.
-  (def global-grad-norm ((grads any)) -> ten/Tensor
-    (let* ((leaves (ag/tree-leaves grads))
-           (dt (norm-dtype leaves)))
-      (cast-if-needed (wide-norm leaves dt) dt)))
+  ;; Return bundle for path-free gradient scaling threading pre-widened leaves and expanded-coef cache.
+  (struct ClipWalkRes
+    (tree any)
+    (wgs (list ten/Tensor))
+    (cache any))
 
-  ;; Multiplies before narrowing, so tiny clip coefficients do not round to zero prematurely.
-  (def- scale-grad-tree ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> any
+  ;; Scales map entries in canonical key order using an affine !map accumulator.
+  (def- clip-map-loop ((ks (list any)) (m any) (coef ten/Tensor) (use-wgs bool)
+                       (wgs (list ten/Tensor)) (cache any) (acc (!map any any))) -> ClipWalkRes
+    (if (null ks)
+      (make-clipwalkres acc wgs cache)
+      (let* ((k (car ks))
+             (r (clip-walk (get m k) coef use-wgs wgs cache)))
+        (clip-map-loop (cdr ks) m coef use-wgs (clipwalkres-wgs r) (clipwalkres-cache r)
+                       (put acc k (clipwalkres-tree r))))))
+
+  ;; Scales vector elements in index order, threading pre-widened leaves and expanded-coef cache.
+  (def- clip-vec-loop ((v any) (i i64) (n i64) (coef ten/Tensor) (use-wgs bool)
+                       (wgs (list ten/Tensor)) (cache any) (acc (list any))) -> ClipWalkRes
+    (if (fx>= i n)
+      (make-clipwalkres (apply vec (reverse acc)) wgs cache)
+      (let ((r (clip-walk (at v i) coef use-wgs wgs cache)))
+        (clip-vec-loop v (fx+ i 1) n coef use-wgs (clipwalkres-wgs r) (clipwalkres-cache r)
+                       (cons (clipwalkres-tree r) acc)))))
+
+  ;; Scales proper list elements in order, threading pre-widened leaves and expanded-coef cache.
+  (def- clip-list-loop ((xs (list any)) (coef ten/Tensor) (use-wgs bool)
+                        (wgs (list ten/Tensor)) (cache any) (acc (list any))) -> ClipWalkRes
+    (if (null xs)
+      (make-clipwalkres (reverse acc) wgs cache)
+      (let ((r (clip-walk (car xs) coef use-wgs wgs cache)))
+        (clip-list-loop (cdr xs) coef use-wgs (clipwalkres-wgs r) (clipwalkres-cache r)
+                        (cons (clipwalkres-tree r) acc)))))
+
+  ;; Path-free PyTree walker multiplying widened gradients by cached shape-expanded coef before narrowing.
+  (def- clip-walk ((x any) (coef ten/Tensor) (use-wgs bool) (wgs (list ten/Tensor)) (cache any)) -> ClipWalkRes
+    (cond
+      ((ten/tensor-p x)
+       (let* ((wg (if use-wgs (car wgs) (wide-grad x)))
+              (wgs1 (if use-wgs (cdr wgs) wgs))
+              (sh (ten/tensor-shape x))
+              (cr (get-expanded-scalar coef sh cache))
+              ;; Keep empty views in the graph too; the output must not alias a donated leaf.
+              (scaled (bin-op 'mul 'f64 sh wg (car cr))))
+         (make-clipwalkres (cast-if-needed scaled (ten/tensor-dtype x)) wgs1 (cdr cr))))
+      ((null x) (make-clipwalkres nil wgs cache))
+      ((mapp x)
+       (let (((acc (!map any any)) (make-map)))
+         (clip-map-loop (clip-map-keys x) x coef use-wgs wgs cache acc)))
+      ((vecp x) (clip-vec-loop x 0 (len x) coef use-wgs wgs cache nil))
+      ((pairp x)
+       (if (proper-list-p x)
+         (clip-list-loop x coef use-wgs wgs cache nil)
+         (let* ((r1 (clip-walk (car x) coef use-wgs wgs cache))
+                (r2 (clip-walk (cdr x) coef use-wgs (clipwalkres-wgs r1) (clipwalkres-cache r1))))
+           (make-clipwalkres (cons (clipwalkres-tree r1) (clipwalkres-tree r2))
+                             (clipwalkres-wgs r2) (clipwalkres-cache r2)))))
+      (t (make-clipwalkres x wgs cache))))
+
+  ;; Computes the f64 clip coefficient and scales every gradient leaf before narrowing back to its dtype.
+  (def- scale-grad-tree-core ((grads any) (total-norm ten/Tensor) (max-norm f64)
+                              (use-wgs bool) (wgs (list ten/Tensor))) -> any
     (if (not (num/f64-ge max-norm 0.0))
       (error "clip-grad-norm: max-norm must be non-negative")
       (let* ((norm (cast-if-needed total-norm 'f64))
-             (eps-t (ten/tensor-scalar-f64 1e-6))
-             (max-t (ten/tensor-scalar-f64 max-norm))
-             (one-t (ten/tensor-scalar-f64 1.0))
-             (coef (ops/t-min one-t (ops/t-div max-t (ops/t-add norm eps-t)))))
-        (ag/tree-map
-          (lambda ((g ten/Tensor)) -> ten/Tensor
-            (cast-if-needed (ops/t-mul (wide-grad g) coef) (ten/tensor-dtype g)))
-          grads))))
+             (eps-t (ten/tensor-full '() 'f64 1e-6))
+             (max-t (ten/tensor-full '() 'f64 max-norm))
+             (one-t (ten/tensor-full '() 'f64 1.0))
+             (coef (bin-op 'min 'f64 '() one-t
+                     (bin-op 'div 'f64 '() max-t (bin-op 'add 'f64 '() norm eps-t)))))
+        (clipwalkres-tree (clip-walk grads coef use-wgs wgs (map))))))
+
+  ;; Computes a stable global L2 norm; returns f64 if any leaf is f64, otherwise f32.
+  (def global-grad-norm ((grads any)) -> ten/Tensor
+    (let* ((col (collect-wide-leaves grads nil nil))
+           (has-f64 (car col))
+           (wgs (reverse (cdr col)))
+           (dt (if has-f64 'f64 'f32)))
+      (if (null wgs)
+        (ten/tensor-full '() dt 0.0)
+        (cast-if-needed (wide-norm-from-wgs wgs has-f64) dt))))
 
   ;; Clips using a supplied floating-point scalar L2 norm and returns (clipped . total-norm).
   (def clip-grad-norm-with-total ((grads any) (total-norm ten/Tensor) (max-norm f64)) -> (pair any ten/Tensor)
     (if (and (float-dtype-p (ten/tensor-dtype total-norm)) (null (ten/tensor-shape total-norm)))
-      (cons (scale-grad-tree grads total-norm max-norm) total-norm)
+      (cons (scale-grad-tree-core grads total-norm max-norm nil nil) total-norm)
       (error "clip-grad-norm-with-total: total-norm must be a floating-point scalar")))
 
   ;; Clips all leaves using the global L2 norm before rounding it to its public dtype.
   (def clip-grad-norm ((grads any) (max-norm f64)) -> (pair any ten/Tensor)
-    (let* ((leaves (ag/tree-leaves grads))
-           (dt (norm-dtype leaves))
-           (norm (wide-norm leaves dt)))
-      (cons (scale-grad-tree grads norm max-norm) (cast-if-needed norm dt)))))
+    (let* ((col (collect-wide-leaves grads nil nil))
+           (has-f64 (car col))
+           (wgs (reverse (cdr col)))
+           (dt (if has-f64 'f64 'f32))
+           (norm (wide-norm-from-wgs wgs has-f64)))
+      (cons (scale-grad-tree-core grads norm max-norm t wgs) (cast-if-needed norm dt)))))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 94 fns, 0 structs | 6 effectful]
+% [Alien pure view (erlang) | 128 fns, 0 structs | 9 effectful]
 -module(alien_mod).
--export([xa_acr_audit_and_rewrite_mod/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
+-export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
 %% Compare internal label prefixes without allocating slices for every audit or branch.
 % local
@@ -1381,8 +1381,197 @@ xa_acr_p_proc_fns(Fns, UserFns, PreemptP, PollInst, Acc, NFns, NRw, NPolls) ->
             )
     end.
 
+%% Minimum function count before an ACR phase pays for the worker pool; smaller modules stay sequential.
+xa_acr_pg_min_fns() ->
+    48.
+
+%% Target number of weight-balanced groups per phase: enough to balance the 8 pool threads while staying
+%% below pmap-vec's 126-task direct dispatch limit (a group-split pass yields at most 2x + 1 groups).
+xa_acr_pg_ntasks() ->
+    48.
+
+%% Pair every AIR function with its size weight (2 + instruction count per block) in order: (witems . total).
+xa_acr_pg_weigh_fns(Fns, Acc, Tot) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> al_cons(lists:reverse(Acc), Tot);
+        false ->
+            W = xa_air_hfn_weight(al_car(Fns)),
+            xa_acr_pg_weigh_fns(al_cdr(Fns), al_cons(al_cons(W, al_car(Fns)), Acc), al_wrap((Tot + W)))
+    end.
+
+%% Split weighted items into contiguous groups in order: a group closes once it reaches cap, and an item that would
+%% push a non-empty group past cap opens a new group, so heavy items run alone. Returns the groups in order.
+xa_acr_pg_group_loop(Witems, Cap, Cur, CurW, Acc) ->
+    case (Witems =:= nil orelse Witems =:= []) of
+        true ->
+            lists:reverse(case (Cur =:= nil orelse Cur =:= []) of
+    true -> Acc;
+    false -> al_cons(lists:reverse(Cur), Acc)
+end);
+        false ->
+            W = al_car(al_car(Witems)),
+            It = al_cdr(al_car(Witems)),
+            Nw = al_wrap((CurW + W)),
+            case ((not (Cur =:= nil orelse Cur =:= [])) andalso (Nw > Cap)) of
+                true -> case (W >= Cap) of
+                    true -> xa_acr_pg_group_loop(al_cdr(Witems), Cap, nil, 0, [[It] | al_cons(lists:reverse(Cur), Acc)]);
+                    false -> xa_acr_pg_group_loop(al_cdr(Witems), Cap, [It], W, al_cons(lists:reverse(Cur), Acc))
+                end;
+                false -> case (Nw >= Cap) of
+                    true -> xa_acr_pg_group_loop(al_cdr(Witems), Cap, nil, 0, al_cons(lists:reverse(al_cons(It, Cur)), Acc));
+                    false -> xa_acr_pg_group_loop(al_cdr(Witems), Cap, al_cons(It, Cur), Nw, Acc)
+                end
+            end
+    end.
+
+%% Group cap for a total weight: total / ntasks, at least 1.
+xa_acr_pg_cap(Tot, Ntasks) ->
+    C = al_wrap(al_div(Tot, Ntasks)),
+    case (C < 1) of
+        true -> 1;
+        false -> C
+    end.
+
+%% Partition AIR functions into contiguous weight-balanced groups for ordered pmap-vec dispatch.
+xa_acr_pg_fn_groups(Fns, Ntasks) ->
+    Wr = xa_acr_pg_weigh_fns(Fns, nil, 0),
+    xa_acr_pg_group_loop(al_car(Wr), xa_acr_pg_cap(al_cdr(Wr), Ntasks), nil, 0, nil).
+
+%% True when a function list is large enough for a parallel ACR phase.
+xa_acr_pg_p(Fns) ->
+    (xa_list_len(Fns) >= xa_acr_pg_min_fns()).
+
+%% pmap-vec worker: audit, rewrite and poll one contiguous group of functions; returns (fns n-fns n-rw n-polls).
+% local
+xa_acr_p_proc_chunk(Task) ->
+    xa_acr_p_proc_fns(al_nth(0, Task), al_nth(1, Task), al_nth(2, Task), al_nth(3, Task), nil, 0, 0, 0).
+
+%% Build the proc-chunk task vector (group user-fns preempt-p poll-inst), one task per group in order.
+% local
+xa_acr_p_mk_proc_tasks(Groups, UserFns, PreemptP, PollInst, Acc) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_acr_p_mk_proc_tasks(
+                al_cdr(Groups),
+                UserFns,
+                PreemptP,
+                PollInst,
+                al_cons([al_car(Groups), UserFns, PreemptP, PollInst], Acc)
+            )
+    end.
+
+%% Concatenate proc-chunk results in group order and sum their function, rewrite and poll counts.
+% local
+xa_acr_p_merge_proc(ResVec, I, N, AccRev, NFns, NRw, NPolls) ->
+    case (I >= N) of
+        true -> [lists:reverse(AccRev), NFns, NRw, NPolls];
+        false ->
+            R = al_at(ResVec, I),
+            xa_acr_p_merge_proc(
+                ResVec,
+                al_wrap((I + 1)),
+                N,
+                xa_rev_prepend(al_nth(0, R), AccRev),
+                al_wrap((NFns + al_nth(1, R))),
+                al_wrap((NRw + al_nth(2, R))),
+                al_wrap((NPolls + al_nth(3, R)))
+            )
+    end.
+
+%% xa-acr-p-proc-fns over contiguous weight-balanced groups in parallel: the same functions, counts and first error.
+% local
+xa_acr_p_proc_fns_par(Fns, UserFns, PreemptP, PollInst) ->
+    case (not al_truthy(xa_acr_pg_p(Fns))) of
+        true -> xa_acr_p_proc_fns(Fns, UserFns, PreemptP, PollInst, nil, 0, 0, 0);
+        false ->
+            Tasks = xa_acr_p_mk_proc_tasks(
+                xa_acr_pg_fn_groups(Fns, xa_acr_pg_ntasks()),
+                UserFns,
+                PreemptP,
+                PollInst,
+                nil
+            ),
+            ResVec = pmap_vec(fun xa_acr_p_proc_chunk/1, Tasks),
+            xa_acr_p_merge_proc(ResVec, 0, al_len(ResVec), nil, 0, 0, 0)
+    end.
+
+%% pmap-vec worker: verify one contiguous group of AIR functions against the shared module context, returning
+%% the reversed diagnostic accumulator xa-air-v-verify-funcs-loop builds.
+% local
+xa_acr_verify_chunk(Task) ->
+    xa_air_v_verify_funcs_loop(
+        al_nth(0, Task),
+        al_nth(1, Task),
+        al_nth(2, Task),
+        al_nth(3, Task),
+        al_nth(4, Task),
+        nil
+    ).
+
+%% Build the verify-chunk task vector (group mod-attrs fn-map data-map allow-priv-p) in group order.
+% local
+xa_acr_mk_verify_tasks(Groups, ModAttrs, FnMap, DataMap, AllowPrivP, Acc) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_acr_mk_verify_tasks(
+                al_cdr(Groups),
+                ModAttrs,
+                FnMap,
+                DataMap,
+                AllowPrivP,
+                al_cons([al_car(Groups), ModAttrs, FnMap, DataMap, AllowPrivP], Acc)
+            )
+    end.
+
+%% Stack the reversed per-group accumulators onto acc in group order, as the sequential loop would.
+% local
+xa_acr_verify_merge(ResVec, I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false -> xa_acr_verify_merge(ResVec, al_wrap((I + 1)), N, xa_append_fast(al_at(ResVec, I), Acc))
+    end.
+
+%% Parallel twin of xa-air-verify-mod-opts: the same module-level data, name and entry-alias checks, then every
+%% function verified in contiguous parallel groups, returning the identical (ok-p errors) result in order.
+xa_acr_verify_mod_par(Mod, AllowPrivP) ->
+    Funcs = xa_air_mod_funcs(Mod),
+    case (not al_truthy(xa_acr_pg_p(Funcs))) of
+        true -> xa_air_verify_mod_opts(Mod, AllowPrivP);
+        false ->
+            ModAttrs = xa_air_mod_attrs(Mod),
+            Ep = case ((AllowPrivP =:= nil orelse AllowPrivP =:= []) andalso
+                al_truthy(xa_air_v_has_attr_p(ModAttrs, "privileged"))) of
+                true -> [("[AIR verify] " ++ (al_str(xa_air_mod_name(Mod)) ++ ": Module declares privileged attr without allow-privileged-p"))];
+                false -> nil
+            end,
+            ModPrivP = case al_truthy(AllowPrivP) of
+                true ->
+                    xa_air_v_has_attr_p(ModAttrs, "privileged");
+                false -> nil
+            end,
+            DmRes = xa_air_v_build_data_map_opts(xa_air_mod_data(Mod), #{}, ModPrivP, Ep),
+            DataMap = al_car(DmRes),
+            FmRes = xa_air_v_build_fn_map(Funcs, #{}, al_cdr(DmRes)),
+            FnMap = al_car(FmRes),
+            E1b = xa_air_v_check_all_entry_aliases(Funcs, FnMap, #{}, al_cdr(FmRes)),
+            Tasks = xa_acr_mk_verify_tasks(
+                xa_acr_pg_fn_groups(Funcs, xa_acr_pg_ntasks()),
+                ModAttrs,
+                FnMap,
+                DataMap,
+                AllowPrivP,
+                nil
+            ),
+            ResVec = pmap_vec(fun xa_acr_verify_chunk/1, Tasks),
+            Errs = lists:reverse(xa_acr_verify_merge(ResVec, 0, al_len(ResVec), E1b)),
+            [(Errs =:= nil orelse Errs =:= []), Errs]
+    end.
+
 %% Audit lmod/cmod0b/bclo-refs0 for unsupported features, rewrite actor ops/closures, optionally
 %% insert entry and loop-header rt_acr_poll calls, fix effects, and verify via stock AIR verifier.
+%% Large modules audit/rewrite and verify in ordered parallel groups (same result and first error).
 xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
     _D0 = xa_acr_p_audit_sexp_stk([xa_air_mod_data(Lmod)], "lmod-data"),
     _D1 = case (Cmod0b =:= nil orelse Cmod0b =:= []) of
@@ -1397,13 +1586,367 @@ xa_acr_audit_and_rewrite_mod(Lmod, Cmod0b, BcloRefs0, PreemptP) ->
     Fns0 = xa_air_mod_funcs(Lmod),
     UserFns = xa_acr_p_fn_name_set(Fns0, #{}),
     PollInst = xa_acr_p_mk_poll_inst(),
-    Pr = xa_acr_p_proc_fns(Fns0, UserFns, PreemptP, PollInst, nil, 0, 0, 0),
+    Pr = xa_acr_p_proc_fns_par(Fns0, UserFns, PreemptP, PollInst),
     Fns1 = xa_air_l_fix_effects_opts(al_nth(0, Pr), nil),
     LmodNew = xa_air_mk_mod(xa_air_mod_name(Lmod), xa_air_mod_data(Lmod), Fns1, xa_air_mod_attrs(Lmod)),
-    Ver = xa_air_verify_mod_opts(LmodNew, nil),
+    Ver = xa_acr_verify_mod_par(LmodNew, nil),
     case al_null(al_nth(0, Ver)) of
         true -> error(("acr-pass: AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
         false -> [LmodNew, BcloNew, [al_nth(1, Pr), al_nth(2, Pr), al_nth(3, Pr)]]
+    end.
+
+%% Lower the 8 stage-1 def chunks in order on this thread, as xa-air-m4b-par-vhl-chunk lowers each chunk, raising
+%% a chunk's lowering error; returns a list of (hfuncs chunk-data data-kinds) in chunk order.
+% local
+xa_acr_fr_lower_chunks(Tasks, I, N, Acc) ->
+    case (I >= N) of
+        true -> lists:reverse(Acc);
+        false ->
+            Task = al_at(Tasks, I),
+            St0 = xa_air_l_mk_st(al_nth(2, Task), #{}, nil, al_nth(0, Task)),
+            St0a = xa_air_l_st_set_opts(St0, al_nth(4, Task), nil, nil, al_nth(3, Task)),
+            Lr = xa_air_l_lower_defs_loop(al_nth(1, Task), St0a, nil),
+            case al_truthy(xa_air_err_p(Lr)) of
+                true -> error(al_cdr(Lr));
+                false ->
+                    ChunkData = al_cdr(al_cdr(Lr)),
+                    xa_acr_fr_lower_chunks(
+                        Tasks,
+                        al_wrap((I + 1)),
+                        N,
+                        al_cons([al_car(al_cdr(Lr)), ChunkData, xa_air_h2l_build_data_kinds(ChunkData, #{})], Acc)
+                    )
+            end
+    end.
+
+%% Concatenate every chunk's lowered functions in chunk order.
+% local
+xa_acr_fr_all_hfns(Chunks, AccRev) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> lists:reverse(AccRev);
+        false -> xa_acr_fr_all_hfns(al_cdr(Chunks), xa_rev_prepend(al_nth(0, al_car(Chunks)), AccRev))
+    end.
+
+%% Concatenate every chunk's AIR data in chunk order (the stage-1 module data).
+% local
+xa_acr_fr_all_data(Chunks, AccRev) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> lists:reverse(AccRev);
+        false -> xa_acr_fr_all_data(al_cdr(Chunks), xa_rev_prepend(al_nth(1, al_car(Chunks)), AccRev))
+    end.
+
+%% Total size weight of one function group.
+% local
+xa_acr_fr_group_weight(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false -> xa_acr_fr_group_weight(al_cdr(Fns), al_wrap((Acc + xa_air_hfn_weight(al_car(Fns)))))
+    end.
+
+%% Push (weight . (canonical-index . task)) for every group of one chunk; returns (next-index . acc).
+% local
+xa_acr_fr_push_groups(Groups, Dk, Ctx, Idx, Acc) ->
+    case (Groups =:= nil orelse Groups =:= []) of
+        true -> al_cons(Idx, Acc);
+        false ->
+            xa_acr_fr_push_groups(
+                al_cdr(Groups),
+                Dk,
+                Ctx,
+                al_wrap((Idx + 1)),
+                al_cons([xa_acr_fr_group_weight(al_car(Groups), 0) | [Idx | [al_car(Groups) | al_cons(Dk, Ctx)]]], Acc)
+            )
+    end.
+
+%% Build the weighted fused-pass tasks of all chunks in canonical (chunk, group) order.
+% local
+xa_acr_fr_mk_tasks(Chunks, Cap, Ctx, Idx, Acc) ->
+    case (Chunks =:= nil orelse Chunks =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            C = al_car(Chunks),
+            Groups = xa_acr_pg_group_loop(al_car(xa_acr_pg_weigh_fns(al_nth(0, C), nil, 0)), Cap, nil, 0, nil),
+            R = xa_acr_fr_push_groups(Groups, al_nth(2, C), Ctx, Idx, Acc),
+            xa_acr_fr_mk_tasks(al_cdr(Chunks), Cap, Ctx, al_car(R), al_cdr(R))
+    end.
+
+%% Name set of the fused pass, built before the functions are optimized: every function name maps to t, or to its
+%% hook triple when its base name is a hook stub. It equals the xa-acr-p-fn-name-set map of the canonical path
+%% whenever every stub passes xa-acr-p-check-hook-stub, which xa-acr-fr-check-stubs applies in the pool.
+% local
+xa_acr_fr_name_set(Fns, Acc) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> Acc;
+        false ->
+            Nm = xa_air_fn_name(al_car(Fns)),
+            Hk = xa_acr_p_hook_info(Nm),
+            xa_acr_fr_name_set(
+                al_cdr(Fns),
+                xa_sb_put(
+                    Nm,
+                    case (Hk =:= nil orelse Hk =:= []) of
+                        true -> true;
+                        false -> Hk
+                    end,
+                    Acc
+                )
+            )
+    end.
+
+%% Apply xa-acr-p-check-hook-stub to every optimized, not yet rewritten function of a group that user-fns maps to a
+%% hook triple (the same function form xa-acr-p-fn-name-set checks on the canonical path); raises on a bad stub.
+% local
+xa_acr_fr_check_stubs(Fns, UserFns) ->
+    case (Fns =:= nil orelse Fns =:= []) of
+        true -> true;
+        false -> case al_pairp(xa_sb_get_val(xa_air_fn_name(al_car(Fns)), UserFns)) of
+            true -> _Ok = xa_acr_p_check_hook_stub(al_car(Fns), xa_sb_get_val(xa_air_fn_name(al_car(Fns)), UserFns)),
+            xa_acr_fr_check_stubs(al_cdr(Fns), UserFns);
+            false -> xa_acr_fr_check_stubs(al_cdr(Fns), UserFns)
+        end
+    end.
+
+%% pmap-vec worker of the fused pass over one group (fns data-kinds user-fns preempt-p poll-inst bclo-tbl): stock
+%% AIR-H opt -> H2L -> AIR-L opt, the stage-1 JIT/builtin-closure scans of the optimized functions, the hook-stub
+%% checks, then the ACR audit/rewrite/poll. Returns (rewritten-fns n-fns n-rw n-polls jit-p bclo-refs-in-first-use-order).
+% local
+xa_acr_fr_chunk(Task) ->
+    Lfns = xa_air_par_vhl_list(al_nth(0, Task), al_nth(1, Task), nil, nil),
+    JitP = case xa_air_rt_any_jit_fn_p(Lfns) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_air_rt_any_jit_ref_p(xa_air_rt_shake_scan_mod_fns(Lfns, nil))
+    end,
+    Br = xa_air_rt_collect_fns_bclos(Lfns, al_nth(5, Task), #{}, nil),
+    _Stubs = xa_acr_fr_check_stubs(Lfns, al_nth(2, Task)),
+    Pr = xa_acr_p_proc_fns(Lfns, al_nth(2, Task), al_nth(3, Task), al_nth(4, Task), nil, 0, 0, 0),
+    [al_nth(0, Pr), al_nth(1, Pr), al_nth(2, Pr), al_nth(3, Pr), JitP, lists:reverse(al_cdr(Br))].
+
+%% Strip weights and canonical indices from LPT-sorted tasks: (task-vec . canonical-index-list).
+% local
+xa_acr_fr_unzip(Sorted, TasksRev, IdxsRev) ->
+    case (Sorted =:= nil orelse Sorted =:= []) of
+        true -> al_cons(xa_air_list_to_vec(lists:reverse(TasksRev)), lists:reverse(IdxsRev));
+        false ->
+            It = al_cdr(al_car(Sorted)),
+            xa_acr_fr_unzip(al_cdr(Sorted), al_cons(al_cdr(It), TasksRev), al_cons(al_car(It), IdxsRev))
+    end.
+
+%% Index pool results by canonical task index.
+% local
+xa_acr_fr_index_res(ResVec, P, Idxs, M) ->
+    case (Idxs =:= nil orelse Idxs =:= []) of
+        true -> M;
+        false ->
+            xa_acr_fr_index_res(
+                ResVec,
+                al_wrap((P + 1)),
+                al_cdr(Idxs),
+                xa_sb_put(al_car(Idxs), al_at(ResVec, P), M)
+            )
+    end.
+
+%% Add the builtin-closure labels of one group (in first-use order) to the running first-use set.
+% local
+xa_acr_fr_merge_refs(Refs, Seen, Acc) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> al_cons(Seen, Acc);
+        false -> case al_truthy(xa_sb_has_p(al_car(Refs), Seen)) of
+            true -> xa_acr_fr_merge_refs(al_cdr(Refs), Seen, Acc);
+            false -> xa_acr_fr_merge_refs(al_cdr(Refs), xa_sb_put(al_car(Refs), true, Seen), al_cons(al_car(Refs), Acc))
+        end
+    end.
+
+%% Fold group results in canonical order: (rewritten-fns n-fns n-rw n-polls jit-p bclo-seen bclo-acc-rev).
+% local
+xa_acr_fr_fold(Rm, I, N, AccRev, NFns, NRw, NPolls, JitP, Seen, Bacc) ->
+    case (I >= N) of
+        true -> [lists:reverse(AccRev), NFns, NRw, NPolls, JitP, Seen, Bacc];
+        false ->
+            R = xa_sb_get_val(I, Rm),
+            Mr = xa_acr_fr_merge_refs(al_nth(5, R), Seen, Bacc),
+            xa_acr_fr_fold(
+                Rm,
+                al_wrap((I + 1)),
+                N,
+                xa_rev_prepend(al_nth(0, R), AccRev),
+                al_wrap((NFns + al_nth(1, R))),
+                al_wrap((NRw + al_nth(2, R))),
+                al_wrap((NPolls + al_nth(3, R))),
+                case JitP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> al_nth(4, R) end,
+                al_car(Mr),
+                al_cdr(Mr)
+            )
+    end.
+
+%% Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
+%% xa-acr-front answers by replaying the canonical front half.
+% local
+xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) ->
+    Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
+    case al_truthy(xa_air_err_p(Sr)) of
+        true -> error(al_cdr(Sr));
+        false ->
+            Defs = al_nth(1, al_cdr(Sr)),
+            NDefs = xa_list_len(Defs),
+            Tasks = xa_air_split_chunks_loop(
+                Defs,
+                0,
+                8,
+                al_div(NDefs, 8),
+                al_mod(NDefs, 8),
+                0,
+                1000000,
+                al_nth(0, al_cdr(Sr)),
+                TopFn,
+                xa_air_l_cmod_pure_clo_p(Cmod0, true),
+                nil,
+                nil,
+                nil
+            ),
+            Chunks = xa_acr_fr_lower_chunks(Tasks, 0, al_len(Tasks), nil),
+            Hfns = xa_acr_fr_all_hfns(Chunks, nil),
+            ModData = xa_acr_fr_all_data(Chunks, nil),
+            BcloTbl = xa_air_rt_bclo_table(),
+            Ctx = [xa_acr_fr_name_set(Hfns, #{}), PreemptP, xa_acr_p_mk_poll_inst(), BcloTbl],
+            Cap = xa_acr_pg_cap(al_cdr(xa_acr_pg_weigh_fns(Hfns, nil, 0)), xa_acr_pg_ntasks()),
+            Wtasks = xa_acr_fr_mk_tasks(Chunks, Cap, Ctx, 0, nil),
+            Uz = xa_acr_fr_unzip(xa_air_wsort_desc(Wtasks), nil, nil),
+            ResVec = pmap_vec(fun xa_acr_fr_chunk/1, al_car(Uz)),
+            Fr = xa_acr_fr_fold(
+                xa_acr_fr_index_res(ResVec, 0, al_cdr(Uz), #{}),
+                0,
+                al_len(ResVec),
+                nil,
+                0,
+                0,
+                0,
+                nil,
+                #{},
+                nil
+            ),
+            Lfns = al_nth(0, Fr),
+            FnLblMap = xa_air_reg_lifted_lams_loop(Lfns, FnLblMap0, 0),
+            Cmod0b = xa_air_emit_lam_clos(Lfns, FnLblMap, TopFn, Cmod0),
+            DataMap = xa_air_build_data_map_loop(ModData, #{}),
+            B1 = xa_air_rt_scan_sexp_bclos(ModData, BcloTbl, al_nth(5, Fr), al_nth(6, Fr)),
+            case (al_truthy(al_nth(4, Fr)) orelse al_truthy(xa_air_rt_any_jit_ref_p(al_cdr(B1)))) of
+                true -> error(JitMsg);
+                false ->
+                    B2 = xa_air_rt_scan_sexp_bclos(xa_cmod_xcmdata(Cmod0b), BcloTbl, al_car(B1), al_cdr(B1)),
+                    B3 = xa_air_rt_scan_sexp_bclos(xa_cmod_xcmquos(Cmod0b), BcloTbl, al_car(B2), al_cdr(B2)),
+                    _D0 = xa_acr_p_audit_sexp_stk([ModData], "lmod-data"),
+                    _D1 = xa_acr_p_audit_sexp_stk([xa_cmod_xcmdata(Cmod0b)], "cmod-data"),
+                    _D2 = xa_acr_p_audit_sexp_stk([xa_cmod_xcmquos(Cmod0b)], "cmod-quotes"),
+                    BcloNew = xa_acr_p_filter_bclo_refs(lists:reverse(al_cdr(B3)), nil),
+                    Lmod1 = xa_air_mk_mod("module", ModData, xa_air_l_fix_effects_opts(Lfns, nil), ["target-independent"]),
+                    Ver = xa_acr_verify_mod_par(Lmod1, nil),
+                    case al_null(al_nth(0, Ver)) of
+                        true -> error(("acr-pass: AIR verification failed: " ++ xa_be_x64_join_errs(al_nth(1, Ver))));
+                        false -> [TopFn, FnLblMap, Cmod0b, DataMap, Lmod1, BcloNew, [al_nth(1, Fr), al_nth(2, Fr), al_nth(3, Fr)]]
+                    end
+            end
+    end.
+
+%% Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
+%% 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
+%% xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+% local
+xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, ParP, PreemptP, JitMsg) ->
+    ResPr = case al_truthy(ParP) of
+        true ->
+            Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
+            case al_truthy(xa_air_err_p(Sr)) of
+                true -> error(al_cdr(Sr));
+                false ->
+                    FnSigs = al_nth(0, al_cdr(Sr)),
+                    Defs = al_nth(1, al_cdr(Sr)),
+                    PureClo = xa_air_l_cmod_pure_clo_p(Cmod0, true),
+                    NDefs = xa_list_len(Defs),
+                    Nworkers = 8,
+                    Qd = al_div(NDefs, Nworkers),
+                    Rd = al_mod(NDefs, Nworkers),
+                    Tasks = xa_air_split_chunks_loop(
+                        Defs,
+                        0,
+                        Nworkers,
+                        Qd,
+                        Rd,
+                        0,
+                        1000000,
+                        FnSigs,
+                        TopFn,
+                        PureClo,
+                        nil,
+                        nil,
+                        nil
+                    ),
+                    ResVec = pmap_vec('xa-air-m4b-par-vhl-chunk', Tasks),
+                    Mpr = xa_air_merge_lower_chunks(ResVec, 0, nil, nil),
+                    Lfuncs = al_car(Mpr),
+                    ModData = al_cdr(Mpr),
+                    FnLblMap = xa_air_reg_lifted_lams_loop(Lfuncs, FnLblMap0, 0),
+                    Cmod0b = xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Cmod0),
+                    DataMap = xa_air_build_data_map_loop(ModData, #{}),
+                    Lmod = xa_air_mk_mod("module", ModData, Lfuncs, ["target-independent"]),
+                    [FnLblMap, Cmod0b, DataMap, Lmod]
+            end;
+        false ->
+            Lr = xa_air_l_lower_mod_cmod_opts(Cmod0, TopFn, ["module", true, nil]),
+            Hmod = case al_truthy(xa_air_err_p(Lr)) of
+                true -> error(al_cdr(Lr));
+                false -> al_cdr(Lr)
+            end,
+            Hfuncs0 = xa_air_mod_funcs(Hmod),
+            ModData_1 = xa_air_mod_data(Hmod),
+            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
+            Cmod0b_1 = xa_air_emit_lam_clos(Hfuncs0, FnLblMap_1, TopFn, Cmod0),
+            DataMap_1 = xa_air_build_data_map_loop(ModData_1, #{}),
+            Lmod_1 = xa_air_opt_compile_hmod(nil, Hmod),
+            [FnLblMap_1, Cmod0b_1, DataMap_1, Lmod_1]
+    end,
+    FnLblMap_2 = al_nth(0, ResPr),
+    Cmod0b_2 = al_nth(1, ResPr),
+    Lmod_2 = al_nth(3, ResPr),
+    case al_truthy(xa_air_rt_mod_uses_jit_p(Lmod_2)) of
+        true -> error(JitMsg);
+        false ->
+            PassRes = xa_acr_audit_and_rewrite_mod(
+                Lmod_2,
+                Cmod0b_2,
+                xa_air_rt_collect_bclo_refs(Lmod_2, Cmod0b_2),
+                PreemptP
+            ),
+            [
+                TopFn,
+                FnLblMap_2,
+                Cmod0b_2,
+                al_nth(2, ResPr),
+                al_nth(0, PassRes),
+                al_nth(1, PassRes),
+                al_nth(2, PassRes)
+            ]
+    end.
+
+%% ACR front half shared by the x86-64 and AArch64 pipelines: prepare the user module once (as stock stage 1 does),
+%% then take the fused parallel fast path for parallel-size programs, replaying the canonical front half on any
+%% fast-path error; returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
+% !caps: (!jit !io !try)
+xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
+    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
+    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
+    NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
+    FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
+    Sb = xa_cmod_sandbox_p(Cmod0),
+    ParP = ((Sb =:= nil orelse Sb =:= []) andalso al_null(xa_cmod_caps(Cmod0)) andalso (NF0 >= 160)),
+    case (not al_truthy(ParP)) of
+        true -> xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, nil, PreemptP, JitMsg);
+        false ->
+            R = al_try(fun() -> xa_acr_fr_fast(Cmod0, TopFn, FnLblMap0, PreemptP, JitMsg) end),
+            case (al_at(R, 0) =:= ok) of
+                true -> al_at(R, 1);
+                false -> xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, true, PreemptP, JitMsg)
+            end
     end.
 
 %% Return t iff external jump target lbl is a known noreturn error trap or unwind/guard exit.
@@ -2298,6 +2841,63 @@ xa_acr_st_assert(CondP, Msg) ->
         false -> error(("acr-pass-selftest FAILED: " ++ Msg))
     end.
 
+%% Cons n trivial filler definitions (st-fill-<i>) onto acc, so a selftest module reaches the parallel size of the
+%% fused front half.
+% local
+xa_acr_st_fill_forms(I, N, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            xa_acr_st_fill_forms(
+                al_wrap((I + 1)),
+                N,
+                al_cons([def, al_sym(("st-fill-" ++ number_to_string(I))), [x], ['fx+', x, I]], Acc)
+            )
+    end.
+
+%% Prepare forms as xa-acr-front does, then run the fused fast path (fast-p) or the canonical front half on them.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_front_run(Forms, O2P, FastP) ->
+    Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
+    TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
+    Lm = xa_air_build_fn_lbl_map(Cmod0, TopFn),
+    case al_truthy(FastP) of
+        true -> xa_acr_fr_fast(Cmod0, TopFn, Lm, true, "acr-st: jit");
+        false -> xa_acr_fr_seq(Cmod0, TopFn, Lm, true, true, "acr-st: jit")
+    end.
+
+%% Assert that the fused fast path returns exactly the canonical front half (-O1 and -O2) on a parallel-size module
+%% with a hook stub, and that a malformed stub there fails the fast path and draws the canonical rejection.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_front_fast_path() ->
+    Good = xa_acr_st_fill_forms(
+        0,
+        180,
+        [
+            [def, '__acr_rt_link', [p], ['!actors'], ['let', [[s, [self]]], [eq, p, s]]],
+            [def, 'do-link', [p], ['!actors'], ['__acr_rt_link', p]]
+        ]
+    ),
+    Bad = xa_acr_st_fill_forms(
+        0,
+        180,
+        [[def, '__acr_rt_link', [p], [eq, p, p]], [def, 'do-link', [p], ['!actors'], ['__acr_rt_link', p]]]
+    ),
+    FastBad = al_try(fun() -> xa_acr_st_front_run(Bad, nil, true) end),
+    FrontBad = al_try(fun() -> xa_acr_front(Bad, nil, true, "acr-st: jit") end),
+    xa_acr_st_assert(
+        (xa_acr_st_front_run(Good, nil, true) =:= xa_acr_st_front_run(Good, nil, nil)),
+        "fused front half differs from the canonical front half (-O1)"
+    ),
+    xa_acr_st_assert(
+        (xa_acr_st_front_run(Good, true, true) =:= xa_acr_st_front_run(Good, true, nil)),
+        "fused front half differs from the canonical front half (-O2)"
+    ),
+    xa_acr_st_assert((al_at(FastBad, 0) =:= err), "fused front half accepted a malformed hook stub"),
+    xa_acr_st_expect_msg("front-fast-path-bad-stub", FrontBad, "must declare !actors").
+
 %% Check that no stock actor rt_clo_* label remains in bclo-refs.
 % local
 xa_acr_st_no_stock_actor_bclos(Refs) ->
@@ -3010,6 +3610,7 @@ xa_acr_selftest_pass() ->
         ),
         xa_acr_st_assert((al_car(JtOk) =:= true), "exact jump-table wiring rejected a valid dispatch")
     end,
+    xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).
 
 %% Alien semantics helpers
@@ -3017,6 +3618,22 @@ xa_acr_selftest_pass() ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
+al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    M = A rem B,
+    case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
+        true -> M + B;
+        false -> M
+    end.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
@@ -3063,6 +3680,9 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_sym(S) when is_list(S) -> list_to_atom(S);
+al_sym(A) when is_atom(A) -> A.
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

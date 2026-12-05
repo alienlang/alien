@@ -312,18 +312,18 @@ def acr_cluster__reg_loop(my_nid: int, my_port: int, state: AcrCluster__Registry
             (al_truthy(pidp(reply_to)) and stringp(nm) and al_truthy(pidp(tp)))):
             upd = acr_cluster__reg_bind_name(nm, tp, my_nid, state)
             acr_cluster__broadcast_peers(peers, [sym("peer-reg"), nm, tp])
-            acr_cluster__reg_send(reply_to, [sym("reg-ok"), True])
+            acr_cluster__reg_send(reply_to, [sym("reg-ok"), nm, True])
             return acr_cluster__reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         case [_xa_m0, reply_to, nm] if (_xa_m0 == sym("cmd-whereis") and (al_truthy(pidp(reply_to)) and stringp(nm))):
             res = al_map_get_or(names, nm, None)
-            acr_cluster__reg_send(reply_to, [sym("whereis-reply"), res])
+            acr_cluster__reg_send(reply_to, [sym("whereis-reply"), nm, res])
             return acr_cluster__reg_loop(my_nid, my_port, state, peers, peer_rmons, node_rmons, pending)
         case [_xa_m0, reply_to, nm] if (_xa_m0 == sym("cmd-unregister") and (al_truthy(pidp(reply_to)) and stringp(nm))):
             old_pid = al_map_get_or(names, nm, None)
             upd = acr_cluster__reg_unbind_name(nm, state)
             if al_truthy(pidp(old_pid)):
                 acr_cluster__broadcast_peers(peers, [sym("peer-unreg"), nm, old_pid])
-            acr_cluster__reg_send(reply_to, [sym("unreg-ok"), pidp(old_pid)])
+            acr_cluster__reg_send(reply_to, [sym("unreg-ok"), nm, pidp(old_pid)])
             return acr_cluster__reg_loop(my_nid, my_port, upd, peers, peer_rmons, node_rmons, pending)
         case [_xa_m0, reply_to] if (_xa_m0 == sym("cmd-nodes") and al_truthy(pidp(reply_to))):
             acr_cluster__reg_send(reply_to, [sym("nodes-reply"), cons(my_nid, map_keys(peers))])
@@ -525,7 +525,7 @@ def acr_cluster__cluster_register[M](cluster: AcrCluster__ClusterNode, name: str
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case [_xa_m0, ok] if _xa_m0 == sym("reg-ok"):
+            case [_xa_m0, nm, ok] if (_xa_m0 == sym("reg-ok") and al_equal(nm, name)):
                 return al_bool((not (ok is None)))
 
 # Look up the live pid (local or remote) registered under name across the cluster, or return nil.
@@ -538,7 +538,7 @@ def acr_cluster__cluster_whereis[M](cluster: AcrCluster__ClusterNode, name: str)
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case [_xa_m0, res] if _xa_m0 == sym("whereis-reply"):
+            case [_xa_m0, nm, res] if (_xa_m0 == sym("whereis-reply") and al_equal(nm, name)):
                 if al_truthy(pidp(res)):
                     return res
                 else:
@@ -554,7 +554,7 @@ def acr_cluster__cluster_unregister(cluster: AcrCluster__ClusterNode, name: str)
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
-            case [_xa_m0, ok] if _xa_m0 == sym("unreg-ok"):
+            case [_xa_m0, nm, ok] if (_xa_m0 == sym("unreg-ok") and al_equal(nm, name)):
                 return al_bool((not (ok is None)))
 
 # Return the list of currently connected live cluster node IDs (including this node).
@@ -704,12 +704,13 @@ def acr_cluster__tls_read_frame(conn: tls.Tlsconnection, timeout_ms: int, cursor
     return acr_cluster__tls_frame_in_buffer(conn, acr_cluster__tls_frame_deadline(timeout_ms), head(cursor), tail(cursor), 16)
 
 # Write one length-prefixed frame ([u32-be len][payload], max 4 MiB) over TLS 1.3.
+# Packs header and payload into minimum TLS records so each frame avoids extra record crypto/syscalls.
 # Returning nil is always terminal and closes the underlying socket (including >4 MiB errors).
 # local
 # !caps: !io
 def acr_cluster__tls_write_frame(conn: tls.Tlsconnection, payload: str) -> tls.Tlsconnection | None:
     plen = al_len(payload)
-    if (plen > 4194304):
+    if ((plen < 0) or (plen > 4194304)):
         tls.acr_tls_close(conn)
         return None
     else:
@@ -956,27 +957,32 @@ def acr_cluster__tls_accept_loop(lfd: int, cert_der: str, priv_seed: str, handle
             return acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, (al_wrap((fast_errs + 1)) if (elapsed < 5000000) else 0), st2)
 
 # Start a TLS 1.3 encrypted inter-node RPC listener (port=0 picks an ephemeral port).
-# handler maps each decrypted request payload string to its response payload string.
+# Validates certificate, 32-byte Ed25519 private seed, and listener bind synchronously before spawning.
 # !caps: (!io !fs-ro !actors !try !dyn)
 def acr_cluster__cluster_tls_listen(port: int, cert_der: str, priv_seed: str, handler: Callable[[str], str]) -> AcrCluster__ClusterTlsListener:
     pub = tls.acr_tls_cert_pubkey(cert_der)
-    if ((pub is None) or (not al_num_eq(al_len(pub), 32))):
+    if ((al_len(cert_der) > 262131) or (pub is None) or (not al_num_eq(al_len(pub), 32))):
         raise RuntimeError("cluster-tls-listen: invalid Ed25519 certificate")
+    elif (not al_num_eq(al_len(priv_seed), 32)):
+        raise RuntimeError("cluster-tls-listen: invalid Ed25519 private seed")
     else:
-        lr = net.acr_tcp_listen(port)
-        lfd = head(lr)
-        actual_port = tail(lr)
-        sr = xa_try(
-            (lambda : spawn(
-                (lambda : acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, acr_cluster__make_tlsaccstate(None, {}, {}, {}, 0))),
-                None
-            ))
-        )
-        if al_eq(al_at(sr, 0), sym("ok")):
-            return acr_cluster__make_clustertlslistener(lfd, actual_port, cert_der, pub, al_at(sr, 1))
+        lr = net.acr_tcp_listen_opt(port)
+        if (lr is None):
+            raise RuntimeError(("cluster-tls-listen: failed to listen on port " + str(port)))
         else:
-            net.acr_tcp_close(lfd)
-            raise RuntimeError("cluster-tls-listen: could not spawn acceptor")
+            lfd = head(lr)
+            actual_port = tail(lr)
+            sr = xa_try(
+                (lambda : spawn(
+                    (lambda : acr_cluster__tls_accept_loop(lfd, cert_der, priv_seed, handler, 0, acr_cluster__make_tlsaccstate(None, {}, {}, {}, 0))),
+                    None
+                ))
+            )
+            if al_eq(al_at(sr, 0), sym("ok")):
+                return acr_cluster__make_clustertlslistener(lfd, actual_port, cert_der, pub, al_at(sr, 1))
+            else:
+                net.acr_tcp_close(lfd)
+                raise RuntimeError("cluster-tls-listen: could not spawn acceptor")
 
 # Return the bound TCP port of a running ClusterTlsListener.
 def acr_cluster__cluster_tls_port(listener: AcrCluster__ClusterTlsListener) -> int:
@@ -1008,7 +1014,7 @@ def acr_cluster__cluster_tls_connect_pinned(host: str, port: int, expected_pub: 
         return tls.acr_tls_connect_pinned(host, port, expected_pub, timeout_ms)
 
 # Send an encrypted length-prefixed payload over a TLS 1.3 tunnel and await its encrypted reply.
-# Returns (cons updated-conn reply-str); nil is terminal and closes the socket cleanly on all errors/timeouts.
+# Rejects unexpected trailing bytes after the reply frame; nil is terminal and closes the socket cleanly.
 # !caps: !io
 def acr_cluster__cluster_tls_send(conn: tls.Tlsconnection, payload: str, timeout_ms: int) -> P:
     conn1 = acr_cluster__tls_write_frame(conn, payload)

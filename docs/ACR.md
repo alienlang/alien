@@ -99,7 +99,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L1999). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime.aln#L2132). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -131,17 +131,17 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 - **x86-64 ([strict runner](../tests/acr/run-acr-tests.aln))**: **217/217 passed, 0 failures, 0 skips** (expanded in Waves 1–3 with `t32..t42`, `t45_acr_hot_reload`, `t46_acr_rt_qos` flag+env modes, and `xa-acr-selftest-all` (9/9)). The fixture matrix covers `-O1`/`-O2` and `W=1`/`W=4`, including `t15_small_stack_deep_equal`, `t16_guard_headroom`, `t_hunta64_guard_frame`, `xa-acr-selftest-all` (9/9), fairness, work stealing, pooling, 10,000 live actors (`--scale-100k` selects 100,000), stock parity, fail-closed rejections, `recv-match` tail-call elimination (`t27_recv_match_tco`), distributed ACR v2 (`t20_acr_dist_nodes`, `t30_acr_dist_v2`), Internet-grade pure-Alien TLS 1.3 + X.509 v3 CA/P256/RSA-PSS/EKU/KU/typed-SAN/NameConstraints validation (`t21_acr_tls_https`, `t28_acr_tls_ca_p256`, `t_hunt2b_tls_*`, `t_hunt4c_x509_usage`), pure-Alien RFC 6455 WebSockets & unified HTTPS (`t29_acr_ws_https`, `t_hunt3a_ws_close_code`), Wave-T7 `--strict-types` interop (`t22_acr_wave_t7_types`, `t26_acr_strict_libs`), zero-downtime hot code reloading (`lib/acr_reload.aln`, `t45_acr_hot_reload`), opt-in soft-real-time QoS (`--acr-rt-qos`, `lib/acr_qos.aln`, `t46_acr_rt_qos`), forced-exit reactor & subprocess dirty-I/O kill cancellation (`t_hunt2a_kill_*`, `t_hunt3b_kill_proc_read`), TCP handle refcount cap (`t_hunt3a_refcount_cap`), and wake-token/TC lifetime stress (`t21_tc_lifetime_stress`, `t25_reactor_dio_handoff`).
 - **AArch64 ([QEMU runner](../tests/acr/run-acr-a64-tests.aln))**: **51/51 passed, 0 failures**. Mirrors the full x86-64 matrix under `qemu-aarch64` across supervision, TCP/UDP/IPv6/DNS/Unix reactor I/O, structured parallelism, HTTP/SSE/HTTPS/WebSockets, Internet-grade TLS 1.3 + X.509 v3 + OpenSSL interop, Distributed ACR v2, `recv-match` TCO, Wave-T7 `--strict-types`, subprocess dirty-I/O kill cancellation, and all regression fixtures.
 
-### 5-Language Concurrency & HTTP/1.1 Benchmark (`bench/acr/conc_bench/`, `W=4`, `7f516d9`)
+### 6-Language Concurrency & HTTP/1.1 Benchmark (`bench/acr/conc_bench/`, `W=4`, `5b9876b`)
 
-Zero external dependencies across all 5 languages (`Alien ACR -O2`, `Go 1.27.3`, `Erlang OTP 26`, `C gcc -O2` pthreads/4-worker `SO_REUSEPORT` `epoll`, `Rust 1.99.1 -O` std). Shared HTTP/1.1 load generator (`64` persistent clients x `200` reqs = `12,800` reqs), median of 3 runs, bit-exact checksum parity verified on every cell. See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) for methodology and raw JSON.
+Zero external dependencies across all 6 languages (`Alien ACR -O2`, `Go 1.27.3`, `Erlang OTP 26`, `Node.js v24.19.0`, `C gcc -O2` pthreads/4-worker `SO_REUSEPORT` `epoll`, `Rust 1.99.1 -O` std). Shared HTTP/1.1 load generator (`64` persistent clients x `200` reqs = `12,800` reqs), median of 3 runs, bit-exact checksum parity verified on every cell. See [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md) for methodology and raw JSON.
 
-| Workload | Metric | Alien ACR | Go (`1.27.3`) | Erlang (`OTP-26`) | C (`pthreads`/`epoll`) | Rust (`std`) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` (100k rounds / 200k hops) | ns/hop (wall ms) | **111.53** (22.30 ms) | 275.43 (55.09 ms) | 384.75 (76.95 ms) | 9451.48 (1890.30 ms) | 10525.66 (2105.13 ms) |
-| `ring` (N=1000, M=100 / 100k hops) | ns/hop (wall ms) | 462.56 (46.25 ms) | **418.17** (41.82 ms) | 538.99 (53.90 ms) | 26693.73 (2669.37 ms) | 30140.33 (3014.03 ms) |
-| `fanout` (live barrier + sum 1..N) | wall ms / VmHWM (KB/actor) | 3913.99 ms / 1366512 KB (27.33 KB/act, N=50k) | **161.36 ms / 135604 KB** (2.71 KB/act, N=50k) | 401.33 ms / 194108 KB (3.88 KB/act, N=50k) | 77.46 ms / 5316 KB (N=1k OS-limit) | 108.43 ms / 5356 KB (N=1k OS-limit) |
-| `churn` (N=10000, batch=64) | us/actor (wall ms) | 4.37 (43.77 ms) | **1.29** (12.85 ms) | 4.89 (48.92 ms) | 36.15 (361.53 ms) | 37.73 (377.31 ms) |
-| `http_ka` (64x200 = 12,800 reqs) | req/s (p50 / p99 us) | 195799.7 (257.9 / 1943.0 us) | 96380.2 (487.0 / 2836.2 us) | 138212.8 (332.9 / 1072.2 us) | **334548.9** (151.1 / 503.2 us) | 260157.7 (**127.8** / **459.7 us**) |
+| Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `pingpong` (100k rounds / 200k hops) | ns/hop (wall ms) | **94.79** (18.95 ms) | 162.18 (32.44 ms) | 212.75 (42.55 ms) | 206.47 (41.29 ms) | 7,756.30 (1,551.26 ms) | 8,320.13 (1,664.03 ms) |
+| `ring` (N=1000, M=100 / 100k hops) | ns/hop (wall ms) | **207.10** (20.71 ms) | 218.75 (21.88 ms) | 453.79 (45.38 ms) | 388.17 (38.82 ms) | 15,255.66 (1,525.57 ms) | 18,537.66 (1,853.77 ms) |
+| `fanout` (live barrier + sum 1..N) | wall ms / VmHWM (KB/actor) | 1,655.50 ms / 1,391,744 KB (27.83 KB/act, N=50k) | 142.63 ms / **138,260 KB** (2.77 KB/act, N=50k) | 272.68 ms / 203,652 KB (4.07 KB/act, N=50k) | **112.45 ms** / 182,588 KB (3.65 KB/act, N=50k) | 54.24 ms / 3,988 KB (3.99 KB/act, N=1k OS-limit) | 70.65 ms / 5,356 KB (5.36 KB/act, N=1k OS-limit) |
+| `churn` (N=10000, batch=64) | us/actor (wall ms) | 3.50 (35.04 ms) | 0.91 (9.06 ms) | 3.32 (33.23 ms) | **0.65** (6.50 ms) | 24.20 (241.97 ms) | 34.72 (347.18 ms) |
+| `http_ka` (64x200 = 12,800 reqs) | req/s (p50 / p99 us) | 380,465.1 (152.5 / **265.2** us) | 173,975.7 (274.9 / 1,416.2 us) | 200,156.1 (248.9 / 611.2 us) | 98,137.0 (392.2 / 2,215.5 us) | 418,656.3 (113.2 / 298.7 us) | **529,023.5** (**105.2** / 300.4 us) |
 
 ### Head-to-head ACR vs. Stock OS-Thread Benchmark (`make bench-acr`, Linux x86-64, `-O2`)
 

@@ -141,18 +141,27 @@
   (def- u32-rotl ((v i64) (n i64)) -> i64
     (u32 (fxor (fxshl v n) (fxshr (u32 v) (fx- 32 n)))))
 
-  ;; Encode an integer as 2 big-endian bytes.
+  ;; Encode an integer as 2 big-endian bytes via a single bytes-u32 slice.
   (def- encode-i16-be ((v i64)) -> str
-    (cat (bytes-byte (fxand (fxshr v 8) 255))
-         (bytes-byte (fxand v 255))))
+    (sub (bytes-u32 (fxor (fxand (fxshr v 8) 255) (fxshl (fxand v 255) 8))) 0 2))
 
-  ;; Encode an integer as 4 big-endian bytes.
+  ;; Encode an integer as 4 big-endian bytes in one allocation via bytes-u32.
   (def- encode-i32-be ((v i64)) -> str
-    (bytes-concat
-      (list (bytes-byte (fxand (fxshr v 24) 255))
-            (bytes-byte (fxand (fxshr v 16) 255))
-            (bytes-byte (fxand (fxshr v 8) 255))
-            (bytes-byte (fxand v 255)))))
+    (bytes-u32
+      (fxor (fxand (fxshr v 24) 255)
+        (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+          (fxor (fxshl (fxand (fxshr v 8) 255) 16)
+            (fxshl (fxand v 255) 24))))))
+
+  ;; Encode the 5-byte PostgreSQL message header (tag byte + 4-byte BE length) via bytes-u64.
+  (def- encode-msg-hdr ((tag i64) (mlen i64)) -> str
+    (sub (bytes-u64
+           (fxor (fxand tag 255)
+             (fxor (fxshl (fxand (fxshr mlen 24) 255) 8)
+               (fxor (fxshl (fxand (fxshr mlen 16) 255) 16)
+                 (fxor (fxshl (fxand (fxshr mlen 8) 255) 24)
+                   (fxshl (fxand mlen 255) 32))))))
+         0 5))
 
   ;; Decode an unsigned 16-bit big-endian integer at pos.
   (def- decode-u16-be ((s str) (pos i64)) -> i64
@@ -342,15 +351,18 @@
   ;; Encode a typed PostgreSQL message: tag(1) + int32(4 + len(body)) + body, failing closed when the
   ;; frame would exceed PG-MAX-MSG-LEN (so the 32-bit length can never wrap).
   (def- encode-tagged-msg ((tag i64) (body str)) -> (Result str str)
-    (if (fx> (len body) 16777212)
-      (Err "limit: Postgres message body exceeds 16 MiB")
-      (Ok (bytes-concat (list (bytes-byte tag) (encode-i32-be (fx+ 4 (len body))) body)))))
+    (let ((blen (len body)))
+      (if (fx> blen 16777212)
+        (Err "limit: Postgres message body exceeds 16 MiB")
+        (Ok (cat (encode-msg-hdr tag (fx+ 4 blen)) body)))))
 
-  ;; Encode a tagged message whose body is one NUL-terminated C-string, rejecting embedded NULs.
+  ;; Encode a tagged message whose body is one NUL-terminated C-string in a single copy, rejecting embedded NULs.
   (def- encode-cstr-msg ((tag i64) (s str) (what str)) -> (Result str str)
-    (if (has-nul s)
-      (Err (cat "protocol: NUL byte in Postgres " what))
-      (encode-tagged-msg tag (cat s (bytes-byte 0)))))
+    (let ((slen (len s)))
+      (cond
+        ((has-nul s) (Err (cat "protocol: NUL byte in Postgres " what)))
+        ((fx> slen 16777211) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t (Ok (cat (encode-msg-hdr tag (fx+ 5 slen)) s (bytes-byte 0)))))))
 
   ;; Encode a PostgreSQL PasswordMessage ('p') with NUL-terminated secret.
   (def pg-encode-password ((secret str)) -> (Result str str)
@@ -362,7 +374,7 @@
 
   ;; Encode a PostgreSQL Terminate ('X') message.
   (def pg-encode-terminate () -> str
-    (cat (bytes-byte 88) (encode-i32-be 4)))
+    (encode-msg-hdr 88 4))
 
   ;; Encode a frontend CopyFail ('f') message refusing a server CopyIn/CopyBoth request.
   (def pg-encode-copy-fail ((reason str)) -> (Result str str)
@@ -370,88 +382,124 @@
 
   ;; Encode a backend AuthenticationOk ('R', code=0) message.
   (def pg-encode-auth-ok () -> str
-    (cat (bytes-byte 82) (encode-i32-be 8) (encode-i32-be 0)))
+    (cat (encode-msg-hdr 82 8) (bytes-u32 0)))
 
   ;; Encode a backend AuthenticationCleartextPassword ('R', code=3) message.
   (def pg-encode-auth-cleartext () -> str
-    (cat (bytes-byte 82) (encode-i32-be 8) (encode-i32-be 3)))
+    (cat (encode-msg-hdr 82 8) (encode-i32-be 3)))
 
   ;; Encode a backend AuthenticationMD5Password ('R', code=5) message; salt must be exactly 4 bytes.
   (def pg-encode-auth-md5 ((salt str)) -> (Result str str)
     (if (not (fx= (len salt) 4))
       (Err "protocol: AuthenticationMD5Password salt must be 4 bytes")
-      (encode-tagged-msg 82 (cat (encode-i32-be 5) salt))))
+      (Ok (cat (encode-msg-hdr 82 12) (encode-i32-be 5) salt))))
 
   ;; Encode a backend ParameterStatus ('S') message, rejecting NULs in name or value.
   (def pg-encode-param-status ((name str) (val str)) -> (Result str str)
-    (if (or (has-nul name) (has-nul val))
-      (Err "protocol: NUL byte in Postgres ParameterStatus")
-      (encode-tagged-msg 83 (bytes-concat (list name (bytes-byte 0) val (bytes-byte 0))))))
+    (let ((blen (fx+ (fx+ (len name) (len val)) 2)))
+      (cond
+        ((or (has-nul name) (has-nul val)) (Err "protocol: NUL byte in Postgres ParameterStatus"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t (Ok (cat (encode-msg-hdr 83 (fx+ 4 blen)) name (bytes-byte 0) val (bytes-byte 0)))))))
 
   ;; Encode a backend BackendKeyData ('K') message; pid and secret must fit signed 32 bits.
   (def pg-encode-backend-key ((pid i64) (secret i64)) -> (Result str str)
     (if (and (i32-p pid) (i32-p secret))
-      (encode-tagged-msg 75 (cat (encode-i32-be pid) (encode-i32-be secret)))
+      (Ok (cat (encode-msg-hdr 75 12) (encode-i32-be pid) (encode-i32-be secret)))
       (Err "protocol: BackendKeyData pid/secret outside signed 32-bit range")))
 
   ;; Encode a backend ReadyForQuery ('Z') message; status must be 73 ('I'), 84 ('T'), or 69 ('E').
   (def pg-encode-ready ((status i64)) -> (Result str str)
     (if (or (fx= status 73) (fx= status 84) (fx= status 69))
-      (encode-tagged-msg 90 (bytes-byte status))
+      (Ok (sub (bytes-u64 (fxor 90 (fxor (fxshl 5 32) (fxshl status 40)))) 0 6))
       (Err "protocol: ReadyForQuery status must be I, T, or E")))
 
-  ;; Return t iff every column descriptor has a NUL-free name and in-range wire fields.
-  (def- col-descs-ok-p ((cols (list PgColDesc))) -> bool
-    (if (null cols)
-      t
-      (let ((c (car cols)))
-        (if (and (not (has-nul (pgcoldesc-name c)))
-                 (u32-p (pgcoldesc-table-oid c))
-                 (i16-p (pgcoldesc-attr-num c))
-                 (u32-p (pgcoldesc-type-oid c))
-                 (i16-p (pgcoldesc-type-size c))
-                 (i32-p (pgcoldesc-type-mod c))
-                 (i16-p (pgcoldesc-fmt-code c)))
-          (col-descs-ok-p (cdr cols))
-          nil))))
-
-  ;; Encode all PgColDesc entries for a RowDescription body.
-  (def- encode-col-descs ((cols (list PgColDesc)) (acc (list str))) -> str
-    (if (null cols)
-      (bytes-concat (reverse acc))
-      (let* ((c (car cols))
-             (entry (bytes-concat
-                      (list (pgcoldesc-name c) (bytes-byte 0)
-                            (encode-i32-be (pgcoldesc-table-oid c))
-                            (encode-i16-be (pgcoldesc-attr-num c))
-                            (encode-i32-be (pgcoldesc-type-oid c))
-                            (encode-i16-be (pgcoldesc-type-size c))
-                            (encode-i32-be (pgcoldesc-type-mod c))
-                            (encode-i16-be (pgcoldesc-fmt-code c))))))
-        (encode-col-descs (cdr cols) (cons entry acc)))))
-
-  ;; Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns.
-  (def pg-encode-row-desc ((cols (list PgColDesc))) -> (Result str str)
+  ;; Validate all column descriptors and compute total RowDescription body bytes (-1 on invalid column, -2 on > 4096 cols).
+  (def- col-descs-measure ((cols (list PgColDesc)) (cnt i64) (blen i64)) -> (pair i64 i64)
     (cond
-      ((fx> (len cols) 4096) (Err "limit: RowDescription exceeds 4096 columns"))
-      ((not (col-descs-ok-p cols)) (Err "protocol: invalid RowDescription column descriptor"))
-      (t (encode-tagged-msg 84 (cat (encode-i16-be (len cols)) (encode-col-descs cols nil))))))
+      ((fx> cnt 4096) (cons -2 0))
+      ((null cols) (cons cnt blen))
+      (t
+       (let ((c (car cols)))
+         (if (and (not (has-nul (pgcoldesc-name c)))
+                  (u32-p (pgcoldesc-table-oid c))
+                  (i16-p (pgcoldesc-attr-num c))
+                  (u32-p (pgcoldesc-type-oid c))
+                  (i16-p (pgcoldesc-type-size c))
+                  (i32-p (pgcoldesc-type-mod c))
+                  (i16-p (pgcoldesc-fmt-code c)))
+           (col-descs-measure (cdr cols) (fx+ cnt 1) (fx+ blen (fx+ (len (pgcoldesc-name c)) 19)))
+           (cons -1 0))))))
 
-  ;; Encode all field values for a DataRow body (nil encodes as int32 -1 SQL NULL).
-  (def- encode-row-fields ((fields (list (? str))) (acc (list str))) -> str
+  ;; Push all PgColDesc wire chunks onto reversed list acc for a single-pass bytes-concat.
+  (def- push-col-descs ((cols (list PgColDesc)) (acc (list str))) -> (list str)
+    (if (null cols)
+      acc
+      (let* ((c (car cols))
+             (toid (pgcoldesc-table-oid c))
+             (anum (pgcoldesc-attr-num c))
+             (tyoid (pgcoldesc-type-oid c))
+             (tsize (pgcoldesc-type-size c))
+             (tmod (pgcoldesc-type-mod c))
+             (fcode (pgcoldesc-fmt-code c))
+             (nul-b (bytes-byte 0)))
+        (push-col-descs (cdr cols)
+          (cons (encode-i16-be fcode)
+            (cons (encode-i32-be tmod)
+              (cons (encode-i16-be tsize)
+                (cons (encode-i32-be tyoid)
+                  (cons (encode-i16-be anum)
+                    (cons (encode-i32-be toid)
+                      (cons nul-b
+                        (cons (pgcoldesc-name c) acc))))))))))))
+
+  ;; Encode a backend RowDescription ('T') message with at most PG-MAX-COLS validated columns in one copy.
+  (def pg-encode-row-desc ((cols (list PgColDesc))) -> (Result str str)
+    (let* ((m (col-descs-measure cols 0 2))
+           (cnt (car m))
+           (blen (cdr m)))
+      (cond
+        ((fx= cnt -2) (Err "limit: RowDescription exceeds 4096 columns"))
+        ((fx= cnt -1) (Err "protocol: invalid RowDescription column descriptor"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t
+         (Ok (bytes-concat
+               (reverse
+                 (push-col-descs cols
+                   (cons (encode-i16-be cnt) (list (encode-msg-hdr 84 (fx+ 4 blen))))))))))))
+
+  ;; Count DataRow fields and compute total body byte length in one pass.
+  (def- data-row-measure ((fields (list (? str))) (cnt i64) (blen i64)) -> (pair i64 i64)
+    (cond
+      ((fx> cnt 4096) (cons -2 0))
+      ((null fields) (cons cnt blen))
+      (t
+       (let ((f (car fields)))
+         (data-row-measure (cdr fields) (fx+ cnt 1)
+           (fx+ blen (fx+ 4 (if (null f) 0 (len f)))))))))
+
+  ;; Push all DataRow field chunks onto reversed list acc for a single-pass bytes-concat.
+  (def- push-row-fields ((fields (list (? str))) (acc (list str))) -> (list str)
     (if (null fields)
-      (bytes-concat (reverse acc))
-      (let* ((f (car fields))
-             (chunk (if (null f)
-                      (encode-i32-be -1)
-                      (cat (encode-i32-be (len f)) f))))
-        (encode-row-fields (cdr fields) (cons chunk acc)))))
+      acc
+      (let ((f (car fields)))
+        (if (null f)
+          (push-row-fields (cdr fields) (cons (bytes-u32 4294967295) acc))
+          (push-row-fields (cdr fields) (cons f (cons (encode-i32-be (len f)) acc)))))))
 
-  ;; Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields.
+  ;; Encode a backend DataRow ('D') message with at most PG-MAX-COLS fields in a single copy.
   (def pg-encode-data-row ((fields (list (? str)))) -> (Result str str)
-    (if (fx> (len fields) 4096)
-      (Err "limit: DataRow exceeds 4096 fields")
-      (encode-tagged-msg 68 (cat (encode-i16-be (len fields)) (encode-row-fields fields nil)))))
+    (let* ((m (data-row-measure fields 0 2))
+           (cnt (car m))
+           (blen (cdr m)))
+      (cond
+        ((fx= cnt -2) (Err "limit: DataRow exceeds 4096 fields"))
+        ((fx> blen 16777212) (Err "limit: Postgres message body exceeds 16 MiB"))
+        (t
+         (Ok (bytes-concat
+               (reverse
+                 (push-row-fields fields
+                   (cons (encode-i16-be cnt) (list (encode-msg-hdr 68 (fx+ 4 blen))))))))))))
 
   ;; Encode a backend CommandComplete ('C') message.
   (def pg-encode-cmd-complete ((tag str)) -> (Result str str)
@@ -494,26 +542,26 @@
   ;; Decode rem column descriptors from a RowDescription body that must end exactly at end.
   (def- decode-row-desc-cols ((buf str) (pos i64) (end i64) (rem i64) (acc (list PgColDesc)))
       -> (Result (list PgColDesc) str)
-    (if (fx= rem 0)
-      (if (fx= pos end)
-        (Ok (reverse acc))
-        (Err "protocol: trailing bytes in RowDescription"))
-      (match (read-cstr buf pos end)
-        ((Err e) (Err e))
-        ((Ok np)
-         (let ((name (car np))
-               (p (cdr np)))
-           (if (fx> (fx+ p 18) end)
-             (Err "protocol: truncated RowDescription column metadata")
-             (let ((col (make-pgcoldesc
-                          name
-                          (decode-u32-be buf p)
-                          (decode-i16-be buf (fx+ p 4))
-                          (decode-u32-be buf (fx+ p 6))
-                          (decode-i16-be buf (fx+ p 10))
-                          (decode-i32-be buf (fx+ p 12))
-                          (decode-i16-be buf (fx+ p 16)))))
-               (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1) (cons col acc)))))))))
+    (cond
+      ((fx= rem 0)
+       (if (fx= pos end) (Ok (reverse acc)) (Err "protocol: trailing bytes in RowDescription")))
+      ((fx>= pos end) (Err "protocol: missing NUL terminator in Postgres string"))
+      (t
+       (let ((nul (bytes-find-byte buf pos 0)))
+         (if (or (fx< nul 0) (fx>= nul end))
+           (Err "protocol: unterminated C-string in Postgres message")
+           (let ((p (fx+ nul 1)))
+             (if (fx> (fx+ p 18) end)
+               (Err "protocol: truncated RowDescription column metadata")
+               (let ((col (make-pgcoldesc
+                            (sub buf pos nul)
+                            (decode-u32-be buf p)
+                            (decode-i16-be buf (fx+ p 4))
+                            (decode-u32-be buf (fx+ p 6))
+                            (decode-i16-be buf (fx+ p 10))
+                            (decode-i32-be buf (fx+ p 12))
+                            (decode-i16-be buf (fx+ p 16)))))
+                 (decode-row-desc-cols buf (fx+ p 18) end (fx- rem 1) (cons col acc))))))))))
 
   ;; Decode rem column values from a DataRow body that must end exactly at end.
   (def- decode-data-row-fields ((buf str) (pos i64) (end i64) (rem i64) (acc (list (? str)))) -> (Result (list (? str)) str)
@@ -620,12 +668,14 @@
                  ((Ok fs) (Ok (PgDataRow fs))))))))
         ;; 'C' CommandComplete
         ((fx= tag 67)
-         (match (read-cstr buf bstart bend)
-           ((Err e) (Err e))
-           ((Ok tp)
-            (if (fx= (cdr tp) bend)
-              (Ok (PgCmdComplete (car tp)))
-              (Err "protocol: trailing bytes in CommandComplete")))))
+         (if (fx>= bstart bend)
+           (Err "protocol: missing NUL terminator in Postgres string")
+           (let ((nul (bytes-find-byte buf bstart 0)))
+             (cond
+               ((or (fx< nul 0) (fx>= nul bend))
+                (Err "protocol: unterminated C-string in Postgres message"))
+               ((fx= (fx+ nul 1) bend) (Ok (PgCmdComplete (sub buf bstart nul))))
+               (t (Err "protocol: trailing bytes in CommandComplete"))))))
         ;; 'I' EmptyQueryResponse
         ((fx= tag 73)
          (if (fx= blen 0) (Ok (PgEmptyQuery)) (Err "protocol: EmptyQueryResponse must be empty")))

@@ -1,0 +1,190 @@
+package com.alien.mobile;
+
+/**
+ * Low-level JNI binding to ext/mobile/android/am_jni_bridge.c (libalien_mobile_jni.so).
+ *
+ * Exposes all 12 EXP-MOBILE §5.2 JNI entrypoints:
+ *   nativeCreate, nativeLoadBytecode, nativeRegisterAot, nativeHotReload (dev only),
+ *   nativeStep, nativeProvideMeasures, nativeEmitRecoveryReset, nativeCommit,
+ *   nativeReadEffects, nativeAckEffects, nativeAbort, nativeDestroy.
+ *
+ * Lifetime contract:
+ *   - Every handle returned by nativeCreate() is bound to the creating thread (owner UI thread).
+ *   - Calling any native* method from another thread returns AM_ERR_WRONG_THREAD (-20).
+ *   - nativeCommit() and nativeAbort() perform zero JNI allocations.
+ */
+public final class AlienJniBridge {
+    public static final int META_STATUS           = 0;
+    public static final int META_TOKEN            = 1;
+    public static final int META_CODE_EPOCH       = 2;
+    public static final int META_MEASURE_ENV_GEN  = 3;
+    public static final int META_ROUND            = 4;
+    public static final int META_VIEW_EPOCH       = 5;
+    public static final int META_CONSUMED_COUNT   = 6;
+    public static final int META_TEXT_REV_COUNT   = 7;
+    public static final int META_SCROLL_ACK_COUNT = 8;
+    public static final int META_LEN              = 9;
+
+    /* Scratch capacity for up to 1024 receipts (max 3 ints each). */
+    public static final int RECEIPTS_BUF_LEN      = 3072;
+
+    private static volatile boolean loaded = false;
+
+    private AlienJniBridge() {}
+
+    /** Load libalien_mobile_jni.so from java.library.path (idempotent). */
+    public static synchronized void loadLibrary() {
+        if (!loaded) {
+            System.loadLibrary("alien_mobile_jni");
+            loaded = true;
+        }
+    }
+
+    /** Load libalien_mobile_jni.so from an explicit absolute path (useful in tests). */
+    public static synchronized void loadLibraryPath(String absolutePath) {
+        if (!loaded) {
+            System.load(absolutePath);
+            loaded = true;
+        }
+    }
+
+    public static final class AsyncReceipt {
+        public final int kind;
+        public final long id;
+
+        public AsyncReceipt(int kind, long id) {
+            this.kind = kind;
+            this.id = id;
+        }
+    }
+
+    public static final class TextRevReceipt {
+        public final long fieldId;
+        public final long rev;
+
+        public TextRevReceipt(long fieldId, long rev) {
+            this.fieldId = fieldId;
+            this.rev = rev;
+        }
+    }
+
+    public static final class ScrollAckReceipt {
+        public final long listId;
+        public final long originScrollGen;
+        public final long sampleSeq;
+
+        public ScrollAckReceipt(long listId, long originScrollGen, long sampleSeq) {
+            this.listId = listId;
+            this.originScrollGen = originScrollGen;
+            this.sampleSeq = sampleSeq;
+        }
+    }
+
+    public static final class StepResponse {
+        public final int status;
+        public final long pendingToken;
+        public final long codeEpoch;
+        public final long measureEnvGen;
+        public final int round;
+        public final long viewEpoch;
+        public final byte[] payload;
+        public final AsyncReceipt[] consumedAsync;
+        public final TextRevReceipt[] committedTextRevs;
+        public final ScrollAckReceipt[] committedScrollAcks;
+
+        public StepResponse(long[] meta, byte[] payload) {
+            this(meta, payload, null);
+        }
+
+        public StepResponse(long[] meta, byte[] payload, int[] receipts) {
+            this.status        = (int) meta[META_STATUS];
+            this.pendingToken  = meta[META_TOKEN];
+            this.codeEpoch     = meta[META_CODE_EPOCH];
+            this.measureEnvGen = meta[META_MEASURE_ENV_GEN];
+            this.round         = (int) meta[META_ROUND];
+            this.viewEpoch     = meta[META_VIEW_EPOCH];
+            this.payload       = payload;
+
+            int consumedCount  = (meta.length > META_CONSUMED_COUNT) ? (int) meta[META_CONSUMED_COUNT] : 0;
+            int textRevCount   = (meta.length > META_TEXT_REV_COUNT) ? (int) meta[META_TEXT_REV_COUNT] : 0;
+            int scrollAckCount = (meta.length > META_SCROLL_ACK_COUNT) ? (int) meta[META_SCROLL_ACK_COUNT] : 0;
+
+            this.consumedAsync = new AsyncReceipt[Math.max(0, consumedCount)];
+            this.committedTextRevs = new TextRevReceipt[Math.max(0, textRevCount)];
+            this.committedScrollAcks = new ScrollAckReceipt[Math.max(0, scrollAckCount)];
+
+            if (receipts != null) {
+                int pos = 0;
+                for (int i = 0; i < consumedCount && pos + 1 < receipts.length; i++) {
+                    this.consumedAsync[i] = new AsyncReceipt(
+                        receipts[pos], receipts[pos + 1] & 0xFFFFFFFFL);
+                    pos += 2;
+                }
+                for (int i = 0; i < textRevCount && pos + 1 < receipts.length; i++) {
+                    this.committedTextRevs[i] = new TextRevReceipt(
+                        receipts[pos] & 0xFFFFFFFFL, receipts[pos + 1] & 0xFFFFFFFFL);
+                    pos += 2;
+                }
+                for (int i = 0; i < scrollAckCount && pos + 2 < receipts.length; i++) {
+                    this.committedScrollAcks[i] = new ScrollAckReceipt(
+                        receipts[pos] & 0xFFFFFFFFL,
+                        receipts[pos + 1] & 0xFFFFFFFFL,
+                        receipts[pos + 2] & 0xFFFFFFFFL);
+                    pos += 3;
+                }
+            }
+        }
+    }
+
+    public static StepResponse step(long handle, byte[] amev) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeStep(handle, amev, meta, receipts);
+        return new StepResponse(meta, payload, receipts);
+    }
+
+    public static StepResponse provideMeasures(long handle, long token, byte[] ammr) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeProvideMeasures(handle, token, ammr, meta, receipts);
+        return new StepResponse(meta, payload, receipts);
+    }
+
+    public static StepResponse emitRecoveryReset(long handle) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeEmitRecoveryReset(handle, meta, receipts);
+        return new StepResponse(meta, payload, receipts);
+    }
+
+    /** Dev-only hot reload; throws UnsatisfiedLinkError in -DALIEN_MOBILE_RELEASE builds. */
+    public static StepResponse hotReload(long handle, byte[] ambc, byte[] optViewportAmev) {
+        long[] meta = new long[META_LEN];
+        int[] receipts = new int[RECEIPTS_BUF_LEN];
+        byte[] payload = nativeHotReload(handle, ambc, optViewportAmev, meta, receipts);
+        return new StepResponse(meta, payload, receipts);
+    }
+
+    /* 12 core EXP-MOBILE §5.2 JNI methods */
+    public static native long    nativeCreate(int hostPolicyMask);
+    public static native int     nativeLoadBytecode(long handle, byte[] ambc);
+    public static native int     nativeRegisterAot(long handle, String moduleName);
+    public static native byte[]  nativeHotReload(long handle, byte[] ambc, byte[] optViewportAmev,
+                                                 long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeStep(long handle, byte[] amev, long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeProvideMeasures(long handle, long token, byte[] ammr,
+                                                       long[] outMeta, int[] outReceipts);
+    public static native byte[]  nativeEmitRecoveryReset(long handle, long[] outMeta, int[] outReceipts);
+    public static native int     nativeCommit(long handle, long token);
+    public static native byte[]  nativeReadEffects(long handle);
+    public static native int     nativeAckEffects(long handle);
+    public static native int     nativeAbort(long handle, long token, int reason);
+    public static native int     nativeDestroy(long handle);
+
+    /* Auxiliary guard & epoch queries */
+    public static native int     nativeSetApplyInProgress(long handle, boolean inProgress);
+    public static native long    nativeCommittedViewEpoch(long handle);
+    public static native long    nativeCommittedFrameSeq(long handle);
+    public static native long    nativeCommittedCodeEpoch(long handle);
+    public static native boolean nativeIsReleaseBuild();
+}

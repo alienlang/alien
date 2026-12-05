@@ -11896,6 +11896,11 @@ export function xaAirRtW2pPoolRoutines(): unknown {
               [sym("ret"), 0n]
             ],
             [
+              sym("if"),
+              [sym("=="), sym("mfl"), 16418n],
+              [sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("ssz"), 0n]
+            ],
+            [
               sym("let"),
               [[sym("os"), sym("i64"), 0n], [sym("oe"), sym("i64"), 0n]],
               [
@@ -13982,6 +13987,11 @@ export function xaAirRtW2pPoolRoutines(): unknown {
                       ],
                       [sym("call-void"), "rt_w2p_pool_init_abort", 0n, sym("plk")]
                     ]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("=="), sym("mfl"), 16418n],
+                    [sym("call-void"), "rt_w1s_thp_hint", sym("ns"), sym("wsz"), 0n]
                   ],
                   [
                     sym("let"),

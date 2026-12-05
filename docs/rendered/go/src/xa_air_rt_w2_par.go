@@ -16879,6 +16879,11 @@ func xaAirRtW2pPoolRoutines() any {
 							[]any{alSym("ret"), 0},
 						},
 						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("mfl"), 16418},
+							[]any{alSym("call-void"), "rt_w1s_thp_hint", alSym("ns"), alSym("ssz"), 0},
+						},
+						[]any{
 							alSym("let"),
 							[]any{[]any{alSym("os"), alSym("i64"), 0}, []any{alSym("oe"), alSym("i64"), 0}},
 							[]any{
@@ -20118,6 +20123,11 @@ func xaAirRtW2pPoolRoutines() any {
 											},
 											[]any{alSym("call-void"), "rt_w2p_pool_init_abort", 0, alSym("plk")},
 										},
+									},
+									[]any{
+										alSym("if"),
+										[]any{alSym("=="), alSym("mfl"), 16418},
+										[]any{alSym("call-void"), "rt_w1s_thp_hint", alSym("ns"), alSym("wsz"), 0},
 									},
 									[]any{
 										alSym("let"),

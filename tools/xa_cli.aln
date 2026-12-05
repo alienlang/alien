@@ -5940,11 +5940,15 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-hdr-result-tparam-p ((hdr any)) -> bool
   (and (pairp hdr) (xac-sym-list-has-result-p (cdr hdr))))
 
-;; Scan a (possibly improper) list for a symbol spelled `result` in any letter case.
+;; Scan a (possibly improper) list for a symbol spelled `result` in any letter case, looking inside Wave-T9C
+;; `(a Trait ...)` constraint entries so a constrained type parameter named `result` is still seen.
 (def xac-sym-list-has-result-p ((xs any)) -> bool
   (cond
     ((not (pairp xs)) nil)
     ((and (symbolp (car xs)) (equal (string-downcase (str (car xs))) "result")) t)
+    ((and (pairp (car xs)) (symbolp (car (car xs)))
+          (equal (string-downcase (str (car (car xs)))) "result"))
+     t)
     (t (xac-sym-list-has-result-p (cdr xs)))))
 
 ;; Accept a plain `name` or polymorphic `(name tp ...)` function header (the compiler emits contracts for both).
@@ -5988,6 +5992,17 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 (def xac-defun-has-ensures-p ((f any)) -> bool
   (xac-defun-has-ensures-with f (map)))
 
+;; Test whether a top-level form is a Wave-T9C `(impl (Trait Type) (def m ...) ...)` declaration whose method
+;; clauses hold ordinary def bodies the contract and spec scanners must still see.
+(def xac-is-impl-form-p ((f any)) -> bool
+  (and (pairp f) (symbolp (car f))
+       (equal (string-downcase (str (car f))) "impl")
+       (pairp (cdr f)) (pairp (car (cdr f)))))
+
+;; Method clauses of an impl declaration (its def forms), or nil for any other form.
+(def xac-impl-clauses ((f any)) -> any
+  (if (xac-is-impl-form-p f) (cddr f) nil))
+
 ;; Count functions with ensures/refinement contracts across top-level and module forms to guard against silent proof skipping.
 (def xac-count-contracts-loop ((forms (list any)) (acc i64) (cur-mod any) (base-tmap xac-StrIntMap) (tmap xac-StrIntMap) (mexps xac-Opts) (mtyps xac-ModTypeMap)) -> i64
   (if (null forms)
@@ -6004,6 +6019,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         ((and (pairp f) (eq (car f) 'import))
          (let ((nt (xac-apply-imp-types f cur-mod tmap mexps mtyps)))
            (xac-count-contracts-loop rem acc cur-mod base-tmap nt mexps mtyps)))
+        ((xac-is-impl-form-p f)
+         (let ((sub-cnt (xac-count-contracts-loop (xac-impl-clauses f) 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-contracts-loop rem (+ acc sub-cnt) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-contracts-loop rem
            (if (xac-defun-has-ensures-with f tmap) (+ acc 1) acc)
@@ -6366,6 +6384,9 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
            (xac-count-native-loop rem s-acc l-acc cur-mod base-tmap nt mexps mtyps)))
         ((xac-is-law-form-p f)
          (xac-count-native-loop rem s-acc (+ l-acc 1) cur-mod base-tmap tmap mexps mtyps))
+        ((xac-is-impl-form-p f)
+         (let ((sub (xac-count-native-loop (xac-impl-clauses f) 0 0 cur-mod base-tmap tmap mexps mtyps)))
+           (xac-count-native-loop rem (+ s-acc (car sub)) (+ l-acc (cdr sub)) cur-mod base-tmap tmap mexps mtyps)))
         (t
          (xac-count-native-loop rem
            (if (xac-defun-has-any-contract-with f tmap) (+ s-acc 1) s-acc)
@@ -6603,11 +6624,20 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
         (t
          (xac-lean-scan-loop s (fx+ i 1) n thm thm-names forb mod-name 0 istk))))))
 
-;; Identify built-in extracted Lean 4 prelude helper theorems excluded from user theorem counts.
+;; A `<fn>_spec` theorem name: the extracted proof of a declared user contract. Such a theorem is never a
+;; synthetic helper, whatever namespace its function lives in.
+(def xac-spec-suffix-p ((tname str)) -> bool
+  (and (fx>= (len tname) 6) (xac-str-ends-with-p tname "_spec")))
+
+;; Identify built-in extracted Lean 4 prelude helper theorems, and the synthetic Wave-T9C `__xat_*`
+;; monomorphized trait helpers, excluded from user theorem counts. A `*_spec` theorem is excluded from that
+;; exclusion: `__xat_impl_<trait>_<ty>_<method>_spec` proves a contract the user declared on a trait impl
+;; method, so dropping it would let the proof-count gate pass a program whose contract was never proved.
 (def xac-prelude-thm-p ((tname str)) -> bool
   (or (equal tname "aTruth_aBool")
     (equal tname "aTruth_if_true_nil")
     (xac-str-starts-with-p tname "__xal_vlen_")
+    (and (xac-str-starts-with-p tname "__xat_") (not (xac-spec-suffix-p tname)))
     (equal tname "aMapGetList_remove_ne")
     (equal tname "aMapGetOrList_remove_ne")
     (equal tname "aMapAnyDataTagCmp_sym")
@@ -6625,10 +6655,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1")
 
 ;; Identify non-prelude extracted Lean 4 contract specification theorems ending in '_spec'.
 (def xac-spec-thm-p ((tname str)) -> bool
-  (let ((n (len tname)))
-    (and (fx>= n 6)
-         (not (xac-prelude-thm-p tname))
-         (equal (sub tname (fx- n 5) n) "_spec"))))
+  (and (xac-spec-suffix-p tname) (not (xac-prelude-thm-p tname))))
 
 ;; Count extracted user *_spec contract theorems in a scanned Lean 4 file.
 (def xac-count-spec-thms ((thm-names xac-StrList) (acc i64)) -> i64

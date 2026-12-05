@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 21 structs | 72 effectful]
+// [Alien pure view (go) | 151 fns, 21 structs | 73 effectful]
 // effects: spawn=9
 package acr_ws
 
@@ -1092,7 +1092,11 @@ func readExactMore(fd int64, want int64, got int64, timeoutMs int64, chunks []st
 	if (got >= want) {
 		joined := bytesConcat(reverse(chunks))
 		jlen := alLen(joined)
-		return WsExactOk{Data: alSub(joined, 0, want), Rest: func() any { if (jlen == want) { return "" }; return alSub(joined, want, jlen) }()}
+		if (jlen == want) {
+			return WsExactOk{Data: joined, Rest: ""}
+		} else {
+			return WsExactOk{Data: alSub(joined, 0, want), Rest: alSub(joined, want, jlen)}
+		}
 	} else {
 		rem := alWrap((want - got))
 		ask := func() any {
@@ -1145,68 +1149,79 @@ func tcpWriteAll(fd int64, data string, timeoutMs int64) bool {
 	return ((!(nw == nil)) && (nw == alLen(data)))
 }
 
-// Prepend the last few non-word-aligned bytes so bulk chunks can be built in wire order.
+// Prepend the last few non-word-aligned payload bytes (payload byte i at data[base + i]) in wire order.
 // local
-func xorMaskTail(data string, end int64, stop int64, mask4 string, acc []string) []string {
+func xorMaskTail(data string, base int64, end int64, stop int64, maskU32 int64, acc []string) []string {
 	if (end == stop) {
 		return acc
 	} else {
 		i := alWrap((end - 1))
+		k := (alShr(maskU32, alWrap(alShl((i & 3), 3))) & 255)
 		return xorMaskTail(
 			data,
+			base,
 			i,
 			stop,
-			mask4,
-			alCons(bytesByte((alAt(data, i) ^ alAt(mask4, (i & 3)))), acc),
+			maskU32,
+			alCons(bytesByte((alAt(data, alWrap((base + i))) ^ k)), acc),
 		)
 	}
 }
 
-// XOR eight bytes per iteration using two fixnum-safe words; prepend in wire order without a reversal.
+// XOR eight payload bytes per iteration using two fixnum-safe words, prepending the chunks in wire order
+// without a reversal; returns the chunk list.
 // local
-func xorMaskWords(data string, end int64, maskU32 int64, acc []string) string {
+func xorMaskWords(data string, base int64, end int64, maskU32 int64, acc []string) []string {
 	if (end == 0) {
-		return bytesConcat(acc)
+		return acc
 	} else {
 		i := alWrap((end - 8))
-		lo := bytesU32((bytesU32At(data, i) ^ maskU32))
-		hi := bytesU32((bytesU32At(data, alWrap((i + 4))) ^ maskU32))
-		return xorMaskWords(data, i, maskU32, alCons(lo, alCons(hi, acc)))
+		lo := bytesU32((bytesU32At(data, alWrap((base + i))) ^ maskU32))
+		hi := bytesU32((bytesU32At(data, alWrap((base + alWrap((i + 4))))) ^ maskU32))
+		return xorMaskWords(data, base, i, maskU32, alCons(lo, alCons(hi, acc)))
 	}
 }
 
-// Apply RFC 6455 XOR masking/unmasking to data with a 4-byte key, preserving all binary values.
+// RFC 6455 XOR masking/unmasking of the n bytes data[base..base+n) with a 4-byte key, as a wire-order chunk
+// list (masking is relative to the payload start, so base only selects where the payload lies).
 // local
-func wsXorMask(data string, mask4 string) string {
-	n := alLen(data)
+func wsXorMaskChunks(data string, base int64, n int64, maskU32 int64) []string {
 	aligned := (n & -8)
+	return xorMaskWords(data, base, aligned, maskU32, xorMaskTail(data, base, n, aligned, maskU32, nil))
+}
+
+// Unmask the payload directly from its enclosing buffer, with the key at mask-off.
+// local
+func wsUnmask(buf string, base int64, n int64, maskOff int64) string {
 	if (n == 0) {
 		return ""
 	} else {
-		return xorMaskWords(data, aligned, bytesU32At(mask4, 0), xorMaskTail(data, n, aligned, mask4, nil))
+		return bytesConcat(wsXorMaskChunks(buf, base, n, bytesU32At(buf, maskOff)))
 	}
 }
 
-// Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true).
+// Encode the RFC 6455 payload-length field (7-bit, 16-bit or 64-bit form) with the mask bit mbit.
+// local
+func wsLenHdr(plen int64, mbit int64) string {
+	if (plen <= 125) {
+		return bytesByte((mbit | plen))
+	} else if (plen <= 65535) {
+		return alCat(bytesByte((mbit | 126)), bytesU16Be(plen))
+	} else {
+		return alCat(bytesByte((mbit | 127)), bytesU32Be(alShr(plen, 32)), bytesU32Be((plen & 4294967295)))
+	}
+}
+
+// Encode one complete RFC 6455 frame (masked with 4-byte mask4 iff masked-p is true); a masked frame is
+// assembled in one concatenation of the header and the masked payload chunks.
 // local
 func encodeWsFrame(opcode int64, fin bool, maskedP bool, mask4 string, payload string) string {
 	b0 := (func() any { if alTruthy(fin) { return 128 }; return 0 }() | (opcode & 15))
 	plen := alLen(payload)
-	mbit := func() any { if alTruthy(maskedP) { return 128 }; return 0 }()
-	lenHdr := func() any {
-		if (plen <= 125) {
-			return bytesByte((mbit | plen))
-		} else if (plen <= 65535) {
-			return alCat(bytesByte((mbit | 126)), bytesU16Be(plen))
-		} else {
-			return alCat(bytesByte((mbit | 127)), bytesU32Be(alShr(plen, 32)), bytesU32Be((plen & 4294967295)))
-		}
-	}()
-	body := func() any { if alTruthy(maskedP) { return wsXorMask(payload, mask4) }; return payload }()
 	if alTruthy(maskedP) {
-		return alCat(bytesByte(b0), lenHdr, mask4, body)
+		return bytesConcat(alCons(bytesByte(b0), alCons(wsLenHdr(plen, 128), alCons(mask4, wsXorMaskChunks(payload, 0, plen, bytesU32At(mask4, 0))))))
 	} else {
-		return alCat(bytesByte(b0), lenHdr, body)
+		return alCat(bytesByte(b0), wsLenHdr(plen, 0), payload)
 	}
 }
 
@@ -1221,6 +1236,8 @@ func utf8ContP(b int64) bool {
 func wsValidUtf8Loop(s string, i int64, n int64) bool {
 	if (i >= n) {
 		return true
+	} else if ((alWrap((n - i)) >= 4) && ((bytesU32At(s, i) & 2155905152) == 0)) {
+		return wsValidUtf8Loop(s, alWrap((i + 4)), n)
 	} else {
 		b0 := alAt(s, i)
 		if (b0 <= 127) {
@@ -1344,14 +1361,13 @@ func wsValidOpcodeP(op int64) bool {
 	return ((op == 0) || (op == 1) || (op == 2) || (op == 8) || (op == 9) || (op == 10))
 }
 
-// Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code.
-// Accepts 1000-1003, 1007-1011, 1012-2999 (IANA-assigned/reserved), and 3000-4999 (private use).
-// Rejects 0-999, 1004-1006 (reserved, MUST NOT appear on wire), 1015, and 5000+.
+// Return t iff code is a legal RFC 6455 Section 7.4.1/7.4.2 on-the-wire close status code under the IANA
+// WebSocket Close Code registry: 1000-1003, 1007-1014 (assigned), and 3000-4999 (registered/private use).
+// Rejects 0-999, 1004-1006 and 1015 (reserved, MUST NOT appear on the wire), unassigned 1016-2999, and 5000+.
 // local
 func wsValidCloseCodeP(code int64) bool {
 	return (((code >= 1000) && (code <= 1003)) ||
-		((code >= 1007) && (code <= 1011)) ||
-		((code >= 1012) && (code <= 2999) && (!(code == 1015))) ||
+		((code >= 1007) && (code <= 1014)) ||
 		((code >= 3000) && (code <= 4999)))
 }
 
@@ -1360,23 +1376,35 @@ func wsValidCloseCodeP(code int64) bool {
 // !caps: !io
 func readFramePayload(fd int64, buf string, fin bool, rsv int64, opcode int64, masked bool, plen int64, timeoutMs int64) WsFrameRes {
 	if alTruthy(masked) {
-		__xar_m := readExactBuf(fd, buf, 4, timeoutMs)
-		if __xar_v, ok := __xar_m.(WsExactOk); ok {
-			mask4 := __xar_v.Data
-			_ = mask4
-			buf1 := __xar_v.Rest
-			_ = buf1
-			__xar_m_2 := readExactBuf(fd, buf1, plen, timeoutMs)
-			if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
-				raw := __xar_v_2.Data
-				_ = raw
-				buf2 := __xar_v_2.Rest
-				_ = buf2
-				return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: wsXorMask(raw, mask4), NextBuf: buf2}
+		if (plen <= 1152921504606846971) {
+			__xar_m := readExactBuf(fd, buf, alWrap((4 + plen)), timeoutMs)
+			if __xar_v, ok := __xar_m.(WsExactOk); ok {
+				wire := __xar_v.Data
+				_ = wire
+				rest := __xar_v.Rest
+				_ = rest
+				return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: wsUnmask(wire, 4, plen, 0), NextBuf: rest}
+			}
+			return WsFrameEof{}
+		} else {
+			__xar_m := readExactBuf(fd, buf, 4, timeoutMs)
+			if __xar_v, ok := __xar_m.(WsExactOk); ok {
+				key := __xar_v.Data
+				_ = key
+				rest := __xar_v.Rest
+				_ = rest
+				__xar_m_2 := readExactBuf(fd, rest, plen, timeoutMs)
+				if __xar_v_2, ok := __xar_m_2.(WsExactOk); ok {
+					wire := __xar_v_2.Data
+					_ = wire
+					rest1 := __xar_v_2.Rest
+					_ = rest1
+					return WsFrameOk{Fin: fin, Rsv: rsv, Opcode: opcode, Masked: true, Payload: bytesConcat(wsXorMaskChunks(wire, 0, plen, bytesU32At(key, 0))), NextBuf: rest1}
+				}
+				return WsFrameEof{}
 			}
 			return WsFrameEof{}
 		}
-		return WsFrameEof{}
 	} else {
 		__xar_m := readExactBuf(fd, buf, plen, timeoutMs)
 		if __xar_v, ok := __xar_m.(WsExactOk); ok {
@@ -1390,12 +1418,115 @@ func readFramePayload(fd int64, buf string, fin bool, rsv int64, opcode int64, m
 	}
 }
 
+// Payload length of a frame whose header starts buf when it passes every check read-one-frame applies (the
+// 7/16/64-bit forms, minimal encoding, 64-bit MSB clear, max-frame-bytes), else -1; ext is the extended-length
+// byte count (0, 2 or 8) and buf holds at least 2 + ext bytes.
+// local
+func wsFastPlen(buf string, len7 int64, ext int64, maxFrameBytes int64) int64 {
+	if (ext == 0) {
+		if (len7 > maxFrameBytes) {
+			return -1
+		} else {
+			return len7
+		}
+	} else if (ext == 2) {
+		plen := u16BeAt(buf, 2)
+		if ((plen < 126) || (plen > maxFrameBytes)) {
+			return -1
+		} else {
+			return plen
+		}
+	} else {
+		hi := u32BeAt(buf, 2)
+		lo := u32BeAt(buf, 6)
+		maxHi := alShr(maxFrameBytes, 32)
+		maxLo := (maxFrameBytes & 4294967295)
+		if ((!((hi & 2147483648) == 0)) ||
+			((hi == 0) && (lo < 65536)) ||
+			(hi > maxHi) ||
+			((hi == maxHi) && (lo > maxLo))) {
+			return -1
+		} else {
+			return (alWrap(alShl(hi, 32)) | lo)
+		}
+	}
+}
+
+// Decode a valid frame lying entirely in buf in place: the header fields, mask and payload are read at their
+// offsets, so only the payload and the leftover bytes are copied (the incremental path copies the remaining
+// buffer once per header field). Returns nil when a check fails or bytes are missing; read-one-frame then runs
+// the incremental path, which yields the canonical result (the same WsFrameOk for every frame accepted here).
+// local
+func readFrameFast(buf string, isClient bool, maxFrameBytes int64) *WsFrameRes {
+	blen := alLen(buf)
+	if (blen < 2) {
+		return nil
+	} else {
+		b0 := alAt(buf, 0)
+		b1 := alAt(buf, 1)
+		fin := (!((b0 & 128) == 0))
+		opcode := (b0 & 15)
+		masked := (!((b1 & 128) == 0))
+		len7 := (b1 & 127)
+		isCtrl := (opcode >= 8)
+		ext := func() any {
+			if (len7 <= 125) {
+				return 0
+			} else if (len7 == 126) {
+				return 2
+			} else {
+				return 8
+			}
+		}()
+		hdr := alWrap((2 + ext))
+		if ((!((b0 & 112) == 0)) ||
+			(!alTruthy(wsValidOpcodeP(opcode))) ||
+			(alTruthy(isCtrl) && (!alTruthy(fin))) ||
+			(alTruthy(isCtrl) && (len7 > 125)) ||
+			(!(alEq(masked, (!alTruthy(isClient))))) ||
+			(blen < hdr)) {
+			return nil
+		} else {
+			plen := wsFastPlen(buf, len7, ext, maxFrameBytes)
+			start := func() any { if alTruthy(masked) { return alWrap((hdr + 4)) }; return hdr }()
+			if ((plen < 0) || (blen < start) || (plen > alWrap((blen - start)))) {
+				return nil
+			} else {
+				end := alWrap((start + plen))
+				return WsFrameOk{Fin: fin, Rsv: 0, Opcode: opcode, Masked: masked, Payload: func() any {
+					if (plen == 0) {
+						return ""
+					} else if alTruthy(masked) {
+						return wsUnmask(buf, start, plen, hdr)
+					} else {
+						return alSub(buf, start, end)
+					}
+				}(), NextBuf: func() any { if (end == blen) { return "" }; return alSub(buf, end, blen) }()}
+			}
+		}
+	}
+}
+
 // Read and strictly validate one RFC 6455 frame from buffered TCP stream (fd + buf).
 // Enforces RSV==0, valid opcodes, control frame <=125 & FIN==1, client/server masking rules,
 // minimal length encoding, 64-bit MSB==0, and max-frame-bytes fail-closed before reading payload bytes.
+// A complete valid frame already buffered is decoded in place by read-frame-fast.
 // local
 // !caps: !io
 func readOneFrame(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64) WsFrameRes {
+	fast := readFrameFast(buf, isClient, maxFrameBytes)
+	if (!(fast == nil)) {
+		return fast
+	} else {
+		return readOneFrameSlow(fd, buf, isClient, maxFrameBytes, timeoutMs)
+	}
+}
+
+// Incremental frame reader behind read-one-frame: consumes the header fields one read-exact-buf at a time,
+// reading more bytes from fd as needed, and reports every protocol violation with its leftover buffer.
+// local
+// !caps: !io
+func readOneFrameSlow(fd int64, buf string, isClient bool, maxFrameBytes int64, timeoutMs int64) WsFrameRes {
 	__xar_m := readExactBuf(fd, buf, 2, timeoutMs)
 	if _, ok := __xar_m.(WsExactTimeout); ok {
 		return WsFrameTimeout{}
@@ -3005,8 +3136,7 @@ func wssParseBody(buf string, off int64, n int64, fin bool, opcode int64, masked
 		return WssParseNeed{Need: total}
 	} else {
 		pstart := alWrap((off + alWrap((hlen + mlen))))
-		raw := alSub(buf, pstart, alWrap((pstart + plen)))
-		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wsXorMask(raw, alSub(buf, alWrap((off + hlen)), alWrap((off + alWrap((hlen + 4)))))) }; return raw }(), Used: total}
+		return WssParseFrame{Fin: fin, Opcode: opcode, Payload: func() any { if alTruthy(masked) { return wsUnmask(buf, pstart, plen, alWrap((off + hlen))) }; return alSub(buf, pstart, alWrap((pstart + plen))) }(), Used: total}
 	}
 }
 
