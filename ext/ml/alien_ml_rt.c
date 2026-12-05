@@ -583,6 +583,9 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_shm_cleanup(st);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
+    /* Drain (or abort) async collectives before any slot is freed: a pool-full free would
+     * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
+    rt_cuda_streams_sync_comm(st);
     rt_plans_free_all(st);
     for (int i = 1; i < RT_MAX_SLOTS; ++i) {
         if (st->slots[i].in_use) rt_free_slot_idx(st, i);
@@ -590,7 +593,6 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     for (int i = 0; i < RT_MAX_BLOBS; ++i) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
-    rt_cuda_streams_sync_comm(st);
     rt_dist_cleanup_all(st);
     rt_pool_destroy(&st->pool);
     /* CR1-W2 begin */
