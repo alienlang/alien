@@ -1132,6 +1132,8 @@ xaf_thread_bad_head_p(Hn) ->
         (Hn =:= "export") orelse
         (Hn =:= "extern-c") orelse
         (Hn =:= "export-c") orelse
+        (Hn =:= "ffi-callback") orelse
+        (Hn =:= "c-fn") orelse
         (Hn =:= "setq") orelse
         (Hn =:= "defvar") orelse
         (Hn =:= "while") orelse
@@ -12114,6 +12116,10 @@ xaf_run_wave_t7_self_tests() ->
         ), xaf_st_unchanged(
             "ffi-extern-c-export-c-cap-preserve",
             "(extern-c c-hypot \"hypot\" ((x f64) (y f64)) -> f64)\n(def my-norm ((x f64) (y f64)) -> f64 !ffi\n  (c-hypot x y))\n(def pure-add ((a i64) (b i64)) -> i64\n  (+ a b))\n(export-c \"exact_add\" pure-add ((a i64) (b i64)) -> i64)\n",
+            AllFold
+        ), xaf_st_unchanged(
+            "ffi-v2-c-fn-ffi-callback-preserve",
+            "(extern-c c-apply \"c_apply\" ((f (c-fn ((a i64) (b i64)) -> i64)) (x i64)) -> i64)\n(def add2 ((a i64) (b i64)) -> i64\n  (+ a b))\n(def run ((x i64)) -> i64 !ffi\n  (let* ((cb (ffi-callback add2 ((a i64) (b i64)) -> i64))\n         (r (c-apply cb x)))\n    (c-apply (ffi-callback add2 ((a i64) (b i64)) -> i64) r)))\n",
             AllFold
         )]
     ).

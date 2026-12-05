@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1468 fns, 0 structs | 105 effectful]
+# [Alien pure view (python) | 1477 fns, 0 structs | 105 effectful]
 # effects: sys-exec=53, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -10320,9 +10320,98 @@ def xar_ffi_fmt_params_loop(ps, lang, kw, acc):
             if (pairp(p) and symbolp(head(p)))
             else xar_sanitize_ident(str(p), lang, kw)
         )
-        pt = (string_downcase(str(head(tail(p)))) if (pairp(p) and pairp(tail(p))) else "i64")
-        ts = (xar_ffi_rust_ty(pt) if al_equal(lang, "rust") else pt)
+        pty = (head(tail(p)) if (pairp(p) and pairp(tail(p))) else None)
+        ts = (xar_ffi_cfn_text(pty, lang) if al_truthy(xar_ffi_cfn_ty_p(pty)) else ("i64" if (pty is None) else (xar_ffi_rust_ty(string_downcase(str(pty))) if al_equal(lang, "rust") else string_downcase(str(pty)))))
         return xar_ffi_fmt_params_loop(tail(ps), lang, kw, cons((pn + ": " + ts), acc))
+
+# Recognize a structured FFI v2 callback type `(c-fn ((p t) ...) -> ret)` in an extern-c parameter position.
+def xar_ffi_cfn_ty_p(ty) -> bool:
+    return (
+        pairp(ty) and
+        (
+            symbolp(head(ty)) and
+            (
+                al_equal(string_downcase(str(head(ty))), "c-fn") and
+                (pairp(tail(ty)) and (pairp(tail(tail(ty))) and pairp(tail(tail(tail(ty))))))
+            )
+        )
+    )
+
+# Collect the member type spellings of a `c-fn` parameter list (Rust C-ABI types for `rust`, Alien names otherwise).
+def xar_ffi_cfn_member_tys(ps, lang, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        t0 = (string_downcase(str(head(tail(p)))) if (pairp(p) and pairp(tail(p))) else "i64")
+        return xar_ffi_cfn_member_tys(tail(ps), lang, cons((xar_ffi_rust_ty(t0) if al_equal(lang, "rust") else t0), acc))
+
+# Render a `c-fn` callback type: a Rust `extern "C" fn(..) -> R` pointer type, or `c-fn(..) -> R` text in comments.
+def xar_ffi_cfn_text(ty, lang: str) -> str:
+    ps = head(tail(ty))
+    rty = string_downcase(str(nth(3, ty)))
+    mts = string_join(xar_ffi_cfn_member_tys(ps, lang, None), ", ")
+    if al_equal(lang, "rust"):
+        return ("extern \"C\" fn(" + mts + ")" + ("" if al_equal(rty, "void") else (" -> " + xar_ffi_rust_ty(rty))))
+    else:
+        return ("c-fn(" + mts + ") -> " + rty)
+
+# Render-side canonical callback signature text `t1,t2->ret` for an `ffi-callback` parameter list and return type.
+def xar_ffi_cb_sig_text(ps, rty) -> str:
+    return (string_join(xar_ffi_cfn_member_tys(ps, "alien", None), ",") + "->" + string_downcase(str(rty)))
+
+# Rewrite one expression so every well-formed `(ffi-callback f ((p t) ...) -> r)` becomes `(ffi-callback f "sig")`,
+# letting every target-language renderer print it as an ordinary call taking a function reference.
+def xar_ffi_cb_norm_expr(e):
+    if (not pairp(e)):
+        return e
+    elif (symbolp(head(e)) and al_equal(str(head(e)), "quote")):
+        return e
+    elif (symbolp(head(e)) and
+        al_equal(str(head(e)), "ffi-callback") and
+        al_num_eq(xar_proper_list_len(e), 5) and
+        symbolp(head(tail(e))) and
+        symbolp(nth(3, e)) and
+        al_equal(str(nth(3, e)), "->")):
+        return [head(e), head(tail(e)), xar_ffi_cb_sig_text(nth(2, e), nth(4, e))]
+    else:
+        return xar_ffi_cb_norm_list(e, None)
+
+# Rewrite each element of (possibly improper) list `xs` with `xar-ffi-cb-norm-expr`, preserving any dotted tail.
+def xar_ffi_cb_norm_list(xs, acc):
+    if (xs is None):
+        return reverse(acc)
+    elif pairp(xs):
+        return xar_ffi_cb_norm_list(tail(xs), cons(xar_ffi_cb_norm_expr(head(xs)), acc))
+    else:
+        return xar_ffi_cb_rev_onto(acc, xar_ffi_cb_norm_expr(xs))
+
+# Cons reversed accumulator `racc` back onto tail `tl`, rebuilding a dotted list in original order.
+def xar_ffi_cb_rev_onto(racc, tl):
+    if (racc is None):
+        return tl
+    else:
+        return xar_ffi_cb_rev_onto(tail(racc), cons(head(racc), tl))
+
+# Test whether any `ffi-callback` head occurs in `stk` (iterative), so callback-free programs skip normalization.
+def xar_ffi_cb_any_p(stk) -> bool:
+    if (stk is None):
+        return None
+    else:
+        e = head(stk)
+        if (not pairp(e)):
+            return xar_ffi_cb_any_p(tail(stk))
+        elif (symbolp(head(e)) and al_equal(str(head(e)), "ffi-callback")):
+            return True
+        else:
+            return xar_ffi_cb_any_p(cons(head(e), cons(tail(e), tail(stk))))
+
+# Normalize `ffi-callback` forms in a whole program before rendering (identity when the program has none).
+def xar_ffi_cb_norm_forms(forms):
+    if al_truthy(xar_ffi_cb_any_p([forms])):
+        return xar_ffi_cb_norm_list(forms, None)
+    else:
+        return forms
 
 # Extract sanitized argument names from an FFI parameter list for Rust `export-c` forwarding calls.
 def xar_ffi_arg_names_loop(ps, lang, kw, acc):
@@ -12509,7 +12598,7 @@ def xar_py_needs_future_ann_p(body, stbl):
 # Full rendering pipeline: match normalization, pre-scan, injective mangling, PascalCase collision
 # fix, TS import disambiguation, banner, body, minimal `al_*` prelude, and UTF-8 byte escaping.
 def xar_render_program_with_cases(forms0, lang, annotate, cases, docmap):
-    forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(forms0, lang))
+    forms = (forms0 if al_equal(lang, "compact") else xar_mnorm_forms(xar_ffi_cb_norm_forms(forms0), lang))
     return xar_render_program_dispatch(forms, lang, annotate, cases, docmap)
 
 # Dispatches a (normalized) program to the compact, Go, Erlang, C++20, or shared py/js/ts/rust renderer.
@@ -25038,7 +25127,11 @@ def xar_cpp_partition_scope(forms, idx, raw_vals, p1, p2, split_mods):
             else:
                 return xar_cpp_partition_scope(rem, al_wrap((idx + 1)), raw_vals, cons(cons(idx, f), p1), p2, split_mods)
         elif (al_truthy(xar_cpp_type_decl_form_p(f)) or
-            (al_truthy(is_pair) and (al_equal(hn, "import") or al_equal(hn, "export")))):
+            (al_truthy(is_pair) and
+                (al_equal(hn, "import") or
+                    al_equal(hn, "export") or
+                    al_equal(hn, "extern-c") or
+                    al_equal(hn, "export-c")))):
             return xar_cpp_partition_scope(rem, al_wrap((idx + 1)), raw_vals, cons(cons(idx, f), p1), p2, split_mods)
         else:
             return xar_cpp_partition_scope(rem, al_wrap((idx + 1)), raw_vals, p1, cons(cons(idx, f), p2), split_mods)

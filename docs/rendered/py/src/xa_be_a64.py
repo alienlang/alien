@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 1026 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 1038 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -13846,82 +13846,207 @@ def xa_be_a64_emit_call_rt_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, u
 def xa_be_a64_emit_call_rt(dsts, args, loc_map, vmap, fr, valtbl, data_map, st):
     return xa_be_a64_emit_call_rt_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, None, st)
 
-# Split a list into `(cons (take n xs) (drop n xs))` without recursion overflow.
-def xa_be_a64_split_at_loop(xs, n, acc):
-    if ((xs is None) or (n <= 0)):
-        return cons(reverse(acc), xs)
+# Materialize `sp + off` into GPR rd (using `add rd, sp, #0` for off 0 since `mov` from sp needs the add form).
+def xa_be_a64_emit_sp_addr(rd, off, st):
+    if al_num_eq(off, 0):
+        return xa_be_a64_emit([sym("add-i"), rd, 31, 0], st)
     else:
-        return xa_be_a64_split_at_loop(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+        return xa_be_a64_emit_add_off(rd, 31, off, 17, st)
 
-# Store promoted Darwin ARM64 variadic tail arguments at `[sp + 0]`, `[sp + 8]`, ... using scratch x16/d16.
-def xa_be_a64_emit_darwin_varargs_loop(vargs, idx, valtbl, loc_map, vmap, fr, data_map, st):
-    if (vargs is None):
+# Normalize an FFI type token (symbol/string/c-fn AST) to a lowercase string or the c-fn AST itself.
+def xa_be_a64_ffi_norm_ty(ty):
+    if symbolp(ty):
+        return string_downcase(str(ty))
+    elif stringp(ty):
+        return string_downcase(ty)
+    else:
+        return ty
+
+# Extract the FFI type from a `(name . ty)` (extern/export) or `(name ty)` (callback descriptor) parameter entry.
+def xa_be_a64_ffi_param_ty(p):
+    if (not pairp(p)):
+        return xa_be_a64_ffi_norm_ty(p)
+    elif al_truthy(xa_ffi_c_fn_ty_p(p)):
+        return p
+    elif al_truthy(xa_ffi_c_fn_ty_p(tail(p))):
+        return tail(p)
+    elif pairp(tail(p)):
+        return xa_be_a64_ffi_norm_ty(head(tail(p)))
+    else:
+        return xa_be_a64_ffi_norm_ty(tail(p))
+
+# Convert FFI parameter entries of either shape to canonical `(name . ty)` pairs for `xa-ffi-classify-args`.
+def xa_be_a64_ffi_canon_params_loop(ps, idx, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        nm = (str(head(p)) if pairp(p) else ("a" + str(idx)))
+        return xa_be_a64_ffi_canon_params_loop(tail(ps), al_wrap((idx + 1)), cons(cons(nm, xa_be_a64_ffi_param_ty(p)), acc))
+
+# Look up an `extern-c` declaration matching `c-name` inside `exts`, returning its param list or nil.
+def xa_be_a64_find_extern_params(c_name, exts):
+    if (exts is None):
+        return None
+    elif al_equal(xa_ffi_ext_c_sym(head(exts)), c_name):
+        return xa_ffi_ext_params(head(exts))
+    else:
+        return xa_be_a64_find_extern_params(c_name, tail(exts))
+
+# Build a list of FFI type descriptors for `cargs` from `extern-c` metadata or AIR operand types.
+def xa_be_a64_ext_arg_tys_loop(cargs, ext_ps, valtbl, acc):
+    if (cargs is None):
+        return reverse(acc)
+    else:
+        op = head(cargs)
+        ty = (
+            xa_be_a64_ffi_param_ty(head(ext_ps))
+            if pairp(ext_ps)
+            else (lambda oty: ("i64" if (oty is None) else oty))(xa_air_v_op_type(op, valtbl))
+        )
+        next_ps = (tail(ext_ps) if pairp(ext_ps) else None)
+        return xa_be_a64_ext_arg_tys_loop(tail(cargs), next_ps, valtbl, cons(ty, acc))
+
+# Classify AArch64 FFI arguments via `xa-ffi-classify-args`, failing closed on unexpected shapes.
+def xa_be_a64_classify_args(params, tgt_desc, nfixed):
+    if (params is None):
+        return None
+    else:
+        td = (xa_tgt_lookup("aarch64-linux") if (tgt_desc is None) else tgt_desc)
+        res = xa_ffi_classify_args(xa_be_a64_ffi_canon_params_loop(params, 0, None), td, nfixed)
+        if (pairp(res) and al_num_eq(xa_list_len(res), xa_list_len(params))):
+            return res
+        else:
+            raise RuntimeError("xa-be-a64-classify-args: xa-ffi-classify-args returned invalid classification")
+
+# Compute the maximum byte offset + slot size across all stack-classified AArch64 C-ABI arguments.
+def xa_be_a64_stack_arg_bytes_loop(cls_list, apple_p, mx):
+    if (cls_list is None):
+        return mx
+    else:
+        e = head(cls_list)
+        if al_equal(nth(1, e), "stack"):
+            end = al_wrap((nth(2, e) + (nth(3, e) if al_truthy(apple_p) else 8)))
+            return xa_be_a64_stack_arg_bytes_loop(tail(cls_list), apple_p, (end if (end > mx) else mx))
+        else:
+            return xa_be_a64_stack_arg_bytes_loop(tail(cls_list), apple_p, mx)
+
+# Store all stack-spilled `call.ext`/`call.ext.raw` arguments at `[sp + slot]` using scratch x16/x17/d30.
+def xa_be_a64_emit_ext_stack_args_loop(cls_list, cargs, arg_tys, apple_p, nfixed, loc_map, vmap, fr, data_map, st):
+    if (cls_list is None):
         return st
     else:
-        op = head(vargs)
-        oty = xa_air_v_op_type(op, valtbl)
-        off = al_wrap((idx * 8))
-        st1 = ((
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_a64_emit_store_off(sym("d"), 16, 31, off, 17, __th_2)
-                )(xa_be_a64_load_op_fpr(op, 16, loc_map, vmap, fr, data_map, __th_1))
-        )(st) if al_equal(oty, "f64") else ((
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        (
-                            lambda __th_3:
-                                xa_be_a64_emit_store_off(sym("d"), 16, 31, off, 17, __th_3)
-                        )(xa_be_a64_emit([sym("fcvt-ds"), 16, 16], __th_2))
-                )(xa_be_a64_load_op_fpr_typed(op, "f32", 16, loc_map, vmap, fr, data_map, __th_1))
-        )(st) if al_equal(oty, "f32") else (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_a64_emit_store_off(sym("x"), 16, 31, off, 17, __th_2)
-                )(xa_be_a64_load_op_gpr(op, 16, loc_map, vmap, fr, None, data_map, __th_1))
-        )(st)))
-        return xa_be_a64_emit_darwin_varargs_loop(tail(vargs), al_wrap((idx + 1)), valtbl, loc_map, vmap, fr, data_map, st1)
-
-# Load fixed C-ABI arguments into `x0..x7` / `d0..d7` (rejecting stack-spilled fixed args so x28 is never touched).
-def xa_be_a64_emit_ext_fixed_args(fargs, valtbl, loc_map, vmap, fr, data_map, st):
-    sp = xa_be_a64_split_call_args(fargs, 0, 0, 0, vmap, valtbl, loc_map, None, None, None)
-    reg_pairs = nth(0, sp)
-    imm_regs = nth(1, sp)
-    extras = nth(2, sp)
-    if (not (extras is None)):
-        raise RuntimeError("A64 call.ext/call.ext.raw exceeds register-only C-ABI arg limit (8 GPR / 8 FPR)")
-    else:
-        movs = xa_be_a64_resolve_parcopy_fast(reg_pairs)
-        if (pairp(movs) and al_eq(head(movs), sym("err"))):
-            raise RuntimeError(("A64 call.ext parcopy error: " + nth(1, movs)))
+        e = head(cls_list)
+        idx = nth(0, e)
+        cls = nth(1, e)
+        off = nth(2, e)
+        sz = nth(3, e)
+        if (not al_equal(cls, "stack")):
+            return xa_be_a64_emit_ext_stack_args_loop(tail(cls_list), cargs, arg_tys, apple_p, nfixed, loc_map, vmap, fr, data_map, st)
         else:
-            __th_1 = st
-            __th_2 = xa_be_a64_emit_parcopy_movs(movs, fr, __th_1)
-            return xa_be_a64_load_imm_call_args(imm_regs, loc_map, vmap, fr, data_map, __th_2)
+            op = nth(idx, cargs)
+            fty = nth(idx, arg_tys)
+            var_p = ((al_bool((nfixed > 0)) and al_bool((idx >= nfixed))) if al_truthy(apple_p) else None)
+            st1 = ((
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            xa_be_a64_emit_store_off(sym("d"), 30, 31, off, 17, __th_2)
+                    )(xa_be_a64_load_op_fpr(op, 30, loc_map, vmap, fr, data_map, __th_1))
+            )(st) if al_equal(fty, "f64") else ((
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                (
+                                    lambda __th_3:
+                                        xa_be_a64_emit_store_off(sym("d"), 30, 31, off, 17, __th_3)
+                                )(xa_be_a64_emit([sym("fcvt-ds"), 30, 30], __th_2))
+                        )(xa_be_a64_load_op_fpr_typed(op, "f32", 30, loc_map, vmap, fr, data_map, __th_1))
+                )(st)
+                if al_truthy(var_p)
+                else (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                xa_be_a64_emit_store_off(sym("s"), 30, 31, off, 17, __th_2)
+                        )(xa_be_a64_load_op_fpr_typed(op, "f32", 30, loc_map, vmap, fr, data_map, __th_1))
+                )(st)
+            ) if al_equal(fty, "f32") else (
+                lambda wk:
+                    (
+                        lambda __th_1:
+                            (
+                                lambda __th_2:
+                                    xa_be_a64_emit_store_off(wk, 16, 31, off, 17, __th_2)
+                            )(xa_be_a64_load_op_gpr(op, 16, loc_map, vmap, fr, None, data_map, __th_1))
+                    )(st)
+            )((sym("x") if (not al_truthy(apple_p)) else (sym("b") if al_num_eq(sz, 1) else (sym("w") if al_num_eq(sz, 4) else sym("x")))))))
+            return xa_be_a64_emit_ext_stack_args_loop(tail(cls_list), cargs, arg_tys, apple_p, nfixed, loc_map, vmap, fr, data_map, st1)
 
-# Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with Darwin variadic stack args and FP-segment chaining.
+# Partition register-classified C-ABI arguments into parcopy register pairs and immediate loads.
+def xa_be_a64_ext_reg_pairs_loop(cls_list, cargs, vmap, loc_map, reg_pairs, imm_regs):
+    if (cls_list is None):
+        return cons(reverse(reg_pairs), reverse(imm_regs))
+    else:
+        e = head(cls_list)
+        idx = nth(0, e)
+        cls = nth(1, e)
+        slot = nth(2, e)
+        if (al_equal(cls, "gpr") or al_equal(cls, "fpr")):
+            op = nth(idx, cargs)
+            tag = xa_air_v_op_tag(op)
+            dst_reg = (
+                nth(slot, ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"])
+                if al_equal(cls, "fpr")
+                else nth(slot, ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"])
+            )
+            if al_eq(tag, sym("var")):
+                loc0 = loc_map.get(vmap.get(xa_air_v_op_arg1(op)))
+                return xa_be_a64_ext_reg_pairs_loop(tail(cls_list), cargs, vmap, loc_map, cons(cons(dst_reg, loc0), reg_pairs), imm_regs)
+            else:
+                return xa_be_a64_ext_reg_pairs_loop(tail(cls_list), cargs, vmap, loc_map, reg_pairs, cons(cons(dst_reg, op), imm_regs))
+        else:
+            return xa_be_a64_ext_reg_pairs_loop(tail(cls_list), cargs, vmap, loc_map, reg_pairs, imm_regs)
+
+# Load register-classified C-ABI arguments into `x0..x7` / `d0..d7` via parallel copy.
+def xa_be_a64_emit_ext_reg_args(cls_list, cargs, loc_map, vmap, fr, data_map, st):
+    pr = xa_be_a64_ext_reg_pairs_loop(cls_list, cargs, vmap, loc_map, None, None)
+    reg_pairs = head(pr)
+    imm_regs = tail(pr)
+    movs = xa_be_a64_resolve_parcopy_fast(reg_pairs)
+    if (pairp(movs) and al_eq(head(movs), sym("err"))):
+        raise RuntimeError(("A64 call.ext parcopy error: " + nth(1, movs)))
+    else:
+        __th_1 = st
+        __th_2 = xa_be_a64_emit_parcopy_movs(movs, fr, __th_1)
+        return xa_be_a64_load_imm_call_args(imm_regs, loc_map, vmap, fr, data_map, __th_2)
+
+# Lower `call.ext` (raw-p=nil) or `call.ext.raw` (raw-p=t) with 0..16 Linux/Apple stack args and one combined 16B-aligned frame.
 # Never touches x18; `call.ext.raw` performs zero x28/x27/x26/TC[70056] access.
-def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_map, tgt_desc, st):
+def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_map, cmod_c, tgt_desc, st):
     c_name = xa_air_v_callee_name(args)
     nfixed = xa_air_v_op_arg1(nth(1, args))
     cargs = tail(tail(args))
     argc = xa_list_len(cargs)
     apple_p = (xa_tgt_apple_p(tgt_desc) if (not (tgt_desc is None)) else None)
-    var_on_stack_p = ((al_bool((nfixed > 0)) and al_bool((argc > nfixed))) if al_truthy(apple_p) else None)
-    parts = (
-        xa_be_a64_split_at_loop(cargs, nfixed, None)
-        if al_truthy(var_on_stack_p)
-        else cons(cargs, None)
-    )
-    fixed_args = head(parts)
-    var_args = tail(parts)
-    nvar = (al_wrap((argc - nfixed)) if al_truthy(var_on_stack_p) else 0)
-    var_bytes = (xa_be_a64_align_up(al_wrap((nvar * 8)), 16) if al_truthy(var_on_stack_p) else 0)
+    ffi = (None if (cmod_c is None) else xa_cmod_ffi(cmod_c))
+    exts = (head(ffi) if pairp(ffi) else None)
+    ext_ps0 = (None if al_truthy(raw_p) else xa_be_a64_find_extern_params(c_name, exts))
+    ext_ps = (ext_ps0 if ((not (ext_ps0 is None)) and al_num_eq(xa_list_len(ext_ps0), argc)) else None)
+    arg_tys = xa_be_a64_ext_arg_tys_loop(cargs, ext_ps, valtbl, None)
+    cls_list = xa_be_a64_classify_args(arg_tys, tgt_desc, nfixed)
+    raw_spill = xa_be_a64_stack_arg_bytes_loop(cls_list, apple_p, 0)
+    spill_bytes = (xa_be_a64_align_up(raw_spill, 16) if (raw_spill > 0) else 0)
+    fp_seg_bytes = (0 if al_truthy(raw_p) else 16)
+    total_frame = al_wrap((spill_bytes + fp_seg_bytes))
     st1 = (
-        st
+        xa_be_a64_emit_add_off(31, 31, al_wrap((0 - total_frame)), 17, st)
+        if (total_frame > 0)
+        else st
+    )
+    st2 = (
+        st1
         if al_truthy(raw_p)
         else (
             lambda __th_1:
@@ -13940,33 +14065,24 @@ def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_m
                                                                 xa_be_a64_emit_store_off(sym("x"), 26, 28, 70024, 17, __th_7)
                                                         )(xa_be_a64_emit_store_off(sym("x"), 27, 28, 70016, 17, __th_6))
                                                 )(xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_5))
-                                        )(xa_be_a64_emit([sym("add-i"), 16, 31, 0], __th_4))
-                                )(xa_be_a64_emit([sym("stp-off"), 16, 29, 31, 0], __th_3))
-                        )(xa_be_a64_emit_load_off(sym("x"), 16, 28, 70056, 17, __th_2))
-                )(xa_be_a64_emit([sym("sub-i"), 31, 31, 16], __th_1))
-        )(st)
-    )
-    st2 = (
-        (
-            lambda __th_1:
-                (
-                    lambda __th_2:
-                        xa_be_a64_emit_darwin_varargs_loop(var_args, 0, valtbl, loc_map, vmap, fr, data_map, __th_2)
-                )(xa_be_a64_emit_add_off(31, 31, al_wrap((0 - var_bytes)), 17, __th_1))
+                                        )(xa_be_a64_emit_sp_addr(16, spill_bytes, __th_4))
+                                )(xa_be_a64_emit_store_off(sym("x"), 29, 31, al_wrap((spill_bytes + 8)), 17, __th_3))
+                        )(xa_be_a64_emit_store_off(sym("x"), 16, 31, spill_bytes, 17, __th_2))
+                )(xa_be_a64_emit_load_off(sym("x"), 16, 28, 70056, 17, __th_1))
         )(st1)
-        if al_truthy(var_on_stack_p)
-        else st1
     )
     st3 = (
         lambda __th_1:
             (
                 lambda __th_2:
-                    xa_be_a64_emit([sym("bl"), c_name], __th_2)
-            )(xa_be_a64_emit_ext_fixed_args(fixed_args, valtbl, loc_map, vmap, fr, data_map, __th_1))
+                    (
+                        lambda __th_3:
+                            xa_be_a64_emit([sym("bl"), c_name], __th_3)
+                    )(xa_be_a64_emit_ext_reg_args(cls_list, cargs, loc_map, vmap, fr, data_map, __th_2))
+            )(xa_be_a64_emit_ext_stack_args_loop(cls_list, cargs, arg_tys, apple_p, nfixed, loc_map, vmap, fr, data_map, __th_1))
     )(st2)
-    st4 = (xa_be_a64_emit_add_off(31, 31, var_bytes, 17, st3) if al_truthy(var_on_stack_p) else st3)
-    st5 = (
-        st4
+    st4 = (
+        st3
         if al_truthy(raw_p)
         else (
             lambda __th_1:
@@ -13976,15 +14092,13 @@ def xa_be_a64_emit_call_ext(raw_p, dsts, args, loc_map, vmap, fr, valtbl, data_m
                             lambda __th_3:
                                 (
                                     lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                xa_be_a64_emit([sym("add-i"), 31, 31, 16], __th_5)
-                                        )(xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_4))
-                                )(xa_be_a64_emit([sym("ldr-x"), 16, 31, 0], __th_3))
+                                        xa_be_a64_emit_store_off(sym("x"), 16, 28, 70056, 17, __th_4)
+                                )(xa_be_a64_emit_load_off(sym("x"), 16, 31, spill_bytes, 17, __th_3))
                         )(xa_be_a64_emit_load_off(sym("x"), 26, 28, 70024, 17, __th_2))
                 )(xa_be_a64_emit_load_off(sym("x"), 27, 28, 70016, 17, __th_1))
-        )(st4)
+        )(st3)
     )
+    st5 = (xa_be_a64_emit_add_off(31, 31, total_frame, 17, st4) if (total_frame > 0) else st4)
     if (dsts is None):
         return st5
     else:
@@ -15607,7 +15721,7 @@ def xa_be_a64_lower_inst(ins, ipos, air_fn, ctx, st):
     elif al_equal(__xar_case_k, sym("call.ext")) or al_equal(__xar_case_k, sym("call.ext.raw")):
         cmod_c = (al_at(ctx, 13) if (al_len(ctx) > 13) else None)
         td = (None if (cmod_c is None) else xa_cmod_target_desc(cmod_c))
-        return xa_be_a64_emit_call_ext(al_eq(opsym, sym("call.ext.raw")), dsts, args, loc_map, vmap, fr, valtbl, data_map, td, st)
+        return xa_be_a64_emit_call_ext(al_eq(opsym, sym("call.ext.raw")), dsts, args, loc_map, vmap, fr, valtbl, data_map, cmod_c, td, st)
     elif al_equal(__xar_case_k, sym("call.clo")) or al_equal(__xar_case_k, sym("h.mv.call")):
         return xa_be_a64_emit_call_clo_ex(dsts, args, loc_map, vmap, fr, valtbl, data_map, al_at(ctx, 8), st)
     elif al_equal(__xar_case_k, sym("h.clo.new")):
@@ -28645,60 +28759,63 @@ def xa_be_a64_tramp_init_gc_slots(i, m, acc):
         off = al_wrap((-16 - al_wrap((i * 8))))
         return xa_be_a64_tramp_init_gc_slots(al_wrap((i + 1)), m, xa_be_a64_emit_store_off_onto(sym("x"), 16, 29, off, 17, acc))
 
-# Marshal incoming C arguments from `[sp + base + 160..287]` into Alien `val`s stored in counted GC slots.
-def xa_be_a64_tramp_marshal_args(params, idx, gidx, fidx, base, acc):
-    if (params is None):
+# Marshal incoming C arguments (0..16 params, registers + stack slots) into Alien `val`s in counted GC slots.
+def xa_be_a64_tramp_marshal_args_cls(params, cls_list, base, frame_sz, acc):
+    if ((params is None) or (cls_list is None)):
         return acc
     else:
         p = head(params)
-        fty = (tail(p) if pairp(p) else p)
+        fty = xa_be_a64_ffi_param_ty(p)
+        e = head(cls_list)
+        idx = nth(0, e)
+        cls = nth(1, e)
+        slot = nth(2, e)
         slot_off = al_wrap((-16 - al_wrap((idx * 8))))
-        gpr_off = al_wrap((base + al_wrap((160 + al_wrap((gidx * 8))))))
-        fpr_off = al_wrap((base + al_wrap((224 + al_wrap((fidx * 8))))))
+        src_off = (al_wrap((base + al_wrap((160 + al_wrap((slot * 8)))))) if al_equal(cls, "gpr") else (al_wrap((base + al_wrap((224 + al_wrap((slot * 8)))))) if al_equal(cls, "fpr") else al_wrap((frame_sz + slot))))
         if al_equal(fty, "i64"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("bl"), "rt_ffi_i64_to_val"], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a3)
-        elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr")):
-            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, acc)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
+        elif (al_equal(fty, "u64") or al_equal(fty, "c-ptr") or al_truthy(xa_ffi_c_fn_ty_p(fty))):
+            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("bl"), "rt_ffi_u64_to_val"], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a3)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
         elif al_equal(fty, "i32"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("sw"), 0, 31, gpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("sw"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("ubfm"), 0, 0, 61, 60], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a3)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
         elif al_equal(fty, "u32"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("w"), 0, 31, gpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("w"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("ubfm"), 0, 0, 61, 60], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a3)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
         elif al_equal(fty, "bool"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("b"), 0, 31, gpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("b"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("adr-ldr-x"), 16, "rt_val_t"], a1)
             a3 = cons([sym("movz"), 17, 7, 0], a2)
             a4 = cons([sym("cmp-i"), 0, 0], a3)
             a5 = cons([sym("csel"), 0, 16, 17, "ne"], a4)
             a6 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a5)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a6)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a6)
         elif al_equal(fty, "f64"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("d"), 0, 31, fpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("d"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("bl"), "rt_ffi_box_f64"], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, a3)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
         elif al_equal(fty, "f32"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("s"), 0, 31, fpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("s"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("fcvt-ds"), 0, 0], a1)
             a3 = cons([sym("bl"), "rt_ffi_box_f64"], a2)
             a4 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a3)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), gidx, al_wrap((fidx + 1)), base, a4)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a4)
         elif al_equal(fty, "c-str"):
-            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, gpr_off, 17, acc)
+            a1 = xa_be_a64_emit_load_off_onto(sym("x"), 0, 31, src_off, 17, acc)
             a2 = cons([sym("bl"), "rt_ffi_cstr_to_val"], a1)
             a3 = xa_be_a64_emit_store_off_onto(sym("x"), 0, 29, slot_off, 17, a2)
-            return xa_be_a64_tramp_marshal_args(tail(params), al_wrap((idx + 1)), al_wrap((gidx + 1)), fidx, base, a3)
+            return xa_be_a64_tramp_marshal_args_cls(tail(params), tail(cls_list), base, frame_sz, a3)
         else:
             raise RuntimeError(("xa-be-a64-emit-export-c-tramp: unsupported FFI param type: " + str(fty)))
 
@@ -28754,14 +28871,11 @@ def xa_be_a64_tramp_zero_ret(ret_ty, acc):
     else:
         return cons([sym("movz"), 0, 0, 0], acc)
 
-# Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl, with hard-terminated
-# counted Alien frame (`[tramp_fp]=0`), root scrubbing, reentrant TC save/restore, and x18 preservation.
-def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_lbl):
-    c_sym = xa_ffi_exp_c_sym(export_decl)
-    alien_fn = (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl)))
-    params = xa_ffi_exp_params(export_decl)
-    ret_ty = xa_ffi_exp_ret(export_decl)
+# Emit an AArch64 C-ABI entry trampoline (shared by export-c and static ffi-callback thunks) for 0..16 params.
+# Preserves x18; uses rt_lib_attach_tc (Bionic/glibc/libSystem pthread_getspecific) in --lib mode or x28 in standalone mode.
+def xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc):
     m = xa_list_len(params)
+    cls_list = xa_be_a64_classify_args(params, tgt_desc, 0)
     gc_bytes = xa_be_a64_align_up(al_wrap((al_wrap((m + 3)) * 8)), 16)
     tramp_fp_off = al_wrap((gc_bytes - 16))
     base = gc_bytes
@@ -28784,6 +28898,11 @@ def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_l
     a3 = xa_be_a64_tramp_save_regs(sym("d"), c_fprs, a2)
     a4 = xa_be_a64_tramp_save_regs(sym("x"), in_gprs, a3)
     a5 = xa_be_a64_tramp_save_regs(sym("d"), in_fprs, a4)
+    a5b = (
+        cons([sym("bl"), "rt_lib_attach_tc"], a5)
+        if al_truthy(lib_p)
+        else cons([sym("mov-rr"), 0, 28], a5)
+    )
     a6 = (
         lambda __th_1:
             (
@@ -28792,14 +28911,11 @@ def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_l
                         lambda __th_3:
                             (
                                 lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_5)
-                                    )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_4))
-                            )(cons([sym("mov-rr"), 28, 0], __th_3))
-                    )(cons([sym("cbz"), 0, fail_lbl], __th_2))
-            )(cons([sym("bl"), "rt_lib_attach_tc"], __th_1))
-    )(a5)
+                                    xa_be_a64_emit_load_off_onto(sym("x"), 26, 28, 70024, 17, __th_4)
+                            )(xa_be_a64_emit_load_off_onto(sym("x"), 27, 28, 70016, 17, __th_3))
+                    )(cons([sym("mov-rr"), 28, 0], __th_2))
+            )(cons([sym("cbz"), 0, fail_lbl], __th_1))
+    )(a5b)
     a7 = (
         lambda __th_1:
             (
@@ -28871,7 +28987,7 @@ def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_l
                                     xa_be_a64_tramp_marshal_ret(ret_ty, ret_off, __th_4)
                             )(cons([sym("bl"), alien_fn], __th_3))
                     )(xa_be_a64_tramp_load_alien_args(0, m, __th_2))
-            )(xa_be_a64_tramp_marshal_args(params, 0, 0, 0, base, __th_1))
+            )(xa_be_a64_tramp_marshal_args_cls(params, cls_list, base, frame_sz, __th_1))
     )(a9)
     a11 = (
         lambda __th_1:
@@ -28996,6 +29112,38 @@ def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_l
             )(cons([sym("lbl"), fail_lbl], __th_1))
     )(a14)
     return reverse(a15)
+
+# Emit an AArch64 C-ABI export trampoline with explicit lib-p mode and resolved AIR function label.
+def xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, lib_p):
+    c_sym = xa_ffi_exp_c_sym(export_decl)
+    alien_fn = (alien_fn_lbl if stringp(alien_fn_lbl) else str(xa_ffi_exp_alien_fn(export_decl)))
+    params = xa_ffi_exp_params(export_decl)
+    ret_ty = xa_ffi_exp_ret(export_decl)
+    return xa_be_a64_emit_c_tramp_core(c_sym, alien_fn, params, ret_ty, lib_p, tgt_desc)
+
+# Emit an AArch64 C-ABI export trampoline targeting resolved AIR label alien-fn-lbl (defaults to --lib mode).
+def xa_be_a64_emit_export_c_tramp_lbl(export_decl, lib_pfx, tgt_desc, alien_fn_lbl):
+    return xa_be_a64_emit_export_c_tramp_lbl_opts(export_decl, lib_pfx, tgt_desc, alien_fn_lbl, True)
+
+# Tail-recursively emit AArch64 internal-linkage C-ABI trampolines for static ffi-callback descriptors.
+def xa_be_a64_emit_callback_tramps_loop(cbs, lib_p, tgt_desc, fn_lbl_map, acc):
+    if (cbs is None):
+        return reverse(acc)
+    else:
+        cb = head(cbs)
+        cb_lbl = nth(0, cb)
+        afn = nth(1, cb)
+        params = nth(2, cb)
+        ret_ty = nth(3, cb)
+        k = string_downcase(str(afn))
+        hit = (None if (fn_lbl_map is None) else xa_sb_get(k, fn_lbl_map))
+        flbl = (xa_be_a64_fn_lbl(k, fn_lbl_map) if (hit is None) else head(tail(hit)))
+        tir = xa_be_a64_emit_c_tramp_core(cb_lbl, flbl, params, ret_ty, lib_p, tgt_desc)
+        return xa_be_a64_emit_callback_tramps_loop(tail(cbs), lib_p, tgt_desc, fn_lbl_map, xa_rev_prepend(tir, acc))
+
+# Emit AArch64 static internal-linkage C-ABI callback trampolines for all ffi-callback descriptors.
+def xa_be_a64_emit_callback_tramps(cbs, lib_p, tgt_desc, fn_lbl_map):
+    return xa_be_a64_emit_callback_tramps_loop(cbs, lib_p, tgt_desc, fn_lbl_map, None)
 
 # Emit an AArch64 C-ABI export trampoline using the export-decl's alien-fn name directly.
 def xa_be_a64_emit_export_c_tramp(export_decl, lib_pfx, tgt_desc):

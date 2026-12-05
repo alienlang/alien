@@ -7440,6 +7440,11 @@ pub fn xan_audit_expr(expr: Val, bnd: Val, ctx: Val, allowed: Val, effects: Val,
                 None,
                 concat("Purity violation in ", ctx, ": pure code cannot call effectful function ", hd.to_string())
             )
+        } else if (al_eq(hd, sym("ffi-callback")) && (!bnd.contains_key(hd))) {
+            cons(
+                None,
+                concat("Purity violation in ", ctx, ": ffi-callback is an opaque !ffi effect (static C callback address) and is not modeled in pure verification; annotate the function !ffi")
+            )
         } else if (al_truthy(xan_pure_special_p(hd)) ||
             al_truthy(xan_pure_builtin_p(hd)) ||
             allowed.contains_key(hd)) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 868 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 871 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -7032,6 +7032,8 @@ pub fn xa_air_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
             } else if ((c0 == 95) && (hn == "__xa_vec_lit")) {
                 let r = xa_air_l_emit_vec_data(xa_air_list_to_vec(args), st);
                 xa_air_l_return(vec![sym("ok"), head(r)], in_tail, want_mv, kstk, tail(r))
+            } else if ((c0 == 95) && (hn == "__xa_ffi_cb")) {
+                xa_air_l_lower_ffi_cb(expr, in_tail, want_mv, kstk, st)
             } else if ((c0 == 95) && (hn == "__xa_uniq")) {
                 if (argc < 2) {
                     xa_air_l_cont(vec![sym("err"), "air-lower: malformed __xa_uniq"], kstk, st)
@@ -9767,8 +9769,47 @@ pub fn xa_air_l_ext_marshal_one(v: Val, ty: Val, st: Val) -> Val {
         xa_air_l_emit1("fa", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_val_to_bool"], vec![sym("var"), v]], st)
     } else if (ty == "c-str") {
         xa_air_l_emit1("fa", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_val_to_cstr_buf"], vec![sym("var"), v]], st)
+    } else if al_truthy(xa_ffi_c_fn_ty_p(ty)) {
+        xa_air_l_emit1("fa", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_val_to_u64"], vec![sym("var"), v]], st)
     } else {
         xa_air_l_emit1("fa", "i64", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_val_to_i64"], vec![sym("var"), v]], st)
+    }
+}
+
+/// Lower a canonical `(__xa_ffi_cb "afn" "names" "sig")` form to the address of its static C-ABI trampoline label
+/// (`l.sym.addr`, privileged) boxed as a `c-ptr` value; the label comes from the module callback table seeded in data-tbl.
+pub fn xa_air_l_lower_ffi_cb(expr: Val, in_tail: Val, want_mv: Val, kstk: Val, st: Val) -> Val {
+    if (!al_truthy(xa_ffi_cb_canon_p(expr))) {
+        xa_air_l_cont(vec![sym("err"), "air-lower: malformed internal ffi-callback form"], kstk, st)
+    } else {
+        let cb = xa_ffi_cb_decode(expr);
+        let lbl = xa_air_l_st_datatbl(st).get(concat("CB:", xa_ffi_cb_sig_key(nth(1, cb), nth(2, cb), nth(3, cb))));
+        if (!stringp(lbl)) {
+            xa_air_l_cont(vec![sym("err"), concat("air-lower: ffi-callback trampoline label not registered for ", nth(1, cb))], kstk, st)
+        } else {
+            let st0 = xa_air_l_st_add_cap(st, 512);
+            let ra = xa_air_l_emit1("cba", "i64", "l.sym.addr", vec![vec![sym("imm-sym"), lbl]], st0);
+            let rv = xa_air_l_emit1("cbv", "val", "call.rt", vec![vec![sym("imm-sym"), "rt_ffi_u64_to_val"], vec![sym("var"), head(ra)]], tail(ra));
+            xa_air_l_return(vec![sym("ok"), head(rv)], in_tail, want_mv, kstk, tail(rv))
+        }
+    }
+}
+
+/// Seed a lowering data table with `"CB:<sig-key>" -> "__alien_cb_<N>_<fn>"` entries from a callback key map.
+pub fn xa_air_l_seed_cb_tbl(ks: Val, cb_map: Val, tbl: Val) -> Val {
+    if ks.is_none() {
+        tbl
+    } else {
+        xa_air_l_seed_cb_tbl(tail(ks), cb_map, map_put(tbl, concat("CB:", head(ks)), cb_map.get(head(ks))))
+    }
+}
+
+/// Build the initial lowering data table holding the module's callback labels (empty map when there are none).
+pub fn xa_air_l_cb_data_tbl(cb_map: Val) -> Val {
+    if (cb_map.is_none() || (cb_map.len() == 0)) {
+        HashMap::new()
+    } else {
+        xa_air_l_seed_cb_tbl(map_keys(cb_map), cb_map, HashMap::new())
     }
 }
 
@@ -9876,7 +9917,7 @@ pub fn xa_air_l_cmod_add_externs(exts: Val, fn_sigs: Val) -> Val {
 
 /// Lower a module's top-level S-expression forms into an AIR-H module, supporting custom entry name,
 /// pure-closure flag, and external function signatures.
-pub fn xa_air_lower_mod_forms_ext(mod_name: Val, forms: Val, top_fn_name: Val, pure_clo_verified: Val, ext_sigs: Val) -> Val {
+pub fn xa_air_lower_mod_forms_ext(mod_name: Val, forms0: Val, top_fn_name: Val, pure_clo_verified: Val, ext_sigs: Val) -> Val {
     let mn = {
         let s = xa_air_ident_str(mod_name);
         if stringp(s) {
@@ -9893,17 +9934,19 @@ pub fn xa_air_lower_mod_forms_ext(mod_name: Val, forms: Val, top_fn_name: Val, p
             "xa_main"
         }
     } }) });
-    if (!al_truthy(xa_air_proper_list_p(forms))) {
+    if (!al_truthy(xa_air_proper_list_p(forms0))) {
         xa_air_err("air-lower: forms must be a proper list")
     } else {
+        let forms = head(xa_ffi_cb_rewrite_body(forms0));
+        let cb_map = tail(xa_ffi_collect_callbacks_forms(forms));
         let sr = xa_air_l_scan_top_loop(forms, (if ext_sigs.is_none() { HashMap::new() } else { ext_sigs }), None, None, tfn);
         if al_truthy(xa_air_err_p(sr)) {
             sr
         } else {
             let fn_sigs = nth(0, tail(sr));
             let defs = nth(1, tail(sr));
-            let has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs);
-            let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, 0);
+            let has_ext = al_or(xa_air_l_has_extern_c_sigs_p(fn_sigs), || (cb_map.len() > 0));
+            let st0 = xa_air_l_mk_st(fn_sigs, xa_air_l_cb_data_tbl(cb_map), None, 0);
             let st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn);
             let lr = xa_air_l_lower_defs_loop(defs, st0a, None);
             if al_truthy(xa_air_err_p(lr)) {
@@ -13479,8 +13522,10 @@ pub fn xa_air_l_lower_mod_cmod_opts(cmod: Val, top_fn: Val, opts: Val) -> Val {
     } else {
         let fn_sigs = nth(0, tail(sr));
         let defs = nth(1, tail(sr));
-        let has_ext = xa_air_l_has_extern_c_sigs_p(fn_sigs);
-        let st0 = xa_air_l_mk_st(fn_sigs, HashMap::new(), None, 0);
+        let cb_map = xa_ffi_collect_callback_map(cmod);
+        let has_cb = ((!cb_map.is_none()) && (cb_map.len() > 0));
+        let has_ext = al_or(xa_air_l_has_extern_c_sigs_p(fn_sigs), || has_cb);
+        let st0 = xa_air_l_mk_st(fn_sigs, xa_air_l_cb_data_tbl(cb_map), None, 0);
         let st0a = xa_air_l_st_set_opts(st0, pure_clo_verified, None, None, tfn);
         let lr = xa_air_l_lower_defs_loop(defs, st0a, None);
         if al_truthy(xa_air_err_p(lr)) {

@@ -8295,6 +8295,12 @@ end, Ng2_12};
             true -> {values, al_car(Args), Genv};
             false -> xae_raise("quote expects 1 arg")
         end;
+        'ffi-callback' -> xae_raise(
+            ("FFI error: cannot execute ffi-callback '" ++ case ((is_list(Args) andalso Args =/= []) andalso is_atom(al_car(Args))) of
+                true -> al_str(al_car(Args));
+                false -> "?"
+            end ++ "' in alien-eval interpreter (static C callbacks are an opaque !ffi effect; compile with --out-obj)")
+        );
         'let' -> case ((not (is_list(Args) andalso Args =/= [])) orelse (not al_pairp(al_cdr(Args)))) of
             true -> xae_raise("Malformed let");
             false ->

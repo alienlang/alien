@@ -1686,6 +1686,11 @@ def xal_check_expr_pure_loop(stk, ctx, allowed, effects, vmap, tmap, epset):
                     None,
                     ("purity violation in " + ctx + ": pure code cannot call effectful function " + str(hd) + " (" + effects.get(hd) + ")")
                 )
+            elif (al_eq(hd, sym("ffi-callback")) and (not (hd in bnd))):
+                return cons(
+                    None,
+                    ("purity violation in " + ctx + ": ffi-callback is an opaque !ffi effect (static C callback address) with no Lean 4 model; annotate the function !ffi")
+                )
             elif (al_truthy(xal_proper_list_p(tail(expr))) and
                 al_truthy(xal_pure_builtin_p(hd)) and
                 (not (hd in bnd)) and
