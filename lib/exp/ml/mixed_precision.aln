@@ -3,6 +3,11 @@
 ;;;
 ;;; 100% pure (--caps none). Runs linear/matmul projections in bf16 or f16 while keeping
 ;;; RMSNorm, Softmax, residual accumulations, CrossEntropy, and master weights in f32.
+;;; CR1-W1 begin
+;;; On native AVX-512 BF16 CPU, a single-row linear projection with transposed weights
+;;; uses a different reduction tree than a multi-row projection. Results are stable
+;;; across thread counts, but a row need not be bit-identical when batched.
+;;; CR1-W1 end
 
 (module exp.ml.mixed_precision
   (import exp.ml.num :as num)
@@ -18,6 +23,9 @@
           autocast-linear autocast-causal-sdpa autocast-causal-mha
           autocast-swiglu autocast-transformer-block
           autocast-minigpt-forward autocast-minigpt-loss
+          ;; CR1-W1 begin
+          autocast-mlp-fwd
+          ;; CR1-W1 end
           GradScaler make-gradscaler gradscaler-p
           gradscaler-scale gradscaler-growth-factor gradscaler-backoff-factor
           gradscaler-growth-interval gradscaler-good-steps
@@ -278,6 +286,53 @@
               (flat-logits (ten/t-reshape logits (list bs v)))
               (flat-targets (ten/t-reshape y-ids (list bs))))
          (ops/t-cross-entropy flat-logits flat-targets ignore-idx)))))
+
+  ;; CR1-W1 begin
+  ;; Applies an f32 pointwise activation by symbol ('relu, 'silu, 'gelu, 'tanh, 'sigmoid, 'none).
+  (def- autocast-apply-act ((act sym) (x ten/Tensor)) -> ten/Tensor
+    (cond
+      ((eq act 'relu) (ops/t-relu x))
+      ((eq act 'silu) (ops/t-silu x))
+      ((eq act 'gelu) (ops/t-gelu x))
+      ((eq act 'tanh) (ops/t-tanh x))
+      ((eq act 'sigmoid) (ops/t-sigmoid x))
+      ((eq act 'none) x)
+      (t (error (cat "mixed_precision: unsupported activation: " (str act))))))
+
+  ;; Evaluates MLP layers idx .. num-layers - 1 using autocast-linear GEMMs and f32 activations.
+  (def- autocast-mlp-loop ((policy AutocastPolicy)
+                           (params (map str ten/Tensor))
+                           (prefix str)
+                           (idx i64)
+                           (num-layers i64)
+                           (activation sym)
+                           (final-act-p bool)
+                           (x ten/Tensor)) -> ten/Tensor
+    (if (fx>= idx num-layers)
+      x
+      (let* ((base (cat prefix (cat "." (str idx))))
+             (w (param-get params (cat base ".w")))
+             (b (map-get-or params (cat base ".b") nil))
+             (y (autocast-linear policy x w b))
+             (last-p (fx= (fx+ idx 1) num-layers))
+             (y2 (if (and last-p (not final-act-p))
+                   y
+                   (autocast-apply-act activation y))))
+        (autocast-mlp-loop policy params prefix (fx+ idx 1) num-layers activation final-act-p y2))))
+
+  ;; Runs a RecSys-style MLP (<prefix>.<i>.{w,b}) under autocast (bf16/f16 GEMMs, f32 bias and activations).
+  (def autocast-mlp-fwd ((policy AutocastPolicy)
+                         (params (map str ten/Tensor))
+                         (prefix str)
+                         (num-layers i64)
+                         (activation sym)
+                         (final-act-p bool)
+                         (x ten/Tensor)) -> ten/Tensor
+    (let ((_dt (policy-compute-dtype policy)))
+      (if (fx<= num-layers 0)
+        (error "autocast-mlp-fwd: num-layers must be positive")
+        (autocast-mlp-loop policy params prefix 0 num-layers activation final-act-p x))))
+  ;; CR1-W1 end
 
   ;; ---------------------------------------------------------------------------
   ;; Dynamic GradScaler for overflow-safe mixed-precision training
