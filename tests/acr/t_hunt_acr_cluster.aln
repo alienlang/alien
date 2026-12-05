@@ -1,5 +1,6 @@
 ;;; Distributed registry, monitor churn, and TLS stream regression.
-;;; Run with ALIEN_NODE_COOKIE=acr_cluster_test_cookie_01234567 (loopback only).
+;;; Re-executes itself once under ALIEN_NODE_COOKIE=acr_cluster_test_cookie_01234567 (loopback only), so the
+;;; ACR test runners can run it like any other fixture.
 
 (import acr_cluster :as cluster)
 (import acr_net :as net)
@@ -175,22 +176,41 @@
         (net/acr-tcp-close lfd)
         (check "deadline shared by TLS fragments" (null r))))))
 
+;; Read a child's remaining stdout lines until EOF.
+(def- drain-lines ((h i64) (acc str)) -> str (!io !exec)
+  (let ((ln (proc-read-line h)))
+    (if (null ln) acc (drain-lines h (cat acc ln "\n")))))
+
+;; Re-run this binary under the loopback test cookie, relaying its output and exit status.
+(def- relaunch-with-cookie ((exe str)) -> i64 (!io !fs-ro !exec)
+  (let* ((h (proc-spawn (append (list "/usr/bin/env" "ALIEN_NODE_COOKIE=acr_cluster_test_cookie_01234567")
+                          (append (exec-prefix exe) (list "--with-cookie")))))
+         (out (drain-lines h ""))
+         (rc (proc-wait h)))
+    (if (fx> (len out) 0) (print out) nil)
+    rc))
+
+;; Run the registry, distributed, and TLS cases as the cookie-bearing parent node.
+(def- parent-main ((exe str)) -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
+  (let* ((base (fx+ 31500 (fxand (fxshr (sys-time-ns) 10) 1023)))
+         (started (start 201 base 16))
+         (c (car started))
+         (cert (tls/acr-tls-self-signed-cert))
+         (pin (tls/acr-tls-cert-pubkey (car cert))))
+    (registry-case c (cdr started))
+    (distributed c exe (cdr started))
+    (check "stop registry" (cluster/cluster-stop c))
+    (if (null pin) (error "fixture certificate missing pin")
+      (progn
+        (check "TLS pipelined stream" (tls-stream (car cert) (cdr cert) pin))
+        (tls-budget (car cert) (cdr cert) pin)))
+    (print "PASS t_hunt_acr_cluster: registry, 4608 cancellations, 8192 ordered messages, TLS stream and budget")
+    0))
+
 ;; Run registry and wire cases with one explicit process role for ACR-over-TCP.
 (def xa-cli-main () -> i64 (!io !fs-ro !exec !net !actors !try !dyn)
   (let ((args (sys-argv)))
-    (if (and (fx>= (len args) 3) (equal (nth 1 args) "child"))
-      (child (int (nth 2 args)))
-      (let* ((base (fx+ 31500 (fxand (fxshr (sys-time-ns) 10) 1023)))
-             (started (start 201 base 16))
-             (c (car started))
-             (cert (tls/acr-tls-self-signed-cert))
-             (pin (tls/acr-tls-cert-pubkey (car cert))))
-        (registry-case c (cdr started))
-        (distributed c (car args) (cdr started))
-        (check "stop registry" (cluster/cluster-stop c))
-        (if (null pin) (error "fixture certificate missing pin")
-          (progn
-            (check "TLS pipelined stream" (tls-stream (car cert) (cdr cert) pin))
-            (tls-budget (car cert) (cdr cert) pin)))
-        (print "PASS t_hunt_acr_cluster: registry, 4608 cancellations, 8192 ordered messages, TLS stream and budget")
-        0))))
+    (cond
+      ((and (fx>= (len args) 3) (equal (nth 1 args) "child")) (child (int (nth 2 args))))
+      ((and (fx>= (len args) 2) (equal (nth 1 args) "--with-cookie")) (parent-main (car args)))
+      (t (relaunch-with-cookie (car args))))))

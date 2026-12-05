@@ -1,0 +1,471 @@
+;;; tests/acr/t_hunt_r29_tls_ws_hardening.aln -- Round 29 adversarial regressions for acr_tls and acr_ws
+;;; Covers exact CLOCK_REALTIME x509-now-seconds, X.509 cycle DoS / anchor EKU / RSA-PSS params /
+;;; DNS wildcards, HRR ClientHello2 random & single-share rules, HTTPS strict RFC 9112 framing,
+;;; and acr_ws Slowloris header/frame deadlines, 0-byte continuation flood caps, close drain, frames and
+;;; fragments that straddle short receive deadlines, and the per-second Ping flood cap.
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_ws :as ws)
+
+;; Abort with a focused diagnostic when ok is false.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_hunt_r29_tls_ws FAIL: " label))))
+
+;; Require a non-nil value or abort with label.
+(def- (require-val a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "t_hunt_r29_tls_ws FAIL: nil " label)) v))
+
+;; Encode 16-bit big-endian integer.
+(def- be16 ((v i64)) -> str
+  (cat (bytes-byte (fxshr v 8)) (bytes-byte v)))
+
+;; Encode 24-bit big-endian integer.
+(def- be24 ((v i64)) -> str
+  (cat (bytes-byte (fxshr v 16)) (be16 v)))
+
+;; Produce n zero bytes tail-recursively.
+(def- zbytes-loop ((n i64) (acc (list str))) -> str
+  (cond
+    ((fx<= n 0) (bytes-concat acc))
+    ((fx>= n 8) (zbytes-loop (fx- n 8) (cons (bytes-u64 0) acc)))
+    (t (zbytes-loop 0 (cons (sub (bytes-u64 0) 0 n) acc)))))
+
+;; Return a string of n zero bytes.
+(def- zbytes ((n i64)) -> str
+  (zbytes-loop n nil))
+
+;; Read exact n bytes from TCP fd or return nil on EOF/timeout.
+(def- raw-read-exact ((fd i64) (n i64) (acc str)) -> (? str) !io
+  (if (fx>= (len acc) n)
+    acc
+    (let ((chunk (net/acr-tcp-read-opt fd (fx- n (len acc)) 2000)))
+      (if (or (null chunk) (equal chunk "")) nil (raw-read-exact fd n (cat acc chunk))))))
+
+;; Read all decrypted TLS application bytes until close_notify.
+(def- tls-read-all ((conn tls/TLSConnection) (acc str)) -> (? str) !io
+  (let ((rd (tls/acr-tls-read conn 3000)))
+    (cond
+      ((null rd) nil)
+      ((eq (cdr rd) 'eof) (progn (tls/acr-tls-close (car rd)) acc))
+      (t (tls-read-all (car rd) (cat acc (str (cdr rd))))))))
+
+;; HTTPS handler returning the observed method and body length/content.
+(def- (echo-handler q) ((req (map sym q))) -> (map sym str)
+  (map ':status "200" ':body (cat "M=" (str (get req ':method)) "|B=" (str (get req ':body)))))
+
+;; Send a raw HTTP wire payload over pinned TLS and return the server's raw response or nil.
+(def- raw-https-send ((port i64) (pin str) (wire str)) -> (? str) (!io !fs-ro)
+  (let ((conn (tls/acr-tls-connect-pinned "127.0.0.1" port pin 4000)))
+    (if (null conn)
+      nil
+      (let ((c2 (tls/acr-tls-write conn wire)))
+        (if (null c2) nil (tls-read-all c2 ""))))))
+
+;; Verify strict RFC 9112 HTTPS server framing and 0-byte body slicing when Content-Length is absent.
+(def- test-https-framing () -> bool (!io !fs-ro !actors !dyn)
+  (assert-ok "acr-tls-self-check" (tls/acr-tls-self-check))
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (pin (require-val "https-pin" (tls/acr-tls-cert-pubkey (car cert))))
+         (h (tls/acr-https-start 0 echo-handler (car cert) (cdr cert)))
+         (port (tls/acr-https-port h)))
+    (let ((r-nocl (require-val "nocl-resp"
+                    (raw-https-send port pin "GET /echo HTTP/1.1\r\nHost: x\r\n\r\nSMUGGLED"))))
+      (assert-ok "no-CL-slices-trailing-body" (fx>= (string-find r-nocl "\r\n\r\nM=GET|B=" 0) 0))
+      (assert-ok "no-CL-no-smuggled-bytes" (fx< (string-find r-nocl "SMUGGLED" 0) 0)))
+    (assert-ok "bare-cr-hides-te-rejected"
+      (null (raw-https-send port pin "POST /e HTTP/1.1\r\nX: a\rTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\nbody")))
+    (assert-ok "space-before-colon-te-rejected"
+      (null (raw-https-send port pin "POST /e HTTP/1.1\r\nTransfer-Encoding : chunked\r\n\r\n")))
+    (assert-ok "space-before-colon-cl-rejected"
+      (null (raw-https-send port pin "POST /e HTTP/1.1\r\nContent-Length : 4\r\n\r\nbody")))
+    (assert-ok "bare-lf-rejected"
+      (null (raw-https-send port pin "GET /e HTTP/1.1\r\nX: 1\nHost: x\r\n\r\n")))
+    (assert-ok "obs-fold-rejected"
+      (null (raw-https-send port pin "GET /e HTTP/1.1\r\nX: 1\r\n Content-Length: 4\r\n\r\n")))
+    (assert-ok "garbage-reqline-rejected"
+      (null (raw-https-send port pin "GARBAGE\r\n\r\n")))
+    (assert-ok "bad-http-version-rejected"
+      (null (raw-https-send port pin "GET /e HTTP/9.9\r\nHost: x\r\n\r\n")))
+    (tls/acr-https-stop h))
+  (print "  HTTPS strict framing & no-CL slicing: PASS")
+  t)
+
+;; Build a raw TLS 1.3 ClientHello record with explicit random and optional P-256 / X25519 shares.
+(def- raw-ch ((sid str) (rand32 str) (with-p256 bool) (with-x25519 bool)) -> str
+  (let* ((ks-p (if with-p256 (cat (be16 23) (be16 65) (bytes-byte 4) (zbytes 64)) ""))
+         (ks-x (if with-x25519 (cat (be16 29) (be16 32) (bytes-byte 9) (zbytes 31)) ""))
+         (ks (cat ks-p ks-x))
+         (exts (cat (be16 43) (be16 3) (bytes-byte 2) (be16 772)
+                    (be16 10) (be16 6) (be16 4) (be16 23) (be16 29)
+                    (be16 13) (be16 4) (be16 2) (be16 2055)
+                    (be16 51) (be16 (fx+ 2 (len ks))) (be16 (len ks)) ks))
+         (body (cat (be16 771) rand32 (bytes-byte (len sid)) sid (be16 2) (be16 4867)
+                    (bytes-byte 1) (bytes-byte 0) (be16 (len exts)) exts))
+         (msg (cat (bytes-byte 1) (be24 (len body)) body)))
+    (cat (bytes-byte 22) (be16 769) (be16 (len msg)) msg)))
+
+;; Drive one HRR exchange with custom ClientHello2 random and share list; return ServerHello type byte or -1.
+(def- hrr-probe ((rand2 str) (ch2-p256 bool)) -> i64 (!io !fs-ro !actors)
+  (let* ((cert (tls/acr-tls-self-signed-cert))
+         (lr (require-val "hrr-listen" (net/acr-tcp-listen-opt 0)))
+         (lfd (car lr))
+         (port (cdr lr))
+         (_srv (spawn (lambda () (tls/acr-tls-accept lfd (car cert) (cdr cert) 3000)) nil))
+         (fd (require-val "hrr-conn" (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+         (sid "hrsid")
+         (rand1 (zbytes 32))
+         (_w1 (net/acr-tcp-write-opt fd (raw-ch sid rand1 t nil) 2000))
+         (hdr (require-val "hrr-hdr" (raw-read-exact fd 5 "")))
+         (_hrr (require-val "hrr-body" (raw-read-exact fd (fxor (fxshl (byte hdr 3) 8) (byte hdr 4)) "")))
+         (_ccs (require-val "hrr-ccs" (raw-read-exact fd 6 "")))
+         (_w2 (net/acr-tcp-write-opt fd (raw-ch sid rand2 ch2-p256 t) 2000))
+         (nxt (raw-read-exact fd 6 "")))
+    (net/acr-tcp-close fd)
+    (net/acr-tcp-close lfd)
+    (if (null nxt) -1 (byte nxt 5))))
+
+;; Verify RFC 8446 4.1.2 / 4.2.8 ClientHello2 random match and single-selected-share enforcement.
+(def- test-hrr-clienthello2 () -> bool (!io !fs-ro !actors)
+  (let ((same-rand (zbytes 32))
+        (diff-rand (cat (bytes-byte 7) (zbytes 31))))
+    (assert-ok "hrr-ch2-diff-random-rejected" (fx= (hrr-probe diff-rand nil) -1))
+    (assert-ok "hrr-ch2-multi-share-rejected" (fx= (hrr-probe same-rand t) -1))
+    (assert-ok "hrr-ch2-valid-accepted" (fx= (hrr-probe same-rand nil) 2)))
+  (print "  HRR ClientHello2 random & single-share checks: PASS")
+  t)
+
+;; Read OpenSSL s_server's ephemeral listening port announcement.
+(def- server-port ((proc i64) (remaining i64)) -> i64 !exec
+  (if (fx<= remaining 0)
+    (error "t_hunt_r29_tls_ws FAIL: OpenSSL readiness timeout")
+    (let ((line (proc-read-line proc))
+          (prefix "ACCEPT 127.0.0.1:"))
+      (cond
+        ((null line) (error "t_hunt_r29_tls_ws FAIL: OpenSSL exited"))
+        ((fx= (string-find line prefix 0) 0) (int (sub line (len prefix) (len line))))
+        (t (server-port proc (fx- remaining 1)))))))
+
+;; Start OpenSSL s_server once and return whether acr-tls-connect-ca succeeds.
+(def- openssl-connect-ca ((cert str) (key str) (chain str) (ca str)) -> bool (!io !fs-ro !exec)
+  (let* ((args (if (equal chain "")
+                 (list "/usr/bin/timeout" "15" "/usr/bin/openssl" "s_server"
+                   "-accept" "127.0.0.1:0" "-cert" cert "-key" key
+                   "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www")
+                 (list "/usr/bin/timeout" "15" "/usr/bin/openssl" "s_server"
+                   "-accept" "127.0.0.1:0" "-cert" cert "-key" key "-cert_chain" chain
+                   "-tls1_3" "-ciphersuites" "TLS_CHACHA20_POLY1305_SHA256" "-naccept" "1" "-www")))
+         (srv (proc-spawn args))
+         (port (server-port srv 12))
+         (conn (tls/acr-tls-connect-ca "127.0.0.1" port "localhost" ca)))
+    (if (not (null conn)) (tls/acr-tls-close conn) nil)
+    (proc-wait srv)
+    (not (null conn))))
+
+;; Repeatedly generate a fresh cert and verify immediate CA handshake succeeds with zero clock lag.
+(def- fresh-cert-loop ((dir str) (n i64)) -> bool (!io !fs-ro !exec)
+  (if (fx<= n 0)
+    t
+    (let ((cmd (cat "set -e; "
+                 "openssl req -new -key " dir "/fresh.key -out " dir "/fresh.csr -subj /CN=localhost; "
+                 "openssl x509 -req -in " dir "/fresh.csr -CA " dir "/root.pem -CAkey " dir "/root.key"
+                 " -CAcreateserial -out " dir "/fresh.pem -days 2 -sha256 -extfile " dir "/leaf.ext")))
+      (assert-ok "gen-fresh-cert" (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0))
+      (assert-ok "immediate-fresh-cert-accepted"
+        (openssl-connect-ca (cat dir "/fresh.pem") (cat dir "/fresh.key") "" (cat dir "/root.pem")))
+      (fresh-cert-loop dir (fx- n 1)))))
+
+;; Verify exact CLOCK_REALTIME cert validity, X.509 cycle DoS bound, anchor EKU, and RSA-PSS parameter binding.
+(def- test-x509-openssl () -> bool (!io !fs-ro !exec)
+  (let ((avail (sys-exec (list "/bin/sh" "-c"
+                  "test -x /usr/bin/openssl && test -x /usr/bin/timeout && test -x /usr/bin/mktemp") "")))
+    (if (not (fx= (car avail) 0))
+      (progn (print "[SKIP] t_hunt_r29_tls_ws OpenSSL X.509 checks: openssl/timeout/mktemp not found") t)
+      (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/acr-r29-x509.XXXXXXXX") ""))
+             (line (nth 1 mk))
+             (dir (sub line 0 (fx- (len line) 1)))
+             (cmd (cat "set -eu; chmod 700 " dir
+                    "; printf 'subjectAltName=DNS:localhost\\nbasicConstraints=critical,CA:FALSE\\nkeyUsage=critical,digitalSignature\\nextendedKeyUsage=serverAuth\\n' > " dir "/leaf.ext"
+                    "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/root.key"
+                    "; openssl req -new -x509 -key " dir "/root.key -out " dir "/root.pem -days 5 -sha256 -subj /CN=R29-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign"
+                    "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/fresh.key"
+                    "; openssl genpkey -algorithm Ed25519 -out " dir "/loop.key"
+                    "; openssl req -new -x509 -key " dir "/loop.key -out " dir "/loop.pem -days 5 -subj /CN=Loop-CA -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign"
+                    "; cat " dir "/loop.pem " dir "/loop.pem > " dir "/loopchain.pem"
+                    "; openssl genpkey -algorithm Ed25519 -out " dir "/loopleaf.key"
+                    "; openssl req -new -key " dir "/loopleaf.key -out " dir "/loopleaf.csr -subj /CN=localhost"
+                    "; openssl x509 -req -in " dir "/loopleaf.csr -CA " dir "/loop.pem -CAkey " dir "/loop.key -CAcreateserial -out " dir "/loopleaf.pem -days 2 -extfile " dir "/leaf.ext"
+                    "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/emailroot.key"
+                    "; openssl req -new -x509 -key " dir "/emailroot.key -out " dir "/emailroot.pem -days 5 -sha256 -subj /CN=Email-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -addext extendedKeyUsage=emailProtection"
+                    "; openssl ecparam -name prime256v1 -genkey -noout -out " dir "/emailleaf.key"
+                    "; openssl req -new -key " dir "/emailleaf.key -out " dir "/emailleaf.csr -subj /CN=localhost"
+                    "; openssl x509 -req -in " dir "/emailleaf.csr -CA " dir "/emailroot.pem -CAkey " dir "/emailroot.key -CAcreateserial -out " dir "/emailleaf.pem -days 2 -sha256 -extfile " dir "/leaf.ext"
+                    "; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out " dir "/pssroot.key"
+                    "; openssl req -new -x509 -key " dir "/pssroot.key -out " dir "/pssroot.pem -days 5 -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -subj /CN=PSS-Root -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign"
+                    "; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out " dir "/pssleaf.key"
+                    "; openssl req -new -key " dir "/pssleaf.key -out " dir "/pssleaf.csr -subj /CN=localhost"
+                    "; openssl x509 -req -in " dir "/pssleaf.csr -CA " dir "/pssroot.pem -CAkey " dir "/pssroot.key -CAcreateserial -out " dir "/pssleaf_ok.pem -days 2 -sha256 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:32 -extfile " dir "/leaf.ext"
+                    "; openssl x509 -req -in " dir "/pssleaf.csr -CA " dir "/pssroot.pem -CAkey " dir "/pssroot.key -CAcreateserial -out " dir "/pssleaf_bad.pem -days 2 -sha512 -sigopt rsa_padding_mode:pss -sigopt rsa_pss_saltlen:64 -extfile " dir "/leaf.ext")))
+        (assert-ok "x509-fixtures" (fx= (car (sys-exec (list "/bin/sh" "-c" cmd) "")) 0))
+        (fresh-cert-loop dir 5)
+        (let* ((t0 (sys-time-ns))
+               (cyc (openssl-connect-ca (cat dir "/loopleaf.pem") (cat dir "/loopleaf.key")
+                      (cat dir "/loopchain.pem") (cat dir "/root.pem")))
+               (cyc-ms (/ (- (sys-time-ns) t0) 1000000)))
+          (assert-ok "x509-cycle-rejected" (not cyc))
+          (assert-ok (cat "x509-cycle-bounded (" (str cyc-ms) " ms)") (< cyc-ms 2000)))
+        (assert-ok "x509-anchor-email-eku-rejected"
+          (not (openssl-connect-ca (cat dir "/emailleaf.pem") (cat dir "/emailleaf.key") "" (cat dir "/emailroot.pem"))))
+        (assert-ok "x509-rsa-pss-sha256-accepted"
+          (openssl-connect-ca (cat dir "/pssleaf_ok.pem") (cat dir "/pssleaf.key") "" (cat dir "/pssroot.pem")))
+        (assert-ok "x509-rsa-pss-sha512-rejected"
+          (not (openssl-connect-ca (cat dir "/pssleaf_bad.pem") (cat dir "/pssleaf.key") "" (cat dir "/pssroot.pem"))))
+        (sys-exec (list "/bin/rm" "-rf" dir) "")
+        (print "  X.509 CLOCK_REALTIME, cycle DoS, anchor EKU & RSA-PSS params: PASS")
+        t))))
+
+;; Messages sent by test WebSocket server handlers back to the main test actor.
+(data WsTestNotice
+  (WsTestDone (tag sym) (ms i64) (code i64) (was-nil bool))
+  (WsTestGot (seq i64) (kind sym) (size i64) (polls i64)))
+
+;; Trickle bytes one at a time spaced by delay-ms until done or peer closes.
+(def- trickle-bytes ((fd i64) (s str) (i i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx>= i (len s))
+    t
+    (let ((ok (net/acr-tcp-write-opt fd (sub s i (fx+ i 1)) 500)))
+      (if (null ok)
+        nil
+        (progn
+          (recv-match ((:after delay-ms) nil))
+          (trickle-bytes fd s (fx+ i 1) delay-ms))))))
+
+;; Send n masked 0-byte WebSocket continuation frames spaced by delay-ms.
+(def- send-zero-conts ((fd i64) (n i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (let ((ok (net/acr-tcp-write-opt fd (cat (bytes-byte 0) (bytes-byte 128) (zbytes 4)) 500)))
+      (if (null ok)
+        nil
+        (progn
+          (if (fx> delay-ms 0) (recv-match ((:after delay-ms) nil)) nil)
+          (send-zero-conts fd (fx- n 1) delay-ms))))))
+
+;; Build n concatenated masked 0-byte WebSocket continuation frames.
+(def- build-zero-conts ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (build-zero-conts (fx- n 1) (cons (cat (bytes-byte 0) (bytes-byte 128) (zbytes 4)) acc))))
+
+;; Perform a raw WebSocket HTTP/1.1 Upgrade on fd and return t if 101 was received.
+(def- raw-ws-handshake ((fd i64)) -> bool !io
+  (let* ((key (ws/acr-ws-base64-encode (zbytes 16)))
+         (req (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n"
+                   "Connection: Upgrade\r\nSec-WebSocket-Key: " key "\r\nSec-WebSocket-Version: 13\r\n\r\n"))
+         (wr (net/acr-tcp-write-opt fd req 2000))
+         (rd (if (null wr) nil (net/acr-tcp-read-opt fd 1024 2000))))
+    (and (not (null rd)) (fx>= (string-find rd "101 Switching Protocols" 0) 0))))
+
+;; Verify acr_ws Slowloris header deadline, 0-byte continuation deadline & flood cap, and close drain.
+(def- test-ws-hardening () -> bool (!io !fs-ro !actors !dyn)
+  (let ((parent (self))
+        (opts (ws/make-wsopts 65536 250 1000 50)))
+    ;; 1. Slowloris header trickle hits single 250ms upgrade deadline instead of resetting per byte.
+    (let* ((lr (require-val "ws-slow-listen" (net/acr-tcp-listen-opt 0)))
+           (lfd (car lr))
+           (port (cdr lr))
+           (_srv (spawn (lambda ()
+                          (let ((cfd (net/acr-tcp-accept-opt lfd 2000)))
+                            (if (null cfd)
+                              nil
+                              (let* ((t0 (sys-time-ns))
+                                     (c (ws/acr-ws-upgrade cfd opts))
+                                     (ms (/ (- (sys-time-ns) t0) 1000000)))
+                                (net/acr-tcp-close cfd)
+                                (send parent (WsTestDone 'slow-hdr ms 0 (null c)))))))
+                        nil))
+           (fd (require-val "ws-slow-conn" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+      (trickle-bytes fd "GET / HTTP/1.1\r\nHost: x\r\n" 0 80)
+      (net/acr-tcp-close fd)
+      (net/acr-tcp-close lfd)
+      (assert-ok "ws-slow-hdr-bounded"
+        (recv-match
+          ((WsTestDone tag ms _ is-nil) :when (eq tag 'slow-hdr) (and is-nil (< ms 1200)))
+          ((:after 3000) nil))))
+
+    ;; 2. 0-byte continuation trickle hits single 250ms deadline, and fast 600-frame flood hits 1008 cap.
+    (let* ((srv (require-val "ws-flood-srv"
+                  (ws/acr-ws-serve-opts 0
+                    (lambda ((c ws/WsConn))
+                      (let* ((t0 (sys-time-ns))
+                             (m (ws/acr-ws-recv-timeout c 250))
+                             (ms (/ (- (sys-time-ns) t0) 1000000))
+                             (code (if (null m) -1 (ws/wsmessage-code m))))
+                        (send parent (WsTestDone 'ws-recv ms code (null m)))))
+                    opts)))
+           (port (ws/acr-ws-port srv)))
+      ;; 2a. Slow 0-byte continuation trickle (10 frames * 80ms = 800ms > 250ms deadline)
+      (let ((fd1 (require-val "ws-trickle-conn" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+        (assert-ok "ws-trickle-hs" (raw-ws-handshake fd1))
+        (net/acr-tcp-write-opt fd1 (cat (bytes-byte 1) (bytes-byte 128) (zbytes 4)) 500)
+        (send-zero-conts fd1 10 80)
+        (net/acr-tcp-close fd1)
+        (assert-ok "ws-0byte-trickle-bounded"
+          (recv-match
+            ((WsTestDone tag ms _ is-nil) :when (eq tag 'ws-recv) (and is-nil (< ms 650)))
+            ((:after 3000) nil))))
+      ;; 2b. Fast 600-frame 0-byte continuation burst hits flood cap immediately with Close 1008
+      (let ((fd2 (require-val "ws-burst-conn" (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+        (assert-ok "ws-burst-hs" (raw-ws-handshake fd2))
+        (net/acr-tcp-write-opt fd2
+          (cat (bytes-byte 1) (bytes-byte 128) (zbytes 4) (build-zero-conts 600 nil)) 2000)
+        (assert-ok "ws-0byte-burst-1008"
+          (recv-match
+            ((WsTestDone tag _ code is-nil) :when (eq tag 'ws-recv) (and (not is-nil) (fx= code 1008)))
+            ((:after 3000) nil)))
+        (net/acr-tcp-close fd2))
+      (ws/acr-ws-stop srv))
+
+    ;; 3. Clean acr-ws-close drains in-flight text frame before peer Close reply and stays idempotent.
+    (let* ((srv2 (require-val "ws-close-srv"
+                   (ws/acr-ws-serve-opts 0
+                     (lambda ((c ws/WsConn))
+                       (ws/acr-ws-send-text c "in-flight-before-close")
+                       (let ((m (ws/acr-ws-recv-timeout c 2000)))
+                         (send parent (WsTestDone 'ws-close-srv 0 (if (null m) -1 (ws/wsmessage-code m)) (null m)))))
+                     (ws/acr-ws-default-opts))))
+           (port2 (ws/acr-ws-port srv2))
+           (cli (require-val "ws-close-cli" (ws/acr-ws-connect "127.0.0.1" port2 "/"))))
+      (recv-match ((:after 40) nil))
+      (assert-ok "ws-close-with-inflight" (ws/acr-ws-close cli 1000 "done"))
+      (assert-ok "ws-close-idempotent-dead-writer" (ws/acr-ws-close cli 1000 "done"))
+      (assert-ok "ws-srv-saw-1000"
+        (recv-match
+          ((WsTestDone tag _ code is-nil) :when (eq tag 'ws-close-srv) (and (not is-nil) (fx= code 1000)))
+          ((:after 3000) nil)))
+      (ws/acr-ws-stop srv2)))
+  (print "  acr_ws Slowloris deadline, 0-byte continuation cap & close drain: PASS")
+  t)
+
+;; Run all Round 29 acr_tls and acr_ws adversarial regression tests.
+;; Poll c with 100 ms receive timeouts, reporting the first two messages (or a give-up after max-polls) to parent.
+(def- ws-poll-collect ((c ws/WsConn) (parent (pid WsTestNotice)) (seq i64) (polls i64) (max-polls i64)) -> bool !actors
+  (cond
+    ((fx>= seq 2) t)
+    ((fx>= polls max-polls) (send parent (WsTestGot seq 'none 0 polls)) t)
+    (t
+     (let ((m (ws/acr-ws-recv-timeout c 100)))
+       (if (null m)
+         (ws-poll-collect c parent seq (fx+ polls 1) max-polls)
+         (progn
+           (send parent (WsTestGot seq (ws/wsmessage-kind m) (len (ws/wsmessage-data m)) (fx+ polls 1)))
+           (ws-poll-collect c parent (fx+ seq 1) (fx+ polls 1) max-polls)))))))
+
+;; Wait for the poll-collect report of message seq as (kind . size).
+(def- await-got ((seq i64)) -> (pair sym i64) !actors
+  (recv-match
+    ((WsTestGot n kind size _) :when (fx= n seq) (cons kind size))
+    ((:after 8000) (cons 'timeout -1))))
+
+;; Send n masked empty Pings spaced by delay-ms.
+(def- send-pings ((fd i64) (n i64) (delay-ms i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (progn
+      (net/acr-tcp-write-opt fd (cat (bytes-byte 137) (bytes-byte 128) (zbytes 4)) 500)
+      (recv-match ((:after delay-ms) nil))
+      (send-pings fd (fx- n 1) delay-ms))))
+
+;; Build n concatenated masked empty Ping frames.
+(def- build-pings ((n i64) (acc (list str))) -> str
+  (if (fx<= n 0)
+    (bytes-concat acc)
+    (build-pings (fx- n 1) (cons (cat (bytes-byte 137) (bytes-byte 128) (zbytes 4)) acc))))
+
+;; Start a server whose handler does one receive with timeout-ms and reports its kind/code as WsTestDone tag.
+(def- one-recv-server ((parent (pid WsTestNotice)) (tag sym) (timeout-ms i64)) -> ws/WsServer (!io !fs-ro !actors !dyn)
+  (require-val "one-recv-srv"
+    (ws/acr-ws-serve-opts 0
+      (lambda ((c ws/WsConn))
+        (send parent (WsTestDone 'ready 0 0 nil))
+        (let ((m (ws/acr-ws-recv-timeout c timeout-ms)))
+          (send parent (WsTestDone tag (if (null m) 0 (if (eq (ws/wsmessage-kind m) 'text) 1 2))
+                         (if (null m) -1 (ws/wsmessage-code m)) (null m)))))
+      (ws/acr-ws-default-opts))))
+
+;; Connect a raw client to port and wait until the server handler is running.
+(def- raw-ws-client ((port i64) (label str)) -> i64 (!io !actors)
+  (let ((fd (require-val label (net/acr-tcp-connect-opt "127.0.0.1" port 2000))))
+    (assert-ok (cat label "-handshake") (raw-ws-handshake fd))
+    (assert-ok (cat label "-ready")
+      (recv-match
+        ((WsTestDone tag _ _ _) :when (eq tag 'ready) t)
+        ((:after 3000) nil)))
+    fd))
+
+;; A frame or fragmented message that straddles short receive deadlines is delivered intact on a later poll,
+;; and the Ping flood cap counts per second: a steady keepalive stream inside one long receive is not a flood,
+;; while a back-to-back burst still closes with 1008.
+(def- test-ws-deadline-and-ping-rate () -> bool (!io !fs-ro !actors !dyn)
+  (let* ((parent (self))
+         (srv (require-val "ws-poll-srv"
+                (ws/acr-ws-serve-opts 0
+                  (lambda ((c ws/WsConn))
+                    (send parent (WsTestDone 'ready 0 0 nil))
+                    (ws-poll-collect c parent 0 0 40))
+                  (ws/make-wsopts 65536 30000 1000 50))))
+         (fd (raw-ws-client (ws/acr-ws-port srv) "ws-poll")))
+    (recv-match ((:after 50) nil))
+    ;; 1. One 1000-byte binary frame: header plus half the payload, then the rest 150 ms later.
+    (net/acr-tcp-write-opt fd (cat (bytes-byte 130) (bytes-byte 254) (be16 1000) (zbytes 4) (zbytes 500)) 1000)
+    (recv-match ((:after 150) nil))
+    (net/acr-tcp-write-opt fd (zbytes 500) 1000)
+    (let ((g1 (await-got 0)))
+      (assert-ok (cat "ws-straddle-frame-delivered " (str (car g1)) " " (str (cdr g1)))
+        (and (eq (car g1) 'binary) (fx= (cdr g1) 1000))))
+    ;; 2. A fragmented binary message whose continuation arrives 250 ms (several polls) after its first fragment.
+    (net/acr-tcp-write-opt fd (cat (bytes-byte 2) (bytes-byte 254) (be16 300) (zbytes 4) (zbytes 300)) 1000)
+    (recv-match ((:after 250) nil))
+    (net/acr-tcp-write-opt fd (cat (bytes-byte 128) (bytes-byte 254) (be16 300) (zbytes 4) (zbytes 300)) 1000)
+    (let ((g2 (await-got 1)))
+      (assert-ok (cat "ws-straddle-fragments-delivered " (str (car g2)) " " (str (cdr g2)))
+        (and (eq (car g2) 'binary) (fx= (cdr g2) 600))))
+    (net/acr-tcp-close fd)
+    (ws/acr-ws-stop srv))
+  (let* ((parent (self))
+         (srv (one-recv-server parent 'ping-steady 20000))
+         (fd (raw-ws-client (ws/acr-ws-port srv) "ws-ping-steady")))
+    ;; 3. 600 keepalive Pings 5 ms apart inside one 20 s receive, then a text message.
+    (spawn (lambda () (net/acr-tcp-read-opt fd 1048576 20000)) nil)
+    (send-pings fd 600 5)
+    (net/acr-tcp-write-opt fd (cat (bytes-byte 129) (bytes-byte 130) (zbytes 4) "hi") 500)
+    (assert-ok "ws-steady-pings-not-a-flood"
+      (recv-match
+        ((WsTestDone tag kind code _) :when (eq tag 'ping-steady) (and (fx= kind 1) (fx= code 0)))
+        ((:after 20000) nil)))
+    (net/acr-tcp-close fd)
+    (ws/acr-ws-stop srv))
+  (let* ((parent (self))
+         (srv (one-recv-server parent 'ping-burst 5000))
+         (fd (raw-ws-client (ws/acr-ws-port srv) "ws-ping-burst")))
+    ;; 4. 2000 Pings written back-to-back exceed the burst allowance and close with 1008.
+    (spawn (lambda () (net/acr-tcp-read-opt fd 1048576 5000)) nil)
+    (net/acr-tcp-write-opt fd (build-pings 2000 nil) 2000)
+    (assert-ok "ws-ping-burst-1008"
+      (recv-match
+        ((WsTestDone tag kind code _) :when (eq tag 'ping-burst) (and (fx= kind 2) (fx= code 1008)))
+        ((:after 8000) nil)))
+    (net/acr-tcp-close fd)
+    (ws/acr-ws-stop srv))
+  (print "  acr_ws straddled frames & fragments survive polling, Ping cap is per second: PASS")
+  t)
+
+;; Run all Round 29 acr_tls and acr_ws adversarial regression tests.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !exec !dyn)
+  (test-https-framing)
+  (test-hrr-clienthello2)
+  (test-x509-openssl)
+  (test-ws-hardening)
+  (test-ws-deadline-and-ping-rate)
+  (print "PASS t_hunt_r29_tls_ws_hardening")
+  0)

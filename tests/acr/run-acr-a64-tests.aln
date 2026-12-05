@@ -393,10 +393,21 @@
                      t57))
               (t59 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                      (run-a64-lib-case t58 acr-comp alien-cli "t_r12_acr_kill_handoff" "4" 90 verbose)
-                     t58)))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t59 0))
-                     " FAIL=" (str (at t59 1)) " SKIP=" (str (at t59 2)) " ==="))
-         (if (fx= (at t59 1) 0) 0 1))))))
+                     t58))
+              (t60 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t59 acr-comp alien-cli "t_hunt_r29_tls_ws_hardening" "4" 180 verbose
+                       (list "--strict-types"))
+                     t59))
+              (t61 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case t60 acr-comp alien-cli "t_hunt_r29_cluster_hardening" "4" 120 verbose)
+                     t60))
+              (t62 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+                     (run-a64-lib-case-flags t61 acr-comp alien-cli "t_hunt_acr_cluster" "4" 180 verbose
+                       (list "--strict-types"))
+                     t61)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t62 0))
+                     " FAIL=" (str (at t62 1)) " SKIP=" (str (at t62 2)) " ==="))
+         (if (fx= (at t62 1) 0) 0 1))))))
 
 ;; Build declarative CLI option specs for run-acr-a64-tests.aln.
 (def- cli-specs () -> (list any)
