@@ -1667,7 +1667,7 @@
                        "lib/exp/json.aln" "lib/exp/jsonl.aln"
                        "lib/exp/sse.aln" "lib/exp/jsonrpc.aln"
                        "lib/exp/fs_safe.aln" "lib/exp/path.aln" "lib/exp/lsp.aln"
-                       "lib/exp/prop.aln" "lib/exp/prop_json.aln" "lib/exp/prop_try.aln"))
+                       "lib/exp/prop.aln" "lib/exp/prop_json.aln" "lib/exp/prop_try.aln" "lib/exp/regex.aln"))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (list "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
@@ -1695,7 +1695,8 @@
                         "tests/exp_fs_safe_test.aln" "tests/exp_sse_jsonrpc_test.aln"
                         "tests/exp_sse_regress_test.aln" "tests/exp_jsonrpc_regress_test.aln"
                         "tests/exp_lib_fastpaths_test.aln" "tests/exp_lsp_test.aln" "tests/exp_lsp_e2e_test.aln"
-                        "tests/exp_prop_test.aln" "tests/exp_prop_cli_test.aln")))
+                        "tests/exp_prop_test.aln" "tests/exp_prop_cli_test.aln"
+                        "tests/exp_regex_test.aln" "tests/exp_regex_redos_test.aln")))
     (append src-fs
       (append tool-fs
         (append lib-fs
@@ -1790,6 +1791,8 @@
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lsp")) env-s wd nil)
       (xrt-cmd-job "exp-prop-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prop")) env-s wd nil)
+      (xrt-cmd-job "exp-regex-test" ""
+        (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "regex")) env-s wd nil)
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" ""

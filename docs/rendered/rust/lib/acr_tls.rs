@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 428 fns, 12 structs | 61 effectful]
+// [Alien pure view (rust) | 430 fns, 12 structs | 63 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -10,7 +10,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_tls {
-    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+    // export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
     use acr_net::*;
 
@@ -6472,6 +6472,25 @@ pub mod acr_tls {
     /// clients without a certificate; needs 'client-ca-pem). Invalid options return nil without accepting.
     // !caps: (!io !fs-ro)
     pub fn acr_tls_accept_opts(lfd: i64, cert_der: String, key: String, opts: HashMap<Symbol, String>) -> Option<TLSConnection> {
+        let cfg = acr_tls_server_cfg_opts(cert_der, key, opts);
+        let timeout = tls_opt_ms(opts, sym("timeout-ms"), 10000);
+        if (cfg.is_none() || (timeout < 0)) {
+            None
+        } else {
+            let fd = acr_tcp_accept(lfd, timeout);
+            if fd.is_none() {
+                None
+            } else {
+                tls_server_hs(fd, cfg, tls_deadline(timeout))
+            }
+        }
+    }
+
+    /// Validate and parse acr-tls-accept-opts server options once (key kind, ALPN, suite preference,
+    /// client CA roots, required client certificate, and a well-formed 'timeout-ms) for reuse across many
+    /// acr-tls-accept-fd-opts handshakes; nil when any option is invalid.
+    // !caps: (!io !fs-ro)
+    pub fn acr_tls_server_cfg_opts(cert_der: String, key: String, opts: HashMap<Symbol, String>) -> Option<TLSServerCfg> {
         let kind_s = al_map_get_or(opts, sym("key-kind"), "ed25519");
         let kind = (if (kind_s == "p256") { sym("p256") } else { (if (kind_s == "ed25519") { sym("ed25519") } else { sym("none") }) });
         let alpn_s = al_map_get_or(opts, sym("alpn"), "");
@@ -6495,13 +6514,16 @@ pub mod acr_tls {
             (al_truthy(required) && roots.is_none())) {
             None
         } else {
-            let fd = acr_tcp_accept(lfd, timeout);
-            if fd.is_none() {
-                None
-            } else {
-                tls_server_hs(fd, make_tlsservercfg(vec![cert_der], key, kind, tls_alpn_csv(alpn_s, 0, None), roots, required, pref), tls_deadline(timeout))
-            }
+            make_tlsservercfg(vec![cert_der], key, kind, tls_alpn_csv(alpn_s, 0, None), roots, required, pref)
         }
+    }
+
+    /// Run the TLS 1.3 server handshake with a parsed acr-tls-server-cfg-opts profile on an already
+    /// accepted socket the caller owns, so the accept loop never waits on a slow or silent client.
+    /// timeout-ms bounds the whole handshake; on failure the socket is closed and nil returned.
+    // !caps: (!io !fs-ro)
+    pub fn acr_tls_accept_fd_opts(fd: i64, cfg: TLSServerCfg, timeout_ms: i64) -> Option<TLSConnection> {
+        tls_server_hs(fd, cfg, tls_deadline(timeout_ms))
     }
 
     /// Choose the suite for a parsed ClientHello, or 0 to reject: the client's first supported suite (or the
