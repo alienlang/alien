@@ -4827,9 +4827,12 @@
                   ((and (fx= op 1) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4))
                    (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
                      (cons (list 'set-fpreg rel-end 5 0) ops) acc))
-                  ((and (fx= op 11) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
+                  ((and (fx= op 12) (fx= (nth 1 ins) 4) (fx> (nth 2 ins) 0) (fx= (fxand (nth 2 ins) 7) 0))
                    (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
                      (cons (list 'alloc rel-end (nth 2 ins)) ops) acc))
+                  ((and (fx= op 14) (fx= (nth 1 ins) 5) (fx= (nth 2 ins) 4) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 240) (fx= (fxand (nth 3 ins) 15) 0))
+                   (xa-obj-x64-collect-unwind (cdr insts) npos tc-r15-p cur-fn cur-start t rel-end
+                     (cons (list 'set-fpreg rel-end 5 (fxshr (nth 3 ins) 4)) ops) acc))
                   ((and (or (fx= op 151) (fx= op 98))
                         (fx= (nth 1 ins) 4)
                         (fx>= (nth 3 ins) 6)
