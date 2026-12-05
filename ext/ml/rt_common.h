@@ -584,6 +584,9 @@ typedef struct {
      * caller-visible state (in-place TBE backward) then only reserve their buffers, so the
      * capture run applies each update exactly once (in the first graph launch). */
     bool plan_warmup_dry;
+    /* CR2-W3: set while handle_plan_run's own auto-capture is open (cu.is_capturing without it
+     * means a caller's CGRAPH_BEGIN capture). */
+    bool plan_own_capture;
     int epoch_depth;
     int active_handles;
     int active_mmap_handles;
