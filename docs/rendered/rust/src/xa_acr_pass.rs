@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 129 fns, 0 structs | 9 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -92,6 +92,10 @@ fn xa_acr_p_hook_info(nm: Val) -> Val {
             vec!["rt_acr_udp_recv_from", "io", 3]
         } else if (b == "__acr_rt_udp_close") {
             vec!["rt_acr_udp_close", "io", 1]
+        } else if (b == "__acr_rt_recv_i64_vec") {
+            vec!["rt_acr_recv_i64_vec", "actors", 1]
+        } else if (b == "__acr_rt_recv_f64_vec") {
+            vec!["rt_acr_recv_f64_vec", "actors", 1]
         } else {
             None
         }
@@ -895,6 +899,22 @@ fn xa_acr_p_audit_ops_stk(stk: Val, fn_name: Val, opstr: Val) -> Val {
     }
 }
 
+/// True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+/// message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+// local
+fn xa_acr_p_send_move_attr_p(attrs: Val) -> Val {
+    if (!pairp(attrs)) {
+        None
+    } else if (pairp(head(attrs)) &&
+        (head(head(attrs)).to_string() == "send-move") &&
+        pairp(tail(head(attrs))) &&
+        ((nth(1, head(attrs)) == "i64-vec") || (nth(1, head(attrs)) == "f64-vec"))) {
+        true
+    } else {
+        xa_acr_p_send_move_attr_p(tail(attrs))
+    }
+}
+
 /// Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
 /// (cons new-inst delta-rewrites).
 // local
@@ -907,7 +927,11 @@ fn xa_acr_p_rw_inst(ins: Val, fn_name: Val, user_fns: Val, valtbl: Val) -> Val {
         if al_truthy(xa_acr_p_forbidden_sym_p(tgt)) {
             panic!("{}", xa_cat4("acr-pass: unsupported runtime call in ", fn_name, ": ", tgt));
         } else {
-            let rw = xa_acr_p_rewrite_actor_rt(tgt);
+            let rw = if ((tgt == "rt_b_send") && al_truthy(xa_acr_p_send_move_attr_p(xa_air_inst_attrs(ins)))) {
+                "rt_acr_send_move"
+            } else {
+                xa_acr_p_rewrite_actor_rt(tgt)
+            };
             xa_acr_p_audit_ops_stk((if pairp(args) { tail(args) } else { None }), fn_name, opstr);
             if rw.is_none() {
                 cons(ins, 0)

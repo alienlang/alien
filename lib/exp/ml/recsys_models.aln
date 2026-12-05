@@ -729,7 +729,15 @@
              (rec/l2-normalize raw 1e-12)
              raw))))))
 
-  ;; Computes temperature-scaled [B, B] similarity logits after validating query and item embeddings.
+  ;; Returns the accumulation dtype for InfoNCE logits (widens f16/bf16 to f32).
+  (def- infonce-acc-dtype ((dt sym)) -> sym
+    (if (or (eq dt 'f16) (eq dt 'bf16)) 'f32 dt))
+
+  ;; Returns the finite clamp magnitude guarding InfoNCE logits against -inf/+inf NaN propagation.
+  (def- infonce-logit-bound ((dt sym)) -> f64
+    (if (eq dt 'f16) 1.0e4 1.0e6))
+
+  ;; Computes temperature-scaled [B, B] similarity logits in acc-dt after validating embeddings and temperature.
   (def- infonce-similarity-matrix ((who str) (q-embs ten/Tensor) (i-embs ten/Tensor)
                                    (temperature f64)) -> ten/Tensor
     (let* ((qsh (ten/tensor-shape q-embs))
@@ -747,37 +755,54 @@
         ((or (not (float-dtype-p dt)) (not (eq dt (ten/tensor-dtype i-embs))))
          (error (cat who ": q-embs and i-embs must have matching floating-point dtype")))
         (t
-         (let* ((sim (ops/t-matmul q-embs (ten/t-transpose i-embs 0 1))))
-           (ops/t-div sim (ten/tensor-full '() dt temperature)))))))
+         (let* ((acc-dt (infonce-acc-dtype dt))
+                (t-acc (if (eq acc-dt 'f32) (num/f32-round temperature) temperature))
+                (inv-t (if (f64> t-acc 0.0) (f64/ 1.0 t-acc) (num/f64-inf)))
+                (inv-t-acc (if (eq acc-dt 'f32) (num/f32-round inv-t) inv-t)))
+           (if (or (not (num/f64-finite-p t-acc)) (not (f64> t-acc 0.0)) (not (num/f64-finite-p inv-t-acc)))
+             (error (cat who ": temperature underflows or overflows " (str acc-dt)))
+             (let* ((qw (cast-if-needed q-embs acc-dt))
+                    (iw (cast-if-needed i-embs acc-dt))
+                    (sim (ops/t-matmul qw (ten/t-transpose iw 0 1)))
+                    (bound (infonce-logit-bound dt)))
+               (rec/t-clamp (ops/t-div sim (ten/tensor-full '() acc-dt t-acc))
+                            (f64- 0.0 bound) bound))))))))
 
   ;; Computes in-batch InfoNCE loss with optional Yi et al. (RecSys 2019) logQ sampling bias correction.
   (def infonce-in-batch-loss ((q-embs ten/Tensor) (i-embs ten/Tensor) (temperature f64)
                               (item-log-probs (? ten/Tensor))) -> ten/Tensor
-    (let* ((logits0 (infonce-similarity-matrix "infonce-in-batch-loss" q-embs i-embs temperature))
+    (let* ((dt (ten/tensor-dtype q-embs))
+           (acc-dt (infonce-acc-dtype dt))
+           (bound (infonce-logit-bound dt))
+           (logits0 (infonce-similarity-matrix "infonce-in-batch-loss" q-embs i-embs temperature))
            (b (car (ten/tensor-shape q-embs)))
-           (dt (ten/tensor-dtype logits0))
-           (logits (if (null item-log-probs)
-                     logits0
-                     (let* ((lsh (ten/tensor-shape item-log-probs))
-                            (lp0 (cast-if-needed item-log-probs dt))
-                            (lp (cond
-                                  ((equal lsh (list b)) (ten/t-unsqueeze lp0 0))
-                                  ((equal lsh (list 1 b)) lp0)
-                                  (t (error "infonce-in-batch-loss: item-log-probs must have shape (B,) or (1, B)")))))
-                       (ops/t-sub logits0 lp))))
+           (logits
+             (cond
+               ((null item-log-probs) logits0)
+               ((not (float-dtype-p (ten/tensor-dtype item-log-probs)))
+                (error "infonce-in-batch-loss: item-log-probs must have floating-point dtype"))
+               (t
+                (let* ((lsh (ten/tensor-shape item-log-probs))
+                       (lp0 (rec/t-clamp (cast-if-needed item-log-probs acc-dt) (f64- 0.0 bound) bound))
+                       (lp (cond
+                             ((equal lsh (list b)) (ten/t-unsqueeze lp0 0))
+                             ((equal lsh (list 1 b)) lp0)
+                             (t (error "infonce-in-batch-loss: item-log-probs must have shape (B,) or (1, B)")))))
+                  (rec/t-clamp (ops/t-sub logits0 lp) (f64- 0.0 bound) bound)))))
            (targets (ten/tensor-arange b 'i64)))
-      (ops/t-cross-entropy logits targets -100)))
+      (cast-if-needed (ops/t-cross-entropy logits targets -100) dt)))
 
   ;; Computes symmetric dual-encoder InfoNCE loss 0.5 * (CE(S) + CE(S^T)).
   (def symmetric-infonce-loss ((q-embs ten/Tensor) (i-embs ten/Tensor)
                                (temperature f64)) -> ten/Tensor
-    (let* ((logits (infonce-similarity-matrix "symmetric-infonce-loss" q-embs i-embs temperature))
+    (let* ((dt (ten/tensor-dtype q-embs))
+           (acc-dt (infonce-acc-dtype dt))
+           (logits (infonce-similarity-matrix "symmetric-infonce-loss" q-embs i-embs temperature))
            (b (car (ten/tensor-shape q-embs)))
-           (dt (ten/tensor-dtype logits))
            (targets (ten/tensor-arange b 'i64))
            (loss-q2i (ops/t-cross-entropy logits targets -100))
            (loss-i2q (ops/t-cross-entropy (ten/t-contiguous (ten/t-transpose logits 0 1)) targets -100)))
-      (ops/t-mul (ten/tensor-full '() dt 0.5) (ops/t-add loss-q2i loss-i2q))))
+      (cast-if-needed (ops/t-mul (ten/tensor-full '() acc-dt 0.5) (ops/t-add loss-q2i loss-i2q)) dt)))
 
   ;; Computes exact top-K dot-product retrieval returning (top-scores . top-indices) of shape [Q, min(k, N)].
   (def topk-dot-retrieve ((query-embs ten/Tensor) (corpus-embs ten/Tensor)
@@ -871,15 +896,19 @@
       (let ((item (cons (f64-vec-ref sv i) (cons (f64-vec-ref lv i) i))))
         (build-metric-items sv lv (fx- i 1) (cons item acc)))))
 
-  ;; Compares two MetricItems for stable ascending or descending sort by score.
+  ;; Compares two MetricItems canonically by score, breaking ties by ascending label/relevance then index.
   (def- metric-item-le ((a MetricItem) (b MetricItem) (desc-p bool)) -> bool
     (let* ((sa (car a))
            (sb (car b))
+           (la (car (cdr a)))
+           (lb (car (cdr b)))
            (ia (cdr (cdr a)))
            (ib (cdr (cdr b))))
       (if desc-p
-        (or (f64> sa sb) (and (f64= sa sb) (fx<= ia ib)))
-        (or (f64< sa sb) (and (f64= sa sb) (fx<= ia ib))))))
+        (or (f64> sa sb)
+            (and (f64= sa sb) (or (f64< la lb) (and (f64= la lb) (fx<= ia ib)))))
+        (or (f64< sa sb)
+            (and (f64= sa sb) (or (f64< la lb) (and (f64= la lb) (fx<= ia ib))))))))
 
   ;; Tail-recursively splits a MetricItem list into two balanced halves.
   (def- split-items ((xs (list MetricItem)) (a (list MetricItem))
@@ -1058,25 +1087,54 @@
                   (total-err (ece-sum-bins (car sums) (cdr sums) 0 num-bins 0.0)))
              (f64/ total-err (f64 n))))))))
 
-  ;; Verifies that all relevance values in rv are finite and non-negative.
-  (def- check-nonneg-relevances ((rv f64-vec) (i i64) (n i64)) -> bool
+  ;; Verifies that all relevance values in rv are finite and non-negative, returning max relevance.
+  (def- check-nonneg-relevances ((rv f64-vec) (i i64) (n i64) (max-r f64)) -> f64
     (if (fx>= i n)
-      t
+      max-r
       (let ((r (f64-vec-ref rv i)))
         (if (or (not (num/f64-finite-p r)) (f64< r 0.0))
           (error "ndcg-at-k: relevances must be finite and non-negative")
-          (check-nonneg-relevances rv (fx+ i 1) n)))))
+          (check-nonneg-relevances rv (fx+ i 1) n (if (f64> r max-r) r max-r))))))
 
-  ;; Computes DCG@K = sum_{r=1..k} (2^rel_r - 1) / log2(r + 1) over sorted MetricItems.
-  (def- dcg-loop ((xs (list MetricItem)) (rank i64) (k i64) (acc f64)) -> f64
+  ;; Computes exact (or 2^-max-rel scaled when max-rel > 900.0) exponential gain without f64 overflow.
+  (def- ndcg-gain ((rel f64) (max-rel f64)) -> f64
+    (cond
+      ((not (f64> rel 0.0)) 0.0)
+      ((f64> max-rel 900.0)
+       (f64- (mp/exp2 (f64- rel max-rel)) (mp/exp2 (f64- 0.0 max-rel))))
+      (t (f64- (mp/exp2 rel) 1.0))))
+
+  ;; Sums inverse logarithmic discounts 1 / log2(r + 1) across 1-based ranks [r, r-end].
+  (def- sum-inv-log2-discounts ((r i64) (r-end i64) (acc f64)) -> f64
+    (if (fx> r r-end)
+      acc
+      (sum-inv-log2-discounts (fx+ r 1) r-end (f64+ acc (f64/ 1.0 (mp/log2 (f64 (fx+ r 1))))))))
+
+  ;; Consumes one score tie group, returning (rest . (group-count . sum-of-gains)).
+  (def- consume-tie-gain-group ((xs (list MetricItem)) (target-s f64) (max-rel f64)
+                                (cnt i64) (gain-sum f64)) -> (pair (list MetricItem) (pair i64 f64))
+    (if (or (null xs) (not (f64= (car (car xs)) target-s)))
+      (cons xs (cons cnt gain-sum))
+      (let ((rel (car (cdr (car xs)))))
+        (consume-tie-gain-group (cdr xs) target-s max-rel (fx+ cnt 1)
+                                (f64+ gain-sum (ndcg-gain rel max-rel))))))
+
+  ;; Computes symmetric tie-averaged DCG@K over descending score tie groups (permutation-invariant).
+  (def- dcg-tie-loop ((xs (list MetricItem)) (rank i64) (k i64) (max-rel f64) (acc f64)) -> f64
     (if (or (null xs) (fx> rank k))
       acc
-      (let* ((rel (car (cdr (car xs))))
-             (gain (f64- (mp/exp2 rel) 1.0))
-             (disc (mp/log2 (f64 (fx+ rank 1)))))
-        (dcg-loop (cdr xs) (fx+ rank 1) k (f64+ acc (f64/ gain disc))))))
+      (let* ((s (car (car xs)))
+             (grp (consume-tie-gain-group xs s max-rel 0 0.0))
+             (rest (car grp))
+             (g-cnt (car (cdr grp)))
+             (g-gain (cdr (cdr grp)))
+             (mean-gain (f64/ g-gain (f64 g-cnt)))
+             (r-end0 (fx- (fx+ rank g-cnt) 1))
+             (r-end (if (fx> r-end0 k) k r-end0))
+             (disc-sum (sum-inv-log2-discounts rank r-end 0.0)))
+        (dcg-tie-loop rest (fx+ rank g-cnt) k max-rel (f64+ acc (f64* mean-gain disc-sum))))))
 
-  ;; Computes exact NDCG@K with exponential gain (2^rel - 1) / log2(rank + 1) and stable tie-breaking.
+  ;; Computes exact symmetric tie-averaged NDCG@K with overflow-safe exponential gain (permutation-invariant).
   (def ndcg-at-k ((scores any) (relevances any) (k i64)) -> f64
     (let* ((sv (seq-to-f64-vec "ndcg-at-k" scores))
            (rv (seq-to-f64-vec "ndcg-at-k" relevances))
@@ -1086,23 +1144,41 @@
          (error "ndcg-at-k: scores and relevances must have equal length"))
         ((or (fx= n 0) (fx<= k 0)) 0.0)
         (t
-         (let* ((_ (check-nonneg-relevances rv 0 n))
+         (let* ((max-rel (check-nonneg-relevances rv 0 n 0.0))
                 (k-eff (if (fx> k n) n k))
                 (pred-items (sort-metric-items (build-metric-items sv rv (fx- n 1) '()) t))
                 (ideal-items (sort-metric-items (build-metric-items rv rv (fx- n 1) '()) t))
-                (idcg (dcg-loop ideal-items 1 k-eff 0.0)))
+                (idcg (dcg-tie-loop ideal-items 1 k-eff max-rel 0.0)))
            (if (not (f64> idcg 0.0))
              0.0
-             (f64/ (dcg-loop pred-items 1 k-eff 0.0) idcg)))))))
+             (f64/ (dcg-tie-loop pred-items 1 k-eff max-rel 0.0) idcg)))))))
 
-  ;; Finds the 1-based rank of the first positive item within top k, returning 1/rank or 0.0.
-  (def- mrr-loop ((xs (list MetricItem)) (rank i64) (k i64)) -> f64
-    (cond
-      ((or (null xs) (fx> rank k)) 0.0)
-      ((f64> (car (cdr (car xs))) 0.0) (f64/ 1.0 (f64 rank)))
-      (t (mrr-loop (cdr xs) (fx+ rank 1) k))))
+  ;; Computes exact expected reciprocal rank for the first positive in a tie group of size m with p positives.
+  (def- mrr-group-expected ((rank-start i64) (k i64) (m i64) (p i64)
+                           (t-idx i64) (surv f64) (acc f64)) -> f64
+    (let ((r (fx+ rank-start t-idx)))
+      (if (or (fx> r k) (fx> t-idx (fx- m p)))
+        acc
+        (let* ((rem (f64 (fx- m t-idx)))
+               (prob-hit (f64* surv (f64/ (f64 p) rem)))
+               (contrib (f64/ prob-hit (f64 r)))
+               (next-surv (f64* surv (f64/ (f64 (fx- (fx- m p) t-idx)) rem))))
+          (mrr-group-expected rank-start k m p (fx+ t-idx 1) next-surv (f64+ acc contrib))))))
 
-  ;; Computes Mean Reciprocal Rank at K (MRR@K) with stable descending score ordering.
+  ;; Computes exact expected MRR@K over descending score tie groups (permutation-invariant).
+  (def- mrr-tie-loop ((xs (list MetricItem)) (rank i64) (k i64)) -> f64
+    (if (or (null xs) (fx> rank k))
+      0.0
+      (let* ((s (car (car xs)))
+             (grp (consume-tie-group xs s 0 0))
+             (rest (car grp))
+             (g-cnt (car (cdr grp)))
+             (g-pos (cdr (cdr grp))))
+        (if (fx> g-pos 0)
+          (mrr-group-expected rank k g-cnt g-pos 0 1.0 0.0)
+          (mrr-tie-loop rest (fx+ rank g-cnt) k)))))
+
+  ;; Computes symmetric tie-averaged Mean Reciprocal Rank at K (MRR@K), invariant to input order on ties.
   (def mrr-at-k ((scores any) (labels any) (k i64)) -> f64
     (let* ((sv (seq-to-f64-vec "mrr-at-k" scores))
            (lv (seq-to-f64-vec "mrr-at-k" labels))
@@ -1114,16 +1190,24 @@
         (t
          (let* ((k-eff (if (fx> k n) n k))
                 (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t)))
-           (mrr-loop sorted 1 k-eff))))))
+           (mrr-tie-loop sorted 1 k-eff))))))
 
-  ;; Counts positive items among the first k elements of sorted MetricItems.
-  (def- hits-at-k-loop ((xs (list MetricItem)) (rank i64) (k i64) (acc i64)) -> i64
+  ;; Accumulates expected positive hits within top k over descending score tie groups (permutation-invariant).
+  (def- hits-at-k-tie-loop ((xs (list MetricItem)) (rank i64) (k i64) (acc f64)) -> f64
     (if (or (null xs) (fx> rank k))
       acc
-      (let ((lbl (car (cdr (car xs)))))
-        (hits-at-k-loop (cdr xs) (fx+ rank 1) k (if (f64> lbl 0.0) (fx+ acc 1) acc)))))
+      (let* ((s (car (car xs)))
+             (grp (consume-tie-group xs s 0 0))
+             (rest (car grp))
+             (g-cnt (car (cdr grp)))
+             (g-pos (cdr (cdr grp)))
+             (r-end0 (fx- (fx+ rank g-cnt) 1))
+             (r-end (if (fx> r-end0 k) k r-end0))
+             (slots (fx+ (fx- r-end rank) 1))
+             (exp-hits (f64* (f64 slots) (f64/ (f64 g-pos) (f64 g-cnt)))))
+        (hits-at-k-tie-loop rest (fx+ rank g-cnt) k (f64+ acc exp-hits)))))
 
-  ;; Computes Recall@K with stable descending score ordering, returning 0.0 when total positives is 0.
+  ;; Computes symmetric tie-averaged Recall@K, invariant to input order on score ties (0.0 if no positives).
   (def recall-at-k ((scores any) (labels any) (k i64)) -> f64
     (let* ((sv (seq-to-f64-vec "recall-at-k" scores))
            (lv (seq-to-f64-vec "recall-at-k" labels))
@@ -1138,5 +1222,5 @@
              0.0
              (let* ((k-eff (if (fx> k n) n k))
                     (sorted (sort-metric-items (build-metric-items sv lv (fx- n 1) '()) t))
-                    (hits (hits-at-k-loop sorted 1 k-eff 0)))
-               (f64/ (f64 hits) (f64 total-pos))))))))))
+                    (hits (hits-at-k-tie-loop sorted 1 k-eff 0.0)))
+               (f64/ hits (f64 total-pos))))))))))

@@ -3029,7 +3029,8 @@
             (cap (nth 1 data))
             (in-tail (nth 2 data))
             (want-mv (nth 3 data))
-            (attrs (if (null cap) nil (list (list "cap" cap))))
+            (xattrs (xa-air-l-nth-or-nil data 4))
+            (attrs (if (null cap) xattrs (cons (list "cap" cap) xattrs)))
             (st1 (if (null cap) st (xa-air-l-st-add-cap st (xa-air-cap-bit cap))))
             (mv-rt-p (or (equal rt-name "rt_b_apply") (equal rt-name "rt_b_funcall")))
             (rcnt (xa-air-l-st-retcnt st1))
@@ -5319,8 +5320,23 @@
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) nil in-tail want-mv) kstk st))
+          ;; `!T` linear send: a uniquely owned packed i64/f64 vector message marks the call as an ownership move
+          ((and (eq tag 'prim-call-rt)
+                (equal (nth 0 data) "rt_b_send")
+                (fx= argc 2)
+                (not (null (xa-air-l-send-move-kind (nth 1 args) env st))))
+           (xa-air-l-eval-args args env 'prim-call-rt
+             (list "rt_b_send" (nth 1 data) in-tail want-mv
+               (list (list "send-move" (xa-air-l-send-move-kind (nth 1 args) env st))))
+             kstk st))
           (t
            (xa-air-l-eval-args args env tag data kstk st)))))))))
+
+;; Packed vector kind ("i64-vec" or "f64-vec") of a uniquely owned `send` message, else nil. Only stock-inert
+;; metadata: the `send-move` attr it yields is read solely by the opt-in ACR pass (`rt_acr_send_move`).
+(def xa-air-l-send-move-kind (e env st)
+  (let ((ub (xa-air-l-uniq-expr-base e env st)))
+    (if (or (equal ub "i64-vec") (equal ub "f64-vec")) ub nil)))
 
 ;; Test whether symbol expression `arg-expr` resolves in `env` to an unshadowed FBIP linear-ownership parameter
 ;; in slot `kind-idx` (0=rlin, 1=mlin) of the current function's FBIP table.
@@ -6657,26 +6673,33 @@
         (cons dname valord-rev)
         (fx+ vid 1)))))
 
-;; Index destinations in AIR instruction order, reading the fixed record spine once per nonempty destination list.
+;; Iterate over a block's instruction vector to populate `valtbl` and `valord`, inlining the common 0-dst and
+;; 1-dst cases directly without tuple allocation and walking the air-inst spine once for dsts, op and facts.
 (def xa-air-l-reg-insts-vt (insts i n blk-id valtbl valord-rev vid)
   (if (fx>= i n)
     (list valtbl valord-rev vid)
-    (let* ((fields (cdr (vec-ref insts i)))
-           (dsts (car fields)))
-      (if (null dsts)
-        (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid)
-        (let* ((tail (cdr fields))
-               (op (car tail))
-               (facts (car (cdr (cdr tail)))))
-          (if (null (cdr dsts))
-            (let* ((d (car dsts))
-                   (dname (car d)))
-              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
-                (put valtbl dname (list vid (cadr d) facts blk-id i op))
-                (cons dname valord-rev)
-                (fx+ vid 1)))
-            (let ((st (xa-air-l-reg-dsts-vt dsts op facts blk-id i valtbl valord-rev vid)))
-              (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id (car st) (cadr st) (nth 2 st)))))))))
+    (let* ((ins (vec-ref insts i))
+           (ia (if (pairp ins) (cdr ins) nil))
+           (dsts (if (pairp ia) (car ia) nil)))
+      (cond
+        ((null dsts)
+         (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id valtbl valord-rev vid))
+        (t
+         (let* ((ib (if (pairp ia) (cdr ia) nil))
+                (op (if (pairp ib) (car ib) nil))
+                (ic (if (pairp ib) (cdr ib) nil))
+                (id (if (pairp ic) (cdr ic) nil))
+                (facts (if (pairp id) (car id) nil)))
+           (if (null (cdr dsts))
+             (let* ((d (car dsts))
+                    (dname (car d)))
+               (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
+                 (put valtbl dname (list vid (car (cdr d)) facts blk-id i op))
+                 (cons dname valord-rev)
+                 (fx+ vid 1)))
+             (let ((st (xa-air-l-reg-dsts-vt dsts op facts blk-id i valtbl valord-rev vid)))
+               (xa-air-l-reg-insts-vt insts (fx+ i 1) n blk-id
+                 (nth 0 st) (nth 1 st) (nth 2 st))))))))))
 
 ;; Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
 ;; building `valtbl`, `valord`, and `blkidx`.
@@ -6684,11 +6707,16 @@
   (if (null raw-blks)
     (list (reverse blk-acc) valtbl (reverse valord-rev) blkidx)
     (let* ((rb (car raw-blks))
-           (bname (nth 0 rb))
-           (bparams (nth 1 rb))
-           (insts-vec (xa-air-list-to-vec (nth 2 rb)))
-           (term (nth 3 rb))
-           (battrs0 (car (cdr (cdr (cdr (cdr rb))))))
+           ;; Walk the raw block list once instead of once per constant `nth`.
+           (r1 (if (pairp rb) (cdr rb) nil))
+           (r2 (if (pairp r1) (cdr r1) nil))
+           (r3 (if (pairp r2) (cdr r2) nil))
+           (r4 (if (pairp r3) (cdr r3) nil))
+           (bname (if (pairp rb) (car rb) nil))
+           (bparams (if (pairp r1) (car r1) nil))
+           (insts-vec (xa-air-list-to-vec (if (pairp r2) (car r2) nil)))
+           (term (if (pairp r3) (car r3) nil))
+           (battrs0 (car r4))
            (battrs (if (and loophdr (equal bname self-tgt)) (cons "loop-header" battrs0) battrs0))
            (blk (xa-air-mk-blk blk-id bname bparams insts-vec term battrs))
            (nblkidx (put blkidx bname blk-id))

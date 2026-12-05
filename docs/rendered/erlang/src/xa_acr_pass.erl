@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 128 fns, 0 structs | 9 effectful]
+% [Alien pure view (erlang) | 129 fns, 0 structs | 9 effectful]
 -module(alien_mod).
 -export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/3, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -82,7 +82,13 @@ xa_acr_p_hook_info(Nm) ->
                                                                                             true -> ["rt_acr_udp_recv_from", "io", 3];
                                                                                             false -> case (B =:= "__acr_rt_udp_close") of
                                                                                                 true -> ["rt_acr_udp_close", "io", 1];
-                                                                                                false -> nil
+                                                                                                false -> case (B =:= "__acr_rt_recv_i64_vec") of
+                                                                                                    true -> ["rt_acr_recv_i64_vec", "actors", 1];
+                                                                                                    false -> case (B =:= "__acr_rt_recv_f64_vec") of
+                                                                                                        true -> ["rt_acr_recv_f64_vec", "actors", 1];
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -897,6 +903,21 @@ xa_acr_p_audit_ops_stk(Stk, FnName, Opstr) ->
             end
     end.
 
+%% True when a call.rt attribute list carries the lowering's (send-move "i64-vec"|"f64-vec") mark, i.e. its
+%% message is a uniquely owned (`!i64-vec` / `!f64-vec`) packed vector the sender can no longer reach.
+% local
+xa_acr_p_send_move_attr_p(Attrs) ->
+    case (not (is_list(Attrs) andalso Attrs =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Attrs)) andalso
+            (al_str(al_car(al_car(Attrs))) =:= "send-move") andalso
+            al_pairp(al_cdr(al_car(Attrs))) andalso
+            ((al_nth(1, al_car(Attrs)) =:= "i64-vec") orelse (al_nth(1, al_car(Attrs)) =:= "f64-vec"))) of
+            true -> true;
+            false -> xa_acr_p_send_move_attr_p(al_cdr(Attrs))
+        end
+    end.
+
 %% Audit and rewrite one AIR-L instruction of a function whose SSA value table is valtbl; returns
 %% (cons new-inst delta-rewrites).
 % local
@@ -909,7 +930,10 @@ xa_acr_p_rw_inst(Ins, FnName, UserFns, Valtbl) ->
         case al_truthy(xa_acr_p_forbidden_sym_p(Tgt)) of
             true -> error(xa_cat4("acr-pass: unsupported runtime call in ", FnName, ": ", Tgt));
             false ->
-                Rw = xa_acr_p_rewrite_actor_rt(Tgt),
+                Rw = case ((Tgt =:= "rt_b_send") andalso al_truthy(xa_acr_p_send_move_attr_p(xa_air_inst_attrs(Ins)))) of
+                    true -> "rt_acr_send_move";
+                    false -> xa_acr_p_rewrite_actor_rt(Tgt)
+                end,
                 xa_acr_p_audit_ops_stk(
                     case (is_list(Args) andalso Args =/= []) of
                         true -> al_cdr(Args);

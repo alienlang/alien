@@ -878,6 +878,65 @@
                               (fast-where dt xsh (fast-bop 'eq 'bool xsh x ninf) zero dgelu-raw))))
       (fast-bop 'mul dt xsh dout dgelu)))
 
+  ;; Applies the symmetric rowwise LayerNorm Jacobian without its inv-std factor.
+  (def- layer-norm-project ((v ten/Tensor) (xh ten/Tensor) (mean-v-xh ten/Tensor)) -> ten/Tensor
+    (ops/t-sub (ops/t-sub v (ops/t-mean v -1 t)) (ops/t-mul xh mean-v-xh)))
+
+  ;; Differentiates the packed [dx, dw, optional db] kernel using only differentiable ops.
+  ;; Keep the first-order VJP fused; build these widened expressions only for higher orders.
+  (def- layer-norm-bwd-vjp ((inputs (list ten/Tensor)) (attrs any) (dout ten/Tensor)
+                            (active any) (coll-p bool) (grads (!map any ten/Tensor))) -> (!map any ten/Tensor)
+    (let* ((dy (car inputs))
+           (x (cadr inputs))
+           (w (car (cddr inputs)))
+           (dy-act (active-has active coll-p dy))
+           (x-act (active-has active coll-p x))
+           (w-act (active-has active coll-p w)))
+      (if (not (or dy-act x-act w-act))
+        grads
+        (let* ((xsh (ten/tensor-shape x))
+               (wsh (ten/tensor-shape w))
+               (md (ten/tensor-numel x))
+               (d (ten/tensor-numel w))
+               (end-dw (fx+ md d))
+               (a (ops/t-cast (ten/t-reshape (ten/t-slice dout 0 0 md) xsh) 'f64))
+               (b (ops/t-cast (ten/t-slice dout 0 md end-dw) 'f64))
+               (x64 (ops/t-cast x 'f64))
+               (xc (ops/t-sub x64 (ops/t-mean x64 -1 t)))
+               (eps (ten/tensor-full nil 'f64 (car attrs)))
+               (r (ops/t-rsqrt (ops/t-add (ops/t-mean (ops/t-mul xc xc) -1 t) eps)))
+               (xh (ops/t-mul xc r))
+               (mean-ah (ops/t-mean (ops/t-mul a xh) -1 t))
+               ;; dx's adjoint wrt g = dy*w is r*P(a) because P is symmetric.
+               (dg (ops/t-mul r (layer-norm-project a xh mean-ah)))
+               ((g1 (!map any ten/Tensor))
+                (if dy-act
+                  (let* ((from-dx (ops/t-mul dg (ops/t-cast w 'f64)))
+                         (from-dw (ops/t-mul xh b))
+                         (v (ops/t-add from-dx from-dw))
+                         (v (if (fx= (cadr attrs) 1)
+                              (ops/t-add v (ops/t-cast (ten/t-slice dout 0 end-dw (fx+ end-dw d)) 'f64))
+                              v)))
+                    (accum-grad-known grads coll-p dy (ops/t-cast v 'f32)))
+                  grads))
+               ((g2 (!map any ten/Tensor))
+                (if w-act
+                  (let ((v (unbroadcast (ops/t-mul dg (ops/t-cast dy 'f64)) wsh)))
+                    (accum-grad-known g1 coll-p w (ops/t-cast v 'f32)))
+                  g1)))
+          (if x-act
+            (let* ((dy64 (ops/t-cast dy 'f64))
+                   (g (ops/t-mul dy64 (ops/t-cast w 'f64)))
+                   (mean-gh (ops/t-mean (ops/t-mul g xh) -1 t))
+                   ;; Pull back through xh and r separately; both contribute to x.
+                   (dh (ops/t-sub (ops/t-mul dy64 b)
+                         (ops/t-mul r (ops/t-add (ops/t-mul a mean-gh) (ops/t-mul g mean-ah)))))
+                   (from-h (ops/t-mul r (layer-norm-project dh xh (ops/t-mean (ops/t-mul dh xh) -1 t))))
+                   (mean-ar (ops/t-mean (ops/t-mul a (layer-norm-project g xh mean-gh)) -1 t))
+                   (from-r (ops/t-mul (ops/t-mul (ops/t-mul r r) xh) mean-ar)))
+              (accum-grad-known g2 coll-p x (ops/t-cast (ops/t-sub from-h from-r) 'f32)))
+            g2)))))
+
   ;; Computes VJP for a single active op node and accumulates directly into grads, pruning inactive inputs.
   (def- vjp-op-accum ((op sym) (out ten/Tensor) (inputs (list ten/Tensor)) (attrs any)
                       (dout ten/Tensor) (active any) (coll-p bool)
@@ -1336,6 +1395,8 @@
              (if b-act
                (accum-grad-known g2 coll-p b-opt (ten/t-slice packed 0 (fx+ md d) (fx+ md (fx* 2 d))))
                g2)))))
+      ((eq op 'layer-norm-bwd)
+       (layer-norm-bwd-vjp inputs attrs dout active coll-p grads))
       ;; CR1-W3 end
       ;; No-grad ops (comparisons, generators, non-differentiable indexing)
       ((or (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)

@@ -254,6 +254,7 @@ xa_acr_links_routines() ->
                                                         ['==', [load, i64, ['i64->ptr', target], 16], 4],
                                                         [
                                                             progn,
+                                                            ['call-void', "rt_acr_timer_remove_locked", w, target],
                                                             [store, i64, ['i64->ptr', target], 16, 0],
                                                             [store, i64, ['i64->ptr', target], 128, 0],
                                                             ['call-void', "rt_acr_runq_push_locked", w, target],
